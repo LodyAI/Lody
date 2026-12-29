@@ -19,7 +19,7 @@ const waiting: E2eeAccountPairingRequestState = {
 };
 const preview: E2eeAccountPairingPreview = {
   requestId: 'synthetic-request',
-  deviceName: 'Synthetic phone',
+  deviceName: 'iPhone 16 Pro · iOS 26.1',
   approximateLocation: 'Helsinki, FI',
   requestedAt: NOW,
   expiresAt: NOW + 600_000,
@@ -66,7 +66,7 @@ export const ApproverConfirms: Story = {
     const canvas = within(canvasElement);
     await userEvent.type(canvas.getByRole('textbox'), CODE);
     await userEvent.click(canvas.getByRole('button', { name: /Check request|检查请求/ }));
-    await expect(await canvas.findByText('Synthetic phone')).toBeVisible();
+    await expect(await canvas.findByText('iPhone 16 Pro · iOS 26.1')).toBeVisible();
   },
 };
 export const KeyRetryBanner: Story = {

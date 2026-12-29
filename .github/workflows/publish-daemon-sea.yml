@@ -97,6 +97,8 @@ jobs:
       LODY_AUTH_SITE_URL: ${{ vars.LODY_AUTH_SITE_URL }}
       LODY_SERVER_URL: ${{ vars.LODY_SERVER_URL || vars.SERVER_URL }}
       SITE_URL: ${{ vars.SITE_URL }}
+      POSTHOG_HOST: ${{ vars.VITE_PUBLIC_POSTHOG_HOST || vars.POSTHOG_HOST }}
+      LODY_POSTHOG_KEY: ${{ vars.VITE_PUBLIC_POSTHOG_KEY || vars.POSTHOG_KEY }}
       LODY_NIGHTLY_VERSION: ${{ inputs.version }}
       LODY_DAEMON_CHANNEL: ${{ inputs.channel || (github.ref_name == 'release' && 'stable' || 'next') }}
       LODY_LORO_STREAMS_WS_ENABLED: ${{ vars.LODY_LORO_STREAMS_WS_ENABLED || '1' }}
@@ -185,6 +187,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.cached.outputs.id == '0'
         with:
+          compression-level: 0
           name: daemon-sea-${{ github.run_id }}-${{ matrix.platform }}
           path: daemon-sea-work/release
           if-no-files-found: error

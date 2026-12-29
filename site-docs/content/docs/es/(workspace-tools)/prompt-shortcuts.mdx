@@ -1,0 +1,74 @@
+---
+title: "Atajos de prompt"
+description: "Crea Prompt Shortcuts reutilizables en tu espacio de trabajo con /comandos propios, alcance opcional por Proyecto/Máquina/Agente y referencias integradas @archivo, @rol, $skill y #issue, sincronizados en escritorio, web, iOS y Android."
+---
+
+# Atajos de prompt
+
+Los **Atajos de prompt (Prompt Shortcuts)** son plantillas de prompt reutilizables guardadas en tu espacio de trabajo que se activan con `/` desde el editor de chat. Escribe una instrucción repetitiva una sola vez —con referencias `@archivo`, `@rol`, `$skill` y `#issue` / `#pr` integradas— y expándela en cualquier conversación compatible desde escritorio, web, iOS o Android.
+
+## Atajos de prompt vs. Roles de agente vs. Skills
+
+| Capacidad | Ideal para | Cómo se invoca |
+| --- | --- | --- |
+| **Atajos de prompt** | Plantillas reutilizables bajo demanda con alcance opcional de Proyecto / Máquina / Agente y menciones integradas | Escribe `/<comando>` (o `、<comando>` / `/prompts`) en el editor — expande texto editable y chips de mención en tu borrador |
+| **[Roles de agente](/es/docs/agent-roles)** | Perfiles reutilizables de máquina + proveedor de IA + modelo + permisos + instrucciones (y objetivos de delegación multiagente) | Al crear chat, `/role:<nombre>` o `@rol` |
+| **[Skills](/es/docs/skills)** | Guías `SKILL.md` versionadas en tu repositorio o en carpetas globales de la máquina | Escribe `$skill` o `@` → **Skills** |
+
+## Crear y gestionar Atajos de prompt
+
+Abre **Configuración → Prompts** (disponible en escritorio, web, iOS y Android) y pulsa **Nuevo Prompt**:
+
+<SettingsSpotlightPreview locale="es" target="prompts" />
+
+| Campo | Reglas y comportamiento |
+| --- | --- |
+| **Nombre** | Nombre visible en Configuración y búsquedas (hasta 60 caracteres). |
+| **Comando slash (`/slug`)** | Solo letras minúsculas, números y guiones, comenzando por letra o número (hasta 40 caracteres). Al crear un Prompt nuevo se genera automáticamente desde el nombre hasta que lo edites; renombrar un Prompt existente nunca cambia su `/slug` en silencio. |
+| **Descripción** *(opcional)* | Pista corta junto al comando en el menú `/` (hasta 240 caracteres) para que tú y tu equipo sepan cuándo usarlo. |
+| **Se aplica a (Alcance)** | Tres ejes opcionales en orden fijo **Proyecto → Máquina → Agente**. Deja los tres en **Cualquiera** para usarlo en todo el espacio de trabajo, o acota a un repositorio GitHub / proyecto local, máquina o proveedor de IA concretos. |
+| **Prompt** | Cuerpo de la plantilla (hasta 256 KiB y hasta 50 menciones integradas). Admite autocompletado vivo con `@` para archivos, directorios y Roles de agente, `$` para Skills y `#` para Issues / PRs de GitHub. |
+
+<Callout type="info" title="Cómo el alcance habilita las menciones integradas">
+Definir **Se aplica a** cumple dos funciones a la vez: filtra dónde aparece el `/comando` en el chat y desbloquea las menciones `@`, `$` y `#` correspondientes dentro del editor:
+
+- **`@rol`** funciona con cualquier alcance.
+- **`@archivo` / directorios** requieren un alcance de **Proyecto** coincidente.
+- **`#issue` / `#pr`** requieren un alcance de **repositorio GitHub** coincidente.
+- **`$skill`** requiere un alcance de **Agente** coincidente (más **Proyecto** para skills de proyecto o **Máquina** para skills globales).
+
+Si más tarde quitas o cambias un eje del que depende una mención integrada, el editor señala exactamente la mención afectada e impide guardar hasta restaurar el alcance o quitarla.
+</Callout>
+
+## Invocar desde el editor
+
+1. Escribe **`/`** (o **`、`**) en el editor y busca por `/slug`, nombre o descripción, o entra directamente en **`/prompts`**.
+2. Selecciona un Atajo de prompt para expandir su texto completo y sus chips de mención en tu borrador.
+3. Revisa, añade contexto adicional si hace falta y pulsa **Enter** para enviar.
+
+- **Filtrado según contexto:** El menú `/` muestra solo atajos compatibles con el proyecto, la máquina y el agente actuales. Si escribes un `/slug` exacto que no puede ejecutarse aquí, Lody indica el motivo (por ejemplo, *Requiere otro proyecto* o *La máquina requerida está desconectada*).
+- **Configuración siempre muestra todo:** A diferencia del menú `/`, **Configuración → Prompts** muestra todos los atajos del espacio de trabajo —aunque su máquina esté desconectada— para que siempre puedas revisarlos o repararlos.
+- **Precarga en segundo plano:** Lody precarga los cuerpos de los atajos visibles en tu almacén local en momentos inactivos para que la expansión sea instantánea.
+
+## Compartición y permisos del espacio de trabajo
+
+- **Compartidos en todo el espacio de trabajo:** Cada Atajo de prompt se guarda en el espacio de trabajo y es visible para todos los miembros en escritorio, web, iOS y Android.
+- **Edición solo por el autor:** Cualquier miembro puede abrir, leer e invocar un atajo compartido, pero solo su autor original puede editarlo o eliminarlo (el resto ve una vista de solo lectura).
+- **Eliminación segura:** Eliminar un atajo lo quita de futuras búsquedas con `/` sin modificar borradores ni mensajes ya enviados.
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/slash-commands" title="Centro de comandos slash (/)">
+    Combina Atajos de prompt con /model, /role, acciones de sesión y comandos ACP.
+  </Card>
+  <Card href="/es/docs/mention" title="Menciones (@ y $)">
+    Descubre las 6 categorías de menciones que puedes incluir en tus plantillas y chats.
+  </Card>
+  <Card href="/es/docs/agent-roles" title="Roles de agente">
+    Guarda perfiles completos de máquina, proveedor, modelo y permisos junto a tus plantillas.
+  </Card>
+  <Card href="/es/docs/skills" title="Skills">
+    Mantén guías SKILL.md versionadas en tu repositorio o carpetas globales.
+  </Card>
+</Cards>

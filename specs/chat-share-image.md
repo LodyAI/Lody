@@ -1,7 +1,7 @@
 # Chat image selection and export
 
 Status: draft
-Translation: current
+Translation: stale
 
 [中文](chat-share-image.zh.md)
 
@@ -10,9 +10,10 @@ as one image card, then save it as PNG. Selection belongs to the chat surface;
 the preview owns the capture. This feature operates locally and does not publish
 the conversation.
 
-The selection unit is a persisted user or assistant message with prose. A folded
+The selection unit is a persisted user or assistant message. A folded
 assistant turn remains one selectable message even when it occupies multiple
-virtual rows. Mouse drag, Shift range extension, Ctrl/Command inversion, and
+virtual rows. An image-only turn is selectable too, so a selected screenshot
+still shares. Mouse drag, Shift range extension, Ctrl/Command inversion, and
 edge scrolling preserve chronological order. Cancelling selection restores the
 composer. Dismissing the preview retains the selection, so it can be reopened and
 adjusted, but finishing the share ends the whole flow: once the image is on the
@@ -26,13 +27,29 @@ selection under someone who did that would throw away work still in hand. The
 export reports whether it actually saved rather than merely whether it failed,
 which is what lets the two be told apart.
 
-The card displays prose, while its approximate token count includes stored
+The card displays the prose of its selected messages and the screenshots
+attached to them, while its approximate token count includes stored
 thinking, plans, and textual tool input/output from selected messages. This is
 not billed usage and cannot account for unavailable output or repeated context.
 The model label comes from the last selected assistant message's recorded model,
 not the current composer. Multiple-model aggregation is outside this scope.
 Custom runtimes use the current session configuration's display name. The date
 remains the session creation date; elapsed runtime is not displayed.
+
+Attached `image` and `image_group` screenshots render at the card's content
+width in message order, at their natural aspect, on the desktop and Web share
+card (native iOS and Android share cards render independently and remain prose
+until tracked separately). They resolve as thumbnails in bounded batches under
+both a pre-fetch display-height budget (stopping at the first overflow so the
+card keeps a chronological prefix) and single-pass decode/downscaling to card
+export resolution, followed by post-load measured height and per-image and
+card-wide decoded-pixel and encoded-byte ceilings. Every failure mode —
+unavailable reference, undecodable bytes, load error, or budget overflow —
+hides that image and keeps the rest of the card: a share image is reading
+material, and one missing screenshot must not fail the export. Nothing marks a
+hidden image; the card simply reads as if it were never there, and if an
+image-only selection loses every image, the preview reports nothing to share
+rather than exporting a blank card.
 
 The card is a fixed template. Its bands, their order, their gutters and their
 type scale are the same on every card, and the preview offers four choices, none
@@ -112,9 +129,10 @@ cannot see; and nothing in a picture can be pressed, so an affordance drawn into
 one only invites a click that never lands. Both follow from the medium rather
 than from a preference.
 
-The card has no height limit and never elides a selected message — a long
-selection simply makes a long image — because publishing a whole conversation
-for reading is what a share link is for.
+The card has no prose height limit and never elides a selected text turn — a
+long selection simply makes a long image — because publishing a whole
+conversation for reading is what a share link is for (while attached
+screenshots stay bounded by the display-height and memory budgets above).
 
 PNG export captures the card and its ground, independent of preview scrolling
 or scaling. It waits for fonts and images, disables duplicate export or copy
@@ -146,10 +164,12 @@ handset, with the same preview, the same control and the same actions in both.
 
 Evidence: [selection tests](../packages/components/tests/message-selection.test.tsx),
 [metadata tests](../packages/shared/tests/conversation-markdown.test.ts), and
-[export tests](../packages/components/tests/share-image-export.test.ts), and
+[image resolution and budget tests](../packages/components/tests/share-card-images.test.ts),
+and [export tests](../packages/components/tests/share-image-export.test.ts), and
 [interactive story](../packages/components/src/stories/SessionConversationPage.stories.tsx),
 and [card stories](../packages/components/src/stories/ChatShareCard.stories.tsx)
-covering both forms in both palettes. The redesign is recorded in
+covering both forms in both palettes, including attached screenshots. The
+redesign is recorded in
 [its note](../.agents/notes/implemented/feature/2026-09-14-chat-share-card-fixed-template.md).
 This draft does not claim visual acceptance.
 

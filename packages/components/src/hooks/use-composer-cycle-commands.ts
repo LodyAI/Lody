@@ -30,15 +30,27 @@ function canCycle(target: ComposerCycleTarget | null | undefined): boolean {
  * Pass `null` for any target that isn't applicable in the current surface (e.g. the agent
  * provider can't change mid-conversation).
  */
+/** One boolean composer option: its current value and a setter. */
+export type ComposerToggleTarget = {
+  current: boolean;
+  onSelect: (value: boolean) => void;
+};
+
+function toggleValue(target: ComposerToggleTarget | null | undefined): void {
+  if (!target) return;
+  target.onSelect(!target.current);
+}
+
 export function useComposerCycleCommands(params: {
   enabled?: boolean;
   mode?: ComposerCycleTarget | null;
   provider?: ComposerCycleTarget | null;
   model?: ComposerCycleTarget | null;
   thinkEffort?: ComposerCycleTarget | null;
+  plan?: ComposerToggleTarget | null;
 }): void {
   const { t } = useTranslation();
-  const { enabled = true, mode, provider, model, thinkEffort } = params;
+  const { enabled = true, mode, provider, model, thinkEffort, plan } = params;
 
   useCommand(
     {
@@ -72,6 +84,20 @@ export function useComposerCycleCommands(params: {
       keybindings: getCommandKeybindings('session.cycleModel'),
       when: () => canCycle(model),
       run: () => cycleNext(model),
+    },
+    enabled
+  );
+
+  useCommand(
+    {
+      id: 'session.togglePlan',
+      title: t('commands.session.togglePlan', 'Toggle Plan Mode'),
+      category: 'Session',
+      keybindings: getCommandKeybindings('session.togglePlan'),
+      // Only meaningful for agents whose plan mode is a composer boolean
+      // (Sorbet); select-mode plans ride the ordinary mode cycle instead.
+      when: () => Boolean(plan),
+      run: () => toggleValue(plan),
     },
     enabled
   );

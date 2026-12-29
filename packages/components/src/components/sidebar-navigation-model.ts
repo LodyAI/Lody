@@ -13,13 +13,16 @@ import {
 } from '@/components/session-list';
 import { buildOpenedBySessionTree, countOpenedByTreeRoots } from '@/lib/session-opened-by-tree';
 import { isSidebarBucketCollapsed } from '@/lib/sidebar-status-group';
+import { pinSectionKey } from '@/components/pinned-rows-dnd';
 import {
   buildSidebarUpdatedBuckets,
   getVisibleUpdatedItems,
   sortUpdatedItems,
   SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS,
   updatedBucketCanFold,
+  type SidebarStatusTiers,
   type SidebarUpdatedBucketKey,
+  type SidebarUpdatedGrouping,
   type SidebarUpdatedItem,
 } from '@/components/sidebar-updated-session-list';
 
@@ -51,6 +54,12 @@ export type SidebarNavigationLocalSection = {
    */
   projectGroups?: SessionListProjectGroupState[];
   projectGroupSessions?: SessionListRow[];
+  /**
+   * Repositories whose conversations run on a machine with no registered
+   * folders, listed after its project groups.
+   */
+  repos?: SessionListRepoState[];
+  repoSessions?: SessionListRow[];
 };
 
 export type SidebarNavigationModelOptions = {
@@ -80,9 +89,14 @@ export type SidebarNavigationModelOptions = {
     chatSessions: SessionListRow[];
     chatsCollapsed: boolean;
   };
-  /** Rows of the Updated and Status organize modes, which split them differently. */
+  /**
+   * Rows of the Updated and Status organize modes, which split them differently,
+   * and of the Later and Settled sections every organize mode ends with.
+   */
   updated: {
     items: SidebarUpdatedItem[];
+    /** The shared layout's tiers, exactly as the sidebar renders them. */
+    statusTiers?: SidebarStatusTiers;
     /** Per-section collapse state; missing keys are expanded. */
     collapsedBuckets: Partial<Record<SidebarUpdatedBucketKey, boolean>>;
     /** Per-section incremental reveal; missing keys show the preview. */
@@ -141,6 +155,11 @@ function emitLocalSections(
         emitSessionGroup(items, group, revealedRowsByGroup, collapsedOpenedBySessions);
       }
     }
+    if (section.repos?.length) {
+      for (const group of buildGroups(section.repoSessions ?? [], section.repos, false)) {
+        emitSessionGroup(items, group, revealedRowsByGroup, collapsedOpenedBySessions);
+      }
+    }
   }
 }
 
@@ -189,6 +208,7 @@ export type SidebarNavPinSection = {
   id: string | null;
   items: SidebarUpdatedItem[];
   collapsed: boolean;
+  revealedRows?: number;
 };
 
 export function buildSidebarNavigationItems({
@@ -206,30 +226,65 @@ export function buildSidebarNavigationItems({
   if (pinnedSections) {
     for (const section of pinnedSections) {
       if (section.collapsed) continue;
+      const groupKey = `pin-section:${pinSectionKey(section.id)}`;
+      const revealedRows = section.revealedRows ?? revealedRowsByGroup[groupKey] ?? 0;
+      const rootCount = countOpenedByTreeRoots(
+        section.items,
+        SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS
+      );
+      const overflows = rootCount > MAX_VISIBLE_SESSIONS;
+      const hasMore = rootCount > MAX_VISIBLE_SESSIONS + revealedRows;
       // Manual order: roots stay where the user put them, nesting as rendered.
       const nodes = buildOpenedBySessionTree(section.items, {
         ...SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS,
         isCollapsed: (openerId) => collapsedOpenedBySessions[openerId] === true,
+        ...(overflows ? { maxRoots: MAX_VISIBLE_SESSIONS + revealedRows } : {}),
       });
       for (const node of nodes) {
         items.push({ kind: 'session', sessionId: node.item.id, groupKey: '__pinned__' });
       }
+      if (overflows && hasMore) {
+        items.push({ kind: 'show-more', groupKey });
+      }
+      if (overflows && revealedRows > 0) {
+        items.push({ kind: 'show-less', groupKey });
+      }
     }
   } else if (!pinnedSectionCollapsed) {
+    const groupKey = `pin-section:${pinSectionKey(null)}`;
+    const revealedRows = revealedRowsByGroup[groupKey] ?? 0;
+    const sortedPinned = sortUpdatedItems(pinnedItems);
+    const rootCount = countOpenedByTreeRoots(
+      sortedPinned,
+      SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS
+    );
+    const overflows = rootCount > MAX_VISIBLE_SESSIONS;
+    const hasMore = rootCount > MAX_VISIBLE_SESSIONS + revealedRows;
     // The Pinned section renders through the same list component, so it gets the
     // same opened-by tree, including descendants placed here with a pinned opener.
-    const pinnedNodes = buildOpenedBySessionTree(sortUpdatedItems(pinnedItems), {
+    const pinnedNodes = buildOpenedBySessionTree(sortedPinned, {
       ...SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS,
       isCollapsed: (openerId) => collapsedOpenedBySessions[openerId] === true,
+      ...(overflows ? { maxRoots: MAX_VISIBLE_SESSIONS + revealedRows } : {}),
     });
     for (const node of pinnedNodes) {
       items.push({ kind: 'session', sessionId: node.item.id, groupKey: '__pinned__' });
     }
+    if (overflows && hasMore) {
+      items.push({ kind: 'show-more', groupKey });
+    }
+    if (overflows && revealedRows > 0) {
+      items.push({ kind: 'show-less', groupKey });
+    }
   }
 
-  if (organizeMode === 'updated' || organizeMode === 'status') {
-    const grouping = organizeMode === 'updated' ? 'recency' : 'status';
-    for (const bucket of buildSidebarUpdatedBuckets(updated.items, grouping)) {
+  const emitUpdatedBuckets = (grouping: SidebarUpdatedGrouping) => {
+    for (const bucket of buildSidebarUpdatedBuckets(
+      updated.items,
+      grouping,
+      undefined,
+      updated.statusTiers
+    )) {
       if (isSidebarBucketCollapsed(bucket.key, updated.collapsedBuckets)) continue;
       const groupKey = bucket.key === 'all' ? '__updated__' : `__status:${bucket.key}__`;
       for (const item of getVisibleUpdatedItems(
@@ -237,11 +292,18 @@ export function buildSidebarNavigationItems({
         updatedBucketCanFold(bucket.key),
         updated.revealedRowsByBucket[bucket.key] ?? 0,
         collapsedOpenedBySessions,
-        bucket.key === 'focus' || bucket.key === 'later'
+        // Status tiers keep the shared layout's order; only the recency list ranks.
+        bucket.key !== 'all'
       )) {
+        // The conversation it stands for has its own row.
+        if (item.placeholderFor !== undefined) continue;
         items.push({ kind: 'session', sessionId: item.id, groupKey });
       }
     }
+  };
+
+  if (organizeMode === 'updated' || organizeMode === 'status') {
+    emitUpdatedBuckets(organizeMode === 'updated' ? 'recency' : 'status');
     return items;
   }
 
@@ -263,5 +325,6 @@ export function buildSidebarNavigationItems({
     emitSessionGroup(items, group, revealedRowsByGroup, collapsedOpenedBySessions);
   }
 
+  emitUpdatedBuckets('status-tail');
   return items;
 }

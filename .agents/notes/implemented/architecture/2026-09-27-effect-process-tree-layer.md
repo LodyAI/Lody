@@ -33,8 +33,8 @@ consumers without moving or copying the implementation.
 
 `NodeProcess` is the synchronous OS boundary, provided through `Context.Service`
 and `Layer.effect`. Listeners are installed in the spawn step. `Deferred` values
-separately track start, exit, stdio close and output overflow. `spawnScoped` uses
-`acquireRelease`; facades expose the temporary Promise door to unmigrated callers.
+separately track start, exit, stdio close and output overflow. `ProcessSpawnerLive`
+uses `acquireRelease`, and `spawnProcess` ties the process to the caller's Scope; facades expose the temporary Promise door to unmigrated callers.
 The CLI composition module only supplies its logger and services; legacy Promise
 entry points live in shared.
 

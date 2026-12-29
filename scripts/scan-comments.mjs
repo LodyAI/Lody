@@ -1,0 +1,320 @@
+#!/usr/bin/env node
+/**
+ * Comment scanner for the delete-comment audit
+ * (.agents/skills/delete-comment). It lists and counts prose comments; it
+ * enforces nothing.
+ *
+ * Counted: lines carrying a `//` line comment or a `/*` block comment.
+ * Exempt:
+ * - `/**` JSDoc blocks: machine-consumed API documentation.
+ * - Tool directives: `@ts-*`, oxlint/eslint/biome/prettier, istanbul, c8, v8,
+ *   cspell, #region/#endregion, @generated, sourceMappingURL, PURE annotations,
+ *   vite/webpack pragmas, triple-slash reference/types, and @dec doc anchors.
+ *
+ * Usage:
+ *   node scripts/scan-comments.mjs --report      print per-scope counts
+ *   node scripts/scan-comments.mjs --dump <dir>  list comments under dir
+ */
+
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+const scanRoots = ['apps', 'packages', 'e2e'];
+const scanExtensions = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs']);
+const excludedPrefixes = ['packages/acp-extension-kimi/', 'packages/acp-extension-pi/'];
+const excludedFilePatterns = [/\.gen\.[tj]sx?$/, /\.generated\.[tj]sx?$/, /\.snap$/];
+
+const directivePatterns = [
+  /^@ts-/,
+  /^@dec:?/,
+  /^eslint/,
+  /^oxlint/,
+  /^biome/,
+  /^prettier/,
+  /^istanbul/,
+  /^c8 /,
+  /^v8 /,
+  /^cspell/,
+  /^spell-/,
+  /^region\b/,
+  /^endregion\b/,
+  /^#region\b/,
+  /^#endregion\b/,
+  /^@generated/,
+  /^generated\b/,
+  /^auto-generated/,
+  /^sourceMappingURL/,
+  /^@__PURE__/,
+  /^#__PURE__/,
+  /^@__NO_SIDE_EFFECTS__/,
+  /^vite-/,
+  /^webpack/,
+  /^<reference\b/,
+  /^\/ <reference\b/,
+  /^\/ <types\b/,
+  /^@jsx/,
+  /^@module/,
+  /^global\b/,
+  /^exported\b/,
+];
+
+function isDirective(text) {
+  const trimmed = text.replace(/^\*+/, '').trim().toLowerCase();
+  if (trimmed === '') return false;
+  return directivePatterns.some((pattern) => pattern.test(trimmed));
+}
+
+/**
+ * Scan source text and return comment descriptors:
+ * { kind: 'line' | 'block' | 'jsdoc', startLine, endLine, text, directive }
+ */
+export function scanComments(source) {
+  const comments = [];
+  const stack = ['code'];
+  let i = 0;
+  let line = 1;
+  let prevSignificant = '';
+  const n = source.length;
+
+  const top = () => stack[stack.length - 1];
+  const isRegexStart = () => {
+    if (prevSignificant === '') return true;
+    if ('=(,:;!&|?{}[]+-*%<>~^'.includes(prevSignificant)) return true;
+    return false;
+  };
+
+  while (i < n) {
+    const state = top();
+    const c = source[i];
+    if (c === '\n') {
+      line += 1;
+      i += 1;
+      continue;
+    }
+    if (state === 'code') {
+      if (c === "'") {
+        stack.push('sq');
+      } else if (c === '"') {
+        stack.push('dq');
+      } else if (c === '`') {
+        stack.push('template');
+      } else if (c === '/') {
+        const next = source[i + 1];
+        if (next === '/') {
+          const start = i + 2;
+          const startLine = line;
+          let end = source.indexOf('\n', start);
+          if (end === -1) end = n;
+          const text = source.slice(start, end);
+          comments.push({
+            kind: 'line',
+            startLine,
+            endLine: line,
+            text,
+            directive: text.startsWith('/')
+              ? /^\/ <(reference|types)\b/.test(text)
+              : isDirective(text),
+          });
+          i = end;
+          continue;
+        }
+        if (next === '*') {
+          const jsdoc = source[i + 2] === '*' && source[i + 3] !== '/';
+          const startLine = line;
+          let j = i + 2;
+          let closed = false;
+          while (j < n - 1) {
+            if (source[j] === '*' && source[j + 1] === '/') {
+              closed = true;
+              break;
+            }
+            if (source[j] === '\n') line += 1;
+            j += 1;
+          }
+          if (!closed && j === n - 1) {
+            if (source[j] === '\n') line += 1;
+          }
+          const endIndex = closed ? j : n;
+          const text = source.slice(i + 2, endIndex);
+          comments.push({
+            kind: jsdoc ? 'jsdoc' : 'block',
+            startLine,
+            endLine: line,
+            text,
+            directive: jsdoc ? false : isDirective(text),
+          });
+          i = closed ? j + 2 : n;
+          prevSignificant = '/';
+          continue;
+        }
+        if (isRegexStart()) {
+          let j = i + 1;
+          let inClass = false;
+          while (j < n) {
+            const rc = source[j];
+            if (rc === '\\') {
+              j += 2;
+              continue;
+            }
+            if (rc === '\n') break;
+            if (rc === '[') inClass = true;
+            else if (rc === ']') inClass = false;
+            else if (rc === '/' && !inClass) break;
+            j += 1;
+          }
+          if (source[j] === '/' && j > i + 1) {
+            i = j + 1;
+            prevSignificant = '/';
+            continue;
+          }
+        }
+        prevSignificant = '/';
+      } else if (c === '}') {
+        if (stack.length > 1 && stack[stack.length - 1] === 'code') {
+          stack.pop();
+        } else {
+          prevSignificant = '}';
+        }
+      } else if (c === '$' && source[i + 1] === '{') {
+        // handled in template state; unreachable in code
+      } else if (!/\s/.test(c)) {
+        if (!'()'.includes(c)) prevSignificant = c;
+        else prevSignificant = c;
+      }
+    } else if (state === 'sq' || state === 'dq') {
+      const quote = state === 'sq' ? "'" : '"';
+      if (c === '\\') {
+        i += 2;
+        if (source[i - 1] === '\n') line += 1;
+        continue;
+      }
+      if (c === quote) {
+        stack.pop();
+        prevSignificant = quote;
+      }
+    } else if (state === 'template') {
+      if (c === '\\') {
+        i += 2;
+        if (source[i - 1] === '\n') line += 1;
+        continue;
+      }
+      if (c === '`') {
+        stack.pop();
+        prevSignificant = '`';
+      } else if (c === '$' && source[i + 1] === '{') {
+        stack.push('code');
+        i += 1;
+        prevSignificant = '{';
+      }
+    }
+    i += 1;
+  }
+  return comments;
+}
+
+function scopeOf(relPath) {
+  const parts = relPath.split('/');
+  if (parts[0] === 'e2e') return parts.length > 1 ? `e2e/${parts[1]}` : 'e2e';
+  if (parts.length < 2) return parts[0];
+  return `${parts[0]}/${parts[1]}`;
+}
+
+function countFile(source) {
+  const counted = new Set();
+  const exempt = new Set();
+  let jsdocLines = 0;
+  for (const comment of scanComments(source)) {
+    const target = comment.directive || comment.kind === 'jsdoc' ? exempt : counted;
+    for (let l = comment.startLine; l <= comment.endLine; l += 1) target.add(l);
+    if (comment.kind === 'jsdoc') jsdocLines += comment.endLine - comment.startLine + 1;
+  }
+  return { counted: counted.size, exempt: exempt.size, jsdocLines };
+}
+
+/** Tracked sources only, so install/codegen artifacts and submodules are skipped. */
+function listTrackedFiles(root) {
+  return execFileSync('git', ['ls-files', '--cached', '-z'], {
+    cwd: root,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  })
+    .split('\0')
+    .filter(Boolean);
+}
+
+export function collectCounts(root = repoRoot) {
+  const files = listTrackedFiles(root).filter((rel) => {
+    const ext = path.extname(rel);
+    if (!scanExtensions.has(ext)) return false;
+    if (!scanRoots.some((r) => rel === r || rel.startsWith(`${r}/`))) return false;
+    if (excludedPrefixes.some((p) => rel.startsWith(p))) return false;
+    if (excludedFilePatterns.some((p) => p.test(rel))) return false;
+    return true;
+  });
+  const scopes = new Map();
+  const fileCounts = new Map();
+  for (const rel of files) {
+    let counts;
+    try {
+      counts = countFile(readFileSync(path.join(root, rel), 'utf8'));
+    } catch {
+      continue;
+    }
+    fileCounts.set(rel, counts);
+    const scope = scopeOf(rel);
+    const entry = scopes.get(scope) ?? { counted: 0, exempt: 0, jsdoc: 0, files: 0 };
+    entry.counted += counts.counted;
+    entry.exempt += counts.exempt;
+    entry.jsdoc += counts.jsdocLines;
+    entry.files += 1;
+    scopes.set(scope, entry);
+  }
+  return { scopes, fileCounts };
+}
+
+function main() {
+  const args = process.argv.slice(2);
+  const { scopes, fileCounts } = collectCounts(repoRoot);
+
+  if (args.includes('--dump')) {
+    const dir = args[args.indexOf('--dump') + 1] ?? '';
+    for (const [rel] of fileCounts) {
+      if (dir && !rel.startsWith(dir)) continue;
+      const text = readFileSync(path.join(repoRoot, rel), 'utf8');
+      for (const c of scanComments(text)) {
+        const firstLine = c.text.split('\n')[0].trim().slice(0, 160);
+        process.stdout.write(
+          `${rel}:${c.startLine}-${c.endLine}\t${c.kind}${c.directive ? ':directive' : ''}\t${firstLine}\n`
+        );
+      }
+    }
+    return;
+  }
+
+  {
+    const sorted = [...scopes.entries()].sort((a, b) => b[1].counted - a[1].counted);
+    let total = 0;
+    let totalExempt = 0;
+    let totalJsdoc = 0;
+    for (const [scope, entry] of sorted) {
+      total += entry.counted;
+      totalExempt += entry.exempt;
+      totalJsdoc += entry.jsdoc;
+      process.stdout.write(
+        `${String(entry.counted).padStart(6)} counted  ${String(entry.jsdoc).padStart(6)} jsdoc  ${String(entry.exempt).padStart(5)} exempt  ${scope} (${entry.files} files)\n`
+      );
+    }
+    process.stdout.write(
+      `${String(total).padStart(6)} counted  ${String(totalJsdoc).padStart(6)} jsdoc  ${String(totalExempt).padStart(5)} exempt  TOTAL\n`
+    );
+    return;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main();
+}

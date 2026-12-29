@@ -116,6 +116,7 @@ export class WorkspaceWatchCoordinator implements WorkspaceWatchCoordinatorApi {
     { root: string; onDirty: (reason: WorkspaceWatchDirtyReason, path?: string) => void }
   >();
   private readonly roots = new Map<string, RootState>();
+  private readonly activeWatchedRoots = new Set<string>();
   private worker: WorkspaceWatchChild | null = null;
   private generation = 0;
   private revision = 0;
@@ -236,7 +237,10 @@ export class WorkspaceWatchCoordinator implements WorkspaceWatchCoordinatorApi {
   private removeSubscriber(key: string, root: string): void {
     const state = this.roots.get(root);
     state?.subscribers.delete(key);
-    if (state?.subscribers.size === 0) this.roots.delete(root);
+    if (state?.subscribers.size === 0) {
+      this.roots.delete(root);
+      this.activeWatchedRoots.delete(root);
+    }
   }
 
   private reconcile(reason: string): void {
@@ -275,6 +279,7 @@ export class WorkspaceWatchCoordinator implements WorkspaceWatchCoordinatorApi {
         if (this.worker !== worker || generation !== this.generation) return;
         this.worker = null;
         this.actualWatcherCount = 0;
+        this.activeWatchedRoots.clear();
         if (this.disposed) return;
         this.markAllDirty('broker-gap');
         this.scheduleRestart(`exit:${code ?? signal ?? 'unknown'}`);
@@ -327,12 +332,21 @@ export class WorkspaceWatchCoordinator implements WorkspaceWatchCoordinatorApi {
       this.phase = 'ready';
       this.lastReconciliationLatencyMs = this.now() - this.lastRevisionSentAtMs;
       this.actualWatcherCount = message.watchedRoots.length;
+      const nextWatched = new Set(message.watchedRoots);
+      for (const root of [...this.activeWatchedRoots]) {
+        if (!nextWatched.has(root)) this.activeWatchedRoots.delete(root);
+      }
       for (const root of message.watchedRoots) {
         const state = this.roots.get(root);
         if (state) {
           state.consecutiveFailures = 0;
           state.recycledForResourceError = false;
-          this.markRootDirty(root, 'coverage');
+          // Only roots that just established (or recovered) watch coverage need an
+          // authoritative catch-up scan; untouched sibling roots already had continuous watches.
+          if (!this.activeWatchedRoots.has(root)) {
+            this.activeWatchedRoots.add(root);
+            this.markRootDirty(root, 'coverage');
+          }
         }
       }
       return;
@@ -356,6 +370,7 @@ export class WorkspaceWatchCoordinator implements WorkspaceWatchCoordinatorApi {
   private handleRootError(root: string, code: string): void {
     const state = this.roots.get(root);
     if (!state) return;
+    this.activeWatchedRoots.delete(root);
     state.consecutiveFailures += 1;
     const stableCode = stableErrorCode(code);
     this.watchErrorsByCode.set(stableCode, (this.watchErrorsByCode.get(stableCode) ?? 0) + 1);
@@ -429,6 +444,7 @@ export class WorkspaceWatchCoordinator implements WorkspaceWatchCoordinatorApi {
     const worker = this.worker;
     if (!worker) return;
     this.worker = null;
+    this.activeWatchedRoots.clear();
     const { child } = worker;
     const exited = new Promise<void>((resolve) => child.on('exit', () => resolve()));
     if (child.connected) {

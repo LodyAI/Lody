@@ -6,13 +6,13 @@ import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { useLegacyWorkspaceQueriesEnabled } from '@/hooks/use-workspace-feature';
 import { E2eeMachineSharingSettings } from './e2ee/machine-sharing-settings';
 import { useTranslation } from 'react-i18next';
-import { Bot, Folder, Plus, Trash2 } from 'lucide-react';
+import { Bot, ChevronRight, Folder, Plus, Trash2 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import type { AgentConfigMeta, MachineId } from '@lody/shared';
+import type { AgentConfigMeta, LocalProjectId, MachineId } from '@lody/shared';
 import { useLocalProjectsAdmin } from '@/hooks/use-local-projects-admin';
 import { useRemoveLocalProject } from '@/hooks/use-remove-local-project';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import { AddLocalProjectDialogContainer } from '@/components/local-projects/add-local-project-dialog-container';
-import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Switch } from '@lody/ui/switch';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -20,7 +20,7 @@ import { space } from '@lody/ui/tokens/scales.stylex';
 import { settingsSurface as surface } from './surface';
 import { settingsMaterial } from './material.stylex';
 import { settingsRecordsCard } from './compact-layout';
-import type { ProjectSettingsRow } from './project-settings';
+import { isLocalProjectSharingEnabled, type ProjectSettingsRow } from './project-settings';
 import { AgentIcon } from '@/components/icons/agent-icon';
 
 export type MachineConnectedProject = {
@@ -61,33 +61,36 @@ export function MachineConnectedResources(props: MachineConnectedResourcesProps)
     'contentMode' in mode.descriptor &&
     mode.descriptor.contentMode === 'e2ee'
   ) {
-    return (
-      <>
-        {section !== 'agents' ? (
-          <E2eeMachineSharingSettings
-            machineId={props.machineId}
-            projects={props.preloadedProjects.flatMap((project) =>
-              project.localProjectId
-                ? [{ id: project.localProjectId, name: project.name, rootPath: project.rootPath }]
-                : []
-            )}
-          />
-        ) : null}
-        {section !== 'folders' ? (
-          <MachineConnectedResourcesContent
-            machineId={props.machineId}
-            configs={props.configs}
-            projects={[]}
-            projectsLoading={props.projectsLoading}
-            readOnly={!!props.readOnly}
-            hideFolders
-            hideAgents={false}
-            flush={props.flush}
-            onManageAgents={props.onManageAgents}
-          />
-        ) : null}
-      </>
-    );
+    if (props.readOnly) {
+      return (
+        <>
+          {section !== 'agents' ? (
+            <E2eeMachineSharingSettings
+              machineId={props.machineId}
+              projects={props.preloadedProjects.flatMap((project) =>
+                project.localProjectId
+                  ? [{ id: project.localProjectId, name: project.name, rootPath: project.rootPath }]
+                  : []
+              )}
+            />
+          ) : null}
+          {section !== 'folders' ? (
+            <MachineConnectedResourcesContent
+              machineId={props.machineId}
+              configs={props.configs}
+              projects={[]}
+              projectsLoading={props.projectsLoading}
+              readOnly
+              hideFolders
+              hideAgents={false}
+              flush={props.flush}
+              onManageAgents={props.onManageAgents}
+            />
+          ) : null}
+        </>
+      );
+    }
+    return <E2eeManageableMachineConnectedResources {...props} />;
   }
   if (props.readOnly) {
     return (
@@ -106,6 +109,68 @@ export function MachineConnectedResources(props: MachineConnectedResourcesProps)
   }
 
   return <ManageableMachineConnectedResources {...props} />;
+}
+
+function E2eeManageableMachineConnectedResources({
+  machineId,
+  configs,
+  preloadedProjects,
+  projectsLoading,
+  section = 'all',
+  flush = false,
+  onManageAgents,
+}: MachineConnectedResourcesProps) {
+  const { removeLocalProject } = useRemoveLocalProject();
+  const [addFolderOpen, setAddFolderOpen] = useState(false);
+  const sharingProjects = useMemo(
+    () =>
+      preloadedProjects.flatMap((project) =>
+        project.localProjectId
+          ? [{ id: project.localProjectId, name: project.name, rootPath: project.rootPath }]
+          : []
+      ),
+    [preloadedProjects]
+  );
+
+  return (
+    <>
+      {section !== 'agents' ? (
+        <>
+          <E2eeMachineSharingSettings
+            machineId={machineId}
+            projects={sharingProjects}
+            onAddFolder={() => setAddFolderOpen(true)}
+            onRemoveProject={(project) => {
+              void removeLocalProject({
+                machineId,
+                localProjectId: project.id as LocalProjectId,
+                projectName: project.name,
+                originalRootPath: project.rootPath,
+              });
+            }}
+          />
+          <AddLocalProjectDialogContainer
+            open={addFolderOpen}
+            onOpenChange={setAddFolderOpen}
+            initialMachineId={machineId}
+          />
+        </>
+      ) : null}
+      {section !== 'folders' ? (
+        <MachineConnectedResourcesContent
+          machineId={machineId}
+          configs={configs}
+          projects={[]}
+          projectsLoading={projectsLoading}
+          readOnly={false}
+          hideFolders
+          hideAgents={false}
+          flush={flush}
+          onManageAgents={onManageAgents}
+        />
+      ) : null}
+    </>
+  );
 }
 
 function ManageableMachineConnectedResources({
@@ -132,7 +197,7 @@ function ManageableMachineConnectedResources({
           key: row.key,
           name: row.project.name,
           rootPath: row.project.rootPath,
-          sharedWithTeam: row.sharedWithTeam,
+          sharedWithTeam: isLocalProjectSharingEnabled(row.sharing),
           adminRow: row,
         }))
       : preloadedProjects;
@@ -199,6 +264,7 @@ function MachineConnectedResourcesContent({
   onRemoveFolder?: (row: ProjectSettingsRow) => void;
 }) {
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
   const mode = useAtomValue(workspaceContentModeAtom);
   const ordinarySharing = !(
     mode?.descriptor &&
@@ -214,7 +280,7 @@ function MachineConnectedResourcesContent({
       </Button>
     ) : null;
 
-  const agentsAction = !readOnly ? (
+  const agentsAction = (
     <Button
       data-testid="settings-machine-manage-agents"
       data-machine-id={machineId}
@@ -222,29 +288,46 @@ function MachineConnectedResourcesContent({
       size="small"
       onClick={onManageAgents}
     >
-      {t('settings.machines.manageAgents', 'Manage in Agents')}
+      {readOnly
+        ? t('settings.machines.viewAgents', 'View in AI Providers')
+        : t('settings.machines.manageAgents', 'Manage in AI Providers')}
     </Button>
-  ) : null;
+  );
 
   const folderRows = projects.map((project, index) => {
     const adminRow = project.adminRow;
     return (
       <div
         key={project.key}
-        {...stylex.props(styles.row, (flush || index > 0) && surface.lineRuled)}
+        {...stylex.props(
+          styles.row,
+          surface.pressableLine,
+          (flush || index > 0) && surface.lineRuled
+        )}
       >
-        <div {...stylex.props(styles.rowText)}>
-          <div {...stylex.props(styles.truncate, styles.name)}>{project.name}</div>
-          <div {...stylex.props(styles.truncate, styles.path)}>{project.rootPath}</div>
-        </div>
-        {!readOnly && adminRow && ordinarySharing && onSharedWithTeamChange ? (
+        <button
+          type="button"
+          onClick={() => openSettings('projects', { machineId, projectKey: project.key })}
+          {...stylex.props(styles.projectButton)}
+        >
+          <span {...stylex.props(styles.rowText)}>
+            <span {...stylex.props(styles.truncate, styles.name)}>{project.name}</span>
+            <span {...stylex.props(styles.truncate, styles.path)}>{project.rootPath}</span>
+          </span>
+          <ChevronRight aria-hidden {...stylex.props(styles.rowChevron)} />
+        </button>
+        {!readOnly &&
+        adminRow &&
+        adminRow.sharing.kind !== 'workspace_cloud_shared' &&
+        ordinarySharing &&
+        onSharedWithTeamChange ? (
           <>
             <span {...stylex.props(styles.access)}>
               {t('workspace.projects.shareToggle', 'Share project with team')}
             </span>
             <Switch
-              checked={project.sharedWithTeam}
-              disabled={adminRow.isUpdating || !adminRow.canUpdateSharing}
+              checked={adminRow.sharing.sharedWithTeam}
+              disabled={adminRow.sharing.kind !== 'toggleable' || adminRow.sharing.isUpdating}
               aria-label={t('workspace.projects.shareToggle', 'Share project with team')}
               onCheckedChange={(checked) => {
                 void onSharedWithTeamChange(adminRow, checked);
@@ -336,20 +419,7 @@ function MachineConnectedResourcesContent({
             ) : (
               <div {...stylex.props(styles.cardChips, styles.bandBody)}>
                 {configs.map((config) => (
-                  <Badge
-                    key={config.id}
-                    icon={
-                      <AgentIcon
-                        cliType={config.cliType}
-                        agentType={config.agentType}
-                        brandId={config.brandId}
-                        env={config.env}
-                        className={stylex.props(styles.agentIcon).className}
-                      />
-                    }
-                  >
-                    {config.name}
-                  </Badge>
+                  <AgentConfigChip key={config.id} machineId={machineId} config={config} />
                 ))}
               </div>
             )}
@@ -393,17 +463,7 @@ function MachineConnectedResourcesContent({
                 {t('settings.machines.connectedAgents', 'Connected agents')}
               </h3>
             </div>
-            {!readOnly ? (
-              <Button
-                data-testid="settings-machine-manage-agents"
-                data-machine-id={machineId}
-                variant="secondary"
-                size="small"
-                onClick={onManageAgents}
-              >
-                {t('settings.machines.manageAgents', 'Manage in Agents')}
-              </Button>
-            ) : null}
+            {agentsAction}
           </div>
           {configs.length === 0 ? (
             <p {...stylex.props(styles.note)}>
@@ -412,26 +472,45 @@ function MachineConnectedResourcesContent({
           ) : (
             <div {...stylex.props(styles.chips)}>
               {configs.map((config) => (
-                <Badge
-                  key={config.id}
-                  icon={
-                    <AgentIcon
-                      cliType={config.cliType}
-                      agentType={config.agentType}
-                      brandId={config.brandId}
-                      env={config.env}
-                      className={stylex.props(styles.agentIcon).className}
-                    />
-                  }
-                >
-                  {config.name}
-                </Badge>
+                <AgentConfigChip key={config.id} machineId={machineId} config={config} />
               ))}
             </div>
           )}
         </section>
       )}
     </div>
+  );
+}
+
+function AgentConfigChip({ machineId, config }: { machineId: MachineId; config: AgentConfigMeta }) {
+  const { openSettings } = useOpenSettings();
+  return (
+    <Button
+      type="button"
+      variant="secondary"
+      size="small"
+      onClick={() =>
+        openSettings('agents', {
+          action: {
+            kind: 'settings',
+            tab: 'agents',
+            machineId,
+            configId: config.id,
+          },
+        })
+      }
+    >
+      <span aria-hidden {...stylex.props(styles.chipGlyph)}>
+        <AgentIcon
+          cliType={config.cliType}
+          agentType={config.agentType}
+          brandId={config.brandId}
+          env={config.env}
+          className={stylex.props(styles.agentIcon).className}
+        />
+      </span>
+      {config.name}
+    </Button>
   );
 }
 
@@ -516,15 +595,40 @@ const styles = stylex.create({
     paddingInline: space[4],
     paddingBlock: '10px',
   },
-  rowText: { flexGrow: 1, flexShrink: 1, minWidth: 0 },
+  projectButton: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    flexGrow: 1,
+    flexShrink: 1,
+    minWidth: 0,
+    margin: 0,
+    padding: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    color: 'inherit',
+    fontFamily: 'inherit',
+    textAlign: 'start',
+    cursor: 'pointer',
+  },
+  rowChevron: { flexShrink: 0, width: '14px', height: '14px', color: colors.tertiaryLabel },
+  rowText: { display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, minWidth: 0 },
   truncate: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   name: { fontSize: uiText.footnoteSize, color: colors.label },
   path: {
     fontFamily: 'var(--font-mono, ui-monospace, monospace)',
-    fontSize: '11px',
+    fontSize: uiText.captionSize,
     color: colors.secondaryLabel,
   },
-  access: { flexShrink: 0, fontSize: '11px', color: colors.secondaryLabel },
+  access: { flexShrink: 0, fontSize: uiText.captionSize, color: colors.secondaryLabel },
   chips: { display: 'flex', flexWrap: 'wrap', gap: space[1.5] },
+  chipGlyph: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+    width: '14px',
+    height: '14px',
+  },
   agentIcon: { width: '100%', height: '100%' },
 });

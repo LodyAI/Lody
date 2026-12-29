@@ -1,4 +1,4 @@
-import { Bytes, hasVerifiedCheckpoint, ledgerStateDigest } from '@lody/e2ee-core/protocol';
+import { Bytes, hasVerifiedTip, ledgerStateDigest } from '@lody/e2ee-core/protocol';
 import { Result } from 'effect';
 import { bytesToHex, type VerifiedLedgerHistory } from './e2ee-ledger-history';
 
@@ -119,7 +119,7 @@ export function compareVerificationCode(
     Uint8Array.from(scanned.headHash.match(/../g) ?? [], (byte) => Number.parseInt(byte, 16))
   );
   return Result.isSuccess(head) &&
-    Result.getOrThrow(hasVerifiedCheckpoint(history.view, { head: head.success, length: version }))
+    Result.getOrThrow(hasVerifiedTip(history.view, { head: head.success, length: version }))
     ? { kind: 'theirs-older', version, prefixConfirmed: true }
     : { kind: 'mismatch' };
 }

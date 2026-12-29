@@ -10,6 +10,7 @@
  * fails with a diagnostic instead of hanging the renderer.
  */
 import { GenuiError } from './errors.js';
+import { cleanJsxText, jsxName } from './jsx.js';
 
 /** Loose ESTree node; field access goes through the `field()` helper. */
 export interface AstNode {
@@ -43,6 +44,22 @@ export function isInterpretedFunction(value: unknown): value is InterpretedFunct
     typeof value === 'object' &&
     value !== null &&
     (value as InterpretedFunction).kind === 'genui-fn'
+  );
+}
+
+/** Returned by JSXElement / JSXFragment evaluated inside `{expr}`. */
+export interface EvaluatedElement {
+  readonly kind: 'genui-element';
+  readonly tag: string;
+  readonly props: Record<string, unknown>;
+  readonly children: unknown[];
+}
+
+export function isEvaluatedElement(value: unknown): value is EvaluatedElement {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as EvaluatedElement).kind === 'genui-element'
   );
 }
 
@@ -121,6 +138,49 @@ export interface EvaluateOptions {
   globals?: Record<string, unknown>;
 }
 
+const SAFE_URL_SEARCH_PARAMS =
+  typeof globalThis.URLSearchParams === 'function' ? globalThis.URLSearchParams : undefined;
+
+const SAFE_INTL_OBJECT =
+  typeof globalThis.Intl === 'object' && globalThis.Intl !== null ? globalThis.Intl : undefined;
+
+const SAFE_INTL = SAFE_INTL_OBJECT
+  ? Object.freeze({
+      ...(typeof SAFE_INTL_OBJECT.NumberFormat === 'function'
+        ? { NumberFormat: SAFE_INTL_OBJECT.NumberFormat }
+        : {}),
+      ...(typeof SAFE_INTL_OBJECT.DateTimeFormat === 'function'
+        ? { DateTimeFormat: SAFE_INTL_OBJECT.DateTimeFormat }
+        : {}),
+      ...(typeof SAFE_INTL_OBJECT.RelativeTimeFormat === 'function'
+        ? { RelativeTimeFormat: SAFE_INTL_OBJECT.RelativeTimeFormat }
+        : {}),
+      ...(typeof SAFE_INTL_OBJECT.Collator === 'function'
+        ? { Collator: SAFE_INTL_OBJECT.Collator }
+        : {}),
+    })
+  : undefined;
+
+const ALLOWED_CONSTRUCTORS: WeakSet<Function> = new WeakSet([
+  Date,
+  RegExp,
+  Map,
+  Set,
+  ...(SAFE_URL_SEARCH_PARAMS ? [SAFE_URL_SEARCH_PARAMS] : []),
+  ...(SAFE_INTL_OBJECT && typeof SAFE_INTL_OBJECT.NumberFormat === 'function'
+    ? [SAFE_INTL_OBJECT.NumberFormat]
+    : []),
+  ...(SAFE_INTL_OBJECT && typeof SAFE_INTL_OBJECT.DateTimeFormat === 'function'
+    ? [SAFE_INTL_OBJECT.DateTimeFormat]
+    : []),
+  ...(SAFE_INTL_OBJECT && typeof SAFE_INTL_OBJECT.RelativeTimeFormat === 'function'
+    ? [SAFE_INTL_OBJECT.RelativeTimeFormat]
+    : []),
+  ...(SAFE_INTL_OBJECT && typeof SAFE_INTL_OBJECT.Collator === 'function'
+    ? [SAFE_INTL_OBJECT.Collator]
+    : []),
+]);
+
 /** The safe global surface: pure, ambient values only. */
 const SAFE_GLOBALS: Record<string, unknown> = Object.freeze({
   Math,
@@ -129,6 +189,12 @@ const SAFE_GLOBALS: Record<string, unknown> = Object.freeze({
   String,
   Boolean,
   Array,
+  Date,
+  RegExp,
+  Map,
+  Set,
+  ...(SAFE_URL_SEARCH_PARAMS ? { URLSearchParams: SAFE_URL_SEARCH_PARAMS } : {}),
+  ...(SAFE_INTL ? { Intl: SAFE_INTL } : {}),
   Object: Object.freeze({
     keys: Object.keys,
     values: Object.values,
@@ -141,6 +207,8 @@ const SAFE_GLOBALS: Record<string, unknown> = Object.freeze({
   isFinite,
   parseFloat,
   parseInt,
+  encodeURIComponent,
+  decodeURIComponent,
   undefined,
   NaN,
   Infinity,
@@ -339,6 +407,8 @@ function evalNode(node: AstNode, env: Env, budget: Budget): unknown {
       return evalMember(node, env, budget).value;
     case 'CallExpression':
       return evalCall(node, env, budget);
+    case 'NewExpression':
+      return evalNew(node, env, budget);
     case 'ChainExpression':
       return evalNode(field<AstNode>(node, 'expression'), env, budget);
     case 'SequenceExpression': {
@@ -357,9 +427,88 @@ function evalNode(node: AstNode, env: Env, budget: Budget): unknown {
       return evalUpdate(node, env);
     case 'ThisExpression':
       return undefined;
+    case 'JSXElement':
+      return evalJsxElement(node, env, budget);
+    case 'JSXFragment':
+      return {
+        kind: 'genui-element',
+        tag: '#fragment',
+        props: {},
+        children: evalJsxChildren(field<AstNode[]>(node, 'children') ?? [], env, budget),
+      } satisfies EvaluatedElement;
     default:
       throw new EvalAbort(`unsupported expression '${node.type}'`, node);
   }
+}
+
+function evalJsxElement(node: AstNode, env: Env, budget: Budget): EvaluatedElement {
+  const opening = field<AstNode>(node, 'openingElement');
+  const tag = jsxName(field<AstNode>(opening, 'name'));
+  const props: Record<string, unknown> = {};
+  for (const attr of field<AstNode[]>(opening, 'attributes') ?? []) {
+    budget.step(attr);
+    if (attr.type === 'JSXSpreadAttribute') {
+      const spread = evalNode(field<AstNode>(attr, 'argument'), env, budget);
+      if (typeof spread === 'object' && spread !== null) {
+        for (const [key, val] of Object.entries(spread)) {
+          if (FORBIDDEN_KEYS.has(key)) throw new EvalAbort(`cannot set '${key}'`, attr);
+          props[key] = val;
+        }
+      }
+      continue;
+    }
+    const name = jsxName(field<AstNode>(attr, 'name'));
+    if (FORBIDDEN_KEYS.has(name)) throw new EvalAbort(`cannot set '${name}'`, attr);
+    const value = field<AstNode | null>(attr, 'value');
+    if (value === null) {
+      props[name] = true;
+    } else if (value.type === 'Literal') {
+      props[name] = field(value, 'value');
+    } else if (value.type === 'JSXExpressionContainer') {
+      const expr = field<AstNode>(value, 'expression');
+      props[name] = expr.type === 'JSXEmptyExpression' ? true : evalNode(expr, env, budget);
+    } else if (value.type === 'JSXElement' || value.type === 'JSXFragment') {
+      props[name] = evalNode(value, env, budget);
+    } else {
+      throw new EvalAbort(`unsupported attribute value on '${name}'`, value);
+    }
+  }
+  const children = evalJsxChildren(field<AstNode[]>(node, 'children') ?? [], env, budget);
+  return { kind: 'genui-element', tag, props, children };
+}
+
+function evalJsxChildren(children: AstNode[], env: Env, budget: Budget): unknown[] {
+  const out: unknown[] = [];
+  for (const child of children) {
+    budget.step(child);
+    switch (child.type) {
+      case 'JSXText': {
+        const text = cleanJsxText(field<string>(child, 'value'));
+        if (text !== undefined) out.push(text);
+        break;
+      }
+      case 'JSXElement':
+      case 'JSXFragment':
+        out.push(evalNode(child, env, budget));
+        break;
+      case 'JSXExpressionContainer': {
+        const expr = field<AstNode>(child, 'expression');
+        if (expr.type !== 'JSXEmptyExpression') {
+          out.push(evalNode(expr, env, budget));
+        }
+        break;
+      }
+      case 'JSXSpreadChild': {
+        const spread = evalNode(field<AstNode>(child, 'expression'), env, budget);
+        if (!isIterable(spread)) throw new EvalAbort('spread child is not iterable', child);
+        out.push(...(spread as Iterable<unknown>));
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return out;
 }
 
 function makeFunction(node: AstNode, env: Env, budget: Budget): InterpretedFunction {
@@ -530,6 +679,22 @@ function evalCall(node: AstNode, env: Env, budget: Budget): unknown {
     if (Array.isArray(obj) && ARRAY_CALLBACK_METHODS.has(key)) {
       return runArrayMethod(obj, key, node, env, budget);
     }
+    if (obj === Array && key === 'from') {
+      return runArrayFrom(node, env, budget);
+    }
+    if ((obj instanceof Map || obj instanceof Set) && key === 'forEach') {
+      const args = (field<AstNode[]>(node, 'arguments') ?? []).map((arg) =>
+        evalNode(arg, env, budget)
+      );
+      const cb = args[0];
+      if (isInterpretedFunction(cb)) {
+        (obj as Map<unknown, unknown>).forEach((v, k) => {
+          budget.step(node);
+          callValue(cb, undefined, [v, k, obj]);
+        });
+        return undefined;
+      }
+    }
   } else {
     fn = evalNode(calleeNode, env, budget);
     if (fn == null && field<boolean>(node, 'optional') === true) return undefined;
@@ -548,6 +713,40 @@ function evalCall(node: AstNode, env: Env, budget: Budget): unknown {
     }
   }
   return callValue(fn, thisArg, args);
+}
+
+function evalNew(node: AstNode, env: Env, budget: Budget): unknown {
+  const calleeNode = field<AstNode>(node, 'callee');
+  const ctor = evalNode(calleeNode, env, budget);
+  if (typeof ctor !== 'function' || !ALLOWED_CONSTRUCTORS.has(ctor)) {
+    throw new EvalAbort('constructor is not allowed', calleeNode);
+  }
+  const args: unknown[] = [];
+  for (const arg of field<AstNode[]>(node, 'arguments') ?? []) {
+    if (arg.type === 'SpreadElement') {
+      const spread = evalNode(field<AstNode>(arg, 'argument'), env, budget);
+      if (!isIterable(spread)) throw new EvalAbort('spread argument is not iterable', arg);
+      args.push(...(spread as unknown[]));
+    } else {
+      args.push(evalNode(arg, env, budget));
+    }
+  }
+  if (ctor === RegExp && typeof args[0] === 'string' && args[0].length > 512) {
+    throw new EvalAbort('RegExp pattern exceeds 512 characters', node);
+  }
+  return Reflect.construct(ctor, args);
+}
+
+function runArrayFrom(node: AstNode, env: Env, budget: Budget): unknown[] {
+  const args = (field<AstNode[]>(node, 'arguments') ?? []).map((arg) => evalNode(arg, env, budget));
+  const source = args[0];
+  const mapFn = args[1];
+  const list = Array.from(source as ArrayLike<unknown> | Iterable<unknown>);
+  if (list.length > 0) {
+    for (let i = 0; i < list.length; i += 1) budget.step(node);
+  }
+  if (mapFn === undefined) return list;
+  return list.map((el, i) => callValue(mapFn, undefined, [el, i]));
 }
 
 /**
@@ -673,6 +872,20 @@ function runStatement(node: AstNode, env: Env, budget: Budget): void {
     case 'ExpressionStatement':
       evalNode(field<AstNode>(node, 'expression'), env, budget);
       return;
+    case 'FunctionDeclaration': {
+      const id = field<AstNode | null>(node, 'id');
+      if (id?.type === 'Identifier') {
+        const fn: InterpretedFunction = {
+          kind: 'genui-fn',
+          params: field<AstNode[]>(node, 'params'),
+          body: field<AstNode>(node, 'body'),
+          env,
+          budget,
+        };
+        env.declare(field<string>(id, 'name'), fn, false);
+      }
+      return;
+    }
     case 'VariableDeclaration': {
       const mutable = field<string>(node, 'kind') !== 'const';
       for (const declaration of field<AstNode[]>(node, 'declarations')) {

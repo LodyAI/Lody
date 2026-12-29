@@ -18,9 +18,6 @@ export const loadMemorySetting = settingsCodeLoader(() =>
 export const loadGeneralSettingsComponent = settingsCodeLoader(() =>
   import('./general-setting').then((module) => ({ default: module.GeneralSettingsComponent }))
 );
-export const loadAppearanceSettingsComponent = settingsCodeLoader(() =>
-  import('./appearance-setting').then((module) => ({ default: module.AppearanceSettingsComponent }))
-);
 export const loadAccountSettingsComponent = settingsCodeLoader(() =>
   import('@/components/settings/account-setting').then((module) => ({
     default: module.AccountSettingsComponent,
@@ -39,7 +36,12 @@ export const loadMachineAgentSettings = settingsCodeLoader(() =>
   import('./machine-agent-settings').then((module) => ({ default: module.MachineAgentSettings }))
 );
 export const loadHarness = settingsCodeLoader(() =>
-  import('@/components/harness').then((module) => ({ default: module.Harness }))
+  import('@/components/harness/workspace-harness').then((module) => ({
+    default: module.WorkspaceHarness,
+  }))
+);
+export const loadBotSetting = settingsCodeLoader(() =>
+  import('./bot-setting').then((module) => ({ default: module.BotSetting }))
 );
 export const loadIntegrationsSettingsComponent = settingsCodeLoader(() =>
   import('./integrations-setting').then((module) => ({
@@ -50,6 +52,12 @@ export const loadKeyboardShortcutsSetting = settingsCodeLoader(() =>
   import('./keyboard-shortcuts-setting').then((module) => ({
     default: module.KeyboardShortcutsSetting,
   }))
+);
+export const loadPluginsSettings = settingsCodeLoader(() =>
+  import('./plugin-inspector').then((module) => ({ default: module.PluginsSettings }))
+);
+export const loadFeedbackSettingsComponent = settingsCodeLoader(() =>
+  import('./feedback-setting').then((module) => ({ default: module.FeedbackSettingsComponent }))
 );
 export const loadAboutSettingsComponent = settingsCodeLoader(() =>
   import('./about-setting').then((module) => ({ default: module.AboutSettingsComponent }))
@@ -78,9 +86,9 @@ export const loadShareManagementSetting = settingsCodeLoader(() =>
 
 const panels = {
   preferences: loadGeneralSettingsComponent,
-  appearance: loadAppearanceSettingsComponent,
   account: loadAccountSettingsComponent,
-  people: loadAccountSettingsComponent,
+  people: loadWorkspaceSettings,
+  encryption: loadWorkspaceSettings,
   workspace: loadWorkspaceSettings,
   billing: loadBillingSettingsComponent,
   'ai-usage': loadStatsSettingsComponent,
@@ -88,6 +96,7 @@ const panels = {
   agents: loadMachineAgentSettings,
   machines: loadMachineAgentSettings,
   'lody-agent': loadHarness,
+  bot: loadBotSetting,
   memory: loadMemorySetting,
   'agent-roles': loadAgentRolesSetting,
   'prompt-shortcuts': loadPromptShortcutsSetting,
@@ -96,6 +105,8 @@ const panels = {
   github: loadIntegrationsSettingsComponent,
   'keyboard-shortcuts': loadKeyboardShortcutsSetting,
   data: loadWorkspaceDataSetting,
+  plugins: loadPluginsSettings,
+  feedback: loadFeedbackSettingsComponent,
   about: loadAboutSettingsComponent,
 } satisfies Record<SettingsTabId, () => Promise<unknown>>;
 export const loadSettingsModal = settingsCodeLoader(() =>

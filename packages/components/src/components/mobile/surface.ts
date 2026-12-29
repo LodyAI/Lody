@@ -56,7 +56,7 @@ export const mobileSurface = stylex.create({
     fontWeight: themeFontWeight.medium,
   },
   /** The name set tight, as the project rows set it. */
-  identityLabelTight: { lineHeight: 1.25 },
+  identityLabelTight: { lineHeight: 1.375 },
   /** A row's trailing chevron: a hint, in the ink of a glyph at rest. */
   chevron: {
     flexShrink: 0,
@@ -77,6 +77,7 @@ export const mobileSurface = stylex.create({
     paddingBlock: themeSpace[6],
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   /** A group that has nothing to show says so, centred in the card. */
@@ -93,6 +94,7 @@ export const mobileSurface = stylex.create({
   emptyText: {
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
 });

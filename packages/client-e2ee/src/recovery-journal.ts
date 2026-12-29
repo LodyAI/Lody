@@ -106,7 +106,8 @@ export const clientRecoveryJournal = (
               }
             };
             try {
-              if (mode !== 'readonly' && tx.durability !== 'strict') throw fail();
+              if (mode !== 'readonly' && tx.durability !== undefined && tx.durability !== 'strict')
+                throw fail();
               work(
                 tx.objectStore('journal'),
                 (value) => {
@@ -188,6 +189,19 @@ export const clientRecoveryJournal = (
               if (!value) throw fail('corrupt');
               rows.push({ key: cursor.key, value });
               cursor.continue();
+            } catch (error) {
+              abort(error);
+            }
+          };
+        }),
+      delete: (key) =>
+        transaction<void>('readwrite', (store, done, abort) => {
+          if (!validKey(key)) throw fail();
+          check();
+          const request = store.delete(key);
+          request.onsuccess = () => {
+            try {
+              done(undefined);
             } catch (error) {
               abort(error);
             }

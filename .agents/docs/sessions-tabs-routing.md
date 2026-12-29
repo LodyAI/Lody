@@ -11,15 +11,16 @@ this page is the full text of the rules summarised there.
   with `leftSlot` (sidebar expand + macOS traffic-light inset via `className`)
   and `rightSlot` receives a portal from the existing root chat controller
   (IDE launcher / Browser / "…" menu / sidebar toggle — no title, no PR badge).
-  All macOS traffic-light insets (sidebar `h-11 pt-[2px]` header, this bar's
-  `pl-[4.5rem]`, `reserveMacTrafficLightInset`, landing `left-[96px]`, and the
+  All macOS traffic-light insets (sidebar header, this bar's `topBarMacInset`,
+  `reserveMacTrafficLightInset`, the landing expand button, and the
   root drag strip) are gated on `!useElectronFullscreen()` — the main process
   pushes `lody:window-fullscreen-changed` and the lights auto-hide in native
   fullscreen, so no inset is reserved there. The traffic-light CENTERLINE is
-  y=23px (`trafficLightPosition {x:16, y:16}` in `apps/electron/src/main/window.ts`
+  y=23px (`trafficLightPosition {x:16, y:16}` in `apps/electron/src/main/window-theme.ts`
   - 7px button radius); every h-7 chrome button beside the lights centers on it
-    (sidebar header's `pt-[2px]` in `loro-sidebar.tsx`, landing expand `top-[9px]`
-    in `web-chat-landing-screen.tsx`) — re-derive those offsets if the Electron
+    (`useMacTrafficLightRowPadStyle` in `ui/window-drag-region.tsx`, landing expand
+    `sidebarToggleMac` in `web-chat-landing-screen.tsx`, both allowing for the
+    4px workspace frame) — re-derive those offsets if the Electron
     position or the 44px top row changes. The equal macOS `x=16, y=16` frame
     insets place the first light's optical centre at x=23, over the sidebar icons'
     +23px centreline; their 16px boxes start at +15px. The sidebar's navigation,
@@ -32,9 +33,9 @@ this page is the full text of the rules summarised there.
     transparent background lets renderer Modal/Dialog backdrops dim the area
     beneath the native controls. The OS draws the caption buttons
     in a 36px strip (centerline y=18) OVER the window-top rows. Rows reaching
-    the right edge pad `pr-[144px]` (`useWindowsCaptionPadClass`, ~3 × 46px
-    buttons), and `useWindowsCaptionRowPadClass` (`pb-2`, or `pb-[7px]` with a
-    bottom border) lifts every h-11 row's controls from y=22 onto the caption
+    the right edge pad by the measured strip width (`useWindowsCaptionPadStyle`,
+    `--window-caption-inset-right`), and `useWindowsCaptionRowPadStyle` (8px of bottom
+    padding, or 7px with a bottom border) lifts every h-11 row's controls from y=22 onto the caption
     centerline — the Windows analog of the traffic-light row pad.
     Mobile never renders `SessionTabBar`; it uses `MobileSessionTabSheet` instead.
     Desktop session tabs (not drafts or file/diff viewers) are mention drag
@@ -98,42 +99,41 @@ this page is the full text of the rules summarised there.
     users skip. Adding or restoring tabs and releasing the freeze return directly
     to flex. See the [browser-width decision](../notes/implemented/architecture/2026-09-21-browser-owned-tab-widths.md)
     for DOM capture and ResizeObserver update ordering.
-    **The tab pills' top border shares one line with the sidebar and side-panel
-    cards at y=8**, since every floating card is `mt-2` (sidebar in
-    `loro-app-sidebar.tsx`, side panel + terminal dock in `session-detail.tsx` /
-    `terminal-dock.tsx`). The bar row therefore takes `mt-0.5`, NOT `mt-2`: its
-    h-8 pills are centered in an h-11 row, so the row starts 6px higher and the
-    pills land on 8 (2 + (44 − 32) / 2). Changing the row height, the pill height,
-    or the cards' `mt-2` silently breaks that line — re-derive it, and measure
-    with `getBoundingClientRect`, don't eyeball.
-    **One canvas, and the ACTIVE tab is the heaviest thing in the row.**
-    `bg-background` runs unbroken from this bar down through the message list and
+    **One canvas, and the ACTIVE tab is the brightest, lightly raised surface in the row.**
+    `--background` runs unbroken from this bar down through the message list and
     out to the frame; tabs sit ON that canvas and must not break it (do not give
-    the bar row its own strip color). The active tab wears the app's
-    floating-panel material — `bg-sidebar` + `border-sidebar-border/80` + the same
-    drop shadow as the side panel / terminal dock — so "the one in a box" reads as
-    the current page. Inactive tabs get a flat borderless wash
-    (`bg-muted-foreground/[0.07]`) + dimmed text. Keep that weight order: among
-    siblings in a row the eye scores chrome as selected, so anything that gives
-    inactive tabs MORE chrome than the active one reads inverted (tried it — the
-    active tab then looks like a static heading). A `solo` tab spans the row and
-    therefore drops the fill; a full-width pill would paint the whole bar.
+    the bar row its own strip color). Shared `tabPillStyles` (`../shared/tab-pill-strip.tsx`,
+    shared with `session-side-panel-tab-bar.tsx`) uses `@lody/ui`'s tray-key
+    material so the active tab is always brighter and lightly lifted above
+    recessed inactive tabs in both light and dark modes: `colors.trayRaised` +
+    `sheen.raised` + `shadow.raised` for the active pill (pure white over the
+    light canvas; `hsl(0 0% 21%)` with top catchlight over the dark canvas), and
+    flat borderless `colors.trayBackground` + dimmed text for inactive tabs
+    (stepping up to a 9% foreground tint on hover). `AdaptiveTabStripItem` keeps
+    `paddingBlock: '2px'` and sets `overflow: 'visible'` + `zIndex: 1` on the
+    resting active item so `shadow.raised` is never clipped while inactive and
+    entering items stay clipped. A `solo` tab spans the row and therefore drops
+    the fill; a full-width pill would paint the whole bar.
+    Tab selection and solo transitions are instantaneous: `tabPillStyles.{active,inactive,solo}`
+    pins `transitionProperty: 'none'` and tab surface styles (`SessionTabBar`,
+    `SessionSidePanelTabBar`, `TabPillStrip`, and split-group pills) must never
+    declare CSS transitions on `background-color`, `box-shadow`, or `color`
+    (closing a second tab or switching from a multi-tab session to a solo session
+    otherwise stretches the raised pill across the full bar while it fades out).
+    Both `AdaptiveTabStrip` and `SessionSidePanelTabBar` require a `scopeKey`
+    prop that internally remounts their stateful strip (`key={scopeKey}`), while
+    keeping outer toolbar slots (`leftSlot`, `rightSlot`, `moreSlot`, `endSlot`)
+    stable: `SessionTabBar` passes `scopeKey={parentSession.id}`, keys the parent
+    `AdaptiveTabStripItem` by `parentSession.id`, and scopes inline rename state
+    to `parentSession.id`; `session-detail.tsx` passes `scopeKey={activeSession.id}`
+    to `SessionSidePanelTabBar` so Framer Motion's `LayoutGroup` never springs
+    tabs across sessions. `scripts/check-session-tab-transitions.mjs` enforces
+    these transition and scope-key boundaries in `pnpm check:quick`.
     **Keep the surface ladder ordered — canvas → inactive → active — and MEASURE
-    it (`getComputedStyle`), don't eyeball the token names.** Light gets that
-    ladder from `bg-sidebar` for free (canvas 241 → active 229). Dark does not, so
-    the active pill carries `dark:bg-muted-foreground/[0.18]` +
-    `dark:border-muted-foreground/[0.24]`: Vesper's `sideBar.background` is
-    `#161616`, only 6 above the `#101010` canvas AND below the inactive wash (26),
-    so `bg-sidebar` alone rendered the active tab as a dent with only its border
-    holding it up. The override lands 16 → 26 → 42, border 70. Do NOT reach for
-    `--tab-active` / `--tab-inactive` / `bg-tab-active`: both collapse onto
-    `--background` in dark (Vesper `tab.inactiveBackground` == `editor.background`),
-    which is why the original `/[0.22]` vs `/[0.12]` tints existed — a 10% gap that
-    rendered as one gray and was the actual cause of "I can't tell which tab is
-    active". Two alpha tints of one color are fine per se; the gap and the ordering
-    are what matter. Text hierarchy DOES resolve in both themes — keep
-    `--tab-*-foreground`. `session-side-panel-tab-bar.tsx` still uses the old alpha
-    pills; its container is the floating card, not the canvas.
+    it (`getComputedStyle`), don't eyeball the token names.** Do NOT reach for
+    `--tab-active` / `--tab-inactive`: `--tab-active` is `--background`, so the
+    active tab would vanish into the canvas. Text hierarchy DOES resolve in both
+    themes — keep `themeColors.tab*Foreground`.
     Repo identity lives in the desktop-only `session-info-bar.tsx` glued above
     the composer (the "canonical cluster + fixed stage" bar detailed below; it
     replaced the header `PullRequestBadge` and the old `session-context-strip.tsx`)
@@ -177,7 +177,7 @@ this page is the full text of the rules summarised there.
   workspace; a side-panel child; or a device-local draft that is provably gone). A confirmed
   shared close replaces only the still-current URL choice with an open neighbour
   or `empty` (materialized into a local draft); this narrow invalidation never reopens the parent or mirrors selection
-  into React state. The old broad `shouldClearSessionUrlTab` normalizer remains dead.
+  into React state.
   In-conversation created-Session cards can carry only the child Session id. When that id is
   already a known tab in the mounted workspace, navigation stays local; a closed target goes
   through the closed-list action (Reopen; Restore for an archived child of a live

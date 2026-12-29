@@ -286,3 +286,85 @@ await test('an unreadable SEA verification response never admits iOS publication
     /Invalid/
   );
 });
+await test('waitForReleaseGate fails fast when an upstream gate job fails without waiting for timeout', async () => {
+  const { waitForReleaseGate } = await import('./wait-release-gate.mjs');
+  let slept = 0;
+  await assert.rejects(
+    waitForReleaseGate({
+      expectedSha: sha,
+      gateJobName: 'verify-daemon-installation',
+      timeoutMs: 60_000,
+      intervalMs: 1_000,
+      sleep: async () => {
+        slept += 1;
+      },
+      getJobs: async () => [
+        {
+          name: 'e2e-gate / Self-host E2EE & Cloud E2E (Tonbo)',
+          head_sha: sha,
+          status: 'completed',
+          conclusion: 'failure',
+        },
+      ],
+    }),
+    /Upstream gate job e2e-gate \/ Self-host E2EE & Cloud E2E \(Tonbo\) did not succeed \(failure\)/
+  );
+  assert.equal(slept, 0);
+
+  await assert.rejects(
+    waitForReleaseGate({
+      expectedSha: sha,
+      gateJobName: 'verify-daemon-installation',
+      sleep: async () => {
+        slept += 1;
+      },
+      getJobs: async () => [
+        {
+          name: 'e2e-gate-passed',
+          head_sha: sha,
+          status: 'completed',
+          conclusion: 'skipped',
+        },
+      ],
+    }),
+    /Upstream gate job e2e-gate-passed did not succeed \(skipped\)/
+  );
+  assert.equal(slept, 0);
+});
+await test('waitForReleaseGate ignores legitimately skipped optional e2e-gate jobs until target gate succeeds', async () => {
+  const { waitForReleaseGate } = await import('./wait-release-gate.mjs');
+  let clock = 0;
+  let poll = 0;
+  await waitForReleaseGate({
+    expectedSha: sha,
+    gateJobName: 'verify-daemon-installation',
+    now: () => clock,
+    timeoutMs: 100,
+    intervalMs: 10,
+    sleep: async (ms) => {
+      clock += ms;
+    },
+    getJobs: async () => {
+      poll += 1;
+      const skippedOptional = {
+        name: 'e2e-gate / Self-host Cloud Electron E2E',
+        head_sha: sha,
+        status: 'completed',
+        conclusion: 'skipped',
+      };
+      if (poll === 1) {
+        return [skippedOptional];
+      }
+      return [
+        skippedOptional,
+        {
+          name: 'verify-daemon-installation',
+          head_sha: sha,
+          status: 'completed',
+          conclusion: 'success',
+        },
+      ];
+    },
+  });
+  assert.equal(poll, 2);
+});

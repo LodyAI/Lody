@@ -1,8 +1,8 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
 import { useState } from 'react';
-import { EnvVarsTextarea } from '@/components/settings/env-vars-textarea';
+import { EnvVarsTextarea, type EnvVarsParseError } from '@/components/settings/env-vars-textarea';
 const sceneStyles = stylex.create({
   stack: {
     ':is(*) > :not(:last-child)': {
@@ -133,7 +133,7 @@ export const Interactive: Story = {
       NODE_ENV: 'development',
       PORT: '3000',
     });
-    const [errors, setErrors] = useState<Array<{ line: number; message: string }>>([]);
+    const [errors, setErrors] = useState<EnvVarsParseError[]>([]);
 
     return (
       <div {...stylex.props(sceneStyles.stack)}>

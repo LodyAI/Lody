@@ -50,6 +50,7 @@ export type CodeCollabFileIndexCacheLease = {
 };
 
 export type CodeCollabFileIndexCache = {
+  has(flockDocId: string): boolean;
   acquire(flockDocId: string): Promise<CodeCollabFileIndexCacheLease>;
   dispose(): Promise<void>;
 };
@@ -63,9 +64,15 @@ export type CodeCollabFileIndexRuntimeRepo = {
   unloadFlockDoc: (flockDocId: string) => Promise<void>;
 };
 
-type MutableFileIndexResource = CodeCollabFileIndexResource & {
+export type MutableFileIndexResource = CodeCollabFileIndexResource & {
   dispose(): Promise<void>;
 };
+
+/** Opens one file index resource; the native engine supplies one that keeps no replica. */
+export type CodeCollabFileIndexOpener = (
+  flockDocId: string,
+  onSyncFailure: () => void
+) => Promise<MutableFileIndexResource>;
 
 async function openCodeCollabFileIndexResource(
   runtimeRepo: CodeCollabFileIndexRuntimeRepo,
@@ -250,7 +257,7 @@ async function openCodeCollabFileIndexResource(
       return () => listeners.delete(listener);
     },
     seed: (fileIndex, updatedAtMs) => {
-      if (disposed) return;
+      if (disposed || remoteSynced) return;
       materializedVersion = readFlockVersionToken(repoLease.flock);
       publishFileIndex(fileIndex, { allowEmpty: true, updatedAtMs });
     },
@@ -264,7 +271,9 @@ async function openCodeCollabFileIndexResource(
 }
 
 export function createCodeCollabFileIndexCache(
-  runtimeRepo: CodeCollabFileIndexRuntimeRepo
+  runtimeRepo: CodeCollabFileIndexRuntimeRepo,
+  open: CodeCollabFileIndexOpener = (flockDocId, onSyncFailure) =>
+    openCodeCollabFileIndexResource(runtimeRepo, flockDocId, onSyncFailure)
 ): CodeCollabFileIndexCache {
   const ownerScope = Effect.runSync(Scope.make());
   const borrowerScopes = new Set<Scope.Closeable>();
@@ -288,7 +297,7 @@ export function createCodeCollabFileIndexCache(
         Effect.acquireRelease(
           Effect.tryPromise({
             try: () =>
-              openCodeCollabFileIndexResource(runtimeRepo, flockDocId, () => {
+              open(flockDocId, () => {
                 failedKeys.add(flockDocId);
               }),
             catch: (error) => error,
@@ -422,6 +431,8 @@ export function createCodeCollabFileIndexCache(
         throw error;
       }
     },
+    has: (flockDocId: string) =>
+      accessOrder.has(flockDocId) || (borrowersByKey.get(flockDocId)?.size ?? 0) > 0,
     dispose: () => {
       if (disposePromise) return disposePromise;
       disposed = true;

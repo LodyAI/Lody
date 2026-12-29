@@ -13,9 +13,9 @@ an "export report" feature that needs changes in all three repositories within o
 conversation. She expects to end up with three linked PRs and to see their status
 and CI from that conversation.
 
-Today a conversation binds exactly one local project or one GitHub repository
-(`ProjectRef`). It has one execution directory and one branch, and PR discovery
-looks only at that branch.
+Without a multi-repository project, a conversation binds exactly one local project or one
+GitHub repository (`ProjectRef`). It has one execution directory and one branch, and PR
+discovery looks only at that branch.
 
 ## Concepts
 
@@ -191,9 +191,10 @@ automatically and shown in the UI as "`proto` is the submodule `proto/` of
 cannot find it. Once set, the Member is a **submodule Member**:
 
 - It is not fetched on its own and is not flattened into the main directory.
-  After the parent Member's worktree is created, Lody runs
-  `git submodule update --init --recursive`, and the submodule Member appears at
-  the parent's submodule path, for example `api/proto/`.
+  After the parent Member's worktree is created, Lody initializes only that
+  configured submodule Member non-recursively (`git submodule update --init -- <path>`),
+  and the submodule Member appears at the parent's submodule path, for example
+  `api/proto/`.
 - A submodule is checked out at a detached HEAD. Lody then creates the task branch
   at that path, starting from the commit recorded in the parent repository. The
   base is the gitlink commit, not the child repository's default branch.
@@ -202,13 +203,15 @@ cannot find it. Once set, the Member is a **submodule Member**:
   are linked correctly. Create PR opens the submodule's PR first, then the parent's
   PR that updates the pointer, and links the child PR from the parent PR.
   Merge-order guidance puts the submodule first.
-- It is always materialized with its parent; the parent's worktree checks out
-  every submodule it declares anyway.
+- It is always materialized with its parent; only configured submodule Members
+  are checked out during materialization.
 - Creating a conversation checks that the path is still a submodule pointing to the
   same repository in the parent's base commit. A mismatch is reported to the user;
   Lody does not silently flatten the Member instead.
-- Submodules that are not Members are also initialized by `--recursive`. They can
-  be edited, but they are not observed and produce no PRs.
+- Submodules that are not Members remain uninitialized during materialization so
+  the agent can initialize them dynamically on demand. If initialized later, they
+  can be edited, are not observed, produce no PRs, and unsaved commits in them
+  still block archive.
 
 ## Project instructions
 
@@ -334,7 +337,7 @@ GC scope extended to `<data>/repos/project-*/worktrees/<session>`.
   not stored separately. A repository is at most one Member of a Project, so the
   derivation is unique.
 
-The draft format is in the [proposal note](../.agents/notes/proposed/architecture/2026-10-16-multi-repo-projects.md#data-format).
+The draft format is in the [proposal note](../.agents/notes/implemented/architecture/2026-10-16-multi-repo-projects.md#data-format).
 
 ## ACP project association
 
@@ -370,7 +373,7 @@ Every root gets the same file capabilities in Lody as the main directory:
 - Turn diffs, agent output files and attachment source paths are recorded per
   root, so edits in additional directories are not dropped.
 - Remote clients request files by `rootId` and relative path, never by absolute
-  host path. Survey: [proposal note](../.agents/notes/proposed/architecture/2026-10-16-multi-repo-projects.md#path-dependency-survey-preparing-for-local-directories).
+  host path. Survey: [proposal note](../.agents/notes/implemented/architecture/2026-10-16-multi-repo-projects.md#path-dependency-survey-preparing-for-local-directories).
 
 ## Evidence
 
@@ -380,18 +383,18 @@ Registration reuse is in
 [research and trade-offs](../.agents/notes/implemented/architecture/2026-10-26-project-direct-folder-selection.md)
 record the behavior, validation and remaining limits. The broader Spec remains a draft.
 
-These describe the current code, not an implementation of this Spec:
+Inspected implementation:
 
-- Single binding: [`ProjectRef`](../packages/shared/src/project.ts) and
+- Binding: [`ProjectRef`](../packages/shared/src/project.ts) and `projectRun` in
   [`SessionMeta`](../packages/shared/src/schema.ts).
-- Single-branch PR discovery and "the current PR is the last item":
+- PR discovery and "the current PR is the last item per repository":
   [PR reconciler](../apps/cli/src/lib/pr-poller/AGENTS.md).
 - [Branch observation](workspace-branch-state.md) and
   [local PR observation](local-github-pr-observation.md).
-- Places that recognize only one root today: [preview path policy](../packages/shared/src/node/file-preview-path-policy.ts),
+- Root handling: [preview path policy](../packages/shared/src/node/file-preview-path-policy.ts),
   [Code Collab path resolution](../apps/cli/src/lib/code-collab/code-collab-v2-service.ts),
   [turn diff path normalization](../apps/cli/src/lib/code-collab/code-collab-v2-diff-evidence.ts).
-- Decision and alternatives: [proposal note](../.agents/notes/proposed/architecture/2026-10-16-multi-repo-projects.md).
+- Decision and alternatives: [proposal note](../.agents/notes/implemented/architecture/2026-10-16-multi-repo-projects.md).
 
 Creation snapshots use `HEAD` for unspecified root bases and `gitlink` for submodule bases;
 the owner daemon resolves root placeholders to base refs and submodule placeholders to commits during materialization. Deselecting a parent

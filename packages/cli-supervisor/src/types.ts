@@ -65,6 +65,7 @@ export type SupervisorState = {
   updatedAtMs: number;
   runtime?: CliRuntimeState;
   runtimeOwnership?: 'owned' | 'external';
+  probeUnavailable?: true;
   message?: string;
   retryAttempt?: number;
   retryInMs?: number;
@@ -87,8 +88,14 @@ export type SupervisorOptions = {
   forceKillWaitMs?: number;
   /** Process layer used to signal the child's tree: its logger, or a fake OS in tests. */
   processOptions?: ProcessFacadeOptions;
-  fetchRuntimeState: (options: { timeoutMs: number }) => Promise<CliRuntimeState | null>;
+  fetchRuntimeState: (options: {
+    timeoutMs: number;
+    onTimeout?: () => void;
+  }) => Promise<CliRuntimeState | null>;
+  isWorkerAlive?: (options: { timeoutMs: number }) => Promise<boolean>;
   probeIntervalMs?: number;
+  /** Faster probe interval used only while waiting for the first runtime snapshot after launch. */
+  startupProbeIntervalMs?: number;
   probeTimeoutMs?: number;
   probeFailureThreshold?: number;
   minRetryMs?: number;

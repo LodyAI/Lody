@@ -31,7 +31,7 @@ export class SidebarSearchPage {
       has: this.page.getByRole('navigation', { name: /^(Settings|设置)$/u }),
     });
     await expect(settings).toBeVisible();
-    await settings.getByRole('button', { name: 'Agents', exact: true }).click();
+    await settings.locator('[data-settings-tab-id="agents"]').click();
     const addProvider = settings.getByRole('button', {
       name: /^(Add provider|添加 Provider)$/u,
     });
@@ -83,7 +83,7 @@ export class SidebarSearchPage {
     await this.expectNoSessionResults();
 
     await input.fill('');
-    await this.expectNoSessionResults();
+    await this.expectRecentSessionResults();
     await this.page.keyboard.press('Escape');
     await expect(this.paletteDialog()).toBeHidden();
   }
@@ -258,6 +258,12 @@ export class SidebarSearchPage {
     await expect(this.paletteSessionResult(TARGET_RENAMED_TITLE)).toHaveCount(0);
     await expect(this.paletteSessionResult(SIMILAR_SESSION_TITLE)).toHaveCount(0);
     await expect(this.paletteSessionResult(UNRELATED_SESSION_TITLE)).toHaveCount(0);
+  }
+
+  private async expectRecentSessionResults(): Promise<void> {
+    await expect(this.paletteSessionResult(TARGET_INITIAL_TITLE)).toBeVisible();
+    await expect(this.paletteSessionResult(SIMILAR_SESSION_TITLE)).toBeVisible();
+    await expect(this.paletteSessionResult(UNRELATED_SESSION_TITLE)).toBeVisible();
   }
 
   private async deleteArchivedSession(sessionId: string): Promise<void> {

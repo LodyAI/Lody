@@ -1,5 +1,5 @@
+import type { loadCliE2eeMachineBootstrapLegacy } from '@/lib/e2ee/workspace-legacy';
 import { ManagedDaemonUpgradeOptionsSchema } from '@lody/shared';
-import { configureLoroWasmBudget } from '@lody/shared/loro-wasm-budget';
 import { EXIT_CODE_REMOTE_UPGRADE } from '@/lib/machine-lifecycle';
 import {
   confirmManagedProcessTreesGone,
@@ -15,29 +15,36 @@ import {
   pauseMachineTurnsForUpdate,
   resumeMachineTurns,
 } from '@/session/machine-turn-admission';
-import { closeLoginShellApplicationLegacy } from '@/agent/login-shell-env';
+import {
+  closeLoginShellApplicationLegacy,
+  warmupLoginShellEnvLegacy,
+} from '@/agent/login-shell-env';
 import { Command } from 'commander';
 import chalk from 'chalk';
-import os from 'os';
 import { randomUUID } from 'node:crypto';
 import { version } from '@/pkg';
-import { Logger, createHybridLogger, getLogger } from '../utils/logger';
+import { Logger, createHybridLogger, getLogger, routeLoggerToStderr } from '../utils/logger';
 import { registerProcessCleanup, reportError, unregisterProcessCleanup } from '../utils/telemetry';
 import {
   AuthClient,
   isMachinePairingCredential,
   performLogin,
   performLoginWithAuthCredential,
+  resolveDefaultMachineName,
 } from '@/lib/auth';
 import { LodyFleet, syncCliServerTime } from '@/lib/lody-fleet';
-import { CliType, MachineId } from '@lody/shared';
+import {
+  type AutoRegisteredBuiltinAgentType,
+  type DefaultBuiltinAgentType,
+  MachineId,
+} from '@lody/shared';
 import { checkClaude, checkCodex } from '@/utils';
 import { CliAvailability, resolveCliTypesSelection } from './start-options';
 import { CliRuntimeStateReporter } from '@/lib/cli-runtime-state';
 import { formatErrorMessage } from '@/utils/format-error';
 import { createStartShutdownController, handleLoroMemoryRestart } from './start-shutdown';
 import { LODY_AUTH_SITE_URL, LODY_AUTH_URL, LODY_SERVER_URL, SITE_URL } from '@/utils/const';
-import { getOrCreateMachineId } from '@/lib/machine-identity';
+import { getEnvMachineId, getOrCreateMachineId } from '@/lib/machine-identity';
 import {
   applyLocalPlatformEnv,
   getCliPlatformKind,
@@ -45,7 +52,11 @@ import {
 } from '@/lib/cli-platform';
 import { normalizeCurrentProcessResourceProfile } from '@/utils/process-resource-profile';
 import { startEventLoopLagMonitor } from '@/utils/event-loop-lag-monitor';
-import { installWasmFaultMonitor, startWasmHeapMonitor } from '@/lib/loro/wasm-runtime-health';
+import {
+  configureCliLoroWasmBudget,
+  installWasmFaultMonitor,
+  startWasmHeapMonitor,
+} from '@/lib/loro/wasm-runtime-health';
 import {
   loroMemoryRestartDrainMs,
   loroWasmMemoryRecovery,
@@ -74,14 +85,22 @@ import {
   acquireLocalCliHostLease,
   type LocalCliHostLease,
 } from '@lody/shared/node/local-cli-host-lease';
+import {
+  detectRunningRustDaemon,
+  formatRustDaemonOwnershipMessage,
+} from '@/lib/rust-daemon-detect';
+import {
+  acquireLocalCliWorkerLease,
+  type LocalCliWorkerLease,
+} from '@lody/shared/node/local-cli-worker-lease';
 import { traceAsync } from '@/utils/trace-span';
 import {
   captureAgentServiceEvent,
-  captureCliActivePing,
-  captureCliActiveUser,
+  createCliDailyActiveTracker,
   ACTIVE_PING_MIN_INTERVAL_MS,
 } from './analytics-events';
 import {
+  describePairedWorkspaceFailure,
   resolveBootstrapLoginFailure,
   resolveRejectedCredentialRecovery,
   type RejectedCredentialRecovery,
@@ -96,6 +115,8 @@ import { hasBuiltinAgentCredentials } from './builtin-agent-credentials';
 const { protocol: managedDaemonProtocol, candidate: managedCandidate } =
   getManagedWorkerLaunchContext();
 
+type PairedWorkspace = Awaited<ReturnType<typeof loadCliE2eeMachineBootstrapLegacy>>;
+
 type StartAuthMethod =
   | 'e2ee_machine_service'
   | 'api_key'
@@ -106,7 +127,7 @@ type StartAuthMethod =
   | 'local_platform';
 
 interface StartOptions {
-  cliTypes: CliType[];
+  cliTypes: DefaultBuiltinAgentType[];
   debug?: boolean;
   machineName?: string;
   heartbeatLog?: boolean;
@@ -122,6 +143,10 @@ function logCliDetectionResults(logger: Logger, availability: CliAvailability): 
   logger.debug(`grok: ${availability.grok || 'not found'}`);
   logger.debug(`claude: ${availability.claude || 'not found'}`);
   logger.debug(`codex: ${availability.codex || 'not found'}`);
+  logger.debug(`deepseek: ${availability.deepseek || 'not found'}`);
+  logger.debug(`antigravity: ${availability.antigravity || 'not found'}`);
+  logger.debug(`devin: ${availability.devin || 'not found'}`);
+  logger.debug(`pi: ${availability.pi || 'not found'}`);
 }
 
 /**
@@ -132,12 +157,12 @@ export const startCommand = new Command('start')
   .option('--machine-name <name>', 'Machine name to register (defaults to hostname)')
   .option(
     '--cli-types <types...>',
-    'Specify CLI types to register: `kimi`, `grok`, `claude`, or `codex`',
+    'Specify CLI types to register: `kimi`, `grok`, `claude`, `codex`, `deepseek`, `antigravity`, `devin`, or `pi`',
     (value, previous: string[]) => {
       if (!previous) {
-        return [value as CliType];
+        return [value as DefaultBuiltinAgentType];
       }
-      return previous.concat(value as CliType);
+      return previous.concat(value as DefaultBuiltinAgentType);
     }
   )
   .option('--debug', 'enable debug output')
@@ -148,7 +173,7 @@ export const startCommand = new Command('start')
   )
   .option('--auth <credential>', 'Connect with a CLI API key or machine connection token')
   .action(async (options: StartOptions) => {
-    configureLoroWasmBudget();
+    configureCliLoroWasmBudget();
     createHybridLogger({ level: options.debug ? 'debug' : 'info' });
     const logger = getLogger('start');
     registerProcessExitTrace({ scope: 'start' });
@@ -173,19 +198,6 @@ export const startCommand = new Command('start')
     const supervisorIdentity =
       identityResolution.status === 'supervised' ? identityResolution.identity : null;
     if (managedCandidate) pauseMachineTurnsIfIdle();
-    if (supervisorIdentity?.launchMode === 'daemon' && getCliPlatformKind() === 'cloud') {
-      const { applyPendingMachineIdentityRestore, machineIdentityRestoreStartupExitCode } =
-        await import('@/lib/machine-identity-restore');
-      try {
-        await applyPendingMachineIdentityRestore({ readOnly: managedCandidate });
-      } catch (error) {
-        logger.error(
-          'Machine identity restore could not finish. Its intent and available recovery files are retained; inspect this error before changing credentials.',
-          error
-        );
-        process.exit(machineIdentityRestoreStartupExitCode(error));
-      }
-    }
     const machineLifecycleCapability = resolveMachineLifecycleCapability(
       supervisorIdentity?.launchMode,
       { managed: managedDaemonProtocol, encrypted: !!options.pairedWorkspace }
@@ -199,9 +211,11 @@ export const startCommand = new Command('start')
     await traceAsync(logger, 'startup.process_resource_profile', undefined, async () =>
       normalizeCurrentProcessResourceProfile(logger)
     );
-    for (const diagnostic of getRuntimeDiagnostics(version)) {
-      logger.info(diagnostic);
-    }
+    // Runtime diagnostics include local paths. Defer them until paired startup is verified.
+    const logRuntimeDiagnostics = () => {
+      for (const diagnostic of getRuntimeDiagnostics(version)) logger.info(diagnostic);
+    };
+    if (!options.pairedWorkspace) logRuntimeDiagnostics();
 
     if (options.heartbeatLog) {
       logger.info('Heartbeat log mode enabled. Press Ctrl+C to stop.');
@@ -220,8 +234,21 @@ export const startCommand = new Command('start')
       return;
     }
 
+    let platformKind: ReturnType<typeof getCliPlatformKind>;
+    try {
+      platformKind = getCliPlatformKind();
+    } catch (error) {
+      logger.error(formatErrorMessage(error));
+      process.exit(1);
+    }
+
     let foregroundHostLease: LocalCliHostLease | null = null;
     if (!supervisorIdentity) {
+      const rustDaemon = await detectRunningRustDaemon();
+      if (rustDaemon) {
+        logger.error(`Cannot start: ${formatRustDaemonOwnershipMessage(rustDaemon)}`);
+        process.exit(EXIT_CODE_ALREADY_RUNNING);
+      }
       const leaseResult = await acquireLocalCliHostLease({
         instanceId: randomUUID(),
         mode: 'foreground',
@@ -236,13 +263,32 @@ export const startCommand = new Command('start')
       foregroundHostLease = leaseResult.lease;
     }
 
-    let platformKind: ReturnType<typeof getCliPlatformKind>;
-    try {
-      platformKind = getCliPlatformKind();
-    } catch (error) {
-      logger.error(formatErrorMessage(error));
-      process.exit(1);
+    // Acquire the Worker exclusivity socket before touching any data-dir files so
+    // an orphaned draining Worker whose Host lease was lost stays mutually excluded.
+    const workerLeaseResult = await acquireLocalCliWorkerLease({ platform: platformKind });
+    if (workerLeaseResult.status === 'occupied') {
+      logger.error(
+        'Cannot start: another Lody worker is still running or draining for this data directory.'
+      );
+      await foregroundHostLease?.close();
+      process.exit(EXIT_CODE_ALREADY_RUNNING);
     }
+    const workerLease: LocalCliWorkerLease | null = workerLeaseResult.lease;
+
+    if (supervisorIdentity?.launchMode === 'daemon' && platformKind === 'cloud') {
+      const { applyPendingMachineIdentityRestore, machineIdentityRestoreStartupExitCode } =
+        await import('@/lib/machine-identity-restore');
+      try {
+        await applyPendingMachineIdentityRestore({ readOnly: managedCandidate });
+      } catch (error) {
+        logger.error(
+          'Machine identity restore could not finish. Its intent and available recovery files are retained; inspect this error before changing credentials.',
+          error
+        );
+        process.exit(machineIdentityRestoreStartupExitCode(error));
+      }
+    }
+
     if (platformKind === 'local') {
       // Zero-cloud-I/O invariant (specs/platform-providers.md): blank the
       // cloud endpoints before anything reads them.
@@ -250,8 +296,7 @@ export const startCommand = new Command('start')
       logger.info('Starting in local platform mode (no account, no cloud services).');
     }
 
-    const machineNameOverride = options.machineName?.trim();
-    const defaultMachineName = machineNameOverride || os.hostname();
+    const defaultMachineName = resolveDefaultMachineName(options.machineName);
     const authClient =
       platformKind === 'cloud' && !options.pairedWorkspace ? new AuthClient(logger) : null;
     const requireCloudAuthClient = (): AuthClient => {
@@ -273,14 +318,15 @@ export const startCommand = new Command('start')
     const providedAuth = options.auth?.trim();
 
     const cliDetectionStartedAt = Date.now();
-    const cliAvailability = {
+    const cliAvailability: CliAvailability = {
       kimi: hasBuiltinAgentCredentials('kimi') && 'configured',
-      antigravity: 'managed-runtime',
-      pi: 'managed-runtime',
       grok: hasBuiltinAgentCredentials('grok') && 'configured',
-      devin: 'managed-runtime',
       claude: checkClaude(),
       codex: checkCodex(),
+      deepseek: hasBuiltinAgentCredentials('deepseek') && 'configured',
+      antigravity: hasBuiltinAgentCredentials('antigravity') && 'configured',
+      devin: hasBuiltinAgentCredentials('devin') && 'configured',
+      pi: hasBuiltinAgentCredentials('pi') && 'configured',
     };
     logger.debug(
       `[startup] CLI credential detection durationMs=${Date.now() - cliDetectionStartedAt}`
@@ -291,6 +337,10 @@ export const startCommand = new Command('start')
       grok_available: Boolean(cliAvailability.grok),
       claude_available: Boolean(cliAvailability.claude),
       codex_available: Boolean(cliAvailability.codex),
+      deepseek_available: Boolean(cliAvailability.deepseek),
+      antigravity_available: Boolean(cliAvailability.antigravity),
+      devin_available: Boolean(cliAvailability.devin),
+      pi_available: Boolean(cliAvailability.pi),
     });
 
     // Electron can persist the browser session token before the host-managed
@@ -315,7 +365,7 @@ export const startCommand = new Command('start')
 
     if (cliSelection.invalid.length > 0) {
       logger.error(
-        `Unknown CLI types: ${cliSelection.invalid.join(', ')}. Supported values: kimi, grok, claude, codex.`
+        `Unknown CLI types: ${cliSelection.invalid.join(', ')}. Supported values: kimi, grok, claude, codex, deepseek, antigravity, devin, pi.`
       );
       process.exit(1);
     }
@@ -394,10 +444,20 @@ export const startCommand = new Command('start')
       process.exit(1);
     }
 
+    let paired: PairedWorkspace | undefined;
     if (options.pairedWorkspace) {
       const { loadCliE2eeMachineBootstrapLegacy } = await import('@/lib/e2ee/workspace-legacy');
       machineId = getOrCreateMachineId();
-      const paired = await loadCliE2eeMachineBootstrapLegacy(options.pairedWorkspace, machineId);
+      try {
+        paired = await loadCliE2eeMachineBootstrapLegacy(options.pairedWorkspace, machineId);
+      } catch (error) {
+        routeLoggerToStderr();
+        logger.error(describePairedWorkspaceFailure(error));
+        await workerLease?.close();
+        await foregroundHostLease?.close();
+        process.exit(1);
+      }
+      logRuntimeDiagnostics();
       token = '';
       userId = paired.bootstrap.accountId;
       machineName = defaultMachineName;
@@ -438,7 +498,7 @@ export const startCommand = new Command('start')
         logger.debug('Found existing authentication; restoring cached local identity');
         token = existingAuth.token;
         userId = existingAuth.user.id;
-        machineId = existingAuth.machine.machineId;
+        machineId = getEnvMachineId() ? getOrCreateMachineId() : existingAuth.machine.machineId;
         machineName = defaultMachineName;
         authMethod = 'existing_credentials';
       } else {
@@ -532,7 +592,7 @@ export const startCommand = new Command('start')
         : undefined;
     try {
       await startAgentService(
-        options,
+        paired,
         token,
         userId,
         machineName,
@@ -544,6 +604,7 @@ export const startCommand = new Command('start')
         startupTimeSync,
         recoverRejectedCredential,
         foregroundHostLease,
+        workerLease,
         supervisorIdentity,
         machineLifecycleCapability,
         unregisterStartupSupervisorControl,
@@ -565,6 +626,7 @@ export const startCommand = new Command('start')
         logger,
       });
       await flushTelemetry();
+      await workerLease?.close();
       process.exit(1);
     }
   });
@@ -573,29 +635,27 @@ export const startCommand = new Command('start')
  * 启动代理服务（前台模式）
  */
 async function startAgentService(
-  options: StartOptions,
+  paired: PairedWorkspace | undefined,
   token: string,
   userId: string,
   machineName: string,
   machineId: string,
-  builtinAgentConfigCliTypes: CliType[],
+  builtinAgentConfigCliTypes: AutoRegisteredBuiltinAgentType[],
   logger: Logger,
   runtimeStateReporter: CliRuntimeStateReporter,
   authMethod: StartAuthMethod,
   startupTimeSync: ReturnType<typeof syncCliServerTime> | undefined,
   recoverRejectedCredential: () => Promise<RejectedCredentialRecovery>,
   foregroundHostLease: LocalCliHostLease | null,
+  workerLease: LocalCliWorkerLease | null,
   supervisorIdentity: LocalSupervisorIdentity | null,
   machineLifecycleCapability: ReturnType<typeof resolveMachineLifecycleCapability>,
   unregisterStartupSupervisorControl: () => void,
   platformKind: PlatformKind
 ): Promise<void> {
-  // The startup listener protects authentication/bootstrap. From this point to
-  // the graceful controller registration below there is no async yield.
-  unregisterStartupSupervisorControl();
   logger.info(`Starting agent service...`);
 
-  // `app/active` distinct_id is the machine_id (non-PII) for cross-client DAU.
+  const dailyActive = createCliDailyActiveTracker();
   const serviceStartMs = Date.now();
   let activePingTimer: ReturnType<typeof setInterval> | null = null;
   const stopActivePing = () => {
@@ -620,9 +680,8 @@ async function startAgentService(
     null;
 
   let cloudPort: CloudPort;
-  if (options.pairedWorkspace) {
-    const { loadCliE2eeMachineBootstrapLegacy } = await import('@/lib/e2ee/workspace-legacy');
-    const paired = await loadCliE2eeMachineBootstrapLegacy(options.pairedWorkspace, machineId);
+  const pendingRemoteActivation = paired?.pendingActivation;
+  if (paired) {
     const serverBaseUrl = paired.bootstrap.ingressUrl ?? LODY_SERVER_URL;
     if (!serverBaseUrl) {
       throw new Error('Cloud platform startup requires LODY_SERVER_URL');
@@ -671,9 +730,13 @@ async function startAgentService(
     manager: managedRuntimeManager,
     logger,
   });
+  // Warm the login-shell env in the background for standalone CLI launches so
+  // the first new session does not stall on `$SHELL -ilc` (no-op when Electron
+  // already injected the login-shell environment).
+  warmupLoginShellEnvLegacy();
+  let managedRuntimeShutdownRequested = false;
+  let managedRuntimeStartup: Promise<void> = Promise.resolve();
   try {
-    await managedRuntimeManager.prepareCache();
-    await managedRuntimeUpdates.start();
     fleet = new LodyFleet({
       logger,
       builtinAgentConfigCliTypes,
@@ -683,7 +746,8 @@ async function startAgentService(
       machineName,
       runtimeStateReporter,
       cloudPort,
-      ...(options.pairedWorkspace ? { localFirstBootstrap: false } : {}),
+      ...(paired ? { localFirstBootstrap: false } : {}),
+      ...(pendingRemoteActivation ? { pendingRemoteActivation } : {}),
       startupTimeSync: startupTimeSync?.ready,
       machineLifecycleCapability,
       prepareManagedUpgrade:
@@ -694,7 +758,20 @@ async function startAgentService(
       onFatalAuthFailure: (error) => triggerFatalAuthShutdown?.(error),
       onProcessLifecycleAction: (action) => triggerProcessLifecycleAction?.(action),
     });
+    // Run managed-runtime cache pruning and update checks concurrently instead
+    // of blocking local socket binding and workspace bootstrap.
+    managedRuntimeStartup = managedRuntimeManager
+      .prepareCache()
+      .then(async () => {
+        if (managedRuntimeShutdownRequested) return;
+        await managedRuntimeUpdates.start();
+      })
+      .catch((error: unknown) => {
+        logger.warn(`Managed runtime startup maintenance failed: ${formatErrorMessage(error)}`);
+      });
   } catch (error) {
+    managedRuntimeShutdownRequested = true;
+    await managedRuntimeStartup;
     await managedRuntimeUpdates.shutdown();
     await cloudPort.dispose();
     throw error;
@@ -716,13 +793,22 @@ async function startAgentService(
     foregroundHostLease = null;
     await lease?.close();
   };
+  const closeWorkerLease = async () => {
+    const lease = workerLease;
+    workerLease = null;
+    await lease?.close();
+  };
   const stopDaemonAndApplication = async () => {
     if (treeObservationTimer) clearInterval(treeObservationTimer);
     await fleet.prepareForShutdown();
     const failures: unknown[] = [];
     for (const stop of [
       () => startupTimeSync?.stop(),
-      () => managedRuntimeUpdates.shutdown(),
+      async () => {
+        managedRuntimeShutdownRequested = true;
+        await managedRuntimeStartup;
+        await managedRuntimeUpdates.shutdown();
+      },
       () => fleet.shutdown(),
       closeLoginShellApplicationLegacy,
     ]) {
@@ -750,6 +836,7 @@ async function startAgentService(
     wasmHeapMonitor.stop();
     await stopDaemonAndApplication();
     await closeForegroundHostLease();
+    await closeWorkerLease();
   });
   const shutdownSignals: NodeJS.Signals[] =
     process.platform === 'win32'
@@ -770,11 +857,17 @@ async function startAgentService(
       await closeForegroundHostLease();
     },
     flushTelemetry: async () => {
-      captureAgentServiceEvent('agent_service_shutdown', {
-        uptime_ms: Date.now() - serviceStartMs,
-        auth_method: authMethod,
-      });
-      await flushTelemetry();
+      try {
+        captureAgentServiceEvent('agent_service_shutdown', {
+          uptime_ms: Date.now() - serviceStartMs,
+          auth_method: authMethod,
+        });
+        await flushTelemetry();
+      } finally {
+        // Hold the Worker lease until all cleanup and telemetry have drained,
+        // right before process exit.
+        await closeWorkerLease();
+      }
     },
     exit: (code) => process.exit(code),
   });
@@ -802,6 +895,9 @@ async function startAgentService(
       logger.error(`Loro memory restart failed: ${formatErrorMessage(error)}`);
     });
   });
+  // Hand off synchronously from the startup IPC listener to the graceful
+  // controller with zero async yield so supervisor shutdown messages are never dropped.
+  unregisterStartupSupervisorControl();
   unregisterSupervisorControl = registerLocalSupervisorControl({
     identity: supervisorIdentity,
     logger,
@@ -941,19 +1037,14 @@ async function startAgentService(
       builtin_agent_config_cli_types: builtinAgentConfigCliTypes,
       startup_duration_ms: Date.now() - startupStartMs,
     });
-    captureCliActiveUser({ auth_method: authMethod });
+    dailyActive.recordIfNewDay({ auth_method: authMethod });
 
-    // app/active_ping: emit while the service is doing work (>=1 active
-    // session). >=60s interval (tier C), idle-stop (skipped when no active
-    // session) so an idle daemon does not generate a steady ping stream.
+    // Emit daily `app/active` rollover only while the daemon is doing work
+    // (>=1 active session), so an idle daemon does not inflate DAU.
     activePingTimer = setInterval(() => {
       const snapshot = runtimeStateReporter.snapshot();
       if ((snapshot.activeSessionCount ?? 0) <= 0) return;
-      captureCliActivePing({
-        active_context: 'cli_agent_service',
-        active_session_count: snapshot.activeSessionCount,
-        connected_room_count: snapshot.connectedRoomCount,
-      });
+      dailyActive.recordIfNewDay({ auth_method: authMethod });
     }, ACTIVE_PING_MIN_INTERVAL_MS);
     activePingTimer.unref?.();
 
@@ -965,10 +1056,10 @@ async function startAgentService(
     }
     logger.info(`Press ${chalk.yellow('Ctrl+C')} to stop`);
 
-    // 保持进程活跃
     await new Promise<void>(() => {});
   } catch (error) {
     let failure = error;
+    unregisterStartupSupervisorControl();
     unregisterSupervisorControl();
     runtimeStateReporter.upsertIssue({
       code: 'agent_service_failed',
@@ -990,6 +1081,7 @@ async function startAgentService(
       failure = new AggregateError([error, cleanupError], 'Startup and resource cleanup failed');
     }
     await closeForegroundHostLease();
+    await closeWorkerLease();
     await reportError('start:agent', failure, {
       message: 'Agent service failed to start',
       logger,

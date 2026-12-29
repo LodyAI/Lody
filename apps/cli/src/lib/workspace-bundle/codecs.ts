@@ -75,6 +75,12 @@ export function classifyRoom(roomId: string, workspaceId: string): RoomClass {
     const suffix = roomId.slice(prefix.length);
     // File indexes are rebuilt by their owner and expire; they are not workspace data.
     if (/^(fi|fis):/.test(suffix)) return { kind: 'excluded' };
+    // Device notes describe this workspace's own ledger devices; no other workspace has them.
+    if (suffix === 'dn') return { kind: 'excluded' };
+    // Bot operational state, collaboration requests, and avatar blobs are workspace-bound lazy rooms.
+    if (suffix === 'br' || suffix === 'ba' || /^bot:[A-Za-z0-9_-]+$/.test(suffix)) {
+      return { kind: 'excluded' };
+    }
     if (/^mf:[^:]+$/.test(suffix))
       return {
         kind: 'room',

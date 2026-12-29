@@ -178,7 +178,11 @@ const relatedRows = buckets.map((bucket) =>
   atom((get) => {
     const byId = new Map<string, SessionRow[]>();
     for (const row of get(bucket).values()) {
-      for (const id of [row.meta.parentSessionId, row.meta.openedBySessionId]) {
+      for (const id of [
+        row.meta.parentSessionId,
+        row.meta.openedBySessionId,
+        row.meta.parentConversationId,
+      ]) {
         if (!id || byId.get(id)?.at(-1) === row) continue;
         const group = byId.get(id);
         if (group) group.push(row);

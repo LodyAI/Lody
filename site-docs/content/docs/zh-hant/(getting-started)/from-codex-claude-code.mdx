@@ -1,0 +1,116 @@
+---
+title: 從 Codex 或 Claude Code 轉來
+description: 保留你原有的 Codex / Claude Code 訂閱與 CLI 習慣，匯入本機歷史，馬上獲得多任務 Worktree 隔離、視覺化 Diff 審查與跨端控制。
+---
+
+# 從 Codex 或 Claude Code 轉來
+
+<Callout type="info" title="一句話總結">
+原有的 Claude / OpenAI 訂閱、API Key、MCP、Skills 和儲存庫設定全部保留。Lody 在你自己的機器上直接執行這些執行環境，並在其上補齊了多任務 Worktree 隔離、逐輪 Diff 審查、Browser 預覽與多端即時同步。
+</Callout>
+
+## 哪些習慣與資產可以保留
+
+- **訂閱與憑證：** 繼續在本機使用你自己的 Claude 或 Codex 訂閱（或自訂閘道），無中轉加價。
+- **程式碼仍在本機：** Agent 透過你電腦或伺服器上的 Lody Daemon 本機執行，原始碼與環境都在你掌控中。
+- **隨時與終端機配合：** 你依然可以在終端機照常執行 `claude` / `codex`；在任意儲存庫終端機裡輸入 `lody app .` 即可直接用 Lody 桌面端開啟目前目錄，並可匯入原有 CLI 歷史工作階段。
+- **儲存庫指令與 Skills：** `CLAUDE.md`、`AGENTS.md` 以及 `.agents/skills`、`.claude/skills`、`.codex/skills` 會自動生效。
+
+## 概念對照：終端機 CLI → Lody
+
+| 你現在在 CLI 裡的做法 | 在 Lody 裡對應的方式 |
+| --- | --- |
+| 開一個終端機跑 `claude` / `codex` | 啟動一個[工作階段（Session）](/zh-hant/docs/session)（或在儲存庫目錄執行 `lody app .`） |
+| 開 2–3 個終端機怕互相覆蓋檔案 | GitHub 和 GitLab 工作階段自動分配獨立[工作樹（Worktree）](/zh-hant/docs/worktrees)與分支；本機專案需勾選 **Worktree** |
+| 翻終端機捲軸查改了哪些程式碼 | 逐輪檢視結構化[程式碼差異與行評論](/zh-hant/docs/diff-viewer) |
+| 給同事截圖或發聊天紀錄 | 直接[把進行中的工作階段交接給同事](/zh-hant/docs/session-handoff)，對方接著同一工作樹繼續 |
+| 反覆切模型、權限或貼上常用 Prompt | 用 [`/` Slash Command Hub](/zh-hant/docs/slash-commands) 或儲存為 [Agent 角色](/zh-hant/docs/agent-roles) |
+| 守在座位等長任務或核准指令 | 在 [iOS / Android 行動端](/zh-hant/docs/mobile)收到推播後核准、看 Diff 並追問 |
+
+## 直觀感受一下差異
+
+每輪任務完成後，不必再從幾百行終端機日誌裡翻改動，Lody 會直接給出可點擊的檔案變更摘要與行級 Diff 審查介面：
+
+<ConversationDiffPreview locale="zh-hant" />
+
+## 6 步平滑遷移清單
+
+<Steps>
+<Step>
+
+### 1. 安裝 Lody 桌面端（或開發機 CLI）
+
+按[快速開始](/zh-hant/docs/quickstart)完成安裝與登入，桌面端會自動啟動內建本機 Daemon。
+
+</Step>
+<Step>
+
+### 2. 在 AI Providers 中接入 Claude Code / Codex
+
+前往 **設定 → AI Providers** 新增 **Claude Code** 或 **Codex**（兩者均由 Lody 自動託管更新），完成登入並點擊 **測試**。如需多帳號隔離，也可建立多個獨立帳號 Profile。詳見 [AI Providers](/zh-hant/docs/ai-providers)。
+
+</Step>
+<Step>
+
+### 3. 新增專案並匯入既有 CLI 歷史
+
+在儲存庫目錄執行 `lody app .`，或在 **設定 → 專案** 中新增本機目錄。你可以把機器上既有的 Codex / Claude Code 本機對話紀錄同步進 Lody 繼續推進。詳見[本機專案：同步既有 Agent 歷史](/zh-hant/docs/local-project#同步既有-agent-歷史)。
+
+完整範例請參閱[如何在 Claude Code、Codex 與 Antigravity 之間切換](/zh-hant/blog/guides/switch-claude-code-codex-antigravity/)。
+
+</Step>
+<Step>
+
+### 4. 用一個真實任務體驗逐輪審查
+
+對照[第一個工作階段](/zh-hant/docs/first-session)體驗執行中 **Steer** 引導、當輪 Diff 行評論以及 `/` 指令中心。
+
+</Step>
+<Step>
+
+### 5. 接入 GitHub 或 GitLab 解鎖並行工作樹
+
+連接 [GitHub](/zh-hant/docs/github) 或 [GitLab](/zh-hant/docs/gitlab) 後，每個任務自動獨立開 Worktree、同步 PR/MR 與 CI 狀態，並可開啟 [Auto Delivery 自動交付](/zh-hant/docs/automations)。
+
+</Step>
+<Step>
+
+### 6. 把高頻組合沉澱為 Agent 角色
+
+把常用組合（如「Opus 程式碼審查」「Codex 快速修復」）存成 [Agent 角色](/zh-hant/docs/agent-roles)，之後隨時透過 `@角色` 一鍵呼叫。
+
+</Step>
+</Steps>
+
+## 什麼時候繼續用純終端機 CLI 更順手
+
+- 一次性單行 Shell 管線處理（例如 `cat error.log | claude -p ...`）。
+- 臨時登入、不想安裝背景守護處理程序的極簡 SSH 環境。
+
+## 常見問題
+
+### 用 Lody 會限制 Claude Code 或 Codex 的原生能力嗎？
+
+不會。Lody 直接維護 Claude Code 與 Codex 轉接器，完整支援執行中 Steer、`AskUserQuestion`、Fast / Ultrafast 檔位、背景任務、Goal 模式與上下文壓縮狀態展示。詳見[進階工作階段能力](/zh-hant/docs/claude-codex-capabilities)與[ACP 能力支援矩陣](/zh-hant/docs/acp-feature-support)。
+
+### 可以在同一個工作區裡混用多個 Agent 嗎？
+
+可以。你可以同時並行執行 Claude Code、Codex、Antigravity、Kimi Code、Pi、DeepSeek Harness 等執行環境，甚至可以在同一條工作階段中途原地切換 Agent 並自動交接上下文。
+
+### 安裝 Lody 會影響我原來的 `claude` / `codex` 指令嗎？
+
+不會。Lody 的託管執行環境與工作樹都隔離存放在 `~/.lody/` 下，不會覆蓋你原有的全域指令或本機儲存庫目錄。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/quickstart" title="快速開始">
+    3 分鐘完成安裝與首個 Provider 設定。
+  </Card>
+  <Card href="/zh-hant/docs/ai-providers" title="AI Providers">
+    了解全部 11 個內建 Provider、多帳號 Profile 與自訂 ACP。
+  </Card>
+  <Card href="/zh-hant/docs/acp-feature-support" title="ACP 能力支援矩陣">
+    並排對比各內建 Provider 支援的標準與擴充能力。
+  </Card>
+</Cards>

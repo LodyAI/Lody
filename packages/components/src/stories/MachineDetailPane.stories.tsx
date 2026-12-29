@@ -157,7 +157,7 @@ function StoryWrapper({
           onAddConfig={() => {}}
           onEditConfig={() => {}}
           onDeleteConfig={async () => {}}
-          onRefreshConfig={async () => {}}
+          onRefreshConfig={async () => ({ success: true })}
           onPing={showPing ? async () => 18 : undefined}
           onRestartDaemon={showRestart ? async () => {} : undefined}
           canRevokeCredentials={canRevokeCredentials}

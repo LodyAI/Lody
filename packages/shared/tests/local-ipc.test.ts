@@ -25,9 +25,20 @@ import {
   makeLocalControlClientSocket,
   makeLocalProbeClientSocket,
   readLocalDaemonRunFile,
+  tryReadLocalDaemonRunFile,
   writeLocalDaemonRunFile,
 } from '../src/node/local-ipc';
-import { getLocalTerminalSocketPath } from '../src/node/local-terminal';
+import {
+  getLocalTerminalSocketPath,
+  resolveLocalTerminalSocketPath,
+} from '../src/node/local-terminal';
+import {
+  MAX_UNIX_SOCKET_PATH_BYTES,
+  ensurePrivateDirEntry,
+  resolvePrivateShortSocketDir,
+  resolveUnixSocketPath,
+  shortDataDirHash,
+} from '../src/node/local-socket-paths';
 
 const servers: http.Server[] = [];
 const tempDirs: string[] = [];
@@ -155,6 +166,17 @@ describe('local IPC socket client', () => {
       expect(getLocalControlSocketPath()).toBe(run.controlSocketPath);
       expect(getLocalLoroDataPlaneSocketPath()).toBe(run.dataPlaneSocketPath);
       expect(readLocalDaemonRunFile()).toEqual(run);
+      expect(tryReadLocalDaemonRunFile(getLocalDaemonRunFilePath())).toEqual(run);
+      expect(tryReadLocalDaemonRunFile(undefined)).toBeNull();
+      expect(
+        tryReadLocalDaemonRunFile(path.join(makeTempDir('lody-missing-'), 'daemon.json'))
+      ).toBeNull();
+      const partialPath = path.join(makeTempDir('lody-partial-'), 'daemon.json');
+      fs.writeFileSync(
+        partialPath,
+        JSON.stringify({ dataPlaneSocketPath: 'x', token: 'a'.repeat(64) })
+      );
+      expect(tryReadLocalDaemonRunFile(partialPath)).toBeNull();
     } finally {
       if (descriptor) Object.defineProperty(process, 'platform', descriptor);
       vi.unstubAllEnvs();
@@ -508,7 +530,492 @@ describe('local IPC socket client', () => {
     const require = createRequire(import.meta.url);
     const cjs = require('../src/node/local-terminal.cjs') as {
       getLocalTerminalSocketPath: () => string;
+      resolveLocalTerminalSocketPath: (platform?: string, runFilePath?: string) => string;
     };
     expect(cjs.getLocalTerminalSocketPath()).toBe(getLocalTerminalSocketPath());
+
+    const tmpDir = makeTempDir('lody-terminal-run-file-');
+    const runFilePath = path.join(tmpDir, 'run', 'daemon.json');
+    const publishedTerminalSocket = path.join(tmpDir, 'priv', 't.sock');
+    writeLocalDaemonRunFile(
+      {
+        pid: 456,
+        socketPath: '/tmp/lody-probe-test.sock',
+        controlSocketPath: '/tmp/lody-control-test.sock',
+        version: '0.0.0-test',
+        startedAt: '2026-06-29T00:00:00.000Z',
+        terminalSocketPath: publishedTerminalSocket,
+      },
+      runFilePath
+    );
+
+    expect(resolveLocalTerminalSocketPath(undefined, runFilePath)).toBe(publishedTerminalSocket);
+    expect(cjs.resolveLocalTerminalSocketPath(undefined, runFilePath)).toBe(
+      publishedTerminalSocket
+    );
+
+    const legacyRunFilePath = path.join(tmpDir, 'legacy-run', 'daemon.json');
+    writeLocalDaemonRunFile(
+      {
+        pid: 789,
+        socketPath: '/tmp/lody-probe-legacy.sock',
+        controlSocketPath: '/tmp/lody-control-legacy.sock',
+        version: '0.0.0-test',
+        startedAt: '2026-06-29T00:00:00.000Z',
+      },
+      legacyRunFilePath
+    );
+    expect(resolveLocalTerminalSocketPath(undefined, legacyRunFilePath)).toBe(
+      getLocalTerminalSocketPath()
+    );
+    expect(cjs.resolveLocalTerminalSocketPath(undefined, legacyRunFilePath)).toBe(
+      getLocalTerminalSocketPath()
+    );
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'discovers long-path terminal sockets via daemon.json even when no private short root fits',
+    () => {
+      const deepRoot = makeTempDir('lody-long-data-dir-');
+      const sharedTmp = path.join(deepRoot, 'shared-tmp');
+      fs.mkdirSync(sharedTmp, { recursive: true });
+      fs.chmodSync(sharedTmp, 0o777);
+      const deepDataDir = path.join(
+        deepRoot,
+        'segment-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        'segment-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+      );
+      vi.stubEnv('LODY_DATA_DIR', deepDataDir);
+      vi.stubEnv('XDG_RUNTIME_DIR', '');
+      vi.stubEnv('TMPDIR', sharedTmp);
+      vi.stubEnv('HOME', '');
+      vi.stubEnv('USERPROFILE', '');
+      try {
+        expect(() => getLocalTerminalSocketPath()).toThrow(/local_ipc_socket_path_too_long/);
+        const runFilePath = getLocalDaemonRunFilePath();
+        const publishedSocket = path.join(deepRoot, 'priv-rt', 't.sock');
+        writeLocalDaemonRunFile(
+          {
+            pid: 999,
+            socketPath: path.join(deepRoot, 'priv-rt', 'p.sock'),
+            controlSocketPath: path.join(deepRoot, 'priv-rt', 'c.sock'),
+            version: '0.0.0-test',
+            startedAt: '2026-06-29T00:00:00.000Z',
+            terminalSocketPath: publishedSocket,
+          },
+          runFilePath
+        );
+        expect(resolveLocalTerminalSocketPath(undefined, runFilePath)).toBe(publishedSocket);
+
+        const require = createRequire(import.meta.url);
+        const cjs = require('../src/node/local-terminal.cjs') as {
+          resolveLocalTerminalSocketPath: (platform?: string, runFilePath?: string) => string;
+        };
+        expect(cjs.resolveLocalTerminalSocketPath(undefined, runFilePath)).toBe(publishedSocket);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'resolves deep LODY_DATA_DIR sockets via S1 private short dir in exact parity with CJS and Rust',
+    async () => {
+      const require = createRequire(import.meta.url);
+      const socketPathsCjs =
+        require('../src/node/local-socket-paths.cjs') as typeof import('../src/node/local-socket-paths');
+      const terminalCjs =
+        require('../src/node/local-terminal.cjs') as typeof import('../src/node/local-terminal');
+
+      // Shared parity vector asserted identically in Rust `socket_paths.rs`.
+      const parityDataDir =
+        '/opt/lody-parity-fixture/worktrees/deep-segment-aaaaaaaaaaaaaaaaaaaaaaaaaaaa/nested-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+      const expectedHash = '10b4b713704e';
+      expect(shortDataDirHash(parityDataDir)).toBe(expectedHash);
+      expect(shortDataDirHash(`${parityDataDir}/`)).toBe(expectedHash);
+      expect(socketPathsCjs.shortDataDirHash(parityDataDir)).toBe(expectedHash);
+      expect(socketPathsCjs.shortDataDirHash(`${parityDataDir}/`)).toBe(expectedHash);
+
+      const sandbox = fs.mkdtempSync('/tmp/ld-s1-');
+      tempDirs.push(sandbox);
+
+      const sharedTmp = path.join(sandbox, 'shared');
+      fs.mkdirSync(sharedTmp, { recursive: true });
+      fs.chmodSync(sharedTmp, 0o777);
+
+      const privateRt = path.join(sandbox, 'rt');
+      fs.mkdirSync(privateRt, { recursive: true });
+      fs.chmodSync(privateRt, 0o700);
+
+      const privateTmp = path.join(sandbox, 'pt');
+      fs.mkdirSync(privateTmp, { recursive: true });
+      fs.chmodSync(privateTmp, 0o700);
+
+      const privateHome = path.join(sandbox, 'hm');
+      fs.mkdirSync(privateHome, { recursive: true });
+      fs.chmodSync(privateHome, 0o755);
+
+      const deepDataDir = path.join(
+        sandbox,
+        'worktree-segment-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        'nested-segment-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+      );
+      fs.mkdirSync(deepDataDir, { recursive: true });
+      const expectedDeepHash = shortDataDirHash(deepDataDir);
+      expect(Buffer.byteLength(path.join(deepDataDir, 'run', 'c.sock'), 'utf8')).toBeGreaterThan(
+        MAX_UNIX_SOCKET_PATH_BYTES
+      );
+
+      // 1. Private 0700 XDG_RUNTIME_DIR wins over shared 0777 TMPDIR and HOME.
+      vi.stubEnv('LODY_DATA_DIR', deepDataDir);
+      vi.stubEnv('XDG_RUNTIME_DIR', `${privateRt}/`);
+      vi.stubEnv('TMPDIR', sharedTmp);
+      vi.stubEnv('HOME', privateHome);
+      try {
+        const expectedDir = path.join(privateRt, `ld-${expectedDeepHash}`);
+        const controlSock = getLocalControlSocketPath('local');
+        const probeSock = getLocalProbeSocketPath('local');
+        const dpSock = getLocalLoroDataPlaneSocketPath('local');
+        const termSock = getLocalTerminalSocketPath('local');
+        expect(controlSock).toBe(path.join(expectedDir, 'c.sock'));
+        expect(probeSock).toBe(path.join(expectedDir, 'p.sock'));
+        expect(dpSock).toBe(path.join(expectedDir, 'dp.sock'));
+        expect(termSock).toBe(path.join(expectedDir, 't.sock'));
+        expect(terminalCjs.getLocalTerminalSocketPath('local')).toBe(termSock);
+        for (const sock of [controlSock, probeSock, dpSock, termSock]) {
+          expect(Buffer.byteLength(sock, 'utf8')).toBeLessThanOrEqual(MAX_UNIX_SOCKET_PATH_BYTES);
+        }
+        expect(fs.lstatSync(expectedDir).mode & 0o777).toBe(0o700);
+        expect(fs.readdirSync(sharedTmp)).toEqual([]);
+
+        // Verify a real HTTP server binds and serves on the resolved fallback socket.
+        await listenSocket(controlSock, (_req, res) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, responses: [] }));
+        });
+        expect(
+          await Effect.runPromise(
+            makeLocalControlClientSocket({ socketPath: controlSock }).sessionControl(
+              createSessionRequest()
+            )
+          )
+        ).toEqual([]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+
+      // 2. Without XDG_RUNTIME_DIR, private 0700 TMPDIR (e.g. macOS /var/folders/.../T) is used.
+      const dirViaPrivTmp = resolvePrivateShortSocketDir(deepDataDir, 'c.sock', {
+        runtimeDir: null,
+        tempDir: `${privateTmp}/`,
+        homeDir: privateHome,
+      });
+      expect(dirViaPrivTmp).toBe(path.join(privateTmp, `ld-${expectedDeepHash}`));
+      expect(
+        socketPathsCjs.resolvePrivateShortSocketDir(deepDataDir, 'c.sock', {
+          runtimeDir: null,
+          tempDir: `${privateTmp}/`,
+          homeDir: privateHome,
+        })
+      ).toBe(dirViaPrivTmp);
+      expect(fs.lstatSync(dirViaPrivTmp).mode & 0o777).toBe(0o700);
+
+      // 3. Without XDG_RUNTIME_DIR and with shared 0777 TMPDIR, falls back to $HOME/.lody-run (0700).
+      const dirViaHome = resolvePrivateShortSocketDir(deepDataDir, 'dp.sock', {
+        runtimeDir: null,
+        tempDir: sharedTmp,
+        homeDir: privateHome,
+      });
+      expect(dirViaHome).toBe(path.join(privateHome, '.lody-run', `ld-${expectedDeepHash}`));
+      expect(fs.lstatSync(path.join(privateHome, '.lody-run')).mode & 0o777).toBe(0o700);
+      expect(fs.lstatSync(dirViaHome).mode & 0o777).toBe(0o700);
+      expect(fs.readdirSync(sharedTmp)).toEqual([]);
+
+      // 4. Intermediate length: primary > 103 bytes, run/<short>.sock <= 103 stays inside dataDir/run.
+      const padLen = Math.max(
+        1,
+        95 - Buffer.byteLength(sandbox, 'utf8') - 1 - Buffer.byteLength('/run/t.sock', 'utf8')
+      );
+      const midDataDir = path.join(sandbox, 'x'.repeat(padLen));
+      fs.mkdirSync(midDataDir, { recursive: true });
+      expect(
+        resolveUnixSocketPath(midDataDir, 'lody-oss-terminal.sock', 't.sock', {
+          runtimeDir: null,
+          tempDir: sharedTmp,
+          homeDir: null,
+        })
+      ).toBe(path.join(midDataDir, 'run', 't.sock'));
+      expect(
+        socketPathsCjs.resolveUnixSocketPath(midDataDir, 'lody-oss-terminal.sock', 't.sock', {
+          runtimeDir: null,
+          tempDir: sharedTmp,
+          homeDir: null,
+        })
+      ).toBe(path.join(midDataDir, 'run', 't.sock'));
+
+      // 5. Security fail-closed checks: symlinked root (with trailing slash), symlinked leaf,
+      // `..` traversal, group-writable 0755 strict root, world-writable HOME, and impossible length.
+      const symRt = path.join(sandbox, 'sym-rt');
+      fs.symlinkSync(privateRt, symRt);
+      expect(() =>
+        resolvePrivateShortSocketDir(deepDataDir, 'c.sock', {
+          runtimeDir: `${symRt}/`,
+          tempDir: sharedTmp,
+          homeDir: null,
+        })
+      ).toThrow(/local_ipc_socket_path_too_long/);
+
+      const poisonedRt = path.join(sandbox, 'poisoned-rt');
+      fs.mkdirSync(poisonedRt, { recursive: true });
+      fs.chmodSync(poisonedRt, 0o700);
+      const decoyTarget = path.join(sandbox, 'decoy');
+      fs.mkdirSync(decoyTarget, { recursive: true });
+      fs.symlinkSync(decoyTarget, path.join(poisonedRt, `ld-${expectedDeepHash}`));
+      expect(() => ensurePrivateDirEntry(path.join(poisonedRt, `ld-${expectedDeepHash}`))).toThrow(
+        /not a regular directory/
+      );
+      expect(() =>
+        resolvePrivateShortSocketDir(deepDataDir, 'c.sock', {
+          runtimeDir: poisonedRt,
+          tempDir: sharedTmp,
+          homeDir: null,
+        })
+      ).toThrow(/local_ipc_socket_path_too_long/);
+
+      const subRt = path.join(privateRt, 'sub');
+      fs.mkdirSync(subRt, { recursive: true });
+      expect(() =>
+        resolvePrivateShortSocketDir(deepDataDir, 'c.sock', {
+          runtimeDir: `${subRt}/..`,
+          tempDir: sharedTmp,
+          homeDir: null,
+        })
+      ).toThrow(/local_ipc_socket_path_too_long/);
+
+      const looseTmp = path.join(sandbox, 'loose-tmp');
+      fs.mkdirSync(looseTmp, { recursive: true });
+      fs.chmodSync(looseTmp, 0o755);
+      const writableHome = path.join(sandbox, 'writable-home');
+      fs.mkdirSync(writableHome, { recursive: true });
+      fs.chmodSync(writableHome, 0o777);
+      expect(() =>
+        resolvePrivateShortSocketDir(deepDataDir, 'c.sock', {
+          runtimeDir: null,
+          tempDir: looseTmp,
+          homeDir: writableHome,
+        })
+      ).toThrow(/local_ipc_socket_path_too_long/);
+
+      const tooLongRt = path.join(sandbox, 'r'.repeat(85));
+      fs.mkdirSync(tooLongRt, { recursive: true });
+      fs.chmodSync(tooLongRt, 0o700);
+      expect(() =>
+        resolvePrivateShortSocketDir(deepDataDir, 'c.sock', {
+          runtimeDir: tooLongRt,
+          tempDir: sharedTmp,
+          homeDir: null,
+        })
+      ).toThrow(/local_ipc_socket_path_too_long/);
+      expect(fs.readdirSync(sharedTmp)).toEqual([]);
+    }
+  );
+
+  it('enforces the 262,144-byte serialized request and raw response limit on local v3 machine RPC', async () => {
+    const socketPath = makeSocketPath('v3-limit');
+    let serverRequests = 0;
+    let nextResponsePayload = '';
+
+    await listenSocket(socketPath, async (req, res) => {
+      serverRequests += 1;
+      await readBody(req);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(nextResponsePayload);
+    });
+
+    const client = makeLocalControlClientSocket({ socketPath, token: 'tok-v3' });
+    const hostInstance = '0123456789abcdef0123456789abcdef';
+
+    const okResponseBase = {
+      ok: true,
+      result: {
+        status: 'ok',
+        revision: 'rev-1',
+        entries: Array.from({ length: 128 }, (_, i) => ({
+          name: `f${String(i).padStart(3, '0')}-${'a'.repeat(2010)}`,
+          kind: 'file',
+        })),
+        nextCursor: null,
+        coverage: 'complete',
+        consistency: 'live',
+      },
+    };
+    const okBaseBytes = Buffer.byteLength(JSON.stringify(okResponseBase), 'utf8');
+    const missingResBytes = 262_144 - okBaseBytes;
+    expect(missingResBytes).toBeGreaterThanOrEqual(0);
+    expect(missingResBytes).toBeLessThan(1500);
+    nextResponsePayload = JSON.stringify({
+      ...okResponseBase,
+      result: {
+        ...okResponseBase.result,
+        entries: okResponseBase.result.entries.map((entry, idx) =>
+          idx === 0 ? { ...entry, name: `${entry.name}${'b'.repeat(missingResBytes)}` } : entry
+        ),
+      },
+    });
+    expect(Buffer.byteLength(nextResponsePayload, 'utf8')).toBe(262_144);
+
+    const checkBase = {
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1',
+      ownerSessionId: 'owner-1',
+      method: 'code-collab/v3-query' as const,
+      params: {
+        sessionId: 'session-1',
+        rootId: 'main',
+        hostInstance,
+        capabilityGeneration: 1,
+        kind: 'check' as const,
+        paths: Array.from(
+          { length: 128 },
+          (_, i) => `p${String(i).padStart(3, '0')}-${'a'.repeat(2030)}`
+        ),
+      },
+    };
+    const checkBaseBytes = Buffer.byteLength(JSON.stringify(checkBase), 'utf8');
+    const missingReqBytes = 262_144 - checkBaseBytes;
+    expect(missingReqBytes).toBeGreaterThanOrEqual(0);
+    expect(missingReqBytes).toBeLessThan(1500);
+    const checkExact = {
+      ...checkBase,
+      params: {
+        ...checkBase.params,
+        paths: checkBase.params.paths.map((p, idx) =>
+          idx === 0 ? p + 'b'.repeat(missingReqBytes) : p
+        ),
+      },
+    };
+    expect(Buffer.byteLength(JSON.stringify(checkExact), 'utf8')).toBe(262_144);
+    const okRes = await Effect.runPromise(client.machineRpc(checkExact));
+    expect(okRes.ok).toBe(true);
+    expect(serverRequests).toBe(1);
+
+    const checkOver = {
+      ...checkExact,
+      params: {
+        ...checkExact.params,
+        paths: checkExact.params.paths.map((p, idx) => (idx === 0 ? `${p}x` : p)),
+      },
+    };
+    expect(Buffer.byteLength(JSON.stringify(checkOver), 'utf8')).toBe(262_145);
+    const overReqErr = await Effect.runPromise(Effect.flip(client.machineRpc(checkOver)));
+    expect(overReqErr).toBeInstanceOf(IpcProtocolError);
+    expect(serverRequests).toBe(1);
+
+    nextResponsePayload = ' '.repeat(262_145);
+    expect(Buffer.byteLength(nextResponsePayload, 'utf8')).toBe(262_145);
+    const overResErr = await Effect.runPromise(
+      Effect.flip(
+        client.machineRpc({
+          machineId: 'machine-1',
+          workspaceId: 'workspace-1',
+          method: 'code-collab/v3-context',
+          params: { sessionId: 'session-1' },
+        })
+      )
+    );
+    expect(overResErr).toBeInstanceOf(IpcProtocolError);
+    expect(overResErr.message).toContain('262144');
+  });
+
+  it('classifies legacy TS and Rust unsupported HTTP 400 replies on v3 without masking corrupt 400 payloads', async () => {
+    const socketPath = makeSocketPath('v3-legacy-400');
+    let nextBody = '';
+
+    await listenSocket(socketPath, async (req, res) => {
+      await readBody(req);
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(nextBody);
+    });
+
+    const client = makeLocalControlClientSocket({ socketPath, token: 'tok-v3-400' });
+    const contextReq = {
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1',
+      method: 'code-collab/v3-context' as const,
+      params: { sessionId: 'session-1' },
+    };
+
+    nextBody = JSON.stringify({
+      ok: false,
+      error: 'invalid_request',
+      details: {
+        formErrors: [],
+        fieldErrors: {
+          method: ["Invalid discriminator value. Expected 'machine/status'"],
+        },
+      },
+    });
+    await expect(Effect.runPromise(client.machineRpc(contextReq))).resolves.toEqual({
+      ok: false,
+      code: 'method_unavailable',
+      error: 'invalid_request',
+    });
+
+    nextBody = JSON.stringify({
+      ok: false,
+      error: "unsupported machine-rpc method 'code-collab/v3-context'",
+      code: 'invalid_input',
+    });
+    await expect(Effect.runPromise(client.machineRpc(contextReq))).resolves.toEqual({
+      ok: false,
+      error: "unsupported machine-rpc method 'code-collab/v3-context'",
+      code: 'invalid_input',
+    });
+
+    for (const field of ['ownerSessionId', 'params']) {
+      nextBody = JSON.stringify({
+        ok: false,
+        error: 'invalid_request',
+        details: { formErrors: [], fieldErrors: { [field]: ['Invalid input'] } },
+      });
+      const error = await Effect.runPromise(Effect.flip(client.machineRpc(contextReq)));
+      expect(error.message).toBe('invalid_response:http_400');
+    }
+    nextBody = JSON.stringify({ garbage: true });
+    const corruptErr = await Effect.runPromise(Effect.flip(client.machineRpc(contextReq)));
+    expect(corruptErr).toBeInstanceOf(IpcProtocolError);
+    expect(corruptErr.message).toBe('invalid_response:http_400');
+  });
+
+  it('refuses remote proxy forwarding for Code Collab v3 methods before opening the socket', async () => {
+    const client = makeLocalControlClientSocket({
+      socketPath: '/nonexistent-proxy-test.sock',
+      token: 'a'.repeat(64),
+    });
+    const proxyErr = await Effect.runPromise(
+      Effect.flip(
+        client.machineRpcProxy({
+          requesterUserId: 'user-1',
+          requesterMachineId: 'machine-1',
+          request: {
+            machineId: 'machine-2',
+            workspaceId: 'workspace-1',
+            method: 'code-collab/v3-read',
+            params: {
+              sessionId: 'session-1',
+              rootId: 'main',
+              hostInstance: 'a'.repeat(32),
+              capabilityGeneration: 1,
+              handle: 'h-1',
+              offset: 0,
+              length: 64,
+            },
+          },
+        })
+      )
+    );
+    expect(proxyErr).toBeInstanceOf(IpcProtocolError);
+    expect(proxyErr.status).toBe(501);
+    expect(proxyErr.errorCode).toBe('method_unavailable');
   });
 });

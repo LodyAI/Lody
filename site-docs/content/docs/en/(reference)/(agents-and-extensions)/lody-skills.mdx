@@ -1,0 +1,144 @@
+---
+title: Lody Skills
+description: Install official Agent Skills from LodyAI/skills (lody and lody-cli) so external agents and bots—such as Grok Bot, Muse, Claude Code, or Codex—can understand Lody and dispatch or monitor tasks via the Lody CLI.
+---
+
+# Lody Skills
+
+Lody publishes an official set of installable Agent Skills at [`github.com/LodyAI/skills`](https://github.com/LodyAI/skills). Install them into **external agents, chat bots, and coding assistants**—such as **Grok Bot**, **Muse**, Claude Code, Codex, or custom orchestrators—so those agents understand Lody's workflows and can reliably dispatch, follow up on, and monitor tasks through the `lody` CLI.
+
+<Callout type="info" title="Built-in inside Lody vs. installable for external agents">
+
+- **Inside a Lody session:** Lody already exposes its built-in skills (`lody`, `lody-automations`, `genui`) over the built-in `lody` MCP server automatically—no extra installation is needed to ask *"What can Lody do?"* inside Lody.
+- **Outside Lody (external bots & agents):** Install `LodyAI/skills` into any external agent or machine so it can answer Lody questions and drive the `lody` CLI accurately.
+- Looking for how Lody scans *your* repository's `SKILL.md` files? See [Skills](/docs/skills).
+
+</Callout>
+
+## Available Official Skills
+
+| Skill | Best for | What it teaches the agent |
+| --- | --- | --- |
+| **`lody`** | Product guidance & workflow advice | Workspaces, sessions, tabs, worktrees, AI Providers, Agent Roles, MCP servers, Previews, Today notes, schedules, automations, team sharing, troubleshooting, and linking to published docs or Lody's open-source code. |
+| **`lody-cli`** | Dispatching & monitoring tasks via CLI | Driving `lody` (or zero-install `npx -y lody`) end to end: checking authentication safely, discovering workspaces, machines, projects, Providers, and Roles, running `session create` / `chat` / `status` / `observe` / `history`, managing Today, schedules, and automations, and confirming before destructive commands. |
+
+## Install
+
+Install both official skills together, or add a single skill globally so any external agent on that machine can load it:
+
+<Tabs items={['Install all (recommended)', 'Install lody-cli globally', 'Install lody globally']}>
+<Tab value="Install all (recommended)">
+
+```bash
+npx skills add LodyAI/skills
+```
+
+</Tab>
+<Tab value="Install lody-cli globally">
+
+```bash
+npx skills add LodyAI/skills --skill lody-cli -g
+```
+
+</Tab>
+<Tab value="Install lody globally">
+
+```bash
+npx skills add LodyAI/skills --skill lody -g
+```
+
+</Tab>
+</Tabs>
+
+The `lody-cli` skill works whether `lody` is installed via the official installer (`lody …`), npm (`npm install -g lody`), or invoked on demand with `npx -y lody …`. See [CLI Reference](/docs/cli#installation) for installation and Node.js version requirements.
+
+## Dispatch Tasks from External Agents with `lody-cli`
+
+A common workflow is using a personal assistant, chat bot, or external agent (for example **Grok Bot**, **Muse**, or a standalone terminal agent) as your front-end dispatcher while Lody executes coding tasks on your connected machines and isolated worktrees.
+
+<Steps>
+<Step>
+
+### Authenticate the host where the external agent runs
+
+Sign in once on the machine running your external agent:
+
+```bash
+# Interactive browser login (run in your own terminal)
+lody login
+
+# Headless login (bot host, SSH server, or container)
+lody login --auth <cli-token>
+```
+
+Generate a CLI Token under **Settings → Account → CLI Token**. You only need the local Lody daemon running if the tasks execute on **that same machine**; dispatching to *another* online machine in your workspace requires only sign-in.
+
+</Step>
+<Step>
+
+### Install the `lody-cli` skill for that agent
+
+Run `npx skills add LodyAI/skills --skill lody-cli -g` (or target that agent's skill directory) so it loads the official `lody-cli` instructions whenever you ask it to delegate work to Lody.
+
+</Step>
+<Step>
+
+### Ask the external agent to delegate in plain language
+
+For example, in Grok Bot, Muse, or another coding agent:
+
+> "Use Lody CLI to assign my `Reviewer` role on `acme/web-app` to audit PR #142, wait for the result, and summarize any P0/P1 issues here."
+
+Because external agents run outside Lody (with no `LODY_SESSION_ID` or `LODY_WORKSPACE_ID` environment variables), the `lody-cli` skill guides the agent through explicit discovery, dispatch, and verification:
+
+```bash
+# 1. Discover workspace and available Roles (or online machines & Providers)
+lody workspace list --json
+lody agent-role list --json
+
+# 2. Dispatch the task and wait for the agent's reply
+lody session create \
+  --workspace my-team \
+  --agent-role Reviewer \
+  --repo acme/web-app \
+  --wait --json \
+  "Audit PR #142 for regressions and summarize any P0/P1 findings."
+
+# 3. Follow up or inspect progress and transcript
+lody session chat <sessionId> --wait "Add a regression test for the edge case you found."
+lody session status <sessionId>
+lody session history <sessionId> --json
+```
+
+</Step>
+</Steps>
+
+<Callout type="idea" title="Use Agent Roles for one-flag dispatching">
+Define reusable [Agent Roles](/docs/agent-roles) (for example `Reviewer`, `Frontend`, or `Release`) so external agents only need `--agent-role <name>` instead of passing separate `--machine`, `--agent-config`, `--model`, and `--mode` flags on every dispatch.
+</Callout>
+
+## Safety defaults
+
+Installing `lody-cli` avoids the most common failure modes when an external agent tries to guess CLI flags on its own:
+
+- **No hanging browser logins:** the skill never runs a bare `lody login` in a non-interactive shell; it checks authentication with `lody workspace list --json` and tells you when terminal sign-in or `--auth` is needed.
+- **No blind duplicate retries:** `session create` and `session chat` do not deduplicate. If `--wait` times out or disconnects, the skill instructs the agent to keep the session ID and inspect `session status`, `session history`, or `session observe --jsonl --follow` instead of resending blindly.
+- **Explicit confirmation before destructive commands:** requires your approval before running `session delete`, `agent-config delete` / `update`, `mcp remove` / `set`, `schedule delete` / `edit`, `today rm`, `workspace export` / `import`, `logout`, or `daemon stop` / `restart`.
+- **Correct context inside vs. outside Lody:** inside a Lody session, prefers Lody's built-in MCP tools for batch orchestration and interactive confirmation cards; outside Lody, uses explicit `--workspace`, `--machine`, `--agent-config` / `--agent-role`, and `--json` output.
+
+## Next
+
+<Cards>
+  <Card href="/docs/skills" title="Skills">
+    Learn how Lody scans project and machine-global `SKILL.md` directories and invokes them with `@` or `$`.
+  </Card>
+  <Card href="/docs/cli" title="CLI Reference">
+    Install the `lody` CLI, set up headless `--auth` tokens, manage the daemon, and browse all 28 commands.
+  </Card>
+  <Card href="/docs/cli-sessions" title="CLI: Sessions, Projects & Git">
+    Full flag reference for `lody session create`, `chat`, `observe`, `history`, `project`, and `machine`.
+  </Card>
+  <Card href="/docs/agent-roles" title="Agent Roles">
+    Create reusable machine + provider + model presets that external agents can dispatch to with `--agent-role`.
+  </Card>
+</Cards>

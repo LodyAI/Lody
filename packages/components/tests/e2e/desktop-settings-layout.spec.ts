@@ -80,7 +80,7 @@ for (const width of [400, 500, 707, 900, 1180]) {
   }) => {
     await page.setViewportSize({ width, height: 800 });
     await page.goto(rolesStory);
-    const settings = page.getByRole('dialog', { name: 'Agent Roles', exact: true });
+    const settings = page.getByRole('dialog', { name: 'Roles', exact: true });
     const add = settings.getByRole('button', { name: 'Add role', exact: true });
     await expectInside(add, settings);
     await expectInside(settings.getByRole('button', { name: 'Remove', exact: true }), settings);
@@ -101,7 +101,7 @@ test('offers every existing navigation entry and keeps the editor draft across r
 }) => {
   await page.setViewportSize({ width: 1180, height: 800 });
   await page.goto(rolesStory);
-  const settings = page.getByRole('dialog', { name: 'Agent Roles', exact: true });
+  const settings = page.getByRole('dialog', { name: 'Roles', exact: true });
   const navigation = page.getByRole('navigation', { name: 'Settings' });
   await expect(navigation).toBeVisible();
   const labels = await navigation.locator('button[data-settings-tab-id]').allTextContents();
@@ -155,13 +155,14 @@ test('scrolls overflow categories on the rail without changing the page and supp
   await expect.poll(() => viewport.evaluate((el) => el.scrollTop)).toBeGreaterThan(initialScroll);
   // Scrolling the rail alone changes neither the selection nor the page.
   await expect(roles).toHaveAttribute('aria-current', 'page');
-  await expect(page.getByRole('dialog', { name: 'Agent Roles', exact: true })).toBeVisible();
+  await expect(page.getByRole('dialog', { name: 'Roles', exact: true })).toBeVisible();
   await roles.click();
-  await page.keyboard.press('ArrowDown');
+  // MCP sits just above Roles in the Agent group.
+  await page.keyboard.press('ArrowUp');
   const mcp = navigation.locator('button[data-settings-tab-id="mcp"]');
   await expect(mcp).toBeFocused();
   await expect(mcp).toHaveAttribute('aria-current', 'page');
-  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('ArrowDown');
   await expect(roles).toBeFocused();
   await expect(roles).toHaveAttribute('aria-current', 'page');
   await page.keyboard.press('End');
@@ -181,12 +182,12 @@ test('moves through sidebar categories with arrow keys inside the dialog', async
   await roles.click();
   // A dialog popup stops composite keys at the portal edge; the scope element
   // still has to move the selection on them.
-  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowUp');
   const mcp = navigation.locator('button[data-settings-tab-id="mcp"]');
   await expect(mcp).toBeFocused();
   await expect(mcp).toHaveAttribute('aria-current', 'page');
   await expect(page.getByRole('dialog', { name: 'MCP', exact: true })).toBeVisible();
-  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('ArrowDown');
   await expect(roles).toBeFocused();
   await expect(roles).toHaveAttribute('aria-current', 'page');
   await page.keyboard.press('End');
@@ -202,7 +203,7 @@ test('keeps the selected category visible in a single column in a short window',
   await page.goto(rolesStory);
   const navigation = page.getByRole('navigation', { name: 'Settings' });
   const viewport = page.locator('[data-settings-nav-viewport]');
-  const settings = page.getByRole('dialog', { name: 'Agent Roles', exact: true });
+  const settings = page.getByRole('dialog', { name: 'Roles', exact: true });
   await expectInside(navigation.locator('button[data-settings-tab-id="agent-roles"]'), viewport);
   const categoryRows = await navigation
     .locator('button[data-settings-tab-id]')
@@ -219,7 +220,7 @@ test('keeps nested Role editor focus contained and short-height scrolling above 
 }) => {
   await page.setViewportSize({ width: 707, height: 394 });
   await page.goto(rolesStory);
-  const settings = page.getByRole('dialog', { name: 'Agent Roles', exact: true });
+  const settings = page.getByRole('dialog', { name: 'Roles', exact: true });
   const edit = settings.getByRole('button', { name: 'Edit', exact: true });
   await edit.click();
   const editor = page.getByRole('dialog', { name: 'Edit Agent Role', exact: true });
@@ -242,6 +243,7 @@ test('keeps nested Role editor focus contained and short-height scrolling above 
 
   const scroller = editor.locator('form > div').first();
   await expect.poll(() => scroller.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
+  await expect.poll(() => scroller.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
   await scroller.evaluate((el) => {
     el.scrollTop = el.scrollHeight;
   });
@@ -255,6 +257,36 @@ test('keeps nested Role editor focus contained and short-height scrolling above 
   await expect(edit).toBeFocused();
 });
 
+test('keeps Role editor header actions inside its scroll container without horizontal overflow', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 820, height: 760 });
+  await page.goto(
+    '/iframe.html?id=settings-agentroleform--configured&viewMode=story&globals=locale:en'
+  );
+  const dialog = page.getByRole('dialog', { name: 'New Agent Role', exact: true });
+  await expect(dialog).toBeVisible();
+  const scroller = dialog.locator('form > div').first();
+  const addMachine = dialog.getByRole('button', { name: 'Add machine', exact: true });
+  await expect(addMachine).toBeVisible();
+
+  const layout = await scroller.evaluate((el) => {
+    const style = getComputedStyle(el);
+    return {
+      overflowX: style.overflowX,
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+      clientRight: el.getBoundingClientRect().left + el.clientWidth,
+    };
+  });
+  expect(layout.overflowX).toBe('hidden');
+  expect(layout.scrollWidth).toBeLessThanOrEqual(layout.clientWidth);
+
+  const buttonBox = await addMachine.boundingBox();
+  expect(buttonBox).not.toBeNull();
+  expect(buttonBox!.x + buttonBox!.width).toBeLessThanOrEqual(layout.clientRight);
+});
+
 test('fits translated header actions in a narrow dark settings panel', async ({ page }) => {
   await page.setViewportSize({ width: 500, height: 800 });
   await page.goto(`${rolesStory}&globals=locale:zh_CN;theme:dark`);
@@ -262,105 +294,6 @@ test('fits translated header actions in a narrow dark settings panel', async ({ 
   await expectInside(settings.getByRole('button', { name: '添加角色', exact: true }), settings);
   await expectInside(settings.getByRole('button', { name: '关闭', exact: true }), settings);
 });
-
-for (const locale of ['en', 'zh_CN']) {
-  for (const story of [
-    'active-forecast-with-actions',
-    'active-forecast-narrow-with-actions',
-    'no-active-watch-with-actions',
-  ]) {
-    test(`opens the Provider forecast directly and keeps quota separate: ${story}, ${locale}`, async ({
-      page,
-    }) => {
-      await page.goto(
-        `/iframe.html?id=codexreset-codexresetforecastentry--${story}&viewMode=story&globals=locale:${locale};theme:dark`
-      );
-      const entry = page.getByRole('button', { name: /^(Reset forecast|重置预测)$/ });
-      const manage = page.getByRole('button', { name: /Manage Codex|管理 Codex/ });
-      const row = entry.locator('xpath=../../..');
-      await expectInside(entry, row);
-      await expectInside(manage, row);
-      await expect(page.getByRole('button', { name: /quota details|额度详情/ })).toHaveCount(0);
-      await expect(page.getByRole('dialog')).toHaveCount(0);
-      const quota = row.getByRole('group', { name: /Codex (remaining quota|剩余额度)/ });
-      if (story !== 'no-active-watch-with-actions') {
-        await expect(quota).toContainText(/Remaining|剩余/);
-        await expect(quota.getByRole('meter', { name: /5h.*59%/ })).toHaveAttribute(
-          'aria-valuenow',
-          '59'
-        );
-        await expect(quota.getByRole('meter', { name: /7d.*71%/ })).toHaveAttribute(
-          'aria-valuenow',
-          '71'
-        );
-      } else {
-        await expect(quota).toHaveCount(0);
-      }
-      await expect(row).not.toContainText('65%');
-      await page.evaluate(() => document.fonts.ready);
-      if (story === 'active-forecast-with-actions') {
-        const baselines = await row.evaluate((el) => {
-          const group = el.querySelector('[role="group"]')!;
-          const button = el.querySelector('button[aria-haspopup="dialog"]')!;
-          const labels = [
-            group.firstElementChild!,
-            ...Array.from(group.querySelectorAll('[role="meter"]')).flatMap((meter) => [
-              meter.firstElementChild!,
-              meter.lastElementChild!,
-            ]),
-            button.querySelector('span')!,
-          ];
-          // A zero-size inline marker sits on the actual text baseline,
-          // unlike the center or bottom of a font's bounding rectangle.
-          return labels.map((label) => {
-            const marker = document.createElement('span');
-            marker.style.cssText =
-              'display:inline-block;width:0;height:0;padding:0;margin:0;border:0;vertical-align:baseline;';
-            label.append(marker);
-            const baseline = marker.getBoundingClientRect().top;
-            marker.remove();
-            return baseline;
-          });
-        });
-        expect(baselines).toHaveLength(6);
-        expect(Math.max(...baselines) - Math.min(...baselines)).toBeLessThan(0.25);
-      }
-      const idleEntry = await entry.boundingBox();
-      const idleManage = await manage.boundingBox();
-      await row.hover();
-      expect(await entry.boundingBox()).toEqual(idleEntry);
-      expect(await manage.boundingBox()).toEqual(idleManage);
-      await entry.focus();
-      await page.keyboard.press('Enter');
-      const forecast = page.getByRole('dialog', { name: /Codex reset forecast|Codex 重置预测/ });
-      await expect(forecast).toBeVisible();
-      await expect(page.getByRole('dialog')).toHaveCount(1);
-      await expect
-        .poll(() => forecast.evaluate((el) => el.contains(document.activeElement)))
-        .toBe(true);
-      if (story !== 'no-active-watch-with-actions') await expect(forecast).toContainText('65%');
-      await page.keyboard.press('Escape');
-      await expect(forecast).toBeHidden();
-      await expect(entry).toBeFocused();
-      await entry.click();
-      await expect(forecast).toBeVisible();
-      await page.keyboard.press('Escape');
-      await expect(forecast).toBeHidden();
-      await manage.click();
-      const menu = page.getByRole('menu');
-      await expect(menu.getByText('Codex', { exact: true })).toHaveCount(0);
-      await expect(menu.getByRole('menuitem')).toHaveCount(2);
-      await menu.getByRole('menuitem', { name: /Refresh models and modes|刷新模型和模式/ }).click();
-      await expect(page.getByRole('status', { name: 'Provider action result' })).toHaveText(
-        'Refreshed Codex'
-      );
-      await manage.click();
-      await page.getByRole('menuitem', { name: /^(Delete|删除)$/ }).click();
-      await expect(page.getByRole('alertdialog')).toBeVisible();
-      await expect(page.getByRole('alertdialog')).toContainText('Codex');
-    });
-  }
-}
 
 for (const locale of ['en', 'zh_CN']) {
   test(`shows every Provider quota window at narrow widths: ${locale}`, async ({ page }) => {
@@ -376,9 +309,7 @@ for (const locale of ['en', 'zh_CN']) {
     await expect(quota.getByRole('meter')).toHaveCount(3);
     for (const meter of await quota.getByRole('meter').all()) await expectInside(meter, row);
     await expect(quota.getByRole('meter', { name: /Fable.*33%/ })).toBeVisible();
-    await expect(
-      row.getByRole('button', { name: /quota details|额度详情|Reset forecast|重置预测/ })
-    ).toHaveCount(0);
+    await expect(row.getByRole('button', { name: /quota details|额度详情/ })).toHaveCount(0);
   });
 }
 

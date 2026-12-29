@@ -1,7 +1,7 @@
 import { MemoryBindingSchema, type MemoryBinding } from './memory-provider';
 import type { AgentConfigId, AgentRoleId, MachineId } from './ids';
 import { isSensitiveAcpConfigOptionId } from './acp-config-option-sensitivity';
-import { isBuiltinEffortConfigId } from './acp-model-capabilities';
+import { getBuiltinModelControlBinding, isBuiltinEffortConfigId } from './acp-model-capabilities';
 import { resolveAcpConfigOptionsForModel } from './acp-model-config-options';
 import {
   ACP_REASONING_EFFORT_CONFIG_ID,
@@ -9,7 +9,6 @@ import {
   getAcpModelSpeedTiers,
   isAcpFastModeConfigId,
   isAcpThoughtLevelConfigOption,
-  summarizeAgentRunConfigCapabilities,
 } from './acp-run-config';
 import {
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
@@ -195,6 +194,9 @@ export const DEFAULT_AGENT_ROLE_EMOJI = '🪼';
 export const getAgentRoleEmoji = (role: Pick<AgentRole, 'emoji'>): string =>
   role.emoji || DEFAULT_AGENT_ROLE_EMOJI;
 
+export const formatAgentRoleLabel = (role: Pick<AgentRole, 'emoji' | 'name'>): string =>
+  `${getAgentRoleEmoji(role)} ${role.name}`.trim();
+
 /**
  * Keep an emoji to one short, whitespace-free glyph.
  *
@@ -265,31 +267,66 @@ export const normalizeAgentRoleRunConfig = (value: unknown): AgentRoleRunConfig 
 };
 
 /**
+ * The per-model answers the probed runtime version gave. A list an older
+ * runtime recorded describes what that runtime knew (a model it did not know
+ * yet has no effort control), so it may inform the UI but never authorize
+ * removing a saved choice.
+ */
+const withCurrentObservedModelConfigOptions = (
+  capability: AcpCapabilityCacheEntry
+): AcpCapabilityCacheEntry => {
+  const observed = capability.observedModelConfigOptions;
+  const versions = capability.observedModelConfigOptionSourceVersions;
+  if (!observed || !versions) return capability;
+  const current = Object.fromEntries(
+    Object.entries(observed).filter(
+      ([modelId]) =>
+        capability.sourceVersion !== undefined && versions[modelId] === capability.sourceVersion
+    )
+  );
+  return { ...capability, observedModelConfigOptions: current };
+};
+
+/**
  * Reconciles a Role's `runConfig` against a runtime capability schema.
  *
  * Only removes non-permission option keys that the target model's schema
- * provably does not offer (either from its own observed/snapshot option list or
- * from per-model control declarations). Values of advertised fields, model pins,
- * and permission/approval/sandbox pins remain untouched.
+ * provably does not offer. Effort and Fast follow the target model's own
+ * support (its declaration first, then the legacy per-model map, then a list
+ * the current runtime recorded), even when a recorded list omits the option;
+ * other keys follow that model's option list. Values of advertised fields,
+ * model pins, and permission/approval/sandbox pins remain untouched.
  */
 export const reconcileAgentRoleRunConfig = (
   runConfig: AgentRoleRunConfig,
-  capability: AcpCapabilityCacheEntry
+  probed: AcpCapabilityCacheEntry
 ): AgentRoleRunConfig => {
-  if (capability.provenance !== 'runtime' || !capability.configOptions) return runConfig;
+  if (probed.provenance !== 'runtime' || !probed.configOptions) return runConfig;
+  const capability = withCurrentObservedModelConfigOptions(probed);
+  const modelOptionId =
+    capability.configOptions?.find((option) => option.category === 'model')?.id ?? 'model';
+  const rawConfigModelValue =
+    runConfig.configOptionValues?.[modelOptionId] ?? runConfig.configOptionValues?.model;
+  const targetModelId =
+    runConfig.modelId ??
+    (typeof rawConfigModelValue === 'string' && rawConfigModelValue.length > 0
+      ? rawConfigModelValue
+      : undefined);
   const resolved = resolveAcpConfigOptionsForModel(
     capability.configOptions,
     capability.observedModelConfigOptions,
-    runConfig.modelId
+    targetModelId
   );
-  const effectiveOptions = resolved.configOptions ?? capability.configOptions;
+  const effectiveOptions = resolved.configOptions ?? probed.configOptions;
   const advertised = new Set(effectiveOptions.map((option) => option.id));
   const modelSchemaKnown = resolved.source !== 'borrowed';
-  const targetEfforts = getAcpModelEffortChoices(capability, runConfig.modelId);
-  const targetSpeedTiers = getAcpModelSpeedTiers(capability, runConfig.modelId);
+  const targetEfforts = getAcpModelEffortChoices(capability, targetModelId);
+  const targetSpeedTiers = getAcpModelSpeedTiers(capability, targetModelId);
+  const snapshotOptionIds = new Set(capability.configOptions?.map((option) => option.id));
   const snapshotEffortOptionIds = new Set(
-    capability.configOptions.filter(isAcpThoughtLevelConfigOption).map((option) => option.id)
+    capability.configOptions?.filter(isAcpThoughtLevelConfigOption).map((option) => option.id)
   );
+  const binding = getBuiltinModelControlBinding(capability);
   const values = { ...runConfig.configOptionValues };
   let changed = false;
   const hasPlan = effectiveOptions.some(
@@ -303,11 +340,31 @@ export const reconcileAgentRoleRunConfig = (
     }
   }
   for (const key of Object.keys(values)) {
-    if (/(permission|approval|sandbox)/i.test(key) || key === 'mode') continue;
+    if (
+      /(permission|approval|sandbox)/i.test(key) ||
+      key === 'mode' ||
+      key === modelOptionId ||
+      key === 'model'
+    ) {
+      continue;
+    }
     const isEffortKey =
       snapshotEffortOptionIds.has(key) ||
       key === ACP_REASONING_EFFORT_CONFIG_ID ||
       isBuiltinEffortConfigId(key);
+    const modelControlSupport =
+      isEffortKey && (snapshotEffortOptionIds.has(key) || key === binding?.effortConfigId)
+        ? targetEfforts
+        : isAcpFastModeConfigId(key) &&
+            (snapshotOptionIds.has(key) || key === binding?.fastConfigId)
+          ? targetSpeedTiers
+          : undefined;
+    if (modelControlSupport !== undefined) {
+      if (modelControlSupport.length > 0) continue;
+      delete values[key];
+      changed = true;
+      continue;
+    }
     const provablyUnsupportedModelControl =
       (isEffortKey && targetEfforts?.length === 0) ||
       (isAcpFastModeConfigId(key) && targetSpeedTiers?.length === 0);
@@ -525,6 +582,15 @@ export const withAgentRoleTargets = (
   };
 };
 
+declare const BOUND_AGENT_ROLE_BRAND: unique symbol;
+
+/**
+ * An `AgentRole` whose inline `machineId`, `agentConfigId`, `runConfig`, and
+ * `alias` are guaranteed to belong to the resolved target machine via
+ * `bindAgentRoleTarget`. Structurally assignable to `AgentRole`.
+ */
+export type BoundAgentRole = AgentRole & { readonly [BOUND_AGENT_ROLE_BRAND]: true };
+
 /**
  * The Role as one machine runs it: that target's machine, Agent Config, run
  * config and alias in the inline fields. Execution and provenance read only
@@ -533,16 +599,16 @@ export const withAgentRoleTargets = (
 export const bindAgentRoleTarget = (
   role: AgentRole,
   machineId: MachineId
-): AgentRole | undefined => {
+): BoundAgentRole | undefined => {
   // Already inline: the same object, so memoized consumers see no change.
-  if (role.machineId === machineId) return role;
+  if (role.machineId === machineId) return role as BoundAgentRole;
   const targets = getAgentRoleTargets(role);
   const target = targets.find((candidate) => candidate.machineId === machineId);
   if (!target) return undefined;
   return withAgentRoleTargets(role, [
     target,
     ...targets.filter((candidate) => candidate.machineId !== machineId),
-  ]);
+  ]) as BoundAgentRole;
 };
 
 /**
@@ -639,7 +705,6 @@ export type AgentRoleUnavailableReason =
   | 'machine_offline'
   | 'agent_config_missing'
   | 'agent_config_machine_mismatch'
-  | 'model_unavailable'
   | 'mode_unavailable';
 
 export type AgentRoleAvailability =
@@ -670,9 +735,10 @@ export type AgentRoleAvailabilityContext = {
 };
 
 /**
- * A capability entry that can prove a pin is gone: a runtime probe of this exact
- * agent that lists something. Saved model and permission pins outlive provider
- * updates on purpose, so a static default or an empty probe disabling a working
+ * A capability entry that can prove a permission pin is gone: a runtime probe
+ * of this exact agent that lists something. Saved model and permission pins
+ * outlive provider updates on purpose, and saved model pins never block Role
+ * selection or dispatch; a static default or an empty probe disabling a working
  * Role would be worse than the dispatch error it tried to prevent.
  */
 export const selectAgentRoleCapability = (
@@ -690,28 +756,36 @@ export const selectAgentRoleCapability = (
   ) {
     return undefined;
   }
-  const { models, modes } = summarizeAgentRunConfigCapabilities(readable);
-  return models.length > 0 || modes.length > 0 ? readable : undefined;
+  return readable.modes.length > 0 ||
+    (readable.configOptions ?? []).some(
+      (option) =>
+        (option.category === 'mode' || option.category === '_permission') &&
+        option.type === 'select' &&
+        option.options.length > 0
+    )
+    ? readable
+    : undefined;
 };
 
-/** Which saved pin the agent no longer offers; dispatch would reject the same one. */
+/** Which saved permission pin the agent no longer offers. Saved model pins never block selection or dispatch. */
 export const findAgentRoleRunConfigIssue = (
   role: Pick<AgentRole, 'runConfig'>,
   capability: AcpCapabilityCacheEntry
-): Extract<AgentRoleUnavailableReason, 'model_unavailable' | 'mode_unavailable'> | undefined => {
-  const { modelId, modeId, configOptionValues } = role.runConfig;
-  const { models } = summarizeAgentRunConfigCapabilities(capability);
-  if (modelId && !models.some((model) => model.id === modelId)) return 'model_unavailable';
+): Extract<AgentRoleUnavailableReason, 'mode_unavailable'> | undefined => {
+  const { modeId, configOptionValues } = role.runConfig;
   // A Role pins permission as `modeId` (legacy modes or a `mode` option) or as
   // the value of the agent's `_permission` option, e.g. Grok's `permission_mode`.
   // Check each pin against the knob that carries it.
   const modeOption = capability.configOptions?.find((option) => option.category === 'mode');
+  const listsModes =
+    capability.modes.length > 0 || (modeOption?.type === 'select' && modeOption.options.length > 0);
   const modeOffered = modeOption
     ? modeOption.options.some((option) => option.value === modeId)
     : capability.modes.some((mode) => mode.id === modeId);
-  if (modeId && !modeOffered) return 'mode_unavailable';
+  if (modeId && listsModes && !modeOffered) return 'mode_unavailable';
   const permissionGone = (capability.configOptions ?? []).some((option) => {
-    if (option.category !== '_permission') return false;
+    if (option.category !== '_permission' || option.type !== 'select' || option.options.length === 0)
+      return false;
     const value = configOptionValues?.[option.id];
     return value !== undefined && !option.options.some((candidate) => candidate.value === value);
   });

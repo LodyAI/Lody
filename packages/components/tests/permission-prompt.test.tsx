@@ -149,10 +149,14 @@ describe('PermissionPrompt', () => {
         { id: 'turn-1', role: 'assistant', items: [toolCall] },
       ] as unknown as SessionDoc['history'];
       let response: ReturnType<typeof buildAskUserQuestionElicitationResponse> | undefined;
-      responseBoundary.respond.mockImplementation(async (_sessionId, _requestId, outcome) => {
-        permission.outcome = outcome;
-        response = buildAskUserQuestionElicitationResponse(elicitation, { outcome });
-      });
+      let capturedOptions: { turnId?: string; prompt?: unknown } | undefined;
+      responseBoundary.respond.mockImplementation(
+        async (_sessionId, _requestId, outcome, options) => {
+          capturedOptions = options as { turnId?: string; prompt?: unknown } | undefined;
+          permission.outcome = outcome;
+          response = buildAskUserQuestionElicitationResponse(elicitation, { outcome });
+        }
+      );
       const show = () =>
         root.render(
           <FloatingPermissionRequest
@@ -188,6 +192,14 @@ describe('PermissionPrompt', () => {
           ? { action: 'accept', content: { question_0: 'SQLite' } }
           : { action: 'cancel' }
       );
+      expect(capturedOptions).toMatchObject({
+        turnId: 'turn-1',
+        prompt: {
+          toolCallId: toolCall.toolCallId,
+          title: 'Which storage should we use?',
+          kind: 'think',
+        },
+      });
       await act(async () => show());
       expect(hasPendingAskUserQuestion({ type: 'requestPermission' }, history)).toBe(false);
       expect(container.textContent).not.toContain('Which storage should we use?');
@@ -287,5 +299,251 @@ describe('PermissionPrompt', () => {
     await render(makeRequest([ALLOW_ONCE, REJECT_ONCE]), { autoFocus: true });
     expect(document.activeElement).toBe(input);
     input.remove();
+  });
+
+  it('invokes onRespond when the user clicks an approval option', async () => {
+    const onRespond = vi.fn();
+    responseBoundary.respond.mockResolvedValue(undefined);
+    const { toolCall } = makeRequest([ALLOW_ONCE, REJECT_ONCE]);
+    const history = [
+      {
+        id: 'turn-1',
+        role: 'assistant',
+        items: [toolCall],
+      },
+    ] as unknown as SessionDoc['history'];
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          onRespond={onRespond}
+          sessionId={'session-test' as SessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={history}
+        />
+      )
+    );
+    await act(async () => optionButton('Yes')!.click());
+    expect(onRespond).toHaveBeenCalledTimes(1);
+    expect(responseBoundary.respond).toHaveBeenCalledTimes(1);
+  });
+
+  it('strips outer and prefix+backtick wrappers from command subjects in the approval card', async () => {
+    const outerRequest = makeRequest([ALLOW_ONCE, REJECT_ONCE], {
+      toolCall: {
+        kind: 'execute',
+        title: '`git push origin main`',
+        content: [],
+      },
+    });
+    await render(outerRequest);
+    const subject = () => container.querySelector('[aria-label="What the agent wants to do"]');
+    expect(subject()?.textContent).toBe('git push origin main');
+
+    const prefixedRequest = makeRequest([ALLOW_ONCE, REJECT_ONCE], {
+      toolCall: {
+        kind: 'execute',
+        title: 'Run `pnpm --filter @relay/web test -- --watch=false`',
+        content: [],
+      },
+    });
+    await render(prefixedRequest);
+    expect(subject()?.textContent).toBe('pnpm --filter @relay/web test -- --watch=false');
+
+    const structuredPrefixed = makeRequest([ALLOW_ONCE, REJECT_ONCE], {
+      toolCall: {
+        kind: 'execute',
+        title: 'Run command',
+        content: [
+          {
+            type: 'terminal_command',
+            command: '/bin/bash',
+            args: ['-lc', 'Run `pnpm --filter @relay/web test -- --run`'],
+          },
+        ],
+      },
+    });
+    await render(structuredPrefixed);
+    expect(subject()?.textContent).toBe('pnpm --filter @relay/web test -- --run');
+  });
+
+  it('marks the card as a native Tab scope and avoids deadlocking when zero options are sent', async () => {
+    const onStop = vi.fn();
+    await render(makeRequest([]), { onStop, autoFocus: true });
+
+    expect(prompt().hasAttribute('data-native-tab-scope')).toBe(true);
+    expect(container.textContent).toContain('No approval options were provided for this request.');
+    await press('Escape');
+    expect(onStop).toHaveBeenCalledTimes(1);
+
+    const footerStop = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Stop the agent')
+    );
+    expect(footerStop).toBeDefined();
+    await act(async () => footerStop!.click());
+    expect(onStop).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows an explicit empty-command indicator and localized fallback labels when strings are empty', async () => {
+    await render(
+      makeRequest(
+        [
+          { optionId: 'a', name: '   ', kind: 'allow_once' },
+          { optionId: 'r', name: '', kind: 'reject_once' },
+        ],
+        {
+          toolCall: {
+            kind: 'execute',
+            title: '',
+            content: [{ type: 'terminal_command', command: '', args: [] }],
+          },
+        }
+      )
+    );
+
+    expect(container.textContent).toContain('(empty command)');
+    expect(optionButton('Allow once')).toBeDefined();
+    expect(optionButton('Decline')).toBeDefined();
+  });
+
+  it('announces file count overflow, lets keyboard users scroll the subject box, and preserves More answers arrow menu opening', async () => {
+    const locations = Array.from({ length: 40 }, (_, i) => ({ path: `src/module-${i + 1}.ts` }));
+    await render(
+      makeRequest([ALLOW_ONCE, ALLOW_ALWAYS, REJECT_ONCE], {
+        toolCall: {
+          kind: 'edit',
+          title: 'Edit 40 files',
+          content: [],
+          locations,
+        },
+      }),
+      { error: 'Delivery failed' }
+    );
+
+    expect(container.textContent).toContain('40 files — scroll to review all');
+    // Error alert pairs color with an icon
+    expect(container.querySelector('[role="alert"] svg[aria-hidden="true"]')).not.toBeNull();
+
+    const subjectRegion = container.querySelector<HTMLElement>('[role="region"]')!;
+    expect(subjectRegion.tabIndex).toBe(0);
+    subjectRegion.focus();
+    expect(document.activeElement).toBe(subjectRegion);
+    await press('ArrowDown', subjectRegion);
+    // ArrowDown inside the scrollable subject region must not hijack focus to answer buttons
+    expect(document.activeElement).toBe(subjectRegion);
+
+    const moreTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="More answers"]'
+    )!;
+    moreTrigger.focus();
+    await press('ArrowDown', moreTrigger);
+    // ArrowDown opens the split-button menu and moves focus to the standing allowAlways menuitem
+    expect(moreTrigger.getAttribute('aria-expanded')).toBe('true');
+    expect((document.activeElement as HTMLElement)?.getAttribute('data-testid')).toBe(
+      'permission-option-always'
+    );
+  });
+
+  it('isolates mixed RTL/LTR headings, paths, and option labels with dir="auto" and <bdi>', async () => {
+    await render(
+      makeRequest([{ optionId: 'allow', name: 'السماح لـ origin/main', kind: 'allow_once' }], {
+        meta: {
+          permission: {
+            title: 'تشغيل الأمر git push --force-with-lease على الفرع البعيد؟',
+            description: 'مطلوب لتحديث فرع الإنتاج',
+          },
+        },
+      })
+    );
+
+    const title = container.querySelector('p[dir="auto"]');
+    expect(title?.textContent).toContain('git push --force-with-lease');
+    const bdiLabels = [...container.querySelectorAll('bdi[dir="auto"]')].map(
+      (el) => el.textContent
+    );
+    expect(bdiLabels).toContain('السماح لـ origin/main');
+    expect(bdiLabels).toContain('pnpm test');
+  });
+
+  it('exposes Stop on AskUserQuestion prompts and respects autoFocus={false} on PermissionPrompt', async () => {
+    const onStop = vi.fn();
+    const { toolCall } = makeRequest(
+      [
+        { optionId: 'answer', name: 'Submit answers', kind: 'allow_once' },
+        { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+      ],
+      {
+        meta: {
+          lody: {
+            elicitation: {
+              version: 1,
+              questions: [
+                {
+                  question: 'Proceed with deploy?',
+                  header: 'Deploy',
+                  options: [{ label: 'Yes', description: '' }],
+                  multiSelect: false,
+                },
+              ],
+            },
+          },
+        },
+        toolCall: { kind: 'think', title: 'Proceed with deploy?', content: [] },
+      }
+    );
+    const history = [
+      { id: 'turn-q', role: 'assistant', items: [toolCall] },
+    ] as unknown as SessionDoc['history'];
+
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={'session-q' as SessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={history}
+          onStop={onStop}
+        />
+      )
+    );
+    const stopButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Stop the agent"]'
+    );
+    expect(stopButton).not.toBeNull();
+    await act(async () => stopButton!.click());
+    expect(onStop).toHaveBeenCalledTimes(1);
+
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={'session-q' as SessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={history}
+          onStop={onStop}
+          isStopping
+        />
+      )
+    );
+    const stoppingButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Stopping…"]'
+    );
+    expect(stoppingButton?.disabled).toBe(true);
+    expect(stoppingButton?.getAttribute('aria-busy')).toBe('true');
+
+    // When autoFocus={false}, an incoming permission prompt does not hijack focus from body.
+    const perm = makeRequest([ALLOW_ONCE, REJECT_ONCE]);
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={'session-p' as SessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={
+            [
+              { id: 'turn-p', role: 'assistant', items: [perm.toolCall] },
+            ] as unknown as SessionDoc['history']
+          }
+          autoFocus={false}
+        />
+      )
+    );
+    expect(document.activeElement).not.toBe(prompt());
   });
 });

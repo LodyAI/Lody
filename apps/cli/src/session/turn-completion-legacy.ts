@@ -1,7 +1,9 @@
 import { getSessionRoomId, isLoroRepoDocDeleted, type SessionMeta } from '@lody/shared';
+import type { SessionTurnRead } from '@lody/shared/session-data';
 import { Effect } from 'effect';
 import type { SessionDocument, LoroDocumentManager } from '../lib/loro/doc';
-import { createSessionBackend } from './session-backend';
+import { reportIfWasmFault } from '../lib/loro/wasm-runtime-health';
+import { createSessionBackend, type SessionBackend } from './session-backend';
 import {
   awaitNativeWorkSettlement,
   publishTurnCompletion,
@@ -24,6 +26,14 @@ export const awaitNativeWorkSettlementLegacy = (
  */
 export const publishTurnCompletionLegacy = (options: {
   completedAt: number;
+  alertUser?: boolean;
+  /** Only positive evidence from this exact reply can suppress both alerts and unread. */
+  quietWhen?: {
+    turnId: string;
+    matches: (reply: SessionTurnRead) => boolean;
+    onQuiet: () => void;
+  };
+  shouldSettleOnCompletion?: () => boolean;
   sessionDoc: SessionDocument;
   workspaceDocument: Pick<LoroDocumentManager, 'getRemoteStreamsGeneration'> &
     Partial<Pick<LoroDocumentManager, 'getOrCreateSessionDoc' | 'isSessionDocCleaning' | 'repo'>>;
@@ -38,10 +48,6 @@ export const publishTurnCompletionLegacy = (options: {
   return Effect.runPromise(
     Effect.gen(function* () {
       const remoteGeneration = workspaceDocument.getRemoteStreamsGeneration();
-      let currentDoc: SessionDocument | null = sessionDoc;
-      let currentBackend = isDocLive(sessionDoc)
-        ? yield* fromPromise(() => createSessionBackend(sessionDoc))
-        : null;
       const isClosedSessionMeta = async (doc: SessionDocument): Promise<boolean> => {
         if (!workspaceDocument.repo?.getDocMeta) return false;
         const roomId = doc.roomId || getSessionRoomId(doc.sessionId);
@@ -51,60 +57,64 @@ export const publishTurnCompletionLegacy = (options: {
           Boolean((meta?.meta as Partial<SessionMeta> | undefined)?.isArchived)
         );
       };
-      const reacquireLiveDoc = async (): Promise<{
-        doc: SessionDocument;
-        backend: Awaited<ReturnType<typeof createSessionBackend>>;
-      } | null> => {
-        const probe = currentDoc ?? sessionDoc;
-        if (!workspaceDocument.getOrCreateSessionDoc) {
-          const backend = currentBackend ?? (await createSessionBackend(probe));
-          currentDoc = probe;
-          currentBackend = backend;
-          return { doc: probe, backend };
-        }
-        if (await isClosedSessionMeta(probe)) {
-          currentDoc = null;
-          currentBackend = null;
-          return null;
-        }
-        const liveDoc = await workspaceDocument.getOrCreateSessionDoc(probe.sessionId);
-        const backend = await createSessionBackend(liveDoc);
-        currentDoc = liveDoc;
-        currentBackend = backend;
-        return { doc: liveDoc, backend };
-      };
+      // GC can run between stages. Replace the document and its history backend as a pair.
+      type LiveSession = { doc: SessionDocument; backend: SessionBackend };
+      const open = async (doc: SessionDocument): Promise<LiveSession> => ({
+        doc,
+        backend: await createSessionBackend(doc),
+      });
+      let current = isDocLive(sessionDoc) ? yield* fromPromise(() => open(sessionDoc)) : null;
+      const withLiveSession = <A>(run: (session: LiveSession) => Promise<A>) =>
+        fromPromise(async () => {
+          if (current && isDocLive(current.doc)) return run(current);
+          const doc = current?.doc ?? sessionDoc;
+          if (!workspaceDocument.getOrCreateSessionDoc) {
+            current ??= await open(doc);
+          } else if (await isClosedSessionMeta(doc)) {
+            current = null;
+            return;
+          } else {
+            current = await open(await workspaceDocument.getOrCreateSessionDoc(doc.sessionId));
+          }
+          return run(current);
+        });
+
+      const { quietWhen } = options;
+      const quiet =
+        quietWhen &&
+        (yield* withLiveSession(async ({ backend }) =>
+          quietWhen.matches(await backend.readTurn(quietWhen.turnId))
+        ).pipe(
+          Effect.catch((error) => {
+            reportIfWasmFault(error);
+            return Effect.succeed(false);
+          })
+        ));
+      const delivery = quiet ? { alertUser: false, notify: quietWhen.onQuiet } : options;
       yield* publishTurnCompletion({
-        persist: fromPromise(() =>
-          currentDoc && currentBackend && isDocLive(currentDoc)
-            ? currentBackend.flushLocalWrites()
-            : reacquireLiveDoc().then((live) => live?.backend.flushLocalWrites())
-        ),
+        persist: withLiveSession(({ backend }) => backend.flushLocalWrites()),
         // This ends only a read waiter. Repo/backend owners retain raw synchronization;
         // no publication is chained onto its Promise after the Effect deadline.
-        confirm: fromPromise(async () => {
+        confirm: Effect.gen(function* () {
           if (remoteGeneration === undefined) return true;
           if (workspaceDocument.getRemoteStreamsGeneration() !== remoteGeneration) return false;
-          const backend =
-            currentDoc && currentBackend && isDocLive(currentDoc)
-              ? currentBackend
-              : (await reacquireLiveDoc())?.backend;
-          if (!backend) return true;
-          const synced = await backend.waitUntilSynced({ timeoutMs: 4_000 });
-          return synced && workspaceDocument.getRemoteStreamsGeneration() === remoteGeneration;
-        }),
-        publishUnread: fromPromise(() =>
-          currentDoc && isDocLive(currentDoc)
-            ? currentDoc.setLastMessageAt(options.completedAt)
-            : reacquireLiveDoc().then((live) =>
-                live ? live.doc.setLastMessageAt(options.completedAt) : undefined
-              )
-        ),
-        notify: fromPromise(() => {
-          if (!currentDoc) return Promise.resolve();
-          if (isDocLive(currentDoc)) return options.notify();
-          return isClosedSessionMeta(currentDoc).then((closed) =>
-            closed ? undefined : options.notify()
+          const synced = yield* withLiveSession(({ backend }) =>
+            backend.waitUntilSynced({ timeoutMs: 4_000 })
           );
+          if (!current) return true;
+          return (
+            synced === true && workspaceDocument.getRemoteStreamsGeneration() === remoteGeneration
+          );
+        }),
+        publishUnread: withLiveSession(({ doc }) =>
+          doc.setLastMessageAt(options.completedAt, {
+            alertUser: delivery.alertUser,
+            settleIfLatest: options.shouldSettleOnCompletion?.() === true,
+          })
+        ),
+        notify: fromPromise(async () => {
+          const doc = current?.doc;
+          if (doc && (isDocLive(doc) || !(await isClosedSessionMeta(doc)))) await delivery.notify();
         }),
       });
     }),

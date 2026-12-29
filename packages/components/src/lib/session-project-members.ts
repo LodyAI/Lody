@@ -1,8 +1,9 @@
 import {
   resolveSessionPullRequestViews,
   type SessionPullRequestLifecycleFields,
-  type PrStatus,
+  type PrDisplayStatus,
   type ProjectMemberId,
+  type RemoteRepoRef,
   type SessionMeta,
   type SessionProjectMember,
   type SessionPullRequestCiState,
@@ -28,12 +29,18 @@ export type SessionProjectMemberRow = {
    * directories used in place: no branch, no backup, no PR.
    */
   access?: 'worktree' | 'additional' | 'link';
-  /** GitHub repository, when known; local members learn it from their remote. */
+  /** Remote repository (GitHub or GitLab), when known; local members learn it from their remote. */
   repoFullName?: string;
+  remoteRepo?: RemoteRepoRef;
   branch?: string;
   /** Observed line changes for this Member, when the daemon has them. */
   diff?: LineChange;
-  pr?: { url: string; number: number; status: PrStatus; ciState?: SessionPullRequestCiState };
+  pr?: {
+    url: string;
+    number: number;
+    status: PrDisplayStatus;
+    ciState?: SessionPullRequestCiState;
+  };
 };
 
 /**
@@ -42,7 +49,8 @@ export type SessionProjectMemberRow = {
  * which the daemon publishes beside the other runtime fields.
  */
 function getSessionProjectMemberRepository(member: SessionProjectMember): string | undefined {
-  return member.src.kind === 'github' ? member.src.repoFullName : member.repoFullName;
+  if (member.src.kind === 'github') return member.src.repoFullName;
+  return member.remoteRepo?.repoPath ?? member.repoFullName;
 }
 
 /**
@@ -62,15 +70,25 @@ export function buildSessionProjectMemberRows(
 ): SessionProjectMemberRow[] {
   const run = meta.projectRun;
   if (!run) return [];
+  const normalizeBase = (raw: string): string => raw.trim().replace(/\/+$/, '').toLowerCase();
+  const currentByRemote = new Map<string, NonNullable<SessionProjectMemberRow['pr']>>();
   const currentByRepo = new Map<string, NonNullable<SessionProjectMemberRow['pr']>>();
   for (const view of resolveSessionPullRequestViews(meta)) {
     if (!view.current || !view.repoFullName || view.number === null) continue;
-    currentByRepo.set(view.repoFullName.toLowerCase(), {
+    const entry = {
       url: view.url,
-      status: view.status,
+      status: view.displayStatus,
       number: view.number,
       ...(view.ci ? { ciState: view.ci } : {}),
-    });
+    };
+    if (view.baseUrl) {
+      currentByRemote.set(
+        `${normalizeBase(view.baseUrl)}|${view.repoFullName.toLowerCase()}`,
+        entry
+      );
+    } else {
+      currentByRepo.set(view.repoFullName.toLowerCase(), entry);
+    }
   }
 
   const entries = Object.entries(run.members).sort(([, left], [, right]) => left.o - right.o);
@@ -89,7 +107,20 @@ export function buildSessionProjectMemberRows(
     visited.add(id);
     const memberId = id as ProjectMemberId;
     const repoFullName = getSessionProjectMemberRepository(member);
-    const pr = repoFullName ? currentByRepo.get(repoFullName.toLowerCase()) : undefined;
+    const remoteRepo: RemoteRepoRef | undefined =
+      member.remoteRepo ??
+      (member.src.kind === 'github'
+        ? { provider: 'github', baseUrl: 'https://github.com', repoPath: member.src.repoFullName }
+        : member.repoFullName
+          ? { provider: 'github', baseUrl: 'https://github.com', repoPath: member.repoFullName }
+          : undefined);
+    const pr = remoteRepo
+      ? (currentByRemote.get(
+          `${normalizeBase(remoteRepo.baseUrl)}|${remoteRepo.repoPath.toLowerCase()}`
+        ) ?? currentByRepo.get(remoteRepo.repoPath.toLowerCase()))
+      : repoFullName
+        ? currentByRepo.get(repoFullName.toLowerCase())
+        : undefined;
     const localRootPath =
       (member.access === 'additional' || member.access === 'link') &&
       member.src.kind === 'local' &&
@@ -105,6 +136,7 @@ export function buildSessionProjectMemberRows(
       depth,
       ...(member.access ? { access: member.access } : {}),
       ...(repoFullName ? { repoFullName } : {}),
+      ...(remoteRepo ? { remoteRepo } : {}),
       ...(member.branch ? { branch: member.branch } : {}),
       ...(member.diff ? { diff: member.diff } : {}),
       ...(pr ? { pr } : {}),

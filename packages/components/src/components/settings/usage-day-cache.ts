@@ -13,6 +13,7 @@ const usageDaySchema: z.ZodType<SettingsUsageDayData> = z.object({
   totals: z.object({
     tokens: z.number(),
     costUSD: z.number(),
+    unpricedModels: z.array(z.string()).optional(),
     inputTokens: z.number(),
     outputTokens: z.number(),
     cacheReadInputTokens: z.number(),

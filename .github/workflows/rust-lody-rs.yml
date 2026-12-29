@@ -1,0 +1,141 @@
+name: Rust CI (lody-rs)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'apps/cli-rs/**'
+      - 'apps/cli/src/mcp/skills/**'
+      - '.github/workflows/rust-lody-rs.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'apps/cli-rs/**'
+      - 'apps/cli/src/mcp/skills/**'
+      - '.github/workflows/rust-lody-rs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  GIT_TERMINAL_PROMPT: '0'
+
+jobs:
+  rust-ci:
+    name: lody-rs check
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check loro-dev App credential availability
+        id: loro-app-creds
+        env:
+          APP_ID: ${{ vars.PRIVATE_SOURCE_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint read-only token for loro-dev git dependencies
+        id: loro-app-token
+        if: steps.loro-app-creds.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.PRIVATE_SOURCE_APP_ID }}
+          private-key: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
+          owner: loro-dev
+          permission-contents: read
+
+      - name: Configure git credentials for loro-dev repositories
+        env:
+          LORO_GIT_TOKEN: ${{ steps.loro-app-token.outputs.token || secrets.LORO_REPO_TOKEN }}
+        run: |
+          if [ -n "$LORO_GIT_TOKEN" ]; then
+            git config --global "url.https://x-access-token:${LORO_GIT_TOKEN}@github.com/loro-dev/.insteadOf" "https://github.com/loro-dev/"
+          fi
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      # No Actions cache: this repository is public, so a fork PR can restore
+      # anything main saves, and this workspace compiles private loro-dev crates.
+      # Only crates.io's registry may be cached (see workflow-security.md).
+
+      # Pre-existing formatting drift exists in lody-ports, lody-wire, lody-kernel
+      # (including crates/kernel/src/loro_runner_fsm.rs), lody-entry, lody-sqlite,
+      # lody-sandbox, lody-worktree, and lody-engine; keep checking all clean crates
+      # until a dedicated formatting cleanup PR reconciles the remaining crates.
+      - name: Check formatting
+        run: |
+          cargo fmt --manifest-path apps/cli-rs/Cargo.toml --check \
+            -p lody \
+            -p lody-app-server \
+            -p lody-arch-check \
+            -p lody-env \
+            -p lody-telemetry \
+            -p lody-app \
+            -p lody-runtime \
+            -p lody-agent \
+            -p lody-backend \
+            -p lody-core \
+            -p lody-client \
+            -p lody-app-protocol \
+            -p lody-mobile-uniffi \
+            -p lody-sim \
+            -p lody-scripted-acp \
+            -p lody-conformance
+
+      # lody-mobile-uniffi always enables `sqlite-store` and depends on
+      # `loro-repo-engine` (since #4202), so `rusqlite` is expected there;
+      # keep forbidding `rusqlite` in default `lody-client` and forbidding
+      # `native-tls` / `openssl-sys` in both crates.
+      - name: Verify zero forbidden dependencies in lody-client, lody-mobile-uniffi, and local embedded-js
+        run: |
+          set -euo pipefail
+          check_forbidden() {
+            local crate="$1"
+            local pattern="$2"
+            shift 2
+            echo "Checking dependency tree for ${crate} $*..."
+            local tree_out
+            tree_out="$(cargo tree --manifest-path apps/cli-rs/Cargo.toml --locked -p "${crate}" "$@")"
+            if grep -E "(^|[[:space:]])(${pattern})([[:space:]]|\$)" <<<"$tree_out"; then
+              echo "::error::Forbidden transitive dependency found in ${crate}"
+              exit 1
+            fi
+          }
+          check_forbidden lody-client 'rusqlite|native-tls|openssl-sys'
+          check_forbidden lody-mobile-uniffi 'native-tls|openssl-sys'
+          check_forbidden lody 'lody-backend' --features embedded-js
+
+      - name: Clippy
+        run: cargo clippy --manifest-path apps/cli-rs/Cargo.toml --locked --workspace --all-targets -- -D warnings
+
+      # Full workspace Rust unit/integration tests run locally before push (see
+      # apps/cli-rs/AGENTS.md); CI keeps only fast static and architecture gates.
+      - name: Architecture DAG gate
+        run: cargo test --manifest-path apps/cli-rs/Cargo.toml --locked -p lody-arch-check
+
+      - name: Clean up git credential rewrite
+        if: always()
+        run: git config --global --name-only --get-regexp '^url\..*github\.com/loro-dev/\.insteadOf$' | xargs -r -n1 git config --global --unset-all || true

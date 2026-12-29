@@ -1,3 +1,5 @@
+import { parseAnyTodayLink } from '@/lib/session-app-url';
+import { openTodayDeepLink } from '@/lib/session-deep-link';
 import * as stylex from '@stylexjs/stylex';
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -10,6 +12,7 @@ import {
   TODAY_EMBED_FRAME_ORIGINS,
   todayEmbedFrameSrc,
   type TodayEmbed,
+  type TodayLink,
 } from './today-links';
 
 const styles = stylex.create({
@@ -36,24 +39,36 @@ export const TODAY_LINK_SELECTOR = '[data-today-link]';
 
 /** The address a pointer event landed on, for a static row that opens it instead of editing. */
 export function todayLinkTarget(target: EventTarget | null): string | null {
-  const element = target instanceof Element ? target.closest<HTMLElement>(TODAY_LINK_SELECTOR) : null;
+  const element =
+    target instanceof Element ? target.closest<HTMLElement>(TODAY_LINK_SELECTOR) : null;
   return element?.dataset.todayLink ?? null;
 }
 
 export function openTodayLink(href: string) {
-  void openExternalUrl(href);
+  // A Today node's own https address opens in the app, not the browser.
+  const today = parseAnyTodayLink(href);
+  if (today) openTodayDeepLink(today);
+  else void openExternalUrl(href);
 }
 
 /**
  * Plain text of a static row with its links drawn. Each link is one `<a>` around the
  * same characters, so caret geometry counts it like text.
  */
-export function TodayLinkedText(props: { text: string; offset: number; full: string }) {
+export function TodayLinkedText(props: {
+  text: string;
+  offset: number;
+  full: string;
+  /** Precomputed `findTodayLinks(full)` shared across segments of one row. */
+  links?: readonly TodayLink[];
+}) {
   const { text, offset, full } = props;
+  const links = props.links ?? findTodayLinks(full);
+  if (links.length === 0) return text;
   const parts: ReactNode[] = [];
   let cursor = 0;
   // Links are found in the whole node text, so a mention always ends one.
-  for (const link of findTodayLinks(full)) {
+  for (const link of links) {
     const start = link.start - offset;
     const end = link.end - offset;
     if (end <= 0 || start >= text.length) continue;

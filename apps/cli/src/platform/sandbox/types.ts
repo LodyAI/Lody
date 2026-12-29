@@ -68,6 +68,7 @@ export interface ContainerSpawnSpec {
   readonly command: string;
   readonly args: readonly string[];
   readonly options: SpawnOptions;
+  readonly singleProcessOnly?: boolean;
   readonly onSpawned?: (child: ChildProcess) => void;
 }
 

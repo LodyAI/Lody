@@ -13,7 +13,7 @@ import { control, corner, text } from '@lody/ui/tokens/scales.stylex';
 import type * as React from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import {
   themeFontSize,
   themeLineHeight,

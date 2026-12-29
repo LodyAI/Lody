@@ -3,7 +3,7 @@ import { atomFamily } from 'jotai/utils';
 
 type JotaiStore = ReturnType<typeof createStore>;
 
-export type SessionPrMergePhase = 'merging' | 'merged' | 'failed';
+export type SessionPrMergePhase = 'merging' | 'merged' | 'queued' | 'failed';
 
 export interface SessionPrMergeStatus {
   phase: SessionPrMergePhase;
@@ -13,6 +13,7 @@ export interface SessionPrMergeStatus {
 }
 
 export const OPTIMISTIC_PR_MERGED_TTL_MS = 15_000;
+export const OPTIMISTIC_PR_QUEUED_TTL_MS = 25_000;
 
 export const sessionPrMergeStatusesAtom = atom<Record<string, SessionPrMergeStatus>>({});
 
@@ -76,14 +77,16 @@ export function setSessionPrMerging(
   }));
 }
 
-export function setSessionPrMergedOptimistic(
+function setOptimisticMergePhase(
   store: JotaiStore,
   sessionId: string,
+  phase: 'merged' | 'queued',
+  ttlMs: number,
   meta?: { prNumber?: number; repoFullName?: string }
 ) {
   clearOptimisticMergedTimer(store, sessionId);
   const nextEntry: SessionPrMergeStatus = {
-    phase: 'merged',
+    phase,
     prNumber: meta?.prNumber,
     repoFullName: meta?.repoFullName,
   };
@@ -95,12 +98,28 @@ export function setSessionPrMergedOptimistic(
     optimisticMergedTimers.get(store)?.delete(sessionId);
     store.set(sessionPrMergeStatusesAtom, (prev) => {
       const current = prev[sessionId];
-      if (!current || current.phase !== 'merged') return prev;
+      if (!current || current.phase !== phase) return prev;
       const { [sessionId]: _removed, ...rest } = prev;
       return rest;
     });
-  }, OPTIMISTIC_PR_MERGED_TTL_MS);
+  }, ttlMs);
   getStoreTimers(store).set(sessionId, timer);
+}
+
+export function setSessionPrMergedOptimistic(
+  store: JotaiStore,
+  sessionId: string,
+  meta?: { prNumber?: number; repoFullName?: string }
+) {
+  setOptimisticMergePhase(store, sessionId, 'merged', OPTIMISTIC_PR_MERGED_TTL_MS, meta);
+}
+
+export function setSessionPrQueuedOptimistic(
+  store: JotaiStore,
+  sessionId: string,
+  meta?: { prNumber?: number; repoFullName?: string }
+) {
+  setOptimisticMergePhase(store, sessionId, 'queued', OPTIMISTIC_PR_QUEUED_TTL_MS, meta);
 }
 
 export function setSessionPrMergeFailed(

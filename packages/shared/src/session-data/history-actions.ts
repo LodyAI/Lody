@@ -1,6 +1,7 @@
 import { Immer, enablePatches, type Patch } from 'immer';
 import type { AgentHistoryMutationPath } from '../acp/history-apply';
 import { markAssistantTurnFinished } from './assistant-finalize';
+import { mergeThreadRootsScalar } from '../bot-threads';
 import { planOperationProgress, planOperationCompletion } from './operation-progress';
 import type { StoredLodyOperation } from '../session-orchestration';
 import type { OperationProgressStatus } from '../session-orchestration';
@@ -8,6 +9,9 @@ import type { RequestPermissionRequest } from '@agentclientprotocol/sdk';
 import {
   mergeToolCallWithPermission,
   buildToolCallFromPermissionRequest,
+  canAttachPermissionToEntry,
+  findFallbackPermissionTargetIndex,
+  type PermissionRequestTarget,
 } from './permission-request';
 import type { MessageContent } from '../ai';
 import type { SessionEntry, SessionTurnStatus } from './domain';
@@ -43,7 +47,12 @@ export type HistoryAction =
       fallback: SessionEntry;
     }
   | { kind: 'clear-goal'; threadId: string; updatedAt: number }
-  | { kind: 'permission-request'; requestId: string; request: RequestPermissionRequest }
+  | {
+      kind: 'permission-request';
+      requestId: string;
+      request: RequestPermissionRequest;
+      target?: PermissionRequestTarget;
+    }
   | { kind: 'assistant-items'; turnId: string; mode: 'append' | 'replace'; items: MessageContent[] }
   | {
       kind: 'user-status';
@@ -85,6 +94,31 @@ export type HistoryAction =
       fileId: string;
       relayFileId: string;
       encryption?: import('../encrypted-attachment').EncryptedAttachment;
+    }
+  | {
+      kind: 'bot-output';
+      turnId?: string;
+      output:
+        | {
+            kind: 'message';
+            id: string;
+            body: string;
+            images?: import('../ai').SessionImagePayload[];
+            files?: import('../ai').SessionFilePayload[];
+            replyTo?: import('../bot-threads').BotReplyRef;
+            linkedSessionIds?: import('../ids').SessionId[];
+            card?: import('../bot-actions').BotProactiveCardSpec;
+            createdAt: number;
+          }
+        | { kind: 'status'; status: string; updatedAt: number }
+        | { kind: 'reaction'; emoji: string; targetTurnId?: string; createdAt: number };
+    }
+  | {
+      kind: 'bot-action-resolved';
+      turnId: string;
+      bubbleId: string;
+      actionId: string;
+      resolution: import('../bot-actions').BotActionResolution;
     };
 
 /** Which actions can be committed by reading exactly one body. */
@@ -94,7 +128,9 @@ export function historyActionTarget(action: HistoryAction): string | undefined {
     action.kind === 'user-status' ||
     action.kind === 'finish-assistant' ||
     action.kind === 'assistant-file-diff' ||
-    action.kind === 'assistant-token-usage'
+    action.kind === 'assistant-token-usage' ||
+    action.kind === 'bot-output' ||
+    action.kind === 'bot-action-resolved'
     ? action.turnId
     : undefined;
 }
@@ -256,27 +292,26 @@ export function applyHistoryAction(
     case 'permission-request': {
       let ownerFound = false;
       let matched = false;
-      for (const entry of history)
+      for (const entry of history) {
+        if (!canAttachPermissionToEntry(entry, action.target)) continue;
         entry.items = entry.items?.map((item) => {
           if (item.type !== 'tool_call' || item.toolCallId !== action.request.toolCall.toolCallId)
             return item;
           ownerFound = true;
-          if (entry.finished === true || typeof entry.endedAt === 'number') return item;
           matched = true;
           return mergeToolCallWithPermission(item, action.requestId, action.request);
         });
-      const last = history.at(-1);
-      if (
-        !ownerFound &&
-        last?.role === 'assistant' &&
-        last.finished !== true &&
-        typeof last.endedAt !== 'number'
-      ) {
-        last.items = [
-          ...(last.items ?? []),
-          buildToolCallFromPermissionRequest(action.requestId, action.request),
-        ];
-        matched = true;
+      }
+      if (!ownerFound) {
+        const targetIndex = findFallbackPermissionTargetIndex(history, action.target);
+        const target = targetIndex >= 0 ? history[targetIndex] : undefined;
+        if (target) {
+          target.items = [
+            ...(target.items ?? []),
+            buildToolCallFromPermissionRequest(action.requestId, action.request),
+          ];
+          matched = true;
+        }
       }
       return { turns: history, matched };
     }
@@ -363,6 +398,139 @@ export function applyHistoryAction(
             matched = true;
           }
         }
+      return { turns: history, matched };
+    }
+    case 'bot-output': {
+      let entry: SessionEntry | undefined;
+      if (action.turnId) {
+        entry = history.find(
+          (t) =>
+            t.id === action.turnId &&
+            t.role === 'assistant' &&
+            t.finished !== true &&
+            typeof t.endedAt !== 'number'
+        );
+      } else {
+        for (let i = history.length - 1; i >= 0; i -= 1) {
+          const candidate = history[i];
+          if (
+            candidate &&
+            candidate.role === 'assistant' &&
+            candidate.finished !== true &&
+            typeof candidate.endedAt !== 'number'
+          ) {
+            entry = candidate;
+            break;
+          }
+        }
+      }
+      if (!entry) return { turns: history, matched: false };
+      if (action.output.kind === 'message') {
+        entry.items = [
+          ...(entry.items ?? []),
+          {
+            type: 'bot_message',
+            id: action.output.id,
+            body: action.output.body,
+            ...(action.output.images?.length ? { images: action.output.images } : {}),
+            ...(action.output.files?.length ? { files: action.output.files } : {}),
+            ...(action.output.replyTo ? { replyTo: action.output.replyTo } : {}),
+            ...(action.output.linkedSessionIds?.length
+              ? { linkedSessionIds: action.output.linkedSessionIds }
+              : {}),
+            ...(action.output.card ? { card: action.output.card } : {}),
+            createdAt: action.output.createdAt,
+          },
+        ];
+        if (action.output.replyTo?.threadRootId) {
+          const nextRoots = mergeThreadRootsScalar(entry.threadRoots, [
+            action.output.replyTo.threadRootId,
+          ]);
+          if (nextRoots) entry.threadRoots = nextRoots;
+        }
+      } else if (action.output.kind === 'reaction') {
+        const emoji = action.output.emoji.trim();
+        const targetTurnId = action.output.targetTurnId?.trim() || undefined;
+        const withoutSameTarget = (entry.items ?? []).filter(
+          (item) =>
+            item.type !== 'bot_reaction' ||
+            (item.targetTurnId?.trim() || undefined) !== targetTurnId
+        );
+        entry.items = emoji
+          ? [
+              ...withoutSameTarget,
+              {
+                type: 'bot_reaction',
+                emoji,
+                ...(targetTurnId ? { targetTurnId } : {}),
+                createdAt: action.output.createdAt,
+              },
+            ]
+          : withoutSameTarget;
+      } else {
+        const withoutStatus = (entry.items ?? []).filter((item) => item.type !== 'bot_status');
+        const trimmed = action.output.status.trim();
+        entry.items = trimmed
+          ? [
+              ...withoutStatus,
+              {
+                type: 'bot_status',
+                status: trimmed,
+                updatedAt: action.output.updatedAt,
+              },
+            ]
+          : withoutStatus;
+      }
+      return { turns: history, matched: true };
+    }
+    case 'bot-action-resolved': {
+      const entry = history.find(
+        (t) => t.id === action.turnId && (t.role === 'assistant' || t.role === 'system')
+      );
+      if (!entry) return { turns: history, matched: false };
+      let matched = false;
+      for (const item of entry.items ?? []) {
+        if (item.type === 'bot_message' && item.id === action.bubbleId) {
+          const current = item.actionResolutions?.[action.actionId];
+          if (
+            current &&
+            current.status === action.resolution.status &&
+            current.summary === action.resolution.summary
+          ) {
+            return { turns: history, matched: true };
+          }
+          item.actionResolutions = {
+            ...(item.actionResolutions ?? {}),
+            [action.actionId]: action.resolution,
+          };
+          matched = true;
+          break;
+        }
+        if (
+          item.type === 'system_notice' &&
+          item.name === 'bot_trigger_receipt' &&
+          item.meta &&
+          item.meta.receiptId === action.bubbleId
+        ) {
+          const current = item.meta.actionResolutions?.[action.actionId];
+          if (
+            current &&
+            current.status === action.resolution.status &&
+            current.summary === action.resolution.summary
+          ) {
+            return { turns: history, matched: true };
+          }
+          item.meta = {
+            ...item.meta,
+            actionResolutions: {
+              ...(item.meta.actionResolutions ?? {}),
+              [action.actionId]: action.resolution,
+            },
+          };
+          matched = true;
+          break;
+        }
+      }
       return { turns: history, matched };
     }
   }

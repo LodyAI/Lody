@@ -56,16 +56,43 @@ export function createTodayPageStoreCache(options: {
   const { repo } = options;
   const dateListeners = new Map<string, Set<(dates: readonly TodayDate[]) => void>>();
   const registeredDocs = new Set<string>();
+  const datesByUser = new Map<string, Set<TodayDate>>();
+  const sortedDatesByUser = new Map<string, TodayDate[]>();
   let pendingAcquires = 0;
   let docObservation: { unsubscribe(): void } | null = null;
 
-  const datesForUser = (userId: string): TodayDate[] => {
-    const dates: TodayDate[] = [];
-    for (const docId of registeredDocs) {
-      const page = parseTodayDocId(docId);
-      if (page && page.userId === userId) dates.push(page.date);
+  const indexRegisteredDoc = (docId: string): { userId: string; date: TodayDate } | null => {
+    const page = parseTodayDocId(docId);
+    if (!page) return null;
+    let set = datesByUser.get(page.userId);
+    if (!set) {
+      set = new Set();
+      datesByUser.set(page.userId, set);
     }
-    return dates.sort().reverse();
+    set.add(page.date);
+    sortedDatesByUser.delete(page.userId);
+    return page;
+  };
+
+  const unindexRegisteredDoc = (docId: string): { userId: string; date: TodayDate } | null => {
+    const page = parseTodayDocId(docId);
+    if (!page) return null;
+    const set = datesByUser.get(page.userId);
+    if (set) {
+      set.delete(page.date);
+      if (set.size === 0) datesByUser.delete(page.userId);
+    }
+    sortedDatesByUser.delete(page.userId);
+    return page;
+  };
+
+  const datesForUser = (userId: string): TodayDate[] => {
+    const cached = sortedDatesByUser.get(userId);
+    if (cached) return cached;
+    const set = datesByUser.get(userId);
+    const dates = set ? [...set].sort().reverse() : [];
+    sortedDatesByUser.set(userId, dates);
+    return dates;
   };
 
   const emitUser = (userId: string) => {
@@ -79,15 +106,17 @@ export function createTodayPageStoreCache(options: {
     releaseDelayMs: options.releaseDelayMs,
     unload: (docId) => repo.unloadDoc(docId),
     create: async (docId) => {
+      const alreadyRegistered = registeredDocs.has(docId);
       const [handle, registeredFromRepo] = await Promise.all([
         repo.openDoc(docId),
         // A hint only: an unreadable index must not keep the page from opening.
-        // Unregistered pages still register on content, and the cache-level
-        // observer marks pages a peer registered.
-        repo.isRegistered(docId).catch((error: unknown) => {
-          options.onBackgroundError?.(docId, 'registered-check', error);
-          return false;
-        }),
+        // Skip the redundant async lookup when `ensureObserving` already saw it.
+        alreadyRegistered
+          ? Promise.resolve(true)
+          : repo.isRegistered(docId).catch((error: unknown) => {
+              options.onBackgroundError?.(docId, 'registered-check', error);
+              return false;
+            }),
       ]);
       return createTodayPageStore({
         docId,
@@ -116,22 +145,23 @@ export function createTodayPageStoreCache(options: {
     if (docObservation) return;
     const observation = repo.observeDocs(
       (event) => {
-        const page = parseTodayDocId(event.docId);
-        if (!page) return;
         if (event.exists) {
           const added = !registeredDocs.has(event.docId);
+          const page = indexRegisteredDoc(event.docId);
+          if (!page) return;
           registeredDocs.add(event.docId);
           stores.peek(event.docId)?.markRegistered();
           if (added) emitUser(page.userId);
         } else if (registeredDocs.delete(event.docId)) {
-          emitUser(page.userId);
+          const page = unindexRegisteredDoc(event.docId);
+          if (page) emitUser(page.userId);
         }
       },
       { prefix: TODAY_DOC_PREFIX }
     );
     docObservation = observation;
     for (const docId of observation.docIds) {
-      if (!parseTodayDocId(docId)) continue;
+      if (!indexRegisteredDoc(docId)) continue;
       registeredDocs.add(docId);
       stores.peek(docId)?.markRegistered();
     }
@@ -143,6 +173,8 @@ export function createTodayPageStoreCache(options: {
     docObservation.unsubscribe();
     docObservation = null;
     registeredDocs.clear();
+    datesByUser.clear();
+    sortedDatesByUser.clear();
   };
 
   return {
@@ -204,6 +236,8 @@ export function createTodayPageStoreCache(options: {
       docObservation?.unsubscribe();
       docObservation = null;
       registeredDocs.clear();
+      datesByUser.clear();
+      sortedDatesByUser.clear();
       dateListeners.clear();
       idle.length = 0;
       held.clear();

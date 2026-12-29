@@ -64,6 +64,49 @@ test('selectIosSimulatorTarget selects newest compatible standard iPhone and iOS
   assert.equal(target.deviceTypeId, 'com.apple.CoreSimulator.SimDeviceType.iPhone-17');
 });
 
+test('selectIosSimulatorTarget prefers a standard iPhone runtime over a newer Duo-only runtime', () => {
+  const target = selectIosSimulatorTarget({
+    runtimes: [
+      {
+        identifier: 'com.apple.CoreSimulator.SimRuntime.iOS-27-2',
+        name: 'iOS 27.2',
+        version: '27.2',
+        isAvailable: true,
+        supportedDeviceTypes: [
+          { name: 'iPhone Duo', identifier: 'com.apple.CoreSimulator.SimDeviceType.iPhone-Duo' },
+        ],
+      },
+      {
+        identifier: 'com.apple.CoreSimulator.SimRuntime.iOS-27-1',
+        name: 'iOS 27.1',
+        version: '27.1',
+        isAvailable: true,
+        supportedDeviceTypes: [
+          { name: 'iPhone 17', identifier: 'com.apple.CoreSimulator.SimDeviceType.iPhone-17' },
+        ],
+      },
+    ],
+  });
+  assert.equal(target.runtimeId, 'com.apple.CoreSimulator.SimRuntime.iOS-27-1');
+  assert.equal(target.deviceTypeId, 'com.apple.CoreSimulator.SimDeviceType.iPhone-17');
+
+  const duoOnly = selectIosSimulatorTarget({
+    runtimes: [
+      {
+        identifier: 'com.apple.CoreSimulator.SimRuntime.iOS-27-2',
+        name: 'iOS 27.2',
+        version: '27.2',
+        isAvailable: true,
+        supportedDeviceTypes: [
+          { name: 'iPhone Duo', identifier: 'com.apple.CoreSimulator.SimDeviceType.iPhone-Duo' },
+        ],
+      },
+    ],
+  });
+  assert.equal(duoOnly.runtimeId, 'com.apple.CoreSimulator.SimRuntime.iOS-27-2');
+  assert.equal(duoOnly.deviceTypeId, 'com.apple.CoreSimulator.SimDeviceType.iPhone-Duo');
+});
+
 test('evaluateAuthRequest validates native capacitor-origin and rejects leaked crossDomain cookie header', () => {
   assert.equal(evaluateAuthRequest({ 'capacitor-origin': 'lody://' }).ok, true);
   assert.equal(evaluateAuthRequest({}).ok, false);
@@ -110,6 +153,8 @@ test('startSmokeStubServer resolves on clean native startup and /login convergen
     const result = await resultPromise;
     assert.equal(result.ok, true);
     assert.equal(result.diagnostics.authRequests.length, 1);
+    assert.equal(typeof result.diagnostics.authRequests[0].elapsedMs, 'number');
+    assert.equal(typeof result.diagnostics.snapshots[0].elapsedMs, 'number');
   } finally {
     await stub.close();
   }

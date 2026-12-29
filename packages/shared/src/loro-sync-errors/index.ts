@@ -92,7 +92,12 @@ export const createLoroSyncErrorTools = (runtime: RepoErrorRuntime) => {
               failure.streamsContext.stage === 'bootstrap' &&
               failure.streamsContext.originalCode === 'gone'
                 ? 'Encrypted snapshot is unavailable or invalid and history was trimmed. Requesting another device to upload a fresh snapshot; sync will retry automatically.'
-                : `Streams ${failure.phase} failed: ${failure.streamsCode ?? failure.code} (${JSON.stringify(failure)})`
+                : `Streams ${failure.phase} failed: ${
+                    failure.streamsContext?.originalCode === 'rate_limited' ||
+                    failure.streamsContext?.status === 429
+                      ? 'rate_limited'
+                      : (failure.streamsCode ?? failure.code)
+                  } (${JSON.stringify(failure)})`
             )
             .join('; ')
         : undefined;

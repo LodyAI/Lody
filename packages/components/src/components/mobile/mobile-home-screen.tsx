@@ -1,3 +1,5 @@
+import type { TFunction } from 'i18next';
+import { useTranslation } from 'react-i18next';
 import { SchedulesWorkspace } from '../schedules/schedules-workspace';
 import { Button } from '@lody/ui/button';
 import {
@@ -47,8 +49,9 @@ import type { IconType } from 'react-icons';
 import { isIOSRuntimeEnvironment } from '@/lib/native-platform';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { getDownloadPageUrl } from '@/lib/lody-urls';
+import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { withClassName } from '@/lib/stylex';
 import { useMobileBackRevealClass } from './mobile-drill-page-layout';
 import { usePullToRefresh } from '@/hooks/use-pull-to-refresh';
@@ -59,6 +62,7 @@ import {
   groupChats,
   type MobileChatGroupBy,
   type MobileChatListSelectionLabels,
+  type MobileChatSectionProjectTarget,
 } from './mobile-chat-list';
 import type { MobileStatusCommands } from './use-mobile-status-list';
 import {
@@ -120,17 +124,11 @@ const DARK_WHITE_14 = {
 
 const styles = stylex.create({
   foldScroll: { minHeight: 0, overflowY: 'auto' },
-  archivedIcon: {
-    color: {
-      default: 'hsl(var(--primary))',
-      ':is(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
-        'color-mix(in oklab, hsl(var(--foreground)) 90%, transparent)',
-    },
-  },
   helpTitle: {
     fontSize: 'var(--text-base)',
     lineHeight: 'var(--text-base--line-height)',
     fontWeight: 'var(--font-weight-semibold)',
+    textWrap: 'balance',
     color: 'hsl(var(--foreground))',
   },
   helpDescription: {
@@ -138,12 +136,13 @@ const styles = stylex.create({
     maxWidth: '24rem',
     fontSize: 'var(--text-sm)',
     lineHeight: 'var(--leading-relaxed)',
+    textWrap: 'pretty',
     color: 'hsl(var(--muted-foreground))',
   },
   /* The Material-icon wrapper: a sized box the icon fills. */
   reactIconGlyph: { width: '100%', height: '100%' },
   workspacePill: { width: themeSpace[9], height: themeSpace[9], justifyContent: 'center', gap: 0 },
-  statusBounds: { minWidth: 0, maxWidth: 'min(100%, 12rem)' },
+  statusBounds: { minWidth: 0, maxWidth: '100%' },
   reactIcon: {
     display: 'inline-flex',
     flexShrink: 0,
@@ -248,7 +247,7 @@ const styles = stylex.create({
     display: 'block',
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.semibold,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
   },
   sheetOptionHint: {
     marginTop: themeSpace[0.5],
@@ -445,6 +444,11 @@ const styles = stylex.create({
     borderRadius: themeRadius.full,
     backgroundColor: themeColors.primary,
   },
+  chatTrailingControls: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+  },
 
   /* ── Section headings ──────────────────────────────────────────────── */
   allItemsHeading: {
@@ -453,8 +457,6 @@ const styles = stylex.create({
     paddingTop: themeSpace[3],
     fontSize: '0.72rem',
     fontWeight: themeFontWeight.semibold,
-    textTransform: 'uppercase',
-    letterSpacing: '0.025em',
     color: themeColors.mutedForeground,
   },
   machineGroupHeading: {
@@ -472,7 +474,6 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '0.78rem',
     fontWeight: themeFontWeight.semibold,
-    letterSpacing: '-0.025em',
     color: themeColors.foreground,
   },
   machinePrivateButton: {
@@ -568,7 +569,7 @@ const styles = stylex.create({
   listRowTitle: {
     fontSize: '1.02rem',
     fontWeight: themeFontWeight.semibold,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
   },
   listRowTitleWrap: {
     minWidth: 0,
@@ -583,7 +584,7 @@ const styles = stylex.create({
   listRowSuffix: {
     fontSize: '0.78rem',
     fontWeight: themeFontWeight.normal,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
     color: themeColors.mutedForeground,
   },
   listRowSuffixWrap: {
@@ -609,8 +610,6 @@ const styles = stylex.create({
     paddingBottom: themeSpace[1],
     fontSize: '0.72rem',
     fontWeight: themeFontWeight.semibold,
-    textTransform: 'uppercase',
-    letterSpacing: '0.025em',
     color: themeColors.mutedForeground,
   },
   recentsScroller: {
@@ -647,7 +646,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: '0.7rem',
-    lineHeight: 1.25,
+    lineHeight: 1.375,
     color: themeColors.mutedForeground,
   },
   recentCardName: {
@@ -656,7 +655,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '0.85rem',
     fontWeight: themeFontWeight.semibold,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
   },
   recentAvatar: {
     height: themeSpace[8],
@@ -672,6 +671,9 @@ const styles = stylex.create({
     marginBottom: themeSpace[2],
     marginTop: themeSpace[1],
     display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2],
   },
   subTabTrack: {
     position: 'relative',
@@ -762,14 +764,22 @@ const styles = stylex.create({
     backgroundColor: { default: themeColors.muted, [DARK_SCOPE]: DARK_WHITE_10 },
     color: themeColors.foreground,
   },
-  searchSlot: {
+  headerCenter: {
     position: 'relative',
     zIndex: 10,
+    display: 'flex',
     height: themeSpace[9],
     minWidth: 0,
     flexGrow: 1,
     flexShrink: 1,
     flexBasis: '0%',
+    alignItems: 'center',
+  },
+  searchSlot: {
+    position: 'relative',
+    width: '100%',
+    height: themeSpace[9],
+    minWidth: 0,
     transitionProperty: 'opacity, transform',
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0, 0, 0.2, 1)',
@@ -926,6 +936,7 @@ const styles = stylex.create({
     fontSize: '0.9rem',
     fontWeight: themeFontWeight.semibold,
     lineHeight: 1.375,
+    textWrap: 'balance',
     color: themeColors.foreground,
   },
   inboxCardDescription: {
@@ -933,6 +944,7 @@ const styles = stylex.create({
     display: 'block',
     fontSize: '0.78rem',
     lineHeight: 1.625,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   inboxCardAction: {
@@ -1035,6 +1047,7 @@ const styles = stylex.create({
     marginBlockEnd: { default: themeSpace[1], ':last-child': 0 },
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.medium,
+    textWrap: 'balance',
     color: themeColors.foreground,
   },
   onboardingBody: {
@@ -1042,6 +1055,7 @@ const styles = stylex.create({
     marginBlockEnd: { default: themeSpace[1], ':last-child': 0 },
     fontSize: '0.8rem',
     lineHeight: 1.625,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   onboardingCard: {
@@ -1072,6 +1086,7 @@ const styles = stylex.create({
     marginTop: themeSpace[2.5],
     fontSize: '0.75rem',
     lineHeight: 1.625,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   onboardingShareButton: {
@@ -1120,8 +1135,6 @@ const styles = stylex.create({
   onboardingStepsHeading: {
     fontSize: '0.72rem',
     fontWeight: themeFontWeight.medium,
-    textTransform: 'uppercase',
-    letterSpacing: '0.025em',
     color: themeColors.mutedForeground,
   },
   onboardingStepList: {
@@ -1147,11 +1160,13 @@ const styles = stylex.create({
     backgroundColor: themeColors.muted,
     fontSize: '0.68rem',
     fontWeight: themeFontWeight.medium,
+    fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
   },
   onboardingStepText: {
     fontSize: '0.78rem',
     lineHeight: 1.625,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   onboardingInlineIcon: {
@@ -1226,6 +1241,7 @@ const styles = stylex.create({
     textAlign: 'center',
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   tabEmptyAction: {
@@ -1503,12 +1519,12 @@ export type MobileHomeScreenLabels = {
   addGitHubRepositoryHint?: string;
   chatTab?: string;
   schedulesTab?: string;
-  /** aria-label for the header plus button on the Schedules tab. */
+  /** aria-label for the bottom compose action on the Schedules tab. */
   newSchedule?: string;
   todayEntry?: string;
   settingsTab?: string;
-  /** aria-label for the archive-toggle chip in the header. Toggles the
-     Chat tab between active and archived conversations. */
+  /** Label for the archive toggle chip inside the Chat filter bar. Toggles
+     the Chat tab between active and archived conversations. */
   archiveToggleLabel?: string;
   /** aria-label for the chip after search that shows/hides the Chat
      filter pill bar (Team Tasks / Group / Filters). */
@@ -1674,10 +1690,18 @@ export type MobileHomeScreenProps = {
   chatStatusPreferable?: boolean;
   /** Pinned rows the Chat list's scope hid, by pin section id (`""` = default). */
   chatScopeHiddenCounts?: Record<string, number>;
+  /** Section header menu actions on the Chat list. */
+  onMarkSectionRead?: (sessionIds: readonly string[]) => void;
+  onArchiveSettled?: (targets: { id: string; settledAt: number }[]) => void;
+  onArchiveProjectChats?: (sessionIds: readonly string[]) => void;
+  onNewChatInProject?: (target: MobileChatSectionProjectTarget) => void;
+  canCreateChat?: boolean;
   /** Archive a chat from the swipe-to-reveal drawer (or from the
      super-swipe). */
   onChatArchive?: (chatId: string) => void;
   onChatAddToToday?: (chatId: string) => void;
+  /** Set or detach (`null`) a chat's parent conversation from its row menu. */
+  onChatSetParentConversation?: (chatId: string, parentId: string | null) => Promise<void>;
   /** Restore (un-archive) a chat from the swipe-to-reveal drawer shown
      on rows of the *archived* Chat list. */
   onChatRestore?: (chatId: string) => void;
@@ -1707,8 +1731,8 @@ export type MobileHomeScreenProps = {
      list via `chats` when this is true and the active list when it's
      false. */
   showArchived?: boolean;
-  /** Fires when the user taps the Archive chip in the header. Only
-     rendered when both this callback and the Chat tab are active. */
+  /** Fires when the user toggles the Archived view in the Chat filter bar.
+     Only surfaced when both this callback and the Chat tab are active. */
   onShowArchivedToggle?: () => void;
 };
 
@@ -2201,6 +2225,7 @@ function RecentItemsRow<TItem extends { id: string }>({
    render of the parent, and the tab callbacks are passed to
    `<MobileWorkspaceTabBar>` via plain props, not closures. */
 function workspaceTabSpecs(
+  t: TFunction,
   labels: MobileHomeScreenLabels,
   showInboxTab = false
 ): ReadonlyArray<MobileBottomTabBarTabSpec<MobileHomeTab>> {
@@ -2216,7 +2241,7 @@ function workspaceTabSpecs(
             material: (
               <BellRing className={stylex.props(styles.icon6).className} strokeWidth={1.75} />
             ),
-            label: labels.inboxTab ?? 'Inbox',
+            label: labels.inboxTab ?? t('chat.contextSwitch.inbox', 'Inbox'),
           },
         ]
       : []),
@@ -2224,13 +2249,13 @@ function workspaceTabSpecs(
       key: 'chat',
       ios: <MessageCircle className={stylex.props(styles.icon6).className} strokeWidth={1.75} />,
       material: <MobileReactIcon icon={MdChat} className={stylex.props(styles.icon6).className} />,
-      label: labels.chatTab ?? 'Chat',
+      label: labels.chatTab ?? t('chat.contextSwitch.chat', 'Chat'),
     },
     {
       key: 'schedules',
       ios: <Clock3 className={stylex.props(styles.icon6).className} />,
       material: <Clock3 className={stylex.props(styles.icon6).className} />,
-      label: labels.schedulesTab ?? 'Schedules',
+      label: labels.schedulesTab ?? t('schedules.title', 'Schedules'),
     },
     {
       key: 'projects',
@@ -2238,27 +2263,21 @@ function workspaceTabSpecs(
       material: (
         <MobileReactIcon icon={MdFolderCopy} className={stylex.props(styles.icon6).className} />
       ),
-      label: labels.projectsTab ?? '项目',
+      label: labels.projectsTab ?? t('chat.contextSwitch.projects', 'Projects'),
     },
   ];
 }
 
-/* Storybook / unconfigured callers see hard-coded Chinese fallbacks
-   here — in production every caller threads through chat-landing,
-   which supplies its own localized `labels.searchPlaceholder` (see
-   the `useMemo` in chat-landing that picks the per-tab i18n key).
-   Keep the fallbacks Chinese to match this repo's dev language; the
-   i18n scanner can't reach inline literals like these because they
-   aren't wrapped in `t()`. */
 function defaultSearchPlaceholder(
+  t: TFunction,
   tab: MobileHomeTab,
   sub: MobileProjectsSubTab | undefined
 ): string {
-  if (tab === 'inbox') return '搜索';
-  if (tab === 'chat') return '搜索对话';
-  if (tab === 'schedules') return '搜索定时任务';
-  if (sub === 'github') return '搜索仓库';
-  return '搜索项目';
+  if (tab === 'inbox') return t('chat.mobileHome.searchPlaceholderInbox', 'Search');
+  if (tab === 'chat') return t('chat.mobileHome.searchPlaceholderChat', 'Search conversations');
+  if (tab === 'schedules') return t('schedules.search', 'Search schedules');
+  if (sub === 'github') return t('chat.mobileHome.searchPlaceholderGithub', 'Search repositories');
+  return t('chat.mobileHome.searchPlaceholderLocal', 'Search projects');
 }
 
 /* Merge the two recent arrays into a single newest-first sorted list,
@@ -2318,12 +2337,14 @@ function ProjectsSubTabSelector({
   githubLabel,
   onSelect,
   iosTheme,
+  trailing,
 }: {
   active: MobileProjectsSubTab;
   localLabel: string;
   githubLabel: string;
   onSelect: (sub: MobileProjectsSubTab) => void;
   iosTheme: boolean;
+  trailing?: ReactNode;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
   const localRef = useRef<HTMLButtonElement>(null);
@@ -2435,6 +2456,7 @@ function ProjectsSubTabSelector({
           );
         })}
       </div>
+      {trailing}
     </div>
   );
 }
@@ -2495,8 +2517,14 @@ export function MobileHomeScreen({
   chatStatusWritable,
   chatStatusPreferable,
   chatScopeHiddenCounts,
+  onMarkSectionRead,
+  onArchiveSettled,
+  onArchiveProjectChats,
+  onNewChatInProject,
+  canCreateChat,
   onChatArchive,
   onChatAddToToday,
+  onChatSetParentConversation,
   onChatRestore,
   onChatPermanentDelete,
   onTodayOpen,
@@ -2507,6 +2535,7 @@ export function MobileHomeScreen({
   showArchived = false,
   onShowArchivedToggle,
 }: MobileHomeScreenProps) {
+  const { t } = useTranslation();
   /* `workspaceOptions` was the source for the inline workspace dropdown
      menu — that's now handled by `MobileWorkspaceSwitcherSheet` rendered
      by the parent. The prop stays on the type for backward compatibility
@@ -2568,7 +2597,7 @@ export function MobileHomeScreen({
     selectedTab === 'chat' &&
     homeFold &&
     !normalizedQuery &&
-    groupChats(chats, chatGroupBy).length >= 2
+    groupChats(chats, chatGroupBy, undefined, undefined, true, undefined, !showArchived).length >= 2
   );
 
   /* First-run onboarding: the user opened the mobile app before ever
@@ -2608,7 +2637,7 @@ export function MobileHomeScreen({
     theme ?? (isIOSRuntimeEnvironment() ? 'ios' : 'material');
 
   const searchPlaceholder =
-    labels.searchPlaceholder ?? defaultSearchPlaceholder(selectedTab, selectedProjectsSubTab);
+    labels.searchPlaceholder ?? defaultSearchPlaceholder(t, selectedTab, selectedProjectsSubTab);
 
   /* Unified recents list for the Projects tab. Merged inside the
      component so callers stay close to their own per-kind data. The
@@ -2621,7 +2650,7 @@ export function MobileHomeScreen({
     selectedTab === 'projects' && homeFold && !normalizedQuery && recentProjectsMerged.length > 0
   );
   const searchAriaLabel = labels.searchAriaLabel ?? searchPlaceholder;
-  const clearSearchAriaLabel = labels.clearSearchAriaLabel ?? 'Clear search';
+  const clearSearchAriaLabel = labels.clearSearchAriaLabel ?? t('common.clear', 'Clear');
 
   /* Status/pull owns the middle chrome while pulling, refreshing, or
      ambient connection needs attention. Search and status must never
@@ -2638,6 +2667,31 @@ export function MobileHomeScreen({
      driven by `searchOpaque`. Pill only mounts once `statusRevealed`. */
   const [searchOpaque, setSearchOpaque] = useState(() => !wantStatusSlot);
   const [statusRevealed, setStatusRevealed] = useState(() => wantStatusSlot);
+
+  const effectiveChatFilterPills = useMemo<FilterPill[]>(() => {
+    const base = chatFilterPills ? [...chatFilterPills] : [];
+    if (onShowArchivedToggle) {
+      base.push({
+        kind: 'toggle',
+        id: 'archived',
+        label: labels.archiveToggleLabel ?? '归档',
+        icon: (
+          <Archive
+            className={stylex.props(styles.icon35).className}
+            strokeWidth={1.8}
+            aria-hidden="true"
+          />
+        ),
+        active: showArchived,
+        onToggle: onShowArchivedToggle,
+      });
+    }
+    return base;
+  }, [chatFilterPills, labels.archiveToggleLabel, onShowArchivedToggle, showArchived]);
+
+  const canAddProject = Boolean(onAddLocalProject || onAddGitHubRepository);
+  const handleOpenAddProject = canAddProject ? () => setAddMenuOpen(true) : undefined;
+  const hasTrailingHeaderActions = Boolean(onTodayOpen || onSettingsOpen);
   useEffect(() => {
     let reveal: number | undefined;
     if (wantStatusSlot) {
@@ -2684,11 +2738,10 @@ export function MobileHomeScreen({
            workspace / search / trailing controls — not the full header
            including `pt-safe` (that was pulling the pill into the notch). */}
         <header {...withClassName(stylex.props(styles.header), 'mobile-home-glass')}>
-          {/* Single chrome row: workspace | search (middle blank) |
-             archive/settings. Search fills the gap at rest; on pull it
-             does a fast top→bottom fade, then the status/pull pill
-             mounts (never overlapping). Leading/trailing keep
-             `relative z-10` so taps stay hittable under the pill overlay. */}
+          {/* Single chrome row: workspace | search or status pill |
+             today/settings. Both search and the status/pull pill live inside
+             the middle flex slot so the pill stays centred in the free gap
+             and can never overlap the leading or trailing controls. */}
           <div {...stylex.props(styles.headerRow)}>
             {/* Icon-only workspace identity. With a menu callback it is the
                switcher trigger; without one it remains a static nameplate. */}
@@ -2708,115 +2761,81 @@ export function MobileHomeScreen({
               )}
             </div>
 
-            {/* Search stays mounted so CSS can run the exit transition.
-               Slot always occupies flex-1 so trailing discs don't jump. */}
-            <div
-              {...stylex.props(
-                styles.searchSlot,
-                searchOpaque ? styles.searchSlotOpaque : styles.searchSlotHidden
-              )}
-              aria-hidden={!searchOpaque}
-            >
-              <HeaderSearchInput
-                value={searchQuery}
-                onChange={setSearchQuery}
-                placeholder={searchPlaceholder}
-                ariaLabel={searchAriaLabel}
-                clearAriaLabel={clearSearchAriaLabel}
-              />
-            </div>
-
-            {/* Trailing header actions — same canvas liquid-glass discs as
-               the in-session mobile header (`GlassIconButton`). */}
-            <div {...stylex.props(styles.headerTrailing)}>
-              {selectedTab === 'chat' && onShowArchivedToggle ? (
-                <GlassIconButton
-                  label={labels.archiveToggleLabel ?? '归档'}
-                  onClick={onShowArchivedToggle}
-                  xstyle={showArchived && styles.archivedIcon}
-                >
-                  <Archive
-                    className={stylex.props(styles.icon5).className}
-                    aria-hidden="true"
-                    strokeWidth={1.75}
-                  />
-                </GlassIconButton>
-              ) : null}
-
-              {selectedTab === 'projects' && (onAddLocalProject || onAddGitHubRepository) ? (
-                <GlassIconButton
-                  label={labels.addProjectMenu ?? '添加项目'}
-                  onClick={() => setAddMenuOpen(true)}
-                >
-                  <Plus
-                    className={stylex.props(styles.icon5).className}
-                    aria-hidden="true"
-                    strokeWidth={1.75}
-                  />
-                </GlassIconButton>
-              ) : null}
-
-              {selectedTab === 'schedules' ? (
-                <GlassIconButton
-                  label={labels.newSchedule ?? '新建定时任务'}
-                  onClick={() => createScheduleRef.current?.()}
-                >
-                  <Plus
-                    className={stylex.props(styles.icon5).className}
-                    aria-hidden="true"
-                    strokeWidth={1.75}
-                  />
-                </GlassIconButton>
-              ) : null}
-
-              {onTodayOpen ? (
-                <GlassIconButton
-                  label={labels.todayEntry ?? '每日笔记'}
-                  onClick={onTodayOpen}
-                  data-testid="mobile-home-today-entry"
-                >
-                  <CalendarDays
-                    className={stylex.props(styles.icon5).className}
-                    aria-hidden="true"
-                    strokeWidth={1.75}
-                  />
-                </GlassIconButton>
-              ) : null}
-
-              {onSettingsOpen ? (
-                <GlassIconButton label={labels.settingsTab ?? '设置'} onClick={onSettingsOpen}>
-                  <Settings
-                    className={stylex.props(styles.icon5).className}
-                    aria-hidden="true"
-                    strokeWidth={1.75}
-                  />
-                </GlassIconButton>
-              ) : null}
-            </div>
-
-            {/* Connection / pull status — horizontal center of the chrome
-               row. Mounted only after search has finished exiting so the
-               two never share the band. pointer-events-none so it never
-               steals taps from workspace / trailing discs. */}
-            {statusRevealed ? (
-              <div {...stylex.props(styles.statusOverlay)}>
-                <MobileConnectionStatus
-                  className={stylex.props(styles.statusBounds).className}
-                  state={connectionUiState}
-                  refreshing={isPullingRefresh}
-                  pull={
-                    onPullToRefresh && pullDistance > 0
-                      ? {
-                          active: true,
-                          pastThreshold: pullPastThreshold,
-                          label: pullPastThreshold
-                            ? (labels.releaseToRefresh ?? '释放刷新')
-                            : (labels.pullToRefresh ?? '下拉刷新'),
-                        }
-                      : undefined
-                  }
-                  labels={labels.connectionBanner}
+            {/* Middle slot owns both the search input and the connection/pull
+               status pill, scoped strictly between leading and trailing
+               controls so they never collide. */}
+            <div {...stylex.props(styles.headerCenter)} data-mobile-home-header-center="">
+              {/* Search stays mounted so CSS can run the exit transition. */}
+              <div
+                {...stylex.props(
+                  styles.searchSlot,
+                  searchOpaque ? styles.searchSlotOpaque : styles.searchSlotHidden
+                )}
+                aria-hidden={!searchOpaque}
+              >
+                <HeaderSearchInput
+                  value={searchQuery}
+                  onChange={setSearchQuery}
+                  placeholder={searchPlaceholder}
+                  ariaLabel={searchAriaLabel}
+                  clearAriaLabel={clearSearchAriaLabel}
                 />
+              </div>
+
+              {/* Connection / pull status — centered inside the middle slot
+                 and mounted only after search has finished exiting so the two
+                 never share the band. pointer-events-none so it never steals
+                 taps. */}
+              {statusRevealed ? (
+                <div {...stylex.props(styles.statusOverlay)} data-mobile-home-status-overlay="">
+                  <MobileConnectionStatus
+                    className={stylex.props(styles.statusBounds).className}
+                    state={connectionUiState}
+                    refreshing={isPullingRefresh}
+                    pull={
+                      onPullToRefresh && pullDistance > 0
+                        ? {
+                            active: true,
+                            pastThreshold: pullPastThreshold,
+                            label: pullPastThreshold
+                              ? (labels.releaseToRefresh ?? '释放刷新')
+                              : (labels.pullToRefresh ?? '下拉刷新'),
+                          }
+                        : undefined
+                    }
+                    labels={labels.connectionBanner}
+                  />
+                </div>
+              ) : null}
+            </div>
+
+            {/* Trailing header actions — capped to Today + Settings (same
+               canvas liquid-glass discs as the in-session mobile header). */}
+            {hasTrailingHeaderActions ? (
+              <div {...stylex.props(styles.headerTrailing)} data-mobile-home-header-trailing="">
+                {onTodayOpen ? (
+                  <GlassIconButton
+                    label={labels.todayEntry ?? '每日笔记'}
+                    onClick={onTodayOpen}
+                    data-testid="mobile-home-today-entry"
+                  >
+                    <CalendarDays
+                      className={stylex.props(styles.icon5).className}
+                      aria-hidden="true"
+                      strokeWidth={1.75}
+                    />
+                  </GlassIconButton>
+                ) : null}
+
+                {onSettingsOpen ? (
+                  <GlassIconButton label={labels.settingsTab ?? '设置'} onClick={onSettingsOpen}>
+                    <Settings
+                      className={stylex.props(styles.icon5).className}
+                      aria-hidden="true"
+                      strokeWidth={1.75}
+                    />
+                  </GlassIconButton>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -2877,6 +2896,7 @@ export function MobileHomeScreen({
                   onLocalProjectSelect={onLocalProjectSelect}
                   onGitHubRepositorySelect={onGitHubRepositorySelect}
                   onPrivateHelp={() => setPrivateHelpOpen(true)}
+                  onAddProject={handleOpenAddProject}
                   iosTheme={resolvedTheme === 'ios'}
                   foldPart="upper"
                 />
@@ -2899,10 +2919,7 @@ export function MobileHomeScreen({
                heading's trailing chip. Stays ABOVE the list scroll region
                (pinned) and rides pull-to-refresh with the list. */}
             <AnimatePresence initial={false}>
-              {selectedTab === 'chat' &&
-              chatFiltersOpen &&
-              chatFilterPills &&
-              chatFilterPills.length > 0 ? (
+              {selectedTab === 'chat' && chatFiltersOpen && effectiveChatFilterPills.length > 0 ? (
                 <motion.div
                   key="chat-filter-pills"
                   initial={{ height: 0, opacity: 0 }}
@@ -2911,7 +2928,7 @@ export function MobileHomeScreen({
                   transition={{ duration: 0.2, ease: 'easeInOut' }}
                   {...stylex.props(styles.overflowHidden)}
                 >
-                  <MobileFilterPillBar pills={chatFilterPills} />
+                  <MobileFilterPillBar pills={effectiveChatFilterPills} />
                 </motion.div>
               ) : null}
             </AnimatePresence>
@@ -2926,7 +2943,7 @@ export function MobileHomeScreen({
             >
               {selectedTab === 'inbox' ? (
                 <InboxTabView
-                  label={labels.inboxTab ?? 'Inbox'}
+                  label={labels.inboxTab ?? t('chat.contextSwitch.inbox', 'Inbox')}
                   placeholder={labels.inboxPlaceholder}
                   loadingLabel={labels.inboxLoading ?? 'Loading…'}
                   dismissAriaLabel={labels.inboxDismissAriaLabel ?? 'Dismiss'}
@@ -2953,6 +2970,7 @@ export function MobileHomeScreen({
                   onLocalProjectSelect={onLocalProjectSelect}
                   onGitHubRepositorySelect={onGitHubRepositorySelect}
                   onPrivateHelp={() => setPrivateHelpOpen(true)}
+                  onAddProject={handleOpenAddProject}
                   iosTheme={resolvedTheme === 'ios'}
                   foldPart={splitProjects ? 'lower' : undefined}
                 />
@@ -2977,8 +2995,14 @@ export function MobileHomeScreen({
                     statusWritable={chatStatusWritable}
                     statusPreferable={chatStatusPreferable}
                     scopeHiddenCounts={chatScopeHiddenCounts}
+                    onMarkSectionRead={onMarkSectionRead}
+                    onArchiveSettled={onArchiveSettled}
+                    onArchiveProjectChats={onArchiveProjectChats}
+                    onNewChatInProject={onNewChatInProject}
+                    canCreateChat={canCreateChat}
                     onArchive={onChatArchive}
                     onAddToToday={onChatAddToToday}
+                    onSetParentConversation={onChatSetParentConversation}
                     onRestore={onChatRestore}
                     archived={showArchived}
                     splitTargets={
@@ -2990,13 +3014,37 @@ export function MobileHomeScreen({
                     hasActiveFilters={hasActiveChatFilters}
                     onClearFilters={onClearChatFilters}
                     firstGroupTrailing={
-                      chatFilterPills && chatFilterPills.length > 0 ? (
-                        <ChatListFilterToggle
-                          open={chatFiltersOpen}
-                          hasActiveFilters={hasActiveChatFilters}
-                          ariaLabel={labels.filterBarToggleLabel ?? '过滤器'}
-                          onToggle={() => setChatFiltersOpen((open) => !open)}
-                        />
+                      effectiveChatFilterPills.length > 0 ? (
+                        showArchived && !chatFiltersOpen && onShowArchivedToggle ? (
+                          <div {...stylex.props(styles.chatTrailingControls)}>
+                            <button
+                              type="button"
+                              onClick={onShowArchivedToggle}
+                              aria-label={labels.archiveToggleLabel ?? '归档'}
+                              aria-pressed
+                              {...stylex.props(styles.filterToggle, styles.filterToggleOpen)}
+                            >
+                              <Archive
+                                className={stylex.props(styles.icon4Current).className}
+                                strokeWidth={1.8}
+                                aria-hidden="true"
+                              />
+                            </button>
+                            <ChatListFilterToggle
+                              open={chatFiltersOpen}
+                              hasActiveFilters={hasActiveChatFilters || showArchived}
+                              ariaLabel={labels.filterBarToggleLabel ?? '过滤器'}
+                              onToggle={() => setChatFiltersOpen((open) => !open)}
+                            />
+                          </div>
+                        ) : (
+                          <ChatListFilterToggle
+                            open={chatFiltersOpen}
+                            hasActiveFilters={hasActiveChatFilters || showArchived}
+                            ariaLabel={labels.filterBarToggleLabel ?? '过滤器'}
+                            onToggle={() => setChatFiltersOpen((open) => !open)}
+                          />
+                        )
                       ) : undefined
                     }
                     onPrivateHelp={() => setPrivateHelpOpen(true)}
@@ -3026,12 +3074,15 @@ export function MobileHomeScreen({
             bottom tabs. Tabs are built locally so the translations stay
             co-located with the other screen copy. */}
         <MobileWorkspaceTabBar<MobileHomeTab>
-          tabs={workspaceTabSpecs(labels, showInboxTab)}
+          tabs={workspaceTabSpecs(t, labels, showInboxTab)}
           selectedTab={selectedTab}
           onTabSelect={(tab) => onTabSelect?.(tab)}
-          onNewChat={onNewChat}
-          newChatAriaLabel={labels.newChatAriaLabel}
-          ariaLabel={labels.chatTab ?? '导航'}
+          onNewChat={scheduleTabActive ? () => createScheduleRef.current?.() : onNewChat}
+          newChatAriaLabel={
+            scheduleTabActive
+              ? (labels.newSchedule ?? t('schedules.new', 'New schedule'))
+              : labels.newChatAriaLabel
+          }
           theme={resolvedTheme}
           scrollContainerRef={listScrollRef}
         />
@@ -3151,6 +3202,7 @@ function ProjectsTabView({
   onLocalProjectSelect,
   onGitHubRepositorySelect,
   onPrivateHelp,
+  onAddProject,
   iosTheme,
   foldPart,
 }: {
@@ -3166,6 +3218,7 @@ function ProjectsTabView({
   onLocalProjectSelect?: (projectId: string) => void;
   onGitHubRepositorySelect?: (fullName: string) => void;
   onPrivateHelp: () => void;
+  onAddProject?: () => void;
   iosTheme: boolean;
   foldPart?: 'upper' | 'lower';
 }) {
@@ -3229,6 +3282,22 @@ function ProjectsTabView({
           githubLabel={githubLabel}
           onSelect={onSubTabSelect}
           iosTheme={iosTheme}
+          trailing={
+            onAddProject ? (
+              <button
+                type="button"
+                onClick={onAddProject}
+                aria-label={labels.addProjectMenu ?? '添加项目'}
+                {...stylex.props(styles.filterToggle)}
+              >
+                <Plus
+                  className={stylex.props(styles.icon4Current).className}
+                  strokeWidth={1.8}
+                  aria-hidden="true"
+                />
+              </button>
+            ) : undefined
+          }
         />
       ) : null}
       {foldPart === 'upper' ? null : selectedSubTab === 'local' ? (
@@ -3505,6 +3574,7 @@ function ChatsFlatView({
   onTogglePin,
   onArchive,
   onAddToToday,
+  onSetParentConversation,
   onRestore,
   archived,
   onPermanentDelete,
@@ -3517,12 +3587,22 @@ function ChatsFlatView({
   statusWritable,
   statusPreferable,
   scopeHiddenCounts,
+  onMarkSectionRead,
+  onArchiveSettled,
+  onArchiveProjectChats,
+  onNewChatInProject,
+  canCreateChat,
 }: {
   chats: MobileConversationItem[];
   statusCommands?: MobileStatusCommands;
   statusWritable?: boolean;
   statusPreferable?: boolean;
   scopeHiddenCounts?: Record<string, number>;
+  onMarkSectionRead?: (sessionIds: readonly string[]) => void;
+  onArchiveSettled?: (targets: { id: string; settledAt: number }[]) => void;
+  onArchiveProjectChats?: (sessionIds: readonly string[]) => void;
+  onNewChatInProject?: (target: MobileChatSectionProjectTarget) => void;
+  canCreateChat?: boolean;
   groupBy: MobileChatGroupBy;
   labels: MobileHomeScreenLabels;
   query: string;
@@ -3530,6 +3610,7 @@ function ChatsFlatView({
   onTogglePin?: (chatId: string, nextPinned: boolean) => void;
   onArchive?: (chatId: string) => void;
   onAddToToday?: (chatId: string) => void;
+  onSetParentConversation?: (chatId: string, parentId: string | null) => Promise<void>;
   onRestore?: (chatId: string) => void;
   archived?: boolean;
   onPermanentDelete?: (chatIds: string[]) => void | Promise<void>;
@@ -3617,7 +3698,7 @@ function ChatsFlatView({
         flatHeading={archived ? (labels.archivedChatsHeading ?? '归档对话') : undefined}
         firstGroupTrailing={firstGroupTrailing}
         onSelect={onSelect}
-        rowActions={{ onTogglePin, onArchive, onAddToToday, onRestore }}
+        rowActions={{ onTogglePin, onArchive, onAddToToday, onRestore, onSetParentConversation }}
         archived={archived}
         onPermanentDelete={onPermanentDelete}
         selectionLabels={labels.archiveSelection}
@@ -3629,6 +3710,12 @@ function ChatsFlatView({
         statusWritable={statusWritable}
         statusPreferable={statusPreferable}
         scopeHiddenCounts={scopeHiddenCounts}
+        onMarkSectionRead={onMarkSectionRead}
+        onArchiveSettled={onArchiveSettled}
+        onArchiveProjectChats={onArchiveProjectChats}
+        onNewChatInProject={onNewChatInProject}
+        canCreateChat={canCreateChat}
+        disablePreviewCaps={Boolean(query)}
       />
     </section>
   );
@@ -3638,7 +3725,7 @@ function ChatsFlatView({
    + no conversations). The mobile app is a thin client over the user's own
    machines, so the only thing standing between a new user and their first
    task is getting ONE machine connected. The guide offers the two real
-   paths — the `lody daemon start` one-liner on any machine (including a
+   paths — the official installer one-liner on any machine (including a
    headless server reached over SSH, whose printed sign-in link can be
    opened right on this phone) and the desktop app on their computer —
    then previews what happens once a machine comes online.
@@ -3661,7 +3748,7 @@ export function MobileHomeOnboarding({
   /** Encrypted workspaces route directly to E2EE machine pairing instead of the ordinary CLI installer. */
   onConnectMachine?: () => void;
 }) {
-  const command = labels.command ?? 'npx lody daemon start';
+  const command = labels.command ?? buildDaemonInstallCommands().command;
   const copyLabel = labels.copyCommandLabel ?? '复制命令';
   const linkUrl = downloadUrl ?? getDownloadPageUrl(undefined);
   /* The pill displays the URL without its scheme — `lody.ai/download` is

@@ -1,0 +1,200 @@
+---
+title: CLI：工作階段、專案與 Git
+description: 查閱 lody session、project、machine（含 restore-id）、github、git-host 與 git-identity 指令參考。
+---
+
+# CLI：工作階段、專案與 Git
+
+本頁彙整日常工作階段操作、本機專案註冊、機器查詢與 ID 還原以及 Git / GitHub / GitLab 相關指令。安裝、Daemon 模式與工作區指令請見 [CLI 指令參考](/zh-hant/docs/cli)。
+
+## lody session
+
+需要在本機執行 Agent 的子指令（`create`、`chat`、`cancel`、`inbox deliver`）要求本機已執行 `lody daemon start` 或 `lody start`；查詢與生命週期管理指令（`list`、`observe`、`history`、`show`、`status`、`rename`、`archive`、`restore`、`delete`）僅需登入及工作區存取權限。`sessionId` 可透過位置參數或環境變數 `LODY_SESSION_ID` 傳入。
+
+| 子指令 | 用途 | 需要本機 Daemon |
+| --- | --- | --- |
+| `lody session create` | 在 GitHub 儲存庫或本機專案上新建工作階段 | 僅在本機執行時 |
+| `lody session chat` | 向既有工作階段傳送下一輪訊息（`queue` 或 `--steer`） | 僅在本機執行時 |
+| `lody session cancel` | 取消目前執行中的輪次 | 僅在本機執行時 |
+| `lody session list` | 列出並篩選工作區工作階段 | 否 |
+| `lody session observe` | 印出狀態快照或持續串流訂閱 JSONL 生命週期事件 | 否*（需雲端登入）* |
+| `lody session history` | 讀取使用者可見對話歷史 | 否 |
+| `lody session show` | 檢視工作階段中繼資料、工作區綁定與輪次計數 | 否 |
+| `lody session status` | 檢視工作階段目前執行狀態 | 否 |
+| `lody session rename` | 重新命名工作階段（搭配 `LODY_SESSION_ID` 建議用 `--title`） | 否 |
+| `lody session archive` | 封存工作階段（從活躍清單移出） | 否 |
+| `lody session restore` | 還原已封存工作階段 | 否 |
+| `lody session delete` | 徹底刪除已封存工作階段並排隊清理 Worktree | 否 |
+| `lody session inbox deliver` | 將外部宿主機事件作為排隊輸入投遞到工作階段收件匣 | 是 |
+
+### 建立工作階段、續聊與附件
+
+```bash
+# 在已關聯的 GitHub 儲存庫上新建工作階段
+lody session create --workspace my-team --agent-config codex \
+  --repo owner/repo --branch main "修復 OAuth 重新整理失敗測試"
+
+# 使用 Agent 角色在本機專案開啟獨立 Worktree 並附帶日誌檔案
+lody session create --workspace my-team --agent-role reviewer \
+  --local-project . --worktree --attach ./error.log "排查這份當機日誌"
+
+# 繼續對話、執行中引導或取消目前輪次
+lody session chat <sessionId> "為這個修復補齊迴歸測試"
+lody session chat <sessionId> --steer "先優先排查 token 重新整理競態問題"
+lody session cancel <sessionId>
+```
+
+`create` / `chat` 常用參數：
+
+- `--agent-config <idOrName>` 或 `--agent-role <idOrName>`（使用 Role 時，Role 綁定的機器、Provider 與執行設定優先生效）。
+- `--repo <owner/repo>` 與 `--local-project <id|name|path>` 互斥；本機 Git 專案可加 `--worktree` 建立隔離工作樹，用 `--branch <name>` 指定起始分支。
+- `--mode <id>`、`--model <id>`、`--mcp-server-ids <json>`（傳 `[]` 停用全部）、可重複 `--env KEY=VALUE`。
+- 提示詞支援位置參數、`--prompt`、`--prompt-file <path|->` 或標準輸入。
+- 可重複 `--attach <path>`：在傳送前從本機讀取附件（最多 **8 個非空檔案**，單個上限 **100 MiB**；未超圖片大小限制的支援格式依視覺圖片輸入）。
+- `chat` 專屬：`--delivery-mode <queue|steer|interrupt>`（`--steer` 為簡寫，不能與 `--wait` 同時使用）。
+- `--wait` 與 `--timeout <秒>`：阻塞等待本輪回覆完成後退出。
+
+### 檢索、即時觀察與生命週期管理
+
+```bash
+# 篩選工作區工作階段
+lody session list --workspace my-team --query parser --agent-role-id ROLE_ID --json
+lody session list --workspace my-team --archived
+
+# 讀取使用者可見對話歷史（自動過濾內部思考與工具噪音）
+lody session history <sessionId> --limit 20 --reverse
+lody session history <sessionId> --all --jsonl
+
+# 唯讀訂閱工作階段或整個工作區的即時生命週期事件（不改變未讀態）
+lody session observe <sessionId> --jsonl --follow
+lody session observe --workspace my-team --all --jsonl --follow
+
+# 檢視中繼資料、重新命名、封存、還原與徹底刪除
+lody session show <sessionId> --json
+lody session status <sessionId> --json
+lody session rename <sessionId> "修復 OAuth 重新整理競態"
+lody session archive <sessionId>
+lody session restore <sessionId>
+lody session delete <sessionId>
+```
+
+- `session observe --jsonl --follow` 會輸出版本化的 `snapshot`、`ready`、`session.changed`、`turn.started`、`turn.finished` 與 `session.removed` 事件；按 Ctrl+C 僅停止觀察，不會取消 Agent 執行。
+
+### 外部事件投遞（`session inbox deliver`）
+
+將外部宿主機事件（例如 Webhook 或 CI 回呼）作為排隊訊息投遞進指定工作階段的收件匣：
+
+```bash
+echo '{"text":"CI build #412 failed on linux-x64"}' | \
+  lody session inbox deliver --session <sessionId> --source ci --label "GitHub Actions"
+```
+
+支援 `--source <slug>`、`--label <顯示名稱>`、`--session <id>`（預設取負載中的 `session` 或 `LODY_SESSION_ID`）與 `--socket <path>`。
+
+## lody project
+
+管理本機專案目錄註冊，或在無本機 Daemon 時遠端查詢工作區專案目錄：
+
+| 子指令 | 用途 |
+| --- | --- |
+| `lody project add [path]` | 在本機註冊本機專案目錄 |
+| `lody project list` | 預設透過本機 Daemon 列出本機專案；傳 `--workspace` / `--catalog` 可查雲端目錄 |
+| `lody project delete` | 刪除已註冊的本機專案 |
+
+```bash
+lody project add .
+lody project list
+lody project list --workspace my-team --kind local --machine build-box --json
+lody project list --workspace my-team --kind github --all-pages --json
+```
+
+工作區清單預設每頁回傳 20 筆，可搭配 `--limit`（1–100）、`--query`、`--cursor` 或 `--all-pages` 翻頁。
+
+## lody machine
+
+查詢工作區機器，或離線還原本機機器 ID：
+
+| 子指令 | 用途 |
+| --- | --- |
+| `lody machine list` | 列出工作區機器及在線狀態（`--online-only`、`--online-status online\|offline\|unknown`、`--include-acp-capabilities`、`--include-agents`、`--json`） |
+| `lody machine restore-id <machineId>` | 重灌系統或本機狀態遺失後離線還原原有本機機器 ID |
+
+```bash
+lody machine list --workspace my-team --online-only
+lody machine restore-id <previous-machine-id>
+# 還原後請重啟 Lody 桌面端或執行 `lody daemon start` 以舊身份重新上線
+```
+
+## lody github
+
+列出已在 **設定 → Git 整合 → GitHub** 中關聯到指定工作區的儲存庫：
+
+```bash
+lody github list --workspace my-team
+lody github list --workspace my-team --json
+```
+
+## lody git-host
+
+發現並管理機器級 GitLab 與自建 GitLab 實例（設定僅儲存在本機 `~/.lody/git-hosts.json` 及 `0600` 權限的 `~/.lody/git-host-credentials.json`；詳見 [GitLab 與自建 Git](/zh-hant/docs/gitlab)）：
+
+| 子指令 | 用途 |
+| --- | --- |
+| `lody git-host discover` | 掃描本機儲存庫、`glab`、`~/.ssh/config` 與 `GITLAB_HOST`（`--no-probe`、`--json`） |
+| `lody git-host list` | 列出本機已設定與已發現的 Git 實例（`--probe`） |
+| `lody git-host add --url <url>` | 新增或更新 GitLab 實例（支援子路徑、企業 CA、SSH 別名與 stdin Token） |
+| `lody git-host test <target>` | 測試連通性、帳號身份、GitLab 版本與 API 模式 |
+| `lody git-host remove <instanceId>` | 移除手動設定的實例並刪除本機儲存的 Token |
+
+```bash
+lody git-host discover
+printf '%s' "$MY_GITLAB_TOKEN" | lody git-host add \
+  --url https://git.corp.internal/gitlab \
+  --name "Corp GitLab" \
+  --ssh-host corp-gitlab \
+  --auth-mode auto \
+  --ca-file /etc/ssl/certs/corp-root-ca.pem \
+  --token-stdin
+lody git-host test https://git.corp.internal/gitlab
+lody git-host remove gitlab:git.corp.internal/gitlab
+```
+
+`git-host add` 還支援 `--auth-mode <auto|pat|env|cli>`、`--env-var <變數名稱>`、`--insecure-skip-verify` 與 `--clear-token`。
+
+## lody git-identity
+
+設定你在指定工作區發起工作階段時使用的 Git 作者與提交者身份（介面入口為 **設定 → 偏好設定 → 進階 → Git 提交身份**）：
+
+```bash
+# 檢視已儲存偏好及目前目錄生效身份
+lody git-identity show --workspace my-team
+
+# 使用 GitHub 匿名 noreply 電子郵件，並在自己的機器上強制覆蓋本機 Git 設定
+lody git-identity set --workspace my-team --mode github-noreply --override
+
+# 使用自訂姓名與電子郵件（在自己的機器上作為備援，在共享機器上始終生效）
+lody git-identity set --workspace my-team --mode custom \
+  --name "Alice Work" --email "alice@company.com" --no-override
+
+# 重設為自動模式（本機 Git 設定 -> GitHub noreply -> Lody 帳號）
+lody git-identity reset --workspace my-team
+```
+
+在同事或團隊共享機器上，Lody 絕不會沿用對方機器的本機 Git 設定，始終套用你自己的身份設定。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/cli" title="CLI 指令參考">
+    返回檢視安裝、Daemon 模式、升級解除安裝、工作區與 28 個指令總覽。
+  </Card>
+  <Card href="/zh-hant/docs/cli-automation" title="CLI：Agent、MCP、Today 與自動化">
+    查閱 AI Providers、Agent 角色、MCP、Today 筆記、排程任務與自動化指令。
+  </Card>
+  <Card href="/zh-hant/docs/session" title="工作階段與分頁">
+    了解分叉、側邊對話、分頁與封存機制。
+  </Card>
+  <Card href="/zh-hant/docs/gitlab" title="GitLab 與自建 Git">
+    查閱 GitLab.com 與企業自建實例的完整接入步驟。
+  </Card>
+</Cards>

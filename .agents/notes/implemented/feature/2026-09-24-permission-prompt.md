@@ -125,7 +125,7 @@ shown answers and Escape still refuses once.
   (`live-activity-permission-action.ts`), against this design's rule.
 - Lody's Grok "Always Approve" auto-answer does not skip `switch_mode`, though
   the Grok README says plan decisions stay interactive
-  (`apps/cli/src/agent/lody-acp-extension.ts`).
+  (`apps/cli/src/agent/drivers/v1/quirks/v1-provider-quirks.ts`).
 - The 20-minute timeout is invisible until the request is withdrawn.
 
 ## Verification

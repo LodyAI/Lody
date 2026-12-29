@@ -1,5 +1,5 @@
 import { resolveSettings } from '@anthropic-ai/claude-agent-sdk';
-import { runAcp } from 'acp-extension-claude';
+import { serveAcp, type AcpProtocols } from 'acp-extension-claude';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { installAcpAdapterHttpProxySupport } from './utils/acp-http-proxy';
@@ -53,16 +53,23 @@ process.on('unhandledRejection', (reason, promise) => {
   console.error('Unhandled Rejection at:', promise, 'reason:', reason);
 });
 
-const { connection, agent } = runAcp();
+function resolveAcpProtocols(raw: string | undefined): AcpProtocols {
+  if (raw === 'v1' || raw === 'v2' || raw === 'auto') return raw;
+  return 'auto';
+}
+
+const acp = serveAcp(undefined, {
+  protocols: resolveAcpProtocols(process.env.CLAUDE_AGENT_ACP_PROTOCOL),
+});
 
 async function shutdown() {
-  await agent.dispose().catch((error: unknown) => {
+  await acp.dispose().catch((error: unknown) => {
     console.error('Error during cleanup:', error);
   });
   process.exit(0);
 }
 
-void connection.closed.then(() => {
+void acp.closed.then(() => {
   void shutdown();
 });
 process.on('SIGTERM', () => {

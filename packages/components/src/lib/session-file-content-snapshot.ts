@@ -14,6 +14,7 @@ export type SessionFileContentLoadResult =
   | {
       readonly status: 'error';
       readonly message: string;
+      readonly paidPreviewLimitBytes?: number;
       readonly reason?: CodeCollabContentUnavailableReason;
     };
 
@@ -25,6 +26,9 @@ export function sessionFileOpenResultToContentLoadResult(
       status: 'error',
       message: result.message ?? getSessionFileUnavailableReasonLabel(result.reason),
       reason: result.reason,
+      ...(result.paidPreviewLimitBytes
+        ? { paidPreviewLimitBytes: result.paidPreviewLimitBytes }
+        : {}),
     };
   }
 

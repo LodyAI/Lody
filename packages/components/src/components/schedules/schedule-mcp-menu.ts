@@ -1,6 +1,7 @@
 import type { TFunction } from 'i18next';
 import type { McpServerId, WorkspaceMcpServerMeta } from '@lody/shared';
 import type { AttachmentAddMenuMcp } from '@/components/chat/attachment-add-menu';
+import type { McpAvailability } from '@/components/settings/mcp-row-state';
 
 export type BuildScheduleMcpMenuOptions = {
   value: readonly McpServerId[] | undefined;
@@ -13,6 +14,8 @@ export type BuildScheduleMcpMenuOptions = {
   catalogFailed?: boolean;
   disabled?: boolean;
   onManageMcp?: () => void;
+  /** The machine runs execute on and what it last observed of each server. */
+  target?: { machineName: string; availability: ReadonlyMap<string, McpAvailability> };
   t: TFunction;
 };
 
@@ -37,6 +40,7 @@ export function buildScheduleMcpMenu({
   catalogFailed = false,
   disabled = false,
   onManageMcp,
+  target,
   t,
 }: BuildScheduleMcpMenuOptions): AttachmentAddMenuMcp | undefined {
   const missingServerIds = getMissingScheduleMcpIds(value, servers, catalogSynced);
@@ -65,9 +69,9 @@ export function buildScheduleMcpMenu({
         : t('schedules.mcp.menuDefaultNone', 'MCP: Default (none)');
     }
     if (isExplicitNone) {
-      return t('session.mcp.loadNone');
+      return t('session.mcp.selectedNone');
     }
-    return t('session.mcp.loadCount', { count: value.length });
+    return t('session.mcp.selectedCount', { count: value.length });
   })();
 
   const defaultDetail = inheritsChatSelection
@@ -113,5 +117,6 @@ export function buildScheduleMcpMenu({
     footerHint,
     onManageMcp,
     disabled,
+    ...(target ? { target } : {}),
   };
 }

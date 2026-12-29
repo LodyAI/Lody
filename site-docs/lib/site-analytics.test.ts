@@ -103,6 +103,52 @@ await test('deriveLandingAttribution classifies organic search, AI referrals, UT
       entry_locale: 'en',
       traffic_channel: 'ai_referral',
       referrer_host: 'chatgpt.com',
+      ai_engine: 'chatgpt',
+    }
+  );
+
+  // ChatGPT Search appends ?utm_source=chatgpt.com; it must still classify as ai_referral, not generic utm.
+  assert.deepEqual(
+    deriveLandingAttribution({
+      href: 'https://lody.ai/blog/guides/switch-claude-code-codex-antigravity/?utm_source=chatgpt.com',
+      referrer: 'https://chatgpt.com/',
+    }),
+    {
+      entry_page: '/blog/guides/switch-claude-code-codex-antigravity/',
+      entry_locale: 'en',
+      traffic_channel: 'ai_referral',
+      referrer_host: 'chatgpt.com',
+      ai_engine: 'chatgpt',
+      utm_source: 'chatgpt.com',
+    }
+  );
+
+  // Mobile AI apps often strip document.referrer while keeping utm_source.
+  assert.deepEqual(
+    deriveLandingAttribution({
+      href: 'https://lody.ai/docs/quickstart/?utm_source=perplexity',
+    }),
+    {
+      entry_page: '/docs/quickstart/',
+      entry_locale: 'en',
+      traffic_channel: 'ai_referral',
+      referrer_host: '(none)',
+      ai_engine: 'perplexity',
+      utm_source: 'perplexity',
+    }
+  );
+
+  assert.deepEqual(
+    deriveLandingAttribution({
+      href: 'https://lody.ai/docs/mobile/',
+      referrer: 'https://grok.com/',
+    }),
+    {
+      entry_page: '/docs/mobile/',
+      entry_locale: 'en',
+      traffic_channel: 'ai_referral',
+      referrer_host: 'grok.com',
+      ai_engine: 'grok',
     }
   );
 
@@ -266,7 +312,19 @@ await test('classifyConversionHref covers stable/nightly installers, mobile stor
   assert.equal(classifyConversionHref('https://github.com/LodyAI/lody'), null);
 });
 
-await test('classifyInstallCommand detects npx lody and homebrew cask commands without leaking other text', () => {
+await test('classifyInstallCommand detects the official installers, npx lody and homebrew cask commands without leaking other text', () => {
+  assert.deepEqual(
+    classifyInstallCommand(
+      "curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'"
+    ),
+    { event: 'copy_install_command', install_method: 'official_installer' }
+  );
+  assert.deepEqual(
+    classifyInstallCommand(
+      "& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'"
+    ),
+    { event: 'copy_install_command', install_method: 'official_installer' }
+  );
   assert.deepEqual(classifyInstallCommand('npx lody daemon start'), {
     event: 'copy_install_command',
     install_method: 'npx_lody',

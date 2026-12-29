@@ -678,8 +678,10 @@ export function InlinePageReview({
                     <Folders {...stylex.props(mergedStoryLayout.part11)} />
                   ) : option.selection.kind === 'local' ? (
                     <FolderOpen {...stylex.props(mergedStoryLayout.part12)} />
-                  ) : (
+                  ) : option.selection.kind === 'github' ? (
                     <GitHubOwnerAvatarIcon repoFullName={option.selection.repoFullName} />
+                  ) : (
+                    <FolderOpen {...stylex.props(mergedStoryLayout.part12)} />
                   ),
               })),
             ]}

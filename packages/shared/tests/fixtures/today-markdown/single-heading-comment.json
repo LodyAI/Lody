@@ -1,0 +1,14 @@
+[
+  {
+    "text": "# install deps first",
+    "children": []
+  },
+  {
+    "text": "pip install -r requirements.txt",
+    "children": []
+  },
+  {
+    "text": "python main.py",
+    "children": []
+  }
+]

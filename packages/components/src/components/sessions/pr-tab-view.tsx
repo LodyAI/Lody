@@ -1,12 +1,15 @@
 'use client';
 
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
+  Check,
   CheckCircle2,
   ChevronDown,
   CircleDashed,
+  Copy,
+  ExternalLink,
   GitMerge,
   GitPullRequestArrow,
   GitPullRequestClosed,
@@ -14,31 +17,49 @@ import {
   Layers2,
   MinusCircle,
   RefreshCcw,
+  Settings,
   ShieldAlert,
+  Terminal,
   Trash2,
   XCircle,
 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { Spinner } from '@/ui/spinner';
 import { useTranslation } from 'react-i18next';
-import type {
-  GitHubCheckRun,
-  GitHubCheckRunsSummary,
-  GitHubIssueComment,
-  GitHubMergeMethod,
-  GitHubPullRequestDetails,
-  GitHubReview,
-  GitHubReviewThread,
-  SessionPullRequestMeta,
+import {
+  DEFAULT_GITLAB_BASE_URL,
+  formatPullRequestUrl,
+  type GitHostEnvironmentDeployment,
+  type GitHostKind,
+  type GitHubCheckRun,
+  type GitHubCheckRunsSummary,
+  type GitHubIssueComment,
+  type GitHubMergeMethod,
+  type GitHubMergeQueueEntryState,
+  type GitHubPullRequestDetails,
+  type GitHubReview,
+  type GitHubReviewThread,
 } from '@lody/shared';
+import {
+  getGitHostPresentation,
+  resolveGitHostPresentationFromUrl,
+} from '@/lib/git-host-presentation';
 
 import { withClassName } from '@/lib/stylex';
+import { cn } from '@lody/views/lib/cn';
+import {
+  WINDOW_DRAG_EXEMPT_CLASS,
+  useMacTrafficLightRowPadStyle,
+  useWindowDragRegionStyle,
+  useWindowsCaptionPadStyle,
+  useWindowsCaptionRowPadStyle,
+} from '@/ui/window-drag-region';
 import { CachedAvatarImage } from '@/components/cached-avatar-img';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import {
-  derivePrStatusFromDetails,
-  isDraftPr,
-  isPullRequestMergeabilityPending,
+  derivePrDisplayStatusFromDetails,
+  resolveMergeKind,
+  type MergeKind,
 } from '@/lib/github-pr-details-state';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, focus, radius, space } from '@lody/ui/tokens/scales.stylex';
@@ -53,12 +74,21 @@ import {
   GitHubCommentThread,
   formatGitHubRelativeTime,
 } from '@/ui/diff-viewer/github-comment-thread';
-import { PR_STATUS_META, PullRequestBadge } from '@/components/sessions/pull-request-badge';
+import {
+  PullRequestBadge,
+  type PullRequestBadgeMeta,
+} from '@/components/sessions/pull-request-badge';
 import { Menu } from '@/ui/menu';
+import { PR_MERGE_METHODS } from './pr-merge-button';
 import { PrChangesView } from './pr-changes-view';
 import type { UseGitHubPrDiffResult } from '@/hooks/use-github-pr-diff';
-import type { PrCommitSelection } from '@/lib/github-pr-diff';
-import { copyTextToClipboard } from '@/lib/clipboard';
+import {
+  resolvePrLineStats,
+  sumPrFileStats,
+  type PrCommitSelection,
+  type PrLineStats,
+} from '@/lib/github-pr-diff';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { usePrLinkInterceptor } from '@/components/ai-gui/pr-link-context';
 
 /** The tab's own width, not the window's: the PR tab lives in a resizable side panel. */
@@ -108,6 +138,9 @@ const styles = stylex.create({
   column: { boxSizing: 'border-box', width: '100%', maxWidth: COLUMN, marginInline: 'auto' },
   gutter: { paddingInline: space[4] },
   gutterEmbedded: { paddingInline: '20px' },
+  headerGutterPhysical: { paddingLeft: space[4], paddingRight: space[4] },
+  headerBesideTrafficLights: { paddingLeft: '100px' },
+  dragExemptWrap: { display: 'inline-flex', alignItems: 'center', flexShrink: 0 },
 
   // The header and the branch row are the page, not a band: no rule under either.
   header: {
@@ -143,6 +176,19 @@ const styles = stylex.create({
     flexShrink: 0,
     alignItems: 'center',
     gap: space[1],
+    marginInlineStart: 'auto',
+  },
+  tabRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+  },
+  tabRowActions: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
     marginInlineStart: 'auto',
   },
   embeddedBar: {
@@ -250,6 +296,10 @@ const styles = stylex.create({
   stateDraft: {
     backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 8%)`,
     color: colors.secondaryLabel,
+  },
+  stateQueued: {
+    backgroundColor: 'hsl(var(--github-queued) / 0.16)',
+    color: 'hsl(var(--github-queued))',
   },
   refs: {
     display: 'flex',
@@ -384,6 +434,101 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[2],
     marginTop: space[3],
+  },
+  unavailableStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[3],
+  },
+  recoveryCard: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[3],
+    paddingInline: space[3],
+    paddingBlock: space[3],
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    backgroundColor: colors.wellBackground,
+    boxShadow: `inset 0 0 0 1px ${colors.separator}`,
+    fontSize: '0.875em',
+  },
+  recoveryTitle: {
+    margin: 0,
+    fontSize: '0.9em',
+    fontWeight: 600,
+    color: colors.label,
+  },
+  recoveryList: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[3],
+    margin: 0,
+    padding: 0,
+    listStyle: 'none',
+  },
+  recoveryItem: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1.5],
+    paddingTop: space[3],
+    boxShadow: `inset 0 1px 0 ${colors.separator}`,
+  },
+  recoveryItemFirst: {
+    paddingTop: 0,
+    boxShadow: 'none',
+  },
+  recoveryItemHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    fontWeight: 500,
+    color: colors.label,
+  },
+  recoveryItemIcon: {
+    flexShrink: 0,
+    width: '14px',
+    height: '14px',
+    color: colors.secondaryLabel,
+  },
+  recoveryItemDesc: {
+    margin: 0,
+    fontSize: '0.9em',
+    lineHeight: 1.45,
+    color: colors.secondaryLabel,
+  },
+  recoveryItemActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[2],
+    marginTop: space[1],
+  },
+  recoveryCodeButton: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    margin: 0,
+    paddingInline: space[2],
+    paddingBlock: space[1],
+    borderRadius: radius.small,
+    cornerShape: corner.shape,
+    borderWidth: 0,
+    backgroundColor: {
+      default: `color-mix(in oklab, transparent, ${colors.label} 6%)`,
+      ':hover': `color-mix(in oklab, transparent, ${colors.label} 10%)`,
+    },
+    boxShadow: `inset 0 0 0 1px ${colors.separator}`,
+    color: colors.label,
+    fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
+    fontSize: '0.85em',
+    lineHeight: 1.3,
+    cursor: 'pointer',
+    ':focus-visible': { outline: `2px solid ${colors.accent}`, outlineOffset: '2px' },
+  },
+  recoveryCopiedHint: {
+    fontFamily: 'inherit',
+    fontSize: '0.85em',
+    color: colors.secondaryLabel,
   },
   /** A link inside a sentence: accent, underlined under the pointer. */
   textLink: {
@@ -604,6 +749,7 @@ export interface PrTabViewData {
   reviews: GitHubReview[];
   issueComments: GitHubIssueComment[];
   checkRuns: GitHubCheckRunsSummary;
+  environments?: GitHostEnvironmentDeployment[];
   changes?: UseGitHubPrDiffResult & {
     selection: PrCommitSelection;
     onSelectionChange: (selection: PrCommitSelection) => void;
@@ -611,6 +757,8 @@ export interface PrTabViewData {
 }
 
 export interface PrTabViewProps {
+  provider?: GitHostKind;
+  baseUrl?: string;
   repoFullName: string;
   prNumber: number;
   /** Optional initial sub-tab for embedded fixtures and previews. */
@@ -622,20 +770,46 @@ export interface PrTabViewProps {
   isPostingComment?: boolean;
   checksPermissionError?: boolean;
   leadingSlot?: React.ReactNode;
+  headerActionsSlot?: React.ReactNode;
+  /** Apply Electron top-bar drag region and Windows caption padding to the header. */
+  windowTopChrome?: boolean;
+  /** Reserve left titlebar clearance for macOS traffic lights when occupying the window's top-left corner. */
+  macOSTitlebarInset?: boolean;
   mergeMethod?: GitHubMergeMethod;
   isMerging?: boolean;
+  isUpdatingMergeQueue?: boolean;
   isUpdatingState?: boolean;
   isMarkingReady?: boolean;
   isDeletingBranch?: boolean;
+  approvedByViewer?: boolean;
+  approvalsCount?: number;
+  isUpdatingApproval?: boolean;
   /** `null` while we're still probing GitHub for branch existence, `true`
    *  when it's confirmed present, `false` when the branch is gone. */
   branchExists?: boolean | null;
+  /** Whether this PR/MR is associated with the current session's branch (controls unavailable copy). */
+  isAssociated?: boolean;
+  /** Switches default PR link destination to the system browser and opens this PR externally. */
+  onPreferExternalBrowser?: () => void;
+  /** Opens Settings → Integrations for the current git host (GitHub / GitLab). */
+  onOpenGitHostSettings?: () => void;
+  /** Opens Settings → General so the user can adjust the default PR link destination. */
+  onOpenLinkSettings?: () => void;
   /** May return the reload's promise; the failure panel's Retry tracks it. */
   onRefresh?: () => void | Promise<unknown>;
   onPostComment?: (body: string) => Promise<void> | void;
+  onReplyThread?: (input: { thread: GitHubReviewThread; body: string }) => Promise<void> | void;
+  onResolveThread?: (input: {
+    thread: GitHubReviewThread;
+    resolved: boolean;
+  }) => Promise<void> | void;
+  onToggleApproval?: () => Promise<void> | void;
   onGrantChecksPermission?: () => void;
   onSelectMergeMethod?: (method: GitHubMergeMethod) => void;
   onMerge?: (method: GitHubMergeMethod) => void | Promise<void>;
+  onEnableAutoMerge?: (method: GitHubMergeMethod) => void | Promise<void>;
+  onDisableAutoMerge?: () => void | Promise<void>;
+  onDequeuePullRequest?: () => void | Promise<void>;
   onSetState?: (state: 'open' | 'closed') => void | Promise<void>;
   onMarkReadyForReview?: () => void | Promise<void>;
   onDeleteBranch?: () => void | Promise<void>;
@@ -660,10 +834,10 @@ type RelativeTimeT = (key: string, fallback: string, opts?: Record<string, unkno
 
 const formatRelativeTime = formatGitHubRelativeTime;
 
-function prToBadgeMeta(pr: GitHubPullRequestDetails): SessionPullRequestMeta {
+function prToBadgeMeta(pr: GitHubPullRequestDetails): PullRequestBadgeMeta {
   return {
     url: pr.htmlUrl,
-    status: derivePrStatusFromDetails(pr),
+    status: derivePrDisplayStatusFromDetails(pr),
   };
 }
 
@@ -683,19 +857,25 @@ function UserAvatar({
   );
 }
 
-/** "Open on GitHub": a quiet glyph link at the end of a row. */
+/** "Open on GitHub / GitLab": a quiet glyph link at the end of a row. */
 function GitHubLink({
   href,
   label,
   pushEnd,
   revealOnHover,
+  provider,
 }: {
   href: string;
   label: string;
   pushEnd?: boolean;
   /** Show only while the row is hovered or the link focused. */
   revealOnHover?: boolean;
+  provider?: GitHostKind;
 }) {
+  const presentation = provider
+    ? getGitHostPresentation(provider)
+    : resolveGitHostPresentationFromUrl(href);
+  const BrandIcon = presentation.BrandIcon;
   return (
     <a
       href={href}
@@ -708,21 +888,22 @@ function GitHubLink({
         revealOnHover && styles.revealOnRowHover
       )}
     >
-      <Github {...stylex.props(styles.glyph12)} />
+      <BrandIcon {...stylex.props(styles.glyph12)} />
     </a>
   );
 }
 
 /** A branch name that copies itself; `role` names which end of the PR it is. */
 function BranchChip({ role, value }: { role: 'base' | 'head'; value: string }) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
-  const handleCopy = useCallback(() => {
+  const handleCopy = useCallback(async () => {
     if (!value) return;
-    void copyTextToClipboard(value);
+    if (!(await writeTextToClipboard(value))) return;
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1500);
-  }, [value]);
+  }, [writeTextToClipboard, value]);
   const roleLabel =
     role === 'base' ? t('sessions.prTab.base', 'Base') : t('sessions.prTab.head', 'Head');
   const copyLabel = `${roleLabel} · ${t('sessions.prTab.copyBranch', 'Copy branch name')}`;
@@ -744,13 +925,20 @@ const STATE_PILL_STYLES = {
   merged: styles.stateMerged,
   closed: styles.stateClosed,
   draft: styles.stateDraft,
+  queued: styles.stateQueued,
 } as const;
 
 /** The one place the PR's state is a word; everywhere else it is a colour. */
-function PrStateLine({ pr }: { pr: GitHubPullRequestDetails }) {
+function PrStateLine({
+  pr,
+  provider = 'github',
+}: {
+  pr: GitHubPullRequestDetails;
+  provider?: GitHostKind;
+}) {
   const { t } = useTranslation();
-  const status = derivePrStatusFromDetails(pr);
-  const meta = PR_STATUS_META[status] ?? PR_STATUS_META.open;
+  const status = derivePrDisplayStatusFromDetails(pr);
+  const meta = getGitHostPresentation(provider).getStatusVisual(status);
   const Icon = meta.icon;
   return (
     <div {...stylex.props(styles.stateLine)}>
@@ -767,7 +955,13 @@ function PrStateLine({ pr }: { pr: GitHubPullRequestDetails }) {
   );
 }
 
-function PrMetaLine({ pr }: { pr: GitHubPullRequestDetails }) {
+function PrMetaLine({
+  pr,
+  lineStats,
+}: {
+  pr: GitHubPullRequestDetails;
+  lineStats: PrLineStats | null;
+}) {
   const { t } = useTranslation();
   const dot = (
     <span aria-hidden {...stylex.props(styles.metaDot)}>
@@ -793,9 +987,13 @@ function PrMetaLine({ pr }: { pr: GitHubPullRequestDetails }) {
           count: pr.commits,
         })}
       </span>
-      {dot}
-      <span {...stylex.props(styles.additions)}>+{pr.additions}</span>
-      <span {...stylex.props(styles.deletions)}>−{pr.deletions}</span>
+      {lineStats && (
+        <>
+          {dot}
+          <span {...stylex.props(styles.additions)}>+{lineStats.additions}</span>
+          <span {...stylex.props(styles.deletions)}>−{lineStats.deletions}</span>
+        </>
+      )}
       {dot}
       <span>
         {t('sessions.prTab.filesChanged', '{{count}} files', {
@@ -878,7 +1076,13 @@ function CheckRunIcon({ run }: { run: GitHubCheckRun }) {
   return <CircleDashed {...stylex.props(styles.glyph14, styles.muted)} />;
 }
 
-const CheckRunRow = memo(function CheckRunRow({ run }: { run: GitHubCheckRun }) {
+const CheckRunRow = memo(function CheckRunRow({
+  run,
+  provider = 'github',
+}: {
+  run: GitHubCheckRun;
+  provider?: GitHostKind;
+}) {
   const { t } = useTranslation();
   return (
     <li {...stylex.props(styles.runRow, styles.ruled)}>
@@ -891,8 +1095,13 @@ const CheckRunRow = memo(function CheckRunRow({ run }: { run: GitHubCheckRun }) 
       {run.appName && <span {...stylex.props(styles.runApp)}>{run.appName}</span>}
       {run.htmlUrl && (
         <GitHubLink
+          provider={provider}
           href={run.htmlUrl}
-          label={t('sessions.prTab.openCheck', 'Open check on GitHub')}
+          label={
+            provider === 'gitlab'
+              ? t('sessions.prTab.openJobOnGitLab', 'Open job on GitLab')
+              : t('sessions.prTab.openCheck', 'Open check on GitHub')
+          }
         />
       )}
     </li>
@@ -934,13 +1143,16 @@ function EntryHeader({
   verb,
   when,
   href,
+  provider = 'github',
 }: {
   user: { login: string; avatarUrl: string } | null;
   verb: React.ReactNode;
   when: string;
   href: string;
+  provider?: GitHostKind;
 }) {
   const { t } = useTranslation();
+  const presentation = getGitHostPresentation(provider);
   const login = user?.login ?? 'ghost';
   return (
     <header {...stylex.props(styles.entryHeader)}>
@@ -951,8 +1163,9 @@ function EntryHeader({
         {when && <span {...stylex.props(styles.entryMeta)}>{formatRelativeTime(when, t)}</span>}
       </span>
       <GitHubLink
+        provider={provider}
         href={href}
-        label={t('sessions.prTab.openOnGitHub', 'Open on GitHub')}
+        label={t(presentation.openExternalLabelKey, presentation.openExternalLabelFallback)}
         pushEnd
         revealOnHover
       />
@@ -962,8 +1175,10 @@ function EntryHeader({
 
 const IssueCommentItem = memo(function IssueCommentItem({
   comment,
+  provider = 'github',
 }: {
   comment: GitHubIssueComment;
+  provider?: GitHostKind;
 }) {
   const { t } = useTranslation();
   return (
@@ -979,6 +1194,7 @@ const IssueCommentItem = memo(function IssueCommentItem({
         }
         when={comment.createdAt}
         href={comment.htmlUrl}
+        provider={provider}
       />
       <div {...stylex.props(styles.entryBody)}>
         <SessionCommentMarkdown body={comment.body} allowHtml />
@@ -1024,9 +1240,11 @@ function ReviewVerb({ state }: { state: GitHubReview['state'] }) {
 const ReviewSubmissionItem = memo(function ReviewSubmissionItem({
   review,
   threads,
+  provider = 'github',
 }: {
   review: GitHubReview;
   threads: GitHubReviewThread[];
+  provider?: GitHostKind;
 }) {
   const hasBody = review.body.trim().length > 0;
   return (
@@ -1036,6 +1254,7 @@ const ReviewSubmissionItem = memo(function ReviewSubmissionItem({
         verb={<ReviewVerb state={review.state} />}
         when={review.submittedAt ?? ''}
         href={review.htmlUrl}
+        provider={provider}
       />
       {hasBody && (
         <div {...stylex.props(styles.entryBody)}>
@@ -1046,7 +1265,7 @@ const ReviewSubmissionItem = memo(function ReviewSubmissionItem({
         <ul {...stylex.props(styles.entryThreads)}>
           {threads.map((thread) => (
             <li key={`thread-${thread.id}`}>
-              <GitHubCommentThread thread={thread} surface="inset" showAnchor />
+              <GitHubCommentThread thread={thread} surface="inset" showAnchor provider={provider} />
             </li>
           ))}
         </ul>
@@ -1119,28 +1338,6 @@ function buildConversation(
   return items.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
-const HEADER_MERGE_METHODS: Array<{
-  value: GitHubMergeMethod;
-  labelKey: string;
-  labelFallback: string;
-}> = [
-  {
-    value: 'merge',
-    labelKey: 'sessions.prTab.mergeMerge',
-    labelFallback: 'Create a merge commit',
-  },
-  {
-    value: 'squash',
-    labelKey: 'sessions.prTab.mergeSquash',
-    labelFallback: 'Squash and merge',
-  },
-  {
-    value: 'rebase',
-    labelKey: 'sessions.prTab.mergeRebase',
-    labelFallback: 'Rebase and merge',
-  },
-];
-
 function mergeMethodShortLabel(method: GitHubMergeMethod, t: RelativeTimeT): string {
   if (method === 'squash') return t('sessions.prTab.mergeShortSquash', 'Squash');
   if (method === 'rebase') return t('sessions.prTab.mergeShortRebase', 'Rebase');
@@ -1151,11 +1348,15 @@ interface PrPrimaryActionProps {
   pr: GitHubPullRequestDetails;
   mergeMethod?: GitHubMergeMethod;
   isMerging?: boolean;
+  isUpdatingMergeQueue?: boolean;
   isUpdatingState?: boolean;
   isMarkingReady?: boolean;
   isDeletingBranch?: boolean;
   branchExists?: boolean | null;
   onMerge?: (method: GitHubMergeMethod) => void | Promise<void>;
+  onEnableAutoMerge?: (method: GitHubMergeMethod) => void | Promise<void>;
+  onDisableAutoMerge?: () => void | Promise<void>;
+  onDequeuePullRequest?: () => void | Promise<void>;
   onSelectMergeMethod?: (method: GitHubMergeMethod) => void;
   onSetState?: (state: 'open' | 'closed') => void | Promise<void>;
   onMarkReadyForReview?: () => void | Promise<void>;
@@ -1169,10 +1370,16 @@ interface PrPrimaryActionProps {
 function isPrBusy(
   p: Pick<
     PrPrimaryActionProps,
-    'isMerging' | 'isUpdatingState' | 'isMarkingReady' | 'isDeletingBranch'
+    'isMerging' | 'isUpdatingMergeQueue' | 'isUpdatingState' | 'isMarkingReady' | 'isDeletingBranch'
   >
 ): boolean {
-  return Boolean(p.isMerging || p.isUpdatingState || p.isMarkingReady || p.isDeletingBranch);
+  return Boolean(
+    p.isMerging ||
+    p.isUpdatingMergeQueue ||
+    p.isUpdatingState ||
+    p.isMarkingReady ||
+    p.isDeletingBranch
+  );
 }
 
 type Tone = 'success' | 'warning' | 'danger' | 'muted' | 'merged';
@@ -1231,15 +1438,20 @@ function readyTone(tally: ChecksTally): Tone {
  * Close — closing is never the next step, so it never gets a button of its own.
  */
 function PrPrimaryAction({
+  provider = 'github',
   pr,
   checks,
   mergeMethod = 'merge',
   isMerging,
+  isUpdatingMergeQueue,
   isUpdatingState,
   isMarkingReady,
   isDeletingBranch,
   branchExists,
   onMerge,
+  onEnableAutoMerge,
+  onDisableAutoMerge,
+  onDequeuePullRequest,
   onSelectMergeMethod,
   onSetState,
   onMarkReadyForReview,
@@ -1247,11 +1459,22 @@ function PrPrimaryAction({
   onResolveConflicts,
   isResolvingConflicts,
   menuContentClassName,
-}: PrPrimaryActionProps & { checks: GitHubCheckRunsSummary | null }) {
+}: PrPrimaryActionProps & { checks: GitHubCheckRunsSummary | null; provider?: GitHostKind }) {
   const { t } = useTranslation();
+  const isGitLab = provider === 'gitlab';
   const kind = resolveMergeKind(pr);
-  const busy = isPrBusy({ isMerging, isUpdatingState, isMarkingReady, isDeletingBranch });
+  const busy = isPrBusy({
+    isMerging,
+    isUpdatingMergeQueue,
+    isUpdatingState,
+    isMarkingReady,
+    isDeletingBranch,
+  });
   const canClose = Boolean(onSetState) && !pr.merged && pr.state !== 'closed';
+  const closeLabel = isGitLab
+    ? t('sessions.prTab.closeActionGitLab', 'Close merge request')
+    : t('sessions.prTab.closeAction', 'Close pull request');
+  const mergeQueueEnabled = Boolean(pr.mergeQueue?.enabled);
 
   const closeItem = canClose ? (
     <Menu.Item
@@ -1259,7 +1482,7 @@ function PrPrimaryAction({
       icon={GitPullRequestClosed}
       onClick={() => void onSetState?.('closed')}
     >
-      {t('sessions.prTab.closeAction', 'Close pull request')}
+      {closeLabel}
     </Menu.Item>
   ) : null;
 
@@ -1296,6 +1519,69 @@ function PrPrimaryAction({
       command
     );
 
+  const mergeMethodMenu = (
+    <>
+      <Menu.GroupLabel>
+        {t('sessions.prTab.chooseMergeMethod', 'Choose merge method')}
+      </Menu.GroupLabel>
+      <Menu.RadioGroup
+        value={mergeMethod}
+        onValueChange={(value: string) => onSelectMergeMethod?.(value as GitHubMergeMethod)}
+      >
+        {PR_MERGE_METHODS.map((method) => (
+          <Menu.RadioItem key={method.value} value={method.value}>
+            {t(method.labelKey, method.labelFallback)}
+          </Menu.RadioItem>
+        ))}
+      </Menu.RadioGroup>
+      {closeItem && (
+        <>
+          <Menu.Separator />
+          {closeItem}
+        </>
+      )}
+    </>
+  );
+
+  const joinMenu = (primaryItem: React.ReactNode) =>
+    primaryItem || closeItem ? (
+      <>
+        {primaryItem}
+        {primaryItem && closeItem ? <Menu.Separator /> : null}
+        {closeItem}
+      </>
+    ) : null;
+
+  if (kind === 'queued' || kind === 'auto-merge') {
+    const queued = kind === 'queued';
+    const menuItem = queued
+      ? onDequeuePullRequest && (
+          <Menu.Item onClick={() => void onDequeuePullRequest()}>
+            {t('sessions.prTab.removeFromQueue', 'Remove from queue')}
+          </Menu.Item>
+        )
+      : onDisableAutoMerge &&
+        pr.autoMerge?.viewerCanDisable !== false && (
+          <Menu.Item onClick={() => void onDisableAutoMerge()}>
+            {t('sessions.prTab.disableAutoMerge', 'Cancel auto-merge')}
+          </Menu.Item>
+        );
+    return split(
+      <Button type="button" size="small" variant="secondary" disabled>
+        {isUpdatingMergeQueue ? (
+          <Spinner {...stylex.props(styles.glyph14)} />
+        ) : (
+          <GitMerge {...stylex.props(styles.glyph14, queued ? styles.merged : styles.warning)} />
+        )}
+        {queued
+          ? t('sessions.prTab.queuedToMerge', 'Queued to merge')
+          : t('sessions.prTab.autoMergeEnabled', 'Auto-merge on')}
+      </Button>,
+      joinMenu(menuItem),
+      true
+    );
+  }
+
   if (kind === 'ready' && onMerge) {
     return split(
       <Button
@@ -1312,29 +1598,34 @@ function PrPrimaryAction({
             {...stylex.props(styles.glyph14, TONE_STYLES[readyTone(tallyChecks(checks))])}
           />
         )}
-        {mergeMethodShortLabel(mergeMethod, t)}
+        {mergeQueueEnabled
+          ? t('sessions.prTab.mergeWhenReady', 'Merge when ready')
+          : mergeMethodShortLabel(mergeMethod, t)}
       </Button>,
-      <>
-        <Menu.GroupLabel>
-          {t('sessions.prTab.chooseMergeMethod', 'Choose merge method')}
-        </Menu.GroupLabel>
-        <Menu.RadioGroup
-          value={mergeMethod}
-          onValueChange={(value: string) => onSelectMergeMethod?.(value as GitHubMergeMethod)}
-        >
-          {HEADER_MERGE_METHODS.map((method) => (
-            <Menu.RadioItem key={method.value} value={method.value}>
-              {t(method.labelKey, method.labelFallback)}
-            </Menu.RadioItem>
-          ))}
-        </Menu.RadioGroup>
-        {closeItem && (
-          <>
-            <Menu.Separator />
-            {closeItem}
-          </>
+      mergeQueueEnabled ? closeItem : mergeMethodMenu,
+      true
+    );
+  }
+
+  if (kind === 'blocked' && pr.autoMerge?.viewerCanEnable && onEnableAutoMerge) {
+    return split(
+      <Button
+        type="button"
+        size="small"
+        variant="secondary"
+        onClick={() => void onEnableAutoMerge(mergeMethod)}
+        disabled={busy}
+      >
+        {isUpdatingMergeQueue ? (
+          <Spinner {...stylex.props(styles.glyph14)} />
+        ) : (
+          <GitMerge {...stylex.props(styles.glyph14, styles.warning)} />
         )}
-      </>,
+        {mergeQueueEnabled
+          ? t('sessions.prTab.mergeWhenReady', 'Merge when ready')
+          : t('sessions.prTab.enableAutoMerge', 'Enable auto-merge')}
+      </Button>,
+      mergeQueueEnabled ? closeItem : mergeMethodMenu,
       true
     );
   }
@@ -1375,15 +1666,22 @@ function PrPrimaryAction({
                 'Merging is blocked — required reviews, failing checks, or the branch is behind.'
               )
             : kind === 'conflict'
-              ? t(
-                  'sessions.prTab.mergeConflictBody',
-                  'This branch has conflicts that must be resolved on GitHub or your local repo before merging.'
-                )
+              ? isGitLab
+                ? t(
+                    'sessions.prTab.mergeConflictBodyGitLab',
+                    'This branch has conflicts that must be resolved on GitLab or your local repo before merging.'
+                  )
+                : t(
+                    'sessions.prTab.mergeConflictBody',
+                    'This branch has conflicts that must be resolved on GitHub or your local repo before merging.'
+                  )
               : t('sessions.prTab.mergeChecking', 'Checking if the branch can be merged…')
         }
       >
         <GitMerge {...stylex.props(styles.glyph14)} />
-        {mergeMethodShortLabel(mergeMethod, t)}
+        {mergeQueueEnabled
+          ? t('sessions.prTab.mergeWhenReady', 'Merge when ready')
+          : mergeMethodShortLabel(mergeMethod, t)}
       </Button>,
       closeItem
     );
@@ -1490,7 +1788,7 @@ function PrPrimaryAction({
         ) : (
           <GitPullRequestClosed {...stylex.props(styles.glyph14)} />
         )}
-        {t('sessions.prTab.closeAction', 'Close pull request')}
+        {closeLabel}
       </Button>
     );
   }
@@ -1578,11 +1876,88 @@ function readyVerdict(tally: ChecksTally, t: RelativeTimeT): Verdict {
   };
 }
 
-function mergeVerdict(kind: MergeKind, tally: ChecksTally, t: RelativeTimeT): Verdict {
+function mergeQueueEntryStateDetail(
+  state: GitHubMergeQueueEntryState | null | undefined,
+  t: RelativeTimeT
+): string {
+  switch (state) {
+    case 'AWAITING_CHECKS':
+      return t('sessions.prTab.verdictQueuedAwaitingChecks', 'Waiting for merge queue checks');
+    case 'MERGEABLE':
+      return t('sessions.prTab.verdictQueuedMergeable', 'Checks passed — waiting to merge');
+    case 'LOCKED':
+      return t('sessions.prTab.verdictQueuedLocked', 'Locked while merging');
+    case 'UNMERGEABLE':
+      return t(
+        'sessions.prTab.verdictQueuedUnmergeable',
+        'Merge queue checks failed — removing from queue'
+      );
+    default:
+      return t('sessions.prTab.verdictQueuedDetail', 'Waiting in the merge queue');
+  }
+}
+
+function withQueueMergeMethod(
+  detail: string | null,
+  pr: GitHubPullRequestDetails,
+  t: RelativeTimeT
+): string | null {
+  const queueMethod = pr.mergeQueue?.enabled ? pr.mergeQueue.mergeMethod : null;
+  if (!queueMethod) return detail;
+  const methodLabel = mergeMethodShortLabel(queueMethod, t);
+  return detail ? `${methodLabel} · ${detail}` : methodLabel;
+}
+
+function mergeVerdict(
+  kind: MergeKind,
+  tally: ChecksTally,
+  t: RelativeTimeT,
+  pr: GitHubPullRequestDetails,
+  provider: GitHostKind = 'github'
+): Verdict {
   const detail = checksContext(tally, t);
   switch (kind) {
-    case 'ready':
-      return readyVerdict(tally, t);
+    case 'ready': {
+      const verdict = readyVerdict(tally, t);
+      return pr.mergeQueue?.enabled
+        ? { ...verdict, detail: withQueueMergeMethod(verdict.detail, pr, t) }
+        : verdict;
+    }
+    case 'queued': {
+      const position = pr.mergeQueue?.entry?.position;
+      const stateDetail = mergeQueueEntryStateDetail(pr.mergeQueue?.entry?.state ?? null, t);
+      return {
+        mark: markOf(GitMerge, pr.mergeQueue?.entry?.state === 'UNMERGEABLE' ? 'danger' : 'merged'),
+        title:
+          position != null
+            ? t('sessions.prTab.verdictQueuedPosition', 'Queued to merge (#{{position}})', {
+                position,
+              })
+            : t('sessions.prTab.verdictQueued', 'Queued to merge'),
+        detail: withQueueMergeMethod(stateDetail, pr, t),
+      };
+    }
+    case 'auto-merge':
+      return {
+        mark: markOf(GitMerge, 'warning'),
+        title: pr.mergeQueue?.enabled
+          ? t('sessions.prTab.verdictAutoMerge', 'Will merge when ready')
+          : t('sessions.prTab.verdictAutoMergeStandard', 'Auto-merge enabled'),
+        detail: withQueueMergeMethod(
+          detail ??
+            (pr.mergeQueue?.enabled
+              ? t(
+                  'sessions.prTab.verdictAutoMergeQueueDetail',
+                  'Will enter the merge queue once requirements are met'
+                )
+              : t(
+                  'sessions.prTab.verdictAutoMergeDetail',
+                  'Will merge automatically once requirements are met'
+                )),
+          pr,
+          t
+        ),
+      };
     case 'conflict':
       return {
         mark: markOf(AlertCircle, 'danger'),
@@ -1611,7 +1986,10 @@ function mergeVerdict(kind: MergeKind, tally: ChecksTally, t: RelativeTimeT): Ve
     case 'merged':
       return {
         mark: markOf(GitMerge, 'merged'),
-        title: t('sessions.prTab.mergedAlready', 'Pull request merged'),
+        title:
+          provider === 'gitlab'
+            ? t('sessions.prTab.mergedAlreadyGitLab', 'Merge request merged')
+            : t('sessions.prTab.mergedAlready', 'Pull request merged'),
         detail,
       };
     case 'closed':
@@ -1628,6 +2006,70 @@ function assertNever(value: never): never {
   throw new Error(`Unhandled merge state: ${String(value)}`);
 }
 
+function isSafeHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function EnvironmentAction({
+  environments,
+  menuContentClassName,
+}: {
+  environments: readonly GitHostEnvironmentDeployment[];
+  menuContentClassName?: string;
+}) {
+  const { t } = useTranslation();
+  if (environments.length === 1) {
+    const env = environments[0]!;
+    return (
+      <Button
+        render={<a href={env.url} target="_blank" rel="noreferrer" />}
+        nativeButton={false}
+        variant="secondary"
+        size="small"
+        title={`${env.name} — ${env.url}`}
+        data-pr-environment-link=""
+      >
+        <ExternalLink aria-hidden {...stylex.props(styles.glyph14)} />
+        {t('sessions.prTab.viewEnvironment', 'View app')}
+      </Button>
+    );
+  }
+  return (
+    <Menu.Root>
+      <Menu.Trigger
+        render={
+          <Button type="button" variant="secondary" size="small" data-pr-environment-menu="" />
+        }
+      >
+        <ExternalLink aria-hidden {...stylex.props(styles.glyph14)} />
+        {t('sessions.prTab.viewEnvironments', 'Environments ({{count}})', {
+          count: environments.length,
+        })}
+        <ChevronDown aria-hidden {...stylex.props(styles.glyph14, styles.muted)} />
+      </Menu.Trigger>
+      <Menu.Content align="end" className={menuContentClassName}>
+        {environments.map((env) => (
+          <Menu.LinkItem
+            key={env.id}
+            href={env.url}
+            target="_blank"
+            rel="noreferrer"
+            icon={ExternalLink}
+            title={env.url}
+          >
+            {env.name}
+          </Menu.LinkItem>
+        ))}
+      </Menu.Content>
+    </Menu.Root>
+  );
+}
+
 /**
  * "Can this merge, and what is left?" answered in one place: the verdict and
  * the checks behind it. It replaces a checks card and a separate conflict /
@@ -1637,15 +2079,17 @@ function assertNever(value: never): never {
 function MergeCard({
   pr,
   checks,
+  provider = 'github',
 }: {
   pr: GitHubPullRequestDetails;
   checks: GitHubCheckRunsSummary | null;
+  provider?: GitHostKind;
 }) {
   const { t } = useTranslation();
   const kind = resolveMergeKind(pr);
   const tally = tallyChecks(checks);
   const total = tally.total;
-  const verdict = mergeVerdict(kind, tally, t);
+  const verdict = mergeVerdict(kind, tally, t, pr, provider);
   // Collapse the run list once everything is green — the detail line already
   // says so; expand by default when something needs attention.
   const [open, setOpen] = useState(tally.state !== 'passed');
@@ -1694,7 +2138,7 @@ function MergeCard({
       {open && total > 0 && checks && (
         <ul {...stylex.props(styles.list)}>
           {checks.runs.map((run) => (
-            <CheckRunRow key={run.id} run={run} />
+            <CheckRunRow key={run.id} run={run} provider={provider} />
           ))}
         </ul>
       )}
@@ -1827,21 +2271,61 @@ function Composer({
  * write access.
  */
 function PrDetailsUnavailable({
+  provider = 'github',
+  isAssociated = true,
   githubUrl,
   error,
   isRefreshing,
   onRetry,
   onReviewAppAccess,
+  onPreferExternalBrowser,
+  onOpenGitHostSettings,
+  onOpenLinkSettings,
 }: {
+  provider?: GitHostKind;
+  isAssociated?: boolean;
   githubUrl: string;
   error: string | null;
   isRefreshing: boolean;
   onRetry?: () => void | Promise<unknown>;
   /** Opens the GitHub App install page — the same destination the checks-permission grant uses. */
   onReviewAppAccess?: () => void;
+  onPreferExternalBrowser?: () => void;
+  onOpenGitHostSettings?: () => void;
+  onOpenLinkSettings?: () => void;
 }) {
   const { t } = useTranslation();
+  const presentation = getGitHostPresentation(provider);
+  const BrandIcon = presentation.BrandIcon;
+  const isGitLab = provider === 'gitlab';
   const [retrying, setRetrying] = useState(false);
+  const [copiedGhCommand, setCopiedGhCommand] = useState(false);
+  const copyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (copyResetTimerRef.current !== null) {
+        clearTimeout(copyResetTimerRef.current);
+      }
+    };
+  }, []);
+  const handleCopyGhLogin = useCallback(() => {
+    try {
+      const clipboard = globalThis.navigator?.clipboard;
+      if (clipboard?.writeText) {
+        void clipboard.writeText('gh auth login').catch(() => {});
+      }
+    } catch {
+      // Clipboard unavailable (e.g. non-secure context or test harness).
+    }
+    setCopiedGhCommand(true);
+    if (copyResetTimerRef.current !== null) {
+      clearTimeout(copyResetTimerRef.current);
+    }
+    copyResetTimerRef.current = setTimeout(() => {
+      copyResetTimerRef.current = null;
+      setCopiedGhCommand(false);
+    }, 1800);
+  }, []);
   const retry = useCallback(() => {
     if (!onRetry) return;
     setRetrying(true);
@@ -1864,76 +2348,227 @@ function PrDetailsUnavailable({
   const errorText = error !== null && error.trim() !== '' ? error : null;
   // GitHub answers "you can't see that" with a 404, so a not-found detail load
   // may be an app-access problem — hedged hint, never a claim.
-  const likelyNotFound = errorText !== null && /\b404\b/.test(errorText);
+  const likelyNotFound = !isGitLab && errorText !== null && /\b404\b/.test(errorText);
+  const showIntegrationStep = Boolean(onOpenGitHostSettings);
+  const showGhCliStep = !isGitLab;
+  const showLinkPreferenceStep = Boolean(onPreferExternalBrowser || onOpenLinkSettings);
+  const showRecoveryGuide = showIntegrationStep || showGhCliStep || showLinkPreferenceStep;
+  let recoveryItemIndex = 0;
+
   return (
-    <section
-      data-pr-unavailable=""
-      role="status"
-      {...stylex.props(styles.notice, styles.noticeDanger)}
-    >
-      <AlertCircle aria-hidden {...stylex.props(styles.mark, styles.danger)} />
-      <div {...stylex.props(styles.noticeBody)}>
-        <p {...stylex.props(styles.noticeTitle, styles.noticeTitleDanger)}>
-          {t('sessions.prTab.loadError', 'Failed to load pull request')}
-        </p>
-        <p {...stylex.props(styles.noticeText)}>
-          {t(
-            'sessions.prTab.foundBody',
-            'A pull request was found for this branch — Lody can’t show its details right now. You can still view it on GitHub.'
-          )}
-        </p>
-        {errorText !== null && <p {...stylex.props(styles.noticeDetail)}>{errorText}</p>}
-        {likelyNotFound && (
-          <p {...stylex.props(styles.noticeDetail)}>
-            {t(
-              'sessions.prTab.notFoundHint',
-              'A 404 can also mean the Lody GitHub App can’t access this repository.'
-            )}
-            {onReviewAppAccess && (
-              <>
-                {' '}
-                <button
-                  type="button"
-                  onClick={onReviewAppAccess}
-                  {...stylex.props(styles.textLink)}
-                >
-                  {t('sessions.prTab.reviewAppAccess', 'Review app access')}
-                </button>
-              </>
-            )}
+    <div data-pr-unavailable="" role="status" {...stylex.props(styles.unavailableStack)}>
+      <section {...stylex.props(styles.notice, styles.noticeDanger)}>
+        <AlertCircle aria-hidden {...stylex.props(styles.mark, styles.danger)} />
+        <div {...stylex.props(styles.noticeBody)}>
+          <p {...stylex.props(styles.noticeTitle, styles.noticeTitleDanger)}>
+            {isGitLab
+              ? t('sessions.prTab.loadErrorGitLab', 'Failed to load merge request')
+              : t('sessions.prTab.loadError', 'Failed to load pull request')}
           </p>
-        )}
-        <div {...stylex.props(styles.noticeActionRow)}>
-          <Button
-            render={<a href={githubUrl} target="_blank" rel="noreferrer" />}
-            variant="secondary"
-            size="mini"
-          >
-            <Github aria-hidden {...stylex.props(styles.glyph14)} />
-            {t('sessions.prTab.openOnGitHub', 'Open on GitHub')}
-          </Button>
-          {onRetry && (
-            <Button type="button" size="mini" variant="ghost" onClick={retry} disabled={pending}>
-              {pending && <Spinner {...stylex.props(styles.glyph14)} />}
-              {t('sessions.prTab.retry', 'Retry')}
-            </Button>
+          <p {...stylex.props(styles.noticeText)}>
+            {isGitLab
+              ? isAssociated
+                ? t(
+                    'sessions.prTab.foundBodyGitLab',
+                    'A merge request was found for this branch — Lody can’t show its details right now. You can still view it on GitLab.'
+                  )
+                : t(
+                    'sessions.prTab.unavailableBodyGitLab',
+                    'Lody can’t show this merge request’s details right now. You can still view it on GitLab.'
+                  )
+              : isAssociated
+                ? t(
+                    'sessions.prTab.foundBody',
+                    'A pull request was found for this branch — Lody can’t show its details right now. You can still view it on GitHub.'
+                  )
+                : t(
+                    'sessions.prTab.unavailableBody',
+                    'Lody can’t show this pull request’s details right now. You can still view it on GitHub.'
+                  )}
+          </p>
+          {errorText !== null && <p {...stylex.props(styles.noticeDetail)}>{errorText}</p>}
+          {likelyNotFound && (
+            <p {...stylex.props(styles.noticeDetail)}>
+              {t(
+                'sessions.prTab.notFoundHint',
+                'A 404 can also mean the Lody GitHub App can’t access this repository.'
+              )}
+              {onReviewAppAccess && (
+                <>
+                  {' '}
+                  <button
+                    type="button"
+                    onClick={onReviewAppAccess}
+                    {...stylex.props(styles.textLink)}
+                  >
+                    {t('sessions.prTab.reviewAppAccess', 'Review app access')}
+                  </button>
+                </>
+              )}
+            </p>
           )}
+          <div {...stylex.props(styles.noticeActionRow)}>
+            <Button
+              render={<a href={githubUrl} target="_blank" rel="noreferrer" />}
+              variant="secondary"
+              size="mini"
+            >
+              <BrandIcon aria-hidden {...stylex.props(styles.glyph14)} />
+              {t(presentation.openExternalLabelKey, presentation.openExternalLabelFallback)}
+            </Button>
+            {onRetry && (
+              <Button type="button" size="mini" variant="ghost" onClick={retry} disabled={pending}>
+                {pending && <Spinner {...stylex.props(styles.glyph14)} />}
+                {t('sessions.prTab.retry', 'Retry')}
+              </Button>
+            )}
+          </div>
         </div>
-      </div>
-    </section>
+      </section>
+
+      {showRecoveryGuide && (
+        <section data-pr-recovery-guide="" {...stylex.props(styles.recoveryCard)}>
+          <p {...stylex.props(styles.recoveryTitle)}>
+            {t('sessions.prTab.recovery.title', 'Ways to avoid this error')}
+          </p>
+          <ul {...stylex.props(styles.recoveryList)}>
+            {showIntegrationStep && onOpenGitHostSettings && (
+              <li
+                {...stylex.props(
+                  styles.recoveryItem,
+                  recoveryItemIndex++ === 0 && styles.recoveryItemFirst
+                )}
+              >
+                <div {...stylex.props(styles.recoveryItemHeader)}>
+                  <BrandIcon aria-hidden {...stylex.props(styles.recoveryItemIcon)} />
+                  <span>
+                    {isGitLab
+                      ? t(
+                          'sessions.prTab.recovery.gitlabIntegrationTitle',
+                          'Check GitLab integration'
+                        )
+                      : t(
+                          'sessions.prTab.recovery.githubIntegrationTitle',
+                          'Connect GitHub integration'
+                        )}
+                  </span>
+                </div>
+                <p {...stylex.props(styles.recoveryItemDesc)}>
+                  {isGitLab
+                    ? t(
+                        'sessions.prTab.recovery.gitlabIntegrationDesc',
+                        'Verify your GitLab host and access token in Settings → Integrations.'
+                      )
+                    : t(
+                        'sessions.prTab.recovery.githubIntegrationDesc',
+                        'Link repositories or authorize GitHub in Settings → Integrations for full PR access and higher API limits.'
+                      )}
+                </p>
+                <div {...stylex.props(styles.recoveryItemActions)}>
+                  <Button
+                    type="button"
+                    size="mini"
+                    variant="secondary"
+                    onClick={onOpenGitHostSettings}
+                  >
+                    <Settings aria-hidden {...stylex.props(styles.glyph14)} />
+                    {isGitLab
+                      ? t('sessions.prTab.recovery.openGitLabSettings', 'GitLab settings')
+                      : t('sessions.prTab.recovery.openGitHubSettings', 'GitHub settings')}
+                  </Button>
+                </div>
+              </li>
+            )}
+
+            {showGhCliStep && (
+              <li
+                {...stylex.props(
+                  styles.recoveryItem,
+                  recoveryItemIndex++ === 0 && styles.recoveryItemFirst
+                )}
+              >
+                <div {...stylex.props(styles.recoveryItemHeader)}>
+                  <Terminal aria-hidden {...stylex.props(styles.recoveryItemIcon)} />
+                  <span>
+                    {t('sessions.prTab.recovery.ghCliTitle', 'Sign in with GitHub CLI (gh)')}
+                  </span>
+                </div>
+                <p {...stylex.props(styles.recoveryItemDesc)}>
+                  {t(
+                    'sessions.prTab.recovery.ghCliDesc',
+                    'Run gh auth login on your machine so Lody can read PRs via your local GitHub session (5,000 requests/hour, including repos you can view), then click Retry.'
+                  )}
+                </p>
+                <div {...stylex.props(styles.recoveryItemActions)}>
+                  <button
+                    type="button"
+                    onClick={handleCopyGhLogin}
+                    aria-label={t('sessions.prTab.recovery.copyGhLogin', 'Copy gh auth login')}
+                    {...stylex.props(styles.recoveryCodeButton)}
+                  >
+                    <span>gh auth login</span>
+                    {copiedGhCommand ? (
+                      <Check aria-hidden {...stylex.props(styles.glyph14)} />
+                    ) : (
+                      <Copy aria-hidden {...stylex.props(styles.glyph14)} />
+                    )}
+                  </button>
+                  {copiedGhCommand && (
+                    <span {...stylex.props(styles.recoveryCopiedHint)}>
+                      {t('sessions.prTab.recovery.copied', 'Copied')}
+                    </span>
+                  )}
+                </div>
+              </li>
+            )}
+
+            {showLinkPreferenceStep && (
+              <li
+                {...stylex.props(
+                  styles.recoveryItem,
+                  recoveryItemIndex++ === 0 && styles.recoveryItemFirst
+                )}
+              >
+                <div {...stylex.props(styles.recoveryItemHeader)}>
+                  <ExternalLink aria-hidden {...stylex.props(styles.recoveryItemIcon)} />
+                  <span>
+                    {t(
+                      'sessions.prTab.recovery.linkDestinationTitle',
+                      'Open PR links in your browser'
+                    )}
+                  </span>
+                </div>
+                <p {...stylex.props(styles.recoveryItemDesc)}>
+                  {t(
+                    'sessions.prTab.recovery.linkDestinationDesc',
+                    'Switch the default PR link destination to your system browser, or adjust it anytime in Settings → General.'
+                  )}
+                </p>
+                <div {...stylex.props(styles.recoveryItemActions)}>
+                  {onPreferExternalBrowser && (
+                    <Button
+                      type="button"
+                      size="mini"
+                      variant="secondary"
+                      onClick={onPreferExternalBrowser}
+                    >
+                      {t('sessions.prTab.alwaysOpenInBrowser', 'Always open in browser')}
+                    </Button>
+                  )}
+                  {onOpenLinkSettings && (
+                    <Button type="button" size="mini" variant="ghost" onClick={onOpenLinkSettings}>
+                      <Settings aria-hidden {...stylex.props(styles.glyph14)} />
+                      {t('sessions.prTab.recovery.openLinkSettings', 'Link settings')}
+                    </Button>
+                  )}
+                </div>
+              </li>
+            )}
+          </ul>
+        </section>
+      )}
+    </div>
   );
-}
-
-type MergeKind = 'ready' | 'conflict' | 'checking' | 'blocked' | 'draft' | 'merged' | 'closed';
-
-function resolveMergeKind(pr: GitHubPullRequestDetails): MergeKind {
-  if (pr.merged) return 'merged';
-  if (pr.state === 'closed') return 'closed';
-  if (isDraftPr(pr)) return 'draft';
-  if (isPullRequestMergeabilityPending(pr)) return 'checking';
-  if (pr.mergeable === false || pr.mergeableState === 'dirty') return 'conflict';
-  if (pr.mergeableState === 'blocked' || pr.mergeableState === 'behind') return 'blocked';
-  return 'ready';
 }
 
 function PrStackLink({
@@ -1975,6 +2610,8 @@ function PrStackLink({
 }
 
 export const PrTabView = memo(function PrTabView({
+  provider = 'github',
+  baseUrl,
   repoFullName,
   prNumber,
   initialTab = 'summary',
@@ -1985,17 +2622,34 @@ export const PrTabView = memo(function PrTabView({
   isPostingComment,
   checksPermissionError,
   leadingSlot,
+  headerActionsSlot,
+  windowTopChrome = false,
+  macOSTitlebarInset = false,
   mergeMethod,
   isMerging,
+  isUpdatingMergeQueue,
   isUpdatingState,
   isMarkingReady,
   isDeletingBranch,
+  approvedByViewer,
+  approvalsCount,
+  isUpdatingApproval,
   branchExists,
+  isAssociated = true,
+  onPreferExternalBrowser,
+  onOpenGitHostSettings,
+  onOpenLinkSettings,
   onRefresh,
   onPostComment,
+  onReplyThread,
+  onResolveThread,
+  onToggleApproval,
   onGrantChecksPermission,
   onSelectMergeMethod,
   onMerge,
+  onEnableAutoMerge,
+  onDisableAutoMerge,
+  onDequeuePullRequest,
   onSetState,
   onMarkReadyForReview,
   onDeleteBranch,
@@ -2005,41 +2659,82 @@ export const PrTabView = memo(function PrTabView({
   className,
 }: PrTabViewProps) {
   const { t } = useTranslation();
+  const rawWindowDragStyle = useWindowDragRegionStyle();
+  const rawWindowsCaptionPadStyle = useWindowsCaptionPadStyle();
+  const rawWindowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
+  const rawMacTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
+    insideWorkspaceFrame: true,
+    includeDesktopWeb: true,
+  });
+  const headerDragStyle = windowTopChrome ? rawWindowDragStyle : undefined;
+  const headerWindowsCaptionPadStyle = windowTopChrome ? rawWindowsCaptionPadStyle : undefined;
+  const headerWindowsCaptionRowPadStyle = windowTopChrome
+    ? rawWindowsCaptionRowPadStyle
+    : undefined;
+  const headerMacTrafficLightRowPadStyle = windowTopChrome
+    ? rawMacTrafficLightRowPadStyle
+    : undefined;
+  const dragExemptClassName = headerDragStyle ? WINDOW_DRAG_EXEMPT_CLASS : undefined;
+  const presentation = getGitHostPresentation(provider);
+  const BrandIcon = presentation.BrandIcon;
+  const openExternalLabel = t(
+    presentation.openExternalLabelKey,
+    presentation.openExternalLabelFallback
+  );
   const [activeTab, setActiveTab] = useState<'summary' | 'changes'>(initialTab);
   // Held here, not in the composer: a failed reload unmounts the composer,
   // and the draft must come back with the next ready state, not be lost.
   const [commentDraft, setCommentDraft] = useState('');
   useEffect(() => {
     setCommentDraft('');
-  }, [prNumber, repoFullName]);
+  }, [baseUrl, prNumber, provider, repoFullName]);
   const pr = data?.pullRequest;
   const changes = data?.changes;
   const changesAvailable = changes != null;
   useEffect(() => {
     setActiveTab(initialTab === 'changes' && changesAvailable ? 'changes' : 'summary');
-  }, [changesAvailable, initialTab, prNumber, repoFullName]);
+  }, [baseUrl, changesAvailable, initialTab, prNumber, provider, repoFullName]);
   const conversation = data
     ? buildConversation(data.issueComments, data.reviewThreads, data.reviews)
     : [];
-  const badgeMeta: SessionPullRequestMeta = pr
+  const fallbackUrl = formatPullRequestUrl(
+    provider === 'gitlab'
+      ? {
+          provider: 'gitlab',
+          baseUrl: baseUrl ?? DEFAULT_GITLAB_BASE_URL,
+          repoFullName,
+          number: prNumber,
+        }
+      : {
+          provider: 'github',
+          repoFullName,
+          number: prNumber,
+        }
+  );
+  const badgeMeta: PullRequestBadgeMeta = pr
     ? prToBadgeMeta(pr)
     : {
-        url: `https://github.com/${repoFullName}/pull/${prNumber}`,
+        url: fallbackUrl,
         status: 'open',
       };
 
   const primaryAction =
     pr != null ? (
       <PrPrimaryAction
+        provider={provider}
         pr={pr}
         checks={checksPermissionError ? null : (data?.checkRuns ?? null)}
         mergeMethod={mergeMethod}
         isMerging={isMerging}
+        isUpdatingMergeQueue={isUpdatingMergeQueue}
         isUpdatingState={isUpdatingState}
         isMarkingReady={isMarkingReady}
         isDeletingBranch={isDeletingBranch}
         branchExists={branchExists}
         onMerge={onMerge}
+        onEnableAutoMerge={onEnableAutoMerge}
+        onDisableAutoMerge={onDisableAutoMerge}
+        onDequeuePullRequest={onDequeuePullRequest}
         onSelectMergeMethod={onSelectMergeMethod}
         onSetState={onSetState}
         onMarkReadyForReview={onMarkReadyForReview}
@@ -2050,6 +2745,44 @@ export const PrTabView = memo(function PrTabView({
       />
     ) : null;
 
+  const statsScopeKey = `${provider}|${repoFullName}|${pr?.number ?? prNumber}|${pr?.headSha ?? ''}`;
+  const [cachedAllStats, setCachedAllStats] = useState<{
+    key: string;
+    stats: PrLineStats;
+  } | null>(null);
+  const changesState = changes?.state;
+  const changesSelectionType = changes?.selection.type;
+  const changesFiles = changes?.files;
+
+  useEffect(() => {
+    if (provider !== 'gitlab' || changesState !== 'ready' || changesSelectionType !== 'all') return;
+    if (!changesFiles) return;
+    const stats = sumPrFileStats(changesFiles);
+    setCachedAllStats((prev) =>
+      prev &&
+      prev.key === statsScopeKey &&
+      prev.stats.additions === stats.additions &&
+      prev.stats.deletions === stats.deletions
+        ? prev
+        : { key: statsScopeKey, stats }
+    );
+  }, [provider, statsScopeKey, changesState, changesSelectionType, changesFiles]);
+
+  const scopedCachedAllStats = cachedAllStats?.key === statsScopeKey ? cachedAllStats.stats : null;
+  const lineStats = useMemo(
+    () =>
+      resolvePrLineStats({
+        provider,
+        pr,
+        changes:
+          changesState && changesSelectionType && changesFiles
+            ? { state: changesState, selectionType: changesSelectionType, files: changesFiles }
+            : null,
+        cachedAllChangesStats: scopedCachedAllStats,
+      }),
+    [provider, pr, changesState, changesSelectionType, changesFiles, scopedCachedAllStats]
+  );
+
   const summaryBody = (
     <div {...stylex.props(styles.gutter, embedded && styles.gutterEmbedded)}>
       <div {...stylex.props(styles.column, styles.body, embedded && styles.bodyEmbedded)}>
@@ -2057,13 +2790,18 @@ export const PrTabView = memo(function PrTabView({
 
         {state === 'error' && !pr && (
           <PrDetailsUnavailable
+            provider={provider}
+            isAssociated={isAssociated}
             githubUrl={badgeMeta.url}
             error={error ?? null}
             isRefreshing={Boolean(isRefreshing)}
             onRetry={onRefresh}
             // Same destination the checks-permission grant uses: the GitHub
             // App install page is where repo access gets fixed.
-            onReviewAppAccess={onGrantChecksPermission}
+            onReviewAppAccess={provider === 'gitlab' ? undefined : onGrantChecksPermission}
+            onPreferExternalBrowser={onPreferExternalBrowser}
+            onOpenGitHostSettings={onOpenGitHostSettings}
+            onOpenLinkSettings={onOpenLinkSettings}
           />
         )}
 
@@ -2073,8 +2811,8 @@ export const PrTabView = memo(function PrTabView({
               {...stylex.props(styles.titleSection, embedded && styles.titleSectionEmbedded)}
             >
               <h2 {...stylex.props(styles.title, embedded && styles.titleEmbedded)}>{pr.title}</h2>
-              <PrStateLine pr={pr} />
-              <PrMetaLine pr={pr} />
+              <PrStateLine pr={pr} provider={provider} />
+              <PrMetaLine pr={pr} lineStats={lineStats} />
               {pr.stack && (
                 <section
                   aria-label={t('sessions.prTab.stack', 'Pull request stack')}
@@ -2099,7 +2837,7 @@ export const PrTabView = memo(function PrTabView({
                             : entry.draft
                               ? 'draft'
                               : 'open';
-                        const meta = PR_STATUS_META[status];
+                        const meta = getGitHostPresentation(provider).getStatusVisual(status);
                         const Icon = meta.icon;
                         const statusStyle = {
                           open: styles.stackOpen,
@@ -2167,11 +2905,15 @@ export const PrTabView = memo(function PrTabView({
               )}
             </section>
 
-            {checksPermissionError && (
+            {provider !== 'gitlab' && checksPermissionError && (
               <ChecksPermissionNotice onGrantChecksPermission={onGrantChecksPermission} />
             )}
 
-            <MergeCard pr={pr} checks={checksPermissionError ? null : (data?.checkRuns ?? null)} />
+            <MergeCard
+              pr={pr}
+              checks={checksPermissionError ? null : (data?.checkRuns ?? null)}
+              provider={provider}
+            />
 
             <section
               {...stylex.props(styles.sectionStack, embedded && styles.sectionStackEmbedded)}
@@ -2183,22 +2925,45 @@ export const PrTabView = memo(function PrTabView({
                     if (item.kind === 'issue') {
                       return (
                         <li key={`issue-${item.comment.id}`} {...row}>
-                          <IssueCommentItem comment={item.comment} />
+                          <IssueCommentItem comment={item.comment} provider={provider} />
                         </li>
                       );
                     }
                     if (item.kind === 'review-thread') {
+                      const canReplyThread = Boolean(onReplyThread && item.thread.discussionId);
+                      const canResolveThread = Boolean(
+                        onResolveThread && item.thread.discussionId && item.thread.resolvable
+                      );
                       return (
                         <li key={`thread-${item.thread.id}`} {...row}>
                           <div {...stylex.props(styles.orphanThread)}>
-                            <GitHubCommentThread thread={item.thread} surface="inset" showAnchor />
+                            <GitHubCommentThread
+                              thread={item.thread}
+                              surface="inset"
+                              showAnchor
+                              provider={provider}
+                              onReply={
+                                canReplyThread && onReplyThread
+                                  ? ({ body }) => onReplyThread({ thread: item.thread, body })
+                                  : undefined
+                              }
+                              onResolve={
+                                canResolveThread && onResolveThread
+                                  ? (resolved) => onResolveThread({ thread: item.thread, resolved })
+                                  : undefined
+                              }
+                            />
                           </div>
                         </li>
                       );
                     }
                     return (
                       <li key={`review-${item.review.id}`} {...row}>
-                        <ReviewSubmissionItem review={item.review} threads={item.threads} />
+                        <ReviewSubmissionItem
+                          review={item.review}
+                          threads={item.threads}
+                          provider={provider}
+                        />
                       </li>
                     );
                   })}
@@ -2223,6 +2988,7 @@ export const PrTabView = memo(function PrTabView({
     <div {...stylex.props(styles.gutter, embedded && styles.gutterEmbedded)}>
       <div {...stylex.props(styles.column, styles.body, embedded && styles.bodyEmbedded)}>
         <PrChangesView
+          key={statsScopeKey}
           state={changes.state}
           commits={changes.commits}
           files={changes.files}
@@ -2238,6 +3004,11 @@ export const PrTabView = memo(function PrTabView({
     </div>
   ) : null;
 
+  const safeEnvironments = useMemo(
+    () => (data?.environments ?? []).filter((env) => isSafeHttpUrl(env.url)),
+    [data?.environments]
+  );
+
   const body = (
     <Tabs.Root
       value={activeTab}
@@ -2245,20 +3016,28 @@ export const PrTabView = memo(function PrTabView({
       orientation="horizontal"
     >
       <div {...stylex.props(styles.gutter)}>
-        <div {...stylex.props(styles.column)}>
+        <div {...stylex.props(styles.column, styles.tabRow)} data-pr-tab-row="">
           <Tabs.List size="small">
             <Tabs.Tab value="summary">{t('sessions.prTab.summary', 'Summary')}</Tabs.Tab>
             <Tabs.Tab value="changes" disabled={!changes}>
               {t('sessions.prTab.changes', 'Changes')}
-              {pr && (
+              {lineStats && (
                 <>
                   {' '}
-                  <span {...stylex.props(styles.additions)}>+{pr.additions}</span>{' '}
-                  <span {...stylex.props(styles.deletions)}>−{pr.deletions}</span>
+                  <span {...stylex.props(styles.additions)}>+{lineStats.additions}</span>{' '}
+                  <span {...stylex.props(styles.deletions)}>−{lineStats.deletions}</span>
                 </>
               )}
             </Tabs.Tab>
           </Tabs.List>
+          {safeEnvironments.length > 0 && (
+            <div {...stylex.props(styles.tabRowActions)}>
+              <EnvironmentAction
+                environments={safeEnvironments}
+                menuContentClassName={embedded ? 'lody-app-preview-portal-dark' : undefined}
+              />
+            </div>
+          )}
         </div>
       </div>
       <Tabs.Panel value="summary">{summaryBody}</Tabs.Panel>
@@ -2278,9 +3057,29 @@ export const PrTabView = memo(function PrTabView({
           <div {...stylex.props(styles.shrink)}>{primaryAction}</div>
         </div>
       ) : (
-        <header {...stylex.props(styles.header, styles.gutter)}>
+        <header
+          {...stylex.props(
+            styles.header,
+            windowTopChrome || macOSTitlebarInset ? styles.headerGutterPhysical : styles.gutter,
+            macOSTitlebarInset && styles.headerBesideTrafficLights,
+            headerDragStyle,
+            headerWindowsCaptionPadStyle,
+            headerWindowsCaptionRowPadStyle,
+            headerMacTrafficLightRowPadStyle
+          )}
+        >
           <div {...stylex.props(styles.column, styles.headerRow)}>
-            {leadingSlot}
+            {leadingSlot ? (
+              dragExemptClassName ? (
+                <span
+                  className={cn(stylex.props(styles.dragExemptWrap).className, dragExemptClassName)}
+                >
+                  {leadingSlot}
+                </span>
+              ) : (
+                leadingSlot
+              )
+            ) : null}
             <span {...stylex.props(styles.crumbs)}>
               <span {...stylex.props(styles.repoName)} title={repoFullName}>
                 {repoFullName}
@@ -2288,9 +3087,11 @@ export const PrTabView = memo(function PrTabView({
               <span aria-hidden {...stylex.props(styles.crumbSeparator)}>
                 /
               </span>
-              <span {...stylex.props(styles.crumbNumber)}>#{prNumber}</span>
+              <span {...stylex.props(styles.crumbNumber)}>
+                {presentation.formatNumber(prNumber)}
+              </span>
             </span>
-            <div {...stylex.props(styles.headerActions)}>
+            <div className={cn(stylex.props(styles.headerActions).className, dragExemptClassName)}>
               {onRefresh && (
                 <Button
                   type="button"
@@ -2308,22 +3109,42 @@ export const PrTabView = memo(function PrTabView({
                   />
                 </Button>
               )}
+              {headerActionsSlot}
               <Button
                 render={
                   <a
                     href={badgeMeta.url}
                     target="_blank"
                     rel="noreferrer"
-                    aria-label={t('sessions.prTab.openOnGitHub', 'Open on GitHub')}
+                    aria-label={openExternalLabel}
                   />
                 }
                 variant="ghost"
                 size="small"
                 icon
-                title={t('sessions.prTab.openOnGitHub', 'Open on GitHub')}
+                title={openExternalLabel}
               >
-                <Github {...stylex.props(styles.fill)} />
+                <BrandIcon {...stylex.props(styles.fill)} />
               </Button>
+              {onToggleApproval && pr && pr.state === 'open' && !pr.merged && (
+                <Button
+                  type="button"
+                  variant={approvedByViewer ? 'secondary' : 'ghost'}
+                  size="small"
+                  disabled={Boolean(isUpdatingApproval)}
+                  onClick={() => void onToggleApproval()}
+                >
+                  {isUpdatingApproval ? (
+                    <Spinner {...stylex.props(styles.glyph14)} />
+                  ) : (
+                    <CheckCircle2 {...stylex.props(styles.glyph14)} aria-hidden />
+                  )}
+                  {approvedByViewer
+                    ? t('sessions.prTab.approved', 'Approved')
+                    : t('sessions.prTab.approve', 'Approve')}
+                  {(approvalsCount ?? 0) > 0 ? ` (${approvalsCount})` : ''}
+                </Button>
+              )}
               {primaryAction}
             </div>
           </div>

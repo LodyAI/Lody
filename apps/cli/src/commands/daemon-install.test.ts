@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
@@ -7,6 +7,18 @@ const ports = vi.hoisted(() => ({
   preflight: vi.fn(),
   host: vi.fn(),
   autostart: vi.fn(),
+  decodeOffer: vi.fn(),
+  pair: vi.fn(),
+  runtimeState: vi.fn(),
+}));
+vi.mock('@lody/cli-supervisor', async (original) => ({
+  ...(await original<typeof import('@lody/cli-supervisor')>()),
+  fetchCliRuntimeState: ports.runtimeState,
+}));
+vi.mock('@/lib/e2ee/remote-pairing', () => ({ decodeRemoteMachineOffer: ports.decodeOffer }));
+vi.mock('./machine-pair', async (original) => ({
+  ...(await original<typeof import('./machine-pair')>()),
+  pairMachineWithOffer: ports.pair,
 }));
 vi.mock('@/lib/auth', () => ({
   AuthClient: class {},
@@ -41,6 +53,10 @@ const roots: string[] = [];
 beforeEach(() => {
   ports.host.mockResolvedValue(null);
   ports.preflight.mockResolvedValue({ status: 'authenticated' });
+  ports.runtimeState.mockResolvedValue({
+    backend: { authorization: 'authorized', connection: 'connected' },
+    issues: [],
+  });
 });
 afterEach(async () => {
   Reflect.deleteProperty(globalThis, Symbol.for('lody.sea.context'));
@@ -213,4 +229,194 @@ it('generic non-interactive installation does not bypass required authentication
   });
   await expect(installManagedDaemon({ start: true })).rejects.toThrow(/pairing credential/);
   await expect(fs.access(f.events)).rejects.toThrow();
+});
+
+it.skipIf(process.platform === 'win32')(
+  'reinstalling a paired encrypted machine keeps its workspace without account sign-in; --auth returns it to the account daemon',
+  async () => {
+    const f = await fixture();
+    const mode = path.join(f.data, 'daemon-service.json');
+    await fs.mkdir(f.data, { recursive: true });
+    await fs.writeFile(mode, JSON.stringify({ version: 1, pairedWorkspaces: ['acct-1/ws-1'] }));
+    ports.preflight.mockResolvedValue({ status: 'failed', message: 'account sign-in required' });
+
+    await installManagedDaemon({ start: true });
+    expect(ports.preflight).not.toHaveBeenCalled();
+    expect(await fs.readFile(f.events, 'utf8')).toBe('started:daemon start --skip-auth-check\n');
+    await expect(fs.access(mode)).resolves.toBeUndefined();
+
+    ports.login.mockResolvedValue({ success: true });
+    await installManagedDaemon({ auth: 'lody_pair_synthetic', start: true, replace: true });
+    await expect(fs.access(mode)).rejects.toThrow();
+  }
+);
+
+it.skipIf(process.platform === 'win32')(
+  'warns with cloud diagnostics when a paired daemon has not connected to Lody Cloud within the readiness window',
+  async () => {
+    await fixture();
+    ports.login.mockResolvedValue({ success: true });
+    const warnings: string[] = [];
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation((...args) => {
+      warnings.push(args.map(String).join(' '));
+    });
+    try {
+      let clock = 0;
+      const pendingPorts = hostPorts({
+        fetchRuntimeState: async () =>
+          ({
+            backend: { authorization: 'pending', connection: 'disconnected' },
+            issues: [
+              {
+                id: 'sub:1',
+                code: 'workspace_subscription_error',
+                severity: 'error',
+                recoverable: true,
+                message: '[fleet] Workspace subscription error: websocket blocked',
+                firstSeenAtMs: 0,
+                lastSeenAtMs: 0,
+                count: 1,
+              },
+            ],
+          }) as never,
+        now: () => clock,
+        sleep: async (ms) => {
+          clock += ms;
+        },
+        pairingCloudTimeoutMs: 1_000,
+        pairingCloudPollIntervalMs: 250,
+      });
+
+      expect(
+        await installManagedDaemon({ auth: 'lody_pair_synthetic', start: true }, pendingPorts.ports)
+      ).toBe(0);
+      expect(warnings.some((line) => line.includes('websocket blocked'))).toBe(true);
+      expect(warnings.some((line) => line.includes('lody daemon restart'))).toBe(true);
+
+      warnings.length = 0;
+      const rejectedPorts = hostPorts({
+        fetchRuntimeState: async () =>
+          ({
+            backend: { authorization: 'rejected', connection: 'disconnected' },
+            issues: [
+              {
+                id: 'auth:1',
+                code: 'auth_token_invalid',
+                severity: 'fatal',
+                recoverable: false,
+                message: 'CLI token is invalid or expired.',
+                firstSeenAtMs: 0,
+                lastSeenAtMs: 0,
+                count: 1,
+              },
+            ],
+          }) as never,
+      });
+      expect(
+        await installManagedDaemon(
+          { auth: 'lody_pair_synthetic', start: true },
+          rejectedPorts.ports
+        )
+      ).toBe(0);
+      expect(warnings.some((line) => line.includes('rejected the machine credential'))).toBe(true);
+      expect(warnings.some((line) => line.includes('daemon restart --auth <token>'))).toBe(true);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  }
+);
+
+it.skipIf(process.platform === 'win32')(
+  'turns a post-login daemon start failure into an actionable restart instruction',
+  async () => {
+    const f = await fixture();
+    await fs.writeFile(f.capsule, '#!/bin/sh\necho "worker timed out" >&2\nexit 1\n', {
+      mode: 0o700,
+    });
+    ports.login.mockResolvedValue({ success: true });
+
+    const attempt = installManagedDaemon({ auth: 'lody_pair_synthetic', start: true });
+    await expect(attempt).rejects.toBeInstanceOf(InstallActionRequiredError);
+    await expect(attempt).rejects.toThrow(/daemon logs.*daemon restart/);
+  }
+);
+
+describe('one-line encrypted pairing (--e2ee-offer)', () => {
+  const offer = 'synthetic-e2ee-offer_payload';
+  const listFiles = async (dir: string): Promise<string[]> =>
+    (await fs.readdir(dir, { recursive: true, withFileTypes: true }))
+      .filter((entry) => entry.isFile())
+      .map((entry) => path.join(entry.parentPath, entry.name));
+
+  it.skipIf(process.platform === 'win32')(
+    'installs without account sign-in, hands the command only to pairing, and reports its exit code',
+    async () => {
+      const f = await fixture();
+      ports.decodeOffer.mockResolvedValue({ expiresAt: Date.now() + 60_000 });
+      ports.pair.mockImplementation(async () => {
+        await fs.appendFile(f.events, 'paired\n');
+        return 0;
+      });
+
+      expect(await installManagedDaemon({ e2eeOffer: offer })).toBe(0);
+      expect(await fs.readFile(f.service)).toEqual(await fs.readFile(f.capsule));
+      expect(ports.pair).toHaveBeenCalledWith(offer);
+      expect(await fs.readFile(f.events, 'utf8')).toBe('paired\n');
+      expect(ports.login).not.toHaveBeenCalled();
+      expect(ports.preflight).not.toHaveBeenCalled();
+      expect(ports.autostart).not.toHaveBeenCalled();
+      for (const file of await listFiles(f.data))
+        expect(await fs.readFile(file, 'utf8')).not.toContain(offer);
+
+      ports.pair.mockResolvedValue(1);
+      expect(await installManagedDaemon({ e2eeOffer: offer })).toBe(1);
+    }
+  );
+
+  it.each([
+    ['an expired command', { decoded: { expiresAt: 1 } }, /expired/],
+    ['an invalid command', { decoded: null }, /invalid or corrupted/],
+    ['--auth with the command', { decoded: { expiresAt: Infinity }, auth: 'x' }, /--auth/],
+  ])(
+    'refuses %s before stopping a running Lody or installing anything',
+    async (_name, input, message) => {
+      const f = await fixture();
+      ports.host.mockResolvedValue(daemonHost);
+      if (input.decoded) ports.decodeOffer.mockResolvedValue(input.decoded);
+      else ports.decodeOffer.mockRejectedValue(new Error('e2ee_pairing_invalid_command'));
+      const agreeing = hostPorts({ interactive: true, confirm: async () => true });
+      const attempt = installManagedDaemon(
+        { e2eeOffer: offer, ...('auth' in input ? { auth: input.auth } : {}) },
+        agreeing.ports
+      );
+      await expect(attempt).rejects.toBeInstanceOf(InstallActionRequiredError);
+      await expect(attempt).rejects.toThrow(message);
+      expect(agreeing.stopped).toEqual([]);
+      expect(ports.pair).not.toHaveBeenCalled();
+      await expect(fs.access(path.join(f.data, 'daemon-managed'))).rejects.toThrow();
+    }
+  );
+
+  it('asks before replacing a running Lody and says the machine will serve only this workspace', async () => {
+    await fixture();
+    ports.host.mockResolvedValue(daemonHost);
+    ports.decodeOffer.mockResolvedValue({ expiresAt: Date.now() + 60_000 });
+    ports.pair.mockResolvedValue(0);
+    const questions: string[] = [];
+    const declined = hostPorts({
+      interactive: true,
+      confirm: async (question) => {
+        questions.push(question);
+        return false;
+      },
+    });
+    await expect(installManagedDaemon({ e2eeOffer: offer }, declined.ports)).rejects.toThrow(
+      /Cancelled/
+    );
+    expect(questions).toEqual([
+      'Lody daemon is running (PID 42). Afterwards Lody on this machine serves only the encrypted workspace being paired. Stop it and continue?',
+    ]);
+    expect(declined.stopped).toEqual([]);
+    expect(ports.pair).not.toHaveBeenCalled();
+  });
 });

@@ -9,12 +9,14 @@ import {
   type AgentConfigId,
   type AgentConfigMeta,
   type AgentRole,
+  type BoundAgentRole,
   type MachineId,
   type ProjectRef,
   type ScheduleDestination,
   type ScheduleProposalMeta,
   type SessionMeta,
 } from '@lody/shared';
+import { freezeAgentRoleIntoRunRef } from './schedule-agent-defaults';
 
 /** What the conversation the proposal came from was running with. */
 export type ProposalConversation = {
@@ -47,7 +49,7 @@ export type ResolvedProposalTarget = {
   destination: ScheduleDestination;
   /** Where each value came from, for the card to say so. */
   source: { agent: 'conversation' | 'role' | 'named'; project: 'conversation' | 'named' | 'none' };
-  role?: AgentRole;
+  role?: BoundAgentRole;
 };
 
 export type ProposalTargetProblem =
@@ -78,7 +80,7 @@ export function resolveScheduleProposalTarget(args: {
   const { meta, conversation, agents, roles } = args;
   const named = meta.target ?? {};
 
-  let role: AgentRole | undefined;
+  let role: BoundAgentRole | undefined;
   if (named.agentRoleId) {
     const found = roles.find((entry) => entry.id === named.agentRoleId);
     if (!found) return { ok: false, problem: 'role_not_found' };
@@ -110,24 +112,21 @@ export function resolveScheduleProposalTarget(args: {
     return { ok: false, problem: 'machine_mismatch' };
 
   const sameAgentAsConversation = conversation?.session.agentConfigId === agentConfig.id;
-  const runConfig = role
-    ? {
-        modeId: role.runConfig.modeId,
-        modelId: role.runConfig.modelId,
-        configOptionValues: role.runConfig.configOptionValues,
-      }
-    : sameAgentAsConversation
+  let agent: AgentRunRef;
+  if (role) {
+    agent = freezeAgentRoleIntoRunRef(role);
+  } else {
+    const runConfig = sameAgentAsConversation
       ? (conversation?.runConfig ?? {})
       : { modeId: getBuiltinDefaultModeId(agentConfig.cliType, agentConfig.agentType) };
-
-  const configOptionValues = scheduleOptionValues(runConfig.configOptionValues);
-  const agent: AgentRunRef = {
-    memory: role?.runConfig.memory,
-    agentConfigId: agentConfig.id as AgentConfigId,
-    ...(runConfig.modeId ? { modeId: runConfig.modeId } : {}),
-    ...(runConfig.modelId ? { modelId: runConfig.modelId } : {}),
-    ...(configOptionValues ? { configOptionValues } : {}),
-  };
+    const configOptionValues = scheduleOptionValues(runConfig.configOptionValues);
+    agent = {
+      agentConfigId: agentConfig.id as AgentConfigId,
+      ...(runConfig.modeId ? { modeId: runConfig.modeId } : {}),
+      ...(runConfig.modelId ? { modelId: runConfig.modelId } : {}),
+      ...(configOptionValues ? { configOptionValues } : {}),
+    };
+  }
 
   const destination: ScheduleDestination =
     meta.destination?.kind === 'own_session'

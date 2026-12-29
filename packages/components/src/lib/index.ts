@@ -31,5 +31,9 @@ function resolveApiBaseUrl(): string {
 }
 
 export const API_BASE_URL = resolveApiBaseUrl();
-export const buildAgentPrompt = (prompt: string, agentPrompt = '') =>
-  [agentPrompt, prompt].filter((part) => part?.trim()).join('\n\n');
+export const buildAgentPrompt = (prompt: string, agentPrompt = '') => {
+  // An authored slash command is dispatched to the agent verbatim — it must
+  // keep its leading `/` for command parsing, so instructions never precede it.
+  if (prompt.trimStart().startsWith('/')) return prompt;
+  return [agentPrompt, prompt].filter((part) => part?.trim()).join('\n\n');
+};

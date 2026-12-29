@@ -1,8 +1,8 @@
 import * as stylex from '@stylexjs/stylex';
 /**
  * The turn details popover (ⓘ in a finished assistant turn's footer) with the
- * per-turn token section, including the cost-estimate row: compact
- * product-language units, exact values on hover.
+ * per-turn token section, including average output speed (TPS) and the
+ * cost-estimate row: compact product-language units, exact values on hover.
  */
 import type { Meta, StoryObj } from '@storybook/react';
 import type { SessionHistoryParsed, SessionId } from '@lody/shared';
@@ -49,7 +49,29 @@ const finishedTurn: SessionHistoryParsed = {
     reasoningOutputTokens: 2_112,
     costUSD: 0.0182,
   },
-  items: [{ type: 'text', text: '已修复 resume 后的重复计数，并补上了回归测试。' }],
+  // The checks overlap for 8s. They occupy 24s of the 72s turn, leaving
+  // 48s for 10,752 output tokens (224 tok/s).
+  items: [
+    {
+      type: 'tool_call',
+      toolCallId: 'tests',
+      title: 'Run tests',
+      kind: 'execute',
+      status: 'completed',
+      startedAtMs: Date.parse('2026-09-25T09:00:10.000Z'),
+      endedAtMs: Date.parse('2026-09-25T09:00:30.000Z'),
+    },
+    {
+      type: 'tool_call',
+      toolCallId: 'types',
+      title: 'Check types',
+      kind: 'execute',
+      status: 'completed',
+      startedAtMs: Date.parse('2026-09-25T09:00:22.000Z'),
+      endedAtMs: Date.parse('2026-09-25T09:00:34.000Z'),
+    },
+    { type: 'text', text: '已修复 resume 后的重复计数，并补上了回归测试。' },
+  ],
 };
 
 const items: ChatStreamItem[] = [
@@ -72,6 +94,44 @@ export const English: Story = {
   args: { sessionId, items, renderMessageRow },
   globals: { theme: 'dark', locale: 'en' },
   render,
+};
+
+const longModelTurn: SessionHistoryParsed = {
+  ...finishedTurn,
+  id: 'long-model-assistant',
+  modelInfo: {
+    modelId: 'magpie/deepseek/deepseek-flash-latest-2026-08',
+    name: 'magpie/deepseek/deepseek-flash-latest-2026-08',
+  },
+  inputConfig: {
+    modeId: 'agent-full-access',
+    configOptionValues: {
+      thought_level: 'off',
+      'behavior:prompt_suggestion': true,
+      permission_mode: 'agent-full-access',
+    },
+  },
+  tokenUsage: undefined,
+};
+
+const longModelItems: ChatStreamItem[] = [
+  { type: 'message', sessionId, message: longModelTurn, turnIndex: 0 } as const,
+];
+
+export const LongModelName: Story = {
+  args: { sessionId, items: longModelItems, renderMessageRow },
+  globals: { theme: 'light', locale: 'zh_CN' },
+  render: () => (
+    <div {...stylex.props(storyLayout.frame)}>
+      <SessionChatStreamView
+        items={longModelItems}
+        sessionId={sessionId}
+        renderMessageRow={renderMessageRow}
+        lastAssistantMessageId={longModelTurn.id}
+        lastCompletedAssistantMessageId={longModelTurn.id}
+      />
+    </div>
+  ),
 };
 
 export const Chinese: Story = {

@@ -1,6 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import { useMySessionScope } from '@/hooks/use-visible-session-metas';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { createHomeNowInputAtom } from '@/atoms/home-now';
@@ -8,7 +8,7 @@ import { createHomeWeekInputAtom } from '@/atoms/home-week';
 import { AgentIcon, getAgentDisplayName } from '@/components/icons/agent-icon';
 import { useCodexResetForecast } from '@/hooks/use-codex-reset-forecast';
 import { useStableNow } from '@/hooks/use-stable-now';
-import { formatCodexResetExpiry } from '@/lib/codex-reset-forecast';
+import { formatCodexResetCompactSummary } from '@/lib/codex-reset-forecast';
 import {
   HOME_BOARD_KEY,
   parseHomeBoard,
@@ -62,10 +62,9 @@ function useHomeBoard(onChange?: (board: HomeBoard | null) => void) {
  * apart from `HomeDashboard` so the boards stay a pure picture (and Storybook can hand them
  * anything).
  *
- * The Codex reset forecast is the one place that loads when it mounts
- * (`components/codex-reset/AGENTS.md`): only while the "now" board (which holds the usage) is
- * open, and only for a first-party Codex provider. The shared store coalesces and revalidates,
- * so coming back to the page is usually a 304 or no request at all.
+ * The Codex reset forecast loads only while the "now" board (which holds the usage) is open
+ * and the active provider is an eligible first-party Codex config. The shared store coalesces
+ * and revalidates, so returning to the page is usually a 304 or no request at all.
  */
 export function HomeDashboardHost({
   usageOptions = [],
@@ -98,13 +97,9 @@ export function HomeDashboardHost({
     usageOptions[0] ??
     null;
   const usageSources = useMemo(() => usageOptions.map((option) => option.source), [usageOptions]);
-  // Folded, or on the week, no reset is shown, so the third-party forecast is not asked for.
+  // Folded, or on the week board, no reset is shown, so the third-party forecast is not requested.
   const showCodexResetForecast = active?.codexForecast === true && board === 'now';
   const forecast = useCodexResetForecast(showCodexResetForecast);
-  const { revalidate } = forecast;
-  useEffect(() => {
-    if (showCodexResetForecast) revalidate();
-  }, [showCodexResetForecast, revalidate]);
   const agentLabel = useCallback(
     (agent: HomeWeekAgent) =>
       getAgentDisplayName(agent.cliType as AgentConfigCliType, agent.agentType) ?? agent.agentType,
@@ -121,27 +116,24 @@ export function HomeDashboardHost({
     []
   );
 
-  const scheduled = showCodexResetForecast ? (forecast.state.data?.scheduledReset ?? null) : null;
-  const watch = showCodexResetForecast ? forecast.watch : null;
-  let forecastLine: HomeWeekForecast | null = null;
-  if (scheduled || watch) {
-    const timeMs = scheduled ? scheduled.scheduledForMs : watch!.expiresAtMs;
-    const when =
-      timeMs === null
-        ? t('codexReset.scheduleUnknown', 'Time not yet specified')
-        : scheduled && timeMs <= forecast.nowMs
-          ? t('codexReset.awaitingExecution', 'Awaiting confirmation of execution')
-          : formatCodexResetExpiry(timeMs, forecast.nowMs, i18n.resolvedLanguage ?? i18n.language);
-    // Named for the provider it is about: the tile sits beside the usage of whichever one is chosen.
-    const title = scheduled
-      ? t('home.week.forecastScheduled', 'Codex reset scheduled')
-      : t('codexReset.title', 'Codex reset forecast');
-    forecastLine = {
-      title,
-      chancePercent: !scheduled && watch?.chancePercent != null ? watch.chancePercent : null,
-      when,
-    };
-  }
+  const summary = showCodexResetForecast
+    ? formatCodexResetCompactSummary(
+        forecast.view,
+        forecast.nowMs,
+        t,
+        i18n.resolvedLanguage ?? i18n.language
+      )
+    : null;
+  const forecastLine: HomeWeekForecast | null = summary
+    ? {
+        title:
+          summary.kind === 'scheduled'
+            ? t('home.week.forecastScheduled', 'Codex reset scheduled')
+            : t('codexReset.title', 'Codex reset forecast'),
+        chancePercent: summary.chancePercent,
+        when: summary.when,
+      }
+    : null;
 
   return (
     <HomeDashboard

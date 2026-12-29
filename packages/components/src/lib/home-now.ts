@@ -5,14 +5,17 @@
  *
  * Every session lands in exactly one list, under the first reason that applies, in this order:
  * waiting on the person, running, CI failed, finished but unread, a draft pull request, a pull
- * request ready to merge, an open pull request, recently active. A running agent is never asked
- * of the person, even when its CI is red: it may be fixing exactly that.
+ * request ready to merge, an open pull request, recently active. A settled session stays off the
+ * board unless an agent is running or waiting on the person. A running agent is never asked of
+ * the person, even when its CI is red: it may be fixing exactly that.
  */
+
+import type { PrDisplayStatus } from '@lody/shared';
 
 /** What the page needs of one session's latest pull request. */
 export type HomeNowPr = {
   number: number | null;
-  status: 'open' | 'draft' | 'merged' | 'closed';
+  status: PrDisplayStatus;
   /** CI on the head commit; `null` when unknown. */
   ci: 'pass' | 'fail' | 'pending' | null;
   /** Cleanly mergeable with green (or no) CI. */
@@ -29,6 +32,11 @@ export type HomeNowRow = {
   working: boolean;
   waiting: boolean;
   unread: boolean;
+  /**
+   * The person settled it in the Status view and nothing happened since. Settled sessions stay
+   * off the board unless an agent is running or waiting on the person.
+   */
+  settled: boolean;
   pr: HomeNowPr | null;
 };
 
@@ -81,17 +89,34 @@ const REASON_ORDER: readonly HomeNowReason[] = [
 /** A quiet session counts as worth continuing only this long after it was last active. */
 export const HOME_NOW_RECENT_MS = 3 * 24 * 60 * 60_000;
 
+/** Quiet sessions older than this cannot be on the page, so the row builder does not carry them. */
+export const HOME_NOW_ROW_HORIZON_MS = 14 * 24 * 60 * 60_000;
+
+/** Whether the row builder keeps a session at all; `homeNowReason` decides where it goes. */
+export function homeNowCarriesRow(
+  row: Pick<HomeNowRow, 'lastAt' | 'working' | 'waiting' | 'settled'>,
+  nowMs: number
+): boolean {
+  if (row.working || row.waiting) return true;
+  if (row.settled) return false;
+  return row.lastAt >= nowMs - HOME_NOW_ROW_HORIZON_MS;
+}
+
 export const EMPTY_HOME_NOW_INPUT: HomeNowInput = { rows: [] };
 
 /** Why a session is on the page, or `null` when it is not. */
 export function homeNowReason(row: HomeNowRow, nowMs: number): HomeNowReason | null {
   if (row.waiting) return 'waiting';
   if (row.working) return 'working';
-  const pr = row.pr && (row.pr.status === 'open' || row.pr.status === 'draft') ? row.pr : null;
+  if (row.settled) return null;
+  const pr =
+    row.pr && (row.pr.status === 'open' || row.pr.status === 'draft' || row.pr.status === 'queued')
+      ? row.pr
+      : null;
   if (pr?.ci === 'fail') return 'ciFailed';
   if (row.unread) return 'finished';
   if (pr?.status === 'draft') return 'draft';
-  if (pr?.ready) return 'readyToMerge';
+  if (pr?.ready && pr.status !== 'queued') return 'readyToMerge';
   if (pr) return 'openPr';
   // A session whose pull request is merged or closed is done, not something to pick back up.
   if (row.pr) return null;
@@ -162,6 +187,7 @@ export function homeNowInputEqual(left: HomeNowInput, right: HomeNowInput): bool
       row.working === other.working &&
       row.waiting === other.waiting &&
       row.unread === other.unread &&
+      row.settled === other.settled &&
       prEqual(row.pr, other.pr)
     );
   });

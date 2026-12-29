@@ -1,8 +1,16 @@
 import type { AgentRunRef } from '@/components/shared/agent-run-ref';
+import { machineSupportsManagedCloudSchedules } from '@/lib/cloud-machines';
 import type { TFunction } from 'i18next';
 import {
+  getAcpCapabilityCacheEntryAuthority,
+  getAcpCapabilityCacheKey,
+  getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
+  isAcpPermissionConfigOption,
+  machineSupportsScheduleAgentRoleProtocol,
   machineSupportsScheduleMcpProtocol,
   machineSupportsSchedulesProtocol,
+  normalizeLegacyScheduleAgent,
+  withAcpConfigOptionsForModel,
   type AgentConfigMeta,
   type MachineLegacyMetaFields,
   type MachineMeta,
@@ -19,6 +27,8 @@ export type ScheduleSaveContext = {
   agent: AgentRunRef | null;
   agentConfig: AgentConfigMeta | null | undefined;
   machine: (MachineMeta & MachineLegacyMetaFields) | undefined;
+  machineIsReadyCloudMachine?: boolean;
+  machineIsCloudMachine?: boolean;
   /** `null` is a deliberate chat-only schedule, not an unfinished form. */
   project: ProjectRef | null;
   /** Local projects available on the agent's machine. */
@@ -88,7 +98,11 @@ export function collectScheduleSaveIssues(
             'The selected machine is unavailable. Start Lody on it and wait for it to sync, or choose another Agent.'
           )
         );
-      else if (context.userId && machine.ownerUserId !== context.userId)
+      else if (
+        context.userId &&
+        machine.ownerUserId !== context.userId &&
+        !context.machineIsReadyCloudMachine
+      )
         push(
           'machine',
           'invalid',
@@ -99,6 +113,15 @@ export function collectScheduleSaveIssues(
           'machine',
           'invalid',
           t('schedules.upgrade', 'Update the target machine’s CLI to edit schedules.')
+        );
+      else if (
+        (context.machineIsReadyCloudMachine || context.machineIsCloudMachine) &&
+        !machineSupportsManagedCloudSchedules(machine)
+      )
+        push(
+          'machine',
+          'invalid',
+          t('cloudMachines.schedules.upgrade', 'Update this Cloud Machine to use schedules.')
         );
     }
   }
@@ -133,6 +156,89 @@ export function collectScheduleSaveIssues(
       'invalid',
       t('schedules.destination.machineMismatch', 'The chat lives on a different machine.')
     );
+  if (!context.disabledReason && agent && agentConfig && machine) {
+    const capability = getReadableAcpCapabilityCacheEntryForRuntimeOverrides(
+      machine.acpCapabilities?.[getAcpCapabilityCacheKey(agentConfig.id)],
+      agentConfig.runtimeOverrides
+    );
+    const authority = capability
+      ? getAcpCapabilityCacheEntryAuthority(capability, agentConfig.runtimeOverrides)
+      : 'unavailable';
+    if (capability && authority === 'authoritative') {
+      const modelOption = capability.configOptions?.find(
+        (option) => option.category === 'model' && option.type === 'select'
+      );
+      const rawModelOption = modelOption ? agent.configOptionValues?.[modelOption.id] : undefined;
+      const targetModelId =
+        agent.modelId ?? (typeof rawModelOption === 'string' ? rawModelOption : undefined);
+      const effectiveCapability = withAcpConfigOptionsForModel(capability, targetModelId);
+      const effectiveOptions = effectiveCapability.configOptions ?? [];
+      const normalized = normalizeLegacyScheduleAgent(agent, effectiveOptions);
+      let permissionInvalid = false;
+
+      if (normalized.modeId) {
+        const supportedModes = new Set<string>(
+          (effectiveCapability.modes ?? []).map((mode) => mode.id)
+        );
+        for (const option of effectiveOptions) {
+          if (option.category === 'mode' && option.type === 'select') {
+            for (const choice of option.options) supportedModes.add(choice.value);
+          }
+        }
+        if (!supportedModes.has(normalized.modeId)) {
+          permissionInvalid = true;
+        }
+      }
+
+      if (!permissionInvalid && normalized.configOptionValues) {
+        const optionsById = new Map(effectiveOptions.map((option) => [option.id, option]));
+        for (const [id, value] of Object.entries(normalized.configOptionValues)) {
+          const option = optionsById.get(id);
+          const isPermissionEntry = option
+            ? isAcpPermissionConfigOption(option) || option.category === 'mode'
+            : isAcpPermissionConfigOption({ id }) || id === 'mode';
+          if (!isPermissionEntry) continue;
+          if (!option) {
+            permissionInvalid = true;
+            break;
+          }
+          if (
+            option.type === 'select' &&
+            (typeof value !== 'string' || !option.options.some((choice) => choice.value === value))
+          ) {
+            permissionInvalid = true;
+            break;
+          }
+        }
+      }
+
+      if (permissionInvalid) {
+        push(
+          'agent',
+          'invalid',
+          t(
+            'schedules.errors.PERMISSION_UNAVAILABLE',
+            'Choose a permission mode supported by the Agent, then save again.'
+          )
+        );
+      }
+    }
+  }
+  if (
+    !context.disabledReason &&
+    agent?.agentRole &&
+    machine &&
+    machineSupportsSchedulesProtocol(machine) &&
+    !machineSupportsScheduleAgentRoleProtocol(machine)
+  )
+    push(
+      'agent',
+      'invalid',
+      t(
+        'schedules.agentRole.upgrade',
+        'Update the target machine’s CLI to use Agent Roles in schedules.'
+      )
+    );
   if (
     !context.disabledReason &&
     context.mcpServerIds !== undefined &&
@@ -143,9 +249,15 @@ export function collectScheduleSaveIssues(
     push(
       'mcp',
       'invalid',
+      // `[]` ("none") is as explicit as a list of servers; only "follow default"
+      // (undefined) saves on a machine below schedules v4.
       t(
         'schedules.mcp.upgrade',
-        'Update the target machine’s CLI to choose MCP servers for schedules.'
+        'This machine cannot set MCP servers for a single schedule. Choosing servers or “{{disableAll}}” both count as a per-schedule choice. To save, pick “{{followDefault}}” in the MCP menu, or run the schedule on a machine that supports per-schedule MCP selection.',
+        {
+          followDefault: t('schedules.mcp.followDefault', 'Follow default'),
+          disableAll: t('schedules.mcp.disableAll', 'None (disable external MCP)'),
+        }
       )
     );
   return issues;

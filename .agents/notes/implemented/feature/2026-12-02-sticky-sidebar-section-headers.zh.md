@@ -2,7 +2,6 @@
 
 Status: implemented
 Translation: current
-Supersedes: [分组标题随列表滚动](../../archived/bug-fix/2026-09-26-sidebar-section-scrolling.zh.md)、[吸顶标题背景](../../archived/bug-fix/2026-09-26-sticky-sidebar-group-header-background.zh.md)
 
 [English](2026-12-02-sticky-sidebar-section-headers.md)
 

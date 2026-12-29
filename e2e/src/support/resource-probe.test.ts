@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   parseProcessTable,
+  readNativeRepoHostPid,
   selectProcessTree,
   summarizeTrend,
   theilSenSlope,
@@ -42,6 +46,41 @@ void describe('process tree evidence', () => {
         kind: 'agent-runtime',
       },
     ]);
+  });
+
+  void it('includes a detached native-repo-host root and reads its pid from engine.json', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'lody-resource-probe-'));
+    try {
+      assert.equal(await readNativeRepoHostPid(dir), null);
+      const engineDir = join(dir, 'native-repo', 'v1');
+      await mkdir(engineDir, { recursive: true });
+      await writeFile(join(engineDir, 'engine.json'), JSON.stringify({ pid: 77 }), 'utf8');
+      const pid = await readNativeRepoHostPid(dir);
+      assert.equal(pid, 77);
+      const rows = parseProcessTable(`
+        20 1 1000 1.5 /Applications/Electron app.js
+        77 1 8000 0.8 node native-repo-host.js /tmp/data
+        99 1 9000 9.5 unrelated
+      `);
+      assert.deepEqual(selectProcessTree(rows, 20, new Map([[pid!, 'native-repo-host']])), [
+        {
+          pid: 20,
+          parentPid: 1,
+          residentSetBytes: 1_024_000,
+          cpuPercent: 1.5,
+          kind: 'electron-main',
+        },
+        {
+          pid: 77,
+          parentPid: 1,
+          residentSetBytes: 8_192_000,
+          cpuPercent: 0.8,
+          kind: 'native-repo-host',
+        },
+      ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

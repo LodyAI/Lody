@@ -40,14 +40,15 @@ try {
   const sharedBytes = readFileSync(file('../tests/fixtures/client-custody-vector.json'));
   assert.equal(
     createHash('sha256').update(sharedBytes).digest('hex'),
-    'df29e783c922c419e195f53351526975f390c9ed2bf448b9089c67275e4c597c'
+    '661155be3759d9d0ab29d38697f36df72965b646f44a499094933fef60c914e7'
   );
   const shared = JSON.parse(sharedBytes);
   assert.equal(shared.version, 1);
   assert.deepEqual(
     shared.vectors.map((vector) => vector.purpose),
     [
-      'signing-private-key',
+      'signature-seed',
+      'transport-private-key',
       'encryption-private-key',
       'device-credential',
       'installed-epoch-key',

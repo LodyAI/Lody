@@ -19,7 +19,8 @@ import { control, radius, space, text } from '../tokens/scales.stylex';
 export const popup = stylex.defineVars({
   // The floating rung: raised background plus the popover shadow, together.
   background: colors.raisedBackground,
-  shadow: shadow.popover,
+  shadow: `var(--lody-paint-popup-shadow, ${shadow.popover})`,
+  fillImage: 'var(--lody-paint-popup-fill-image, none)',
   // Nested radius is outer minus inset: a 14px surface with a 4px inset holds
   // 10px rows. The row radius is derived from that pair rather than picked.
   radius: radius.large,
@@ -34,7 +35,7 @@ export const popup = stylex.defineVars({
   text: text.subheadlineSize,
   groupLabelSize: text.captionSize,
   groupLabelLeading: text.captionLeading,
-  // The rules put popups at 4px below at opacity 0, rising over duration.regular.
+  // Popups emerge 4px outward from their anchor at opacity 0 over duration.fast (closing in half that time).
   rise: '4px',
   scrollArrowHeight: '20px',
   // A list takes the width of the control it belongs to, because that control
@@ -57,7 +58,10 @@ export const popup = stylex.defineVars({
   // colour today and means something else — a heading over rows — so the two
   // are named apart rather than shared for the value they happen to agree on.
   description: colors.secondaryLabel,
-  separator: colors.separator,
+  // Derived from the floating rung like `highlight` and `selected`, rather than
+  // `colors.separator` (a panel border that can be heavier than the popup's own
+  // 0.5px edge in light themes or collapse into `raisedBackground` in dark).
+  separator: `color-mix(in oklab, ${colors.raisedBackground}, ${colors.label} 8%)`,
   // Two different facts about a row: `highlighted` is where the keyboard or the
   // pointer is right now, `selected` is the row that holds the value, and the
   // tick keeps saying which is current when the highlight moves onto it.
@@ -72,6 +76,7 @@ export const popup = stylex.defineVars({
   // directions at once — darker in a light palette, lighter in a dark one —
   // which is the same derivation `Button` uses for a secondary button's hover.
   highlight: `color-mix(in oklab, ${colors.raisedBackground}, ${colors.label} 6%)`,
+  highlightImage: 'var(--lody-paint-popup-highlight-image, none)',
   selected: `color-mix(in oklab, ${colors.raisedBackground}, ${colors.label} 3%)`,
   indicator: colors.label,
   // The one row that is not `label`: a command that destroys something. Its
@@ -81,6 +86,7 @@ export const popup = stylex.defineVars({
   // keyboard is on it, in both palettes.
   destructive: colors.destructive,
   destructiveHighlight: `color-mix(in oklab, ${colors.raisedBackground}, ${colors.destructive} 12%)`,
+  destructiveHighlightImage: 'var(--lody-paint-popup-destructive-highlight-image, none)',
 });
 
 /**
@@ -90,12 +96,12 @@ export const popup = stylex.defineVars({
  */
 export const popupPaletteTheme = stylex.createTheme(popup, {
   background: colors.raisedBackground,
-  shadow: shadow.popover,
+  shadow: `var(--lody-paint-popup-shadow, ${shadow.popover})`,
   label: colors.label,
   hint: colors.tertiaryLabel,
   groupLabel: colors.secondaryLabel,
   description: colors.secondaryLabel,
-  separator: colors.separator,
+  separator: `color-mix(in oklab, ${colors.raisedBackground}, ${colors.label} 8%)`,
   highlight: `color-mix(in oklab, ${colors.raisedBackground}, ${colors.label} 6%)`,
   selected: `color-mix(in oklab, ${colors.raisedBackground}, ${colors.label} 3%)`,
   indicator: colors.label,

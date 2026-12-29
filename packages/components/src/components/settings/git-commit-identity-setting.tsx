@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useAtomValue, useSetAtom } from 'jotai';
+import { useAtomValue } from 'jotai';
 import * as stylex from '@stylexjs/stylex';
 import {
   buildGitHubNoreplyEmail,
@@ -17,9 +17,9 @@ import { Input } from '@lody/ui/input';
 import { Select } from '@lody/ui/select';
 import { Switch } from '@lody/ui/switch';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
-import { settingsActiveTabAtom, userAtom } from '@/atoms';
+import { userAtom } from '@/atoms';
 import { useAppCapability } from '@/lib/app-platform';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { toast } from '@/lib/toast';
@@ -30,6 +30,7 @@ import {
 } from '@/lib/workspace-catalog-write';
 import { useGithubWorkspaceQuery } from '@/hooks/use-github-workspace';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import { CompactRow, CompactSection } from './compact-layout';
 import {
   MobileSettingsRow,
@@ -49,7 +50,7 @@ const styles = stylex.create({
   },
   previewValue: {
     fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, monospace)',
-    fontSize: '11.5px',
+    fontSize: text.captionSize,
     color: colors.label,
     wordBreak: 'break-all',
   },
@@ -83,7 +84,7 @@ const styles = stylex.create({
     gap: space[2],
   },
   errorText: {
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: colors.destructive,
   },
   mobileFormPad: {
@@ -104,7 +105,7 @@ function useMemberGitIdentitySettings() {
   const catalog = useWorkspaceCatalog();
   const hasCloudAccount = useAppCapability('cloudAccount');
   const hasGithubIntegration = useAppCapability('githubIntegration');
-  const setSettingsActiveTab = useSetAtom(settingsActiveTabAtom);
+  const { openSettings } = useOpenSettings();
 
   const personalOperationSettings = useGithubWorkspaceQuery(
     cloudOperations.github.getPersonalOperationSettings,
@@ -254,7 +255,13 @@ function useMemberGitIdentitySettings() {
         }
       });
     },
-    [catalogReady, customEmail, customName, effectivePreference.overrideMyMachine, persistPreference]
+    [
+      catalogReady,
+      customEmail,
+      customName,
+      effectivePreference.overrideMyMachine,
+      persistPreference,
+    ]
   );
 
   const handleSaveCustom = useCallback(() => {
@@ -378,8 +385,8 @@ function useMemberGitIdentitySettings() {
     selectedMode === 'github_noreply' && hasGithubIntegration && !githubNoreplyEmail;
 
   const openGithubSettings = useCallback(() => {
-    setSettingsActiveTab('github');
-  }, [setSettingsActiveTab]);
+    openSettings('github');
+  }, [openSettings]);
 
   return {
     canWrite,
@@ -509,9 +516,7 @@ export function GitCommitIdentitySection() {
       </CompactRow>
 
       {state.selectedMode === 'custom' ? (
-        <CompactRow
-          label={t('settings.general.gitIdentity.customRowLabel', 'Custom Git author')}
-        >
+        <CompactRow label={t('settings.general.gitIdentity.customRowLabel', 'Custom Git author')}>
           <div {...stylex.props(styles.customForm)}>
             <div {...stylex.props(styles.customFields)}>
               <div {...stylex.props(styles.customInputWrap)}>
@@ -676,7 +681,10 @@ export function MobileGitCommitIdentitySection() {
                   state.setCustomEmail(event.target.value);
                   state.setValidationError(null);
                 }}
-                placeholder={t('settings.general.gitIdentity.emailPlaceholder', 'email@example.com')}
+                placeholder={t(
+                  'settings.general.gitIdentity.emailPlaceholder',
+                  'email@example.com'
+                )}
                 aria-label={t('settings.general.gitIdentity.emailPlaceholder', 'email@example.com')}
               />
               {state.validationError ? (

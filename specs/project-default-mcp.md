@@ -17,22 +17,26 @@ staged delivery must not advertise complete support before all entries work.
 
 The workspace Flock document owns MCP catalog entries and one optional
 `projectMcpDefault` row per project, containing only `{ ids: McpServerId[] }`.
-No row means inherit workspace `enabledByDefault`; a row replaces the entire
-selection, including `[]` for none. The first switch edit saves the currently
-effective selection with that change. Once customized, new globally enabled
-servers do not automatically join this project. Concurrent edits to the same
-project use Flock's last-write ordering; this deliberately accepts whole-list
-conflicts rather than introducing per-server inheritance.
+Each machine's Machine Flock document may also carry one optional `mcpDefault`
+row (`{ ids: McpServerId[] }`) owned by the machine owner. No project row means
+inherit the target machine's `mcpDefault`, or workspace `enabledByDefault` when
+that machine has no row; a row replaces the entire selection, including `[]` for
+none. The first switch edit saves the currently effective selection with that
+change. Once customized, new globally enabled servers do not automatically join
+that machine or project. Concurrent edits to the same project or machine use
+Flock's last-write ordering; this deliberately accepts whole-list conflicts
+rather than introducing per-server inheritance.
 
 Local identity is machine id plus local project id; GitHub identity is the
 case-normalized repository name. Neither includes branch or worktree path. A
 local checkout with a GitHub remote remains distinct from a GitHub project.
-Workspace scoping comes from the document. Machine identity identifies the local
-project, never an MCP machine binding. Catalog entries alone own connections.
+Workspace scoping comes from the document. Machine identity identifies local
+projects and per-machine default lists, never an MCP connection machine binding.
+Catalog entries alone own connections.
 
 Authoring precedence is explicit ids (including `[]`), then the target
-conversation's selection on continuation, then project/workspace defaults on
-creation. Existing conversations with no recorded selection stay empty; opening
+conversation's selection on continuation, then project, target-machine, and
+workspace defaults (`project > machine > workspace`) on creation. Existing conversations with no recorded selection stay empty; opening
 one does not retroactively enroll it in new defaults. New delegated conversations
 use their target project, not the caller's selection. Role configuration does not
 own MCP ids. Fork/edit-resend retain their existing source-selection behavior.

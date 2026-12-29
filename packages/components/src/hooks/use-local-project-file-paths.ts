@@ -28,8 +28,19 @@ type LocalProjectFilePathsLoadResult = { paths: string[]; truncated: boolean };
 
 const LOCAL_PROJECT_CACHE_TTL_MS = 60_000;
 const LOCAL_PROJECT_MAX_FILES = 80_000;
+const LOCAL_PROJECT_CACHE_MAX_ENTRIES = 8;
 const localProjectPathsCache = new Map<string, LocalProjectFilePathsEntry>();
 const localProjectPathsInFlight = new Map<string, Promise<LocalProjectFilePathsLoadResult>>();
+
+function setLocalProjectPathsCache(key: string, entry: LocalProjectFilePathsEntry): void {
+  localProjectPathsCache.delete(key);
+  localProjectPathsCache.set(key, entry);
+  while (localProjectPathsCache.size > LOCAL_PROJECT_CACHE_MAX_ENTRIES) {
+    const oldest = localProjectPathsCache.keys().next().value;
+    if (oldest === undefined) break;
+    localProjectPathsCache.delete(oldest);
+  }
+}
 
 const isEntryStale = (entry: LocalProjectFilePathsEntry, now: number): boolean =>
   now - entry.fetchedAt > LOCAL_PROJECT_CACHE_TTL_MS;
@@ -233,7 +244,7 @@ export function useLocalProjectFilePaths(
           truncated: result.truncated,
           fetchedAt: Date.now(),
         };
-        localProjectPathsCache.set(cacheKey, nextEntry);
+        setLocalProjectPathsCache(cacheKey, nextEntry);
         setState({ entry: nextEntry, status: 'ready' });
       })
       .catch((error: unknown) => {

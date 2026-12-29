@@ -1,0 +1,82 @@
+---
+title: Skills 技能
+description: 自动发现项目与机器全局目录中的 SKILL.md 技能指令，支持 skills-lock.json 只读展示及通过 @ 或 $ 在对话中调用。
+---
+
+# Skills 技能
+
+Lody 会自动从项目目录与目标机器的全局目录中发现可复用的 Agent Skill（包含 `SKILL.md` 文件的目录）。Lody 中的 Skills 为**只读浏览与引用**：Lody 负责扫描、渲染与展开路径，安装和编辑文件由你的仓库或命令行工具管理。
+
+<Callout type="idea" title="想给外部 Agent 安装 Lody 官方 Skills？">
+如果你希望 Grok Bot、Muse、Claude Code、Codex 等外部 Agent 或机器人理解 Lody 并通过 `lody` CLI 派发任务，请参阅 [官方 Lody Skills（`LodyAI/skills`）](/zh/docs/lody-skills)。
+</Callout>
+
+## Lody 扫描的精确目录
+
+| 作用域 | 标准扫描目录 | 说明 |
+| --- | --- | --- |
+| **项目级（Project）** | `.agents/skills`、`.claude/skills`、`.codex/skills` | 扫描本地项目目录或 GitHub 仓库默认分支；同时会按当前运行时识别其专属目录（如 `.agent/skills`、`.dsh/skills`、`.minimax/skills`）。 |
+| **全局级（Global）** | `~/.agents/skills`、`~/.claude/skills`、`~/.codex/skills` | 在运行 Daemon 的目标机器当前系统用户下扫描，按机器隔离并仅展示当前 ACP Provider 兼容的目录（Codex 还会列出 `~/.codex/skills/.system` 下的内置系统技能）。 |
+| **`skills-lock.json`** | 仓库根目录 `skills-lock.json` | 若 GitHub 仓库将技能目录写入 `.gitignore` 并提交了 `skills-lock.json`，**Skills** 页会以只读方式展示锁文件声明（含来源、版本/提交与仓内本地条目正文）。 |
+
+<Callout type="info" title="gitignored 本地目录与 Worktree 初始化脚本">
+本地项目中即使技能目录被 `.gitignore` 忽略，只要磁盘上存在就会被正常扫描。对于依赖 `skills-lock.json` 的 GitHub 仓库，外部锁定技能并未落盘在仓库树中，因此不会出现在 `$` 提及列表里，直到通过 [Worktree 初始化脚本](/zh/docs/worktrees)完成安装：
+
+```bash
+# Worktree 初始化脚本示例（设置 → 项目 → [仓库] → worktree 设置）
+npx -y skills install --frozen-lockfile
+```
+</Callout>
+
+## 最小 `SKILL.md` 模板
+
+在任意已扫描目录下创建子文件夹与 `SKILL.md`（例如 `.agents/skills/code-review/SKILL.md`）：
+
+```markdown
+---
+name: code-review
+display_name: 代码审查
+description: 审查拉取请求的正确性、安全性与回归风险。
+---
+
+1. 评论前先通读完整 Diff 与关联 Issue。
+2. 仅汇报 P0/P1 级别问题，并附上文件路径与复现依据。
+```
+
+- `name` 是调用时的标准标识符（使用 `$code-review` 提及）。
+- `display_name`（可选）会在技能列表中显示更易读的名称，提及标记仍保持 `$name`。
+
+## 用 `@` 或 `$` 调用 Skill
+
+在输入框中可以通过两种方式附加 Skill：
+
+- 直接输入 **`$`**（中文/日文输入法下输入 **`￥`** 或 **`¥`** 同样生效），直达 Skills 选择器并按名称或显示名过滤。
+- 输入 **`@`** 后切换到 **Skills** 分类（或直接跨全部 6 类提及项搜索）。
+
+<MentionPreview locale="zh" kind="skill" />
+
+输入框内会保留简洁的 `$skill-name` 标签；发送消息时，Lody 自动展开对应的 `SKILL.md` 路径，供当前 Agent 读取执行。列表会自动按当前 ACP Provider 支持的目录过滤。
+
+## 浏览、缓存与符号链接规则
+
+- **桌面端与 Web：** 前往 **设置 → 项目**，选中项目后切到 **Skills** 标签页，按来源路径分组查看元数据并阅读渲染后的 `SKILL.md`。
+- **移动端（iOS / Android）：** 在聊天输入框中直接使用 `$` 或 `@` 即可调用项目与机器全局 Skills。
+- **缓存与离线**：Lody 会在当前设备缓存技能元数据并在后台刷新；机器暂时离线时，已缓存列表仍可见并标记为待刷新状态。
+- **符号链接（Symlink）**：仅跟随指向项目根目录或用户主目录边界内的合法符号链接，越界或失效链接会自动跳过。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh/docs/lody-skills" title="官方 Lody Skills">
+    从 `LodyAI/skills` 安装 `lody` 与 `lody-cli` 技能，让外部 Agent 与机器人驱动 Lody CLI。
+  </Card>
+  <Card href="/zh/docs/mention" title="提及（@ 与 $）">
+    掌握文件、会话、Agent 角色、Issues、PR 与 Skills 全部 6 类提及方式。
+  </Card>
+  <Card href="/zh/docs/worktrees" title="Worktree 与初始化脚本">
+    在新建 Worktree 时自动拉取依赖并安装锁定的外部 Skills。
+  </Card>
+  <Card href="/zh/docs/mcp" title="MCP 服务器">
+    把可复用的 `SKILL.md` 规范与外部 MCP 工具结合起来使用。
+  </Card>
+</Cards>

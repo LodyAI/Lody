@@ -15,7 +15,7 @@ iOS 原生惯性效果仍未验证。
 
 ## 定位与决策
 
-本实现采用[原始分析](../../proposed/bug-fix/2026-10-11-mobile-conversation-bottom-ownership.zh.md)
+本实现采用原始分析
 中的控制器与 composer 修复方案，保留其真机验收边界。
 
 本修复部分替代[滚动引擎决策](../architecture/2026-09-27-conversation-scroll-engine.zh.md)中的

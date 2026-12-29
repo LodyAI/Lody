@@ -1,4 +1,4 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as MentionPrimitive from './mention/index';
 import * as React from 'react';
 import * as stylex from '@stylexjs/stylex';
@@ -84,11 +84,8 @@ const styles = stylex.create({
     minHeight: field.textareaMinHeight,
   },
   bareInput: { padding: 0 },
-  content: {
-    position: 'relative',
+  contentPositioner: {
     zIndex: themeZ.popover,
-    minWidth: '8rem',
-    overflow: 'hidden',
   },
 });
 
@@ -138,6 +135,7 @@ const MentionInput = React.forwardRef<
       <MentionPrimitive.Input
         ref={ref}
         data-slot="mention-input"
+        focusRing={focusRing}
         className={className}
         containerXstyle={[
           styles.inputShell,
@@ -168,14 +166,16 @@ function MentionContent({
   style,
   ...props
 }: React.ComponentProps<typeof MentionPrimitive.Content>) {
-  const surfaceProps = withClassName(stylex.props(surface.surface, styles.content), className);
+  const positionerProps = stylex.props(styles.contentPositioner);
+  const surfaceProps = withClassName(stylex.props(surface.surface), className);
   return (
     <MentionPrimitive.Portal>
       <MentionPrimitive.Content
         data-slot="mention-content"
         {...props}
-        {...surfaceProps}
-        style={{ ...surfaceProps.style, ...style }}
+        className={positionerProps.className}
+        surfaceClassName={surfaceProps.className}
+        surfaceStyle={{ ...surfaceProps.style, ...style }}
       >
         {children}
       </MentionPrimitive.Content>

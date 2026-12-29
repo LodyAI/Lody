@@ -1,3 +1,4 @@
+import { requestFailureCode } from '../lib/e2ee-actionable-failure';
 import {
   recordIrohObservation,
   hasIrohDailyRecorder,
@@ -56,6 +57,9 @@ export function createEncryptedDispatchLegacy(options: {
     frame: string
   ) => Promise<LocalMachineRpcResponse | null>;
   closeClient?: () => Promise<void>;
+  /** Rejects when the host must not send anything now (its `upgrade-required` halt). It runs
+   * before every iroh call and every Streams frame append, retries and later chunks included. */
+  admitSend?: () => Promise<void>;
   client: (signal: AbortSignal) => Promise<LoroStreamsJsonStreamClient>;
   /** Preferred route when the host has one; Streams RPC remains the fallback. */
   iroh?: {
@@ -71,7 +75,7 @@ export function createEncryptedDispatchLegacy(options: {
   const scope = Scope.makeUnsafe();
   const controller = new AbortController();
   let closed = false;
-  let device: string | undefined;
+  let device: { requesterDevice: string; requesterDeviceId: string } | undefined;
   let flight: Fiber.Fiber<Channel, unknown> | undefined;
   // E2E-only: count a turn dispatch when the stream client appended its frame.
   const effects = clientLossEffects(options.workspaceId);
@@ -104,12 +108,17 @@ export function createEncryptedDispatchLegacy(options: {
       },
     });
   };
-  const channel = (prepared: E2eePreparedDispatch) =>
+  const channel = (requesterDevice: string, requesterDeviceId: string) =>
     Effect.gen(function* () {
-      if (closed || (device && device !== prepared.requesterDevice))
+      if (
+        closed ||
+        (device &&
+          (device.requesterDevice !== requesterDevice ||
+            device.requesterDeviceId !== requesterDeviceId))
+      )
         return yield* Effect.fail(new Error('e2ee_rpc_closed'));
       if (!flight) {
-        device = prepared.requesterDevice;
+        device = { requesterDevice, requesterDeviceId };
         flight = yield* Effect.forkIn(
           Effect.gen(function* () {
             const client = observeAppends(
@@ -120,7 +129,8 @@ export function createEncryptedDispatchLegacy(options: {
             );
             return yield* makeEncryptedStreamsChannel<Call, Reply>({
               workspaceId: options.workspaceId,
-              requesterDevice: prepared.requesterDevice,
+              requesterDevice,
+              requesterDeviceId,
               client,
               acceptResponse: async (original, call, frame) => {
                 if (call.kind === 'dispatch')
@@ -130,6 +140,7 @@ export function createEncryptedDispatchLegacy(options: {
               },
               traceInput: (call) => (call.kind === 'dispatch' ? call.input.userTurnId : undefined),
               trace: (event) => console.debug('[e2ee-rpc-timing]', event),
+              ...(options.admitSend ? { admit: options.admitSend } : {}),
             }).pipe(Scope.provide(scope));
           }),
           scope
@@ -139,7 +150,10 @@ export function createEncryptedDispatchLegacy(options: {
       return yield* Fiber.join(selected).pipe(
         Effect.onError(() =>
           Effect.sync(() => {
-            if (flight === selected) flight = undefined;
+            if (flight === selected) {
+              flight = undefined;
+              device = undefined;
+            }
           })
         )
       );
@@ -219,6 +233,7 @@ export function createEncryptedDispatchLegacy(options: {
     // delivery is deduplicated by the receiver.
     let deadline: ReturnType<typeof setTimeout> | undefined;
     const started = performance.now();
+    if (options.admitSend) await options.admitSend();
     const frames = await Promise.race([
       iroh
         .call(
@@ -297,9 +312,11 @@ export function createEncryptedDispatchLegacy(options: {
           if (closed) return yield* Effect.fail(new Error('e2ee_rpc_closed'));
           if (signal?.aborted) return yield* Effect.fail(new Error('e2ee_rpc_aborted'));
           entered = true;
-          const client = yield* channel(original);
+          const client = yield* channel(original.requesterDevice, original.requesterDeviceId);
           if (closed) return yield* Effect.fail(new Error('e2ee_rpc_closed'));
           if (signal?.aborted) return yield* Effect.fail(new Error('e2ee_rpc_aborted'));
+          if (options.admitSend)
+            yield* Effect.tryPromise({ try: options.admitSend, catch: (cause) => cause });
           attempted = true;
           const reply = yield* client.send(original, call, timeoutMs);
           success = !!reply && (call.kind === 'dispatch' ? 'type' in reply : 'ok' in reply);
@@ -406,7 +423,11 @@ export function createEncryptedDispatchLegacy(options: {
             if (cause instanceof Error && /(?:^|: )e2ee_machine_not_shared$/.test(cause.message))
               withdrawn.add(machineId);
             throw new Error(
-              withdrawn.has(machineId) ? E2EE_MACHINE_NOT_SHARED : 'e2ee_rpc_prepare'
+              withdrawn.has(machineId)
+                ? E2EE_MACHINE_NOT_SHARED
+                : /^(?:e2ee_)?upgrade[-_]required$/.test(requestFailureCode(cause) ?? '')
+                  ? 'e2ee_upgrade-required'
+                  : 'e2ee_rpc_prepare'
             );
           }
         );
@@ -454,6 +475,15 @@ export function createEncryptedDispatchLegacy(options: {
         request: requestFeature,
         supportsRemoteControl,
       }),
+    warm: async (requesterDevice: string, requesterDeviceId: string) => {
+      if (
+        closed ||
+        !/^[0-9a-f]{64}$/.test(requesterDevice) ||
+        !/^[0-9a-f]{64}$/.test(requesterDeviceId)
+      )
+        return;
+      await Effect.runPromise(channel(requesterDevice, requesterDeviceId));
+    },
     close: async () => {
       closed = true;
       controller.abort();
@@ -462,3 +492,5 @@ export function createEncryptedDispatchLegacy(options: {
     },
   };
 }
+
+export { createMachineForkClaimRpc } from '@lody/loro-streams-rpc/e2ee-streams';

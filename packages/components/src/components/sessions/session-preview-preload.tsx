@@ -2,126 +2,80 @@ import { useEffect } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { usePlatformCapability } from '@lody/platform/react';
-import {
-  formatPreviewTargetUrl,
-  parseBrowserAddress,
-  type SessionMeta,
-  type SessionPreviewDocState,
-} from '@lody/shared';
-
+import * as S from '@lody/shared';
 import { activeWorkspaceRuntimeAtom, userAtom } from '@/atoms';
 import { isElectronRenderer } from '@/lib/electron';
-import { hasUsableManagedPreviewUrl } from '@/lib/managed-preview-connection';
-import { buildManagedViewerUrl, samePreviewTargetOrigin } from '@/lib/session-browser-url';
-import {
-  canPrepareManagedPreviewFrame,
-  prepareManagedPreviewFrame,
-} from './managed-preview-frame-cache';
+import { verifyRemotePreviewStatus } from '@/lib/preview-health-probe';
+import * as Url from '@/lib/session-browser-url';
+import * as Cache from './managed-preview-frame-cache';
 import { rememberSessionRemotePreview } from './session-browser-resume-state';
 
-/** Observes the visible conversation's existing document; no extra doc or polling. */
-export function SessionPreviewPreload({
-  session,
-  preview,
-}: {
-  session: SessionMeta;
-  preview: SessionPreviewDocState | undefined;
+export function SessionPreviewPreload(p: {
+  session: S.SessionMeta;
+  preview?: S.SessionPreviewDocState;
 }) {
-  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
-  const user = useAtomValue(userAtom);
+  const rt = useAtomValue(activeWorkspaceRuntimeAtom);
+  const uid = useAtomValue(userAtom)?.id;
   const enabled = usePlatformCapability('remotePreview');
-  const { t } = useTranslation();
-  const title = t('sessions.browser.managedFrameTitle', 'Managed preview');
-  const candidate = preview?.candidate;
-  const candidateUrl =
-    candidate?.status === 'available' && candidate.target
-      ? formatPreviewTargetUrl(candidate.target)
-      : null;
-  const endpointId =
-    preview?.connection?.status === 'active' ? preview.connection.endpointId : null;
+  const title = useTranslation().t('sessions.browser.managedFrameTitle', 'Managed preview');
+  const tgt = p.preview?.candidate?.status === 'available' ? p.preview.candidate.target : undefined;
+  const candUrl = tgt ? S.formatPreviewTargetUrl(tgt) : null;
+  const conn = Url.hasUsableManagedPreviewUrl(p.preview?.connection) ? p.preview.connection : null;
+  const epId = p.preview?.connection?.status === 'active' ? p.preview.connection.endpointId : null;
+  const { id, machineId: mid, isArchived } = p.session;
 
   useEffect(() => {
-    if (
-      !enabled ||
-      session.isArchived ||
-      !runtime ||
-      (runtime.contentMode === 'e2ee' &&
-        runtime.protectedCodeCollabRole &&
-        runtime.protectedCodeCollabRole.get() !== 'write') ||
-      !user?.id ||
-      !candidateUrl ||
-      !endpointId ||
-      !canPrepareManagedPreviewFrame(session.id)
-    )
-      return undefined;
-    let disposed = false;
+    const ro =
+      rt?.contentMode === 'e2ee' &&
+      rt.protectedCodeCollabRole &&
+      rt.protectedCodeCollabRole.get() !== 'write';
+    const ready = enabled && !isArchived && rt && !ro && uid && candUrl && epId;
+    if (!ready || !Cache.canPrepareManagedPreviewFrame(id)) return;
+    let dead = false;
     let started = false;
-    let release: (() => void) | undefined;
-    const prepare = async () => {
-      if (started || disposed || document.hidden) return;
+    let rel: (() => void) | undefined;
+    const ac = new AbortController();
+
+    const run = async () => {
+      if (started || dead || document.hidden) return;
       started = true;
       try {
-        // A persisted active flag is only a hint. Confirm the live endpoint once,
-        // without renewal, and keep local desktop viewing on its local route.
-        if (
-          isElectronRenderer() &&
-          (await runtime.resolveMachineTargetPlane?.(session.machineId)) !== 'cloud'
-        )
-          return;
-        if (disposed) return;
-        const response = await runtime.requestSessionPreviewStatus(
-          session.machineId,
-          session.id,
-          user.id
-        );
-        const connection = response?.success ? response.connection : undefined;
-        const address = parseBrowserAddress(candidateUrl);
-        if (
-          disposed ||
-          document.hidden ||
-          !hasUsableManagedPreviewUrl(connection) ||
-          connection.endpointId !== endpointId ||
-          address.engine !== 'managed-preview' ||
-          !address.target ||
-          !samePreviewTargetOrigin(connection.target, address.target)
-        )
-          return;
-        rememberSessionRemotePreview(session.id, connection, response?.expiresAt);
-        release = prepareManagedPreviewFrame(
-          session.id,
-          buildManagedViewerUrl(connection.publicUrl, address.target),
+        if (isElectronRenderer() && (await rt.resolveMachineTargetPlane?.(mid)) !== 'cloud') return;
+        const addr = S.parseBrowserAddress(candUrl);
+        if (dead || addr.engine !== 'managed-preview' || !addr.target) return;
+        const dc = conn && Url.samePreviewTargetOrigin(conn.target, addr.target) ? conn : undefined;
+        const res = await verifyRemotePreviewStatus({
+          directCandidate: dc,
+          renewDirect: false,
+          signal: ac.signal,
+          stopOnDirectFailure: true,
+          requestStatus: () => rt.requestSessionPreviewStatus(mid, id, uid),
+        });
+        if (dead || document.hidden || res.kind !== 'ok') return;
+        const c = res.connection;
+        if (!Url.hasUsableManagedPreviewUrl(c) || c.endpointId !== epId) return;
+        if (!Url.samePreviewTargetOrigin(c.target, addr.target)) return;
+        rememberSessionRemotePreview(id, c, res.expiresAt);
+        rel = Cache.prepareManagedPreviewFrame(
+          id,
+          Url.buildManagedViewerUrl(c.publicUrl, addr.target),
           title
         );
       } catch {
-        // Speculation is optional; opening Browser owns visible errors and recovery.
+        /* optional */
       }
     };
-    const visibilityChanged = () => {
-      if (document.hidden) {
-        if (started) disposed = true;
-        release?.();
-      } else {
-        void prepare();
-      }
-    };
-    document.addEventListener('visibilitychange', visibilityChanged);
-    void prepare();
-    return () => {
-      disposed = true;
-      document.removeEventListener('visibilitychange', visibilityChanged);
-      release?.();
-    };
-  }, [
-    enabled,
-    runtime,
-    user?.id,
-    session.id,
-    session.machineId,
-    session.isArchived,
-    candidateUrl,
-    endpointId,
-    title,
-  ]);
 
+    const onVis = () =>
+      document.hidden ? (started && (dead = true), ac.abort(), rel?.()) : void run();
+    document.addEventListener('visibilitychange', onVis);
+    void run();
+    return () => (
+      (dead = true),
+      ac.abort(),
+      document.removeEventListener('visibilitychange', onVis),
+      rel?.()
+    );
+  }, [enabled, rt, uid, id, mid, isArchived, candUrl, epId, conn, title]);
   return null;
 }

@@ -35,6 +35,10 @@ export type FileIndexScanWorkerInput = {
   readonly maxRawTextBytes: number;
   readonly entryBudget: number;
   readonly recursive: boolean;
+  readonly priorityDirectories?: readonly string[];
+  readonly precomputedUntrackedPaths?: readonly string[];
+  /** Set when the caller already proved the root is not inside a Git worktree. */
+  readonly skipGitScan?: boolean;
 };
 
 export type FileIndexScanWorkerResult = {
@@ -57,6 +61,7 @@ export type FileIndexFullStateWorkerInput = {
     readonly source: 'diff-store';
     readonly state: CodeCollabV2AllChangesState;
     readonly computeMs: number;
+    readonly knownNotGitWorktree?: boolean;
   };
 };
 
@@ -80,7 +85,7 @@ export type FileIndexFullStateWorkerResult =
   | {
       readonly kind: 'full-state';
       readonly status: 'needs-provided-all-changes';
-      readonly reason: 'not-git';
+      readonly reason: 'not-git' | 'no-commits';
     };
 
 export type FileIndexWorkerInput = FileIndexScanWorkerInput | FileIndexFullStateWorkerInput;
@@ -145,6 +150,9 @@ async function computeFullFileIndexState(
     maxRawTextBytes: input.maxRawTextBytes,
     entryBudget: input.entryBudget,
     recursive: !input.projectMembers,
+    priorityDirectories: input.priorityDirectories,
+    precomputedUntrackedPaths: allChangesResult.untrackedPaths,
+    skipGitScan: allChangesResult.knownNotGitWorktree === true,
     signal: input.signal,
   });
   if (input.projectMembers) {
@@ -194,8 +202,10 @@ async function resolveFullStateAllChanges(input: FileIndexFullStateWorkerInput):
       readonly source: 'git' | 'diff-store';
       readonly allChanges: CodeCollabV2AllChangesState;
       readonly allChangesMs: number;
+      readonly untrackedPaths?: readonly string[];
+      readonly knownNotGitWorktree?: boolean;
     }
-  | { readonly status: 'needs-provided-all-changes'; readonly reason: 'not-git' }
+  | { readonly status: 'needs-provided-all-changes'; readonly reason: 'not-git' | 'no-commits' }
 > {
   if (input.providedAllChanges) {
     return {
@@ -203,6 +213,7 @@ async function resolveFullStateAllChanges(input: FileIndexFullStateWorkerInput):
       source: input.providedAllChanges.source,
       allChanges: input.providedAllChanges.state,
       allChangesMs: input.providedAllChanges.computeMs,
+      knownNotGitWorktree: input.providedAllChanges.knownNotGitWorktree,
     };
   }
   if (input.projectMembers) {
@@ -221,26 +232,34 @@ async function resolveFullStateAllChanges(input: FileIndexFullStateWorkerInput):
     input.signal
   );
   if (!resolvedBase.ok) {
-    return { status: 'needs-provided-all-changes', reason: 'not-git' };
+    return {
+      status: 'needs-provided-all-changes',
+      reason: resolvedBase.reason === 'not_a_git_worktree' ? 'not-git' : 'no-commits',
+    };
   }
+  const untrackedPaths: string[] = [];
   const allChanges = await computeAllChanges(input.workspaceRoot, {
     diffBase: resolvedBase.commit,
     signal: input.signal,
+    untrackedPathsOut: untrackedPaths,
   });
   return {
     status: 'ok',
     source: 'git',
     allChanges,
     allChangesMs: Date.now() - allChangesStartedAtMs,
+    untrackedPaths,
   };
 }
 
 async function scanDirectoryEntries(
   options: FileIndexScanWorkerInput
 ): Promise<Map<string, CodeCollabV2FileTreeValue>> {
-  const gitEntries = await scanGitDirectoryEntries(options);
-  if (gitEntries) {
-    return gitEntries;
+  if (!options.skipGitScan) {
+    const gitEntries = await scanGitDirectoryEntries(options);
+    if (gitEntries) {
+      return gitEntries;
+    }
   }
 
   const entries = new Map<string, CodeCollabV2FileTreeValue>();
@@ -251,10 +270,11 @@ async function scanDirectoryEntries(
     },
   ];
   let remainingEntries = Math.max(0, options.entryBudget);
-  // Prune `.gitignore`d entries before reading into them; null outside Git.
+  // Prune `.gitignore`d entries before reading into them; skips Git queries outside Git.
   const ignoreFilter = await createGitIgnoreScanFilter(
     options.directoryAbsolutePath,
-    options.signal
+    options.signal,
+    { knownNotGitWorktree: options.skipGitScan === true }
   );
 
   while (queue.length > 0 && remainingEntries > 0) {

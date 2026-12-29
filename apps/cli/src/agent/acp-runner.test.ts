@@ -1,5 +1,8 @@
+import { createSorbetCredentialsHandler } from '@/lib/sorbet-credentials';
+import type { AgentConfigId, MachineId } from '@lody/shared';
 import { isPidAliveSyncLegacy } from '@lody/shared/node/process';
-import { AgentSideConnection, PROTOCOL_VERSION, type Stream } from '@agentclientprotocol/sdk';
+import * as acp from '@agentclientprotocol/sdk/unstable';
+import { PROTOCOL_VERSION, type Stream } from '@agentclientprotocol/sdk/unstable';
 import {
   initializeAndSetAcpSessionArchived,
   initializeAndReadAcpRateLimits,
@@ -59,6 +62,74 @@ function createFakeChildProcess(options?: {
   });
   return child;
 }
+
+describe('Sorbet shared-service endpoint creation', () => {
+  it.each(['saved', 'reply-lost', 'unsupported'] as const)(
+    'handles %s without starting a session or replaying creation',
+    async (scenario) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-sorbet-create-'));
+      const registry = path.join(dir, 'registry.jsonl');
+      const connector = `
+      const fs = require('node:fs');
+      const send = (id,result) => console.log(JSON.stringify({jsonrpc:'2.0',id,result}));
+      require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+        const {id,method,params}=JSON.parse(line);
+        if(method==='initialize') return send(id,{protocolVersion:2,info:{name:'sorbet',version:'test'},capabilities:{_meta:{'sorbet.dev':{customProviders:{version:${scenario === 'unsupported' ? 2 : 1}}}}}});
+        if(method!=='_sorbet/providers/custom/create') process.exit(2);
+        const provider={...params,id:'gateway'};
+        fs.appendFileSync(${JSON.stringify(registry)},JSON.stringify(provider)+'\\n');
+        if(${scenario === 'reply-lost'}) process.exit(1);
+        send(id,{provider:{...provider,catalogRefs:[],models:provider.models.map(m=>({...m,reasoning:true}))}});
+      });`;
+      vi.spyOn(loginShell, 'getLoginShellEnvLegacy').mockResolvedValue({});
+      vi.spyOn(setting, 'resolveACPProcessLaunchAsync').mockResolvedValue({
+        command: process.execPath,
+        args: ['-e', connector],
+      });
+      const provider = {
+        name: 'Office',
+        protocol: 'openai-completions' as const,
+        baseUrl: 'http://localhost/v1',
+        models: [{ id: 'example' }],
+      };
+      vi.stubEnv('LODY_DATA_DIR', dir);
+      try {
+        const machineId = 'machine' as MachineId;
+        const id = 'provider' as AgentConfigId;
+        const handler = createSorbetCredentialsHandler(
+          {
+            getAgentConfigForMachineLaunch: async () => ({
+              id,
+              machineId,
+              name: 'Lody Agent',
+              cliType: 'builtin',
+              agentType: 'sorbet',
+              env: {},
+              description: undefined,
+            }),
+          },
+          machineId
+        );
+        const result = handler.createProvider(id, provider);
+        if (scenario === 'saved')
+          await expect(result).resolves.toEqual({ ...provider, id: 'gateway' });
+        else await expect(result).rejects.toThrow();
+        const records = fs.existsSync(registry)
+          ? fs
+              .readFileSync(registry, 'utf8')
+              .trim()
+              .split('\n')
+              .map((line) => JSON.parse(line))
+          : [];
+        expect(records).toEqual(scenario === 'unsupported' ? [] : [{ ...provider, id: 'gateway' }]);
+      } finally {
+        vi.unstubAllEnvs();
+        vi.restoreAllMocks();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  );
+});
 
 describe('spawnAcpProcess', () => {
   it('spawns ACP agents in a detached process group on POSIX', () => {
@@ -154,6 +225,64 @@ base_url = "https://gateway.example/v1"
   });
 });
 
+const connectTestV1Agent = (
+  handlers: {
+    initialize: (params: acp.InitializeRequest) => Promise<acp.InitializeResponse>;
+    newSession?: (params: acp.NewSessionRequest) => Promise<acp.NewSessionResponse>;
+    loadSession?: (params: acp.LoadSessionRequest) => Promise<acp.LoadSessionResponse>;
+    closeSession?: (params: acp.CloseSessionRequest) => Promise<acp.CloseSessionResponse>;
+    deleteSession?: (params: acp.DeleteSessionRequest) => Promise<acp.DeleteSessionResponse>;
+    authenticate?: (params: acp.AuthenticateRequest) => Promise<acp.AuthenticateResponse>;
+    prompt?: (params: acp.PromptRequest) => Promise<acp.PromptResponse>;
+    cancel?: (params: acp.CancelNotification) => Promise<void>;
+    extMethod?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+  },
+  stream: Stream
+) => {
+  let app = acp
+    .agent({ name: 'test-agent' })
+    .onRequest(acp.methods.agent.initialize, ({ params }) => handlers.initialize(params));
+  if (handlers.newSession) {
+    const fn = handlers.newSession;
+    app = app.onRequest(acp.methods.agent.session.new, ({ params }) => fn(params));
+  }
+  if (handlers.loadSession) {
+    const fn = handlers.loadSession;
+    app = app.onRequest(acp.methods.agent.session.load, ({ params }) => fn(params));
+  }
+  if (handlers.closeSession) {
+    const fn = handlers.closeSession;
+    app = app.onRequest(acp.methods.agent.session.close, ({ params }) => fn(params));
+  }
+  if (handlers.deleteSession) {
+    const fn = handlers.deleteSession;
+    app = app.onRequest(acp.methods.agent.session.delete, ({ params }) => fn(params));
+  }
+  if (handlers.authenticate) {
+    const fn = handlers.authenticate;
+    app = app.onRequest(acp.methods.agent.authenticate, ({ params }) => fn(params));
+  }
+  if (handlers.prompt) {
+    const fn = handlers.prompt;
+    app = app.onRequest(acp.methods.agent.session.prompt, ({ params }) => fn(params));
+  }
+  if (handlers.cancel) {
+    const fn = handlers.cancel;
+    app = app.onNotification(acp.methods.agent.session.cancel, ({ params }) => fn(params));
+  }
+  if (handlers.extMethod) {
+    const fn = handlers.extMethod;
+    app = app.onRequest('*', ({ method, params }) =>
+      fn(method, (params ?? {}) as Record<string, unknown>)
+    );
+  }
+  const conn = app.connect(stream);
+  return {
+    sessionUpdate: (params: acp.SessionNotification) =>
+      conn.client.notify(acp.methods.client.session.update, params),
+  };
+};
+
 describe('shutdownLocalAcpAgent', () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -169,8 +298,8 @@ describe('shutdownLocalAcpAgent', () => {
     const stored = new Set<string>();
     const requests: string[] = [];
     let onRequest = () => {};
-    const _agent = new AgentSideConnection(
-      () => ({
+    const _agent = connectTestV1Agent(
+      {
         initialize: async () => ({
           protocolVersion: PROTOCOL_VERSION,
           agentCapabilities: {
@@ -196,7 +325,7 @@ describe('shutdownLocalAcpAgent', () => {
         authenticate: async () => ({}),
         prompt: async () => ({ stopReason: 'end_turn' as const }),
         cancel: async () => {},
-      }),
+      },
       { readable: outbound.readable, writable: inbound.writable } as Stream
     );
     const { client, acpSessionId } = await createAcpClient({
@@ -307,6 +436,117 @@ describe('shutdownLocalAcpAgent', () => {
       '[test-local-agent] ACP agent process could not be terminated'
     );
   });
+
+  it('closes stdin and shuts down runtime before signalling the process group, even if runtime shutdown rejects', async () => {
+    const table = new FakeProcessTable('linux');
+    const child = spawnAgent(table);
+    const leader = child.pid ?? -1;
+    const events: string[] = [];
+
+    const fakeStdin = {
+      destroyed: false,
+      writableEnded: false,
+      writable: true,
+      end: () => {
+        fakeStdin.writableEnded = true;
+        events.push(`stdin.end(signals=${table.delivered.length})`);
+      },
+    };
+    Object.defineProperty(child, 'stdin', { value: fakeStdin, configurable: true });
+
+    const failingClient = {
+      shutdownRuntime: async () => {
+        events.push(`shutdownRuntime(signals=${table.delivered.length})`);
+        throw new Error('Synthetic runtime shutdown failure');
+      },
+    } as never;
+
+    await expect(
+      shutdownLocalAcpAgent({
+        agentProcess: child,
+        client: failingClient,
+        logger: createSilentLogger(),
+        sessionLabel: 'test-stdin-first',
+        nodeProcess: table.api,
+      })
+    ).resolves.toBeUndefined();
+
+    expect(events).toEqual(['shutdownRuntime(signals=0)', 'stdin.end(signals=0)']);
+    expect(fakeStdin.writableEnded).toBe(true);
+    expect(table.delivered).toEqual([{ target: -leader, signal: 'SIGTERM' }]);
+    expect(table.isAlive(leader)).toBe(false);
+  });
+
+  it('lets a Windows stdio adapter exit cleanly on stdin EOF without spawning taskkill', async () => {
+    vi.useFakeTimers();
+    const table = new FakeProcessTable('win32');
+    const child = spawnAgent(table);
+    const pid = child.pid ?? -1;
+    child.stdin?.once('finish', () => {
+      setTimeout(() => {
+        table.kill(pid, 'SIGTERM');
+      }, 50);
+    });
+
+    const shutdown = shutdownLocalAcpAgent({
+      agentProcess: child,
+      logger: createSilentLogger(),
+      sessionLabel: 'title-generator:builtin/pi',
+      exitTimeoutMs: 3000,
+      nodeProcess: table.api,
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    await shutdown;
+
+    expect(table.spawned.filter((call) => call.command === 'taskkill')).toEqual([]);
+    expect(table.isAlive(pid)).toBe(false);
+  });
+
+  it('skips the Windows stdin EOF grace wait and force-kills the tree when force is set', async () => {
+    const table = new FakeProcessTable('win32');
+    const child = spawnAgent(table);
+    const pid = child.pid ?? -1;
+    const descendant = table.addDescendant(pid);
+
+    await shutdownLocalAcpAgent({
+      agentProcess: child,
+      logger: createSilentLogger(),
+      sessionLabel: 'title-generator:builtin/pi',
+      exitTimeoutMs: 3000,
+      force: true,
+      nodeProcess: table.api,
+    });
+
+    expect(table.spawned.filter((call) => call.command === 'taskkill').map((c) => c.args)).toEqual([
+      ['/PID', String(pid), '/T', '/F'],
+    ]);
+    expect(table.isAlive(pid)).toBe(false);
+    expect(table.isAlive(descendant)).toBe(false);
+  });
+
+  it('escalates to taskkill on Windows if the stdio adapter does not exit within EOF grace', async () => {
+    vi.useFakeTimers();
+    const table = new FakeProcessTable('win32');
+    const child = spawnAgent(table);
+    const pid = child.pid ?? -1;
+    const descendant = table.addDescendant(pid);
+
+    const shutdown = shutdownLocalAcpAgent({
+      agentProcess: child,
+      logger: createSilentLogger(),
+      sessionLabel: 'title-generator:builtin/pi',
+      exitTimeoutMs: 3000,
+      nodeProcess: table.api,
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    await shutdown;
+
+    expect(
+      table.spawned.filter((call) => call.command === 'taskkill').length
+    ).toBeGreaterThanOrEqual(1);
+    expect(table.isAlive(pid)).toBe(false);
+    expect(table.isAlive(descendant)).toBe(false);
+  });
 });
 
 describe('read-only quota ACP handshake', () => {
@@ -329,8 +569,8 @@ describe('read-only quota ACP handshake', () => {
       };
       let sessions = 0;
       let initialization: unknown;
-      const _server = new AgentSideConnection(
-        () => ({
+      const _server = connectTestV1Agent(
+        {
           initialize: async (params) => {
             initialization = params.clientCapabilities;
             return {
@@ -356,7 +596,7 @@ describe('read-only quota ACP handshake', () => {
               throw new Error(method);
             return limits;
           },
-        }),
+        },
         { readable: outbound.readable, writable: inbound.writable } as Stream
       );
       const result = initializeAndReadAcpRateLimits({
@@ -370,269 +610,6 @@ describe('read-only quota ACP handshake', () => {
         terminal: false,
         fs: { readTextFile: false, writeTextFile: false },
       });
-    }
-  );
-});
-
-describe('Antigravity quota ACP compatibility', () => {
-  // Synthetic data matching the official 1.4.5 /usage layout, not a user transcript.
-  const usage = `### Session Usage
-- **Session total:** data not available yet
-
-### Quota Limits
-- **Gemini Models**
-  *(Models within this group: Gemini Flash, Gemini Pro)*
-  - **Weekly Limit Remaining:** 25% remaining (resets Jan 8, 2030, 16:11 UTC)
-  - **Five Hour Limit Remaining:** 0% remaining (resets Jan 2, 2030, 21:11 UTC)
-- **Claude and GPT models**
-  - **Weekly Limit Remaining:** 100% remaining (resets Jan 8, 2030, 16:46 UTC)
-  - **Five Hour Limit Remaining:** 81.5% remaining (resets Jan 2, 2030, 21:46 UTC)`;
-
-  async function query(
-    options: {
-      text?: string;
-      commands?: string[];
-      cliType?: 'registry' | 'custom';
-      serverName?: string;
-      stopReason?: 'end_turn' | 'cancelled';
-      beforeNewResponse?: boolean;
-      deletion?: 'advertised' | 'failing';
-    } = {}
-  ) {
-    const outbound = new TransformStream();
-    const inbound = new TransformStream();
-    const prompts: unknown[] = [];
-    const sessions: unknown[] = [];
-    const deleted: string[] = [];
-    const advertise = async () =>
-      server.sessionUpdate({
-        sessionId: 'quota-session',
-        update: {
-          sessionUpdate: 'available_commands_update',
-          availableCommands: (options.commands ?? ['usage']).map((name) => ({
-            name,
-            description: name,
-          })),
-        },
-      });
-    const server = new AgentSideConnection(
-      () => ({
-        initialize: async () => ({
-          protocolVersion: PROTOCOL_VERSION,
-          agentInfo: { name: options.serverName ?? 'antigravity-acp', version: '1.4.5' },
-          ...(options.deletion
-            ? { agentCapabilities: { sessionCapabilities: { delete: {} } } }
-            : {}),
-        }),
-        deleteSession: async (params) => {
-          if (options.deletion === 'failing') throw new Error('Synthetic delete failure');
-          deleted.push(params.sessionId);
-          return {};
-        },
-        newSession: async (params) => {
-          sessions.push(params);
-          if (options.beforeNewResponse) await advertise();
-          else
-            queueMicrotask(() => {
-              void advertise();
-            });
-          return { sessionId: 'quota-session' };
-        },
-        authenticate: async () => {
-          throw new Error('Must not log in');
-        },
-        prompt: async (params) => {
-          prompts.push(params);
-          await server.sessionUpdate({
-            sessionId: 'other',
-            update: {
-              sessionUpdate: 'agent_message_chunk',
-              content: { type: 'text', text: 'unrelated' },
-            },
-          });
-          const text = options.text ?? usage;
-          for (const part of [text.slice(0, 77), text.slice(77)]) {
-            await server.sessionUpdate({
-              sessionId: params.sessionId,
-              update: {
-                sessionUpdate: 'agent_message_chunk',
-                content: { type: 'text', text: part },
-              },
-            });
-          }
-          return { stopReason: options.stopReason ?? 'end_turn' };
-        },
-        cancel: async () => {},
-      }),
-      { readable: outbound.readable, writable: inbound.writable } as Stream
-    );
-    const outcome = initializeAndReadAcpRateLimits(
-      {
-        readable: inbound.readable,
-        writable: outbound.writable,
-      } as Stream,
-      {
-        cliType: options.cliType ?? 'registry',
-        agentType: 'antigravity-acp',
-        workdir: '/quota-scratch',
-      }
-    );
-    return { outcome, prompts, sessions, deleted };
-  }
-
-  it.each([false, true])(
-    'reads separate weekly and 5h windows (early commands: %s)',
-    async (beforeNewResponse) => {
-      const { outcome, prompts, sessions } = await query({ beforeNewResponse });
-      const snapshot = await outcome;
-      expect(snapshot.rateLimits).toEqual([
-        {
-          limitId: 'antigravity-acp',
-          scope: { providerId: 'antigravity' },
-          windows: [
-            {
-              label: 'Gemini Models',
-              usedPercent: 75,
-              windowDurationSeconds: 604800,
-              resetsAtEpochSeconds: Date.parse('2030-01-08T16:11:00Z') / 1000,
-            },
-            {
-              label: 'Gemini Models',
-              usedPercent: 100,
-              windowDurationSeconds: 18000,
-              resetsAtEpochSeconds: Date.parse('2030-01-02T21:11:00Z') / 1000,
-            },
-            {
-              label: 'Claude and GPT models',
-              usedPercent: 0,
-              windowDurationSeconds: 604800,
-              resetsAtEpochSeconds: Date.parse('2030-01-08T16:46:00Z') / 1000,
-            },
-            {
-              label: 'Claude and GPT models',
-              usedPercent: 18.5,
-              windowDurationSeconds: 18000,
-              resetsAtEpochSeconds: Date.parse('2030-01-02T21:46:00Z') / 1000,
-            },
-          ],
-        },
-      ]);
-      expect(sessions).toEqual([{ cwd: '/quota-scratch', mcpServers: [] }]);
-      expect(prompts).toEqual([
-        { sessionId: 'quota-session', prompt: [{ type: 'text', text: '/usage' }] },
-      ]);
-    }
-  );
-
-  it.each([
-    { cliType: 'custom' as const },
-    { serverName: 'another-agent' },
-    { commands: [] },
-    { text: 'Quota is unavailable' },
-    { text: usage.replace('25%', '125%') },
-    { text: 'x'.repeat(65537) },
-    { stopReason: 'cancelled' as const },
-  ])(
-    'rejects unsupported or invalid quota without manufacturing values: case %#',
-    async (options) => {
-      const { outcome, prompts } = await query(options);
-      await expect(outcome).rejects.toThrow();
-      if (options.cliType || options.serverName || options.commands) expect(prompts).toEqual([]);
-    }
-  );
-
-  it.each([undefined, 'advertised', 'failing'] as const)(
-    'returns the reading and deletes the scratch session only when advertised (%s)',
-    async (deletion) => {
-      const { outcome, deleted } = await query({ deletion });
-      expect((await outcome).rateLimits[0]?.windows).toHaveLength(4);
-      expect(deleted).toEqual(deletion === 'advertised' ? ['quota-session'] : []);
-    }
-  );
-
-  it('keeps missing and unzoned resets unknown without inventing weekly quota', async () => {
-    const { outcome } = await query({
-      text: `### Quota Limits
-- **Gemini Models**
-  - **Five Hour Limit Remaining:** 10% remaining (resets Jan 2, 2030, 21:11)
-- **Claude and GPT models**
-  - **Five Hour Limit Remaining:** 20% remaining`,
-    });
-    expect((await outcome).rateLimits[0]?.windows).toEqual([
-      {
-        label: 'Gemini Models',
-        usedPercent: 90,
-        windowDurationSeconds: 18000,
-        resetsAtEpochSeconds: null,
-      },
-      {
-        label: 'Claude and GPT models',
-        usedPercent: 80,
-        windowDurationSeconds: 18000,
-        resetsAtEpochSeconds: null,
-      },
-    ]);
-  });
-
-  it.each(['commands', 'reply'] as const)(
-    'cancels while waiting for %s and removes scratch after the child exits',
-    async (phase) => {
-      vi.spyOn(loginShell, 'getLoginShellEnvLegacy').mockResolvedValue({});
-      vi.spyOn(setting, 'resolveACPProcessLaunchAsync').mockResolvedValue({
-        command: 'synthetic-antigravity',
-        args: [],
-      });
-      const controller = new AbortController();
-      let ready = () => {};
-      const waiting = new Promise<void>((resolve) => {
-        ready = resolve;
-      });
-      let child: ChildProcess | undefined;
-      let scratch = '';
-      const script = `
-      const readline = require('node:readline');
-      const send = value => console.log(JSON.stringify(value));
-      readline.createInterface({ input: process.stdin }).on('line', line => {
-        const r = JSON.parse(line);
-        if (r.method === 'initialize') send({ jsonrpc: '2.0', id: r.id, result: { protocolVersion: 1, agentInfo: { name: 'antigravity-acp', version: '1.4.5' } } });
-        if (r.method === 'session/new') {
-          send({ jsonrpc: '2.0', id: r.id, result: { sessionId: 'quota' } });
-          if (${JSON.stringify(phase)} === 'commands') console.error('waiting');
-          else send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'quota', update: { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'usage', description: 'Quota' }] } } });
-        }
-        if (r.method === 'session/prompt') console.error('waiting');
-      });`;
-      try {
-        const outcome = queryLocalAcpRateLimits({
-          cliType: 'registry',
-          agentType: 'antigravity-acp',
-          workdir: process.cwd(),
-          env: {},
-          logger: createSilentLogger(),
-          signal: controller.signal,
-          terminalManager: {} as never,
-          onUpdateMessage: () => {},
-          onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
-          spawnImpl: ((_command, _args, options) => {
-            scratch = String(options.cwd);
-            child = spawn(process.execPath, ['-e', script], options);
-            child.stderr?.on('data', (data) => {
-              if (String(data).includes('waiting')) ready();
-            });
-            return child;
-          }) as NonNullable<Parameters<typeof queryLocalAcpRateLimits>[0]['spawnImpl']>,
-        });
-        const rejected = expect(outcome).rejects.toThrow('cancelled');
-        await waiting;
-        expect(fs.existsSync(scratch)).toBe(true);
-        expect(scratch).not.toBe(process.cwd());
-        controller.abort();
-        await rejected;
-        expect(child?.exitCode !== null || child?.signalCode !== null).toBe(true);
-        expect(fs.existsSync(scratch)).toBe(false);
-      } finally {
-        vi.restoreAllMocks();
-      }
     }
   );
 });
@@ -667,8 +644,8 @@ describe('ACP archive synchronization (#1537)', () => {
     const unexpected = async () => {
       throw new Error('Archive must never activate an agent');
     };
-    const _server = new AgentSideConnection(
-      () => ({
+    const _server = connectTestV1Agent(
+      {
         initialize: async (params) => {
           expect(params.clientCapabilities).toMatchObject({
             terminal: false,
@@ -690,7 +667,7 @@ describe('ACP archive synchronization (#1537)', () => {
           requests.push({ method, params });
           return {};
         },
-      }),
+      },
       { readable: outbound.readable, writable: inbound.writable } as Stream
     );
     const stream = { readable: inbound.readable, writable: outbound.writable } as Stream;
@@ -723,8 +700,8 @@ describe('ACP archive synchronization (#1537)', () => {
     const unexpected = async () => {
       throw new Error('Unexpected activation');
     };
-    const _server = new AgentSideConnection(
-      () => ({
+    const _server = connectTestV1Agent(
+      {
         initialize: async () => ({
           protocolVersion: PROTOCOL_VERSION,
           agentCapabilities: {
@@ -739,7 +716,7 @@ describe('ACP archive synchronization (#1537)', () => {
           mutations.push({ method, params });
           return {};
         },
-      }),
+      },
       { readable: outbound.readable, writable: inbound.writable } as Stream
     );
     await expect(
@@ -814,6 +791,51 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
       }
     }
   );
+
+  it('strips user piExtensions from standalone archive handshakes while preserving piPath', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-archive-pi-ext-'));
+    const script = path.join(directory, 'agent.js');
+    fs.writeFileSync(
+      script,
+      `
+require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+  const {id, method} = JSON.parse(line);
+  if (id === undefined) return;
+  if (method === 'initialize') {
+    console.log(JSON.stringify({jsonrpc:'2.0', id, result: {protocolVersion: 1, agentCapabilities: {}}}));
+  }
+});
+`
+    );
+    const resolveSpy = vi.spyOn(setting, 'resolveACPProcessLaunchAsync').mockResolvedValue({
+      command: process.execPath,
+      args: [script],
+    });
+    vi.spyOn(loginShell, 'getLoginShellEnvLegacy').mockResolvedValue({});
+    try {
+      const outcome = await setLocalAcpSessionArchived({
+        cliType: 'builtin',
+        agentType: 'pi',
+        runtimeOverrides: {
+          piPath: '/custom/pi',
+          piExtensions: ['/nonexistent/stale-extension.ts'],
+        },
+        nativeSessionId: '/tmp/session.jsonl',
+        archived: true,
+        logger: createSilentLogger(),
+        shouldApply: async () => true,
+      });
+      expect(outcome).toBe('unsupported');
+      expect(resolveSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          runtimeOverrides: { piPath: '/custom/pi' },
+        })
+      );
+    } finally {
+      vi.restoreAllMocks();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('builtin agy quota command', () => {

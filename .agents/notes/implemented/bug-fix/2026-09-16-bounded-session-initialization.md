@@ -65,7 +65,7 @@ healthy 249s ACP start), `git-clone` 1800s (no progress signal and unbounded
 input). A flat timeout was rejected: any value tight enough to help the
 bookkeeping stage would kill a legitimate clone.
 
-`SessionActivePresenceController` detects, because it already owns per-stage
+`SessionActivePresence` detects, because it already owns per-stage
 timing for the 120s slow-stage report and is the single module allowed to publish
 session presence. It does not clear presence itself — `loro/AGENTS.md` reserves
 that for the owning Effect release — but it does stop its own heartbeat
@@ -107,8 +107,8 @@ pending-session release, and the stall is the first halt that can land *while*
 original form now that branch ordering distinguishes the two.
 
 `SessionManager.abandonPendingSessionCreate` detaches the entry so the next
-`createSession` starts fresh. The underlying work cannot be cancelled — there is
-no abort signal through `createSessionFromPreparationOrCold` — so it is reaped:
+`createSession` starts fresh. It aborts the create's signal, but the underlying work
+may still finish, so it is also reaped:
 if the abandoned create ever yields a Session, that Session is detached and then
 terminated (see the next section for why the order matters). Nothing awaits the
 wedged promise. `requestSessionTerminate` now races its wait against a 300s deadline
@@ -153,7 +153,7 @@ entry, which restores eligibility.
 ## Validation
 
 `tests/session-execution-service.test.ts` gained two tests that wire the real
-`SessionActivePresenceController` into the service, with an injected clock and
+`SessionActivePresence` into the service, with an injected clock and
 only `setInterval` faked so Effect's scheduler still runs — no real sleeps and no
 mock-call assertions. They assert observable state: chat failure reason and
 message, user-turn status, final `idle` status, the presence clear event, that no

@@ -1,4 +1,5 @@
 import type { E2eeDeviceProfile } from '@lody/cloud-api';
+import { browserName, browserOs, formatE2eeDeviceLabel } from '@lody/shared/e2ee-device-notes';
 import { collectClientBuildInfo } from './client-build-info';
 import { isNativeAppShell } from './native-platform';
 
@@ -58,24 +59,7 @@ function collect(): E2eeDeviceProfile {
     };
   // Browser OS versions and hardware models are often frozen or omitted. Do not
   // turn compatibility UA values into claims about the real OS or iPhone model.
-  const hints = navigator as Navigator & { userAgentData?: { platform?: string } };
-  const platform = navigator.platform;
-  const os =
-    hints.userAgentData?.platform ||
-    (/iPhone|iPod/.test(platform)
-      ? 'iOS'
-      : /iPad/.test(platform) || (platform === 'MacIntel' && navigator.maxTouchPoints > 1)
-        ? 'iPadOS'
-        : /Mac/.test(platform)
-          ? 'macOS'
-          : /Win/.test(platform)
-            ? 'Windows'
-            : /Android/.test(navigator.userAgent)
-              ? 'Android'
-              : /Linux/.test(platform)
-                ? 'Linux'
-                : undefined);
-  return { client: 'web', os, appVersion: version };
+  return { client: 'web', os: browserOs(navigator), appVersion: version };
 }
 
 export function collectE2eeDeviceProfile(): E2eeDeviceProfile {
@@ -91,4 +75,12 @@ export function collectE2eeDeviceProfile(): E2eeDeviceProfile {
           .slice(0, 128),
       ])
   ) as E2eeDeviceProfile;
+}
+
+/** This host's text for its device note and pairing request; undefined until it is known. */
+export function currentE2eeDeviceLabel(): string | undefined {
+  const { client, name, model, os, osVersion } = collectE2eeDeviceProfile();
+  if (client === 'mobile' && !model) return undefined;
+  const browser = client === 'web' ? browserName(navigator) : undefined;
+  return formatE2eeDeviceLabel({ name, model, browser, os, osVersion });
 }

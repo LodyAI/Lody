@@ -1,29 +1,39 @@
 import { setTimeout as pause } from 'node:timers/promises';
 import { Data, Effect, Result } from 'effect';
-import { verifySignature } from '@lody/e2ee-core/protocol';
 import {
-  RemoteMachineOfferSchema,
-  RemoteMachineStatusSchema,
-  remoteMachineOfferBytes,
-  remoteMachineSummary,
-  type RemoteMachineOffer,
+  RemoteMachineDescribeResponseSchema,
+  RemoteMachineStatusV2Schema,
+  remoteMachineClaimMacV1,
+  remoteMachineSummaryV2,
+  verifyRemoteMachineCommandV2,
+  type RemoteMachineCommandV2,
+  type RemoteMachineDescribeResponse,
+  type RemoteMachineLocationV2,
 } from '@lody/shared/e2ee-remote-pairing';
-import { LocalE2eePrepareResponseSchema } from '@lody/shared/e2ee-local-pairing';
+import { LocalE2eePrepareResponseV2Schema } from '@lody/shared/e2ee-local-pairing';
 import { isTransientHttpStatus, isTransportInterruption } from '../cloud-e2ee-errors';
 import {
   prepareCliE2eeMachineLegacy,
   activateCliE2eeWorkspaceLegacy,
   retainCliE2eeMachineBootstrapLegacy,
+  type CliE2eeRemoteActivation,
 } from './workspace-legacy';
 import type { CloudE2eePort } from '@lody/platform';
-import type { MachineKeyring } from './custody';
 
-const raw = (s: string) => new Uint8Array(Buffer.from(s, 'hex'));
 const POLL_MS = 1500;
 const KEY_RETRY_MAX_MS = 15_000;
-// Admission precedes key delivery: the approving desktop's refresh sends the current
-// key afterwards and resumes it on its next refresh. Bound this wait for the terminal user.
-const KEY_WAIT_MS = 10 * 60_000;
+// The approving device sends the key right after approval, so the terminal waits only
+// briefly; the managed daemon keeps waiting after that.
+const FOREGROUND_KEY_WAIT_MS = 30_000;
+const BACKGROUND_KEY_ROUND_MS = 2 * 60_000;
+const BACKGROUND_RETRY_BASE_MS = 1_000;
+const BACKGROUND_RETRY_MAX_MS = 5 * 60_000;
+const FINAL_ACTIVATION_CODES = new Set([
+  'e2ee_binding_conflict',
+  'e2ee_member_removed',
+  'e2ee_device_revoked',
+  'e2ee_upgrade_required',
+]);
 const CLAIM_RETRY_BASE_MS = 1500;
 const CLAIM_RETRY_MAX_MS = 15_000;
 const CLAIM_RETRY_BUDGET_MS = 60_000;
@@ -131,28 +141,23 @@ const retryBounded = <A>(
     }
   });
 
-/** Verify the executable command before any custody access or network operation. */
-export function decodeRemoteMachineOffer(encoded: string) {
+/**
+ * Verify the executable command (formats-v1 §16.1, `version: 2`) before any custody access or
+ * network operation: its approver's P-384 signature over the pins. Whether that deviceId and key
+ * are a current personal device of the member, and the checkpoint pin, are checked against the
+ * history this machine verifies from the genesis hash once it is admitted.
+ */
+export async function decodeRemoteMachineOffer(encoded: string): Promise<RemoteMachineCommandV2> {
   if (encoded.length > 32768 || !/^[A-Za-z0-9_-]+$/.test(encoded))
     throw new FatalPairingError({ code: 'e2ee_pairing_invalid_command' });
-  let offer: RemoteMachineOffer;
+  let input: unknown;
   try {
-    offer = RemoteMachineOfferSchema.parse(
-      JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))
-    );
+    input = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
   } catch (cause) {
     throw new FatalPairingError({ code: 'e2ee_pairing_invalid_command', cause });
   }
-  if (
-    Result.isFailure(
-      verifySignature(
-        raw(offer.frontendSigningPublicKey),
-        remoteMachineOfferBytes(offer),
-        raw(offer.signature)
-      )
-    )
-  )
-    throw new FatalPairingError({ code: 'e2ee_pairing_invalid_command' });
+  const offer = await Effect.runPromise(verifyRemoteMachineCommandV2(input));
+  if (!offer) throw new FatalPairingError({ code: 'e2ee_pairing_invalid_command' });
   return offer;
 }
 
@@ -163,11 +168,14 @@ export async function pairRemoteMachineLegacy(options: {
   cloud: CloudE2eePort;
   signal: AbortSignal;
   claim: (originalBody: string, signal: AbortSignal) => Promise<unknown>;
-  keyring?: MachineKeyring;
+  describe?: (body: string, signal: AbortSignal) => Promise<RemoteMachineDescribeResponse | null>;
   show: (value: {
     summary: string;
     protection: 'os-keystore' | 'file';
-    location?: { country: string | null; city: string | null } | null;
+    workspaceName?: string | null;
+    accountEmail?: string | null;
+    expiresAt?: number;
+    location?: RemoteMachineLocationV2 | null;
     status: string;
   }) => void;
   wait?: (signal: AbortSignal, delayMs: number) => Promise<void>;
@@ -175,28 +183,74 @@ export async function pairRemoteMachineLegacy(options: {
 }) {
   const wait = options.wait ?? ((signal, delayMs) => pause(delayMs, undefined, { signal }));
   const now = options.now ?? Date.now;
-  const offer = decodeRemoteMachineOffer(options.encodedOffer);
+  const offer = await decodeRemoteMachineOffer(options.encodedOffer);
+  let workspaceName: string | null = null;
+  let accountEmail: string | null = null;
+  if (options.describe) {
+    try {
+      const described = await options.describe(
+        JSON.stringify({
+          workspaceId: offer.workspaceId,
+          pairingSessionId: offer.pairingSessionId,
+          token: offer.token,
+        }),
+        options.signal
+      );
+      const checked = RemoteMachineDescribeResponseSchema.safeParse(described);
+      if (checked.success && checked.data.pairingSessionId === offer.pairingSessionId) {
+        workspaceName = checked.data.workspaceName;
+        accountEmail = checked.data.accountEmail;
+      }
+    } catch {
+      // Best-effort display metadata only; claim remains authoritative.
+    }
+  }
+  options.signal.throwIfAborted();
   const prepared = await prepareCliE2eeMachineLegacy({
-    ...offer,
     machineId: options.machineId,
-    keyring: options.keyring,
+    accountId: offer.accountId,
+    workspaceId: offer.workspaceId,
+    genesisHash: offer.genesisHash,
+    approverDeviceId: offer.approverDeviceId,
+    approverSigningPublicKey: offer.approverSigningPublicKey,
+    checkpointPosition: offer.checkpointPosition,
+    checkpointHash: offer.checkpointHash,
+    membershipId: offer.membershipId,
+    pairingSessionId: offer.pairingSessionId,
     cloud: options.cloud,
   });
   if ('superseded' in prepared)
     throw new FatalPairingError({ code: 'e2ee_pairing_superseded_create_new_command' });
-  const material = LocalE2eePrepareResponseSchema.parse({
+  const material = LocalE2eePrepareResponseV2Schema.parse({
     ...prepared,
     machineId: options.machineId,
     ok: true,
     type: 'prepare',
   });
-  const summary = await remoteMachineSummary(offer, material);
-  options.show({ summary, protection: material.protection, status: 'connecting' });
+  const summary = await remoteMachineSummaryV2(offer, material);
+  const claimMac = offer.claimSecret
+    ? await remoteMachineClaimMacV1({
+        claimSecret: offer.claimSecret,
+        pairingSessionId: offer.pairingSessionId,
+        genesisHash: offer.genesisHash,
+        material,
+      })
+    : undefined;
+  const displayMeta = {
+    summary,
+    protection: material.protection,
+    workspaceName,
+    accountEmail,
+    expiresAt: offer.expiresAt,
+  };
+  options.show({ ...displayMeta, status: 'connecting' });
   const body = JSON.stringify({
     workspaceId: offer.workspaceId,
     pairingSessionId: offer.pairingSessionId,
     token: offer.token,
     material,
+    includeDetails: true,
+    ...(claimMac ? { claimMac } : {}),
   });
 
   return Effect.runPromise(
@@ -218,9 +272,10 @@ export async function pairRemoteMachineLegacy(options: {
             now,
             signal: options.signal,
             wait,
+            onRetry: () => options.show({ ...displayMeta, status: 'retrying' }),
           }
         );
-        const status = RemoteMachineStatusSchema.parse(rawStatus);
+        const status = RemoteMachineStatusV2Schema.parse(rawStatus);
         if (status.pairingSessionId !== offer.pairingSessionId)
           return yield* Effect.fail(new FatalPairingError({ code: 'e2ee_pairing_conflict' }));
         // Another machine's claim on the same command, before or after ours; never admit it.
@@ -232,8 +287,8 @@ export async function pairRemoteMachineLegacy(options: {
             new FatalPairingError({ code: 'e2ee_pairing_claimed_by_another_machine' })
           );
         options.show({
-          summary,
-          protection: material.protection,
+          ...displayMeta,
+          expiresAt: status.expiresAt,
           location: status.location,
           status: status.status,
         });
@@ -248,47 +303,6 @@ export async function pairRemoteMachineLegacy(options: {
             })
           );
         if (status.status === 'admitted' || status.status === 'ready') {
-          yield* retryBounded(
-            (remainingMs) =>
-              Effect.tryPromise({
-                try: () =>
-                  activateCliE2eeWorkspaceLegacy({
-                    accountId: offer.accountId,
-                    workspaceId: offer.workspaceId,
-                    genesisHash: offer.genesisHash,
-                    pairingSessionId: offer.pairingSessionId,
-                    frontendSigningPublicKey: offer.frontendSigningPublicKey,
-                    expectedSigningPublicKey: material.signingPublicKey,
-                    cloud: options.cloud,
-                    onUnavailable: () => undefined,
-                    keyring: options.keyring,
-                    signal: options.signal,
-                    timeoutMs: remainingMs,
-                    now,
-                  }),
-                catch: (error) =>
-                  error instanceof Error && error.message === 'e2ee_waiting_for_key'
-                    ? new RetryablePairingError({ code: 'e2ee_waiting_for_key', cause: error })
-                    : error,
-              }),
-            {
-              baseMs: POLL_MS,
-              maxMs: KEY_RETRY_MAX_MS,
-              budgetMs: KEY_WAIT_MS,
-              timeoutCode: 'e2ee_waiting_for_key',
-              now,
-              signal: options.signal,
-              wait,
-              onRetry: () =>
-                options.show({
-                  summary,
-                  protection: material.protection,
-                  location: status.location,
-                  status: 'waiting-for-key',
-                }),
-            }
-          );
-          options.signal.throwIfAborted();
           yield* Effect.tryPromise({
             try: () =>
               retainCliE2eeMachineBootstrapLegacy(
@@ -296,22 +310,77 @@ export async function pairRemoteMachineLegacy(options: {
                   accountId: offer.accountId,
                   workspaceId: offer.workspaceId,
                   genesisHash: offer.genesisHash,
-                  signingPublicKey: material.signingPublicKey,
+                  deviceId: material.deviceId,
                   machineId: options.machineId,
                   deploymentUrl: offer.deploymentUrl,
                   ingressUrl: offer.ingressUrl,
                 },
-                options.keyring
+                { pendingPairingSessionId: offer.pairingSessionId }
               ),
             catch: (cause) => cause,
           });
           options.signal.throwIfAborted();
+          const activation = yield* Effect.result(
+            retryBounded(
+              (remainingMs) =>
+                Effect.tryPromise({
+                  try: () =>
+                    activateCliE2eeWorkspaceLegacy({
+                      accountId: offer.accountId,
+                      workspaceId: offer.workspaceId,
+                      genesisHash: offer.genesisHash,
+                      pairingSessionId: offer.pairingSessionId,
+                      approverDeviceId: offer.approverDeviceId,
+                      approverSigningPublicKey: offer.approverSigningPublicKey,
+                      expectedDeviceId: material.deviceId,
+                      checkpointPosition: offer.checkpointPosition,
+                      checkpointHash: offer.checkpointHash,
+                      cloud: options.cloud,
+                      onUnavailable: () => undefined,
+                      signal: options.signal,
+                      timeoutMs: remainingMs,
+                      now,
+                    }),
+                  catch: (error) =>
+                    error instanceof Error && error.message === 'e2ee_waiting_for_key'
+                      ? new RetryablePairingError({ code: 'e2ee_waiting_for_key', cause: error })
+                      : error,
+                }),
+              {
+                baseMs: POLL_MS,
+                maxMs: KEY_RETRY_MAX_MS,
+                budgetMs: FOREGROUND_KEY_WAIT_MS,
+                timeoutCode: 'e2ee_waiting_for_key',
+                now,
+                signal: options.signal,
+                wait,
+                onRetry: () =>
+                  options.show({
+                    ...displayMeta,
+                    expiresAt: status.expiresAt,
+                    location: status.location,
+                    status: 'waiting-for-key',
+                  }),
+              }
+            )
+          );
+          options.signal.throwIfAborted();
+          const failureCode = Result.isFailure(activation)
+            ? activation.failure instanceof Error
+              ? activation.failure.message
+              : 'unknown'
+            : null;
+          if (Result.isFailure(activation) && FINAL_ACTIVATION_CODES.has(failureCode ?? ''))
+            return yield* Effect.fail(activation.failure);
           return {
             reference: `${offer.accountId}/${offer.workspaceId}`,
             workspaceId: offer.workspaceId,
+            workspaceName,
+            accountEmail,
             machineId: options.machineId,
             summary,
-            ready: true as const,
+            keyInstalled: failureCode === null,
+            retryingAfterError: failureCode !== null && failureCode !== 'e2ee_waiting_for_key',
           };
         }
         yield* Effect.tryPromise({
@@ -321,4 +390,43 @@ export async function pairRemoteMachineLegacy(options: {
       }
     })
   );
+}
+
+/**
+ * The daemon's side of an admitted remote pairing: repeat bounded activation rounds until
+ * the approving device (or any approved desktop holding the key) delivers the current
+ * key. A missing key or a transient failure never ends the wait; only `signal` does.
+ * Returns `stopped` with the code when activation can never succeed for this identity.
+ */
+export async function finishRemoteMachineActivation(options: {
+  activation: CliE2eeRemoteActivation;
+  cloud: CloudE2eePort;
+  signal: AbortSignal;
+  onRetry?: (code: string, delayMs: number) => void;
+  wait?: (signal: AbortSignal, delayMs: number) => Promise<void>;
+  now?: () => number;
+}): Promise<{ status: 'installed' } | { status: 'stopped'; code: string }> {
+  const wait = options.wait ?? ((signal, delayMs) => pause(delayMs, undefined, { signal }));
+  let delayMs = BACKGROUND_RETRY_BASE_MS;
+  for (;;) {
+    options.signal.throwIfAborted();
+    try {
+      await activateCliE2eeWorkspaceLegacy({
+        ...options.activation,
+        cloud: options.cloud,
+        onUnavailable: () => undefined,
+        signal: options.signal,
+        timeoutMs: BACKGROUND_KEY_ROUND_MS,
+        ...(options.now ? { now: options.now } : {}),
+      });
+      return { status: 'installed' };
+    } catch (error) {
+      options.signal.throwIfAborted();
+      const code = error instanceof Error ? error.message : '';
+      if (FINAL_ACTIVATION_CODES.has(code)) return { status: 'stopped', code };
+      options.onRetry?.(code || 'unknown', delayMs);
+    }
+    await wait(options.signal, delayMs);
+    delayMs = Math.min(delayMs * 2, BACKGROUND_RETRY_MAX_MS);
+  }
 }

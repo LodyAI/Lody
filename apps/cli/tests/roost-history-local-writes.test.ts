@@ -23,7 +23,7 @@ import {
   roostContentPatches,
   stageRoostContent,
 } from '../src/session/roost-content-patches';
-import { createRoostHistoryReader } from '@lody/shared/session-data';
+import { applyRoostMessageState, createRoostHistoryReader } from '@lody/shared/session-data';
 import { adaptRoostProjectedMessage, createRoostReadPort } from '../src/session/roost-history-port';
 import {
   createRoostHistoryChanges,
@@ -54,8 +54,8 @@ describe('local Roost history writes', () => {
     const seed = new Uint8Array(32).fill(74);
     const options = {
       dbPath: join(directory, 'history.db'),
-      seed,
-      allowedOwners: [Identity.fromSeed(seed).owner()],
+      owner: Identity.fromLegacySeed(seed).owner(),
+      allowedOwners: [Identity.fromLegacySeed(seed).owner()],
       maxQueuedRequests: 16,
       maxQueuedBytes: 8 * 1024 * 1024,
     };
@@ -126,8 +126,8 @@ describe('local Roost history writes', () => {
       const seed = new Uint8Array(32).fill(73);
       const options = {
         dbPath: join(directory, 'history.db'),
-        seed,
-        allowedOwners: [Identity.fromSeed(seed).owner()],
+        owner: Identity.fromLegacySeed(seed).owner(),
+        allowedOwners: [Identity.fromLegacySeed(seed).owner()],
         maxQueuedRequests: 16,
         maxQueuedBytes: 8 * 1024 * 1024,
       };
@@ -326,10 +326,10 @@ describe('local Roost history writes', () => {
     ]);
     const directory = await mkdtemp(join(tmpdir(), 'lody-roost-writes-'));
     const seed = new Uint8Array(32).fill(9);
-    const owner = Identity.fromSeed(seed).owner();
+    const owner = Identity.fromLegacySeed(seed).owner();
     const client = new RoostNativeClient({
       dbPath: join(directory, 'history.db'),
-      seed,
+      owner: Identity.fromLegacySeed(seed).owner(),
       allowedOwners: [owner],
       clockMs: 1_700_000_000_000n,
       maxQueuedRequests: 16,
@@ -416,11 +416,11 @@ it('recovers verified native change intervals and refuses a missing interval aft
   const { RoostNativeClient } = await import('@loro-dev/roost-node');
   const directory = await mkdtemp(join(tmpdir(), 'lody-roost-changes-'));
   const seed = new Uint8Array(32).fill(17);
-  const owner = Identity.fromSeed(seed).owner();
+  const owner = Identity.fromLegacySeed(seed).owner();
   const dbPath = join(directory, 'history.db');
   let client = new RoostNativeClient({
     dbPath,
-    seed,
+    owner: Identity.fromLegacySeed(seed).owner(),
     allowedOwners: [owner],
     clockMs: 1_700_000_000_000n,
     maxQueuedRequests: 16,
@@ -452,7 +452,7 @@ it('recovers verified native change intervals and refuses a missing interval aft
     await client.close();
     client = new RoostNativeClient({
       dbPath,
-      seed,
+      owner: Identity.fromLegacySeed(seed).owner(),
       allowedOwners: [owner],
       clockMs: 1_700_000_000_000n,
       maxQueuedRequests: 16,
@@ -549,8 +549,8 @@ describe('Production Roost compact renderer receipts', () => {
     const directory = await mkdtemp(join(tmpdir(), 'lody-renderer-receipts-'));
     const options = {
       dbPath: join(directory, 'renderer-receipts.db'),
-      seed,
-      allowedOwners: [Identity.fromSeed(seed).owner()],
+      owner: Identity.fromLegacySeed(seed).owner(),
+      allowedOwners: [Identity.fromLegacySeed(seed).owner()],
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
     };
@@ -683,10 +683,10 @@ it('stages all content operations exactly like Native, including Unicode and own
   const { RoostNativeClient } = await import('@loro-dev/roost-node');
   const directory = await mkdtemp(join(tmpdir(), 'lody-roost-staging-'));
   const seed = new Uint8Array(32).fill(39),
-    owner = Identity.fromSeed(seed).owner();
+    owner = Identity.fromLegacySeed(seed).owner();
   const options = {
     dbPath: join(directory, 'history.db'),
-    seed,
+    owner: Identity.fromLegacySeed(seed).owner(),
     allowedOwners: [owner],
     maxQueuedRequests: 16,
     maxQueuedBytes: 8 * 1024 * 1024,
@@ -823,8 +823,8 @@ describe('local Roost release-candidate binding', () => {
     const directory = await mkdtemp(join(tmpdir(), 'lody-roost-multiwriter-'));
     const seedB = new Uint8Array(32).fill(42);
     const seedC = new Uint8Array(32).fill(43);
-    const ownerB = Identity.fromSeed(seedB).owner();
-    const ownerC = Identity.fromSeed(seedC).owner();
+    const ownerB = Identity.fromLegacySeed(seedB).owner();
+    const ownerC = Identity.fromLegacySeed(seedC).owner();
     const sessionId = 'multiwriter-session' as import('@lody/shared').SessionId;
     const streamId = `lody-session:${sessionId}`;
 
@@ -833,7 +833,7 @@ describe('local Roost release-candidate binding', () => {
     const makeClient = (name: string, seed: Uint8Array, clockMs: bigint) =>
       new RoostNativeClient({
         dbPath: join(directory, `${name}.db`),
-        seed,
+        owner: Identity.fromLegacySeed(seed).owner(),
         allowedOwners: 'any',
         clockMs,
         maxQueuedRequests: 32,
@@ -1129,18 +1129,15 @@ describe('local Roost release-candidate binding', () => {
           items: [{ type: 'text', text: 'bulk-0' }],
           fileDiff: [],
         },
-        ...Array.from(
-          { length: 31 },
-          (_, idx): SessionHistoryInput => ({
-            id: `bulk-a-${String(idx + 1).padStart(2, '0')}`,
-            role: 'assistant',
-            userTurnId: bulkStart,
-            timestamp: `2026-11-01T00:01:${String(idx + 1).padStart(2, '0')}.000Z`,
-            finished: true,
-            items: [{ type: 'text', text: `bulk-reply-${idx + 1}` }],
-            fileDiff: [],
-          })
-        ),
+        ...Array.from({ length: 31 }, (_, idx): SessionHistoryInput => ({
+          id: `bulk-a-${String(idx + 1).padStart(2, '0')}`,
+          role: 'assistant',
+          userTurnId: bulkStart,
+          timestamp: `2026-11-01T00:01:${String(idx + 1).padStart(2, '0')}.000Z`,
+          finished: true,
+          items: [{ type: 'text', text: `bulk-reply-${idx + 1}` }],
+          fileDiff: [],
+        })),
       ];
       for (const turn of bulkTurns) {
         await backendA.appendHistoryTurn(turn);
@@ -1435,8 +1432,8 @@ describe('local Roost release-candidate binding', () => {
     const directory = await mkdtemp(join(tmpdir(), 'lody-roost-crosspage-dup-'));
     const seedB = new Uint8Array(32).fill(52);
     const seedC = new Uint8Array(32).fill(53);
-    const ownerB = Identity.fromSeed(seedB).owner();
-    const ownerC = Identity.fromSeed(seedC).owner();
+    const ownerB = Identity.fromLegacySeed(seedB).owner();
+    const ownerC = Identity.fromLegacySeed(seedC).owner();
     const sessionId = 'crosspage-dup-session' as import('@lody/shared').SessionId;
     const streamId = `lody-session:${sessionId}`;
 
@@ -1444,7 +1441,7 @@ describe('local Roost release-candidate binding', () => {
     const nowMs = BigInt(Date.now());
     const clientB = new RoostNativeClient({
       dbPath: join(directory, 'writer-b.db'),
-      seed: seedB,
+      owner: Identity.fromLegacySeed(seedB).owner(),
       allowedOwners: 'any',
       clockMs: nowMs - 60_000n,
       maxQueuedRequests: 32,
@@ -1452,7 +1449,7 @@ describe('local Roost release-candidate binding', () => {
     });
     const clientC = new RoostNativeClient({
       dbPath: join(directory, 'writer-c.db'),
-      seed: seedC,
+      owner: Identity.fromLegacySeed(seedC).owner(),
       allowedOwners: 'any',
       clockMs: nowMs + 60_000n,
       maxQueuedRequests: 32,
@@ -1565,6 +1562,236 @@ describe('local Roost release-candidate binding', () => {
       await ownerLease?.release();
       await repo.destroy();
       await Promise.all([clientB.close(), clientC.close()]);
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('syncs cloud-synced operation_completion_batch inserted before an open assistant turn to a remote replica', async () => {
+    const [
+      { RoostNativeClient },
+      { NodeLodyHistory },
+      { acquireRoostStreamsSyncOwner, installRoostNodeSessionBackend },
+      { createSessionBackend },
+      { SessionDocument },
+      { LoroRepo },
+      { getSessionRoomId, SessionStatusFactory },
+    ] = await Promise.all([
+      import('@loro-dev/roost-node'),
+      import('@loro-dev/roost/lody-history'),
+      import('../src/session/roost-node-session'),
+      import('../src/session/session-backend'),
+      import('../src/lib/loro/doc'),
+      import('loro-repo'),
+      import('@lody/shared'),
+    ]);
+    const directory = await mkdtemp(join(tmpdir(), 'lody-roost-batch-order-'));
+    const seedB = new Uint8Array(32).fill(62);
+    const ownerB = Identity.fromLegacySeed(seedB).owner();
+    const sessionId = 'batch-order-sync-session' as import('@lody/shared').SessionId;
+    const streamId = `lody-session:${sessionId}`;
+
+    installRoostNodeSessionBackend({ dbPath: join(directory, 'writer-a.db') });
+    const clientB = new RoostNativeClient({
+      dbPath: join(directory, 'writer-b.db'),
+      owner: Identity.fromLegacySeed(seedB).owner(),
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 8 * 1024 * 1024,
+    });
+    const repo = await LoroRepo.create({});
+    let doc: InstanceType<typeof SessionDocument> | undefined;
+    let ownerLease: Awaited<ReturnType<typeof acquireRoostStreamsSyncOwner>> | undefined;
+    let clientBClosed = false;
+    try {
+      await clientB.ready;
+      await repo.upsertDocMeta(getSessionRoomId(sessionId), {
+        id: sessionId,
+        historyBackend: 'roost',
+        userId: 'test-user',
+        machineId: 'test-machine',
+        status: SessionStatusFactory.idle(),
+      });
+      doc = new SessionDocument(repo, sessionId, (room) => repo.unloadDoc(room));
+      doc.handle = await repo.openPersistedDoc(getSessionRoomId(sessionId));
+      doc.composeSessionData(doc.handle.doc, undefined, { historyBackend: 'roost' });
+
+      const backendA = await createSessionBackend(doc, { historyBackend: 'roost' });
+      ownerLease = await acquireRoostStreamsSyncOwner();
+      const streamA = ownerLease.client.stream(streamId);
+      const streamB = clientB.stream(streamId);
+      const historyB = new NodeLodyHistory(streamB, ownerB);
+
+      const syncedKey = new Uint8Array([1, 2, 3, 4]);
+      await streamA.compareAndWriteIndex(
+        [{ table: 'lody_streams_explicit_synced_v1', key: syncedKey, value: null }],
+        [{ table: 'lody_streams_explicit_synced_v1', key: syncedKey, value: new Uint8Array([1]) }]
+      );
+
+      await backendA.appendHistoryTurn({
+        id: 'u1',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-11-01T00:03:20.000Z',
+        status: 'handled',
+        items: [{ type: 'text', text: 'first turn' }],
+        fileDiff: [],
+      });
+      await backendA.openAssistantTurn({
+        turnId: 'assistant:auto-batch-1',
+        userTurnId: 'auto-batch-1',
+        timestamp: '2026-11-01T00:03:30.000Z',
+      });
+      const roostBatchId = '11111111-1111-4111-8111-111111111111';
+      const batchInsert = await backendA.applyHistoryAction({
+        kind: 'upsert-turn',
+        beforeTurnId: 'assistant:auto-batch-1',
+        turn: {
+          id: 'auto-batch-1',
+          role: 'system',
+          author: { v: 1, kind: 'system' },
+          userId: 'user-1',
+          timestamp: '2026-11-01T00:03:31.000Z',
+          finished: true,
+          fileDiff: [],
+          items: [
+            {
+              type: 'operation_completion_batch',
+              batchId: roostBatchId,
+              memberCount: 1,
+              members: [],
+              deliveryStatus: 'prepared',
+            },
+          ],
+        },
+      });
+      expect(batchInsert.matched).toBe(true);
+      await backendA.applyHistoryAction({
+        kind: 'operation-batch-status',
+        batchId: roostBatchId,
+        turnId: 'auto-batch-1',
+        status: 'submitted',
+      });
+      await backendA.applyAgentBatch({
+        targetAssistantEntryId: 'assistant:auto-batch-1',
+        operationIds: ['woken-reply-op-1'],
+        contents: [{ type: 'text', text: 'woken reply after batch' }],
+      });
+      await backendA.applyHistoryAction({
+        kind: 'finish-assistant',
+        turnId: 'assistant:auto-batch-1',
+        endedAt: Date.parse('2026-11-01T00:03:40.000Z'),
+      });
+      await backendA.applyHistoryAction({
+        kind: 'operation-batch-status',
+        batchId: roostBatchId,
+        turnId: 'auto-batch-1',
+        status: 'settled',
+      });
+
+      const localHistory = await backendA.readHistory();
+      expect(localHistory.map((entry) => entry.id)).toEqual([
+        'u1',
+        'auto-batch-1',
+        'assistant:auto-batch-1',
+      ]);
+      expect(localHistory.at(-2)?.items?.[0]).toMatchObject({
+        type: 'operation_completion_batch',
+        batchId: roostBatchId,
+        deliveryStatus: 'settled',
+      });
+      expect(localHistory.at(-1)).toMatchObject({
+        id: 'assistant:auto-batch-1',
+        role: 'assistant',
+        finished: true,
+        items: [{ type: 'text', text: 'woken reply after batch' }],
+      });
+
+      const syncScope = { remoteId: new Uint8Array(16).fill(9) };
+      let importedBatches = 0;
+      for (;;) {
+        const pending = await streamA.pullPendingBatch(syncScope, { maxBytes: 1024 * 1024 });
+        if (!pending || pending.items.length === 0) break;
+        const imported = await streamB.importRemoteBatch(syncScope, { items: pending.items });
+        expect(imported.hasPendingDependencies).toBe(false);
+        await streamA.confirmPendingBatch(syncScope, pending.receipt);
+        importedBatches += 1;
+      }
+      expect(importedBatches).toBeGreaterThan(0);
+
+      const remoteHistory = await createRoostHistoryReader(
+        createRoostReadPort(historyB, () => ({ initial: [], unsubscribe: () => {} }))
+      ).readAll();
+      expect(remoteHistory.map((entry) => entry.id)).toEqual([
+        'u1',
+        'auto-batch-1',
+        'assistant:auto-batch-1',
+      ]);
+      expect(remoteHistory.at(-2)?.items?.[0]).toMatchObject({
+        type: 'operation_completion_batch',
+        batchId: roostBatchId,
+      });
+      const remoteBatchPrimary = (await historyB.readVisibleByBusinessId('auto-batch-1')).at(
+        -1
+      )!.primary;
+      const remoteBatchStates = await historyB.listStateSegments(remoteBatchPrimary.turnId);
+      expect(remoteBatchStates.length).toBeGreaterThan(0);
+      const projectedRemoteBatch = applyRoostMessageState(
+        toApplicationJson(remoteBatchPrimary.content),
+        Buffer.from(remoteBatchPrimary.turnId).toString('hex'),
+        toApplicationJson(remoteBatchStates.at(-1)!.content)
+      ) as { items?: Array<Record<string, unknown>> };
+      expect(projectedRemoteBatch.items?.[0]).toMatchObject({
+        type: 'operation_completion_batch',
+        batchId: roostBatchId,
+        deliveryStatus: 'settled',
+      });
+      expect(remoteHistory.at(-1)).toMatchObject({
+        id: 'assistant:auto-batch-1',
+        role: 'assistant',
+        finished: true,
+        items: [{ type: 'text', text: 'woken reply after batch' }],
+      });
+
+      // Also verify the remote replica through the production SessionBackend, which overlays
+      // replicated state segments directly onto the projected history.
+      await doc.destroy({ preserveStatus: true });
+      doc = undefined;
+      await ownerLease.release();
+      ownerLease = undefined;
+      await clientB.close();
+      clientBClosed = true;
+
+      installRoostNodeSessionBackend({ dbPath: join(directory, 'writer-b.db') });
+      const docB = new SessionDocument(repo, sessionId, (room) => repo.unloadDoc(room));
+      try {
+        docB.handle = await repo.openPersistedDoc(getSessionRoomId(sessionId));
+        docB.composeSessionData(docB.handle.doc, undefined, { historyBackend: 'roost' });
+        const backendB = await createSessionBackend(docB, { historyBackend: 'roost' });
+        const remoteBackendHistory = await backendB.readHistory();
+        expect(remoteBackendHistory.map((entry) => entry.id)).toEqual([
+          'u1',
+          'auto-batch-1',
+          'assistant:auto-batch-1',
+        ]);
+        expect(remoteBackendHistory.at(-2)?.items?.[0]).toMatchObject({
+          type: 'operation_completion_batch',
+          batchId: roostBatchId,
+          deliveryStatus: 'settled',
+        });
+        expect(remoteBackendHistory.at(-1)).toMatchObject({
+          id: 'assistant:auto-batch-1',
+          role: 'assistant',
+          finished: true,
+          items: [{ type: 'text', text: 'woken reply after batch' }],
+        });
+      } finally {
+        await docB.destroy({ preserveStatus: true });
+      }
+    } finally {
+      await doc?.destroy({ preserveStatus: true });
+      await ownerLease?.release();
+      await repo.destroy();
+      if (!clientBClosed) await clientB.close();
       await rm(directory, { recursive: true, force: true });
     }
   });

@@ -2,8 +2,9 @@ import { getSessionRoomId, isLoroRepoDocDeleted, type SessionMeta } from '@lody/
 import type { AutomationEvent, PendingWork } from '@lody/shared/automations';
 import type { SessionAutomationObservation } from '@/session/automation-observations';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
-import { createSessionBackend } from '@/session/session-backend';
+import { openSessionReadPort } from '@/session/session-backend';
 import { AutomationLedger, automationIdentity } from '../storage/ledger';
+import { makeCompactIdleBoundary } from '../compact-idle-boundary';
 import { observeCapacity } from './capacity';
 
 /** Only completed tool receipts establish a boundary for automatic native continuation. */
@@ -21,7 +22,8 @@ export function hasUnresolvedToolEffects(items: readonly unknown[] | undefined):
 export async function observeSessionTurnLegacy(
   ledger: AutomationLedger,
   manager: LoroDocumentManager,
-  fact: SessionAutomationObservation
+  fact: SessionAutomationObservation,
+  report?: (cause: unknown) => void
 ): Promise<void> {
   const record = await manager.repo.getDocMeta(getSessionRoomId(fact.sessionId));
   if (!record || isLoroRepoDocDeleted(record)) return;
@@ -43,6 +45,17 @@ export async function observeSessionTurnLegacy(
       state: fact.outcome === 'completed' ? 'settled' : fact.outcome,
       updatedAt: fact.observedAt,
     });
+  const idleBoundary =
+    fact.compactRuntime && fact.inputPointers
+      ? makeCompactIdleBoundary({
+          assistantTurnId: fact.assistantTurnId,
+          inputConfig: fact.compactInputConfig ?? fact.inputConfig,
+          runtime: fact.compactRuntime,
+          inputPointers: fact.inputPointers,
+        })
+      : undefined;
+  if (fact.compactRuntime && fact.inputPointers && !idleBoundary)
+    report?.(new Error('AUTOMATION_COMPACT_BOUNDARY_INVALID'));
   const event: AutomationEvent = {
     id: automationIdentity(fact.sessionId, fact.turnId, fact.assistantTurnId, 'finalized'),
     source: `session/${fact.sessionId}`,
@@ -57,7 +70,9 @@ export async function observeSessionTurnLegacy(
       outcome: fact.outcome,
       released: fact.released,
       finalized: fact.finalized,
+      ...(idleBoundary ? { idleBoundary } : {}),
       ...(fact.context ? { context: fact.context } : {}),
+      ...(fact.promptCache ? { promptCache: fact.promptCache } : {}),
     },
     provenance: 'callback',
     completeness: 'observed',
@@ -85,8 +100,7 @@ export async function observeSessionTurnLegacy(
     (fact.capacityFailure === 'rate_limited' && exhausted);
   const overloaded = fact.capacityFailure === 'provider_overloaded';
   if ((quota || overloaded) && fact.binding && fact.nativeSessionId && fact.outcome === 'failed') {
-    const doc = await manager.getOrCreateSessionDoc(fact.sessionId);
-    const backend = await createSessionBackend(doc, meta);
+    const backend = await openSessionReadPort(manager, fact.sessionId, meta);
     const read = await backend.readTurn(fact.assistantTurnId);
     const unresolvedEffects =
       !fact.finalized || read.state !== 'ready' || hasUnresolvedToolEffects(read.turn.items);
@@ -165,11 +179,16 @@ export async function reconcileSessionTurnsLegacy(
     try {
       const outcome = fact.released ? undefined : release(fact);
       if (!fact.released && (!outcome || outcome === 'unreleased')) continue;
-      await observeSessionTurnLegacy(ledger, manager, {
-        ...fact,
-        released: true,
-        outcome: outcome === 'user_stop' ? 'cancelled' : fact.outcome,
-      });
+      await observeSessionTurnLegacy(
+        ledger,
+        manager,
+        {
+          ...fact,
+          released: true,
+          outcome: outcome === 'user_stop' ? 'cancelled' : fact.outcome,
+        },
+        report
+      );
       ledger.acknowledgeTurn(id);
     } catch (cause) {
       report(cause);

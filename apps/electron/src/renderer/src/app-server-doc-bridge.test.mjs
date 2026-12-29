@@ -1,0 +1,1298 @@
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import { METHOD_CLIENT_EXECUTE } from '@lody/shared/app-server-wire'
+import { AppServerBridgeClient } from './app-server-bridge-client.ts'
+import {
+  E2EE_BRIDGE_ALLOWED_METHODS,
+  createAppServerIpcRouter,
+  initRendererAppServerBridge
+} from './app-server-doc-bridge.ts'
+
+function createDeferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function createMockRendererPortPair() {
+  const port1 = {
+    onmessage: null,
+    onmessageerror: null,
+    started: false,
+    closed: false,
+    postMessage(msg) {
+      queueMicrotask(() => {
+        if (!port2.closed) port2.emit('message', { data: msg })
+      })
+    },
+    start() {
+      this.started = true
+    },
+    close() {
+      this.closed = true
+      port2.emit('close')
+    }
+  }
+  const port2 = Object.assign(new EventEmitter(), {
+    closed: false,
+    postMessage(msg) {
+      queueMicrotask(() => {
+        if (!port1.closed) port1.onmessage?.({ data: msg })
+      })
+    },
+    start() {},
+    close() {
+      this.closed = true
+    }
+  })
+  return { port1, port2 }
+}
+
+function announceReady(port, connectionEpoch = 1) {
+  port.postMessage({ type: 'ready', connectionEpoch, accountEpoch: 0, workspaceEpoch: 0 })
+}
+
+async function flushMicrotasks(turns = 4) {
+  for (let i = 0; i < turns; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+}
+
+function createRouterHarness(options = {}) {
+  const client = new AppServerBridgeClient()
+  const { port1, port2 } = createMockRendererPortPair()
+  client.attachPort(port1)
+  if (options.ready !== false) announceReady(port2)
+
+  const seenCommands = []
+  const fallbackCalls = []
+  const fallbackListeners = new Map()
+
+  const attachServer = (targetPort) => {
+    targetPort.on('message', ({ data }) => {
+      if (!data || data.type !== 'rpc-request') return
+      if (data.method === 'client/unsubscribe-events') {
+        targetPort.postMessage({
+          type: 'rpc-response',
+          id: data.id,
+          result: { unsubscribed: true }
+        })
+        return
+      }
+      if (data.method !== METHOD_CLIENT_EXECUTE) return
+      const cmd = data.params.command
+      seenCommands.push(cmd)
+      const outcome = options.handleCommand?.(cmd, data.id) ?? {
+        data: { echo: cmd.action }
+      }
+      if (outcome === 'defer') return
+      if ('error' in outcome) {
+        targetPort.postMessage({ type: 'rpc-response', id: data.id, error: outcome.error })
+        return
+      }
+      targetPort.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: { reply: { kind: 'json', schema_version: 1, data: outcome.data } }
+      })
+    })
+  }
+  attachServer(port2)
+
+  const fallbackIpc = {
+    async invoke(channel, ...args) {
+      if (options.handleFallback) return await options.handleFallback(channel, ...args)
+      fallbackCalls.push({ channel, args })
+      return { via: 'fallback', channel }
+    },
+    on(channel, listener) {
+      fallbackListeners.set(channel, listener)
+      return () => fallbackListeners.delete(channel)
+    },
+    send() {}
+  }
+
+  const router = createAppServerIpcRouter({ client, fallbackIpc })
+
+  return {
+    client,
+    port2,
+    router,
+    seenCommands,
+    fallbackCalls,
+    fallbackListeners,
+    reissuePort(connectionEpoch) {
+      const next = createMockRendererPortPair()
+      attachServer(next.port2)
+      client.attachPort(next.port1)
+      announceReady(next.port2, connectionEpoch)
+      return next.port2
+    },
+    close() {
+      client.close('test_done')
+    }
+  }
+}
+
+void test('initRendererAppServerBridge stays idle when cutover switch is disabled', async () => {
+  let acquireCalled = false
+  const session = await initRendererAppServerBridge({
+    async invoke(channel) {
+      return channel === 'app.getAppServerCutoverSwitch' ? { enabled: false } : null
+    },
+    on: () => () => {},
+    send: () => {},
+    acquireBridgePort() {
+      acquireCalled = true
+    }
+  })
+
+  assert.equal(session, null)
+  assert.equal(acquireCalled, false)
+})
+
+void test('E2EE_BRIDGE_ALLOWED_METHODS matches preload ipc-invoke-policy e2ee allowlist with explicit diffs', () => {
+  const policySource = readFileSync(
+    new URL('../../preload/ipc-invoke-policy.ts', import.meta.url),
+    'utf8'
+  )
+  const block = /if \(group === 'e2ee'\)[\s\S]*?new Set\(\[([\s\S]*?)\]\)/.exec(policySource)
+  assert.ok(block, 'expected e2ee allowlist in preload/ipc-invoke-policy.ts')
+  const preloadE2eeMethods = new Set([...block[1].matchAll(/'([^']+)'/g)].map((match) => match[1]))
+
+  // Channels intentionally kept on Electron Main rather than routed to lody-app-server.
+  const expectedPreloadOnly = new Set([
+    // Account-level desktop shell state stays on Electron Main.
+    'account',
+    // Legacy Electron Main personal-join IPCs (superseded on app-server by account pairing).
+    'personalPairingOffer',
+    'pendingPersonalJoin',
+    'preparePersonalJoin',
+    'inspectPersonalJoin',
+    'approvePersonalJoin',
+    'claimPersonalJoin',
+    'cancelPersonalJoin',
+    // Local Electron Main cached-state diagnostic probe.
+    'inspectCachedState',
+    // Stream GC is disabled when metadataMode === 'external'.
+    'contentStreamGcToken'
+  ])
+
+  // Channels routed only to lody-app-server in Rust mode (no preload IPC channel).
+  const expectedBridgeOnly = new Set([
+    // Private sessions require the Rust host and are never exposed through Electron Main IPC.
+    'privateSession'
+  ])
+
+  const actualPreloadOnly = [...preloadE2eeMethods]
+    .filter((method) => !E2EE_BRIDGE_ALLOWED_METHODS.has(method))
+    .sort()
+  const actualBridgeOnly = [...E2EE_BRIDGE_ALLOWED_METHODS]
+    .filter((method) => !preloadE2eeMethods.has(method))
+    .sort()
+
+  assert.deepEqual(
+    actualPreloadOnly,
+    [...expectedPreloadOnly].sort(),
+    'new e2ee preload IPC channel must be routed in E2EE_METHOD_ROUTES or explicitly classified here'
+  )
+  assert.deepEqual(
+    actualBridgeOnly,
+    [...expectedBridgeOnly].sort(),
+    'new e2ee bridge-only method must be explicitly classified here'
+  )
+})
+
+void test('routes table-driven e2ee actions to lody-app-server with exact payloads, error mapping, and zero Main fallback', async () => {
+  const sampleHint = {
+    workspaceId: 'ws-pair-1',
+    name: 'Encrypted Vault',
+    genesisHash: 'a'.repeat(64)
+  }
+  const sampleKey = 'b'.repeat(64)
+  const sampleEntryId = 'a'.repeat(64)
+  const offer = { workspaceId: 'ws-m', token: 'f'.repeat(64) }
+  const anchor = { checkpointPosition: 3, checkpointHash: 'a'.repeat(64) }
+  const member = '1'.repeat(32)
+  const session = '2'.repeat(32)
+  const change = { kind: 'machine', sharedWithTeam: true }
+  const fakeIntent = 'A'.repeat(227)
+  const dispatchInput = { sessionId: 'sess-1', userTurnId: 'turn-1' }
+  const featureInput = { requestId: '44'.repeat(16), request: { method: 'machine/ping' } }
+
+  const responses = {
+    desktop_upgrade_halt: { upgradeRequiredAt: 7 },
+    desktop_accept_feature_rpc_response: { response: { ok: true, result: { pong: true } } },
+    desktop_sign_permission_response: { e2eeIntent: fakeIntent },
+    desktop_sign_schedule_declaration: { e2eeIntent: fakeIntent },
+    desktop_recovery_passkey_available: { available: true },
+    desktop_recovery_passkey_default_label: { label: 'Mac · macOS 15.0' },
+    desktop_restore_from_recovery_file: {
+      outcome: 'restored',
+      results: [{ workspaceId: 'ws-rec-1', name: 'Alpha', outcome: 'Committed' }]
+    }
+  }
+
+  const prevWindow = globalThis.window
+  globalThis.window = {
+    __LODY_PLATFORM__: { machineName: 'Studio-Mac', os: 'darwin', osVersion: '15.4.1' }
+  }
+  globalThis.__LODY_CLOUD_ENDPOINTS__ = {
+    VITE_CONVEX_DEPLOY_URL: 'https://deploy.example.test',
+    VITE_SERVER_URL: 'https://site.example.test'
+  }
+
+  const harness = createRouterHarness({
+    handleCommand(cmd) {
+      if (cmd.workspace_id === 'ws-missing') {
+        return { error: { code: -32004, message: 'not_found: e2ee_missing-binding' } }
+      }
+      if (cmd.workspace_id === 'ws-e2ee-pending') {
+        return { error: { code: -32005, message: 'e2ee_key-pending' } }
+      }
+      if (
+        cmd.action === 'desktop_inspect_account_pairing' &&
+        cmd.payload?.pairingString === 'OLD'
+      ) {
+        return { error: { code: -32000, message: 'e2ee_pairing-expired' } }
+      }
+      if (cmd.action === 'desktop_prepare_member_join' && cmd.payload?.linkSecret === 'dup') {
+        return { error: { code: -32000, message: 'e2eeMembers:submit refused (already_member)' } }
+      }
+      if (cmd.action === 'desktop_remove_recovery_password' && cmd.payload?.method === 'last') {
+        return { error: { code: -32005, message: 'e2ee_recovery_last-method' } }
+      }
+      if (cmd.action === 'desktop_seal') {
+        assert.equal(typeof cmd.payload.plaintextB64, 'string')
+        assert.equal(typeof cmd.payload.additionalDataB64, 'string')
+        return {
+          data: {
+            headerB64: Buffer.from([3]).toString('base64'),
+            sealedB64: Buffer.from('sealed-frame-bytes').toString('base64')
+          }
+        }
+      }
+      if (cmd.action === 'desktop_open_content') {
+        return { data: { plaintextB64: Buffer.from('opened-plaintext-bytes').toString('base64') } }
+      }
+      return { data: responses[cmd.action] ?? { echo: cmd.action } }
+    }
+  })
+
+  // [method, args, expectedAction, expectedWorkspaceId, expectedPayload?, expectedResult?]
+  const cases = [
+    // Lifecycle & ledger
+    [
+      'prepareCreation',
+      [{ accountId: 'acct-1', requestId: 'req-1' }],
+      'desktop_prepare_creation',
+      '__account__',
+      { accountId: 'acct-1', requestId: 'req-1' }
+    ],
+    [
+      'recordCreated',
+      [{ workspaceId: 'ws-1', genesisHash: 'a'.repeat(64) }],
+      'desktop_record_created',
+      'ws-1',
+      { workspaceId: 'ws-1', genesisHash: 'a'.repeat(64) },
+      undefined
+    ],
+    [
+      'open',
+      ['ws-1', { cursor: 1 }, 'acct-1', 'lease-1'],
+      'desktop_open',
+      'ws-1',
+      { observed: { cursor: 1 }, expectedAccountId: 'acct-1', readerOwner: 'lease-1' }
+    ],
+    ['status', ['ws-1'], 'desktop_status', 'ws-1', {}],
+    [
+      'refresh',
+      ['ws-1', { keyMode: 'receive' }],
+      'desktop_refresh',
+      'ws-1',
+      { keyMode: 'receive' }
+    ],
+    [
+      'readIdentity',
+      [{ workspaceId: 'ws-1', accountId: 'acct-1' }],
+      'desktop_read_identity',
+      'ws-1',
+      { workspaceId: 'ws-1', accountId: 'acct-1' }
+    ],
+    ['upgradeHalt', ['ws-1'], 'desktop_upgrade_halt', 'ws-1', {}, 7],
+    [
+      'ingestLedgerRecords',
+      ['ws-1', { startIndex: 0 }],
+      'desktop_ingest_ledger_records',
+      'ws-1',
+      { page: { startIndex: 0 } }
+    ],
+    ['ledgerView', ['ws-1'], 'desktop_ledger_view', 'ws-1', {}],
+    [
+      'resetIdentity',
+      [{ workspaceId: 'ws-1', expectedAccountId: 'acct-1' }],
+      'desktop_reset_identity',
+      'ws-1',
+      { workspaceId: 'ws-1', expectedAccountId: 'acct-1' }
+    ],
+
+    // Content streams & signed RPC
+    [
+      'contentStreamsToken',
+      ['ws-2', 'old-tok', true],
+      'desktop_content_streams_token',
+      'ws-2',
+      { rejectedToken: 'old-tok', rpcOnly: true }
+    ],
+    [
+      'privateSession',
+      ['ws-2', { op: 'role', session: 'ps1_test' }],
+      'desktop_private',
+      'ws-2',
+      { op: 'role', session: 'ps1_test' }
+    ],
+    [
+      'prepareDispatch',
+      ['ws-2', 'm-1', dispatchInput],
+      'desktop_prepare_dispatch',
+      'ws-2',
+      { targetMachineId: 'm-1', input: dispatchInput }
+    ],
+    [
+      'acceptDispatchResponse',
+      ['ws-2', 'm-1', dispatchInput, 'fe'.repeat(8)],
+      'desktop_accept_dispatch_response',
+      'ws-2',
+      { targetMachineId: 'm-1', input: dispatchInput, frameHex: 'fe'.repeat(8) }
+    ],
+    [
+      'prepareFeatureRpc',
+      ['ws-2', featureInput],
+      'desktop_prepare_feature_rpc',
+      'ws-2',
+      { input: featureInput }
+    ],
+    [
+      'acceptFeatureRpcResponse',
+      ['ws-2', featureInput, 'de'.repeat(8)],
+      'desktop_accept_feature_rpc_response',
+      'ws-2',
+      { input: featureInput, frameHex: 'de'.repeat(8) },
+      { ok: true, result: { pong: true } }
+    ],
+    [
+      'signPermissionResponse',
+      ['ws-2', { requestId: 'perm-1' }],
+      'desktop_sign_permission_response',
+      'ws-2',
+      { input: { requestId: 'perm-1' } },
+      fakeIntent
+    ],
+    [
+      'signScheduleDeclaration',
+      ['ws-2', { definition: { id: 's-1' } }, 'manual-1'],
+      'desktop_sign_schedule_declaration',
+      'ws-2',
+      { document: { definition: { id: 's-1' } }, manualRunKey: 'manual-1' },
+      fakeIntent
+    ],
+    [
+      'signForkClaimResolution',
+      ['ws-2', { conflictPosition: 1 }],
+      'desktop_sign_fork_claim_resolution',
+      'ws-2',
+      { input: { conflictPosition: 1 } }
+    ],
+    ['prepareLocalAgent', ['ws-2'], 'desktop_prepare_local_agent', 'ws-2', {}],
+
+    // Account pairing & device management
+    [
+      'requestAccountPairing',
+      [{ workspaceId: 'ws-pair-1' }, [sampleHint]],
+      'desktop_request_account_pairing',
+      '__account__',
+      { workspaceId: 'ws-pair-1', deviceName: 'Studio-Mac · macOS 15.4.1', hints: [sampleHint] }
+    ],
+    [
+      'accountPairingRequest',
+      [[sampleHint]],
+      'desktop_account_pairing_request',
+      '__account__',
+      { hints: [sampleHint] }
+    ],
+    [
+      'cancelAccountPairing',
+      [{ expectedLookupId: '11'.repeat(16) }],
+      'desktop_cancel_account_pairing',
+      '__account__',
+      { expectedLookupId: '11'.repeat(16) },
+      undefined
+    ],
+    ['accountPairingCode', [], 'desktop_account_pairing_code', '__account__', {}],
+    [
+      'inspectAccountPairing',
+      ['AAAA-BBBB', [sampleHint]],
+      'desktop_inspect_account_pairing',
+      '__account__',
+      { pairingString: 'AAAA-BBBB', hints: [sampleHint] }
+    ],
+    [
+      'approveAccountPairing',
+      [{ requestId: 'req-1' }, [sampleHint]],
+      'desktop_approve_account_pairing',
+      '__account__',
+      { requestId: 'req-1', hints: [sampleHint] }
+    ],
+    [
+      'declineAccountPairing',
+      [{ requestId: 'req-1' }, [sampleHint]],
+      'desktop_decline_account_pairing',
+      '__account__',
+      { requestId: 'req-1', hints: [sampleHint] },
+      undefined
+    ],
+    ['managementState', ['ws-pair-1'], 'desktop_management_state', 'ws-pair-1', {}],
+    ['updateKeys', ['ws-pair-1'], 'desktop_update_keys', 'ws-pair-1', {}, undefined],
+    [
+      'revokeDevice',
+      ['ws-pair-1', sampleKey, { confirmedRecoveryOnly: true }],
+      'desktop_revoke_device',
+      'ws-pair-1',
+      { signingPublicKey: sampleKey, confirmedRecoveryOnly: true },
+      undefined
+    ],
+    [
+      'revokeDeviceAndRotate',
+      ['ws-pair-1', sampleKey],
+      'desktop_revoke_device_and_rotate',
+      'ws-pair-1',
+      { signingPublicKey: sampleKey },
+      undefined
+    ],
+
+    // Member management
+    [
+      'createMemberInvitation',
+      [{ workspaceId: 'ws-m', mode: 'email', email: 'bob@example.test' }],
+      'desktop_create_member_invitation',
+      'ws-m',
+      { mode: 'email', email: 'bob@example.test' }
+    ],
+    [
+      'revokeMemberInvitation',
+      ['ws-m', 'tok'],
+      'desktop_revoke_member_invitation',
+      'ws-m',
+      { token: 'tok' }
+    ],
+    [
+      'prepareMemberJoin',
+      [offer, { linkSecret: 'secret' }],
+      'desktop_prepare_member_join',
+      'ws-m',
+      { offer, linkSecret: 'secret' }
+    ],
+    [
+      'claimMemberJoin',
+      ['ws-m', 'req', anchor],
+      'desktop_claim_member_join',
+      'ws-m',
+      { requestId: 'req', recoveryAnchor: anchor }
+    ],
+    ['pendingMemberJoin', ['ws-m'], 'desktop_pending_member_join', 'ws-m', {}],
+    [
+      'cancelPendingMemberJoin',
+      ['ws-m', 'req'],
+      'desktop_cancel_pending_member_join',
+      'ws-m',
+      { expectedRequestId: 'req' }
+    ],
+    ['memberJoinRequests', ['ws-m'], 'desktop_member_join_requests', 'ws-m', {}],
+    [
+      'approveMemberJoin',
+      ['ws-m', 'req', 'explicit'],
+      'desktop_approve_member_join',
+      'ws-m',
+      { requestId: 'req', mode: 'explicit' }
+    ],
+    [
+      'rejectMemberJoin',
+      ['ws-m', 'req'],
+      'desktop_reject_member_join',
+      'ws-m',
+      { requestId: 'req' }
+    ],
+    ['memberKeyDeliveries', ['ws-m'], 'desktop_member_key_deliveries', 'ws-m', {}],
+    [
+      'retryMemberKeyDelivery',
+      ['ws-m', 'req'],
+      'desktop_retry_member_key_delivery',
+      'ws-m',
+      { requestId: 'req' }
+    ],
+    [
+      'removeMember',
+      ['ws-m', member],
+      'desktop_remove_member',
+      'ws-m',
+      { membershipId: member },
+      undefined
+    ],
+    [
+      'setMemberRole',
+      ['ws-m', member, 'admin'],
+      'desktop_set_member_role',
+      'ws-m',
+      { membershipId: member, role: 'admin' },
+      undefined
+    ],
+    [
+      'transferOwnership',
+      ['ws-m', member],
+      'desktop_transfer_ownership',
+      'ws-m',
+      { membershipId: member },
+      undefined
+    ],
+
+    // Machine sharing & remote pairing
+    [
+      'readMachineSharing',
+      ['ws-s', 'machine-1'],
+      'desktop_read_machine_sharing',
+      'ws-s',
+      { machineId: 'machine-1' }
+    ],
+    [
+      'updateMachineSharing',
+      ['ws-s', 'machine-1', 'gen', 'req', change],
+      'desktop_update_machine_sharing',
+      'ws-s',
+      { machineId: 'machine-1', generation: 'gen', requestId: 'req', change }
+    ],
+    [
+      'beginRemoteMachinePairing',
+      ['ws-s'],
+      'desktop_begin_remote_machine_pairing',
+      'ws-s',
+      { deploymentUrl: 'https://deploy.example.test', ingressUrl: 'https://site.example.test' }
+    ],
+    [
+      'inspectRemoteMachinePairing',
+      ['ws-s', session],
+      'desktop_inspect_remote_machine_pairing',
+      'ws-s',
+      { pairingSessionId: session }
+    ],
+    [
+      'approveRemoteMachinePairing',
+      ['ws-s', session, 'summary'],
+      'desktop_approve_remote_machine_pairing',
+      'ws-s',
+      { pairingSessionId: session, summary: 'summary' }
+    ],
+    [
+      'cancelRemoteMachinePairing',
+      ['ws-s', session],
+      'desktop_cancel_remote_machine_pairing',
+      'ws-s',
+      { pairingSessionId: session }
+    ],
+
+    // Recovery & security events
+    [
+      'recentAccountSecurityEvents',
+      [],
+      'desktop_recent_account_security_events',
+      '__account__',
+      {}
+    ],
+    ['recoveryReplacementPlan', [], 'desktop_recovery_replacement_plan', '__account__', {}],
+    ['recoveryPasskeyAvailable', [], 'desktop_recovery_passkey_available', '__account__', {}, true],
+    [
+      'recoveryPasskeyDefaultLabel',
+      [],
+      'desktop_recovery_passkey_default_label',
+      '__account__',
+      {},
+      'Mac · macOS 15.0'
+    ],
+    [
+      'createRecoveryVault',
+      [{ method: 'file' }],
+      'desktop_create_recovery_vault',
+      '__account__',
+      { method: 'file' }
+    ],
+    [
+      'saveRecoveryVaultFile',
+      ['password', { password: 'pw-1' }],
+      'desktop_save_recovery_vault_file',
+      '__account__',
+      { method: 'password', options: { password: 'pw-1' } }
+    ],
+    [
+      'setRecoveryPassword',
+      [{ password: 'pw-2', method: 'file' }],
+      'desktop_set_recovery_password',
+      '__account__',
+      { password: 'pw-2', method: 'file' }
+    ],
+    [
+      'removeRecoveryPassword',
+      ['file'],
+      'desktop_remove_recovery_password',
+      '__account__',
+      { method: 'file' }
+    ],
+    [
+      'setupWorkspaceRecovery',
+      ['ws-rec-1', 'file'],
+      'desktop_setup_workspace_recovery',
+      'ws-rec-1',
+      { method: 'file' }
+    ],
+    [
+      'setupRecoveryForWorkspaces',
+      [['ws-rec-1'], 'file'],
+      'desktop_setup_recovery_for_workspaces',
+      '__account__',
+      { workspaceIds: ['ws-rec-1'], method: 'file' }
+    ],
+    [
+      'listRecoveryPasskeys',
+      ['passkey'],
+      'desktop_list_recovery_passkeys',
+      '__account__',
+      { method: 'passkey' }
+    ],
+    [
+      'addRecoveryPasskey',
+      ['Spare Mac', 'passkey'],
+      'desktop_add_recovery_passkey',
+      '__account__',
+      { label: 'Spare Mac', method: 'passkey' }
+    ],
+    [
+      'removeRecoveryPasskey',
+      [sampleEntryId, 'passkey'],
+      'desktop_remove_recovery_passkey',
+      '__account__',
+      { entryId: sampleEntryId, method: 'passkey' }
+    ],
+    ['beginRecoveryReplacement', [], 'desktop_begin_recovery_replacement', '__account__', {}],
+    [
+      'replaceRecoveryVault',
+      [{ method: 'file', compromised: false }],
+      'desktop_replace_recovery_vault',
+      '__account__',
+      { method: 'file', compromised: false }
+    ],
+    [
+      'continueRecoveryReplacement',
+      [{ compromised: true, method: 'file' }],
+      'desktop_continue_recovery_replacement',
+      '__account__',
+      { compromised: true, method: 'file' }
+    ],
+    ['abandonRecoveryReplacement', [], 'desktop_abandon_recovery_replacement', '__account__', {}],
+    ['inspectRecoveryFile', [], 'desktop_inspect_recovery_file', '__account__', {}]
+  ]
+
+  try {
+    for (const [method, args, action, workspaceId, payload, expected] of cases) {
+      const result = await harness.router.invoke(`e2ee.${method}`, ...args)
+      const want =
+        expected === undefined && cases.find((c) => c[0] === method).length >= 6
+          ? undefined
+          : (expected ?? { echo: action })
+      assert.deepEqual(result, want, method)
+      const cmd = harness.seenCommands.at(-1)
+      assert.equal(cmd.domain, 'e2ee', method)
+      assert.equal(cmd.action, action, method)
+      assert.equal(cmd.workspace_id, workspaceId, method)
+      assert.deepEqual(JSON.parse(JSON.stringify(cmd.payload)), payload, method)
+    }
+
+    // Recovery restore emits progress events.
+    const progressEvents = []
+    const stopProgress = harness.router.on('e2ee.recoveryProgress', (ev) => progressEvents.push(ev))
+    const restored = await harness.router.invoke(
+      'e2ee.restoreFromRecoveryFile',
+      'file',
+      undefined,
+      'op-1'
+    )
+    stopProgress()
+    assert.equal(restored.outcome, 'restored')
+    assert.deepEqual(progressEvents, [
+      {
+        operationId: 'op-1',
+        result: { workspaceId: 'ws-rec-1', name: 'Alpha', outcome: 'Committed' }
+      }
+    ])
+
+    // Content crypto base64 round-trip.
+    const sealed = await harness.router.invoke('e2ee.seal', 'ws-2', {
+      epoch: 0,
+      room: { kind: 'doc', docId: 'today-1' },
+      context: { kind: 'update_batch' },
+      plaintext: new Uint8Array([1, 2, 3]),
+      additionalData: new Uint8Array([4, 5])
+    })
+    assert.deepEqual([...sealed.header], [3])
+    assert.equal(Buffer.from(sealed.sealed).toString('utf8'), 'sealed-frame-bytes')
+
+    const opened = await harness.router.invoke('e2ee.openContent', 'ws-2', {
+      room: { kind: 'doc', docId: 'today-1' },
+      context: { kind: 'update_batch' },
+      sealed: new Uint8Array([9, 8, 7]),
+      header: new Uint8Array([3]),
+      additionalData: new Uint8Array([4, 5])
+    })
+    assert.equal(Buffer.from(opened).toString('utf8'), 'opened-plaintext-bytes')
+
+    // Error code mapping invariants.
+    await assert.rejects(
+      () => harness.router.invoke('e2ee.open', 'ws-missing', undefined, 'acct-1'),
+      (err) =>
+        err instanceof Error &&
+        err.message === 'e2ee_missing-binding' &&
+        err.code === 'missing-binding'
+    )
+    const keyPendingRegex =
+      /^(?:Error invoking remote method 'e2ee[.:]openContent': Error: )?e2ee_key-pending$/
+    await assert.rejects(
+      () =>
+        harness.router.invoke('e2ee.openContent', 'ws-e2ee-pending', {
+          room: { kind: 'doc', docId: 'today-1' },
+          context: { kind: 'update_batch' },
+          sealed: new Uint8Array([9]),
+          header: new Uint8Array([3]),
+          additionalData: new Uint8Array([4])
+        }),
+      (err) => err instanceof Error && keyPendingRegex.test(err.message)
+    )
+    await assert.rejects(
+      () => harness.router.invoke('e2ee.inspectAccountPairing', 'OLD', [sampleHint]),
+      (err) =>
+        err instanceof Error &&
+        err.message === 'e2ee_pairing-expired' &&
+        err.code === 'pairing-expired'
+    )
+    await assert.rejects(
+      () => harness.router.invoke('e2ee.prepareMemberJoin', offer, { linkSecret: 'dup' }),
+      (err) => err instanceof Error && err.message === 'already_member'
+    )
+    await assert.rejects(
+      () => harness.router.invoke('e2ee.removeRecoveryPassword', 'last'),
+      (err) => err instanceof Error && err.message === 'e2ee_recovery_last-method'
+    )
+    await assert.rejects(
+      () => harness.router.invoke('e2ee.setupWorkspaceRecovery', ''),
+      (err) => err instanceof Error && err.message === 'e2ee_recovery_invalid-input'
+    )
+
+    // iroh stubs never touch Main IPC.
+    assert.equal(await harness.router.invoke('e2ee.irohReady', 'ws-1', 'm-1'), false)
+    assert.equal(await harness.router.invoke('e2ee.irohPath', 'ws-1', 'm-1'), 'none')
+    await assert.rejects(
+      () => harness.router.invoke('e2ee.irohCall', 'ws-1', 'm-1', {}, 1000),
+      /e2ee_iroh_unavailable/
+    )
+
+    // Router flags and nativeWorkspaceMeta forwarding.
+    assert.equal(harness.router.privateSessions, true)
+    assert.equal(harness.router.ownerRemovalRotatesKey, true)
+    assert.equal(harness.router.nativeWorkspaceMeta, true)
+    assert.equal(harness.router.appServerStreams, true)
+    await harness.router.invoke('nativeWorkspaceMeta.observeEphemeral', {
+      workspaceId: 'ws-1',
+      observationId: 'obs-1',
+      channel: 'presence'
+    })
+    const lastCmd = harness.seenCommands.at(-1)
+    assert.deepEqual(lastCmd, {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'observeEphemeral',
+      schema_version: 1,
+      payload: { workspaceId: 'ws-1', observationId: 'obs-1', channel: 'presence' }
+    })
+
+    assert.deepEqual(harness.fallbackCalls, [], 'Main IPC fallback must never be invoked')
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window
+    else globalThis.window = prevWindow
+    delete globalThis.__LODY_CLOUD_ENDPOINTS__
+    harness.close()
+  }
+})
+
+void test('resetIdentity and resetLocalAgent attach expectedAccountId from auth.getLoginState and refresh cli state', async () => {
+  const fallbackChannels = []
+  const harness = createRouterHarness({
+    handleFallback: async (channel) => {
+      fallbackChannels.push(channel)
+      if (channel === 'auth.getLoginState') {
+        return { phase: 'authenticated', session: { user: { id: 'acct-from-login-state' } } }
+      }
+      if (channel === 'cli.getState') return { phase: 'running' }
+      throw new Error(`unexpected fallback ${channel}`)
+    }
+  })
+
+  try {
+    await harness.router.invoke('e2ee.resetIdentity', { resetId: 'r-1', confirm: true })
+    assert.equal(harness.seenCommands[0].action, 'desktop_reset_identity')
+    assert.equal(harness.seenCommands[0].workspace_id, '__account__')
+    assert.equal(harness.seenCommands[0].payload.expectedAccountId, 'acct-from-login-state')
+
+    await harness.router.invoke('e2ee.admitLocalAgent', 'ws-2', '55'.repeat(16))
+    assert.equal(harness.seenCommands[1].action, 'desktop_admit_local_agent')
+
+    await harness.router.invoke('e2ee.resetLocalAgent', {
+      workspaceId: 'ws-2',
+      resetId: 'r-2',
+      confirm: true
+    })
+    assert.equal(harness.seenCommands[2].action, 'desktop_reset_local_agent')
+    assert.equal(harness.seenCommands[2].workspace_id, 'ws-2')
+    assert.equal(harness.seenCommands[2].payload.expectedAccountId, 'acct-from-login-state')
+    assert.deepEqual(fallbackChannels, [
+      'auth.getLoginState',
+      'cli.getState',
+      'auth.getLoginState',
+      'cli.getState'
+    ])
+  } finally {
+    harness.close()
+  }
+})
+
+void test('desktop_close calls forgetWorkspace so closed workspaces are not reopened on reconnect', async () => {
+  const reopened = createDeferred()
+  let keepOpens = 0
+  const harness = createRouterHarness({
+    handleCommand(cmd) {
+      if (cmd.domain === 'e2ee' && cmd.action === 'desktop_open') {
+        if (cmd.workspace_id === 'ws-keep') {
+          keepOpens += 1
+          if (keepOpens === 2) {
+            reopened.resolve()
+          }
+        }
+        return {
+          data: {
+            ok: true,
+            readerOwner: cmd.workspace_id === 'ws-closed' ? 'lease-1' : 'lease-keep'
+          }
+        }
+      }
+      return { data: { ok: true } }
+    }
+  })
+
+  try {
+    await harness.router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-closed' })
+    await harness.router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-keep' })
+    await harness.router.invoke('e2ee.open', 'ws-closed', undefined, 'acct-1')
+    await harness.router.invoke('e2ee.open', 'ws-keep', undefined, 'acct-1')
+
+    harness.seenCommands.length = 0
+    await harness.router.invoke('e2ee.close', 'ws-closed', 'acct-1', 'lease-1')
+    assert.equal(harness.seenCommands[0].action, 'desktop_close')
+    assert.equal(harness.seenCommands[0].workspace_id, 'ws-closed')
+
+    // Reconnect: only ws-keep may be reopened; ws-closed was forgotten by desktop_close.
+    harness.seenCommands.length = 0
+    harness.reissuePort(2)
+    await reopened.promise
+    await flushMicrotasks()
+
+    const reopenedOpens = harness.seenCommands
+      .filter((cmd) => cmd.domain === 'e2ee' && cmd.action === 'desktop_open')
+      .map((cmd) => cmd.workspace_id)
+    assert.deepEqual(reopenedOpens, ['ws-keep'])
+  } finally {
+    harness.close()
+  }
+})
+
+void test('human-paced recovery actions survive past 30s renderer timeout while ordinary calls still time out at 30s', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const pending = new Map()
+  const harness = createRouterHarness({
+    handleCommand(cmd, id) {
+      pending.set(cmd.action, id)
+      return 'defer'
+    }
+  })
+
+  try {
+    const createPromise = harness.router.invoke('e2ee.createRecoveryVault', { method: 'file' })
+    const restorePromise = harness.router.invoke('e2ee.restoreFromRecoveryFile', 'password', {
+      password: 'pw-1'
+    })
+    const addPasskeyPromise = harness.router.invoke('e2ee.addRecoveryPasskey', 'MacBook', 'passkey')
+    const replacePromise = harness.router.invoke('e2ee.replaceRecoveryVault', { method: 'passkey' })
+    const statusPromise = harness.router.invoke('e2ee.status', 'ws-1')
+    const passkeyAvailPromise = harness.router.invoke('e2ee.recoveryPasskeyAvailable')
+
+    await flushMicrotasks()
+    assert.ok(pending.has('desktop_create_recovery_vault'))
+    assert.ok(pending.has('desktop_restore_from_recovery_file'))
+    assert.ok(pending.has('desktop_add_recovery_passkey'))
+    assert.ok(pending.has('desktop_replace_recovery_vault'))
+    assert.ok(pending.has('desktop_status'))
+    assert.ok(pending.has('desktop_recovery_passkey_available'))
+
+    t.mock.timers.tick(35_000)
+
+    await assert.rejects(
+      () => statusPromise,
+      (err) => err instanceof Error && /timed out/i.test(err.message)
+    )
+    await assert.rejects(
+      () => passkeyAvailPromise,
+      (err) => err instanceof Error && /timed out/i.test(err.message)
+    )
+
+    const reply = (action, data) =>
+      harness.port2.postMessage({
+        type: 'rpc-response',
+        id: pending.get(action),
+        result: { reply: { kind: 'json', schema_version: 1, data } }
+      })
+
+    reply('desktop_create_recovery_vault', { outcome: 'created', vaultId: 'v-late' })
+    reply('desktop_restore_from_recovery_file', { outcome: 'restored', results: [] })
+    reply('desktop_add_recovery_passkey', { outcome: 'added', passkeys: 2 })
+    reply('desktop_replace_recovery_vault', { outcome: 'Committed' })
+
+    assert.deepEqual(await createPromise, { outcome: 'created', vaultId: 'v-late' })
+    assert.deepEqual(await restorePromise, { outcome: 'restored', results: [] })
+    assert.deepEqual(await addPasskeyPromise, { outcome: 'added', passkeys: 2 })
+    assert.deepEqual(await replacePromise, { outcome: 'Committed' })
+  } finally {
+    harness.close()
+  }
+})
+
+void test('desktop-workspace/event e2ee pushes translate to accessLost and sealingHeld before ready and across port reissue', async () => {
+  const client = new AppServerBridgeClient()
+  const fallbackOnCalls = []
+  const router = createAppServerIpcRouter({
+    client,
+    fallbackIpc: {
+      async invoke() {
+        return null
+      },
+      on(channel) {
+        fallbackOnCalls.push(channel)
+        return () => {}
+      },
+      send() {}
+    }
+  })
+
+  const firstLost = createDeferred()
+  const secondLost = createDeferred()
+  const heldEvents = []
+  const accessLost = []
+  const stopLost = router.on('e2ee.accessLost', (payload) => {
+    accessLost.push(payload)
+    if (accessLost.length === 1) firstLost.resolve()
+    if (accessLost.length === 2) secondLost.resolve()
+  })
+  const stopHeld = router.on('e2ee.sealingHeld', (payload) => heldEvents.push(payload))
+  assert.deepEqual(fallbackOnCalls, [])
+
+  const attach = (connectionEpoch) => {
+    const { port1, port2 } = createMockRendererPortPair()
+    client.attachPort(port1)
+    announceReady(port2, connectionEpoch)
+    return port2
+  }
+
+  try {
+    const first = attach(1)
+    first.postMessage({
+      type: 'rpc-notification',
+      method: 'desktop-workspace/event',
+      params: { channel: 'e2ee', payload: { kind: 'sealingHeld', workspaceId: 'ws-1', held: true } }
+    })
+    first.postMessage({
+      type: 'rpc-notification',
+      method: 'desktop-workspace/event',
+      params: {
+        channel: 'e2ee',
+        payload: { kind: 'sealingHeld', workspaceId: 'ws-1', held: false }
+      }
+    })
+    first.postMessage({
+      type: 'rpc-notification',
+      method: 'desktop-workspace/event',
+      params: { channel: 'e2ee', payload: { kind: 'accessLost', workspaceId: 'ws-1' } }
+    })
+    await firstLost.promise
+    assert.deepEqual(heldEvents, [
+      { workspaceId: 'ws-1', held: true },
+      { workspaceId: 'ws-1', held: false }
+    ])
+    assert.deepEqual(accessLost, [{ workspaceId: 'ws-1' }])
+
+    // Port reissue / reconnect continues delivering without re-subscribe RPC.
+    const second = attach(2)
+    second.postMessage({
+      type: 'rpc-notification',
+      method: 'desktop-workspace/event',
+      params: { channel: 'e2ee', payload: { kind: 'accessLost', workspaceId: 'ws-2' } }
+    })
+    await secondLost.promise
+    assert.deepEqual(accessLost, [{ workspaceId: 'ws-1' }, { workspaceId: 'ws-2' }])
+  } finally {
+    stopLost()
+    stopHeld()
+    client.close('test_done')
+  }
+})
+
+void test('e2ee.open without caller readerOwner persists server-assigned readerOwner across bridge reconnect', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+  announceReady(port2)
+
+  const openPayloads = []
+  let nextMint = 1
+  port2.on('message', ({ data }) => {
+    if (data.type !== 'rpc-request') return
+    const cmd = data.params?.command
+    if (cmd?.domain === 'e2ee' && cmd.action === 'desktop_open') {
+      openPayloads.push(cmd.payload)
+      const assigned = cmd.payload?.readerOwner ?? `server-owner-${nextMint++}`
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: { reply: { kind: 'json', schema_version: 1, data: { readerOwner: assigned } } }
+      })
+      return
+    }
+    port2.postMessage({
+      type: 'rpc-response',
+      id: data.id,
+      result: { reply: { kind: 'json', schema_version: 1, data: { ok: true } } }
+    })
+  })
+
+  const router = createAppServerIpcRouter({
+    client,
+    fallbackIpc: {
+      invoke: async () => assert.fail('must not fall back to Main'),
+      on: () => () => {},
+      send() {}
+    }
+  })
+
+  const opened = await router.invoke('e2ee.open', 'ws-reader-1', { length: 1 }, 'acct-1')
+  assert.deepEqual(opened, { readerOwner: 'server-owner-1' })
+  await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-reader-1' })
+
+  port2.postMessage({ type: 'ready', connectionEpoch: 2, accountEpoch: 0, workspaceEpoch: 0 })
+  await new Promise((r) => setTimeout(r, 20))
+
+  assert.equal(openPayloads.length, 2)
+  assert.equal(openPayloads[0].readerOwner, undefined)
+  assert.equal(openPayloads[1].readerOwner, 'server-owner-1')
+  assert.equal(openPayloads[1].expectedAccountId, 'acct-1')
+  client.close('test_done')
+})
+
+void test('PR1 P1-3: closing one E2EE reader in a window preserves sibling reader leases across bridge reconnect', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+  announceReady(port2)
+
+  const openPayloads = []
+  const closePayloads = []
+  let nextMint = 1
+  port2.on('message', ({ data }) => {
+    if (data.type !== 'rpc-request') return
+    const cmd = data.params?.command
+    if (cmd?.domain === 'e2ee' && cmd.action === 'desktop_open') {
+      openPayloads.push(cmd.payload)
+      const assigned = cmd.payload?.readerOwner ?? `reader-${nextMint++}`
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: { reply: { kind: 'json', schema_version: 1, data: { readerOwner: assigned } } }
+      })
+      return
+    }
+    if (cmd?.domain === 'e2ee' && cmd.action === 'desktop_close') {
+      closePayloads.push(cmd.payload)
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: { reply: { kind: 'json', schema_version: 1, data: { closed: true } } }
+      })
+      return
+    }
+    port2.postMessage({
+      type: 'rpc-response',
+      id: data.id,
+      result: { reply: { kind: 'json', schema_version: 1, data: { ok: true } } }
+    })
+  })
+
+  const router = createAppServerIpcRouter({
+    client,
+    fallbackIpc: {
+      invoke: async () => assert.fail('must not fall back to Main'),
+      on: () => () => {},
+      send() {}
+    }
+  })
+
+  const openedA = await router.invoke('e2ee.open', 'ws-multi-reader', { length: 1 }, 'acct-1')
+  assert.deepEqual(openedA, { readerOwner: 'reader-1' })
+  await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-multi-reader' })
+  const openedB = await router.invoke(
+    'e2ee.open',
+    'ws-multi-reader',
+    { length: 1 },
+    'acct-1',
+    'settings-reader-b'
+  )
+  assert.deepEqual(openedB, { readerOwner: 'settings-reader-b' })
+
+  await router.invoke('e2ee.close', 'ws-multi-reader', 'acct-1', 'settings-reader-b')
+  assert.equal(closePayloads.length, 1)
+  assert.equal(closePayloads[0].readerOwner, 'settings-reader-b')
+
+  port2.postMessage({ type: 'ready', connectionEpoch: 2, accountEpoch: 0, workspaceEpoch: 0 })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(openPayloads.length, 3)
+  assert.equal(openPayloads[2].readerOwner, 'reader-1')
+
+  await router.invoke('e2ee.close', 'ws-multi-reader', 'acct-1', 'reader-1')
+  port2.postMessage({ type: 'ready', connectionEpoch: 3, accountEpoch: 0, workspaceEpoch: 0 })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(openPayloads.length, 3)
+  client.close('test_done')
+})
+
+void test('PR1 round-2 P1-2: close while disconnected skips reopen and close during in-flight reopen sends compensating desktop_close', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+  announceReady(port2)
+
+  const events = []
+  let holdNextReopen = null
+  port2.on('message', ({ data }) => {
+    if (data.type !== 'rpc-request') return
+    const cmd = data.params?.command
+    if (cmd?.domain === 'e2ee' && cmd.action === 'desktop_open') {
+      events.push({ action: 'open', owner: cmd.payload?.readerOwner })
+      const respond = () =>
+        port2.postMessage({
+          type: 'rpc-response',
+          id: data.id,
+          result: {
+            reply: {
+              kind: 'json',
+              schema_version: 1,
+              data: { readerOwner: cmd.payload?.readerOwner }
+            }
+          }
+        })
+      if (holdNextReopen && cmd.payload?.readerOwner === holdNextReopen.owner) {
+        const release = holdNextReopen
+        holdNextReopen = null
+        release.started()
+        release.done.then(respond)
+        return
+      }
+      respond()
+      return
+    }
+    if (cmd?.domain === 'e2ee' && cmd.action === 'desktop_close') {
+      events.push({ action: 'close', owner: cmd.payload?.readerOwner })
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: { reply: { kind: 'json', schema_version: 1, data: { closed: true } } }
+      })
+      return
+    }
+    port2.postMessage({
+      type: 'rpc-response',
+      id: data.id,
+      result: { reply: { kind: 'json', schema_version: 1, data: { ok: true } } }
+    })
+  })
+
+  const router = createAppServerIpcRouter({
+    client,
+    fallbackIpc: {
+      invoke: async () => assert.fail('must not fall back to Main'),
+      on: () => () => {},
+      send() {}
+    }
+  })
+
+  await router.invoke('e2ee.open', 'ws-race', { length: 1 }, 'acct-1', 'reader-a')
+  await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-race' })
+  await router.invoke('e2ee.open', 'ws-race', { length: 1 }, 'acct-1', 'reader-b')
+  events.length = 0
+
+  port2.postMessage({ type: 'fence-updated', accountEpoch: 1, workspaceEpoch: 1 })
+  await new Promise((r) => setTimeout(r, 10))
+  const closeBPromise = router.invoke('e2ee.close', 'ws-race', 'acct-1', 'reader-b')
+  await new Promise((r) => setTimeout(r, 10))
+  port2.postMessage({ type: 'ready', connectionEpoch: 2, accountEpoch: 1, workspaceEpoch: 1 })
+  await closeBPromise
+  await new Promise((r) => setTimeout(r, 20))
+  assert.deepEqual(
+    events.filter((e) => e.action === 'open'),
+    [{ action: 'open', owner: 'reader-a' }]
+  )
+  assert.deepEqual(
+    events.filter((e) => e.action === 'close'),
+    [{ action: 'close', owner: 'reader-b' }]
+  )
+
+  events.length = 0
+  let markStarted
+  let releaseOpen
+  const openStarted = new Promise((r) => {
+    markStarted = r
+  })
+  const openDone = new Promise((r) => {
+    releaseOpen = r
+  })
+  holdNextReopen = { owner: 'reader-a', started: markStarted, done: openDone }
+  port2.postMessage({ type: 'ready', connectionEpoch: 3, accountEpoch: 1, workspaceEpoch: 1 })
+  await openStarted
+  await router.invoke('e2ee.close', 'ws-race', 'acct-1', 'reader-a')
+  releaseOpen()
+  await new Promise((r) => setTimeout(r, 20))
+
+  const closesForA = events.filter((e) => e.action === 'close' && e.owner === 'reader-a')
+  assert.equal(closesForA.length, 2, `expected compensating close, got ${JSON.stringify(events)}`)
+
+  events.length = 0
+  port2.postMessage({ type: 'ready', connectionEpoch: 4, accountEpoch: 1, workspaceEpoch: 1 })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.deepEqual(events, [])
+  client.close('test_done')
+})

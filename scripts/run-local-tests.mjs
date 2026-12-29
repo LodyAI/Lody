@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { RELATED_FLAGS, relatedTestFiles } from '../.github/scripts/related-test-files.mjs';
 import { collectLocalScope } from './local-check-scope.mjs';
+import { resolvePnpmInvocation } from './pnpm-runner.mjs';
 import { REST_PACKAGES } from './vitest-rest.config.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -76,31 +77,32 @@ export function computeLocalTestWaves({
       ? Math.min(24, forcedBudget)
       : Math.min(24, effectiveCores, memBudget);
 
-  const scriptsTask = {
-    id: 'scripts',
-    command: 'corepack',
-    args: ['pnpm', 'test:scripts'],
-  };
-  const electronTask = {
-    id: 'electron',
-    command: 'corepack',
-    args: ['pnpm', '--filter', '@lody/electron', 'run', 'test'],
+  const pnpm = resolvePnpmInvocation({ platform, env });
+  const makePnpmTask = (id, args, extra = {}) => ({
+    id,
+    command: pnpm.command,
+    args: [...pnpm.args, ...args],
+    shell: pnpm.shell,
+    ...extra,
+  });
+
+  const scriptsTask = makePnpmTask('scripts', ['test:scripts']);
+  const electronTask = makePnpmTask('electron', ['--filter', '@lody/electron', 'run', 'test'], {
     env: {
       LODY_ELECTRON_TEST_CONCURRENCY: String(Math.max(2, Math.min(3, Math.floor(budget / 3)))),
     },
-  };
+  });
 
-  const clientTasks = ['@lody/client-e2ee', '@lody/mobile-capacitor'].map((name) => ({
-    id: name === '@lody/mobile-capacitor' ? 'mobile' : 'client-e2ee',
-    command: 'corepack',
-    args: ['pnpm', '--filter', name, 'run', 'test'],
-  }));
+  const clientTasks = ['@lody/client-e2ee', '@lody/mobile-capacitor'].map((name) =>
+    makePnpmTask(name === '@lody/mobile-capacitor' ? 'mobile' : 'client-e2ee', [
+      '--filter',
+      name,
+      'run',
+      'test',
+    ])
+  );
 
-  const siteDocsTask = {
-    id: 'site-docs',
-    command: 'corepack',
-    args: ['pnpm', '--filter', '@lody/site-docs', 'run', 'test'],
-  };
+  const siteDocsTask = makePnpmTask('site-docs', ['--filter', '@lody/site-docs', 'run', 'test']);
   const makeRestTask = (restWorkers) => ({
     id: 'rest',
     command: process.execPath,
@@ -113,17 +115,17 @@ export function computeLocalTestWaves({
     ],
   });
 
-  const makeComponentsTask = (workers) => ({
-    id: 'components',
-    command: 'corepack',
-    args: ['pnpm', '--filter', '@lody/components', 'run', 'test', `--maxWorkers=${workers}`],
-  });
+  const makeComponentsTask = (workers) =>
+    makePnpmTask('components', [
+      '--filter',
+      '@lody/components',
+      'run',
+      'test',
+      `--maxWorkers=${workers}`,
+    ]);
 
-  const makeCliTask = (workers) => ({
-    id: 'cli',
-    command: 'corepack',
-    args: ['pnpm', '--filter', 'lody', 'run', 'test', `--maxWorkers=${workers}`],
-  });
+  const makeCliTask = (workers) =>
+    makePnpmTask('cli', ['--filter', 'lody', 'run', 'test', `--maxWorkers=${workers}`]);
 
   // Rest's reusable Vitest workers and Electron's bounded groups share the last
   // wave. Leave capacity for the script/docs tasks alongside their worker pools.
@@ -161,14 +163,16 @@ function relatedTask(task, related) {
     const [entry, , ...rest] = task.args;
     return { ...task, args: [entry, 'related', ...RELATED_FLAGS, ...rest, ...related] };
   }
-  // Package tasks are `pnpm --filter <name> run test ...flags`.
+  // Package tasks are `<pnpmPrefix...> --filter <name> run test ...flags`.
   const directory = VITEST_PACKAGE_DIRECTORIES[task.id];
-  const name = task.args[task.args.indexOf('--filter') + 1];
+  const filterIndex = task.args.indexOf('--filter');
+  const prefix = filterIndex > 0 ? task.args.slice(0, filterIndex) : [];
+  const name = task.args[filterIndex + 1];
   const flags = task.args.slice(task.args.indexOf('test') + 1);
   return {
     ...task,
     args: [
-      'pnpm',
+      ...prefix,
       '--filter',
       name,
       'exec',
@@ -222,13 +226,15 @@ export function selectAffectedTestWaves(waves, scope, related = null) {
     ...Object.values(dedicated),
     ...REST_PACKAGES.map((dir) => (dir === 'ignore' ? '@loro-dev/ignore' : `@lody/${dir}`)),
   ]);
+  const pnpm = resolvePnpmInvocation();
   for (const name of selected)
     if (!known.has(name))
       result.push([
         {
           id: `workspace:${name}`,
-          command: 'corepack',
-          args: ['pnpm', '--filter', name, 'run', 'test'],
+          command: pnpm.command,
+          args: [...pnpm.args, '--filter', name, 'run', 'test'],
+          shell: pnpm.shell,
         },
       ]);
   return result;
@@ -241,7 +247,7 @@ function runTask(task, { cwd, env }) {
     const child = spawn(task.command, task.args, {
       cwd,
       env: { ...env, ...task.env },
-      shell: process.platform === 'win32',
+      shell: task.shell ?? process.platform === 'win32',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const stdoutChunks = [];

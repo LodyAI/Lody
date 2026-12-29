@@ -114,6 +114,7 @@ const themeColorDefaults = {
   githubMerged: 'hsl(var(--github-merged))',
   githubClosed: 'hsl(var(--github-closed))',
   githubDraft: 'hsl(var(--github-draft))',
+  githubQueued: 'hsl(var(--github-queued))',
   githubAddition: 'hsl(var(--github-addition))',
   githubDeletion: 'hsl(var(--github-deletion))',
 

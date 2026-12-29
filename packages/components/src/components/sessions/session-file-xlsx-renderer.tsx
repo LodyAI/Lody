@@ -1,3 +1,5 @@
+import { isDomElement } from '@lody/ui/dom-realm';
+import { useOwnerDocument } from '@/lib/popup-window-context';
 import * as stylex from '@stylexjs/stylex';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -15,7 +17,7 @@ import { Menu } from '@lody/ui/menu';
 import { Spinner } from '@lody/ui/spinner';
 import { Tabs } from '@lody/ui/tabs';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { radius, space } from '@lody/ui/tokens/scales.stylex';
 import { useResolvedTheme } from '@/theme-provider';
 import type { SessionFileErrorActions } from '@/lib/session-file-actions';
 import { SessionFileNoticeCard } from './session-file-error-state';
@@ -84,6 +86,16 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
+  },
+  copyBadge: {
+    paddingInline: space[1.5],
+    paddingBlock: '2px',
+    borderRadius: radius.mini,
+    backgroundColor: colors.secondaryBackground,
+    color: colors.secondaryLabel,
+    fontSize: '0.75rem',
+    whiteSpace: 'nowrap',
+    flexShrink: 0,
   },
 });
 
@@ -197,84 +209,17 @@ function XlsxToolbar({
 }) {
   const { t } = useTranslation();
   const select = useDocumentSelection();
+  const zoomOutLabel = t('sessions.fileViewer.pdf.zoomOut', 'Zoom out');
+  const zoomInLabel = t('sessions.fileViewer.pdf.zoomIn', 'Zoom in');
+  const copySelectionLabel = t('sessions.fileViewer.spreadsheet.copySelection', 'Copy selection');
+  const annotateLabel = t('sessions.fileViewer.selection.annotateCells', 'Annotate selected cells');
+  const canReadSelection =
+    !controller.isLoading &&
+    Boolean(controller.activeSheet) &&
+    Boolean(controller.selection || controller.activeCell);
   return (
     <div {...stylex.props(officeFrameStyles.toolbar)} data-document-toolbar>
-      <Button
-        type="button"
-        variant="ghost"
-        size="mini"
-        icon
-        aria-label={t('sessions.fileViewer.pdf.zoomOut', 'Zoom out')}
-        disabled={!controller.canZoomOut}
-        onClick={controller.zoomOut}
-      >
-        <ZoomOut size={16} aria-hidden />
-      </Button>
-      <span
-        {...stylex.props(officeFrameStyles.label)}
-        aria-label={t('sessions.fileViewer.pdf.zoomLevel', 'Zoom level')}
-      >
-        {Math.round(controller.zoomScale)}%
-      </span>
-      <Button
-        type="button"
-        variant="ghost"
-        size="mini"
-        icon
-        aria-label={t('sessions.fileViewer.pdf.zoomIn', 'Zoom in')}
-        disabled={!controller.canZoomIn}
-        onClick={controller.zoomIn}
-      >
-        <ZoomIn size={16} aria-hidden />
-      </Button>
-      <Button
-        type="button"
-        variant="ghost"
-        size="mini"
-        icon
-        aria-label={t('sessions.fileViewer.spreadsheet.copySelection', 'Copy selection')}
-        disabled={
-          isCopying ||
-          controller.isLoading ||
-          !controller.activeSheet ||
-          (!controller.selection && !controller.activeCell)
-        }
-        onClick={onCopy}
-      >
-        <Copy size={16} aria-hidden />
-      </Button>
-      <span {...stylex.props(officeFrameStyles.label)} role="status">
-        {copyStatus}
-      </span>
-      {select ? (
-        <Tooltip
-          content={t('sessions.fileViewer.selection.annotateCells', 'Annotate selected cells')}
-        >
-          <Button
-            icon
-            aria-label={t('sessions.fileViewer.selection.annotateCells', 'Annotate selected cells')}
-            size="mini"
-            variant="ghost"
-            disabled={
-              controller.isLoading ||
-              !controller.activeSheet ||
-              (!controller.selection && !controller.activeCell)
-            }
-            onClick={(event) =>
-              select(async (signal) => {
-                const location = getXlsxSelectionLocation(controller);
-                const data = await readXlsxSelectionClipboard(controller, signal);
-                return { path, location, text: data.text };
-              }, event.currentTarget)
-            }
-          >
-            <MessageSquarePlus size={16} aria-hidden />
-          </Button>
-        </Tooltip>
-      ) : null}
-      <DocumentCaptureButton />
-      <span {...stylex.props(officeFrameStyles.spacer)} />
-      <span {...stylex.props(officeFrameStyles.label)}>
+      <span {...stylex.props(officeFrameStyles.label, officeFrameStyles.tabularLabel)}>
         {controller.tabs.length > 0
           ? controller.tabs.length === 1
             ? t('sessions.fileViewer.office.oneSheet', '1 sheet')
@@ -283,6 +228,81 @@ function XlsxToolbar({
               })
           : ''}
       </span>
+      <span {...stylex.props(officeFrameStyles.spacer)} />
+      {copyStatus ? (
+        <span {...stylex.props(styles.copyBadge)} role="status" aria-live="polite">
+          {copyStatus}
+        </span>
+      ) : null}
+      <div {...stylex.props(officeFrameStyles.group)}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="mini"
+          icon
+          aria-label={zoomOutLabel}
+          title={zoomOutLabel}
+          disabled={!controller.canZoomOut}
+          onClick={controller.zoomOut}
+        >
+          <ZoomOut size={16} aria-hidden />
+        </Button>
+        <span
+          {...stylex.props(officeFrameStyles.label, officeFrameStyles.tabularLabel)}
+          aria-label={t('sessions.fileViewer.pdf.zoomLevel', 'Zoom level')}
+        >
+          {Math.round(controller.zoomScale)}%
+        </span>
+        <Button
+          type="button"
+          variant="ghost"
+          size="mini"
+          icon
+          aria-label={zoomInLabel}
+          title={zoomInLabel}
+          disabled={!controller.canZoomIn}
+          onClick={controller.zoomIn}
+        >
+          <ZoomIn size={16} aria-hidden />
+        </Button>
+      </div>
+      <span {...stylex.props(officeFrameStyles.divider)} aria-hidden="true" />
+      <div {...stylex.props(officeFrameStyles.group)}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="mini"
+          icon
+          aria-label={copySelectionLabel}
+          title={copySelectionLabel}
+          disabled={isCopying || !canReadSelection}
+          onClick={onCopy}
+        >
+          <Copy size={16} aria-hidden />
+        </Button>
+        {select ? (
+          <Tooltip content={annotateLabel}>
+            <Button
+              type="button"
+              icon
+              aria-label={annotateLabel}
+              size="mini"
+              variant="ghost"
+              disabled={!canReadSelection}
+              onClick={(event) =>
+                select(async (signal) => {
+                  const location = getXlsxSelectionLocation(controller);
+                  const data = await readXlsxSelectionClipboard(controller, signal);
+                  return { path, location, text: data.text };
+                }, event.currentTarget)
+              }
+            >
+              <MessageSquarePlus size={16} aria-hidden />
+            </Button>
+          </Tooltip>
+        ) : null}
+        <DocumentCaptureButton />
+      </div>
     </div>
   );
 }
@@ -308,6 +328,7 @@ export function SessionFileXlsxRenderer({
   });
   const copyingRef = useRef<AbortController | null>(null);
   const [isCopying, setIsCopying] = useState(false);
+  const ownerWindow = useOwnerDocument()?.defaultView ?? undefined;
   const [copyStatus, setCopyStatus] = useState('');
   useEffect(() => {
     setCopyStatus('');
@@ -317,6 +338,11 @@ export function SessionFileXlsxRenderer({
       copyingRef.current = null;
     };
   }, [buffer, controller.activeTabIndex]);
+  useEffect(() => {
+    if (!copyStatus) return undefined;
+    const timer = setTimeout(() => setCopyStatus(''), 2000);
+    return () => clearTimeout(timer);
+  }, [copyStatus]);
   const copySelection = () => {
     if (copyingRef.current || controller.isLoading || !controller.activeSheet) return;
     const request = new AbortController();
@@ -324,7 +350,10 @@ export function SessionFileXlsxRenderer({
     setIsCopying(true);
     setCopyStatus('');
     // Start the clipboard write during the gesture; its data can arrive from the worker later.
-    void writeSpreadsheetClipboard(readXlsxSelectionClipboard(controller, request.signal))
+    void writeSpreadsheetClipboard(
+      readXlsxSelectionClipboard(controller, request.signal),
+      ownerWindow
+    )
       .then(() => {
         if (!request.signal.aborted) {
           setCopyStatus(t('sessions.fileViewer.spreadsheet.copied', 'Selection copied'));
@@ -346,7 +375,7 @@ export function SessionFileXlsxRenderer({
       });
   };
   const isGridCopyTarget = (target: EventTarget | null) =>
-    target instanceof Element &&
+    isDomElement(target) &&
     target.closest('[role="grid"]') !== null &&
     target.closest('input, textarea, [contenteditable="true"]') === null;
   const unavailable = (

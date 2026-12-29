@@ -73,7 +73,7 @@ export function discoveryCatalogActions(
     }
   };
   const listDescription = (resource: DiscoveryResource) =>
-    `${descriptions[resource]} Returns a bounded page (default 20, maximum 100); follow nextCursor with the same filters to enumerate all entries. If sync.state is syncing, cached results may be incomplete; retry before treating absence as final.`;
+    `${descriptions[resource]} Returns a bounded page (default 20, maximum 100); follow nextCursor with the same filters to enumerate all entries. Returned entries are usable immediately; if sync.state is syncing (listComplete=false), only an absent entry may still be arriving from initial sync.`;
   const listAction = (resource: 'machine' | 'project' | 'mcp') =>
     defineToolAction({
       summary: summaries[resource],

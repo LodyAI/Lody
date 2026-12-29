@@ -1,4 +1,9 @@
 import { nativeSessionCredentials } from '@/session/session-credentials';
+import type {
+  PendingInputCancellationPolicy,
+  TurnHandle,
+  TurnRegistry,
+} from '../src/session/turn-control';
 import { EventEmitter } from 'node:events';
 import { encodeStreamsRoomAdditionalData } from 'loro-repo/transport/streams';
 import { bindTestPresenceApplication } from './presence-application-fixture';
@@ -18,18 +23,20 @@ import {
   hashRecordBytes,
   machineSharingContentScope,
   machineSharingDigest,
-  prepareDeviceAdmission,
   prepareEpochEnvelope,
-  prepareJoinRequest,
-  prepareLedgerCommand,
   scopedDocumentKey,
   sealMachineSharingPolicy,
   signExecutionIntent,
-  signGenesisRecord,
-  signLedgerRecord,
   verifyLedger,
   verifyMachineSharingGeneration,
 } from '@lody/e2ee-core/protocol';
+import {
+  prepareDeviceAdmission,
+  prepareJoinRequest,
+  prepareLedgerCommand,
+  signGenesisRecord,
+  signLedgerRecord,
+} from './e2ee-ledger-v2';
 import { makeStreamsUpdateBinding } from '@lody/e2ee-core/adapters/loro-streams';
 import { createTestCloudPort } from './test-cloud-port';
 import { lazyExecutionJournal, makeEncryptedAgentExecution } from '../src/lib/e2ee/agent-execution';
@@ -53,6 +60,7 @@ import {
   type SessionInputBlock,
   type SessionMeta,
   type SessionStatus,
+  type SessionTurnInputConfig,
   type WorkspaceId,
 } from '@lody/shared';
 import { Data, Effect, Result } from 'effect';
@@ -279,7 +287,6 @@ const createBaseDeps = (
     beginConversationTurn: vi.fn(() => 'turn-1'),
     activateConversationTurnForACPUpdates: vi.fn(),
     clearConversationTurn: vi.fn(),
-    getActiveTurnId: vi.fn(() => undefined),
     clearActiveTurnId: vi.fn(() => {}),
     buildAcpPromptBlocks: vi.fn(async () => [{ type: 'text', text: 'hello' }] as any),
     applyAcpModeAndModel: vi.fn(async () => {}),
@@ -713,9 +720,6 @@ const runProductionSignedTurn = async (
     mode === 'other-member' ||
     mode === 'other-member-closed';
   const identity = cliE2eeIdentityDirectory(accountId, workspaceId);
-  const noKeyring = async () => {
-    throw new Error('synthetic missing keyring');
-  };
   const wrapKey = Buffer.alloc(32, 7);
   let lody: Lody | undefined;
   const { LoroDoc, LoroMap } = await import('loro-crdt');
@@ -768,7 +772,6 @@ const runProductionSignedTurn = async (
         const owner = yield* ownerCustody.retainDevice(genesis.genesis, prepared);
         const custody = yield* makeCliE2eeCustody({
           directory: path.join(identity, 'custody'),
-          keyring: noKeyring,
         });
         const machine = yield* custody.createDevice(genesis.genesis);
         let view = Result.getOrThrow(
@@ -778,22 +781,7 @@ const runProductionSignedTurn = async (
             checkpoint: { length: 1, head: hashRecordBytes(genesis.record) },
           })
         );
-        const admission = yield* prepareDeviceAdmission({
-          genesis: genesis.genesis,
-          membershipId,
-          signer: machine,
-          encryptionPublicKey: machine.enc,
-          kind: 'machine',
-          machineId: 'machine-1',
-        });
-        const record = yield* signLedgerRecord(
-          Result.getOrThrow(prepareLedgerCommand(view, owner.publicKey, admission)),
-          owner
-        );
-        view = Result.getOrThrow(
-          extendLedger(view, [record], { length: 2, head: hashRecordBytes(record) })
-        );
-        const records = [genesis.record, record];
+        const records: Uint8Array[] = [genesis.record];
         const append = Effect.fnUntraced(function* (
           command: Parameters<typeof prepareLedgerCommand>[2]
         ) {
@@ -806,6 +794,17 @@ const runProductionSignedTurn = async (
             extendLedger(view, [next], { length: records.length, head: hashRecordBytes(next) })
           );
         });
+        yield* append({ _tag: 'DeclareCapabilities', capabilities: [1, 2] });
+        yield* append(
+          yield* prepareDeviceAdmission({
+            genesis: genesis.genesis,
+            membershipId,
+            signer: machine,
+            encryptionPublicKey: machine.enc,
+            kind: 'machine',
+            machineId: 'machine-1',
+          })
+        );
         let originalSigner:
           | typeof owner
           | Effect.Success<ReturnType<typeof ownerCustody.prepareDevice>> = owner;
@@ -835,16 +834,16 @@ const runProductionSignedTurn = async (
             yield* append({ _tag: 'AdmitMember', membershipId: senderMemberId, request });
           }
         }
-        yield* custody.prepareDeviceCredential(genesis.genesis, machine.publicKey);
+        yield* custody.prepareDeviceCredential(genesis.genesis, machine.deviceId);
         const frame = yield* prepareEpochEnvelope({
           context: {
             genesis: genesis.genesis,
             epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-            sender: owner.publicKey,
-            recipient: machine.publicKey,
+            sender: Result.getOrThrow(Bytes.deviceId(owner.ledgerSigner.deviceId)),
+            recipient: Result.getOrThrow(Bytes.deviceId(machine.ledgerSigner.deviceId)),
           },
           key: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(20))),
-          signer: owner,
+          signer: owner.ledgerSigner,
           ledger: () => Effect.succeed(view),
         });
         const binding = yield* makeStreamsUpdateBinding({
@@ -852,12 +851,13 @@ const runProductionSignedTurn = async (
           resource: 'doc:session-production-session',
           model: 'loro',
           writeEpoch: 'current',
-          signer: originalSigner,
+          signer: originalSigner.ledgerSigner,
           ledger: () => Effect.succeed(view),
           readEpochKey: () => Effect.fromResult(Bytes.epochKey(new Uint8Array(32).fill(20))),
         });
         const inputConfig = { prompt: 'hi', cliType: 'builtin', agentType: 'codex' };
         // The sending device signs what will run, stored in the row itself.
+        const ledgerPosition = view.length - 1;
         const intentSignature = yield* signExecutionIntent({
           kind: E2EE_INTENT_KIND.memberInput,
           genesis: genesis.genesis,
@@ -866,7 +866,9 @@ const runProductionSignedTurn = async (
           scope: sessionId,
           messageId: 'turn-user-1',
           contentDigest: Buffer.from(turnExecutionDigest({ inputConfig })!, 'hex'),
-          signer: originalSigner,
+          ledgerPosition,
+          ledgerHead: view.head,
+          signer: originalSigner.ledgerSigner,
         });
         const row = source.getList('history').insertContainer(0, new LoroMap());
         row.set('id', 'turn-user-1');
@@ -881,8 +883,10 @@ const runProductionSignedTurn = async (
             'e2eeIntent',
             encodeE2eeIntentRecord({
               kind: E2EE_INTENT_KIND.memberInput,
-              signer: originalSigner.publicKey.toBytes(),
-              signature: intentSignature.toBytes(),
+              signerDeviceId: originalSigner.deviceId,
+              ledgerPosition,
+              ledgerHead: view.head.toBytes(),
+              signature: intentSignature,
             })
           );
         source.commit();
@@ -917,7 +921,7 @@ const runProductionSignedTurn = async (
           resource: 'doc:session-production-session',
           model: 'loro',
           writeEpoch: 'current',
-          signer: machine,
+          signer: machine.ledgerSigner,
           ledger: () => Effect.succeed(view),
           readEpochKey: () => Effect.fromResult(Bytes.epochKey(new Uint8Array(32).fill(20))),
         });
@@ -954,7 +958,7 @@ const runProductionSignedTurn = async (
           genesisHash: hex(genesis.genesis.toBytes()),
           machineId: 'machine-1',
           ownerMembershipId: hex(membershipId.toBytes()),
-          generation: hex(machine.publicKey.toBytes()),
+          generation: hex(machine.deviceId),
         };
         const sharingPolicy = {
           ...sharingScope,
@@ -964,7 +968,7 @@ const runProductionSignedTurn = async (
           revision: 1,
           previousDigest: null,
           requestId: '81'.repeat(16),
-          signer: hex(owner.publicKey.toBytes()),
+          signer: hex(owner.deviceId),
           issuedAt: Date.now(),
         };
         const leaf = yield* scopedDocumentKey(
@@ -992,7 +996,7 @@ const runProductionSignedTurn = async (
           policy: sharingPolicy,
           epoch: 0,
           documentKey: leaf,
-          signer: owner,
+          signer: owner.ledgerSigner,
           ledger: () => Effect.succeed(view),
         });
         const sharingVersion = {
@@ -1016,6 +1020,7 @@ const runProductionSignedTurn = async (
           },
           frame,
           sender: hex(owner.publicKey.toBytes()),
+          senderDeviceId: hex(owner.ledgerSigner.deviceId),
           machine: hex(machine.publicKey.toBytes()),
           sealed,
           context,
@@ -1078,7 +1083,7 @@ const runProductionSignedTurn = async (
       mailboxCall: async (method: string, input: { slot?: unknown }) => {
         if (method === 'fetch')
           return {
-            items: [{ sender: fixture.sender, frameHex: hex(fixture.frame) }],
+            items: [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }],
             next: null,
           };
         if (method === 'status')
@@ -1201,7 +1206,22 @@ const runProductionSignedTurn = async (
   }
 };
 
-const createRetryFixture = (createSession: (config: SessionConfig) => Promise<unknown>) => {
+const createRetryFixture = (
+  createSession: (config: SessionConfig) => Promise<unknown>,
+  options?: {
+    acpSessionConfig?: Partial<{
+      cliType: 'builtin' | 'registry' | 'custom';
+      agentType: string;
+      agentConfigId: string;
+      modelId: string;
+    }>;
+    backoffDetail?: string;
+    sessionManagerOverrides?: Record<string, unknown>;
+    createAssistantEntry?: boolean;
+    getAcpCapabilities?: () => Promise<unknown>;
+    updateAcpCapabilities?: ReturnType<typeof vi.fn>;
+  }
+) => {
   let history: SessionHistoryInput[] = [];
   const sessionDoc = withHistoryPort({
     getMetaState: vi.fn(async () => undefined),
@@ -1214,6 +1234,7 @@ const createRetryFixture = (createSession: (config: SessionConfig) => Promise<un
         history = update(history);
       }
     ),
+    waitUntilSynced: vi.fn(async () => {}),
     roomId: 'session-session-start-retry',
   });
   const sessionManager = {
@@ -1223,19 +1244,40 @@ const createRetryFixture = (createSession: (config: SessionConfig) => Promise<un
     setSessionError: vi.fn(),
     terminateSession: vi.fn(),
     validateSessionCredentials: vi.fn(async () => {}),
+    ...options?.sessionManagerOverrides,
   } as unknown as SessionManager;
   let backoffStarted!: () => void;
   const backoff = new Promise<void>((resolve) => {
     backoffStarted = resolve;
   });
+  const updateAcpCapabilities = options?.updateAcpCapabilities ?? vi.fn(async () => {});
+  const targetDetail = options?.backoffDetail ?? 'Retrying after a temporary system error';
   const deps = createBaseDeps({
     sessionManager,
     beginConversationTurn: vi.fn(() => 'assistant-start-retry'),
     setSessionActivePresencePhase: vi.fn(
       (_sessionId: SessionId, _phase: SessionActivePresencePhase, detail?: string) => {
-        if (detail === 'Retrying after a temporary system error') backoffStarted();
+        if (detail === targetDetail) backoffStarted();
       }
     ),
+    ...(options?.createAssistantEntry
+      ? {
+          createAssistantEntryForTurn: vi.fn(async (_sid, doc, turnId, _model, parentId) => {
+            await doc.updateHistory?.((entries: SessionHistoryInput[]) => [
+              ...entries,
+              {
+                id: turnId,
+                role: 'assistant',
+                userTurnId: parentId,
+                timestamp: '2026-10-16T00:00:00.000Z',
+                items: [{ type: 'text', text: 'ok' }],
+                fileDiff: [],
+                finished: true,
+              } as SessionHistoryInput,
+            ]);
+          }),
+        }
+      : {}),
     recordChatFailure: vi.fn(async (_sessionDoc: unknown, reason: string, message?: string) => {
       await sessionDoc.updateHistory?.((entries: SessionHistoryInput[]) => [
         ...entries,
@@ -1254,7 +1296,8 @@ const createRetryFixture = (createSession: (config: SessionConfig) => Promise<un
         getDocMeta: vi.fn(async () => undefined),
       },
       getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
-      updateAcpCapabilities: vi.fn(async () => {}),
+      ...(options?.getAcpCapabilities ? { getAcpCapabilities: options.getAcpCapabilities } : {}),
+      updateAcpCapabilities,
     } as unknown as LoroDocumentManager,
   });
   const service = new SessionExecutionService(deps);
@@ -1264,7 +1307,12 @@ const createRetryFixture = (createSession: (config: SessionConfig) => Promise<un
       sessionId: 'session-start-retry' as SessionId,
       machineId: 'machine-1',
       workspaceId: 'workspace-1' as WorkspaceId,
-      acpSessionConfig: { prompt: 'hello', cliType: 'builtin', agentType: 'codex' },
+      acpSessionConfig: {
+        prompt: 'hello',
+        cliType: 'builtin',
+        agentType: 'codex',
+        ...options?.acpSessionConfig,
+      } as never,
       userTurnId: 'turn-start-retry',
       userId: 'user-2',
       userName: 'User 2',
@@ -1274,7 +1322,7 @@ const createRetryFixture = (createSession: (config: SessionConfig) => Promise<un
     history
       .flatMap((entry) => entry.items ?? [])
       .filter((item) => item.type === 'system_notice' && item.name === 'chat_failed');
-  return { service, sessionManager, backoff, start, notices };
+  return { service, sessionManager, backoff, start, notices, updateAcpCapabilities };
 };
 
 const cancelCompletions = [
@@ -1542,7 +1590,8 @@ function inboxExecutionFixture(
   build?: (blocks: SessionInputBlock[]) => Promise<ContentBlock[]>,
   automaticFinished?: () => void,
   sessionId = 'inbox-session' as SessionId,
-  encryptedExecution?: ReturnType<typeof makeEncryptedAgentExecution>
+  encryptedExecution?: ReturnType<typeof makeEncryptedAgentExecution>,
+  automaticInputConfig?: SessionTurnInputConfig
 ) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-inbox-execution-'));
   const now = () => Date.parse('2026-10-12T00:00:00Z');
@@ -1631,6 +1680,7 @@ function inboxExecutionFixture(
     workspaceDocument: {
       repo,
       getOrCreateSessionDoc: async () => doc,
+      openIdleSessionReader: async () => undefined,
       getOrOpenSessionCode: async () => null,
       updateAcpCapabilities: async () => {},
     } as never,
@@ -1685,7 +1735,9 @@ function inboxExecutionFixture(
           ...message,
           userTurnId: batch.inputId,
           acpSessionConfig: {
-            ...config,
+            ...(automaticInputConfig ?? config),
+            cliType: config.cliType,
+            agentType: config.agentType,
             prompt: 'The results returned by delegated work follow.',
             chainDepth: batch.chainDepth,
           },
@@ -1825,8 +1877,11 @@ function quotaHarness(query = true, overrides: Partial<AgentConfigMeta> = {}) {
     fetchedAt: 1,
     rateLimits: { version: 1, ...(query ? { query: true } : {}) },
   });
-  deps.workspaceDocument.updateRateLimits = async (_machine, id, _cli, limit, guard) => {
-    if (!guard || guard()) rows.set(`${id}/${limit.limitId}`, limit);
+  deps.workspaceDocument.updateRateLimits = async (_machine, id, _cli, limits, guard) => {
+    if (guard && !guard()) return;
+    for (const limit of Array.isArray(limits) ? limits : [limits]) {
+      rows.set(`${id}/${limit.limitId}`, limit);
+    }
   };
   return {
     service: new SessionExecutionService(deps),
@@ -1839,6 +1894,86 @@ function quotaHarness(query = true, overrides: Partial<AgentConfigMeta> = {}) {
     },
   };
 }
+
+function registerTestTurnRuntime(
+  service: SessionExecutionService,
+  sessionId: SessionId,
+  fields: {
+    turnId: string;
+    userTurnId?: string;
+    session?: unknown;
+    invocation?: unknown;
+    promptStarted?: boolean;
+    promptInFlight?: boolean;
+    activePromptRun?: unknown;
+    cancelRequested?: boolean;
+    pendingInputOnCancel?: PendingInputCancellationPolicy;
+    yieldedFinalization?: Promise<void>;
+    [key: string]: unknown;
+  }
+): TurnHandle<Record<string, unknown>> {
+  const control = (service as unknown as { turnControl: TurnRegistry<Record<string, unknown>> })
+    .turnControl;
+  const handle = Effect.runSync(
+    control.tryRegister(sessionId, fields.turnId, (createdHandle) => {
+      if (fields.promptInFlight) {
+        Effect.runSync(createdHandle.setPhase('prompting'));
+      }
+      if (fields.cancelRequested) {
+        Effect.runSync(
+          createdHandle.stopAnyTurn({
+            _tag: 'UserStop',
+            pendingInput: fields.pendingInputOnCancel ?? 'preserve',
+            prePromptSession: 'discard',
+          })
+        );
+      }
+      const {
+        turnId: _turnId,
+        promptInFlight: _promptInFlight,
+        cancelRequested: _cancelRequested,
+        pendingInputOnCancel: _pendingInputOnCancel,
+        ...rest
+      } = fields;
+      return {
+        handle: createdHandle,
+        sessionId,
+        get turnId() {
+          return createdHandle.turnId;
+        },
+        get promptInFlight() {
+          return createdHandle.phase === 'prompting';
+        },
+        get finalizeStarted() {
+          return createdHandle.phase === 'finalizing';
+        },
+        get cancelRequested() {
+          return createdHandle.isCancelled;
+        },
+        get pendingInputOnCancel() {
+          return createdHandle.pendingInputOnCancel;
+        },
+        get interruptedByProcessEnd() {
+          return createdHandle.interruptedByProcessEnd;
+        },
+        get initializationStalled() {
+          return createdHandle.isInitStalled;
+        },
+        workHoldId: `turn:${sessionId}:${fields.turnId}`,
+        workHoldActive: false,
+        awaitingPermissionRequestIds: new Set<string>(),
+        yieldedFinalization: Promise.resolve(),
+        afterRelease: [],
+        ...rest,
+      };
+    })
+  );
+  if (!handle) {
+    throw new Error(`Session ${sessionId} already has a registered test turn`);
+  }
+  return handle;
+}
+
 export {
   cancelCompletions,
   capabilityConfigId,
@@ -1861,6 +1996,7 @@ export {
   PresenceEvent,
   PRIOR_CONVERSATION_HISTORY,
   quotaHarness,
+  registerTestTurnRuntime,
   runGit,
   runProductionSignedTurn,
   runSilentPromptTurn,

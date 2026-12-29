@@ -1,10 +1,14 @@
 import { resolveSessionPullRequests } from '../session-pull-requests';
 import { z } from 'zod';
+import { isBotSession } from '../bot-session';
+import { isRecord } from '../json-guards';
+import type { SessionTurn } from '../session-data/domain';
 // Sourced from the loro-free PR meta module so the notifications barrel does
 // not pull the loro-mirror graph (via `../schema`) into the renderer boot chunk.
 import { getSessionPullRequestLegacyFields } from '../session-pull-request-meta';
 import type { SessionMeta } from '../schema';
-import { parseGitHubPrNumber } from '../github-url';
+import { resolveProjectRepoLabel } from '../project';
+import { parsePullRequestUrl } from '../pull-request-url';
 
 /** Display context only. It never determines eligibility, identity or routing. */
 export const notificationPresentationSchema = z.object({
@@ -41,23 +45,16 @@ export function notificationLabel(value: unknown, max = 160): string | undefined
   return chars.length > max ? chars.slice(0, max - 1).join('') + '…' : text;
 }
 
-/** Last user-facing text block of the exact completed assistant turn. */
-export function notificationReplyPreview(turn: {
-  role: string;
-  items?: readonly unknown[];
-}): string | undefined {
+/** Never fall back to private Bot text when a card or attachment has no caption. */
+function notificationReplyPreview(
+  turn: Pick<SessionTurn, 'role' | 'items'>,
+  source: 'bot_message' | 'text'
+): string | undefined {
   if (turn.role !== 'assistant' || !turn.items) return undefined;
   for (let index = turn.items.length - 1; index >= 0; index--) {
     const item = turn.items[index];
-    if (
-      !item ||
-      typeof item !== 'object' ||
-      !('type' in item) ||
-      item.type !== 'text' ||
-      !('text' in item)
-    )
-      continue;
-    const preview = notificationLabel(item.text, 200);
+    if (!isRecord(item) || item.type !== source) continue;
+    const preview = notificationLabel(source === 'bot_message' ? item.body : item.text, 200);
     if (preview) return preview;
   }
   return undefined;
@@ -67,13 +64,7 @@ export function notificationProjectName(
   meta: Pick<SessionMeta, 'project' | 'repoFullName'>,
   localProjectName?: string
 ): string | undefined {
-  const project = meta.project;
-  const repo =
-    project?.kind === 'github'
-      ? project.repoFullName
-      : project?.kind === 'local'
-        ? project.githubRepoFullName
-        : meta.repoFullName;
+  const repo = resolveProjectRepoLabel(meta.project, meta.repoFullName);
   return (
     notificationLabel(localProjectName, 64) ??
     notificationLabel(typeof repo === 'string' ? repo.split('/').pop() : undefined, 64)
@@ -95,7 +86,7 @@ function notificationPullRequestNumber(
   }
   if (!latest) return undefined;
   const number =
-    parseGitHubPrNumber(latest.url) ?? getSessionPullRequestLegacyFields(latest).number;
+    parsePullRequestUrl(latest.url)?.number ?? getSessionPullRequestLegacyFields(latest).number;
   return typeof number === 'number' && Number.isSafeInteger(number) && number > 0
     ? number
     : undefined;
@@ -103,9 +94,9 @@ function notificationPullRequestNumber(
 
 /** All associated inputs must agree; a mixed batch uses ordinary conversation copy. */
 export function resolveNotificationPresentation(
-  meta: Pick<SessionMeta, 'title' | 'project' | 'repoFullName' | 'pullRequests'>,
+  meta: Pick<SessionMeta, 'title' | 'project' | 'repoFullName' | 'pullRequests' | 'bot'>,
   inputs: readonly { id: string; scheduleRun?: unknown }[],
-  localProjectName?: string
+  context: { localProjectName?: string; reply?: Pick<SessionTurn, 'role' | 'items'> } = {}
 ): NotificationPresentation {
   const sources = inputs.map((input) => {
     const parsed = scheduleRunNotificationSourceSchema.safeParse(input.scheduleRun);
@@ -120,8 +111,11 @@ export function resolveNotificationPresentation(
     kind: schedule ? 'schedule' : 'conversation',
     conversationTitle: notificationLabel(meta.title),
     scheduleName: notificationLabel(schedule?.title),
-    projectName: notificationProjectName(meta, localProjectName),
+    projectName: notificationProjectName(meta, context.localProjectName),
     pullRequestNumber: notificationPullRequestNumber(meta),
+    replyPreview:
+      context.reply &&
+      notificationReplyPreview(context.reply, isBotSession(meta) ? 'bot_message' : 'text'),
   };
 }
 

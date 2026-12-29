@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  BuiltinRuntimeOverridesSchema,
   MessageContentSchema,
   normalizeSessionTurnInputConfig,
   SessionHistoryInputConfigSchema,
@@ -18,6 +19,7 @@ import {
 
 import { ACP_AUTHENTICATION_FORM_MAX_BYTES } from '../src/acp-authentication-limits';
 import { parseSessionImageThumbnailOptions } from '../src/session-image';
+import { LodyOperationItemSchema } from '../src/session-orchestration';
 
 describe('message-schemas machine ACP capabilities refresh', () => {
   it('accepts only a persisted config reference for capability probing', () => {
@@ -69,6 +71,7 @@ describe('message-schemas machine ACP capabilities refresh', () => {
         ],
         availableCommands: [{ name: 'help', futureCommandField: true }],
         systemPrompt: true,
+        futureCapabilityField: true,
         fetchedAt: 1_700_000_000_000,
       },
     });
@@ -76,7 +79,8 @@ describe('message-schemas machine ACP capabilities refresh', () => {
     expect(parsed.success).toBe(true);
     if (parsed.success) {
       expect(parsed.data).not.toHaveProperty('futureResponseField');
-      expect(parsed.data.capability).not.toHaveProperty('systemPrompt');
+      expect(parsed.data.capability).toHaveProperty('systemPrompt', true);
+      expect(parsed.data.capability).not.toHaveProperty('futureCapabilityField');
       expect(parsed.data.capability?.modes[0]).toEqual({ id: 'agent', name: 'Agent' });
       expect(parsed.data.capability?.models[0]).toEqual({ modelId: 'gpt-5', name: 'GPT-5' });
       expect(parsed.data.capability?.configOptions?.[0]?.options[0]).toEqual({
@@ -211,6 +215,13 @@ describe('message-schemas machine ACP authentication', () => {
             label: 'Account',
             required: true,
             options: [{ value: 'work', label: 'Work' }],
+          },
+          {
+            id: 'domain',
+            type: 'text',
+            label: 'Domain',
+            placeholder: 'company.ghe.com',
+            required: false,
           },
         ],
       },
@@ -835,5 +846,66 @@ describe('operation_progress message schema', () => {
       ],
     });
     expect(parsed.success).toBe(false);
+  });
+
+  it('enforces standalone vs tracked-turn XOR on LodyOperationItemSchema and retains _lodyStandaloneCreate', () => {
+    const target = { sessionId: 'session-1', userTurnId: 'turn-1' };
+    expect(
+      LodyOperationItemSchema.safeParse({ status: 'succeeded', target, standalone: true }).success
+    ).toBe(true);
+    expect(
+      LodyOperationItemSchema.safeParse({ status: 'succeeded', target, assistantTurnId: 'a-1' })
+        .success
+    ).toBe(true);
+    expect(LodyOperationItemSchema.safeParse({ status: 'succeeded', target }).success).toBe(false);
+    expect(
+      LodyOperationItemSchema.safeParse({
+        status: 'succeeded',
+        target,
+        standalone: true,
+        assistantTurnId: 'a-1',
+      }).success
+    ).toBe(false);
+
+    expect(
+      SessionHistoryInputConfigSchema.parse({ _lodyStandaloneCreate: true })._lodyStandaloneCreate
+    ).toBe(true);
+    expect(
+      normalizeSessionTurnInputConfig({ _lodyStandaloneCreate: true })?._lodyStandaloneCreate
+    ).toBe(true);
+    expect(normalizeSessionTurnInputConfig({ _lodyStandaloneCreate: false })).toBeUndefined();
+  });
+});
+
+describe('BuiltinRuntimeOverridesSchema piExtensions validation', () => {
+  it('accepts absolute and home-relative extension paths and rejects relative, flag, or NUL paths', () => {
+    for (const valid of [
+      '/Users/alice/.pi/agent/extensions/my-ext.ts',
+      '~/extensions/my-ext.ts',
+      '~\\extensions\\my-ext.ts',
+      'C:\\Users\\alice\\ext.ts',
+      '\\\\server\\share\\ext.ts',
+    ]) {
+      expect(
+        BuiltinRuntimeOverridesSchema.safeParse({ piExtensions: [valid] }).success,
+        valid
+      ).toBe(true);
+    }
+
+    for (const invalid of [
+      '',
+      '   ',
+      './evil.js',
+      '../evil.js',
+      'relative/ext.ts',
+      '--inspect=0.0.0.0:9229',
+      '-e',
+      '/tmp/ext\0.ts',
+    ]) {
+      expect(
+        BuiltinRuntimeOverridesSchema.safeParse({ piExtensions: [invalid] }).success,
+        invalid
+      ).toBe(false);
+    }
   });
 });

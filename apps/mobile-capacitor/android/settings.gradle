@@ -1,5 +1,40 @@
+pluginManagement {
+    repositories {
+        google()
+        maven {
+            name = 'GoogleMavenCentralMirror'
+            url = uri('https://maven-central.storage-download.googleapis.com/maven2/')
+        }
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
 include ':app'
 include ':capacitor-cordova-android-plugins'
 project(':capacitor-cordova-android-plugins').projectDir = new File('./capacitor-cordova-android-plugins/')
 
 apply from: 'capacitor.settings.gradle'
+
+// Prefer Google's Maven Central mirror before mavenCentral() across root and Capacitor plugin
+// subprojects: GitHub Actions shared IPs hit HTTP 429 on repo.maven.apache.org, and Gradle fails
+// immediately on 429 instead of falling through, whereas 404s on the mirror still fall back.
+gradle.projectsLoaded { g ->
+    def mirrorUrl = 'https://maven-central.storage-download.googleapis.com/maven2/'
+    g.rootProject.allprojects { proj ->
+        proj.buildscript.repositories {
+            google()
+            maven {
+                name = 'GoogleMavenCentralMirror'
+                url = uri(mirrorUrl)
+            }
+        }
+        proj.repositories {
+            google()
+            maven {
+                name = 'GoogleMavenCentralMirror'
+                url = uri(mirrorUrl)
+            }
+        }
+    }
+}

@@ -30,11 +30,18 @@ import {
   WORKSPACE_SLUG_RESERVED_LANDING_EXACT_PATHS,
   WORKSPACE_SLUG_RESERVED_LANDING_PREFIXES,
 } from '@lody/shared';
-import { isLocalAppPlatform } from '@/lib/app-platform';
+import {
+  localWorkspacesSupported,
+  writeLastLocalWorkspace,
+  useIsLocalComposition,
+} from '@/lib/app-composition';
+import { LocalWorkspaceUnavailable } from '@/components/local-workspaces/local-workspace-unavailable';
 import { WorkspaceRouteTargetProvider } from '../providers/workspace-route-target';
 import {
   getLocalWorkspaceSlug,
   useLocalPlatformWorkspacesState,
+  useLocalWorkspace,
+  useLocalWorkspaceListing,
   retryLocalPlatformSnapshot,
 } from '../providers/local-platform-provider';
 
@@ -43,8 +50,11 @@ import {
 // reload so the middleware can serve the correct content.
 // Keep in sync with LANDING_PATH_PREFIXES / LANDING_EXACT_PATHS in
 // functions/_middleware.ts.
-const LANDING_PATH_PREFIXES: readonly string[] = WORKSPACE_SLUG_RESERVED_LANDING_PREFIXES;
-const LANDING_EXACT_NAMES = new Set<string>(WORKSPACE_SLUG_RESERVED_LANDING_EXACT_PATHS);
+let landingExactNames: ReadonlySet<string> | undefined;
+const getLandingExactNames = (): ReadonlySet<string> => {
+  landingExactNames ??= new Set<string>(WORKSPACE_SLUG_RESERVED_LANDING_EXACT_PATHS);
+  return landingExactNames;
+};
 
 /**
  * Determine whether the current pathname should be served by the CF Pages
@@ -60,10 +70,10 @@ const LANDING_EXACT_NAMES = new Set<string>(WORKSPACE_SLUG_RESERVED_LANDING_EXAC
  * creating an infinite reload loop if we redirect with `reloadDocument`.
  */
 function shouldRedirectToLanding(workspaceName: string, pathname: string): boolean {
-  if (LANDING_PATH_PREFIXES.includes(workspaceName)) {
+  if ((WORKSPACE_SLUG_RESERVED_LANDING_PREFIXES as readonly string[]).includes(workspaceName)) {
     return true;
   }
-  if (LANDING_EXACT_NAMES.has(workspaceName)) {
+  if (getLandingExactNames().has(workspaceName)) {
     const stripped = pathname.endsWith('/') && pathname !== '/' ? pathname.slice(0, -1) : pathname;
     return stripped === `/${workspaceName}`;
   }
@@ -71,8 +81,8 @@ function shouldRedirectToLanding(workspaceName: string, pathname: string): boole
 }
 
 function isLandingWorkspaceName(name: string): boolean {
-  if (LANDING_EXACT_NAMES.has(name)) return true;
-  if (LANDING_PATH_PREFIXES.includes(name)) return true;
+  if (getLandingExactNames().has(name)) return true;
+  if ((WORKSPACE_SLUG_RESERVED_LANDING_PREFIXES as readonly string[]).includes(name)) return true;
   return false;
 }
 
@@ -100,11 +110,12 @@ export const Route = createFileRoute('/$workspaceName')({
 
 function WorkspaceGuardRoute() {
   const { workspaceName } = Route.useParams();
+  const isLocal = useIsLocalComposition();
   // The URL target is available during render, before workspace atoms and
   // runtime effects converge. Descendants use it to reject previous-scope data.
   return (
     <WorkspaceRouteTargetProvider slug={workspaceName}>
-      {isLocalAppPlatform() ? <LocalWorkspaceGuardRoute /> : <CloudWorkspaceGuardRoute />}
+      {isLocal ? <LocalWorkspaceGuardRoute /> : <CloudWorkspaceGuardRoute />}
     </WorkspaceRouteTargetProvider>
   );
 }
@@ -113,15 +124,20 @@ function LocalWorkspaceGuardRoute() {
   const { t } = useTranslation();
   const { workspaceName } = Route.useParams();
   const workspacesState = useLocalPlatformWorkspacesState();
-  const workspace =
-    workspacesState.status === 'ready' ? (workspacesState.workspaces[0] ?? null) : null;
+  const workspace = useLocalWorkspace(workspaceName);
+  const listed = useLocalWorkspaceListing()?.find((item) => item.workspaceId === workspaceName);
+  const unavailable = listed && listed.state !== 'open';
 
-  // Establish the workspace-context atoms from the implicit workspace: the
-  // runtime provider keys off these atoms, not the router.
+  // Establish the workspace-context atoms: the runtime provider keys off these
+  // atoms, not the router.
   useWorkspaceContextAtoms(
     workspaceName,
-    workspace ? { status: 'member', organizationId: workspace.id } : undefined
+    workspace && !unavailable ? { status: 'member', organizationId: workspace.id } : undefined
   );
+
+  useEffect(() => {
+    if (localWorkspacesSupported() && workspace) writeLastLocalWorkspace(workspace.id);
+  }, [workspace]);
 
   if (workspacesState.status === 'error') {
     return (
@@ -132,6 +148,14 @@ function LocalWorkspaceGuardRoute() {
         onRetry={retryLocalPlatformSnapshot}
       />
     );
+  }
+
+  if (unavailable) return <LocalWorkspaceUnavailable workspace={listed} />;
+
+  // Closed in the meantime, here or in another window.
+  if (!workspace && localWorkspacesSupported() && workspacesState.status === 'ready') {
+    writeLastLocalWorkspace(null);
+    return <BootNavigate to="/" replace />;
   }
 
   if (!workspace) {
@@ -145,7 +169,7 @@ function LocalWorkspaceGuardRoute() {
     );
   }
 
-  // A stale or hand-typed slug still refers to the only workspace; converge on
+  // With one workspace, a stale or hand-typed slug still refers to it; converge on
   // its canonical slug instead of rendering under a mismatched URL.
   const canonicalSlug = getLocalWorkspaceSlug(workspace);
   if (workspaceName !== canonicalSlug) {
@@ -160,9 +184,11 @@ function LocalWorkspaceGuardRoute() {
 function CloudWorkspaceGuardRoute() {
   const { t } = useTranslation();
   const { workspaceName } = Route.useParams();
+  useEffect(() => writeLastLocalWorkspace(null), []);
   const {
     data: session,
     confirmedUnauthenticated,
+    loginReplaced,
     hasLocalToken,
     isPending,
     isRetrying,
@@ -251,7 +277,7 @@ function CloudWorkspaceGuardRoute() {
   // The critical distinction: we only skip loading states when access is
   // UNKNOWN. Once server confirms denial, we block rendering to prevent
   // unauthorized access to workspace UI.
-  if (confirmedUnauthenticated) {
+  if (confirmedUnauthenticated || loginReplaced) {
     // The root sign-out path redirects from here; if it never does, this wait
     // still has to offer a way out.
     return (

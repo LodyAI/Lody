@@ -128,10 +128,5 @@ device scale factor 乘进 layout zoom，所以 DPR 2 下每个 `<svg>` 的 effe
   Playwright 的 headless Chromium 145.0.7632.6 在模拟 DPR 2 下两种写法都能合成，说明该
   检查可能随版本或模拟方式不同；决定以与发布运行时一致的 Electron 实测为准。
 
-- `tests/spinner-rotates-in-place.test.tsx` 还渲染桌面端与移动端机器选择器，以及不带
-  provider 的移动端文件浏览器，断言静止态没有动画、加载态恰好一个，因此「干脆不转」的
-  修法同样会失败。它对 sidebar 工作行、同步指示器、移动端状态
-  胶囊和 `Spinner` 原语断言：唯一的动画元素是 HTML span、显式正方形、`shrink-0`、只含
-  图标，且图标本身不再旋转。PR 标签页刷新和 sidebar PR 徽标测试已适配 wrapper。
 - 在 macOS 上运行了 `pnpm check` 与 `pnpm format`；未在打包版中带真实会话重新剖析。
   上述 trace 使用与组件相同的标记和 CSS，在相同的 Chromium 中运行。

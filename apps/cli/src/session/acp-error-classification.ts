@@ -2,8 +2,14 @@ import {
   isAcpStartupProcessFailure,
   isAcpTransportDisconnectMessage,
 } from '@/agent/acp-startup-monitor';
-import type { ChatFailedReason } from '@lody/shared';
-import { formatErrorMessage, formatErrorWithCauses } from '@/utils/format-error';
+import type { ChatFailedCode, ChatFailedReason } from '@lody/shared';
+import { parseFailureResetAt } from '@lody/shared';
+import type { SubmissionOutcome } from '@lody/shared/agent-domain';
+import {
+  formatErrorMessage,
+  formatErrorWithCauses,
+  readStructuredErrorDataMessages,
+} from '@/utils/format-error';
 
 export const ACP_ERROR_CODES = {
   PARSE_ERROR: -32700,
@@ -30,26 +36,10 @@ const getStringField = (value: unknown, field: string): string | undefined => {
   return typeof fieldValue === 'string' && fieldValue.length > 0 ? fieldValue : undefined;
 };
 
-const getACPErrorDataMessages = (data: unknown): string[] => {
-  const messages: string[] = [];
-  if (typeof data === 'string' && data.length > 0) {
-    messages.push(data);
-  }
-  const details = getStringField(data, 'details');
-  if (details) {
-    messages.push(details);
-  }
-  const message = getStringField(data, 'message');
-  if (message) {
-    messages.push(message);
-  }
-  return messages;
-};
-
 const getACPDiagnosticText = (error: unknown, parsedError?: ParsedACPError | null): string => {
   const parsed = parsedError ?? parseACPError(error);
   if (parsed) {
-    return [parsed.message, ...getACPErrorDataMessages(parsed.data)].join('\n');
+    return [parsed.message, ...readStructuredErrorDataMessages(parsed.data)].join('\n');
   }
   return formatErrorMessage(error);
 };
@@ -58,13 +48,14 @@ const AUTHENTICATION_REQUIRED_PATTERNS = [
   /\bnot logged in\b/i,
   /\bauthentication required\b/i,
   /\bplease run\s+\/login\b/i,
-  /\bsession expired\b[\s\S]{0,160}\b(?:log|sign) in again\b/i,
-  /\brefresh token\b[\s\S]{0,160}\b(?:already used|expired|revoked|cannot be refreshed|could not be refreshed)\b/i,
-  /\baccess token\b[\s\S]{0,160}\bcould not be refreshed\b[\s\S]{0,160}\brefresh token\b/i,
+  /\bplease\s+(?:sign|log)\s+in\b/i,
+  /\bsession expired\b[\s\S]{0,160}\b(?:log|sign) in\b/i,
+  /\brefresh token\b[\s\S]{0,160}\bexpired\b/i,
+  /\b(?:oauth|access|refresh|bearer|api)[ _-]?(?:token|key)\b[\s\S]{0,160}\b(?:already used|revoked|cannot be refreshed|could not be refreshed)\b/i,
   // Providers that report an expired credential without naming the remedy.
   // Requiring an auth noun (oauth/token/credential/api key) next to "expired"
   // keeps unrelated expiries — TLS certificates, caches, trial periods — out.
-  /\boauth\b[\s\S]{0,80}\b(?:session|token|credentials?|login)\b[\s\S]{0,80}\bexpired\b/i,
+  /\boauth\b[\s\S]{0,80}\bexpired\b/i,
   /\b(?:oauth|access|refresh|bearer|api)[ _-]?(?:token|key)\b[\s\S]{0,80}\b(?:has |is |was )?expired\b/i,
   /\bexpired\b[\s\S]{0,80}\b(?:oauth|access|refresh|bearer)[ _-]?token\b/i,
 ] as const;
@@ -87,7 +78,7 @@ export const parseACPError = (error: unknown): ParsedACPError | null => {
 };
 
 export const getACPErrorUserMessage = (error: ParsedACPError): string => {
-  const [firstDataMessage] = getACPErrorDataMessages(error.data);
+  const [firstDataMessage] = readStructuredErrorDataMessages(error.data);
   return firstDataMessage ?? error.message;
 };
 
@@ -122,12 +113,39 @@ export const isAgentDisconnectedError = (error: unknown): boolean => {
   return isAcpTransportDisconnectMessage(getACPDiagnosticText(error));
 };
 
+const DEFINITIVE_SESSION_NOT_FOUND_LINE_PATTERN =
+  /^(?:(?:(?:rpc|acp|internal)\s+)?error:\s*|failed:\s*){0,2}(?:acp\s+)?session not found(?:\.(?:$|\s)|$|[:\-(,!\s])/i;
+
+const hasDefinitiveSessionNotFoundLine = (texts: readonly string[]): boolean =>
+  texts.some((text) =>
+    text.split(/\r?\n/).some((line) => DEFINITIVE_SESSION_NOT_FOUND_LINE_PATTERN.test(line.trim()))
+  );
+
 export const isAcpSessionNotFoundError = (error: unknown): boolean => {
   const parsed = parseACPError(error);
-  if (parsed?.code !== ACP_ERROR_CODES.INTERNAL_ERROR) {
+  if (
+    parsed?.code !== ACP_ERROR_CODES.INTERNAL_ERROR &&
+    parsed?.code !== ACP_ERROR_CODES.RESOURCE_NOT_FOUND
+  ) {
     return false;
   }
-  return /\bsession not found\b/i.test(getACPDiagnosticText(error, parsed));
+  if (isAuthenticationRequiredACPError(error)) {
+    return false;
+  }
+  return hasDefinitiveSessionNotFoundLine([
+    parsed.message,
+    ...readStructuredErrorDataMessages(parsed.data),
+  ]);
+};
+
+export const isNonSessionResourceNotFoundACPError = (error: unknown): boolean => {
+  for (const link of walkErrorChain(error)) {
+    const parsed = parseACPError(link);
+    if (parsed?.code === ACP_ERROR_CODES.RESOURCE_NOT_FOUND && !isAcpSessionNotFoundError(link)) {
+      return true;
+    }
+  }
+  return false;
 };
 
 /** One link of the chain says "this is an authentication failure". */
@@ -194,20 +212,194 @@ export const isAuthenticationRequiredACPError = (error: unknown): boolean => {
   return matchesAuthenticationText(getACPAuthDiagnosticText(error, parseACPError(error)));
 };
 
+const BILLING_EXHAUSTION_CODES = ['billing_exhausted'] as const;
+const QUOTA_EXHAUSTION_CODES = ['quota_exhausted'] as const;
+
+const readStructuredCode = (error: unknown): string | undefined => {
+  const parsed = parseACPError(error);
+  const code = parsed ? getStringField(parsed.data, 'code') : undefined;
+  return code?.toLowerCase();
+};
+
+/**
+ * Read a stable `ChatFailedCode` from structured ACP error data. The schema
+ * allowlist is applied here because provider error payloads are untrusted.
+ */
+export const getACPErrorFailureCode = (error: unknown): ChatFailedCode | undefined => {
+  for (const link of walkErrorChain(error)) {
+    const code = readStructuredCode(link);
+    if (code === 'git_executable_not_found' || code === 'antigravity_verification_required') {
+      return code;
+    }
+  }
+  return undefined;
+};
+
+const MODEL_REJECTION_PATTERN =
+  /\b(invalid|unsupported|unknown|unavailable|not found|not offered|retired|deprecated|does not exist)\b/i;
+
+/**
+ * True when an agent rejected initial session model/config during establishment
+ * (`session/new`, `session/resume`, `session/load`, or `session/fork`) so the
+ * client may retry once without initial config to fall back to the agent default.
+ * Never matches auth, verification, billing, quota, or non-RPC transport errors.
+ */
+export const isAcpInitialSessionConfigRejection = (error: unknown): boolean => {
+  const parsed = parseACPError(error);
+  if (!parsed) return false;
+  if (
+    isAuthenticationRequiredACPError(error) ||
+    getACPErrorFailureCode(error) !== undefined ||
+    isBillingExhaustedACPError(error) ||
+    isQuotaExhaustedACPError(error)
+  ) {
+    return false;
+  }
+  if (parsed.code === ACP_ERROR_CODES.INVALID_PARAMS) {
+    return true;
+  }
+  return [parsed.message, ...readStructuredErrorDataMessages(parsed.data)].some(
+    (text) => /\bmodel\b/i.test(text) && MODEL_REJECTION_PATTERN.test(text)
+  );
+};
+
+const BILLING_EXHAUSTION_PATTERNS = [
+  /\b402\b[\s\S]{0,120}\b(?:payment|billing|balance|credits?|deposit)/i,
+  /\b(?:payment|billing|balance|credits?)\b[\s\S]{0,120}\b402\b/i,
+  /\binsufficient\b[\s\S]{0,40}\b(?:quota|credits?|balance|funds?)\b/i,
+  /\b(?:available|current|remaining)\s+balance\b[\s\S]{0,120}\binsufficient\b/i,
+  /\b(?:out of|exceeded?)\b[\s\S]{0,40}\bbudget\b/i,
+  /\bbilling\b[\s\S]{0,80}\b(?:limit|required)\b/i,
+] as const;
+
+const QUOTA_EXHAUSTION_PATTERNS = [
+  /\bquota\b[\s\S]{0,60}\b(?:exhausted|exceeded|depleted)\b/i,
+  /\b(?:exhausted|exceeded|depleted)\b[\s\S]{0,60}\b(?:usage |monthly |daily )?quota\b/i,
+  /\busage limit\b[\s\S]{0,80}\b(?:exceeded|reached)\b/i,
+] as const;
+
+const matchesAnyPattern = (text: string, patterns: readonly RegExp[]): boolean =>
+  patterns.some((pattern) => pattern.test(text));
+
+const walkErrorChainText = (error: unknown): string[] => {
+  const texts: string[] = [];
+  for (const link of walkErrorChain(error)) {
+    const parsed = parseACPError(link);
+    texts.push(parsed ? getACPDiagnosticText(link, parsed) : formatErrorMessage(link));
+  }
+  if (texts.length === 0) texts.push(formatErrorMessage(error));
+  return texts;
+};
+
+/**
+ * Provider balance/credit exhaustion. Structured codes win over copy because
+ * upstream text changes freely; the text fallback exists because ACP adapters
+ * forward the provider payload as `-32603 data:{code:'model_error'}` with the
+ * original message. This check must run ahead of the auth/quota matchers:
+ * providers (observed: DeepSeek) wrap an empty balance in generic 401/429
+ * copy, and reading that as auth or rate-limit misdirects the user.
+ */
+export const isBillingExhaustedACPError = (error: unknown): boolean => {
+  for (const link of walkErrorChain(error)) {
+    const code = readStructuredCode(link);
+    if (code && (BILLING_EXHAUSTION_CODES as readonly string[]).includes(code)) return true;
+    if (
+      matchesAnyPattern(
+        getACPDiagnosticText(link, parseACPError(link) ?? undefined),
+        BILLING_EXHAUSTION_PATTERNS
+      )
+    )
+      return true;
+  }
+  return false;
+};
+
+/** Provider quota-window exhaustion: retrying inside the window cannot succeed. */
+export const isQuotaExhaustedACPError = (error: unknown): boolean => {
+  for (const link of walkErrorChain(error)) {
+    const code = readStructuredCode(link);
+    if (code && (QUOTA_EXHAUSTION_CODES as readonly string[]).includes(code)) return true;
+    const parsed = parseACPError(link);
+    if (parsed) {
+      const codex = getStringField(parsed.data, 'codexErrorInfo');
+      if (codex === 'usageLimitExceeded' || codex === 'usage_limit_exceeded') return true;
+      if (getStringField(parsed.data, 'errorKind') === 'quota_exceeded') return true;
+    }
+    if (
+      matchesAnyPattern(getACPDiagnosticText(link, parsed ?? undefined), QUOTA_EXHAUSTION_PATTERNS)
+    )
+      return true;
+  }
+  return false;
+};
+
+const readPositiveNumberField = (value: unknown, field: string): number | undefined => {
+  if (!value || typeof value !== 'object') return undefined;
+  const fieldValue = (value as Record<string, unknown>)[field];
+  return typeof fieldValue === 'number' && Number.isFinite(fieldValue) && fieldValue > 0
+    ? fieldValue
+    : undefined;
+};
+
+const readCapacityWaitMeta = (data: unknown): Record<string, unknown> | undefined => {
+  if (!data || typeof data !== 'object') return undefined;
+  const record = data as Record<string, unknown>;
+  const direct = record['sorbet.dev/capacityWait'];
+  if (direct && typeof direct === 'object') return direct as Record<string, unknown>;
+  for (const value of Object.values(record)) {
+    if (value && typeof value === 'object') {
+      const nested = (value as Record<string, unknown>)['sorbet.dev/capacityWait'];
+      if (nested && typeof nested === 'object') return nested as Record<string, unknown>;
+    }
+  }
+  return undefined;
+};
+
+/**
+ * Extract the quota-reset instant a provider names for a capacity failure.
+ * Structured epoch fields win over free text; text parsing defers to the
+ * shared parser, which only accepts ISO timestamps or explicit UTC wall-clock
+ * copy rather than inventing a local-time guess.
+ */
+export const extractCapacityResetAt = (error: unknown): string | undefined => {
+  for (const link of walkErrorChain(error)) {
+    const parsed = parseACPError(link);
+    if (!parsed?.data || typeof parsed.data !== 'object') continue;
+    const data = parsed.data as Record<string, unknown>;
+    const epochSeconds =
+      readPositiveNumberField(data, 'resetAtEpochSeconds') ??
+      readPositiveNumberField(data, 'resetsAtEpochSeconds');
+    if (epochSeconds !== undefined) return new Date(epochSeconds * 1000).toISOString();
+    const capacityWait = readCapacityWaitMeta(parsed.data);
+    const resumeAtEpochMs = capacityWait
+      ? readPositiveNumberField(capacityWait, 'resumeAtEpochMs')
+      : undefined;
+    if (resumeAtEpochMs !== undefined) return new Date(resumeAtEpochMs).toISOString();
+  }
+  const text = walkErrorChainText(error).join('\n');
+  return parseFailureResetAt(text, Date.now());
+};
 export const mapACPErrorToFailureReason = (error: ParsedACPError): ChatFailedReason => {
+  // Balance/quota evidence outranks the auth copy it is often wrapped in (DeepSeek reports
+  // an empty balance through generic 401/429 text): signing in again cannot refill credits.
+  if (isBillingExhaustedACPError(error)) {
+    return 'acp_billing_exhausted';
+  }
   if (isAuthenticationRequiredACPError(error)) {
     return 'acp_auth_required';
   }
   switch (error.code) {
     case ACP_ERROR_CODES.INTERNAL_ERROR:
-      // Some ACP adapters wrap a stale JSON-RPC transport as "-32603 Internal error".
-      // Treat known transport-disposal text as a recoverable agent disconnect instead
-      // of surfacing a generic "Agent internal error" to users.
+      // Some adapters wrap a stale JSON-RPC transport as "-32603 Internal error"; treat
+      // transport-disposal text as a recoverable disconnect, not a generic "Agent internal error".
       if (isAgentDisconnectedError(error) || isAcpSessionNotFoundError(error)) {
         return 'agent_disconnected';
       }
       if (isProviderOverloadedACPError(error)) {
         return 'acp_provider_overloaded';
+      }
+      if (isQuotaExhaustedACPError(error)) {
+        return 'acp_quota_exhausted';
       }
       if (isUpstreamApiACPError(error)) {
         return 'acp_upstream_api_error';
@@ -217,6 +409,9 @@ export const mapACPErrorToFailureReason = (error: ParsedACPError): ChatFailedRea
       }
       return 'acp_internal_error';
     case ACP_ERROR_CODES.RESOURCE_NOT_FOUND:
+      if (isAcpSessionNotFoundError(error)) {
+        return 'agent_disconnected';
+      }
       return 'acp_resource_not_found';
     case ACP_ERROR_CODES.REQUEST_CANCELLED:
       return 'acp_request_cancelled';
@@ -237,13 +432,18 @@ export const shouldTerminateOnACPError = (
   error: ParsedACPError,
   failureReason: ChatFailedReason
 ): boolean => {
-  if (failureReason === 'acp_auth_required') {
+  if (failureReason === 'acp_auth_required' || failureReason === 'agent_disconnected') {
     return true;
   }
   if (failureReason === 'acp_upstream_api_error') {
     return false;
   }
   if (failureReason === 'acp_provider_overloaded') {
+    return false;
+  }
+  if (failureReason === 'acp_quota_exhausted' || failureReason === 'acp_billing_exhausted') {
+    // The process is healthy; the provider refused. After a top-up or quota reset the same
+    // session continues, so killing the agent would only discard its context.
     return false;
   }
   return error.code === ACP_ERROR_CODES.INTERNAL_ERROR;
@@ -253,10 +453,29 @@ export const shouldRecoverStaleACPConnectionPrompt = (args: {
   error: unknown;
   alreadyAttempted: boolean;
   hasPromptOutput: boolean;
+  isHandoverTurn?: boolean;
+  submissionOutcome?: SubmissionOutcome;
 }): boolean =>
+  !args.isHandoverTurn &&
+  args.submissionOutcome?.status !== 'transport_ambiguous' &&
   !args.alreadyAttempted &&
   !args.hasPromptOutput &&
+  !isAuthenticationRequiredACPError(args.error) &&
   (isAgentDisconnectedError(args.error) || isAcpSessionNotFoundError(args.error));
+
+export const isAcpResumeError = (error: unknown): boolean => {
+  const lower = formatErrorMessage(error).toLowerCase();
+  return lower.includes('acp_resume_unsupported') || lower.includes('acp_resume_failed');
+};
+
+export const isAcpForkError = (error: unknown): boolean => {
+  const lower = formatErrorMessage(error).toLowerCase();
+  return (
+    lower.includes('acp_fork_unsupported') ||
+    lower.includes('acp_fork_at_turn_unsupported') ||
+    lower.includes('acp_fork_failed')
+  );
+};
 
 /** Structured provider evidence only; neither generic 429 nor billing failure authorizes recovery. */
 export function classifyCapacityFailure(

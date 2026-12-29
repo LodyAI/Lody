@@ -1,4 +1,4 @@
-import type { LedgerView } from '@lody/e2ee-core/protocol';
+import { transportKeyHex, type LedgerView } from '@lody/e2ee-core/protocol';
 import type { PersonalIrohEndpoint } from './platform';
 
 /** Connection budget for a call on an existing connection. */
@@ -8,10 +8,10 @@ const WARM_TIMEOUT_MS = 10_000;
 
 /** The single ledger device registered as `machineId`; iroh dials its signing key. */
 export function irohTargetDevice(view: LedgerView, machineId: string): string | undefined {
-  const matches = [...view.inspectState().devices.entries()].filter(
-    ([, device]) => device.kind === 'machine' && device.machineId === machineId
+  const matches = [...view.inspectState().devices.values()].filter(
+    (device) => device.kind === 'machine' && device.machineId === machineId
   );
-  const key = matches.length === 1 ? matches[0]![0] : undefined;
+  const key = matches.length === 1 ? transportKeyHex(matches[0]!) : undefined;
   return typeof key === 'string' && /^[0-9a-f]{64}$/.test(key) ? key : undefined;
 }
 

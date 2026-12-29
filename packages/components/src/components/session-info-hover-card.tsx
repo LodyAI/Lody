@@ -9,7 +9,9 @@ import {
 } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import {
+  AlarmClock,
   Check,
+  CheckCircle2,
   CircleCheck,
   CircleDot,
   CircleX,
@@ -26,26 +28,39 @@ import {
 } from 'lucide-react';
 import { PreviewCard } from '@lody/ui/preview-card';
 import { Separator } from '@lody/ui/separator';
+import { InteractionArmedProvider, useInteractionArm } from '@/ui/interaction-arm';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useTranslation } from 'react-i18next';
-import type { PrStatus, SessionHistoryBackendKind, SessionPullRequestCiState } from '@lody/shared';
+import {
+  statusViewTier,
+  statusViewWokenAt,
+  type PrDisplayStatus,
+  type SessionHistoryBackendKind,
+  type SessionPullRequestCiState,
+} from '@lody/shared';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { CachedAvatarImg } from '@/components/cached-avatar-img';
 
-import { PR_STATUS_META } from '@/components/sessions/pull-request-badge';
+import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 import { summarizePrCiRuns, type PrCiRun } from '@/components/sessions/session-info-chips';
-import { GitHubOwnerIcon, type SidebarRowKind } from '@/components/sidebar-row-shared';
+import { RemoteRepoIcon, type SidebarRowKind } from '@/components/sidebar-row-shared';
+import type { SessionRepoIdentity } from '@/lib/session-repo';
 import { WorktreeIcon } from '@/components/icons/worktree-icon';
 import { useStableNow } from '@/hooks/use-stable-now';
-import { formatCompactRelativeTime, type RelativeTimeValue } from '@/lib/format-relative-time';
+import {
+  formatCompactRelativeTime,
+  formatLocalizedRelativeTime,
+  type RelativeTimeValue,
+} from '@/lib/format-relative-time';
+import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import type { SessionSharingState } from '@/lib/session-sharing';
 import { getSessionSharingDescription, getSessionSharingLabel } from '@/components/session-sharing';
 
 /**
  * A richer replacement for the old Tooltip-based session info card. This is a
  * hover card, not a tooltip: it stays open when the cursor moves from the row
- * INTO the card (open/close grace timers), so its contents can be interactive —
+ * INTO the card (PreviewCard’s safe-polygon hover handling), so its contents can be interactive —
  * the branch is copyable and the PR opens on click.
  *
  * `SessionInfoCard` is the standalone presentational surface (rendered directly
@@ -107,6 +122,13 @@ const styles = stylex.create({
     fontVariantNumeric: 'tabular-nums',
     color: colors.tertiaryLabel,
   },
+  /** Belongs to the title: closer to it than the card's own rhythm. */
+  note: {
+    marginBlockStart: `calc(-1 * ${space[2]})`,
+    fontSize: text.footnoteSize,
+    lineHeight: '18px',
+    color: colors.secondaryLabel,
+  },
   /**
    * The facts, one kind per row, each behind a 14px mark in one column so a
    * glance finds a kind by its mark and the values start on one edge.
@@ -159,6 +181,20 @@ const styles = stylex.create({
   },
   mono: { fontFamily: 'var(--font-mono, ui-monospace, monospace)' },
   dot: { flexShrink: 0 },
+  statusFact: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    minWidth: 0,
+  },
+  statusDetail: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    color: colors.secondaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+  },
   fixed: { flexShrink: 0 },
   truncate: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   /** The pull request and what it changes: one line under the separator. */
@@ -234,13 +270,15 @@ const styles = stylex.create({
   prMerged: { color: 'hsl(var(--github-merged))' },
   prClosed: { color: 'hsl(var(--github-closed))' },
   prDraft: { color: 'hsl(var(--github-draft))' },
+  prQueued: { color: 'hsl(var(--github-queued))' },
 });
 
-const PR_TONE: Record<PrStatus, stylex.StyleXStyles> = {
+const PR_TONE: Record<PrDisplayStatus, stylex.StyleXStyles> = {
   open: styles.prOpen,
   merged: styles.prMerged,
   closed: styles.prClosed,
   draft: styles.prDraft,
+  queued: styles.prQueued,
 };
 
 function CopyableBranch({
@@ -356,10 +394,23 @@ export type SessionInfoCardProps = {
   author?: { name?: string | null; image?: string | null } | null;
   /** Optional session title shown as the card header. */
   title?: string;
+  /** One quiet line under the title, for what the row itself cannot say. */
+  note?: string;
   isWorktree?: boolean;
   latestMessageAt: RelativeTimeValue;
+  /** Epoch ms until which the conversation is snoozed (shown only while active). */
+  snoozedUntil?: number | null;
+  /** Epoch ms when the conversation was settled (shown only while no newer activity supersedes it). */
+  settledAt?: number | null;
+  /** Epoch ms when the conversation was last read (clears the woken status line). */
+  lastReadAt?: number | null;
+  /** Epoch ms when the conversation was explicitly restored to Focus (clears the woken status line). */
+  focusRestoredAt?: number | null;
+  /** Waiting permission approvals always surface as active in Focus. */
+  isWaitingPermission?: boolean;
   now: Date;
-  repoFullName?: string | null;
+  /** Remote repository identity (path + host), including local projects linked to a remote. */
+  repo?: SessionRepoIdentity | null;
   /** Local project folder name (shown as "Folder" for local-project sessions). */
   folderName?: string | null;
   /** Name of the machine the session runs on. */
@@ -367,7 +418,7 @@ export type SessionInfoCardProps = {
   /** Resolved from the session's persisted choice, independently of the experiment switch. */
   historyBackend?: SessionHistoryBackendKind;
   branchName?: string | null;
-  prStatus?: PrStatus | null;
+  prStatus?: PrDisplayStatus | null;
   /** Compact CI rollup written by the CLI poller for the selected PR. */
   prCiState?: SessionPullRequestCiState | null;
   prNumber?: number | null;
@@ -388,25 +439,70 @@ export type SessionInfoCardProps = {
   className?: string;
 };
 
+function parseTimestampMs(value: RelativeTimeValue): number | null {
+  if (value == null) return null;
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function formatFullDateTime(ms: number, locale: string): string {
+  return new Intl.DateTimeFormat(locale, {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  }).format(new Date(ms));
+}
+
+function formatSnoozeTargetTime(
+  targetMs: number,
+  now: Date,
+  locale: string
+): { short: string; full: string } {
+  const target = new Date(targetMs);
+  const sameYear = target.getFullYear() === now.getFullYear();
+  const sameDay =
+    sameYear && target.getMonth() === now.getMonth() && target.getDate() === now.getDate();
+  const shortOptions: Intl.DateTimeFormatOptions = sameDay
+    ? { hour: 'numeric', minute: '2-digit' }
+    : sameYear
+      ? { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }
+      : { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' };
+  return {
+    short: new Intl.DateTimeFormat(locale, shortOptions).format(target),
+    full: formatFullDateTime(targetMs, locale),
+  };
+}
+
 /**
  * The presentational hover-card surface. Only renders the fields it has, so a
  * chat shows just its title and elapsed time. Time is always relative
  * ("elapsed"), never a raw timestamp.
  *
- * One kind of fact per row, each behind a 14px mark in one column: where the
- * work lives (the owner's avatar or a folder), the branch (its glyph says
- * worktree or plain branch), whose it is and on which machine, its history
- * backend, who may open it. Under the one separator, the pull request, its CI
- * verdict and the diff share a status line; CI jobs belong to the PR tab.
+ * One kind of fact per row, each behind a 14px mark in one column: status
+ * (snoozed or settled, when active), where the work lives (the owner's avatar
+ * or a folder), the branch (its glyph says worktree or plain branch), whose it
+ * is and on which machine, its history backend, who may open it. Under the one
+ * separator, the pull request, its CI verdict and the diff share a status line;
+ * CI jobs belong to the PR tab.
  */
 export function SessionInfoCard({
   kind,
   author,
   title,
+  note,
   isWorktree,
   latestMessageAt,
+  snoozedUntil,
+  settledAt,
+  lastReadAt,
+  focusRestoredAt,
+  isWaitingPermission,
   now,
-  repoFullName,
+  repo,
   folderName,
   machineName,
   historyBackend,
@@ -423,14 +519,20 @@ export function SessionInfoCard({
   standalone,
   className,
 }: SessionInfoCardProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const relative = formatCompactRelativeTime(latestMessageAt, now);
   const hasChanges =
     typeof addedLines === 'number' &&
     typeof deletedLines === 'number' &&
     (addedLines !== 0 || deletedLines !== 0);
 
-  const prMeta = prStatus ? (PR_STATUS_META[prStatus] ?? PR_STATUS_META.open) : null;
+  const prPresentation = prStatus ? resolveGitHostPresentationFromUrl(prUrl) : null;
+  const prMeta = prStatus && prPresentation ? prPresentation.getStatusVisual(prStatus) : null;
+  const prRefLabel =
+    prPresentation && typeof prNumber === 'number'
+      ? prPresentation.formatNumber(prNumber)
+      : (prPresentation?.shortLabel ?? 'PR');
   const PrIcon = prMeta?.icon;
   const canOpenPr = Boolean(onOpenPullRequest || prUrl);
   const openPr = useCallback(() => {
@@ -447,20 +549,99 @@ export function SessionInfoCard({
   const BranchIcon = isWorktree ? WorktreeIcon : GitBranch;
   const glyph = stylex.props(styles.glyph);
 
-  // Where the work lives, then on which branch, then whose it is and on which
-  // machine, then its history backend, then who may open it.
+  const repoFullName = repo?.fullName.trim() || null;
+
+  // Status (when snoozed or settled), then where the work lives, then on which
+  // branch, then whose it is and on which machine, then its history backend,
+  // then who may open it.
   const rows: { key: string; mark: ReactNode; label: string; value: ReactNode }[] = [];
+  const tier = statusViewTier(
+    {
+      activityAt: parseTimestampMs(latestMessageAt),
+      isWaitingPermission,
+      snoozedUntil,
+      settledAt,
+    },
+    now.getTime()
+  );
+  if (tier === 'later' && typeof snoozedUntil === 'number' && Number.isFinite(snoozedUntil)) {
+    const snoozeTime = formatSnoozeTargetTime(snoozedUntil, now, locale);
+    rows.push({
+      key: 'status',
+      mark: <AlarmClock {...glyph} aria-hidden="true" />,
+      label: t('sessions.infoCard.status', 'Status'),
+      value: (
+        <span {...stylex.props(styles.statusFact)} data-session-info-status="snoozed">
+          <span {...stylex.props(styles.fixed)}>{t('sessions.infoCard.snoozed', 'Snoozed')}</span>
+          <span {...stylex.props(styles.dot, styles.statusDetail)} aria-hidden="true">
+            ·
+          </span>
+          <span {...stylex.props(styles.statusDetail)} title={snoozeTime.full}>
+            {t('sessions.infoCard.snoozedUntil', 'until {{time}}', { time: snoozeTime.short })}
+          </span>
+        </span>
+      ),
+    });
+  } else if (tier === 'settled' && typeof settledAt === 'number' && Number.isFinite(settledAt)) {
+    rows.push({
+      key: 'status',
+      mark: <CheckCircle2 {...glyph} aria-hidden="true" />,
+      label: t('sessions.infoCard.status', 'Status'),
+      value: (
+        <span {...stylex.props(styles.statusFact)} data-session-info-status="settled">
+          <span {...stylex.props(styles.fixed)}>{t('sessions.infoCard.settled', 'Settled')}</span>
+          <span {...stylex.props(styles.dot, styles.statusDetail)} aria-hidden="true">
+            ·
+          </span>
+          <span
+            {...stylex.props(styles.statusDetail)}
+            title={formatFullDateTime(settledAt, locale)}
+          >
+            {formatLocalizedRelativeTime(settledAt, t, now)}
+          </span>
+        </span>
+      ),
+    });
+  } else if (tier === 'focus') {
+    const wokenAt = statusViewWokenAt(snoozedUntil, focusRestoredAt, now.getTime(), lastReadAt);
+    if (wokenAt !== null) {
+      rows.push({
+        key: 'status',
+        mark: <AlarmClock {...stylex.props(styles.glyph, styles.pending)} aria-hidden="true" />,
+        label: t('sessions.infoCard.status', 'Status'),
+        value: (
+          <span {...stylex.props(styles.statusFact)} data-session-info-status="woken">
+            <span {...stylex.props(styles.fixed)}>
+              {t('sessions.infoCard.woken', 'Returned from snooze')}
+            </span>
+            <span {...stylex.props(styles.dot, styles.statusDetail)} aria-hidden="true">
+              ·
+            </span>
+            <span
+              {...stylex.props(styles.statusDetail)}
+              title={formatFullDateTime(wokenAt, locale)}
+            >
+              {formatLocalizedRelativeTime(wokenAt, t, now)}
+            </span>
+          </span>
+        ),
+      });
+    }
+  }
   if (repoFullName || folderName) {
     rows.push({
       key: 'place',
-      mark: repoFullName ? (
-        <GitHubOwnerIcon
-          repoFullName={repoFullName}
-          className={stylex.props(styles.avatar).className}
-        />
-      ) : (
-        <Folder {...glyph} aria-hidden="true" />
-      ),
+      mark:
+        repo && repoFullName ? (
+          <RemoteRepoIcon
+            repoFullName={repoFullName}
+            provider={repo.provider}
+            className={glyph.className}
+            avatarClassName={stylex.props(styles.avatar).className}
+          />
+        ) : (
+          <Folder {...glyph} aria-hidden="true" />
+        ),
       label: repoFullName
         ? t('sessions.infoCard.repository', 'Repository')
         : t('sessions.infoCard.folder', 'Folder'),
@@ -589,6 +770,7 @@ export function SessionInfoCard({
         ) : null}
         <span {...stylex.props(styles.time)}>{relative}</span>
       </div>
+      {note ? <div {...stylex.props(styles.note)}>{note}</div> : null}
 
       {rows.length > 0 ? (
         <div {...stylex.props(styles.facts)}>
@@ -623,14 +805,14 @@ export function SessionInfoCard({
                   type="button"
                   onClick={canOpenPr ? openPr : undefined}
                   disabled={!canOpenPr}
-                  aria-label={`${t('sessions.pr.openTab', 'Open pull request')}${
-                    typeof prNumber === 'number' ? ` #${prNumber}` : ''
-                  }`}
+                  aria-label={`${
+                    prPresentation?.kind === 'gitlab'
+                      ? t('sessions.pr.openMr', 'Open merge request')
+                      : t('sessions.pr.openTab', 'Open pull request')
+                  }${typeof prNumber === 'number' ? ` ${prRefLabel}` : ''}`}
                   {...stylex.props(styles.action, styles.fixed, !canOpenPr && styles.actionStatic)}
                 >
-                  <span {...stylex.props(styles.prNumber)}>
-                    {typeof prNumber === 'number' ? `#${prNumber}` : 'PR'}
-                  </span>
+                  <span {...stylex.props(styles.prNumber)}>{prRefLabel}</span>
                   <span>{t(prMeta.labelKey, prMeta.labelFallback)}</span>
                 </button>
                 {hasCi ? (
@@ -652,6 +834,7 @@ export function SessionInfoCard({
 }
 
 export type SessionInfoHoverCardProps = Omit<SessionInfoCardProps, 'now'> & {
+  extraContent?: ReactNode;
   /** The trigger (a sidebar row). Hovering it opens the card. */
   children: ReactNode;
   /** Skip the hover card entirely (e.g. on touch devices with no hover). */
@@ -720,6 +903,7 @@ function suppressCardsUntilPointerMoves(x: number, y: number) {
  * beside it (see {@link SidebarHoverCard}).
  */
 export function SessionInfoHoverCard({
+  extraContent,
   children,
   disabled,
   menuOpen,
@@ -730,7 +914,12 @@ export function SessionInfoHoverCard({
     <SidebarHoverCard
       disabled={disabled}
       menuOpen={menuOpen}
-      content={<SessionInfoCardWithNow {...cardProps} now={now} />}
+      content={() => (
+        <>
+          <SessionInfoCardWithNow {...cardProps} now={now} />
+          {extraContent}
+        </>
+      )}
     >
       {children}
     </SidebarHoverCard>
@@ -738,44 +927,39 @@ export function SessionInfoHoverCard({
 }
 
 /**
- * The sidebar's hover card shell, shared by conversation rows and machine group
- * headers so only one card is ever open across both. The first hover warms up
- * (~650ms) before opening; while the pointer keeps hitting cards, later opens
- * are instant. A short close grace lets the cursor travel from the trigger into
- * the card without it closing. `content` mounts only while the card is open,
- * on `PreviewCard`'s surface: it lays out its facts and draws no frame.
+ * The sidebar's hover card shell for conversation rows, keeping at most one
+ * card open at a time. The first hover warms up (~650ms) before opening; while
+ * the pointer keeps hitting cards, later opens are instant. A short close grace
+ * lets the cursor travel from the trigger into the card without it closing.
+ *
+ * At rest, no Base UI `PreviewCard` mounts — only the plain trigger wrapper
+ * renders, and it also serves as the row's `useInteractionArm` boundary so
+ * closed row context menus and action tooltips stay unarmed until pointer
+ * entry or focus. When open, `PreviewCard.Root` mounts anchored to the trigger
+ * node without remounting `children`.
  */
 export function SidebarHoverCard({
   children,
   disabled,
   menuOpen = false,
   content,
-  triggerClassName,
 }: {
   /** The trigger. Hovering it opens the card. */
   children: ReactNode;
   /** Skip the hover card entirely (e.g. on touch devices with no hover). */
   disabled?: boolean;
   menuOpen?: boolean;
-  content: ReactNode;
-  /** Layout of the hover area around `children` (e.g. to fill a flex row). */
-  triggerClassName?: string;
+  content: ReactNode | (() => ReactNode);
 }) {
+  const { armed, armHandlers } = useInteractionArm();
   const [open, setOpen] = useState(false);
   // True while this card is one step of a run down the list: it appears and
   // leaves in place instead of fading, so the pointer reads one card moving.
   const [inRun, setInRun] = useState(false);
-  const anchorRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLDivElement | null>(null);
   const openRef = useRef(false);
-  const closeTimer = useRef<number | null>(null);
   const openTimer = useRef<number | null>(null);
-
-  const clearClose = useCallback(() => {
-    if (closeTimer.current) {
-      window.clearTimeout(closeTimer.current);
-      closeTimer.current = null;
-    }
-  }, []);
+  const closeTimer = useRef<number | null>(null);
 
   const clearOpen = useCallback(() => {
     if (openTimer.current) {
@@ -784,9 +968,16 @@ export function SidebarHoverCard({
     }
   }, []);
 
+  const clearClose = useCallback(() => {
+    if (closeTimer.current) {
+      window.clearTimeout(closeTimer.current);
+      closeTimer.current = null;
+    }
+  }, []);
+
   const closeSelf = useCallback(() => {
-    clearClose();
     clearOpen();
+    clearClose();
     setInRun(false);
     // Only a card that was actually shown counts as an interaction (keeps the warm
     // window alive); an aborted warmup must not.
@@ -794,6 +985,16 @@ export function SidebarHoverCard({
     openRef.current = false;
     setOpen(false);
   }, [clearClose, clearOpen]);
+
+  const scheduleClose = useCallback(() => {
+    clearOpen();
+    if (!openRef.current) return;
+    clearClose();
+    closeTimer.current = window.setTimeout(() => {
+      closeTimer.current = null;
+      closeSelf();
+    }, CLOSE_DELAY_MS);
+  }, [clearClose, clearOpen, closeSelf]);
 
   // Another card opening takes over: this one leaves at once, with no fade.
   const handOff = useCallback(() => {
@@ -806,8 +1007,8 @@ export function SidebarHoverCard({
   // of a run down the list and appears in place; only the first one fades in.
   const openNow = useCallback(
     (warm: boolean) => {
-      clearClose();
       clearOpen();
+      clearClose();
       if (activeClose && activeClose !== handOff) activeClose();
       activeClose = handOff;
       lastCardInteractionAt = performance.now();
@@ -819,25 +1020,21 @@ export function SidebarHoverCard({
   );
 
   // Hover intent: instant while warm, otherwise wait out the warmup delay.
-  const requestOpen = useCallback(() => {
-    clearClose();
-    if (menuOpen || openRef.current || pressSuppression) return;
-    const warm = performance.now() - lastCardInteractionAt < WARM_WINDOW_MS;
-    if (warm) {
-      openNow(true);
-      return;
-    }
-    clearOpen();
-    openTimer.current = window.setTimeout(() => openNow(false), WARMUP_DELAY_MS);
-  }, [clearClose, clearOpen, menuOpen, openNow]);
-
-  // Leaving cancels a pending warmup (so the card never appears after the cursor
-  // is gone) and schedules the close grace for an already-open card.
-  const scheduleClose = useCallback(() => {
-    clearOpen();
-    clearClose();
-    closeTimer.current = window.setTimeout(closeSelf, CLOSE_DELAY_MS);
-  }, [clearOpen, clearClose, closeSelf]);
+  const requestOpen = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      armHandlers.onPointerEnter(event);
+      clearClose();
+      if (menuOpen || openRef.current || pressSuppression) return;
+      const warm = performance.now() - lastCardInteractionAt < WARM_WINDOW_MS;
+      if (warm) {
+        openNow(true);
+        return;
+      }
+      clearOpen();
+      openTimer.current = window.setTimeout(() => openNow(false), WARMUP_DELAY_MS);
+    },
+    [armHandlers, clearClose, clearOpen, menuOpen, openNow]
+  );
 
   const handlePointerDown = useCallback(
     (event: ReactPointerEvent) => {
@@ -859,8 +1056,8 @@ export function SidebarHoverCard({
 
   useEffect(
     () => () => {
-      clearClose();
       clearOpen();
+      clearClose();
       if (activeClose === handOff) activeClose = null;
     },
     [clearClose, clearOpen, handOff]
@@ -868,38 +1065,43 @@ export function SidebarHoverCard({
 
   if (disabled) return <>{children}</>;
 
+  const showPopup = open && !menuOpen;
+
   return (
-    <PreviewCard.Root
-      open={open && !menuOpen}
-      onOpenChange={(next) => {
-        if (!next) closeSelf();
-      }}
-    >
+    <InteractionArmedProvider value={armed}>
       <div
-        ref={anchorRef}
-        className={triggerClassName}
+        ref={triggerRef}
         onPointerEnter={requestOpen}
         onPointerLeave={scheduleClose}
         onPointerDown={handlePointerDown}
+        onPointerDownCapture={armHandlers.onPointerDownCapture}
+        onFocusCapture={armHandlers.onFocusCapture}
       >
         {children}
       </div>
-      {!menuOpen && (
-        <PreviewCard.Content
-          anchor={anchorRef}
-          side="right"
-          align="start"
-          sideOffset={6}
-          collisionPadding={12}
-          onPointerEnter={clearClose}
-          onPointerLeave={scheduleClose}
-          noAnimation={inRun}
-          className={stylex.props(styles.size).className}
+      {showPopup ? (
+        <PreviewCard.Root
+          open
+          onOpenChange={(next) => {
+            if (!next) closeSelf();
+          }}
         >
-          {content}
-        </PreviewCard.Content>
-      )}
-    </PreviewCard.Root>
+          <PreviewCard.Content
+            anchor={triggerRef}
+            side="right"
+            align="start"
+            sideOffset={6}
+            collisionPadding={12}
+            noAnimation={inRun}
+            onPointerEnter={clearClose}
+            onPointerLeave={scheduleClose}
+            className={stylex.props(styles.size).className}
+          >
+            {typeof content === 'function' ? content() : content}
+          </PreviewCard.Content>
+        </PreviewCard.Root>
+      ) : null}
+    </InteractionArmedProvider>
   );
 }
 

@@ -10,14 +10,15 @@ import {
   type CustomAcpLaunchSpec,
 } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
-import type { AuthMethod } from '@agentclientprotocol/sdk';
+import type { AuthMethod } from '@/agent/drivers/protocol-driver';
 import { shutdownLocalAcpAgent, startLocalAcpAgent } from '@/agent/acp-runner';
 import { scrubInheritedClaudeAuthEnv, shouldScrubClaudeAuthEnv } from '@/agent/claude-env-conflict';
 import { normalizeAgentProcessEnv } from '@/agent/setting';
 import type { ManagedRuntimeProgressCallback } from '@/agent/managed-agent-runtime';
+import type { NpxRuntimeProgressCallback } from '@/agent/acp-npx-startup-policy';
 import { AcpAuthenticationRequiredError } from '@/agent/agent-client';
-import type { CodexProfileExecution } from './codex-profile-runtime';
-import { startCodexCredentialBroker } from './codex-credential-broker';
+import type { ManagedProfileExecution } from './managed-profile';
+import { verifyCodexApiKeyEndpoint } from './codex-credential-broker';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,6 +26,7 @@ import { probeBuiltinAuthentication } from '@/agent/acp-authentication';
 import {
   normalizeAcpSessionCapabilities,
   normalizeConfigOptions,
+  readLodyModelConfigOptions,
   type AcpCapabilitiesResult,
 } from '@/agent/acp-capability-normalization';
 import type { AgentClient } from '@/agent/agent-client';
@@ -35,9 +37,10 @@ export type { AcpCapabilitiesResult } from '@/agent/acp-capability-normalization
 export type FetchAcpCapabilitiesOptions = {
   agentConfigId?: string;
   magpieGatewayUrl?: string;
-  codexProfile?: CodexProfileExecution;
+  managedProfile?: ManagedProfileExecution;
   verifyCodexCredential?: boolean;
   onManagedRuntimeProgress?: ManagedRuntimeProgressCallback;
+  onNpxRuntimeProgress?: NpxRuntimeProgressCallback;
   signal?: AbortSignal;
   /**
    * Switch the probe session to every advertised model and record the option
@@ -269,8 +272,10 @@ export async function fetchAcpCapabilities(
     cliType,
     agentType,
     runtimeOverrides,
+    magpieGatewayUrl: options.magpieGatewayUrl,
     env: probeEnv,
     userExplicitEnv: env,
+    managedProfile: options.managedProfile,
     onManagedRuntimeProgress: options.onManagedRuntimeProgress,
     signal: options.signal,
     logger,
@@ -302,7 +307,7 @@ export async function fetchAcpCapabilities(
       sessionResponse: startedSessionResponse,
       capabilitySourceVersion,
     } = await startLocalAcpAgent({
-      codexProfile: options.codexProfile,
+      managedProfile: options.managedProfile,
       cliType,
       agentType,
       customAcp,
@@ -313,15 +318,26 @@ export async function fetchAcpCapabilities(
       env: probeEnv,
       userExplicitEnv: env,
       onManagedRuntimeProgress: options.onManagedRuntimeProgress,
+      onNpxRuntimeProgress: options.onNpxRuntimeProgress,
       signal: options.signal,
       logger,
       terminalManager: noopTerminalManager,
       terminalEnabled: false,
       discoverAuthenticationMethods: cliType === 'builtin' && agentType === 'sorbet',
+      probeOptionsOnly: !options.sessionDefaults && !options.readModelOptions,
       onUpdateMessage: () => {},
       onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
     });
 
+    const codexVerification =
+      options.verifyCodexCredential && options.managedProfile?.kind === 'codex-api-key'
+        ? {
+            baseUrl: options.managedProfile.profile.profile.baseUrl,
+            apiKey: options.managedProfile.candidateKey,
+          }
+        : undefined;
+
+    let fetchedCapabilities: FetchedAcpCapabilities;
     try {
       const sessionResponse = await applyProbeSessionDefaults({
         client,
@@ -331,106 +347,40 @@ export async function fetchAcpCapabilities(
         logger,
         signal: options.signal,
       });
-      // Started before verification and model reads so the wait overlaps them.
+      if (codexVerification && !codexVerification.apiKey) {
+        throw new Error('Codex credential verification requires a candidate key');
+      }
+      // Started before model reads so the wait overlaps them.
       const advertisedCommands = client.waitForAvailableCommands(
         ACP_PROBE_COMMANDS_WAIT_MS,
         options.signal
       );
-      if (
-        options.verifyCodexCredential &&
-        options.codexProfile?.profile.profile.mode === 'api-key'
-      ) {
-        const key = options.codexProfile.candidateKey;
-        if (!key) throw new Error('Codex credential verification requires a candidate key');
-        const broker = await startCodexCredentialBroker({
-          baseUrl: options.codexProfile.profile.profile.baseUrl,
-          apiKey: key,
-          signal: options.signal,
-        });
-        try {
-          const models = normalizeAcpSessionCapabilities(sessionResponse, {
-            agent: { cliType, agentType },
-          }).models;
-          const model = models[0]?.modelId.replace(/\[[^\]]+\]$/, '');
-          if (!model) throw new Error('Codex endpoint did not advertise a model');
-          const response = await fetch(`${broker.baseUrl}/responses`, {
-            method: 'POST',
-            headers: {
-              authorization: `Bearer ${broker.capability}`,
-              'content-type': 'application/json',
-            },
-            body: JSON.stringify({
-              model,
-              input: 'Reply with OK only.',
-              max_output_tokens: 16,
-              tools: [],
-              store: false,
-            }),
-            redirect: 'error',
-            signal: options.signal,
-          });
-          if (!response.ok) {
-            await response.body?.cancel();
-            throw new Error('Codex endpoint could not verify this API Key');
-          }
-          const reader = response.body?.getReader();
-          let text = '';
-          const decoder = new TextDecoder();
-          if (reader) {
-            try {
-              for (;;) {
-                const part = await reader.read();
-                if (part.done) break;
-                text += decoder.decode(part.value, { stream: true });
-                if (text.length > 65_536)
-                  throw new Error('Codex verification response is too large');
-              }
-            } finally {
-              await reader.cancel();
-            }
-          }
-          let value: unknown;
-          try {
-            value = JSON.parse(text);
-          } catch {
-            throw new Error('Codex endpoint did not return a Responses result');
-          }
-          if (
-            !value ||
-            typeof value !== 'object' ||
-            !('object' in value) ||
-            value.object !== 'response' ||
-            !('output' in value) ||
-            !Array.isArray(value.output)
-          ) {
-            throw new Error('Codex endpoint did not return a Responses result');
-          }
-        } finally {
-          await broker.close();
-        }
-      }
       const capabilities = normalizeAcpSessionCapabilities(sessionResponse, {
         sessionFork: client.supportsSessionFork?.() === true,
         sessionTitle: client.supportsSessionTitleGeneration(),
+        systemPrompt: client.supportsSystemPrompt(),
         rateLimits: client.getRateLimitsCapability(),
         acknowledgedSteer: client.supportsAcknowledgedSteer(),
         goalActions: client.getGoalCapability()?.actions.slice(),
         agent: { cliType, agentType },
       });
-      const modelConfigOptions = options.readModelOptions
-        ? await readEveryModelConfigOptions({
-            client,
-            acpSessionId,
-            snapshot: capabilities.configOptions,
-            onProgress: options.readModelOptions.onProgress,
-            logger,
-            signal: options.signal,
-          })
-        : undefined;
+      const advertisedModelConfigOptions = readLodyModelConfigOptions(sessionResponse);
+      const modelConfigOptions =
+        advertisedModelConfigOptions ??
+        (options.readModelOptions
+          ? await readEveryModelConfigOptions({
+              client,
+              acpSessionId,
+              snapshot: capabilities.configOptions,
+              onProgress: options.readModelOptions.onProgress,
+              logger,
+              signal: options.signal,
+            })
+          : undefined);
       // AgentClient already holds response commands, so this resolves at once for them.
       const availableCommands = (await advertisedCommands) ?? capabilities.availableCommands;
       options.signal?.throwIfAborted();
-      return {
+      fetchedCapabilities = {
         ...capabilities,
         availableCommands,
         capabilitySourceVersion,
@@ -442,10 +392,22 @@ export async function fetchAcpCapabilities(
         agentProcess,
         client,
         acpSessionId,
+        force: options.signal?.aborted,
         logger,
         sessionLabel: `acp-capabilities:${cliType}/${agentType}`,
       });
     }
+
+    if (codexVerification?.apiKey) {
+      await verifyCodexApiKeyEndpoint({
+        baseUrl: codexVerification.baseUrl,
+        apiKey: codexVerification.apiKey,
+        advertisedModels: fetchedCapabilities.models.map((item) => item.modelId),
+        signal: options.signal,
+        logger,
+      });
+    }
+    return fetchedCapabilities;
   } finally {
     try {
       await rm(workdir, { recursive: true, force: true });

@@ -20,6 +20,7 @@ import {
 import {
   createConversationViewFromReader,
   collectConversationConfigSources,
+  resolveActiveAssistantTurnIdFromIndex,
   type ConversationView,
 } from '../src/lib/conversation-view';
 import {
@@ -31,7 +32,35 @@ import {
   type ManualIdle,
 } from './conversation-view-fixtures';
 
+import { resolveUnstartedTrailingDispatchAtMs } from '../src/lib/session-dispatch-state';
+
 /** Exercise the shipped reader against real Loro storage. */
+
+it('keeps the Stop target available before any transcript bodies load', async () => {
+  const history = buildFixtureHistory(2);
+  const assistant = history[3]!;
+  assistant.finished = false;
+  delete assistant.endedAt;
+  const pending = { ...history[0]!, id: 'next-prompt', status: 'pending' as const };
+  const doc = buildSessionDoc([...history, pending]);
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const view = createConversationViewFromReader(data.history, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 0,
+    scheduleIdle: () => () => {},
+  });
+  try {
+    await flushReaderChanges();
+    expect(view.turn(3)).toBeUndefined();
+    expect(view.turn(4)).toBeUndefined();
+    expect(resolveUnstartedTrailingDispatchAtMs([view.index(4)!])).toBe(
+      Date.parse(pending.timestamp)
+    );
+    expect(resolveActiveAssistantTurnIdFromIndex(view)).toBe('a-1');
+  } finally {
+    view.dispose();
+  }
+});
 
 it('yields to input within a large catch-up hydration batch and cancels the unread remainder', async () => {
   const doc = buildSessionDoc(buildFixtureHistory(10));
@@ -1882,7 +1911,8 @@ function createCursorTestReader(config: {
       return config.getAllTurns().length;
     },
     readAt: async (pos) => {
-      if (config.forbidDenseReads) throw new Error('ID-addressed Roost view must not call readAt()');
+      if (config.forbidDenseReads)
+        throw new Error('ID-addressed Roost view must not call readAt()');
       const found = config.getAllTurns()[pos];
       return found ? { state: 'ready', turn: found as SessionTurn } : { state: 'missing' };
     },
@@ -2024,12 +2054,7 @@ it('runs ID/cursor-addressed Roost paging without startPosition, totalCount, sen
       fileDiff: [],
     };
     const removedId = tailTurns[2]!.id;
-    tailTurns = [
-      tailTurns[0]!,
-      lateOffline,
-      tailTurns[1]!,
-      ...tailTurns.slice(3),
-    ];
+    tailTurns = [tailTurns[0]!, lateOffline, tailTurns[1]!, ...tailTurns.slice(3)];
     harness.notify({ kind: 'structure' });
     await flushReaderChanges();
     expect(view.indexOf('late-offline-u')).toBeGreaterThanOrEqual(0);
@@ -2277,5 +2302,120 @@ it('cursor-addressed rebase emits structure on same IDs and same-ID refresh incl
   } finally {
     view.dispose();
     vi.useRealTimers();
+  }
+});
+
+it('batches initial hydration through reader.readTurns when available', async () => {
+  const allTurns: SessionHistoryEntry[] = Array.from({ length: 12 }, (_, idx) => ({
+    id: `batch-${String(idx).padStart(2, '0')}`,
+    role: idx % 2 === 0 ? 'user' : 'assistant',
+    timestamp: `2026-01-01T00:00:${String(idx).padStart(2, '0')}.000Z`,
+    items: [{ type: 'text', text: `turn-${idx}` }],
+    fileDiff: [],
+  }));
+  const latestWindow = async () => ({
+    rows: allTurns.map((t, idx) => toCursorRow(t, hexCursor(100 + idx))),
+    hasMoreOlder: false,
+    cursor: null,
+  });
+  const harness = createCursorTestReader({
+    getAllTurns: () => allTurns,
+    readLatestDirectoryPage: latestWindow,
+    initialPage: latestWindow,
+    readOlderDirectoryPage: async () => ({
+      rows: [],
+      hasMoreOlder: false,
+      cursor: null,
+    }),
+  });
+  const batchCalls: string[][] = [];
+  const singleCalls: string[] = [];
+  const byId = new Map(allTurns.map((turn) => [turn.id, turn]));
+  const reader: SessionHistoryReader = {
+    ...harness.reader,
+    readTurn: async (id) => {
+      singleCalls.push(id);
+      return harness.reader.readTurn(id);
+    },
+    readTurns: async (ids) => {
+      batchCalls.push([...ids]);
+      return ids.map((id) => {
+        const turn = byId.get(id);
+        return turn ? { state: 'ready' as const, turn } : { state: 'missing' as const };
+      });
+    },
+  };
+
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(reader, {
+    sessionId: FIXTURE_SESSION_ID,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  try {
+    await settle(idle, view);
+    const range = view.acquireRange(0, 12);
+    try {
+      await range.ready;
+      expect(batchCalls.length).toBeGreaterThan(0);
+      expect(singleCalls).toEqual([]);
+      expect(view.turnCount).toBe(12);
+      expect(view.turn(11)?.items).toEqual([{ type: 'text', text: 'turn-11' }]);
+    } finally {
+      range.release();
+    }
+  } finally {
+    view.dispose();
+  }
+});
+
+it('defers the initial structure notification until eager tail hydration finishes', async () => {
+  const doc = buildSessionDoc(buildFixtureHistory(4));
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const readForDisplay = data.history.readTurnForDisplay!.bind(data.history);
+  let gated = true;
+  data.history.readTurnForDisplay = async (turnId) => {
+    if (turnId === 'a-3' && gated) {
+      gated = false;
+      entered.resolve();
+      await release.promise;
+    }
+    return readForDisplay(turnId);
+  };
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(data.history, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 2,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  const notifications: Array<{ kind: string; lastHydrated: boolean }> = [];
+  const unsubscribe = view.subscribe((change) => {
+    notifications.push({
+      kind: change.kind,
+      lastHydrated: view.turnCount > 0 && view.isHydrated(view.turnCount - 1),
+    });
+  });
+  try {
+    await entered.promise;
+    // Directory is built, but no structure event has notified subscribers while
+    // the eager tail is still unhydrated (avoiding a placeholder-row flash).
+    expect(view.turnCount).toBe(8);
+    expect(notifications).toEqual([]);
+
+    release.resolve();
+    for (let i = 0; i < 200 && !notifications.some((n) => n.kind === 'structure'); i += 1) {
+      await Promise.resolve();
+    }
+    expect(notifications.some((n) => n.kind === 'structure')).toBe(true);
+    expect(notifications.every((n) => n.lastHydrated)).toBe(true);
+  } finally {
+    release.resolve();
+    unsubscribe();
+    view.dispose();
+    data.dispose();
+    doc.free();
   }
 });

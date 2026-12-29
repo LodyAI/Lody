@@ -6,7 +6,7 @@ import * as stylex from '@stylexjs/stylex';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { Kbd } from '@lody/ui/kbd';
 import { Tooltip } from '@lody/ui/tooltip';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { commands, formatKeyBinding, type ShortcutCommandId } from '@/lib/commands';
 import { CuidaSidebarExpandOutline } from './icons/cuida-sidebar-expand-outline';
 import { sidebarSurface } from './sidebar-surface';

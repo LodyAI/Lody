@@ -49,8 +49,7 @@ mechanism.
 `corner.round` is applied in `field/well.ts` (`base`, `shell`, `box`), `button`,
 `toggle/surface.ts`, `disclosure/surface.ts` (`tab`, `tabPanel`, `row`) and the two
 gallery focus replicas, which demo the ringed state. The invariant now lives in
-`packages/ui/AGENTS.md` and `test/toggles.test.tsx` asserts the round class reaches
-the rendered Checkbox, Input and PasswordInput shell. Verified by pixel-measuring a
+`packages/ui/AGENTS.md`. Verified by pixel-measuring a
 focused field in Storybook: the ring-to-edge gap is constant around the corner.
 
 Limits: this is Chromium's renderer simplification; a future parallel-offset

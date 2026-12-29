@@ -210,6 +210,8 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
           call(raw.keyPending(...args)),
         status: () => call(raw.status()),
         execute: (...args: Parameters<RawSession['execute']>) => call(raw.execute(...args)),
+        currentDeviceId: (...args: Parameters<RawSession['currentDeviceId']>) =>
+          call(raw.currentDeviceId(...args)),
         resume: () => call(raw.resume()),
         acknowledge: (...args: Parameters<RawSession['acknowledge']>) =>
           call(raw.acknowledge(...args)),
@@ -217,16 +219,21 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
           call(raw.removeMember(...args)),
         rotate: () => call(raw.rotate()),
         updateKeys: () => call(raw.updateKeys()),
+        revokeDeviceAndRotate: (...args: Parameters<RawSession['revokeDeviceAndRotate']>) =>
+          call(raw.revokeDeviceAndRotate(...args)),
         abandonEpoch: (baseEpoch: number) => call(raw.abandonEpoch(baseEpoch)),
         recoverHistory: () => call(raw.recoverHistory()),
         resumeRotation: () => call(raw.resumeRotation()),
         contentToken: (...args: Parameters<RawSession['contentToken']>) =>
           call(raw.contentToken(...args)),
+        contentStreamGcToken: (...args: Parameters<RawSession['contentStreamGcToken']>) =>
+          call(raw.contentStreamGcToken(...args)),
         managementState: () => call(raw.managementState()),
         readMachineSharing: (...args: Parameters<RawSession['readMachineSharing']>) =>
           call(raw.readMachineSharing(...args)),
         updateMachineSharing: (...args: Parameters<RawSession['updateMachineSharing']>) =>
           call(raw.updateMachineSharing(...args)),
+        upgradeHalt: () => call(raw.upgradeHalt()),
         ledgerState: () => call(raw.ledgerState()),
         ingest: (page: Parameters<RawSession['ingest']>[0]) => call(raw.ingest(page)),
         activateAccountPairing: (...args: Parameters<RawSession['activateAccountPairing']>) =>
@@ -248,10 +255,10 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
             call(raw.accountApproval.prepareDelivery(recipient)),
           sign: (...args: Parameters<RawSession['accountApproval']['sign']>) =>
             call(raw.accountApproval.sign(...args)),
+          original: (...args: Parameters<RawSession['accountApproval']['original']>) =>
+            call(raw.accountApproval.original(...args)),
           settle: (...args: Parameters<RawSession['accountApproval']['settle']>) =>
             call(raw.accountApproval.settle(...args)),
-          invitation: (...args: Parameters<RawSession['accountApproval']['invitation']>) =>
-            call(raw.accountApproval.invitation(...args)),
           access: () => call(raw.accountApproval.access()),
         }),
         members: Object.freeze({
@@ -260,6 +267,7 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
           pending: () => call(raw.members.pending()),
           admission: (...args: Parameters<RawSession['members']['admission']>) =>
             call(raw.members.admission(...args)),
+          previewed: (requestId: string) => raw.members.previewed(requestId),
           read: (...args: Parameters<RawSession['members']['read']>) =>
             call(raw.members.read(...args)),
           reject: (...args: Parameters<RawSession['members']['reject']>) =>
@@ -269,10 +277,21 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
         }),
         acknowledgeRotation: (...args: Parameters<RawSession['acknowledgeRotation']>) =>
           call(raw.acknowledgeRotation(...args)),
+        privateRole: (session: string) => call(raw.privateRole(session)),
+        privateDirectory: () => call(raw.privateDirectory()),
+        privateSharing: (session: string) => call(raw.privateSharing(session)),
+        setPrivateSharing: (...args: Parameters<RawSession['setPrivateSharing']>) =>
+          call(raw.setPrivateSharing(...args)),
+        preparePrivateConversation: (machineId: string) =>
+          call(raw.preparePrivateConversation(machineId)),
         prepareDispatch: (...args: Parameters<RawSession['prepareDispatch']>) =>
           call(raw.prepareDispatch(...args)),
         signScheduleDeclaration: (...args: Parameters<RawSession['signScheduleDeclaration']>) =>
           call(raw.signScheduleDeclaration(...args)),
+        signForkClaimResolution: (...args: Parameters<RawSession['signForkClaimResolution']>) =>
+          call(raw.signForkClaimResolution(...args)),
+        signPermissionResponse: (...args: Parameters<RawSession['signPermissionResponse']>) =>
+          call(raw.signPermissionResponse(...args)),
         acceptResponse: (...args: Parameters<RawSession['acceptResponse']>) =>
           call(raw.acceptResponse(...args)),
         prepareFeature: (...args: Parameters<RawSession['prepareFeature']>) =>
@@ -320,6 +339,7 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
             evidence: platform.evidence.bind(platform),
             rpc: platform.rpc?.bind(platform),
             contentToken: platform.contentToken?.bind(platform),
+            contentStreamGcToken: platform.contentStreamGcToken?.bind(platform),
             machineSharing: platform.machineSharing?.bind(platform),
             drainOld: Effect.fnUntraced(function* (binding: Parameters<typeof externalDrain>[0]) {
               const matching = [...sessions].filter((session) =>
@@ -344,6 +364,7 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
     close,
     scope: host!.scope,
     capabilities: host!.capabilities,
+    deviceCredential: () => run(host!.deviceCredential()),
     prepare: (...args: Parameters<RawHost['prepare']>) => run(host!.prepare(...args)),
     begin: (...args: Parameters<RawHost['begin']>) => run(host!.begin(...args)),
     claim: (...args: Parameters<RawHost['claim']>) => run(host!.claim(...args)),
@@ -352,13 +373,15 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
       run(host!.restoreRecovery(...args)),
     prepareAccount: (...args: Parameters<RawHost['prepareAccount']>) =>
       run(host!.prepareAccount(...args)),
-    acceptAccount: (...args: Parameters<RawHost['acceptAccount']>) =>
-      run(host!.acceptAccount(...args)),
+    acceptAccountCheckpoint: (...args: Parameters<RawHost['acceptAccountCheckpoint']>) =>
+      run(host!.acceptAccountCheckpoint(...args)),
     acceptAccountHistory: (...args: Parameters<RawHost['acceptAccountHistory']>) =>
       run(host!.acceptAccountHistory(...args)),
     prepareMember: (...args: Parameters<RawHost['prepareMember']>) =>
       run(host!.prepareMember(...args)),
     claimMember: (...args: Parameters<RawHost['claimMember']>) => run(host!.claimMember(...args)),
+    cancelMember: (...args: Parameters<RawHost['cancelMember']>) =>
+      run(host!.cancelMember(...args)),
     memberJoin: (...args: Parameters<RawHost['memberJoin']>) => run(host!.memberJoin(...args)),
     open: (...args: Parameters<RawHost['open']>) =>
       run(

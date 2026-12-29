@@ -52,7 +52,7 @@ export function resolveAutoLaunchInvocation(input: {
 export function shouldHideMainWindowOnAutoLaunch(input: {
   preferenceEnabled: boolean
   launchedAtLogin: boolean
-  initialPath: '/' | '/onboarding'
+  initialPath: `/${string}`
   hasInitialDeepLink: boolean
 }): boolean {
   if (!input.preferenceEnabled || input.initialPath !== '/' || input.hasInitialDeepLink) {

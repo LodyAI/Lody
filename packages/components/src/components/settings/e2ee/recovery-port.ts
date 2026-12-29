@@ -5,7 +5,7 @@ import { getIpcServices } from '@/lib/electron-ipc-client';
 import { desktopRecoveryPort } from './recovery-desktop-port';
 
 /**
- * The account recovery operations the encryption console's Recovery section needs.
+ * The account recovery operations the encryption settings' recovery section needs.
  * Every host (desktop main process, Web, the mobile webview) implements the same
  * closed set. The host owns the unlock: it asks for the recovery file, runs the
  * passkey ceremony or derives the Argon2id password wrap itself, and returns
@@ -27,11 +27,24 @@ export type RecoveryPort = {
   readonly create:
     | (() => Promise<RecoveryCancelled | { readonly outcome: 'created'; readonly vaultId: string }>)
     | null;
-  /** Create the account's vault directly with a passkey ceremony when supported. */
+  /** Create the account's vault directly with a passkey ceremony when supported. A host
+   * that can also back up `backupWorkspaceId` from the vault it just opened reports that
+   * setup as `backup`, which saves the person a third passkey prompt; a host that cannot
+   * omits `backup`, and the section sets the workspace up afterwards. Only a person
+   * choosing a nearby device after local creation was unavailable opts into its picker. */
   readonly createWithPasskey?:
     | ((
-        label?: string
-      ) => Promise<RecoveryCancelled | { readonly outcome: 'created'; readonly vaultId: string }>)
+        label?: string,
+        backupWorkspaceId?: string,
+        options?: { readonly allowOtherDevice: true }
+      ) => Promise<
+        | RecoveryCancelled
+        | {
+            readonly outcome: 'created';
+            readonly vaultId: string;
+            readonly backup?: RecoverySetupResult;
+          }
+      >)
     | null;
   /** Create the account's vault directly with an Argon2id password wrap when supported. */
   readonly createWithPassword?:
@@ -154,8 +167,9 @@ export type RecoveryReplacementPort = {
     readonly compromised: boolean;
     readonly options?: RecoveryUnlockOptions;
   }) => Promise<RecoveryCancelled | RecoveryReplacementResult>;
-  /** Give up an unfinished replacement. */
-  readonly abandon: () => Promise<RecoveryReplacementResult>;
+  /** Give up an unfinished replacement. `unconfirmed`: this device could not tell whether
+   * the new vault's recovery access was cut off, as when another device started it. */
+  readonly abandon: () => Promise<RecoveryReplacementResult & { readonly unconfirmed?: true }>;
 };
 
 export type RecoveryUnlockMethod = 'file' | 'passkey' | 'password';
@@ -210,6 +224,8 @@ export type RecoveryWorkspaceStatus =
   | { readonly kind: 'notSet' }
   | { readonly kind: 'saved' }
   | { readonly kind: 'verified'; readonly update: number }
+  /** Its recovery device was revoked, so only replacing the whole backup covers it again. */
+  | { readonly kind: 'revoked' }
   | { readonly kind: 'unknown' };
 export type RecoveryPlan = {
   readonly hasVault: boolean;
@@ -229,7 +245,7 @@ export type RecoveryPlan = {
   readonly uncovered: readonly { readonly id: string; readonly name: string }[];
 };
 
-/** What a host composes into the encryption console's Recovery tab. A host that
+/** What a host composes into the encryption settings' recovery section. A host that
  * implements `port` gets the shared section; `Section` is a host-owned section kept
  * while hosts move to the port. The section owns its account scope. */
 export type E2eeRecoveryHost =
@@ -237,6 +253,21 @@ export type E2eeRecoveryHost =
   | { readonly Section: ComponentType<{ accountId?: string | null }> };
 
 export const E2eeRecoveryHostContext = createContext<E2eeRecoveryHost | null>(null);
+
+/** Where the recovery section is shown. A context, so it also reaches the shared section
+ * inside a host-owned one, which receives only the account. */
+export type RecoverySectionPlacement = {
+  /** The open workspace, which then leads the section with its own status and action. */
+  workspaceId?: string;
+  /** Opens another workspace that this device cannot back up from here. */
+  onOpenOtherWorkspace?: (workspaceId: string) => void;
+  /** For someone who cannot open a workspace: no backup lists or setup. */
+  restoreOnly?: boolean;
+  onRestored?: () => void;
+  onOpenWorkspace?: () => void;
+  onBackToWorkspaces?: () => void;
+};
+export const RecoverySectionPlacementContext = createContext<RecoverySectionPlacement>({});
 
 /** This host's recovery port: the composed host's, else the desktop main-process
  * vault, else undefined. Enabled by default; desktop main independently honors

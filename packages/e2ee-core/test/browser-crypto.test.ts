@@ -1,12 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Cause, Effect, Exit, Fiber, Result } from 'effect';
-import { CipherSuite, DhkemX25519HkdfSha256, HkdfSha256 } from '@hpke/core';
-import { Chacha20Poly1305 } from '@hpke/chacha20poly1305';
-import { X25519 as JsCurve } from '@hpke/dhkem-x25519';
+import { Effect, Exit, Fiber, Result } from 'effect';
 import { importBrowserDevice } from '@lody/e2ee-core/adapters/browser-crypto';
 import * as Public from '@lody/e2ee-core/protocol';
 import { copyEpochKeyBytes } from '../src/internal/foundation/epoch-key';
-import { setEd25519WasmEnabled } from '../src/internal/foundation/ed25519-wasm';
+import { deriveXWingPublicKey } from '../src/internal/crypto/xwing';
+import { setXWingHpkeWasmEnabled } from '../src/internal/crypto/xwing-hpke-wasm';
 import vector from './hpke-vector.json';
 
 const bytes = (hex: string) => Uint8Array.from(Buffer.from(hex, 'hex'));
@@ -14,32 +12,17 @@ const hex = (value: Uint8Array) => Buffer.from(value).toString('hex');
 const ok = <A, E>(value: Result.Result<A, E>) => Result.getOrThrow(value);
 const seed = () => bytes('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60');
 const signingPublic = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a';
-const signature =
-  'e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b';
 const v = vector.epoch;
 const context: Public.EpochHpkeContext = {
   genesis: ok(Public.Bytes.genesisHash(bytes(v.genesis))),
   epoch: ok(Public.Bytes.epochNumber(v.epoch)),
-  sender: ok(Public.Bytes.signingPublicKey(bytes(v.sender))),
-  recipient: ok(Public.Bytes.signingPublicKey(bytes(v.recipient))),
+  sender: ok(Public.Bytes.deviceId(bytes(v.sender))),
+  recipient: ok(Public.Bytes.deviceId(bytes(v.recipient))),
 };
 const epochKey = ok(Public.Bytes.epochKey(bytes(v.pt)));
 const payload = () => ({ enc: bytes(v.enc), ct: bytes(v.ct) });
 const device = () =>
   importBrowserDevice({ signingPrivate: seed(), encryptionPrivate: bytes(v.skR) });
-const nativeSuite = () =>
-  new CipherSuite({
-    kem: new DhkemX25519HkdfSha256(),
-    kdf: new HkdfSha256(),
-    aead: new Chacha20Poly1305(),
-  });
-const nativePair = async () => {
-  const kem = nativeSuite().kem;
-  return {
-    privateKey: await kem.deserializePrivateKey(bytes(v.skR)),
-    publicKey: await kem.deserializePublicKey(bytes(v.pkR)),
-  };
-};
 const result = <A, E, R = never>(work: Effect.Effect<A, E, R>) => Effect.result(work);
 const rejectNativeCurves = () => {
   const subtle = globalThis.crypto.subtle;
@@ -60,12 +43,12 @@ const rejectNativeCurves = () => {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  setEd25519WasmEnabled(true);
+  setXWingHpkeWasmEnabled(true);
 });
 
 describe('opt-in browser curve capabilities', () => {
   it('hands the transport opener a wiped copy of its seed and refuses after close', async () => {
-    const { getPublicKey } = await import('@noble/ed25519');
+    const { ed25519 } = await import('@noble/curves/ed25519.js');
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
@@ -73,13 +56,11 @@ describe('opt-in browser curve capabilities', () => {
           let handed: Uint8Array | undefined;
           const endpointId = yield* d.withTransportSeed(async (seed) => {
             handed = seed;
-            return Buffer.from(getPublicKey(seed)).toString('hex');
+            return Buffer.from(ed25519.getPublicKey(seed)).toString('hex');
           });
-          // The opener derives the device's own ledger signing key (the iroh EndpointId).
+          // The opener derives the device's own transport public key (the iroh EndpointId).
           expect(endpointId).toBe(Buffer.from(d.publicKey.toBytes()).toString('hex'));
           expect(handed?.every((byte) => byte === 0)).toBe(true);
-          // The device keeps its own secret and still signs.
-          yield* d.sign(new Uint8Array([1]));
           yield* d.close;
           const refused = yield* Effect.exit(d.withTransportSeed(async () => 'opened'));
           expect(Exit.isFailure(refused)).toBe(true);
@@ -124,7 +105,7 @@ describe('opt-in browser curve capabilities', () => {
     );
   });
 
-  it('owns independent imported private bytes, matches RFC Ed25519 and exposes no raw private handle', async () => {
+  it('owns independent imported private bytes, matches RFC Ed25519 and X-Wing and exposes no raw private handle', async () => {
     const signing = seed(),
       encryption = bytes(v.skR);
     await Effect.runPromise(
@@ -138,7 +119,6 @@ describe('opt-in browser curve capabilities', () => {
           encryption.fill(0);
           expect(hex(d.publicKey.toBytes())).toBe(signingPublic);
           expect(hex(d.enc.toBytes())).toBe(v.pkR);
-          expect(hex((yield* Public.signVerified(d, new Uint8Array())).toBytes())).toBe(signature);
           expect(d.encryption.privateKey.extractable).toBe(false);
           expect(Object.keys(d.encryption.privateKey).sort()).toEqual([
             'algorithm',
@@ -158,12 +138,11 @@ describe('opt-in browser curve capabilities', () => {
     );
   });
 
-  it('signs, strictly verifies, seals and opens while WASM and native Ed25519/X25519 are unavailable', async () => {
-    setEd25519WasmEnabled(false);
+  it('seals and opens via X-Wing WASM while native Ed25519/X25519 are unavailable', async () => {
     rejectNativeCurves();
     const random = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
     vi.spyOn(globalThis.crypto, 'getRandomValues').mockImplementation((target) => {
-      if ((target as Uint8Array).length === 32) (target as Uint8Array).set(bytes(v.ikmE));
+      if ((target as Uint8Array).length === 64) (target as Uint8Array).set(bytes(v.ikmE));
       else random(target);
       return target;
     });
@@ -171,25 +150,6 @@ describe('opt-in browser curve capabilities', () => {
       Effect.scoped(
         Effect.gen(function* () {
           const d = yield* device();
-          const signed = yield* Public.signVerified(d, Uint8Array.of(71, 12, 21));
-          expect(
-            Result.isSuccess(
-              Public.verifySignature(
-                d.publicKey.toBytes(),
-                Uint8Array.of(71, 12, 21),
-                signed.toBytes()
-              )
-            )
-          ).toBe(true);
-          expect(
-            Result.isFailure(
-              Public.verifySignature(
-                d.publicKey.toBytes(),
-                Uint8Array.of(71, 12, 22),
-                signed.toBytes()
-              )
-            )
-          ).toBe(true);
           expect(yield* Public.sealEpochKeyHpke(d.enc, epochKey, context)).toEqual(payload());
           expect(
             hex(
@@ -203,42 +163,25 @@ describe('opt-in browser curve capabilities', () => {
     );
   });
 
-  it('interoperates both ways with the original native HPKE suite at fixed bytes', async () => {
-    const keys = await nativePair(),
-      cipher = nativeSuite();
-    const native = await cipher.seal(
-      { recipientPublicKey: keys.publicKey, ekm: bytes(v.ikmE), info: bytes(v.info) },
-      bytes(v.pt),
-      bytes(v.aad)
-    );
+  it('fails closed when WebAssembly is unavailable without falling back to pure JS', async () => {
+    setXWingHpkeWasmEnabled(false);
+    expect(Public.isWebAssemblyCryptoAvailable()).toBe(false);
+    const importError = await Effect.runPromise(Effect.scoped(Effect.flip(device())));
+    expect(importError).toMatchObject({ _tag: 'ContentError', code: 'wasm-unavailable' });
+
+    setXWingHpkeWasmEnabled(true);
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
           const d = yield* device();
-          expect(
-            hex(
-              copyEpochKeyBytes(
-                yield* Public.openEpochKeyHpke(d.encryption, d.enc, context, {
-                  enc: new Uint8Array(native.enc),
-                  ct: new Uint8Array(native.ct),
-                })
-              )
-            )
-          ).toBe(v.pt);
-          vi.spyOn(globalThis.crypto, 'getRandomValues').mockImplementation((target) => {
-            (target as Uint8Array).set(bytes(v.ikmE));
-            return target;
-          });
           const sealed = yield* Public.sealEpochKeyHpke(d.enc, epochKey, context);
-          expect(sealed).toEqual(payload());
-          const opened = yield* Effect.promise(() =>
-            cipher.open(
-              { recipientKey: keys, enc: sealed.enc, info: bytes(v.info) },
-              sealed.ct,
-              bytes(v.aad)
-            )
+          setXWingHpkeWasmEnabled(false);
+          const sealErr = yield* Effect.flip(Public.sealEpochKeyHpke(d.enc, epochKey, context));
+          expect(sealErr).toMatchObject({ _tag: 'HpkePrimitiveError', code: 'native-unavailable' });
+          const openErr = yield* Effect.flip(
+            Public.openEpochKeyHpke(d.encryption, d.enc, context, sealed)
           );
-          expect(hex(new Uint8Array(opened))).toBe(v.pt);
+          expect(openErr).toMatchObject({ _tag: 'HpkePrimitiveError', code: 'native-unavailable' });
         })
       )
     );
@@ -260,10 +203,12 @@ describe('opt-in browser curve capabilities', () => {
                 yield* result(Public.openEpochKeyHpke(d.encryption, d.enc, changed, payload()))
               )
             ).toBe(true);
-          for (const enc of [
-            new Uint8Array(32),
-            Uint8Array.from({ length: 32 }, (_, i) => (i === 0 ? 1 : 0)),
-          ])
+          const lowZero = bytes(v.enc);
+          lowZero.fill(0, 1088, 1120);
+          const lowOne = bytes(v.enc);
+          lowOne.fill(0, 1088, 1120);
+          lowOne[1088] = 1;
+          for (const enc of [lowZero, lowOne])
             expect(
               Result.isFailure(
                 yield* result(
@@ -280,12 +225,13 @@ describe('opt-in browser curve capabilities', () => {
               )
             )
           ).toBe(true);
+          const otherPk = deriveXWingPublicKey(new Uint8Array(32).fill(7))!;
           expect(
             Result.isFailure(
               yield* result(
                 Public.openEpochKeyHpke(
                   d.encryption,
-                  ok(Public.Bytes.encryptionPublicKey(new Uint8Array(32).fill(7))),
+                  ok(Public.Bytes.encryptionPublicKey(otherPk)),
                   context,
                   payload()
                 )
@@ -317,72 +263,25 @@ describe('opt-in browser curve capabilities', () => {
     );
   });
 
-  it('closes admission synchronously and drains interrupted HPKE before completing close', async () => {
-    let retained: Uint8Array | undefined;
-    const deserialize = JsCurve.prototype.deserializePrivateKey;
-    vi.spyOn(JsCurve.prototype, 'deserializePrivateKey').mockImplementation(function (
-      this: JsCurve,
-      ...args
-    ) {
-      expect(args[0]).toBeInstanceOf(ArrayBuffer);
-      retained = new Uint8Array(args[0] as ArrayBuffer);
-      return deserialize.apply(this, args);
-    });
-    let entered!: () => void, release!: () => void;
-    const arrival = new Promise<void>((r) => {
-        entered = r;
-      }),
-      gate = new Promise<void>((r) => {
-        release = r;
-      });
-    const open = CipherSuite.prototype.open;
-    vi.spyOn(CipherSuite.prototype, 'open').mockImplementation(async function (
-      this: CipherSuite,
-      ...args
-    ) {
-      entered();
-      await gate;
-      return open.apply(this, args);
-    });
-    try {
-      await Effect.runPromise(
-        Effect.scoped(
-          Effect.gen(function* () {
-            const d = yield* device();
-            const opening = yield* Effect.forkChild(
-              Public.openEpochKeyHpke(d.encryption, d.enc, context, payload())
-            );
-            yield* Effect.promise(() => arrival);
-            opening.interruptUnsafe();
-            const closing = yield* Effect.forkChild(d.close, { startImmediately: true });
-            try {
-              expect(retained).toEqual(bytes(v.skR));
-              expect(closing.pollUnsafe()).toBeUndefined();
-              expect(Result.isFailure(yield* result(d.sign(new Uint8Array())))).toBe(true);
-              expect(
-                Result.isFailure(
-                  yield* result(Public.openEpochKeyHpke(d.encryption, d.enc, context, payload()))
-                )
-              ).toBe(true);
-            } finally {
-              release();
-            }
-            const exit = yield* Fiber.await(opening);
-            expect(Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)).toBe(true);
-            yield* Fiber.join(closing);
-            expect(retained).toEqual(new Uint8Array(32));
-            yield* d.close;
-          })
-        )
-      );
-    } finally {
-      release();
-    }
+  it('closes admission synchronously and refuses subsequent open calls', async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const d = yield* device();
+          yield* d.close;
+          expect(
+            Result.isFailure(
+              yield* result(Public.openEpochKeyHpke(d.encryption, d.enc, context, payload()))
+            )
+          ).toBe(true);
+          yield* d.close;
+        })
+      )
+    );
   });
 
   it('does not resume handles after Scope release and rejects invalid private input', async () => {
     const d = await Effect.runPromise(Effect.scoped(device()));
-    expect(Result.isFailure(await Effect.runPromise(result(d.sign(new Uint8Array()))))).toBe(true);
     expect(
       Result.isFailure(
         await Effect.runPromise(

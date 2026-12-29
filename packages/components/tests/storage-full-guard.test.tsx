@@ -29,6 +29,7 @@ vi.mock('../src/lib/electron-ipc-client', () => ({
       reportWriteFailure: async () => await bridge.guard!.reportWriteFailure('renderer'),
       relaunchIfSpaceFreed: async () => await bridge.guard!.relaunchIfSpaceFreed(),
       quit: async () => bridge.guard!.quit(),
+      ignore: async () => bridge.guard!.ignore(),
     },
   }),
   onIpcEvent: (channel: string, listener: (state: ElectronStorageGuardState) => void) => {
@@ -56,7 +57,7 @@ describe('StorageFullGuard', () => {
   });
 
   beforeEach(async () => {
-    bridge.volume = { freeBytes: 3.6 * GIB, totalBytes: 360 * GIB };
+    bridge.volume = { freeBytes: 1.6 * GIB, totalBytes: 360 * GIB };
     bridge.relaunches = 0;
     bridge.quits = 0;
     bridge.initialState = null;
@@ -108,7 +109,7 @@ describe('StorageFullGuard', () => {
   it('blocks with a dialog that Escape cannot dismiss', async () => {
     await act(async () => bridge.guard!.reportWriteFailure('renderer'));
     expect(dialog()?.textContent).toContain('Your disk is full');
-    expect(dialog()?.textContent).toContain('3.60 GB free');
+    expect(dialog()?.textContent).toContain('1.60 GB free');
 
     await act(async () => {
       document.activeElement?.dispatchEvent(
@@ -121,16 +122,25 @@ describe('StorageFullGuard', () => {
   it('refuses to relaunch until space is freed, then relaunches', async () => {
     await act(async () => bridge.guard!.reportWriteFailure('renderer'));
 
-    bridge.volume = { freeBytes: 5 * GIB, totalBytes: 360 * GIB };
+    bridge.volume = { freeBytes: 2.5 * GIB, totalBytes: 360 * GIB };
     await act(async () => button('Check again and restart')!.click());
     expect(bridge.relaunches).toBe(0);
     expect(document.querySelector('[role="status"]')?.textContent).toContain(
-      'Still not enough space: 5.00 GB free'
+      'Still not enough space: 2.50 GB free, at least 3.00 GB needed'
     );
 
     bridge.volume = { freeBytes: 40 * GIB, totalBytes: 360 * GIB };
     await act(async () => button('Check again and restart')!.click());
     expect(bridge.relaunches).toBe(1);
+  });
+
+  it('closes when the user ignores it, without relaunching or quitting', async () => {
+    await act(async () => bridge.guard!.reportWriteFailure('renderer'));
+    expect(dialog()).not.toBeNull();
+    await act(async () => button('Ignore for now')!.click());
+    expect(dialog()).toBeNull();
+    expect(bridge.relaunches).toBe(0);
+    expect(bridge.quits).toBe(0);
   });
 
   it('keeps a newer blocking push when the initial state response arrives late', async () => {

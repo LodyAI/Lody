@@ -5,7 +5,11 @@ import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-fl
 import {
   getAcpCapabilityCacheKey,
   getAcpCapabilityCacheEntryAuthority,
-  resolveSessionAcpTargetId,
+  isManagedRemoteProject,
+  isWorktreeBackedForkSource,
+  machineSupportsSessionForkNewSession,
+  resolveForkableAcpOrigin,
+  type MachineProtocolCapabilityCarrier,
   type MachineViewMeta,
   type MachineId,
   type SessionMeta,
@@ -13,13 +17,14 @@ import {
 
 export function useSessionForkCapabilities(
   machineId: MachineId | null | undefined,
-  capabilities: MachineViewMeta['acpCapabilities']
+  capabilities: MachineViewMeta['acpCapabilities'],
+  machine?: MachineProtocolCapabilityCarrier | null
 ) {
   useMachineFlockAgentConfigsForMachineIds([machineId]);
   const configs = useAtomValue(getAgentConfigsByMachineAtomFamily(machineId ?? undefined));
   const canForkSession = useCallback(
     (target: SessionMeta): boolean => {
-      if (target.isArchived || !target.agentConfigId || !resolveSessionAcpTargetId(target))
+      if (target.isArchived || !target.agentConfigId || !resolveForkableAcpOrigin(target))
         return false;
       const config = configs.find(
         (candidate) =>
@@ -41,9 +46,9 @@ export function useSessionForkCapabilities(
     (target: SessionMeta): boolean => {
       if (
         !target.agentConfigId ||
-        !resolveSessionAcpTargetId(target) ||
+        !resolveForkableAcpOrigin(target) ||
         !target.project ||
-        (target.project.kind !== 'local' && target.project.kind !== 'github')
+        (target.project.kind !== 'local' && !isManagedRemoteProject(target.project))
       ) {
         return false;
       }
@@ -63,5 +68,20 @@ export function useSessionForkCapabilities(
     },
     [capabilities, configs]
   );
-  return { canForkSession, canForkSessionToWorktree };
+  const canForkSessionToNewSession = useCallback(
+    (target: SessionMeta, rootSession?: SessionMeta | null): boolean => {
+      if (!machineSupportsSessionForkNewSession(machine)) return false;
+      if (!canForkSession(target)) return false;
+      if (target.parentSessionId && !rootSession) return false;
+      if (
+        isWorktreeBackedForkSource(target) ||
+        isWorktreeBackedForkSource(rootSession ?? undefined)
+      ) {
+        return false;
+      }
+      return true;
+    },
+    [canForkSession, machine]
+  );
+  return { canForkSession, canForkSessionToWorktree, canForkSessionToNewSession };
 }

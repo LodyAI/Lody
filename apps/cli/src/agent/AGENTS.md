@@ -3,13 +3,12 @@
 `CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only.
 
 ACP client side of the CLI. File map: [README.md](README.md).
-Protocol: context/acp-protocol.md; edit-payload quirks:
-context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AGENTS.md).
+Adapter repos: [apps/cli/AGENTS.md](../../AGENTS.md).
 
 ## `agent-client.ts`
 
 - Consume Core extensions via `agentCapabilities._meta.lody`, session `_meta.lody`, and
-  `_lody/...`. Provider compatibility stays in `lody-acp-extension.ts` and `antigravity-*.ts`; consumers stay neutral.
+  `_lody/...`. Provider compatibility stays in `drivers/extensions/lody-extensions.ts` and `antigravity-*.ts`; consumers stay neutral.
 - Grok Always Approve uses `allow_once`, never lasting grants; pending calls drain through
   the durable permission flow on accepted config changes. Questions remain interactive.
 - Builtin Grok must default `clientCapabilities.terminal` to false.
@@ -18,11 +17,13 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
 - Send the driving turn's model/config on session establishment as `_meta.lody.sessionConfig`;
   provider-specific startup translation belongs in the ACP adapter. `session/set_config_option`
   stays the live-session switch, and a successful selection becomes a later replacement's
-  startup state.
+  startup state. If establishment rejects initial config (never auth/verification), retry once without it to fall back to the agent default.
 - Cache session `_meta.lody.modelReasoningEfforts`; Codex `model[effort]` only.
 - Project config from setup, `set_config_option` responses, and `config_option_update`.
   Present `configOptions` (including `[]`) replaces the snapshot; only omission falls back
-  to the requested value, updating both replacement startup state and `currentValue`.
+  to the requested value, updating replacement startup state, `currentValue`, and `currentModel`.
+  Stamp inbound `session/update` notifications before queueing; config RPC commits advance
+  the watermark to fence delayed updates, and pending updates suppress skips.
 - Convert Core `_meta.lody.goal` epoch seconds to durable milliseconds here, and normalize
   `limited` to the durable `blocked` status.
 - Keep both built-in `lody` MCP transports. INVARIANT: MCP tools must not run inside the
@@ -38,17 +39,25 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
   Check completeness before preparing local authentication so a recheck cannot repeat it.
 - Acknowledged steer ends `applied`, `not-applied`, or `unknown`. Only adapter proof maps
   `not-applied`; transport/process ambiguity stays `unknown`. Await the request answer even
-  after the turn response; Session execution never classifies provider errors.
+  after the turn response; Session execution never classifies provider errors. ACP v2
+  steering fails closed to `configPolicy: 'active'` unless `ai.lody/steering` or
+  `lody.steering` explicitly advertises `'apply'`.
 
 ## Launch and runtimes
+
+- Mutate custom Sorbet Provider definitions through the shared service. Close only the requesting connector, never its descendant tree.
 
 - `acp-runner.ts`: spawn + initialize + `newSession`/`loadSession` go through
   `acp-session-start-gate.ts` (default 2, `LODY_MAX_CONCURRENT_ACP_SESSION_STARTS`). Never bypass
   that gate.
-- Builtins use `setting.ts`'s `resolveACPProcessLaunchAsync()`. [Codex profiles](../../../../specs/codex-account-profiles.md)
-  forbid upstream keys in shared/child env. Process records delay deletion, never
-  restrict same-profile concurrency.
-  Catalog scans skip unreadable profiles with one warning per file; selected-account validation stays strict.
+- Builtins use `setting.ts`'s `resolveACPProcessLaunchAsync()`, and isolated profiles use
+  `managed-profile.ts` ([contract](README.md#managed-account-profiles),
+  [Codex](../../../../specs/codex-account-profiles.md),
+  [agents](../../../../specs/agent-account-profiles.md)). Forbid upstream keys, allow
+  in-place re-auth, keep leaf homes real directories, canonicalize `CLAUDE_CONFIG_DIR`,
+  isolate MiniMax (`MINIMAX_DATA_DIR`, NUL guard), exclude Antigravity/Kimi per ToS,
+  keep liveness-guarded two-file leases (never restrict concurrency), and fail closed on
+  logout or missing bound refs. Catalog scans skip unreadable profiles once; selected validation stays strict.
 - `deepseek-harness-runtime.ts` is not managed: no download/prefetch/override/auth.
   Keep npx argv for recovery. Windows uses npm JS without cmd.exe;
   npm, forwarder, DSH and Job children stay windowless, preserving stdio/env/containment.
@@ -56,7 +65,7 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
   Provider ID isolates homes; preserve user YAML/settings and legacy history:
   [contract](../../../../specs/deepseek-harness-settings.md).
   Credentials stay in env. Models/reasoning use the Agent request waterfall;
-  permissions use Harness presets. `agent_preset` uses `AgentPresets.mount/recompose`
+  permissions use Harness presets. `agent_preset` uses `agentPresets.mount/select`
   only before the first prompt. Per-Agent ACP stdio/HTTP MCP belongs in the adapter.
   Never modify JSONL; mixed roots fail naming both paths.
 - `managed-agent-runtime.ts`: native pins live only in `<name>-runtime-manifest.json`.
@@ -102,9 +111,14 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
   budget for the form.
 - A protocol agent's `initialize` methods are the sign-in entry point; record them on the
   Provider's capability row and let the reader pick one.
+- INVARIANT: every `@sorbetai/control` consumer evaluates `sorbet-oauth-flows.ts` first; see its
+  header comment ([decision](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)).
 - Machine RPC may name only a persisted Provider `configId`; the daemon freezes
   machine/CLI/agent/launch/env/runtime fields before spawning, capability refresh included, and
   later replies can never replace that launch target.
+- Spawned authentication children must call `prepareSuppressedBrowserLaunch` (`BROWSER=none`,
+  never `NO_BROWSER`), keeping Linux D-Bus keyring vars and cleaning up temporary shims on exit
+  ([details](README.md#authentication)).
 
 ## Capabilities and titles
 
@@ -121,6 +135,10 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
   Strip internal instructions; keep user titles.
   Isolated titles: accept absent phases; prefer final answers; discard commentary/pre-prompt
   text; sanitize. [Rules](README.md#session-titles).
+- On-demand `session/generate-title` always runs an isolated scratch ACP session over recent
+  history (even for providers with built-in initial titles), forwards `userExplicitEnv`,
+  strips thinking/internal instructions, redacts tokens, never writes `SessionMeta` or
+  touches `SessionManager`, and never falls back to raw history text on failure.
 - NEVER derive a git ref from prompt text: refs reach the remote and no filter proves a
   prompt secret-free. Worktree sessions keep their allocated ref unless the agent renames it.
 

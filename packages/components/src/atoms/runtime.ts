@@ -1,6 +1,21 @@
 import { previewVisualCommentDocSchema } from '@lody/shared/preview-comment-schema';
 import { sessionDocSchema } from '@lody/shared/session-doc-schemas';
 import type {
+  CodeCollabV3ContextRequest,
+  CodeCollabV3ContextResponse,
+  CodeCollabV3DiffReadRequest,
+  CodeCollabV3DiffReadResponse,
+  CodeCollabV3DiffRequest,
+  CodeCollabV3DiffResponse,
+  CodeCollabV3QueryRequest,
+  CodeCollabV3QueryResponse,
+  CodeCollabV3ReadRequest,
+  CodeCollabV3ReadResponse,
+  CodeCollabV3SaveRequest,
+  CodeCollabV3SaveResponse,
+} from '@lody/shared/code-collab-v3';
+import type { CodeCollabV3Plane } from '@lody/shared';
+import type {
   CodeCollabOpenDiffManifestRequest,
   CodeCollabOpenDiffManifestResponse,
   CodeCollabReadBlobRequest,
@@ -9,6 +24,8 @@ import type {
 } from '@lody/shared';
 import type { FileDownloadRequest, FileDownloadResponse } from '@lody/shared';
 import type {
+  MachineMemoryRepoRequest,
+  MachineMemoryRepoResponse,
   MemoryProviderRequest,
   MemoryProviderResponse,
   ProjectProbeLocalMemberResult,
@@ -42,6 +59,7 @@ import type {
   SessionId,
   SessionMeta,
   SessionHistoryBackendKind,
+  SessionArchiveTargetIndex,
   SessionOperation,
   MachineId,
   AgentConfigId,
@@ -66,11 +84,15 @@ import type {
   PreviewTargetApproval,
   WorkspaceId,
   LocalProjectId,
+  CodeCollabV2CheckPathsOk,
+  CodeCollabV2CheckPathsRequest,
   CodeCollabV2Error,
   CodeCollabV2FileIndexRequest,
   CodeCollabV2FileIndexSnapshot,
   CodeCollabV2InitDirectoryOk,
   CodeCollabV2InitDirectoryRequest,
+  CodeCollabV2ListDirOk,
+  CodeCollabV2ListDirRequest,
   CodeCollabV2LspUnsupported,
   CodeCollabV2OpenAllChangesDiffRequest,
   CodeCollabV2OpenAllChangesDiffResponse,
@@ -78,6 +100,8 @@ import type {
   CodeCollabV2OpenCurrentDiffResponse,
   CodeCollabV2OpenTextOk,
   CodeCollabV2OpenTextRequest,
+  CodeCollabV2SearchFilesOk,
+  CodeCollabV2SearchFilesRequest,
   CodeCollabV2OpenTurnDiffRequest,
   CodeCollabV2OpenTurnDiffResponse,
   CodeCollabV2RefreshTextRequest,
@@ -122,7 +146,8 @@ export type SessionDocStore = {
   readonly roomId: string;
   /** Immutable history ownership selected from the session catalog. */
   readonly historyBackend: SessionHistoryBackendKind;
-  readonly doc: LoroDoc;
+  /** The local replica; absent for a remote document, which only main and the engine hold. */
+  readonly doc?: LoroDoc;
   readonly firstSynced: Promise<void>;
   acquireSync: () => () => void;
   getSyncState: () => RoomSyncState;
@@ -131,6 +156,15 @@ export type SessionDocStore = {
   subscribeHistorySync?: (listener: () => void) => () => void;
   getState: () => SessionDocState;
   setState: (updater: SessionDocUpdater) => void;
+  /**
+   * Commits a control-plane change and resolves with the document's frontiers
+   * after it. Present on remote documents, whose `setState` only schedules the
+   * commit; use `commitSessionState`, which also covers a local replica.
+   */
+  commitState?: (
+    updater: SessionDocUpdater,
+    options?: { optimistic?: boolean }
+  ) => Promise<{ frontiers: unknown }>;
   subscribe: (listener: (state: SessionDocState) => void) => () => void;
   /** Windowed read access to the session's turns; see `lib/conversation-view`. */
   readonly history: ConversationView;
@@ -203,6 +237,7 @@ export type ScheduleDocStore = {
 };
 
 export type WorkspaceRuntime = {
+  requestPlugin: import('../plugins/workspace-catalog').RequestPlugin;
   requestSessionAutomationControl?: (
     machineId: MachineId,
     sessionId: SessionId,
@@ -211,6 +246,8 @@ export type WorkspaceRuntime = {
   ) => Promise<import('@lody/shared/automations').RemoteAutomationResult>;
   /** Local document access is independent of permission to transmit content. */
   waitForContentAdmission?: (signal?: AbortSignal) => Promise<void>;
+  /** Encrypted workspaces only: rejects when outbound operations are halted (e.g. upgrade-required). */
+  admitSend?: () => Promise<void>;
   /**
    * The workspace slug used for caching the (slug, id) mapping.
    */
@@ -243,9 +280,16 @@ export type WorkspaceRuntime = {
     subscribe(listener: () => void): () => void;
   };
   readonly attachmentToken?: () => Promise<string>;
+  readonly streamsCodeCollabAccess?: {
+    getEpoch(machineId: MachineId): number;
+    isPending?(): boolean;
+    subscribe(listener: () => void): () => void;
+  };
   readonly streamsContent?: import('@lody/shared/workspace-streams-content').WorkspaceStreamsContent;
   readonly localDataScope?: import('../lib/e2ee-local-data').E2eeLocalDataScope;
   readonly shortcutRole?: { get(): 'read' | 'write'; subscribe(listener: () => void): () => void };
+  /** The runtime's rooms are owned by the native engine through main (desktop, behind its switch). */
+  readonly nativeEngine?: boolean;
   readonly cloudStreamsEnabled?: boolean;
   readonly streamsWebSocketEnabled?: boolean;
   readonly streamsWebSocketAuth?: NonNullable<
@@ -271,12 +315,25 @@ export type WorkspaceRuntime = {
    * (its route needs the network and the browser is offline).
    */
   isMachineRpcUnreachable?: (machineId: MachineId) => boolean;
+  isLocalControlMachine?: (machineId: MachineId) => boolean;
   readonly repo: LoroRepo;
+  /**
+   * This machine's native engine owns the Machine Flock documents of this local-only
+   * workspace: a write persisted to the engine is the confirmed state, with no room to sync.
+   */
+  readonly engineOwnsMachineFlocks?: boolean;
   /** Read targets from the ready metadata source, independently of UI projection. */
   readSessionOperationTargets: (
     sessionId: SessionId,
     operation: SessionOperation
   ) => Promise<[SessionMeta, ...SessionMeta[]]>;
+  /**
+   * Opens a live containment-target index over the ready metadata source for
+   * chunked bulk archiving (`O(N)` scan once + `O(B)` fresh reads per chunk).
+   */
+  openSessionArchiveTargetIndex?: (options?: {
+    yieldSlice?: () => Promise<void>;
+  }) => Promise<SessionArchiveTargetIndex>;
   /** Workspace-owned, scoped LRU for owner-session file-index Flock resources. */
   readonly codeCollabFileIndexCache: CodeCollabFileIndexCache;
   /**
@@ -293,6 +350,13 @@ export type WorkspaceRuntime = {
     sessionId: SessionId,
     machineId?: MachineId | null
   ) => Promise<'local' | 'cloud'>;
+  /**
+   * Room-scoped sync retry for an already-open session store: resolves target
+   * ownership first, then rejoins only this session's readiness binding (or
+   * pre-empts join backoff) without cold-opening an unleased store or touching
+   * other rooms.
+   */
+  retrySessionSync?: (sessionId: SessionId, machineId?: MachineId | null) => Promise<void>;
   setLocalMachineId: (machineId: MachineId | null) => void;
   setEagerSyncVisibleSessionIds: (
     sourceId: string,
@@ -468,6 +532,11 @@ export type WorkspaceRuntime = {
     args: import('@lody/shared').SessionForkSpec,
     options?: { timeoutMs?: number }
   ) => Promise<import('@lody/shared').SessionForkResponse | null>;
+  requestSessionGenerateTitle: (
+    machineId: MachineId,
+    args: import('@lody/shared').SessionGenerateTitleSpec,
+    options?: { timeoutMs?: number }
+  ) => Promise<import('@lody/shared').SessionGenerateTitleResponse | null>;
   requestSessionEditAndResend: (
     machineId: MachineId,
     args: import('@lody/shared').SessionEditAndResendSpec,
@@ -488,6 +557,10 @@ export type WorkspaceRuntime = {
   signScheduleDeclaration?: (
     document: Pick<import('@lody/shared').ScheduleDocument, 'definition' | 'prompt' | 'message'>,
     manualRunKey?: string
+  ) => Promise<string>;
+  /** Encrypted only: this device's signed permission response, written beside the outcome. */
+  signPermissionResponse?: (
+    input: import('@lody/platform').SignPermissionResponseInput
   ) => Promise<string>;
   /** Native original preparation plus an encrypted acceleration attempt; durable activation remains independent. */
   prepareEncryptedDispatch?: (
@@ -549,6 +622,72 @@ export type WorkspaceRuntime = {
     request: CodeCollabV2FileIndexRequest,
     options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
   ) => Promise<CodeCollabV2FileIndexSnapshot | CodeCollabV2Error | null>;
+  requestLocalCodeCollabV3Context: (
+    machineId: MachineId,
+    params: CodeCollabV3ContextRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3ContextResponse | null>;
+  requestLocalCodeCollabV3Query: (
+    machineId: MachineId,
+    params: CodeCollabV3QueryRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3QueryResponse | null>;
+  requestLocalCodeCollabV3Read?: (
+    machineId: MachineId,
+    params: CodeCollabV3ReadRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3ReadResponse | null>;
+  requestLocalCodeCollabV3Diff: (
+    machineId: MachineId,
+    params: CodeCollabV3DiffRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3DiffResponse | null>;
+  requestLocalCodeCollabV3DiffRead?: (
+    machineId: MachineId,
+    params: CodeCollabV3DiffReadRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3DiffReadResponse | null>;
+  requestLocalCodeCollabV3Save?: (
+    machineId: MachineId,
+    params: CodeCollabV3SaveRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3SaveResponse | null>;
+  requestCodeCollabV3Context?: (
+    plane: CodeCollabV3Plane,
+    machineId: MachineId,
+    params: CodeCollabV3ContextRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3ContextResponse | null>;
+  requestCodeCollabV3Query?: (
+    plane: CodeCollabV3Plane,
+    machineId: MachineId,
+    params: CodeCollabV3QueryRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3QueryResponse | null>;
+  requestCodeCollabV3Read?: (
+    plane: CodeCollabV3Plane,
+    machineId: MachineId,
+    params: CodeCollabV3ReadRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3ReadResponse | null>;
+  requestCodeCollabV3Diff?: (
+    plane: CodeCollabV3Plane,
+    machineId: MachineId,
+    params: CodeCollabV3DiffRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3DiffResponse | null>;
+  requestCodeCollabV3DiffRead?: (
+    plane: CodeCollabV3Plane,
+    machineId: MachineId,
+    params: CodeCollabV3DiffReadRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3DiffReadResponse | null>;
+  requestCodeCollabV3Save?: (
+    plane: CodeCollabV3Plane,
+    machineId: MachineId,
+    params: CodeCollabV3SaveRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3SaveResponse | null>;
   requestCodeCollabOpenText: (
     machineId: MachineId,
     request: CodeCollabV2OpenTextRequest,
@@ -597,6 +736,21 @@ export type WorkspaceRuntime = {
     request: CodeCollabV2InitDirectoryRequest,
     options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
   ) => Promise<CodeCollabV2InitDirectoryOk | CodeCollabV2Error | null>;
+  requestCodeCollabSearchFiles?: (
+    machineId: MachineId,
+    request: CodeCollabV2SearchFilesRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV2SearchFilesOk | CodeCollabV2Error | null>;
+  requestCodeCollabListDir?: (
+    machineId: MachineId,
+    request: CodeCollabV2ListDirRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV2ListDirOk | CodeCollabV2Error | null>;
+  requestCodeCollabCheckPaths?: (
+    machineId: MachineId,
+    request: CodeCollabV2CheckPathsRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV2CheckPathsOk | CodeCollabV2Error | null>;
   requestCodeCollabLspDefinition: (
     machineId: MachineId,
     request: {
@@ -717,6 +871,34 @@ export type WorkspaceRuntime = {
           Extract<import('@lody/shared').LocalMachineRpcRequest, { method: 'sorbet/models-list' }>,
           'method' | 'params'
         >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/provider-endpoints-list' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/provider-endpoints-set' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/provider-endpoints-reset' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/local-providers-probe' }
+          >,
+          'method' | 'params'
+        >
   ) => Promise<import('@lody/shared/local-machine-rpc').SorbetProvidersResult>;
   /** Machine-wide Sorbet Host settings; machine-scoped, no configId. */
   requestLocalSorbetHostSettings: (
@@ -737,6 +919,36 @@ export type WorkspaceRuntime = {
           'method' | 'params'
         >
   ) => Promise<import('@lody/shared/local-machine-rpc').SorbetHostSettingsResult>;
+  /** Machine-wide Sorbet/Pi plugin discovery and `plugins.json` configuration. */
+  requestLocalSorbetPlugins?: (
+    machineId: MachineId,
+    request:
+      | Pick<
+          Extract<import('@lody/shared').LocalMachineRpcRequest, { method: 'sorbet/plugins-scan' }>,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/plugins-config-get' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/plugins-config-update' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/plugins-entry-configure' }
+          >,
+          'method' | 'params'
+        >
+  ) => Promise<import('@lody/shared/local-machine-rpc').SorbetPluginsResult>;
   requestLocalMcpAuthentication: (
     machineId: MachineId,
     params: Extract<
@@ -759,10 +971,55 @@ export type WorkspaceRuntime = {
     machineId: MachineId,
     request: MemoryProviderRequest
   ) => Promise<MemoryProviderResponse>;
+  requestMemoryRepo: (
+    machineId: MachineId,
+    request: MachineMemoryRepoRequest
+  ) => Promise<MachineMemoryRepoResponse>;
+  requestMachineAgentConfig: (
+    machineId: MachineId,
+    operation: import('@lody/shared').AgentConfigControlOperation
+  ) => Promise<import('@lody/shared').AgentConfigControlResult>;
+  requestMachineGitHostControl: (
+    machineId: MachineId,
+    operation: import('@lody/shared').MachineGitHostControlOperation
+  ) => Promise<import('@lody/shared').MachineGitHostControlResult>;
   requestMachinePiExtensions: (
     machineId: MachineId,
     options?: { configId?: AgentConfigId }
   ) => Promise<MachinePiExtensionsResponse>;
+  requestMachineListForkConflicts?: (
+    targetMachineId: string,
+    options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
+  ) => Promise<import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse>;
+  requestMachineResolveForkClaim?: (input: {
+    readonly targetMachineId: string;
+    readonly targetMachineDeviceIdHex: string;
+    readonly conflictSignerDeviceIdHex: string;
+    readonly conflictPosition: number;
+    readonly localHeadHex: string;
+    readonly claimedHeadHex: string;
+    readonly requestIdHex?: string;
+    readonly timeoutMs?: number;
+    readonly signal?: AbortSignal;
+  }) => Promise<import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse>;
+  resolveMachinePendingForkConflicts?: (
+    targetMachineId: string,
+    options?: {
+      readonly targetMachineDeviceIdHex?: string;
+      readonly conflicts?: ReadonlyArray<{
+        readonly conflictSignerDeviceId: string;
+        readonly conflictPosition: number;
+        readonly localHead: string;
+        readonly claimedHead: string;
+      }>;
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
+    }
+  ) => Promise<{
+    readonly resolved: number;
+    readonly pendingOwnerConflicts: number;
+    readonly resumed: boolean;
+  }>;
   /**
    * The one `ios-simulator/control` Machine RPC. Local machines are reached
    * directly; remote ones with a preview-control proof for the exact command.
@@ -799,6 +1056,9 @@ export type WorkspaceRuntimeInitFailure = {
   modeAdmission?: { knownEncrypted: boolean; workspaceId?: string };
   /** Present for encrypted access loss, so the gate can route to re-pairing. */
   workspaceId?: string;
+  /** This device cannot open the encrypted workspace by itself and the login is still
+   * unconfirmed. Initialization retries once the same account is signed in. */
+  awaitingLogin?: true;
 };
 
 export const workspaceRuntimeInitFailureAtom = atom<WorkspaceRuntimeInitFailure | null>(null);

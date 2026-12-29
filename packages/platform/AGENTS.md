@@ -7,9 +7,8 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 
 ## Composition and capabilities
 
-- Settings must represent real platform support: local hides cloud usage and
-  the legacy PR-driven auto-archive setting, and omits machine selection when `remoteMachines` is
-  absent. Gate entries and their background work through capabilities rather
+- Settings must represent real platform support: local hides cloud usage
+  and omits machine selection when `remoteMachines` is absent. Gate entries and their background work through capabilities rather
   than build-kind or environment checks. Explicitly granted local Automations may
   request ordinary Session archive through the local Host authority; this requires
   no product-cloud port. [Contract](../../apps/cli/src/automations/README.md).
@@ -18,6 +17,11 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
   roots may inject `cloud` without forking those shared packages.
 - The default desktop entry is local-only and must not make authenticated product-cloud requests;
   public managed-runtime artifact downloads are the explicit exception.
+- A cloud desktop on the Rust engine also carries local workspaces. The open page's
+  workspace picks the provider tree, so ask `useIsLocalComposition()` whether a page is
+  local, not the build-time platform or `usePlatform().kind` (product tours nest a fake
+  one). Signed out, such a build sends no authenticated product-cloud request and no
+  telemetry. [Spec](../../specs/local-workspaces.zh.md).
 - An absent platform selector resolves to `local`; cloud builds require an explicit platform selector and deployment values; local builds must
   not accept or discover staging/production deployment presets.
 - Local CLI, renderer, and Electron-main telemetry is hard-disabled even when
@@ -31,10 +35,10 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 
 ## Telemetry privacy
 
-- Cloud surfaces (desktop, web, mobile, and CLI) share minimal product usage counts and redacted errors by default and follow one unified account-level usage sharing switch in Settings → About. Honor opt-out before collection and delivery, including queued events, early boot reports, local PostHog storage, CLI daemons, and account-side analytics. Local composition always disables telemetry.
+- Cloud surfaces (desktop, web, mobile, and CLI) share product usage events and redacted errors by default and follow one unified account-level usage sharing switch in Settings → About. Honor opt-out before collection and delivery, including queued events, early boot reports, local PostHog storage, CLI daemons, and account-side analytics. Local composition always disables telemetry.
 
 - Disable session replay, DOM autocapture, network recording, pageview/pageleave browsing capture, analytics cookies, and workspace or person profile property updates in every workspace.
-- Project analytics at the upload boundary, including queued requests. Allow only the registered funnel and reliability event set (acquisition/activation milestones, message submissions, paywall/checkout steps, launches/active heartbeats, push opt-in, agent provider usage, boot/sync-stuck failures, `$identify`, and `$exception`), opaque identifiers, coarse platform/OS/SDK metadata, fixed `cli_type` and normalized builtin `agent_type` (`other` for custom/registry), closed per-event non-PII funnel enums/booleans, and fixed exception categories. Drop application context, workspace/session IDs, page titles and URLs, free text, stacks and nested properties. User-submitted support reports have a separate delivery path.
+- Project analytics at the upload boundary, including queued requests. Application events upload with the properties their callers capture; there is no event-name or per-event property allowlist ([decision](../../.agents/notes/implemented/simplification/2026-12-05-remove-telemetry-allowlist.md)). Every surface removes the keys in the shared `POSTHOG_PROPERTY_DENYLIST` (`@lody/shared/analytics`): credentials, URLs, paths, names, branch and repository names, and error text. Callers must not pass those values under other keys or put conversation content in analytics. SDK-reserved `$` events other than `$identify` and `$exception` are dropped, `$` fields are limited to ingestion and coarse platform/OS/SDK metadata, and exceptions keep fixed categories. User-submitted support reports have a separate delivery path.
 
 ## Streams token capability
 
@@ -44,6 +48,14 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
   `createTokenProviderLegacy` / `LoroStreamsTokenProviderLegacy` names and await
   close. A failed token release retains its owner/Cause and blocks handoff until
   explicit recovery. Contract: [token ownership](../shared/src/loro-streams-token/AGENTS.md).
+
+## Cloud Memory data plane
+
+- Local OSS (`createLocalCloudPort`, `createLocalPlatformProvider`) and E2EE
+  compositions keep `memoryStorage` / `cloudMemory` strictly `null` and never
+  probe cloud reachability on local startup. Cloud transport, proxy relay,
+  CAS-ordered history, and domain enforcement rules live in
+  [memory contracts](src/memory/AGENTS.md).
 
 ## Managed runtime channel
 
@@ -56,13 +68,17 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 - `./host-keys` is host-only and remains unconnected until the crypto and host
   adapters are reviewed. CLI assembly receives machine identity only; never grant
   it personal management operations. No generic private export or arbitrary signing.
-- Credential-confirmed member removal, and credential-confirmed revocation of this device, are the explicit retention exceptions: match the originating identity, drain only that workspace and erase that identity's local content/keys. Device revocation keeps membership and allows re-pairing. Ordinary failures never authorize deletion.
+- Credential-confirmed member removal, and credential-confirmed revocation of this device, are the explicit retention exceptions: match the originating identity, drain only that workspace and erase that identity's local content/keys. Device revocation keeps membership and allows re-pairing; on a CLI machine it erases Roost history and plugin custody, wipes the native engine store when no other local identity is current, and archives the revoked identity when the machine is paired again. Ordinary failures never authorize deletion.
 - Failure, scope close, logout and ordinary cache cleanup must not delete identity
   keys. Preserve uncertain failure reasons and writes. Personal devices never use file protection; machine-only custody may select file protection at first creation under the owner-approved M1 policy, never on reopen.
 - Native fixtures use random UUIDs and isolated test keychains only. Verify exact
   cleanup; never change user keychains or global settings. See [validation](README.md).
 
 ## E2EE workspace control
+
+- `prepareMemberJoin` binds `requestId` and `state` to the signed-in `accountId` and
+  `workspaceId`. Keep full request validation at the cloud boundary and full requests
+  in `memberJoinRequests` for approvers.
 
 - `e2eeWorkspaces` is an optional cloud control port; `prepareCreation` exists only
   with persistent host custody. It is separate from the unconnected `./host-keys`
@@ -83,10 +99,10 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 - Optional `memberProfiles` is a display directory scoped to the live account and
   workspace. Resolve its crypto user IDs through verified ledger members; it cannot
   grant permissions, pin keys, identify the creator, or block ledger availability.
-- Device display profiles are optional, untrusted labels keyed by the original
-  device signing public key. Attach owner names only through that device's verified
-  ledger member. Report only the current host's metadata; missing fields never borrow
-  another device's values. Labels cannot alter admission, keys or revocation targets.
+- Never show server-stored device display profiles as device names; names come from
+  [device notes](../../specs/e2ee/device-notes.md). Attach owner names only through a
+  device's verified ledger member. Report only the current host's metadata. Labels
+  cannot alter admission, keys or revocation targets.
 - Optional `subscribeLedgerHead` belongs to an open control reader. Its values are
   refresh hints, never verified checkpoints or permission grants; callers fetch
   and verify original suffixes and unsubscribe when their scope closes. Absence or

@@ -8,12 +8,15 @@ import {
   type E2eeAppendRecordReply,
   type E2eeWorkspaceHistoryRequest,
 } from '@lody/cloud-api';
+import type { Bytes } from '@lody/e2ee-core/protocol';
+import type { LedgerJoinSource } from '@lody/e2ee-core/services';
 import type { AccountPairingRelay, AccountPairingStore } from '@lody/e2ee-client/account-pairing';
 import { makeIndexedDbAccountPairingStore } from '@lody/e2ee-client/account-pairing/browser';
 import {
   gatewayRequest,
   historyPage,
   mailboxStatus,
+  makePersonalCloudNetwork,
   refusalCode,
   type PersonalCloudConnection,
 } from './network';
@@ -53,12 +56,11 @@ const record = z.object({
 const invitation = z.object({
   workspaceId: z.string().min(1),
   genesisHash: hash,
-  invitationHex: bytes,
   admissionRecordHex: bytes.max(16384).optional().catch(undefined),
   mailboxPreview: z
     .object({
       epoch: z.number().int().nonnegative(),
-      items: z.array(z.object({ sender: hash, frameHex: bytes.max(1024) })).max(100),
+      items: z.array(z.object({ sender: hash, frameHex: bytes.max(4096) })).max(100),
       next: z.null(),
       slot: mailboxStatus,
     })
@@ -85,9 +87,14 @@ const REFUSALS: Readonly<Record<string, string>> = {
   e2ee_account_pairing_disabled: 'pairing-unavailable',
   e2ee_account_pairing_rate_limited: 'pairing-rate-limited',
 };
-const refusal = (cause: unknown) => {
+/** An approver-shown code is unique across accounts: once used or ended, only a new one works. */
+const SHOWN_CODE_REFUSALS: Readonly<Record<string, string>> = {
+  ...REFUSALS,
+  e2ee_account_pairing_conflict: 'pairing-used',
+};
+const refusal = (refusals: Readonly<Record<string, string>>) => (cause: unknown) => {
   const server = refusalCode(cause);
-  const code = server ? REFUSALS[server] : undefined;
+  const code = server ? refusals[server] : undefined;
   return code ? Object.assign(new Error(`e2ee_${code}`), { code }) : fail();
 };
 
@@ -100,7 +107,7 @@ export function makePersonalCloudAccountPairingRelay(
     readonly retryBackoffMs?: readonly number[];
   }
 ): AccountPairingRelay {
-  const request = <A>(work: () => Promise<unknown>, schema: z.ZodType<A>) =>
+  const request = <A>(work: () => Promise<unknown>, schema: z.ZodType<A>, refusals = REFUSALS) =>
     Effect.gen(function* () {
       const account = yield* input.currentAccount();
       if (!account) return yield* Effect.fail(fail());
@@ -109,7 +116,7 @@ export function makePersonalCloudAccountPairingRelay(
       });
       // An unanswered socket fails as the same retryable relay failure, never a hang.
       const value = yield* gatewayRequest(work, guard, input.retryBackoffMs).pipe(
-        Effect.mapError(refusal),
+        Effect.mapError(refusal(refusals)),
         Effect.timeoutOrElse({
           duration: input.requestTimeoutMs ?? 30_000,
           orElse: () => Effect.fail(fail()),
@@ -123,7 +130,11 @@ export function makePersonalCloudAccountPairingRelay(
     });
   return {
     submit: (value) =>
-      request(() => input.client.mutation(api.e2eeAccountPairing.submit, { ...value }), summary),
+      request(
+        () => input.client.mutation(api.e2eeAccountPairing.submit, { ...value }),
+        summary,
+        value.direction === 'approver-shows' ? SHOWN_CODE_REFUSALS : REFUSALS
+      ),
     read: (lookupId) =>
       request(
         () => input.client.query(api.e2eeAccountPairing.read, { lookupId }),
@@ -160,6 +171,11 @@ export function makePersonalCloudAccountPairingPorts(
     readonly retryBackoffMs?: readonly number[];
     /** Runs each bounded call; owning tests pass a TestClock runtime. */
     readonly runExit?: <A, E>(effect: Effect.Effect<A, E>) => Promise<Exit.Exit<A, E>>;
+    readonly snapshotRoutes?: {
+      readonly origin: string;
+      readonly sessionToken: () => Effect.Effect<string | null, unknown>;
+      readonly fetch?: typeof fetch;
+    };
   }
 ) {
   const runExit = input.runExit ?? Effect.runPromiseExit;
@@ -237,6 +253,10 @@ export function makePersonalCloudAccountPairingPorts(
           workspaceId: workspace.id,
           name: workspace.name,
           genesisHash: workspace.genesisHash,
+          ...(typeof workspace.membershipId === 'string' &&
+          /^[0-9a-f]{32}$/.test(workspace.membershipId)
+            ? { membershipId: workspace.membershipId }
+            : {}),
         })),
       history: (request: E2eeWorkspaceHistoryRequest) => {
         const original = structuredClone(request);
@@ -244,6 +264,41 @@ export function makePersonalCloudAccountPairingPorts(
           historyPage.parse(await input.client.action(api.e2eeWorkspaces.history, original))
         );
       },
+      joinSource: (() => {
+        const MAX_SOURCES = 64;
+        const sources = new Map<string, LedgerJoinSource['Service']>();
+        return (
+          accountId: string,
+          workspaceId: string,
+          genesis: Bytes.GenesisHash,
+          credential?: string
+        ): LedgerJoinSource['Service'] => {
+          const cred = credential ?? '';
+          const key = `${accountId}:${workspaceId}:${Array.from(genesis.toBytes(), (b) => b.toString(16).padStart(2, '0')).join('')}:${cred}`;
+          let source = sources.get(key);
+          if (source) {
+            sources.delete(key);
+            sources.set(key, source);
+            return source;
+          }
+          source = makePersonalCloudNetwork({
+            client: input.client,
+            currentAccount: input.currentAccount,
+            scope: { accountId, workspaceId, genesis },
+            ...(input.requestTimeoutMs !== undefined
+              ? { requestTimeoutMs: input.requestTimeoutMs }
+              : {}),
+            ...(input.retryBackoffMs ? { retryBackoffMs: input.retryBackoffMs } : {}),
+            ...(input.snapshotRoutes ? { snapshotRoutes: input.snapshotRoutes } : {}),
+          }).ledger(cred).join;
+          if (sources.size >= MAX_SOURCES) {
+            const oldest = sources.keys().next().value;
+            if (oldest !== undefined) sources.delete(oldest);
+          }
+          sources.set(key, source);
+          return source;
+        };
+      })(),
     },
   };
 }

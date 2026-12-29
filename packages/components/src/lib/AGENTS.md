@@ -2,12 +2,13 @@
 
 Rules bind callers too. [Background](../../../../.agents/docs/components-package.md).
 
-- Direct ordinary attachment uploads require trusted mode admission for the current account and workspace before sending source bytes; a provisional runtime is not that proof. Protected attachment failures never enable ordinary HTTP or plaintext local fallback.
-- Send/RPC await local commits, never Repo flush. Save `humanInputReceipts` before activation; RPC is redundant.
-- Encrypted sends refuse a host-verified machine withdrawal before any write. [Gate](../../../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md#sender-withdrawal-gate).
+- Direct ordinary attachment uploads require trusted mode admission for the current account and workspace before sending source bytes; a provisional runtime is not that proof. Protected attachment failures never enable ordinary HTTP or plaintext local fallback. `uploadSessionImage` accepts only branded `CanonicalSessionImageFile` values produced by single-read magic-byte sniffing and starts `authorizePlaintextAttachmentUpload` synchronously.
+- Send/cancel/RPC await local commits, never Repo flush; interrupt follows turn write. Save `humanInputReceipts` before activation; RPC is redundant.
+- Encrypted sends refuse a host-verified machine withdrawal before any write. [Gate](../../../../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md#sender-withdrawal-gate).
 - Retry immutable Roost input; absent receipts stay unknown. Direct browser Roost writes follow [conversation-view rules](conversation-view/AGENTS.md).
-- Roost machine fallback, including after replica quota exhaustion, requires fresh owner authorization. Streams refusal ends that read route.
+- Remote Roost uses Streams exclusively. Refusal ends access and preserves encrypted replicas and pending writes.
 
+- A sign-out or account switch in any tab withholds this tab's session from every consumer, never the stored login. Store the account snapshot before its token. [Flow](../../../../.agents/docs/e2ee-workspace-bootstrap.md).
 - Markdown caches hold bounded raw ASTs per grammar; clone per use; skip streams.
 
 Organization queries require matching authenticated sessions.
@@ -63,16 +64,18 @@ shells supply `window.__LODY_CLIPBOARD__` (Android WebView denies the web API).
 
 ## File Preview and Code Collab
 
-- Remote file surfaces read the owning session's file-index Flock. Local Electron
-  initial trees and All Changes first use local `code-collab/get-file-index`
-  Machine RPC without awaiting Flock, then subscribe to local Flock events.
-  Delayed/failed subscriptions never block IPC or fall back to cloud. Stale join
-  events converge with CLI asynchronous snapshot reconciliation. Machine RPC
-  also provides exact content, save, LSP and diffs.
-- `openFile` uses File Preview v3 plain reads: no workspace watch, All Changes recompute,
-  or Flock publish. Electron verifies disk machine identity and reads via local IPC,
-  independent of daemon/index readiness. Unknown targets never fall back to Streams;
-  confirmed remote targets retain restricted, bounded `file/preview`.
+- [Ordinary Streams v3](../../../loro-streams-rpc/README.md#code-collab-v3-reads-and-saves) requires authenticated machine ownership. Only confirmed initial absence permits fallback.
+
+- Electron negotiates local Browse and DiffList independently. Each v3 surface
+  skips FI and watches. Only explicit incompatibility permits legacy fallback.
+  Failed handshakes block indexing and cloud fallback.
+- Prefer on-demand queries and Diff manifests together over FI and `init-directory`.
+  Legacy readers subscribe to owner FI. Local `get-file-index` seeds before
+  subscription without waiting for joins.
+- `openFile` uses File Preview v3 without watching, recomputing All Changes or publishing Flocks.
+  Only active viewers pass `previewSignal` for paid ranges. Electron verifies disk machine
+  identity and reads via IPC independently of daemon/index readiness. Unknown targets
+  never fall back to Streams.
 - Encrypted remote file roles come from the verified ledger status, never the organization
   listing. Refuse methods outside the closed read list for non-writers, and every remote file
   method without host feature RPC, before signing, with non-retryable copy; the receiving
@@ -109,9 +112,9 @@ shells supply `window.__LODY_CLIPBOARD__` (Android WebView denies the web API).
   other worktrees. Conversation links use `resolveDirectMarkdownFileOpenTarget`
   to retain explicit absolute or index-confirmed paths without discovery. Copy
   preserves the authored path independently of resolution. Anchors remain fields.
-- Cache resolved opens under BOTH `response.path` (the save identity) and the requested
-  path (viewer/change-check identity). After save, refresh EVERY `cacheKeys` alias.
-  Preview reads are case-tolerant; `save-text` writes are case-exact.
+- Cache text under requested and resolved paths. Refresh every alias after save and
+  evict all aliases on binary or paged opens. Preview tolerates case differences.
+  `save-text` requires exact case.
 - Before reason mapping in `session-file-error-state.tsx`, classify restricted or outside-workspace
   messages as policy rejections, not "Access denied"; CLI keeps "File path is restricted".
   Classify "owner session mismatch" as a startup race and advise "try again".
@@ -123,9 +126,14 @@ shells supply `window.__LODY_CLIPBOARD__` (Android WebView denies the web API).
 
 - `file-drop.ts` splits one OS drop into `files` and `directories` by
   `webkitGetAsEntry().isDirectory`; a folder is never an upload candidate.
-  `dropped-local-path.ts` is the ONE path bridge (Electron
-  `webUtils.getPathForFile`, absolute, forward-slash); web/mobile have no path,
-  so a directory drop inserts nothing. A drop commits all paths together via
+  `dropped-local-path.ts` is the ONE path bridge (preload
+  `__LODY_WEB_UTILS__.getPathForFile`, absolute, forward-slash); web/mobile have
+  no path, so a directory drop inserts nothing. Same-machine sends use that path,
+  not the renderer's `File` snapshot, except compressed photos in
+  `session-attachment-preparation.ts`, which omit `localSourcePath` so Electron
+  prepares compressed bytes instead of disk originals; browser Canvas in
+  `session-image-compression.ts` never supplies `encodeLossless`
+  ([compression notes](../../../../.agents/docs/components-package.md#session-image-upload-compression)). A drop commits all paths together via
   `mentionActionsRef.insertPathMentions`, with one `dir` range per path. Preserve
   POSIX and Windows drive roots (`/`, `C:/`) during normalization and insertion.
 
@@ -141,5 +149,12 @@ shells supply `window.__LODY_CLIPBOARD__` (Android WebView denies the web API).
   `formatAgentRateLimitWindowLabel`, even when duration/utilization/reset match.
 - Before creating top-level or child sessions, call `filterAcpSessionConfigOptionValues()`
   so cached values outside the current selector schema are neither dispatched nor persisted.
+- Stage-1 `buildAcpSelectorOptions` stays catalog-only under authoritative capabilities; Stage-2 `resolveAcpSessionConfigSelection` owns unlisted Role-model preservation and enriched selector options.
+
+## Machine access and Cloud Machine permissions
+
+- `lib/machine-access.ts` owns Cloud Machine privilege resolution across four tiers: signed-in members in a verified plaintext workspace manage folders, default MCP, worktree scripts, workflows, connected resources, wake, schedules, and plaintext plugins on shared `svc_ws_<workspaceId>` Cloud Machines; admins/owners manage Cloud Machine compute (`sleep`, `updateSpec`, `remove`); personal daemon controls and share toggles remain owner-only; E2EE and `unverified` boot contexts fail closed.
+- Client guards are not security boundaries: Workspace Machine RPC does not authenticate caller user IDs, so Convex and the CLI daemon must enforce exact `svc_ws_<workspaceId>` matching (never `startsWith`) in sync with this module.
+- `visible-local-project-index.ts` passes `requireRegistered: true` (`updatedAt > 0 && sharedWithTeam === true`) for non-owner Cloud Machine visibility, separate from `updatedAt === 0` owner fallbacks.
 
 Attachment lifetime: [workspace ownership](../providers/AGENTS.md#attachment-transfer-ownership).

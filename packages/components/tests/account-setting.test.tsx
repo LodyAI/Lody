@@ -35,7 +35,6 @@ const mocks = vi.hoisted(() => {
     },
     contentMode: 'e2ee' as 'e2ee' | 'plaintext',
     router: {
-      options: { context: {} as { recoveryPage?: () => null } },
       navigate: vi.fn(noop),
     },
     recoverySection: undefined as (() => null) | undefined,
@@ -93,7 +92,12 @@ vi.mock('../src/components/settings/account-setting-pure', async (importOriginal
   },
 }));
 
-import { settingsDialogOpenAtom } from '../src/atoms';
+import {
+  currentWorkspaceSlugAtom,
+  settingsActiveTabAtom,
+  settingsDialogOpenAtom,
+  settingsEncryptionSectionAtom,
+} from '../src/atoms';
 import { AccountSettingsComponent } from '../src/components/settings/account-setting';
 import { deriveWorkspaceDeleteBillingGuard } from '../src/components/settings/account-setting-pure';
 
@@ -139,6 +143,14 @@ describe('workspace deletion billing guard', () => {
       kind: 'cancel-scheduled',
       formattedPeriodEnd: expect.any(String),
     });
+    expect(
+      deriveWorkspaceDeleteBillingGuard({ ...overview, cancelAtPeriodEnd: true }, NOW, 'zh_CN')
+    ).toEqual({
+      kind: 'cancel-scheduled',
+      formattedPeriodEnd: new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium' }).format(
+        new Date(overview.currentPeriodEnd)
+      ),
+    });
   });
 });
 
@@ -149,7 +161,6 @@ describe('account settings', () => {
     root = undefined;
     mocks.guards.length = 0;
     mocks.recoveryCallbacks.length = 0;
-    mocks.router.options.context = {};
     mocks.router.navigate.mockClear();
     mocks.recoverySection = undefined;
     mocks.contentMode = 'e2ee';
@@ -238,7 +249,6 @@ describe('account settings', () => {
   it('hides E2EE recovery entry in non-E2EE workspaces and never renders a floating button', async () => {
     mocks.contentMode = 'plaintext';
     mocks.recoverySection = () => null;
-    mocks.router.options.context = { recoveryPage: () => null };
     const container = document.createElement('div');
     root = createRoot(container);
     await act(async () =>
@@ -254,12 +264,11 @@ describe('account settings', () => {
     expect(mocks.recoveryCallbacks.at(-1)).toBeUndefined();
   });
 
-  it('passes onOpenRecovery into AccountSettingsPure in E2EE workspaces without a floating button', async () => {
+  it('opens the recovery part of the encryption settings from the account page', async () => {
     mocks.contentMode = 'e2ee';
     mocks.recoverySection = () => null;
-    mocks.router.options.context = { recoveryPage: () => null };
     const store = createStore();
-    store.set(settingsDialogOpenAtom, true);
+    store.set(currentWorkspaceSlugAtom, 'team');
     const container = document.createElement('div');
     root = createRoot(container);
     await act(async () =>
@@ -276,7 +285,8 @@ describe('account settings', () => {
     const onOpenRecovery = mocks.recoveryCallbacks.at(-1);
     expect(onOpenRecovery).toBeTypeOf('function');
     act(() => onOpenRecovery!());
-    expect(store.get(settingsDialogOpenAtom)).toBe(false);
-    expect(mocks.router.navigate).toHaveBeenCalledWith({ to: '/recovery' });
+    expect(store.get(settingsDialogOpenAtom)).toBe(true);
+    expect(store.get(settingsActiveTabAtom)).toBe('encryption');
+    expect(store.get(settingsEncryptionSectionAtom)).toBe('recovery');
   });
 });

@@ -46,7 +46,8 @@ unchanged. These client checks do not replace hosted metadata/body authorization
   sleep/lock, or idle expiry clears engagement so background, untouched, or
   `Cmd+Tab`-only windows never mark sessions read until the user interacts with
   the page. A manual Mark as unread moves `lastReadAt` behind the latest message
-  while a surface may already be visible; `resolveManualUnreadLatch` suppresses
+  (and lifts `unreadMessageAt` on quiet Agent-consumed sessions without moving
+  `lastMessageAt`) while a surface may already be visible; `resolveManualUnreadLatch` suppresses
   subsequent interactions and focus changes on that visit until a new message
   arrives or the user switches away and reopens the surface.
   "Copy as Markdown" renders through `@lody/shared`
@@ -98,19 +99,22 @@ unchanged. These client checks do not replace hosted metadata/body authorization
   worktrees. VS Code family uses `-n` (it de-dupes by folder, so re-opening focuses
   the existing window). Zed gets NO flag: `zed <path>` focuses an already-open
   worktree else opens a new window; its `-n`/`--new` forces a duplicate window
-  every time (per editor `newWindowFlag` in `session-path-launchers.ts`). Warp is
+  every time (per editor `newWindowFlag` in `packages/shared/src/path-launchers.ts`). Warp is
   url-only (`warp://…new_tab`, via `shell.openExternal`).
   ACP selectors on existing sessions and child-tab drafts must go through
   `useSessionAcpSelectorContext()`. Session UI that reads ACP capabilities must
   use `useResolvedMachineMeta()` so machine Flock capability rows override
   legacy machine meta; never read `acpCapabilities` from the raw machine atom.
   The composer is controlled and must not recompute ACP selector options itself.
+  `useSessionDocSyncState` derives `forkBlockedByAgentSwitch` directly from
+  `ConversationView` index rows via `isLatestAssistantForkBlockedByAgentSwitch`
+  so `SessionDetail` and toolbar Fork actions never mirror view state through a
+  React effect.
 - **The message-list renderer is `../ai-gui/view.tsx`** (markdown/tool calls/terminal);
   most rendering changes land there, not here. `chat_failed` system notices render
   as compact left-aligned Coding Agent errors with no divider or persistent card;
   raw details live in a whole-row hover/focus tooltip, and the trigger uses a subtle
-  error-tinted hover background. Keep the dedicated `SessionChatStream` story aligned
-  with production. Its outer Virtua `VList` is vertical-only (`overflow-x-hidden`):
+  error-tinted hover background. Its outer Virtua `VList` is vertical-only (`overflow-x-hidden`):
   wide markdown, tool output, and user content own their nested horizontal scrollers
   and must never make the whole conversation pane pan sideways.
 - Pending share requests sit below the message viewport in a bounded scroll area,
@@ -121,7 +125,10 @@ unchanged. These client checks do not replace hosted metadata/body authorization
 
 Session continuation uses the target machine's advertised protocol capability before
 starting reads: `sessionAutomations` for local IPC, `remoteAutomationControl` for
-remote control. Missing capabilities hide its settings and notes without polling;
+remote control. The target is the desktop CLI over local IPC for its own machine,
+otherwise the machine over workspace Machine RPC with a cloud-minted proof; Web has no
+local machine, so every Web Session takes the remote path, and a Session on the
+desktop's own machine is not offered as remote while its CLI is unreachable. Missing capabilities hide its settings and notes without polling;
 metadata updates enable the reader after a CLI upgrade. When a read fails, existing
 continuation notes are marked unavailable and the reader retries in the background;
 the conversation does not add a standalone warning for a failed poll. Settings reads
@@ -129,3 +136,45 @@ are tracked independently: the last confirmed settings remain visible but disabl
 when they cannot be refreshed. An uncertain cancellation or settings change is reported
 and followed by a fresh read. Workspace content and ownership admission remain unchanged; see the
 [continuation availability decision](../notes/implemented/feature/2026-10-30-session-continuation-general-availability.md).
+
+## Optimistic fork lifecycle
+
+All optimistic forks (`tab`, `side-panel`, and `worktree`) share one Jotai state machine in
+`packages/components/src/lib/optimistic-session-fork.ts` (`optimisticForkRegistryAtom`),
+driven by `useSessionForkController` and `useOptimisticForkChatSurface` in
+`packages/components/src/hooks/use-optimistic-session-fork.ts`:
+
+- **Single `useSessionDoc` mount**: `SessionChatInterface` disables `useSessionDoc` while
+  `status.kind === 'requesting'` so the client never creates an empty doc before the CLI RPC
+  creates it, and observes `sessionDoc.forkOperation`, `hasForkOriginNotice`, and sync errors
+  directly on that one mounted doc once accepted. Do not add a second observer component or
+  module-level waiter maps.
+- **Ref-counted preview lifetime**: While showing `createForkPreviewConversationView`,
+  `useOptimisticForkChatSurface` synchronously peeks the source store for frame-0 paint and
+  holds `runtime.acquireSessionStore(sourceSessionId)` / `releaseSessionStoreRef` so
+  navigating away (worktree fork) cannot let reconnect GC dispose the source view mid-preview.
+- **Two-barrier settlement**: A fork leaves `optimisticForkRegistryAtom` only after BOTH
+  `docReady` (`sessionDocReady && !forkOperation && hasForkOriginNotice(rawConversationView, targetId)`)
+  AND `metaReady` (real Repo meta synced) pass, in either order. Never drop the preview on
+  `turnCount > 0` alone before `session-fork-origin:<targetId>` lands.
+- **Abortable Send Gate**: Typing and sending during a fork awaits
+  `waitForOptimisticForkSettlement(store, targetId, signal)` plus an abortable doc-ready
+  waiter. Unmount, session switch, dismiss, or failure resolves `false` immediately so no
+  dispatch fires on an unmounted or failed surface.
+- **Worktree-saga retry & sync-error recovery**: Terminal creation failures (`status.kind === 'failed'`,
+  strictly `'rpc' | 'worktree-saga'`) retry `session/fork`: a failed worktree saga leaves a durable
+  `forkOperation.state === 'failed'` receipt on the old target doc, so retrying `'worktree-saga'`
+  must mint a fresh `targetSessionId`, migrate any composer draft in `sessionTextDraftsCache`, and
+  navigate to the new route; RPC-only failures reuse `targetSessionId` idempotently. Recoverable
+  post-commit room-sync stalls live on `awaiting-ready.syncError` (keeping `metaReady` intact and
+  `useSessionDoc` mounted): transient `'error'` states wait through
+  `OPTIMISTIC_FORK_SYNC_ERROR_GRACE_MS` (3s) before surfacing `sessions.forkOpenFailed`, resolve
+  `waitForOptimisticForkSettlement` with `false` while errored, auto-clear when sync leaves `'error'`
+  or `session-fork-origin:<targetId>` lands, and retry via `runtime.retrySessionSync` (disposal-tracked,
+  room-scoped `rejoin()` on the already-open store after `prepareSessionTarget`) without resending
+  `session/fork` (which would collide with `TARGET_SESSION_CONFLICT`). `startFork` also calls
+  `prepareSessionTarget` before `acceptOptimisticFork` mounts `useSessionDoc`.
+- **Close and navigation guards**: Tab `×` (`handleTabClose`) and side-panel `×`
+  (`handleCloseSideSession`) intercept optimistic targets before invoking durable close/delete
+  mutations. Worktree fork navigation checks `activeRouteSessionIdRef` so a slow RPC never
+  hijacks navigation after the user switched sessions.

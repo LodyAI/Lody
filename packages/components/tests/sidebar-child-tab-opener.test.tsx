@@ -7,6 +7,7 @@ import { createStore, Provider } from 'jotai';
 import type { MachineId, SessionId, SessionMeta } from '@lody/shared';
 
 import { buildSessionListRows } from '../src/components/sessions/session-list-rows';
+import { buildSidebarParentLookup } from '../src/lib/session-opened-by-tree';
 import {
   buildGroups,
   getVisibleSessionGroupRows,
@@ -84,6 +85,64 @@ describe('buildSessionListRows child-tab provenance', () => {
     ).find((row) => row.sessionId === 'persisted-relation');
     expect(persisted?.openedBySessionId).toBe('not-synced-child-tab');
     expect(persisted?.openedByRowSessionId).toBe('root');
+  });
+
+  it('reads a known opener Tab owner rather than the recorded root', () => {
+    const row = buildSessionListRows(
+      [
+        ROOT,
+        makeSession({
+          id: 'stale-root-relation',
+          openedBySessionId: 'child-tab' as SessionId,
+          openedByRootSessionId: 'former-root' as SessionId,
+        }),
+      ],
+      { scope: 'my', currentUserId: 'user-1', defaultTitle: 'Untitled' },
+      ALL_SESSIONS
+    ).find((candidate) => candidate.sessionId === 'stale-root-relation');
+    expect(row?.openedByRowSessionId).toBe('root');
+    // "Go to Opener Session" still follows the recorded provenance.
+    expect(row?.openerRootSessionId).toBe('former-root');
+  });
+
+  it('passes over an archived ancestor to the row it nests under', () => {
+    const archivedMiddle = makeSession({
+      id: 'archived-middle',
+      openedBySessionId: 'root' as SessionId,
+      isArchived: true,
+    });
+    const grandchild = makeSession({
+      id: 'grandchild',
+      openedBySessionId: 'archived-middle' as SessionId,
+    });
+    const row = buildSessionListRows(
+      [ROOT, grandchild],
+      {
+        scope: 'my',
+        currentUserId: 'user-1',
+        defaultTitle: 'Untitled',
+        parentLookup: buildSidebarParentLookup(ALL_SESSIONS, [archivedMiddle]),
+      },
+      ALL_SESSIONS
+    ).find((candidate) => candidate.sessionId === 'grandchild');
+    expect(row?.openedByRowSessionId).toBe('root');
+    expect(row?.openedBySessionId).toBe('archived-middle');
+  });
+
+  it('keeps an explicitly detached conversation top-level', () => {
+    const row = buildSessionListRows(
+      [
+        ROOT,
+        makeSession({
+          id: 'detached',
+          openedBySessionId: 'root' as SessionId,
+          parentConversationId: null,
+        }),
+      ],
+      { scope: 'my', currentUserId: 'user-1', defaultTitle: 'Untitled' },
+      ALL_SESSIONS
+    ).find((candidate) => candidate.sessionId === 'detached');
+    expect(row?.openedByRowSessionId).toBeNull();
   });
 });
 

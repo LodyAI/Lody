@@ -19,7 +19,7 @@ export type {
   HistoryConflictResolutionDecision,
 } from '@lody/shared/session-data';
 import { v4 as uuidV4 } from 'uuid';
-import type { SessionInfo } from '@agentclientprotocol/sdk';
+import type { SessionInfo } from '@/agent/drivers/protocol-driver';
 
 import {
   type ACPSessionId,
@@ -57,7 +57,7 @@ import {
 } from '@lody/shared';
 
 import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
-import { createSessionBackend, type SessionBackend } from '@/session/session-backend';
+import { createSessionBackend, type SessionHistoryWritePort } from '@/session/session-backend';
 import {
   readMachineLocalProjects,
   upsertMachineLocalProject,
@@ -71,6 +71,7 @@ import {
 } from './history-session-catalog-client';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
+import { listExternalActiveDocIds } from '@/lib/loro/repo-existence';
 
 const syncLeases = new Set<string>();
 
@@ -146,7 +147,7 @@ export function materializeReplay(args: {
 
 /** The document rejects the imported runtime selection once a Lody turn is newer. */
 async function applyBoundHistoryImport(
-  backend: Pick<SessionBackend, 'applyHistoryImport' | 'applyAcpRuntimeConfigPatch'>,
+  backend: Pick<SessionHistoryWritePort, 'applyHistoryImport' | 'applyAcpRuntimeConfigPatch'>,
   input: HistoryImportInput & { replay: MaterializedReplay }
 ): Promise<number> {
   const result = await backend.applyHistoryImport(input);
@@ -206,13 +207,14 @@ function formatHistoryConflictResolutionBlocker(
 async function listWorkspaceSessionMetas(
   manager: LoroDocumentManager
 ): Promise<Array<{ sessionId: SessionId; meta: SessionMeta }>> {
-  const scanner = manager.repo.getMeta();
-  if (!scanner) {
+  const external = await listExternalActiveDocIds(manager.repo, isSessionDocRoomId);
+  const scanner = external ? undefined : manager.repo.getMeta();
+  if (!external && !scanner) {
     return [];
   }
 
-  const roomIds = new Set<string>();
-  for (const row of await scanner.scan({ prefix: ['m'] })) {
+  const roomIds = new Set<string>(external);
+  for (const row of scanner ? await scanner.scan({ prefix: ['m'] }) : []) {
     const key = row.key;
     if (!Array.isArray(key) || key.length < 2) {
       continue;
@@ -461,19 +463,20 @@ export class LocalProjectHistorySyncService {
   private async launchProvider(
     config: AgentConfigMeta | null | undefined
   ): Promise<HistoryProviderLaunch> {
-    return config
-      ? {
-          ...this.provider,
-          agentConfigId: config.id,
-          magpieGatewayUrl: config.magpieGatewayUrl,
-          customAcp: config.customAcp,
-          runtimeOverrides: config.runtimeOverrides,
-          env: config.env,
-          codexProfile: config.codexAuth
-            ? await getCodexProfileStore().resolve(this.context.workspaceId, config)
-            : undefined,
-        }
-      : this.provider;
+    if (!config) return this.provider;
+    const managedProfile = await resolveProfileForProvider(
+      { workspaceId: this.context.workspaceId, machineId: this.context.machineId },
+      config
+    );
+    return {
+      ...this.provider,
+      agentConfigId: config.id,
+      magpieGatewayUrl: config.magpieGatewayUrl,
+      customAcp: config.customAcp,
+      runtimeOverrides: config.runtimeOverrides,
+      env: config.env,
+      managedProfile,
+    };
   }
 
   private async loadReplay(
@@ -1146,4 +1149,4 @@ export class LocalProjectHistorySyncService {
     } satisfies Partial<SessionMeta>);
   }
 }
-import { getCodexProfileStore } from '@/agent/codex-profile-store';
+import { resolveProfileForProvider } from '@/agent/managed-profile';

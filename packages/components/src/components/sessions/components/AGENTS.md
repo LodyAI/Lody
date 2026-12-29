@@ -18,7 +18,7 @@ rules: [.agents/docs/sessions-file-surfaces.md](../../../../../../.agents/docs/s
   (as `shared/option-selector.tsx` does). Rows are `memo`'d against per-frame
   scroll re-renders, which needs `pruneExpandedFileTreeIds` to return its input
   Set on a no-op prune (watcher ticks churn `data`) and icon factories to cache by
-  resolved icon name. Coverage: `tests/file-tree-virtual-rows.test.tsx`.
+  resolved icon name.
   **Expanded folders + selected row are the user's intent and outlive the
   component.** The side panel shows one tab at a time, so opening a file unmounts
   the tree; component-local state collapsed every folder on the way back. State

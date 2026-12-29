@@ -1,4 +1,5 @@
-/** Account-bound discovery context. Untrusted until the clients verify the committed exchange. */
+/** Account-bound announcement of a new device's request. Discovery only: approval needs the
+ * pairing code the new device shows, which never reaches the relay. */
 export type E2eeAutomaticPairingContext = {
   version: 1;
   id: string;
@@ -8,20 +9,14 @@ export type E2eeAutomaticPairingContext = {
   deviceName: string;
   expiresAt: number;
 };
-/** Opaque public handshake messages. No pairing secret or private key reaches the relay. */
+/** One announced request and its advisory terminal state. No pairing secret reaches the relay. */
 export type E2eeAutomaticPairingRecord = {
   context: E2eeAutomaticPairingContext;
   state: 'pending' | 'approved' | 'declined' | 'cancelled';
-  commitment?: { peerId: string; commitment: string };
-  requesterKey?: string;
-  reveal?: { publicKey: string; nonce: string };
 };
-/** One bounded relay command; each field is immutable once published. */
+/** One bounded relay command: announce a context, or record a terminal state. */
 export type E2eeAutomaticPairingCommand = {
   id: string;
   context?: E2eeAutomaticPairingContext;
-  commitment?: { peerId: string; commitment: string };
-  requesterKey?: string;
-  reveal?: { publicKey: string; nonce: string };
   terminal?: 'approved' | 'declined' | 'cancelled';
 };

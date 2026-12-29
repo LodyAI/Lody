@@ -11,7 +11,7 @@ Translation: current
 
 ## 范围与来源
 
-本调查在[托管页面切换调查](../../proposed/architecture/2026-10-17-session-switch-rendering-cost.zh.md)之外补充独立的原生录制，不改写此前的 owner 读取修正或四秒就绪观察。[滚动引擎决策](../../implemented/architecture/2026-09-27-conversation-scroll-engine.zh.md)仍是行为契约。
+本调查在[托管页面切换调查](../architecture/2026-10-17-session-switch-rendering-cost.zh.md)之外补充独立的原生录制，不改写此前的 owner 读取修正或四秒就绪观察。[滚动引擎决策](../../implemented/architecture/2026-09-27-conversation-scroll-engine.zh.md)仍是行为契约。
 
 用户提供的 `Trace-20261020T161455.json.gz` 开始于 2026-10-20 08:14:55.200 UTC，约八秒内有 164,257 个事件。压缩文件 SHA-256 为 `a5493d631325215f3b3be96597fb30c813fd6db6c365839cbc75dff80d2efc1f`。渲染进程 PID 为 2198，主线程为 31877262。已安装应用中与 trace URL 匹配的 `main-C6-XEjWR.js` 的 SHA-256 为 `ab0c182fbf998cd5b62c76e1ccf0a4816e0449c12643e745483ef91a4505a45d`。
 

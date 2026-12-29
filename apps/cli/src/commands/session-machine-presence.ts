@@ -26,9 +26,12 @@ export async function readMachinePresence(
 /** Presence definitively reports the target Machine offline. */
 export class MachineOfflineError extends Data.TaggedError('MachineOfflineError')<{
   machineId: string;
+  detail?: string;
 }> {
   override get message(): string {
-    return `Target Machine is offline: ${this.machineId}`;
+    return this.detail
+      ? `Target Machine is offline: ${this.machineId} (${this.detail})`
+      : `Target Machine is offline: ${this.machineId}`;
   }
 
   toLodyError(): LodyError {

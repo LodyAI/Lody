@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { type ReactNode, useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { useOrganization } from '@/hooks/useOrganization';
@@ -7,12 +7,15 @@ import {
   UsageStackedAreaChart,
   type StackedAreaBucket,
 } from '@/components/settings/usage-stacked-area-chart';
+import { noCostEstimate, UsageCostLabel } from '@/components/settings/usage-cost-label';
 import { MobileSettingsSection } from '@/components/mobile/mobile-settings-row';
 import { useCountUp } from '@/hooks/use-count-up';
 import { stripRecommended } from '@/components/shared/acp-selector-options';
 import {
   useSettingsDataCache,
+  useSettingsUsageCalendar,
   useSettingsUsageDay,
+  useSettingsUsageTimeline,
   type SettingsUsageRange,
   type SettingsUsageTimelineData,
 } from '@/components/settings/settings-data-cache';
@@ -108,7 +111,7 @@ function HeroStat({
   ready,
   format,
 }: {
-  label: string;
+  label: ReactNode;
   value: number;
   ready: boolean;
   format: (value: number) => string;
@@ -128,7 +131,9 @@ export function MobileStatsSettings() {
   const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const { activeOrganization } = useOrganization();
   const [range, setRange] = useState<SettingsUsageRange>('week');
-  const { workspaceId, usageTimelineByRange, usageCalendar } = useSettingsDataCache();
+  const { workspaceId } = useSettingsDataCache();
+  const usageTimeline = useSettingsUsageTimeline(range);
+  const usageCalendar = useSettingsUsageCalendar(true);
   const [selectedUsageDayMs, setSelectedUsageDayMs] = useState<number | null>(null);
   const { day: usageDay, loading: usageDayLoading } = useSettingsUsageDay(selectedUsageDayMs);
   const dayTimeFormatter = useMemo(() => createUsageTimelineFormatter(locale), [locale]);
@@ -145,7 +150,6 @@ export function MobileStatsSettings() {
     [locale]
   );
 
-  const usageTimeline = usageTimelineByRange[range];
   const loading = Boolean(workspaceId) && !usageTimeline;
 
   const activeTotals = usageTimeline?.totals;
@@ -221,9 +225,9 @@ export function MobileStatsSettings() {
               format={formatTokensCompact}
             />
             <HeroStat
-              label={t('workspace.usage.cost')}
+              label={<UsageCostLabel totals={activeTotals} />}
               value={activeTotals?.costUSD ?? 0}
-              ready={Boolean(activeTotals)}
+              ready={Boolean(activeTotals) && !noCostEstimate(activeTotals)}
               format={formatUSD}
             />
           </div>

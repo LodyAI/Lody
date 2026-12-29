@@ -264,6 +264,7 @@ describe('session GC unloads the repo doc and invalidates its local data-plane r
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-doc-unload-dp-'));
     process.env.LODY_PLATFORM = 'local';
     process.env.LODY_DATA_DIR = path.join(tempDir, '.lody-oss');
+    delete process.env.LODY_NATIVE_WORKSPACE_META;
   });
 
   afterEach(async () => {

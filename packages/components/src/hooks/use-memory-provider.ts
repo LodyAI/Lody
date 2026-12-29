@@ -10,6 +10,7 @@ import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 
 /** A request minus the provider the hook is already bound to. */
 type MemoryProviderCommand =
+  | { action: 'list'; fresh: true }
   | { action: 'create' | 'update'; input: MemoryCreateInput }
   | { action: 'connect' | 'disconnect'; targets: string[] }
   | {
@@ -37,6 +38,8 @@ export function useMemoryProvider(
   const generation = useRef(0);
   const scope = useRef(0);
   const pending = useRef(0);
+  /** The refresh token last read, so only a new click asks for a fresh read. */
+  const readToken = useRef(refreshToken);
   const [state, setState] = useState<{
     runtime: typeof runtime;
     machineId: MachineId | null;
@@ -68,7 +71,9 @@ export function useMemoryProvider(
           ? { action: command.action, providerId, input: command.input }
           : 'targets' in command
             ? { action: command.action, providerId, targets: command.targets }
-            : { action: command.action, providerId };
+            : 'fresh' in command
+              ? { action: 'list', providerId, fresh: true }
+              : { action: command.action, providerId };
       let result: MemoryProviderResponse;
       try {
         result = await runtime.requestMemoryProvider(machineId, params);
@@ -93,7 +98,9 @@ export function useMemoryProvider(
     [runtime, machineId, providerId, enabled]
   );
   useEffect(() => {
-    void request();
+    const clicked = readToken.current !== refreshToken;
+    readToken.current = refreshToken;
+    void request(clicked ? { action: 'list', fresh: true } : undefined);
     if (!enabled) return invalidate;
     const refreshVisible = () => {
       if (document.visibilityState === 'visible' && pending.current === 0) void request();

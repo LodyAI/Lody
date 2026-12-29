@@ -43,3 +43,25 @@ export const DaemonReleaseSchema = z
   })
   .strict();
 export type DaemonRelease = z.infer<typeof DaemonReleaseSchema>;
+
+/** Distribution published for the experimental Rust `lody` daemon, never served as `DaemonRelease`. */
+export const RUST_DAEMON_DISTRIBUTION = 'lody-rs-daemon';
+
+/**
+ * Channel manifest and frozen per-platform `manifest.json` of the Rust daemon: one compressed
+ * single-file executable, no Node archive, no service or data-format versions. The installer
+ * route validates exactly this shape (strict, no extra keys). Windows has no Rust artifact.
+ */
+export const RustDaemonReleaseSchema = z
+  .object({
+    format: z.literal(1),
+    product: z.literal('lody-cloud'),
+    distribution: z.literal(RUST_DAEMON_DISTRIBUTION),
+    version,
+    channel: z.enum(['stable', 'next', 'nightly']),
+    platform: z.enum(['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64']),
+    source: z.string().regex(/^[a-f0-9]{40}$/),
+    binary: artifact.extend({ file: z.literal('lody.gz') }).strict(),
+  })
+  .strict();
+export type RustDaemonRelease = z.infer<typeof RustDaemonReleaseSchema>;

@@ -525,7 +525,7 @@ export async function resolveMcpAgentRoleSelection(args: {
     return fail(
       code,
       code === 'AGENT_ROLE_MACHINE_REQUIRED'
-        ? `Agent Role ${matched!.id} runs on several machines; pass agentRoleMachineId${ids ? ` (one of: ${ids})` : ''}.`
+        ? `Agent Role ${matched!.id} runs on several machines; pass agentRoleMachineId${vis.length ? ` (one of: ${ids}). Candidates: ${JSON.stringify(vis)}` : ''}.`
         : `Agent Role ${matched!.id} does not run on machine ${sel}${ids ? ` (machines: ${ids}). Did you mean: ${JSON.stringify(vis)}` : '.'}`
     );
   };

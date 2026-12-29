@@ -29,7 +29,8 @@ Effective access is the maximum of these sources:
 | Every member of the workspace it was imported into from a workspace bundle | Read only (its machine stays in the source workspace)    |
 | None                                                                       | Hidden                                                   |
 
-Grants apply only when their machine equals current Meta's machine. Only direct,
+A verified shared Cloud Machine opens all of its local projects, so its sessions need
+no separate project share. Grants apply only when their machine equals current Meta's machine. Only direct,
 same-machine contained Tabs and Side Chats inherit the root's grant. Missing
 `childSessionPlacement` means Tab; `side-panel` means Side Chat. Unknown placements,
 nested parents and opener-only provenance do not inherit. Team and personal grants
@@ -45,7 +46,7 @@ selected recipients must be current workspace members. Convex subscriptions carr
 changes. Public code owns DTOs and capability-gated platform calls; private #4253
 owns backend handlers.
 
-Encrypted owner-signed v3 policies hold
+Encrypted owner-signed v4 policies hold
 `sessions: [{sessionId, audience: 'team' | {userId}, level: 'read'}]` independently of
 machine/project switches. IDs are bounded, entries are canonical and duplicate
 session/audience pairs fail. Only read is supported; later write access requires a
@@ -64,27 +65,28 @@ the service to reject revoked signers at commit time and not withhold newer head
 Guest, recovery and machine devices cannot sign sharing policies.
 
 Encrypted version subscriptions are invalidation hints, never authority; deep links
-also force a policy reread. Receiving-machine execution authorization is unchanged.
-Roost history reads use a separate exact-session admission: ordinary requests relay
-a short-lived, purpose-bound proof; the serving machine checks current membership
-and actual target metadata online. CLI proofs bind the credential account, declared
-requester and source machine. Both accounts must have the target read/edit permission,
-and the requester must still be able to use the account-owned source machine; encrypted requests use the verified device
-and v3 policy. Contained children resolve the same root. Long polls recheck before waiting, after waking and before sending, including
-after body reads and response encryption. Encrypted reads retain a ledger-generation
-and verified-policy fence through the entire response; observed withdrawal drops the reply. Read admission grants no writes, execution, file or
-terminal methods, or other sessions. Ordinary history writes require a separate
-editing proof. Owner-served history requires the machine to be available. Loro retains its
-document reader.
+also force a policy reread. Receiving-machine execution authorization is unchanged:
+both user turns and tool permission responses carry signed `e2eeIntent` records
+verified against the ledger and current machine/project sharing policy.
 
-The machine owner and current workspace members with an explicit grant on that
-conversation can read published Roost history while the machine is offline.
-The service resolves the generation from an authenticated machine registration
-and checks the current protected sharing policy. Access inferred from assignment,
-containment, or machine/project sharing requires the serving machine. The
-detached read grant covers one stream and expires within 60 seconds. Each
-issuance reevaluates access and observes conversation removal. Editing still
-requires the owner.
+Roost history syncs directly over workspace Loro Streams (`lody` for ordinary
+workspaces, `lody-ec` with `LSCE v2` `roost-update` for encrypted workspaces)
+under the same backend-independent visibility and read-only interface rules as
+Loro. Because published Roost history lives in workspace Streams, readers with
+workspace access can also read published Roost history while the owning machine
+is offline without a separate per-stream detached grant. Encrypted
+`session/history-read` and `session/history-write` feature RPC methods are
+removed; ordinary RPC history reads/writes remain for local/legacy callers only.
+
+Remaining `session-read` feature RPC methods (`session/live-status`, Code Collab
+diffs) keep exact-session admission: ordinary requests relay a short-lived,
+purpose-bound proof while the serving machine checks current membership and
+target metadata online (CLI proofs bind the credential account, declared
+requester and source machine); encrypted requests use the verified device and v4
+policy with a revocable ledger-generation/policy permit through the response.
+Contained children resolve the same root. Read admission grants no writes,
+execution, file or terminal methods, or other sessions. Loro retains its
+document reader.
 
 ## Interface
 
@@ -110,13 +112,18 @@ editing authority before writing; assignment/read grants do not pass that guard.
 for honest members.** `machineId`,
 containment and `userId` are mutable CRDT metadata. A malicious member can forge
 those fields and defeat these visibility/read-routing rules, including the assigned-owner
-fallback. Owner accepted that boundary on 2026-11-10. Detached Roost grants use
-the protected publication and explicit sharing records.
+fallback. Owner accepted that boundary on 2026-11-10. Workspace Loro Streams
+(both Loro and Roost history) share this interface-hiding read boundary.
 
 **E2EE privacy is interface hiding, not cryptographic privacy.** Members retain
-workspace content keys and may recover content outside this interface. Stronger
-isolation needs authoritative session-to-machine registration plus server filtering
-by session; per-session keys remain a later phase. Writable sharing and other
+workspace content keys and may recover content outside this interface. Under
+workspace-wide epoch keys, active non-guest members can likewise mutate or
+supersede shared workspace stream history on both Loro and Roost; cryptographic
+isolation against unshared members is enforced on execution authority instead
+(`entry.e2eeIntent` for user turns and `outcome.e2eeIntent` kind `4` bound to the
+rendered permission prompt and outcome). Stronger per-session content isolation
+needs authoritative session-to-machine registration plus server filtering by
+session; per-session keys remain a later phase. Writable sharing and other
 invitation semantics require separate review.
 
 ## Evidence and rollout
@@ -124,19 +131,16 @@ invitation semantics require separate review.
 Owners: [platform port](../packages/platform/src/session-access.ts),
 [policy](../packages/e2ee-core/src/internal/machine-sharing.ts),
 [visibility](../packages/components/src/lib/session-visibility.ts),
-[decision note](../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md).
+[decision note](../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md).
 
-**History-backend scope (owner decision, 2026-11-10):** ordinary workspaces support
-read-only team and individual sharing of Roost history. E2EE workspaces currently do
-not support Roost at all, so they offer no Roost sharing in this phase. The existing
-`e2ee_history_backend_unavailable` storage gate remains. Roost is expected to become
-the default history backend. When E2EE adds Roost support, it must reuse this Spec's
-same authorization semantics and revocable session-read admission, with no separate
-sharing rules. Session-read authority is backend-independent. The Roost
-`session/history-read` feature method uses this same authority and revocable permit;
-storage support remains a separate check.
+**History-backend scope:** ordinary and encrypted workspaces both sync Roost
+history over workspace Loro Streams (`lody` for plaintext; `lody-ec` with
+`LSCE v2` `roost-update` for E2EE) and share this Spec's backend-independent
+session-read authorization semantics with no separate sharing rules. Encrypted
+`session/history-read` and `session/history-write` feature RPC methods are
+removed; remaining `session-read` feature methods (`session/live-status`,
+Code Collab diffs) continue to use this same authority and revocable permit.
 
-Rollout: merge backend #4253 (automatically deploys staging), run a two-account
-product check, merge #2487, then the owner deploys production. Local-only composition
+Local-only composition
 makes no product-cloud calls. Automated suites do not establish deployed,
 two-account or native-device acceptance; this Spec remains draft.

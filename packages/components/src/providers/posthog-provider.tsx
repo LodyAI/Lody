@@ -1,4 +1,5 @@
-import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { enableStreamsSharing } from '@/lib/streams-host';
+import { useEffect, useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { PostHogContext, usePostHog } from '@/lib/posthog-context';
 import { useAtomValue } from 'jotai';
 import { userAtom } from '@/atoms';
@@ -122,6 +123,10 @@ export function LodyPostHogProvider({ children }: { children: ReactNode }) {
     pendingChoice !== false &&
     (!desktopReady || accountLoading);
   setAccountUsageAllowed(supported && allowed && desktopReady && !envDisabled);
+
+  useLayoutEffect(() => {
+    if (enabled) return enableStreamsSharing();
+  }, [enabled, accountId, account]);
 
   const savePreference = useCloudMutation(cloudOperations.analytics.setUsageSharing);
   useEffect(() => {

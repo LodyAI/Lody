@@ -1,5 +1,6 @@
 import { testOutputBoundary, cleanTestBuildOutput } from './test-output-boundary.mjs'
 import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { loadConfigFromFile, build } from 'vite'
@@ -249,5 +250,83 @@ void test('real Vite rejects a linked output before touching its external conten
   } finally {
     await rm(base, { recursive: true, force: true })
     await rm(outside, { recursive: true, force: true })
+  }
+})
+
+void test('renderer StyleX plugin injects into entry main CSS instead of a lazy index chunk CSS', async () => {
+  const directory = fileURLToPath(new URL('../', import.meta.url))
+  const loaded = await loadConfigFromFile(
+    { command: 'build', mode: 'oss' },
+    fileURLToPath(new URL('../electron.vite.config.ts', import.meta.url)),
+    directory,
+    'silent'
+  )
+  assert.ok(loaded)
+  const stylexPlugin = loaded.config.renderer.plugins.find((plugin) =>
+    String(plugin?.name ?? '').includes('stylex')
+  )
+  assert.ok(stylexPlugin, 'Expected StyleX Vite plugin in electron renderer config')
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lody-stylex-target-')))
+  try {
+    await mkdir(join(root, 'lazy'), { recursive: true })
+    await writeFile(join(root, 'index.html'), '<script type="module" src="/main.js"></script>')
+    await writeFile(join(root, 'devbar.html'), '<script type="module" src="/main.js"></script>')
+    await writeFile(join(root, 'main.css'), '.entry-marker { color: black; }\n')
+    await writeFile(join(root, 'lazy/index.css'), '.lazy-marker { color: gray; }\n')
+    await writeFile(
+      join(root, 'lazy/index.js'),
+      "import './index.css'\nexport const lazyLoaded = true\n"
+    )
+    await writeFile(
+      join(root, 'main.js'),
+      [
+        "import * as stylex from '@stylexjs/stylex'",
+        "import './main.css'",
+        'const styles = stylex.create({ root: { display: "flex" } })',
+        'globalThis.__attrs = stylex.props(styles.root)',
+        "if (globalThis.__loadLazy) void import('./lazy/index.js')"
+      ].join('\n')
+    )
+    const outDir = join(root, 'out')
+    const requireFromComponents = createRequire(
+      new URL('../../../packages/components/package.json', import.meta.url)
+    )
+    await build({
+      configFile: false,
+      root,
+      logLevel: 'silent',
+      resolve: {
+        alias: {
+          '@stylexjs/stylex': requireFromComponents.resolve('@stylexjs/stylex')
+        }
+      },
+      plugins: [stylexPlugin],
+      build: {
+        outDir,
+        minify: false,
+        cssMinify: false,
+        rollupOptions: {
+          input: {
+            index: join(root, 'index.html'),
+            devbar: join(root, 'devbar.html')
+          }
+        }
+      }
+    })
+    const html = await readFile(join(outDir, 'index.html'), 'utf8')
+    const mainCssMatch = html.match(/assets\/main-[^"]+\.css/)
+    assert.ok(mainCssMatch, `Expected index.html to link main-*.css, got:\n${html}`)
+    const mainCss = await readFile(join(outDir, mainCssMatch[0]), 'utf8')
+    assert.match(mainCss, /@layer stylex/)
+    assert.match(mainCss, /display:\s*flex/)
+    const assetDir = await import('node:fs/promises').then((fs) =>
+      fs.readdir(join(outDir, 'assets'))
+    )
+    const lazyCssName = assetDir.find((name) => /^index-[^/]+\.css$/.test(name))
+    assert.ok(lazyCssName, `Expected lazy index-*.css asset, got: ${assetDir.join(', ')}`)
+    const lazyCss = await readFile(join(outDir, 'assets', lazyCssName), 'utf8')
+    assert.doesNotMatch(lazyCss, /@layer stylex/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
   }
 })

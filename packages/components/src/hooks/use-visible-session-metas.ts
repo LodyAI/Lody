@@ -1,4 +1,5 @@
-import { useMemo, useRef } from 'react';
+import { usePlatform } from '@lody/platform/react';
+import { useMemo, useRef, useEffect, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import type { MachineId, SessionMeta, WorkspaceId } from '@lody/shared';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
@@ -16,6 +17,11 @@ import { useResolvedWorkspaceScope } from './use-resolved-workspace-scope';
 import { useSessionAccess } from './use-session-access';
 import type { SessionAccessView } from '@lody/platform';
 import { useWorkspaceHistoryAccess } from './use-workspace-history-access';
+import { useLegacyWorkspaceQueryStatus } from './use-workspace-feature';
+import {
+  resolveMachineAccess,
+  workspaceSecurityContextFromLegacyStatus,
+} from '@/lib/machine-access';
 
 function areSetsEqual<T>(left: ReadonlySet<T>, right: ReadonlySet<T>): boolean {
   if (left === right) return true;
@@ -32,6 +38,7 @@ type VisibleSessionMetasResult = {
   sessions: SessionListEntry[];
   allActiveSessions: SessionMeta[];
   visibleMachineIds: Set<MachineId>;
+  openLocalProjectMachineIds: Set<MachineId>;
   visibleLocalProjectKeys: Set<string>;
   isLoading: boolean;
 };
@@ -41,6 +48,7 @@ type VisibleArchivedSessionMetasResult = {
   historyOnlySessionIds: ReadonlySet<string>;
   archivedSessions: SessionListEntry[];
   visibleMachineIds: Set<MachineId>;
+  openLocalProjectMachineIds: Set<MachineId>;
   visibleLocalProjectKeys: Set<string>;
   isLoading: boolean;
 };
@@ -50,6 +58,37 @@ type WorkspaceVisibilityOptions = {
   enabled?: boolean;
 };
 
+const emptyPrivate = new Set<string>();
+/** Discovery is a hint only. SessionHistoryAccessBoundary requires a verified
+ * grant before showing history, even to the owner of the target machine. */
+function usePrivateReaders(workspace: string | null, account: string | null, hasPrivate: boolean) {
+  const host = usePlatform().e2eeWorkspaces?.runtime;
+  const [last, setLast] = useState<{ workspace: string; account: string; ids: Set<string> }>();
+  useEffect(() => {
+    if (!workspace || !account || !host?.privateDirectory || !hasPrivate) return;
+    let retired = false;
+    const read = () =>
+      void host.privateDirectory!(workspace).then(
+        ({ member, sessions }) => {
+          if (retired) return;
+          const ids = new Set(sessions.filter((id) => id.slice(4, 36) !== member));
+          setLast((old) =>
+            old?.workspace === workspace && old.account === account && areSetsEqual(old.ids, ids)
+              ? old
+              : { workspace, account, ids }
+          );
+        },
+        () => {}
+      );
+    read();
+    const timer = setInterval(read, 60000);
+    return () => {
+      retired = true;
+      clearInterval(timer);
+    };
+  }, [host, workspace, account, hasPrivate]);
+  return last?.workspace === workspace && last.account === account ? last.ids : emptyPrivate;
+}
 /** Read grants do not add machine or management authority. */
 function useHistoryOnlySessionIds(
   sessions: readonly SessionMeta[],
@@ -58,20 +97,30 @@ function useHistoryOnlySessionIds(
   accountId: string | null,
   readable: boolean,
   ownedMachineIds: ReadonlySet<MachineId>,
+  openLocalProjectMachineIds: ReadonlySet<MachineId>,
   readSharedSessions: ReadonlyMap<string, SessionAccessView>,
   sessionsById: ReadonlyMap<string, SessionMeta>,
-  workspaceId: string | null
+  workspaceId: string | null,
+  privateReaders: ReadonlySet<string>
 ) {
   const previous = useRef(new Set<string>());
   return useMemo(() => {
     const next = new Set(
       sessions
-        .filter(
-          (session) =>
-            (isSessionReadShared(session, readSharedSessions, sessionsById, accountId) ||
-              (!!accountId && session.userId === accountId) ||
-              isImportedIntoWorkspace(session, workspaceId, accountId)) &&
-            !isSessionEditableToUser(session, machines, projects, accountId, ownedMachineIds)
+        .filter((session) =>
+          session.id.startsWith('ps1_')
+            ? privateReaders.has(session.id)
+            : (isSessionReadShared(session, readSharedSessions, sessionsById, accountId) ||
+                (!!accountId && session.userId === accountId) ||
+                isImportedIntoWorkspace(session, workspaceId, accountId)) &&
+              !isSessionEditableToUser(
+                session,
+                machines,
+                projects,
+                accountId,
+                ownedMachineIds,
+                openLocalProjectMachineIds
+              )
         )
         .map((session) => session.id)
     );
@@ -79,6 +128,7 @@ function useHistoryOnlySessionIds(
     previous.current = next;
     return next;
   }, [
+    privateReaders,
     sessions,
     machines,
     projects,
@@ -86,6 +136,7 @@ function useHistoryOnlySessionIds(
     workspaceId,
     readable,
     ownedMachineIds,
+    openLocalProjectMachineIds,
     readSharedSessions,
     sessionsById,
   ]);
@@ -94,8 +145,18 @@ function useHistoryOnlySessionIds(
 export function useVisibleMachineIdSet(options: WorkspaceVisibilityOptions = {}): {
   visibleMachineIds: Set<MachineId>;
   ownedMachineIds: Set<MachineId>;
+  openLocalProjectMachineIds: Set<MachineId>;
   isLoading: boolean;
 } {
+  const scope = useResolvedWorkspaceScope(options);
+  const legacyQueryStatus = useLegacyWorkspaceQueryStatus(scope.workspaceId);
+  const security = useMemo(
+    () =>
+      scope.enabled
+        ? workspaceSecurityContextFromLegacyStatus(scope.workspaceId, legacyQueryStatus)
+        : ({ mode: 'unverified' } as const),
+    [scope.enabled, scope.workspaceId, legacyQueryStatus]
+  );
   const { accessByMachineId, isLoading } = useVisibleMachineMetas({
     includeMachineFlock: false,
     workspaceId: options.workspaceId,
@@ -130,7 +191,34 @@ export function useVisibleMachineIdSet(options: WorkspaceVisibilityOptions = {})
     ownedRef.current = next;
     return next;
   }, [accessByMachineId, accountId, options.enabled]);
-  return { visibleMachineIds, ownedMachineIds, isLoading };
+
+  const openLocalProjectRef = useRef(new Set<MachineId>());
+  const openLocalProjectMachineIds = useMemo(() => {
+    const next = new Set<MachineId>();
+    if (accountId && scope.enabled) {
+      for (const [id, access] of accessByMachineId) {
+        const resolved = resolveMachineAccess({
+          machineId: id,
+          machineOwnerUserId: access.ownerUserId,
+          currentUserId: accountId,
+          security,
+          shareEvidence: {
+            kind: 'visibility_row',
+            access,
+            requireRegistered: true,
+          },
+        });
+        if (resolved.kind === 'workspace_cloud_shared') {
+          next.add(id);
+        }
+      }
+    }
+    if (areSetsEqual(openLocalProjectRef.current, next)) return openLocalProjectRef.current;
+    openLocalProjectRef.current = next;
+    return next;
+  }, [accessByMachineId, accountId, scope.enabled, security]);
+
+  return { visibleMachineIds, ownedMachineIds, openLocalProjectMachineIds, isLoading };
 }
 
 export function useVisibleLocalProjectKeySet(options: WorkspaceVisibilityOptions = {}): {
@@ -166,6 +254,7 @@ export function useVisibleSessionMetas(
   const {
     visibleMachineIds,
     ownedMachineIds,
+    openLocalProjectMachineIds,
     isLoading: machineLoading,
   } = useVisibleMachineIdSet(scope);
   const { visibleLocalProjectKeys, isLoading: localProjectLoading } =
@@ -178,6 +267,11 @@ export function useVisibleSessionMetas(
   const currentUserIdValue = useWorkspaceLocalAccountId();
   const currentUserId = enabled ? currentUserIdValue : null;
   const isLoading = machineLoading || localProjectLoading || sessionAccessLoading;
+  const privateReaders = usePrivateReaders(
+    scope.workspaceId,
+    currentUserId,
+    allActiveSessions.some((s) => s.id.startsWith('ps1_'))
+  );
   const historyOnlySessionIds = useHistoryOnlySessionIds(
     allActiveSessions,
     visibleMachineIds,
@@ -185,9 +279,11 @@ export function useVisibleSessionMetas(
     currentUserId,
     workspaceHistoryReadable,
     ownedMachineIds,
+    openLocalProjectMachineIds,
     readSharedSessions,
     sessionsById,
-    scope.workspaceId
+    scope.workspaceId,
+    privateReaders
   );
 
   const visibleSessions = useMemo(
@@ -203,7 +299,9 @@ export function useVisibleSessionMetas(
             ownedMachineIds,
             readSharedSessions,
             sessionsById,
-            scope.workspaceId
+            scope.workspaceId,
+            openLocalProjectMachineIds,
+            privateReaders
           )
         : [],
     [
@@ -215,9 +313,11 @@ export function useVisibleSessionMetas(
       visibleMachineIds,
       workspaceHistoryReadable,
       ownedMachineIds,
+      openLocalProjectMachineIds,
       readSharedSessions,
       sessionsById,
       scope.workspaceId,
+      privateReaders,
     ]
   );
   const visibleAllActiveSessions = useMemo(
@@ -233,7 +333,9 @@ export function useVisibleSessionMetas(
             ownedMachineIds,
             readSharedSessions,
             sessionsById,
-            scope.workspaceId
+            scope.workspaceId,
+            openLocalProjectMachineIds,
+            privateReaders
           )
         : [],
     [
@@ -245,9 +347,11 @@ export function useVisibleSessionMetas(
       visibleMachineIds,
       workspaceHistoryReadable,
       ownedMachineIds,
+      openLocalProjectMachineIds,
       readSharedSessions,
       sessionsById,
       scope.workspaceId,
+      privateReaders,
     ]
   );
 
@@ -257,6 +361,7 @@ export function useVisibleSessionMetas(
     sessions: visibleSessions,
     allActiveSessions: visibleAllActiveSessions,
     visibleMachineIds,
+    openLocalProjectMachineIds,
     visibleLocalProjectKeys,
     isLoading,
   };
@@ -272,6 +377,7 @@ export function useVisibleArchivedSessionMetas(
   const {
     visibleMachineIds,
     ownedMachineIds,
+    openLocalProjectMachineIds,
     isLoading: machineLoading,
   } = useVisibleMachineIdSet(scope);
   const { visibleLocalProjectKeys, isLoading: localProjectLoading } =
@@ -283,6 +389,11 @@ export function useVisibleArchivedSessionMetas(
   const currentUserIdValue = useWorkspaceLocalAccountId();
   const currentUserId = scope.enabled ? currentUserIdValue : null;
   const isLoading = machineLoading || localProjectLoading || sessionAccessLoading;
+  const privateReaders = usePrivateReaders(
+    scope.workspaceId,
+    currentUserId,
+    archivedSessions.some((s) => s.id.startsWith('ps1_'))
+  );
   const historyOnlySessionIds = useHistoryOnlySessionIds(
     archivedSessions,
     visibleMachineIds,
@@ -290,9 +401,11 @@ export function useVisibleArchivedSessionMetas(
     currentUserId,
     workspaceHistoryReadable,
     ownedMachineIds,
+    openLocalProjectMachineIds,
     readSharedSessions,
     sessionsById,
-    scope.workspaceId
+    scope.workspaceId,
+    privateReaders
   );
 
   const visibleArchivedSessions = useMemo(
@@ -308,7 +421,9 @@ export function useVisibleArchivedSessionMetas(
             ownedMachineIds,
             readSharedSessions,
             sessionsById,
-            scope.workspaceId
+            scope.workspaceId,
+            openLocalProjectMachineIds,
+            privateReaders
           )
         : [],
     [
@@ -320,9 +435,11 @@ export function useVisibleArchivedSessionMetas(
       visibleMachineIds,
       workspaceHistoryReadable,
       ownedMachineIds,
+      openLocalProjectMachineIds,
       readSharedSessions,
       sessionsById,
       scope.workspaceId,
+      privateReaders,
     ]
   );
 
@@ -331,6 +448,7 @@ export function useVisibleArchivedSessionMetas(
     historyOnlySessionIds,
     archivedSessions: visibleArchivedSessions,
     visibleMachineIds,
+    openLocalProjectMachineIds,
     visibleLocalProjectKeys,
     isLoading,
   };
@@ -339,6 +457,6 @@ export function useVisibleArchivedSessionMetas(
 /** Ownership is resolved by the same access rows as sharing management, including its BC fallback. */
 export function useMySessionScope(options: WorkspaceVisibilityOptions = {}) {
   const currentUserId = useWorkspaceLocalAccountId();
-  const { ownedMachineIds } = useVisibleMachineIdSet(options);
-  return { currentUserId, ownedMachineIds };
+  const { ownedMachineIds, openLocalProjectMachineIds } = useVisibleMachineIdSet(options);
+  return { currentUserId, ownedMachineIds, openLocalProjectMachineIds };
 }

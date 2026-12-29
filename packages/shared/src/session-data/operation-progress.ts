@@ -1,4 +1,5 @@
 import { historyValuesEqual } from '../history-values-equal';
+import { mergeThreadRootsScalar } from '../bot-threads';
 import type { LodyOperationItemResult, StoredLodyOperation } from '../session-orchestration';
 import type {
   OperationProgressContent,
@@ -39,7 +40,7 @@ const progressStatusForItem = (
   const key = getOperationProgressTargetKey(item.target);
   const targetStatus = statusByTarget?.get(key);
   const wasMaterialized = targetStatus !== undefined || materializedTargets?.has(key);
-  if (item.status === 'succeeded') return item.status;
+  if (item.status === 'succeeded') return item.standalone === true ? 'created' : item.status;
   if (item.status === 'failed' || item.status === 'cancelled') {
     if (targetStatus) return targetStatus;
     if (!wasMaterialized) return null;
@@ -71,10 +72,12 @@ export const buildOperationProgressContent = (
     return acc;
   }, []);
   if (items.length === 0) return null;
+  const originThreadId = operation.frozenContinuationConfig.originThreadId?.trim();
   return {
     type: 'operation_progress',
     operationId: operation.operationId,
     operationKind: operation.kind,
+    ...(originThreadId ? { originThreadId } : {}),
     items,
   };
 };
@@ -147,12 +150,14 @@ export function planOperationProgress(
     if (!content) return history;
     const merged = mergeOperationProgressContent(existingProgress, content);
     const nextItems = [merged];
+    const nextThreadRoots = mergeThreadRootsScalar(existing?.threadRoots, [merged.originThreadId]);
     const entry: SessionEntry = {
       ...(existing ?? {}),
       id,
       role: 'system',
       userId: operation.requesterUserId,
       timestamp: existing?.timestamp ?? timestamp,
+      ...(nextThreadRoots ? { threadRoots: nextThreadRoots } : {}),
       items: nextItems,
       fileDiff: existing?.fileDiff ?? [],
       finished: true,
@@ -204,7 +209,9 @@ export function findProgressMessageId(
         : [];
   const complete = [...operation.items, ...results].every((item) =>
     item.status === 'succeeded'
-      ? covered.get(getOperationProgressTargetKey(item.target)) === 'succeeded'
+      ? item.standalone === true
+        ? covered.has(getOperationProgressTargetKey(item.target))
+        : covered.get(getOperationProgressTargetKey(item.target)) === 'succeeded'
       : item.status === 'active' && item.inputDurable
         ? covered.has(getOperationProgressTargetKey(item.target))
         : true
@@ -218,31 +225,41 @@ export function planOperationCompletion(
   turn: SessionEntry
 ): SessionEntry[] {
   const progressMessageId = findProgressMessageId(history, operation);
+  const originThreadId = operation.frozenContinuationConfig.originThreadId?.trim();
   const desired = turn.items?.find((item) => item.type === 'operation_completion');
   if (desired?.type !== 'operation_completion') throw new Error('Missing completion item');
+  const attachOriginThread = (
+    entry: SessionEntry,
+    matches: (
+      item: Extract<NonNullable<SessionEntry['items']>[number], { type: 'operation_completion' }>
+    ) => boolean
+  ): SessionEntry => {
+    const nextThreadRoots = mergeThreadRootsScalar(entry.threadRoots, [
+      originThreadId,
+      desired.originThreadId,
+    ]);
+    return {
+      ...entry,
+      ...(nextThreadRoots ? { threadRoots: nextThreadRoots } : {}),
+      items: entry.items?.map((item) =>
+        item.type === 'operation_completion' && matches(item)
+          ? {
+              ...item,
+              ...(progressMessageId ? { progressMessageId } : {}),
+              ...(originThreadId ? { originThreadId } : {}),
+            }
+          : item
+      ),
+    };
+  };
   const existing = history.find((entry) => entry.id === turn.id);
-  if (!existing)
-    return [
-      ...history,
-      {
-        ...turn,
-        items: turn.items?.map((item) =>
-          item === desired && progressMessageId ? { ...item, progressMessageId } : item
-        ),
-      },
-    ];
+  if (!existing) {
+    return [...history, attachOriginThread(turn, (item) => item === desired)];
+  }
   if (existing.role !== 'system') return history;
   return history.map((entry) =>
-    entry !== existing
-      ? entry
-      : {
-          ...entry,
-          items: entry.items?.map((item) => {
-            if (item.type !== 'operation_completion' || item.deliveryId !== desired.deliveryId)
-              return item;
-            const next = progressMessageId ? { ...item, progressMessageId } : { ...item };
-            return next;
-          }),
-        }
+    entry === existing
+      ? attachOriginThread(entry, (item) => item.deliveryId === desired.deliveryId)
+      : entry
   );
 }

@@ -18,7 +18,7 @@
       "runtime": "none",
       "title": "New user enters an isolated local workspace through the bundled CLI",
       "owner": "desktop-bootstrap",
-      "feature": "src/features/onboarding.feature",
+      "feature": "src/specs/onboarding.spec.ts",
       "fixture": "fresh-local-workspace",
       "fingerprint": "2f8305bae7fd558b06ebe16c370a757493848da2531e96c48bcf2c0b3a97a215",
       "ownerPaths": [
@@ -76,7 +76,7 @@
       "runtime": "simulator",
       "title": "Stop and permanently delete a running ACP Session",
       "owner": "session-lifecycle",
-      "feature": "src/features/lifecycle.feature",
+      "feature": "src/specs/lifecycle.spec.ts",
       "fixture": "scripted-acp",
       "fingerprint": "beb2be11585dd90453549de89982f739c1dac077026294fcdfbd8827d6d8278c",
       "ownerPaths": [
@@ -132,7 +132,7 @@
       "runtime": "none",
       "title": "Synchronize user-rebound desktop shortcuts across windows and renderer reload",
       "owner": "desktop-shortcuts",
-      "feature": "src/features/shortcuts.feature",
+      "feature": "src/specs/shortcuts.spec.ts",
       "fixture": "fresh-local-workspace",
       "fingerprint": "ca40a75b29ba41bb0e96b2e86fbbff3d18b42f40878b35d631857d2addb3844f",
       "ownerPaths": [
@@ -197,7 +197,7 @@
       "runtime": "simulator",
       "title": "New-tab and shifted-punctuation shortcuts drive the conversation strip; sidebar digits do not select drafts",
       "owner": "desktop-shortcuts",
-      "feature": "src/features/shortcuts.feature",
+      "feature": "src/specs/shortcuts.spec.ts",
       "fixture": "ui-created-session-and-scripted-acp",
       "fingerprint": "f5f0e9466df960092d1dc99711851c1be8e534a988395ded231511fc4f9d66ea",
       "ownerPaths": [
@@ -269,7 +269,7 @@
       "runtime": "simulator",
       "title": "Delete a worktree Session with ACP and Terminal resources",
       "owner": "work-lifecycle",
-      "feature": "src/features/lifecycle.feature",
+      "feature": "src/specs/lifecycle.spec.ts",
       "fixture": "synthetic-git-and-scripted-acp",
       "fingerprint": "5beb37208e9e503a21177a8291f7f35472d32a9ff241ac459f070a02c413b31c",
       "ownerPaths": [
@@ -328,7 +328,7 @@
       "runtime": "none",
       "title": "Connect an auxiliary Workspace window with isolated persistent sync caches",
       "owner": "desktop-windows",
-      "feature": "src/features/desktop-windows.feature",
+      "feature": "src/specs/desktop-windows.spec.ts",
       "fixture": "fresh-local-workspace",
       "fingerprint": "63f89f6ae59f0e7ec1bb23be631e3a0a5cc18c0957db634d5b0cf06cf2ce1a8e",
       "ownerPaths": [
@@ -387,7 +387,7 @@
       "runtime": "simulator",
       "title": "Open, hide, and switch a synthetic large diff",
       "owner": "review-lifecycle",
-      "feature": "src/features/lifecycle.feature",
+      "feature": "src/specs/lifecycle.spec.ts",
       "fixture": "synthetic-large-diff-and-scripted-acp",
       "fingerprint": "b5f672ce3fafd7b8ebb8223b3b2c79a2b1ef83e0103a43508814920f26bb59f0",
       "ownerPaths": [
@@ -449,7 +449,7 @@
       "runtime": "simulator",
       "title": "Create a workspace MCP server and preserve explicit turn selection through dispatch",
       "owner": "workspace-catalog",
-      "feature": "src/features/mcp-catalog.feature",
+      "feature": "src/specs/mcp-catalog.spec.ts",
       "fixture": "synthetic-stdio-mcp-and-scripted-acp",
       "fingerprint": "6b0a21b7f13f9d43adfa0ec34d26d4cae3a4a63871a67dbbcad1ea1eb307cba4",
       "ownerPaths": [
@@ -507,7 +507,7 @@
       "runtime": "simulator",
       "title": "Retire ACP and remount edited MCP configuration on the next turn of the same Session",
       "owner": "workspace-catalog",
-      "feature": "src/features/mcp-catalog.feature",
+      "feature": "src/specs/mcp-catalog.spec.ts",
       "fixture": "synthetic-stdio-mcp-and-scripted-acp",
       "fingerprint": "2aaf2a6db0d54e0a9e18dbf264dcea0a60fb30fcfdcf61bfc7fe852d61d8e4cc",
       "ownerPaths": [
@@ -572,7 +572,7 @@
       "runtime": "simulator",
       "title": "Create an Agent Role and freeze its execution target into a Session",
       "owner": "workspace-catalog",
-      "feature": "src/features/agent-role.feature",
+      "feature": "src/specs/agent-role.spec.ts",
       "fixture": "scripted-agent-role",
       "fingerprint": "1f2bc41853b8b774bf33944b5c7319b200f27190b39f4cd0ef2b773009a2772e",
       "ownerPaths": [
@@ -630,7 +630,7 @@
       "state": "active",
       "priority": "P1",
       "runtime": "simulator",
-      "feature": "src/features/session-fork.feature",
+      "feature": "src/specs/session-fork.spec.ts",
       "title": "Fork a completed Session into an independent worktree Session",
       "owner": "session-lifecycle",
       "fixture": "synthetic-git-and-scripted-acp",
@@ -688,7 +688,7 @@
       "runtime": "simulator",
       "title": "Rename, pin, archive, and restore a local Session",
       "owner": "session-lifecycle",
-      "feature": "src/features/session-management.feature",
+      "feature": "src/specs/session-management.spec.ts",
       "fixture": "ui-created-session-and-scripted-acp",
       "fingerprint": "01436f3a914e841f9240ef7fc814431550814e62a25810511ccc24980b070f11",
       "ownerPaths": [
@@ -748,7 +748,7 @@
       "runtime": "simulator",
       "title": "Opened Sessions survive opener archive and delete with dangling provenance",
       "owner": "session-lifecycle",
-      "feature": "src/features/session-management.feature",
+      "feature": "src/specs/session-management.spec.ts",
       "fixture": "session-fork-and-seeded-relations",
       "fingerprint": "44fb98c9f5d0f5bbd93acb3185c24de4909f562138f0d35eb9a63858e816c1b3",
       "ownerPaths": [
@@ -822,7 +822,7 @@
       "runtime": "none",
       "title": "Add, select, and remove a local project without deleting its directory",
       "owner": "local-project-lifecycle",
-      "feature": "src/features/project-lifecycle.feature",
+      "feature": "src/specs/project-lifecycle.spec.ts",
       "fixture": "synthetic-git-project",
       "fingerprint": "3274bf3b1871b35d0ad20252b76a51fe9d73273493b820e0849b9c80b795e2f6",
       "ownerPaths": [
@@ -879,7 +879,7 @@
       "runtime": "simulator",
       "title": "Remove one queued follow-up and dispatch only the retained message",
       "owner": "session-message-queue",
-      "feature": "src/features/session-queue.feature",
+      "feature": "src/specs/session-queue.spec.ts",
       "fixture": "file-signaled-scripted-acp",
       "fingerprint": "08f272b9e146c4292d0f93f152f07ef7d1eb3db0ca2aadf12305d1604f539075",
       "ownerPaths": [
@@ -929,13 +929,64 @@
       "estimatedMinutes": 4
     },
     {
+      "id": "LODY-QUEUE-002",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Force interrupt active turn and dispatch follow-up when steer is unsupported",
+      "owner": "session-message-queue",
+      "feature": "src/specs/session-queue.spec.ts",
+      "fixture": "file-signaled-scripted-acp",
+      "fingerprint": "1dec6e466bea23ce612cf224d7f7f5a7017680326c57602d50fb91975cd7cec5",
+      "ownerPaths": [
+        "apps/cli/src/session/session-dispatch-watcher.ts",
+        "packages/components/src/components/settings/general-setting.tsx",
+        "packages/components/src/components/sessions/session-message-submit-route.ts",
+        "packages/components/src/lib/session-send-delivery.ts"
+      ],
+      "actions": [
+        {
+          "id": "settings.enableSteerForceInterrupt"
+        },
+        {
+          "id": "session.createHeld"
+        },
+        {
+          "id": "session.sendFollowUpDuringHeldTurn"
+        }
+      ],
+      "checkpoints": [
+        "active turn receives session/cancel and ends with stopReason cancelled",
+        "follow-up dispatches automatically without pausing the inbox",
+        "follow-up reply renders and no pending queue items remain"
+      ],
+      "cleanup": ["owned ACP process exits with the isolated desktop"],
+      "coverage": {
+        "renderer": "Steer force-interrupt setting and composer interrupt-and-queue route",
+        "electronIpc": "Real window, cancel RPC, and Session dispatch RPC",
+        "bundledCli": "Durable interrupt cancellation policy forwarding and follow-up dispatch",
+        "durableState": "Control-doc cancelRequest with pauseInbox: false and pending turn activation",
+        "externalWire": "File-signaled scripted ACP without native steer"
+      },
+      "signals": {
+        "criticality": 4,
+        "boundaryRisk": 5,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": ["session"],
+      "blockedReason": null,
+      "estimatedMinutes": 4
+    },
+    {
       "id": "LODY-MCP-002",
       "state": "active",
       "priority": "P1",
       "runtime": "none",
       "title": "Edit, disable, re-enable, and delete a workspace MCP catalog entry",
       "owner": "workspace-catalog",
-      "feature": "src/features/mcp-catalog-editing.feature",
+      "feature": "src/specs/mcp-catalog-editing.spec.ts",
       "fixture": "synthetic-workspace-mcp-entry",
       "fingerprint": "e132b9f2c20e861728fe7b645ece1791efeebfd511db02d159c904b723c8945e",
       "ownerPaths": [
@@ -991,7 +1042,7 @@
       "runtime": "none",
       "title": "Switch between local projects without duplicating a reopened folder",
       "owner": "local-project-lifecycle",
-      "feature": "src/features/project-reopen.feature",
+      "feature": "src/specs/project-reopen.spec.ts",
       "fixture": "two-synthetic-git-projects",
       "fingerprint": "866cf3e614287ecf101633da6937f74de9b74acfcf9dda27db7c0a0bdde6cc96",
       "ownerPaths": [
@@ -1047,7 +1098,7 @@
       "runtime": "none",
       "title": "Cancel a theme preview without replacing the committed appearance",
       "owner": "desktop-settings",
-      "feature": "src/features/settings-appearance.feature",
+      "feature": "src/specs/settings-appearance.spec.ts",
       "fixture": "isolated-electron-user-data",
       "fingerprint": "5f9692a1b1a4a348aa46781bcf959961a216595592b4a109caba5fe3e5a452c8",
       "ownerPaths": [
@@ -1103,7 +1154,7 @@
       "runtime": "simulator",
       "title": "Mark a Session unread and clear the state by opening it",
       "owner": "session-read-state",
-      "feature": "src/features/session-read-state.feature",
+      "feature": "src/specs/session-read-state.spec.ts",
       "fixture": "two-ui-created-sessions-and-scripted-acp",
       "fingerprint": "a5df70f326431cd5ac346e3327fed15a985477bca64e873ee1f1b4e09984866d",
       "ownerPaths": [
@@ -1160,7 +1211,7 @@
       "runtime": "simulator",
       "title": "Dispatch consecutive follow-ups sent to an idle Session exactly once and in order",
       "owner": "session-send-delivery",
-      "feature": "src/features/session-follow-up.feature",
+      "feature": "src/specs/session-follow-up.spec.ts",
       "fixture": "scripted-acp",
       "fingerprint": "c7e4c67d5bc5b5cbdf10363bea023f4de3a052c30e1205557f839051972ae18a",
       "ownerPaths": [
@@ -1220,7 +1271,7 @@
       "runtime": "simulator",
       "title": "Search, rename, revisit, archive, and delete across a three-Session index",
       "owner": "session-search",
-      "feature": "src/features/sidebar-search.feature",
+      "feature": "src/specs/sidebar-search.spec.ts",
       "fixture": "three-ui-created-sessions-and-scripted-acp",
       "fingerprint": "6bd5ef160471a73c8180652953372bbbd9b9f586dd9c8db950388d2dcb177c1f",
       "ownerPaths": [
@@ -1290,7 +1341,7 @@
       "runtime": "simulator",
       "title": "Exercise text attachment draft, persistence, Archive, and cross-Session isolation",
       "owner": "session-file-attachment",
-      "feature": "src/features/text-attachment.feature",
+      "feature": "src/specs/text-attachment.spec.ts",
       "fixture": "two-ui-created-sessions-local-text-and-scripted-acp",
       "fingerprint": "6ba3d4df0f911a006f91db85c932c3607cbc7497f6b6682ac913199e5e8e4649",
       "ownerPaths": [
@@ -1367,7 +1418,7 @@
       "runtime": "simulator",
       "title": "Control and persist a goal across metadata updates, UI revisit, Archive, and Session isolation",
       "owner": "session-goal-control",
-      "feature": "src/features/session-goal.feature",
+      "feature": "src/specs/session-goal.spec.ts",
       "fixture": "goal-capable-two-session-scripted-acp",
       "fingerprint": "870f809122eb54e50baa12dfe01a65ecc54bd31571e669ba3df4f599c6967f64",
       "ownerPaths": [
@@ -1440,7 +1491,7 @@
       "runtime": "simulator",
       "title": "Validate, edit, revisit, dispatch, and delete two custom command Agent Providers",
       "owner": "agent-provider-catalog",
-      "feature": "src/features/agent-provider-lifecycle.feature",
+      "feature": "src/specs/agent-provider-lifecycle.spec.ts",
       "fixture": "two-editable-custom-command-scripted-acp",
       "fingerprint": "ba82d51c6dba18c3bfbd2a383c8e429e49b1589e28d700ea1573560247933d7e",
       "ownerPaths": [
@@ -1511,7 +1562,7 @@
       "runtime": "simulator",
       "title": "Copy Markdown across user, assistant, streaming, revisit, cancel, and Session isolation boundaries",
       "owner": "session-context-copy",
-      "feature": "src/features/conversation-context-copy.feature",
+      "feature": "src/specs/conversation-context-copy.spec.ts",
       "fixture": "two-session-rich-markdown-streaming-scripted-acp",
       "fingerprint": "48caeb56b763e1350b9fa34212a141c9895b8e87a28d49b578e1c19dc982b5ea",
       "ownerPaths": [
@@ -1585,7 +1636,7 @@
       "priority": "P1",
       "runtime": "simulator",
       "owner": "session-turn-lifecycle",
-      "feature": "src/features/turn-lifecycle.feature",
+      "feature": "src/specs/turn-lifecycle.spec.ts",
       "fixture": "turn-lifecycle-scripted-acp",
       "fingerprint": "9840ff40f86dc622d834f8b4ef37ab91afa1b0ef0d3624eaa4651f7bcee85f89",
       "blockedReason": null,
@@ -1639,7 +1690,7 @@
       "priority": "P1",
       "runtime": "simulator",
       "owner": "session-turn-lifecycle",
-      "feature": "src/features/turn-lifecycle.feature",
+      "feature": "src/specs/turn-lifecycle.spec.ts",
       "fixture": "turn-lifecycle-scripted-acp",
       "fingerprint": "8f2de5367388d2c5e6d48be34f771c922fcc8fe43b082073ffe9da7fee1f88de",
       "blockedReason": null,
@@ -1692,7 +1743,7 @@
       "priority": "P1",
       "runtime": "simulator",
       "owner": "session-turn-lifecycle",
-      "feature": "src/features/turn-lifecycle.feature",
+      "feature": "src/specs/turn-lifecycle.spec.ts",
       "fixture": "turn-lifecycle-scripted-acp",
       "fingerprint": "47415e16e0746ae89fffd29b4e8e9ff1a723226eb1b6a210698b4117e20a0667",
       "blockedReason": null,
@@ -1742,7 +1793,7 @@
       "priority": "P1",
       "runtime": "simulator",
       "owner": "session-turn-lifecycle",
-      "feature": "src/features/turn-lifecycle.feature",
+      "feature": "src/specs/turn-lifecycle.spec.ts",
       "fixture": "turn-lifecycle-scripted-acp",
       "fingerprint": "ecad7c2d0cbbaebc38852bcf2eb0cb7e187a4f6bf8f024411bc733995d5e666c",
       "blockedReason": null,
@@ -1792,7 +1843,7 @@
       "priority": "P1",
       "runtime": "simulator",
       "owner": "session-turn-lifecycle",
-      "feature": "src/features/turn-lifecycle.feature",
+      "feature": "src/specs/turn-lifecycle.spec.ts",
       "fixture": "turn-lifecycle-scripted-acp",
       "fingerprint": "641597a0c8c82adbad6ec1a62ed2afe8174989ec3320813d2c50111ca10526cd",
       "blockedReason": null,
@@ -1838,6 +1889,560 @@
         "escapedDefect": true
       },
       "estimatedMinutes": 3
+    },
+    {
+      "id": "LODY-SWITCH-001",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Switch Agents in-place mid-Session with sanitized handover replay and action boundaries",
+      "owner": "session-agent-switch",
+      "feature": "src/specs/session-agent-switch.spec.ts",
+      "fixture": "two-provider-scripted-acp-agent-switch",
+      "fingerprint": "787a5f1ec0c1f5a680f56a63140d27efb8122371a8ecac4828a1ee70e34e0b06",
+      "ownerPaths": [
+        "apps/cli/src/session/",
+        "packages/shared/src/replay-prompt-builder.ts",
+        "packages/components/src/components/sessions/"
+      ],
+      "actions": [
+        {
+          "id": "agent.configureTwoScriptedProviders"
+        },
+        {
+          "id": "session.completeInitialTurnOnProviderA"
+        },
+        {
+          "id": "composer.stageAndRevertAgentSwitch"
+        },
+        {
+          "id": "session.switchMidConversationAndHoldProviderB"
+        },
+        {
+          "id": "session.completeHandoverAndCleanup"
+        }
+      ],
+      "checkpoints": [
+        "reverting a staged switch keeps SessionMeta unchanged and starts no Provider B process",
+        "committing handover retires Provider A OS process cleanly and starts fresh Provider B ACP session",
+        "Provider B prompt includes sanitized prose and file diff facts while excluding thought, raw tool titles, and raw tool text",
+        "agent_switched inline divider renders and blocks pre-switch Fork and Edit until Provider B completes a turn",
+        "Fork re-enables for the completed post-switch reply and cleanup exits Provider B process"
+      ],
+      "cleanup": [
+        "Provider A and Provider B OS processes exit",
+        "Session and synthetic Providers are permanently deleted"
+      ],
+      "coverage": {
+        "renderer": "Run config Agent switch, handover banner & Revert, agent_switched divider, Fork and Edit boundary gating",
+        "electronIpc": "Real window and Session RPC across mid-session provider switch",
+        "bundledCli": "Old ACP teardown, fresh ACP spawn with agent_switch sanitized replay, and durable handover commit",
+        "durableState": "SessionMeta switch persistence, deterministic agent_switched notice, and clean deletion",
+        "externalWire": "Two-variant scripted ACP"
+      },
+      "signals": {
+        "criticality": 5,
+        "boundaryRisk": 5,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": ["session"],
+      "blockedReason": null,
+      "estimatedMinutes": 3
+    },
+    {
+      "id": "LODY-BOT-001",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Enable Bot mode beta flags, filter unsupported custom ACP agents in onboarding, and switch between the Bot and Session lists",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-lifecycle.spec.ts",
+      "fixture": "scripted-acp-system-prompt",
+      "ownerPaths": [
+        "packages/shared/src/bot-session.ts",
+        "packages/components/src/atoms/settings.ts",
+        "packages/components/src/components/settings/beta-features-setting.tsx",
+        "packages/components/src/components/settings/bot-setting.tsx",
+        "packages/components/src/components/bot/bot-onboarding.tsx",
+        "packages/components/src/components/bot/bot-navigation-list.tsx",
+        "packages/components/src/components/bot/specialist-bot-dialog.tsx"
+      ],
+      "actions": [
+        {
+          "id": "agent.seedCustomSystemPrompt"
+        },
+        {
+          "id": "settings.revealAndEnableBotModeFlags"
+        },
+        {
+          "id": "bot.openOnboardingFromSettings"
+        },
+        {
+          "id": "bot.fillOnboardingStep1AndAdvance"
+        },
+        {
+          "id": "bot.verifyCustomAgentFilteredAndBackPreservesDraft"
+        },
+        {
+          "id": "rail.switchBetweenBotAndSessionLists"
+        },
+        {
+          "id": "settings.disableBotModeFlags"
+        }
+      ],
+      "checkpoints": [
+        "Bot nav entry, sidebar Bots section, and Assistant settings tab stay hidden until Developer mode and Lody Agent beta flags are enabled",
+        "Bot switch unlocks and defaults enabled when Lody Agent is enabled",
+        "Bot onboarding step 2 lists the local machine, filters out a custom scripted ACP agent advertising systemPrompt, and disables Start chatting",
+        "Returning to onboarding step 1 preserves edited name and SOUL.md",
+        "Without a Bot the rail's Bot entry leads to creating one, and the Session entry brings the Session list back",
+        "Disabling Lody Agent and Developer mode hides the navigation rail again"
+      ],
+      "cleanup": [
+        "Lody Agent and Developer mode switches turned off",
+        "Seeded custom ACP agent config deleted"
+      ],
+      "coverage": {
+        "renderer": "About developer-mode reveal, Beta features switches, Bot settings empty state, 2-step BotOnboarding, navigation rail list switch",
+        "electronIpc": "Real window, Settings navigation, and E2E bridge agent seeding",
+        "bundledCli": "Real owned runtime and local machine agent-config catalog",
+        "durableState": "Beta flags in localStorage; custom agent config create/delete",
+        "externalWire": "Scripted ACP with opt-in systemPrompt capability (not started because onboarding filters custom agents)"
+      },
+      "signals": {
+        "criticality": 4,
+        "boundaryRisk": 4,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 2,
+      "fingerprint": "515bc44ac46b8bb9ac75b49f2efae39a8c4382ea94dfe24558bf8cc0bc1ab0f5"
+    },
+    {
+      "id": "LODY-BOT-002",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Dispatch Bot reply bubbles, decision cards, child sessions, and resolve items in the Global Inbox Island",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-dispatch-and-inbox.spec.ts",
+      "fixture": "scripted-acp-bot-mcp",
+      "ownerPaths": [
+        "apps/cli/src/bot/",
+        "apps/cli/src/mcp/bot-tools.ts",
+        "packages/components/src/components/bot/bot-chat-surface.tsx",
+        "packages/components/src/components/bot/bot-detail.tsx",
+        "packages/components/src/components/bot/bot-task-board.tsx",
+        "packages/components/src/inbox/global-inbox-island.tsx"
+      ],
+      "actions": [
+        {
+          "id": "bot.seedPrimaryWithScriptedAcp"
+        },
+        {
+          "id": "bot.sendUserMessage"
+        },
+        {
+          "id": "acp.callBotSendMessageAndStatusAndSessionCreate"
+        },
+        {
+          "id": "bot.verifyBubbleRenderedAndRawThoughtToolCallHidden"
+        },
+        {
+          "id": "inbox.peekResolveAndDismissDecisionCard"
+        },
+        {
+          "id": "bot.sendThreadReplyAndAcceptTask"
+        }
+      ],
+      "checkpoints": [
+        "CLI sends appended Bot system prompt and exposes owner_primary lody_bot_* MCP tools",
+        "lody_bot_send_message bubble and decision card render while raw agent_thought_chunk and tool_call updates remain hidden",
+        "Global Inbox Island displays decision card peek, resolves/dismisses it, and supports thread reply plus task acceptance"
+      ],
+      "cleanup": [
+        "Bot and child sessions archived and deleted",
+        "Seeded Bot row and custom ACP agent config removed"
+      ],
+      "coverage": {
+        "renderer": "BotChatSurface, decision card actions, thread panel, BotTaskBoard, and GlobalInboxIsland",
+        "electronIpc": "Real window and Session RPC",
+        "bundledCli": "Bot session bootstrap, systemPrompt delivery, and lody_bot_* MCP tool execution",
+        "durableState": "Bot chat history, decision card resolution, WorkItem, and child session creation",
+        "externalWire": "Scripted ACP with systemPrompt capability calling lody MCP tools"
+      },
+      "signals": {
+        "criticality": 5,
+        "boundaryRisk": 5,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 3,
+      "fingerprint": "ee740071a9fbf986382ec010d1eae0747fb848cd1de74d7d592e33a9d8965ceb"
+    },
+    {
+      "id": "LODY-BOT-003",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Create a Notify-Only Schedule trigger in the Connectors panel, run manually, and inspect routine vs needs_decision receipts",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-triggers-panel.spec.ts",
+      "fixture": "scripted-acp-bot-mcp",
+      "ownerPaths": [
+        "apps/cli/src/automations/connectors/",
+        "packages/components/src/components/bot/bot-triggers-panel.tsx",
+        "packages/components/src/components/bot/bot-trigger-receipt-row.tsx"
+      ],
+      "actions": [
+        {
+          "id": "bot.seedPrimaryWithScriptedAcp"
+        },
+        {
+          "id": "bot.openConnectorsSidePanel"
+        },
+        {
+          "id": "bot.createDefaultNotifyOnlyScheduleTrigger"
+        },
+        {
+          "id": "bot.runTriggerManuallyForRoutineAndNeedsDecision"
+        },
+        {
+          "id": "bot.verifyCollapsedRoutineAndExpandedDecisionReceipts"
+        }
+      ],
+      "checkpoints": [
+        "New Schedule trigger defaults to Notify-Only (summarize_and_notify) policy",
+        "Manual run with routine outcome renders a collapsed trigger receipt row",
+        "Manual run with needs_decision outcome renders an expanded trigger receipt row"
+      ],
+      "cleanup": [
+        "Created Schedule trigger deleted",
+        "Bot session, hidden trigger context sessions, and seeded Bot row removed"
+      ],
+      "coverage": {
+        "renderer": "BotTriggersPanel, ScheduleConnectorForm, and BotTriggerReceiptRow",
+        "electronIpc": "Real window and session/bot-triggers RPC",
+        "bundledCli": "Connector service schedule trigger persistence, manual run, and hidden trigger context dispatch",
+        "durableState": "Workspace Flock trigger row and Bot trigger receipt entries",
+        "externalWire": "Scripted ACP with systemPrompt capability executing trigger context turns"
+      },
+      "signals": {
+        "criticality": 4,
+        "boundaryRisk": 4,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 3,
+      "fingerprint": "1e73711b1638553eb7c7dbfaa7472b7019f5f1c51688e072d6f472acf0f719ea"
+    },
+    {
+      "id": "LODY-BOT-004",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Review and act on cross-member Bot collaboration requests in the Bot UI and Global Inbox",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-collaboration-ui.spec.ts",
+      "fixture": "scripted-acp-bot-collab",
+      "ownerPaths": [
+        "apps/cli/src/bot/",
+        "packages/components/src/components/bot/bot-collab-request-card.tsx",
+        "packages/components/src/components/bot/bot-collab-approval-banner.tsx",
+        "packages/components/src/inbox/sources/bot-collab-inbox-source.tsx"
+      ],
+      "actions": [
+        {
+          "id": "bot.seedPrimaryAndCollabRequestInFlock"
+        },
+        {
+          "id": "bot.inspectCollabRequestInTaskBoardAndInbox"
+        },
+        {
+          "id": "bot.approveOrDeclineCollabRequest"
+        }
+      ],
+      "checkpoints": [
+        "Seeded cross-member BotCollabRequestDoc renders in Bot collaboration UI and Global Inbox",
+        "Owner approval or decline updates request status in Workspace Flock and clears pending Inbox attention"
+      ],
+      "cleanup": ["Seeded Bot, collaboration request row, and custom ACP agent config removed"],
+      "coverage": {
+        "renderer": "BotCollabApprovalBanner, BotCollabRequestCard, BotTaskBoard collab section, and GlobalInboxIsland",
+        "electronIpc": "Real window and Workspace Flock writer IPC",
+        "bundledCli": "Cross-member collaboration request status handling",
+        "durableState": "Workspace Flock botRequest row updates",
+        "externalWire": "Scripted ACP with systemPrompt capability (when approved)"
+      },
+      "signals": {
+        "criticality": 3,
+        "boundaryRisk": 4,
+        "changeFrequency": 3,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 3,
+      "fingerprint": "00c49c9f3d139393c721c3971fe8ef3c9fc85f87aa02060588e0d3533ec1ea65"
+    },
+    {
+      "id": "LODY-BOT-005",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Visit a Bot conversation, edit Bot settings, create and switch a Specialist Bot, and reset conversation while preserving WorkItem identity",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-lifecycle.spec.ts",
+      "fixture": "scripted-acp-bot-lifecycle",
+      "ownerPaths": [
+        "packages/shared/src/bot-session.ts",
+        "packages/components/src/components/bot/bot-detail.tsx",
+        "packages/components/src/components/bot/bot-session-lifecycle.ts",
+        "packages/components/src/components/settings/bot-setting.tsx",
+        "packages/components/src/components/bot/bot-navigation-list.tsx"
+      ],
+      "actions": [
+        {
+          "id": "bot.seedPrimarySpecialistAndWorkItem"
+        },
+        {
+          "id": "bot.visitPrimaryDetailAndEditSettings"
+        },
+        {
+          "id": "bot.switchBetweenPrimaryAndSpecialistInSidebar"
+        },
+        {
+          "id": "bot.startNewConversationAndVerifyIdentityAndWorkItemPersist"
+        }
+      ],
+      "checkpoints": [
+        "Primary Bot renders at /local/bots/ and edits in BotSetting persist name and SOUL.md",
+        "The Bot list switches between Primary Bot and Specialist Bot routes",
+        "Specialist Bot creation dialog filters out the custom scripted ACP agent on step 3 and disables submit",
+        "Starting a new conversation rotates activeSessionId while keeping Bot id, profile, and BotWorkItemDoc intact"
+      ],
+      "cleanup": [
+        "Archived and active Bot sessions deleted",
+        "Seeded Bot rows, WorkItem row, and custom ACP agent config removed"
+      ],
+      "coverage": {
+        "renderer": "BotDetail, BotSetting, BotNavigationList, SpecialistBotDialog gating, and BotTaskBoard",
+        "electronIpc": "Real window, Session RPC, and Workspace Flock writer IPC",
+        "bundledCli": "Real owned runtime and session creation/archive",
+        "durableState": "WorkspaceBot, BotWorkItemDoc, and activeSessionId rotation across reset",
+        "externalWire": "Scripted ACP with opt-in systemPrompt capability"
+      },
+      "signals": {
+        "criticality": 4,
+        "boundaryRisk": 4,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 3,
+      "fingerprint": "6cff92129a4b9b501b2736418453f8ffed55b6ed925124bada89efcd00b5dd9f"
+    },
+    {
+      "id": "LODY-BOT-006",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Edit Bot SOUL.md in the Memory panel, write and search via MCP with Git history, share across Bots, and inspect OSS Memory settings",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-memory.spec.ts",
+      "fixture": "scripted-acp-bot-memory",
+      "ownerPaths": [
+        "packages/shared/src/memory-repo.ts",
+        "apps/cli/src/memory/",
+        "apps/cli/src/mcp/memory-tools.ts",
+        "apps/cli/src/bot/bot-system-prompt.ts",
+        "packages/components/src/components/memory/memory-repo-browser.tsx",
+        "packages/components/src/components/settings/lody-memory-section.tsx",
+        "packages/components/src/components/bot/bot-detail.tsx"
+      ],
+      "actions": [
+        {
+          "id": "bot.seedPrimaryWithInitialSoulAndOpenMemoryPanel"
+        },
+        {
+          "id": "bot.editAndSaveSoulMarkdownInMemoryBrowser"
+        },
+        {
+          "id": "bot.sendPromptWritingAndSearchingMemoryViaMcp"
+        },
+        {
+          "id": "bot.refreshMemoryPanelAndOpenCreatedNote"
+        },
+        {
+          "id": "bot.seedSpecialistSharingMemoryAndSearchViaMcp"
+        },
+        {
+          "id": "settings.openMemoryAndVerifyBoundBotsWithoutCloudMigration"
+        }
+      ],
+      "checkpoints": [
+        "Editing SOUL.md in the Memory side-panel tab disables Save on completion and writes updated content to <dataDir>/memories/<memoryId>/SOUL.md",
+        "First Bot prompt injects the updated SOUL.md into the ACP systemPrompt",
+        "lody_memory_write creates notes/release.md on disk with Lody Memory <memory@lody.local> Git commits and lody_memory_search returns it",
+        "Refreshing the Memory panel lists notes/release.md and displays its content in the editor",
+        "A second Specialist Bot bound to the same memoryId reads notes/release.md via lody_memory_search",
+        "Settings Memory row lists both bound Bots and omits the cloud migration action in the local OSS build"
+      ],
+      "cleanup": [
+        "Seeded custom ACP agent config removed",
+        "Isolated Electron and Lody data directories discarded by harness teardown"
+      ],
+      "coverage": {
+        "renderer": "BotDetail Memory side-panel tab, MemoryRepoBrowser, and LodyMemorySection",
+        "electronIpc": "Real window, Memory repo RPC, Settings, and Workspace Flock writer IPC",
+        "bundledCli": "LocalFsMemoryBackend Git commits, Bot SOUL.md prompt bootstrap, and lody_memory_* MCP tools",
+        "durableState": "Local Lody Memory Git repository under <dataDir>/memories/<memoryId>/ and shared WorkspaceBot bindings",
+        "externalWire": "Scripted ACP with systemPrompt, httpMcp, and connectMcp capabilities"
+      },
+      "signals": {
+        "criticality": 4,
+        "boundaryRisk": 4,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 3,
+      "fingerprint": "5701d87a404a514fe45c7bb151ce8c1f1497f49762d56ce8e4924e4be7f386b6"
+    },
+    {
+      "id": "LODY-BOT-007",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Keep a Bot child conversation with its Bot across lists, links and its full page, and drag it into Today",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-session-placement.spec.ts",
+      "fixture": "scripted-acp-bot-mcp",
+      "ownerPaths": [
+        "packages/components/src/lib/bot-hosted-sessions.ts",
+        "packages/components/src/components/bot/bot-hosted-session.tsx",
+        "packages/components/src/components/bot/bot-navigation-list.tsx",
+        "packages/components/src/components/navigation-rail.tsx",
+        "packages/components/src/lib/session-mention-drag.ts"
+      ],
+      "actions": [
+        {
+          "id": "bot.seedPrimaryWithScriptedAcp"
+        },
+        {
+          "id": "acp.createChildSession"
+        },
+        {
+          "id": "rail.openSessionList"
+        },
+        {
+          "id": "bot.openChildByLinkAndFullPage"
+        },
+        {
+          "id": "today.dragChildFromBotList"
+        }
+      ],
+      "checkpoints": [
+        "A Bot child conversation is absent from the Session list",
+        "A link to it opens the Bot page with its side panel tab selected",
+        "Its full page keeps the Bot entry current and leads back to the Bot",
+        "Beside Today the Bot lists its child conversation, which drops into the notes"
+      ],
+      "cleanup": [
+        "Bot and child sessions archived and deleted",
+        "Seeded Bot row and custom ACP agent config removed"
+      ],
+      "coverage": {
+        "renderer": "NavigationRail, BotNavigationList, BotHostedSessionGate, and Today mention drop",
+        "electronIpc": "Real window and Session RPC",
+        "bundledCli": "Bot session bootstrap and lody_session_create MCP execution",
+        "durableState": "Child session creation and Today mention",
+        "externalWire": "Scripted ACP with systemPrompt capability calling lody MCP tools"
+      },
+      "signals": {
+        "criticality": 5,
+        "boundaryRisk": 5,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 2,
+      "fingerprint": "6c511251a9b6355dc54daa73e49829d924cfb44c9b3bbaac58d59f4944db0d3f"
+    },
+    {
+      "id": "LODY-BOT-008",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Keep a conversation the user started in the Session list after handing it to a Bot",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-session-placement.spec.ts",
+      "fixture": "scripted-acp-bot-mcp",
+      "ownerPaths": [
+        "packages/components/src/lib/bot-hosted-sessions.ts",
+        "packages/components/src/components/bot/bot-hosted-session.tsx",
+        "packages/components/src/components/bot/bot-task-board-model.ts",
+        "apps/cli/src/mcp/bot-tools.ts"
+      ],
+      "actions": [
+        {
+          "id": "session.createOwn"
+        },
+        {
+          "id": "bot.seedPrimaryWithScriptedAcp"
+        },
+        {
+          "id": "acp.addOwnSessionToWorkItem"
+        },
+        {
+          "id": "session.openFollowingBot"
+        }
+      ],
+      "checkpoints": [
+        "The Bot's task card marks the conversation as created by the user",
+        "The conversation stays in the Session list",
+        "Its header names the following Bot and opens the same conversation as a tab on the Bot page"
+      ],
+      "cleanup": [
+        "Bot and child sessions archived and deleted",
+        "Seeded Bot row and custom ACP agent config removed"
+      ],
+      "coverage": {
+        "renderer": "BotTaskBoard handover mark, Session list placement, and BotFollowingButton",
+        "electronIpc": "Real window and Session RPC",
+        "bundledCli": "lody_bot_work_item MCP execution",
+        "durableState": "Work item membership stamped on the user's own Session",
+        "externalWire": "Scripted ACP with systemPrompt capability calling lody MCP tools"
+      },
+      "signals": {
+        "criticality": 5,
+        "boundaryRisk": 5,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 2,
+      "fingerprint": "84c46e474cca2e17e1c1d608450855d8615da00ef2b2c6bd9ae7d5dedfb5fd73"
     }
   ]
 }

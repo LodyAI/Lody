@@ -91,9 +91,19 @@ async function loadUpdater({
       '@lody/shared/node/process': { startProcessLegacy: () => ({ child: {} }) },
       '@lody/shared/electron-ipc': { IPC_PUSH_CHANNELS: { updaterState: 'updater-state' } },
       '../utils': { formatUnknownError: String },
+      '../platform': {
+        desktopInstallationProfile: {
+          desktopProductName: 'Lody',
+          desktopLinuxExecutableName: 'lodyDesktop'
+        }
+      },
       '../window-state': windowState,
       '../relaunch-intent': relaunchIntent ?? {},
-      './app-updater-linux-install': linuxInstall ?? {},
+      './app-updater-linux-install': {
+        resolveLinuxDebExecutablePath: () => '/opt/Lody/lodyDesktop',
+        resolveLinuxDebRelaunchOptions: () => undefined,
+        ...(linuxInstall ?? {})
+      },
       './app-updater-metadata': { readUpdaterReleaseMetadata: () => ({}) },
       './app-updater-sparkle-events': { sparkleEventToStatePatch },
       './app-updater-sparkle-policy': {
@@ -106,7 +116,15 @@ async function loadUpdater({
     },
     {
       AbortSignal,
-      process: { platform: 'linux', arch, env: {}, resourcesPath: '/synthetic' },
+      setTimeout,
+      clearTimeout,
+      process: {
+        platform: 'linux',
+        arch,
+        argv: ['/synthetic/lodyDesktop'],
+        env: {},
+        resourcesPath: '/synthetic'
+      },
       setInterval: (callback) => {
         const handle = { callback }
         intervals.add(handle)
@@ -228,6 +246,39 @@ void test('a Sparkle error during a quit already owned by the barrier keeps wind
   emit({ type: 'error', message: 'synthetic background check failure' })
 
   assert.equal(quitting, true)
+})
+
+void test('a silent Sparkle check releases the button and a retry can finish downloading', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let emit
+  const { service } = await loadUpdater({
+    app: syntheticApp(),
+    intervals: new Set(),
+    sparkleBridge: {
+      init: () => true,
+      setEventHandler(handler) {
+        emit = handler
+      },
+      setAutomaticChecks() {},
+      checkForUpdates() {}
+    }
+  })
+  service.start()
+  await service.checkForUpdates()
+  t.mock.timers.tick(59_000)
+  emit({ type: 'checking' })
+  assert.equal((await service.checkForUpdates()).error, 'check_in_progress')
+  t.mock.timers.tick(1_000)
+  assert.equal(service.getState().phase, 'error')
+  assert.match(service.getState().error, /timed out/)
+
+  assert.equal((await service.checkForUpdates()).started, true)
+  assert.equal(service.getState().error, undefined)
+  emit({ type: 'update-available', version: '1.1.0' })
+  t.mock.timers.tick(120_000)
+  assert.equal(service.getState().phase, 'downloading')
+  emit({ type: 'update-downloaded', version: '1.1.0' })
+  assert.equal(service.getState().downloadedVersion, '1.1.0')
 })
 
 void test('manual Sparkle re-check supersedes a downloaded update without clobbering active downloads', async () => {

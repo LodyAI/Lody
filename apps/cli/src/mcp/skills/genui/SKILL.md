@@ -1,120 +1,180 @@
 ---
 name: genui
-description: Author `genui` fenced blocks — declarative, stateful, interactive UI inside chat answers — or inline catalog tags in ordinary markdown. Use when a reply benefits from controls (sliders, switches, selects, buttons) instead of static text. Read a reference file only for the component families you actually use.
+description: Author `genui` fenced blocks — interactive tools (derived calculations, sliders, segmented controls, filters, tables, bar/line/pie charts, host actions) and visual explainers (KPIs, timelines, flows, wireframes, custom SVG) inside chat answers — plus inline `<Badge>`, `<Icon>`, `<Progress>`, `<Mock>`, and `<svg>` tags in ordinary Markdown.
 ---
 
-# GenUI surface authoring
+# GenUI Surface Authoring
 
-Use ordinary Markdown for prose, lists, and tables. Embed a static `Icon` or
-`Badge` directly in that Markdown. Use a fenced `genui` block for cards, other
-catalog layouts, controls, and values that depend on state. Put every control
-and display that shares state in the same fence, even across several cards.
+Emit ```` ```genui ```` fences whenever live parameter exploration, interactive filtering, charts, KPIs, timelines, flows, or schematics communicate faster than prose. Keep ordinary narrative explanations and static tables in plain Markdown.
 
-Use a `<Card>` wrapper when the request calls for a card, with its
-`<Column>` or `<Row>` inside. Preserve requested state slot names, exact
-button labels, and specified display text.
+## 1. End-to-End Exemplars
 
-Start the fence with the `{@state}` directives, then write JSX-like markup.
-A fence mounts while it streams. Each element appears when its open tag
-closes, so declare state before any markup that reads it.
+### Interactive Workbench (Standard JS + Controls + `Chart` + `Table` + `lody.*`)
 
 ```genui
-{@state const [tickets, setTickets] = useState(0)}
-<Card>
-  <Column gap={8}>
-    <Heading>Tickets</Heading>
-    <Text>{tickets}</Text>
-    <Badge>{`Reserved: ${tickets}`}</Badge>
-    <Button onClick={() => {
-      setTickets(prev => prev + 1);
-      setTickets(prev => prev + 1);
-    }}>Reserve two tickets</Button>
+const PLANS = [
+  { value: 'starter', label: 'Starter', price: 24 },
+  { value: 'pro', label: 'Pro', price: 68 },
+  { value: 'scale', label: 'Scale', price: 180 },
+]
+const [plan, setPlan] = useState('pro')
+const [seats, setSeats] = useState(8)
+const [annual, setAnnual] = useState(true)
+const active = PLANS.find((p) => p.value === plan) ?? PLANS[0]
+const months = annual ? 10 : 12
+const annualTotal = active.price * months * seats
+const comparison = PLANS.map((p) => ({ name: p.label, cost: p.price * months * seats }))
+
+<Card
+  title="Team Capacity & Cost Estimator"
+  subtitle="Adjust tier, seats, and billing cycle — charts and totals update locally."
+>
+  <Column gap={12}>
+    <Row justify="between" align="center">
+      <SegmentedControl value={plan} onChange={setPlan} options={PLANS} />
+      <Badge tone={annual ? 'success' : 'neutral'}>{annual ? '2 months free' : 'Monthly'}</Badge>
+    </Row>
+    <Slider label="Seats" value={seats} min={1} max={50} onChange={setSeats} />
+    <Switch checked={annual} onChange={setAnnual}>Annual billing</Switch>
+    <Grid cols={2} gap={12}>
+      <Stat label="Annual Total" value={`$${annualTotal.toLocaleString()}`} tone="accent" />
+      <Stat label="Per Seat / mo" value={`$${Math.round(annualTotal / 12 / seats)}`} caption={`${seats} seats · ${active.label}`} />
+    </Grid>
+    <Chart
+      type="bar"
+      xKey="name"
+      series={[{ dataKey: 'cost', label: 'Annual Cost', valuePrefix: '$' }]}
+      data={comparison}
+    />
+    <Table compact>
+      <Table:Row header>
+        <Table:Cell>Tier</Table:Cell>
+        <Table:Cell align="end">Unit / mo</Table:Cell>
+        <Table:Cell align="end">Annual ({seats} seats)</Table:Cell>
+      </Table:Row>
+      {PLANS.map((p) => (
+        <Table:Row key={p.value} selected={p.value === plan} onClick={() => setPlan(p.value)}>
+          <Table:Cell><Text weight="medium">{p.label}</Text></Table:Cell>
+          <Table:Cell align="end"><Text tabular>${p.price}</Text></Table:Cell>
+          <Table:Cell align="end"><Text tabular>${(p.price * months * seats).toLocaleString()}</Text></Table:Cell>
+        </Table:Row>
+      ))}
+    </Table>
+    <Row justify="end" gap={8}>
+      <Button variant="ghost" size="small" onClick={() => { setPlan('pro'); setSeats(8); setAnnual(true); }}>
+        Reset
+      </Button>
+      <Button
+        variant="primary"
+        size="small"
+        onClick={() => lody.sendPrompt(`Prepare a ${active.label} plan rollout for ${seats} seats (annual=${annual}, total=$${annualTotal}).`)}
+      >
+        Draft Proposal
+      </Button>
+    </Row>
   </Column>
 </Card>
 ```
 
-## Rules that are enforced, not conventions
+### Engineering Visuals (`Grid` + `Stat` + `Flow` + Inline Markdown Tags)
 
-- `{@state const [x, setX] = useState(<expr>)}` is the *only* way to declare state.
-  It must appear before the markup, never inside it. `x` is read in expressions;
-  `setX(next)` or `setX((prev) => next)` writes it. Re-declared slots keep their
-  committed value across revisions — `useState` is a *default*, not a reset.
-  Each functional setter reads the latest committed value, including writes
-  earlier in the same callback.
-- `{expr}` in markup is an *expression hole*: no `const`, `if`, or statements.
-  Event props take JS callbacks: `onChange={(v) => setV(v)}`, `onClick={() => …}`.
-- The evaluator is confined: literals, arithmetic, ternaries, template strings,
-  arrow functions, array methods (`map/filter/find/reduce/sort/…`), calls into
-  state setters and `lody.*` capabilities. No `window`/`fetch`/`import`/globals.
-- Every tag must be in the catalog below — an unknown tag renders as an
-  inline `<tag>` placeholder plus a diagnostic, never a crash.
-- Adjacent literal text is trimmed at expression boundaries. Put the full
-  label in one template literal to preserve spaces in `Text` and `Badge`.
-  For a standalone value, use just `<Text>{value}</Text>`.
-- A slider's `onChange` sends a number. Keep text input values and
-  `onValueChange` state as strings, and convert at the point of calculation
-  with `Number(value)`. Write array totals as
-  `items.reduce((sum, item) => sum + item, 0)`.
-
-## Inline catalog tags (no fence)
-
-Leaf, presentational tags also work inside ordinary markdown — sentences,
-table cells, list items — with literal props only:
-
-```markdown
-| 检查项    | #2620                                        |
-| --------- | -------------------------------------------- |
-| CLI tests | <Icon name="x-circle" color="danger" /> 失败 |
-
-服务在线 <Badge tone="success">running</Badge>，一个仍在启动 <Badge tone="warning">pending</Badge>。
+```genui
+<Column gap={12}>
+  <Grid cols={2} gap={12}>
+    <Stat label="E2E Journeys" value="20 / 20" tone="success" caption="Passing in PR report" />
+    <Stat label="Release Gate" value="1 / 20" progress={1} max={20} progressTone="warning" caption="ACP gate automated" />
+  </Grid>
+  <Flow title="Failure Containment" gap={0}>
+    <Flow:Node width="auto" variant="subtle" title="Internal Failure" />
+    <Flow:Arrow variant="line" />
+    <Flow:Node width="auto" variant="outlined" title="Affects execution correctness?" />
+    <Flow:Split labels={['No', 'Yes']}>
+      <Flow:Node variant="tinted" tone="success" title="Warning / Feedback" subtitle="Continue current run" />
+      <Flow:Node variant="tinted" tone="warning" title="Scoped Failure" subtitle="Stop minimal blast radius" />
+    </Flow:Split>
+  </Flow>
+</Column>
 ```
 
-- Write a self-closing `<Icon ... />` or a pair
-  `<Badge tone="warning">Pending</Badge>` directly in Markdown. Backticks show
-  the source as code.
-- Use quoted literal prop values and a plain-text badge label. Escape Markdown
-  punctuation that should be visible, for example
-  `<Badge tone="warning">\*Pending\*</Badge>` for the label `*Pending*`.
-  Markup inside the label prevents the badge pair from rendering.
-- Inline tags have no state or callbacks. Braces in a badge label are literal
-  characters. Use a fenced badge for a dynamic label or tone.
-- Inline `Icon` takes quoted `name` and optional `color`
-  (danger/success/warning/accent). It renders at 14 px. Use a fenced icon with
-  `size={20}` for a custom size. The legacy `inline` prop has no effect.
+Static `<Badge>`, `<Icon>`, `<Progress>`, `<Mock>` (`Mock:*`), and `<svg>` also work inline in ordinary Markdown prose and table cells (literal props only, single line per cell):
 
-## Catalog index
+```markdown
+| Mode | Preview | Coverage | Status |
+|---|---|---|---|
+| Split pane | <Mock w={96} h={36}><Mock:Row><Mock:Cell w={26} tone="band" /><Mock:Box tone="soft" label="Main" /></Mock:Row></Mock> | <Progress value={90} tone="success" /> | <Badge tone="success">ready</Badge> |
+```
 
-Props that matter per tag; full prop tables and per-family examples live in
-`references/` — read a family file only when you use it.
+## 2. Surface Contract
+
+- **Standard JavaScript above JSX**:
+  - `const [x, setX] = useState(init)` — host-owned interactive state. Use meaningful names (`budget`, `plan`, `query`): user-modified state slots are automatically forwarded to your next turn so follow-up questions reflect the reader's choices.
+  - `const name = expr` or `function fn(a) { ... }` — static tables, derived calculations, pure formatters, and **local reusable components** (`function PlanTile({ plan }) { return <Box ... /> }` invoked as `<PlanTile plan={p} />`).
+  - `useInterval(() => { ... }, running ? 500 : null)` — host-managed timer for play/pause simulations, steppers, and countdowns (pauses automatically when delay is `null`/`false`/`0`, cleared on unmount; cannot invoke `lody.*`).
+- **Composable low-level layout, motion & interactivity**: `Box`, `Row`, `Column`, and `Card` accept full layout, surface, motion, and interaction props (`width`, `height`, `minWidth`, `maxWidth`, `maxHeight`, `gap`, `padding`, `paddingX`, `paddingY`, `background`, `radius`, `border`, `opacity`, `clip`, `scroll`, `position`, `top`/`right`/`bottom`/`left`/`inset`, `transform`, `transformOrigin`, `transition`, `selected`, `onClick`, `onMouseEnter`, `onMouseLeave`). `Badge` and SVG shapes accept `onClick`/`onMouseEnter`/`onMouseLeave`/`transition`; `<svg>` and SVG shapes also accept `onPointerDown`/`onPointerMove`/`onPointerUp` receiving `viewBox` `{ x, y, pressed }` coordinates for continuous dragging.
+- **Uniform control API**: Every input control takes `value` (or `checked` on `Checkbox`/`Switch`), `onChange`, and `options` (`string[]` or `[{ value, label }]`). `Checkbox` and `Switch` take children or `label`; `Slider`, `NumberField`, `Input` (with `onSubmit` on Enter), `Textarea`, `Select`, and `RadioGroup` accept `label`.
+- **Confined JS builtins**: Inline whitespace around `{expr}` is preserved; booleans/`null`/`undefined` render nothing; ternaries, `&&`, and `.map(...)` compose elements directly. Safe globals & constructors: `Math`, `JSON`, `Number`, `String`, `Boolean`, `Array` (`Array.from`, `.map`/`.filter`/`.find`/`.reduce`/`.sort`), `Object`, `Date`, `RegExp`, `Map`, `Set`, `Intl` (`NumberFormat`, `DateTimeFormat`, `RelativeTimeFormat`), `URLSearchParams`, `encodeURIComponent`, `decodeURIComponent`. No `window`, `document`, `fetch`, `import`, or `async`.
+- **Host actions (`lody.*`, event handlers only)**: `lody.sendPrompt(text)`, `lody.fillPrompt(text)`, `lody.copy(text)`, `lody.openFile(path, { line, endLine })`, `lody.openSession(target)`, `lody.openToday(target?)`, `lody.openConnectorSetup({ pluginId, mode?, connectionId?, botId? })`, `lody.downloadText(filename, content)`, `lody.toast(message, tone?)`.
+- **Genre & restraint**: Use plain Markdown for narrative prose and static tables, ```` ```mermaid ```` for complex directed/cyclic/sequence graphs, and stateful controls only when changing parameters computes live derived insight or configures a real follow-up action.
+
+## 3. Catalog Index
+
+Only tags in this index exist (raw HTML like `<div>` or `<span>` renders as a placeholder).
+
+**Layout, surfaces & disclosure**
 
 | Tag | Purpose | Key props |
 |---|---|---|
-| `Card` | Grouped container | — |
-| `Row` / `Column` | Flex row / column | `gap` (px) |
-| `Divider` | Horizontal rule | — |
-| `Spacer` | Pushes siblings apart | `size` |
-| `Text` | Body text | `muted` |
-| `Heading` | h1–h6 | `level` (default 3) |
-| `Badge` | Status pill | `tone`: neutral/success/warning/danger/running |
-| `Icon` | Lucide icon | `name` (kebab-case), `size` |
-| `Button` | Action | `onClick`, `variant`, `size`, `disabled` |
-| `Input` | Text field | `value`, `onValueChange(v)`, `placeholder`, `disabled` |
-| `Checkbox` / `Switch` | Boolean toggle | `checked`, `onCheckedChange(v)`, `disabled` |
-| `Select` | Dropdown | `items`, `value`, `onValueChange(v)`, `placeholder` |
-| `Slider` | Numeric range | `value`, `min`, `max`, `step`, `disabled`, `onChange(n)` |
-| `svg` family | Custom diagrams | `viewBox`; `rect` `circle` `ellipse` `line` `polyline` `polygon` `path` `g`; labels via `svg:text` |
+| `Card` | Framed tool or visual container (never wrap plain prose) | `title`, `subtitle`, `caption`, `selected`, `onClick`, layout/surface props |
+| `Grid` | Responsive equal-width grid (collapses on narrow panes) | `cols` (`1`–`6`), `gap`, `align` |
+| `Box` | Composable layout/surface primitive (custom bars, tiles, heatmaps, overlays, scroll boxes) | `variant` (`subtle`/`outlined`/`tinted`/`plain`), `tone`, `direction`, `width`, `height`, `maxHeight`, `gap`, `padding`, `background`, `radius`, `border`, `clip`, `scroll`, `position`, `top`/`left`/`right`/`bottom`, `opacity`, `transform`, `transformOrigin`, `transition`, `selected`, `onClick`, `onMouseEnter`, `flex`, `span` |
+| `Row` / `Column` | Horizontal / vertical flex layout (also interactive & sizable) | `gap`, `align`, `justify`, `wrap` (`Row`), `width`, `height`, `padding`, `background`, `radius`, `border`, `clip`, `scroll`, `transform`, `transition`, `onClick`, `flex`, `span` |
+| `Divider` / `Spacer` | Hairline separator / flex-grow push | `size` (`Spacer`) |
+| `Text` / `Span` / `Heading` / `Code` / `Link` | Body copy (`inline` for mixed runs) / inline styled run / `h1`–`6` / inline code / safe external link | `inline`, `muted`, `size`, `weight`, `tone`, `align`, `tabular`, `italic`, `underline`, `strikethrough` / `level`, `align` / `href` |
+| `List` + `List:Item` | Native bulleted, numbered, or unstyled list | `marker` (`bullet`/`number`/`none`), `gap`, `span` |
+| `CodeBlock` / `Diff` | Copyable code block / inline word or line diff viewer | `code`, `language`, `title` / `before`, `after`, `title`, `mode` (`inline`/`lines`), `mono` |
+| `Badge` / `Icon` / `Progress` | Status pill (`onClick` optional) / Lucide glyph / meter (also inline in Markdown) | `tone`, `onClick` / `name`, `size`, `color` / `value`, `max`, `label`, `showValue`, `tone` |
+| `Alert` | Tinted semantic notice | `tone`, `title` |
+| `Tabs` + `Tabs:Panel` | Segmented tab strip with panels | `defaultValue`, `value`, `onChange`, `size`, `stretch` / `value`, `label` |
+| `Accordion` + `Accordion:Item` | Collapsible detail sections | `defaultValue`, `value`, `onChange`, `multiple` / `value`, `title`, `disabled` |
+| `Table` + `Table:Row` + `Table:Cell` | Interactive or structured data table | `caption`, `compact`, `span` / `header`, `selected`, `onClick` / `align`, `width`, `header` |
 
-## References (read on demand)
+**Controls** (all controlled via `value`/`checked` + `onChange`)
 
-- [expressions](references/expressions.md) — confined-JS subset, state semantics, `lody.*` capabilities, error shapes.
-- [layout-text](references/layout-text.md) — Card, Row, Column, Divider, Spacer, Text, Heading, Badge, Icon: props, examples, misuse patterns.
-- [controls](references/controls.md) — Button, Input, Checkbox, Switch, Select, Slider: props, event contracts, worked examples.
-- [svg](references/svg.md) — svg, shapes, svg:text: the confined diagram subset, paint attributes, examples.
+| Tag | Purpose | Key props |
+|---|---|---|
+| `Button` | Action or `lody.*` trigger | `onClick`, `variant` (`primary`/`secondary`/`ghost`/`destructive`/`link`), `size`, `block`, `disabled` |
+| `SegmentedControl` | Compact single-choice pill/button bar | `options`, `value`, `onChange`, `size`, `block`, `disabled` |
+| `Slider` | Numeric range with tabular readout | `value`, `onChange`, `min`, `max`, `step`, `label`, `unit`, `valuePrefix`, `showValue`, `disabled` |
+| `NumberField` | Numeric stepper input (`−` / value / `+`) | `value`, `onChange`, `min`, `max`, `step`, `label`, `size`, `disabled` |
+| `Select` | Dropdown single choice | `options`, `value`, `onChange`, `label`, `placeholder`, `disabled` |
+| `RadioGroup` + `Radio` | Vertical or horizontal radio choices | `options`, `value`, `onChange`, `direction` (`col`/`row`), `label`, `disabled` / `value`, `label` |
+| `Checkbox` / `Switch` | Boolean check / instant toggle (children or `label` clickable) | `checked`, `onChange`, `label`, `disabled` |
+| `Input` / `Textarea` | Single-line (`text`/`number`/`search`, Enter `onSubmit`) / multi-line text | `value`, `onChange`, `onSubmit` (`Input`), `label`, `type` (`Input`), `rows` (`Textarea`), `placeholder`, `disabled` |
 
-## Validate before shipping
+**Charts, explanatory visuals & vector schematics**
 
-A surface that fails to compile degrades to its own fenced code block in chat —
-readers never see diagnostics, so write markup as if errors were invisible. When
-editing the runtime or catalog, the ground truth is `packages/genui` (parser +
-evaluator) and `packages/components/src/components/ai-gui/genui/` (catalog
-renderers); run `pnpm --filter @lody/genui test` to check a surface end-to-end.
+| Tag | Purpose | Key props |
+|---|---|---|
+| `Chart` | Responsive interactive bar, line, or donut pie chart | `type` (`bar`/`line`/`pie`), `data`, `xKey`, `series`, `title`, `subtitle`, `caption`, `height`, `showDots`, `valuePrefix`, `valueSuffix`, `selectedIndex`, `onSelect`, `span` |
+| `Stat` | KPI / ratio card with optional progress meter | `label`, `value`, `tone`, `caption`, `progress`, `max`, `progressTone`, `span` |
+| `BarChart` | Horizontal single or paired comparison bars | `title`, `subtitle`, `caption`, `series`, `items`, `max`, `showValues`, `unit` |
+| `Timeline` | Gantt / critical-path schedule with milestones | `title`, `subtitle`, `caption`, `columns`, `rows`, `milestones` |
+| `Flow` + `Flow:Node` / `Flow:Arrow` / `Flow:Split` | Linear chains, evolution cards, orthogonal decision trees | `title`, `subtitle`, `caption`, `gap`; node `title`/`subtitle`/`items`/`variant`/`tone`/`width`; split `labels`/`from` |
+| `Mock` + `Mock:Col` / `Mock:Row` / `Mock:Box` / `Mock:Cell` / `Mock:Lines` | Auto-laid-out greyscale wireframes & layer diagrams (also inline) | `w`, `h`, `pad`, `gap`; box `label`/`sub`/`hint`/`tone`/`flex` |
+| `svg` + `defs`/`linearGradient`/`radialGradient`/`stop`/`clipPath`/`marker`/`g`/`rect`/`circle`/`ellipse`/`line`/`polyline`/`polygon`/`path`/`svg:text`/`svg:tspan` | Confined interactive vector geometry (shapes accept `onClick`/`onMouseEnter`/`transition`; `<svg>` and shapes accept `onPointerDown`/`onPointerMove`/`onPointerUp` in `viewBox` `{ x, y, pressed }` coords; local `url(#id)` refs allowed; use `svg:text`, not `Text`) | `viewBox`, `width`, `height`, geometry, paint, gradients, markers, pointer/click events, `transition` |
+
+## 4. Inline HTML Escape Hatch (`genui-html`)
+
+Use ```` ```genui ```` by default — it streams progressively, renders native `@lody/ui` controls, and costs far fewer tokens. Emit a self-contained ```` ```genui-html ```` block **only** when the answer genuinely needs browser APIs outside declarative JSX: `<canvas>` pixel rendering, WebGL / 3D scenes, Web Audio synthesizers, or 60fps physics / particle simulations.
+
+- **Zero-network sandbox**: Runs inside an opaque-origin `credentialless` iframe with `connect-src 'none'` and no external `<script src>` / CDN fetches. Keep HTML, CSS, and JS inline in a single self-contained document. Add a concise `<title>...</title>` for the frame header.
+- **Shared host design tokens**: Lody injects live `--lody-*` CSS variables (`--lody-bg`, `--lody-surface`, `--lody-surface-secondary`, `--lody-text`, `--lody-text-muted`, `--lody-border`, `--lody-accent`, `--lody-on-accent`, `--lody-success`, `--lody-warning`, `--lody-danger`, `--lody-radius`, `--lody-font-sans`, `--lody-font-mono`) plus `color-scheme` and syncs light/dark theme changes live without reloading the canvas. Style against these variables on a transparent body so the widget blends naturally into the conversation.
+- **Sizing & narrow bridge**: The host auto-sizes the frame height via `ResizeObserver` (`120`–`720` px); `100vh` and `innerHeight` are a fixed `280` px, not the frame height. Inside user-triggered click handlers, `window.lody.copy(text)`, `window.lody.sendPrompt(text)`, `window.lody.fillPrompt(text)`, and `window.lody.toast(msg, tone?)` are available. Never wrap ordinary HTML code examples in `genui-html`; use plain ```` ```html ```` for code snippets.
+
+## 5. Detailed References (Read Only If Needed)
+
+- [controls](references/controls.md) — worked patterns for `SegmentedControl`, `Slider`, `RadioGroup`, `Select`, `Input`, `Textarea`, `Checkbox`, `Switch`, `Button`.
+- [visuals](references/visuals.md) — `Chart`, `Stat`, `BarChart`, `Timeline`, `Flow`, illustrated concept lists, inline table visuals.
+- [layout-text](references/layout-text.md) — `Card`, `Grid`, `Box`, `Row`, `Column`, `Table`, `Accordion`, `Tabs`, `Alert`, `Progress`, `Badge`, `Icon`, typography.
+- [expressions](references/expressions.md) — top-level JS state & derived bindings, confined JS subset, next-turn dirty state, `lody.*` capabilities.
+- [svg](references/svg.md) — `Mock` greyscale proportions and confined `svg` vector primitives.

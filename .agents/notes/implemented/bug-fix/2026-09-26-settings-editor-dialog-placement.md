@@ -35,8 +35,10 @@ by the stylesheet, not by the caller.
 
 Only the inline axis is moved. The pane spans the settings panel's full height,
 and that panel is window-centred, so the block centres already agree. With no
-element — the composer's Role picker, the mobile settings routes — the panel
-stays window-centred.
+element — the composer's Role picker, the mobile settings routes, and the wide
+860px MCP add picker (`McpSetting` in `pick` mode, which matches the right
+pane's full width at max settings size) — the panel stays centred on the whole
+settings window.
 
 Alternatives considered:
 
@@ -69,7 +71,5 @@ editor's centre were both at 710px. Sampled every frame after Escape, the editor
 kept its name input and its 606px height until its opacity reached 0, and then
 unmounted. `packages/ui/test/dialog.test.tsx` covers the measured centre, its
 update on window resize, and the window-centred fallback.
-`packages/components/tests/dialog-exit-snapshot.test.tsx` holds the exit
-animation open and asserts the body is still drawn during `data-ending-style`.
-It fails when the hook returns the live value. Narrow-window clamping was
+No checked-in test covers the exit snapshot. Narrow-window clamping was
 checked only in a standalone Chromium page, not in Electron.

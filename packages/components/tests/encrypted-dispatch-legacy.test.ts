@@ -2,6 +2,107 @@ import { installIrohDailyRecorder, type IrohObservation } from '../src/lib/iroh-
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import type { LoroStreamsJsonStreamClient } from '@lody/loro-streams-rpc';
 import { createEncryptedDispatchLegacy } from '../src/providers/encrypted-dispatch-legacy';
+import { LoroDoc } from 'loro-crdt';
+import { createSessionMirror } from '@lody/shared/session-mirror';
+import { LocalMachineRpcResponseSchema } from '@lody/shared/local-machine-rpc';
+import { E2eeFeatureInputSchema, e2eeFeatureTarget } from '@lody/shared/e2ee-rpc';
+import type { MachineId, SessionId, WorkspaceId } from '@lody/shared';
+import { withdrawRemoteQueueItem } from '../src/providers/remote-queue-withdraw';
+import { createDirectWorkspaceWriter } from '../src/providers/workspace-writer-impl';
+
+it('keeps the Web draft until the owner confirms removal, including when the subscription lags', async () => {
+  const doc = new LoroDoc();
+  const sessionId = 'session-1' as SessionId;
+  const userId = 'teamacct1';
+  const mirror = createSessionMirror({
+    doc,
+    initialState: { session: { id: sessionId }, history: [] },
+  });
+  const writer = createDirectWorkspaceWriter({
+    repo: { upsertDocMeta: async () => {} } as never,
+    acquireSessionStore: async () => ({ doc, setState: mirror.setState }) as never,
+    releaseSessionStoreRef: () => {},
+    acquirePreviewVisualCommentStore: async () => {
+      throw Error('unused');
+    },
+    releasePreviewVisualCommentStoreRef: () => {},
+  });
+  try {
+    for (const task of ['drop', 'keep']) {
+      await writer.enqueueSessionMessage(sessionId, {
+        task,
+        userTurnId: task,
+        userId,
+        timestamp: '2026-12-26T00:00:00.000Z',
+      });
+    }
+    const queueItemId = mirror.getState().mq![0]!.$cid;
+    const visible = () => mirror.getState().mq?.map((row) => row.task);
+    const args = {
+      workspaceId: 'workspace-1' as WorkspaceId,
+      machineId: 'machine-1' as MachineId,
+      userId,
+      sessionId,
+      queueItemId,
+      writer,
+      getMachineProtocolCapabilities: async () => ({
+        sessionInputWithdraw: 2,
+        e2eeRemoteControl: 1,
+      }),
+      store: { getState: mirror.getState, waitUntilSynced: async () => {} },
+    };
+    const reply = (outcome: string, userTurnId = 'drop') =>
+      LocalMachineRpcResponseSchema.parse({
+        ok: true,
+        result: { type: 'session/withdraw-input_response', sessionId, userTurnId, outcome },
+      });
+    for (const result of [
+      reply('already_started'),
+      reply('not_found'),
+      reply('withdrawn', 'keep'),
+      { ok: false as const, error: 'offline' },
+    ]) {
+      await expect(
+        withdrawRemoteQueueItem({ ...args, requestEncryptedFeature: async () => result })
+      ).rejects.toThrow();
+      expect(visible()).toEqual(['drop', 'keep']);
+    }
+    await expect(
+      withdrawRemoteQueueItem({
+        ...args,
+        getMachineProtocolCapabilities: async () => ({
+          sessionInputWithdraw: 1,
+          e2eeRemoteControl: 1,
+        }),
+        requestEncryptedFeature: async () => reply('withdrawn'),
+      })
+    ).rejects.toThrow('cannot confirm');
+    expect(visible()).toEqual(['drop', 'keep']);
+    const entered = Promise.withResolvers<void>();
+    const receipt = Promise.withResolvers<ReturnType<typeof reply>>();
+    const removal = withdrawRemoteQueueItem({
+      ...args,
+      requestEncryptedFeature: async (request) => {
+        const { request: parsed } = E2eeFeatureInputSchema.parse({
+          requestId: 'ab'.repeat(16),
+          request,
+        });
+        expect(e2eeFeatureTarget(parsed)).toEqual({ kind: 'session', sessionId });
+        expect(parsed.method).toBe('session/withdraw-input');
+        expect(parsed.params).toEqual({ userId, sessionId, userTurnId: 'drop', queueItemId });
+        entered.resolve();
+        return receipt.promise;
+      },
+    });
+    await Promise.race([entered.promise, removal]);
+    expect(visible()).toEqual(['drop', 'keep']);
+    receipt.resolve(reply('withdrawn'));
+    await removal;
+    expect(visible()).toEqual(['keep']);
+  } finally {
+    mirror.dispose();
+  }
+});
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -9,6 +110,7 @@ const original = (requestId: string) => ({
   requestId,
   targetMachineId: 'machine-1',
   requesterDevice: '22'.repeat(32),
+  requesterDeviceId: '45'.repeat(32),
   expiresAt: 4_102_444_800_000,
   frameHex: 'ab'.repeat(200),
 });
@@ -165,7 +267,10 @@ describe('iroh route', () => {
     streamsFail?: boolean;
     streamsUnverified?: boolean;
     clientFail?: boolean;
+    admitSend?: () => Promise<void>;
+    gatewayFailures?: number;
   }) => {
+    let gatewayFailures = options.gatewayFailures ?? 0;
     const appended = Promise.withResolvers<{ id: string; frame: string }>();
     const appendedFrames: { id: string; frame: string }[] = [];
     const calls: { machineId: string; envelope: { id: string; frame: string } }[] = [];
@@ -189,6 +294,10 @@ describe('iroh route', () => {
       appendJson: async (_stream: string, value: { id: string; frame: string }) => {
         appendedFrames.push(value);
         appended.resolve(value);
+        if (gatewayFailures > 0) {
+          gatewayFailures--;
+          throw Object.assign(new Error('gateway'), { status: 503 });
+        }
         if (options.streamsFail) throw new Error('streams rejected');
         await readerReady.promise;
         replyBatch({
@@ -213,6 +322,7 @@ describe('iroh route', () => {
         if (options.clientFail) throw new Error('streams token unavailable');
         return client;
       },
+      ...(options.admitSend ? { admitSend: options.admitSend } : {}),
       iroh: options.unavailable
         ? undefined
         : {
@@ -376,6 +486,64 @@ describe('iroh route', () => {
     }
   });
 
+  describe('an upgrade-required halt raised after preparation stops every later send', () => {
+    /** Admits the first `allowed` sends, then refuses as the host's halt does. */
+    const haltAfter = (allowed: number) => {
+      let admitted = 0;
+      return async () => {
+        if (admitted++ >= allowed) throw new Error('e2ee_upgrade-required');
+      };
+    };
+    it('before the iroh call', async () => {
+      const t = setup({ ready: true, admitSend: haltAfter(0) });
+      try {
+        const prepared = await t.dispatcher.prepare('machine-1', input('one'));
+        await expect(prepared.send()).rejects.toThrow('e2ee_upgrade-required');
+        expect(t.calls).toEqual([]);
+        expect(t.appendedFrames).toEqual([]);
+      } finally {
+        await t.dispatcher.close();
+      }
+    });
+    it('before the Streams fallback of a failed iroh call', async () => {
+      const t = setup({
+        ready: true,
+        call: () => Promise.reject(new Error('iroh_call')),
+        admitSend: haltAfter(1),
+      });
+      try {
+        const prepared = await t.dispatcher.prepare('machine-1', input('one'));
+        expect(await prepared.send().catch(() => null)).toBeNull();
+        expect(t.calls).toHaveLength(1);
+        expect(t.appendedFrames).toEqual([]);
+      } finally {
+        await t.dispatcher.close();
+      }
+    });
+    it('before a later chunk', async () => {
+      const frames = ['ab'.repeat(200), 'cd'.repeat(200)];
+      // Streams route entry, then the first chunk's append; the second chunk is refused.
+      const t = setup({ ready: true, frames, admitSend: haltAfter(2) });
+      try {
+        const prepared = await t.dispatcher.prepare('machine-1', input('one'));
+        expect(await prepared.send().catch(() => null)).toBeNull();
+        expect(t.appendedFrames).toEqual([{ id: '44'.repeat(16), frame: frames[0] }]);
+      } finally {
+        await t.dispatcher.close();
+      }
+    });
+    it('before a gateway retry', async () => {
+      const t = setup({ ready: false, gatewayFailures: 1, admitSend: haltAfter(2) });
+      try {
+        const prepared = await t.dispatcher.prepare('machine-1', input('one'));
+        expect(await prepared.send().catch(() => null)).toBeNull();
+        expect(t.appendedFrames).toHaveLength(1);
+      } finally {
+        await t.dispatcher.close();
+      }
+    });
+  });
+
   it('keeps chunked originals on Streams', async () => {
     const frames = ['ab'.repeat(200), 'cd'.repeat(200)];
     const t = setup({ ready: true, frames });
@@ -481,4 +649,124 @@ it('does not wait for a slow iroh readiness answer before sending on Streams', a
   } finally {
     vi.useRealTimers();
   }
+});
+
+it('lists pending fork conflicts and resolves each through requestMachineResolveForkClaim', async () => {
+  const { createMachineForkClaimRpc } = await import('../src/providers/encrypted-dispatch-legacy');
+  const seenMethods: string[] = [];
+  const signedPayloads: Array<Record<string, unknown>> = [];
+  const rpc = createMachineForkClaimRpc({
+    workspaceId: 'ws-fork',
+    ensureEncryptedRpc: async () => ({
+      requestFeature: async (request) => {
+        seenMethods.push(request.method);
+        if (request.method === 'machine/list-fork-conflicts') {
+          return {
+            ok: true,
+            result: {
+              type: 'machine/list-fork-conflicts',
+              workspaceId: 'ws-fork',
+              genesis: '11'.repeat(32),
+              targetMachineDeviceId: '22'.repeat(32),
+              conflicts: [
+                {
+                  conflictSignerDeviceId: '33'.repeat(32),
+                  conflictPosition: 4,
+                  localHead: '44'.repeat(32),
+                  claimedHead: '55'.repeat(32),
+                  recordedAt: 1000,
+                },
+              ],
+            },
+          };
+        }
+        return {
+          ok: true,
+          result: {
+            type: 'machine/resolve-fork-claim',
+            outcome: 'resolved',
+            pendingOwnerConflicts: 0,
+            resumed: true,
+          },
+        };
+      },
+    }),
+    signForkClaimResolution: async (input) => {
+      signedPayloads.push(input);
+      return { envelopeHex: 'aa'.repeat(64) };
+    },
+  });
+
+  const outcome = await rpc.resolveMachinePendingForkConflicts('machine-halted');
+  expect(outcome).toEqual({ resolved: 1, pendingOwnerConflicts: 0, resumed: true });
+  expect(seenMethods).toEqual(['machine/list-fork-conflicts', 'machine/resolve-fork-claim']);
+  expect(signedPayloads).toEqual([
+    {
+      targetMachineDeviceIdHex: '22'.repeat(32),
+      conflictSignerDeviceIdHex: '33'.repeat(32),
+      conflictPosition: 4,
+      localHeadHex: '44'.repeat(32),
+      claimedHeadHex: '55'.repeat(32),
+      requestIdHex: expect.any(String),
+    },
+  ]);
+
+  const conflictA = {
+    conflictSignerDeviceId: '33'.repeat(32),
+    conflictPosition: 4,
+    localHead: '44'.repeat(32),
+    claimedHead: '55'.repeat(32),
+    recordedAt: 1000,
+  };
+  const conflictB = {
+    conflictSignerDeviceId: '33'.repeat(32),
+    conflictPosition: 5,
+    localHead: '66'.repeat(32),
+    claimedHead: '77'.repeat(32),
+    recordedAt: 2000,
+  };
+  let listCalls = 0;
+  const remaining = [conflictA, conflictB];
+  const confirmedSigned: number[] = [];
+  const confirmedRpc = createMachineForkClaimRpc({
+    workspaceId: 'ws-fork',
+    ensureEncryptedRpc: async () => ({
+      requestFeature: async (request) => {
+        if (request.method === 'machine/list-fork-conflicts') {
+          listCalls += 1;
+          return {
+            ok: true,
+            result: {
+              type: 'machine/list-fork-conflicts',
+              workspaceId: 'ws-fork',
+              genesis: '11'.repeat(32),
+              targetMachineDeviceId: '22'.repeat(32),
+              conflicts: [...remaining],
+            },
+          };
+        }
+        remaining.shift();
+        return {
+          ok: true,
+          result: {
+            type: 'machine/resolve-fork-claim',
+            outcome: 'resolved',
+            pendingOwnerConflicts: remaining.length,
+            resumed: remaining.length === 0,
+          },
+        };
+      },
+    }),
+    signForkClaimResolution: async (input) => {
+      confirmedSigned.push(input.conflictPosition);
+      return { envelopeHex: 'bb'.repeat(64) };
+    },
+  });
+  const partialOutcome = await confirmedRpc.resolveMachinePendingForkConflicts('machine-halted', {
+    targetMachineDeviceIdHex: '22'.repeat(32),
+    conflicts: [conflictA],
+  });
+  expect(listCalls).toBe(0);
+  expect(confirmedSigned).toEqual([4]);
+  expect(partialOutcome).toEqual({ resolved: 1, pendingOwnerConflicts: 1, resumed: false });
 });

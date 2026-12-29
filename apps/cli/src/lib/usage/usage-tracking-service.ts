@@ -81,6 +81,7 @@ export class UsageTrackingService {
   private readonly logger: Logger;
   private readonly pending = new Map<PendingKey, PendingState>();
   private readonly sessionToPendingKeys = new Map<string, Set<PendingKey>>();
+  private readonly workspaceToPendingKeys = new Map<string, Set<PendingKey>>();
 
   constructor(config: UsageTrackingServiceConfig) {
     this.client = new ConvexHttpClient(config.convexUrl);
@@ -115,12 +116,20 @@ export class UsageTrackingService {
       inFlight: null,
     };
     this.pending.set(key, state);
-    this.addPendingKeyToSession(input.sessionId, key);
+    this.addPendingKey(this.sessionToPendingKeys, input.sessionId, key);
+    this.addPendingKey(this.workspaceToPendingKeys, input.workspaceId, key);
   }
 
   async flushSessionUsage(sessionId: string): Promise<void> {
-    const keys = [...(this.sessionToPendingKeys.get(sessionId) ?? [])];
-    await Promise.all(keys.map((key) => this.flushKey(key)));
+    const keys = this.sessionToPendingKeys.get(sessionId);
+    if (!keys || keys.size === 0) return;
+    await Promise.all([...keys].map((key) => this.flushKey(key)));
+  }
+
+  async flushWorkspaceUsage(workspaceId: string): Promise<void> {
+    const keys = this.workspaceToPendingKeys.get(workspaceId);
+    if (!keys || keys.size === 0) return;
+    await Promise.all([...keys].map((key) => this.flushKey(key)));
   }
 
   private async flushKey(key: PendingKey): Promise<void> {
@@ -186,21 +195,29 @@ export class UsageTrackingService {
     }
   }
 
-  private addPendingKeyToSession(sessionId: string, key: PendingKey): void {
-    const keys = this.sessionToPendingKeys.get(sessionId);
+  private addPendingKey(
+    index: Map<string, Set<PendingKey>>,
+    scopeId: string,
+    key: PendingKey
+  ): void {
+    const keys = index.get(scopeId);
     if (keys) {
       keys.add(key);
       return;
     }
-    this.sessionToPendingKeys.set(sessionId, new Set([key]));
+    index.set(scopeId, new Set([key]));
   }
 
-  private removePendingKeyFromSession(sessionId: string, key: PendingKey): void {
-    const keys = this.sessionToPendingKeys.get(sessionId);
+  private removePendingKey(
+    index: Map<string, Set<PendingKey>>,
+    scopeId: string,
+    key: PendingKey
+  ): void {
+    const keys = index.get(scopeId);
     if (!keys) return;
     keys.delete(key);
     if (keys.size === 0) {
-      this.sessionToPendingKeys.delete(sessionId);
+      index.delete(scopeId);
     }
   }
 
@@ -211,7 +228,8 @@ export class UsageTrackingService {
     if (state.staged || state.unacknowledged) return;
 
     this.pending.delete(key);
-    this.removePendingKeyFromSession(state.latestMeta.sessionId, key);
+    this.removePendingKey(this.sessionToPendingKeys, state.latestMeta.sessionId, key);
+    this.removePendingKey(this.workspaceToPendingKeys, state.latestMeta.workspaceId, key);
   }
 
   private calculatePrice(

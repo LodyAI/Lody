@@ -1,5 +1,6 @@
 import { scheduleRunNotificationSourceSchema } from './notifications/presentation';
 import { z } from 'zod';
+import { E2EE_INTENT_RECORD_PATTERN } from './e2ee-execution-intent';
 import { MessageAuthorSchema } from './message-author';
 import {
   SessionHistoryInputConfigSchema,
@@ -8,6 +9,7 @@ import {
   normalizeLegacyAcpSessionConfig,
 } from './message-schemas';
 import { SessionTurnTokenUsageSchema } from './session-data/token-usage';
+import { BOT_THREAD_ROOTS_MAX_CHARS } from './bot-threads';
 
 /** New writes only. Never parse/rewrite the stored history through this schema. */
 export const HistoryEntryWriteSchema = z.object({
@@ -21,6 +23,7 @@ export const HistoryEntryWriteSchema = z.object({
   startedAt: z.number().optional(),
   endedAt: z.number().optional(),
   permissionWaitMs: z.number().optional(),
+  threadRoots: z.string().max(BOT_THREAD_ROOTS_MAX_CHARS).optional(),
   status: z
     .enum([
       'prepared',
@@ -43,10 +46,7 @@ export const HistoryEntryWriteSchema = z.object({
     .strict()
     .optional(),
   queuedInput: z.literal(true).optional(),
-  e2eeIntent: z
-    .string()
-    .regex(/^[A-Za-z0-9_-]{131}$/)
-    .optional(),
+  e2eeIntent: z.string().regex(E2EE_INTENT_RECORD_PATTERN).optional(),
   cancellationReason: z.enum(['user_stop', 'machine_update']).optional(),
   inputConfig: z
     .preprocess(normalizeLegacyAcpSessionConfig, SessionHistoryInputConfigSchema)

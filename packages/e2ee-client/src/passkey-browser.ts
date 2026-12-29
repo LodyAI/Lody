@@ -39,16 +39,18 @@ const challenge = () => crypto.getRandomValues(new Uint8Array(32));
 const descriptors = (ids: readonly string[]) =>
   ids.map((id) => ({ type: 'public-key' as const, id: base64url.decode(id) }));
 
-/** The system prompt was dismissed, or no credential applied. Both are the user's choice. */
+/** Translate WebAuthn ceremony rejections into recovery outcomes instead of raw DOMExceptions. */
 async function ceremony<A>(work: () => Promise<A>) {
   try {
     return await work();
   } catch (error) {
-    if (
-      error instanceof DOMException &&
-      (error.name === 'NotAllowedError' || error.name === 'AbortError')
-    )
-      throw new E2eePasskeyCancelled('e2ee_passkey_cancelled');
+    if (error instanceof DOMException) {
+      if (error.name === 'NotAllowedError' || error.name === 'AbortError')
+        throw new E2eePasskeyCancelled('e2ee_passkey_cancelled');
+      if (error.name === 'InvalidStateError') throw new Error('e2ee_recovery_exists');
+      if (error.name === 'SecurityError' || error.name === 'NotSupportedError')
+        throw new Error('e2ee_recovery_prf-unavailable');
+    }
     throw error;
   }
 }
@@ -139,6 +141,26 @@ export function browserPasskeyPort(): E2eePasskeyPort {
         userVerified: (flags & 0x04) !== 0,
         prfFirst: first ? bytesOf(first) : null,
       };
+    },
+    signalUnknown: async (request): Promise<void> => {
+      if (typeof PublicKeyCredential === 'undefined') return;
+      const signal = (
+        PublicKeyCredential as unknown as {
+          signalUnknownCredential?: (options: {
+            rpId: string;
+            credentialId: string;
+          }) => Promise<void>;
+        }
+      ).signalUnknownCredential;
+      if (typeof signal !== 'function') return;
+      try {
+        await signal.call(PublicKeyCredential, {
+          rpId: request.rpId,
+          credentialId: request.credentialId,
+        });
+      } catch {
+        // Best-effort cleanup: never mask the original ceremony or vault error.
+      }
     },
   };
 }

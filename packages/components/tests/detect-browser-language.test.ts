@@ -1,6 +1,16 @@
 // @vitest-environment jsdom
+import { createElement, act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { Spinner } from '@lody/ui/spinner';
+import { PasswordInput } from '@lody/ui/password-input';
+import { Pagination } from '@lody/ui/pagination';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { detectBrowserLanguage, parseStoredLanguageValue } from '../src/i18n';
+import {
+  detectBrowserLanguage,
+  parseStoredLanguageValue,
+  LanguageProvider,
+  setAppLanguage,
+} from '../src/i18n';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -16,6 +26,7 @@ type GlobalWindow = typeof window & {
 };
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   const w = window as GlobalWindow;
   delete w.__LODY_ELECTRON__;
@@ -23,17 +34,8 @@ afterEach(() => {
 });
 
 function setLanguages(languages: string[] | undefined, language?: string) {
-  // jsdom provides navigator.language by default; replace it per test.
-  Object.defineProperty(navigator, 'languages', {
-    configurable: true,
-    value: languages,
-  });
-  if (language !== undefined) {
-    Object.defineProperty(navigator, 'language', {
-      configurable: true,
-      value: language,
-    });
-  }
+  vi.spyOn(navigator, 'languages', 'get').mockReturnValue(languages ?? []);
+  if (language !== undefined) vi.spyOn(navigator, 'language', 'get').mockReturnValue(language);
 }
 
 describe('detectBrowserLanguage', () => {
@@ -165,5 +167,83 @@ describe('i18n synchronous bootstrap', () => {
       });
       container.remove();
     }
+  });
+});
+
+it('updates mounted product spinner announcements when language changes', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => {
+      await setAppLanguage('en');
+      root.render(createElement(LanguageProvider, { children: createElement(Spinner) }));
+    });
+    expect(container.querySelector('svg')?.getAttribute('aria-label')).toBe('Loading...');
+    await act(async () => {
+      await setAppLanguage('zh_CN');
+    });
+    expect(container.querySelector('svg')?.getAttribute('aria-label')).toBe('加载中...');
+  } finally {
+    await act(async () => {
+      root.unmount();
+      await setAppLanguage('en');
+    });
+    container.remove();
+  }
+});
+
+it('localizes the built-in words of mounted @lody/ui primitives when language changes', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const names = () =>
+    [...container.querySelectorAll('[aria-label]')].map((node) => node.getAttribute('aria-label'));
+  try {
+    await act(async () => {
+      await setAppLanguage('en');
+      root.render(
+        createElement(LanguageProvider, {
+          children: [
+            createElement(PasswordInput, { key: 'secret', 'aria-label': 'Secret' }),
+            createElement(Pagination, {
+              key: 'pager',
+              layout: 'compact',
+              page: 2,
+              pages: 9,
+              onPageChange: () => {},
+            }),
+          ],
+        })
+      );
+    });
+    expect(names()).toEqual(
+      expect.arrayContaining(['Show password', 'Pagination', 'Previous page', 'Next page'])
+    );
+    await act(async () => {
+      await setAppLanguage('zh_Hant');
+    });
+    expect(names()).toEqual(expect.arrayContaining(['顯示密碼', '分頁', '上一頁', '下一頁']));
+    expect(container.textContent).toContain('第 2 頁，共 9 頁');
+  } finally {
+    await act(async () => {
+      root.unmount();
+      await setAppLanguage('en');
+    });
+    container.remove();
+  }
+});
+
+describe('document language', () => {
+  it('tracks committed product languages and repairs an unchanged language', async () => {
+    await setAppLanguage('zh_CN');
+    expect(document.documentElement.lang).toBe('zh-CN');
+    await setAppLanguage('zh_Hant');
+    expect(document.documentElement.lang).toBe('zh-Hant');
+    document.documentElement.lang = 'en';
+    await setAppLanguage('zh_Hant');
+    expect(document.documentElement.lang).toBe('zh-Hant');
+    await setAppLanguage('unsupported');
+    expect(document.documentElement.lang).toBe('en');
   });
 });

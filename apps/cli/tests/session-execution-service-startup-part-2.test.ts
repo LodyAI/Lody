@@ -1938,6 +1938,8 @@ describe('SessionExecutionService', () => {
       [{ type: 'text', text: 'built prompt' }],
       { signal: expect.any(AbortSignal) }
     );
+    // The host owns notification delivery after the prompt slot is released.
+    await service.drainInboxExecutions();
     expect(deps.turnFinalization.onTurnOutcome).toHaveBeenCalledWith(
       expect.objectContaining({
         sessionId: 'session-2',
@@ -2262,5 +2264,407 @@ describe('SessionExecutionService', () => {
       'turn_pre_prompt_failed',
       expect.stringContaining('Cannot switch branches with local changes')
     );
+  });
+
+  describe('deferred pendingAcpFork first-turn materialization', () => {
+    const createDeferredForkHarness = (options: {
+      sessionId: SessionId;
+      history: SessionHistoryInput[];
+      createSession: ReturnType<typeof vi.fn>;
+    }) => {
+      let priorHistory = [...options.history];
+      const sessionDoc = withHistoryPort({
+        getMetaState: vi.fn(async () => ({
+          id: options.sessionId,
+          repoFullName: 'owner/repo',
+          isArchived: false,
+          cliType: 'builtin' as const,
+          agentType: 'codex' as const,
+          pendingAcpFork: {
+            sourceAcpSessionId: 'acp-source-thread' as ACPSessionId,
+            forkSessionTurnId: 'provider-turn-42',
+          },
+        })),
+        setStatus: vi.fn(async () => {}),
+        setBaseBranch: vi.fn(async () => {}),
+        getHistory: vi.fn(() => priorHistory),
+        updateHistory: vi.fn(
+          async (updater: (prev: SessionHistoryInput[]) => SessionHistoryInput[]) => {
+            priorHistory = updater(priorHistory);
+          }
+        ),
+      });
+      const agentClient = {
+        isCreated: vi.fn(() => true),
+        cancel: vi.fn(async () => {}),
+        prompt: vi.fn(async () => ({})),
+        currentModel: undefined,
+      };
+      const makeSession = (acpSessionId: string) => ({
+        sessionId: options.sessionId,
+        acpSessionId: acpSessionId as ACPSessionId,
+        agentClient,
+        terminalManager: {} as unknown,
+        getWorkdir: () => '/tmp',
+        getGitHubCredentials: () => nativeSessionCredentials,
+        getHostWorkdir: () => '/tmp',
+        getParentSessionId: () => undefined,
+        exec: vi.fn(async () => ''),
+        terminate: vi.fn(async () => {}),
+        updateGitIdentity: vi.fn(),
+        createAgent: vi.fn(async () => acpSessionId),
+        applyExecutionPlaneLimits: vi.fn(async () => {}),
+      });
+      const buildAcpPromptBlocks = vi.fn(async () => [
+        { type: 'text' as const, text: 'follow up after fork' },
+      ]);
+      const deps = createBaseDeps({
+        sessionManager: {
+          getSession: vi.fn(() => null),
+          getPendingSession: vi.fn(() => null),
+          createSession: options.createSession,
+          setSessionError: vi.fn(),
+          terminateSession: vi.fn(),
+          validateSessionCredentials: vi.fn(async () => {}),
+        } as unknown as SessionManager,
+        workspaceDocument: {
+          repo: {
+            upsertDocMeta: vi.fn(async () => {}),
+            getDocMeta: vi.fn(async () => undefined),
+          },
+          getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+          updateAcpCapabilities: vi.fn(async () => {}),
+        } as unknown as LoroDocumentManager,
+        buildAcpPromptBlocks,
+      });
+      const service = new SessionExecutionService(deps);
+      const runContinue = () =>
+        service.continueSession({
+          type: 'session/chat',
+          sessionId: options.sessionId,
+          machineId: 'machine-1',
+          workspaceId: 'workspace-1' as WorkspaceId,
+          project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+          acpSessionConfig: {
+            prompt: 'follow up after fork',
+            cliType: 'builtin',
+            agentType: 'codex',
+          },
+          userTurnId: 'turn-first-after-fork',
+          userId: 'user-1',
+          userName: 'User',
+          userEmail: 'user@example.com',
+        });
+      return { deps, sessionDoc, buildAcpPromptBlocks, makeSession, runContinue };
+    };
+
+    const baseForkHistory: SessionHistoryInput[] = [
+      {
+        id: 'turn-origin-user',
+        role: 'user',
+        timestamp: '2026-09-08T05:30:00.000Z',
+        status: 'handled',
+        fileDiff: [],
+        items: [{ type: 'text', text: 'preserve this fork context' }],
+      },
+      {
+        id: 'turn-origin-assistant',
+        role: 'assistant',
+        timestamp: '2026-09-08T05:30:10.000Z',
+        finished: true,
+        fileDiff: [],
+        items: [{ type: 'text', text: 'context answer' }],
+      },
+      {
+        id: 'turn-first-after-fork',
+        role: 'user',
+        timestamp: '2026-09-08T05:31:00.000Z',
+        status: 'pending',
+        fileDiff: [],
+        items: [{ type: 'text', text: 'follow up after fork' }],
+      },
+    ];
+
+    it('materializes pendingAcpFork on the first continue turn without history replay', async () => {
+      const createSession = vi.fn();
+      const harness = createDeferredForkHarness({
+        sessionId: 'session-lazy-fork' as SessionId,
+        history: baseForkHistory,
+        createSession,
+      });
+      createSession.mockResolvedValueOnce(harness.makeSession('acp-forked-thread'));
+
+      await harness.runContinue();
+
+      expect(createSession).toHaveBeenCalledTimes(1);
+      expect(createSession).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: 'session-lazy-fork', resume: true }),
+        expect.objectContaining({
+          forkSessionId: 'acp-source-thread',
+          forkSessionTurnId: 'provider-turn-42',
+        })
+      );
+      expect(harness.buildAcpPromptBlocks).toHaveBeenCalledWith(
+        expect.objectContaining({ replayPromptText: undefined })
+      );
+    });
+
+    it('falls back to history replay when deferred fork materialization fails', async () => {
+      const createSession = vi.fn();
+      const harness = createDeferredForkHarness({
+        sessionId: 'session-lazy-fork-fallback' as SessionId,
+        history: baseForkHistory,
+        createSession,
+      });
+      createSession
+        .mockRejectedValueOnce(new Error('[ACP_FORK_FAILED] source thread missing'))
+        .mockResolvedValueOnce(harness.makeSession('acp-fresh-fallback'));
+
+      await harness.runContinue();
+
+      expect(createSession).toHaveBeenCalledTimes(2);
+      expect(harness.buildAcpPromptBlocks).toHaveBeenCalledWith(
+        expect.objectContaining({
+          replayPromptText: expect.stringContaining('preserve this fork context'),
+        })
+      );
+    });
+
+    it('preserves pendingAcpFork without fallback when authentication is required', async () => {
+      const createSession = vi
+        .fn()
+        .mockRejectedValueOnce(
+          new Error('[ACP_FORK_FAILED] Authentication required: please run /login')
+        );
+      const harness = createDeferredForkHarness({
+        sessionId: 'session-lazy-fork-auth' as SessionId,
+        history: baseForkHistory,
+        createSession,
+      });
+
+      await harness.runContinue();
+
+      expect(createSession).toHaveBeenCalledTimes(1);
+      expect(harness.deps.recordChatFailure).toHaveBeenCalledWith(
+        harness.sessionDoc,
+        'acp_auth_required',
+        expect.any(String)
+      );
+    });
+  });
+
+  describe('unready mounted ACP session recovery', () => {
+    const createMountedRecoveryHarness = (options: {
+      brokenCreated?: boolean;
+      brokenAcpSessionId?: ACPSessionId | null;
+      retireThrows?: Error;
+      restoredCreated?: boolean;
+    }) => {
+      const events: string[] = [];
+      const upsertDocMeta = vi.fn(async () => {});
+      const sessionDoc = withHistoryPort({
+        getMetaState: vi.fn(async () => ({
+          isArchived: false,
+          cliType: 'builtin',
+          agentType: 'sorbet',
+          acpSessionId: 'acp-sorbet-1' as ACPSessionId,
+        })),
+        setStatus: vi.fn(async () => {}),
+        setBaseBranch: vi.fn(async () => {}),
+        getHistory: vi.fn(() => []),
+        updateHistory: vi.fn(async () => {}),
+      });
+
+      const brokenSession = {
+        sessionId: 'session-unready-mounted' as SessionId,
+        acpSessionId:
+          options.brokenAcpSessionId === undefined
+            ? ('acp-sorbet-1' as ACPSessionId)
+            : options.brokenAcpSessionId,
+        agentClient: {
+          isCreated: () => options.brokenCreated ?? false,
+          prompt: vi.fn(async () => {
+            throw new Error('broken session must not receive prompt');
+          }),
+        },
+        terminalManager: {} as unknown,
+        getWorkdir: () => '/tmp',
+        getGitHubCredentials: () => nativeSessionCredentials,
+        getHostWorkdir: () => '/tmp',
+        getParentSessionId: () => undefined,
+        exec: vi.fn(async () => ''),
+        terminate: vi.fn(async () => {
+          events.push('broken-terminate');
+        }),
+        updateGitIdentity: vi.fn(),
+        createAgent: vi.fn(async () => 'acp-sorbet-1'),
+        applyExecutionPlaneLimits: vi.fn(async () => {}),
+      };
+
+      const restoredPrompts: string[] = [];
+      const restoredSession = {
+        sessionId: 'session-unready-mounted' as SessionId,
+        acpSessionId: 'acp-sorbet-1' as ACPSessionId,
+        agentClient: {
+          isCreated: () => options.restoredCreated ?? true,
+          currentModel: undefined,
+          getAvailableCommands: () => [],
+          getAvailableCommandsForSession: () => [],
+          getConfigOptions: () => [],
+          prompt: vi.fn(async (acpSessionId: string) => {
+            events.push('restored-prompt');
+            restoredPrompts.push(acpSessionId);
+            return { stopReason: 'end_turn' };
+          }),
+        },
+        terminalManager: {} as unknown,
+        getWorkdir: () => '/tmp',
+        getGitHubCredentials: () => nativeSessionCredentials,
+        getHostWorkdir: () => '/tmp',
+        getParentSessionId: () => undefined,
+        exec: vi.fn(async () => ''),
+        terminate: vi.fn(async () => {
+          events.push('restored-terminate');
+        }),
+        updateGitIdentity: vi.fn(),
+        createAgent: vi.fn(async () => 'acp-sorbet-1'),
+        applyExecutionPlaneLimits: vi.fn(async () => {}),
+      };
+
+      let mounted: unknown = brokenSession;
+      const detachSession = vi.fn((target: unknown) => {
+        events.push('detach');
+        if (mounted === target) mounted = null;
+      });
+      const retireSessionForReconfiguration = vi.fn(async (target: unknown) => {
+        events.push('retire');
+        if (options.retireThrows) throw options.retireThrows;
+        if (mounted === target) mounted = null;
+      });
+      const createSession = vi.fn(async (_config, agentStart) => {
+        expect(mounted).toBeNull();
+        events.push(`restore:${agentStart?.resumeSessionId ?? 'none'}`);
+        mounted = restoredSession;
+        return restoredSession;
+      });
+
+      const sessionManager = {
+        getSession: vi.fn(() => mounted),
+        getPendingSession: vi.fn(() => null),
+        retireSessionForReconfiguration,
+        detachSession,
+        createSession,
+        setSessionError: vi.fn(),
+        terminateSession: vi.fn(),
+        validateSessionCredentials: vi.fn(async () => {}),
+      } as unknown as SessionManager;
+
+      const deps = createBaseDeps({
+        sessionManager,
+        workspaceDocument: {
+          repo: {
+            upsertDocMeta,
+            getDocMeta: vi.fn(async () => undefined),
+          },
+          getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+          updateAcpCapabilities: vi.fn(async () => {}),
+        } as unknown as LoroDocumentManager,
+      });
+
+      const service = new SessionExecutionService(deps);
+      const runContinue = () =>
+        service.continueSession({
+          type: 'session/chat',
+          sessionId: 'session-unready-mounted' as SessionId,
+          machineId: 'machine-1',
+          workspaceId: 'workspace-1' as WorkspaceId,
+          acpSessionConfig: {
+            prompt: 'continue after idle sorbet retire',
+            cliType: 'builtin',
+            agentType: 'sorbet',
+          },
+          userTurnId: 'turn-after-idle-exit',
+          userId: 'user-1',
+          userName: 'User',
+          userEmail: 'user@example.com',
+        });
+
+      return {
+        deps,
+        sessionDoc,
+        events,
+        restoredPrompts,
+        brokenSession,
+        restoredSession,
+        detachSession,
+        retireSessionForReconfiguration,
+        createSession,
+        upsertDocMeta,
+        runContinue,
+      };
+    };
+
+    it('transparently retires an idle-disconnected mounted session and resumes it on the first continue turn', async () => {
+      const harness = createMountedRecoveryHarness({ brokenCreated: false });
+
+      await harness.runContinue();
+
+      expect(harness.events).toEqual(['retire', 'restore:acp-sorbet-1', 'restored-prompt']);
+      expect(harness.restoredPrompts).toEqual(['acp-sorbet-1']);
+      expect(harness.deps.recordChatFailure).not.toHaveBeenCalled();
+      expect(harness.upsertDocMeta).toHaveBeenCalledWith(
+        'session-session-unready-mounted',
+        expect.objectContaining({
+          lastHandledUserMsgId: 'turn-after-idle-exit',
+          processingUserMsgId: undefined,
+        })
+      );
+    });
+
+    it('transparently restores when the mounted session lacks an acpSessionId', async () => {
+      const harness = createMountedRecoveryHarness({
+        brokenCreated: true,
+        brokenAcpSessionId: null,
+      });
+
+      await harness.runContinue();
+
+      expect(harness.events).toEqual(['retire', 'restore:acp-sorbet-1', 'restored-prompt']);
+      expect(harness.deps.recordChatFailure).not.toHaveBeenCalled();
+    });
+
+    it('detaches the broken instance and still restores when retireSessionForReconfiguration rejects', async () => {
+      const harness = createMountedRecoveryHarness({
+        brokenCreated: false,
+        retireThrows: new Error('retire cleanup failed'),
+      });
+
+      await harness.runContinue();
+
+      expect(harness.events).toEqual([
+        'retire',
+        'detach',
+        'restore:acp-sorbet-1',
+        'restored-prompt',
+      ]);
+      expect(harness.deps.recordChatFailure).not.toHaveBeenCalled();
+    });
+
+    it('terminates the replacement and halts with acp_not_ready when restoration itself returns an unready session', async () => {
+      const harness = createMountedRecoveryHarness({
+        brokenCreated: false,
+        restoredCreated: false,
+      });
+
+      await harness.runContinue();
+
+      expect(harness.events).toEqual(['retire', 'restore:acp-sorbet-1', 'restored-terminate']);
+      expect(harness.createSession).toHaveBeenCalledTimes(1);
+      expect(harness.deps.recordChatFailure).toHaveBeenCalledWith(
+        harness.sessionDoc,
+        'acp_not_ready',
+        'Agent session was not ready. Please try again.'
+      );
+    });
   });
 });

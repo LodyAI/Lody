@@ -1,5 +1,4 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -9,17 +8,12 @@ import {
 } from './journey-registry.mjs';
 
 const e2eRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const featureDir = join(e2eRoot, 'src', 'features');
-const stepDir = join(e2eRoot, 'src', 'steps');
+const specDir = join(e2eRoot, 'src', 'specs');
 const pageDir = join(e2eRoot, 'src', 'support', 'pages');
-const featureReadmePath = join(featureDir, 'README.md');
-const stepReadmePath = join(stepDir, 'README.md');
+const specReadmePath = join(specDir, 'README.md');
 const supportReadmePath = join(e2eRoot, 'src', 'support', 'README.md');
 const coveragePath = join(e2eRoot, 'COVERAGE.md');
 
-const cucumberRequire = createRequire(import.meta.resolve('@cucumber/cucumber/package.json'));
-const { generateMessages } = cucumberRequire('@cucumber/gherkin');
-const { IdGenerator, SourceMediaType } = cucumberRequire('@cucumber/messages');
 const failures = [];
 
 function fail(message) {
@@ -42,46 +36,68 @@ function assertIndexed(readmePath, filenames, label) {
   }
 }
 
-const featureFiles = filesIn(featureDir, '.feature');
-const pickles = [];
-for (const filename of featureFiles) {
-  const uri = `src/features/${filename}`;
-  const envelopes = generateMessages(
-    readFileSync(join(featureDir, filename), 'utf8'),
-    uri,
-    SourceMediaType.TEXT_X_CUCUMBER_GHERKIN_PLAIN,
-    {
-      defaultDialect: 'zh-CN',
-      includeSource: false,
-      includeGherkinDocument: true,
-      includePickles: true,
-      newId: IdGenerator.incrementing(),
-    }
-  );
-  for (const envelope of envelopes) {
-    if (envelope.parseError) {
-      fail(
-        `${uri}:${envelope.parseError.source?.location?.line ?? '?'} ${envelope.parseError.message}`
+function lineNumberAt(source, offset) {
+  let line = 1;
+  for (let index = 0; index < offset; index += 1) {
+    if (source.charCodeAt(index) === 10) line += 1;
+  }
+  return line;
+}
+
+function parseSpecScenarios(source, uri) {
+  const scenarios = [];
+  const pattern =
+    /\btest(?:\.(only|skip|fixme|fail|slow))?\s*\(\s*(['"`])((?:\\.|(?!\2)[\s\S])*?)\2\s*,\s*\{([\s\S]*?)\}\s*,/gu;
+  for (const match of source.matchAll(pattern)) {
+    const modifier = match[1];
+    const line = lineNumberAt(source, match.index ?? 0);
+    const name = match[3];
+    if (modifier && modifier !== 'slow') {
+      errors.push(
+        `${uri}:${line}: forbidden test.${modifier}() modifier on active journey "${name}"`
       );
     }
-    if (envelope.pickle) pickles.push(envelope.pickle);
+    const optionsBlock = match[4] ?? '';
+    const tagMatch = /\btag\s*:\s*(?:\[([^\]]*)\]|(['"`])([^'"`]+)\2)/u.exec(optionsBlock);
+    const tags = [];
+    if (tagMatch?.[1] !== undefined) {
+      for (const literal of tagMatch[1].matchAll(/(['"`])([^'"`]+)\1/gu)) {
+        tags.push(literal[2]);
+      }
+    } else if (tagMatch?.[3]) {
+      tags.push(tagMatch[3]);
+    }
+    scenarios.push({ uri, line, name, tags });
   }
+  return scenarios;
+}
+
+const specFiles = filesIn(specDir, '.spec.ts');
+const scenarios = [];
+for (const filename of specFiles) {
+  const uri = `src/specs/${filename}`;
+  const source = readFileSync(join(specDir, filename), 'utf8');
+  const parsed = parseSpecScenarios(source, uri);
+  if (parsed.length === 0) {
+    fail(`${uri} defines no Playwright test(..., { tag: [...] }, ...) scenarios`);
+  }
+  scenarios.push(...parsed);
 }
 
 const stableIds = new Map();
 const scenarioContracts = new Map();
 let p0Count = 0;
 let p1Count = 0;
-for (const pickle of pickles) {
-  const tags = pickle.tags.map((tag) => tag.name);
-  const location = `${pickle.uri}:${pickle.location?.line ?? '?'}`;
-  if (!tags.includes('@lody')) fail(`${location} ${pickle.name} is missing @lody`);
-  if (!tags.includes('@essence')) fail(`${location} ${pickle.name} is missing @essence`);
-  if (tags.includes('@wip')) fail(`${location} ${pickle.name} must not use @wip`);
+for (const scenario of scenarios) {
+  const { tags } = scenario;
+  const location = `${scenario.uri}:${scenario.line}`;
+  if (!tags.includes('@lody')) fail(`${location} ${scenario.name} is missing @lody`);
+  if (!tags.includes('@essence')) fail(`${location} ${scenario.name} is missing @essence`);
+  if (tags.includes('@wip')) fail(`${location} ${scenario.name} must not use @wip`);
 
   const priorities = tags.filter((tag) => tag === '@P0' || tag === '@P1');
   if (priorities.length !== 1) {
-    fail(`${location} ${pickle.name} must have exactly one of @P0 or @P1`);
+    fail(`${location} ${scenario.name} must have exactly one of @P0 or @P1`);
   }
   if (priorities[0] === '@P0') p0Count += 1;
   if (priorities[0] === '@P1') p1Count += 1;
@@ -90,40 +106,39 @@ for (const pickle of pickles) {
     ['@runtime-none', '@runtime-simulator', '@runtime-codex'].includes(tag)
   );
   if (runtimes.length !== 1) {
-    fail(`${location} ${pickle.name} must have exactly one supported @runtime-* owner`);
+    fail(`${location} ${scenario.name} must have exactly one supported @runtime-* owner`);
   }
 
   const ids = tags.filter((tag) => /^@LODY-[A-Z0-9-]+-\d{3}$/u.test(tag));
   if (ids.length !== 1) {
-    fail(`${location} ${pickle.name} must have exactly one stable @LODY-AREA-NNN id`);
+    fail(`${location} ${scenario.name} must have exactly one stable @LODY-AREA-NNN id`);
     continue;
   }
   const id = ids[0];
   const previous = stableIds.get(id);
   if (previous) fail(`${location} duplicates ${id} already used by ${previous}`);
-  stableIds.set(id, `${location} ${pickle.name}`);
+  stableIds.set(id, `${location} ${scenario.name}`);
   scenarioContracts.set(id.slice(1), {
     targets: tags
       .filter((tag) => tag.startsWith('@target-'))
       .map((tag) => tag.slice('@target-'.length))
       .sort(),
-    feature: pickle.uri,
+    feature: scenario.uri,
     priority: priorities[0]?.slice(1),
     runtime: runtimes[0]?.replace('@runtime-', ''),
   });
 }
 
-assertIndexed(featureReadmePath, featureFiles, 'feature');
-assertIndexed(stepReadmePath, filesIn(stepDir, '.steps.ts'), 'step file');
+assertIndexed(specReadmePath, specFiles, 'spec');
 assertIndexed(
   supportReadmePath,
   filesIn(pageDir, '.ts').map((name) => `pages/${name}`),
   'Page Object'
 );
 
-const expectedCount = `The active suite contains ${pickles.length} scenario${pickles.length === 1 ? '' : 's'}: ${p0Count} \`@P0\` smoke journey${p0Count === 1 ? '' : 's'} and ${p1Count} \`@P1\` deeper journey${p1Count === 1 ? '' : 's'}.`;
-if (!readFileSync(featureReadmePath, 'utf8').includes(expectedCount)) {
-  fail(`src/features/README.md must contain the current count sentence: ${expectedCount}`);
+const expectedCount = `The active suite contains ${scenarios.length} scenario${scenarios.length === 1 ? '' : 's'}: ${p0Count} \`@P0\` smoke journey${p0Count === 1 ? '' : 's'} and ${p1Count} \`@P1\` deeper journey${p1Count === 1 ? '' : 's'}.`;
+if (!readFileSync(specReadmePath, 'utf8').includes(expectedCount)) {
+  fail(`src/specs/README.md must contain the current count sentence: ${expectedCount}`);
 }
 
 const registry = loadJourneyRegistry();
@@ -178,7 +193,7 @@ if (!coverageMatchesRegistry(coverage, registry)) {
   fail('COVERAGE.md is stale; run `pnpm --filter @lody/e2e journey:coverage`');
 }
 
-for (const markdownPath of [coveragePath, featureReadmePath, stepReadmePath, supportReadmePath]) {
+for (const markdownPath of [coveragePath, specReadmePath, supportReadmePath]) {
   const markdown = readFileSync(markdownPath, 'utf8');
   for (const match of markdown.matchAll(/\[[^\]]+\]\(([^)]+)\)/gu)) {
     const target = match[1].split('#')[0];
@@ -195,6 +210,6 @@ if (failures.length > 0) {
   process.exitCode = 1;
 } else {
   console.log(
-    `E2E suite contract passed: ${pickles.length} scenarios (${p0Count} P0, ${p1Count} P1), ${stableIds.size} unique IDs.`
+    `E2E suite contract passed: ${scenarios.length} scenarios (${p0Count} P0, ${p1Count} P1), ${stableIds.size} unique IDs.`
   );
 }

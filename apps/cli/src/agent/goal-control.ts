@@ -1,4 +1,4 @@
-import type * as acp from '@agentclientprotocol/sdk';
+import type { PromptRequest } from './drivers/protocol-driver';
 import type { LodyGoalCapability } from 'acp-extension-core';
 import type { SessionGoalAction } from '@lody/shared';
 
@@ -49,7 +49,7 @@ export function resolveGoalActionTransport(
   return capability.controlActions || capability.promptActions ? null : 'slashCommand';
 }
 
-export function buildGoalPromptMeta(control: GoalPromptControl): acp.PromptRequest['_meta'] {
+export function buildGoalPromptMeta(control: GoalPromptControl): PromptRequest['_meta'] {
   return {
     lody: {
       goalControl: {

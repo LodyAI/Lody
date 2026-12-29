@@ -15,6 +15,7 @@ import {
   type SessionHistoryWriteOperation,
   type SessionHistoryWriteResponse,
   type SessionId,
+  type WorkspaceId,
 } from '@lody/shared';
 import { LoroDocumentManager, SessionDocument } from '../src/lib/loro/doc';
 import { installRoostNodeSessionBackend } from '../src/session/roost-node-session';
@@ -22,7 +23,7 @@ import { createSessionBackend, type SessionBackendFactory } from '../src/session
 import { MessageHandler } from '../src/lib/message-handler';
 import { getDefaultLogger } from '../src/utils/logger';
 import { createTestCloudPort } from './test-cloud-port';
-import { loadRoostOwnerSeedLegacy } from '../src/session/roost-writer-identity';
+import { loadRoostOwnerLegacy } from '../src/session/roost-writer-identity';
 import type { SessionBackendContractFixtureFactory } from './session-backend-contract';
 
 export let nativeDirectory: string;
@@ -83,7 +84,8 @@ export async function nativeFixture(
   id = `native-contract-${ordinal++}`,
   queued = false,
   factory?: SessionBackendFactory,
-  encryptedDirectory?: string
+  encryptedDirectory?: string,
+  workspaceId?: WorkspaceId
 ) {
   const repo = await LoroRepo.create({});
   const sessionId = id as SessionId;
@@ -100,7 +102,12 @@ export async function nativeFixture(
     (room) => repo.unloadDoc(room),
     undefined,
     factory,
-    encryptedDirectory
+    encryptedDirectory,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    workspaceId
   );
   doc.handle = await repo.openPersistedDoc(getSessionRoomId(sessionId));
   doc.composeSessionData(doc.handle.doc, undefined, { historyBackend: 'roost' });
@@ -139,11 +146,11 @@ export async function nativeFixture(
 }
 
 export async function invalidateGoalIndex(sessionId: string): Promise<void> {
-  const seed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
+  const { ownerId: owner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
   const client = new RoostNativeClient({
     dbPath: join(nativeDirectory, 'history.db'),
-    seed,
-    allowedOwners: [Identity.fromSeed(seed).owner()],
+    owner,
+    allowedOwners: [owner],
     maxQueuedRequests: 32,
     maxQueuedBytes: 8 * 1024 * 1024,
   });
@@ -255,7 +262,6 @@ export async function coldHistoryHandlerFixture(
       repo,
       workspaceId: 'test-workspace',
       encryptedWorkspace: encrypted,
-      verifyRoostInput: LoroDocumentManager.prototype.verifyRoostInput,
       prioritizeRoostCloudHistory: LoroDocumentManager.prototype.prioritizeRoostCloudHistory,
       getOrCreateSessionDoc: async (id: SessionId) => {
         const doc = docs.get(id)!;

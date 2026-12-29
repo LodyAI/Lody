@@ -36,9 +36,11 @@ Pending local images use only scoped host previews. Published `r2` images retain
 
 Conversation Markdown/PNG exports use `usePlaintextCopy` before capture and
 repeat runtime admission and its source guard before output. Unknown cloud mode
-cannot authorize a copy; encrypted copies require a fresh explicit choice.
+cannot authorize a copy. Copying to the clipboard or saving a file never asks for
+confirmation, in encrypted workspaces too; only publishing to a server does
+([why](../../../.agents/notes/implemented/feature/2026-10-28-e2ee-share-plaintext-consent.md)).
 Cancellation retains selection and cannot remove a user destination.
-[Ownership](hooks/README.md#explicit-plaintext-copies).
+[Ownership](hooks/README.md#local-plaintext-copies).
 
 ## Lightweight hosted entries
 
@@ -111,17 +113,18 @@ Cancellation retains selection and cannot remove a user destination.
   focus/visibility restoration reconciles too. Keep the timer independent of count
   changes and mount it only in the ready workspace's elected window.
 
-- Authenticated workspace switches keep `MainLayout` mounted: the sidebar and
-  workspace identity are stable chrome, while the content pane shows a scoped
-  placeholder until route, runtime, and doc-meta ownership agree. Pending scope
-  still fails closed — never retain the previous workspace's rows or `<Outlet />`
-  content — and passes `workspaceReady={false}` so workspace-owned background work
-  and the mobile workspace stack do not start early. The workspace identity's
-  syncing state follows that same scoped readiness, not the coarser connection
-  state; an online transport does not imply that workspace data is ready.
-  A cold start (no workspace ready yet in this page) has no layout to keep: it
-  continues the boot shell, and only a real switch says "Switching workspace"
+- Authenticated workspace switches keep `MainLayout`, sidebar and workspace
+  identity mounted. Show a scoped pane placeholder until route, runtime and
+  doc-meta ownership agree. Pending scope fails closed. Never retain the previous
+  workspace's rows or `<Outlet />` content. Pass `workspaceReady={false}` to defer
+  workspace background work and the mobile stack. Workspace syncing follows this
+  scope even when transport is online. Cold starts retain the boot shell until
+  the first workspace is ready.
+  Only a real switch says "Switching workspace"
   ([decision](../../../.agents/notes/implemented/bug-fix/2026-10-16-cold-start-workspace-wait.md)).
+
+- Only required startup imports may request host recovery. Retire requests with
+  their consumers and end recovery on the first ready layout commit.
 
 ## Billing data
 

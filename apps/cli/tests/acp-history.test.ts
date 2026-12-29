@@ -1543,11 +1543,12 @@ describe('acp notification fixtures', () => {
 describe('ACP history batching equivalence', () => {
   const normalizeMessageContent = (item: MessageContent): MessageContent => {
     const normalized = JSON.parse(JSON.stringify(item)) as MessageContent;
-    if (normalized.type === 'tool_call' && !Array.isArray(normalized.content)) {
-      return {
-        ...normalized,
-        content: [],
-      };
+    if (normalized.type === 'tool_call') {
+      if (normalized.startedAtMs !== undefined && normalized.endedAtMs !== undefined) {
+        expect(normalized.endedAtMs).toBeGreaterThanOrEqual(normalized.startedAtMs);
+      }
+      const { startedAtMs: _startedAtMs, endedAtMs: _endedAtMs, ...rest } = normalized;
+      return Array.isArray(rest.content) ? rest : { ...rest, content: [] };
     }
     return normalized;
   };

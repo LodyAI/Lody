@@ -1,0 +1,66 @@
+---
+title: "Menciones (@ y $)"
+description: "Referencia archivos, sesiones, Roles de agente, Issues y Pull Requests de GitHub, Skills y adjuntos en borrador directamente en el compositor de Lody mediante @, $, arrastrar y soltar y pegado inteligente."
+---
+
+# Menciones (`@` y `$`)
+
+Escribe `@` en el compositor para inyectar contexto estructurado entre **seis tipos de mención** —**Archivos**, **Sesiones**, **Roles de agente**, **Issues**, **Pull Requests** y **Skills**— o escribe `$` (y `￥` / `¥` en IME chino/japonés) para saltar directamente a **Skills**.
+
+<MentionPreview locale="es" kind="file" />
+
+## Búsqueda rápida entre categorías
+
+No necesitas elegir una categoría antes de buscar. Empieza a escribir justo después de `@` para buscar a la vez en todas las categorías disponibles, con los **Roles de agente** priorizados arriba para que delegar esté siempre a una pulsación. Usa `↑` / `↓` para elegir una coincidencia y `Enter` o `Tab` para insertarla.
+
+## Los seis tipos de mención
+
+### Archivos
+
+Elige **Archivos** (o escribe un nombre o ruta de archivo tras `@`) para hacer búsqueda difusa en el proyecto activo o el worktree de la sesión. Lody pasa la ruta exacta del archivo al agente como contexto estructurado del prompt. En la app de escritorio, arrastrar archivos o carpetas locales desde tu sistema operativo al compositor también inserta menciones de ruta cuando corresponde.
+
+### Sesiones
+
+Elige **Sesiones** para referenciar otra conversación del mismo espacio de trabajo, incluso una que se ejecute con otro agente o en otra máquina en línea. Mencionar una sesión indica al agente actual qué conversación inspeccionar, de cuál extraer hallazgos o con cuál coordinarse; incluye una breve instrucción que describa qué quieres que lea o pregunte.
+
+- **Arrastrar y soltar sesiones:** En escritorio, arrastra cualquier sesión directamente desde la barra lateral izquierda o la barra de pestañas al compositor para insertar una mención de sesión de inmediato.
+- Descubre más en [Colaboración multiagente](/es/docs/agent-collaboration) y [Control de sesiones de agente](/es/docs/session-orchestration).
+
+## Menciones de Roles de agente
+
+Elige **Roles de agente** (o escribe `@nombre-del-rol` directamente) para delegar trabajo usando un [Rol de agente](/es/docs/agent-roles) guardado. Mencionar un Rol pasa su máquina destino congelada, Proveedor de IA, modelo, permisos e instrucciones predeterminadas para que el agente actual lance una subsesión especializada —por ejemplo, `@reviewer` para una auditoría de seguridad o `@qa` para verificación en navegador.
+
+- En proyectos locales y chats sin proyecto, Lody lista los Roles configurados para esa misma máquina.
+- En proyectos de GitHub y GitLab, Lody también muestra Roles configurados en tus otras máquinas autorizadas.
+- ¿Prefieres cambiar la sesión *actual* a un Rol en lugar de mencionarlo? Usa [`/role` en el Centro de comandos `/`](/es/docs/slash-commands) (o pulsa allí `Alt/Option+Enter` para insertar una `@mención`).
+
+### Issues y Pull Requests
+
+En **cualquier compositor vinculado a un repositorio de GitHub** —tanto en la pantalla de inicio como dentro de una sesión activa— escribe `@` y elige **Issues** o **Pull Requests** (o sigue escribiendo el título o número). Lody inserta `#<número>` e inyecta los metadatos del Issue o PR en el prompt, de modo que peticiones como `Fix #42` o `Address review comments on #108` cuentan con contexto inmediato.
+
+### Skills (`$`, `￥`, `¥`)
+
+Escribe `$` —o los caracteres de ancho completo `￥` / `¥` con IME chino o japonés— para abrir directamente el selector de Skills (también disponible en `@` → **Skills**).
+
+- Busca tanto **Skills de proyecto** (en el repositorio actual) como **Skills globales** (como `~/.claude/skills` y `~/.codex/skills` en la máquina destino).
+- Cuando un `SKILL.md` declara `display_name`, puedes buscar por el slug canónico o por su nombre visible.
+- Al enviar, Lody expande la ruta de la skill seleccionada para el agente. Consulta [Skills](/es/docs/skills) para la estructura de directorios y reglas de descubrimiento.
+
+## Hidratación al pegar y menciones de adjuntos en borrador
+
+- **Hidratación automática al pegar:** Pegar una referencia de GitHub como `#123` (en un compositor vinculado a GitHub) o una **URL de sesión de Lody del mismo espacio de trabajo** la convierte automáticamente en una píldora de mención estructurada. Para conservar el texto sin formato, pega con `Cmd/Ctrl+Shift+V`.
+- **Menciones en línea de adjuntos en borrador:** Después de adjuntar archivos o imágenes a tu borrador actual, puedes referenciar esos adjuntos pendientes en línea dentro del prompt para que el agente sepa exactamente qué instrucción aplica a cada archivo. Consulta [Archivos e imágenes adjuntas](/es/docs/file-attachments).
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/agent-roles" title="Roles de agente">
+    Configura preajustes reutilizables de máquina, proveedor, modelo y prompt para menciones @role.
+  </Card>
+  <Card href="/es/docs/slash-commands" title="Centro de comandos /">
+    Cambia modelos, roles, permisos y acciones de sesión desde el teclado.
+  </Card>
+  <Card href="/es/docs/skills" title="Skills">
+    Organiza instrucciones SKILL.md reutilizables para tus repositorios y máquinas.
+  </Card>
+</Cards>

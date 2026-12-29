@@ -2,7 +2,6 @@
 
 Status: implemented
 Translation: current
-Supersedes: [explicit note triggers](../../archived/process/2026-09-07-explicit-agent-note-triggers.md)
 
 [中文](2026-10-28-agent-note-memory-hygiene.zh.md)
 
@@ -74,7 +73,7 @@ postmortems, and word budgets that may be raised with justification.
   constraint tests and types cannot enforce, a measurement, a format change, or an
   ownership boundary. A fix that is merely done belongs in its PR and regression
   test. Research that reaches a substantial conclusion still needs a note, which
-  keeps the reason the [earlier trigger](../../archived/process/2026-09-07-explicit-agent-note-triggers.md)
+  keeps the reason the earlier trigger
   was added: design conclusions without code must not be lost.
 - **Supersession on write.** Every new note searches active notes for the same
   decision, updates the owner instead of duplicating it, archives fully replaced

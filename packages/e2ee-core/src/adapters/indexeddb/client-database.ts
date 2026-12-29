@@ -41,6 +41,7 @@ export const bindingRaw = (binding: ClientCustodyBinding) => {
   return {
     ...scopeRaw(binding),
     device: keyId(Result.getOrThrow(Bytes.signingPublicKey(binding.device.toBytes())).toBytes()),
+    deviceId: keyId(Result.getOrThrow(Bytes.deviceId(binding.deviceId.toBytes())).toBytes()),
     installationId: binding.installationId,
   };
 };
@@ -50,6 +51,7 @@ export const BindingSchema = Schema.Struct({
   workspaceId: Schema.String,
   genesis: Schema.String,
   device: Schema.String,
+  deviceId: Schema.String,
   installationId: Schema.String,
 });
 export const publicScope = (raw: RawScope): ClientCustodyScope => ({
@@ -66,11 +68,17 @@ export const publicBinding = (raw: RawBinding): ClientCustodyBinding => ({
   device: Result.getOrThrow(
     Bytes.signingPublicKey(Uint8Array.from(raw.device.match(/../g)!, (h) => parseInt(h, 16)))
   ),
+  deviceId: Result.getOrThrow(
+    Bytes.deviceId(Uint8Array.from(raw.deviceId.match(/../g) ?? [], (h) => parseInt(h, 16)))
+  ),
 });
 export const sameScope = (a: RawScope, b: RawScope) =>
   a.accountId === b.accountId && a.workspaceId === b.workspaceId && a.genesis === b.genesis;
 export const sameBinding = (a: RawBinding, b: RawBinding) =>
-  sameScope(a, b) && a.device === b.device && a.installationId === b.installationId;
+  sameScope(a, b) &&
+  a.device === b.device &&
+  a.deviceId === b.deviceId &&
+  a.installationId === b.installationId;
 export const bindingId = (b: RawBinding) => JSON.stringify([b.device, b.installationId]);
 export function decode<A>(name: string, work: () => A): A {
   try {

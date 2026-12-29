@@ -270,6 +270,58 @@ describe('FilePreviewService', () => {
     });
   });
 
+  it('applies the free limit to remote binary bytes, including revalidation, but not text or local IPC', async () => {
+    const workspaceRoot = await makeDir('preview-budget-');
+    const limit = 2 * 1024 * 1024;
+    const free = createService({ workspaceRoot, canDownloadLargeFiles: async () => false });
+    const paid = createService({ workspaceRoot, canDownloadLargeFiles: async () => true });
+    const offline = createService({
+      workspaceRoot,
+      canDownloadLargeFiles: async () => {
+        throw new Error('offline');
+      },
+    });
+    const request = { v: 3 as const, sessionId: SESSION_ID, path: 'photo.png' };
+    const file = path.join(workspaceRoot, request.path);
+    await writeFile(file, Buffer.alloc(limit, 65));
+    expect(await free.previewFile(request)).toMatchObject({
+      status: 'ok',
+      kind: 'binary',
+      sizeBytes: limit,
+    });
+    await writeFile(file, Buffer.alloc(limit + 1, 65));
+    const ok = await paid.previewFile(request);
+    if (ok.status !== 'ok') throw new Error(ok.status);
+    expect(ok).toMatchObject({ kind: 'binary', sizeBytes: limit + 1 });
+    const refused = { status: 'error', code: 'too_large', sizeBytes: limit + 1, limitBytes: limit };
+    expect(await free.previewFile({ ...request, knownDigest: ok.digest })).toMatchObject(refused);
+    expect(await offline.previewFile(request)).toMatchObject(refused);
+    expect(await free.previewFile(request, 'local-ipc')).toMatchObject({
+      status: 'ok',
+      kind: 'binary',
+    });
+    expect(await paid.previewFile({ ...request, maxBytes: limit })).toMatchObject(refused);
+    const audio = { ...request, path: 'recording.MP3' };
+    await writeFile(path.join(workspaceRoot, audio.path), Buffer.alloc(limit + 1, 65));
+    expect(await free.previewFile(audio)).toMatchObject(refused);
+    expect(await paid.previewFile(audio)).toMatchObject({
+      status: 'ok',
+      kind: 'binary',
+      mimeType: 'audio/mpeg',
+    });
+    const other = { ...request, path: 'unknown.bin' };
+    await writeFile(path.join(workspaceRoot, other.path), Buffer.alloc(limit + 1, 0xff));
+    expect(await free.previewFile(other)).toMatchObject(refused);
+    await writeFile(path.join(workspaceRoot, other.path), Buffer.alloc(limit + 1));
+    expect(await free.previewFile(other)).toMatchObject(refused);
+    await writeFile(path.join(workspaceRoot, other.path), 'x'.repeat(limit + 1));
+    expect(await free.previewFile(other)).toMatchObject({
+      status: 'ok',
+      kind: 'text',
+      sizeBytes: limit + 1,
+    });
+  });
+
   it('returns a PNG as base64 bytes with its image MIME type', async () => {
     const workspaceRoot = await makeDir('preview-ws-');
     const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00]);

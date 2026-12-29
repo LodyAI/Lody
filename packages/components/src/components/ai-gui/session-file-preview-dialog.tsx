@@ -11,9 +11,12 @@ import { dialog } from '@lody/ui/dialog/dialog.tokens.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { control, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { isElectronRenderer } from '@/lib/electron';
 import { Button } from '@lody/ui/button';
 import { Tabs } from '@lody/ui/tabs';
 import { ReadOnlyHtmlPreview } from '../sessions/read-only-html-preview';
+import { StaticHtmlScriptPreview } from '../sessions/static-html-script-preview';
+import { getExecutableHtmlPreviewSupport } from '../sessions/managed-preview-frame-cache';
 import { VideoPlayer } from '../shared/video-player';
 import {
   formatFileSize,
@@ -28,7 +31,8 @@ import {
   themeRadius,
   themeSpace,
 } from '../../style/theme-scale.stylex';
-import { copyTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
+import type { usePluginFileEditor } from '../../plugins/shell-surfaces';
 
 const isMarkdownFile = (fileName: string): boolean => {
   const ext = fileName.toLowerCase().split('.').pop() ?? '';
@@ -54,6 +58,7 @@ export type SessionFilePreviewPanelProps = {
   variant?: SessionFilePreviewVariant;
   file: SessionFilePayload;
   status: SessionFilePreviewStatus;
+  editor?: ReturnType<typeof usePluginFileEditor>;
   active?: boolean;
   onDownload?: (file: SessionFilePayload) => void;
   isDownloading?: boolean;
@@ -64,23 +69,26 @@ export type SessionFilePreviewPanelProps = {
  * Pure preview body: header (name/size + actions), then the rendered/raw text.
  * Stateless w.r.t. fetching — the container feeds it `status`. Markdown files
  * default to the existing sanitized MarkdownRenderer with a Raw toggle. Complete
- * HTML uses the shared script-free sandbox preview. Copy always copies raw source.
+ * HTML runs in an isolated preview on desktop. Copy always copies raw source.
  */
 export function SessionFilePreviewPanel({
   file,
   status,
+  editor,
   active = true,
   onDownload,
   isDownloading = false,
   variant = 'dialog',
   className,
 }: SessionFilePreviewPanelProps) {
+  const { copyTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const video = isVideoSessionFile(file);
   const html = !video && isHtmlSessionFile(file);
   const markdown = !video && !html && isMarkdownFile(file.fileName);
   // Renderable attachments open in preview; original bytes remain one toggle away.
-  const [showRaw, setShowRaw] = useState(!markdown && !html);
+  const [showRaw, setShowRaw] = useState(false);
+  const canRenderEditor = !!editor && status.kind === 'loaded' && !status.truncated;
   const canPreviewHtml = html && status.kind === 'loaded' && !status.truncated;
   const [copied, setCopied] = useState(false);
 
@@ -110,7 +118,7 @@ export function SessionFilePreviewPanel({
 
   const actions = (
     <>
-      {canPreviewHtml ? (
+      {canPreviewHtml && !canRenderEditor ? (
         <Button
           type="button"
           variant="ghost"
@@ -127,7 +135,7 @@ export function SessionFilePreviewPanel({
           {renderHtml ? <EyeClosed size={16} /> : <Eye size={16} />}
         </Button>
       ) : null}
-      {markdown ? (
+      {markdown || canRenderEditor ? (
         <Tabs.Root
           value={showRaw ? 'raw' : 'rendered'}
           onValueChange={(value) => setShowRaw(value === 'raw')}
@@ -251,6 +259,8 @@ export function SessionFilePreviewPanel({
         />
       </div>
     );
+  } else if (canRenderEditor && !showRaw) {
+    content = editor({ active, text: status.text }, () => setShowRaw(true));
   } else if (renderHtml) {
     content = (
       <div
@@ -260,7 +270,24 @@ export function SessionFilePreviewPanel({
           pane && styles.fillHtmlPreview
         )}
       >
-        <ReadOnlyHtmlPreview text={status.text} />
+        {active &&
+          (isElectronRenderer() && getExecutableHtmlPreviewSupport() === 'automatic' ? (
+            <StaticHtmlScriptPreview
+              path={file.fileName}
+              text={status.text}
+              onNavigationRequest={() => {
+                setShowRaw(true);
+                toast.warning(
+                  t(
+                    'sessions.fileViewer.htmlPreview.navigationDisabled',
+                    'Navigation is disabled for self-contained HTML previews.'
+                  )
+                );
+              }}
+            />
+          ) : (
+            <ReadOnlyHtmlPreview text={status.text} />
+          ))}
       </div>
     );
   } else if (renderMarkdown) {
@@ -286,7 +313,12 @@ export function SessionFilePreviewPanel({
           <div {...stylex.props(styles.paneActions)}>{actions}</div>
         </div>
         {truncatedNotice}
-        <div {...stylex.props(styles.paneBody, (renderHtml || renderVideo) && styles.paneBodyFill)}>
+        <div
+          {...stylex.props(
+            styles.paneBody,
+            (renderHtml || renderVideo || (canRenderEditor && !showRaw)) && styles.paneBodyFill
+          )}
+        >
           {content}
         </div>
       </div>
@@ -356,6 +388,7 @@ export function SessionFilePreviewDialog({
   // Re-key the panel per file so the rendered/raw toggle resets between files.
   const isMobile = useIsMobile();
   const panelKey = useMemo(() => panelProps.file.fileId, [panelProps.file.fileId]);
+  const active = open && panelProps.active !== false;
   if (isMobile) {
     return (
       <Drawer.Root side="bottom" open={open} onOpenChange={onOpenChange}>
@@ -367,7 +400,7 @@ export function SessionFilePreviewDialog({
             overflow: 'hidden',
           }}
         >
-          <SessionFilePreviewPanel key={panelKey} {...panelProps} variant="sheet" />
+          <SessionFilePreviewPanel key={panelKey} {...panelProps} active={active} variant="sheet" />
         </Drawer.Content>
       </Drawer.Root>
     );
@@ -375,7 +408,7 @@ export function SessionFilePreviewDialog({
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content closeButton={false} width="48rem">
-        <SessionFilePreviewPanel key={panelKey} {...panelProps} variant="dialog" />
+        <SessionFilePreviewPanel key={panelKey} {...panelProps} active={active} variant="dialog" />
       </Dialog.Content>
     </Dialog.Root>
   );
@@ -398,9 +431,6 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: themeSpace[3],
-    borderBottomWidth: '1px',
-    borderBottomStyle: 'solid',
-    borderBottomColor: 'hsl(var(--border) / 0.5)',
     paddingBottom: themeSpace[3],
   },
   headerText: {
@@ -411,7 +441,7 @@ const styles = stylex.create({
   },
   /** The title's own size and weight stay with the primitive that owns them. */
   titleText: {
-    lineHeight: 1.25,
+    lineHeight: themeLineHeight.sm,
     [dialog.titleSize]: 'var(--text-sm)',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -491,6 +521,7 @@ const styles = stylex.create({
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
     color: themeColors.mutedForeground,
+    textWrap: 'pretty',
   },
   markdown: {
     paddingInline: themeSpace[0.5],
@@ -505,7 +536,7 @@ const styles = stylex.create({
     padding: themeSpace[3],
     fontFamily:
       'JetBrains Mono, SF Mono, Monaco, Inconsolata, Fira Code, Droid Sans Mono, Source Code Pro, monospace',
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     lineHeight: '1.625',
     color: themeColors.foreground,
   },
@@ -585,7 +616,7 @@ const styles = stylex.create({
     whiteSpace: 'pre-wrap',
     overflowWrap: 'anywhere',
     fontFamily: 'var(--font-mono)',
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     lineHeight: 1.6,
     color: colors.label,
   },

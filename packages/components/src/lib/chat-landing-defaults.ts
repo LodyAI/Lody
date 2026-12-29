@@ -6,6 +6,16 @@ const lastUsedProjectSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('none') }),
   z.object({ kind: z.literal('github'), repoFullName: z.string().min(1) }),
   z.object({
+    kind: z.literal('gitlab'),
+    machineId: z.string().min(1),
+    remoteRepo: z.object({
+      provider: z.literal('gitlab'),
+      baseUrl: z.string().min(1),
+      repoPath: z.string().min(1),
+    }),
+    defaultBranch: z.string().optional(),
+  }),
+  z.object({
     kind: z.literal('local'),
     machineId: z.string().min(1),
     localProjectId: z.string().min(1),

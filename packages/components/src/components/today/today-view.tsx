@@ -6,7 +6,11 @@ import {
   CalendarDays,
   ChevronLeft,
   ChevronRight,
+  Code2,
+  ImageOff,
+  ImagePlus,
   Copy,
+  Link2,
   Maximize2,
   MessageSquarePlus,
   MoreHorizontal,
@@ -14,6 +18,7 @@ import {
   Pin,
   Square,
   SquareCheck,
+  Table2,
   Trash2,
   Type,
 } from 'lucide-react';
@@ -53,7 +58,11 @@ import { Toggle } from '@lody/ui/toggle';
 import { Tooltip } from '@lody/ui/tooltip';
 import { userAtom } from '@/atoms';
 import { navigationSidebarVisibleAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
-import { isElectronRenderer, isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import {
+  useMacWindowControls,
+  useMacWindowControlsOverPage,
+} from '@/hooks/use-mac-window-controls';
+import { isElectronRenderer } from '@/lib/electron';
 import { openTodayWindow } from '@/lib/desktop-window';
 import { currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { isNativeAppShell } from '@/lib/native-platform';
@@ -67,11 +76,13 @@ import {
 } from '@/ui/window-drag-region';
 import { SidebarHistoryControls } from '../sidebar-history-controls';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
-import { runtimeAtom } from '@/atoms/runtime';
+import { authTokenAtom, runtimeAtom } from '@/atoms/runtime';
+import { localMachineIdAtom } from '@/atoms/local-probe';
 import { useGlobalShortcuts } from '@/hooks/use-global-shortcuts';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useMobileBackHandler } from '@/hooks/use-mobile-back-handler';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
+import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { MobileEdgeBackSwipeZone } from '@/components/mobile/mobile-edge-back-swipe';
 import { UserAvatar } from '../user-avatar';
@@ -86,8 +97,19 @@ import {
   registerSessionMentionPointerTarget,
 } from '@/lib/session-mention-drag';
 import { useTodayEditor } from './editor/today-editor-context';
+import { TodayUploadGuard } from './today-upload-guard';
 import { TodayEditorContext } from './editor/today-editor-context';
-import { TodayEditorController } from './editor/today-editor-controller';
+import { TodayEditorController, todayImageFiles } from './editor/today-editor-controller';
+import { pickTodayImageFiles, type TodayImageEnvironment } from './today-image-assets';
+import { reportTodayCopy } from './today-copy-toast';
+import { todayCopyImages, todayCopyNodes } from './editor/today-clipboard-html';
+
+/** A drag that carries files whose type is an image (names are unknown until drop). */
+const hasDraggedImageFiles = (data: DataTransfer | null) =>
+  !!data &&
+  Array.from(data.items ?? []).some(
+    (item) => item.kind === 'file' && item.type.startsWith('image/')
+  );
 import { TodayLiveSessionPicker } from './today-mention-picker';
 import { TodayMembersContext } from './today-members';
 import { TodayDaySection } from './today-day-section';
@@ -97,9 +119,26 @@ import {
   todayOutline,
   todaySurfaceMarker,
 } from './outline.stylex';
-import { TodayConvertDialog } from './today-convert-dialog';
 import { TodaySelectionBar } from './today-selection-bar';
 import { TodayMentionStatusMenuHost } from './today-mention-status-menu';
+
+type LoadedTodayConvertDialog = typeof import('./today-convert-dialog').TodayConvertDialog;
+let todayConvertDialogLoading: Promise<LoadedTodayConvertDialog> | undefined;
+let todayConvertDialogLoaded: LoadedTodayConvertDialog | undefined;
+
+function loadTodayConvertDialog(): Promise<LoadedTodayConvertDialog> {
+  if (todayConvertDialogLoaded) return Promise.resolve(todayConvertDialogLoaded);
+  return (todayConvertDialogLoading ??= import('./today-convert-dialog').then(
+    (module) => {
+      todayConvertDialogLoaded = module.TodayConvertDialog;
+      return module.TodayConvertDialog;
+    },
+    (error: unknown) => {
+      todayConvertDialogLoading = undefined;
+      throw error;
+    }
+  ));
+}
 import {
   TodayMobileAncestorSheet,
   TodayMobileBatchBar,
@@ -112,7 +151,7 @@ import {
 } from './today-mobile-chrome';
 import { buildConvertPrompt, todayMentionMarkdown } from './editor/block-selection';
 import type { TodayPageStore } from '@/lib/today/today-page-store';
-import type { TodayNodeId } from '@lody/shared';
+import { TodayAssetError, type TodayImageRef, type TodayNodeId } from '@lody/shared';
 import { buildDayStream, localTodayDate, todayDateToLocalDate } from './today-stream';
 import { TodayBreadcrumb, type TodayCrumb } from './today-breadcrumb';
 import { useTodayClock } from './use-today-clock';
@@ -122,7 +161,11 @@ import { markTodayWindowBoot } from '@/lib/today/today-window-boot-timeline';
  * What a Today surface shows: a member's stream around `date`, or with
  * `focus` only that day (`'day'`) or one node of it (its id).
  */
-export type TodayViewTarget = { member?: string; date?: string; focus?: string };
+export type TodayViewTarget = {
+  member?: string;
+  date?: string;
+  focus?: import('@lody/shared').TodayFocus;
+};
 
 /** Opens a conversation a mention points at; the host decides where it shows. */
 export type TodayOpenSession = (target: { sessionId: SessionId; workspaceId: string }) => void;
@@ -252,6 +295,7 @@ const styles = stylex.create({
     background: 'none',
     color: colors.label,
     fontSize: text.footnoteSize,
+    fontVariantNumeric: 'tabular-nums',
     cursor: 'pointer',
     ':hover': { backgroundColor: colors.hoverFill },
   },
@@ -298,6 +342,7 @@ export function TodayView(props: {
     scope.enabled && activeRuntime && scope.workspaceId === activeRuntime.workspaceId
       ? activeRuntime
       : null;
+  const todayWritable = useStatusViewWritable();
   const self = useAtomValue(userAtom)?.id ?? null;
   const userId = props.target.member ?? self;
   const today = useTodayClock(undefined, props.ownerWindow);
@@ -314,8 +359,20 @@ export function TodayView(props: {
     () => new Map(members.map((member) => [member.userId, member] as const)),
     [members]
   );
-  const latest = useRef({ membersById, target: props.target, onNavigate: props.onNavigate, self });
-  latest.current = { membersById, target: props.target, onNavigate: props.onNavigate, self };
+  const latest = useRef({
+    membersById,
+    target: props.target,
+    onNavigate: props.onNavigate,
+    self,
+    todayWritable,
+  });
+  latest.current = {
+    membersById,
+    target: props.target,
+    onNavigate: props.onNavigate,
+    self,
+    todayWritable,
+  };
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const standalone = props.standalone ?? false;
   const pinnedColumn = !standalone && (props.pinned ?? false);
@@ -356,8 +413,40 @@ export function TodayView(props: {
   useEffect(() => {
     if (!cache) return undefined;
     const created = new TodayEditorController(cache);
+    created.readOnly = !latest.current.todayWritable;
     const workspaceId = runtime?.workspaceId ?? null;
     created.workspaceId = workspaceId;
+    created.workspaceSlug = runtime?.workspaceSlug ?? workspaceSlug ?? null;
+    // Local-only workspaces have no Web address: their links stay `lody://`.
+    created.webLinks = runtime?.cloudStreamsEnabled !== false;
+    created.imageEnv = workspaceId
+      ? {
+          workspaceId,
+          storage: runtime?.cloudStreamsEnabled === false ? 'local' : 'cloud',
+          encrypted: runtime?.contentMode === 'e2ee',
+          get localMachineId() {
+            return jotai.get(localMachineIdAtom);
+          },
+          token: () => jotai.get(authTokenAtom),
+          ...(runtime?.attachmentToken ? { attachmentToken: runtime.attachmentToken } : {}),
+        }
+      : null;
+    created.onImageError = (error) => {
+      const reason = error instanceof TodayAssetError ? error.reason : 'unavailable';
+      toast.error(
+        reason === 'too-large'
+          ? t('today.image.tooLarge', 'Images must be 10 MB or smaller')
+          : reason === 'unsupported-type'
+            ? t('today.image.unsupported', 'Only PNG, JPEG, WebP and GIF images can be added')
+            : t('today.image.uploadFailed', 'Could not add the image')
+      );
+    };
+    created.mentionTitle = (mention) =>
+      mention.kind === 'session'
+        ? (jotai.get(sessionMetaAtomFamily(getSessionRoomId(mention.id as SessionId)))?.title ?? '')
+        : mention.kind === 'member'
+          ? (latest.current.membersById.get(mention.id)?.name ?? '')
+          : (mention.label ?? '');
     created.mentionText = (mention) =>
       todayMentionMarkdown(mention, {
         workspaceId,
@@ -382,8 +471,50 @@ export function TodayView(props: {
     };
   }, [cache, jotai]);
   useEffect(() => {
+    if (controller) controller.workspaceSlug = runtime?.workspaceSlug ?? workspaceSlug ?? null;
+  }, [controller, runtime?.workspaceSlug, workspaceSlug]);
+  useEffect(() => {
     if (controller) controller.mobile = isMobile;
   }, [controller, isMobile]);
+  useEffect(() => {
+    if (controller) controller.readOnly = !todayWritable;
+  }, [controller, todayWritable]);
+  // A focused node that moved to another day: open it where it lives now (§2 redirects).
+  useEffect(() => {
+    if (!controller || !runtime || !userId || !zoomRoot || !focusDate) return undefined;
+    let live = true;
+    const link = { workspaceId: runtime.workspaceId, userId, date: focusDate, focus: zoomRoot };
+    void controller.resolveTodayLink(link).then((resolved) => {
+      if (!live || !resolved?.moved) return;
+      const { target, onNavigate, self: me } = latest.current;
+      toast.info(t('today.movedHint', 'This note moved to {{date}}', { date: resolved.link.date }));
+      onNavigate({
+        ...target,
+        member: resolved.link.userId === me ? undefined : resolved.link.userId,
+        date: resolved.link.date === today ? undefined : resolved.link.date,
+        focus: resolved.link.focus,
+      });
+    });
+    return () => {
+      live = false;
+    };
+  }, [controller, runtime, userId, zoomRoot, focusDate, today, t]);
+  useEffect(() => {
+    if (!controller) return;
+    controller.onMovedLink = (link) =>
+      toast.info(t('today.movedHint', 'This note moved to {{date}}', { date: link.date }));
+  }, [controller, t]);
+  useEffect(() => {
+    if (!controller) return;
+    controller.copyLabels = {
+      image: (alt) =>
+        t('today.copy.image', 'Image: {{alt}}', {
+          alt: alt?.trim() || t('today.copy.imageFallback', 'Image'),
+        }),
+      open: t('today.copy.open', '(Open in Lody)'),
+    };
+    controller.onCopyStatus = (status) => reportTodayCopy(status, t, controller);
+  }, [controller, t]);
   const viewingMember =
     userId && userId !== self ? (members.find((member) => member.userId === userId) ?? null) : null;
   const memberName = viewingMember?.name;
@@ -457,19 +588,12 @@ export function TodayView(props: {
 
   useMobileBackHandler(handleMobileBack, { enabled: isMobile, layer: 'page' });
 
-  const { shortcuts: globalShortcuts } = useGlobalShortcuts();
-  const toggleWindowEntry = globalShortcuts.find((entry) => entry.id === 'today.toggleWindow');
-  const toggleWindowBinding = toggleWindowEntry
-    ? toggleWindowEntry.binding
-    : GLOBAL_SHORTCUT_DEFAULTS['today.toggleWindow'];
-
   if (!runtime || !userId) return null;
   const toolbarSurface: TodayToolbarSurface = standalone
     ? 'standalone'
     : pinnedColumn
       ? 'pinned'
       : 'page';
-  const openWindowLabel = t('today.openWindow', 'Open in new window');
   // Keep Toggle aria-label static to match aria-pressed; the tooltip states the next action.
   const pinControlLabel = standalone
     ? t('today.pinWindow', 'Keep on top')
@@ -554,37 +678,11 @@ export function TodayView(props: {
                     }
                   />
                   {!standalone && workspaceSlug && isElectronRenderer() ? (
-                    <Tooltip.Root>
-                      <Tooltip.Trigger
-                        render={
-                          <Button
-                            variant="ghost"
-                            size="small"
-                            icon
-                            aria-label={openWindowLabel}
-                            onClick={() =>
-                              openTodayWindow({
-                                workspace: workspaceSlug,
-                                member: props.target.member,
-                                date: props.target.date,
-                              })
-                            }
-                          >
-                            <PictureInPicture2 size={16} strokeWidth={1.5} />
-                          </Button>
-                        }
-                      />
-                      <Tooltip.Content side="bottom">
-                        {toggleWindowBinding ? (
-                          <span {...stylex.props(styles.tooltipWithShortcut)}>
-                            {openWindowLabel}
-                            <Kbd>{formatKeyBinding(toggleWindowBinding)}</Kbd>
-                          </span>
-                        ) : (
-                          openWindowLabel
-                        )}
-                      </Tooltip.Content>
-                    </Tooltip.Root>
+                    <TodayOpenWindowButton
+                      workspaceSlug={workspaceSlug}
+                      member={props.target.member}
+                      date={props.target.date}
+                    />
                   ) : null}
                   {props.onTogglePin ? (
                     <Tooltip.Root>
@@ -722,6 +820,7 @@ export function TodayView(props: {
             </div>
             <TodayLiveSessionPicker />
             <TodayNodeActions pinned={pinnedColumn} />
+            <TodayUploadGuard />
             <TodayMentionStatusMenuHost />
             {isMobile ? (
               <>
@@ -803,7 +902,8 @@ export function TodayToolbar(props: {
 }) {
   const sidebarVisible = useAtomValue(navigationSidebarVisibleAtom);
   const showSidebar = useSetAtom(showNavigationSidebarAtom);
-  const fullscreen = useElectronFullscreen();
+  const macWindowControls = useMacWindowControls();
+  const macWindowControlsOverPage = useMacWindowControlsOverPage();
   const dragStyle = useWindowDragRegionStyle();
   const captionPadStyle = useWindowsCaptionPadStyle();
   const captionRowPadStyle = useWindowsCaptionRowPadStyle();
@@ -814,11 +914,9 @@ export function TodayToolbar(props: {
   const surface = props.surface ?? 'page';
   const standalone = surface === 'standalone';
   const exemptClassName = dragStyle ? WINDOW_DRAG_EXEMPT_CLASS : undefined;
-  const besideTrafficLights =
-    (standalone || !sidebarVisible) &&
-    !isNativeAppShell() &&
-    isMacOSElectronRenderer() &&
-    !fullscreen;
+  const besideTrafficLights = standalone
+    ? macWindowControls
+    : !sidebarVisible && macWindowControlsOverPage;
   return (
     <div
       {...stylex.props(
@@ -865,6 +963,7 @@ function TodayNodeMenu(props: {
 }) {
   const { t } = useTranslation();
   const { store, nodeId, controller, anchor } = props;
+  const madeTable = useRef(false);
   const node = store.outline.getNode(nodeId);
   const positioned = useMemo(
     () =>
@@ -877,16 +976,17 @@ function TodayNodeMenu(props: {
   );
   if (!node) return null;
   const canConvert = node.text.replaceAll(TODAY_MENTION_CHAR, '').trim().length > 0;
-  const todo =
-    node.todo === undefined
-      ? { icon: <Square size={16} />, label: t('today.todo.make', 'Turn into to-do') }
-      : node.todo === 'todo'
-        ? { icon: <SquareCheck size={16} />, label: t('today.todo.markDone', 'Mark as done') }
-        : { icon: <Type size={16} />, label: t('today.todo.clear', 'Back to plain text') };
+  const current = node.block?.kind ?? (node.todo ? 'todo' : 'text');
   const isMacPlatform = isMac();
   return (
     <Menu.Root open onOpenChange={(open) => !open && props.onClose(false)}>
-      <Menu.Content anchor={positioned} side="bottom" align="start">
+      <Menu.Content
+        anchor={positioned}
+        side="bottom"
+        align="start"
+        // A table just made edits its first cell: closing must not take focus back.
+        finalFocus={() => !madeTable.current}
+      >
         <Menu.Item
           icon={<Maximize2 size={16} />}
           shortcut={isMacPlatform ? '⌥→' : 'Alt+→'}
@@ -897,16 +997,70 @@ function TodayNodeMenu(props: {
         >
           {t('today.zoomIn', 'Zoom in')}
         </Menu.Item>
-        <Menu.Item
-          icon={todo.icon}
-          shortcut={formatKeyBinding('Mod+Enter')}
-          onClick={() => {
-            store.undo.structural(() => store.outline.cycleTodo([nodeId]));
-            props.onClose(false);
-          }}
-        >
-          {todo.label}
-        </Menu.Item>
+        {node.todo === 'todo' && !controller.readOnly ? (
+          <Menu.Item
+            icon={<SquareCheck size={16} />}
+            shortcut={formatKeyBinding('Mod+Enter')}
+            onClick={() => {
+              controller.cycleNodeTodo(store, nodeId);
+              props.onClose(false);
+            }}
+          >
+            {t('today.todo.markDone', 'Mark as done')}
+          </Menu.Item>
+        ) : null}
+        {/* A group, not a submenu: Base UI closes an anchored root menu as a "sibling" when its submenu opens. */}
+        <Menu.Separator />
+        <Menu.Group>
+          <Menu.GroupLabel>{t('today.turnInto', 'Turn into')}</Menu.GroupLabel>
+          {(
+            [
+              ['text', <Type size={16} />, t('today.turnInto.text', 'Text')],
+              ['todo', <Square size={16} />, t('today.turnInto.todo', 'To-do')],
+              ['code', <Code2 size={16} />, t('today.turnInto.code', 'Code block')],
+              ['table', <Table2 size={16} />, t('today.turnInto.table', 'Table')],
+            ] as const
+          ).map(([kind, icon, label]) => (
+            <Menu.Item
+              key={kind}
+              icon={icon}
+              disabled={kind === current}
+              onClick={() => {
+                madeTable.current = kind === 'table';
+                props.onClose(false);
+                controller.turnInto(store, nodeId, kind);
+              }}
+            >
+              {label}
+            </Menu.Item>
+          ))}
+        </Menu.Group>
+        <Menu.Separator />
+        {controller.imageEnv && !node.block ? (
+          node.image ? (
+            <Menu.Item
+              icon={<ImageOff size={16} />}
+              onClick={() => {
+                controller.removeNodeImage(store, nodeId);
+                props.onClose(false);
+              }}
+            >
+              {t('today.image.remove', 'Remove image')}
+            </Menu.Item>
+          ) : (
+            <Menu.Item
+              icon={<ImagePlus size={16} />}
+              onClick={() => {
+                props.onClose(false);
+                void pickTodayImageFiles().then((files) =>
+                  controller.insertImages(store, nodeId, files)
+                );
+              }}
+            >
+              {t('today.image.add', 'Add image…')}
+            </Menu.Item>
+          )
+        ) : null}
         <Menu.Item
           icon={<MessageSquarePlus size={16} />}
           disabled={!canConvert}
@@ -931,6 +1085,17 @@ function TodayNodeMenu(props: {
         ) : null}
         <Menu.Separator />
         <Menu.Item
+          icon={<Link2 size={16} />}
+          onClick={() => {
+            props.onClose(false);
+            void controller.copyNodeLink(store, nodeId).then((copied) => {
+              if (copied) toast.success(t('today.linkCopied', 'Link copied'));
+            });
+          }}
+        >
+          {t('today.copyLink', 'Copy link')}
+        </Menu.Item>
+        <Menu.Item
           icon={<Copy size={16} />}
           shortcut={formatKeyBinding('Mod+C')}
           onClick={() => {
@@ -940,6 +1105,17 @@ function TodayNodeMenu(props: {
         >
           {t('common.copy', 'Copy')}
         </Menu.Item>
+        {controller.selectionHasImages() ? (
+          <Menu.Item
+            icon={<ImageOff size={16} />}
+            onClick={() => {
+              controller.copySelection({ images: false });
+              props.onClose(false);
+            }}
+          >
+            {t('today.copy.withoutImages', 'Copy without images')}
+          </Menu.Item>
+        ) : null}
         <Menu.Item
           icon={<Trash2 size={16} />}
           tone="destructive"
@@ -1008,7 +1184,7 @@ export function TodayFocusCrumbs(props: {
   zoomRoot: TodayNodeId | null;
   rootLabel: string;
   onStream: () => void;
-  onFocus: (focus: string) => void;
+  onFocus: (focus: import('@lody/shared').TodayFocus) => void;
   onOpenEllipsis?: () => void;
 }) {
   const crumbs = useTodayFocusCrumbs(props);
@@ -1023,7 +1199,7 @@ function TodayMobileAncestorSheetHost(props: {
   zoomRoot: TodayNodeId | null;
   rootLabel: string;
   onStream: () => void;
-  onFocus: (focus: string) => void;
+  onFocus: (focus: import('@lody/shared').TodayFocus) => void;
 }) {
   const crumbs = useTodayFocusCrumbs(props);
   return (
@@ -1037,7 +1213,7 @@ function useTodayFocusCrumbs(props: {
   zoomRoot: TodayNodeId | null;
   rootLabel: string;
   onStream: () => void;
-  onFocus: (focus: string) => void;
+  onFocus: (focus: import('@lody/shared').TodayFocus) => void;
 }): TodayCrumb[] {
   const { t } = useTranslation();
   const { zoomRoot } = props;
@@ -1124,6 +1300,12 @@ export function TodayOutlineSurface(props: {
         controller?.attachSurface(element);
       }}
       onDragOverCapture={(event) => {
+        if (controller?.imageEnv && hasDraggedImageFiles(event.dataTransfer)) {
+          event.preventDefault();
+          event.stopPropagation();
+          event.dataTransfer.dropEffect = 'copy';
+          return;
+        }
         if (!controller || !hasAcceptableSessionMentionTransfer(event.dataTransfer)) return;
         // Captured so the node editor never inserts the dragged title as text.
         event.preventDefault();
@@ -1143,6 +1325,13 @@ export function TodayOutlineSurface(props: {
         }
       }}
       onDropCapture={(event) => {
+        const images = controller?.imageEnv ? todayImageFiles(event.dataTransfer) : [];
+        if (controller && images.length > 0) {
+          event.preventDefault();
+          event.stopPropagation();
+          controller.dropImages(images, event.clientX, event.clientY);
+          return;
+        }
         if (!controller || !hasAcceptableSessionMentionTransfer(event.dataTransfer)) return;
         event.preventDefault();
         event.stopPropagation();
@@ -1282,7 +1471,7 @@ function TodayDragLayer() {
                 marginInlineStart: 6,
                 padding: '1px 5px',
                 borderRadius: 999,
-                fontSize: 11,
+                fontSize: text.captionSize,
                 fontWeight: 600,
                 backgroundColor: 'var(--accent)',
                 color: 'var(--accent-foreground)',
@@ -1304,6 +1493,8 @@ export type TodayConvertDialogComponent = ComponentType<{
   onAccepted: (sessionId: SessionId) => void;
   onOpenChange: (open: boolean) => void;
   onPresented?: () => void;
+  images?: readonly TodayImageRef[];
+  imageEnv?: TodayImageEnvironment | null;
 }>;
 
 /**
@@ -1320,12 +1511,14 @@ export function TodayNodeActions(props: {
   const { t } = useTranslation();
   const controller = useTodayEditor();
   const mobile = useContext(TodayMobileContext);
-  const ConvertDialog = props.ConvertDialog ?? TodayConvertDialog;
+  const CustomConvertDialog = props.ConvertDialog;
   const [converting, setConverting] = useState<{
     store: TodayPageStore;
     nodeId: TodayNodeId;
     prompt: string;
     promptWithAncestors: string | null;
+    /** The images the prompt links to, in document order. */
+    images: TodayImageRef[];
     /** The node's text when the dialog opened: unchanged, the line becomes the mention. */
     snapshot: TodayRichText;
   } | null>(null);
@@ -1344,10 +1537,44 @@ export function TodayNodeActions(props: {
       controller.onNodeMenu = null;
     };
   }, [controller]);
+  const [LoadedConvertDialog, setLoadedConvertDialog] = useState<LoadedTodayConvertDialog | null>(
+    () => todayConvertDialogLoaded ?? null
+  );
+  useEffect(() => {
+    if (CustomConvertDialog || converting === null || LoadedConvertDialog) return undefined;
+    let cancelled = false;
+    void loadTodayConvertDialog().then(
+      (component) => {
+        if (!cancelled) setLoadedConvertDialog(() => component);
+      },
+      (error: unknown) => {
+        if (cancelled) return;
+        setConverting(null);
+        controller?.clearBlockSelection();
+        toast.error(error instanceof Error ? error.message : t('common.error', 'Error'));
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [CustomConvertDialog, LoadedConvertDialog, controller, converting, t]);
   const convert = (store: TodayPageStore, nodeId: TodayNodeId) => {
     const [fragment] = store.outline.extract([nodeId]);
     const text = store.outline.getText(nodeId);
     if (!fragment || !text || !controller) return;
+    // A task built now would miss an image still on its way in: wait for it.
+    const subtree = new Set<TodayNodeId | null>();
+    const walk = (id: TodayNodeId) => {
+      subtree.add(id);
+      for (const child of store.outline.childIds(id)) walk(child);
+    };
+    walk(nodeId);
+    if (controller.uploads.hasPendingAt(store, subtree)) {
+      toast.info(
+        t('today.convertUploading', 'Images are still uploading. Convert once they are added.')
+      );
+      return;
+    }
     const ancestors: TodayRichText[] = [];
     for (
       let parent = store.outline.getNode(nodeId)?.parentId ?? null;
@@ -1358,16 +1585,67 @@ export function TodayNodeActions(props: {
       if (!node) break;
       ancestors.unshift({ text: node.text, mentions: [...node.mentions] });
     }
+    // Images go as links to their nodes; the agent fetches them (getImage).
+    const found = todayCopyImages(todayCopyNodes(store.outline, [nodeId], [fragment]));
+    const links = new Map<string, string | null>();
+    for (const { node, image } of found) {
+      if (links.has(image.assetId)) continue;
+      links.set(image.assetId, node.id ? (controller.nodeLink(store, node.id)?.url ?? null) : null);
+    }
+    const imageLink = (image: TodayImageRef) => links.get(image.assetId) ?? null;
     setConverting({
       store,
       nodeId,
-      prompt: buildConvertPrompt(fragment, controller.mentionText),
+      prompt: buildConvertPrompt(fragment, controller.mentionText, [], imageLink),
       promptWithAncestors:
         ancestors.length > 0
-          ? buildConvertPrompt(fragment, controller.mentionText, ancestors)
+          ? buildConvertPrompt(fragment, controller.mentionText, ancestors, imageLink)
           : null,
+      images: found.map(({ image }) => image),
       snapshot: readTodayText(text),
     });
+  };
+  const convertDialogProps = {
+    open: converting !== null,
+    prompt: converting?.prompt ?? '',
+    promptWithAncestors: converting?.promptWithAncestors ?? null,
+    images: converting?.images ?? [],
+    imageEnv: controller?.imageEnv ?? null,
+    onPresented: () => controller?.deactivate(),
+    onOpenChange: (open: boolean) => {
+      if (!open) {
+        setConverting(null);
+        controller?.clearBlockSelection();
+      }
+    },
+    onAccepted: (sessionId: SessionId) => {
+      const target = converting;
+      if (!target) return;
+      const { store, nodeId, snapshot } = target;
+      const mention = { kind: 'session', id: sessionId };
+      // A read-only page keeps its node; the new conversation still opens below.
+      const writable = !controller?.readOnly;
+      const converted =
+        writable &&
+        store.undo.structural(() => store.outline.convertToMention(nodeId, mention, snapshot));
+      if (writable && !converted) {
+        store.undo.structural(() =>
+          store.outline.insertMentionNode(
+            { parentId: null, index: Number.MAX_SAFE_INTEGER },
+            mention
+          )
+        );
+      }
+      if (props.pinned) controller?.onOpenSession?.(sessionId);
+      else if (mobile) {
+        toast.success(t('today.mobile.converted', 'Converted to task'), {
+          action: {
+            label: t('today.mobile.openMention', 'Open'),
+            onClick: () => controller?.onOpenSession?.(sessionId),
+          },
+        });
+      }
+    },
   };
   return (
     <>
@@ -1413,46 +1691,73 @@ export function TodayNodeActions(props: {
           />
         )
       ) : null}
-      <ConvertDialog
-        open={converting !== null}
-        prompt={converting?.prompt ?? ''}
-        promptWithAncestors={converting?.promptWithAncestors ?? null}
-        onPresented={() => controller?.deactivate()}
-        onOpenChange={(open) => {
-          if (!open) {
-            setConverting(null);
-            controller?.clearBlockSelection();
-          }
-        }}
-        onAccepted={(sessionId) => {
-          const target = converting;
-          if (!target) return;
-          const { store, nodeId, snapshot } = target;
-          const mention = { kind: 'session', id: sessionId };
-          const converted = store.undo.structural(() =>
-            store.outline.convertToMention(nodeId, mention, snapshot)
-          );
-          if (!converted) {
-            store.undo.structural(() =>
-              store.outline.insertMentionNode(
-                { parentId: null, index: Number.MAX_SAFE_INTEGER },
-                mention
-              )
-            );
-          }
-          if (props.pinned) controller?.onOpenSession?.(sessionId);
-          else if (mobile) {
-            toast.success(t('today.mobile.converted', 'Converted to task'), {
-              action: {
-                label: t('today.mobile.openMention', 'Open'),
-                onClick: () => controller?.onOpenSession?.(sessionId),
-              },
-            });
-          }
-        }}
-      />
+      {CustomConvertDialog ? (
+        <CustomConvertDialog {...convertDialogProps} />
+      ) : converting !== null && LoadedConvertDialog ? (
+        <LoadedConvertDialog {...convertDialogProps} />
+      ) : null}
     </>
   );
+}
+
+function TodayOpenWindowButton(props: { workspaceSlug: string; member?: string; date?: string }) {
+  const { t } = useTranslation();
+  const { shortcuts: globalShortcuts } = useGlobalShortcuts();
+  const toggleWindowEntry = globalShortcuts.find((entry) => entry.id === 'today.toggleWindow');
+  const toggleWindowBinding = toggleWindowEntry
+    ? toggleWindowEntry.binding
+    : GLOBAL_SHORTCUT_DEFAULTS['today.toggleWindow'];
+  const openWindowLabel = t('today.openWindow', 'Open in new window');
+  return (
+    <Tooltip.Root>
+      <Tooltip.Trigger
+        render={
+          <Button
+            variant="ghost"
+            size="small"
+            icon
+            aria-label={openWindowLabel}
+            onClick={() =>
+              openTodayWindow({
+                workspace: props.workspaceSlug,
+                member: props.member,
+                date: props.date,
+              })
+            }
+          >
+            <PictureInPicture2 size={16} strokeWidth={1.5} />
+          </Button>
+        }
+      />
+      <Tooltip.Content side="bottom">
+        {toggleWindowBinding ? (
+          <span {...stylex.props(styles.tooltipWithShortcut)}>
+            {openWindowLabel}
+            <Kbd>{formatKeyBinding(toggleWindowBinding)}</Kbd>
+          </span>
+        ) : (
+          openWindowLabel
+        )}
+      </Tooltip.Content>
+    </Tooltip.Root>
+  );
+}
+
+const calendarFormattersCache = new Map<
+  string,
+  { weekday: Intl.DateTimeFormat; month: Intl.DateTimeFormat }
+>();
+
+function getCalendarFormatters(locale: string) {
+  let cached = calendarFormattersCache.get(locale);
+  if (!cached) {
+    cached = {
+      weekday: new Intl.DateTimeFormat(locale, { weekday: 'narrow' }),
+      month: new Intl.DateTimeFormat(locale, { year: 'numeric', month: 'long' }),
+    };
+    calendarFormattersCache.set(locale, cached);
+  }
+  return cached;
 }
 
 function TodayCalendar(props: {
@@ -1467,13 +1772,9 @@ function TodayCalendar(props: {
   const [month, setMonth] = useState(() => todayDateToLocalDate(props.selected));
   const marked = useMemo(() => new Set(props.registered), [props.registered]);
   const cells = useMemo(() => monthCells(month), [month]);
-  const weekdayFormat = new Intl.DateTimeFormat(toIntlLocaleOrEn(props.language), {
-    weekday: 'narrow',
-  });
-  const monthFormat = new Intl.DateTimeFormat(toIntlLocaleOrEn(props.language), {
-    year: 'numeric',
-    month: 'long',
-  });
+  const { weekday: weekdayFormat, month: monthFormat } = getCalendarFormatters(
+    toIntlLocaleOrEn(props.language)
+  );
   const calendarLabel = t('today.calendar', 'Pick a date');
   return (
     <Popover.Root

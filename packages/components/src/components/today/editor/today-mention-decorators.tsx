@@ -87,9 +87,14 @@ export function TodayMentionDecorators(props: { controller: TodayEditorControlle
         // Caret geometry counts the whole decorator as one character.
         element.setAttribute('data-today-mention', '');
         const { kind = '', value } = decoration.range;
+        const label = (decoration.range as { label?: unknown }).label;
         return createPortal(
           <TodayMention
-            mention={{ kind, id: kind ? value : '' }}
+            mention={{
+              kind,
+              id: kind ? value : '',
+              ...(typeof label === 'string' && label ? { label } : {}),
+            }}
             selected={painted.selected.has(key)}
             gaps={painted.gaps[key] ?? NO_GAPS}
           />,

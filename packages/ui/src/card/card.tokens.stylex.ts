@@ -22,6 +22,7 @@ import { radius, space, text } from '../tokens/scales.stylex';
  */
 export const card = stylex.defineVars({
   background: colors.elevatedBackground,
+  backgroundImage: 'var(--lody-paint-card-fill-image, none)',
   shadow: shadow.card,
   // A surface takes the large radius. Nested radius is outer minus inset, which
   // is why nothing inside a card reaches for this one.

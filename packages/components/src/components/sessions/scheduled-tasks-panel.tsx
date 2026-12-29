@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlarmClock, CalendarClock, ChevronDown, Repeat } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { getServerNow, resolveFireMs, type PendingScheduledTask } from '@lody/shared';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
@@ -234,7 +234,10 @@ function useRelativeFireLabel(): (fireMs: number, nowMs: number) => string {
  * fire, coarse otherwise). Shared by the composer panel and the info-bar
  * schedule chip so their countdowns can never drift apart.
  */
-export function useResolvedScheduledTasks(tasks: readonly PendingScheduledTask[] | undefined): {
+export function useResolvedScheduledTasks(
+  tasks: readonly PendingScheduledTask[] | undefined,
+  extraFireTimesMs?: readonly (number | undefined)[]
+): {
   rows: ResolvedScheduledTask[];
   nowMs: number;
 } {
@@ -244,8 +247,11 @@ export function useResolvedScheduledTasks(tasks: readonly PendingScheduledTask[]
         task.kind === 'wakeup'
           ? typeof task.scheduledForMs === 'number'
           : typeof task.humanSchedule === 'string'
+      ) ||
+      (extraFireTimesMs ?? []).some(
+        (fireMs) => typeof fireMs === 'number' && Number.isFinite(fireMs)
       ),
-    [tasks]
+    [extraFireTimesMs, tasks]
   );
   // The clock effect reads this each tick to choose its cadence (updated below).
   const fineGrainedRef = useRef(false);
@@ -271,9 +277,15 @@ export function useResolvedScheduledTasks(tasks: readonly PendingScheduledTask[]
 
   // Tick every second while any visible task is within the final window before firing
   // (or just fired and clearing); coarse otherwise.
-  fineGrainedRef.current = rows.some(
-    ({ fireMs }) => fireMs !== undefined && fireMs - nowMs <= FINE_GRAINED_WINDOW_MS
-  );
+  fineGrainedRef.current =
+    rows.some(({ fireMs }) => fireMs !== undefined && fireMs - nowMs <= FINE_GRAINED_WINDOW_MS) ||
+    (extraFireTimesMs ?? []).some(
+      (fireMs) =>
+        typeof fireMs === 'number' &&
+        Number.isFinite(fireMs) &&
+        fireMs > nowMs - FIRED_HIDE_GRACE_MS &&
+        fireMs - nowMs <= FINE_GRAINED_WINDOW_MS
+    );
 
   return { rows, nowMs };
 }

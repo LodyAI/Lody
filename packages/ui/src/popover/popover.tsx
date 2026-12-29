@@ -4,7 +4,7 @@ import * as stylex from '@stylexjs/stylex';
 import { forwardRef, type ComponentProps, type ReactNode } from 'react';
 import { appendClassName } from '../internal/class-name';
 import { portalClassName, usePopupContainer, type PopupContainer } from '../popup/portal-container';
-import { hiddenSurfaceForSide, surface } from '../popup/surface';
+import { popupTransition, surface } from '../popup/surface';
 import { useForcedThemeClassNames } from '../theme/theme';
 
 /** The gap between a popover and whatever opened it; the rules' rise distance. */
@@ -146,11 +146,7 @@ export const PopoverContent = forwardRef<HTMLDivElement, PopoverContentProps>(
             finalFocus={finalFocus}
             style={stylex.props(...panelDimensions, xstyle).style}
             className={(state) => {
-              // StyleX cannot express `[data-starting-style]`, so the two ends
-              // of the rise are read off Base UI's transition status here, and
-              // the direction from the side the popover actually landed on.
-              const hidden =
-                state.transitionStatus === 'starting' || state.transitionStatus === 'ending';
+              const { ending, hidden } = popupTransition(state);
               return appendClassName(
                 stylex.props(
                   surface.popup,
@@ -159,8 +155,9 @@ export const PopoverContent = forwardRef<HTMLDivElement, PopoverContentProps>(
                   padding === 'none' && layout.noPadding,
                   gap === 'none' && layout.noGap,
                   ...panelDimensions,
+                  ending,
                   xstyle,
-                  hidden && hiddenSurfaceForSide(state.side)
+                  hidden
                 ).className,
                 className
               );
@@ -231,9 +228,16 @@ export const PopoverDescription = forwardRef<HTMLParagraphElement, PopoverDescri
  * rendering a trigger, which is Base UI's replacement for a separate anchor
  * part.
  */
+const PopoverTrigger = forwardRef<HTMLButtonElement, Omit<PopoverTriggerProps, 'ref'>>(
+  function PopoverTrigger(props, ref) {
+    return <BasePopover.Trigger ref={ref} data-popup-trigger="" {...props} />;
+  }
+  // Base UI's trigger is generic over `Payload`; preserve its call signature.
+) as typeof BasePopover.Trigger;
+
 export const Popover = {
   Root: BasePopover.Root,
-  Trigger: BasePopover.Trigger,
+  Trigger: PopoverTrigger,
   Content: PopoverContent,
   Header: PopoverHeader,
   Title: PopoverTitle,

@@ -40,11 +40,11 @@ CLI 工作区目录列表改为分页安全摘要，支持 `--all-pages`，保�
 本地 daemon 项目列表、可信 Agent 配置 `show` 及显式的旧机器详情输出保持可用。
 
 配置查看使用独立的展示契约：`show` 默认只输出排序后的 `envKeys`，包括空值的键，
-不输出 `env` 值。仅显式 `show --show-secrets` 包含 `env`。JSON create/update
+不输出 `env` 值。这些值只保存在机器上，[无法读回](machine-owned-agent-config.zh.md)。JSON create/update
 只确认 `agentConfigId` 和 `changedFields`（初始化或请求修改的字段名），不回传完整存储配置。
 保存的启动值不变。无效赋值只报告位置，不回显原始输入。这会有意改变依赖旧完整
 配置 JSON 的脚本：改用回执 ID，需要查看时显式执行查看命令。展示字段采用允许列表；
-运行时、认证、自定义启动及未来新增字段不会自动导出，即使开启显示密钥选项也一样。
+运行时、认证、自定义启动及未来新增字段不会自动导出。
 这是减少意外泄露的措施，不是新的授权边界，也不是完整备份格式。
 
 初始接入使用现有云工作区运行时。新增 CLI 工作区查询在 local 组合中会在云请求前拒绝。
@@ -52,9 +52,12 @@ CLI 工作区目录列表改为分页安全摘要，支持 `--all-pages`，保�
 daemon 当前的目录，不强制同步 metadata 或 Flock。daemon 持续持有工作区 Flock 的读取订阅，
 即使没有 renderer 或未选择外部 MCP 也会建立。实际查询的已授权机器目录也会获得后台读取订阅，
 每个 key 在 daemon 生命周期内只持有一份。加载在后台进行，I/O 失败按有上限的退避间隔重试；
-重连由已有传输恢复负责。启动不等网络追平；读取共用一次短暂的首次同步预算。
-首次同步未完成时，返回缓存行并附带 `sync.state: syncing`，将依赖目录的负面判定改为
-`unknown/catalog_syncing`，缺少 get 结果则返回可重试的 `CATALOG_SYNCING`。完成首次同步后不再等待。
+重连由已有传输恢复负责。启动不等网络追平；读取遵循本地优先（local-first）：共用一次短暂同步等待预算以获取最新远端变更，
+但本机自身 Flock 及本地 SQLite 已有持久化远端 checkpoint 的目录在超时后立即可用，不受远端状态影响。
+仅当本地无持久化状态且首次同步未完成时，才在列表返回 `sync: { state: "syncing", reason: "catalog_syncing", listComplete: false }`
+（`ok: true` 响应不附带 `retryable: true`）、将依赖目录的负面判定降级为 `unknown/catalog_syncing`，
+并在缺少 get 结果时返回可重试的 `CATALOG_SYNCING`；单台远端机器冷同步仅影响其自身行，不污染已就绪的 Role 列表。
+完成首次同步后不再等待。
 Role 提议的目标校验单独同步 metadata 与已授权目标机器目录；失败可重试，不发布提议。
 workspace 退出流程先释放读取订阅，再销毁同一个 Repo。
 独立 CLI 的目录同步失败会使读取失败，不能报告为空列表。

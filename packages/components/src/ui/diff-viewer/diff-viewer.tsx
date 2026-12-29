@@ -30,7 +30,7 @@ import { FileIcon } from '@/components/icons/file-icons';
 import { getSessionDiffErrorMessage } from '@/lib/session-diff-diagnostics';
 import { getDiffPerfNow, isDiffPerfEnabled, logDiffPerfDurationLazy } from '@/lib/diff-perf';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { DEFAULT_VSCODE_DIFF_THEME_FALLBACK } from '@/lib/vscode-theme';
 import { parseDiffInWorker, parseDiffTextSourceInWorker } from '@/lib/diff-parse-worker';
@@ -173,6 +173,7 @@ const styles = stylex.create({
     gap: themeSpace[1],
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
+    fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
   },
   commentGlyph: { width: themeSpace[3], height: themeSpace[3] },
@@ -183,6 +184,7 @@ const styles = stylex.create({
     gap: themeSpace[1.5],
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
+    fontVariantNumeric: 'tabular-nums',
   },
   addition: { color: themeColors.githubAddition },
   deletion: { color: themeColors.githubDeletion },
@@ -616,6 +618,44 @@ function DiffRenderWorkerProvider({
   return <WorkerPoolContext.Provider value={workerPool}>{children}</WorkerPoolContext.Provider>;
 }
 
+// Host-level Pierre overrides: keep GitHub-accurate add/remove tints on the
+// white canvas. Without these, a VS Code theme's muddy greens bleed into
+// addition rows and the last hunk leaves a mismatched card-colored band.
+const PIERRE_DIFF_HOST_BASE_STYLE = {
+  // Pierre reads these as CSS variables (inherited into its shadow root).
+  '--diffs-light-bg': themeColors.background,
+  '--diffs-dark-bg': themeColors.background,
+  '--diffs-bg-buffer-override': themeColors.background,
+  '--diffs-bg-context-override': themeColors.background,
+  // Default separator is only ~4% black on white (and the pill also has
+  // opacity 0.65) — nearly invisible on a cool-white canvas. Use a
+  // stronger muted fill so "N unmodified lines" reads as a control.
+  '--diffs-bg-separator-override': `color-mix(in oklab, ${themeColors.foreground} 10%, ${themeColors.background})`,
+  '--diffs-addition-color-override': themeColors.githubAddition,
+  '--diffs-deletion-color-override': themeColors.githubDeletion,
+  '--diffs-bg-addition-override': `color-mix(in oklab, ${themeColors.githubAddition} 12%, ${themeColors.background})`,
+  '--diffs-bg-addition-number-override': `color-mix(in oklab, ${themeColors.githubAddition} 18%, ${themeColors.background})`,
+  '--diffs-bg-addition-emphasis-override': `color-mix(in oklab, ${themeColors.githubAddition} 28%, ${themeColors.background})`,
+};
+
+// Red carries ~0.64x green's relative luminance on dark canvases; mix
+// stronger in dark mode so deleted lines and word-diff highlights match
+// additions in scannability while keeping crisp foreground contrast.
+const PIERRE_DIFF_HOST_STYLE: Record<'light' | 'dark', CSSProperties> = {
+  light: {
+    ...PIERRE_DIFF_HOST_BASE_STYLE,
+    '--diffs-bg-deletion-override': `color-mix(in oklab, ${themeColors.githubDeletion} 12%, ${themeColors.background})`,
+    '--diffs-bg-deletion-number-override': `color-mix(in oklab, ${themeColors.githubDeletion} 18%, ${themeColors.background})`,
+    '--diffs-bg-deletion-emphasis-override': `color-mix(in oklab, ${themeColors.githubDeletion} 28%, ${themeColors.background})`,
+  } as CSSProperties,
+  dark: {
+    ...PIERRE_DIFF_HOST_BASE_STYLE,
+    '--diffs-bg-deletion-override': `color-mix(in oklab, ${themeColors.githubDeletion} 20%, ${themeColors.background})`,
+    '--diffs-bg-deletion-number-override': `color-mix(in oklab, ${themeColors.githubDeletion} 28%, ${themeColors.background})`,
+    '--diffs-bg-deletion-emphasis-override': `color-mix(in oklab, ${themeColors.githubDeletion} 40%, ${themeColors.background})`,
+  } as CSSProperties,
+};
+
 function DiffViewerImpl({
   path,
   oldText,
@@ -736,10 +776,18 @@ function DiffViewerImpl({
 
   useEffect(() => {
     const host = diffHostRef.current;
-    if (!mountContent || !host || typeof ResizeObserver === 'undefined') return undefined;
+    if (!mountContent || !host) return undefined;
+    const ownerWindow = host.ownerDocument?.defaultView ?? globalThis;
+    const ResizeObserverCtor =
+      typeof ownerWindow.ResizeObserver === 'function'
+        ? ownerWindow.ResizeObserver
+        : typeof ResizeObserver === 'function'
+          ? ResizeObserver
+          : undefined;
+    if (!ResizeObserverCtor) return undefined;
     // This only records a measurement, with no DOM writes or React update. Record
     // before the intersection callback can suspend a newly resized code body.
-    const observer = new ResizeObserver((entries) => {
+    const observer = new ResizeObserverCtor((entries) => {
       const height = entries[0]?.contentRect.height ?? 0;
       if (height > 0) suspendedHeight.current = height;
     });
@@ -1148,6 +1196,9 @@ function DiffViewerImpl({
     ]
   );
 
+  const hoveredLineRef = useRef(hoveredLine);
+  hoveredLineRef.current = hoveredLine;
+
   const renderCommentHoverUtility = useCallback<
     NonNullable<FileDiffProps<CommentAnnotationMeta, undefined>['renderGutterUtility']>
   >(
@@ -1155,10 +1206,11 @@ function DiffViewerImpl({
       if (!commentsEnabled) return null;
       const hovered = getHoveredLine();
       if (!hovered) return null;
+      const currentHovered = hoveredLineRef.current;
       if (
-        !hoveredLine ||
-        hovered.side !== hoveredLine.side ||
-        hovered.lineNumber !== hoveredLine.lineNumber
+        !currentHovered ||
+        hovered.side !== currentHovered.side ||
+        hovered.lineNumber !== currentHovered.lineNumber
       ) {
         return null;
       }
@@ -1170,7 +1222,7 @@ function DiffViewerImpl({
         </div>
       );
     },
-    [commentsEnabled, hoveredLine, startDraft]
+    [commentsEnabled, startDraft]
   );
 
   const mergedOptions: FileDiffProps<CommentAnnotationMeta, undefined>['options'] = useMemo(
@@ -1218,7 +1270,7 @@ function DiffViewerImpl({
     }
 
     let cancelled = false;
-    let timeoutId: number | undefined;
+    let cancelTimeout: (() => void) | null = null;
     let attempts = 0;
     const maxAttempts = 60;
     const captureStartedAt = getDiffPerfNow();
@@ -1229,11 +1281,9 @@ function DiffViewerImpl({
       }
       attempts += 1;
       const host = diffHostRef.current;
+      const ownerWindow = host?.ownerDocument?.defaultView ?? window;
       const diffContainer = host?.querySelector('diffs-container');
-      const shadowRoot =
-        diffContainer instanceof HTMLElement && diffContainer.shadowRoot
-          ? diffContainer.shadowRoot
-          : null;
+      const shadowRoot = diffContainer?.shadowRoot ?? null;
       const html = shadowRoot?.innerHTML;
       if (typeof html === 'string' && html.length > 0 && html.includes('<pre')) {
         writePrerenderedHtmlCache(prerenderCacheKey, html);
@@ -1252,16 +1302,16 @@ function DiffViewerImpl({
       if (attempts >= maxAttempts) {
         return;
       }
-      timeoutId = window.setTimeout(tryCapture, 100);
+      const id = ownerWindow.setTimeout(tryCapture, 100);
+      cancelTimeout = () => ownerWindow.clearTimeout(id);
     };
 
-    const rafId = requestAnimationFrame(tryCapture);
+    const initialOwnerWindow = diffHostRef.current?.ownerDocument?.defaultView ?? window;
+    const rafId = initialOwnerWindow.requestAnimationFrame(tryCapture);
     return () => {
       cancelled = true;
-      cancelAnimationFrame(rafId);
-      if (timeoutId !== undefined) {
-        clearTimeout(timeoutId);
-      }
+      initialOwnerWindow.cancelAnimationFrame(rafId);
+      cancelTimeout?.();
     };
   }, [cachedPrerenderedHTML, path, prerenderCacheKey, shouldRenderDiff]);
 
@@ -1292,39 +1342,13 @@ function DiffViewerImpl({
     </DiffRenderWorkerProvider>
   ) : null;
   const diffContent = diffContentCore;
-  // Host-level Pierre overrides: keep GitHub-accurate add/remove tints on the
-  // white canvas. Without these, a VS Code theme's muddy greens bleed into
-  // addition rows and the last hunk leaves a mismatched card-colored band.
-  const pierreDiffHostStyle = useMemo(
-    (): CSSProperties =>
-      ({
-        // Pierre reads these as CSS variables (inherited into its shadow root).
-        ['--diffs-light-bg' as string]: themeColors.background,
-        ['--diffs-dark-bg' as string]: themeColors.background,
-        ['--diffs-bg-buffer-override' as string]: themeColors.background,
-        ['--diffs-bg-context-override' as string]: themeColors.background,
-        // Default separator is only ~4% black on white (and the pill also has
-        // opacity 0.65) — nearly invisible on a cool-white canvas. Use a
-        // stronger muted fill so "N unmodified lines" reads as a control.
-        ['--diffs-bg-separator-override' as string]: `color-mix(in oklab, ${themeColors.foreground} 10%, ${themeColors.background})`,
-        ['--diffs-addition-color-override' as string]: themeColors.githubAddition,
-        ['--diffs-deletion-color-override' as string]: themeColors.githubDeletion,
-        ['--diffs-bg-addition-override' as string]: `color-mix(in oklab, ${themeColors.githubAddition} 12%, ${themeColors.background})`,
-        ['--diffs-bg-addition-number-override' as string]: `color-mix(in oklab, ${themeColors.githubAddition} 18%, ${themeColors.background})`,
-        ['--diffs-bg-addition-emphasis-override' as string]: `color-mix(in oklab, ${themeColors.githubAddition} 28%, ${themeColors.background})`,
-        ['--diffs-bg-deletion-override' as string]: `color-mix(in oklab, ${themeColors.githubDeletion} 12%, ${themeColors.background})`,
-        ['--diffs-bg-deletion-number-override' as string]: `color-mix(in oklab, ${themeColors.githubDeletion} 18%, ${themeColors.background})`,
-        ['--diffs-bg-deletion-emphasis-override' as string]: `color-mix(in oklab, ${themeColors.githubDeletion} 28%, ${themeColors.background})`,
-      }) as CSSProperties,
-    []
-  );
   const diffContentContainer = (
     <div
       ref={diffHostRef}
       onPointerDownCapture={() => setKeepContentMounted(true)}
       onFocusCapture={() => setKeepContentMounted(true)}
       className={cn('lody-pierre-diff', stylex.props(styles.diffHost).className)}
-      style={pierreDiffHostStyle}
+      style={PIERRE_DIFF_HOST_STYLE[resolvedTheme]}
       data-text-selectable
     >
       {diffContent}

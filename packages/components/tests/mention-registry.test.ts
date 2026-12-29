@@ -13,8 +13,16 @@ import {
 } from '../src/components/mentions/mention-registry';
 
 import { buildSkillMentionItems } from '../src/components/mentions/mention-skill-source';
-import { rankSlashMatch } from '../src/lib/command-slash-search';
-import { selectPromptShortcutCandidates } from '../src/components/mentions/mention-prompt-shortcut-source';
+import {
+  compareSlashMatchRanks,
+  rankSlashItems,
+  rankSlashMatch,
+} from '../src/lib/command-slash-search';
+import {
+  createShortcutDependencyResolver,
+  selectPromptShortcutCandidates,
+} from '../src/components/mentions/mention-prompt-shortcut-source';
+import type { AgentRoleMentionItem } from '../src/components/mentions/mention-agent-role-source';
 
 function makeCandidate(value: string): MentionCandidate {
   return {
@@ -291,6 +299,173 @@ describe('Prompt Shortcut discovery', () => {
     expect(candidates.map((candidate) => candidate.disabled)).toEqual([false, false, false, true]);
     expect(candidates[3]?.disabledReason).toBe('Requires a different machine.');
   });
+
+  it('resolves shortcut mention dependencies across roles, files, issues/PRs and skills', () => {
+    const makeRoleItem = (
+      value: string,
+      availability: AgentRoleMentionItem['availability']
+    ): AgentRoleMentionItem => ({
+      slug: value,
+      value,
+      label: value,
+      role: {
+        v: 1,
+        id: value as never,
+        ownerUserId: context.userId,
+        visibility: 'workspace',
+        name: value,
+        machineId: 'machine-1' as never,
+        agentConfigId: 'agent-1' as never,
+        runConfig: {},
+        createdAt: 0,
+        updatedAt: 0,
+        revision: 1,
+      },
+      availability,
+    });
+
+    const project = { kind: 'github' as const, repository: 'acme/app' };
+    const scopedContext = {
+      ...context,
+      scope: { project, machineId: 'machine-1', providerKey: 'builtin:claude' },
+    };
+    const skillItems = buildSkillMentionItems([
+      {
+        scope: 'project',
+        dir: '.claude/skills',
+        skills: [
+          {
+            name: 'review',
+            relativePath: '.claude/skills/review/SKILL.md',
+            description: 'Review skill',
+          },
+        ],
+      },
+    ]);
+    const entries = [
+      shortcut('with-role', {
+        dependencySummary: [{ kind: 'agent_role', agentRoleId: 'role-ready' }],
+      }),
+      shortcut('with-offline-role', {
+        dependencySummary: [{ kind: 'agent_role', agentRoleId: 'role-offline' }],
+      }),
+      shortcut('with-missing-role', {
+        dependencySummary: [{ kind: 'agent_role', agentRoleId: 'role-missing' }],
+      }),
+      shortcut('with-file', {
+        scope: { project },
+        dependencySummary: [{ kind: 'file', project, path: 'src/index.ts' }],
+      }),
+      shortcut('with-issue', {
+        scope: { project },
+        dependencySummary: [{ kind: 'issue', repository: 'acme/app', number: 42 }],
+      }),
+      shortcut('with-skill', {
+        scope: { project, providerKey: 'builtin:claude' },
+        dependencySummary: [
+          {
+            kind: 'skill',
+            source: 'project',
+            project,
+            path: '.claude/skills/review/SKILL.md',
+            compatibleProviders: ['builtin:claude'],
+          },
+        ],
+      }),
+    ];
+
+    const resolveDependency = createShortcutDependencyResolver({
+      enableFileMentions: true,
+      enableIssueMentions: true,
+      enableSkillMentions: true,
+      skillStateStatus: 'idle',
+      skillItems: [],
+      agentRoleItems: [
+        makeRoleItem('role-ready', { kind: 'available' }),
+        makeRoleItem('role-offline', { kind: 'unavailable', reason: 'machine_offline' }),
+      ],
+      agentRolesSynced: true,
+    });
+
+    const visible = selectPromptShortcutCandidates(
+      { entries, context: scopedContext, resolveDependency },
+      '',
+      translate
+    );
+    expect(visible.map((candidate) => candidate.label)).toEqual([
+      'with-file',
+      'with-issue',
+      'with-role',
+      'with-skill',
+    ]);
+    expect(visible.every((candidate) => !candidate.disabled)).toBe(true);
+
+    const offlineExact = selectPromptShortcutCandidates(
+      { entries, context: scopedContext, resolveDependency },
+      'with-offline-role',
+      translate
+    );
+    expect(offlineExact).toHaveLength(1);
+    expect(offlineExact[0]?.disabled).toBe(true);
+    expect(offlineExact[0]?.disabledReason).toBe('Required machine is offline.');
+
+    const missingExact = selectPromptShortcutCandidates(
+      { entries, context: scopedContext, resolveDependency },
+      'with-missing-role',
+      translate
+    );
+    expect(missingExact[0]?.disabled).toBe(true);
+    expect(missingExact[0]?.disabledReason).toBe('A required reference is unavailable.');
+
+    const unsyncedResolver = createShortcutDependencyResolver({
+      enableFileMentions: true,
+      enableIssueMentions: true,
+      enableSkillMentions: true,
+      agentRoleItems: [],
+      agentRolesSynced: false,
+    });
+    const loadingRoleExact = selectPromptShortcutCandidates(
+      { entries, context: scopedContext, resolveDependency: unsyncedResolver },
+      'with-missing-role',
+      translate
+    );
+    expect(loadingRoleExact[0]?.disabled).toBe(true);
+    expect(loadingRoleExact[0]?.disabledReason).toBe('Checking availability…');
+
+    const loadedSkillPresent = createShortcutDependencyResolver({
+      enableFileMentions: true,
+      enableIssueMentions: true,
+      enableSkillMentions: true,
+      skillStateStatus: 'ready',
+      skillItems,
+      allowedSkillDirs: new Set(['.claude/skills']),
+      agentRoleItems: [],
+    });
+    expect(
+      selectPromptShortcutCandidates(
+        { entries, context: scopedContext, resolveDependency: loadedSkillPresent },
+        'with-skill',
+        translate
+      )[0]?.disabled
+    ).toBe(false);
+
+    const loadedSkillGone = createShortcutDependencyResolver({
+      enableFileMentions: true,
+      enableIssueMentions: true,
+      enableSkillMentions: true,
+      skillStateStatus: 'ready',
+      skillItems: [],
+      allowedSkillDirs: new Set(['.claude/skills']),
+      agentRoleItems: [],
+    });
+    expect(
+      selectPromptShortcutCandidates(
+        { entries, context: scopedContext, resolveDependency: loadedSkillGone },
+        'with-skill',
+        translate
+      )[0]?.disabled
+    ).toBe(true);
+  });
 });
 
 it('keeps pending and failed sources visible in aggregate search without stale candidates', () => {
@@ -305,4 +480,61 @@ it('keeps pending and failed sources visible in aggregate search without stale c
   file.status = 'ready';
   const view = selectMentionMenuView([file], 'composer');
   expect(view.level === 'aggregate' && view.groups).toEqual([]);
+});
+
+describe('command-slash-search VS Code fuzzy matching', () => {
+  it('matches loro-dev/loro with loroloro and prefers separator/consecutive matches over scattered subsequences', () => {
+    const strong = rankSlashMatch({ token: 'loro-dev/loro' }, 'loroloro');
+    const scattered = rankSlashMatch({ token: 'alxoxrxoxlxoxrxo' }, 'loroloro');
+    const longer = rankSlashMatch({ token: 'loro-dev/loro-crdt' }, 'loroloro');
+
+    expect(strong).not.toBeNull();
+    expect(strong?.tier).toBe(4);
+    expect(strong?.fuzzyScore).toBeGreaterThan(0);
+    expect(scattered?.tier).toBe(4);
+    expect(strong!.fuzzyScore).toBeGreaterThan(scattered!.fuzzyScore);
+    expect(compareSlashMatchRanks(strong!, scattered!)).toBeLessThan(0);
+    expect(compareSlashMatchRanks(strong!, longer!)).toBeLessThan(0);
+
+    const ranked = rankSlashItems(
+      ['alxoxrxoxlxoxrxo', 'loro-dev/loro-crdt', 'loro-dev/loro', 'unrelated/repo'],
+      'loroloro',
+      (token) => ({ token })
+    );
+    expect(ranked.map((entry) => entry.item)).toEqual([
+      'loro-dev/loro',
+      'loro-dev/loro-crdt',
+      'alxoxrxoxlxoxrxo',
+    ]);
+  });
+
+  it('preserves camelCase and exact-case bonuses via scoreFuzzy while keeping tier precedence', () => {
+    const camel = rankSlashMatch({ token: 'NullPointerException' }, 'NPE');
+    const flat = rankSlashMatch({ token: 'anapae' }, 'NPE');
+    expect(camel?.tier).toBe(4);
+    expect(flat?.tier).toBe(4);
+    expect(camel!.fuzzyScore).toBeGreaterThan(flat!.fuzzyScore);
+    expect(compareSlashMatchRanks(camel!, flat!)).toBeLessThan(0);
+
+    const exact = rankSlashMatch({ token: 'loro' }, 'loro');
+    const prefix = rankSlashMatch({ token: 'loro-dev/loro' }, 'loro');
+    const wordPrefix = rankSlashMatch({ token: 'dev/loro' }, 'loro');
+    const substring = rankSlashMatch({ token: 'my-aloro-repo' }, 'loro');
+    const fuzzy = rankSlashMatch({ token: 'l-o-r-o' }, 'loro');
+    expect([exact?.tier, prefix?.tier, wordPrefix?.tier, substring?.tier, fuzzy?.tier]).toEqual([
+      0, 1, 2, 3, 4,
+    ]);
+  });
+
+  it('fuzzy-matches ACP commands with non-contiguous queries', () => {
+    const candidates = buildCommandCandidates(
+      [
+        { name: 'compact', description: 'Compact conversation history' },
+        { name: 'clear-cache', description: 'Clear local cache' },
+        { name: 'status', description: 'Show status' },
+      ],
+      'cmpt'
+    );
+    expect(candidates.map((c) => c.insertText)).toEqual(['/compact']);
+  });
 });

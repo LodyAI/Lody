@@ -38,6 +38,7 @@ export const well = stylex.create({
     borderWidth: 0,
     borderStyle: 'none',
     backgroundColor: field.background,
+    backgroundImage: field.fillImage,
     // A text control is always focus-visible, so this covers pointer focus too.
     boxShadow: { default: field.well, ':focus-visible': RING },
     color: { default: field.value, '::placeholder': field.placeholder },
@@ -81,6 +82,7 @@ export const well = stylex.create({
     borderWidth: 0,
     borderStyle: 'none',
     backgroundColor: field.background,
+    backgroundImage: field.fillImage,
     boxShadow: { default: field.well, ':focus-within': RING },
     color: field.value,
     cornerShape: corner.round,
@@ -167,6 +169,7 @@ export const well = stylex.create({
     borderWidth: 0,
     borderStyle: 'none',
     backgroundColor: field.background,
+    backgroundImage: field.fillImage,
     boxShadow: { default: field.well, ':focus-visible': RING },
     color: field.checkedMark,
     cornerShape: corner.round,

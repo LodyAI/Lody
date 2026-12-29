@@ -42,21 +42,24 @@ const TrustSchema = Schema.Struct({
   length: Schema.Number,
 });
 const PackageSchema = Schema.Struct({
-  formatVersion: Schema.Literal(1),
+  formatVersion: Schema.Literal(2),
   genesis: Schema.String,
   membershipId: Schema.String,
-  signingPublic: Schema.Uint8Array,
+  deviceId: Schema.String,
+  signatureSeed: Schema.Uint8Array,
+  transportPublic: Schema.Uint8Array,
   encryptionPublic: Schema.Uint8Array,
-  signingPrivate: Schema.Uint8Array,
+  transportPrivate: Schema.Uint8Array,
   encryptionPrivate: Schema.Uint8Array,
+  credentialSecret: Schema.Uint8Array,
   generation: Schema.Number,
   trust: TrustSchema,
 });
 /** The private recovery package (recovery device keys and vault unlock material) the user keeps offline. Wipe it with `wipeRecoveryPackage` after use. */
 export type RecoveryPrivatePackage = typeof PackageSchema.Type;
 // RFC 8410 OneAsymmetricKey v1 without attributes or public key: the exact
-// 48-byte PKCS#8 that WebCrypto exports for Ed25519 (OID 1.3.101.112) and
-// X25519 (OID 1.3.101.110). Any other DER, version or algorithm is rejected.
+// 48-byte PKCS#8 that WebCrypto exports for Ed25519 (OID 1.3.101.112).
+// Any other DER, version or algorithm is rejected.
 const pkcs8Prefix = (oid: number) =>
   Uint8Array.of(
     0x30,
@@ -79,9 +82,12 @@ const pkcs8Prefix = (oid: number) =>
 const isRfc8410Pkcs8 = (bytes: Uint8Array, oid: number) =>
   bytes.length === 48 && bytesEqual(bytes.subarray(0, 16), pkcs8Prefix(oid));
 export function ownRecoveryPackage(input: RecoveryPrivatePackage): RecoveryPrivatePackage {
-  const value = Result.getOrThrow(Schema.decodeUnknownResult(PackageSchema)(input));
+  const decoded = Schema.decodeUnknownResult(PackageSchema)(input, { onExcessProperty: 'error' });
+  if (Result.isFailure(decoded)) throw vaultError('invalid-input');
+  const value = decoded.success;
   fromHex(value.genesis);
   fromHex(value.membershipId, 16);
+  fromHex(value.deviceId);
   fromHex(value.trust.head);
   if (
     !Number.isSafeInteger(value.generation) ||
@@ -91,25 +97,31 @@ export function ownRecoveryPackage(input: RecoveryPrivatePackage): RecoveryPriva
     !value.trust.source ||
     value.trust.source.length > 2048 ||
     value.trust.genesisRecord.length > 8192 ||
-    value.signingPublic.length !== 32 ||
-    value.encryptionPublic.length !== 32 ||
-    !isRfc8410Pkcs8(value.signingPrivate, 0x70) ||
-    !isRfc8410Pkcs8(value.encryptionPrivate, 0x6e)
+    value.signatureSeed.length !== 32 ||
+    value.transportPublic.length !== 32 ||
+    value.encryptionPublic.length !== 1216 ||
+    !isRfc8410Pkcs8(value.transportPrivate, 0x70) ||
+    value.encryptionPrivate.length !== 32 ||
+    value.credentialSecret.length !== 32
   )
     throw vaultError('invalid-input');
   return {
     ...value,
-    signingPublic: new Uint8Array(value.signingPublic),
+    signatureSeed: new Uint8Array(value.signatureSeed),
+    transportPublic: new Uint8Array(value.transportPublic),
     encryptionPublic: new Uint8Array(value.encryptionPublic),
-    signingPrivate: new Uint8Array(value.signingPrivate),
+    transportPrivate: new Uint8Array(value.transportPrivate),
     encryptionPrivate: new Uint8Array(value.encryptionPrivate),
+    credentialSecret: new Uint8Array(value.credentialSecret),
     trust: { ...value.trust, genesisRecord: new Uint8Array(value.trust.genesisRecord) },
   };
 }
 /** Overwrite a private recovery package's secret bytes. */
 export function wipeRecoveryPackage(value: RecoveryPrivatePackage) {
-  value.signingPrivate.fill(0);
+  value.signatureSeed.fill(0);
+  value.transportPrivate.fill(0);
   value.encryptionPrivate.fill(0);
+  value.credentialSecret.fill(0);
 }
 /** Reference from a vault index to one workspace entry (workspace, membership, entry id, digest, generation). */
 export interface RecoveryEntryReference {
@@ -149,8 +161,15 @@ const PasswordSchema = Schema.Struct({
   generation: Schema.Number,
 });
 const MAX_VAULT_PASSKEYS = 8;
-/** Maximum number of monotonic password-wrap generations a single vault can allocate. */
-export const MAX_VAULT_PASSWORD_GENERATIONS = 8;
+/** Slots per `readEntries` call; the hosted store refuses more. */
+const PASSWORD_SLOT_PAGE = 8;
+/**
+ * Generations (`0..count`) that can exist at an index revision. Each committed password advances
+ * the revision, so only wraps whose index commit failed run ahead; four of those are allowed for.
+ * A young vault stays within one page.
+ */
+const passwordSlotCount = (indexRevision: number) =>
+  Math.max(PASSWORD_SLOT_PAGE, indexRevision + 5);
 const IndexSchema = Schema.Struct({
   entries: Schema.Array(ReferenceSchema),
   passkeys: Schema.optional(Schema.Array(PasskeySchema)),
@@ -166,15 +185,10 @@ const decodePasswordRemoval = (raw: Uint8Array) =>
   Result.getOrThrow(Schema.decodeUnknownResult(PasswordRemovalSchema)(parseCanonical(raw)));
 const passkeysOf = (value: RecoveryVaultIndex): readonly RecoveryPasskeyReference[] =>
   value.passkeys ?? [];
-/** Deterministic entry ID for one vault's password wrap at `generation` (`0..7`). */
+/** Deterministic entry ID for one vault's password wrap at `generation`. */
 export const passwordWrapEntryId = (vaultId: string, generation: number): string => {
   fromHex(vaultId);
-  if (
-    !Number.isSafeInteger(generation) ||
-    generation < 0 ||
-    generation >= MAX_VAULT_PASSWORD_GENERATIONS
-  )
-    throw vaultError('invalid-input');
+  if (!Number.isSafeInteger(generation) || generation < 0) throw vaultError('invalid-input');
   return digest(canonical(['vault-v1', vaultId, 'password-wrap', generation]));
 };
 /** Generate a fresh 32-byte hex vault identifier before running a creation ceremony. */
@@ -221,7 +235,6 @@ function parseIndex(input: Uint8Array, vaultId: string): RecoveryVaultIndex {
     if (
       !Number.isSafeInteger(value.password.generation) ||
       value.password.generation < 0 ||
-      value.password.generation >= MAX_VAULT_PASSWORD_GENERATIONS ||
       value.password.entryId !== passwordWrapEntryId(vaultId, value.password.generation)
     )
       throw vaultError('invalid-input');
@@ -230,7 +243,6 @@ function parseIndex(input: Uint8Array, vaultId: string): RecoveryVaultIndex {
     if (
       !Number.isSafeInteger(value.passwordGeneration) ||
       value.passwordGeneration < 0 ||
-      value.passwordGeneration > MAX_VAULT_PASSWORD_GENERATIONS ||
       (value.password !== undefined && value.passwordGeneration <= value.password.generation)
     )
       throw vaultError('invalid-input');
@@ -448,7 +460,8 @@ const makeSession = Effect.fnUntraced(function* (input: {
             (decoded) =>
               attempt(() => {
                 if (
-                  !bytesEqual(decoded.signingPrivate, owned.signingPrivate) ||
+                  !bytesEqual(decoded.signatureSeed, owned.signatureSeed) ||
+                  !bytesEqual(decoded.transportPrivate, owned.transportPrivate) ||
                   !bytesEqual(decoded.encryptionPrivate, owned.encryptionPrivate)
                 )
                   throw vaultError('authentication');
@@ -493,6 +506,12 @@ const makeSession = Effect.fnUntraced(function* (input: {
     );
     if (outcome !== 'Committed') return yield* vaultError('conflict');
   });
+  /** Whether V still opens without the method being removed. Checked on the index that the
+   * removal replaces, so of two concurrent removals the second loses its index write. */
+  const opensWith = (remaining: Pick<IndexFields, 'passkeys' | 'password'>) =>
+    (remaining.passkeys?.length ?? 0) > 0 || remaining.password !== undefined
+      ? Effect.succeed(true)
+      : Effect.map(store.readEntry(vaultId, vaultId), (file) => file !== null);
   const reserve = Effect.fnUntraced(function* (
     candidate: RecoveryEntryReference,
     replace: boolean = false,
@@ -748,7 +767,9 @@ const makeSession = Effect.fnUntraced(function* (input: {
                   before.value.passwordGeneration ?? 0
                 );
                 let generation = -1;
-                for (let g = startGen; g < MAX_VAULT_PASSWORD_GENERATIONS; g++) {
+                // Password unlock finds the wrap from the index revision alone.
+                const slotCount = passwordSlotCount((before.header?.revision ?? -1) + 1);
+                for (let g = startGen; g < slotCount; g++) {
                   const candidateId = yield* attempt(() => passwordWrapEntryId(vaultId, g));
                   if (!(yield* store.readEntry(vaultId, candidateId))) {
                     generation = g;
@@ -795,7 +816,8 @@ const makeSession = Effect.fnUntraced(function* (input: {
           );
         })
       ),
-    /** Remove the vault's password wrap: journal intent, commit index without it, then delete the wrap. */
+    /** Remove the vault's password wrap: journal intent, commit index without it, then delete
+     * the wrap. The last way to open V is refused as `last-method`. */
     removePassword: () =>
       ownedOperation(
         Effect.gen(function* () {
@@ -806,6 +828,10 @@ const makeSession = Effect.fnUntraced(function* (input: {
             const key = passwordRemovalKey(listed.entryId);
             const raw = yield* local.read(key);
             const existing = raw ? yield* attempt(() => decodePasswordRemoval(raw)) : null;
+            if (!(yield* opensWith({ passkeys: passkeysOf(before.value) }))) {
+              if (existing && !existing.done) yield* persist(key, raw, canonical({ done: true }));
+              return yield* vaultError('last-method');
+            }
             if (!existing || existing.done) {
               yield* persist(key, raw, canonical({ done: false }));
             }
@@ -919,7 +945,9 @@ const makeSession = Effect.fnUntraced(function* (input: {
       ),
     /** Remove a passkey: journal the intent, commit the index, then delete the wrap.
      * Removal stops future use only. If the delete fails, the journal keeps it
-     * unfinished, and a retry on this device completes it. An unlisted entry with no
+     * unfinished, and a retry on this device completes it. The last way to open V is
+     * refused as `last-method`, closing any intent left by an attempt that lost its index
+     * write. An unlisted entry with no
      * journaled intent is never deleted: it may be another device's candidate. */
     removePasskey: (entryId: string) =>
       ownedOperation(
@@ -932,6 +960,12 @@ const makeSession = Effect.fnUntraced(function* (input: {
             passkeys = passkeysOf(before.value),
             listed = passkeys.find((ref) => ref.entryId === entryId);
           if (listed) {
+            const remaining = passkeys.filter((ref) => ref.entryId !== entryId);
+            if (!(yield* opensWith({ passkeys: remaining, password: before.value.password }))) {
+              if (intent && !intent.done)
+                yield* persist(key, raw, canonical({ label: intent.label, done: true }));
+              return yield* vaultError('last-method');
+            }
             if (!intent || intent.done) {
               const next = canonical({ label: listed.label, done: false });
               yield* persist(key, raw, next);
@@ -940,7 +974,7 @@ const makeSession = Effect.fnUntraced(function* (input: {
             }
             yield* commitFields(before, {
               entries: before.value.entries,
-              passkeys: passkeys.filter((ref) => ref.entryId !== entryId),
+              passkeys: remaining,
               password: before.value.password,
               passwordGeneration: before.value.passwordGeneration,
             });
@@ -1289,6 +1323,40 @@ export const openRecoveryVaultWithPasskey = Effect.fnUntraced(function* (input: 
     (prf) => Effect.sync(() => prf.fill(0))
   );
 });
+/**
+ * The newest stored password wraps, latest generation first. Needs no V: the index revision
+ * bounds the generation, so the scan runs down from it instead of from a fixed slot count.
+ */
+export const readLatestPasswordWraps = Effect.fnUntraced(function* (
+  store: RecoveryVaultStore,
+  vaultId: string,
+  indexRevision: number,
+  limit: number,
+  /** Lowest generation to look at, when the caller has already read the ones below it. */
+  from = 0
+) {
+  const found: { readonly generation: number; readonly entry: VaultCiphertext }[] = [];
+  for (let end = passwordSlotCount(indexRevision); end > from; end -= PASSWORD_SLOT_PAGE) {
+    const start = Math.max(from, end - PASSWORD_SLOT_PAGE);
+    const ids = yield* attempt(() =>
+      Array.from({ length: end - start }, (_, i) => passwordWrapEntryId(vaultId, start + i))
+    );
+    const entries = store.readEntries
+      ? yield* store.readEntries(vaultId, ids)
+      : yield* Effect.forEach(ids, (id) => store.readEntry(vaultId, id), { concurrency: 4 });
+    if (
+      entries.length !== ids.length ||
+      entries.some((entry, i) => entry !== null && entry.entryId !== ids[i])
+    )
+      return yield* vaultError('authentication');
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (entry) found.push({ generation: start + i, entry });
+      if (found.length === limit) return found;
+    }
+  }
+  return found;
+});
 /** Unlock an existing recovery vault with its password, verifying the active index reference. */
 export const openRecoveryVaultWithPassword = Effect.fnUntraced(function* (input: {
   vaultId: string;
@@ -1324,26 +1392,12 @@ export const openRecoveryVaultWithPassword = Effect.fnUntraced(function* (input:
       (indexHeader.revision === pin.revision && indexHash !== pin.digest))
   )
     return yield* vaultError('rollback');
-  const ids = yield* attempt(() =>
-    Array.from({ length: MAX_VAULT_PASSWORD_GENERATIONS }, (_, generation) =>
-      passwordWrapEntryId(input.vaultId, generation)
-    )
+  const candidates = yield* readLatestPasswordWraps(
+    input.store,
+    input.vaultId,
+    indexHeader.revision,
+    2
   );
-  const entries = input.store.readEntries
-    ? yield* input.store.readEntries(input.vaultId, ids)
-    : yield* Effect.forEach(ids, (id) => input.store.readEntry(input.vaultId, id), {
-        concurrency: 4,
-      });
-  if (
-    entries.length !== ids.length ||
-    entries.some((entry, i) => entry !== null && entry.entryId !== ids[i])
-  )
-    return yield* vaultError('authentication');
-  const slots = entries.map((entry, generation) => (entry ? { generation, entry } : null));
-  const candidates = slots
-    .filter((row): row is NonNullable<typeof row> => row !== null)
-    .sort((a, b) => b.generation - a.generation)
-    .slice(0, 2);
   if (candidates.length === 0) return yield* vaultError('missing');
   const passwordBytes = yield* Effect.try({
     try: () => normalizeRecoveryPassword(input.password),

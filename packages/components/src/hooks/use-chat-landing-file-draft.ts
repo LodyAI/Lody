@@ -11,7 +11,11 @@ import {
 import { useAtom } from 'jotai';
 import { toast } from '@/lib/toast';
 import { useTranslation } from 'react-i18next';
-import { chatLandingPendingFilesAtomFamily, type PendingFile } from '@/atoms/chat-landing-draft';
+import {
+  chatLandingPendingFilesAtomFamily,
+  type PendingAttachmentSource,
+  type PendingFile,
+} from '@/atoms/chat-landing-draft';
 import { formatFileSize } from '@/lib/session-file-presentation';
 import {
   SESSION_FILE_MAX_SIZE_MB,
@@ -23,9 +27,18 @@ export type ChatLandingFileDraftItem = {
   id: string;
   name: string;
   sizeLabel: string;
+  source?: PendingAttachmentSource;
   status: SessionFileTransferPhase | 'draft' | 'uploaded' | 'failed';
   progress: number;
   error?: string;
+  /** Present when this file is the conversation the next Session forks as text. */
+  forkedConversation?: {
+    title: string;
+    estimatedTokens: number;
+    overBudget: boolean;
+    sizeBytes: number;
+    readText: () => Promise<string>;
+  };
 };
 
 const toFileInputBlock = (file: SessionFilePayload): SessionInputBlock => ({
@@ -92,7 +105,7 @@ export function useChatLandingFileDraft(args: {
   // removing one file, or clearing the draft (send accepted / draft reset).
 
   const handleAddFiles = useCallback(
-    (files: File[]) => {
+    (files: File[], source?: PendingAttachmentSource) => {
       if (files.length === 0) {
         return;
       }
@@ -127,6 +140,7 @@ export function useChatLandingFileDraft(args: {
         nextEntries.push({
           localId: createLocalFileId(),
           file,
+          source,
           status: 'draft',
           progress: 0,
         });
@@ -178,9 +192,21 @@ export function useChatLandingFileDraft(args: {
         id: entry.localId,
         name: entry.file.name,
         sizeLabel: formatFileSize(entry.file.size),
+        source: entry.source,
         status: entry.status,
         progress: entry.progress,
         error: entry.error,
+        ...(entry.forkContext
+          ? {
+              forkedConversation: {
+                title: entry.forkContext.sourceTitle,
+                estimatedTokens: entry.forkContext.estimatedTokens,
+                overBudget: entry.forkContext.overBudget === true,
+                sizeBytes: entry.file.size,
+                readText: () => entry.file.text(),
+              },
+            }
+          : {}),
       })),
     [pendingFiles]
   );
@@ -198,6 +224,8 @@ export function useChatLandingFileDraft(args: {
   return {
     attachments: snapshotAttachmentDrafts([], pendingFiles),
     fileItems,
+    /** Source of the conversation this draft forks as text, while its file is attached. */
+    forkContext: pendingFiles.find((entry) => entry.forkContext)?.forkContext,
     hasBlockingFiles,
     hasUploadedFiles,
     canAddMoreFiles: pendingFiles.length < SESSION_FILE_MAX_COUNT,

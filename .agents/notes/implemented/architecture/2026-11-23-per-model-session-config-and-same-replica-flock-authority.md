@@ -29,7 +29,7 @@ composer drafts scope `thought_level` and `fast-mode` under `modelId`.
   instead of deterministic `COMMAND_REJECTED`.
 - **Borrowed model options in Roles and menus**: custom and registry ACP agents (such as
   Antigravity) are excluded from active multi-model refresh probing
-  ([observed model options](../../proposed/architecture/2026-11-11-observed-model-config-options.md)).
+  ([observed model options](2026-11-11-observed-model-config-options.md)).
   When `session/new` probed a thinking model (`claude-opus-4-6-thinking`), selecting a
   non-thinking model (`gemini-orchestrator`) borrowed `thought_level: 'high'`. Both
   `applyAgentRoleRunConfigDefaults` and `prepareAgentRoleTargetForSave` wrote that
@@ -61,7 +61,7 @@ composer drafts scope `thought_level` and `fast-mode` under `modelId`.
      `SYNC_UNAVAILABLE`.
 2. **Passive per-model observation and Role reconciliation.**
    - Whenever a live ACP session switches models (`applyAcpModeAndModel`) or emits a
-     `config_option_update` notification (`message-handler.ts`), `WorkspaceDocument.recordObservedAcpModelConfigOptions`
+     `config_option_update` notification (`message-handler.ts`), `recordObservedAcpModelConfigOptions` (`apps/cli/src/lib/loro/doc.ts`)
      records the active model's non-model `configOptions` into `mf:<machineId>` in the
      background (`markMachineFlockDirty`), reusing `writeAcpModelConfigOptionsToFlock`
      shape deduplication without blocking the prompt turn.
@@ -95,7 +95,7 @@ composer drafts scope `thought_level` and `fast-mode` under `modelId`.
   confirmation for misses, but puts a cloud round-trip back onto every local sub-session
   creation and breaks offline local execution when the row is already present locally.
 - **Actively probe every model on custom and registry ACP agents**: rejected for the
-  same reason as [observed model options](../../proposed/architecture/2026-11-11-observed-model-config-options.md)
+  same reason as [observed model options](2026-11-11-observed-model-config-options.md)
   — third-party adapters can persist global state on `set_config_option` or expose large
   model catalogs. Passive recording from user-initiated model switches observes real
   sessions without extra processes or synthetic switches.

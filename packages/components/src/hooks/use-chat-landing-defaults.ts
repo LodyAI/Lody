@@ -18,10 +18,13 @@ type LocalProjectSelection = { machineId: MachineId; localProjectId: LocalProjec
 type UseChatLandingDefaultsArgs = {
   workspaceId: string | null;
   shouldRestoreContextType: boolean;
+  suspendPersistence?: boolean;
   contextType: 'local' | 'github' | 'chat';
   setContextType: (contextType: 'local' | 'github' | 'chat') => void;
   executorConfigs: AgentConfigMeta[];
   machines: Map<string, MachineViewMeta>;
+  /** Optional map of reachable machines (including cloud machines without agent configs yet). */
+  reachableMachines?: Map<MachineId, MachineViewMeta>;
   /** Pre-filtered map of machines that are reachable AND own at least one agent config. */
   selectableMachines: Map<MachineId, MachineViewMeta>;
   /** Whether absence from `selectableMachines` means a definite offline. */
@@ -32,6 +35,8 @@ type UseChatLandingDefaultsArgs = {
   selectedAgent: AgentSelection | null;
   setSelectedAgent: (selection: AgentSelection | null) => void;
   selectedMachineId: MachineId | null;
+  /** Optional hard machine constraint (e.g. a selected GitLab project) that fallback must not leave. */
+  pinnedMachineId?: MachineId | null;
   selectedRepo?: string;
   setSelectedRepo: (repo?: string) => void;
   selectedBranch: string | null;
@@ -68,10 +73,12 @@ function pickPreferredMachineId(
 export function useChatLandingDefaults({
   workspaceId,
   shouldRestoreContextType,
+  suspendPersistence = false,
   contextType,
   setContextType,
   executorConfigs,
   machines,
+  reachableMachines,
   selectableMachines,
   presenceSynced,
   visibleMachinesLoading,
@@ -80,6 +87,7 @@ export function useChatLandingDefaults({
   selectedAgent,
   setSelectedAgent,
   selectedMachineId,
+  pinnedMachineId = null,
   selectedRepo,
   setSelectedRepo,
   selectedBranch,
@@ -143,9 +151,10 @@ export function useChatLandingDefaults({
     const storedLocalMachineId = stored?.localMachineId as MachineId | null | undefined;
     const storedLocalProjectId = stored?.localProjectId as LocalProjectId | null | undefined;
     const requiredMachineId =
-      contextType === 'local'
+      pinnedMachineId ??
+      (contextType === 'local'
         ? (selectedLocalProject?.machineId ?? selectedMachineId ?? storedLocalMachineId ?? null)
-        : null;
+        : null);
     const hasStoredRepo = Boolean(stored?.repoFullName);
     const isRepoReady = !hasStoredRepo || repositories !== undefined;
     setRepoDefaultsReady(isRepoReady);
@@ -238,6 +247,7 @@ export function useChatLandingDefaults({
     repositories,
     selectedAgent,
     selectedMachineId,
+    pinnedMachineId,
     selectedRepo,
     selectedBranch,
     selectedLocalProject,
@@ -251,7 +261,7 @@ export function useChatLandingDefaults({
 
   // Persist context + target selection defaults for all chat contexts.
   useLayoutEffect(() => {
-    if (!workspaceId || !canPersist || !initializedRef.current) return;
+    if (suspendPersistence || !workspaceId || !canPersist || !initializedRef.current) return;
     // Never downgrade a remembered agent/machine to null. The selection can be
     // transiently empty even after initialization finalizes — e.g. agent configs
     // live in per-machine flock docs that load *after* `docMetaCacheReady` flips
@@ -284,6 +294,7 @@ export function useChatLandingDefaults({
   }, [
     workspaceId,
     canPersist,
+    suspendPersistence,
     contextType,
     selectedAgent,
     selectedRepo,
@@ -306,10 +317,11 @@ export function useChatLandingDefaults({
   // next chat starts.
   const requiredMachineId = useMemo(
     () =>
-      contextType === 'local'
+      pinnedMachineId ??
+      (contextType === 'local'
         ? (selectedLocalProject?.machineId ?? selectedMachineId ?? null)
-        : null,
-    [contextType, selectedLocalProject, selectedMachineId]
+        : null),
+    [contextType, pinnedMachineId, selectedLocalProject, selectedMachineId]
   );
   const hasSelectableAgent = useMemo(() => {
     if (!selectedAgent) return false;
@@ -356,6 +368,16 @@ export function useChatLandingDefaults({
     if (hasExistingAgent && presenceSynced) startupLivenessSettledRef.current = true;
     if (hasSelectableAgent) return;
     if (hasExistingAgent && (livenessUnanswered || livenessAlreadySettled)) return;
+    // Keep an explicitly selected reachable machine (e.g. a newly added Cloud Machine
+    // that has no agent configs yet) instead of snapping back to another machine.
+    if (
+      !selectedAgent &&
+      selectedMachineId &&
+      reachableMachines?.has(selectedMachineId) &&
+      !executorConfigs.some((config) => config.machineId === selectedMachineId)
+    ) {
+      return;
+    }
     if (selectableMachines.size === 0) return;
 
     const stored = readChatLandingDefaults(workspaceId);
@@ -397,6 +419,7 @@ export function useChatLandingDefaults({
     hasExistingAgent,
     hasSelectableAgent,
     presenceSynced,
+    reachableMachines,
     requiredMachineId,
     selectableMachines,
     selectedAgent,

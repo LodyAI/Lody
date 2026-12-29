@@ -1,27 +1,23 @@
-import { Link as RouterLink, useLocation, useNavigate, useRouter } from '@tanstack/react-router';
+import { useLocation, useNavigate } from '@tanstack/react-router';
 import { RootProvider } from 'fumadocs-ui/provider/tanstack';
-import { useEffect, type ComponentProps, type ReactNode } from 'react';
+import { lazy, useEffect, type ReactNode } from 'react';
 import { installSiteAnalyticsListeners } from '@site/lib/site-analytics';
 import {
   detectSiteLocaleFromPath,
+  localizeSitePath,
   SITE_LOCALE_META,
   SITE_LOCALES,
   switchSiteLocalePath,
   type SiteLocale,
 } from '@site/src/site-pages/shared';
 
-import {
-  APP_OWNED_PATHS,
-  appOwnedRel,
-  isAppOwnedHref,
-  isSitePageHref,
-  SITE_URL,
-  siteHref,
-} from '../lib/site-url.mjs';
-import { OptionalEnhancement } from './optional-enhancement';
+import { SiteAnchor } from './site-anchor';
+export { APP_OWNED_PATHS } from '../lib/site-url.mjs';
 import { CookieConsentBanner } from './cookie-consent-banner';
-import { DocsSearchDialog } from './docs-search-dialog';
-import { MarketingAtmosphereHost } from './marketing-atmosphere';
+
+const DocsSearchDialog = lazy(() =>
+  import('./docs-search-dialog').then(({ DocsSearchDialog }) => ({ default: DocsSearchDialog }))
+);
 
 const locales = SITE_LOCALES.map((locale) => ({
   locale,
@@ -132,46 +128,7 @@ const translationsByLocale: Record<
   },
 };
 
-/**
- * Paths `lody.ai` serves from the Lody web app instead of from this site. The
- * client router matches none of them, so the Tanstack adapter Fumadocs installs
- * by default would turn a link like `/login` into a client navigation that ends
- * on the site's 404 page. The landing, pricing and download pages already reach
- * the web app through hand-written anchors; this keeps Fumadocs-rendered links
- * (docs Cards, MDX links) on the same real navigation.
- */
-export { APP_OWNED_PATHS };
-
-function SiteFrameworkLink({
-  href = '#',
-  prefetch = true,
-  rel,
-  ...props
-}: ComponentProps<'a'> & { prefetch?: boolean }) {
-  const router = useRouter();
-  if (isAppOwnedHref(href) || !isSitePageHref(href)) {
-    return <a href={href} rel={appOwnedRel(href, rel)} {...props} />;
-  }
-
-  const normalizedHref = siteHref(href);
-  // Absolute hrefs keep the native navigation semantics of RouterLink's external branch.
-  if (!href.startsWith('/')) return <a href={normalizedHref} rel={rel} {...props} />;
-
-  const url = new URL(normalizedHref, SITE_URL);
-  // `to` is a pathname: trailingSlash must never process a query or fragment.
-  return (
-    <RouterLink
-      preload={prefetch ? 'intent' : false}
-      to={url.pathname as never}
-      search={router.options.parseSearch(url.search) as never}
-      hash={url.hash.slice(1)}
-      rel={rel}
-      {...props}
-    />
-  );
-}
-
-const frameworkComponents = { Link: SiteFrameworkLink };
+const frameworkComponents = { Link: SiteAnchor };
 
 export function SiteRootProvider({ children }: { children: ReactNode }) {
   const location = useLocation();
@@ -191,7 +148,7 @@ export function SiteRootProvider({ children }: { children: ReactNode }) {
     <RootProvider
       components={frameworkComponents}
       theme={{ defaultTheme: 'dark', disableTransitionOnChange: false }}
-      search={{ SearchDialog: DocsSearchDialog }}
+      search={{ SearchDialog: DocsSearchDialog, preload: false }}
       i18n={{
         locale,
         locales,
@@ -203,12 +160,10 @@ export function SiteRootProvider({ children }: { children: ReactNode }) {
         },
       }}
     >
-      {/* Shared WebGL field for price / download / changelog — one compile per session. */}
-      <OptionalEnhancement>
-        <MarketingAtmosphereHost />
-      </OptionalEnhancement>
       {children}
-      <CookieConsentBanner locale={locale} />
+      {pathname.replace(/\/$/u, '') !== localizeSitePath('/privacy', locale) && (
+        <CookieConsentBanner locale={locale} />
+      )}
     </RootProvider>
   );
 }

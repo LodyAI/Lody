@@ -1,12 +1,14 @@
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { useLegacyWorkspaceMutation } from '@/hooks/use-legacy-workspace-query';
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
+import { useSeatInvitePreviewRefresh } from '@/hooks/use-seat-invite-preview-refresh';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useAtomValue, useSetAtom } from 'jotai';
+import { useAtomValue } from 'jotai';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { localMachineIdAtom } from '@/atoms/local-probe';
-import { settingsDialogOpenAtom } from '@/atoms';
 import { Button } from '@lody/ui/button';
 import { CompactRow } from './compact-layout';
 import { useRouter } from '@tanstack/react-router';
@@ -19,7 +21,6 @@ import {
   hasEncryptedContentMode,
 } from '@/lib/workspace-removal-transition';
 import { usePlatform } from '@lody/platform/react';
-import { E2eeTeamSettingsHost } from './e2ee-team-settings';
 import { useCloudQuery, useCloudAction } from '@lody/platform/react';
 import { Invitation } from 'better-auth/plugins';
 import { toast } from '@/lib/toast';
@@ -53,6 +54,8 @@ import { WorkspaceOwnershipTransfer } from './workspace-ownership-transfer';
 import { DeletedWorkspaceBilling } from './deleted-workspace-billing';
 import { AccountMachinesOverview } from './account-machines-overview';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { AccountActionError } from '@/lib/account-action-error';
+import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 
 const styles = stylex.create({
   empty: { margin: 0, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
@@ -75,23 +78,34 @@ export async function persistUserAvatar({
   refetchActiveOrganization,
 }: UpdateUserAvatarState): Promise<string> {
   const { error } = await updateUser({ image: url });
-  if (error) throw new Error(error.message ?? 'Failed to update avatar');
+  if (error) {
+    throw error.message
+      ? new Error(error.message)
+      : new AccountActionError('avatar_update_failed', 'Failed to update avatar');
+  }
   void refetchSession();
   void refetchActiveOrganization().catch(console.error);
   return url;
 }
 
+export interface EncryptedMembersContext {
+  /** The server's account list, for when the ledger cannot be read. */
+  accountList: ReactNode;
+  onOpenBilling?: () => void;
+  onRefreshBilling?: () => Promise<unknown>;
+}
+
 export function AccountSettingsComponent({
   surface = 'account',
-  encryptedTeamManagement = true,
-  onOpenEncryptionConsole,
+  onOpenMembers,
+  encryptedMembers,
   workspaceSecuritySlot,
 }: {
   surface?: AccountSettingsSurface;
-  /** Desktop General leaves encrypted invitations to the encryption console. */
-  encryptedTeamManagement?: boolean;
-  /** Opens the encryption console on its members page, where encrypted ownership moves. */
-  onOpenEncryptionConsole?: () => void;
+  /** Opens the member settings, where encrypted ownership moves. */
+  onOpenMembers?: () => void;
+  /** Draws an encrypted workspace's members from its verified ledger. */
+  encryptedMembers?: (context: EncryptedMembersContext) => ReactNode;
   /** The encrypted workspace's security entry, laid out as the page's first section. */
   workspaceSecuritySlot?: ReactNode;
 }) {
@@ -105,8 +119,8 @@ export function AccountSettingsComponent({
   return (
     <CloudAccountSettings
       surface={surface}
-      encryptedTeamManagement={encryptedTeamManagement}
-      onOpenEncryptionConsole={onOpenEncryptionConsole}
+      onOpenMembers={onOpenMembers}
+      encryptedMembers={encryptedMembers}
       workspaceSecuritySlot={workspaceSecuritySlot}
     />
   );
@@ -114,23 +128,24 @@ export function AccountSettingsComponent({
 
 function CloudAccountSettings({
   surface,
-  encryptedTeamManagement,
-  onOpenEncryptionConsole,
+  onOpenMembers,
+  encryptedMembers,
   workspaceSecuritySlot,
 }: {
   surface: AccountSettingsSurface;
-  encryptedTeamManagement: boolean;
-  onOpenEncryptionConsole: (() => void) | undefined;
+  onOpenMembers: (() => void) | undefined;
+  encryptedMembers: ((context: EncryptedMembersContext) => ReactNode) | undefined;
   workspaceSecuritySlot: ReactNode;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const billingLocale = i18n ? toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language) : undefined;
   const authClient = useAuthClient();
   const transferOwnership = useLegacyWorkspaceMutation(
     cloudOperations.auth.transferWorkspaceOwnership
   );
   const signOut = useAuthSignOut();
   const router = useRouter();
-  const closeSettings = useSetAtom(settingsDialogOpenAtom);
+  const { openSettings } = useOpenSettings();
   const recoverySection = useE2eeRecoverySection();
   const {
     activeOrganization,
@@ -148,16 +163,12 @@ function CloudAccountSettings({
   const currentUserId = currentUser?.id ?? null;
   const activeOrganizationId = activeOrganization?.id;
   const encrypted = hasEncryptedContentMode(activeOrganization);
-  const recoveryPage = router?.options?.context?.recoveryPage;
   const handleOpenRecovery = useMemo(() => {
-    if (surface !== 'account' || !encrypted || !recoverySection || !recoveryPage) {
+    if (surface !== 'account' || !encrypted || !recoverySection) {
       return undefined;
     }
-    return () => {
-      closeSettings(false);
-      void router.navigate({ to: '/recovery' });
-    };
-  }, [closeSettings, encrypted, recoveryPage, recoverySection, router, surface]);
+    return () => openSettings('encryption', { encryptionSection: 'recovery' });
+  }, [encrypted, openSettings, recoverySection, surface]);
   const platform = usePlatform();
   const memberLimitState = useCloudQuery(
     cloudOperations.billing.getWorkspaceMemberLimitState,
@@ -165,7 +176,7 @@ function CloudAccountSettings({
   );
   // Admission accrues any additional seat fee; collection is deferred to the billing date.
   const refreshAdmissionBilling = useCloudAction(
-    cloudOperations.billing.purchaseWorkspaceMemberSeat
+    cloudOperations.billing.refreshWorkspaceSeatInvitePreview
   );
   const [seatPolicyRefreshKey, refreshSeatPolicy] = useState(0);
   const seatInvitePreview = useCloudQuery(
@@ -177,6 +188,10 @@ function CloudAccountSettings({
         }
       : 'skip'
   );
+  const { refreshSeatPreview, refreshingSeatPreview } = useSeatInvitePreviewRefresh({
+    workspaceId: activeOrganizationId && !encrypted ? activeOrganizationId : null,
+    preview: seatInvitePreview,
+  });
   useReferralPolicyRefresh(
     seatInvitePreview?.status === 'billed'
       ? (seatInvitePreview.policyNextChangeAt ?? seatInvitePreview.promoEndsAt)
@@ -189,8 +204,8 @@ function CloudAccountSettings({
     activeOrganizationId ? { workspaceId: activeOrganizationId } : 'skip'
   );
   const deleteBillingGuard = useMemo(
-    () => deriveWorkspaceDeleteBillingGuard(billingOverview, Date.now()),
-    [billingOverview]
+    () => deriveWorkspaceDeleteBillingGuard(billingOverview, Date.now(), billingLocale),
+    [billingOverview, billingLocale]
   );
 
   const sortedMembers = useMemo(() => {
@@ -238,14 +253,19 @@ function CloudAccountSettings({
       ),
     [machineMetaMap]
   );
+  const machineCountsByOwnerId = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const machine of machineMetaMap.values()) {
+      if (machine.ownerUserId)
+        counts.set(machine.ownerUserId, (counts.get(machine.ownerUserId) ?? 0) + 1);
+    }
+    return counts;
+  }, [machineMetaMap]);
   const billingUiAvailable = !isNativeAppShell();
   const openAdmissionBilling = billingUiAvailable
     ? () => {
         if (!activeOrganization?.slug) return;
-        void router.navigate({
-          to: '/$workspaceName/settings/billing',
-          params: { workspaceName: activeOrganization.slug },
-        });
+        openSettings('billing');
       }
     : undefined;
 
@@ -267,7 +287,7 @@ function CloudAccountSettings({
   );
 
   useEffect(() => {
-    if (!activeOrganizationId || encrypted) {
+    if (!activeOrganizationId || encrypted || !hasAdminPermission) {
       setPendingInvitations([]);
       return;
     }
@@ -278,7 +298,7 @@ function CloudAccountSettings({
       );
     };
     void fetchPendingInvitations();
-  }, [activeOrganizationId, encrypted, listOrganizationInvitations]);
+  }, [activeOrganizationId, encrypted, hasAdminPermission, listOrganizationInvitations]);
 
   useEffect(() => {
     if (memberLimitState?.canInvite === true) {
@@ -338,19 +358,14 @@ function CloudAccountSettings({
         return result.data as Invitation;
       }
       if (result.error?.code === FREE_WORKSPACE_MEMBER_LIMIT_REACHED_CODE) {
+        // The invite dialog has closed; reopening it shows what the limit means.
         setMemberLimitReachedFromError(true);
-        return null;
+        throw new Error(t('workspace.invite.limitTitle'));
       }
-      if (result.error) {
-        throw new Error(result.error.message || 'Failed to create invitation');
-      }
-      return null;
+      throw new Error(t('workspace.invite.errorDescription'));
     } catch (error) {
       console.error('Failed to invite member:', error);
-      toast.error(t('workspace.invite.error'), {
-        description: t('workspace.invite.errorDescription'),
-      });
-      return null;
+      throw error;
     }
   };
 
@@ -462,7 +477,7 @@ function CloudAccountSettings({
   const handleUploadAvatar = useCallback(
     async ({ kind, file }: { kind: AvatarKind; file: File }) => {
       if (!activeOrganizationId || !sessionToken) {
-        throw new Error('not_authenticated');
+        throw new AccountActionError('not_authenticated', 'not_authenticated');
       }
       const { url } = await uploadAvatarImage({
         workspaceId: activeOrganizationId as WorkspaceId,
@@ -525,14 +540,16 @@ function CloudAccountSettings({
   const handleSetupPassword = useCallback(async () => {
     const email = currentUser?.email;
     if (!email) {
-      throw new Error('no_email');
+      throw new AccountActionError('no_email', 'no_email');
     }
     const { error } = await authClient.requestPasswordReset({
       email,
       redirectTo: getAppShareUrl('/reset-password'),
     });
     if (error) {
-      throw new Error(error.message ?? 'Failed to send email');
+      throw error.message
+        ? new Error(error.message)
+        : new AccountActionError('password_reset_email_failed', 'Failed to send email');
     }
   }, [authClient, currentUser?.email]);
 
@@ -672,41 +689,60 @@ function CloudAccountSettings({
     [authBaseUrl, sessionToken, t]
   );
 
+  /** The person kept working meanwhile; only a page of the workspace that is gone moves. */
+  const leaveRemovedWorkspace = (slug: string | undefined) => {
+    if (!slug) return;
+    clearPreferredWorkspaceSlugIfMatch(slug);
+    if (router.state.location.pathname.split('/')[1] === slug) void router.navigate({ to: '/' });
+  };
+
   const handleLeaveOrganization = async () => {
-    try {
-      const slug = activeOrganization?.slug;
-      if (activeOrganization) {
-        await leaveOrganization(activeOrganization.id);
+    const organization = activeOrganization;
+    if (!organization) return;
+    await runConfirmedAction(
+      t,
+      async () => {
+        try {
+          await leaveOrganization(organization.id);
+        } catch (error) {
+          console.error('Failed to leave workspace:', error);
+          throw new Error(t('common.tryAgain'));
+        }
+        leaveRemovedWorkspace(organization.slug);
+      },
+      {
+        pendingTitle: t('common.processing'),
+        failureTitle: t('common.error'),
+        offerRetry: false,
       }
-      if (slug) clearPreferredWorkspaceSlugIfMatch(slug);
-      void router.navigate({ to: '/' });
-    } catch (error) {
-      console.error('Failed to leave workspace:', error);
-      toast.error(t('common.error'), {
-        description: t('common.tryAgain'),
-      });
-    }
+    );
   };
 
   const handleDeleteOrganization = async () => {
-    try {
-      const slug = activeOrganization?.slug;
-      if (activeOrganization) {
-        await deleteOrganization(activeOrganization.id);
+    const organization = activeOrganization;
+    if (!organization) return;
+    await runConfirmedAction(
+      t,
+      async () => {
+        try {
+          await deleteOrganization(organization.id);
+        } catch (error) {
+          console.error('Failed to delete workspace:', error);
+          throw isE2eeActionTimeoutError(error)
+            ? new Error(t('e2ee.delete.timeout'))
+            : new Error(t('common.tryAgain'));
+        }
+        leaveRemovedWorkspace(organization.slug);
+      },
+      {
+        pendingTitle: t('common.processing'),
+        failureTitle: t('common.error'),
+        offerRetry: false,
       }
-      if (slug) clearPreferredWorkspaceSlugIfMatch(slug);
-      void router.navigate({ to: '/' });
-    } catch (error) {
-      console.error('Failed to delete workspace:', error);
-      toast.error(t('common.error'), {
-        description: isE2eeActionTimeoutError(error)
-          ? t('e2ee.delete.timeout')
-          : t('common.tryAgain'),
-      });
-    }
+    );
   };
 
-  const handleDeleteAccount = useCallback(async () => {
+  const deleteAccount = useCallback(async () => {
     try {
       // Each service checks ownership. A refused workspace must not block account deletion.
       const ownedOrgs = organizations ?? [];
@@ -739,12 +775,16 @@ function CloudAccountSettings({
       await signOut();
     } catch (error) {
       console.error('Failed to delete account:', error);
-      toast.error(t('common.error'), {
-        description: t('common.tryAgain'),
-      });
-      throw error;
+      throw new Error(t('common.tryAgain'));
     }
   }, [authClient, organizations, platform.e2eeWorkspaces, signOut, t]);
+  const handleDeleteAccount = useCallback(async () => {
+    await runConfirmedAction(t, deleteAccount, {
+      pendingTitle: t('common.processing'),
+      failureTitle: t('common.error'),
+      offerRetry: false,
+    });
+  }, [deleteAccount, t]);
 
   if (orgLoading) {
     return (
@@ -778,7 +818,9 @@ function CloudAccountSettings({
   if (!activeOrganization) {
     return (
       <>
-        <p {...stylex.props(styles.empty)}>No organization</p>
+        <p {...stylex.props(styles.empty)}>
+          {t('settings.account.noOrganization', 'No organization')}
+        </p>
         {surface === 'account' && billingUiAvailable ? <DeletedWorkspaceBilling /> : null}
       </>
     );
@@ -813,7 +855,7 @@ function CloudAccountSettings({
               toast.success(t('workspace.transfer.success'));
             }}
           />
-        ) : encrypted && role === 'owner' && onOpenEncryptionConsole ? (
+        ) : encrypted && role === 'owner' && onOpenMembers ? (
           <CompactRow
             label={t('workspace.transfer.title')}
             helper={t('workspace.transfer.encryptedHelper')}
@@ -823,7 +865,7 @@ function CloudAccountSettings({
               size="small"
               tone="destructive"
               data-testid="e2ee-danger-transfer"
-              onClick={onOpenEncryptionConsole}
+              onClick={onOpenMembers}
             >
               {t('workspace.transfer.encryptedButton')}
             </Button>
@@ -832,26 +874,19 @@ function CloudAccountSettings({
       }
       encryptedWorkspace={encrypted}
       workspaceSecuritySlot={workspaceSecuritySlot}
+      encryptedMembersSlot={
+        encrypted && encryptedMembers
+          ? (accountList) =>
+              encryptedMembers({
+                accountList,
+                onOpenBilling: openAdmissionBilling,
+                onRefreshBilling: () =>
+                  refreshAdmissionBilling({ workspaceId: activeOrganization.id }),
+              })
+          : undefined
+      }
       workspaceJoinRequestsSlot={
-        encrypted &&
-        encryptedTeamManagement &&
-        currentUserId &&
-        (platform.e2eeWorkspaces?.runtime || role === 'owner' || role === 'admin') ? (
-          <E2eeTeamSettingsHost
-            runtime={platform.e2eeWorkspaces?.runtime}
-            workspaceId={activeOrganization.id}
-            accountId={currentUserId}
-            onOpenBilling={openAdmissionBilling}
-            onRefreshBilling={() => refreshAdmissionBilling({ workspaceId: activeOrganization.id })}
-            labels={
-              new Map(
-                activeOrganization.members.map(
-                  (member) => [member.id, member.user.name || member.user.email] as const
-                )
-              )
-            }
-          />
-        ) : role === 'owner' && !encrypted ? (
+        role === 'owner' && !encrypted ? (
           <WorkspaceJoinRequestsSettings
             key={`${currentUserId}:${activeOrganization.id}`}
             workspaceId={activeOrganization.id}
@@ -864,6 +899,8 @@ function CloudAccountSettings({
       memberLimitReached={memberLimitReachedFromError || memberLimitState?.canInvite === false}
       billingUiAvailable={billingUiAvailable}
       seatPreview={seatInvitePreview}
+      onRefreshSeatPreview={refreshSeatPreview}
+      refreshingSeatPreview={refreshingSeatPreview}
       onSignOut={() => {
         void signOut();
       }}
@@ -881,10 +918,7 @@ function CloudAccountSettings({
         billingUiAvailable
           ? () => {
               if (!activeOrganization.slug) return;
-              void router.navigate({
-                to: '/$workspaceName/settings/billing',
-                params: { workspaceName: activeOrganization.slug },
-              });
+              openSettings('billing');
             }
           : undefined
       }
@@ -904,6 +938,16 @@ function CloudAccountSettings({
       cliApiKeys={cliApiKeys}
       cliApiKeyMachineNames={cliApiKeyMachineNames}
       currentMachineId={localMachineId}
+      onOpenCliApiKeyMachine={(machineId) => {
+        if (machineMetaMap.has(machineId as never))
+          openSettings('machines', { machineId: machineId as never });
+      }}
+      machineCountsByOwnerId={encrypted ? undefined : machineCountsByOwnerId}
+      onOpenMachinesForOwner={
+        encrypted
+          ? undefined
+          : (ownerUserId) => openSettings('machines', { machineOwnerUserId: ownerUserId })
+      }
       isLoadingCliApiKeys={isLoadingCliApiKeys}
       isCreatingCliApiKey={isCreatingCliApiKey}
       hasGeneratedCliApiKey={Boolean(generatedCliApiKey)}

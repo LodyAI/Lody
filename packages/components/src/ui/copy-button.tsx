@@ -1,11 +1,12 @@
 'use client';
 
 import React, { useState } from 'react';
+import { useTranslation } from 'react-i18next';
 
 import { Check, Copy } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import * as stylex from '@stylexjs/stylex';
-import { copyTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { themeDuration, themeEasing, themeSpace } from '../style/theme-scale.stylex';
 
 const styles = stylex.create({
@@ -45,12 +46,14 @@ export const CopyButton = ({
   className?: string;
   xstyle?: stylex.StyleXStyles;
 } & React.ComponentProps<'button'>) => {
+  const { t } = useTranslation();
+  const { writeTextToClipboard } = useWindowClipboard();
   const [copied, setCopied] = useState(false);
 
-  const handleCopy = (e: React.MouseEvent<HTMLButtonElement>) => {
+  const handleCopy = async (e: React.MouseEvent<HTMLButtonElement>) => {
     if (!value) return;
     e.stopPropagation();
-    void copyTextToClipboard(value);
+    if (!(await writeTextToClipboard(value))) return;
     setCopied(true);
     setTimeout(() => {
       setCopied(false);
@@ -67,14 +70,14 @@ export const CopyButton = ({
       className={className}
       onClick={handleCopy}
     >
-      <span {...stylex.props(styles.accessibleLabel)}>Copy</span>
+      <span {...stylex.props(styles.accessibleLabel)}>{t('common.copy', 'Copy')}</span>
       <Check
         {...stylex.props(styles.glyph, copied ? styles.shown : styles.hidden)}
-        aria-label="Copied"
+        aria-label={t('common.copied', 'Copied')}
       />
       <Copy
         {...stylex.props(styles.glyph, !copied ? styles.shown : styles.hidden)}
-        aria-label="Copy"
+        aria-label={t('common.copy', 'Copy')}
       />
     </Button>
   );

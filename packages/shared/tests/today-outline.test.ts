@@ -758,15 +758,32 @@ describe('Today move between days', () => {
     expect(stepOne?.todo).toBe('done');
   });
 
+  it('records where each moved node went, and undo takes the record back', () => {
+    const yesterday = page('wish\n  detail');
+    const wish = yesterday.id('wish');
+    const detail = yesterday.id('detail');
+    const today = {
+      ...page('first'),
+      nodeLink: (id: string) =>
+        `lody://today/u/2026-12-17?workspace=w&focus=${encodeURIComponent(id)}`,
+    };
+    const history = createTodayLinkedHistory<ReturnType<typeof page>>();
+    moveTodayNodesBetweenPages(yesterday, [wish], today, { parentId: null, index: 1 });
+    history.record(yesterday, today);
+
+    expect(yesterday.outline.redirectOf(wish)).toBe(today.nodeLink(today.id('wish')));
+    expect(yesterday.outline.redirectOf(detail)).toBe(today.nodeLink(today.id('detail')));
+    history.step(today, 'undo');
+    expect(yesterday.outline.redirectOf(wish)).toBeUndefined();
+  });
+
   it('lands as the first child of a node, and moves several roots in order', () => {
     const yesterday = page('a\nb\nc');
     const today = page('parent');
-    moveTodayNodesBetweenPages(
-      yesterday,
-      [yesterday.id('a'), yesterday.id('c')],
-      today,
-      { parentId: today.id('parent'), index: 0 }
-    );
+    moveTodayNodesBetweenPages(yesterday, [yesterday.id('a'), yesterday.id('c')], today, {
+      parentId: today.id('parent'),
+      index: 0,
+    });
     expect(render(yesterday.outline)).toBe('b');
     expect(render(today.outline)).toBe('parent\n  a\n  c');
   });
@@ -826,5 +843,30 @@ describe('Today move between days', () => {
     history.record(yesterday, today);
     expect(history.step(other, 'undo')).toBeNull();
     expect(history.step(today, 'redo')).toBeNull();
+  });
+
+  it('tracks isEmpty accurately across collapsed subtrees with hidden text', () => {
+    const emptyDoc = new LoroDoc();
+    const emptyOutline = openTodayOutline(emptyDoc);
+    const emptyRoot = (emptyOutline.insertFirst('') as { nodeId: TodayNodeId }).nodeId;
+    const emptyChild = (emptyOutline.split(emptyRoot, 0) as { nodeId: TodayNodeId }).nodeId;
+    emptyOutline.indent([emptyChild]);
+    emptyOutline.setCollapsed(emptyRoot, true);
+    expect(emptyOutline.getSnapshot().isEmpty).toBe(true);
+
+    const hiddenDoc = new LoroDoc();
+    const hiddenOutline = openTodayOutline(hiddenDoc);
+    const hiddenRoot = (hiddenOutline.insertFirst('') as { nodeId: TodayNodeId }).nodeId;
+    const hiddenChild = (hiddenOutline.split(hiddenRoot, 0) as { nodeId: TodayNodeId }).nodeId;
+    hiddenOutline.indent([hiddenChild]);
+    hiddenOutline.getText(hiddenChild)!.insert(0, 'deep note');
+    hiddenDoc.commit();
+    hiddenOutline.setCollapsed(hiddenRoot, true);
+    const reopened = openTodayOutline(hiddenDoc);
+    reopened.setCollapsed(hiddenRoot, true);
+    expect(reopened.getSnapshot().visible.map((row) => row.id)).toEqual([hiddenRoot]);
+    expect(reopened.getSnapshot().isEmpty).toBe(false);
+    reopened.setCollapsed(hiddenRoot, false);
+    expect(reopened.getSnapshot().visible.map((row) => row.text)).toEqual(['', 'deep note']);
   });
 });

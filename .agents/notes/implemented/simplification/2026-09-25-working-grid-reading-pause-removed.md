@@ -81,8 +81,5 @@ are modulation depth and speed, not binary state switches.
 
 ## Verification
 
-- `tests/working-grid.test.tsx` updated; the removed test was the only pause
-  coverage. Remaining assertions still pin the compositor and shared-clock
-  contracts.
 - Not measured: peripheral-motion distraction on real readers — same limit
   the original note already acknowledged for the pause itself.

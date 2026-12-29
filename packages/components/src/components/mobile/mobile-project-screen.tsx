@@ -4,6 +4,7 @@ import * as stylex from '@stylexjs/stylex';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
+  AlarmClock,
   Archive,
   ChevronDown,
   ChevronLeft,
@@ -13,20 +14,26 @@ import {
   Github,
   Hand,
   MessageCircle,
+  Moon,
   Pin,
   Search,
   Settings as SettingsIcon,
   SlidersHorizontal,
+  Timer,
   X,
 } from 'lucide-react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { Spinner } from '@lody/ui/spinner';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { MdChat, MdSettings } from 'react-icons/md';
 import { FaRegFileCode } from 'react-icons/fa';
 import type { IconType } from 'react-icons';
-import type { SessionPullRequestCiState, SessionPullRequestReadiness } from '@lody/shared';
+import type {
+  PrDisplayStatus,
+  SessionPullRequestCiState,
+  SessionPullRequestReadiness,
+} from '@lody/shared';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { withClassName } from '@/lib/stylex';
 import { useLongPress } from '@/hooks/use-long-press';
@@ -40,7 +47,10 @@ import {
   SessionPrIcon,
   SessionRowAuthorAvatar,
   SessionSendProgressRing,
+  sidebarGroupActivityToStatusFlags,
+  useSidebarGroupActivityDescription,
   type SessionRowOpenedByTreeSlot,
+  type SidebarGroupActivity,
 } from '@/components/sidebar-row-shared';
 import { MobileEdgeBackSwipeZone } from './mobile-edge-back-swipe';
 import { useMobileBackRevealClass, useMobileDrillExit } from './mobile-drill-page-layout';
@@ -50,6 +60,7 @@ import {
   type MobileChatGroupBy,
   type MobileChatListSelectionLabels,
 } from './mobile-chat-list';
+import type { MobileStatusCommands } from './use-mobile-status-list';
 import { useHorizontalFoldLayout } from './use-horizontal-fold-layout';
 import { MobileSettingsFoldContext } from './mobile-settings-fold-context';
 import { MobileInitialLetterAvatar } from './mobile-initial-letter-avatar';
@@ -139,6 +150,7 @@ const styles = stylex.create({
     flexShrink: 0,
   },
   statusWaiting: { color: themeColors.statusWarning },
+  statusFailed: { color: themeColors.destructive },
   statusWorking: { color: themeColors.primary },
   /** The dot that says a conversation is unread. */
   unreadDot: {
@@ -260,10 +272,9 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '15px',
+    fontSize: textScale.calloutSize,
     fontWeight: themeFontWeight.medium,
     lineHeight: 1.375,
-    letterSpacing: '-0.01em',
     color: themeColors.foreground,
   },
   /** An archived row's title. */
@@ -278,7 +289,7 @@ const styles = stylex.create({
   /** The line-diff numbers. */
   rowDiff: {
     flexShrink: 0,
-    fontSize: '11px',
+    fontSize: textScale.captionSize,
     lineHeight: 1,
     letterSpacing: '-0.025em',
     fontVariantNumeric: 'tabular-nums',
@@ -362,11 +373,13 @@ const styles = stylex.create({
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
     fontWeight: themeFontWeight.medium,
+    textWrap: 'balance',
     color: themeColors.foreground,
   },
   placeholderBody: {
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
 
@@ -411,7 +424,6 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '0.98rem',
     fontWeight: themeFontWeight.semibold,
-    letterSpacing: '-0.025em',
   },
 
   /** A chip in the header's corner. */
@@ -637,6 +649,7 @@ const styles = stylex.create({
     backgroundColor: themeColors.card,
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
 });
@@ -681,7 +694,7 @@ export type MobileProjectContext =
       avatarUrl?: string | null;
     };
 
-export type MobilePrStatus = 'open' | 'merged' | 'closed' | 'draft';
+export type MobilePrStatus = PrDisplayStatus;
 
 export type MobileConversationKind = 'chat' | 'local' | 'github';
 
@@ -719,6 +732,7 @@ export type MobileConversationItem = {
   orderKey?: string | null;
   /** The conversation's own message and read times; the Status view derives unread from them. */
   lastMessageAt?: number | null;
+  unreadMessageAt?: number | null;
   lastReadAt?: number | null;
   /** Status view state (specs/sidebar-status-view.md). */
   snoozedUntil?: number | null;
@@ -726,6 +740,20 @@ export type MobileConversationItem = {
   focusRestoredAt?: number | null;
   /** Later rows: how long until the conversation returns to Focus (`3h`). */
   snoozeCountdown?: string | null;
+  /** Expired snooze within 24h, not yet opened or placed; a quiet display mark only. */
+  isWoken?: boolean;
+  /** Quiet for seven days in Focus or the Pinned area (`statusViewIdle`); a display mark only. */
+  isIdle?: boolean;
+  /** Muted label after the title: the project of a row in a section that mixes projects. */
+  contextLabel?: string | null;
+  /** Settled placeholder representing an unsettled parent conversation (never counted or acted on). */
+  placeholderFor?: MobileConversationItem;
+  /** When nested under a Settled placeholder, overrides the real parent id for visual tree nesting. */
+  placeholderParentRowId?: string;
+  /** The latest turn ended in failure; counted when the row is folded under its opener. */
+  hasFailedTurn?: boolean;
+  /** Whether the current user may permanently delete this conversation when archived. */
+  canPermanentDelete?: boolean;
   readOnly?: boolean;
   /** Machine id the conversation lives on. Powers the machine filter. */
   machineId?: string | null;
@@ -849,6 +877,23 @@ export type MobileProjectScreenProps = {
   onConversationArchive?: (conversationId: string) => void;
   /** Restore (un-archive) callback for the swipe drawer shown on each
      row of the *archived* list. */
+  /** Status view writes for the list's Settled section (row menu, Settle / Later / Move to Focus). */
+  statusCommands?: MobileStatusCommands;
+  statusWritable?: boolean;
+  statusPreferable?: boolean;
+  /** Section-level header menu actions. */
+  onMarkSectionRead?: (sessionIds: readonly string[]) => void;
+  onArchiveSettled?: (targets: { id: string; settledAt: number }[]) => void;
+  onArchiveProjectChats?: (sessionIds: readonly string[]) => void;
+  onNewChatInProject?: (
+    target:
+      | { kind: 'local'; projectKey: string }
+      | { kind: 'github'; repoFullName: string }
+      | { kind: 'none' }
+  ) => void;
+  canCreateChat?: boolean;
+  /** Set or detach (`null`) a conversation's parent conversation from its row menu. */
+  onConversationSetParent?: (conversationId: string, parentId: string | null) => Promise<void>;
   onConversationRestore?: (conversationId: string) => void;
   /** Hands a batch of conversation ids to the parent for *permanent*
      deletion. Only invoked from the multi-select toolbar shown in the
@@ -886,10 +931,13 @@ export type MobileProjectScreenProps = {
 function StatusIndicator({
   isWorking,
   isWaitingPermission,
+  hasFailedTurn,
   hasUnreadMessages,
 }: {
   isWorking?: boolean;
   isWaitingPermission?: boolean;
+  /** Only folded opened Sessions report it here (Waiting > Working > Failed > Unread). */
+  hasFailedTurn?: boolean;
   hasUnreadMessages?: boolean;
 }): ReactNode {
   if (isWaitingPermission) {
@@ -906,6 +954,15 @@ function StatusIndicator({
         diameter="calc(var(--spacing) * 4)"
         {...stylex.props(styles.statusRunning)}
         aria-label="running"
+      />
+    );
+  }
+  if (hasFailedTurn) {
+    return (
+      <CircleAlert
+        {...stylex.props(styles.statusGlyph, styles.statusFailed)}
+        strokeWidth={2.25}
+        aria-label="failed"
       />
     );
   }
@@ -983,16 +1040,24 @@ function ConversationRowTreeToggle({
   expanded,
   label,
   onToggle,
+  foldedStatus,
+  foldedDescription,
 }: {
   expanded: boolean;
   label: string;
   onToggle: () => void;
+  /** What the folded opened Sessions report; it takes the chevron's place. */
+  foldedStatus?: ReactNode;
+  /** Counts behind `foldedStatus` ("1 waiting for approval · 2 working"). */
+  foldedDescription?: string | null;
 }) {
+  const showsStatus = Boolean(foldedStatus) && !expanded;
   return (
     <button
       type="button"
       data-conversation-tree-toggle=""
-      aria-label={label}
+      aria-label={showsStatus && foldedDescription ? `${label} · ${foldedDescription}` : label}
+      title={showsStatus && foldedDescription ? foldedDescription : undefined}
       aria-expanded={expanded}
       onClick={(event) => {
         /* The row button is a sibling, so this never bubbles into it — but the
@@ -1004,10 +1069,14 @@ function ConversationRowTreeToggle({
       }}
       {...stylex.props(styles.treeToggle)}
     >
-      <ChevronDown
-        {...stylex.props(styles.treeChevron, !expanded && styles.treeChevronClosed)}
-        aria-hidden="true"
-      />
+      {showsStatus ? (
+        foldedStatus
+      ) : (
+        <ChevronDown
+          {...stylex.props(styles.treeChevron, !expanded && styles.treeChevronClosed)}
+          aria-hidden="true"
+        />
+      )}
     </button>
   );
 }
@@ -1047,8 +1116,15 @@ export function ConversationRow({
   onToggleSelect,
   onLongPress,
   treeSlot,
+  foldedActivity,
 }: {
   conversation: MobileConversationItem;
+  /**
+   * What a folded opener's hidden opened Sessions report (the desktop's
+   * `buildFoldedChildrenActivityMap`): drawn on the fold control, counts in its
+   * label, so folding never hides that something needs the person.
+   */
+  foldedActivity?: SidebarGroupActivity | null;
   selected: boolean;
   onClick?: () => void;
   /** When true, the row is being rendered inside the archive view —
@@ -1077,13 +1153,26 @@ export function ConversationRow({
   treeSlot?: SessionRowOpenedByTreeSlot;
 }) {
   const { t } = useTranslation();
+  const placeholderFor = conversation.placeholderFor;
   const prMergeStatus = useAtomValue(sessionPrMergeStatusAtomFamily(conversation.id));
   const treeChild = treeSlot?.kind === 'child' ? treeSlot : null;
   /* One node, one meaning. An active row shows its status and drops both the
      fold chevron and the ├/└ — same rule the desktop sidebar row applies. */
-  const hasActivity = conversationRowHasActivity(conversation);
+  const hasActivity = !placeholderFor && conversationRowHasActivity(conversation);
   const treeOpener = treeSlot?.kind === 'opener' && !hasActivity ? treeSlot : null;
-  const showChildConnectors = treeChild !== null && !hasActivity;
+  const showChildConnectors = !placeholderFor && treeChild !== null && !hasActivity;
+  const foldedFlags = sidebarGroupActivityToStatusFlags(foldedActivity);
+  const foldedDescription = useSidebarGroupActivityDescription(foldedActivity);
+  const foldedStatus =
+    foldedFlags.isWaitingPermission ||
+    foldedFlags.isWorking ||
+    foldedFlags.hasFailedTurn ||
+    foldedFlags.hasUnreadMessages ? (
+      <StatusIndicator {...foldedFlags} />
+    ) : null;
+  /* Display only, and the quietest marks: any status wins over them; woken outranks idle. */
+  const showWoken = conversation.isWoken === true && !hasActivity && !foldedStatus;
+  const showIdle = !showWoken && conversation.isIdle === true && !hasActivity && !foldedStatus;
   const hasChanges =
     typeof conversation.addedLines === 'number' &&
     typeof conversation.deletedLines === 'number' &&
@@ -1095,7 +1184,12 @@ export function ConversationRow({
     Boolean(conversation.prUrl?.trim()) ||
     (typeof conversation.prNumber === 'number' && conversation.prNumber > 0) ||
     prMergeStatus != null;
-  const prStatus = prMergeStatus?.phase === 'merged' ? 'merged' : (conversation.prStatus ?? 'open');
+  const prStatus: PrDisplayStatus =
+    prMergeStatus?.phase === 'merged'
+      ? 'merged'
+      : prMergeStatus?.phase === 'queued' && (conversation.prStatus ?? 'open') === 'open'
+        ? 'queued'
+        : (conversation.prStatus ?? 'open');
   const isPrMerging = prMergeStatus?.phase === 'merging';
   const isPrMergeFailed = prMergeStatus?.phase === 'failed';
   /* Readiness can linger on a terminal PR (the webhook fan-out flips status to
@@ -1107,7 +1201,8 @@ export function ConversationRow({
     !isPrMergeFailed &&
     conversation.prReadiness === 'y' &&
     prStatus !== 'merged' &&
-    prStatus !== 'closed';
+    prStatus !== 'closed' &&
+    prStatus !== 'queued';
   /* The pill takes the line diff's slot: once a PR is ready, "it can merge" is
      the more useful fact than how many lines changed. Hidden on the open
      conversation, whose own info bar owns the merge control. */
@@ -1119,8 +1214,47 @@ export function ConversationRow({
      plain button. */
   const { handlers: longPressHandlers, shouldSwallowClick } = useLongPress({
     onLongPress,
-    enabled: Boolean(onLongPress) && !selectionMode,
+    enabled: Boolean(onLongPress) && !selectionMode && !placeholderFor,
   });
+
+  if (placeholderFor) {
+    const note = t('sidebar.status.placeholderParent', 'The real conversation is not settled yet');
+    const placeholderButton = (
+      <button
+        type="button"
+        data-conversation-row-indent="flat"
+        data-placeholder-for={placeholderFor.id}
+        aria-label={`${conversation.title}. ${note}`}
+        onClick={onClick}
+        {...withClassName(
+          stylex.props(styles.row, styles.rowIdle),
+          'mobile-project-conversation-row'
+        )}
+      >
+        <div
+          data-conversation-row-leading-slot=""
+          data-conversation-row-slot="flat"
+          {...stylex.props(styles.rowSlot, styles.treeSlot)}
+        />
+        <div {...stylex.props(styles.rowTitleLine)}>
+          <span {...stylex.props(styles.rowTitle, styles.rowTitleArchived)}>
+            {conversation.title}
+          </span>
+        </div>
+      </button>
+    );
+    if (!treeOpener) return placeholderButton;
+    return (
+      <div {...stylex.props(styles.treeOpenerWrap)}>
+        {placeholderButton}
+        <ConversationRowTreeToggle
+          expanded={treeOpener.expanded}
+          label={treeOpener.label}
+          onToggle={treeOpener.onToggle}
+        />
+      </div>
+    );
+  }
 
   const rowButton = (
     <button
@@ -1173,11 +1307,28 @@ export function ConversationRow({
             xstyle={styles.selectionCheck}
           />
         ) : (
-          <StatusIndicator
-            isWorking={conversation.isWorking}
-            isWaitingPermission={conversation.isWaitingPermission}
-            hasUnreadMessages={conversation.hasUnreadMessages}
-          />
+          (() => {
+            /* An active folded opener has no fold control to carry its hidden
+               Sessions' status, so its own mark merges theirs and names the counts. */
+            const merged = hasActivity && foldedStatus !== null;
+            const indicator = (
+              <StatusIndicator
+                isWorking={conversation.isWorking || (merged && foldedFlags.isWorking)}
+                isWaitingPermission={
+                  conversation.isWaitingPermission || (merged && foldedFlags.isWaitingPermission)
+                }
+                hasFailedTurn={conversation.hasFailedTurn || (merged && foldedFlags.hasFailedTurn)}
+                hasUnreadMessages={conversation.hasUnreadMessages}
+              />
+            );
+            return merged && foldedDescription ? (
+              <span title={foldedDescription} {...stylex.props(styles.statusBox)}>
+                {indicator}
+              </span>
+            ) : (
+              indicator
+            );
+          })()
         )}
       </div>
       <SessionRowAuthorAvatar author={conversation.owner} />
@@ -1190,13 +1341,40 @@ export function ConversationRow({
         <span {...stylex.props(styles.rowTitle, archived && styles.rowTitleArchived)}>
           {conversation.title}
         </span>
+        {conversation.contextLabel ? (
+          <span data-row-context-label="" {...stylex.props(rowStyles.contextLabel)}>
+            {conversation.contextLabel}
+          </span>
+        ) : null}
         {conversation.readOnly ? (
           <Eye {...stylex.props(styles.readOnlyGlyph)} aria-label={t('sessions.access.read')} />
+        ) : null}
+        {showWoken ? (
+          <span
+            data-woken-mark=""
+            role="img"
+            aria-label={t('sidebar.status.woken', 'Returned from snooze')}
+            title={t('sidebar.status.woken', 'Returned from snooze')}
+            {...stylex.props(rowStyles.idleMark)}
+          >
+            <AlarmClock aria-hidden="true" {...stylex.props(rowStyles.wokenGlyph)} />
+          </span>
+        ) : showIdle ? (
+          <span
+            data-idle-mark=""
+            role="img"
+            aria-label={t('sidebar.status.idle', 'Idle')}
+            title={t('sidebar.status.idleHint', 'Quiet for 7 days')}
+            {...stylex.props(rowStyles.idleMark)}
+          >
+            <Moon aria-hidden="true" {...stylex.props(rowStyles.idleGlyph)} />
+          </span>
         ) : null}
       </div>
       {conversation.snoozeCountdown ? (
         <span data-snooze-countdown="" {...stylex.props(rowStyles.countdown)}>
-          {conversation.snoozeCountdown}
+          <Timer aria-hidden="true" {...stylex.props(rowStyles.countdownIcon)} />
+          <span>{conversation.snoozeCountdown}</span>
         </span>
       ) : null}
       {showMergeablePill ? (
@@ -1208,7 +1386,10 @@ export function ConversationRow({
         </span>
       ) : null}
       {conversation.isWorktree ? (
-        <WorktreeIcon {...stylex.props(styles.rowWorktree)} aria-label="Worktree" />
+        <WorktreeIcon
+          {...stylex.props(styles.rowWorktree)}
+          aria-label={t('sessions.infoCard.worktree', 'Worktree')}
+        />
       ) : null}
       {isPrMergeFailed ? (
         <span data-session-pr-merge-phase="failed" {...stylex.props(styles.prMergeMark)}>
@@ -1221,7 +1402,11 @@ export function ConversationRow({
       ) : showPr ? (
         <SessionPrIcon
           prStatus={prStatus}
-          prCiState={prMergeStatus?.phase === 'merged' ? null : conversation.prCiState}
+          prCiState={
+            prMergeStatus?.phase === 'merged' || prMergeStatus?.phase === 'queued'
+              ? null
+              : conversation.prCiState
+          }
         />
       ) : null}
     </button>
@@ -1239,6 +1424,8 @@ export function ConversationRow({
         expanded={treeOpener.expanded}
         label={treeOpener.label}
         onToggle={treeOpener.onToggle}
+        foldedStatus={foldedStatus}
+        foldedDescription={foldedDescription}
       />
     </div>
   );
@@ -1273,6 +1460,15 @@ export function MobileProjectScreen({
   onConversationArchive,
   onConversationRestore,
   onConversationPermanentDelete,
+  statusCommands,
+  statusWritable,
+  statusPreferable,
+  onMarkSectionRead,
+  onArchiveSettled,
+  onArchiveProjectChats,
+  onNewChatInProject,
+  canCreateChat,
+  onConversationSetParent,
   onNewChat,
   showArchived = false,
   onShowArchivedToggle,
@@ -1503,7 +1699,16 @@ export function MobileProjectScreen({
                     onTogglePin: onConversationTogglePin,
                     onArchive: onConversationArchive,
                     onRestore: onConversationRestore,
+                    onSetParentConversation: onConversationSetParent,
                   }}
+                  statusCommands={statusCommands}
+                  statusWritable={statusWritable}
+                  statusPreferable={statusPreferable}
+                  onMarkSectionRead={onMarkSectionRead}
+                  onArchiveSettled={onArchiveSettled}
+                  onArchiveProjectChats={onArchiveProjectChats}
+                  onNewChatInProject={onNewChatInProject}
+                  canCreateChat={canCreateChat}
                   archived={showArchived}
                   onPermanentDelete={showArchived ? onConversationPermanentDelete : undefined}
                   selectionLabels={labels.archiveSelection}
@@ -1837,11 +2042,42 @@ function ProjectEmptyState({ label }: { label: string }) {
 }
 
 const rowStyles = stylex.create({
+  contextLabel: {
+    minWidth: 0,
+    flexShrink: 1,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: textScale.captionSize,
+    color: colors.secondaryLabel,
+  },
+  idleMark: { display: 'inline-flex', flexShrink: 0 },
+  wokenGlyph: {
+    width: '13px',
+    height: '13px',
+    flexShrink: 0,
+    color: themeColors.statusWarning,
+  },
+  idleGlyph: {
+    width: themeSpace[3],
+    height: themeSpace[3],
+    flexShrink: 0,
+    color: colors.tertiaryLabel,
+  },
   countdown: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: themeSpace[1],
     flexShrink: 0,
     fontSize: textScale.captionSize,
     lineHeight: 1,
     fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
+  },
+  countdownIcon: {
+    width: themeSpace[3],
+    height: themeSpace[3],
+    flexShrink: 0,
+    color: colors.tertiaryLabel,
   },
 });

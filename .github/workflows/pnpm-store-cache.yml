@@ -10,8 +10,13 @@ on:
       - main
     paths:
       - pnpm-lock.yaml
+      - packages/components/vitest.config.ts
+      - packages/components/stylex-options.ts
       - .github/actions/setup-workspace/action.yml
       - .github/workflows/pnpm-store-cache.yml
+  schedule:
+    # Refresh main's Vitest fsModuleCache daily without competing for daytime merge-queue slots.
+    - cron: '0 4 * * *'
   workflow_dispatch:
 
 permissions:
@@ -32,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -63,3 +68,66 @@ jobs:
         with:
           path: ${{ steps.setup.outputs.store-path }}
           key: ${{ steps.setup.outputs.cache-key }}
+
+  warm-vitest-cache:
+    name: Warm Vitest module cache (Linux ARM64)
+    needs: warm
+    if: always() && github.ref == 'refs/heads/main' && needs.warm.result != 'cancelled'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - name: Check Vitest module cache
+        id: vitest-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-fs-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'packages/components/vitest.config.ts', 'packages/components/stylex-options.ts') }}-${{ github.sha }}
+          lookup-only: true
+
+      - name: Initialize workspace submodules
+        if: steps.vitest-cache.outputs.cache-hit != 'true'
+        run: |
+          git submodule update --init --depth 1 --jobs 7 \
+            packages/acp-extension-claude \
+            packages/acp-extension-codex \
+            packages/acp-extension-core \
+            packages/acp-extension-devin \
+            packages/acp-extension-dsh \
+            packages/acp-extension-grok \
+            packages/acp-extension-minimax-code
+
+      - name: Set up workspace toolchain
+        if: steps.vitest-cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/setup-workspace
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install dependencies
+        if: steps.vitest-cache.outputs.cache-hit != 'true'
+        env:
+          LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+          LODY_SKIP_SITE_DOCS_POSTINSTALL: '1'
+        run: pnpm install --frozen-lockfile
+
+      - name: Prepare ACP schema dependency
+        if: steps.vitest-cache.outputs.cache-hit != 'true'
+        run: pnpm --filter acp-extension-dsh build
+
+      - name: Populate Vitest fsModuleCache for components
+        if: steps.vitest-cache.outputs.cache-hit != 'true'
+        env:
+          TMPDIR: /dev/shm
+        run: pnpm --filter @lody/components run test --maxWorkers=4
+
+      - name: Save Vitest module cache
+        if: steps.vitest-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-fs-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'packages/components/vitest.config.ts', 'packages/components/stylex-options.ts') }}-${{ github.sha }}

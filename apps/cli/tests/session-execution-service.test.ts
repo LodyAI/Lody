@@ -32,6 +32,7 @@ import {
   createDeferred,
   createLaunchConfig,
   createSilentLogger,
+  registerTestTurnRuntime,
   runProductionSignedTurn,
   runSilentPromptTurn,
 } from './session-execution-service-helpers';
@@ -231,13 +232,18 @@ describe('SessionExecutionService', () => {
           },
         },
       }),
+      getPendingSession: () => null,
     } as unknown as SessionManager;
-    const deps = createBaseDeps({ sessionManager, getActiveTurnId: () => 'parent-1' });
+    const deps = createBaseDeps({ sessionManager });
     // A child control must never enter the parent Stop/history mutation path.
     deps.workspaceDocument.getOrCreateSessionDoc = async () => {
       throw new Error('Parent Stop was invoked');
     };
     const service = new SessionExecutionService(deps);
+    const parentHandle = registerTestTurnRuntime(service, 'session-1' as SessionId, {
+      turnId: 'parent-1',
+      promptInFlight: true,
+    });
     const request = {
       type: 'session/cancel' as const,
       sessionId: 'session-1' as SessionId,
@@ -252,7 +258,8 @@ describe('SessionExecutionService', () => {
     expect([...runningChildren]).toEqual(['child-1', 'child-2']);
     expect(await service.cancelSession(request)).toEqual({ success: true });
     expect([...runningChildren]).toEqual(['child-2']);
-    expect(deps.getActiveTurnId(request.sessionId)).toBe('parent-1');
+    expect(service.getExecutionSnapshot(request.sessionId).activeTurnId).toBe('parent-1');
+    expect(parentHandle.isCancelled).toBe(false);
   });
 
   it('advances one session owner through consecutive prompt handoffs', async () => {
@@ -318,8 +325,7 @@ describe('SessionExecutionService', () => {
       turnId: 'assistant:user-1',
       promptPromise: new Promise(() => {}),
     });
-    const runtime = {
-      sessionId,
+    const runtime = registerTestTurnRuntime(service, sessionId, {
       turnId: 'assistant:user-1',
       userTurnId: 'user-1',
       session: activeSession,
@@ -336,12 +342,7 @@ describe('SessionExecutionService', () => {
       },
       activePromptRun: initialPromptRun,
       yieldedFinalization: Promise.resolve(),
-    };
-    (
-      service as unknown as {
-        turnRuntimeBySession: Map<SessionId, typeof runtime>;
-      }
-    ).turnRuntimeBySession.set(sessionId, runtime);
+    }).data;
 
     expect(service.getActiveInvocationContext(sessionId)?.sender).toEqual({
       kind: 'agent',
@@ -676,7 +677,8 @@ describe('SessionExecutionService', () => {
       expect(deps.turnFinalization.finalizeACPState).toHaveBeenNthCalledWith(
         3,
         sessionId,
-        'assistant:user-c'
+        'assistant:user-c',
+        'unknown'
       );
       expect(deps.turnFinalization.flushSessionUsage).toHaveBeenCalledTimes(3);
       expect(history).toEqual(
@@ -852,7 +854,8 @@ describe('SessionExecutionService', () => {
         expect(deps.turnFinalization.finalizeACPState).toHaveBeenNthCalledWith(
           2,
           sessionId,
-          'assistant:user-b'
+          'assistant:user-b',
+          'end_turn'
         );
         expect(history).toEqual(
           expect.arrayContaining([
@@ -890,20 +893,14 @@ describe('SessionExecutionService', () => {
     );
     const service = new SessionExecutionService(deps);
     const sessionId = 'session-no-steer' as SessionId;
-    const runtime = {
-      sessionId,
+    registerTestTurnRuntime(service, sessionId, {
       turnId: 'assistant:user-1',
       session: {
         agentClient: { getAcknowledgedSteerCapability: vi.fn(() => null) },
         acpSessionId: 'acp-no-steer' as ACPSessionId,
       },
       promptInFlight: true,
-    };
-    (
-      service as unknown as {
-        turnRuntimeBySession: Map<SessionId, typeof runtime>;
-      }
-    ).turnRuntimeBySession.set(sessionId, runtime);
+    });
 
     await expect(
       service.steerSession({
@@ -933,8 +930,7 @@ describe('SessionExecutionService', () => {
       buildAcpPromptBlocks: vi.fn(() => promptBlocks.promise),
     });
     const service = new SessionExecutionService(deps);
-    const runtime = {
-      sessionId,
+    const handle = registerTestTurnRuntime(service, sessionId, {
       turnId: 'assistant:user-1',
       session: {
         agentClient: {
@@ -949,12 +945,7 @@ describe('SessionExecutionService', () => {
         acpSessionId: 'acp-steer-ended-before-submit' as ACPSessionId,
       },
       promptInFlight: true,
-    };
-    (
-      service as unknown as {
-        turnRuntimeBySession: Map<SessionId, typeof runtime>;
-      }
-    ).turnRuntimeBySession.set(sessionId, runtime);
+    });
 
     const steer = service.steerSession({
       sessionId,
@@ -965,7 +956,7 @@ describe('SessionExecutionService', () => {
       inputConfig: { prompt: 'continue as a new turn' },
     });
     await vi.waitFor(() => expect(deps.buildAcpPromptBlocks).toHaveBeenCalledOnce());
-    runtime.promptInFlight = false;
+    Effect.runSync(handle.setPhase('finalizing'));
     promptBlocks.resolve([{ type: 'text', text: 'continue as a new turn' }]);
 
     await expect(steer).resolves.toMatchObject({
@@ -1026,11 +1017,7 @@ describe('SessionExecutionService', () => {
         },
         promptInFlight: true,
       };
-      (
-        service as unknown as {
-          turnRuntimeBySession: Map<SessionId, typeof runtime>;
-        }
-      ).turnRuntimeBySession.set(sessionId, runtime);
+      registerTestTurnRuntime(service, sessionId, runtime);
 
       await expect(
         service.steerSession({
@@ -1177,15 +1164,19 @@ describe('SessionExecutionService', () => {
         cancelRequested: cancelStage === 'before',
         pendingInputOnCancel: 'promote' as const,
       };
+      const handle = registerTestTurnRuntime(service, sessionId, runtime);
       vi.mocked(deps.buildAcpPromptBlocks).mockImplementation(async () => {
-        if (cancelStage === 'during-build') runtime.cancelRequested = true;
+        if (cancelStage === 'during-build') {
+          Effect.runSync(
+            handle.stopAnyTurn({
+              _tag: 'UserStop',
+              pendingInput: 'promote',
+              prePromptSession: 'discard',
+            })
+          );
+        }
         return [{ type: 'text', text: 'do it differently' }];
       });
-      (
-        service as unknown as {
-          turnRuntimeBySession: Map<SessionId, typeof runtime>;
-        }
-      ).turnRuntimeBySession.set(sessionId, runtime);
 
       await expect(
         service.steerSession({
@@ -1297,11 +1288,9 @@ describe('SessionExecutionService', () => {
         promptInFlight: true,
         activePromptRun: { turnId: 'assistant:user-1' },
         cancelRequested: false,
-        pendingInputOnCancel: 'preserve',
+        pendingInputOnCancel: 'preserve' as const,
       };
-      (
-        service as unknown as { turnRuntimeBySession: Map<SessionId, typeof runtime> }
-      ).turnRuntimeBySession.set(sessionId, runtime);
+      const handle = registerTestTurnRuntime(service, sessionId, runtime);
 
       const steering = service.steerSession({
         sessionId,
@@ -1313,10 +1302,16 @@ describe('SessionExecutionService', () => {
       });
       await checkStarted.promise;
       if (ending === 'the prompt finishes') {
-        runtime.promptInFlight = false;
-        runtime.steerWaitController?.abort();
+        Effect.runSync(handle.setPhase('finalizing'));
+        (handle.data.steerWaitController as AbortController | undefined)?.abort();
       } else if (ending === 'Stop preserves before a changed MCP check returns') {
-        runtime.cancelRequested = true;
+        Effect.runSync(
+          handle.stopAnyTurn({
+            _tag: 'UserStop',
+            pendingInput: 'preserve',
+            prePromptSession: 'discard',
+          })
+        );
         catalogRead.resolve('config-b');
       } else {
         await service.cancelSession(
@@ -1428,11 +1423,7 @@ describe('SessionExecutionService', () => {
       cancelRequested: false,
       pendingInputOnCancel: 'preserve' as const,
     };
-    (
-      service as unknown as {
-        turnRuntimeBySession: Map<SessionId, typeof runtime>;
-      }
-    ).turnRuntimeBySession.set(sessionId, runtime);
+    registerTestTurnRuntime(service, sessionId, runtime);
 
     const steering = service.steerSession({
       sessionId,
@@ -1576,11 +1567,7 @@ describe('SessionExecutionService', () => {
         cancelRequested: false,
         pendingInputOnCancel: 'preserve' as const,
       };
-      (
-        service as unknown as {
-          turnRuntimeBySession: Map<SessionId, typeof runtime>;
-        }
-      ).turnRuntimeBySession.set(sessionId, runtime);
+      const handle = registerTestTurnRuntime(service, sessionId, runtime);
 
       const steerRequest = {
         sessionId,
@@ -1630,11 +1617,7 @@ describe('SessionExecutionService', () => {
       expect(deps.turnFinalization.finalizeACPState).not.toHaveBeenCalled();
       expect(deps.beginConversationTurn).not.toHaveBeenCalled();
 
-      (
-        service as unknown as {
-          turnRuntimeBySession: Map<SessionId, typeof runtime>;
-        }
-      ).turnRuntimeBySession.delete(sessionId);
+      Effect.runSync(handle.release());
       const nextMessage = {
         type: 'session/chat' as const,
         sessionId,
@@ -1714,11 +1697,7 @@ describe('SessionExecutionService', () => {
       cancelRequested: false,
       pendingInputOnCancel: 'preserve' as const,
     };
-    (
-      service as unknown as {
-        turnRuntimeBySession: Map<SessionId, typeof runtime>;
-      }
-    ).turnRuntimeBySession.set(sessionId, runtime);
+    registerTestTurnRuntime(service, sessionId, runtime);
 
     const steering = service.steerSession({
       sessionId,
@@ -1931,11 +1910,7 @@ describe('SessionExecutionService', () => {
       promptInFlight: true,
       activePromptRun: { turnId: 'assistant:user-1' },
     };
-    (
-      service as unknown as {
-        turnRuntimeBySession: Map<SessionId, typeof runtime>;
-      }
-    ).turnRuntimeBySession.set(sessionId, runtime);
+    registerTestTurnRuntime(service, sessionId, runtime);
 
     await expect(
       service.steerSession({
@@ -2047,8 +2022,7 @@ describe('SessionExecutionService', () => {
       turnId: 'assistant:source',
       promptPromise: prompt.promise,
     });
-    const runtime = {
-      sessionId,
+    const runtime = registerTestTurnRuntime(service, sessionId, {
       turnId: run.turnId,
       userTurnId: 'source',
       session,
@@ -2056,8 +2030,7 @@ describe('SessionExecutionService', () => {
       promptInFlight: true,
       cancelRequested: false,
       pendingInputOnCancel: 'preserve',
-    };
-    service['turnRuntimeBySession'].set(sessionId, runtime as never);
+    }).data;
     const tail = service['awaitPromptHandoffTail'](runtime as never, run);
     const request = {
       sessionId,
@@ -2145,8 +2118,7 @@ describe('SessionExecutionService', () => {
         } as unknown as LoroDocumentManager,
       });
       const service = new SessionExecutionService(deps);
-      service['turnRuntimeBySession'].set(sessionId, {
-        sessionId,
+      registerTestTurnRuntime(service, sessionId, {
         turnId: 'assistant:A',
         userTurnId: 'A',
         session: { sessionId, agentClient, acpSessionId: 'acp' },
@@ -2154,7 +2126,7 @@ describe('SessionExecutionService', () => {
         promptInFlight: true,
         activePromptRun: { turnId: 'assistant:A' },
         cancelRequested: false,
-      } as never);
+      });
       const steering = service.steerSession({
         sessionId,
         expectedTurnId: 'assistant:A',

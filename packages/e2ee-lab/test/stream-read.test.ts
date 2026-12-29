@@ -1,5 +1,5 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { join } from 'node:path';
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { Bytes } from '@lody/e2ee-core';
 import { extendLedger, hashRecordBytes } from '@lody/e2ee-core/protocol';
 import { prepareDeviceAdmission, prepareLedgerCommand } from '@lody/e2ee-core/protocol';
@@ -10,11 +10,12 @@ import { createServer, type Server } from 'node:http';
 import Database from 'better-sqlite3';
 import { StreamsClient } from '@loro-dev/streams-client';
 import { frameLedgerRecord } from '@lody/e2ee-core/protocol';
-import { fixture, options } from './ledger-fixture';
+import { fixture, options, xwingPk } from './ledger-fixture';
 import { makeLabStreamReader } from '../src/platform/stream-read';
 import { makeAuthenticatedLabMailbox } from './authenticated-mailbox-fixture';
 import { makeLabSdkOwner } from '../src/platform/sdk-owner';
 import { makeLabLedgerClient } from '../src/platform/ledger-client';
+import { testDevice } from '../../e2ee-core/test/ledger-devices';
 const ok = Result.getOrThrow;
 async function readFixture() {
   const f = await fixture(),
@@ -115,7 +116,7 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
             expect(Result.isFailure(yield* Effect.result(client.read(f.checkpoint)))).toBe(true);
             const retained = yield* client.current();
             expect(retained.offset).toBe(first.offset);
-            expect(retained.view.length).toBe(2);
+            expect(retained.view.length).toBe(3);
             expect(retained.view.head.equals(first.view.head)).toBe(true);
           })
         )
@@ -226,6 +227,25 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
       await f.close();
     }
   });
+  it('starts owned SDK work synchronously, with no microtask between the final check and transport', async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const owner = yield* makeLabSdkOwner(() => ({ close: async () => undefined }));
+          let started = false;
+          const fiber = Effect.runFork(
+            owner.invoke(async () => {
+              started = true;
+              return 1;
+            })
+          );
+          expect(started).toBe(true);
+          expect(yield* Fiber.join(fiber)).toBe(1);
+        })
+      )
+    );
+  });
+
   it('refuses snapshot redirects to another origin/Org/stream without touching actual endpoint storage', async () => {
     const f = await readFixture(),
       db = new Database(join(f.dir, 'redirect-audit.sqlite'));
@@ -324,23 +344,7 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const key = createPrivateKey({
-      key: Buffer.concat([
-        Buffer.from('302e020100300506032b657004220420', 'hex'),
-        Buffer.alloc(32, 121),
-      ]),
-      format: 'der',
-      type: 'pkcs8',
-    });
-    const machine = {
-      publicKey: ok(
-        Bytes.signingPublicKey(
-          new Uint8Array(createPublicKey(key).export({ format: 'der', type: 'spki' }).subarray(-32))
-        )
-      ),
-      sign: (message: Uint8Array) =>
-        Effect.sync(() => ok(Bytes.signature(new Uint8Array(sign(null, message, key))))),
-    };
+    const machine = testDevice(121);
     try {
       await Effect.runPromise(
         Effect.scoped(
@@ -348,17 +352,16 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
             const admit = yield* prepareDeviceAdmission({
               genesis: f.anchor,
               membershipId: f.membership,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(122))),
               kind: 'machine',
               machineId: 'synthetic-machine',
-              signer: machine,
+              signer: machine.ledgerSigner,
             });
             const admission = yield* signLedgerRecord(
-              ok(prepareLedgerCommand(f.view, f.owner.publicKey, admit)),
-              f.owner
+              ok(prepareLedgerCommand(f.view, f.owner.deviceId, admit.command)),
+              f.owner.ledgerSigner
             );
             let current = ok(
-              extendLedger(f.view, [admission], { head: hashRecordBytes(admission), length: 3 })
+              extendLedger(f.view, [admission], { head: hashRecordBytes(admission), length: 4 })
             );
             expect(
               (yield* Effect.promise(() =>
@@ -414,18 +417,18 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
             });
             const before = yield* client.current();
             const worker = yield* Effect.result(
-              client.read({ head: current.head, length: 3 })
+              client.read({ head: current.head, length: 4 })
             ).pipe(Effect.forkChild);
             yield* Effect.addFinalizer(() => Effect.sync(release));
             yield* Deferred.await(entered);
             const revoked = yield* signLedgerRecord(
               ok(
-                prepareLedgerCommand(current, f.owner.publicKey, {
+                prepareLedgerCommand(current, f.owner.deviceId, {
                   _tag: 'RevokeDevice',
-                  target: machine.publicKey,
+                  target: machine.deviceId,
                 })
               ),
-              f.owner
+              f.owner.ledgerSigner
             );
             expect(
               (yield* Effect.promise(() =>
@@ -438,24 +441,258 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
               )).ok
             ).toBe(true);
             current = ok(
-              extendLedger(current, [revoked], { head: hashRecordBytes(revoked), length: 4 })
+              extendLedger(current, [revoked], { head: hashRecordBytes(revoked), length: 5 })
             );
             release();
             const prior = yield* Fiber.join(worker);
             expect(Result.isSuccess(prior)).toBe(true);
-            if (Result.isSuccess(prior)) expect(prior.success.view.length).toBe(3);
-            const observed = yield* client.read({ head: current.head, length: 4 });
+            if (Result.isSuccess(prior)) expect(prior.success.view.length).toBe(4);
+            const observed = yield* client.read({ head: current.head, length: 5 });
             expect(observed.view.head.equals(current.head)).toBe(true);
-            expect(observed.view.length).toBe(4);
+            expect(observed.view.length).toBe(5);
             expect(
-              observed.view
-                .inspectState()
-                .devices.has(Buffer.from(machine.publicKey.toBytes()).toString('hex'))
+              deviceByTransportKey(observed.view.inspectState(), machine.publicKey) !== undefined
             ).toBe(false);
             expect(observed.offset).not.toBe(before.offset);
             const denied = yield* Effect.promise(() => auth.fetch(url.replace(/control$/, 'loro')));
             expect(denied.status).toBe(403);
             yield* Effect.promise(() => denied.body?.cancel() ?? Promise.resolve());
+          })
+        )
+      );
+    } finally {
+      release();
+      await f.close();
+    }
+  });
+
+  it('truncates a mid-flight reply with a lying stream-next-offset header and stops reading at the revocation cutoff', async () => {
+    const f = await readFixture();
+    let release: () => void = () => undefined;
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const machine = testDevice(61);
+            const second = testDevice(62);
+            const admitMachine = yield* prepareDeviceAdmission({
+              genesis: f.anchor,
+              membershipId: f.membership,
+              kind: 'machine',
+              machineId: 'machine-cutoff',
+              signer: machine.ledgerSigner,
+            });
+            let current = f.view;
+            const framed: Uint8Array[] = f.records.map((r) => ok(frameLedgerRecord(r)));
+            const push = (record: Uint8Array) =>
+              Effect.gen(function* () {
+                const frame = ok(frameLedgerRecord(record));
+                framed.push(frame);
+                expect(
+                  (yield* Effect.promise(() =>
+                    f.control.append({
+                      part: { contentType: 'application/octet-stream', body: frame },
+                    })
+                  )).ok
+                ).toBe(true);
+                current = ok(
+                  extendLedger(current, [record], {
+                    head: hashRecordBytes(record),
+                    length: current.length + 1,
+                  })
+                );
+              });
+            yield* push(
+              yield* signLedgerRecord(
+                ok(prepareLedgerCommand(current, f.owner.deviceId, admitMachine.command)),
+                f.owner.ledgerSigner
+              )
+            );
+            const revokedRecord = yield* signLedgerRecord(
+              ok(
+                prepareLedgerCommand(current, f.owner.deviceId, {
+                  _tag: 'RevokeDevice',
+                  target: machine.deviceId,
+                })
+              ),
+              f.owner.ledgerSigner
+            );
+            const admitSecond = yield* prepareDeviceAdmission({
+              genesis: f.anchor,
+              membershipId: f.membership,
+              kind: 'personal',
+              signer: second.ledgerSigner,
+            });
+            const preRevokeView = current;
+            yield* push(revokedRecord);
+            const cutoffBytes = framed.reduce((sum, item) => sum + item.length, 0);
+            yield* push(
+              yield* signLedgerRecord(
+                ok(prepareLedgerCommand(current, f.owner.deviceId, admitSecond.command)),
+                f.owner.ledgerSigner
+              )
+            );
+            const fullBytes = framed.reduce((sum, item) => sum + item.length, 0);
+            expect(fullBytes).toBeGreaterThan(cutoffBytes);
+
+            const tightReader = yield* makeLabStreamReader({
+              genesis: f.anchor,
+              baseUrl: f.server.baseUrl,
+              ledger: () => Effect.sync(() => current),
+              maxBytes: cutoffBytes + 16,
+            });
+            const tightReply = yield* tightReader.read({
+              credential: {
+                account: 'synthetic-owner',
+                device: machine.publicKey,
+                genesis: f.anchor,
+                token: 'tok',
+                issuedAt: 0,
+                expiresAt: 1000,
+              },
+              method: 'GET',
+              stream: 'control',
+              query: 'offset=-1',
+            });
+            expect(tightReply.status).toBe(200);
+            expect(tightReply.body.length).toBe(cutoffBytes);
+
+            const pagedReader = yield* makeLabStreamReader({
+              genesis: f.anchor,
+              baseUrl: f.server.baseUrl,
+              ledger: () => Effect.sync(() => current),
+              maxBytes: framed[0]!.length + 1,
+            });
+            const page1 = yield* pagedReader.read({
+              credential: {
+                account: 'synthetic-owner',
+                device: machine.publicKey,
+                genesis: f.anchor,
+                token: 'tok',
+                issuedAt: 0,
+                expiresAt: 1000,
+              },
+              method: 'GET',
+              stream: 'control',
+              query: 'offset=-1',
+            });
+            expect(page1.status).toBe(200);
+            expect(page1.body.length).toBe(framed[0]!.length);
+            expect(page1.headers.find(([name]) => name === 'stream-up-to-date')?.[1]).toBe('false');
+            const nextTok = page1.headers.find(([name]) => name === 'stream-next-offset')?.[1];
+            expect(nextTok).toBe(String(framed[0]!.length).padStart(20, '0'));
+
+            const headReader = yield* makeLabStreamReader({
+              genesis: f.anchor,
+              baseUrl: f.server.baseUrl,
+              ledger: () => Effect.sync(() => current),
+              maxBytes: 1,
+            });
+            const headReply = yield* headReader.read({
+              credential: {
+                account: 'synthetic-owner',
+                device: machine.publicKey,
+                genesis: f.anchor,
+                token: 'tok',
+                issuedAt: 0,
+                expiresAt: 1000,
+              },
+              method: 'HEAD',
+              stream: 'control',
+              query: '',
+            });
+            expect(headReply.status).toBe(200);
+            expect(headReply.body.length).toBe(0);
+            expect(headReply.headers.find(([name]) => name === 'stream-next-offset')?.[1]).toBe(
+              String(cutoffBytes).padStart(20, '0')
+            );
+
+            const forgedBody = Buffer.concat([framed[0]!, framed[2]!]);
+            const forgedReader = yield* makeLabStreamReader({
+              genesis: f.anchor,
+              baseUrl: f.server.baseUrl,
+              ledger: () => Effect.sync(() => current),
+              maxBytes: 1024 * 1024,
+              fetch: async () =>
+                new Response(forgedBody, {
+                  status: 200,
+                  headers: {
+                    'content-type': 'application/octet-stream',
+                    'stream-next-offset': String(forgedBody.length).padStart(20, '0'),
+                    'stream-up-to-date': 'true',
+                  },
+                }),
+            });
+            const forgedOutcome = yield* Effect.result(
+              forgedReader.read({
+                credential: {
+                  account: 'synthetic-owner',
+                  device: machine.publicKey,
+                  genesis: f.anchor,
+                  token: 'tok',
+                  issuedAt: 0,
+                  expiresAt: 1000,
+                },
+                method: 'GET',
+                stream: 'control',
+                query: 'offset=-1',
+              })
+            );
+            expect(
+              Result.isFailure(forgedOutcome) &&
+                (forgedOutcome.failure as { status?: number }).status
+            ).toBe(502);
+
+            const entered = yield* Deferred.make<void>();
+            const gate = new Promise<void>((resolve) => {
+              release = resolve;
+            });
+            let viewNow = preRevokeView;
+            let fetchCalls = 0;
+            const lyingFetch: typeof fetch = async (input, init) => {
+              fetchCalls++;
+              const real = await fetch(input, init);
+              if (fetchCalls === 1) {
+                await Effect.runPromise(Deferred.succeed(entered, undefined));
+                await gate;
+                const body = new Uint8Array(await real.arrayBuffer());
+                const headers = new Headers(real.headers);
+                headers.set('stream-next-offset', '00000000000000000001');
+                return new Response(body, { status: 200, headers });
+              }
+              return real;
+            };
+            const lyingReader = yield* makeLabStreamReader({
+              genesis: f.anchor,
+              baseUrl: f.server.baseUrl,
+              ledger: () => Effect.sync(() => viewNow),
+              maxBytes: 1024 * 1024,
+              fetch: lyingFetch,
+            });
+            const fiber = yield* Effect.forkChild(
+              lyingReader.read({
+                credential: {
+                  account: 'synthetic-owner',
+                  device: machine.publicKey,
+                  genesis: f.anchor,
+                  token: 'tok',
+                  issuedAt: 0,
+                  expiresAt: 1000,
+                },
+                method: 'GET',
+                stream: 'control',
+                query: 'offset=-1',
+              })
+            );
+            yield* Deferred.await(entered);
+            viewNow = current;
+            release();
+            const reply = yield* Fiber.join(fiber);
+            expect(fetchCalls).toBe(1);
+            expect(reply.body.length).toBe(cutoffBytes);
+            expect(reply.headers.find(([name]) => name === 'stream-next-offset')?.[1]).toBe(
+              String(cutoffBytes).padStart(20, '0')
+            );
           })
         )
       );

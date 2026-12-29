@@ -253,3 +253,57 @@ it('falls back to the full list when the remote daemon predates host search', as
   expect(searchRemote).toBeUndefined();
   expect(container.textContent).toBe('ready:legacy.ts');
 });
+
+it('uses provider on-demand search and single-RPC checkPaths hydration without calling listFiles, retrying after transient checkPaths failure', async () => {
+  const listFiles = vi.fn(async () => {
+    throw new Error('listFiles must not be called when provider supports on-demand search');
+  });
+  const searchFiles = vi.fn(async (query: string) => [
+    { path: query ? `src/${query}.ts` : 'README.md', kind: 'text' as const },
+  ]);
+  let checkAttempts = 0;
+  const checkPaths = vi.fn(async (paths: readonly string[]) => {
+    checkAttempts += 1;
+    if (checkAttempts === 1) return null;
+    return {
+      existing: paths.filter((p) => p === 'src/existing.ts'),
+      directories: [],
+    };
+  });
+  const providerSource: MentionProjectSource = {
+    kind: 'provider',
+    provider: {
+      supportsOnDemandQueries: true,
+      listFiles,
+      searchFiles,
+      checkPaths,
+      openFile: vi.fn(),
+    } as never,
+  };
+
+  // First checkPaths times out (returns null); hydration latch must clear so the next update retries.
+  await act(async () =>
+    root.render(
+      <MentionFilesProbe
+        source={providerSource}
+        active
+        text="check @src/existing.ts and @src/missing.ts"
+      />
+    )
+  );
+  expect(container.textContent).toBe('ready:');
+
+  await act(async () =>
+    root.render(
+      <MentionFilesProbe
+        source={providerSource}
+        active
+        text="check @src/existing.ts and @src/missing.ts!"
+      />
+    )
+  );
+  expect(container.textContent).toBe('ready:src/existing.ts');
+
+  await act(async () => searchRemote?.('widget'));
+  expect(container.textContent).toBe('ready:src/existing.ts,src/widget.ts');
+});

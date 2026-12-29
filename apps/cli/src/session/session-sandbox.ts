@@ -78,6 +78,11 @@ export interface SessionSpawnOptions extends SpawnOptions {
    * handle. Set this for commands whose output is the result.
    */
   captureOutput?: boolean;
+  /**
+   * Terminate only the spawned root PID (never `taskkill /T` or a POSIX process
+   * group) and deliver stdin EOF before signalling.
+   */
+  singleProcessOnly?: boolean;
 }
 
 export interface SessionProcessHandle {
@@ -170,6 +175,7 @@ const defaultSandboxDeps = (): SessionSandboxDeps => ({
 
 const toNodeProcess = (deps: SessionSandboxDeps): NodeProcessApi => ({
   platform: deps.platform,
+  spawnIpcChild: nodeProcessLive.spawnIpcChild,
   spawn: deps.spawnProcess,
   spawnSync: nodeProcessLive.spawnSync,
   kill: (pid, signal) => deps.killPid(pid, signal),
@@ -348,7 +354,7 @@ class ContainerSessionSandbox implements SessionSandbox {
     args: string[],
     options: SessionSpawnOptions
   ): Promise<SessionProcessHandle> {
-    const { captureOutput, ...spawnOptions } = options;
+    const { captureOutput, singleProcessOnly, ...spawnOptions } = options;
     let events: ProcessEvents | undefined;
     const contained = await (async () => {
       try {
@@ -358,6 +364,7 @@ class ContainerSessionSandbox implements SessionSandbox {
             command,
             args,
             options: spawnOptions,
+            ...(singleProcessOnly ? { singleProcessOnly: true } : {}),
             onSpawned: (child) => {
               events = attachProcessEvents(child, { captureOutput, logger: this.logger });
             },

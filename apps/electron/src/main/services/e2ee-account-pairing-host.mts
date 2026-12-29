@@ -1,3 +1,5 @@
+import type { AccountIdentityPin, AccountReplacement, AccountApproval } from './e2ee-bootstrap.mjs'
+import type { PersonalPairingOffer } from './e2ee-personal-pairing.mjs'
 import type { DatabaseSync } from 'node:sqlite'
 import { Effect, Exit, Result } from 'effect'
 import type {
@@ -18,7 +20,14 @@ import {
   accountPairingMailboxPreview,
   type AccountPairingIdentityHost
 } from '@lody/e2ee-client/account-requester'
-import type { EpochStagingStore, KeyMailbox } from '@lody/e2ee-core/services'
+import type { LedgerJoin } from '@lody/e2ee-core'
+import type { Bytes } from '@lody/e2ee-core/protocol'
+import {
+  LedgerLogError,
+  type EpochStagingStore,
+  type KeyMailbox,
+  type LedgerJoinSource
+} from '@lody/e2ee-core/services'
 import { rememberDesktopE2eeFailure } from './e2ee-diagnostics.mjs'
 import {
   makeDesktopAccountPairing,
@@ -49,6 +58,11 @@ export interface AccountPairingCloud {
   appendRecordsBatch?(
     items: E2eeAppendRecordRequest[]
   ): Effect.Effect<E2eeWorkspaceBatchReply<E2eeAppendRecordReply>, unknown>
+  joinSource?(
+    workspaceId: string,
+    genesis: Bytes.GenesisHash,
+    access?: { readonly credential?: string; readonly cliToken?: string }
+  ): LedgerJoinSource['Service']
   /** Key-round services for one device, bound to the current signed-in client. */
   keyServices(access: E2eeDeviceAccess): Effect.Effect<KeyRoundServices, unknown>
   pairingSubmit(
@@ -75,13 +89,14 @@ export interface KeyRoundServices {
 export interface AccountPairingOwner {
   readonly accountId: string
   /** Window readers per workspace; an entry nobody reads is closed after use. */
-  readonly readers: ReadonlyMap<string, ReadonlyMap<number, number>>
+  readonly readers: Map<string, Map<number, number>>
   readonly host: {
     status(workspaceId: string): Effect.Effect<
       {
         genesisHash?: string | null
         deviceKind?: string | null
         signingPublicKey?: string | null
+        deviceId?: string | null
         position?: string | null
         length?: number
         headHash?: string
@@ -94,23 +109,33 @@ export interface AccountPairingOwner {
       recipient: string,
       mailbox: KeyRoundServices['mailbox']
     ): Effect.Effect<{ id: string; frameHex: string } | null, unknown>
+    /** The position-1 declaration or due checkpoint to append before a signed admission, or null. */
+    prepareWriterPrefix(workspaceId: string): Effect.Effect<E2eeAppendRecordRequest | null, unknown>
     signAccountAdmission(
       workspaceId: string,
-      row: {
-        signingPublicKey: Uint8Array
-        encryptionPublicKey: Uint8Array
-        possessionProof: Uint8Array
-      }
-    ): Effect.Effect<{ requestId: string; record: Uint8Array }, unknown>
-    accountInvitation(
-      workspaceId: string,
-      record: Uint8Array
-    ): Effect.Effect<Uint8Array | null, unknown>
+      row: { possessionEvidence: Uint8Array }
+    ): Effect.Effect<{ requestId: string; record: Uint8Array; evidence: Uint8Array }, unknown>
     ingestLedgerRecords(
       workspaceId: string,
       page: E2eeWorkspaceHistoryPage
     ): Effect.Effect<unknown, unknown>
     ledgerView(workspaceId: string): Effect.Effect<{ recordsHex: readonly string[] }, unknown>
+    /** The admission still in force for the row's device, delivered again instead of signed. */
+    accountAdmissionOriginal(
+      workspaceId: string,
+      row: { possessionEvidence: Uint8Array }
+    ): Effect.Effect<Uint8Array | null, unknown>
+    /** Whether a personal admission is on the verified chain and its device is still a
+     * current personal device of the signer's membership. */
+    accountAdmissionInstallable(
+      workspaceId: string,
+      record: Uint8Array
+    ): Effect.Effect<boolean, unknown>
+    installAccountReplacement(
+      offer: PersonalPairingOffer,
+      replacement: AccountReplacement,
+      proof: AccountApproval
+    ): Effect.Effect<unknown, unknown>
     open(workspaceId: string): Effect.Effect<unknown, unknown>
     beginCloseWorkspace?(workspaceId: string): Effect.Effect<Effect.Effect<void, unknown>, unknown>
     closeWorkspace(workspaceId: string): Effect.Effect<unknown, unknown>
@@ -123,17 +148,16 @@ export interface AccountPairingOwner {
     ): Effect.Effect<unknown, unknown>
   }
   readonly bootstrap: {
-    deviceCredential(workspaceId: string): Effect.Effect<string, unknown>
-    accountPairingIdentity(pin: {
-      genesisHash: string
-      genesisRecordHex: string
-      membershipId: string
-    }): Effect.Effect<
+    deviceCredential(
+      workspaceId: string,
+      genesisHash?: string,
+      purpose?: 'pairing'
+    ): Effect.Effect<string, unknown>
+    accountPairingIdentity(pin: AccountIdentityPin): Effect.Effect<
       {
-        signingPublicKey: Uint8Array
-        encryptionPublicKey: Uint8Array
-        possessionProof: Uint8Array
+        possessionEvidence: Uint8Array
         credentialHash: Uint8Array
+        replacement?: AccountReplacement
       },
       unknown
     >
@@ -146,10 +170,13 @@ export interface AccountPairingOwner {
       membershipId: string
       pairingSessionId: string
     }): Effect.Effect<unknown, unknown>
-    acceptPersonalJoin(workspaceId: string, invitationHex: string): Effect.Effect<unknown, unknown>
     acceptPersonalHistory(
       workspaceId: string,
       pages: readonly E2eeWorkspaceHistoryPage[]
+    ): Effect.Effect<unknown, unknown>
+    acceptPersonalCheckpoint(
+      workspaceId: string,
+      joined: LedgerJoin
     ): Effect.Effect<unknown, unknown>
     pendingPersonalJoin(
       workspaceId: string
@@ -161,6 +188,7 @@ export interface AccountPairingWorkspaceHint {
   workspaceId: string
   name: string
   genesisHash: string
+  membershipId?: string
 }
 
 /** Inputs of the desktop account-pairing host. */
@@ -180,6 +208,7 @@ export interface DesktopAccountPairingHostInput {
   /** Display and routing hints for the account's encrypted workspaces. Every
    * workspace's genesis is still verified against its own ledger or request tag. */
   workspaces: () => readonly AccountPairingWorkspaceHint[]
+  localWorkspaceIds?: () => readonly string[]
   /** Starts the main-owned member key delivery (distribute-only key round, per-device
    * mailbox evidence, retry and status) for one device the verified ledger admitted.
    * Must return at once. It may return a handle that settles when the first delivery
@@ -261,11 +290,24 @@ export function makeDesktopAccountPairingWorkspaces(
   function transient<A>(workspaceId: string, work: Effect.Effect<A, unknown>) {
     return Effect.ensuring(work, release(workspaceId))
   }
-  const statusOf = (workspaceId: string) =>
+  const rawStatusOf = (workspaceId: string) =>
     transient(
       workspaceId,
       owner(workspaceId, (current) => current.host.status(workspaceId))
-    ).pipe(Effect.orElseSucceed(() => null))
+    ).pipe(
+      Effect.catch((error) => {
+        const code =
+          error && typeof error === 'object' && 'code' in error
+            ? (error as { code: unknown }).code
+            : null
+        const isMissingBinding =
+          code === 'missing-binding' ||
+          (error instanceof Error && error.message === 'e2ee_missing-binding')
+        return isMissingBinding ? Effect.succeed(null) : Effect.fail(error)
+      })
+    )
+  const statusOf = (workspaceId: string) =>
+    rawStatusOf(workspaceId).pipe(Effect.orElseSucceed(() => null))
 
   /** Pulls the verified ledger forward after an append, outside any owner turn. */
   const refresh = Effect.fnUntraced(function* (workspaceId: string) {
@@ -287,8 +329,10 @@ export function makeDesktopAccountPairingWorkspaces(
     } while (cursor)
   })
 
-  /** Where an original stands in the verified ledger: in it, displaced by another
-   * record at the same position, or not yet decided. */
+  /** Where an original stands in the verified ledger: in it with its device still a current
+   * personal device of the signer's membership, displaced by another record at the same
+   * position or left behind by a later revocation, or not yet decided. An approval names
+   * only a `committed` record, so the new device can always install it. */
   const disposition = Effect.fnUntraced(function* (workspaceId: string, record: Uint8Array) {
     const ledger = yield* owner(workspaceId, (current) => current.host.ledgerView(workspaceId))
     const original = decodeRecord(record)
@@ -297,7 +341,12 @@ export function makeDesktopAccountPairingWorkspaces(
     const previous = hex(original.success.body.previousHash.toBytes())
     let displaced = false
     for (const recordHex of ledger.recordsHex) {
-      if (recordHex === hex(record)) return 'committed' as const
+      if (recordHex === hex(record))
+        return (yield* owner(workspaceId, (current) =>
+          current.host.accountAdmissionInstallable(workspaceId, record)
+        ))
+          ? ('committed' as const)
+          : ('lost' as const)
       const other = decodeRecord(raw(recordHex))
       if (
         Result.isSuccess(other) &&
@@ -374,10 +423,10 @@ export function makeDesktopAccountPairingWorkspaces(
   const approves = (hint: AccountPairingWorkspaceHint, status: Status | null) =>
     status?.deviceKind === 'personal' &&
     status.genesisHash === hint.genesisHash &&
-    !!status.signingPublicKey
+    !!status.signingPublicKey &&
+    !!status.deviceId
   const approverWorkspace = (
     hint: AccountPairingWorkspaceHint,
-    signingPublicKey: string,
     status: Status
   ): AccountPairingApproverWorkspace => {
     const workspaceId = hint.workspaceId
@@ -386,7 +435,7 @@ export function makeDesktopAccountPairingWorkspaces(
       workspaceId,
       name: hint.name,
       genesis: raw(hint.genesisHash),
-      signingPublicKey: raw(signingPublicKey),
+      deviceId: raw(status.deviceId!),
       ...(status.headHash && status.length !== undefined
         ? {
             checkpoint: {
@@ -428,14 +477,29 @@ export function makeDesktopAccountPairingWorkspaces(
       // the end of inspection or approval, avoiding repeated SQLite reopen churn.
       refresh: () => refresh(workspaceId),
       sign: (row) =>
-        owner(workspaceId, (current) => current.host.signAccountAdmission(workspaceId, row)),
-      append: (requestId, record, credentialHash) =>
+        Effect.gen(function* () {
+          for (let step = 0; step < 2; step++) {
+            const prefix = yield* owner(workspaceId, (current) =>
+              current.host.prepareWriterPrefix(workspaceId)
+            )
+            if (!prefix) break
+            yield* Effect.exit(cloud.appendRecord(prefix))
+            yield* refresh(workspaceId)
+          }
+          return yield* owner(workspaceId, (current) =>
+            current.host.signAccountAdmission(workspaceId, row)
+          )
+        }),
+      original: (row) =>
+        owner(workspaceId, (current) => current.host.accountAdmissionOriginal(workspaceId, row)),
+      append: (requestId, record, credentialHash, evidence) =>
         Effect.gen(function* () {
           const appended = yield* Effect.result(
             cloud.appendRecord({
               workspaceId,
               requestId,
               recordHex: hex(record),
+              evidenceHex: hex(evidence),
               credentialHash: hex(credentialHash)
             })
           )
@@ -451,8 +515,6 @@ export function makeDesktopAccountPairingWorkspaces(
           if (Result.isFailure(appended)) return yield* Effect.fail(appended.failure)
           return yield* Effect.fail(fail('append_unconfirmed'))
         }),
-      invitation: (record) =>
-        owner(workspaceId, (current) => current.host.accountInvitation(workspaceId, record)),
       access: () =>
         owner(workspaceId, (current) =>
           Effect.map(current.bootstrap.deviceCredential(workspaceId), (credential) => ({
@@ -502,9 +564,7 @@ export function makeDesktopAccountPairingWorkspaces(
       Effect.map((statuses) =>
         listed.flatMap((hint, index) => {
           const status = statuses[index] ?? null
-          return approves(hint, status)
-            ? [approverWorkspace(hint, status!.signingPublicKey!, status!)]
-            : []
+          return approves(hint, status) ? [approverWorkspace(hint, status!)] : []
         })
       ),
       Effect.onError(() =>
@@ -518,51 +578,67 @@ export function makeDesktopAccountPairingWorkspaces(
    * this listing's identity step proved possession for. */
   const identityHost = (hint: AccountPairingWorkspaceHint): AccountPairingIdentityHost => {
     const workspaceId = hint.workspaceId
-    let proven: { membershipId: string; genesisRecordHex: string } | undefined
+    let replacement: AccountReplacement | undefined
     const install = (
       pin: {
-        endorser: string
+        endorser?: string
         membershipId: string
         genesisRecordHex: string
         pairingSessionId: string
       },
-      accept: (current: AccountPairingOwner) => Effect.Effect<unknown, unknown>
+      proof: AccountApproval
     ) =>
       Effect.gen(function* () {
-        yield* owner(
+        if (!pin.endorser) return yield* Effect.fail(fail('invalid-ledger'))
+        const offer: PersonalPairingOffer = {
+          version: 1,
           workspaceId,
-          (current) =>
-            current.bootstrap.preparePersonalJoin({
-              version: 1,
-              workspaceId,
-              genesisHash: hint.genesisHash,
-              genesisRecordHex: proven?.genesisRecordHex ?? pin.genesisRecordHex,
-              // The signer of the tag-authenticated admission record in the verified ledger.
-              endorser: pin.endorser,
-              membershipId: proven?.membershipId ?? pin.membershipId,
-              // A stable, request-independent session for the existing join journal.
-              pairingSessionId: pin.pairingSessionId
-            }),
-          true
+          genesisHash: hint.genesisHash,
+          genesisRecordHex: pin.genesisRecordHex,
+          endorser: pin.endorser,
+          membershipId: pin.membershipId,
+          pairingSessionId: pin.pairingSessionId
+        }
+        const candidate = replacement
+        if (candidate) {
+          const drain = yield* owner(workspaceId, (current) =>
+            current.host.beginCloseWorkspace
+              ? current.host.beginCloseWorkspace(workspaceId)
+              : Effect.succeed(current.host.closeWorkspace(workspaceId))
+          )
+          yield* promise(() => input.run(drain))
+          yield* owner(workspaceId, (current) =>
+            current.host
+              .installAccountReplacement(offer, candidate, proof)
+              .pipe(Effect.tap(() => Effect.sync(() => current.readers.delete(workspaceId))))
+          )
+          return
+        }
+        yield* owner(workspaceId, (current) => current.bootstrap.preparePersonalJoin(offer), true)
+        yield* owner(workspaceId, (current) =>
+          'pages' in proof
+            ? current.bootstrap.acceptPersonalHistory(workspaceId, proof.pages)
+            : current.bootstrap.acceptPersonalCheckpoint(workspaceId, proof.joined)
         )
-        yield* owner(workspaceId, accept)
       })
     return {
       workspaceId,
       genesisHash: hint.genesisHash,
-      prepareAccountIdentity: (pin) => {
-        proven = { membershipId: pin.membershipId, genesisRecordHex: pin.genesisRecordHex }
-        return owner(
-          workspaceId,
-          (current) =>
-            current.bootstrap.accountPairingIdentity({
-              genesisHash: hint.genesisHash,
-              genesisRecordHex: pin.genesisRecordHex,
-              membershipId: pin.membershipId
-            }),
-          true
-        )
-      },
+      prepareAccountIdentity: (pin) =>
+        Effect.gen(function* () {
+          const identity = yield* owner(
+            workspaceId,
+            (current) =>
+              current.bootstrap.accountPairingIdentity({
+                ...pin,
+                workspaceId,
+                genesisHash: hint.genesisHash
+              }),
+            true
+          )
+          replacement = identity.replacement
+          return identity
+        }),
       // An unrelated unfinished per-workspace exchange keeps its own journal row: the
       // shared requester reports this workspace as blocked instead of overwriting it.
       pendingPersonalJoin: () =>
@@ -570,44 +646,105 @@ export function makeDesktopAccountPairingWorkspaces(
           owner(workspaceId, (current) => current.bootstrap.pendingPersonalJoin(workspaceId)),
           (pending) => (pending ? { pairingSessionId: pending.offer.pairingSessionId } : null)
         ),
-      acceptAccountInvitation: (accepted) =>
-        Effect.asVoid(
-          install(accepted, (current) =>
-            current.bootstrap.acceptPersonalJoin(workspaceId, accepted.invitationHex)
-          )
-        ),
-      // A Member approver sends no invitation: install from the verified full history.
-      acceptAccountHistory: (accepted) =>
-        accepted.endorser
-          ? Effect.asVoid(
-              install({ ...accepted, endorser: accepted.endorser }, (current) =>
-                current.bootstrap.acceptPersonalHistory(workspaceId, accepted.pages)
-              )
-            )
-          : Effect.fail(fail('invalid-ledger')),
+      // Every v2 approval installs from verified history (formats-v1 §17.2).
+      acceptAccountHistory: (accepted) => install(accepted, { pages: accepted.pages }),
+      acceptAccountCheckpoint: (accepted) => install(accepted, { joined: accepted.joined }),
       // Like the per-workspace claim: open, refresh and install current keys now. Best
       // effort: the shared requester only records a failure, and opening repeats this.
-      activate: (preview) => Effect.asVoid(activate(workspaceId, preview))
+      activate: (preview) => Effect.asVoid(activate(workspaceId, preview)),
+      deviceCredential: () =>
+        Effect.map(
+          localCredential(workspaceId, hint.genesisHash).pipe(
+            Effect.catch(() => Effect.succeed(undefined))
+          ),
+          (cred) => cred ?? null
+        )
     }
   }
+
+  const localCredential = (workspaceId: string, genesisHash?: string) =>
+    transient(
+      workspaceId,
+      owner(workspaceId, (current) =>
+        current.bootstrap.deviceCredential(workspaceId, genesisHash, 'pairing')
+      )
+    ).pipe(
+      Effect.catch((error) => {
+        const code =
+          error && typeof error === 'object' && 'code' in error
+            ? (error as { code: unknown }).code
+            : null
+        const isMissingBinding =
+          code === 'missing-binding' ||
+          (error instanceof Error && error.message === 'e2ee_missing-binding')
+        return isMissingBinding ? Effect.succeed(undefined) : Effect.fail(error)
+      })
+    )
 
   const portableRequester = makePortableAccountPairingRequester({
     accountId: input.accountId,
     workspaces: input.workspaces,
-    history: (request) => cloud.history(request),
+    history: (request, opts) =>
+      Effect.flatMap(
+        request.credential
+          ? Effect.succeed(request.credential)
+          : opts?.useDeviceCredential === false
+            ? Effect.succeed(undefined)
+            : localCredential(
+                request.workspaceId,
+                input.workspaces().find((w) => w.workspaceId === request.workspaceId)?.genesisHash
+              ),
+        (credential) => cloud.history(credential ? { ...request, credential } : request)
+      ),
     ...(cloud.historyBatch ? { historyBatch: cloud.historyBatch } : {}),
+    ...(cloud.joinSource
+      ? {
+          joinSource: (workspaceId, genesis, opts) => {
+            if (opts?.useDeviceCredential === false) return cloud.joinSource!(workspaceId, genesis)
+            const genesisHex = hex(genesis.toBytes())
+            const resolveCredential = () =>
+              localCredential(workspaceId, genesisHex).pipe(
+                Effect.mapError((cause) =>
+                  cause instanceof LedgerLogError ? cause : new LedgerLogError({ cause })
+                )
+              )
+            return {
+              readRecords: (fromIndex, limit) =>
+                Effect.flatMap(resolveCredential(), (credential) =>
+                  cloud.joinSource!(
+                    workspaceId,
+                    genesis,
+                    credential ? { credential } : undefined
+                  ).readRecords(fromIndex, limit)
+                ),
+              readSnapshot: (stateDigest, budget) =>
+                Effect.flatMap(resolveCredential(), (credential) =>
+                  cloud.joinSource!(
+                    workspaceId,
+                    genesis,
+                    credential ? { credential } : undefined
+                  ).readSnapshot(stateDigest, budget)
+                )
+            } satisfies LedgerJoinSource['Service']
+          }
+        }
+      : {}),
     verifyHistory: verifyMemberHistory,
     diagnostics: rememberDesktopE2eeFailure,
     // Workspaces where this device already holds an active personal identity need no
     // pairing. Each status read opens its store, so it is released right after.
-    host: (workspaceId, hint) =>
+    host: (workspaceId, hint, filter) =>
       Effect.map(statusOf(workspaceId), (status) =>
-        status?.deviceKind === 'personal' ? null : identityHost(hint)
+        !filter?.geneses && status?.deviceKind === 'personal' && status.hasCurrentKey
+          ? null
+          : identityHost(hint)
       )
   })
   /** Routing hints come only from this account's workspace list, never from the caller. */
-  const requesterWorkspaces = (_hints?: unknown, filter?: AccountPairingRequesterFilter) =>
-    portableRequester(undefined, filter)
+  const requesterWorkspaces = (
+    _hints?: readonly { workspaceId: string; name: string; genesisHash: string }[],
+    filter?: AccountPairingRequesterFilter
+  ) => portableRequester(undefined, filter)
 
   return { approverWorkspaces, requesterWorkspaces }
 }

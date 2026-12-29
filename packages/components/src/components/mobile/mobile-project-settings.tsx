@@ -22,6 +22,7 @@ import {
   themeSpace,
 } from '../../style/theme-scale.stylex';
 import {
+  CloudMachineSharedBadge,
   getHistoryProviderLabel,
   ProjectHistoryImportPanel,
   type MultiRepoProjectRow,
@@ -31,6 +32,7 @@ import {
   WorktreeSetupEditor,
 } from '@/components/settings/project-settings';
 import { mobileSurface } from './surface';
+import { SettingsSubpageRow, useAvailableSettingsSubpages } from '../settings/settings-subpage-row';
 
 /** Tailwind's `transition-colors`: colour properties only, 150ms, standard ease. */
 const TRANSITION_COLORS = {
@@ -66,7 +68,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '0.95rem',
     fontWeight: 'var(--font-weight-medium)',
-    lineHeight: 'var(--leading-tight)',
+    lineHeight: 'var(--leading-snug)',
     color: 'hsl(var(--foreground) / 1)',
   },
   multiRepoLabelBlock: { display: 'block' },
@@ -77,7 +79,8 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: '0.78rem',
-    lineHeight: 'var(--leading-tight)',
+    lineHeight: 'var(--leading-snug)',
+    fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--muted-foreground) / 1)',
   },
   multiRepoChevron: {
@@ -175,7 +178,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontFamily: 'var(--font-mono, ui-monospace, monospace)',
     fontSize: '0.72rem',
-    lineHeight: 1.25,
+    lineHeight: 1.375,
     color: themeColors.mutedForeground,
   },
   /** The share control beside a row. */
@@ -189,11 +192,9 @@ const styles = stylex.create({
     width: themeSpace[4],
     height: themeSpace[4],
   },
-  /** The rule between two rows of a card. */
+  /** Retained slot for peer rows; vertical padding separates rows without 1px borders. */
   rowDivider: {
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: themeColors.border,
+    minWidth: 0,
   },
   /** The editors under a project row. */
   rowEditors: {
@@ -353,6 +354,7 @@ export function MobileProjectSettings({
       }))
     : visibleSections;
   const visibleGithubSections = initialMachineId ? [] : githubSections;
+  const githubSubpage = useAvailableSettingsSubpages(['github']);
   const totalProjects = orderedSections.reduce((sum, section) => sum + section.rows.length, 0);
   const totalGithubProjects = visibleGithubSections.reduce(
     (sum, section) => sum + section.rows.length,
@@ -435,18 +437,28 @@ export function MobileProjectSettings({
     );
   }
 
+  const githubConnection =
+    githubSubpage.length > 0 ? (
+      <MobileSettingsSection title={t('settings.subpages.gitIntegrations', 'Git integrations')}>
+        <SettingsSubpageRow tabId="github" />
+      </MobileSettingsSection>
+    ) : null;
+
   if (totalProjects + totalGithubProjects === 0 && machineGroups.length === 0) {
     return (
-      <MobileSettingsSection title={fallbackTitle}>
-        <div {...stylex.props(styles.empty)}>
-          <div {...stylex.props(styles.emptyGlyph)}>
-            <FolderOpen {...stylex.props(styles.emptyIcon)} />
+      <>
+        <MobileSettingsSection title={fallbackTitle}>
+          <div {...stylex.props(styles.empty)}>
+            <div {...stylex.props(styles.emptyGlyph)}>
+              <FolderOpen {...stylex.props(styles.emptyIcon)} />
+            </div>
+            <p {...stylex.props(styles.emptyText)}>
+              {t('workspace.projects.empty', 'No projects yet')}
+            </p>
           </div>
-          <p {...stylex.props(styles.emptyText)}>
-            {t('workspace.projects.empty', 'No projects yet')}
-          </p>
-        </div>
-      </MobileSettingsSection>
+        </MobileSettingsSection>
+        {githubConnection}
+      </>
     );
   }
 
@@ -574,6 +586,7 @@ export function MobileProjectSettings({
           ))}
         </MobileSettingsSection>
       ))}
+      {githubConnection}
     </Tooltip.Provider>
   );
 }
@@ -631,16 +644,21 @@ function MobileProjectRow({
 
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
-  const shareControl = legacyQueriesEnabled ? (
+  const { sharing } = row;
+  const shareControl = !legacyQueriesEnabled ? null : sharing.kind === 'workspace_cloud_shared' ? (
     <div {...stylex.props(styles.shareControl)}>
-      {row.isUpdating ? (
+      <CloudMachineSharedBadge />
+    </div>
+  ) : (
+    <div {...stylex.props(styles.shareControl)}>
+      {sharing.kind === 'toggleable' && sharing.isUpdating ? (
         <Spinner diameter="calc(var(--spacing) * 3.5)" {...stylex.props(styles.spinnerMuted)} />
       ) : null}
       <Switch
-        checked={row.sharedWithTeam}
-        disabled={row.isUpdating || !row.canUpdateSharing || !onSharedWithTeamChange}
+        checked={sharing.sharedWithTeam}
+        disabled={sharing.kind !== 'toggleable' || sharing.isUpdating || !onSharedWithTeamChange}
         title={
-          row.canUpdateSharing
+          sharing.kind === 'toggleable'
             ? undefined
             : t(
                 'workspace.projects.sharePreparing',
@@ -655,7 +673,7 @@ function MobileProjectRow({
         }}
       />
     </div>
-  ) : null;
+  );
 
   return (
     <div {...stylex.props(hasDivider && styles.rowDivider)}>

@@ -35,7 +35,7 @@ the reasoning behind those rules.
   work) and a hover preview; `conversation-outline-arrival-intent.ts` decides when
   a pointer heading for a tick counts as arrival.
 - `markdown-renderer.tsx` renders finished text with react-markdown and a
-  streaming turn with `@lobehub/streamdown`. Finished static text uses
+  streaming turn with `@lobehub/streamdown`. Finished assistant text uses
   `lib/markdown-parse-cache.ts` to reuse only the raw syntax tree across remounts.
   Each parser configuration retains at most 64 entries, 1,048,576 source characters
   and 8,192 AST nodes; an input above 131,072 characters is not retained. Each
@@ -49,19 +49,33 @@ the reasoning behind those rules.
   `lib/session-chat-search.ts`'s CommonMark/GFM text extraction, preserving literal
   punctuation in prose and code while removing parsed formatting delimiters.
   [Decision and synthetic acceptance evidence](../../../../../.agents/notes/implemented/bug-fix/2026-10-07-session-search-literal-punctuation.md).
+  User bubbles use `user-message-markdown.tsx` to protect send-time spans during
+  parsing and restore interactive chips with their attachment and quote targets.
+  Matched user messages show the original text so search offsets stay valid.
   Conversation paragraphs use start alignment during and after streaming; see
-  [conversation Markdown alignment](../../../../../specs/conversation-markdown-alignment.md).
+  [conversation Markdown alignment](../../../../../.agents/notes/implemented/simplification/2026-09-29-remove-cjk-markdown-justification.md).
   Rendering and search extraction share CJK-friendly emphasis parsing, so bold
   sentences ending in punctuation can touch subsequent prose without exposing
   their markers; see [CJK emphasis](../../../../../specs/markdown-cjk-emphasis.md).
-  After mounting in the browser, the renderer loads KaTeX's bundled Copy-tex
-  extension through `markdown-math-copy.ts`, keeping Node imports free of DOM
-  access. The extension converts selected rendered formulas to LaTeX
-  in the clipboard's plain text (`$...$` inline, `$$...$$` display), including
-  selections mixed with prose; the selected HTML is preserved. Partial formula
-  selections expand to the complete formula. The native selection guard stops
-  incomplete copy events before the extension can write clipboard data; see the
-  [integration note](../../../../../.agents/notes/implemented/feature/2026-10-16-math-selection-copy.md).
+  After mounting in the browser, the renderer acquires the ref-counted document
+  copy listener from `markdown-selection-copy.ts` on its `ownerDocument` (bubble
+  phase, strictly after `useConversationTextSelection`'s capture guard, with
+  `@lody/ui/dom-realm` guards for detached popup windows and zero module-level
+  DOM access). Native selection copies normalize GitHub/resource/file chips
+  (stripping flex wrappers and decorative icons to clean inline `owner/repo#123`
+  links or labels), emit `font-weight: 700` on copied `h1`–`h6` elements so
+  editors without native heading blocks such as Slack retain bold without
+  injecting `<strong>`, strip embedded code-block/table/mermaid chrome, preserve
+  code and diff line breaks, and convert selected KaTeX formulas to LaTeX in
+  `text/plain` (`$...$` inline, `$$...$$` display, expanding partial selections)
+  while preserving `.katex` HTML. Message and code-block copy buttons stay raw
+  source text, and ordinary prose keeps browser default copying. `markdown-selection-copy.ts`
+  also owns the shared `MARKDOWN_DOM` markers and range/DOM helpers reused by
+  `message-quote-markdown.ts`, `message-quote-navigation.ts`, and `markdown-table.tsx`.
+  GitHub reference chips pair their body and localized `aria-label` structurally
+  through `useGitHubReferenceChip` rather than emitting an inline visually-hidden
+  text node. See the
+  [selection copy decision](../../../../../.agents/notes/implemented/feature/2026-12-22-markdown-selection-copy.md).
   `markdown-code-block.tsx` owns fenced
   blocks, wrap, and Markdown-fence preview (`markdown-code-highlight.ts` the Highlights
   tokens). Unsupported optional languages use an isolated Shiki fallback;
@@ -106,18 +120,36 @@ the reasoning behind those rules.
   Ended, Duration, and Last update for a running turn) and the live status
   line's "no output for N m" suffix. Durations reuse the "Worked for" resolvers.
   "Running" means presence reports the session active (`liveTurnActivity`),
-  never an unfinished history entry. The age reads `ConversationView.lastUpdateAt`,
-  an in-memory stamp of backend history notifications. It counts only inside the
-  live window from `hooks/use-history-live-window.ts`, which the session page
-  opens each time room sync becomes live. Otherwise the row states a reason:
+  never an unfinished history entry. The age combines `ConversationView.lastUpdateAt`
+  (in-memory stamp of backend history notifications, counting inside the live
+  window from `hooks/use-history-live-window.ts`, which preserves `since` across
+  remounts while sync stays live) with `LodySessionPresenceState.o`
+  (whole seconds since the daemon's last visible output, relative to `updatedAt`,
+  recorded in memory and piggybacked on existing presence heartbeats/transitions
+  so switching windows, reconnecting, or opening cold still shows the real
+  last-update time). Otherwise the row states a reason:
   syncing, disconnected, or waiting on the user. `view.tsx` passes all of this
   through `LiveTurnContext`. Thresholds are constants in the module.
   [Decision](../../../../../.agents/notes/implemented/feature/2026-10-15-turn-timing-liveness.md).
+- Output speed estimates output and reasoning tokens per second for the open
+  turn popover. It merges completed and failed tool intervals and explicit retry
+  waits within the turn. Thinking and compaction stay in the denominator.
+  An approval can overlap a running tool, and history stores only the total
+  approval time. Deduct the larger of that total and the merged intervals once.
+  Separate waits can therefore leave the estimate low. Duration stays unchanged.
+  [DSH](https://cdn.jsdelivr.net/npm/@deepseek-ai/dsh-experimental-client-ui-stats@0.3.0-rc.4/src/client/stats-fold.ts)
+  times each step from its first token. Lody lacks those timestamps, so its
+  estimate includes first-token latency. Samples under one second after
+  deductions, live turns and turns with no output omit the rate.
 - The stream and `SessionChatInterface` derive the last completed assistant id
   directly from the same `resolveLastAssistantTurnIds` index query. The parent
   uses its existing conversation-version subscription; the stream does not copy
   this derived value into parent state through an effect. The query retains the
-  empty-entry and duplicate-id rules and does not hydrate message bodies.
+  empty-entry and duplicate-id rules and does not hydrate message bodies. Post-switch
+  fork blocking (`lastAgentSwitchedTurnIndex`) inspects both hydrated `message`
+  rows and unhydrated `placeholder` rows using `@lody/shared`'s `isAgentSwitchedEntry`,
+  and `InlineNoticeDividerRow` renders both `agent_switched` and
+  `resume_from_external_chat_history` inline dividers.
   [Decision](../../../../../.agents/notes/implemented/simplification/2026-10-13-completed-assistant-derived-state.md).
 - The scroll engine also bounds synchronous unsettled commits across transaction
   restarts. Budget exhaustion records `update-loop`, then reaches the existing
@@ -132,8 +164,7 @@ the reasoning behind those rules.
 - `chat-failed-error-report.ts` owns raw error extraction; `view.tsx`'s
   `AgentNoticeBanner` renders warnings and failures, and
   `build-chat-stream-items.ts` folds them onto the emitting turn. Invariants live
-  in [agent-notices.md](agent-notices.md). `chat-failed-detail-dialog.tsx` is the
-  retired modal, no longer reached from the conversation.
+  in [agent-notices.md](agent-notices.md).
   `terminal-component.tsx` / `terminal-preview.ts` own terminal output;
   `tool-call-detail.tsx` is an expanded tool step's sheet.
   `tool-call-command.ts` formats its command and suppresses text echoes whose
@@ -218,7 +249,7 @@ is streaming or waiting for permission. `AssistantTurnAlignment.stories.tsx`
 provides the same two states as Storybook interaction stories; its play function
 uses a synthetic upward wheel because a real scrollbar gesture is not reliable in
 the Storybook canvas.
-The [compact duration Spec](../../../../../specs/compact-duration-spacing.md)
+The [compact duration note](../../../../../.agents/notes/implemented/bug-fix/2026-09-26-compact-duration-spacing.md)
 defines locale-specific spacing for these labels.
 Turn timing is covered by `tests/assistant-turn-timing.test.ts` (rows, liveness
 states, thresholds, local-time formatting) and by `tests/agent-activity-row.test.tsx`
@@ -244,7 +275,7 @@ states, and the "no output" status).
   A directory placeholder keeps the local body until formal history is hydrated;
   the formal row then wins once under the same key. These rows stay outside
   authoritative history and outline/export facts. Sending feedback does not imply
-  owner delivery or execution. [Decision](../../../../../.agents/notes/proposed/architecture/2026-10-13-backend-independent-send-acceptance.md#local-row-anchoring-and-hydrated-handoff).
+  owner delivery or execution. [Decision](../../../../../.agents/notes/implemented/architecture/2026-10-13-backend-independent-send-acceptance.md#local-row-anchoring-and-hydrated-handoff).
 - **Touch input before scroll delivery.** The adapter releases following on a single
   upward conversation pan, including its final touch position when no move was
   delivered. The controller adopts post-touch momentum as reader movement even if
@@ -266,7 +297,7 @@ states, and the "no output" status).
   follow at the exact edge; near-edge recovery needs that native signal.
   [Decision and verification](../../../../../.agents/notes/implemented/bug-fix/2026-10-11-mobile-conversation-bottom-ownership.md).
 - **`buildChatStreamItems()` filtering.** An empty assistant entry renders `null`,
-  which Virtua cannot measure, and a duplicate history id produces a duplicate key
+  which the scroll engine cannot measure, and a duplicate history id produces a duplicate key
   that desyncs the list.
 - **`message.finished`.** It is also set during teardown, so it cannot prove that a
   turn completed.
@@ -285,7 +316,7 @@ states, and the "no output" status).
 - **No replay on a live row remount.** A session switch or virtualized row
   remount can mount a stream with existing text. The patched engine seeds that
   text as revealed and continues to animate later additions.
-- **The gutter rule.** Virtua rows are absolutely positioned and ignore scroller
+- **The gutter rule.** Conversation rows are absolutely positioned and ignore scroller
   padding, so the rail has to come from `ConversationColumn`.
 - **The Mermaid viewer replacement, and click-to-activate in a message.**
   The earlier bundled overlay could not be left on touch, and the pan/zoom canvas
@@ -295,6 +326,14 @@ states, and the "no output" status).
   [mermaid-diagram-rendering.md](mermaid-diagram-rendering.md).
 
 ## Manual disclosures
+
+Compute the visible answer boundary once per finished segment. The local Loro
+reader projects headers for long assistant replies, including streaming ones.
+Mounted rows read nested content by container id. The reader retains the last
+128 fields. Use lengths and block metadata for summaries so building virtual
+rows does not read every body. Search and copy explicitly traverse folded
+prose in display order for copy and source order for search. Plugin block ids
+count all preceding fences in source order, including unsupported languages.
 
 Opening or closing a work group, tool group, command detail or terminal detail
 switches the conversation to reading mode and holds the clicked header at its
@@ -424,10 +463,16 @@ initial `created` status as “Sent”. The header reports the total and expands
 lists longer than five rows; the default viewport holds five compact rows with internal
 scrolling. Expanded lists retain the Subagent Task panel’s 22rem height cap and internal
 scrollbar. Controls use `@lody/ui`.
-`buildChatVirtualRows` combines consecutive pure progress records of the same kind
-(`create` vs `chat`, including separate MCP calls) under the first record's key without
-ever merging create and chat rows together; a different message or an unhydrated turn
-ends the group. The row retains its final turn index so visible
+`buildChatVirtualRows` combines consecutive pure session-activity records (create and
+chat progress, including separate MCP calls, and parent-side `session_settled` notices)
+under the first record's key; a different message or an unhydrated turn ends the group.
+`session-activity-panel.tsx` keeps a single-kind group in its standalone panel. A group
+mixing kinds (e.g. send then settle) renders as one card with one row per target
+Session in first-appearance order, so the same Session is never listed twice: the
+header joins the per-kind counts; a settled Session's mark is the green settled check,
+otherwise the mark shows its latest create/chat status, and a deferred settle shows its
+label after the title. The trailing slot holds only the agent, so every column lines up
+across rows. Past five rows the list scrolls inside the card. The row retains its final turn index so visible
 range reporting keeps every grouped turn hydrated. Failure summaries
 remain outside the bounded card list, and card navigation/title/status remain live.
 Message-selection mode keeps original rows so each selected id matches one record.
@@ -442,6 +487,16 @@ and CLI `tests/operation-progress-history.test.ts`. The latter uses real Loro Mi
 validation and snapshot reloads, because schema-free document fakes cannot detect
 a missing persisted-history message variant.
 
+`settled-session-list.tsx` renders `system_notice` (`name: "session_settled"`) records
+written by MCP `lody_session_manage(action="settle")`. In the calling conversation,
+settled child targets render in a Subagent Task-style panel with a green `CheckCircle2`
+header, clean title + agent/role rows (no per-row checkmarks, but an empty mark column
+so titles share the rail of the header text and of sent/created rows; optional deferred
+label), and a centered bottom "Show more" / "Show less" disclosure row when more than
+five targets are present.
+In a settled child conversation (`sourceSession` present) or self-settle, it renders an
+inline dashed divider notice with clickable parent navigation and ellipsis truncation.
+
 ## Native text selection
 
 [`use-conversation-text-selection.ts`](../../hooks/use-conversation-text-selection.ts)
@@ -451,10 +506,14 @@ follow suppression; `markdown-renderer.tsx` holds selected prose presentation.
 Session data and action controls continue updating. This is independent of
 `message-selection.tsx`, which selects messages for image sharing.
 
-The chat quote action floats above the first visible selected line, centered on
-that line, and stays beneath modal backdrops and panels. It measures its rendered
-size, flips below the selection when there is
-no room above, and stays inside the conversation and safe viewport bounds. A
+The chat quote action floats above the first visible selected line on desktop,
+centered on that line, and stays beneath modal backdrops and panels. It measures
+its rendered size, flips below the selection when there is no room above, and
+stays inside the conversation and safe viewport bounds. On touch browsers it
+docks at the bottom edge of the message area to stay clear of the OS selection
+callout; in Capacitor native shells (`lodySelectionMenu` on iOS,
+`LodySelectionMenu` on Android) it injects Quote directly into the OS selection
+menu and hides the web floating button. A
 continuous selection may span text rows of the same turn when every intervening
 row is mounted and contains quoteable text. Other cross-region selections request
 separate quotes rather than capturing an incomplete or unrelated interval. The
@@ -466,7 +525,25 @@ Markdown from rendered content; it does not promise byte-identical source syntax
 Clicking Quote inserts directly at the composer's last used caret and returns focus
 there. Questions are typed in the main composer. Its height follows the committed
 editor layout; after reaching the row limit, internal scrolling keeps the caret
-visible. `Chat/MessageQuotes` includes caret/growth and scrollable-draft stories.
+visible. Clicking a sent quote chip reverse-matches earlier turns via
+`message-quote-navigation.ts`, expands folded work or collapsed user text when
+needed, scrolls to the original passage and highlights it transiently (via CSS
+Custom Highlight API with a block-level fallback), opening a read-only Markdown
+snapshot dialog/drawer only when the origin is absent. `Chat/MessageQuotes`
+includes caret/growth and scrollable-draft stories.
+
+While a quote is in the composer draft, `quote-draft-highlight.ts` paints its source
+passage through the CSS Custom Highlight API, leaving message DOM, selection and copy
+untouched; a quoted formula is painted as one box through a data attribute. The draft is
+the only state: each quote atom carries the message, text items and character positions it
+was selected at (`lib/quote-source.ts`), so removing, undoing, sending or restoring the
+draft updates the highlight with it. The source is stored with the local draft and never
+sent. Text that no longer matches its position is highlighted only when it occurs once in
+that item; browsers without the API, and quotes restored from a sent or queued message,
+show no highlight. Clicking a draft quote uses the same navigator: `resolveQuoteSource`
+goes to the recorded position, loading that turn if needed, and searches for the text only
+when there is no position or its message is gone. Keep the two lookups separate: positions
+count rendered characters exactly, while the text search matches Markdown loosely.
 
 The [decision note](../../../../../.agents/notes/implemented/bug-fix/2026-09-20-conversation-text-selection.md)
 records lifecycle, alternatives, and platform verification limits.
@@ -491,3 +568,11 @@ already represented by progress. Hide their entire batch row when every member i
 present and hidden. Preserve concrete session cards, failure/cancellation details,
 unknown delivery and headers for omitted preview members. This is presentation-only;
 history and model delivery retain the original results.
+
+## Connector setup cards
+
+The CLI persists the preset GenUI template and connection context. Each client
+resolves `lody.connectorCopy` lazily from [its label map](./genui/connector-card-copy.ts)
+in the current language. Only strings enter the evaluation scope. Language changes
+refresh derived labels without replacing form state. Editable defaults use a null
+state until the first edit so user input survives language changes.

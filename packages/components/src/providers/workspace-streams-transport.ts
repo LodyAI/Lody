@@ -1,3 +1,5 @@
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
+import { rendererStreamsHost } from '@/lib/streams-host';
 import { createWorkspaceStreamsTransportAdapter } from '@lody/shared/workspace-streams-persistence';
 import { recordStreamsHttpFallback } from '@lody/shared/streams-transport-diagnostics';
 import { streamsSnapshotCodec } from '@lody/shared/streams-snapshot-codec';
@@ -107,6 +109,11 @@ export const createWorkspaceStreamsTransport = (
     recordStreamsHttpFallback('no-ws');
   }
 
+  const shardUrls = getLoroStreamsShardUrls(options.streamsBaseUrl, options.shardHostSuffix);
+  const attribution = createStreamsAttribution(rendererStreamsHost(), {
+    target: options.streamsBaseUrl,
+    shardUrls,
+  });
   return createWorkspaceStreamsTransportAdapter(
     (persistence) =>
       new StreamsTransportAdapter({
@@ -137,7 +144,8 @@ export const createWorkspaceStreamsTransport = (
           options.webSocketAuth
         ),
         baseUrl: options.streamsBaseUrl,
-        shardUrls: getLoroStreamsShardUrls(options.streamsBaseUrl, options.shardHostSuffix),
+        shardUrls,
+        fetch: attribution.fetch,
         snapshotUpload:
           content?.mode === 'protected' ? content.snapshotUpload : { canUpload: async () => true },
         ...(content?.mode === 'protected'
@@ -158,6 +166,7 @@ export const createWorkspaceStreamsTransport = (
       }),
     {
       auth: options.auth,
+      attribution,
       owner: options.incompleteRecoveryScope ?? options.repo,
       persistence: createRepoStreamsPersistence(options.repo, {
         documentRemoteCursorStore: options.documentRemoteCursorStore,

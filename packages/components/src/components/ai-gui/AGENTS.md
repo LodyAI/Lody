@@ -19,6 +19,9 @@ Ownership: [README.md](README.md).
   Manual disclosure scrolling follows [the header-position contract](README.md#manual-disclosures).
 - Native selection retains its row corridor and history leases: hold prose/folding,
   keep actions live, release on clear. [Contract](README.md#native-text-selection).
+- Quote positions: capture and locate share `contentTextNodes`; changing what it skips or
+  counts breaks saved drafts. The draft alone decides highlights; sources are never sent,
+  and ambiguous text stays unpainted.
 - `buildChatStreamItems()` must drop empty assistant entries and de-duplicate
   history ids.
 - `leadingContent` is a real first row: include it in sticky counts and scroll
@@ -27,10 +30,13 @@ Ownership: [README.md](README.md).
   caches can hide the first user row. Keep activity labels/tones and one header inset.
 - Progress cards: [contract](README.md#creation-progress). Bind status to the
   target Turn and subscribe only to its title; `progressMessageId` deduplicates
-  creates only. Group same-kind cards (create or chat) in a five-card scroller;
+  creates only. Adjacent create/chat/settle records share one card listing each
+  Session once;
   retain hydration. Keep concrete cards; hide contentless successes and empty batches.
-- The scroll-to-latest control reveals its arrow during live work on hover or keyboard
-  focus through StyleX ancestor selectors; never add presence state for that swap.
+- The scroll-to-latest control (`shared/scroll-to-latest-button.tsx`, shared with Bot IM)
+  keeps the down arrow permanently visible and shows live work via a GPU-composited
+  outer arc on an HTML wrapper (never an animated SVG element), omitting the arc
+  during permission waits, idle states, and exit transitions.
 
 ## Turn Folding And Layout
 
@@ -70,10 +76,11 @@ Ownership: [README.md](README.md).
   has no footer.
 - Streaming replies use a direct Copy action and turn-config info (set at open);
   Fork controls and loading need a finished turn.
+- Post-switch fork blocking (`lastAgentSwitchedTurnIndex`) reverse-scans hydrated `message` and unhydrated `placeholder` rows using `@lody/shared`'s `isAgentSwitchedEntry`, rendering `AgentSwitchedMeta` notices.
 - `ConversationColumn` owns the gutter; row shells add no horizontal pad. EVERY
   row shares one rail: prose, process labels/steps, live status and the mobile
   footer sit at `conversation.railInset`; thought prose aligns with its label.
-  Footer bleed is trailing-only (`-mr-[7px]`). See `AssistantTurnAlignment.stories`.
+  Footer bleed is trailing-only (`marginRight: '-7px'`). See `AssistantTurnAlignment.stories`.
 - The trailing row (`trailingContent`: pending sends, continuation notes) is
   full-bleed like the scroller, so each item mounts its own `ConversationColumn`.
   Stream rows never rely on the row shell for width or gutter.
@@ -112,13 +119,12 @@ Ownership: [README.md](README.md).
   `mermaid-diagram-viewer.tsx` stays the only full-screen surface, reached from
   the block's action bar. Invariants:
   [mermaid-diagram-rendering.md](mermaid-diagram-rendering.md).
-- `chat_failed` and `agent_warning` share ONE always-open `AgentNoticeBanner`,
-  never a modal, and fold onto the emitting assistant row at RENDER time only —
+- `chat_failed` and `agent_warning` share ONE always-open `AgentNoticeBanner`
+  (`machineCondition`: one closed line), never a modal, and fold onto the emitting assistant row at RENDER time only —
   never into the `ConversationView` that copy/share/replay read. Extraction
   stays in `chat-failed-error-report.ts`. Invariants, tones, and capacity-retry
   consent: [agent-notices.md](agent-notices.md).
-- Terminal persistence and legacy preview bounds live in
-  `context/terminal-output-lifecycle.md`. Never send full legacy output through
+- Legacy terminal preview bounds live in `terminal-preview.ts`. Never send full legacy output through
   ANSI parsing, search, or React rendering.
 - `assistant-edited-files.tsx` shows four paths before expanding, no per-file
   pills, list on `--background`.
@@ -129,7 +135,7 @@ Ownership: [README.md](README.md).
   dialog resends the same content as a new ordinary message, then marks the old
   entry `canceled` while retaining the marker as a tombstone. Never automatically
   dispatch or revive the old turn.
-- Frozen Agent/Role names/icons never use human profiles or live catalogs. Human names
+- Frozen Agent/Role and external authors never use human profiles or live catalogs. Human names
   sit right of time; only desktop avatars open accessible name/email cards.
 - Attachment layout, preview continuity, and mobile previews follow
   [session-files-rendering.md](session-files-rendering.md).
@@ -138,3 +144,5 @@ Ownership: [README.md](README.md).
 - Live file Markdown images and plain-text image links use the owning file provider:
   same-machine reads are automatic; remote ones need a per-image click. Anonymous
   shares never get this resolver. Release own Blob URLs; drop late reads.
+- Allowlist `lody://today/...` via `parseTodayLink` in `markdownUrlTransform`, rendering clickable chips only when `useTodayLinkNavigator()` is live and `!readonly` (inert `<span>` in read-only shares).
+- Native Markdown selection copy (`markdown-selection-copy.ts`) stays DOM-free on import, installs ref-counted per `ownerDocument` with `@lody/ui/dom-realm` guards after `useConversationTextSelection`'s capture guard, emits `style="font-weight: 700"` on copied headings without `<strong>`, keeps message/code copy buttons raw text, and keeps GitHub chip kinds in `aria-label` via `useGitHubReferenceChip` rather than hidden text nodes.

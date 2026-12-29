@@ -188,7 +188,7 @@ try {
       );
       await page.waitForFunction(() => window.posthog.__loaded);
       await page.evaluate(() => {
-        window.posthog.register({ legacy: 'SYNTHETIC_PRIVATE_LEGACY' });
+        window.posthog.register({ path: 'SYNTHETIC_PRIVATE_LEGACY' });
         window.installWorkspaceTelemetryScope(() => 'ordinary');
         window.setTelemetryRouteTarget('workspace', true);
       });
@@ -213,7 +213,7 @@ try {
             );
             window.posthog.capture(
               'session/message_submit_requested',
-              { title: document.title, cli_type: 'builtin', agent_type: 'claude' },
+              { name: document.title, cli_type: 'builtin', agent_type: 'claude', route: 'queue' },
               { send_instantly: true }
             );
           }),
@@ -224,6 +224,7 @@ try {
         assert.equal(event.properties.platform, 'electron');
         assert.equal(event.properties.cli_type, 'builtin');
         assert.equal(event.properties.agent_type, 'claude');
+        assert.equal(event.properties.route, 'queue');
       }
       const err = await observe(
         page,
@@ -272,7 +273,7 @@ try {
               window.writeDeviceUsageSharing(true);
               window.posthog.capture(
                 'session/chat',
-                { cli_type: 'custom', agent_type: 'SYNTHETIC_PRIVATE_AGENT' },
+                { cli_type: 'custom', agent_type: 'synthetic-custom-agent' },
                 { send_instantly: true }
               );
             }),

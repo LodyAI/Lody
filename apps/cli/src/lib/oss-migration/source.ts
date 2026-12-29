@@ -16,6 +16,7 @@ import {
   parseTodayDocId,
 } from '@lody/shared';
 import { validateHistoricalAttachments } from './attachments';
+import { mergeNativeSourceIntoLegacyRepo } from '../loro/native-workspace-meta';
 import {
   catalogSchema,
   documentSchema,
@@ -30,6 +31,7 @@ import {
 } from './model';
 
 import { atomicJson } from '../fs-atomic';
+import { isAgentRow, readSourceAgentRows } from './agents';
 export { atomicJson };
 export async function readJson(file: string): Promise<unknown> {
   return JSON.parse(await fs.readFile(file, 'utf8'));
@@ -64,23 +66,29 @@ export async function freezeSource(
   directory: string
 ): Promise<Manifest> {
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-  const sourceDb = path.join(
+  const ownAgentRows = readSourceAgentRows(input);
+  const safeWorkspaceId = safeId.parse(input.sourceWorkspaceId);
+  const sourceDb = path.join(input.sourcePath, 'loro-repo', safeWorkspaceId, 'repo.sqlite3');
+  const nativeMarker = path.join(
     input.sourcePath,
     'loro-repo',
-    safeId.parse(input.sourceWorkspaceId),
-    'repo.sqlite3'
+    safeWorkspaceId,
+    'native-meta-published'
   );
   const backup = path.join(directory, `source-${randomUUID()}.sqlite3`);
-  const source = new Database(sourceDb, { readonly: true, fileMustExist: true });
-  try {
-    await source.backup(backup);
-    await fs.chmod(backup, 0o600);
-  } finally {
-    source.close();
+  if ((await exists(sourceDb)) || !(await exists(nativeMarker))) {
+    const source = new Database(sourceDb, { readonly: true, fileMustExist: true });
+    try {
+      await source.backup(backup);
+      await fs.chmod(backup, 0o600);
+    } finally {
+      source.close();
+    }
   }
   const store = new SqliteRepoStore({ path: backup });
   const repo = await LoroRepo.create({ storageAdapter: store.storage, metaDebounceCommitMs: 0 });
   try {
+    await mergeNativeSourceIntoLegacyRepo(input.sourcePath, safeWorkspaceId, repo, store.storage);
     const scheduleRows = new Map<string, ReturnType<typeof buildScheduleRegistryRow>>();
     const manifest: Manifest = {
       ...input,
@@ -184,6 +192,7 @@ export async function freezeSource(
         if (row.value === undefined) continue;
         const parsed = rowSchema.parse(row);
         const family = parsed.key[0];
+        if (ownAgentRows && isAgentRow(parsed)) continue; // Only a displayed copy.
         if (
           suffix.startsWith('mf:') &&
           !['localProject', 'agentConfig', 'agentConfigIndex', 'sessionLaunchConfig'].includes(
@@ -210,6 +219,11 @@ export async function freezeSource(
       if (rows.length)
         manifest.flocks.push({ id: `${input.targetWorkspaceId}:${targetSuffix}`, rows });
     }
+    if (ownAgentRows?.length)
+      manifest.flocks.push({
+        id: `${input.targetWorkspaceId}:mf:${input.targetMachineId}`,
+        rows: ownAgentRows,
+      });
     const result = manifestSchema.parse(manifest);
     await atomicJson(path.join(directory, 'manifest.json'), result);
     return result;

@@ -1,5 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
-import { conversation } from './conversation.tokens.stylex';
+import { conversation } from '@lody/views/conversation/tokens.stylex';
 
 export const styles = stylex.create({
   list: { display: 'flex', flexDirection: 'column', minWidth: 0 },

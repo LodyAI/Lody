@@ -5,6 +5,8 @@ Translation: current
 
 [English](2026-11-05-code-collab-file-index-budget.md)
 
+2026-12-18 更新：两个 daemon 均已[停写索引房间](../architecture/2026-10-31-remote-diff-transport.zh.md)。下文的发布流程只描述旧版本。内存快照继续遵守原有容量限制。
+
 ## 摘要
 
 Nightly CLI 主线程持续约 100% CPU，本地 Supervisor 反复进入 reconnecting。原因是 Code Collab 文件索引重写发出了数千次单独的 Flock 提交，而 `@loro-dev/streams-crdt` 为每次提交都排队一次完整的 Wasm `exportJson`；即使第一次导出已经覆盖全部写入，后面的导出也照样执行。索引本身膨胀到一份 5.3 MB 的未压缩更新，原因有三：项目内的 `.pnpm-store` 没有被 gitignore；All Changes 没有预算；被扫描预算截断的路径被当作 `deleted` 发布。修复方案：按订阅合并本地导出，过滤包管理器缓存，并把完整的已发布索引限制在 1,000 行、估算 Flock JSON 100 KiB 以内。被截断的路径现在表示“未加载”，不再是“已删除”。代价是共享文件树变浅：超出预算的行通过 lazy 父目录按需加载。
@@ -60,6 +62,6 @@ Nightly CLI 主线程持续约 100% CPU，本地 Supervisor 反复进入 reconne
 - `apps/cli/tests/streams-crdt-flock-local-export.test.ts` 用真实 Flock 测试合并导出、定时器公平性、待导出期间的写入、失败重试和退订。测试针对正式版适配器运行；在不带原补丁的 streams-crdt 0.19.2 上会失败。
 - `apps/cli/src/lib/code-collab/file-index-scan-worker.test.ts` 测试缓存过滤与已跟踪文件、1,500 个未跟踪文件涌入时仍在预算内且不伪造删除，以及有界的行数读取。
 - `file-index-scan-worker.test.ts` 还测试：非递归扫描对 `.gitignore` 的处理，包括被强制添加的已跟踪文件；嵌套规则、`!` 反选、`info/exclude`、只匹配目录的规则和从子目录开始的扫描；以及非 Git 递归扫描中被忽略目录的剪枝。`code-collab-v2-service.test.ts` 测试只涉及被忽略路径的 watcher 批次不触发重新扫描；`workspace-watch-coordinator.test.ts` 测试事件路径相对于根目录。
-- `apps/cli/src/lib/code-collab/code-collab-flock-publish.test.ts` 在真实 Flock 中替换一份 4,000 行、包含长路径、多字节字符和需转义字符的旧索引：每次导出的提交都不超过 102,400 字节，结果等于有界状态。
+- 已随发布器移除的历史测试用真实 Flock 替换了 4,000 行旧索引，每次导出均不超过 102,400 字节。当前 `apps/cli/tests/message-handler-file-preview.test.ts` 验证保存和统计不打开 FI/FIS。
 - `packages/shared/tests/code-collab.test.ts` 测试删除语义、优先顺序和字节预算。
 - 未验证：原机器上打包版 Electron 的行为，以及经由真实 Streams 服务器的远端收敛。

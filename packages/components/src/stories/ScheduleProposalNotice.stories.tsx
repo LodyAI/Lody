@@ -60,13 +60,23 @@ const conversation = {
   userId: 'owner',
   project: { kind: 'github', repoFullName: 'loro-dev/lody', branch: 'main' },
 } as SessionMeta;
+const otherConversation = {
+  id: 'session-2',
+  title: 'Release coordination',
+  agentConfigId: 'a1',
+  machineId: 'macbook',
+  userId: 'owner',
+} as SessionMeta;
 
 function StoryShell({ children }: { children: React.ReactNode }) {
   const store = useMemo(() => {
     const s = createStore();
     s.set(agentConfigMetaCacheAtom, { [getAgentConfigRoomId(agent.id)]: agent });
     s.set(machineMetaCacheAtom, { [getMachineRoomId(machine.id)]: machine });
-    s.set(sessionMetaCacheAtom, { [getSessionRoomId(conversation.id)]: conversation });
+    s.set(sessionMetaCacheAtom, {
+      [getSessionRoomId(conversation.id)]: conversation,
+      [getSessionRoomId(otherConversation.id)]: otherConversation,
+    });
     return s;
   }, []);
   return (
@@ -129,6 +139,35 @@ export const IntoOneChat: Story = {
       prompt: 'Ask me how the day went and write the answer down.',
       rule: { kind: 'daily', hour: 22, minute: 0 },
       destination: { kind: 'own_session' },
+      proposedBy: { kind: 'agent', name: 'Writer' },
+    },
+  },
+};
+
+export const IntoCurrentChat: Story = {
+  args: {
+    ...base,
+    meta: {
+      proposalId: 'p2a',
+      title: 'Daily standup reminder',
+      prompt: 'Summarise what changed in this conversation since yesterday.',
+      rule: { kind: 'weekdays', hour: 9, minute: 30 },
+      destination: { kind: 'existing_session', sessionId: 'session-1' },
+      proposedBy: { kind: 'agent', name: 'Writer' },
+    },
+  },
+};
+
+export const IntoAnotherChat: Story = {
+  args: {
+    ...base,
+    onNavigateSession: () => {},
+    meta: {
+      proposalId: 'p2b',
+      title: 'Weekly release digest',
+      prompt: 'Post a concise summary of open blockers to the release chat.',
+      rule: { kind: 'weekly', weekdays: [5], hour: 17, minute: 0 },
+      destination: { kind: 'existing_session', sessionId: 'session-2' },
       proposedBy: { kind: 'agent', name: 'Writer' },
     },
   },

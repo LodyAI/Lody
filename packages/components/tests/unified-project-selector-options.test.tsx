@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from 'react';
+import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LocalProjectId, MachineId } from '@lody/shared';
@@ -7,7 +7,9 @@ import type { LocalProjectId, MachineId } from '@lody/shared';
 import {
   UnifiedProjectSelectorView,
   type UnifiedLocalProjectOption,
+  type UnifiedProjectSelection,
 } from '../src/components/chat/unified-project-selector';
+import { AcpSessionSelect } from '../src/components/shared/acp-session-select';
 import { Tooltip } from '@lody/ui/tooltip';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
@@ -171,6 +173,59 @@ describe('UnifiedProjectSelectorView options', () => {
     expect(projectItems.some((item) => item.textContent?.startsWith('Project 20'))).toBe(false);
   });
 
+  it('selects an enabled GitLab project with its machine, subgroup and branch in the bounded picker', async () => {
+    const remoteRepo = {
+      provider: 'gitlab' as const,
+      baseUrl: 'https://git.example/team',
+      repoPath: 'org/web/api',
+    };
+    function Picker() {
+      const [value, setValue] = useState<UnifiedProjectSelection>({ kind: 'none' });
+      return (
+        <>
+          <UnifiedProjectSelectorView
+            value={value}
+            onChange={setValue}
+            localProjects={localProjects}
+            renderLimit={20}
+            gitlabMachineId={machineId}
+            gitlabRepositories={[
+              { instanceId: 'example-team', remoteRepo, name: 'api', defaultBranch: 'trunk' },
+            ]}
+            onAddLocalProject={vi.fn()}
+            onConnectGitRepo={vi.fn()}
+            onAddGitLabProject={vi.fn()}
+          />
+          <output>{JSON.stringify(value)}</output>
+        </>
+      );
+    }
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <Tooltip.Provider>
+            <Picker />
+          </Tooltip.Provider>,
+          testI18n
+        )
+      )
+    );
+    const trigger = container.querySelector('button')!;
+    await act(async () => {
+      trigger.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'ArrowDown' }));
+    });
+    const items = Array.from(document.querySelectorAll<HTMLElement>('[role^="menuitem"]'));
+    expect(items.some((item) => item.textContent === 'Add a GitLab project')).toBe(true);
+    await act(async () => items.find((item) => item.textContent?.includes('org/web/api'))!.click());
+    expect(JSON.parse(container.querySelector('output')!.textContent!)).toEqual({
+      kind: 'gitlab',
+      machineId,
+      remoteRepo,
+      defaultBranch: 'trunk',
+    });
+    expect(trigger.textContent).toContain('org/web/api');
+  });
+
   it('offers project groups, selects one, and keeps a group it cannot run disabled', async () => {
     const onChange = vi.fn();
     await act(async () => {
@@ -273,5 +328,67 @@ describe('UnifiedProjectSelectorView options', () => {
 
     expect(onEditProjectGroup).toHaveBeenCalledWith('shop');
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('renders a single non-nested button trigger in chip and property-row variants', async () => {
+    for (const triggerVariant of ['chip', 'property-row'] as const) {
+      await act(async () => {
+        root.render(
+          withTestI18n(
+            <Tooltip.Provider>
+              <UnifiedProjectSelectorView
+                value={{ kind: 'none' }}
+                onChange={vi.fn()}
+                localProjects={localProjects.slice(0, 2)}
+                onAddLocalProject={vi.fn()}
+                onConnectGitRepo={vi.fn()}
+                triggerVariant={triggerVariant}
+              />
+            </Tooltip.Provider>,
+            testI18n
+          )
+        );
+      });
+
+      const buttons = container.querySelectorAll('button');
+      expect(buttons).toHaveLength(1);
+      expect(container.querySelector('button button')).toBeNull();
+    }
+  });
+
+  it('renders a single non-nested button trigger for AcpSessionSelect', async () => {
+    const onChange = vi.fn();
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <AcpSessionSelect
+            value="plan"
+            onChange={onChange}
+            options={[
+              { value: 'plan', label: 'Plan' },
+              { value: 'agent', label: 'Agent' },
+            ]}
+            ariaLabel="Mode"
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    expect(container.querySelectorAll('button')).toHaveLength(1);
+    expect(container.querySelector('button button')).toBeNull();
+
+    const trigger = container.querySelector<HTMLButtonElement>('button')!;
+    await act(async () => {
+      trigger.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'ArrowDown' }));
+    });
+    const agentItem = Array.from(
+      document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')
+    ).find((item) => item.textContent === 'Agent');
+    expect(agentItem).toBeDefined();
+    await act(async () => {
+      agentItem!.click();
+    });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange.mock.calls[0]?.[0]).toBe('agent');
   });
 });

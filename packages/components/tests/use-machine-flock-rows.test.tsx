@@ -228,6 +228,28 @@ describe('useMachineFlockRows', () => {
     ).rejects.toThrow(`Failed to sync Machine Flock rows for ${machineId}`);
   });
 
+  it('confirms an engine-owned Machine Flock once the write reaches the native engine', async () => {
+    const machineId = 'machine-flock-engine-owned-test' as MachineId;
+    const runtimeFor = (engineOwnsMachineFlocks: boolean) =>
+      ({
+        workspaceId: `workspace-flock-engine-owned-${engineOwnsMachineFlocks}` as WorkspaceId,
+        engineOwnsMachineFlocks,
+        repo: {
+          openFlockDoc: vi.fn(async () => ({
+            flock: { scan: vi.fn(() => []) },
+            syncOnce: vi.fn(async () => ({ ok: true, outcome: 'no-route', transports: [] })),
+          })),
+        },
+      }) as unknown as WorkspaceRuntime;
+
+    await expect(
+      resyncMachineFlockRows(runtimeFor(true), machineId, { requireRemoteSync: true })
+    ).resolves.toBeUndefined();
+    await expect(
+      resyncMachineFlockRows(runtimeFor(false), machineId, { requireRemoteSync: true })
+    ).rejects.toThrow(`Failed to sync Machine Flock rows for ${machineId}`);
+  });
+
   it('keeps a freshly returned ACP capability when remote resync reads the previous snapshot', async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -311,6 +333,81 @@ describe('useMachineFlockRows', () => {
 
     const capabilityRowId = serializeMachineFlockKey(machineFlockKeys.acpCapability(configId));
     expect(updates.at(-1)?.[capabilityRowId]?.value).toEqual(capability);
+  });
+
+  it('surfaces refreshedCapability immediately before a slow remote syncOnce settles', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+    const store = createStore();
+    const workspaceId = 'workspace-flock-immediate-overlay-test' as WorkspaceId;
+    const workspaceSlug = 'workspace-flock-immediate-overlay-test';
+    const machineId = 'machine-flock-immediate-overlay-test' as MachineId;
+    const configId = 'config-flock-immediate-overlay-test' as AgentConfigId;
+    const capability = {
+      cliType: 'builtin' as const,
+      agentType: 'sorbet',
+      cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+      provenance: 'runtime' as const,
+      sourceVersion: 'builtin-sorbet:test',
+      modes: [],
+      models: [{ modelId: 'deepseek/deepseek-chat', name: 'DeepSeek Chat' }],
+      sessionFork: false,
+      fetchedAt: 10,
+    };
+    const syncGate = deferred();
+    const handle = {
+      flock: {
+        scan: vi.fn(() => []),
+        subscribe: vi.fn(() => vi.fn()),
+      },
+      syncOnce: vi.fn(async () => {
+        await syncGate.promise;
+        return {
+          ok: true,
+          transports: [{ transportId: 'cloud', ok: true, failures: [] }],
+        };
+      }),
+      joinRoom: vi.fn(),
+    };
+    const runtime = {
+      workspaceId,
+      workspaceSlug,
+      repo: { openFlockDoc: vi.fn(async () => handle) },
+    } as unknown as WorkspaceRuntime;
+    store.set(runtimeAtom, runtime);
+    store.set(currentWorkspaceIdAtom, workspaceId);
+    store.set(currentWorkspaceSlugAtom, workspaceSlug);
+
+    const updates: MachineFlockRowMap[] = [];
+    render(
+      createElement(
+        Provider,
+        { store },
+        createElement(RowsProbe, {
+          machineId,
+          remoteMachineIds: [],
+          families: ['acpCapability'],
+          onRows: (rows) => updates.push(rows),
+        })
+      )
+    );
+    await flushMicrotasks();
+
+    let resyncPromise!: Promise<void>;
+    await act(async () => {
+      resyncPromise = resyncMachineFlockRows(runtime, machineId, {
+        refreshedCapability: { configId, value: capability },
+      });
+      await Promise.resolve();
+    });
+
+    const capabilityRowId = serializeMachineFlockKey(machineFlockKeys.acpCapability(configId));
+    expect(updates.at(-1)?.[capabilityRowId]?.value).toEqual(capability);
+
+    await act(async () => {
+      syncGate.resolve();
+      await resyncPromise;
+    });
   });
 
   it('resolves ACP capabilities from Machine Flock over legacy machine meta', async () => {
@@ -1026,7 +1123,7 @@ describe('session ACP catalogs from Machine Flock', () => {
           { key: machineFlockKeys.acpCapability(configId), value: capability },
         ].map((row) => [serializeMachineFlockKey(row.key), row])
       );
-    store.set(runtimeAtom, {
+    const runtime = {
       workspaceId,
       workspaceSlug: workspaceId,
       repo: {
@@ -1041,7 +1138,8 @@ describe('session ACP catalogs from Machine Flock', () => {
           joinRoom: liveRoom().joinRoom,
         }),
       },
-    } as unknown as WorkspaceRuntime);
+    } as unknown as WorkspaceRuntime;
+    store.set(runtimeAtom, runtime);
     store.set(currentWorkspaceIdAtom, workspaceId);
     store.set(currentWorkspaceSlugAtom, workspaceId);
     store.set(machineMetaCacheAtom, {
@@ -1051,6 +1149,7 @@ describe('session ACP catalogs from Machine Flock', () => {
         cliVersion: '',
         os: '',
         sessions: [],
+        protocolCapabilities: { sessionForkNewSession: 1 },
       },
     } as unknown as Record<string, MachineMeta>);
     function Composer() {
@@ -1060,10 +1159,8 @@ describe('session ACP catalogs from Machine Flock', () => {
         cliType: 'builtin',
         agentType: 'pi',
       });
-      const { canForkSession, canForkSessionToWorktree } = useSessionForkCapabilities(
-        machineId,
-        sessionMachine?.acpCapabilities
-      );
+      const { canForkSession, canForkSessionToWorktree, canForkSessionToNewSession } =
+        useSessionForkCapabilities(machineId, sessionMachine?.acpCapabilities, sessionMachine);
       const target = {
         machineId,
         agentConfigId: configId,
@@ -1071,6 +1168,35 @@ describe('session ACP catalogs from Machine Flock', () => {
         agentType: 'pi',
         acpSessionId: '/fixture/session.jsonl',
         project: { kind: 'github' },
+      } as SessionMeta;
+      const chatTarget = {
+        machineId,
+        agentConfigId: configId,
+        cliType: 'builtin',
+        agentType: 'pi',
+        acpSessionId: '/fixture/session.jsonl',
+      } as SessionMeta;
+      const localNonWorktreeTarget = {
+        machineId,
+        agentConfigId: configId,
+        cliType: 'builtin',
+        agentType: 'pi',
+        acpSessionId: '/fixture/session.jsonl',
+        isWorktree: false,
+        project: { kind: 'local', localProjectId: 'proj-1', name: 'Demo', useWorktree: false },
+      } as SessionMeta;
+      const localWorktreeRoot = {
+        machineId,
+        agentConfigId: configId,
+        cliType: 'builtin',
+        agentType: 'pi',
+        acpSessionId: '/fixture/session.jsonl',
+        isWorktree: true,
+        project: { kind: 'local', localProjectId: 'proj-1', name: 'Demo', useWorktree: true },
+      } as SessionMeta;
+      const childOfWorktree = {
+        ...localNonWorktreeTarget,
+        parentSessionId: 'root-wt',
       } as SessionMeta;
       return createElement(
         'output',
@@ -1080,17 +1206,34 @@ describe('session ACP catalogs from Machine Flock', () => {
           commands: availableCommands.map((command) => command.name),
           fork: canForkSession(target),
           worktreeFork: canForkSessionToWorktree(target),
+          newSessionForkGitHub: canForkSessionToNewSession(target),
+          newSessionForkChat: canForkSessionToNewSession(chatTarget),
+          newSessionForkLocalDir: canForkSessionToNewSession(localNonWorktreeTarget),
+          worktreeForkLocalDir: canForkSessionToWorktree(localNonWorktreeTarget),
+          newSessionForkLocalWorktree: canForkSessionToNewSession(localWorktreeRoot),
+          newSessionForkChildOfWorktree: canForkSessionToNewSession(
+            childOfWorktree,
+            localWorktreeRoot
+          ),
+          newSessionForkChildWithoutRoot: canForkSessionToNewSession(childOfWorktree, null),
         })
       );
     }
     render(createElement(Provider, { store }, createElement(Composer)));
     await flushMicrotasks();
-    const expectCatalog = (visible: boolean) =>
+    const expectCatalog = (visible: boolean, legacyDaemon = false) =>
       expect(JSON.parse(container?.textContent ?? '{}')).toEqual({
         models: visible ? ['fixture/model'] : [],
         commands: visible ? ['fixture'] : [],
         fork: visible,
         worktreeFork: visible,
+        newSessionForkGitHub: false,
+        newSessionForkChat: visible && !legacyDaemon,
+        newSessionForkLocalDir: visible && !legacyDaemon,
+        worktreeForkLocalDir: visible,
+        newSessionForkLocalWorktree: false,
+        newSessionForkChildOfWorktree: false,
+        newSessionForkChildWithoutRoot: false,
       });
     const publish = async () => {
       await act(async () => {
@@ -1112,7 +1255,41 @@ describe('session ACP catalogs from Machine Flock', () => {
     await publish();
     expectCatalog(false);
     capability = { ...capability, sourceVersion: 'builtin-pi:test' };
+    act(() => {
+      applyRefreshedCapability(runtime, machineId, {
+        configId,
+        value: capability,
+      });
+    });
+    await flushMicrotasks();
+    expectCatalog(true);
     await publish();
+    expectCatalog(true);
+    // Legacy daemons without `sessionForkNewSession` hide standalone new-session forks.
+    await act(async () => {
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(machineId)]: {
+          id: machineId,
+          name: 'Pi machine',
+          cliVersion: '',
+          os: '',
+          sessions: [],
+        },
+      } as unknown as Record<string, MachineMeta>);
+    });
+    expectCatalog(true, true);
+    await act(async () => {
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(machineId)]: {
+          id: machineId,
+          name: 'Pi machine',
+          cliVersion: '',
+          os: '',
+          sessions: [],
+          protocolCapabilities: { sessionForkNewSession: 1 },
+        },
+      } as unknown as Record<string, MachineMeta>);
+    });
     expectCatalog(true);
     for (const mismatch of [
       { machineId: 'another-machine' as MachineId },

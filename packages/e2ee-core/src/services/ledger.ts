@@ -1,6 +1,6 @@
 import { Context, type Effect } from 'effect';
-import type { GenesisHash } from '../internal/foundation/bytes';
-import type { LedgerCheckpoint, LedgerView } from '../internal/ledger';
+import type { GenesisHash, RecordHash, StateDigest } from '../internal/foundation/bytes';
+import type { LedgerTip, LedgerView } from '../internal/ledger';
 import type {
   LedgerFeedError,
   LedgerFeedState,
@@ -44,7 +44,7 @@ export class LedgerLog extends Context.Service<
     read(anchor: GenesisHash): Effect.Effect<
       {
         readonly records: readonly Uint8Array[];
-        readonly checkpoint: LedgerCheckpoint;
+        readonly checkpoint: LedgerTip;
       },
       LedgerLogError
     >;
@@ -53,17 +53,57 @@ export class LedgerLog extends Context.Service<
       anchor: GenesisHash,
       base: LedgerView
     ): Effect.Effect<
-      { readonly records: readonly Uint8Array[]; readonly checkpoint: LedgerCheckpoint },
+      { readonly records: readonly Uint8Array[]; readonly checkpoint: LedgerTip },
       LedgerLogError
     >;
-    /** Atomically append at `expected`; only an explicitly typed pre-CAS quota refusal establishes non-dispatch for this attempt. */
+    /**
+     * Atomically append at `expected`; only an explicitly typed pre-CAS quota refusal
+     * establishes non-dispatch for this attempt. `evidence` is the exact off-ledger
+     * possession evidence of an admission (tag 1/4) and null for every other record;
+     * the writer verifies and retains it before the CAS and never appends it to the log.
+     */
     appendCas(
       anchor: GenesisHash,
-      expected: LedgerCheckpoint,
-      record: Uint8Array
+      expected: LedgerTip,
+      record: Uint8Array,
+      evidence: Uint8Array | null
     ): Effect.Effect<void, LedgerLogError>;
   }
 >()('@lody/e2ee-core/LedgerLog') {}
+
+/**
+ * Position-addressed reads for checkpoint joins and catch-up (specs/e2ee/snapshot-join.md).
+ * Everything returned is untrusted: the join workflow authenticates records against the entry
+ * path's anchor and snapshots against the checkpoint's `stateDigest`.
+ *
+ * @category Backend ports
+ */
+export class LedgerJoinSource extends Context.Service<
+  LedgerJoinSource,
+  {
+    /**
+     * Up to `limit` (1..129) contiguous original records starting at `fromIndex` (fewer at the
+     * tip), the server's advertised tip, and the {@link LedgerFeedSource} offset right after the
+     * last returned record.
+     */
+    readRecords(
+      fromIndex: number,
+      limit: number
+    ): Effect.Effect<
+      {
+        readonly records: readonly Uint8Array[];
+        readonly tip: LedgerTip;
+        readonly nextOffset: string;
+      },
+      LedgerLogError
+    >;
+    /** `SnapshotV7` bytes for `stateDigest`, received under `budget` bytes (formats-v1 §7.2). */
+    readSnapshot(
+      stateDigest: StateDigest,
+      budget: number
+    ): Effect.Effect<Uint8Array, LedgerLogError>;
+  }
+>()('@lody/e2ee-core/LedgerJoinSource') {}
 
 /**
  * Paged, offset-addressed reads of the same ledger log, used to keep a local
@@ -79,7 +119,10 @@ export class LedgerFeedSource extends Context.Service<
   LedgerFeedSource,
   {
     /** Read after the opaque offset (`'-1'` starts at genesis); return an untrusted page or LedgerFeedError. */
-    readAfter(offset: string): Effect.Effect<LedgerReadPage, LedgerFeedError>;
+    readAfter(
+      offset: string,
+      options?: { readonly maxRecords?: number }
+    ): Effect.Effect<LedgerReadPage, LedgerFeedError>;
   }
 >()('@lody/e2ee-core/LedgerFeedSource') {}
 
@@ -118,6 +161,16 @@ export class LedgerViewSource extends Context.Service<
 >()('@lody/e2ee-core/LedgerViewSource') {}
 
 /**
+ * A durable `upgrade-required` authorization halt (formats-v1 §4.5): the position and
+ * hash of the record (or snapshot head) a genuine verification stopped at. Only a view
+ * that verified exactly that record at that position lifts it.
+ */
+export interface UpgradeHalt {
+  readonly position: number;
+  readonly head: RecordHash;
+}
+
+/**
  * Durable local memory of the newest ledger checkpoint this device accepted.
  *
  * It is a rollback guard, not a permission certificate: after restart the
@@ -130,9 +183,9 @@ export class LedgerPinStore extends Context.Service<
   LedgerPinStore,
   {
     /** Read the last durable checkpoint, or `null` on first use; a read failure must not reset it. */
-    read(): Effect.Effect<LedgerCheckpoint | null, LocalStoreError>;
+    read(): Effect.Effect<LedgerTip | null, LocalStoreError>;
     /** Atomically persist and verify the checkpoint; callers have already established continuation. */
-    write(checkpoint: LedgerCheckpoint): Effect.Effect<void, LocalStoreError>;
+    write(checkpoint: LedgerTip): Effect.Effect<void, LocalStoreError>;
     /** Optional bounded local observation journal. Absence retains strict current-key writes.
      * Bytes contain timing metadata only, never keys or ledger authority. CAS must be atomic,
      * binding-checked, durable and return false without mutation on a mismatch. */
@@ -144,6 +197,25 @@ export class LedgerPinStore extends Context.Service<
         expected: Uint8Array | null,
         next: Uint8Array
       ): Effect.Effect<boolean, LocalStoreError>;
+    };
+    /**
+     * Durable {@link UpgradeHalt}. While set, `VerifiedLedger.current()` refuses, so no
+     * workflow or host authorizes anything, even from an older verified view (a device
+     * revoked after the declaration still looks active there). Every read returns the
+     * persisted value, so all instances over the same store agree. It survives restarts
+     * and cache rebuilds and is cleared only once a verified view contains the exact
+     * record it names (an upgraded client). Never reset it from remote hints.
+     */
+    readonly upgradeRequired: {
+      /** The earliest persisted halt, or `null` when verification never stopped; failure is
+       * never absence. Later halts stay stored behind it. */
+      read(): Effect.Effect<UpgradeHalt | null, LocalStoreError>;
+      /** Persist the halt alongside any others, earlier or later; recording the same halt again
+       * is a no-op. Success follows durable readback. */
+      record(halt: UpgradeHalt): Effect.Effect<void, LocalStoreError>;
+      /** Remove exactly this halt (same position and head), only after a verified view contains
+       * the record it names. Other halts, including ones recorded since it was read, remain. */
+      clear(halt: UpgradeHalt): Effect.Effect<void, LocalStoreError>;
     };
   }
 >()('@lody/e2ee-core/LedgerPinStore') {}
@@ -184,8 +256,10 @@ export interface SubmissionResult {
  */
 export interface SubmissionEntry {
   readonly record: Uint8Array | null;
+  /** Exact possession evidence saved with an admission original; null otherwise. */
+  readonly evidence: Uint8Array | null;
   readonly outcome: SubmissionOutcome | null;
-  readonly checkpoint: LedgerCheckpoint | null;
+  readonly checkpoint: LedgerTip | null;
 }
 
 /**
@@ -217,29 +291,33 @@ export class SubmissionJournal extends Context.Service<
   {
     /** Read the bound workspace's slot and retained checkpoint; an unused slot contains null fields. */
     load(anchor: GenesisHash): Effect.Effect<SubmissionEntry, LocalStoreError>;
-    /** Persist before I/O. Return the unique creation revision, or null for an identical occupied original; another record conflicts. */
-    prepare(anchor: GenesisHash, record: Uint8Array): Effect.Effect<number | null, LocalStoreError>;
+    /** Persist the original and its evidence before I/O. Return the unique creation revision, or null for an identical occupied original (same evidence); anything else conflicts. */
+    prepare(
+      anchor: GenesisHash,
+      record: Uint8Array,
+      evidence: Uint8Array | null
+    ): Effect.Effect<number | null, LocalStoreError>;
     /** Clear a freshly prepared, explicitly refused self-service original only if no competing attempt changed its revision. Preserve the checkpoint. */
     rejectUnsent(
       anchor: GenesisHash,
       record: Uint8Array,
-      checkpoint: LedgerCheckpoint,
+      checkpoint: LedgerTip,
       revision: number
     ): Effect.Effect<boolean, LocalStoreError>;
     /** Record the observed checkpoint and advance/return the attempt revision, even when the checkpoint is unchanged. */
     observe(
       anchor: GenesisHash,
       record: Uint8Array,
-      before: LedgerCheckpoint | null,
-      after: LedgerCheckpoint
+      before: LedgerTip | null,
+      after: LedgerTip
     ): Effect.Effect<number, LocalStoreError>;
     /** Atomically retain the terminal outcome and advance the pin only when record and `before` still match. */
     finish(
       anchor: GenesisHash,
       record: Uint8Array,
       outcome: SubmissionOutcome,
-      before: LedgerCheckpoint | null,
-      after: LedgerCheckpoint
+      before: LedgerTip | null,
+      after: LedgerTip
     ): Effect.Effect<void, LocalStoreError>;
     /** Clear only the matching terminal result, retaining its pin; unfinished or mismatched results conflict. */
     acknowledge(
@@ -268,9 +346,6 @@ export class LedgerSync extends Context.Service<
     /** Read and verify up to an independently chosen endpoint, then persist it; never trust a server-selected endpoint implicitly. */
     refresh(): Effect.Effect<LedgerFeedState, unknown>;
     /** Verify and persist an inline raw page through the existing feed owner. */
-    ingest?(
-      page: LedgerReadPage,
-      checkpoint: LedgerCheckpoint
-    ): Effect.Effect<LedgerFeedState, unknown>;
+    ingest?(page: LedgerReadPage, checkpoint: LedgerTip): Effect.Effect<LedgerFeedState, unknown>;
   }
 >()('@lody/e2ee-core/LedgerSync') {}

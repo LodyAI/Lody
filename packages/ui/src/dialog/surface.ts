@@ -1,5 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
-import { control, corner, duration, ease, space, z } from '../tokens/scales.stylex';
+import { control, corner, duration, ease, space, text, z } from '../tokens/scales.stylex';
 import { dialog } from './dialog.tokens.stylex';
 
 /**
@@ -112,6 +112,7 @@ export const modal = stylex.create({
     maxHeight: `calc(100dvh - ${dialog.inset} - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))`,
     padding: dialog.padding,
     backgroundColor: dialog.background,
+    backgroundImage: dialog.backgroundImage,
     boxShadow: dialog.shadow,
     borderRadius: dialog.radius,
     cornerShape: corner.shape,
@@ -203,6 +204,7 @@ export const modal = stylex.create({
     gap: dialog.gap,
     padding: dialog.padding,
     backgroundColor: dialog.background,
+    backgroundImage: dialog.backgroundImage,
     boxShadow: dialog.shadow,
     borderRadius: dialog.radius,
     cornerShape: corner.shape,
@@ -313,7 +315,8 @@ export const modal = stylex.create({
     fontSize: dialog.titleSize,
     lineHeight: dialog.titleLeading,
     fontWeight: 600,
-    letterSpacing: 'normal',
+    letterSpacing: text.headingTracking,
+    textWrap: 'balance',
     color: dialog.title,
   },
   description: {
@@ -321,6 +324,7 @@ export const modal = stylex.create({
     fontSize: dialog.descriptionSize,
     lineHeight: dialog.descriptionLeading,
     fontWeight: 400,
+    textWrap: 'pretty',
     color: dialog.description,
   },
   /**

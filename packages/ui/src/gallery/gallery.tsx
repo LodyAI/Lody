@@ -54,6 +54,7 @@ import { Menubar } from '../menu/menubar';
 import { Input } from '../field/input';
 import { NumberField, type NumberFieldSize } from '../field/number-field';
 import { PasswordInput, type PasswordInputSize } from '../field/password-input';
+import { Slider } from '../field/slider';
 import { Radio, RadioGroup } from '../field/radio';
 import { Select } from '../field/select';
 import { Separator } from '../separator/separator';
@@ -764,16 +765,47 @@ const TYPE_SCALE = [
     name: 'subheadline',
     size: text.subheadlineSize,
     leading: text.subheadlineLeading,
+    tracking: text.controlTracking,
     note: 'controls, weight 500',
   },
   { name: 'body', size: text.bodySize, leading: text.bodyLeading, note: 'prose' },
   {
+    name: 'callout',
+    size: text.calloutSize,
+    leading: text.calloutLeading,
+    note: 'prominent row, compact heading',
+  },
+  {
     name: 'headline',
     size: text.headlineSize,
     leading: text.headlineLeading,
-    note: 'dialog title',
+    tracking: text.headingTracking,
+    note: 'dialog & card title',
   },
-  { name: 'title', size: text.titleSize, leading: text.titleLeading, note: 'a full page' },
+  {
+    name: 'title',
+    size: text.titleSize,
+    leading: text.titleLeading,
+    tracking: text.headingTracking,
+    note: 'a full page',
+  },
+];
+
+const TYPE_TRACKING = [
+  {
+    name: 'text.controlTracking',
+    value: text.controlTracking,
+    size: text.subheadlineSize,
+    leading: text.subheadlineLeading,
+    note: 'controls and compact labels',
+  },
+  {
+    name: 'text.headingTracking',
+    value: text.headingTracking,
+    size: text.headlineSize,
+    leading: text.headlineLeading,
+    note: 'dialog, card and page headings',
+  },
 ];
 
 const SPACES = [
@@ -1296,21 +1328,65 @@ function TypeRow({
   name,
   size,
   leading,
+  tracking,
   note,
 }: {
   name: string;
   size: string;
   leading: string;
+  tracking?: string;
   note: string;
 }) {
-  const { ref, value } = useMeasured<HTMLParagraphElement>('font-size');
+  const fontSize = useMeasured<HTMLParagraphElement>('font-size');
+  const lineHeight = useMeasured<HTMLParagraphElement>('line-height');
+  const measured =
+    fontSize.value && lineHeight.value ? `${fontSize.value} / ${lineHeight.value}` : fontSize.value;
   return (
     <Row>
       <LegendKey>
         {name} · {note}
       </LegendKey>
-      <p ref={ref} {...stylex.props(styles.typeSample, dyn.type(size, leading))}>
-        Ship the visual system {value ? `· ${value}` : ''}
+      <p
+        ref={(node) => {
+          fontSize.ref.current = node;
+          lineHeight.ref.current = node;
+        }}
+        {...stylex.props(
+          styles.typeSample,
+          dyn.type(size, leading),
+          tracking != null && dyn.tracking(tracking)
+        )}
+      >
+        Ship the visual system {measured ? `· ${measured}` : ''}
+      </p>
+    </Row>
+  );
+}
+
+function TrackingRow({
+  name,
+  value,
+  size,
+  leading,
+  note,
+}: {
+  name: string;
+  value: string;
+  size: string;
+  leading: string;
+  note: string;
+}) {
+  const { ref, value: measured } = useMeasured<HTMLParagraphElement>('letter-spacing');
+  return (
+    <Row>
+      <LegendKey>
+        {name} · {note}
+      </LegendKey>
+      <p
+        ref={ref}
+        {...stylex.props(styles.typeSample, dyn.type(size, leading), dyn.tracking(value))}
+      >
+        Ship the visual system {measured ? `· ${measured}` : ''}
       </p>
     </Row>
   );
@@ -1444,6 +1520,30 @@ const PASSWORD_SIZES: { name: string; size: PasswordInputSize }[] = [
   { name: 'password \u00b7 small \u00b7 28', size: 'small' },
   { name: 'password \u00b7 large \u00b7 36', size: 'large' },
 ];
+
+const SLIDER_STOPS = [0, 25, 50, 60, 70, 80, 90, 100];
+const SLIDER_MARKS = [
+  { value: 0, label: '1 hour' },
+  { value: 50, label: '1 day' },
+  { value: 100, label: '1 week' },
+];
+
+/** An uneven scale: the thumb lands on the stops and nowhere between them. */
+function SliderRow({ legend, disabled }: { legend: string; disabled?: boolean }) {
+  const [position, setPosition] = useState(50);
+  return (
+    <FieldRow legend={legend} readout={String(position)}>
+      <Slider
+        aria-label="Send after"
+        value={position}
+        onValueChange={setPosition}
+        stops={SLIDER_STOPS}
+        marks={SLIDER_MARKS}
+        disabled={disabled}
+      />
+    </FieldRow>
+  );
+}
 
 /** The number, with the steppers a person nudges it with. */
 function NumberStepperRow({ name, size }: { name: string; size: NumberFieldSize }) {
@@ -1757,10 +1857,11 @@ function PopupReplica() {
         </div>
       </div>
       {/*
-        A popup starts and ends 4px below at opacity 0. StyleX cannot express
-        `[data-starting-style]`, so the primitives read Base UI's transition
-        status in JS and apply this class; the board applies the same class here
-        and reports what it resolves to as `popup.rise`.
+        A popup starts and ends 4px closer to its anchor at scale(0.97) and
+        opacity 0. StyleX cannot express `[data-starting-style]`, so the
+        primitives read Base UI's transition status in JS and apply this class;
+        the board applies the same class here and reports what it resolves to as
+        `popup.rise`.
       */}
       <div
         ref={rise.ref}
@@ -2013,12 +2114,13 @@ function CompactMenu({ bounded = false }: { bounded?: boolean }) {
           <Menu.CheckboxItem indicatorSide="end" indicator="checkbox" defaultChecked>
             Online
           </Menu.CheckboxItem>
-          <Menu.CheckboxItem indicatorSide="end" indicator="checkbox">My machines</Menu.CheckboxItem>
+          <Menu.CheckboxItem indicatorSide="end" indicator="checkbox">
+            My machines
+          </Menu.CheckboxItem>
         </Menu.Content>
       </Menu.Root>
       {bounded ? <span {...stylex.props(styles.readout)}>{readout}</span> : null}
     </div>
-
   );
 }
 
@@ -4434,12 +4536,15 @@ export function UiGallery({ palettes = 'both' }: UiGalleryProps) {
 
       <Section
         title="Type"
-        rule="Controls at 13 with weight 500 and controlTracking. Prose at 14. Field labels and help at 12."
+        rule="1px steps across the dense 11–16px band (11 / 12 / 13 / 14 / 15 / 16) plus 18 for page titles. Leading tightens monotonically from body (1.43×) through callout (1.40×), headline (1.38×) and title (1.33×). Controls take controlTracking (-0.01em); headings take headingTracking (-0.015em)."
       >
         <PaletteSplit palettes={palettes}>
           <Rows>
             {TYPE_SCALE.map((token) => (
               <TypeRow key={token.name} {...token} />
+            ))}
+            {TYPE_TRACKING.map((token) => (
+              <TrackingRow key={token.name} {...token} />
             ))}
           </Rows>
         </PaletteSplit>
@@ -4457,15 +4562,15 @@ export function UiGallery({ palettes = 'both' }: UiGalleryProps) {
 
       <Section
         title="Motion"
-        rule="The distance a thing travels picks its step. Press translates 1px and drops the ink edge at duration.fast. A popup rises 4px at duration.regular. A drawer crosses the window at duration.slow, because 180ms over 600px reads as a snap rather than a slide. One easing throughout. Hover a chip to see its duration."
+        rule="The distance a thing travels picks its step. Press translates 1px and drops the ink edge at duration.fast, and floating popups emerge 4px from their trigger at duration.fast (closing in half that time). Dialogs rise 4px at duration.regular. A drawer crosses the window at duration.slow, because 180ms over 600px reads as a snap rather than a slide. One easing throughout. Hover a chip to see its duration."
       >
         <PaletteSplit palettes={palettes}>
           <Cluster>
             <div {...stylex.props(styles.motionChip, dyn.transition(duration.fast))}>
-              duration.fast · press, cross-fade
+              duration.fast · press, cross-fade, popups
             </div>
             <div {...stylex.props(styles.motionChip, dyn.transition(duration.regular))}>
-              duration.regular · rise
+              duration.regular · dialog rise
             </div>
             <div {...stylex.props(styles.motionChip, dyn.transition(duration.slow))}>
               duration.slow · a drawer crossing the window
@@ -4843,6 +4948,17 @@ export function UiGallery({ palettes = 'both' }: UiGalleryProps) {
               note="the light falling off the thumb"
             />
           </Grid>
+        </PaletteSplit>
+      </Section>
+      <Section
+        title="Slider · a value picked by feel"
+        rule="A Slider is for choosing roughly and quickly, so whoever uses one keeps an exact field beside it. Its stops are the only values a person can land on; spacing them unevenly is how a scale becomes non-linear, and the value is then a position on the track. Every stop has a tick and a named one has a label that moves the thumb when pressed. The arrow keys walk stop by stop and the page keys mark by mark."
+      >
+        <PaletteSplit palettes={palettes}>
+          <Rows>
+            <SliderRow legend="stops and marks" />
+            <SliderRow legend="disabled" disabled />
+          </Rows>
         </PaletteSplit>
       </Section>
       <Section

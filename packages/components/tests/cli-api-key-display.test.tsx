@@ -124,7 +124,11 @@ describe('CLI token list folds sign-in tokens into a closed group', () => {
     key({ id: 'old', source: 'auto', note: 'Old login', machineIds: [], keyPreview: 'lody_old…' }),
   ];
 
-  async function renderTokens(mobile: boolean, revoked: string[]) {
+  async function renderTokens(
+    mobile: boolean,
+    revoked: string[],
+    extras: Partial<AccountSettingsPureProps> = {}
+  ) {
     const change = async () => {};
     const props: AccountSettingsPureProps = {
       surface: 'account',
@@ -155,6 +159,7 @@ describe('CLI token list folds sign-in tokens into a closed group', () => {
       onRevokeCliApiKey: (keyId) => {
         revoked.push(keyId);
       },
+      ...extras,
     };
     const page = <AccountSettingsPure {...props} />;
     await act(async () =>

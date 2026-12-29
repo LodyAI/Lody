@@ -1,6 +1,8 @@
+import { useEffect } from 'react';
 import { useNavigate, useParams } from '@tanstack/react-router';
 import { useSetAtom } from 'jotai';
 import { todayPinnedAtom } from '@/atoms/sidebar-state';
+import { preloadTodayPinnedColumn } from './today-pinned-column-code';
 import { TodayView } from './today-view';
 
 /**
@@ -10,12 +12,15 @@ import { TodayView } from './today-view';
 export function TodayPage(props: {
   memberId?: string;
   anchorDate?: string;
-  focus?: string;
+  focus?: import('@lody/shared').TodayFocus;
   onMobileBack?: () => void;
 }) {
   const navigate = useNavigate();
   const setPinned = useSetAtom(todayPinnedAtom);
   const { workspaceName } = useParams({ strict: false }) as { workspaceName: string };
+  useEffect(() => {
+    void preloadTodayPinnedColumn();
+  }, []);
   return (
     <TodayView
       target={{ member: props.memberId, date: props.anchorDate, focus: props.focus }}

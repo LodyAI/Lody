@@ -5,27 +5,27 @@ tokens. Product surfaces compose these primitives through
 `@lody/components`; the package does not contain product workflows or platform
 behavior.
 
-| Area                | Responsibility                                                                                                                            |
-| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/tokens`        | Semantic color, type, spacing, motion, radius, and elevation tokens                                                                       |
-| `src/theme`         | Applies light or dark StyleX themes to a subtree                                                                                          |
-| `src/button`        | Base UI Button behavior and Lody variants, sizes, tones, and shapes; `ButtonGroup` joins buttons into one segmented control               |
-| `src/field`         | Base UI Field composition: label, Input, Textarea, NumberField, PasswordInput, Checkbox, Radio, Switch, Select, Combobox, help, and error |
-| `src/popup`         | The floating surface a list, a menu or a popover opens on, and its tokens                                                                 |
-| `src/menu`          | Menu, ContextMenu and Menubar: commands on that surface                                                                                   |
-| `src/popover`       | The same surface holding content rather than rows: `Popover` pressed open, `PreviewCard` hovered open                                     |
-| `src/dialog`        | Dialog and AlertDialog: the modal rung, and its tokens                                                                                    |
-| `src/drawer`        | The same rung, arriving from an edge and draggable back out                                                                               |
-| `src/tooltip`       | The small floating chip that names what is under the pointer                                                                              |
-| `src/focus`         | Focus modality: rings for keyboard navigation, none for focus a pointer user never moved                                                  |
-| `src/disclosure`    | Tabs, Accordion and Collapsible: a trigger, and the thing it shows                                                                        |
-| `src/toggle`        | Toggle, ToggleGroup and Toolbar: a control that stays pressed, and the bar holding it                                                     |
-| `src/feedback`      | Alert, Toast, Progress, Skeleton and Spinner: what the system says back                                                                   |
-| `src/card`          | The card rung as a component: a block of a page, and its tokens                                                                           |
-| `src/badge`         | A standing fact about the thing beside it, on no rung at all                                                                              |
-| `src/separator`     | The one line the rules allow: between the rows of a list or a table                                                                       |
-| `src/gallery`       | The token board: every token and primitive state, in both palettes                                                                        |
-| `stylex-options.ts` | Shared compiler configuration for source-consuming hosts                                                                                  |
+| Area                | Responsibility                                                                                                                                    |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/tokens`        | Semantic color, type, spacing, motion, radius, and elevation tokens                                                                               |
+| `src/theme`         | Applies light or dark StyleX themes to a subtree                                                                                                  |
+| `src/button`        | Base UI Button behavior and Lody variants, sizes, tones, and shapes; `ButtonGroup` joins buttons into one segmented control                       |
+| `src/field`         | Base UI Field composition: label, Input, Textarea, NumberField, PasswordInput, Slider, Checkbox, Radio, Switch, Select, Combobox, help, and error |
+| `src/popup`         | The floating surface a list, a menu or a popover opens on, and its tokens                                                                         |
+| `src/menu`          | Menu, ContextMenu and Menubar: commands on that surface                                                                                           |
+| `src/popover`       | The same surface holding content rather than rows: `Popover` pressed open, `PreviewCard` hovered open                                             |
+| `src/dialog`        | Dialog and AlertDialog: the modal rung, and its tokens                                                                                            |
+| `src/drawer`        | The same rung, arriving from an edge and draggable back out                                                                                       |
+| `src/tooltip`       | The small floating chip that names what is under the pointer                                                                                      |
+| `src/focus`         | Focus modality: rings for keyboard navigation, none for focus a pointer user never moved                                                          |
+| `src/disclosure`    | Tabs, Accordion and Collapsible: a trigger, and the thing it shows                                                                                |
+| `src/toggle`        | Toggle, ToggleGroup and Toolbar: a control that stays pressed, and the bar holding it                                                             |
+| `src/feedback`      | Alert, Toast, Progress, Skeleton and Spinner: what the system says back                                                                           |
+| `src/card`          | The card rung as a component: a block of a page, and its tokens                                                                                   |
+| `src/badge`         | A standing fact about the thing beside it, on no rung at all                                                                                      |
+| `src/separator`     | The one line the rules allow: between the rows of a list or a table                                                                               |
+| `src/gallery`       | The token board: every token and primitive state, in both palettes                                                                                |
+| `stylex-options.ts` | Shared compiler configuration for source-consuming hosts                                                                                          |
 
 Consumers compile this package's source with `@stylexjs/unplugin` and its exported
 StyleX options. Visual choices use component props. `className` is available for
@@ -45,7 +45,7 @@ Card's existing surface and title tokens are available at
 `@lody/ui/card/card.tokens.stylex`.
 
 `Card.Title` accepts optional `fontWeight` and `letterSpacing` for owned title
-typography. Omission keeps weight600 and the live `text.controlTracking` reader.
+typography. Omission keeps weight 600 and the live `text.headingTracking` reader.
 Explicit values write those physical CSS fields with inline priority; CSS-wide
 keywords and invalid variable references keep their browser inheritance behavior.
 The Gallery measures550 and0.04em without changing other card titles.
@@ -97,7 +97,9 @@ between states on their existing variant or verified styling contract.
 The existing `text` tokens derive sizes and leading from document `--ui-font-size`
 (14px when unset), so body, controls, hints and headings scale once, including
 portalled overlays. Their 14px-baseline roles are caption 11/16, footnote 12/16,
-subheadline 13/18, body 14/20, headline 16/24 and title 18/24 (size/leading).
+subheadline 13/18, body 14/20, callout 15/21, headline 16/22 and title 18/24
+(size/leading), with `controlTracking` (-0.01em) on controls and `headingTracking`
+(-0.015em) on `headline`/`title` headings.
 Product integration and terminal preference behavior are specified in
 [Interface typography](../../specs/interface-typography.md).
 
@@ -120,7 +122,7 @@ label weights on the rendered label.
 ```
 
 `Checkbox`, `Radio` and `Switch` are the same well as a box: off is the well
-rung, on is ink. Each renders a real `<button>` with Base UI's hidden input
+rung, on is the accent. Each renders a real `<button>` with Base UI's hidden input
 beside it, so a `<label>` points at it and the family's `:disabled` and
 `:focus-visible` rules reach it without a second mechanism.
 
@@ -165,6 +167,10 @@ const themes = [
 the whole control; inside a `Combobox.InputGroup` the group is the well and the
 input is bare, so a chevron beside it lands inside one control rather than beside
 a second one.
+
+`Slider` picks a value by feel. `stops` are the only values a person can land on,
+and spacing them unevenly makes the scale non-linear; `marks` name some of them.
+The caller may hold a value between stops, so keep an exact field beside it.
 
 `NumberField` is a range rather than a text control that happens to hold digits.
 The root owns `min`, `max` and `step`, clamps what the steppers and the arrow
@@ -501,7 +507,7 @@ useEffect(() => installFocusModality(), []);
 Tab and the arrow keys outside a text field make the modality `keyboard`; a
 pointer press makes it `pointer`, which zeroes `focus.ringWidth` — the width every
 family's ring reads — and publishes `data-focus-modality` on `<html>` for styles
-this package does not own. Text fields keep their own 2px ring.
+this package does not own. Text fields keep their own 1px ring.
 
 `Tabs`, `Accordion` and `Collapsible` are one family too, and what they share is
 the question rather than the shape: a trigger, and the thing it shows. A tab
@@ -579,7 +585,7 @@ message under it. Off it is a ghost `Button`, because that is what it is; on it
 sinks into the well.
 
 That is the family's one real decision, and it is the elevation rules read
-carefully rather than literally. The rules give a stored state ink — but ink is
+carefully rather than literally. The rules give a stored state the accent — but the accent is
 what a control that _already sits in a well_ becomes when it is on: a switch's
 off state occupies the well, so on has to leave it. A toggle rests on nothing at
 all, so the well is still free, and sinking into it is the plainest thing this
@@ -1072,8 +1078,15 @@ which widens the thumb. Rationale: [UI scroll area note](../../.agents/notes/imp
 Open the gallery with `pnpm storybook` and pick _Design System / UI Gallery_.
 It renders each sample once per palette and reads its values back off the
 rendered nodes, so a token that changes shows its new value there without the
-board being edited. A new token or primitive state lands with its board entry;
-`test/gallery.test.tsx` fails when a token has no entry.
+board being edited. A new token or primitive state lands with its board entry.
 
 Run `pnpm --filter @lody/ui typecheck` and `pnpm --filter @lody/ui test` after
 changing a primitive or token.
+
+## Spinner language
+
+Hosts provide translated loading text through `SpinnerLabelContext` from
+`@lody/ui/spinner`. Its value updates mounted spinners without changing their
+imports. An explicit `label` overrides the context; `label={null}` keeps a
+decorative spinner silent. Outside a provider the default remains `Loading`.
+Lody supplies `common.loading` through its product `LanguageProvider`.

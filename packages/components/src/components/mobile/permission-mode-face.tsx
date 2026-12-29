@@ -1,14 +1,16 @@
 import type { ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import { Compass, Eye, PenLine, ShieldAlert, ShieldOff, type LucideIcon } from 'lucide-react';
 import { classifyPermissionModeFace, type PermissionModeFaceKind } from '@lody/shared';
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontWeight, themeSpace } from '../../style/theme-scale.stylex';
 import { withClassName } from '@/lib/stylex';
 
 const styles = stylex.create({
   label: {
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: themeFontWeight.medium,
     lineHeight: 1,
     color: themeColors.mutedForeground,
@@ -52,10 +54,15 @@ export function PermissionModeFaceIndicator({
   modeId: string | null | undefined;
   className?: string;
 }): ReactNode {
+  const { t } = useTranslation();
   const face = classifyPermissionModeFace(modeId);
   if (face.kind === 'hidden') return null;
   if (face.render === 'auto-label') {
-    return <span {...withClassName(stylex.props(styles.label), className)}>Auto</span>;
+    return (
+      <span {...withClassName(stylex.props(styles.label), className)}>
+        {t('chat.runConfig.permissionFace.auto', 'Auto')}
+      </span>
+    );
   }
   // Warning modes all share the amber alert glyph so full access and
   // skip-permissions read identically here and in the run-config sheet.

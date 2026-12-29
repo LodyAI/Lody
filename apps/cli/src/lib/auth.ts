@@ -169,8 +169,8 @@ const MachinePairingExchangeResponseSchema = z
 
 const SessionUserSchema = z
   .object({
-    id: z.string(),
-    email: z.string(),
+    id: z.string().min(1),
+    email: z.string().nullable().optional(),
     name: z.string().nullable().optional(),
   })
   .passthrough();
@@ -203,7 +203,7 @@ function readSessionUserFromResponse(response: unknown): UserInfo | null {
 
   return {
     id: parsed.data.id,
-    email: parsed.data.email,
+    email: parsed.data.email ?? '',
     name: parsed.data.name,
   };
 }
@@ -516,7 +516,6 @@ export class AuthClient {
       }
     })();
 
-    // Step 2: 显示验证信息
     this.logger.info('\n' + chalk.yellow('='.repeat(50)));
     this.logger.info(chalk.bold('Device Authorization'));
     this.logger.info(chalk.yellow('='.repeat(50)));
@@ -534,7 +533,6 @@ export class AuthClient {
     }
     this.logger.info(chalk.yellow('='.repeat(50)) + '\n');
 
-    // Step 3: 轮询检查授权状态
     const spinner = ora('Waiting for authorization...').start();
 
     let authorized = false;
@@ -627,7 +625,6 @@ export class AuthClient {
       return { success: false, error: 'Authorization timed out' };
     }
 
-    // Step 4: exchange Better Auth session token -> long-lived CLI API key
     const result = await this.finalizeLoginFromSessionToken({
       sessionToken,
       machineName,
@@ -643,7 +640,6 @@ export class AuthClient {
   }
 
   logout(): LogoutResult {
-    // 检查是否有认证信息
     const existingAuth = loadAuthInfo();
     if (!existingAuth) {
       this.logger.debug('No authentication found. You are not logged in.');
@@ -652,7 +648,6 @@ export class AuthClient {
 
     persistMachineId(MachineIdSchema.parse(existingAuth.machine.machineId));
 
-    // 获取配置文件路径
     const configPath = getConfigPath();
     try {
       fs.unlinkSync(configPath);
@@ -764,11 +759,7 @@ export async function saveAuthInfo(
  */
 export function loadAuthInfo(): AuthInfo | null {
   const auth = readCredentialsFile();
-  if (
-    !auth ||
-    typeof auth.user.email !== 'string' ||
-    typeof auth.machine.machineName !== 'string'
-  ) {
+  if (!auth) {
     getLogger('auth').debug('Failed to load valid auth info from disk');
     return null;
   }
@@ -776,11 +767,11 @@ export function loadAuthInfo(): AuthInfo | null {
     token: auth.token,
     user: {
       id: auth.user.id,
-      email: auth.user.email,
+      email: auth.user.email ?? '',
       name: auth.user.name,
     },
     machine: {
-      machineName: auth.machine.machineName,
+      machineName: auth.machine.machineName ?? resolveDefaultMachineName(),
       machineId: auth.machine.machineId,
     },
   };
@@ -854,7 +845,7 @@ export async function validateExistingToken(
       userId,
       user: {
         id: parsed.data.user.id,
-        email: parsed.data.user.email,
+        email: parsed.data.user.email ?? '',
         name: parsed.data.user.name,
       },
     };
@@ -878,6 +869,10 @@ export type PerformLoginResult =
     }
   | { success: false; error: string };
 
+export function resolveDefaultMachineName(machineName?: string): string {
+  return machineName?.trim() || process.env.LODY_MACHINE_NAME?.trim() || os.hostname();
+}
+
 /**
  * Perform the complete login flow including machine name prompt.
  * This function is reusable by both login and start commands.
@@ -887,9 +882,7 @@ export async function performLogin(
   logger: Logger,
   options?: { machineName?: string }
 ): Promise<PerformLoginResult> {
-  const machineNameOverride = options?.machineName?.trim();
-
-  const machineName = machineNameOverride || os.hostname();
+  const machineName = resolveDefaultMachineName(options?.machineName);
 
   logger.info('  Machine Name: ' + chalk.cyan(machineName));
 
@@ -912,8 +905,7 @@ export async function performLoginWithApiKey(
   logger: Logger,
   options: { apiKey: string; machineName?: string }
 ): Promise<PerformLoginResult> {
-  const machineNameOverride = options.machineName?.trim();
-  const machineName = machineNameOverride || os.hostname();
+  const machineName = resolveDefaultMachineName(options.machineName);
 
   logger.info('Using provided API key for non-interactive login.');
   logger.info('  Machine Name: ' + chalk.cyan(machineName));
@@ -937,7 +929,7 @@ export async function performLoginWithMachinePairingToken(
   logger: Logger,
   options: { pairingToken: string; machineName?: string }
 ): Promise<PerformLoginResult> {
-  const machineName = options.machineName?.trim() || os.hostname();
+  const machineName = resolveDefaultMachineName(options.machineName);
 
   logger.info('Connecting this machine to Lody.');
   logger.info('  Machine Name: ' + chalk.cyan(machineName));

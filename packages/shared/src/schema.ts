@@ -1,5 +1,4 @@
 import type { SessionProjectRun } from './workspace-project';
-import type { RoostCloudHistoryBinding } from './roost-cloud-history';
 import type { SessionEntry, SessionFileDiff } from './session-data/domain';
 import type { InferInputType, InferType } from 'loro-mirror';
 import {
@@ -9,6 +8,7 @@ import {
   AgentConfigId,
   AgentConfigCliType,
   AgentRoleId,
+  BotId,
   AgentType,
   AcpCapabilityCacheEntry,
   AcpCommandSummary,
@@ -193,14 +193,13 @@ export type AgentSessionDefaults = {
 
 export type AgentConfigMeta = {
   codexAuth?: import('./codex-auth-profile').CodexAuthProfile;
+  accountProfile?: import('./agent-account-profile').AgentAccountProfile;
+  profileSharedAssets?: boolean;
   id: AgentConfigId;
   /**
    * Parent machine this config belongs to. Configs are scoped per-machine because
    * each machine has its own binaries, auth state, env, and rate-limit context.
-   *
-   * Legacy configs written before this field existed are normalized by the one-time
-   * `useAgentConfigMigration` hook in `@lody/components`. Consumers should filter
-   * out configs without a resolved machineId while the migration is running.
+   * Records written before this field existed are ignored.
    */
   machineId: MachineId;
   name: string;
@@ -235,6 +234,14 @@ export type AgentConfigMeta = {
    * (see resolveAgentBrandId).
    */
   brandId?: AgentBrandId;
+  /** Published by the machine in place of the account fields; see `resolveAgentAccountKind`. */
+  accountKind?: import('./agent-account-profile').AgentAccountKind;
+  /** Path-free SHA-256 digest of `runtimeOverrides.piExtensions` on projected rows. */
+  runtimeOverridesDigest?: string;
+  /** Display only. A published row omits executable paths even when one is configured. */
+  usesManagedRuntime?: true;
+  /** Published by the machine: the Agent cannot run until the machine's owner reviews it. */
+  needsReview?: true;
 };
 
 /**
@@ -437,6 +444,21 @@ export type SessionContextWindowUsage = {
   used: number;
 };
 
+/**
+ * Provider prompt-cache facts reported by the agent (Sorbet publishes them in
+ * usage metadata). Millisecond units use the machine-local epoch, so hosts can
+ * schedule directly against them. `expiresAtUnixMs` is absent for 'none'
+ * retention or when the agent cannot compute a deadline.
+ */
+export type SessionPromptCacheObservation = {
+  retention?: 'none' | 'short' | 'long';
+  ttlMs?: number;
+  warm: boolean;
+  lastSettledAtUnixMs?: number;
+  expiresAtUnixMs?: number;
+  compactedSince: boolean;
+};
+
 export type SessionTitleSource = 'user' | 'generated' | 'draft';
 
 const DRAFT_SESSION_TITLE_MAX_CHARS = 50;
@@ -512,6 +534,8 @@ export type SessionHistoryChange =
  */
 export type SessionLaunchConfig = {
   codexAuth?: import('./codex-auth-profile').CodexAuthProfile;
+  accountProfile?: import('./agent-account-profile').AgentAccountProfile;
+  profileSharedAssets?: boolean;
   customAcp?: CustomAcpLaunchSpec;
   runtimeOverrides?: BuiltinRuntimeOverrides;
   magpieGatewayUrl?: string;
@@ -563,6 +587,33 @@ export type PendingScheduledTask = {
 };
 
 export type SessionHistoryBackendKind = 'loro' | 'roost';
+
+/**
+ * Ultra-slim link stored in Workspace Meta (`SessionMeta.bot`) tying an
+ * underlying conversation session to its first-class `WorkspaceBot` entity in
+ * Workspace Flock (`['bot', botId]`).
+ */
+export type SessionBotContextKind = 'chat' | 'trigger' | 'collab_request' | 'channel';
+
+export type SessionBotMarker = {
+  version: 1;
+  /** First-class Bot entity ID in Workspace Flock (`['bot', botId]`). */
+  botId?: BotId;
+  /**
+   * Execution context role of this Bot session:
+   * - `'chat'` (or omitted): interactive primary conversation (`bot.activeSessionId`).
+   * - `'trigger'`: isolated background context driven by a Trigger / Connector.
+   * - `'collab_request'`: one-shot isolated context answering an owner-approved cross-member request.
+   * - `'channel'`: persistent bidirectional conversation bound to an external IM channel (e.g. Feishu DM).
+   */
+  contextKind?: SessionBotContextKind;
+  /** Stable routing key for reusable background contexts (e.g. `trigger:<triggerId>`). */
+  contextKey?: string;
+  /** Timestamp (ms) of the latest decision/action card emitted by this Bot for cross-view alerts. */
+  pendingDecisionAt?: number;
+  /** Bounded single-line title of that pending decision card (<= 80 chars). */
+  pendingDecisionTitle?: string;
+};
 
 /** Missing discriminator means a legacy session and must remain pinned to Loro. */
 export const LEGACY_SESSION_HISTORY_BACKEND: SessionHistoryBackendKind = 'loro';
@@ -651,12 +702,32 @@ export function isScheduleImportFenced(
   return fence?.workspaceId === workspaceId && fence.activationId === activationId;
 }
 
+export type SessionPendingAcpFork = {
+  sourceAcpSessionId: ACPSessionId;
+  forkSessionTurnId: string;
+};
+
+export type SessionPendingAgentSwitchHandover = {
+  /** User turn id that triggered this in-place agent switch. */
+  readonly triggerUserTurnId: string;
+  /** Native ACP session id created on the target agent for this handover. */
+  readonly acpSessionId: ACPSessionId;
+  /** Whether prior replayable history existed when the handover notice was written. */
+  readonly expectedPriorHistory?: boolean;
+  /** Lifecycle stage differentiating committed metadata from an attempted prompt submission. */
+  readonly stage?: 'committed' | 'prompt_submitted';
+};
+
 export type SessionMeta = SessionPullRequestRecordFields & {
+  annotations?: import('./plugins/annotations').PluginAnnotations;
   /** Latest assistant's actual model; null means no assistant history, absent means unknown. */
   lastModel?: { modelId?: string; name?: string } | null;
   id: SessionId;
   machineId: MachineId;
   createdAt: string;
+  /** Creation provenance, not a grant of access. */
+  createdByPluginId?: string;
+  businessKey?: string;
   /** Feedback post id bound at session start, when the session originates from lody-feedback. */
   fromFeedbackPostId?: string;
   /** 36-byte UUID activation index; content lives in the session control doc. */
@@ -675,7 +746,7 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   userId: string;
   status?: SessionStatus;
   isArchived?: boolean;
-  /** User-owned tree execution barrier; inherited through containment and precise opener links. */
+  /** User-owned tree execution barrier; inherited through containment and logical-parent links. */
   collaborationStopped?: boolean;
   /** Turns and queued items from a bundle import that never run in `workspaceId`. */
   importFence?: SessionImportFence;
@@ -698,9 +769,6 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   agentType: AgentType;
   /** Backend selected when this session was created. Missing means legacy Loro. */
   historyBackend?: SessionHistoryBackendKind;
-  /** The history generation and author that the owning machine published to Streams. */
-  roostCloudGeneration?: RoostCloudHistoryBinding['generation'];
-  roostCloudAuthor?: string;
   agentConfigId?: AgentConfigId;
   /**
    * Agent Role this session was created from, and the Role revision that was
@@ -711,12 +779,19 @@ export type SessionMeta = SessionPullRequestRecordFields & {
    * these fields: a later Role edit or delete must not change execution.
    */
   agentRoleId?: AgentRoleId;
+  pluginOriginTurn?: { sessionId: string; userTurnId: string };
   agentRoleRevision?: number;
   /** Schedule provenance only, a UUID of at most 50 UTF-8 bytes. */
   scheduleId?: string;
   acpSessionId?: ACPSessionId;
+  /** Deferred ACP fork origin until the target establishes its own `acpSessionId`. */
+  pendingAcpFork?: SessionPendingAcpFork;
+  /** Crash-recovery marker written immediately before submitting the switched turn prompt. */
+  pendingAgentSwitchHandover?: SessionPendingAgentSwitchHandover;
   /** Exact Session or child Tab that created/opened this session, when known. */
   openedBySessionId?: SessionId;
+  /** First-class Bot that opened this child session, surviving Bot conversation resets. */
+  openedByBotId?: BotId;
   /**
    * Root Session that owns `openedBySessionId` when the opener is a child Tab.
    * Omitted when the exact opener is already a root Session. Keeping this
@@ -725,8 +800,52 @@ export type SessionMeta = SessionPullRequestRecordFields & {
    * metadata has not synced yet.
    */
   openedByRootSessionId?: SessionId;
+  /**
+   * Mutable logical parent conversation for sidebar grouping and tree actions
+   * (Archive / Settle / Snooze / Collaboration Stop), distinct from physical
+   * workspace containment (`parentSessionId`) and immutable creation provenance
+   * (`openedBySessionId`).
+   *
+   * - `undefined`: legacy/default fallback to `openedBySessionId`.
+   * - `null`: explicitly standalone top-level conversation.
+   * - `SessionId`: explicitly attached under that logical parent conversation.
+   */
+  parentConversationId?: SessionId | null;
+  /**
+   * Latest message timestamp (epoch ms) that should trigger human unread state.
+   * `lastMessageAt` still advances on every turn completion for ordering, PR
+   * polling, and inactivity settling.
+   *
+   * - `undefined`: legacy fallback to `lastMessageAt`.
+   * - `null`: explicitly quiet (e.g. only Agent-consumed turns have run).
+   * - `number`: latest human-alertable completion or explicit Mark-as-unread anchor.
+   */
+  unreadMessageAt?: number | null;
   /** Project binding for this session (GitHub repo or local project). */
   project?: ProjectRef;
+  /**
+   * Bot conversation marker, written once at creation. The owning daemon
+   * delivers the Bot system prompt over ACP on every session establishment;
+   * creators require `botSessions` on the machine and an agent config whose
+   * capability advertises `systemPrompt` (`bot-session.ts`).
+   */
+  bot?: SessionBotMarker;
+  /**
+   * When the owner accepted this conversation's result as a Bot task.
+   * Activity after this time sends the task back to review.
+   */
+  botTaskAcceptedAt?: number;
+  /**
+   * Project mode: optional task-group (`WorkItem`) identifier joining one or more
+   * collaborating child conversations under a single work item. When absent,
+   * the conversation forms an implicit solo work item keyed by its own `id`.
+   */
+  workItemId?: string;
+  /**
+   * Project mode: optional short role label of this conversation inside its
+   * multi-session `WorkItem` (for example `implement`, `review`, `submodule:pi`).
+   */
+  workItemRole?: string;
   projectRun?: SessionProjectRun;
   repoFullName?: string;
   /** Base branch selected when the session starts (starting point). */
@@ -769,6 +888,12 @@ export type SessionMeta = SessionPullRequestRecordFields & {
    * another write.
    */
   lastFailedUserMsgId?: string;
+  /**
+   * Latest `lastFailedUserMsgId` acknowledged by a viewer in the foreground.
+   * Read through {@link hasUnseenFailedLatestTurn} so viewing a failed tab retires
+   * its list and tab failure mark without mutating `lastFailedUserMsgId`.
+   */
+  lastSeenFailedUserMsgId?: string;
   /** User history entry id currently being processed by the machine. */
   processingUserMsgId?: string;
   /**
@@ -880,6 +1005,29 @@ export function hasFailedLatestTurn(
 }
 
 /**
+ * Whether the conversation's latest finished turn ended in failure and has not yet been
+ * closed, archived, or viewed in the foreground. Closed and archived conversations
+ * suppress failure alerts, matching unread suppression.
+ */
+export function hasUnseenFailedLatestTurn(
+  meta: Pick<
+    SessionMeta,
+    | 'lastFailedUserMsgId'
+    | 'lastHandledUserMsgId'
+    | 'lastSeenFailedUserMsgId'
+    | 'isTabClosed'
+    | 'isArchived'
+  >
+): boolean {
+  return (
+    meta.isTabClosed !== true &&
+    meta.isArchived !== true &&
+    hasFailedLatestTurn(meta) &&
+    meta.lastSeenFailedUserMsgId !== meta.lastFailedUserMsgId
+  );
+}
+
+/**
  * Resolve the dispatch activation a machine still owes work for.
  *
  * The pointer pair alone is NOT the answer: the negative-ack ledger and terminal slot retire an
@@ -948,18 +1096,36 @@ export type NeedToDeleteSessionQueueItem =
       keptWorktreePath?: string;
     };
 
-export type MessageQueueItem = Omit<InferType<typeof messageQueueItemSchema>, 'project'> & {
+export type MessageQueueItem = Omit<
+  InferType<typeof messageQueueItemSchema>,
+  'project' | 'derivedFrom'
+> & {
+  derivedFrom?: { sessionId: string; userTurnId: string };
   project: ProjectRef | undefined;
 };
 export type MessageQueueItemInput = Omit<
   InferInputType<typeof messageQueueItemSchema>,
-  'project' | 'acpSessionConfig' | 'paused' | 'userName'
+  'project' | 'acpSessionConfig' | 'paused' | 'userName' | 'author' | 'derivedFrom'
 > & {
+  derivedFrom?: { sessionId: string; userTurnId: string };
   project: ProjectRef | undefined;
   paused?: boolean;
   userName?: string;
+  author?: import('./message-author').MessageAuthor;
   acpSessionConfig?: import('./ai').ACPSessionConfig &
     Pick<import('./ai').SessionTurnInputConfig, '_lodyAutomation'>;
+};
+
+/**
+ * Fields written when saving a composer edit of a queued row. `author` is a
+ * required key so taking ownership explicitly clears any external origin rather
+ * than leaving stale Loro metadata behind.
+ */
+export type QueuedMessageEditPatch = Pick<
+  MessageQueueItem,
+  'task' | 'userId' | 'userName' | 'isEditing' | 'editingStartedAt' | 'acpSessionConfig'
+> & {
+  author: import('./message-author').MessageAuthor | undefined;
 };
 
 /**
@@ -1016,6 +1182,12 @@ export type MachineMeta = {
   /** Versioned daemon protocols available to remote and local clients. */
   protocolCapabilities?: MachineProtocolCapabilities;
   /**
+   * Encrypted Workspace Meta hint for E2EE Code Collab v3 (`hostInstance`,
+   * `capabilityGeneration`, `capabilities`). Never an authorization credential:
+   * every E2EE v3 RPC is authenticated via the signed E2EE Feature RPC chain.
+   */
+  codeCollabV3E2eeContext?: import('./e2ee-rpc').E2eeCodeCollabV3ContextSnapshot;
+  /**
    * IANA zone of the machine's clock, e.g. `Asia/Shanghai` (under 50 bytes,
    * rewritten only at registration). Schedules owned by this machine are
    * authored on this clock; absent on older CLIs.
@@ -1051,7 +1223,7 @@ export const getMachineHostType = (meta: Pick<MachineMeta, 'hostType'>): Machine
   meta.hostType ?? 'user';
 
 export type SessionDoc = InferInputType<typeof sessionDocSchema>;
-export type SessionDocMeta = Omit<SessionDoc, '$cid' | 'history'> & {
+export type SessionDocMeta = Omit<SessionDoc, '$cid' | 'history' | 'mq'> & {
   session: { id: SessionId };
   history: SessionHistory[];
   mq?: MessageQueueItem[];

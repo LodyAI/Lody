@@ -37,7 +37,7 @@ Effect 保持锁定 4.0.2。`inbox/service.ts`拥有存储、信号和 scoped fi
 
 作者来源与展示快照分开：保留下来的当前 Operation 即使没有作者快照，只要保存了 `sourceTurnId`，读取时也以冻结的 `requesterSessionId/sourceTurnId` 保留最小 Agent 来源，通用名称为 `Agent`，不补 Role、模型或目录信息。create/chat 在任何发布前拒绝缺少来源身份的委派；普通用户入口仍署名 human。反向检查直接读取准确输入的 Agent `sessionId`，不依赖父子关系。此修复保留已有 Operation，不重写既有历史。
 
-Stop 请求详情改为 Session 控制文档内一个可覆盖的 `cancelRequest` 槽位，不再增加 metadata ID 字段。renderer 先持久保存详情，再写 `lastCanceledTurn = cancel-request:<id>`；RPC 保持立即发送，并使用同一 ID。Watcher 等待匹配的控制数据，通过独立取消链处理控制数据到达；旧版直接写 turn ID 的请求仍兼容。SQLite 负责持久去重，因此重开及迟到 RPC／兜底不会再次暂停新输入，新的点击仍有独立 ID。资源所有权、真实释放移交及暂停写盘失败恢复保持不变；本次 adapter 调整不扩展原生迁移。
+Stop 请求详情改为 Session 控制文档内一个可覆盖的 `cancelRequest` 槽位，不再增加 metadata ID 字段。使用原生引擎时，点击 Stop 后，渲染进程先在本地提交之前的撤回操作并暂停剩余草稿，再发送 RPC 和写入 `lastCanceledTurn = cancel-request:<id>`。否则，界面已隐藏但尚未删除的草稿可能在取消当前轮次时开始执行。RPC 使用同一 ID，本地写入失败时仍会尝试发送。Interrupt 仍立即发送 RPC。Watcher 等待匹配的控制数据，通过独立取消链处理控制数据到达；旧版直接写 turn ID 的请求仍兼容。SQLite 负责持久去重，因此重开及迟到 RPC／兜底不会再次暂停新输入，新的点击仍有独立 ID。资源所有权、真实释放移交及暂停写盘失败恢复保持不变；本次 adapter 调整不扩展原生迁移。
 
 与主分支 `09407b3b7` 合并后，保留原始 ACP 排空 → presence 清除 → turn／Inbox 移交的顺序。presence 清理失败仍保留旧执行所有者；daemon 关闭同时取消历史所属任务，并排空／恢复关闭 Inbox。依赖维持合并后的锁定版本，包括 Streams 0.17.0、Effect 4.0.2。能力注册同时保留 Inbox v2 和主分支新增的 Magpie／DSH 能力，不互相覆盖。
 
@@ -60,7 +60,7 @@ Agent 发起的 turn 结束后不发送用户完成通知。收尾读取本轮�
 合并 base `0b46cc2d8e33c6feafd08c00f51089456ab1e732`，不改写 PR 历史。冲突解决同时保留主分支可复用 Effect 函数转换及 lint 安装／检查脚本，以及 Inbox 准入与不重发、准确输入通知归属、sandbox 恢复 roots。解决后执行、sandbox、Coordinator 与 Inbox 六个 suite 共 391 项通过。全仓类型、lint（含 Effect lint）、format、quick 边界及文档检查通过；完整 CLI 测试 4137 通过、4 跳过，仍有合并前已观察到的同一 Git transport 失败，全仓检查未完整通过。
 
 [可用性决定](../bug-fix/2026-10-29-inbox-no-durable-block.zh.md) 取代启动 PID 证明、持久阻塞与离线人工恢复。
-旧理由保留在[归档记录](../../archived/bug-fix/2026-10-21-manual-inbox-recovery.zh.md)。未知提交仍不重放，排队输入和结果保留。
+旧理由保留在归档记录。未知提交仍不重放，排队输入和结果保留。
 
 准入锁同时计数等待者与持有者，仅在引用为零时移除；投影缓存跟随 SQLite 保留的回执清理。reconcile 使用具名 tracing，删除五处非空断言，明确 50 成员预览上限，release 重试使用自己的回执，不修改调用方事件。Scope 失败恢复保持原行为；注释明确底层延迟成功不会替换首次失败回执，没有证据支持重复 Scope.close 或改变 coordinator dispose。
 
@@ -142,10 +142,13 @@ main 的额度刷新合并在运行时 pin 回滚后重新带入升级过的 ACP
 
 ## 数据库启动降级
 
+目录监听只提示其他连接可能写入了 SQLite。把监听错误当成存储故障会停用可用的 Inbox，直接忽略又可能让回执一直等不到下一次事件。
+每次启动 coordinator 都由一个独立的 fiber 管理监听。监听失败后关闭旧句柄，定期沿用原有流程检查队列，重新订阅后再检查一次，覆盖更换期间的写入。停止时中断并等待该 fiber 退出。旧事件不会唤醒新一代。
+
 SQLite 打开／激活失败归可选的 coordinator 处理，不能阻断工作区启动。普通人类
 输入沿用无 Inbox 的路径；依赖它的工具在访问数据库前读取 daemon 当前可用性，
 包括已缓存的连接，避免接受无法调度回执的任务。应用入口持有一个启动重试定时器，
-从 30 秒倍增到最多 10 分钟；任一步同步初始化失败都立即撤下 Inbox，并沿用停止流程关闭部分初始化的资源后再重试，不取消或等待普通回合；stop／recoverStop 取消定时器。
+从 30 秒倍增到最多 10 分钟；必要步骤同步初始化失败都立即撤下 Inbox，并沿用停止流程关闭部分初始化的资源后再重试，不取消或等待普通回合；stop／recoverStop 取消定时器。
 schema/protocol 不兼容需要兼容版本，因此不自动重试。恢复后清除本地运行时提示。
 已有未知提交和资源释放规则继续生效；降级不能证明资源已释放。启动仍由已登记的
 应用入口负责；迁移尚未完成的 Session/ACP 适配器会扩大修复，不能改善本次边界。

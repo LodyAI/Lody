@@ -15,7 +15,7 @@ import { Button } from '@lody/ui/button';
 import { Dialog } from '@/ui/dialog';
 import { DEFAULT_CONVERSATION_FONT_SIZE, type ConversationFontSize } from '@/atoms/settings';
 import { formatDurationCompact, getDurationUnitLabels } from '@/lib/format-duration';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { withClassName } from '@/lib/stylex';
 import { styles } from './subagent-task-detail.stylex';
 import { styles as panelStyles } from './subagent-task-panel.stylex';
@@ -49,6 +49,7 @@ function TaskBrief({
   fontSize: ConversationFontSize;
   isCommand?: boolean;
 }) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   return (

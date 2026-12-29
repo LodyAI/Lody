@@ -232,25 +232,67 @@ test('nav icons sit on the sidebar leading column', async ({ page }) => {
   }
 });
 
-/* A row's last trailing mark — PR icon, a worktree glyph with no PR after it, or a
-   status mark — centres on one column, so a column of rows reads as a straight edge. */
+/* A row's last trailing mark — PR icon, a worktree glyph or idle mark with no
+   PR after it, or a status mark — centres on one column, so a column of rows
+   reads as a straight edge. */
 test('session rows centre their last trailing mark on one column', async ({ page }) => {
-  await page.goto('/iframe.html?id=sidebar-row-end-slot--trailing-column&viewMode=story');
-  const slots = page.locator('[data-session-row-end-slot]');
-  await expect(slots).toHaveCount(4);
-  const centres = await slots.evaluateAll((nodes) =>
-    nodes.map((slot) => {
-      const marks = Array.from(slot.querySelectorAll('svg, [data-session-row-indicator]')).filter(
-        (mark) => mark.getBoundingClientRect().width > 0 && !mark.parentElement?.closest('svg')
-      );
-      const last = marks.reduce((a, b) =>
-        b.getBoundingClientRect().right > a.getBoundingClientRect().right ? b : a
-      );
-      const box = last.getBoundingClientRect();
-      return box.left + box.width / 2;
-    })
-  );
-  for (const centre of centres) expect(Math.abs(centre - centres[0]!)).toBeLessThanOrEqual(0.5);
+  const measureCentres = async (story: string, expectedSlots: number, expectedIdle: number) => {
+    await page.goto(`/iframe.html?id=${story}&viewMode=story`);
+    await expect(page.locator('[data-session-idle]')).toHaveCount(expectedIdle, {
+      timeout: 30_000,
+    });
+    const slots = page.locator('[data-session-row-end-slot]');
+    await expect(slots).toHaveCount(expectedSlots);
+    const centres = await slots.evaluateAll((nodes) => {
+      const isVisibleInSlot = (el: Element, root: Element) => {
+        let cur: Element | null = el;
+        while (cur && cur !== root) {
+          if (parseFloat(getComputedStyle(cur).opacity) === 0) return false;
+          cur = cur.parentElement;
+        }
+        return true;
+      };
+      return nodes.map((slot) => {
+        const marks = Array.from(slot.querySelectorAll('svg, [data-session-row-indicator]')).filter(
+          (mark) =>
+            mark.getBoundingClientRect().width > 0 &&
+            !mark.parentElement?.closest('svg') &&
+            isVisibleInSlot(mark, slot)
+        );
+        const last = marks.reduce((a, b) =>
+          b.getBoundingClientRect().right > a.getBoundingClientRect().right ? b : a
+        );
+        const box = last.getBoundingClientRect();
+        return box.left + box.width / 2;
+      });
+    });
+    for (const centre of centres) expect(Math.abs(centre - centres[0]!)).toBeLessThanOrEqual(0.5);
+  };
+
+  await measureCentres('sidebar-row-end-slot--trailing-column', 6, 2);
+  await measureCentres('sidebar-row-end-slot--section-rows', 8, 3);
+});
+
+test('numbered Control pills fit between the truncated session title and the row edge', async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto('/iframe.html?id=sidebar-shortcut-pills--pill-gallery&viewMode=story');
+  const pill = page.locator('[data-sidebar-shortcut-platform="windows"]');
+  const row = page.locator('[data-sidebar-session-id="gal-2"]').filter({ has: pill });
+  await expect(row).toBeVisible({ timeout: 30_000 });
+  const title = row.getByText('Long conversation title', { exact: false });
+  for (const fontSize of [14, 18]) {
+    await page.evaluate(
+      (size) => document.documentElement.style.setProperty('--ui-font-size', `${size}px`),
+      fontSize
+    );
+    const titleBox = await title.boundingBox();
+    const pillBox = await row.locator(pill).boundingBox();
+    const rowBox = await row.boundingBox();
+    expect(pillBox!.x).toBeGreaterThan(titleBox!.x + titleBox!.width);
+    expect(pillBox!.x + pillBox!.width).toBeLessThanOrEqual(rowBox!.x + rowBox!.width);
+  }
 });
 
 /* ⇧'s lucide artwork fills ~55% of its grid where ⌘'s fills 75%; the pill
@@ -467,6 +509,337 @@ test('settings account avatars stay square and centred on the navigation row', a
           expect(await image.boundingBox()).toEqual(face);
           await expect(image).toHaveCSS('object-fit', 'cover');
         }
+      }
+    }
+  }
+});
+
+test('sidebar bottom floating update banner stays above sticky section headers', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 900, height: 520 });
+  await page.goto(
+    '/iframe.html?id=components-lodysidebar--sticky-section-headers-with-update-banner&viewMode=story'
+  );
+
+  const restartButton = page.getByRole('button', { name: 'Update & Restart' });
+  const laterButton = page.getByRole('button', { name: 'Later' });
+  const viewport = page.locator('[data-scroll-area-viewport]').first();
+  const secondSectionHeader = page.getByText('MacBook Pro', { exact: true });
+
+  await expect(restartButton).toBeVisible();
+  await expect(laterButton).toBeVisible();
+  await expect(viewport).toBeVisible();
+  await expect(secondSectionHeader).toBeVisible();
+
+  // Scroll the sticky section header directly behind the update banner's action buttons.
+  const restartBox = await restartButton.boundingBox();
+  const headerBox = await secondSectionHeader.boundingBox();
+  expect(restartBox).not.toBeNull();
+  expect(headerBox).not.toBeNull();
+  const deltaY = headerBox!.y + headerBox!.height / 2 - (restartBox!.y + restartBox!.height / 2);
+  await viewport.evaluate((el, y) => {
+    el.scrollTop += y;
+  }, deltaY);
+
+  const updatedRestartBox = await restartButton.boundingBox();
+  const updatedLaterBox = await laterButton.boundingBox();
+  const updatedHeaderBox = await secondSectionHeader.boundingBox();
+  expect(updatedRestartBox).not.toBeNull();
+  expect(updatedLaterBox).not.toBeNull();
+  expect(updatedHeaderBox).not.toBeNull();
+  expect(updatedHeaderBox!.y + updatedHeaderBox!.height).toBeGreaterThan(updatedRestartBox!.y);
+  expect(updatedHeaderBox!.y).toBeLessThan(updatedRestartBox!.y + updatedRestartBox!.height);
+
+  const restartHitInside = await restartButton.evaluate(
+    (button, point) => {
+      const hit = document.elementFromPoint(point.x, point.y);
+      return hit ? button.contains(hit) : false;
+    },
+    {
+      x: updatedRestartBox!.x + updatedRestartBox!.width / 2,
+      y: updatedRestartBox!.y + updatedRestartBox!.height / 2,
+    }
+  );
+
+  const laterHitInside = await laterButton.evaluate(
+    (button, point) => {
+      const hit = document.elementFromPoint(point.x, point.y);
+      return hit ? button.contains(hit) : false;
+    },
+    {
+      x: updatedLaterBox!.x + updatedLaterBox!.width / 2,
+      y: updatedLaterBox!.y + updatedLaterBox!.height / 2,
+    }
+  );
+
+  expect(restartHitInside).toBe(true);
+  expect(laterHitInside).toBe(true);
+
+  // Scrolling past the section header still pins it at the top of the scroll viewport.
+  const viewportBox = await viewport.boundingBox();
+  expect(viewportBox).not.toBeNull();
+  await viewport.evaluate(
+    (el, y) => {
+      el.scrollTop += y;
+    },
+    updatedHeaderBox!.y - viewportBox!.y + 120
+  );
+  const pinnedHeaderBox = await secondSectionHeader.boundingBox();
+  expect(pinnedHeaderBox).not.toBeNull();
+  expect(pinnedHeaderBox!.y).toBeGreaterThanOrEqual(viewportBox!.y - 1);
+  expect(pinnedHeaderBox!.y).toBeLessThan(viewportBox!.y + 32);
+});
+
+test('sidebar overlay scrollbar stays above custom pin sections and sticky headers and remains draggable', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 900, height: 500 });
+  await page.goto('/iframe.html?id=components-lodysidebar--sticky-pinned-sections&viewMode=story');
+
+  const viewport = page.locator('[data-scroll-area-viewport]').first();
+  await expect(viewport).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Lody Ops', exact: true })).toBeVisible();
+
+  const viewportBox = (await viewport.boundingBox())!;
+  expect(viewportBox).not.toBeNull();
+
+  // Trigger user wheel scrolling so the overlay vertical scrollbar appears.
+  await page.mouse.move(
+    viewportBox.x + viewportBox.width / 2,
+    viewportBox.y + viewportBox.height / 2
+  );
+  await page.mouse.wheel(0, 40);
+
+  const scrollbar = page.locator('[data-orientation="vertical"]').first();
+  await expect(scrollbar).toBeVisible();
+  await expect
+    .poll(() => scrollbar.evaluate((el) => getComputedStyle(el).pointerEvents))
+    .toBe('auto');
+
+  const hitResults = await page.evaluate(() => {
+    const vp = document.querySelector<HTMLElement>('[data-scroll-area-viewport]')!;
+    const root = vp.parentElement!;
+    const sb = root.querySelector<HTMLElement>('[data-orientation="vertical"]')!;
+    const thumb = sb.firstElementChild as HTMLElement;
+    const thumbRect = thumb.getBoundingClientRect();
+    const vpRect = vp.getBoundingClientRect();
+
+    return Array.from(vp.querySelectorAll<HTMLElement>('div'))
+      .filter((el) => getComputedStyle(el).position === 'sticky')
+      .map((el) => {
+        const rect = el.getBoundingClientRect();
+        return {
+          text: (el.textContent ?? '').trim(),
+          rect,
+        };
+      })
+      .filter(
+        ({ rect }) =>
+          rect.bottom > vpRect.top &&
+          rect.top < vpRect.bottom &&
+          rect.right > thumbRect.left &&
+          rect.bottom > thumbRect.top &&
+          rect.top < thumbRect.bottom
+      )
+      .map(({ text, rect }) => {
+        const x = thumbRect.left + 0.5;
+        const y = Math.min(
+          vpRect.bottom - 2,
+          Math.max(vpRect.top + 2, (rect.top + rect.bottom) / 2)
+        );
+        const hit = document.elementFromPoint(x, y);
+        return {
+          text,
+          x,
+          y,
+          hitsScrollbar: hit ? sb.contains(hit) : false,
+        };
+      });
+  });
+
+  expect(hitResults.length).toBeGreaterThanOrEqual(2);
+  for (const result of hitResults) {
+    expect(
+      result.hitsScrollbar,
+      `expected scrollbar on top of sticky header "${result.text}"`
+    ).toBe(true);
+  }
+
+  // Dragging from the left edge of the thumb that overlaps a sticky custom section header scrolls the list.
+  const target = hitResults[0]!;
+  await page.mouse.wheel(0, 1);
+  const scrollBeforeDrag = await viewport.evaluate((el) => el.scrollTop);
+  await page.mouse.move(target.x, target.y);
+  await page.mouse.down();
+  await page.mouse.move(target.x, target.y + 80, { steps: 6 });
+  await page.mouse.up();
+  await expect
+    .poll(() => viewport.evaluate((el) => el.scrollTop))
+    .toBeGreaterThan(scrollBeforeDrag + 20);
+
+  // Sticky pinning still holds when scrolling past a custom section header.
+  const lodyOpsButton = page.getByRole('button', { name: 'Lody Ops', exact: true });
+  await viewport.evaluate((el) => {
+    el.scrollTop = 140;
+  });
+  const pinnedBox = (await lodyOpsButton.boundingBox())!;
+  expect(pinnedBox.y).toBeGreaterThanOrEqual(viewportBox.y - 1);
+  expect(pinnedBox.y).toBeLessThan(viewportBox.y + 32);
+
+  // Collapsing and expanding a custom pin section still toggles its rows.
+  await viewport.evaluate((el) => {
+    el.scrollTop = 0;
+  });
+  await expect(page.getByText('Cluster health review', { exact: true })).toBeVisible();
+  await lodyOpsButton.click();
+  await expect(page.getByText('Cluster health review', { exact: true })).toHaveCount(0);
+  await lodyOpsButton.click();
+  await expect(page.getByText('Cluster health review', { exact: true })).toBeVisible();
+});
+
+test('sidebar footer replaces Help with a blue update-ready button and shows Chinese hover tooltip', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 900, height: 520 });
+  await page.goto(
+    '/iframe.html?id=components-sidebarfooter--update-ready&viewMode=story&globals=locale:zh_CN'
+  );
+
+  const updateButton = page.locator('[data-sidebar-update-ready]');
+  await expect(updateButton).toBeVisible();
+  await expect(updateButton).toHaveAttribute('aria-label', '重启并更新');
+  await expect(page.locator('[data-sidebar-footer] button[aria-label]')).toHaveCount(3);
+  await expect(page.locator('[data-sidebar-footer] button[aria-label="帮助"]')).toHaveCount(0);
+
+  const settingsButton = page.locator('[data-sidebar-footer] button[aria-label="设置"]');
+  const updateBox = await updateButton.boundingBox();
+  const settingsBox = await settingsButton.boundingBox();
+  expect(updateBox).not.toBeNull();
+  expect(settingsBox).not.toBeNull();
+  expect(updateBox!.width).toBe(28);
+  expect(updateBox!.height).toBe(28);
+  expect(
+    Math.abs(updateBox!.y + updateBox!.height / 2 - (settingsBox!.y + settingsBox!.height / 2))
+  ).toBeLessThan(0.5);
+
+  const backgroundColor = await updateButton.evaluate((el) => getComputedStyle(el).backgroundColor);
+  const channels = backgroundColor.match(/[\d.]+/g)?.map(Number) ?? [];
+  expect(channels.length).toBeGreaterThanOrEqual(3);
+  expect(channels[2]!).toBeGreaterThan(channels[0]! + 60);
+  expect(channels[2]!).toBeGreaterThan(channels[1]! + 40);
+
+  await updateButton.hover();
+  await expect(page.getByText('重启并更新', { exact: true })).toBeVisible();
+
+  await page.goto(
+    '/iframe.html?id=components-sidebarfooter--update-ready-restarting&viewMode=story&globals=locale:zh_CN'
+  );
+  const restartingButton = page.locator('[data-sidebar-update-ready]');
+  await expect(restartingButton).toBeDisabled();
+  await expect(restartingButton).toHaveAttribute('aria-busy', 'true');
+  await expect(restartingButton.locator('[data-slot="spinner"]')).toBeVisible();
+});
+
+test('show more and show less rows match one-line session row height and title column across sidebar lists', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1000, height: 900 });
+  await page.goto('/iframe.html?id=sidebar-row-end-slot--show-more-rows&viewMode=story');
+
+  const sessionList = page.locator('[data-show-more-list="session-list"]');
+  await expect(sessionList.locator('[data-sidebar-show-more]')).toBeVisible({ timeout: 30_000 });
+  await sessionList.locator('[data-sidebar-show-more]').click();
+  await expect(sessionList.locator('[data-sidebar-show-less]')).toBeVisible();
+
+  const lists = [
+    {
+      name: 'updated',
+      showMoreSelector: '[data-sidebar-updated-show-more]',
+      showLessSelector: '[data-sidebar-updated-show-less]',
+    },
+    {
+      name: 'session-list',
+      showMoreSelector: '[data-sidebar-show-more]',
+      showLessSelector: '[data-sidebar-show-less]',
+    },
+    {
+      name: 'local-project',
+      showMoreSelector: '[data-sidebar-show-more]',
+      showLessSelector: '[data-sidebar-show-less]',
+    },
+  ] as const;
+
+  for (const fontSize of [12, 14, 16, 18]) {
+    await page.evaluate(
+      (size) => document.documentElement.style.setProperty('--ui-font-size', `${size}px`),
+      fontSize
+    );
+    for (const list of lists) {
+      const measured = await page
+        .locator(`[data-show-more-list="${list.name}"]`)
+        .evaluate((container, selectors) => {
+          const textLeft = (element: Element | null) => {
+            if (!element) return null;
+            const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+            let node = walker.nextNode();
+            while (node) {
+              if (node.textContent && node.textContent.trim().length > 0) {
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                const rect = range.getClientRects()[0];
+                if (rect) return rect.left;
+              }
+              node = walker.nextNode();
+            }
+            return element.getBoundingClientRect().left;
+          };
+          const row = container.querySelector('[data-sidebar-session-id]');
+          const showMore = container.querySelector(selectors.showMoreSelector);
+          const showLess = container.querySelector(selectors.showLessSelector);
+          if (!row || !showMore || !showLess) return null;
+          return {
+            sessionRow: {
+              height: row.getBoundingClientRect().height,
+              titleLeft: textLeft(row),
+            },
+            showMore: {
+              height: showMore.getBoundingClientRect().height,
+              labelLeft: textLeft(showMore),
+            },
+            showLess: {
+              height: showLess.getBoundingClientRect().height,
+              labelLeft: textLeft(showLess),
+            },
+          };
+        }, list);
+
+      expect(measured, `${list.name} at ${fontSize}px`).not.toBeNull();
+      const { sessionRow, showMore, showLess } = measured!;
+      expect(sessionRow.titleLeft, `${list.name} titleLeft at ${fontSize}px`).not.toBeNull();
+      expect(showMore.labelLeft, `${list.name} showMore labelLeft at ${fontSize}px`).not.toBeNull();
+      expect(showLess.labelLeft, `${list.name} showLess labelLeft at ${fontSize}px`).not.toBeNull();
+      expect(
+        Math.abs(showMore.height - sessionRow.height),
+        `${list.name} showMore height ${showMore.height} vs row ${sessionRow.height} at ${fontSize}px`
+      ).toBeLessThan(0.5);
+      expect(
+        Math.abs(showLess.height - sessionRow.height),
+        `${list.name} showLess height ${showLess.height} vs row ${sessionRow.height} at ${fontSize}px`
+      ).toBeLessThan(0.5);
+      expect(
+        Math.abs(showMore.labelLeft! - sessionRow.titleLeft!),
+        `${list.name} showMore labelLeft ${showMore.labelLeft} vs row ${sessionRow.titleLeft} at ${fontSize}px`
+      ).toBeLessThanOrEqual(1);
+      expect(
+        Math.abs(showLess.labelLeft! - sessionRow.titleLeft!),
+        `${list.name} showLess labelLeft ${showLess.labelLeft} vs row ${sessionRow.titleLeft} at ${fontSize}px`
+      ).toBeLessThanOrEqual(1);
+      if (fontSize === 14) {
+        expect(
+          Math.abs(sessionRow.height - 26),
+          `${list.name} row height ${sessionRow.height} at 14px`
+        ).toBeLessThan(0.5);
       }
     }
   }

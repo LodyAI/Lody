@@ -262,14 +262,12 @@ describe('session history storage (integration)', () => {
         {
           path: diffA.path,
           changeType: 'update',
-          contentOldText: diffA.oldText,
-          contentNewText: diffA.newText,
+          contentDiff: { oldText: diffA.oldText, newText: diffA.newText },
         },
         {
           path: diffB.path,
           changeType: 'update',
-          contentOldText: diffB.oldText,
-          contentNewText: diffB.newText,
+          contentDiff: { oldText: diffB.oldText, newText: diffB.newText },
         },
       ]);
       expect(ownedEdits).toEqual([
@@ -303,7 +301,10 @@ describe('session history storage (integration)', () => {
     });
     Object.assign(client, {
       acpSessionId: 'root-acp',
-      lodyExtensionCapabilities: { subagentEvents: { version: 1 } },
+      transport: {
+        kind: 'v1',
+        lodyCapabilities: { subagentEvents: { version: 1 } },
+      },
     });
     const snapshot: LodySubagentSnapshot = {
       state: 'running',
@@ -405,7 +406,12 @@ describe('session history storage (integration)', () => {
           }),
         }),
       ]);
-      Object.assign(client, { lodyExtensionCapabilities: {} });
+      Object.assign(client, {
+        transport: {
+          kind: 'v1',
+          lodyCapabilities: {},
+        },
+      });
       await send({ ...base, runId: 'unnegotiated', type: 'snapshot', snapshot });
       expect(queued).toEqual([]);
     } finally {
@@ -509,6 +515,49 @@ describe('session history storage (integration)', () => {
       },
     ]);
     expect(doc.handle?.doc.export({ mode: 'snapshot' }).length).toBeLessThan(2500);
+  });
+
+  it('summarizes silent shell successes but keeps interrupted and conflicting exit diagnostics', async () => {
+    const repo = await LoroRepo.create({});
+    const doc = new SessionDocument(repo, uuidv4() as SessionId);
+    await doc.initOffline();
+    const command = 'export VAR=1; git status';
+    try {
+      for (const [toolCallId, rawOutput] of Object.entries({
+        silent: { exit_code: 0, output: '' },
+        interrupted: { exit_code: 0, signal: 'SIGTERM', output: 'interrupted' },
+        conflict: { exit_code: 0, exitCode: 1, output: 'conflict' },
+      })) {
+        await appendAutonomousACPNotifications(doc, {
+          sessionId: 'agent',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId,
+            title: command,
+            kind: 'execute',
+            status: 'in_progress',
+            _meta: { lody: { toolName: 'exec_command' } },
+            rawInput: { command },
+          },
+        });
+        await appendAutonomousACPNotifications(doc, {
+          sessionId: 'agent',
+          update: { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', rawOutput },
+        });
+      }
+      const history = await doc.sessionData.history.readAll();
+      const silent = findToolCall(history, 'silent');
+      expect(silent?.title).toBe('… git status');
+      expect(silent?.content).toBeUndefined();
+      for (const id of ['interrupted', 'conflict']) {
+        expect(findToolCall(history, id)?.content).toMatchObject([
+          { type: 'terminal_command', command },
+          { type: 'terminal_output', output: id },
+        ]);
+      }
+    } finally {
+      await repo.destroy();
+    }
   });
 
   describe('running tool snapshots do not accumulate in the document', () => {
@@ -820,8 +869,7 @@ describe('session history storage (integration)', () => {
         {
           path: '/tmp/acp-history-storage.txt',
           changeType: 'update',
-          contentOldText: oldText,
-          contentNewText: newText,
+          contentDiff: { oldText, newText },
         },
       ]);
 
@@ -852,10 +900,8 @@ describe('session history storage (integration)', () => {
         undefined
       );
 
-      // A created-file diff block (oldText: null) proves the full new text.
-      expect(newFileEditsSeen).toEqual([
-        { path: '/tmp/new-file.txt', changeType: 'add', fullNewText: 'created\n' },
-      ]);
+      // A created-file diff block (oldText: null) reports an add edit; new text is read from disk.
+      expect(newFileEditsSeen).toEqual([{ path: '/tmp/new-file.txt', changeType: 'add' }]);
 
       history = await doc.sessionData.history.readAll();
       const editTool = findToolCall(history, editId);
@@ -1280,7 +1326,17 @@ describe('session history storage (integration)', () => {
         (item): item is Extract<typeof item, { type: 'tool_call' }> =>
           item.type === 'tool_call' && item.toolCallId === 'sub-other'
       );
-      expect(subTool?.content).toHaveLength(1);
+      // The image's bytes never reach history; only its "not saved" marker remains.
+      expect(subTool?.content).toHaveLength(2);
+      expect(subTool?.content?.[1]).toEqual({
+        type: 'content',
+        content: {
+          type: 'image',
+          data: '',
+          mimeType: 'image/png',
+          _meta: { lody: { imageOmitted: true } },
+        },
+      });
       const subBlock = subTool?.content?.[0];
       if (
         subBlock?.type === 'content' &&

@@ -1,9 +1,10 @@
 /** Whole-vault replacement: every workspace proves its new R before any old R is
  * revoked, and the old vault retires last. */
-import { Cause, Effect, Result, type Scope } from 'effect';
+import { Cause, Effect, Exit, Result, type Scope } from 'effect';
 import {
   Bytes,
   RecoveryVaults,
+  type readWorkspaceRecoveryProgress,
   type EpochStagedGroup,
   type PasswordKdfParams,
   type RecoveryCredentialRegistration,
@@ -12,10 +13,9 @@ import {
   type WorkspaceRecoveryInput,
 } from '@lody/e2ee-core';
 import {
-  MAX_VAULT_PASSWORD_GENERATIONS,
+  readLatestPasswordWraps,
   hashRecordBytes,
   parseRecoveryFile,
-  passwordWrapEntryId,
 } from '@lody/e2ee-core/protocol';
 import { RecoveryVaultLocalStore, type RecoveryVaultStore } from '@lody/e2ee-core/services';
 import type { E2eePasskeyPort } from '@lody/platform/e2ee-passkey';
@@ -95,21 +95,18 @@ export const readVaultMethods = (input: {
   readonly isReplacing?: boolean;
 }): Effect.Effect<RecoveryVaultMethodsSummary, unknown> =>
   Effect.gen(function* () {
-    const slotIds = Array.from({ length: MAX_VAULT_PASSWORD_GENERATIONS }, (_, generation) =>
-      passwordWrapEntryId(input.vaultId, generation)
+    const [fileEntry, firstWraps, summaryRaw, remoteIndex] = yield* Effect.all(
+      [
+        input.store.readEntry(input.vaultId, input.vaultId),
+        // The first page of password slots does not depend on the index, so read it alongside.
+        readLatestPasswordWraps(input.store, input.vaultId, -1, 1),
+        input.local.read(methodsSummaryKey(input.vaultId)),
+        typeof input.store.readIndex === 'function'
+          ? input.store.readIndex(input.vaultId)
+          : Effect.succeed(null),
+      ],
+      { concurrency: 'unbounded' }
     );
-    const [fileEntry, slots, summaryRaw, remoteIndex] = yield* Effect.all([
-      input.store.readEntry(input.vaultId, input.vaultId),
-      typeof input.store.readEntries === 'function'
-        ? input.store.readEntries(input.vaultId, slotIds)
-        : Effect.forEach(slotIds, (entryId) => input.store.readEntry(input.vaultId, entryId), {
-            concurrency: 4,
-          }),
-      input.local.read(methodsSummaryKey(input.vaultId)),
-      typeof input.store.readIndex === 'function'
-        ? input.store.readIndex(input.vaultId)
-        : Effect.succeed(null),
-    ]);
     const hasFile = fileEntry !== null;
     const summary = parseMethodsSummary(summaryRaw);
     const remoteRevision = remoteIndex?.revision ?? -1;
@@ -120,7 +117,9 @@ export const readVaultMethods = (input: {
         hasPasskey: summary.hasPasskey,
       };
     }
-    const hasPassword = slots.some((entry) => entry !== null);
+    const hasPassword =
+      firstWraps.length > 0 ||
+      (yield* readLatestPasswordWraps(input.store, input.vaultId, remoteRevision, 1, 8)).length > 0;
     if (input.isReplacing) {
       if (!hasFile && remoteIndex === null) {
         return { hasFile: false, hasPassword: false, hasPasskey: false };
@@ -135,6 +134,38 @@ export const readVaultMethods = (input: {
       hasPasskey: summary?.hasPasskey ?? null,
     };
   });
+
+export type RecoveryWorkspaceStatus =
+  | { readonly kind: 'notSet' }
+  | { readonly kind: 'saved' }
+  | { readonly kind: 'verified'; readonly update: number }
+  /** Its recovery device was revoked. This vault can never cover it again; a new one can. */
+  | { readonly kind: 'revoked' }
+  | { readonly kind: 'unknown' };
+
+/** One workspace's recovery status from this device's journal, which needs no V, and its
+ * stored verified ledger. A key update after the test shows only at the next real test. */
+export const recoveryWorkspaceStatus = Effect.fnUntraced(function* (
+  progress:
+    | Pick<
+        Effect.Success<ReturnType<typeof readWorkspaceRecoveryProgress>>[number],
+        'stage' | 'testedEpoch' | 'recoveryDevice'
+      >
+    | undefined,
+  /** The workspace's devices in the verified ledger, by transport key. */
+  ledgerDevices: Effect.Effect<readonly { readonly key: string; readonly kind: string }[], unknown>
+): Effect.fn.Return<RecoveryWorkspaceStatus> {
+  if (!progress) return { kind: 'notSet' };
+  if (progress.stage === 'unknown') return { kind: 'unknown' };
+  if (progress.recoveryDevice === null) return { kind: 'saved' };
+  const devices = yield* Effect.exit(ledgerDevices);
+  if (Exit.isFailure(devices)) return { kind: 'unknown' };
+  if (!devices.value.some((row) => row.kind === 'recovery' && row.key === progress.recoveryDevice))
+    return { kind: 'revoked' };
+  return progress.stage === 'recoverable' && progress.testedEpoch !== null
+    ? { kind: 'verified', update: progress.testedEpoch }
+    : { kind: 'saved' };
+});
 
 /** The service's replacement bookkeeping. It never decides trust. */
 export interface RecoveryVaultReplacement {
@@ -242,7 +273,8 @@ export const planVaultReplacement = <W extends { readonly id: string }>(
 });
 
 export type VaultReplacementResult =
-  | { readonly outcome: 'Committed' }
+  /** `unconfirmed`: abandoned where this device cannot tell whether a new R remains active. */
+  | { readonly outcome: 'Committed'; readonly unconfirmed?: true }
   /** Stopped at this workspace. Rerunning resumes; nothing is signed twice. */
   | { readonly outcome: 'Pending'; readonly step: 'setup' | 'revoke'; readonly workspace: string };
 
@@ -303,16 +335,20 @@ export const replaceAccountVault = Effect.fnUntraced(function* (input: {
   return { outcome: 'Committed' } satisfies VaultReplacementResult as VaultReplacementResult;
 });
 
+export type OwnRecoveryRevocation = { readonly outcome: string; readonly unconfirmed?: true };
+
 /** Give up an unfinished replacement on the device that started it: only its journal
- * tells a new R from an old one. The older vault is untouched. */
+ * tells a new R from an old one. Another device can still retire the vault, but the result
+ * is then `unconfirmed`. The older vault is untouched. */
 export const abandonVaultReplacement = Effect.fnUntraced(function* (input: {
   readonly workspaces: readonly {
     readonly name: string;
-    readonly revokeOwnRecoveryDevice: () => Effect.Effect<{ readonly outcome: string }, unknown>;
+    readonly revokeOwnRecoveryDevice: () => Effect.Effect<OwnRecoveryRevocation, unknown>;
   }[];
   /** Retire the unfinished vault. Runs once every new R is revoked. */
   readonly abandon: () => Effect.Effect<void, unknown>;
 }) {
+  let unconfirmed = false;
   for (const workspace of input.workspaces) {
     const attempt = yield* Effect.result(workspace.revokeOwnRecoveryDevice());
     if (Result.isFailure(attempt)) {
@@ -325,9 +361,13 @@ export const abandonVaultReplacement = Effect.fnUntraced(function* (input: {
         step: 'revoke',
         workspace: workspace.name,
       } satisfies VaultReplacementResult as VaultReplacementResult;
+    if (attempt.success.unconfirmed) unconfirmed = true;
   }
   yield* input.abandon();
-  return { outcome: 'Committed' } satisfies VaultReplacementResult as VaultReplacementResult;
+  return {
+    outcome: 'Committed',
+    ...(unconfirmed ? { unconfirmed } : {}),
+  } satisfies VaultReplacementResult as VaultReplacementResult;
 });
 
 const normalizePasskeyLabel = (label: string) => {
@@ -543,7 +583,7 @@ export const abandonAccountVaultReplacementWorkflow = Effect.fnUntraced(function
   ) => Effect.Effect<
     readonly {
       readonly name: string;
-      readonly revokeOwnRecoveryDevice: () => Effect.Effect<{ readonly outcome: string }, unknown>;
+      readonly revokeOwnRecoveryDevice: () => Effect.Effect<OwnRecoveryRevocation, unknown>;
     }[],
     unknown,
     Scope.Scope
@@ -571,15 +611,22 @@ export const recoverySubmitOriginal =
     readonly append: (request: {
       readonly requestId: string;
       readonly recordHex: string;
+      /** The admission's exact possession evidence; absent for other records. */
+      readonly evidenceHex?: string;
       readonly credentialHash?: string;
     }) => Effect.Effect<{ readonly status: 'committed' | 'conflict' }, unknown>;
     readonly refresh: () => Effect.Effect<void, unknown>;
   }) =>
-  (record: Uint8Array, registration: RecoveryCredentialRegistration | null) =>
+  (
+    record: Uint8Array,
+    registration: RecoveryCredentialRegistration | null,
+    evidence: Uint8Array | null
+  ) =>
     Effect.gen(function* () {
       const reply = yield* input.append({
         requestId: toHex(hashRecordBytes(record).toBytes()),
         recordHex: toHex(record),
+        ...(evidence ? { evidenceHex: toHex(evidence) } : {}),
         ...(registration ? { credentialHash: toHex(registration.recoveryCredentialHash) } : {}),
       });
       yield* input.refresh();
@@ -627,7 +674,7 @@ export const recoveryFetchEnvelope =
         return staged ? { staged } : ({ pending: true } as const);
       }
       return {
-        sender: yield* Effect.fromResult(Bytes.signingPublicKey(fromHex(row.sender))),
+        sender: yield* Effect.fromResult(Bytes.deviceId(fromHex(row.sender))),
         frame: row.frame,
       };
     }).pipe(Effect.ensuring(Effect.sync(() => credential.fill(0))));

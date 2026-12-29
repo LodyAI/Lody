@@ -2,7 +2,7 @@ import * as React from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Command as CommandPrimitive } from 'cmdk';
 import { Search } from 'lucide-react';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { field } from '@lody/ui/field/field.tokens.stylex';
 import { popup } from '@lody/ui/popup/popup.tokens.stylex';
@@ -89,7 +89,8 @@ const styles = stylex.create({
     },
   },
   separator: {
-    marginInline: `calc(${popup.inset} * -1)`,
+    marginBlock: 0,
+    marginInline: `calc(${popup.inset} + ${popup.itemPaddingX})`,
     height: 1,
     backgroundColor: popup.separator,
   },

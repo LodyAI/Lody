@@ -1,7 +1,15 @@
 import { Context, Effect, Exit } from 'effect';
 import { squashFileLockFailure } from '@lody/shared/node/file-lock';
 import { GITHUB_CREDENTIAL_ENV_KEYS } from '@/lib/gh-token-env';
-import { RepoId, SessionId, isSafeProjectPath } from '@lody/shared';
+import {
+  RepoId,
+  SessionId,
+  formatBranchAlreadyExistsError,
+  formatBranchNotFoundError,
+  isSafeProjectPath,
+  isValidGitBranchName,
+  type SessionBranchErrorKind,
+} from '@lody/shared';
 import {
   localProjectsLegacy,
   type LocalProjectWorktreeBase,
@@ -19,12 +27,13 @@ import {
   LockTimeout,
 } from '@lody/shared/node/file-lock';
 import { redactUrlAuth } from '@/utils/github';
-import { getCredentialHelperHostPath } from '@/lib/git-credential-helper-script';
+import { getCredentialHelperPath } from '@/lib/git-credential-helper-script';
 import { formatErrorMessage } from '@/utils/format-error';
 
 import { CommandTimedOut } from '@lody/shared/node/process';
 import type { NodeProcessApi } from '@lody/shared/node/process';
 import { ensureLodyDataDir, getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { appendGitConfigEnvOverlay } from '@/lib/git/git-config-env';
 import {
   BEST_EFFORT_FETCH_TIMEOUT_MS,
   WorktreeGitCommandFailed,
@@ -44,6 +53,12 @@ import {
   isAllocatedSessionBranchName,
   resolveAvailableBranchName,
 } from './branch-name-allocation';
+import {
+  reclaimWorktree,
+  recoverInterruptedReclaim,
+  type ReclaimOutcome,
+  type ReclaimOwner,
+} from './worktree-reclaim';
 
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const LODY_LOCAL_BRANCH_PREFIX = 'lody/';
@@ -92,6 +107,21 @@ function realpathIfExists(value: string): string {
  *   - cache/{npm,pnpm,pip,...}/ (optional package manager caches)
  */
 
+export type WorktreeCreateTarget =
+  | {
+      readonly kind: 'restore';
+      readonly branchName: string;
+      readonly fallbackBaseBranch?: string;
+      readonly exactStartPoint?: string;
+    }
+  | { readonly kind: 'fork'; readonly exactStartPoint: string }
+  | { readonly kind: 'fresh'; readonly baseBranch?: string; readonly newBranchName?: string };
+
+export interface CreateWorktreeOptions {
+  readonly target?: WorktreeCreateTarget;
+  readonly auth?: WorktreeGitAuth | GitCredentialBrokerAuth;
+}
+
 export interface WorktreeInfo {
   sessionId: SessionId;
   hostPath: string;
@@ -112,6 +142,7 @@ export interface ArchivedWorktreeResult {
 
 export type WorktreeManagerSource =
   | { kind: 'github'; repoUrl?: string }
+  | { kind: 'gitlab'; repoUrl?: string }
   | { kind: 'local-shared'; sourceGitDir?: string; originalRootPath: string };
 
 export interface WorktreeManagerConfig {
@@ -182,6 +213,28 @@ const buildBrokerAuthEnv = (auth: GitCredentialBrokerAuth | undefined): NodeJS.P
         LODY_GIT_CRED_CONTEXT_FILE: undefined,
         LODY_GIT_CRED_BROKER_STATE_FILE: undefined,
       };
+
+export type WorktreeGitAuth =
+  | { kind: 'github-broker'; broker: GitCredentialBrokerAuth }
+  | { kind: 'gitlab-config'; configEntries: ReadonlyArray<readonly [string, string]> };
+
+function normalizeWorktreeGitAuth(
+  auth: WorktreeGitAuth | GitCredentialBrokerAuth | undefined
+): WorktreeGitAuth | undefined {
+  if (!auth) return undefined;
+  if ('kind' in auth) return auth;
+  return { kind: 'github-broker', broker: auth };
+}
+
+const buildGitAuthEnv = (auth: WorktreeGitAuth | undefined): NodeJS.ProcessEnv => {
+  if (!auth) return buildBrokerAuthEnv(undefined);
+  if (auth.kind === 'github-broker') return buildBrokerAuthEnv(auth.broker);
+  return {
+    ...buildBrokerAuthEnv(undefined),
+    GIT_TERMINAL_PROMPT: '0',
+    ...appendGitConfigEnvOverlay(process.env, auth.configEntries),
+  };
+};
 
 export type RemoveWorktreeOptions = {
   baseBranchName?: string;
@@ -333,7 +386,7 @@ export class WorktreeManager {
   constructor(config: WorktreeManagerConfig) {
     this.repoId = config.repoId;
     this.source = config.source ?? { kind: 'github', repoUrl: config.repoUrl };
-    this.repoUrl = this.source.kind === 'github' ? this.source.repoUrl : undefined;
+    this.repoUrl = this.source.kind === 'local-shared' ? undefined : this.source.repoUrl;
     this.logger = config.logger;
     this.nodeProcess = config.nodeProcess;
 
@@ -361,7 +414,10 @@ export class WorktreeManager {
 
   updateRepoUrl(repoUrl?: string): void {
     if (!repoUrl) return;
-    this.updateSource({ kind: 'github', repoUrl });
+    this.updateSource({
+      kind: this.source.kind === 'gitlab' ? 'gitlab' : 'github',
+      repoUrl,
+    });
   }
 
   updateSource(source?: WorktreeManagerSource): void {
@@ -388,10 +444,11 @@ export class WorktreeManager {
     args: string[],
     cwd: string,
     env?: NodeJS.ProcessEnv,
-    timeout?: number
+    timeout?: number,
+    input?: string
   ): Promise<string> {
     return worktreeGitLegacy.run(
-      { args, cwd, env, timeout },
+      { args, cwd, env, timeout, ...(input !== undefined ? { input } : {}) },
       { logger: this.logger, logPrefix: `[${this.repoId}]`, nodeProcess: this.nodeProcess }
     );
   }
@@ -446,7 +503,9 @@ export class WorktreeManager {
     }
 
     const remote = parseGitHubHttpsRemote(this.repoUrl);
-    const helperPath = getCredentialHelperHostPath(this.repoId);
+    const helperPath = options.brokerAuth?.stateFilePath
+      ? getCredentialHelperPath(options.brokerAuth.stateFilePath)
+      : undefined;
     // Probe the SAME broker the failing git command used. Reading process.env here
     // would probe whichever workspace wrote the global pointer last, which is exactly
     // the misrouting this argument exists to prevent — the resulting `repo_not_linked`
@@ -471,7 +530,7 @@ export class WorktreeManager {
       hasBrokerUrl: !!brokerUrl,
       hasBrokerToken: !!brokerToken,
       helperPath,
-      helperExists: fs.existsSync(helperPath),
+      helperExists: !!helperPath && fs.existsSync(helperPath),
       helperDebugFile: debugFile,
     };
 
@@ -531,6 +590,12 @@ export class WorktreeManager {
         `[${this.repoId}] Git auth failed with terminal prompts disabled, but repo URL is not a GitHub HTTPS remote`,
         diagnostics
       );
+      return;
+    }
+
+    if (!helperPath) {
+      diagnostics.helperProbe = { skipped: true };
+      this.logger.debug(`[${this.repoId}] GitHub HTTPS auth diagnostics`, diagnostics);
       return;
     }
 
@@ -594,7 +659,12 @@ export class WorktreeManager {
     if (!this.repoUrl) return;
 
     try {
-      await this.runGit(['remote', 'get-url', 'origin'], this.bareGitDir);
+      const currentOrigin = (
+        await this.runGit(['remote', 'get-url', 'origin'], this.bareGitDir)
+      ).trim();
+      if (this.source.kind === 'gitlab' && currentOrigin !== this.repoUrl) {
+        await this.runGit(['remote', 'set-url', 'origin', this.repoUrl], this.bareGitDir);
+      }
     } catch (error) {
       rethrowWorktreeGitInfrastructureFailure(error);
       await this.runGit(['remote', 'add', 'origin', this.repoUrl], this.bareGitDir);
@@ -690,13 +760,14 @@ export class WorktreeManager {
    */
   private async ensureRepoLocked(
     fetchMode: RepoFetchMode = 'best-effort',
-    brokerAuth?: GitCredentialBrokerAuth
-  ): Promise<void> {
+    auth?: WorktreeGitAuth
+  ): Promise<boolean> {
+    const brokerAuth = auth?.kind === 'github-broker' ? auth.broker : undefined;
     // Both branches below build every path they hand git out of this root, so prove it
     // is reachable once, here, and report it as Lody's own directory when it is not.
     if (this.source.kind === 'local-shared') {
       await this.ensureLocalSharedRepoLocked();
-      return;
+      return false;
     }
 
     ensureLodyDataDir();
@@ -712,7 +783,7 @@ export class WorktreeManager {
         await this.runGit(['init', '--bare'], this.bareGitDir);
         // Create initial commit so we have a main branch
         await this.createInitialCommit();
-        return;
+        return false;
       }
 
       // Clone bare repository
@@ -722,7 +793,7 @@ export class WorktreeManager {
         await this.runGit(
           ['clone', '--bare', cloneUrl, this.bareGitDir],
           this.baseDir,
-          buildBrokerAuthEnv(brokerAuth)
+          buildGitAuthEnv(auth)
         );
       } catch (error) {
         rethrowWorktreeGitInfrastructureFailure(error);
@@ -745,12 +816,15 @@ export class WorktreeManager {
       if (await this.isRepoEmpty()) {
         this.logger.debug(`[${this.repoId}] Remote repository is empty, creating initial commit`);
         await this.createInitialCommit();
+        return false;
       }
-      return;
+      // Populate `refs/remotes/origin/*` locally from the freshly cloned `refs/heads/*`
+      // so `createWorktree` does not have to run a redundant second network `git fetch`.
+      return await this.populateOriginRefsFromBareClone();
     }
 
     if (!this.repoUrl || fetchMode === 'skip') {
-      return;
+      return false;
     }
 
     await this.ensureOriginRemoteConfigured();
@@ -759,35 +833,11 @@ export class WorktreeManager {
       await this.runGit(
         ['fetch', 'origin', '--prune'],
         this.bareGitDir,
-        buildBrokerAuthEnv(brokerAuth),
+        buildGitAuthEnv(auth),
         fetchMode === 'best-effort' ? BEST_EFFORT_FETCH_TIMEOUT_MS : undefined
       );
-      let originHead: string | null = null;
-      let originMain: string | null = null;
-      let originMaster: string | null = null;
-      try {
-        originHead = await this.runGit(['rev-parse', 'origin/HEAD'], this.bareGitDir);
-      } catch (error) {
-        rethrowWorktreeGitInfrastructureFailure(error);
-        originHead = null;
-      }
-      try {
-        originMain = await this.runGit(['rev-parse', 'origin/main'], this.bareGitDir);
-      } catch (error) {
-        rethrowWorktreeGitInfrastructureFailure(error);
-        originMain = null;
-      }
-      try {
-        originMaster = await this.runGit(['rev-parse', 'origin/master'], this.bareGitDir);
-      } catch (error) {
-        rethrowWorktreeGitInfrastructureFailure(error);
-        originMaster = null;
-      }
-      this.logger.debug(
-        `[${this.repoId}] Fetch completed (origin/HEAD=${originHead ?? 'unknown'} origin/main=${
-          originMain ?? 'unknown'
-        } origin/master=${originMaster ?? 'unknown'})`
-      );
+      this.logger.debug(`[${this.repoId}] Fetch completed`);
+      return true;
     } catch (error) {
       // A bare timeout is projected only after the process Scope released.
       // Mixed timeout/release failures retain ProcessCleanupFailed and still escape.
@@ -797,7 +847,7 @@ export class WorktreeManager {
         error.cause instanceof CommandTimedOut
       ) {
         this.logger.warn(`[${this.repoId}] Fetch timed out; continuing from local refs`);
-        return;
+        return false;
       }
       rethrowWorktreeGitInfrastructureFailure(error);
       const message = error instanceof Error ? error.message : 'Unknown error';
@@ -812,6 +862,7 @@ export class WorktreeManager {
         });
       }
       this.logger.debug(`[${this.repoId}] Failed to fetch from origin: ${message}`);
+      return false;
     }
   }
 
@@ -988,7 +1039,7 @@ export class WorktreeManager {
       if (preferred) {
         if (preferred.startsWith('refs/heads/') || preferred.startsWith('refs/remotes/')) {
           if (await this.hasCommitish(preferred, env)) return preferred;
-          throw new Error(`Local project branch not found: ${preferred}`);
+          throw new Error(formatBranchNotFoundError('local', preferred));
         }
         // `preferred` can still be a pre-selector bare name, which git itself
         // would resolve local-first rather than reject.
@@ -1019,10 +1070,19 @@ export class WorktreeManager {
     const candidates: string[] = [];
 
     if (preferredBranch) {
-      if (this.repoUrl) {
-        candidates.push(`origin/${preferredBranch}`);
+      const explicitCandidates = this.repoUrl
+        ? [`origin/${preferredBranch}`, preferredBranch]
+        : [preferredBranch];
+      for (const candidate of explicitCandidates) {
+        if (await this.hasCommitish(candidate, env)) {
+          return candidate;
+        }
       }
-      candidates.push(preferredBranch);
+      // `main` / `master` may be synthesized when a caller omitted `branch` on a repo
+      // whose default branch differs; any other explicit branch must fail closed.
+      if (preferredBranch !== 'main' && preferredBranch !== 'master') {
+        throw new Error(formatBranchNotFoundError(this.getBranchErrorKind(), preferredBranch));
+      }
     } else if (this.repoUrl) {
       const primary = await this.resolvePrimaryRemoteBaseRef(env);
       if (primary) {
@@ -1081,9 +1141,13 @@ export class WorktreeManager {
   /**
    * Ensure the base repository is cloned/fetched
    */
-  async ensureRepo(options?: { brokerAuth?: GitCredentialBrokerAuth }): Promise<void> {
+  async ensureRepo(options?: {
+    auth?: WorktreeGitAuth;
+    brokerAuth?: GitCredentialBrokerAuth;
+  }): Promise<void> {
+    const auth = options?.auth ?? normalizeWorktreeGitAuth(options?.brokerAuth);
     return withRepoLock(this.repoId, async () => {
-      await this.ensureRepoLocked('best-effort', options?.brokerAuth);
+      await this.ensureRepoLocked('best-effort', auth);
     });
   }
 
@@ -1118,13 +1182,16 @@ export class WorktreeManager {
     return !!trimmed && !this.isCommonBaseBranchName(trimmed);
   }
 
-  private async hasLocalBranch(branchName: string): Promise<boolean> {
+  private async hasLocalBranch(
+    branchName: string,
+    cwd: string = this.getGitAdminCwd()
+  ): Promise<boolean> {
     const sanitized = branchName.trim();
     if (!sanitized) {
       return false;
     }
     try {
-      await this.runGit(['show-ref', '--verify', `refs/heads/${sanitized}`], this.getGitAdminCwd());
+      await this.runGit(['show-ref', '--verify', `refs/heads/${sanitized}`], cwd);
       return true;
     } catch (error) {
       rethrowWorktreeGitInfrastructureFailure(error);
@@ -1219,20 +1286,119 @@ export class WorktreeManager {
     );
   }
 
+  private async populateOriginRefsFromBareClone(): Promise<boolean> {
+    try {
+      // Mirror cloned heads into `refs/remotes/origin/*` locally via `update-ref`
+      // without invoking `git fetch` or hitting the network again.
+      const headsOutput = await this.runGit(['show-ref', '--heads'], this.bareGitDir);
+      const commands: string[] = [];
+      for (const rawLine of headsOutput.split('\n')) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const spaceIdx = line.indexOf(' ');
+        if (spaceIdx <= 0) continue;
+        const sha = line.slice(0, spaceIdx);
+        const ref = line.slice(spaceIdx + 1);
+        if (!ref.startsWith('refs/heads/')) continue;
+        const branch = ref.slice('refs/heads/'.length);
+        commands.push(`update refs/remotes/origin/${branch}\0${sha}\0\0`);
+      }
+      if (commands.length > 0) {
+        await this.runGit(
+          ['update-ref', '--stdin', '-z'],
+          this.bareGitDir,
+          undefined,
+          undefined,
+          commands.join('')
+        );
+      }
+      const headSymref = (
+        await this.runGit(['symbolic-ref', '--quiet', 'HEAD'], this.bareGitDir).catch((error) => {
+          rethrowWorktreeGitInfrastructureFailure(error);
+          return '';
+        })
+      ).trim();
+      if (headSymref.startsWith('refs/heads/')) {
+        const defaultBranch = headSymref.slice('refs/heads/'.length);
+        await this.runGit(
+          ['symbolic-ref', 'refs/remotes/origin/HEAD', `refs/remotes/origin/${defaultBranch}`],
+          this.bareGitDir
+        ).catch((error) => {
+          rethrowWorktreeGitInfrastructureFailure(error);
+        });
+      }
+      return true;
+    } catch (error) {
+      rethrowWorktreeGitInfrastructureFailure(error);
+      this.logger.debug(
+        `[${this.repoId}] Local bare-clone origin ref mirror failed: ${formatErrorMessage(error)}`
+      );
+      return false;
+    }
+  }
+
+  private getBranchErrorKind(): SessionBranchErrorKind {
+    if (this.source.kind === 'local-shared') return 'local';
+    if (this.source.kind === 'gitlab') return 'gitlab';
+    return 'github';
+  }
+
+  private async hasRefNamespaceConflict(
+    branchName: string,
+    options?: { includeOriginRemotes?: boolean }
+  ): Promise<boolean> {
+    const adminCwd = this.getGitAdminCwd();
+    const prefixes = options?.includeOriginRemotes
+      ? ['refs/heads/', 'refs/remotes/origin/']
+      : ['refs/heads/'];
+    const segments = branchName.split('/');
+    const checks: Promise<boolean>[] = [];
+    for (const prefix of prefixes) {
+      for (let i = 1; i < segments.length; i += 1) {
+        const ancestorRef = `${prefix}${segments.slice(0, i).join('/')}`;
+        checks.push(
+          this.runGit(['show-ref', '--verify', '--quiet', ancestorRef], adminCwd).then(
+            () => true,
+            (error) => {
+              rethrowWorktreeGitInfrastructureFailure(error);
+              return false;
+            }
+          )
+        );
+      }
+      checks.push(
+        this.runGit(
+          ['for-each-ref', '--count=1', '--format=%(refname)', `${prefix}${branchName}`],
+          adminCwd
+        ).then((out) => out.trim().length > 0)
+      );
+    }
+    return (await Promise.all(checks)).some(Boolean);
+  }
+
   private async runFreshWorktreeAddWithPruneRetry(
     sessionId: SessionId,
     worktreePath: string,
     startPoint: string,
     cwd: string,
-    env: NodeJS.ProcessEnv
-  ): Promise<void> {
-    const branchName = await this.resolveAvailableSessionBranchName(sessionId);
+    env: NodeJS.ProcessEnv,
+    requestedNewBranch?: string
+  ): Promise<string> {
+    const explicitBranch = requestedNewBranch?.trim();
+    const branchName = explicitBranch
+      ? await this.validateAvailableExplicitBranchName(explicitBranch)
+      : await this.resolveAvailableSessionBranchName(sessionId);
     const createArgs = ['worktree', 'add', '-b', branchName, worktreePath, startPoint];
     try {
       await this.runGit(createArgs, cwd, env);
-      return;
+      return branchName;
     } catch (error) {
       rethrowWorktreeGitInfrastructureFailure(error);
+      if (explicitBranch && this.isBranchNameConflictError(error)) {
+        throw new Error(formatBranchAlreadyExistsError(this.getBranchErrorKind(), explicitBranch), {
+          cause: error,
+        });
+      }
       if (!this.isLikelyStaleWorktreeError(error)) {
         throw error;
       }
@@ -1263,8 +1429,18 @@ export class WorktreeManager {
             cwd,
             env
           );
-          return;
+          return branchName;
         }
+      }
+
+      if (explicitBranch) {
+        await this.validateAvailableExplicitBranchName(explicitBranch);
+        await this.runGit(
+          ['worktree', 'add', '-b', explicitBranch, worktreePath, startPoint],
+          cwd,
+          env
+        );
+        return explicitBranch;
       }
 
       // The branch was not created by the failed command (or another writer won
@@ -1275,11 +1451,31 @@ export class WorktreeManager {
         cwd,
         env
       );
+      return retryBranchName;
     }
+  }
+
+  private async validateAvailableExplicitBranchName(requestedBranch: string): Promise<string> {
+    if (!isValidGitBranchName(requestedBranch)) {
+      throw new Error(`Invalid git branch name: ${requestedBranch}`);
+    }
+    const hasConflict = await this.hasRefNamespaceConflict(requestedBranch, {
+      includeOriginRemotes: !this.isLocalSharedSource(),
+    });
+    if (hasConflict) {
+      throw new Error(formatBranchAlreadyExistsError(this.getBranchErrorKind(), requestedBranch));
+    }
+    return requestedBranch;
   }
 
   private async resolveAvailableSessionBranchName(sessionId: SessionId): Promise<string> {
     const baseName = this.getDefaultSessionBranchName(sessionId);
+    // Fast bounded check avoids scanning every branch in large repositories when
+    // neither an ancestor ref (e.g. `lody` or `session`) nor the exact/descendant
+    // ref (`<baseName>` or `<baseName>/*`) collides.
+    if (!(await this.hasRefNamespaceConflict(baseName))) {
+      return baseName;
+    }
     const output = await this.runGit(
       ['for-each-ref', '--format=%(refname:lstrip=2)', 'refs/heads'],
       this.getGitAdminCwd()
@@ -1294,23 +1490,36 @@ export class WorktreeManager {
   }
 
   /**
-   * Create a worktree for a session
-   * Branch name: session/<shortSessionId> (or lody/<shortSessionId> for shared-local
-   * sources), with a numeric suffix when that ref already exists.
+   * Create or restore a worktree for a session.
+   *
+   * `target` makes `restore`, `fork`, and `fresh` branch lifecycle modes mutually
+   * exclusive: an explicit `newBranchName` is only representable on `fresh`,
+   * fails closed on collision (never auto-suffixing), and is ignored whenever
+   * an on-disk worktree or persisted restore branch already exists.
    */
   async createWorktree(
     sessionId: SessionId,
-    baseBranch?: string,
-    restoreBranchName?: string,
-    exactStartPoint?: string,
-    brokerAuth?: GitCredentialBrokerAuth
+    options?: CreateWorktreeOptions
   ): Promise<WorktreeInfo & { baseRef?: string; localBase?: LocalProjectWorktreeBase }> {
+    const target = options?.target;
+    const baseBranch =
+      target?.kind === 'fresh'
+        ? target.baseBranch
+        : target?.kind === 'restore'
+          ? target.fallbackBaseBranch
+          : undefined;
+    const restoreBranchName = target?.kind === 'restore' ? target.branchName : undefined;
+    const exactStartPoint =
+      target?.kind === 'fork' || target?.kind === 'restore' ? target.exactStartPoint : undefined;
+    const newBranchName = target?.kind === 'fresh' ? target.newBranchName : undefined;
+    const auth = normalizeWorktreeGitAuth(options?.auth);
     return withRepoLock(this.repoId, async () => {
       assertSafeSessionId(sessionId);
       let baseRef: string | undefined;
       let localBase: LocalProjectWorktreeBase | undefined;
       const worktreePath = this.getWorktreeHostPath(sessionId);
       const gitAdminCwd = this.getGitAdminCwd();
+      recoverInterruptedReclaim(worktreePath);
 
       // Check if worktree already exists. Restoring an on-disk worktree only
       // reads local git state, so it must not depend on origin being reachable.
@@ -1329,23 +1538,29 @@ export class WorktreeManager {
       }
 
       // A lost cache must be cloned before validating a persisted restore branch.
-      // Existing caches are fetched only once below; first clones also need that
-      // fetch to populate origin/* after installing the bare-clone refspec.
+      // Fresh clones mirror `refs/heads/*` into `refs/remotes/origin/*` locally,
+      // avoiding a redundant second network `git fetch origin --prune` when
+      // mirroring succeeded.
+      let originRefsFresh = false;
       if (!this.isLocalSharedSource() && !fs.existsSync(this.bareGitDir)) {
-        await this.ensureRepoLocked('skip', brokerAuth);
+        originRefsFresh = await this.ensureRepoLocked('skip', auth);
       }
-      const gitEnv = buildBrokerAuthEnv(brokerAuth);
+      const gitEnv = buildGitAuthEnv(auth);
       const existingBranchName = await this.resolveRestoreBranchName(restoreBranchName);
 
-      // Cutting a fresh branch needs up-to-date origin refs for its base, so the
-      // fetch is required there. Restoring from an existing local branch only
-      // needs local refs; fetch best-effort so an unreachable origin (offline,
-      // dead proxy) does not block the restore.
-      await this.ensureRepoLocked(
-        this.repoUrl ? (existingBranchName ? 'best-effort' : 'required') : 'skip',
-        brokerAuth
-      );
+      // Cutting a fresh branch on an existing cache needs up-to-date origin refs
+      // for its base, so the fetch is required there. Restoring from an existing
+      // local branch only needs local refs; fetch best-effort so an unreachable
+      // origin (offline, dead proxy) does not block the restore.
+      if (!originRefsFresh) {
+        await this.ensureRepoLocked(
+          this.repoUrl ? (existingBranchName ? 'best-effort' : 'required') : 'skip',
+          auth
+        );
+      }
 
+      let createdBranch: string;
+      let knownHeadSha: string | undefined;
       if (existingBranchName) {
         if (exactStartPoint) {
           const existingHead = await this.runGit(
@@ -1358,6 +1573,7 @@ export class WorktreeManager {
               `[${this.repoId}] Existing fork branch HEAD ${existingHead} does not match captured fork HEAD ${exactStartPoint}`
             );
           }
+          knownHeadSha = existingHead;
         }
         // Worktree missing but branch exists - create worktree from existing branch
         this.logger.debug(
@@ -1368,6 +1584,7 @@ export class WorktreeManager {
           gitAdminCwd,
           gitEnv
         );
+        createdBranch = existingBranchName;
       } else {
         if (exactStartPoint) {
           const verifiedStartPoint = await this.runGit(
@@ -1380,10 +1597,11 @@ export class WorktreeManager {
               `[${this.repoId}] Captured fork HEAD did not resolve exactly: ${exactStartPoint}`
             );
           }
+          knownHeadSha = verifiedStartPoint;
           this.logger.debug(
             `[${this.repoId}] Creating fork worktree from captured HEAD (sessionId=${sessionId} head=${exactStartPoint})`
           );
-          await this.runFreshWorktreeAddWithPruneRetry(
+          createdBranch = await this.runFreshWorktreeAddWithPruneRetry(
             sessionId,
             worktreePath,
             exactStartPoint,
@@ -1408,18 +1626,36 @@ export class WorktreeManager {
           this.logger.debug(
             `[${this.repoId}] Creating new worktree (sessionId=${sessionId} base=${resolvedBase}): ${worktreePath}`
           );
-          await this.runFreshWorktreeAddWithPruneRetry(
+          createdBranch = await this.runFreshWorktreeAddWithPruneRetry(
             sessionId,
             worktreePath,
             resolvedBase,
             gitAdminCwd,
-            gitEnv
+            gitEnv,
+            newBranchName
           );
         }
       }
 
       this.ensureWorktreeGitdirIsRelative(sessionId);
-      const info = await this.getWorktreeInfo(sessionId);
+      const headSha =
+        knownHeadSha ??
+        ((
+          await this.runGit(['rev-parse', '--verify', 'HEAD^{commit}'], worktreePath).catch(
+            (error) => {
+              rethrowWorktreeGitInfrastructureFailure(error);
+              return '';
+            }
+          )
+        ).trim() ||
+          null);
+      const info: WorktreeInfo = {
+        sessionId,
+        hostPath: this.getWorktreeHostPath(sessionId),
+        branch: createdBranch,
+        isClean: true,
+        headSha,
+      };
       this.logger.debug(
         `[${this.repoId}] Worktree ready (sessionId=${sessionId} branch=${info.branch} head=${info.headSha ?? 'unknown'}): host=${info.hostPath}`
       );
@@ -1516,109 +1752,6 @@ export class WorktreeManager {
     );
   }
 
-  async initializeMissingProjectSubmodules(
-    workdir: string,
-    brokerAuth?: GitCredentialBrokerAuth,
-    selectedSubmodulePaths: readonly string[] = []
-  ): Promise<void> {
-    await withRepoLock(this.repoId, () =>
-      this.initializeProjectSubmodulesLocked(
-        workdir,
-        brokerAuth,
-        this.source.kind === 'local-shared' ? this.source.originalRootPath : undefined,
-        selectedSubmodulePaths
-      )
-    );
-  }
-
-  /** Retain the same mutation lease through descendants; selected Members have their own owner. */
-  private async initializeProjectSubmodulesLocked(
-    workdir: string,
-    brokerAuth: GitCredentialBrokerAuth | undefined,
-    localSource: string | undefined,
-    selectedSubmodulePaths: readonly string[] = []
-  ): Promise<void> {
-    if (!fs.existsSync(path.join(workdir, '.gitmodules'))) return;
-    const entries = await this.runGit(
-      ['config', '--null', '--file', '.gitmodules', '--get-regexp', '^submodule\\..*\\.path$'],
-      workdir
-    ).catch((error: unknown) => {
-      if (error instanceof WorktreeGitCommandFailed && error.code === 1 && !error.signal) return '';
-      throw error;
-    });
-    if (!entries) return;
-    // Submodule update follows the index, not residual entries in .gitmodules.
-    const index = await this.runGit(['ls-files', '--stage', '-z'], workdir);
-    const gitlinks = new Set(
-      index.split('\0').flatMap((entry) => {
-        const match = /^160000 [0-9a-f]{40,64} 0\t([\s\S]+)$/.exec(entry);
-        return match ? [match[1]] : [];
-      })
-    );
-    const missing: string[] = [];
-    for (const entry of entries.split('\0').filter(Boolean)) {
-      const newline = entry.indexOf('\n');
-      const memberPath = entry.slice(newline + 1);
-      if (!isSafeProjectPath(memberPath)) throw new Error('Invalid project group submodule path');
-      if (!gitlinks.has(memberPath) || selectedSubmodulePaths.includes(memberPath)) continue;
-      const directory = path.join(workdir, memberPath);
-      if (
-        fs.existsSync(directory) &&
-        realpathIfExists(directory) !== path.join(realpathIfExists(workdir), memberPath)
-      )
-        throw new Error('Project group submodule path is a symlink');
-      const candidate = localSource ? path.join(localSource, memberPath) : undefined;
-      if (fs.existsSync(path.join(directory, '.git'))) {
-        // A previous attempt may have finished this parent before a child failed.
-        // Inspect descendants without checking out or resetting this populated parent.
-        const actualRoot = await this.runGit(['rev-parse', '--show-toplevel'], directory);
-        if (realpathIfExists(actualRoot) !== realpathIfExists(directory))
-          throw new Error('Invalid project group submodule checkout');
-        await this.initializeProjectSubmodulesLocked(directory, brokerAuth, candidate);
-        continue;
-      }
-      let reference: string | undefined;
-      if (candidate && fs.existsSync(path.join(candidate, '.git'))) {
-        // Resolve relative URLs with Git, without fetching or changing the source.
-        await this.runGit(['submodule', 'init', '--', memberPath], workdir);
-        const configKey = entry.slice(0, newline).replace(/\.path$/, '.url');
-        const url = await this.runGit(['config', '--get', configKey], workdir);
-        reference = await worktreeGitLegacy.findProjectSubmoduleReference(candidate, url, {
-          logger: this.logger,
-          nodeProcess: this.nodeProcess,
-        });
-      }
-      if (!reference) {
-        missing.push(memberPath);
-        continue;
-      }
-      // Never pass one reference to a recursive update: each descendant has its own objects.
-      // Keep sibling mutations serialized because Git writes their parent's module config.
-      await this.runGit(
-        [
-          'submodule',
-          'update',
-          '--init',
-          '--reference',
-          reference,
-          '--dissociate',
-          '--',
-          memberPath,
-        ],
-        workdir,
-        buildBrokerAuthEnv(brokerAuth)
-      );
-      await this.initializeProjectSubmodulesLocked(directory, brokerAuth, reference);
-    }
-    if (missing.length) {
-      await this.runGit(
-        ['submodule', 'update', '--init', '--recursive', '--jobs', '4', '--', ...missing],
-        workdir,
-        buildBrokerAuthEnv(brokerAuth)
-      );
-    }
-  }
-
   /** Git requires --force even after deinit; allow it only for the clean saved branch. */
   async removeBackedUpProjectWorktree(sessionId: SessionId, branch: string): Promise<void> {
     await withRepoLock(this.repoId, async () => {
@@ -1676,7 +1809,15 @@ export class WorktreeManager {
         const actualRoot = await this.runGit(['rev-parse', '--show-toplevel'], memberPath);
         if (realpathIfExists(actualRoot) !== realpathIfExists(memberPath))
           throw new Error('Invalid project group submodule checkout');
-        const branch = await this.runGit(['branch', '--show-current'], memberPath);
+        const current = await this.runGit(['branch', '--show-current'], memberPath);
+        // The session branch only enters the repository store on archive. A live checkout
+        // that already owns it but sits on a detached HEAD (a parent merge re-pinning the
+        // gitlink) finished materializing; resume it as the agent left it.
+        const branch =
+          current ||
+          (input.restoreBranch && (await this.hasLocalBranch(input.restoreBranch, memberPath))
+            ? input.restoreBranch
+            : '');
         if (
           branch &&
           (input.restoreBranch || isAllocatedSessionBranchName(branch, input.sessionId))
@@ -1694,11 +1835,11 @@ export class WorktreeManager {
       }
       const repositoryPath =
         this.source.kind === 'local-shared' ? this.source.originalRootPath : this.bareGitDir;
-      if (this.source.kind === 'github' && !fs.existsSync(this.bareGitDir)) {
+      if (this.source.kind !== 'local-shared' && !fs.existsSync(this.bareGitDir)) {
         fs.mkdirSync(this.repoDir, { recursive: true });
         await this.runGit(['init', '--bare', this.bareGitDir], this.repoDir);
       }
-      if (this.source.kind === 'github') await this.ensureOriginRemoteConfigured();
+      if (this.source.kind !== 'local-shared') await this.ensureOriginRemoteConfigured();
       return worktreeGitLegacy.checkoutProjectSubmodule({
         ...input,
         local: this.source.kind === 'local-shared',
@@ -1732,6 +1873,28 @@ export class WorktreeManager {
           await this.cleanupBranch(resolvedBranchName);
         }
       }
+    });
+  }
+
+  /** Reclaims a settled Session's worktree under this repository's lock (`worktree-reclaim.ts`). */
+  async reclaimDormantWorktree(sessionId: SessionId, owner: ReclaimOwner): Promise<ReclaimOutcome> {
+    assertSafeSessionId(sessionId);
+    if (this.worktreeSubdirectory) throw new Error('Project group worktrees are not reclaimed');
+    const worktreePath = this.getWorktreeHostPath(sessionId);
+    return await reclaimWorktree({
+      worktreePath,
+      owner,
+      withRepoLock: (run) => withRepoLock(this.repoId, run),
+      unregister: async () => {
+        try {
+          await this.runGit(['worktree', 'remove', '--force', worktreePath], this.getGitAdminCwd());
+        } catch (error) {
+          // The directory is gone either way; creation prunes a stale registration.
+          this.logger.warn(
+            `[${this.repoId}] Could not unregister reclaimed worktree ${sessionId}: ${formatErrorMessage(error)}`
+          );
+        }
+      },
     });
   }
 

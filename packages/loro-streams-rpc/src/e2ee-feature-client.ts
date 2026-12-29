@@ -1,12 +1,23 @@
+import { isPluginMachineRequest, pluginMethods } from '@lody/shared/plugins/machine-rpc';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { hex, unhex, equalJson } from './e2ee-client-bytes';
 import { Clock, Effect, Semaphore, type Scope } from 'effect';
 import { z } from 'zod';
-import { IosSimulatorResponseSchema, AndroidEmulatorResponseSchema } from '@lody/shared';
-import type { makeRealtimeContentBinding } from '@lody/e2ee-core/adapters/loro-streams';
+import { CodeCollabV2OpenTextOkSchema, CodeCollabV2ErrorSchema } from '@lody/shared/code-collab';
+import { IosSimulatorResponseSchema } from '@lody/shared/ios-simulator';
+import { AndroidEmulatorResponseSchema } from '@lody/shared/android-emulator';
+import type { RpcBinding } from './e2ee-client';
 import {
+  E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES,
+  E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES,
   E2eeFeatureInputSchema,
+  e2eeCodeCollabV3MaxRequestInputBytes,
+  e2eeCodeCollabV3RequestEnvelopeBytes,
+  e2eeCodeCollabV3ResponseEnvelopeBytes,
+  e2eeCodeCollabV3SealedEnvelopeBytes,
   e2eeFeatureTarget,
+  isCodeCollabV3E2eeMethod,
+  isE2eeSharedPluginRequest,
   isE2eeFeatureMethod,
   isE2eeReadQuery,
   type E2eeFeatureInput,
@@ -43,10 +54,10 @@ type OpenedFeature = {
   frame: Uint8Array;
   requestId: string;
   requesterDevice: string;
+  requesterDeviceId: string;
   epoch: number;
   expiresAt: number;
 };
-type Binding = Effect.Success<ReturnType<typeof makeRealtimeContentBinding>>;
 const attempt = <A>(body: () => A) =>
   Effect.try({ try: body, catch: () => new Error('e2ee_feature_invalid') });
 const isEpochMismatch = (error: unknown): boolean =>
@@ -65,7 +76,18 @@ const canonical = (input: unknown) =>
   E2eeFeatureInputSchema.parse(JSON.parse(JSON.stringify(input)));
 export { E2EE_FEATURE_MAX_RESULT_BYTES } from './e2ee-feature-parts';
 
+const rustOpenTextReply = z.strictObject({
+  ok: z.literal(true),
+  result: z.strictObject({
+    ok: z.literal(true),
+    result: z.union([CodeCollabV2OpenTextOkSchema, CodeCollabV2ErrorSchema]),
+  }),
+});
 const parseFeatureOutcome = (input: E2eeFeatureInput, value: unknown): LocalMachineRpcResponse => {
+  if (input.request.method === 'code-collab/open-text') {
+    const nested = rustOpenTextReply.safeParse(value);
+    if (nested.success) return LocalMachineRpcResponseSchema.parse(nested.data.result);
+  }
   const outcome = LocalMachineRpcResponseSchema.parse(value);
   const request = input.request;
   if (
@@ -93,7 +115,7 @@ export function makeE2eeFeatureRpcClient(options: {
   /** Shared execution preflight (`session/fork`): `false` only for a verified withdrawal
    * on another member's machine. The receiving machine still decides. */
   authorizeSharedExecution?: (machineId: string) => Effect.Effect<boolean, unknown>;
-  binding: (resource: string) => Effect.Effect<Binding, unknown, Scope.Scope>;
+  binding: (resource: string) => Effect.Effect<RpcBinding, unknown, Scope.Scope>;
 }) {
   options = Object.freeze({
     ...options,
@@ -159,8 +181,19 @@ export function makeE2eeFeatureRpcClient(options: {
         );
         const index = view.getUint32(0),
           count = view.getUint32(4);
-        if (!count || count > 128 || index >= count)
+        if (
+          !count ||
+          count > 128 ||
+          index >= count ||
+          (pluginMethods.has(body.method) && count !== 1) ||
+          (isCodeCollabV3E2eeMethod(body.method) && (count !== 1 || index !== 0))
+        )
           return yield* Effect.fail(new Error('e2ee_feature_part'));
+        if (
+          isCodeCollabV3E2eeMethod(body.method) &&
+          e2eeCodeCollabV3SealedEnvelopeBytes(frame.length) > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES
+        )
+          return yield* Effect.fail(new Error('e2ee_feature_size'));
         const bytes = yield* Effect.acquireRelease(
           Effect.sync(() => Uint8Array.from(body.params.subarray(8))),
           (value) => Effect.sync(() => value.fill(0))
@@ -172,7 +205,8 @@ export function makeE2eeFeatureRpcClient(options: {
           method: body.method,
           bytes,
           requestId: hex(body.requestId),
-          requesterDevice: opened.signer,
+          requesterDevice: opened.transportKey,
+          requesterDeviceId: opened.signer,
           epoch: opened.epoch,
           expiresAt: body.expiresAt,
         };
@@ -199,6 +233,7 @@ export function makeE2eeFeatureRpcClient(options: {
         (part.requestId !== first.requestId ||
           part.method !== first.method ||
           part.requesterDevice !== first.requesterDevice ||
+          part.requesterDeviceId !== first.requesterDeviceId ||
           part.expiresAt !== first.expiresAt ||
           part.epoch !== first.epoch)
       )
@@ -234,6 +269,7 @@ export function makeE2eeFeatureRpcClient(options: {
         frame: packFrames(parts.map((part) => part.frame)),
         requestId: input.requestId,
         requesterDevice: first.requesterDevice,
+        requesterDeviceId: first.requesterDeviceId,
         epoch: first.epoch,
         expiresAt: first.expiresAt,
       };
@@ -301,8 +337,9 @@ export function makeE2eeFeatureRpcClient(options: {
     const machineId = args.request.machineId;
     // Only Session, project and history work may target another member's machine.
     const target = e2eeFeatureTarget(args.request).kind;
-    const sharedExecution = target === 'session' || target === 'project';
-    const signer = yield* options.targetSigner(machineId, target !== 'machine');
+    const sharedExecution =
+      target === 'session' || target === 'project' || isE2eeSharedPluginRequest(args.request);
+    const signer = yield* options.targetSigner(machineId, target !== 'machine' || sharedExecution);
     if (
       sharedExecution &&
       !(yield* (options.authorizeSharedExecution?.(machineId) ?? Effect.succeed(true)).pipe(
@@ -318,10 +355,19 @@ export function makeE2eeFeatureRpcClient(options: {
           const frames: Uint8Array[] = [];
           yield* Effect.addFinalizer(() => Effect.sync(() => bytes.fill(0)));
           try {
-            if (bytes.length > E2EE_FEATURE_MAX_REQUEST_BYTES)
+            const isCodeCollabV3 = isCodeCollabV3E2eeMethod(args.request.method);
+            if (
+              bytes.length > E2EE_FEATURE_MAX_REQUEST_BYTES ||
+              (isPluginMachineRequest(args.request) && bytes.length > chunkBytes) ||
+              (isCodeCollabV3 &&
+                (bytes.length > e2eeCodeCollabV3MaxRequestInputBytes(args.request.method) ||
+                  e2eeCodeCollabV3RequestEnvelopeBytes(args.request.method, bytes.length) >
+                    E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES))
+            )
               return yield* Effect.fail(new Error('e2ee_feature_size'));
             const count = Math.ceil(bytes.length / chunkBytes);
-            if (count > 128) return yield* Effect.fail(new Error('e2ee_feature_size'));
+            if (count > 128 || (isCodeCollabV3 && count !== 1))
+              return yield* Effect.fail(new Error('e2ee_feature_size'));
             const binding = yield* options.binding(e2eeRpcResource(machineId));
             for (let index = 0; index < count; index++) {
               const chunk = bytes.subarray(index * chunkBytes, (index + 1) * chunkBytes);
@@ -352,6 +398,13 @@ export function makeE2eeFeatureRpcClient(options: {
                 params.fill(0);
               }
             }
+            if (
+              isCodeCollabV3 &&
+              (frames.length !== 1 ||
+                e2eeCodeCollabV3SealedEnvelopeBytes(frames[0]!.length) >
+                  E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)
+            )
+              return yield* Effect.fail(new Error('e2ee_feature_size'));
             const record = { target: machineId, signer, frame: packFrames(frames) };
             return replaceFrame && options.originals.replaceSent
               ? yield* options.originals.replaceSent(key(args), replaceFrame, record)
@@ -386,13 +439,22 @@ export function makeE2eeFeatureRpcClient(options: {
     )
       return yield* Effect.fail(new Error('e2ee_rpc_intent_conflict'));
     yield* options.authorizeRequest(args);
+    const savedFrames = unpackFrames(saved.frame);
+    if (
+      isCodeCollabV3E2eeMethod(args.request.method) &&
+      (savedFrames.length !== 1 ||
+        e2eeCodeCollabV3SealedEnvelopeBytes(savedFrames[0]!.length / 2) >
+          E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)
+    )
+      return yield* Effect.fail(new Error('e2ee_feature_size'));
     return {
       requestId: args.requestId,
       targetMachineId: machineId,
       requesterDevice: checked.requesterDevice,
+      requesterDeviceId: checked.requesterDeviceId,
       expiresAt: checked.expiresAt,
-      frameHex: unpackFrames(saved.frame)[0] ?? '',
-      frames: unpackFrames(saved.frame),
+      frameHex: savedFrames[0] ?? '',
+      frames: savedFrames,
     };
   });
   type Opened = NonNullable<Effect.Success<ReturnType<typeof openFeature>>>;
@@ -402,6 +464,12 @@ export function makeE2eeFeatureRpcClient(options: {
     frame: Uint8Array,
     signer: string
   ) {
+    const isCodeCollabV3 = isCodeCollabV3E2eeMethod(request.input.request.method);
+    if (
+      isCodeCollabV3 &&
+      e2eeCodeCollabV3SealedEnvelopeBytes(frame.length) > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES
+    )
+      return yield* Effect.fail(new Error('e2ee_feature_size'));
     const binding = yield* options.binding(e2eeRpcResource(request.input.request.machineId));
     const opened = yield* Effect.acquireRelease(
       binding.openResponse(frame, signer, request.epoch),
@@ -422,6 +490,11 @@ export function makeE2eeFeatureRpcClient(options: {
           attempt(() => decodeFeatureResponsePage(response)),
           (value) => Effect.sync(() => value.bytes.fill(0))
         );
+        if (
+          isCodeCollabV3 &&
+          (response.sequence !== 0 || response.kind !== 'success' || page.totalPages !== 1)
+        )
+          return yield* Effect.fail(new Error('e2ee_feature_page'));
         return { sequence: response.sequence, page } as const;
       } finally {
         response.payload.fill(0);
@@ -522,9 +595,25 @@ export function makeE2eeFeatureRpcClient(options: {
                 }
               }
               if (pending.size >= 32) return yield* Effect.fail(new Error('e2ee_feature_busy'));
+              const isCodeCollabV3 = isCodeCollabV3E2eeMethod(request.input.request.method);
               let outcome = yield* attempt(() => parseFeatureOutcome(request.input, result));
               let bytes = yield* attempt(() => new TextEncoder().encode(JSON.stringify(outcome)));
-              if (bytes.length > E2EE_FEATURE_MAX_RESULT_BYTES) {
+              if (
+                isCodeCollabV3 &&
+                (bytes.length > E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES ||
+                  e2eeCodeCollabV3ResponseEnvelopeBytes(bytes.length) >
+                    E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)
+              ) {
+                bytes.fill(0);
+                outcome = {
+                  ok: true,
+                  result: {
+                    status: 'error',
+                    code: 'budget_too_small',
+                  },
+                } as LocalMachineRpcResponse;
+                bytes = new TextEncoder().encode(JSON.stringify(outcome));
+              } else if (bytes.length > E2EE_FEATURE_MAX_RESULT_BYTES) {
                 const totalBytes = bytes.length;
                 bytes.fill(0);
                 outcome = {
@@ -539,6 +628,8 @@ export function makeE2eeFeatureRpcClient(options: {
               const binding = yield* options.binding(e2eeRpcResource(machineId));
               try {
                 const count = Math.ceil(bytes.length / chunkBytes);
+                if (isCodeCollabV3 && count !== 1)
+                  return yield* Effect.fail(new Error('e2ee_feature_size'));
                 for (let sequence = 0; sequence < count; sequence++) {
                   const payload = encodeFeatureResponsePage(bytes, sequence);
                   const body = encodeE2eeRpcResponseBody({
@@ -555,6 +646,13 @@ export function makeE2eeFeatureRpcClient(options: {
                     payload.fill(0);
                   }
                 }
+                if (
+                  isCodeCollabV3 &&
+                  (frames.length !== 1 ||
+                    e2eeCodeCollabV3SealedEnvelopeBytes(frames[0]!.length) >
+                      E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)
+                )
+                  return yield* Effect.fail(new Error('e2ee_feature_size'));
               } finally {
                 bytes.fill(0);
               }
@@ -581,7 +679,8 @@ export function makeE2eeFeatureRpcClient(options: {
       saved.signer !==
         (yield* options.targetSigner(
           saved.target,
-          e2eeFeatureTarget(args.request).kind !== 'machine'
+          e2eeFeatureTarget(args.request).kind !== 'machine' ||
+            isE2eeSharedPluginRequest(args.request)
         ))
     )
       return yield* Effect.fail(new Error('e2ee_rpc_original_missing'));
@@ -596,6 +695,27 @@ export function makeE2eeFeatureRpcClient(options: {
     return complete?.outcome ?? null;
   });
   return {
+    openDeclaredWorkflowGrant: (machineId: string, signature: string) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const bytes = yield* attempt(() => {
+            if (!/^(?:[0-9a-f]{2})+$/.test(signature) || signature.length > 524288)
+              throw Error('Invalid signed grant');
+            return unhex(signature);
+          });
+          const verified = yield* openFrames(machineId, unpackFrames(bytes));
+          const control = verified.input.request;
+          if (
+            control.method === 'plugin/control' &&
+            control.params.action === 'manage-workflow-grant'
+          )
+            return {
+              request: { ...control, params: control.params },
+              signer: verified.requesterDevice,
+            };
+          throw Error('Not a declared workflow grant');
+        })
+      ),
     verifyFeatureRequest: (request: Opened) =>
       Effect.scoped(
         openFrames(request.input.request.machineId, unpackFrames(request.frame)).pipe(Effect.asVoid)

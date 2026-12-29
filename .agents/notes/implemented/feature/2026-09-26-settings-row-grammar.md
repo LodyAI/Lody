@@ -95,8 +95,6 @@ clicks (menu, then item) instead of one icon.
 - `Settings/AccountSettings/DesktopPaneAccount` and `DesktopPaneWorkspace` render
   both pages in the pane scope and material. Screenshots were taken before (the
   three components swapped back to `main`) and after, in Chinese, in both palettes.
-- `tests/account-machines-overview.test.tsx` covers the status line, the local
-  machine and the single Manage button.
 - The pane's fill was measured with `getComputedStyle` in Chromium in both palettes;
   jsdom computes no StyleX styles, so no unit test covers it.
 - Not verified in the packaged Electron app.

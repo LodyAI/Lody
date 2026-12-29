@@ -36,7 +36,7 @@ const good = async (page: Page, action: string) => {
 
 it.each(
   (['chromium', 'webkit'] as const).flatMap((engine) =>
-    (['first', 'saved-snapshot', 'fork', 'rollback'] as const).map((scenario) => ({
+    (['first', 'fork', 'rollback'] as const).map((scenario) => ({
       engine,
       scenario,
     }))
@@ -70,15 +70,14 @@ it.each(
       context = await launch();
       let page = await context.newPage();
       await page.goto(pathToFileURL(file).href);
-      await page.evaluate(async (fixtureScenario) => {
+      await page.evaluate(async () => {
         localStorage.setItem('empty-local-originals', 'true');
-        if (fixtureScenario !== 'saved-snapshot')
-          localStorage.setItem('qualify-approval-history', 'true');
+        localStorage.setItem('qualify-approval-history', 'true');
         await (globalThis as Surface).HostFixture.boot();
         await (globalThis as Surface).HostFixture.bootRuntime();
-      }, scenario);
+      });
       expect((await raw(page, 'addMachine')).ok).toBe(true);
-      expect(await good(page, 'observeCheckpoint')).toMatchObject({ length: 2 });
+      expect(await good(page, 'observeCheckpoint')).toMatchObject({ length: 3 });
       if (scenario === 'fork') expect((await raw(page, 'forkBeforeApproval')).ok).toBe(true);
       await good(page, 'prepare');
       expect((await raw(page, 'approve')).ok).toBe(true);
@@ -92,22 +91,8 @@ it.each(
         expect((await call(page, 'openObserved')).reason).toBe('history-conflict');
         return;
       }
-      if (scenario === 'saved-snapshot') {
-        expect((await call(page, 'openObserved')).reason).toBe('history-conflict');
-        await good(page, 'close');
-        await context.close();
-        context = await launch();
-        page = await context.newPage();
-        await page.goto(pathToFileURL(file).href);
-        await page.evaluate(async () => {
-          localStorage.setItem('qualify-approval-history', 'true');
-          await (globalThis as Surface).HostFixture.boot('open-existing');
-          await (globalThis as Surface).HostFixture.bootRuntime();
-        });
-        await good(page, 'claim');
-      }
-      expect(await good(page, 'openObserved')).toMatchObject({ length: 3 });
-      expect(await good(page, 'ledger')).toMatchObject({ recordPositions: [0, 1, 2] });
+      expect(await good(page, 'openObserved')).toMatchObject({ length: 4 });
+      expect(await good(page, 'ledger')).toMatchObject({ recordPositions: [0, 1, 2, 3] });
       expect((await call(page, 'wrongCheckpoint')).reason).toBe('history-conflict');
       await good(page, 'close');
       await context.close();
@@ -119,8 +104,8 @@ it.each(
         await (globalThis as Surface).HostFixture.boot('open-existing');
         await (globalThis as Surface).HostFixture.bootRuntime();
       });
-      expect(await good(page, 'openObserved')).toMatchObject({ length: 3 });
-      expect(await good(page, 'ledger')).toMatchObject({ recordPositions: [0, 1, 2] });
+      expect(await good(page, 'openObserved')).toMatchObject({ length: 4 });
+      expect(await good(page, 'ledger')).toMatchObject({ recordPositions: [0, 1, 2, 3] });
       await good(page, 'close');
     } finally {
       await context?.close();
@@ -424,9 +409,29 @@ it.each(['chromium', 'webkit'] as const)(
       expect(await good(page, 'memberApprove')).toMatchObject({ admitted: true });
       expect(await good(page, 'memberRecordCount')).toBe(beforeAdmission + 1);
       expect(await good(page, 'memberSecondAdmitted')).toBe(false);
+      // A previewed device's request id was signed by another device that a different
+      // administrator admitted; the relay then serves that package. Approving the preview
+      // reports no success and delivers no key to the other device.
+      const third = await good(page, 'memberPreviewThird');
+      expect(await good(page, 'memberList')).toContain(third);
+      await good(page, 'memberAdmitSameRequestElsewhere');
+      await good(page, 'refresh');
+      expect((await call(page, 'memberApprove')).reason).toBe('conflict');
+      expect(
+        ((await good(page, 'memberDeliveries')) as { items: { requestId: string }[] }).items.some(
+          (item) => item.requestId === third
+        )
+      ).toBe(false);
       // Unattended email admission is disabled: both forged and genuine signed email
       // invitations refuse 'automatic' mode and wait for explicit administrator approval.
       expect(await good(page, 'memberEmailInvite')).toBe('email');
+      // A ledger shorter than one checkpoint interval vouches for its genesis (formats-v1 §18.1).
+      const pinned = (await good(page, 'memberInvitationCheckpoint')) as Record<string, unknown>;
+      expect(pinned).toEqual({
+        checkpointPosition: 0,
+        checkpointHash: pinned.genesisHash,
+        genesisHash: pinned.genesisHash,
+      });
       // Inviting the same email again re-sends the pending invitation; that is not a conflict.
       expect(await good(page, 'memberEmailReinvite')).toBe(
         await good(page, 'memberInvitationToken')
@@ -567,6 +572,12 @@ type Deliveries = {
   storedSinceAccept: number;
 };
 
+const remove = (page: Page, membership: string, scenario: 'deliver' | 'refuse' | 'reopen') =>
+  page.evaluate(
+    ([id, mode]) => (globalThis as Surface).HostFixture.removeAndInspectMailbox(id, mode),
+    [membership, scenario] as const
+  );
+
 // Core lets only the owner remove a member and publish the next epoch in one record. An
 // administrator removes the member plainly, which marks the epoch for rotation, and may
 // then publish that update; the owner's single-record removal is unchanged.
@@ -587,8 +598,19 @@ it('an owner removes with the key update and an administrator removes plainly, t
     const successor = await admit('memberApplicant');
     const second = await admit('memberNextApplicant');
     const third = await admit('memberThirdApplicant');
+    // Start from a published epoch, with no reopen between the two rotations.
+    expect((await raw(page, 'addMachine')).ok).toBe(true);
+    await good(page, 'refresh');
+    await good(page, 'revokeMachine');
+    await good(page, 'updateKeys');
     const start = (await good(page, 'refresh')) as { epoch: number; membershipId: string };
-    await good(page, `memberRemove:${third}`);
+    expect(start.epoch).toBe(1);
+    const { deliveries } = await remove(page, third, 'deliver');
+    expect(deliveries.map((item) => item.member).sort()).toEqual(
+      [start.membershipId, successor, second].sort()
+    );
+    for (const item of deliveries)
+      expect(item).toMatchObject({ epoch: start.epoch + 1, stored: true });
     expect(await good(page, 'memberRoles')).not.toHaveProperty(third);
     expect(await good(page, 'refresh')).toMatchObject({
       epoch: start.epoch + 1,
@@ -602,7 +624,7 @@ it('an owner removes with the key update and an administrator removes plainly, t
       [start.membershipId]: 'admin',
       [second]: 'member',
     });
-    await good(page, `memberRemove:${second}`);
+    expect((await remove(page, second, 'deliver')).deliveries).toEqual([]);
     expect(await good(page, 'memberRoles')).not.toHaveProperty(second);
     expect(await good(page, 'refresh')).toMatchObject({
       epoch: start.epoch + 1,
@@ -618,6 +640,40 @@ it('an owner removes with the key update and an administrator removes plainly, t
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+it.each(['refuse', 'reopen'] as const)(
+  'removal mailbox handles %s after commit',
+  async (scenario) => {
+    const directory = await mkdtemp(join(tmpdir(), 'lody-removal-mailbox-'));
+    let context: BrowserContext | undefined;
+    try {
+      const opened = await openedOwnerRuntime(directory);
+      context = opened.context;
+      const page = opened.page;
+      expect((await raw(page, 'addMachine')).ok).toBe(true);
+      await good(page, 'refresh');
+      const target = (await good(page, 'memberApplicant')) as string;
+      await good(page, 'memberList');
+      await good(page, 'memberApprove');
+      const { membershipId } = (await good(page, 'refresh')) as { membershipId: string };
+      const result = await remove(page, target, scenario);
+      expect(await good(page, 'memberRoles')).not.toHaveProperty(target);
+      if (scenario === 'reopen') {
+        expect(result.deliveries).toEqual([]);
+      } else {
+        expect(result.deliveries).toHaveLength(2);
+        expect(result.deliveries.map((item) => item.kind).sort()).toEqual(['machine', 'personal']);
+        for (const item of result.deliveries)
+          expect(item).toMatchObject({ member: membershipId, epoch: 1, stored: false });
+        expect(result.retriedOriginals).toBe(true);
+      }
+      expect(await good(page, 'refresh')).toMatchObject({ epoch: 1, hasCurrentKey: true });
+    } finally {
+      await context?.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+);
 
 // The approval's first key round ends with the applicant's slot still NeedsEnvelope. The
 // runtime retries on its own after the injected backoff, without the approver pressing
@@ -765,6 +821,45 @@ it('a later key round on the approving device delivers to a member its approval 
     expect(((await good(opened.page, 'memberDeliveries')) as Deliveries).items).toEqual([
       { requestId: opened.requestId, state: 'delivered' },
     ]);
+  } finally {
+    await context?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('approval refuses a device admitted by another admission and a journaled original for another device', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'lody-member-preview-'));
+  let context: BrowserContext | undefined;
+  try {
+    const opened = await openedOwnerRuntime(directory);
+    context = opened.context;
+    const page = opened.page;
+    const noDelivery = async (requestId: string) =>
+      expect(
+        ((await good(page, 'memberDeliveries')) as Deliveries).items.some(
+          (item) => item.requestId === requestId
+        )
+      ).toBe(false);
+    // The previewed device is in the ledger, but under another membership than this request.
+    const elsewhere = (await good(page, 'memberPreviewAdmittedElsewhere')) as string;
+    expect(await good(page, 'memberList')).toContain(elsewhere);
+    await good(page, 'refresh');
+    expect((await call(page, 'memberApprove')).reason).toBe('conflict');
+    await noDelivery(elsewhere);
+    // The journal holds device A's original; after a reload this session previews device B.
+    const requestId = (await good(page, 'memberApplicant')) as string;
+    await good(page, 'memberList');
+    await good(page, 'memberFailNextAppend');
+    expect((await call(page, 'memberApprove')).ok).toBe(false);
+    await good(page, 'close');
+    await page.evaluate(async () => {
+      await (globalThis as Surface).HostFixture.bootRuntime();
+    });
+    await good(page, 'open');
+    await good(page, 'memberSwap');
+    expect(await good(page, 'memberList')).toContain(requestId);
+    expect((await call(page, 'memberApprove')).reason).toBe('conflict');
+    await noDelivery(requestId);
   } finally {
     await context?.close();
     await rm(directory, { recursive: true, force: true });
@@ -1074,7 +1169,7 @@ it.each(['chromium', 'webkit'] as const)(
               enabled &&
               !held &&
               aad &&
-              new TextDecoder().decode(aad).includes('signing-private-key')
+              new TextDecoder().decode(aad).includes('transport-private-key')
             ) {
               held = new Uint8Array(result);
               enter();
@@ -1664,7 +1759,18 @@ async function savesSignedSchedule(
   const declared = readScheduleAuthorization(docs.get(getScheduleRoomId('portable-schedule'))!);
   const record = decodeE2eeIntentRecord((declared?.value as { e2eeIntent?: string })?.e2eeIntent);
   expect(record?.kind).toBe(E2EE_INTENT_KIND.scheduleDeclaration);
-  expect(Buffer.from(record!.signer).toString('hex')).toBe(status.signingPublicKey);
+  const deviceKey = await page.evaluate(
+    (transportKeyHex) =>
+      (
+        globalThis as unknown as {
+          HostFixture: {
+            deviceSigningKeyP384: (hex: string) => { deviceId: string; signingPublicKey: string };
+          };
+        }
+      ).HostFixture.deviceSigningKeyP384(transportKeyHex),
+    status.signingPublicKey
+  );
+  expect(Buffer.from(record!.signerDeviceId).toString('hex')).toBe(deviceKey.deviceId);
   const subject = scheduleDeclarationSubject(document);
   const verified = verifyExecutionIntent(
     {
@@ -1672,8 +1778,10 @@ async function savesSignedSchedule(
       genesis: Result.getOrThrow(Bytes.genesisHash(Buffer.from(status.genesisHash, 'hex'))),
       workspaceId: status.workspaceId,
       contentDigest: Buffer.from(subject.contentDigest, 'hex'),
+      ledgerPosition: record!.ledgerPosition,
+      ledgerHead: Result.getOrThrow(Bytes.recordHash(record!.ledgerHead)),
     },
-    record!.signer,
+    Buffer.from(deviceKey.signingPublicKey, 'hex'),
     record!.signature
   );
   expect(Result.isSuccess(verified)).toBe(true);
@@ -1771,6 +1879,85 @@ it.each(['chromium', 'webkit'] as const)(
       expect(await ok('claim')).toEqual({ ready: true, state: 'committed' });
       // A reopened join page learns this device is already joined before it claims.
       expect(await ok('pending')).toMatchObject({ requestId: request.requestId, joined: true });
+
+      // An approval stays live until this installation's membership is confirmed removed.
+      await ok('secondInvite');
+      expect(await joining('prepare')).toMatchObject({ ok: false, reason: 'conflict' });
+      await ok('ownerRemoves');
+      // A previous failed prepare may have pinned this link before saving any request.
+      expect(await ok('pending')).toBeNull();
+      const next = (await ok('prepare')) as { requestId: string; keyPackageHex: string };
+      expect(next).toMatchObject({ state: 'pending' });
+      expect(next.requestId).not.toBe(request.requestId);
+      expect(await ok('signingKey')).not.toBe(joined.signingPublicKey);
+      expect(await ok('prepare')).toMatchObject({ keyPackageHex: next.keyPackageHex });
+      expect(await ok('claim')).toEqual({ ready: false, state: 'pending' });
+      expect((await joining('open')).ok).toBe(false);
+      await ok('ownerAdmits');
+      expect(await ok('claim')).toEqual({ ready: true, state: 'committed' });
+      expect(await ok('open')).toMatchObject({
+        membershipId: next.requestId,
+        memberRole: 'member',
+      });
+    } finally {
+      await context?.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+);
+
+it.each(['chromium', 'webkit'] as const)(
+  'a teammate refuses a signed history that diverges from the invitation checkpoint in %s',
+  async (engine) => {
+    const directory = await mkdtemp(join(tmpdir(), 'lody-member-checkpoint-'));
+    let context: BrowserContext | undefined;
+    try {
+      const output = await build({
+        entryPoints: [fileURLToPath(new URL('./browser/host-fixture.ts', import.meta.url))],
+        bundle: true,
+        platform: 'browser',
+        format: 'iife',
+        globalName: 'HostFixture',
+        target: 'safari16.4',
+        write: false,
+        logLevel: 'silent',
+      });
+      const file = join(directory, 'index.html');
+      await writeFile(
+        file,
+        '<!doctype html><script>' +
+          output.outputFiles[0].text.replaceAll('</script', '<\\/script') +
+          '</script>'
+      );
+      context = await (engine === 'chromium' ? chromium : webkit).launchPersistentContext(
+        join(directory, 'profile'),
+        { headless: true }
+      );
+      const page = await context.newPage();
+      await page.goto(pathToFileURL(file).href);
+      const teammate = 'teammate';
+      await page.evaluate(async (account) => {
+        localStorage.setItem('qualify-approval-history', 'true');
+        await (globalThis as Surface).HostFixture.boot(
+          'create-or-open',
+          false,
+          'joiner',
+          account,
+          'abc'
+        );
+        await (globalThis as Surface).HostFixture.bootJoiner(account);
+      }, teammate);
+      const joining = (action: string) =>
+        page.evaluate(
+          ([a, account]) => (globalThis as Surface).HostFixture.joinInvoke(a, account),
+          [action, teammate] as const
+        );
+      expect((await joining('divergentCheckpoint')).ok).toBe(true);
+      expect((await joining('prepare')).ok).toBe(true);
+      expect((await joining('ownerAdmits')).ok).toBe(true);
+      // The history is genuine and admits this device, but not the ledger the link names.
+      expect(await joining('claim')).toEqual({ ok: false, reason: 'conflict' });
+      expect((await joining('open')).ok).toBe(false);
     } finally {
       await context?.close();
       await rm(directory, { recursive: true, force: true });
@@ -1850,6 +2037,86 @@ it.each(['chromium', 'webkit'] as const)(
         requestId: second.requestId,
         offer: { token: 'ef'.repeat(32) },
       });
+      await ok('ownerAdmits');
+      expect(await ok('claim')).toEqual({ ready: true, state: 'committed' });
+      expect(await ok('open')).toEqual({
+        deviceKind: 'personal',
+        memberRole: 'member',
+        membershipId: second.requestId,
+      });
+    } finally {
+      await context?.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+);
+
+it.each(['chromium', 'webkit'] as const)(
+  'a teammate cancels a pending request and joins from a new invitation in %s',
+  async (engine) => {
+    const directory = await mkdtemp(join(tmpdir(), 'lody-member-cancel-'));
+    let context: BrowserContext | undefined;
+    try {
+      const output = await build({
+        entryPoints: [fileURLToPath(new URL('./browser/host-fixture.ts', import.meta.url))],
+        bundle: true,
+        platform: 'browser',
+        format: 'iife',
+        globalName: 'HostFixture',
+        target: 'safari16.4',
+        write: false,
+        logLevel: 'silent',
+      });
+      const file = join(directory, 'index.html');
+      await writeFile(
+        file,
+        '<!doctype html><script>' +
+          output.outputFiles[0].text.replaceAll('</script', '<\\/script') +
+          '</script>'
+      );
+      context = await (engine === 'chromium' ? chromium : webkit).launchPersistentContext(
+        join(directory, 'profile'),
+        { headless: true }
+      );
+      const page = await context.newPage();
+      await page.goto(pathToFileURL(file).href);
+      // Ledger user ids encode Crockford base32 account ids; the owner is another account.
+      const teammate = 'teammate';
+      await page.evaluate(async (account) => {
+        localStorage.setItem('qualify-approval-history', 'true');
+        await (globalThis as Surface).HostFixture.boot(
+          'create-or-open',
+          false,
+          'joiner',
+          account,
+          'abc'
+        );
+        await (globalThis as Surface).HostFixture.bootJoiner(account);
+      }, teammate);
+      const joining = async (action: string) => {
+        const result = await page.evaluate(
+          ([a, account]) => (globalThis as Surface).HostFixture.joinInvoke(a, account),
+          [action, teammate] as const
+        );
+        return result;
+      };
+      const ok = async (action: string) => {
+        const result = await joining(action);
+        expect(result.ok, JSON.stringify(result)).toBe(true);
+        return (result as { value: unknown }).value;
+      };
+
+      const first = (await ok('prepare')) as { requestId: string };
+      const device = await ok('signingKey');
+      expect((await joining('cancelPendingWrongRequest')).reason).toBe('conflict');
+      expect(await ok('cancelRetires')).toBe(0);
+      expect(await ok('cancelPending')).toEqual({ state: 'cancelled' });
+      expect(await ok('cancelRetires')).toBe(1);
+      await ok('secondInvite');
+      const second = (await ok('prepare')) as { requestId: string; state: string };
+      expect(second).toMatchObject({ state: 'pending' });
+      expect(second.requestId).not.toBe(first.requestId);
+      expect(await ok('signingKey')).not.toBe(device);
       await ok('ownerAdmits');
       expect(await ok('claim')).toEqual({ ready: true, state: 'committed' });
       expect(await ok('open')).toEqual({

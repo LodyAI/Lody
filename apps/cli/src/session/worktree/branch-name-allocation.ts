@@ -1,3 +1,5 @@
+import { hasGitBranchRefConflict } from '@lody/shared';
+
 const DEFAULT_MAX_CANDIDATES = 1_000;
 
 export type AvailableBranchNameOptions = {
@@ -43,21 +45,7 @@ const appendBranchNameSuffix = (
   return `${normalizeBranchNameForLength(baseName, maxBaseLength)}${suffix}`;
 };
 
-export const hasLocalBranchNameConflict = (
-  candidate: string,
-  existingBranchNames: Iterable<string>
-): boolean => {
-  for (const existing of existingBranchNames) {
-    if (
-      existing === candidate ||
-      existing.startsWith(`${candidate}/`) ||
-      candidate.startsWith(`${existing}/`)
-    ) {
-      return true;
-    }
-  }
-  return false;
-};
+export const hasLocalBranchNameConflict = hasGitBranchRefConflict;
 
 export const resolveAvailableBranchName = (
   desiredBranchName: string,

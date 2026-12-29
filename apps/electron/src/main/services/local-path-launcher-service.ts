@@ -23,6 +23,7 @@ import type {
 import { formatUnknownError } from '../utils'
 import {
   launchCommandPathWithFallback,
+  normalizeLocalAbsoluteActionPath,
   probePathLauncher,
   selectSafePathLauncherInput
 } from './local-path-launcher-core'
@@ -311,16 +312,22 @@ const builtinIds = new Set([
   'windsurf',
   'zed',
   'sublime',
+  'see',
   'warp',
+  'ghostty',
   'delta',
   'xcode'
 ])
 
 export function resolvePathLauncher(request: PathLauncherRequest): LaunchLocalPathInput | null {
-  if (!path.isAbsolute(request.targetPath)) return null
-  const targetPath = path.normalize(request.targetPath)
+  const targetPath = normalizeLocalAbsoluteActionPath(request.targetPath, process.platform, {
+    trim: false
+  })
+  if (!targetPath) return null
   if (builtinIds.has(request.launcherId)) {
     if (request.launcherId === 'xcode' && process.platform !== 'darwin') return null
+    if (request.launcherId === 'ghostty' && !['darwin', 'linux'].includes(process.platform))
+      return null
     return buildPathLauncherLaunchInput(
       {
         kind: 'builtin',

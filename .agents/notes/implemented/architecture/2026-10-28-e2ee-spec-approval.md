@@ -7,7 +7,7 @@ Translation: current
 
 ## Abstract
 
-Owner Zixuan Chen (zxch3n) approved the listed E2EE Spec revisions on 2026-10-28 and the exact client custody Spec revision below on 2026-10-29. The permission ledger approval covers only confirmed or implemented portions; unresolved format details require separate review before ledger v1 is frozen. Desktop custody requires real-device acceptance before product activation. Client custody approval establishes intent, not platform acceptance. On 2026-10-31 the owner approved the recovery vault Spec revision recorded below, on 2026-11-01 the account-wide personal device pairing increments, and on 2026-11-02 the machine sharing Spec.
+Owner Zixuan Chen (zxch3n) approved the listed E2EE Spec revisions on 2026-10-28 and the exact client custody Spec revision below on 2026-10-29. The permission ledger approval covers only confirmed or implemented portions; unresolved format details require separate review before ledger v1 is frozen. Desktop custody requires real-device acceptance before product activation. Client custody approval establishes intent, not platform acceptance. On 2026-10-31 the owner approved the recovery vault Spec revision recorded below, on 2026-11-01 the account-wide personal device pairing increments, and on 2026-11-02 the machine sharing Spec. A [2026-12-03 proposal](2026-12-03-e2ee-pq-signatures-and-checkpoints.md) would change several decisions approved below: snapshot join, retained `possess/v2` and the recovery package format, client custody's pure-JavaScript keys, the iroh EndpointId rule and six-digit automatic pairing; these approvals stand until revised Specs are approved.
 
 ## Decision
 
@@ -229,3 +229,92 @@ The approved scope covers:
 3. **Execution freshness outage windows.** Approved [execution freshness during a backend outage](../../../../specs/e2ee/execution-freshness-outage.md) as implemented for GA: CLI `lody daemon status` displays the outage notice, while desktop and mobile UI outage banners are explicitly deferred Post-GA.
 
 Production activation gates (`developerMode`, `activation: 'control-only'`) and real-device acceptance remain gated separately.
+
+## Post-quantum signatures and checkpointed ledger (whitepaper 0.21)
+
+On 2026-12-04, owner Zixuan Chen (zxch3n) approved the whitepaper 0.21 revision and its companion Spec revisions in [PR #3782](https://github.com/LodyAI/Lody/pull/3782), in the [source session](lody://session/d02d493a-0eb2-460e-847c-3505e6fed35e?workspace=jh72yg4msgbn3rzzfbtxxeb1rn84zhhm). Lody history verified human message `9a2d485a-371b-43c7-b8da-0cf07f9f44c3` at `2026-12-04T07:15:33.244Z`, which began “都批准了” (all approved) in reply to a request to approve whitepaper 0.21 and the companion Specs. Earlier messages in the same session accepted that the native engine receives only the derived device P-384 key (`f405e021-a25d-4eed-83e4-7ac0776e16e2`, `2026-12-04T06:45:16.461Z`) and chose the recommended options for declaring capability 2 at creation and letting Guests register their own recovery device R (`e67c91bd-64a3-4484-8b8e-c244098376b8`, `2026-12-04T07:01:55.319Z`, “都按推荐”).
+
+The approved scope covers:
+
+1. **Whitepaper 0.21** ([whitepaper](../../../../specs/e2ee/whitepaper.md), following the 0.20 X-Wing revision) and the decisions of the [post-quantum proposal](2026-12-03-e2ee-pq-signatures-and-checkpoints.md): composite ML-DSA-65 + ECDSA-P384 control signatures, separate ECDSA-P384 device signatures, deviceId fingerprints, possession evidence off the ledger, checkpoints at positions that are multiples of 129 with per-path join anchors, code-only automatic pairing, fork claims in execution intents, no JavaScript fallback for private-key operations, the native engine receiving only the derived device P-384 key, and new workspaces declaring capability 2, under which Guests may admit their own recovery device R but never machines.
+2. **Companion Spec revisions**: [foundations](../../../../specs/e2ee-foundations.md), [checkpoint joins](../../../../specs/e2ee/snapshot-join.md), [invitation trust](../../../../specs/e2ee/invitation-trust.md) (still deferred post-GA), [recovery vault](../../../../specs/e2ee/recovery-vault.md), [client custody](../../../../specs/e2ee/client-custody.md), [desktop custody](../../../../specs/e2ee/desktop-custody.md), [machine sharing](../../../../specs/e2ee/machine-sharing.md), [atomic removal](../../../../specs/e2ee/atomic-removal.md), [control-plane availability](../../../../specs/e2ee/control-plane-availability.md), the [permission ledger](../../../../specs/e2ee/permission-ledger.zh.md), the [native engine](../../../../specs/native-engine-cloud-e2ee.md), the [Roost stream format](../../../../specs/roost-streams-format.md) and [host identity keys](../../../../specs/host-identity-keys.md).
+
+The same message asked that later steps of this program proceed without further approval requests unless a new, undecided major decision arises. The exact byte layouts of phase 1 are a separate draft. Approval records intent only, not implementation, deployment, the external audit or real-device acceptance.
+
+## Encrypted workspaces out of system backups (superseded 2026-12-06)
+
+> Superseded on 2026-12-06 by [Encrypted workspaces kept in system backups](#encrypted-workspaces-kept-in-system-backups) below.
+
+On 2026-12-05, owner Zixuan Chen (zxch3n) approved the native engine Spec's §6 revision in [PR #3885](https://github.com/LodyAI/Lody/pull/3885), in the [coordinating session](lody://session/b7a0d88b-afb5-4367-b00a-b44d020ef809?workspace=jh72yg4msgbn3rzzfbtxxeb1rn84zhhm). Lody history verified human message `00d6f423-6c07-4882-9840-148538ac90dd` at `2026-12-05T10:34:35.554Z`, “都按推荐” (all as recommended). It answered assistant message `assistant:47c16774-6336-4704-8e14-2787b7771f31`, whose decision 3 recommended approving #3885. That decision included its stated cost.
+
+The approved scope covered:
+
+1. **§6 of the [native engine Spec](../../../../specs/native-engine-cloud-e2ee.md).** "Local plaintext" included SQLite write-ahead logs and system backups. An encrypted workspace's local stores were excluded from system backups on macOS. Local workspaces were never excluded.
+2. **The accepted cost.** An encrypted workspace's edits that had not reached the server were no longer in any system backup, so a disk failure before upload lost them.
+
+Ordinary cloud workspaces stayed backed up as recommended. The follow-up layout changes originally recorded in PR #3885 were cancelled when the decision was reversed on 2026-12-06.
+
+## Native engine Prompt Shortcuts, Code Collab and Today
+
+On 2026-12-06, owner Zixuan Chen (zxch3n) approved §9 of the [native engine Spec](../../../../specs/native-engine-cloud-e2ee.md#9-prompt-shortcuts-the-code-collab-file-index-and-today-pages) at revision `b866c7b857607469164425d6def351a6e6860f25` (English blob `20daa87a419b493cf0ca6fac329371d9710230f2`, Chinese blob `88d18a9831cc1d0925b4b61dc05dac4c3b470f3e`) in the [handover coordinating session](lody://session/887b3ffa-0af5-4c5f-9c07-21a476caa773?workspace=jh72yg4msgbn3rzzfbtxxeb1rn84zhhm). Lody history verified human message `adad1feb-c193-4085-83c0-d2be77f52234` at `2026-12-06T05:10:09.661Z`, “都批准” (approve both), replying to `assistant:inbox:completion:2855`.
+
+The approved scope covers §9 of the native engine Spec: moving Prompt Shortcuts, the Code Collab file index, and Today pages onto the native engine under the same default-off switch, keeping existing stream IDs and wire formats for Web/mobile interoperability, preserving workspace-member read and write-role checks in main, keeping device-local Shortcut rooms local with handoff-file write-back, enforcing 180-day file index room expiry, and routing Today pages via fixed-tail stream mapping. Approval records intent only; user-facing enablement switches and default-on rollout remain gated separately.
+
+## Encrypted workspaces kept in system backups
+
+On 2026-12-06, owner Zixuan Chen (zxch3n) reversed the 2026-12-05 system backup exclusion requirement in the [handover coordinating session](lody://session/887b3ffa-0af5-4c5f-9c07-21a476caa773?workspace=jh72yg4msgbn3rzzfbtxxeb1rn84zhhm). Lody history verified human message `7ef14b3f-c4f2-4544-b8af-6b949d1d7701` at `2026-12-06T14:22:16.107Z`, stating that E2EE's primary goal is protecting data in transit and against cloud compromise or MITM rather than compromised user devices, that local data availability outweighs backup-leak threat models, and that encrypted workspace local stores should remain in OS system backups.
+
+The approved scope covers:
+
+1. **§6 of the [native engine Spec](../../../../specs/native-engine-cloud-e2ee.md)** and **[conversation search Spec](../../../../specs/conversation-search.md)**: local stores and search indexes (including encrypted workspaces) are not excluded from OS system backups such as Time Machine.
+2. **Code and roadmap cleanup**: removing the macOS Time Machine exclusion mechanism added in PR #3885 (while retaining PR #3885's separate `session/file-send-local` plaintext handoff guard) and cancelling the per-namespace backup-exclusion layout follow-ups (`M6.20` in `loro-dev/loro-repo`, plus schedules/automations backup-exclusion splits).
+
+## Implemented state as of 2026-12-23
+
+On 2026-12-23, the owner, working as zxch3n, approved the E2EE design as it is implemented, in the [source session](lody://session/25c32936-7ad5-4bf6-971e-1aadd8078b05). Asked about the records still waiting for confirmation, the owner answered: “就按照最新的吧，反正现在实现的就都是审批了” (go with the latest; whatever is implemented now is approved). Asked separately about conversation sharing, the owner answered that it is already live.
+
+The approved scope is what `main` implemented at `1fa79d4bd2679963dc2ec848bd9abde352534dfa`, as the Specs describe it there:
+
+1. **[Whitepaper](../../../../specs/e2ee/whitepaper.md)**: the revisions of 2026-11-11, 2026-12-03 and 2026-12-22, which were still waiting for confirmation.
+2. **[Formats](../../../../specs/e2ee/formats-v1.md)**: the byte layouts, including cloud machines (ledger tags 14–16, §4.8).
+3. **[Checkpoint joins](../../../../specs/e2ee/snapshot-join.md)**, **[device notes](../../../../specs/e2ee/device-notes.md)** and **[conversation sharing](../../../../specs/session-sharing.md)**.
+4. **[Recovery vault](../../../../specs/e2ee/recovery-vault.md)**: the 2026-10-31 approval continues to apply after the key derivation and replacement flow were corrected to match the code.
+5. **[One-line machine install](../../../../specs/e2ee/one-line-machine-install.md)** and the **[native engine Spec](../../../../specs/native-engine-cloud-e2ee.md)**: only the implemented parts. Both stay drafts because they also describe unfinished work.
+
+| Spec | English blob | Chinese blob |
+| --- | --- | --- |
+| `specs/e2ee/formats-v1.md` | `2b4ddbae` | `c2939df0` |
+| `specs/e2ee/snapshot-join.md` | `852847e2` | `3478d76d` |
+| `specs/e2ee/device-notes.md` | `97439b2b` | `e45816e3` |
+| `specs/e2ee/recovery-vault.md` | `edd714ba` | `7bf9178b` |
+| `specs/e2ee/one-line-machine-install.md` | `03718458` | `d534f74a` |
+| `specs/native-engine-cloud-e2ee.md` | `4a672000` | `f49417ba` |
+| `specs/session-sharing.md` | `b253fb58` | `bf524455` |
+
+Not covered: unimplemented steps, open questions, and anything a Spec marks as a known gap. A known gap stays a defect against the Spec and does not become approved behavior. Also not covered is the sentence “This guarantee covers Members and Guests, not Admins” in [control-plane availability](../../../../specs/e2ee/control-plane-availability.md): it was added on 2026-12-22 to describe the code, and whether to limit Admin records is still open. The approval does not establish an internal security review, an external audit or real-device acceptance.
+
+## Content plaintext size limit removed
+
+On 2026-12-25, the owner asked in the [source session](lody://session/1f509d43-e0be-4f73-ab67-058fc156d897) to remove the 16 MiB content plaintext limit instead of raising it: “我觉得不用限制，限制反而容易出问题，直接放开就好了” (no limit is needed; the limit itself causes problems, just open it up).
+
+The approved scope is §11's plaintext size sentence in [Formats](../../../../specs/e2ee/formats-v1.md) (English blob `715d328e`, Chinese blob `0fec1a57`) and the matching checks. Frame bytes are unchanged. Clients released before this change still reject content above 16 MiB. The rationale is in [content crypto](2026-10-11-e2ee-content-crypto.md).
+
+## Sealed RPC size limits removed
+
+On 2026-12-25, after an audit listed size limits that only made the app fail, the owner asked in the [source session](lody://session/1f509d43-e0be-4f73-ab67-058fc156d897) to remove them: “都直接去掉吧，看起来似乎都是没用的乱加的限制” (remove them all directly; they look like useless, arbitrary limits).
+
+The scope recorded here is §19.2's `sealed` length rule in [Formats](../../../../specs/e2ee/formats-v1.md) (English blob `9a2d5d7c`, Chinese blob `7bb277d0`) and the matching checks. The default maximum was sized for passwords and tokens but also carried encrypted Agent probe results, so a result above about 12 KB could not be returned. Envelope bytes are unchanged. Builds released before this change still reject envelopes above their own maximum.
+
+## Lifetime device, password change and sharing list limits removed
+
+In the [source session](lody://session/1f509d43-e0be-4f73-ab67-058fc156d897) on 2026-12-25, the owner was shown three limits written into the Specs, with a recommendation to keep the lifetime device caps, and answered: “都直接去掉吧，看起来似乎都是没用的乱加的限制” (remove them all directly; they look like useless, arbitrary limits). The recommendation was therefore not adopted.
+
+| Removed limit | Why it is not needed |
+| --- | --- |
+| 128 device admissions per membership and 512 cloud-machine admissions per workspace, counting removed ones | The active caps (32, 64 and 4,096) bound what a member can occupy, and the host's byte quota bounds ledger growth. A member who often replaces a machine key would have run out. |
+| Eight recovery passwords per vault | It only fixed the number of slots an unlocking device reads. The index revision bounds that scan instead. |
+| 4,096 projects, 4,096 sessions and 256 KiB per machine-sharing policy | The host bounds the frame it stores. |
+
+The approved scope is the matching sentences in [Formats](../../../../specs/e2ee/formats-v1.md) §1.1, §4.5, §4.8, §7.1 and §18.2, [control-plane availability](../../../../specs/e2ee/control-plane-availability.md), [recovery vault](../../../../specs/e2ee/recovery-vault.md) and the [whitepaper](../../../../specs/e2ee/whitepaper.md). Active caps and record bytes are unchanged.
+
+Builds released before this change reject data beyond the old limits: the whole ledger after a 129th or 513th admission, the vault after a ninth password, and a longer sharing policy. For the ledger, the hosted backend is the gate: while it is built with the old verifier it refuses such a record before commit, so it moves to the new one only after supported clients have. The vault and sharing cases have no such gate.

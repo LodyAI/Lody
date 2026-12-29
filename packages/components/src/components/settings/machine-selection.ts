@@ -1,4 +1,5 @@
 import type { MachineId, MachineViewMeta } from '@lody/shared';
+import type { MachineSettingsFilter } from '@/atoms/settings-machine-tab';
 import type { MachineTabItem } from './machine-tab-list';
 
 export type DesktopMachineSelection = {
@@ -7,6 +8,21 @@ export type DesktopMachineSelection = {
   /** Selection the caller should commit when it differs from the current one. */
   nextSelectedMachineId: MachineId | null;
 };
+
+const UNFILTERED: MachineSettingsFilter = { onlineOnly: false, mineOnly: false };
+
+/**
+ * The saved online-only / mine-only filter belongs to the machine list that shows its
+ * toggle. The desktop machine fleet has its own All / Online / My machines filter and no
+ * control for the saved one, so applying it there would hide teammates' shared
+ * machines with no way to bring them back.
+ */
+export function resolveMachineListFilter(
+  stored: MachineSettingsFilter,
+  options: { usesDesktopFleet: boolean }
+): MachineSettingsFilter {
+  return options.usesDesktopFleet ? UNFILTERED : stored;
+}
 
 /**
  * A direct settings shortcut must be able to open an owned private machine or a

@@ -5,12 +5,14 @@ import { expect, fn, userEvent } from 'storybook/test';
 import { useTranslation } from 'react-i18next';
 import type { PreviewConnection, SessionId, SessionMeta, MachineId } from '@lody/shared';
 import { SessionBrowserPanelView } from '@/components/sessions/session-browser-panel-view';
+import { buildStaticHtmlPreviewDocument } from '@/components/sessions/static-html-preview-document';
+import { analyticsPage } from './session-browser-analytics';
 import { ManagedPreviewSurface } from '@/components/sessions/managed-preview-surface';
 import { PublicBrowserSurface } from '@/components/sessions/public-browser-surface';
 
 type ViewProps = ComponentProps<typeof SessionBrowserPanelView>;
 type Scenario = Omit<ViewProps, 'children'> & {
-  page?: boolean;
+  page?: boolean | 'analytics';
   publicBrowser?: boolean;
   remoteMachineName?: string;
   unavailable?: 'machineOffline' | 'ownerRequired' | 'sessionEnded';
@@ -90,7 +92,7 @@ const pageHtml =
   '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>body{margin:0;padding:32px;font:15px system-ui;color:#20242b;background:#fff}small{color:#68717d}h1{font-size:26px;font-weight:600;margin:24px 0 12px}p{max-width:42ch;line-height:1.6}hr{border:0;border-top:1px solid #e5e7eb;margin:24px 0}</style><small>DEVELOPMENT SERVER · STORYBOOK FIXTURE</small><h1>Your local app</h1><p>This page stays available locally even when remote sharing expires.</p><hr><small>Static fixture content. No Cloudflare or development server connection.</small></html>';
 
 function PreviewStory({ page, publicBrowser, unavailable, remoteMachineName, ...props }: Scenario) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const previewStatus = props.previewStatus
     ? {
         ...props.previewStatus,
@@ -114,9 +116,13 @@ function PreviewStory({ page, publicBrowser, unavailable, remoteMachineName, ...
         <Provider>
           <ManagedPreviewSurface
             session={session}
-            viewerUrl={logicalUrl}
-            logicalUrl={logicalUrl}
-            documentHtml={pageHtml}
+            viewerUrl={props.toolbar.address || logicalUrl}
+            logicalUrl={props.toolbar.address || logicalUrl}
+            documentHtml={
+              page === 'analytics'
+                ? buildStaticHtmlPreviewDocument(analyticsPage(i18n.language))
+                : pageHtml
+            }
             annotationEnabled={props.toolbar.annotationEnabled}
             onAnnotationAvailabilityChange={fn()}
             onRuntimeError={fn()}
@@ -289,6 +295,19 @@ export const AnnotationEnabled: Story = {
   },
   parameters: AnnotationAvailable.parameters,
 };
+// Exercise the real inspector and draft editor against an isolated local document.
+export const AnnotateChart: Story = {
+  args: {
+    ...LocalDirect.args,
+    page: 'analytics',
+    toolbar: {
+      ...toolbar,
+      address: 'http://localhost:5173/stats',
+      annotationAvailable: true,
+      annotationEnabled: true,
+    },
+  },
+};
 export const HistoryAvailable: Story = {
   args: { ...LocalDirect.args, toolbar: { ...toolbar, canGoBack: true, canGoForward: true } },
 };
@@ -336,6 +355,10 @@ export const StatusPopoverRemote: Story = {
 };
 export const StatusPopoverLocalExpired: Story = {
   args: LocalShareExpired.args,
+  play: openStatusPopover,
+};
+export const StatusPopoverLocalFailed: Story = {
+  args: LocalShareFailed.args,
   play: openStatusPopover,
 };
 export const StatusPopoverNarrow: Story = {

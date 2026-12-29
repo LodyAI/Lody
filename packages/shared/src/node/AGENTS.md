@@ -23,32 +23,29 @@ CLI, desktop main and supervisor helpers. Rules: [shared](../../AGENTS.md).
 The sole OS process implementation. Effect and boundary rules: [cli-effect-ts](../../../../.agents/docs/cli-effect-ts.md). Decision
 record: [process tree layer](../../../../.agents/notes/implemented/architecture/2026-09-27-effect-process-tree-layer.md).
 
-- Effect callers use `effect/process` commands and `ChildProcessSpawner`,
-  provided by `ProcessSpawnerLive` with Lody's bounded backend. Process acquisition
-  requires Scope; only legacy Promise entry points use raw handle compatibility.
-  Temporary execution entry points carry the `Legacy` suffix and `@deprecated`;
-  keep it visible in imports and calls. New Effect workflows compose core APIs
-  and execute once at their owning application entry point.
-  Use the workspace Effect v4 catalog and `Context.Service` / `Layer.effect`;
-  follow the pinned-version APIs in cli-effect-ts, not v3 compatibility helpers.
-- Only `process.ts` imports `child_process`, a process library (`cross-spawn`,
-  `execa`, `shell-env`, ...) or signals the OS (`process.kill`, Node `child.kill`).
-  Everything else uses the official process service or shared legacy facades;
-  never put an Effect through a Promise facade and wrap it back into Effect.
-  `pnpm check:cli-process-boundary` enforces this across `apps/cli`,
-  `apps/electron/src/main`, `packages/cli-supervisor`,
-  `packages/code-review-helper` and this directory; its allowlist names each
-  exception and its reason.
+- Effect callers compose scoped `effect/process` commands through `ChildProcessSpawner`
+  and `ProcessSpawnerLive`. Only legacy Promise entrypoints use raw handle compatibility;
+  mark temporary entries `@deprecated`, suffix them `Legacy` and keep that suffix visible
+  at call sites. Execute native workflows once at the application boundary using the
+  pinned Effect v4 `Context.Service` and `Layer.effect` APIs.
+- Only `process.ts` imports process libraries or signals the OS. Use the official
+  service or shared legacy facades; never wrap a Promise facade in Effect.
+  `pnpm check:cli-process-boundary` lists guarded paths and justified exceptions.
 - Login-shell probes use `LoginShellEnvironment`; the shared `LoginShellCache`
   Layer owns one producer in the application's Scope. Reader cancellation/timeout
   does not stop siblings; application shutdown interrupts and joins the producer.
   `makeApplicationRuntime` joins concurrent disposal and retains recovery owners
   after failed Scope close. Only named Legacy application boundaries execute.
-  Retry completed probe failures on the next read after five seconds; retain
-  unconfirmed process-release owners and never cache failure as empty success. Read [the decision](../../../../.agents/notes/implemented/architecture/2026-10-10-effect-login-shell-probe.md)
+  Retry completed probe failures on the next read after five seconds (backing
+  off consecutive clean timeouts); `-ilc` falls back to `-lc` on clean timeout
+  or output overflow, and legacy launcher boundaries degrade clean
+  `CommandTimedOut` to empty/null while retaining unconfirmed process-release
+  owners and never caching failure as empty success. Read [the decision](../../../../.agents/notes/implemented/architecture/2026-10-10-effect-login-shell-probe.md)
   before changing the probe or either cache consumer.
 - `process.ts` stays one module with no relative imports (Electron's
   `node --test` resolves them only via `node-test-ts-resolve.mjs`).
+- `spawnIpcChild` owns only generic IPC and scoped OS tree release. Application
+  owners send their shutdown protocol before closing the child scope.
 - Missing a capability (a new spawn shape, a pid-only kill)? Add it to
   `process.ts` with a test and a facade; never work around the layer in a caller.
 - End processes through the official Effect handle or `terminateTree`; never add another
@@ -140,3 +137,65 @@ Application-owned process observers inventory acquired trees without granting si
 ## Local IPC authentication
 
 Control, probe and Loro data-plane requests require the private daemon token before dispatch. Publish credentials and random Windows endpoints atomically in the `0600` run file; never log or expose secrets to renderers. See [compatibility and filesystem limits](../../../../.agents/notes/implemented/bug-fix/2026-11-12-local-ipc-and-native-preview-security.md).
+
+## Native engine switch and the legacy path
+
+- Keep both Workspace Meta and named local Flock paths usable. Test with the switch off and on.
+- While the Nightly rollout is paused, all desktop channels default the native engine off,
+  hide the Settings toggle, and ignore saved opt-ins. Explicit environment variables remain
+  available for development and tests. Preserve the stored choice and rollback markers.
+- Never-enabled installations do not launch a host, create its data directory, or register native
+  IPC. While the rollout is paused, cloud workspaces (including encrypted ones) go straight
+  to legacy sync with the switch off. Never probe the native backlog or wait for write-back
+  at startup. Preserve the native store and markers for recovery. Access-loss wipes still apply.
+- Local-only workspaces have no cloud copy. A durable marker requires write-back before the
+  daemon or renderer opens the legacy replica. Retain the marker on failure.
+- Browser code reaches the engine only through the desktop main IPC adapter.
+  Keep runtime engine/client and shared Node imports out of browser sources
+  (`scripts/check-native-engine-boundary.mjs`).
+- The switch is resolved once per start, in this order: environment variables
+  (`LODY_NATIVE_WORKSPACE_META`, `LODY_NATIVE_E2EE`), then the local setting (when enabled for
+  the channel), then the channel default. Any stale `remote` field in existing
+  `native-engine.json` is ignored.
+- The legacy desktop and daemon path is removed only in phase 3 of the
+  [native engine Spec](../../../../specs/native-engine-cloud-e2ee.md), after the
+  default-on soak and full release verification. Web and mobile remain unchanged.
+
+## Native Repo (`native-repo*.ts`, `native-workspace-meta.ts`)
+
+- Only the room's engine owns the [Meta peer lease](../../../../.agents/docs/meta-peer-lease.md).
+  IPC clients never assign or reclaim that peer, including during host handoff.
+- The engine runs only in the separate host process. Daemon and desktop main each
+  hold one `connectNativeRepo` connection for every observation and command; they
+  never stop the host, and a missing host is relaunched by whichever side reconnects.
+  A host holding `files.lock` while it starts or stops is waited for, never joined
+  by a second launch; the host runs with `exitOnStall`, so one past the engine's
+  limit exits and releases the lock instead of being raced.
+- A host lacking this build's engine capabilities is never used, and one of an
+  earlier release is replaced: `connectNativeRepo` launches this build's host,
+  which takes it over through the SDK handoff. Never signal or kill a host to
+  upgrade it; the host process exits once its engine has stopped.
+- `observe` is the only subscription lifecycle. Domains add projection and
+  authorization, never their own retry, release or reconnect state.
+- Ordinary paths use key/prefix reads, read-set conditional writes and changed-key
+  observation; never scan or copy a whole room per operation.
+- Legacy replicas (Meta and owned named Flock documents) migrate by LWW import and
+  are published only after bounded coverage verification. Never dual-write a
+  legacy replica in native mode; owned named Flock and Loro documents go through
+  loro-repo's external owners, never storage or the local data plane.
+  A renderer patch reaches the engine only after `authorizeSessionPatch`.
+  Design: [native Workspace Meta](../../../../.agents/docs/native-workspace-meta.md).
+- Device-local Prompt Shortcut rooms (`shortcut-local:`, `shortcut-working:`) never
+  get a remote route, and write-back returns Shortcut rooms only through the
+  member's handoff file, never the CLI's legacy store.
+- Register encrypted namespaces (`setNativeNamespaceEncryption`) before creating
+  rooms, because room encryption is fixed at creation. Only
+  `attachNativeEncryptedWorkspace` connects encrypted workspaces (after
+  content-open admission), and only `attachNativeCloudWorkspace` connects
+  plaintext cloud workspaces (after authenticated classification, failing closed
+  if registered encrypted). Local writes to encrypted workspaces name this
+  process's writer (`nativeWriteOptions`), and cloud-synced replica edits import
+  with `nativeLocalImportOptions` so they upload. Both keep Meta and fixed Flock
+  rooms live; other first reads pull boundedly through `syncNativeColdRooms`.
+- Gate CLI native Today document ownership on `importsToday` (`native-workspace-meta.ts`) symmetrically with the renderer so CLI reads and writes never split `today-*` state across native and legacy engines.
+- `createNativeWorkspaceMeta` attributes Meta `changes` events (`by: 'local' | 'sync'`) through `LocalCommitTracker`, scoping `trackCommit` strictly to `flockBatchConditional` (never writer-wait or visibility delays). Reset `lastObservedTxId = -1` on both `invalidated` and `snapshot` events, and never store room-scoped `roomTxId` into `lastObservedTxId`.

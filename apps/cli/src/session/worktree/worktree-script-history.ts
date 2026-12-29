@@ -9,7 +9,7 @@ import {
 } from '@lody/shared';
 import type { SessionDocument } from '@/lib/loro/doc';
 import type { Logger } from '@/utils/logger';
-import type { SessionBackend } from '../session-backend';
+import type { SessionHistoryWritePort } from '../session-backend';
 import type {
   WorktreeScriptEndEvent,
   WorktreeScriptEvents,
@@ -47,7 +47,7 @@ class WorktreeScriptHistoryRecorder implements WorktreeScriptEvents {
       phase: WorktreeScriptPhase;
       logger: Logger;
       insertBeforeEntryId?: string;
-      backend: Pick<SessionBackend, 'applyHistoryAction'>;
+      backend: Pick<SessionHistoryWritePort, 'applyHistoryAction'>;
     }
   ) {
     this.historyId = `worktree-script-${args.phase}-${uuidv4()}`;
@@ -209,7 +209,7 @@ export function createWorktreeScriptHistoryRecorder(args: {
   phase: WorktreeScriptPhase;
   logger: Logger;
   insertBeforeEntryId?: string;
-  backend: Pick<SessionBackend, 'applyHistoryAction'>;
+  backend: Pick<SessionHistoryWritePort, 'applyHistoryAction'>;
 }): WorktreeScriptEvents {
   return new WorktreeScriptHistoryRecorder(args);
 }

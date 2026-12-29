@@ -36,6 +36,7 @@ export type EagerSyncAuthContext = {
 export type EagerSyncWorkerInput =
   | {
       type: 'start';
+      sharingRevision?: number | null;
       content: WorkspaceStreamsMode;
       scope: string;
       workspaceId: string;
@@ -45,6 +46,7 @@ export type EagerSyncWorkerInput =
       connected: boolean;
       transport: EagerSyncTransport;
     }
+  | { type: 'sharing'; revision: number | null }
   | { type: 'local-event'; event: LocalSyncEvent }
   | { type: 'local-status'; connected: boolean }
   | { type: 'auth-result'; id: number; token?: string };

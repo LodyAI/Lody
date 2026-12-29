@@ -4,11 +4,7 @@ import { isAbsolute } from 'node:path';
 import { Effect, Result } from 'effect';
 import * as Bytes from '../../internal/foundation/bytes';
 import { keyId } from '../../internal/foundation/identifiers';
-import {
-  hasVerifiedCheckpoint,
-  requireLedgerContinuation,
-  type LedgerView,
-} from '../../internal/ledger';
+import { hasVerifiedTip, requireLedgerContinuation, type LedgerView } from '../../internal/ledger';
 
 /** Location and creation mode of one dedicated SQLite file. `path` must be absolute.
  * `create` refuses an existing file, `open` refuses a missing one. */
@@ -16,6 +12,24 @@ export interface SqliteFileOptions {
   readonly path: string;
   readonly mode: 'create' | 'open' | 'create-or-open';
 }
+
+/**
+ * Failure reason for a binding row that does not match this device. A row for the
+ * same workspace whose device slot differs was written by an older format that bound
+ * the transport key, so it is reported as `incompatible`; any other mismatch stays `corrupt`.
+ */
+export const bindingFault = (meta: { genesis?: unknown } | undefined, genesis: string) =>
+  meta?.genesis === genesis ? ('incompatible' as const) : ('corrupt' as const);
+
+/** Device-local sqlite bindings use `deviceId(32)` (formats-v1 §3.2), never the transport public key. */
+export const deviceBindingKey = <E>(
+  identity: { readonly ledgerSigner?: { readonly deviceId?: unknown } },
+  error: () => E
+) =>
+  Effect.fromResult(Bytes.deviceId(identity.ledgerSigner?.deviceId as Uint8Array)).pipe(
+    Effect.map((id) => keyId(id.toBytes())),
+    Effect.mapError(error)
+  );
 
 /** Borrowed/foreign SQLite observers use the same connection constructor without claiming a store format. */
 export const openSqliteConnection = (path: string, options?: Database.Options) =>
@@ -178,7 +192,7 @@ export function makeSqliteLedgerPin<E>(input: {
           pin.count < 1
         )
           throw input.error('corrupt');
-        const accepted = hasVerifiedCheckpoint(view, {
+        const accepted = hasVerifiedTip(view, {
           head: Result.getOrThrow(Bytes.recordHash(pin.head)),
           length: pin.count,
         });

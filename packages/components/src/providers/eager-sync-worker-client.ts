@@ -1,3 +1,4 @@
+import { rendererSharingRevision, subscribeStreamsSharing } from '@/lib/streams-host';
 import {
   requirePlaintextWorkspaceStreamsContent,
   type WorkspaceStreamsMode,
@@ -309,8 +310,14 @@ export function createEagerSyncWorkerClient(deps: EagerSyncWorkerClientDeps) {
               })
             );
           }
+          if (transport.plane === 'cloud') {
+            unsubscribe.push(
+              subscribeStreamsSharing((revision) => post({ type: 'sharing', revision }))
+            );
+          }
           post({
             type: 'start',
+            sharingRevision: transport.plane === 'cloud' ? rendererSharingRevision() : null,
             content: deps.content,
             scope: deps.scope,
             workspaceId: deps.workspaceId,

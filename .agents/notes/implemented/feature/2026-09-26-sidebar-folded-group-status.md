@@ -96,7 +96,9 @@ only in jsdom tests and Storybook screenshots, not with users.
   folded, waiting outranks working, and the machine card lists the counts.
 - Storybook: `Components/Sidebar/Folded Group Status` (Folded, Side by side)
   was checked in light and dark themes, with both hover surfaces.
+- Folded opener rows (opened-by disclosure) now also roll up hidden children's status
+  (including unseen failed turns, `failedTurn`) into the parent row's trailing status mark;
+  see [orchestration hierarchy and unread](2026-12-06-orchestration-hierarchy-and-unread.md).
 - Not done:
-  - A "Show all (N)" row and a folded opener (opened-by disclosure) also hide
-    rows. They do not yet carry the status of what they hide.
+  - A "Show all (N)" row hides rows and does not yet carry the status of what it hides.
   - The mobile home screen still shows its own unread-count pill.

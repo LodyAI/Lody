@@ -51,4 +51,9 @@ export interface E2eePasskeyPort {
   available(): Promise<boolean>;
   register(request: E2eePasskeyRegistrationRequest): Promise<E2eePasskeyRegistration>;
   authenticate(request: E2eePasskeyAssertionRequest): Promise<E2eePasskeyAssertion>;
+  /**
+   * Best-effort hint to the authenticator that a credential is orphaned or no longer known
+   * (e.g. WebAuthn Signal API `signalUnknownCredential`). Implementations ignore failures.
+   */
+  signalUnknown?(request: { readonly rpId: string; readonly credentialId: string }): Promise<void>;
 }

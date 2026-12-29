@@ -27,14 +27,15 @@ publishes one baseline. `@lody/ui` owns the existing text roles and their leadin
 surfaces choose a role, not a second scale or a parent-relative size. Nested code,
 compact tool prose and portal content must not multiply the scale twice.
 
-| Role | Size / leading at Default | Typical content |
-| --- | --- | --- |
-| caption | 11 / 16px | Metadata, code language |
-| footnote | 12 / 16px | Groups, descriptions, tooltip |
-| subheadline | 13 / 18px | Controls, code, tool output |
-| body | 14 / 20px | Sidebar titles, prompt |
-| headline | 16 / 24px | Dialog heading |
-| title | 18 / 24px | Page or Markdown primary heading |
+| Role        | Size / leading at Default | Typical content                                           |
+| ----------- | ------------------------- | --------------------------------------------------------- |
+| caption     | 11 / 16px                 | Metadata, code language                                   |
+| footnote    | 12 / 16px                 | Groups, descriptions, tooltip                             |
+| subheadline | 13 / 18px                 | Controls, code, tool output                               |
+| body        | 14 / 20px                 | Sidebar titles, prompt                                    |
+| callout     | 15 / 21px                 | Prominent inputs/rows, compact headings, mobile list rows |
+| headline    | 16 / 22px                 | Dialog and card heading                                   |
+| title       | 18 / 24px                 | Page or Markdown primary heading                          |
 
 Each size and leading is its Default value multiplied by the selected baseline
 divided by 14. Reading prose retains body size and uses the separately themeable

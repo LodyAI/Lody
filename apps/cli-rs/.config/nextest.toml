@@ -1,0 +1,11 @@
+# Workspace configuration for `cargo nextest run` (see apps/cli-rs/AGENTS.md).
+# Caps concurrent live-daemon subprocess E2E tests so they do not contend on
+# subprocess spawning / socket timeouts while all other 700+ tests run at full
+# CPU parallelism.
+
+[test-groups]
+live-daemon = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'test(/live_daemon|roost_idle_steer|loro_worktree_terminal/) | binary(project_workspace_routing)'
+test-group = 'live-daemon'

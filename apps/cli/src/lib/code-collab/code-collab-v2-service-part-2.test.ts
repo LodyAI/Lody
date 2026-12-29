@@ -49,7 +49,6 @@ describe('CodeCollabV2Service text RPC boundary', () => {
           }
           publication.signal?.throwIfAborted();
           snapshots.push(Object.keys(publication.fileIndex));
-          return { changed: true };
         },
       });
       try {
@@ -849,7 +848,7 @@ describe('CodeCollabV2Service text RPC boundary', () => {
     });
   });
 
-  it('returns a local snapshot before asynchronously reconciling Flock state', async () => {
+  it('returns a local snapshot before updating in-memory Diff generations', async () => {
     await withWorkspace(async (workspaceRoot) => {
       await mkdir(path.join(workspaceRoot, 'src'));
       await writeFile(path.join(workspaceRoot, 'src', 'index.ts'), 'export const value = 1;\n');
@@ -881,7 +880,7 @@ describe('CodeCollabV2Service text RPC boundary', () => {
       expect(snapshot.fileIndex).toMatchObject({
         'src/index.ts': true,
       });
-      // The response resolves while Flock publication is still deliberately blocked.
+      // The response resolves while the local index callback is still deliberately blocked.
       expect(published).toEqual([]);
       await publicationStarted;
       expect(published).toEqual([]);

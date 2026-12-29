@@ -20,7 +20,7 @@ const FLAP = `linear-gradient(to bottom left, transparent 50%, color-mix(in srgb
 const INK = `color-mix(in srgb, ${colors.label} 10%, transparent)`;
 const INK_STRONG = `color-mix(in srgb, ${colors.label} 18%, transparent)`;
 
-type Art = 'lines' | 'code' | 'data' | 'grid' | 'zip' | 'wave' | 'frame' | 'play';
+type Art = 'lines' | 'code' | 'data' | 'grid' | 'zip' | 'wave' | 'frame' | 'play' | 'fork';
 
 const ART: Record<SessionFileKind, Art> = {
   text: 'lines',
@@ -33,6 +33,7 @@ const ART: Record<SessionFileKind, Art> = {
   audio: 'wave',
   image: 'frame',
   video: 'play',
+  fork: 'fork',
 };
 
 /** A line of ink: its width, and how far in it starts. */
@@ -170,6 +171,12 @@ const sheet = stylex.create({
     borderBottomColor: 'transparent',
     borderLeftColor: INK_STRONG,
   },
+
+  /* A forked conversation: two threads joining into one, in the line weight of the
+     other pages. The joints are the stronger ink, so they hold at this size. */
+  fork: { flexGrow: 1, width: '100%', minHeight: 0, marginBlockStart: space[1] },
+  thread: { fill: 'none', stroke: INK, strokeWidth: 2, strokeLinecap: 'butt' },
+  joint: { fill: INK_STRONG },
 });
 
 function SheetArt({ art }: { art: Art }) {
@@ -219,6 +226,18 @@ function SheetArt({ art }: { art: Art }) {
           <span {...stylex.props(sheet.trace, sheet.line('100%', '0%'))} />
           <span {...stylex.props(sheet.trace, sheet.line('55%', '0%'))} />
         </span>
+      );
+    case 'fork':
+      return (
+        <svg viewBox="0 0 18 22" {...stylex.props(sheet.fork)}>
+          <path
+            d="M4 6.5v2a3 3 0 0 0 3 3h4a3 3 0 0 0 3-3v-2M9 12.5v3"
+            {...stylex.props(sheet.thread)}
+          />
+          <circle cx="4" cy="4" r="2.5" {...stylex.props(sheet.joint)} />
+          <circle cx="14" cy="4" r="2.5" {...stylex.props(sheet.joint)} />
+          <circle cx="9" cy="18" r="2.5" {...stylex.props(sheet.joint)} />
+        </svg>
       );
     default: {
       const unreachable: never = art;

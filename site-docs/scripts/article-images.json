@@ -1,0 +1,137 @@
+{
+  "/_docs-assets/0304-more-cli.png": {
+    "width": 1060,
+    "height": 524,
+    "src": "/_docs-assets/0304-more-cli.webp"
+  },
+  "/_docs-assets/0304-token-usage.png": {
+    "width": 1788,
+    "height": 1202,
+    "src": "/_docs-assets/0304-token-usage.webp"
+  },
+  "/_docs-assets/1k-video/audio.png": {
+    "width": 1920,
+    "height": 700,
+    "src": "/_docs-assets/1k-video/audio.webp"
+  },
+  "/_docs-assets/1k-video/dof.png": {
+    "width": 1920,
+    "height": 700,
+    "src": "/_docs-assets/1k-video/dof.webp"
+  },
+  "/_docs-assets/1k-video/timeline.png": {
+    "width": 1920,
+    "height": 620,
+    "src": "/_docs-assets/1k-video/timeline.webp"
+  },
+  "/_docs-assets/20260112-changelog.png": {
+    "width": 2936,
+    "height": 1860,
+    "src": "/_docs-assets/20260112-changelog.webp"
+  },
+  "/_docs-assets/20260127-changelog.png": {
+    "width": 1376,
+    "height": 768,
+    "src": "/_docs-assets/20260127-changelog.webp"
+  },
+  "/_docs-assets/20260206-mention.png": {
+    "width": 1792,
+    "height": 1058,
+    "src": "/_docs-assets/20260206-mention.webp"
+  },
+  "/_docs-assets/20260206-new-model.png": {
+    "width": 1598,
+    "height": 1152,
+    "src": "/_docs-assets/20260206-new-model.webp"
+  },
+  "/_docs-assets/20260206-open-in.png": {
+    "width": 756,
+    "height": 582,
+    "src": "/_docs-assets/20260206-open-in.webp"
+  },
+  "/_docs-assets/20260223-local-project.png": {
+    "width": 548,
+    "height": 570,
+    "src": "/_docs-assets/20260223-local-project.webp"
+  },
+  "/_docs-assets/20260317-lody-image-back.png": {
+    "width": 1780,
+    "height": 1090,
+    "src": "/_docs-assets/20260317-lody-image-back.webp"
+  },
+  "/_docs-assets/20260413-diff-comment.png": {
+    "width": 2336,
+    "height": 1550,
+    "src": "/_docs-assets/20260413-diff-comment.webp"
+  },
+  "/_docs-assets/20260413-multi-tab.png": {
+    "width": 980,
+    "height": 338
+  },
+  "/_docs-assets/20260413-session-find.png": {
+    "width": 1764,
+    "height": 926,
+    "src": "/_docs-assets/20260413-session-find.webp"
+  },
+  "/_docs-assets/20260413-theme.png": {
+    "width": 1792,
+    "height": 1170,
+    "src": "/_docs-assets/20260413-theme.webp"
+  },
+  "/_docs-assets/20260422-keyboard-option.png": {
+    "width": 690,
+    "height": 438
+  },
+  "/_docs-assets/20260507-ask-question.png": {
+    "width": 780,
+    "height": 1576,
+    "src": "/_docs-assets/20260507-ask-question.webp"
+  },
+  "/_docs-assets/20260507-codex-image-gen.png": {
+    "width": 782,
+    "height": 920,
+    "src": "/_docs-assets/20260507-codex-image-gen.webp"
+  },
+  "/_docs-assets/20260507-goal.png": {
+    "width": 1254,
+    "height": 1137,
+    "src": "/_docs-assets/20260507-goal.webp"
+  },
+  "/_docs-assets/20260507-preview.png": {
+    "width": 2974,
+    "height": 2334,
+    "src": "/_docs-assets/20260507-preview.webp"
+  },
+  "/_docs-assets/20260611-island.png": {
+    "width": 852,
+    "height": 492,
+    "src": "/_docs-assets/20260611-island.webp"
+  },
+  "/_docs-assets/20260716-new-ui.png": {
+    "width": 2446,
+    "height": 1782,
+    "src": "/_docs-assets/20260716-new-ui.webp"
+  },
+  "/_docs-assets/PR-panel.png": {
+    "width": 3056,
+    "height": 2172,
+    "src": "/_docs-assets/PR-panel.webp"
+  },
+  "/_docs-assets/fast-think.png": {
+    "width": 1140,
+    "height": 280
+  },
+  "/_docs-assets/mobile-swipe.png": {
+    "width": 778,
+    "height": 286
+  },
+  "/_docs-assets/slash.png": {
+    "width": 1390,
+    "height": 646,
+    "src": "/_docs-assets/slash.webp"
+  },
+  "/_docs-assets/switch-agents/agent-menu.png": {
+    "width": 1620,
+    "height": 458
+  }
+}

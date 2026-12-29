@@ -2,6 +2,7 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { collectLocalScope } from './local-check-scope.mjs';
+import { resolvePnpmInvocation } from './pnpm-runner.mjs';
 
 export function planLocalCheck(scope = null) {
   if (!scope || !['affected', 'skip-tests'].includes(scope.mode))
@@ -79,11 +80,12 @@ function runCommand(args) {
         ? 'quick'
         : 'tests';
   const started = performance.now();
+  const pnpm = resolvePnpmInvocation();
   return new Promise((resolve) => {
-    const child = spawn('corepack', ['pnpm', ...args], {
+    const child = spawn(pnpm.command, [...pnpm.args, ...args], {
       cwd: fileURLToPath(new URL('..', import.meta.url)),
       stdio: 'inherit',
-      shell: process.platform === 'win32',
+      shell: pnpm.shell,
     });
     child.on('error', (error) => {
       console.error(error);

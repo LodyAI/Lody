@@ -115,5 +115,5 @@ Translation: current
 每对话一条订阅的成本是推断出来的，而不是对着部署实测的。该控件只在桌面端；移动端
 保留 `SessionInfoBar` 里既有的私密标签和 `SessionShareMobileMenu` 里独立的分享入口，
 本次改动没有统一它们。发布流程本身、它的确认与凭据处理都未改动，参见
-[对话框与读取页布局笔记](2026-09-09-session-share-dialog-and-reader-layout.zh.md)
-和[静态对话分享](2026-09-09-session-sharing.zh.md)。
+[对话框与读取页布局笔记](../../archived/feature/2026-09-09-session-share-dialog-and-reader-layout.zh.md)
+和[静态对话分享](../../archived/feature/2026-09-09-session-sharing.zh.md)。

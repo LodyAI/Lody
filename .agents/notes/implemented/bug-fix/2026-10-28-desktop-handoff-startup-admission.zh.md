@@ -45,6 +45,6 @@ Translation: current
 持有者正常接收、正常转交、认证隔离和既有 Host 所有权。启动夹具使用已解决 Promise，不用
 sleep。打包安装、真实系统分发和跨版本行为仍需发布验收；当前协议期限属于源码级行为。
 
-相关：[桌面通道身份](../../proposed/architecture/2026-09-23-desktop-channel-identity.zh.md)、
+相关：[桌面通道身份](../architecture/2026-09-23-desktop-channel-identity.zh.md)、
 [桌面通道执行](../../../../specs/desktop-channel-execution.zh.md)、
 [深链接](../../../../specs/deep-links.zh.md)。

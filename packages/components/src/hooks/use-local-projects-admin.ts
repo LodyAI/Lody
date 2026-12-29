@@ -24,16 +24,24 @@ import {
   type LocalProjectHistorySyncSummary,
   type MachineId,
   type SessionId,
+  type SessionMeta,
   type WorktreeCleanupScriptConfig,
   type WorktreeSetupScriptConfig,
 } from '@lody/shared';
 import { getAllAgentConfigAtom, runtimeAtom, userAtom } from '@/atoms';
+import type { WorkspaceRuntime } from '@/atoms/runtime';
 import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { useAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
+import { useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
 import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
-import { getLocalProjectVisibilityKey } from '@/lib/visible-local-project-index';
+import {
+  getLocalProjectVisibilityKey,
+  type LocalProjectVisibilityAccess,
+  type VisibleLocalProjectEntry,
+} from '@/lib/visible-local-project-index';
+import type { MachineVisibilityAccess } from '@/lib/visible-machine-index';
 import { useConvexErrorMessage } from '@/hooks/use-convex-error-message';
 import {
   canUseProjectHistoryProjectControl,
@@ -43,10 +51,12 @@ import {
 } from '@/lib/project-history-control-client';
 import { reconcileLocalProjectHistoryCatalog } from '@/lib/local-project-history-catalog';
 import { worktreeCleanupConfigCache, worktreeSetupConfigCache } from '@/lib/local-storage-cache';
-import { projectSharingReducer } from '@/lib/project-sharing-state';
+import { projectSharingReducer, type ProjectSharingState } from '@/lib/project-sharing-state';
 import { useAppCapability } from '@/lib/app-platform';
+import { resolveMachineAccess, type WorkspaceSecurityContext } from '@/lib/machine-access';
 import { useOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import type {
+  LocalProjectSharingState,
   ProjectHistoryImportState,
   ProjectSettingsRow,
   ProjectSettingsSection,
@@ -182,6 +192,217 @@ function useWorktreeScriptConfigState(cache: WorktreeScriptConfigCache) {
   };
 }
 
+export type BuildLocalProjectAdminSectionsArgs = {
+  readonly projects: ReadonlyMap<string, VisibleLocalProjectEntry>;
+  readonly accessByProjectKey: ReadonlyMap<string, LocalProjectVisibilityAccess>;
+  readonly accessByMachineId: ReadonlyMap<MachineId, MachineVisibilityAccess>;
+  readonly currentUserId: string | null;
+  readonly localMachineId: MachineId | null;
+  readonly workspaceId: string | null;
+  readonly security: WorkspaceSecurityContext;
+  readonly teamSharingAvailable: boolean;
+  readonly isAuthenticated: boolean;
+  readonly isConvexAuthLoading: boolean;
+  readonly runtime?: WorkspaceRuntime | null;
+  readonly agentConfigs?: AgentConfigMeta[];
+  readonly sessionMetaList?: SessionMeta[];
+  readonly sharingByKey?: ProjectSharingState;
+  readonly worktreeSetupByKey?: Readonly<Record<string, WorktreeSetupScriptConfig>>;
+  readonly worktreeSetupLoadingByKey?: Readonly<Record<string, boolean>>;
+  readonly worktreeSetupSavingByKey?: Readonly<Record<string, boolean>>;
+  readonly worktreeSetupErrorByKey?: Readonly<Record<string, string>>;
+  readonly worktreeCleanupByKey?: Readonly<Record<string, WorktreeSetupScriptConfig>>;
+  readonly worktreeCleanupLoadingByKey?: Readonly<Record<string, boolean>>;
+  readonly worktreeCleanupSavingByKey?: Readonly<Record<string, boolean>>;
+  readonly worktreeCleanupErrorByKey?: Readonly<Record<string, string>>;
+  readonly catalogByKey?: Readonly<Record<string, LocalProjectHistoryCatalogResult>>;
+  readonly syncingByKey?: Readonly<Record<string, boolean>>;
+  readonly importingByKey?: Readonly<Record<string, boolean>>;
+  readonly resolvingByKey?: Readonly<Record<string, Record<string, boolean>>>;
+  readonly resolvedConflictByKey?: Readonly<Record<string, Record<string, boolean>>>;
+  readonly selectedSessionIdsByKey?: Readonly<Record<string, string[]>>;
+  readonly syncSummariesByKey?: Readonly<Record<string, LocalProjectHistorySyncSummary>>;
+  readonly errorByKey?: Readonly<Record<string, string>>;
+};
+
+export function buildLocalProjectAdminSections({
+  projects,
+  accessByProjectKey,
+  accessByMachineId,
+  currentUserId,
+  localMachineId,
+  workspaceId,
+  security,
+  teamSharingAvailable,
+  isAuthenticated,
+  isConvexAuthLoading,
+  runtime = null,
+  agentConfigs = [],
+  sessionMetaList = [],
+  sharingByKey = {},
+  worktreeSetupByKey = {},
+  worktreeSetupLoadingByKey = {},
+  worktreeSetupSavingByKey = {},
+  worktreeSetupErrorByKey = {},
+  worktreeCleanupByKey = {},
+  worktreeCleanupLoadingByKey = {},
+  worktreeCleanupSavingByKey = {},
+  worktreeCleanupErrorByKey = {},
+  catalogByKey = {},
+  syncingByKey = {},
+  importingByKey = {},
+  resolvingByKey = {},
+  resolvedConflictByKey = {},
+  selectedSessionIdsByKey = {},
+  syncSummariesByKey = {},
+  errorByKey = {},
+}: BuildLocalProjectAdminSectionsArgs): ProjectSettingsSection[] {
+  const conversationCountByKey = new Map<string, number>();
+  for (const session of sessionMetaList) {
+    const project = session.project;
+    if (project?.kind !== 'local') continue;
+    const key = getLocalProjectVisibilityKey(session.machineId, project.localProjectId);
+    conversationCountByKey.set(key, (conversationCountByKey.get(key) ?? 0) + 1);
+  }
+
+  const grouped = new Map<MachineId, ProjectSettingsSection>();
+
+  for (const entry of projects.values()) {
+    const machineAccess = accessByMachineId.get(entry.machineId);
+    const resolvedAccess = resolveMachineAccess({
+      machineId: entry.machineId,
+      machineOwnerUserId: entry.machine.ownerUserId,
+      currentUserId,
+      localMachineId,
+      security,
+      shareEvidence: { kind: 'visibility_row', access: machineAccess },
+    });
+    if (!resolvedAccess.canManageResources) {
+      continue;
+    }
+    const isSharedWorkspaceCloud =
+      resolvedAccess.sharePolicy.kind === 'workspace_cloud_always_shared';
+    const projectAccess = accessByProjectKey.get(entry.key);
+    const machineName = entry.machine.name.trim() || entry.machine.id;
+    const sharingUpdate = sharingByKey[entry.key];
+    const sharedWithTeam = sharingUpdate?.desired ?? projectAccess?.sharedWithTeam ?? false;
+    const machineSharedWithTeam = machineAccess?.sharedWithTeam ?? false;
+    const canToggleSharing = Boolean(
+      teamSharingAvailable &&
+      workspaceId &&
+      isAuthenticated &&
+      !isConvexAuthLoading &&
+      entry.isMachineRegistered
+    );
+    const sharing: LocalProjectSharingState = isSharedWorkspaceCloud
+      ? { kind: 'workspace_cloud_shared' }
+      : canToggleSharing
+        ? {
+            kind: 'toggleable',
+            sharedWithTeam,
+            machineSharedWithTeam,
+            isUpdating: sharingUpdate !== undefined,
+          }
+        : { kind: 'preparing', sharedWithTeam, machineSharedWithTeam };
+
+    const canUseHistoryProjectControl = Boolean(workspaceId);
+    const historyProviders = buildHistoryProvidersForMachine(
+      agentConfigs,
+      entry.machineId,
+      machineSupportsHistoryProviderSelection(entry.machine)
+    );
+    const historyImports: ProjectHistoryImportState[] = historyProviders.map((provider) => {
+      const key = historyStateKey(entry.key, provider);
+      const providerKey = getLocalProjectHistoryCatalogKey(provider);
+      const rawCatalog = catalogByKey[key] ?? catalogFromProject(entry.project, provider);
+      const resolvingSessionIds = Object.entries(resolvingByKey[key] ?? {})
+        .filter(([, resolving]) => resolving)
+        .map(([acpSessionId]) => acpSessionId);
+      const resolvedSessionIds = Object.entries(resolvedConflictByKey[key] ?? {})
+        .filter(([, resolved]) => resolved)
+        .map(([acpSessionId]) => acpSessionId);
+      const resolvedSessionSet = new Set(resolvedSessionIds);
+      const reconciledCatalog = reconcileLocalProjectHistoryCatalog({
+        catalog: rawCatalog,
+        machineId: entry.machineId,
+        localProjectId: entry.project.id,
+        provider,
+        sessionMetas: sessionMetaList,
+      });
+      const catalog =
+        reconciledCatalog && resolvedSessionSet.size > 0
+          ? {
+              ...reconciledCatalog,
+              sessions: reconciledCatalog.sessions.map((session) =>
+                resolvedSessionSet.has(session.acpSessionId)
+                  ? { ...session, status: 'imported' as const }
+                  : session
+              ),
+            }
+          : reconciledCatalog;
+      return {
+        provider,
+        providerKey,
+        providerLabel: agentConfigs.find((config) => config.id === provider.agentConfigId)?.name,
+        canSync:
+          canUseHistoryProjectControl &&
+          canUseProjectHistoryProjectControl({
+            runtime,
+            localMachineId,
+            machineId: entry.machineId,
+            supportsLocalProjectHistoryRpc: entry.machine.supportsLocalProjectHistoryRpc,
+          }),
+        isSyncing: syncingByKey[key] === true,
+        isImporting: importingByKey[key] === true,
+        catalog,
+        syncSummary: syncSummariesByKey[key] ?? null,
+        selectedSessionIds: selectedSessionIdsByKey[key] ?? [],
+        resolvingSessionIds,
+        errorMessage: errorByKey[key] ?? null,
+      };
+    });
+
+    const row: ProjectSettingsRow = {
+      key: entry.key,
+      machineId: entry.machineId,
+      machineName,
+      machineOwnerUserId: entry.machine.ownerUserId ?? null,
+      shell: resolveWorktreeSetupShellForPlatform(entry.machine.os),
+      project: entry.project,
+      sharing,
+      conversationCount: conversationCountByKey.get(entry.key) ?? 0,
+      worktreeSetup: worktreeSetupByKey[entry.key] ?? EMPTY_WORKTREE_SETUP,
+      isWorktreeSetupLoading: worktreeSetupLoadingByKey[entry.key] === true,
+      isWorktreeSetupSaving: worktreeSetupSavingByKey[entry.key] === true,
+      worktreeSetupError: worktreeSetupErrorByKey[entry.key] ?? null,
+      worktreeCleanup: worktreeCleanupByKey[entry.key] ?? EMPTY_WORKTREE_SETUP,
+      isWorktreeCleanupLoading: worktreeCleanupLoadingByKey[entry.key] === true,
+      isWorktreeCleanupSaving: worktreeCleanupSavingByKey[entry.key] === true,
+      worktreeCleanupError: worktreeCleanupErrorByKey[entry.key] ?? null,
+      historyImports,
+    };
+
+    const section = grouped.get(entry.machineId);
+    if (section) {
+      section.rows.push(row);
+    } else {
+      grouped.set(entry.machineId, {
+        machineId: entry.machineId,
+        machineName,
+        sharedWithTeam: isSharedWorkspaceCloud ? true : machineSharedWithTeam,
+        rows: [row],
+      });
+    }
+  }
+
+  return Array.from(grouped.values())
+    .map((section) => ({
+      ...section,
+      rows: sortProjectRows(section.rows),
+    }))
+    .sort((left, right) => left.machineName.localeCompare(right.machineName));
+}
+
 /**
  * Subscribes to the same atoms + Convex mutations as the original
  * `ProjectSettingsComponent` and exposes the sections + handlers it
@@ -210,12 +431,13 @@ export function useLocalProjectsAdmin(
      The desktop path doesn't hit this because Electron loads the
      route synchronously from the URL on cold start. */
   const runtime = useAtomValue(runtimeAtom);
+  const security = useWorkspaceSecurityContext(workspaceId);
   const agentConfigs = useAtomValue(getAllAgentConfigAtom);
   const sessionMetas = useAtomValue(sessionMetaCacheAtom);
   const { projects, accessByProjectKey, accessByMachineId, isLoading } = useVisibleLocalProjects();
   const getConvexErrorMessage = useConvexErrorMessage();
   // Team sharing is cloud-only; on the local platform the sharing controls are
-  // hidden and canUpdateSharing stays false as a logic-gate.
+  // hidden and row.sharing stays 'preparing' as a logic-gate.
   const teamSharingAvailable = useAppCapability('teamSharing');
   const sessionMetaList = useMemo(() => Object.values(sessionMetas), [sessionMetas]);
   const setLocalProjectSharedWithTeam = useLegacyWorkspaceMutation(
@@ -276,7 +498,21 @@ export function useLocalProjectsAdmin(
     if (typeof window !== 'undefined' && window.__LODY_ELECTRON__ && !localMachineId) return;
     const target = projects.get(worktreeProjectKey);
     const ownedEntries = (target ? [target] : []).filter((entry) => {
-      if (entry.machine.ownerUserId !== currentUserId) return false;
+      if (
+        !resolveMachineAccess({
+          machineId: entry.machineId,
+          machineOwnerUserId: entry.machine.ownerUserId,
+          currentUserId,
+          localMachineId,
+          security,
+          shareEvidence: {
+            kind: 'visibility_row',
+            access: accessByMachineId.get(entry.machineId),
+          },
+        }).canManageResources
+      ) {
+        return false;
+      }
       // Offline remotes have no RPC stream. Probing them surfaces
       // `machine_rpc_unavailable` in the worktree editors. The local
       // machine still answers even if presence is stale.
@@ -396,12 +632,14 @@ export function useLocalProjectsAdmin(
       cache: worktreeCleanupConfigCache,
     });
   }, [
+    accessByMachineId,
     worktreeProjectKey,
     currentUserId,
     localMachineId,
     onlineMachineIds,
     projects,
     runtime,
+    security,
     setWorktreeCleanupByKey,
     setWorktreeCleanupErrorByKey,
     setWorktreeCleanupLoadingByKey,
@@ -415,164 +653,79 @@ export function useLocalProjectsAdmin(
     workspaceId,
   ]);
 
-  const sections = useMemo(() => {
-    const conversationCountByKey = new Map<string, number>();
-    for (const session of sessionMetaList) {
-      const project = session.project;
-      if (project?.kind !== 'local') continue;
-      const key = getLocalProjectVisibilityKey(session.machineId, project.localProjectId);
-      conversationCountByKey.set(key, (conversationCountByKey.get(key) ?? 0) + 1);
-    }
-
-    const grouped = new Map<MachineId, ProjectSettingsSection>();
-
-    for (const entry of projects.values()) {
-      if (!currentUserId || entry.machine.ownerUserId !== currentUserId) continue;
-      const access = accessByProjectKey.get(entry.key);
-      const machineName = entry.machine.name.trim() || entry.machine.id;
-      const sharingUpdate = sharingByKey[entry.key];
-      const canUseHistoryProjectControl = Boolean(workspaceId);
-      const historyProviders = buildHistoryProvidersForMachine(
+  const sections = useMemo(
+    () =>
+      buildLocalProjectAdminSections({
+        projects,
+        accessByProjectKey,
+        accessByMachineId,
+        currentUserId,
+        localMachineId,
+        workspaceId,
+        security,
+        teamSharingAvailable,
+        isAuthenticated,
+        isConvexAuthLoading,
+        runtime,
         agentConfigs,
-        entry.machineId,
-        machineSupportsHistoryProviderSelection(entry.machine)
-      );
-      const historyImports: ProjectHistoryImportState[] = historyProviders.map((provider) => {
-        const key = historyStateKey(entry.key, provider);
-        const providerKey = getLocalProjectHistoryCatalogKey(provider);
-        const rawCatalog = catalogByKey[key] ?? catalogFromProject(entry.project, provider);
-        const resolvingSessionIds = Object.entries(resolvingByKey[key] ?? {})
-          .filter(([, resolving]) => resolving)
-          .map(([acpSessionId]) => acpSessionId);
-        const resolvedSessionIds = Object.entries(resolvedConflictByKey[key] ?? {})
-          .filter(([, resolved]) => resolved)
-          .map(([acpSessionId]) => acpSessionId);
-        const resolvedSessionSet = new Set(resolvedSessionIds);
-        const reconciledCatalog = reconcileLocalProjectHistoryCatalog({
-          catalog: rawCatalog,
-          machineId: entry.machineId,
-          localProjectId: entry.project.id,
-          provider,
-          sessionMetas: sessionMetaList,
-        });
-        const catalog =
-          reconciledCatalog && resolvedSessionSet.size > 0
-            ? {
-                ...reconciledCatalog,
-                sessions: reconciledCatalog.sessions.map((session) =>
-                  resolvedSessionSet.has(session.acpSessionId)
-                    ? { ...session, status: 'imported' as const }
-                    : session
-                ),
-              }
-            : reconciledCatalog;
-        return {
-          provider,
-          providerKey,
-          providerLabel: agentConfigs.find((config) => config.id === provider.agentConfigId)?.name,
-          canSync:
-            canUseHistoryProjectControl &&
-            canUseProjectHistoryProjectControl({
-              runtime,
-              localMachineId,
-              machineId: entry.machineId,
-              supportsLocalProjectHistoryRpc: entry.machine.supportsLocalProjectHistoryRpc,
-            }),
-          isSyncing: syncingByKey[key] === true,
-          isImporting: importingByKey[key] === true,
-          catalog,
-          syncSummary: syncSummariesByKey[key] ?? null,
-          selectedSessionIds: selectedSessionIdsByKey[key] ?? [],
-          resolvingSessionIds,
-          errorMessage: errorByKey[key] ?? null,
-        };
-      });
-      const row: ProjectSettingsRow = {
-        key: entry.key,
-        machineId: entry.machineId,
-        machineName,
-        machineOwnerUserId: entry.machine.ownerUserId ?? null,
-        shell: resolveWorktreeSetupShellForPlatform(entry.machine.os),
-        project: entry.project,
-        sharedWithTeam: sharingUpdate?.desired ?? access?.sharedWithTeam ?? false,
-        machineSharedWithTeam: accessByMachineId.get(entry.machineId)?.sharedWithTeam ?? false,
-        conversationCount: conversationCountByKey.get(entry.key) ?? 0,
-        // Keep the control locked until the reactive query confirms the write.
-        // This prevents a second toggle from racing a delayed first query result.
-        isUpdating: sharingUpdate !== undefined,
-        canUpdateSharing: Boolean(
-          teamSharingAvailable &&
-          workspaceId &&
-          isAuthenticated &&
-          !isConvexAuthLoading &&
-          entry.isMachineRegistered
-        ),
-        worktreeSetup: worktreeSetupByKey[entry.key] ?? EMPTY_WORKTREE_SETUP,
-        isWorktreeSetupLoading: worktreeSetupLoadingByKey[entry.key] === true,
-        isWorktreeSetupSaving: worktreeSetupSavingByKey[entry.key] === true,
-        worktreeSetupError: worktreeSetupErrorByKey[entry.key] ?? null,
-        worktreeCleanup: worktreeCleanupByKey[entry.key] ?? EMPTY_WORKTREE_SETUP,
-        isWorktreeCleanupLoading: worktreeCleanupLoadingByKey[entry.key] === true,
-        isWorktreeCleanupSaving: worktreeCleanupSavingByKey[entry.key] === true,
-        worktreeCleanupError: worktreeCleanupErrorByKey[entry.key] ?? null,
-        historyImports,
-      };
-
-      const section = grouped.get(entry.machineId);
-      if (section) {
-        section.rows.push(row);
-      } else {
-        grouped.set(entry.machineId, {
-          machineId: entry.machineId,
-          machineName,
-          sharedWithTeam: accessByMachineId.get(entry.machineId)?.sharedWithTeam ?? false,
-          rows: [row],
-        });
-      }
-    }
-
-    return Array.from(grouped.values())
-      .map((section) => ({
-        ...section,
-        rows: sortProjectRows(section.rows),
-      }))
-      .sort((left, right) => left.machineName.localeCompare(right.machineName));
-  }, [
-    accessByMachineId,
-    accessByProjectKey,
-    agentConfigs,
-    catalogByKey,
-    currentUserId,
-    errorByKey,
-    importingByKey,
-    isAuthenticated,
-    isConvexAuthLoading,
-    localMachineId,
-    projects,
-    resolvedConflictByKey,
-    resolvingByKey,
-    runtime,
-    selectedSessionIdsByKey,
-    sessionMetaList,
-    sharingByKey,
-    syncSummariesByKey,
-    syncingByKey,
-    teamSharingAvailable,
-    worktreeSetupByKey,
-    worktreeSetupErrorByKey,
-    worktreeSetupLoadingByKey,
-    worktreeSetupSavingByKey,
-    worktreeCleanupByKey,
-    worktreeCleanupErrorByKey,
-    worktreeCleanupLoadingByKey,
-    worktreeCleanupSavingByKey,
-    workspaceId,
-  ]);
+        sessionMetaList,
+        sharingByKey,
+        worktreeSetupByKey,
+        worktreeSetupLoadingByKey,
+        worktreeSetupSavingByKey,
+        worktreeSetupErrorByKey,
+        worktreeCleanupByKey,
+        worktreeCleanupLoadingByKey,
+        worktreeCleanupSavingByKey,
+        worktreeCleanupErrorByKey,
+        catalogByKey,
+        syncingByKey,
+        importingByKey,
+        resolvingByKey,
+        resolvedConflictByKey,
+        selectedSessionIdsByKey,
+        syncSummariesByKey,
+        errorByKey,
+      }),
+    [
+      accessByMachineId,
+      accessByProjectKey,
+      agentConfigs,
+      catalogByKey,
+      currentUserId,
+      errorByKey,
+      importingByKey,
+      isAuthenticated,
+      isConvexAuthLoading,
+      localMachineId,
+      projects,
+      resolvedConflictByKey,
+      resolvingByKey,
+      runtime,
+      security,
+      selectedSessionIdsByKey,
+      sessionMetaList,
+      sharingByKey,
+      syncSummariesByKey,
+      syncingByKey,
+      teamSharingAvailable,
+      worktreeSetupByKey,
+      worktreeSetupErrorByKey,
+      worktreeSetupLoadingByKey,
+      worktreeSetupSavingByKey,
+      worktreeCleanupByKey,
+      worktreeCleanupErrorByKey,
+      worktreeCleanupLoadingByKey,
+      worktreeCleanupSavingByKey,
+      workspaceId,
+    ]
+  );
 
   const onSharedWithTeamChange = useCallback(
     async (row: ProjectSettingsRow, sharedWithTeam: boolean) => {
-      if (row.isUpdating) return;
-      if (!workspaceId || !row.canUpdateSharing) {
+      if (row.sharing.kind === 'workspace_cloud_shared') return;
+      if (row.sharing.kind === 'toggleable' && row.sharing.isUpdating) return;
+      if (!workspaceId || row.sharing.kind !== 'toggleable') {
         toast.error(
           t(
             'workspace.projects.shareNotReady',

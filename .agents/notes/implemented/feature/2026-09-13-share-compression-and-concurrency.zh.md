@@ -14,7 +14,7 @@ PR: https://github.com/LodyAI/Lody/pull/681
 四个并发任务重叠执行独立 I/O，保留身份和完整发布要求。
 上传前仍以 manifest 绑定完整包，本次没有引入逐对话上传准入或 multipart 状态。
 
-本决策部分取代[静态分享设计](../../proposed/architecture/2026-09-12-static-session-sharing.md)
+本决策部分取代[静态分享设计](../architecture/2026-09-12-static-session-sharing.md)
 中完整保留历史的决策。当前省略、兼容和披露规则由仍为 draft 的
 [分享 Spec](../../../../specs/session-sharing.zh.md)定义。
 

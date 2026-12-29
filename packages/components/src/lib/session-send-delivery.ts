@@ -1,11 +1,18 @@
 import { requestFailureCode } from './e2ee-actionable-failure';
+import { commitSessionState } from './session-store-commit';
 import {
+  getMachineRoomId,
+  getSessionCancelRequestMarker,
   RoostCloudHistoryRequestError,
   getSessionRoomId,
   isLoroRepoDocDeleted,
   isSessionHistoryStatusAwaitingStart,
   isSessionHistoryPendingForDispatch,
+  MACHINE_PROTOCOL_CAPABILITIES,
+  machineSupportsProtocolCapability,
+  machineSupportsSessionCancelPolicy,
   normalizeSessionTurnInputConfig,
+  OPERATION_INBOX_PROTOCOL_VERSION,
   queuedInputEvidence,
   type MachineId,
   type MessageQueueItem,
@@ -36,8 +43,10 @@ const log = debug('lody:session-send');
 export type SessionSendDelivery =
   | { kind: 'history' }
   | { kind: 'queue' }
-  | { kind: 'dispatch' }
+  | { kind: 'dispatch'; interruptTurnId?: string }
   | { kind: 'guide'; expectedTurnId: string };
+
+export type HistorySendDelivery = Exclude<SessionSendDelivery, { kind: 'queue' }>;
 
 export type UserTurnSend = {
   sessionId: SessionId;
@@ -59,13 +68,17 @@ export type SessionSendRuntime = Pick<
   WorkspaceRuntime,
   'writer' | 'sendResources' | 'requestSessionDispatchTurn' | 'requestSessionSteer'
 > & {
-  // Streams hosts await writes directly. A buffered Repo supplies its flush.
-  repo: Pick<WorkspaceRuntime['repo'], 'getDocMeta'> &
-    Partial<Pick<WorkspaceRuntime['repo'], 'flush'>>;
+  repo: Pick<WorkspaceRuntime['repo'], 'getDocMeta'>;
 } & Partial<
     Pick<
       WorkspaceRuntime,
-      'isMachineRpcUnreachable' | 'contentMode' | 'prepareEncryptedDispatch' | 'attachmentToken'
+      | 'nativeEngine'
+      | 'isMachineRpcUnreachable'
+      | 'isLocalControlMachine'
+      | 'contentMode'
+      | 'prepareEncryptedDispatch'
+      | 'attachmentToken'
+      | 'requestSessionCancel'
     >
   >;
 
@@ -80,9 +93,9 @@ export async function persistHumanInputReceipt(
   if (!userId) throw new Error('Human input requires an explicit user identity');
   await runtime.sendResources.withSessionStore(
     sessionId,
-    (store) => {
+    async (store) => {
       if (store.getState().humanInputReceipts?.[entry.id]?.userId === userId) return;
-      store.setState((draft: SessionDocDraft) => {
+      await commitSessionState(store, (draft: SessionDocDraft) => {
         draft.humanInputReceipts ??= {};
         draft.humanInputReceipts[entry.id] = { userId };
       });
@@ -206,6 +219,37 @@ export async function activateUserTurn(
   await runtime.writer.upsertDocMeta(roomId, { latestUserMsgId: turnId } as Partial<SessionMeta>);
 }
 
+const E2EE_SEALING_HELD_RE =
+  /^(?:e2ee_)?(?:sealing[-_]held|key[-_]pending|keys?[-_]unavailable|key[-_]update[-_]required)(?::|$)/;
+const E2EE_NOT_READY_RE =
+  /^(?:e2ee_)?(?:identity[-_]pending|waiting[-_]for[-_]key|runtime[-_]unavailable|approval[-_]required|epoch[-_]mismatch|stale[-_]epoch)(?::|$)/;
+const E2EE_REVOKED_RE = /^(?:e2ee_)?(?:revoked|unauthorized|device[-_]revoked|member[-_]removed)$/;
+const E2EE_UPGRADE_REQUIRED_RE = /^(?:e2ee_)?upgrade[-_]required$/;
+
+/** Maps E2EE key/permission/lifecycle send failures to actionable localized message keys. */
+export function e2eeSendErrorKey(error: unknown): string | undefined {
+  if (isKnownMachineWithdrawal(error)) return 'e2ee.machineSharing.issue.notShared';
+  const code =
+    requestFailureCode(error) ??
+    (error instanceof Error
+      ? /(?:^|:\s*)((?:e2ee_)?(?:sealing[-_]held|key[-_]pending|keys?[-_]unavailable|key[-_]update[-_]required)(?::[^\s]*)?)\s*$/i.exec(
+          error.message
+        )?.[1]
+      : typeof error === 'string'
+        ? error.trim()
+        : undefined);
+  if (
+    code === 'e2ee_rpc_prepare_timeout' ||
+    (error instanceof Error && error.name === 'AbortError')
+  )
+    return 'sessions.sendError.e2eeTimeout';
+  if (E2EE_SEALING_HELD_RE.test(code ?? '')) return 'sessions.sendError.e2eeSealingHeld';
+  if (E2EE_NOT_READY_RE.test(code ?? '')) return 'sessions.sendError.e2eeNotReady';
+  if (E2EE_REVOKED_RE.test(code ?? '')) return 'sessions.sendError.e2eeRevoked';
+  if (E2EE_UPGRADE_REQUIRED_RE.test(code ?? '')) return 'sessions.sendError.e2eeUpgradeRequired';
+  return undefined;
+}
+
 /**
  * The local accept boundary: creation metadata, then the turn (or queue row),
  * then activation, as local commits on the live document. Repo persistence and
@@ -218,40 +262,55 @@ export async function writeUserTurn(
 ): Promise<void> {
   // Encrypted machines start only content whose signed intent was written with it in
   // the same commit (owner decision 2026-11-10), so the intent is signed first.
-  const e2eeIntent =
-    runtime.contentMode === 'e2ee'
-      ? await prepareSignedIntent(runtime, send.sessionId, {
-          ...send.entry,
-          machineId: send.creation?.machineId as MachineId | undefined,
-          signal,
-        })
-      : undefined;
-  await prepareUserTurnWrite(runtime, send, signal);
-  await persistHumanInputReceipt(runtime, send.sessionId, send.entry, signal);
-  throwIfSendAborted(signal);
-  if (send.queue && send.queueReplace) {
-    await replaceEditedQueueRow(runtime, send.sessionId, send.queueReplace.cid, {
-      ...send.queue,
-      ...(e2eeIntent ? { e2eeIntent } : {}),
-    });
-  } else if (send.queue) {
-    try {
-      await runtime.writer.enqueueSessionMessage(
+  try {
+    const e2eeIntent =
+      runtime.contentMode === 'e2ee'
+        ? await prepareSignedIntent(runtime, send.sessionId, {
+            ...send.entry,
+            machineId: send.creation?.machineId as MachineId | undefined,
+            signal,
+          })
+        : undefined;
+    await prepareUserTurnWrite(runtime, send, signal);
+    await persistHumanInputReceipt(runtime, send.sessionId, send.entry, signal);
+    throwIfSendAborted(signal);
+    if (send.queue && send.queueReplace) {
+      await replaceEditedQueueRow(runtime, send.sessionId, send.queueReplace.cid, {
+        ...send.queue,
+        ...(e2eeIntent ? { e2eeIntent } : {}),
+      });
+    } else if (send.queue) {
+      try {
+        await runtime.writer.enqueueSessionMessage(
+          send.sessionId,
+          e2eeIntent ? { ...send.queue, e2eeIntent } : send.queue
+        );
+      } catch (error) {
+        // A committed signed row can run, so a failed signal still means the send happened.
+        if (!e2eeIntent || !(error instanceof QueueSignalError)) throw error;
+        log(
+          'queue signal failed after %s/%s was written: %o',
+          send.sessionId,
+          send.entry.id,
+          error
+        );
+      }
+    } else
+      await runtime.writer.appendSessionTurn(
         send.sessionId,
-        e2eeIntent ? { ...send.queue, e2eeIntent } : send.queue
+        e2eeIntent ? { ...send.entry, e2eeIntent } : send.entry
       );
-    } catch (error) {
-      // A committed signed row can run, so a failed signal still means the send happened.
-      if (!e2eeIntent || !(error instanceof QueueSignalError)) throw error;
-      log('queue signal failed after %s/%s was written: %o', send.sessionId, send.entry.id, error);
+    if (send.delivery.kind === 'dispatch')
+      await activateUserTurn(runtime, send.sessionId, send.entry.id);
+  } catch (error) {
+    if (runtime.contentMode === 'e2ee' && !(error instanceof SessionInputNotSentError)) {
+      const key = e2eeSendErrorKey(error);
+      if (key === 'sessions.sendError.e2eeSealingHeld') {
+        throw new SessionInputNotSentError(i18next.t(key));
+      }
     }
-  } else
-    await runtime.writer.appendSessionTurn(
-      send.sessionId,
-      e2eeIntent ? { ...send.entry, e2eeIntent } : send.entry
-    );
-  if (send.delivery.kind === 'dispatch')
-    await activateUserTurn(runtime, send.sessionId, send.entry.id);
+    throw error;
+  }
 }
 
 /** The edited row may have been sent or deleted while its attachments prepared. */
@@ -338,22 +397,7 @@ export async function prepareSignedIntent(
     if (!prepared.original.e2eeIntent) throw new Error('e2ee_intent_missing');
     return prepared.original.e2eeIntent;
   } catch (error) {
-    if (isKnownMachineWithdrawal(error)) throw notSent('e2ee.machineSharing.issue.notShared');
-    const code = requestFailureCode(error);
-    if (
-      code === 'e2ee_rpc_prepare_timeout' ||
-      (error instanceof Error && error.name === 'AbortError')
-    )
-      throw notSent('sessions.sendError.e2eeTimeout');
-    if (
-      /^(?:e2ee_)?(?:identity_pending|key_pending|key_unavailable|key-update-required|waiting_for_key|runtime_unavailable|approval-required|epoch-mismatch|epoch_mismatch|stale-epoch|stale_epoch)$/.test(
-        code ?? ''
-      )
-    )
-      throw notSent('sessions.sendError.e2eeNotReady');
-    if (/^(?:e2ee_)?(?:revoked|unauthorized|device_revoked|member_removed)$/.test(code ?? ''))
-      throw notSent('sessions.sendError.e2eeRevoked');
-    throw notSent('sessions.sendError');
+    throw notSent(e2eeSendErrorKey(error) ?? 'sessions.sendError');
   }
 }
 
@@ -366,11 +410,14 @@ export async function replaceQueueItem(
   next: MessageQueueItem
 ): Promise<void> {
   const sealed = await sealEditedQueueItem(runtime, sessionId, current, next);
-  await runtime.writer.updateSessionMessage(
-    sessionId,
-    cid,
-    sealed as unknown as Record<string, unknown>
+  // Replaying the whole snapshot to acquire or renew an editing lock would
+  // restore stale content if another device saved an edit in the meantime.
+  const patch = Object.fromEntries(
+    Object.entries(sealed).filter(
+      ([key, value]) => key !== '$cid' && !Object.is(current[key as keyof MessageQueueItem], value)
+    )
   );
+  await runtime.writer.updateSessionMessage(sessionId, cid, patch);
 }
 
 /**
@@ -417,7 +464,11 @@ export async function prepareUserTurnWrite(
     // Target routing resolves the owning machine from this metadata, so it
     // precedes the turn. Only absent fields are written; later edits win.
     const patch = Object.fromEntries(
-      Object.entries(send.creation).filter(([key]) => !meta || !(key in meta))
+      Object.entries(send.creation).filter(
+        ([key]) =>
+          (!sessionId.startsWith('ps1_') || !['title', 'titleSource'].includes(key)) &&
+          (!meta || !(key in meta))
+      )
     );
     if (Object.keys(patch).length) await runtime.writer.upsertDocMeta(roomId, patch);
   } else if (!meta?.id) {
@@ -451,6 +502,8 @@ export async function dispatchUserTurn(
     entry?: SessionHistory;
     inputConfig?: SessionTurnInputConfig;
     machineId?: MachineId | null;
+    /** Skip re-persisting the human-input receipt when `writeUserTurn` just persisted it. */
+    receiptPersisted?: boolean;
     onAccepted?: () => void;
     /**
      * Present for direct browser Roost writes: wait for Streams upload ACK
@@ -461,11 +514,13 @@ export async function dispatchUserTurn(
     signal?: AbortSignal;
   }
 ): Promise<void> {
-  const entry = (await readUserTurn(runtime, sessionId, userTurnId)) ?? options?.entry;
+  const entry = options?.entry ?? (await readUserTurn(runtime, sessionId, userTurnId));
   const inputConfig = options?.inputConfig ?? normalizeSessionTurnInputConfig(entry?.inputConfig);
   const userId = entry?.userId?.trim();
   const timestamp = entry?.timestamp;
-  if (userId) await persistHumanInputReceipt(runtime, sessionId, { id: userTurnId, userId });
+  if (userId && !options?.receiptPersisted) {
+    await persistHumanInputReceipt(runtime, sessionId, { id: userTurnId, userId });
+  }
   let allowPlaintextFastPath = true;
   if (options?.waitForUploadAck) {
     allowPlaintextFastPath = await awaitRoostUploadAck(
@@ -495,11 +550,15 @@ export async function dispatchUserTurn(
   const machineId = options?.machineId ?? (await readMachineId(runtime, sessionId));
   throwIfSendAborted(options?.signal);
   let rpc: Promise<boolean> = Promise.resolve(false);
+  // Local encrypted execution already consumes the signed turn and activation.
+  // A redundant remote dispatch can block the machine's feature RPC stream.
   if (
+    !sessionId.startsWith('ps1_') &&
     !options?.waitForUploadAck &&
     runtime.contentMode === 'e2ee' &&
     runtime.prepareEncryptedDispatch &&
     machineId &&
+    !runtime.isLocalControlMachine?.(machineId) &&
     inputConfig &&
     userId &&
     timestamp
@@ -626,7 +685,6 @@ async function promoteGuideToFollowUp(
   // A started, terminal or removed turn is not repairable.
   if (!promoted) return;
   await dispatchUserTurn(runtime, sessionId, userTurnId, options);
-  await runtime.repo.flush?.();
 }
 
 /**
@@ -695,6 +753,12 @@ export async function steerUserTurn(
       await promoteGuideToFollowUp(runtime, sessionId, userTurnId, { inputConfig, machineId });
       return false;
     }
+    // The steer RPC carries the entire input. Use the already signed turn
+    // as a follow-up, through the protected history and activation pointer.
+    if (sessionId.startsWith('ps1_')) {
+      await promoteGuideToFollowUp(runtime, sessionId, userTurnId, { inputConfig, machineId });
+      return false;
+    }
     const response = await runtime.requestSessionSteer(machineId, {
       sessionId,
       expectedTurnId,
@@ -748,6 +812,109 @@ export async function steerUserTurn(
   }
 }
 
+/**
+ * Cancel an active turn with explicit `stop` (pauses drafts and Inbox) or
+ * `interrupt` (leaves queued input eligible to run next) semantics.
+ *
+ * Invariants:
+ * - Never writes a raw `lastCanceledTurn` marker for `interrupt` on daemons
+ *   lacking `sessionCancelPolicy` (older daemons treat raw markers as Stop).
+ * - Awaits local commits only, never `repo.flush()`.
+ */
+export async function cancelSessionTurn(
+  runtime: SessionSendRuntime,
+  sessionId: SessionId,
+  turnId: string,
+  options: { mode: 'stop' | 'interrupt'; machineId?: MachineId | null; confirm?: boolean }
+): Promise<void> {
+  const roomId = getSessionRoomId(sessionId);
+  const existing = await runtime.repo.getDocMeta(roomId);
+  if (isLoroRepoDocDeleted(existing)) return;
+  const meta = existing?.meta as SessionMeta | undefined;
+  const resolvedMachineId = options.machineId ?? (meta?.machineId as MachineId | undefined);
+  const machine = resolvedMachineId
+    ? await runtime.repo.getDocMeta(getMachineRoomId(resolvedMachineId))
+    : undefined;
+  const isInterrupt = options.mode === 'interrupt';
+  const supportsInbox = machineSupportsProtocolCapability(
+    machine?.meta,
+    MACHINE_PROTOCOL_CAPABILITIES.operationInbox,
+    OPERATION_INBOX_PROTOCOL_VERSION
+  );
+  const cancelId = supportsInbox ? crypto.randomUUID() : undefined;
+  const persistControlRequest = Boolean(
+    cancelId && (!isInterrupt || machineSupportsSessionCancelPolicy(machine?.meta))
+  );
+
+  const requestCancel = () => {
+    if (!resolvedMachineId || !runtime.requestSessionCancel) return;
+    return runtime
+      .requestSessionCancel(resolvedMachineId, sessionId, turnId, {
+        timeoutMs: 2_000,
+        ...(cancelId ? { cancelId } : {}),
+        ...(isInterrupt && (supportsInbox || options.confirm) ? { pauseInbox: false } : {}),
+      })
+      .then((response) => {
+        if (response && !response.success) {
+          log(
+            'session %s rpc failed for %s/%s: %s',
+            options.mode,
+            sessionId,
+            turnId,
+            response.error
+          );
+        }
+        return response?.success === true;
+      })
+      .catch((error) => {
+        log('session %s rpc threw for %s/%s: %o', options.mode, sessionId, turnId, error);
+        return false;
+      });
+  };
+
+  const nativeStop = runtime.nativeEngine && !isInterrupt;
+  const acknowledgement = nativeStop ? undefined : requestCancel();
+  if (!isInterrupt || persistControlRequest) {
+    const updateControl = (draft: SessionDocDraft) => {
+      if (!isInterrupt) {
+        for (const item of draft.mq ?? []) item.paused = true;
+      }
+      if (persistControlRequest && cancelId) {
+        draft.cancelRequest = {
+          id: cancelId,
+          turnId,
+          // Mirror keeps optional keys present as undefined, which diffed data treats as absent.
+          pauseInbox: isInterrupt ? false : undefined,
+        };
+      }
+    };
+    if (nativeStop) {
+      // Stop releases the running turn. Let prior removals and the pause reach
+      // the local engine first, but still try the RPC if that write fails.
+      try {
+        await runtime.sendResources.withSessionStore(sessionId, (store) =>
+          commitSessionState(store, updateControl)
+        );
+      } finally {
+        void requestCancel();
+      }
+    } else {
+      await runtime.sendResources.withSessionStore(sessionId, (store) =>
+        store.setState(updateControl)
+      );
+    }
+    await runtime.writer.upsertDocMeta(roomId, {
+      lastCanceledTurn:
+        persistControlRequest && cancelId ? getSessionCancelRequestMarker(cancelId) : turnId,
+    } as Partial<SessionMeta>);
+  }
+  if (isInterrupt && options.confirm && !(await acknowledgement)) {
+    const fallback =
+      'Interrupt unconfirmed. Check the machine and retry if the message is still queued.';
+    throw new Error(i18next.t('sessions.messageQueue.interruptUnconfirmed', fallback) || fallback);
+  }
+}
+
 /** Delivery for a send that was held in memory until its attachments were ready. */
 export async function deliverUserTurn(
   runtime: SessionSendRuntime,
@@ -764,6 +931,12 @@ export async function deliverUserTurn(
   }
 ): Promise<void> {
   if (send.delivery.kind === 'dispatch') {
+    if (send.delivery.interruptTurnId) {
+      await cancelSessionTurn(runtime, send.sessionId, send.delivery.interruptTurnId, {
+        mode: 'interrupt',
+        machineId: send.targetMachineId ?? null,
+      });
+    }
     await dispatchUserTurn(runtime, send.sessionId, send.entry.id, {
       entry: send.entry,
       machineId: send.targetMachineId ?? null,

@@ -30,7 +30,7 @@ daemon 看到待处理的用户消息时立即写入，所以这段等待完全�
 
 认领为何未命中尚未查明。接管要求请求者、项目、启动配置和运行选择（模型、memory、
 MCP、选项值）完全一致；该 daemon 早于
-[预热清理诊断](../bug-fix/2026-10-16-preparation-cleanup-diagnostics.zh.md)
+预热清理诊断
 中新增的未命中原因日志，所以日志里没有记录是哪个字段不同。对本地 worktree 项目，代码里能看到一个原因：预热记录的
 是项目的分支选择（`main`），而正式创建比较的是解析后的引用（`refs/heads/main`），这类认领
 永远无法匹配。
@@ -38,7 +38,7 @@ MCP、选项值）完全一致；该 daemon 早于
 代价不只是延迟。预热有一套独立的生命周期：TTL 控制、冷启动必须等待的退出屏障、
 接管时转移的凭据租约、推测性 worktree 标记，以及 `AgentClient` 启动流程中的认领闸门。
 最近的几个修复都只是为了让这套生命周期保持安全：
-[退出屏障](../../archived/bug-fix/2026-10-09-session-preparation-retirement.zh.md)、
+退出屏障、
 [未释放资源可重试](../bug-fix/2026-10-15-unreleased-session-resources-retry.zh.md)
 以及上面的清理诊断。其中一个记录过一次 turn 在 75 秒后失败，原因是释放未命中的
 预热时超时。

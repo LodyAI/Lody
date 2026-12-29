@@ -13,6 +13,7 @@ const MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 const APPCAST_TIMEOUT_MS = 30_000
 const ARCHIVE_TIMEOUT_MS = 10 * 60_000
 const ARCHIVE_ATTEMPTS = 3
+const ARCHIVE_DOWNLOAD_CONCURRENCY = 2
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
 
 function readXmlString(value, label) {
@@ -370,14 +371,27 @@ export async function fetchSparkleDeltaBases({
     currentVersion,
     currentBuildVersion
   )
-  for (const entry of entries) {
-    await downloadAndVerifyArchive(entry, archiveDirectory, appcastUrl, publicKey, {
-      request,
-      wait,
-      now,
-      log
-    })
+  let nextIndex = 0
+  let failure
+  const worker = async () => {
+    while (failure === undefined && nextIndex < entries.length) {
+      const entry = entries[nextIndex++]
+      try {
+        await downloadAndVerifyArchive(entry, archiveDirectory, appcastUrl, publicKey, {
+          request,
+          wait,
+          now,
+          log
+        })
+      } catch (error) {
+        failure ??= { error }
+      }
+    }
   }
+  await Promise.all(
+    Array.from({ length: Math.min(ARCHIVE_DOWNLOAD_CONCURRENCY, entries.length) }, worker)
+  )
+  if (failure !== undefined) throw failure.error
   console.log(`[sparkle] staged ${entries.length} verified previous archive(s) from ${appcastUrl}`)
   return entries.map((entry) => entry.url)
 }

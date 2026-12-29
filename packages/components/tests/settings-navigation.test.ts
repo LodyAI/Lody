@@ -36,6 +36,17 @@ describe('settings navigation', () => {
     ).toEqual({ kind: 'settings-list' });
   });
 
+  it('returns a mobile sub-page to its parent page', () => {
+    expect(
+      getSettingsBackDestination({
+        isMobile: true,
+        settingsListPage: false,
+        parentPath: '/$workspaceName/settings/preferences',
+        from: '/acme/chat',
+      })
+    ).toEqual({ kind: 'settings-page', to: '/$workspaceName/settings/preferences' });
+  });
+
   it('falls back to chat when the source is absent or unsafe', () => {
     expect(getSettingsBackDestination({ isMobile: true, settingsListPage: true })).toEqual({
       kind: 'chat',

@@ -1,12 +1,16 @@
 import {
   deleteWorkspaceMcpServerFromFlock,
   getEffectiveDefaultMcpIds,
-  getProjectMcpDefaults,
+  getMachineFlockDocId,
+  getMachineFlockMcpDefault,
   getProjectMcpKey,
+  type MachineId,
+  type McpDefaultSelection,
   type ProjectRef,
   getWorkspaceFlockDocId,
-  listWorkspaceMcpServers,
-  readWorkspaceFlockRowsFromFlock,
+  readMachineFlockRowsFromFlock,
+  readProjectMcpDefaultsFromFlock,
+  readWorkspaceMcpServersFromFlock,
   writeWorkspaceMcpServerToFlock,
   type McpServerId,
   type WorkspaceFlockReadableFlock,
@@ -90,7 +94,7 @@ export async function listWorkspaceMcpCatalog(
   workspaceId: WorkspaceId
 ): Promise<WorkspaceMcpServerMeta[]> {
   const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
-  return listWorkspaceMcpServers(readWorkspaceFlockRowsFromFlock(handle.flock));
+  return readWorkspaceMcpServersFromFlock(handle.flock);
 }
 
 /**
@@ -141,7 +145,7 @@ export async function deleteWorkspaceMcpCatalogEntry(
   );
 }
 
-/** Read a single local workspace snapshot; explicit selections bypass defaults. */
+/** Read a single local workspace snapshot (plus target machine defaults when no project override exists); explicit selections bypass defaults. */
 export async function readProjectDefaultMcpIds(
   repo: WorkspaceMcpReadableRepo,
   workspaceId: WorkspaceId,
@@ -149,10 +153,20 @@ export async function readProjectDefaultMcpIds(
   machineId: string
 ): Promise<McpServerId[]> {
   const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
-  const rows = readWorkspaceFlockRowsFromFlock(handle.flock);
   const key = getProjectMcpKey(project, machineId);
-  return getEffectiveDefaultMcpIds(
-    listWorkspaceMcpServers(rows),
-    key ? getProjectMcpDefaults(rows)[key] : undefined
-  );
+  const projectPreference = key ? readProjectMcpDefaultsFromFlock(handle.flock)[key] : undefined;
+  let machinePreference: McpDefaultSelection | undefined;
+  const trimmedMachineId = machineId.trim();
+  if (!projectPreference && trimmedMachineId) {
+    const machineHandle = await repo.openFlockDoc(
+      getMachineFlockDocId(workspaceId, trimmedMachineId as MachineId)
+    );
+    machinePreference = getMachineFlockMcpDefault(
+      readMachineFlockRowsFromFlock(machineHandle.flock, { families: ['mcpDefault'] })
+    );
+  }
+  return getEffectiveDefaultMcpIds(readWorkspaceMcpServersFromFlock(handle.flock), {
+    project: projectPreference,
+    machine: machinePreference,
+  });
 }

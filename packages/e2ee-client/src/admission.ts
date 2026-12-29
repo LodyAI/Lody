@@ -2,33 +2,33 @@ import { Effect, Result } from 'effect';
 import { z } from 'zod';
 import type { E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
 import type { LedgerView } from '@lody/e2ee-core';
-import { Bytes, verifyLedgerEffect, contentPermissions } from '@lody/e2ee-core/protocol';
+import {
+  Bytes,
+  contentPermissions,
+  deviceIdHex,
+  verifyLedgerEffect,
+} from '@lody/e2ee-core/protocol';
 import type { ClientCustodyBinding } from '@lody/e2ee-core/services';
 import { fromHex, toHex } from './bytes';
 import { fail } from './errors';
 import type { PersonalPairingOffer } from './pairing';
 
-/** Capture bounded public pages before parsing or copying their contents. No page checksum/label grants authority. */
+/** Check each public page's size before parsing or copying it; a ledger has no total limit. No page checksum/label grants authority. */
 export function captureHistoryPages(source: unknown) {
   return Result.try({
     try: () => {
-      if (!Array.isArray(source) || source.length < 1 || source.length > 256)
-        throw fail('invalid-input');
-      let bytes = 0;
+      if (!Array.isArray(source) || source.length < 1) throw fail('invalid-input');
       for (const value of source) {
         if (
           typeof value !== 'object' ||
           value === null ||
           !('recordsHex' in value) ||
           !Array.isArray(value.recordsHex) ||
-          value.recordsHex.length > 64
+          value.recordsHex.length > 129
         )
           throw fail('invalid-input');
-        for (const record of value.recordsHex) {
+        for (const record of value.recordsHex)
           if (typeof record !== 'string' || record.length > 32768) throw fail('invalid-input');
-          bytes += record.length / 2;
-          if (bytes > 32 * 1024 * 1024) throw fail('invalid-input');
-        }
       }
       return z
         .array(
@@ -38,7 +38,7 @@ export function captureHistoryPages(source: unknown) {
               genesisHash: z.string().regex(/^[0-9a-f]{64}$/),
               checkpoint: z
                 .object({
-                  length: z.number().int().positive().max(16384),
+                  length: z.number().int().positive(),
                   headHash: z.string().regex(/^[0-9a-f]{64}$/),
                 })
                 .strict(),
@@ -50,14 +50,13 @@ export function captureHistoryPages(source: unknown) {
                     .regex(/^(?:[0-9a-f]{2})+$/)
                     .max(32768)
                 )
-                .max(64),
+                .max(129),
               position: z.string().min(1).max(1024),
               nextCursor: z.string().min(1).max(4096).nullable(),
             })
             .strict()
         )
         .min(1)
-        .max(256)
         .parse(source);
     },
     catch: (cause) => fail('invalid-input', cause),
@@ -71,7 +70,6 @@ export const verifyPersonalHistory = Effect.fnUntraced(function* (
   const pages = yield* Effect.fromResult(captureHistoryPages(source));
   const records: Uint8Array[] = [],
     endpoint = pages[0].checkpoint;
-  let total = 0;
   for (let index = 0; index < pages.length; index++) {
     const page = pages[index];
     if (
@@ -83,11 +81,7 @@ export const verifyPersonalHistory = Effect.fnUntraced(function* (
       (index < pages.length - 1 && page.nextCursor === null)
     )
       return yield* fail('conflict');
-    for (const record of page.recordsHex) {
-      total += record.length / 2;
-      if (total > 32 * 1024 * 1024) return yield* fail('invalid-input');
-      records.push(fromHex(record));
-    }
+    for (const record of page.recordsHex) records.push(fromHex(record));
   }
   if (
     pages.at(-1)!.nextCursor !== null ||
@@ -105,12 +99,16 @@ export const verifyPersonalHistory = Effect.fnUntraced(function* (
   });
 });
 
-/** Exact current personal membership and both actual public keys, checked before any key operation. */
+/**
+ * Exact current personal membership of this identity, checked before any key operation.
+ * The admitted device is matched by its deviceId, which commits to every public key;
+ * the transport key only locates the current device entry until phase 4.
+ */
 export function assertPersonalAdmission(
   binding: ClientCustodyBinding,
   request: Pick<PersonalPairingOffer, 'workspaceId' | 'genesisHash' | 'membershipId'> & {
+    deviceId: string;
     signingPublicKey: string;
-    encryptionPublicKey: string;
   },
   view: LedgerView
 ) {
@@ -119,18 +117,19 @@ export function assertPersonalAdmission(
       binding.workspaceId !== request.workspaceId ||
       toHex(binding.genesis.toBytes()) !== request.genesisHash ||
       !view.genesis.equals(binding.genesis) ||
-      toHex(binding.device.toBytes()) !== request.signingPublicKey
+      toHex(binding.device.toBytes()) !== request.signingPublicKey ||
+      toHex(binding.deviceId.toBytes()) !== request.deviceId
     )
       return yield* Result.fail(fail('scope-mismatch'));
     yield* contentPermissions(view, binding.device);
     const state = view.inspectState(),
-      device = state.devices.get(request.signingPublicKey),
+      device = state.devices.get(deviceIdHex(binding.deviceId)),
       member = device && state.members.get(toHex(device.membershipId.toBytes()));
     if (
       device?.kind !== 'personal' ||
       !member ||
-      toHex(device.membershipId.toBytes()) !== request.membershipId ||
-      toHex(device.encryptionPublicKey.toBytes()) !== request.encryptionPublicKey
+      toHex(device.keyBundle.transportPublicKey) !== toHex(binding.device.toBytes()) ||
+      toHex(device.membershipId.toBytes()) !== request.membershipId
     )
       return yield* Result.fail(fail('revoked'));
     return device;

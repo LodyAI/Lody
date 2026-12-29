@@ -31,6 +31,8 @@ const styles = stylex.create({
     alignItems: 'baseline',
     justifyContent: 'space-between',
     gap: space[4],
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
   },
   total: {
     paddingTop: space[3],
@@ -43,7 +45,8 @@ const styles = stylex.create({
   note: {
     margin: 0,
     fontSize: text.footnoteSize,
-    lineHeight: 1.375,
+    lineHeight: text.footnoteLeading,
+    overflowWrap: 'anywhere',
     color: colors.secondaryLabel,
   },
   error: { color: colors.destructive },
@@ -58,22 +61,27 @@ export interface BillingInvoiceDetailsProps {
   cancelError: boolean;
   onClose: () => void;
   onRetry: () => void;
-  onCancel: () => void;
+  onCancel: (confirmCancelSubscription?: boolean) => void;
 }
 
 export function BillingInvoiceDetails(props: BillingInvoiceDetailsProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const locale = i18n.resolvedLanguage ?? i18n.language;
   const [confirming, setConfirming] = useState(false);
   const invoice = props.detail?.invoice ?? props.invoice;
   const money = (amount: number | null | undefined) =>
     formatInvoiceAmount(amount, invoice.currency);
   const ready = props.detail !== null && !props.loading && !props.error;
   const canCancel = ready && props.detail?.canCancel === true;
+  const canCancelPastDue =
+    ready && !canCancel && props.detail?.canCancelWithSubscriptionTermination === true;
+  const canCancelAny = canCancel || canCancelPastDue;
   const canRetryCancellation = ready && props.detail?.cancellationPending === true;
-  const due = invoice.status === 'open' ? invoice.amountRemaining : null;
+  const unpaid = invoice.status === 'open' || invoice.status === 'uncollectible';
+  const due = unpaid ? invoice.amountRemaining : null;
   const url = invoice.hostedInvoiceUrl?.startsWith('https://') ? invoice.hostedInvoiceUrl : null;
   const summary = [
-    formatDate(invoice.createdAt),
+    formatDate(invoice.createdAt, locale),
     invoice.seatChange ? t('billing.invoiceSeatChange', invoice.seatChange) : null,
     t(invoiceStatusKey(invoice.status)),
   ]
@@ -83,7 +91,7 @@ export function BillingInvoiceDetails(props: BillingInvoiceDetailsProps) {
     <Dialog.Root
       open
       onOpenChange={(open) => {
-        if (!open && !props.cancelPending) props.onClose();
+        if (!open) props.onClose();
       }}
     >
       <Dialog.Content>
@@ -111,7 +119,7 @@ export function BillingInvoiceDetails(props: BillingInvoiceDetailsProps) {
                   </div>
                   {line.periodStart != null && line.periodEnd != null ? (
                     <p {...stylex.props(styles.note)}>
-                      {formatDate(line.periodStart)} – {formatDate(line.periodEnd)}
+                      {formatDate(line.periodStart, locale)} – {formatDate(line.periodEnd, locale)}
                     </p>
                   ) : null}
                 </li>
@@ -128,8 +136,14 @@ export function BillingInvoiceDetails(props: BillingInvoiceDetailsProps) {
               ) : null}
             </ul>
           ) : null}
-          {confirming && canCancel ? (
-            <p {...stylex.props(styles.note)}>{t('billing.invoiceCancelConfirm')}</p>
+          {confirming && canCancelAny ? (
+            <p {...stylex.props(styles.note, canCancelPastDue && styles.error)}>
+              {t(
+                canCancelPastDue
+                  ? 'billing.invoiceCancelPastDueConfirm'
+                  : 'billing.invoiceCancelConfirm'
+              )}
+            </p>
           ) : null}
           {props.cancelError ? (
             <p role="alert" {...stylex.props(styles.note, styles.error)}>
@@ -137,29 +151,54 @@ export function BillingInvoiceDetails(props: BillingInvoiceDetailsProps) {
             </p>
           ) : null}
         </div>
-        {url || canCancel || canRetryCancellation ? (
+        {url || canCancelAny || canRetryCancellation ? (
           <Dialog.Footer>
             {canRetryCancellation ? (
-              <Button variant="secondary" disabled={props.cancelPending} onClick={props.onCancel}>
+              <Button
+                variant="secondary"
+                disabled={props.cancelPending}
+                onClick={() => props.onCancel(canCancelPastDue)}
+              >
                 {t('billing.invoiceRetryCancellation')}
               </Button>
-            ) : canCancel ? (
-              <Button
-                variant={confirming ? 'destructive' : 'secondary'}
-                disabled={props.cancelPending}
-                onClick={() => (confirming ? props.onCancel() : setConfirming(true))}
-              >
-                {props.cancelPending ? <Spinner size="small" /> : null}
-                {t(confirming ? 'billing.invoiceConfirmCancel' : 'billing.invoiceCancel')}
-              </Button>
+            ) : canCancelAny ? (
+              <>
+                {confirming ? (
+                  <Button
+                    variant="secondary"
+                    disabled={props.cancelPending}
+                    onClick={() => setConfirming(false)}
+                  >
+                    {t('common.back')}
+                  </Button>
+                ) : null}
+                <Button
+                  variant={confirming ? 'destructive' : 'secondary'}
+                  disabled={props.cancelPending}
+                  onClick={() =>
+                    confirming ? props.onCancel(canCancelPastDue) : setConfirming(true)
+                  }
+                >
+                  {props.cancelPending ? <Spinner size="small" /> : null}
+                  {t(
+                    confirming
+                      ? canCancelPastDue
+                        ? 'billing.invoiceConfirmCancelPastDue'
+                        : 'billing.invoiceConfirmCancel'
+                      : canCancelPastDue
+                        ? 'billing.invoiceCancelPastDue'
+                        : 'billing.invoiceCancel'
+                  )}
+                </Button>
+              </>
             ) : null}
             {url ? (
               <Button
-                variant={invoice.status === 'open' ? 'primary' : 'secondary'}
+                variant={unpaid ? 'primary' : 'secondary'}
                 nativeButton={false}
                 render={<a href={url} target="_blank" rel="noopener noreferrer" />}
               >
-                {t(invoice.status === 'open' ? 'billing.invoicePay' : 'billing.invoiceReceipt')}
+                {t(unpaid ? 'billing.invoicePay' : 'billing.invoiceReceipt')}
               </Button>
             ) : null}
           </Dialog.Footer>

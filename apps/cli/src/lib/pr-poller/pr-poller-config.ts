@@ -12,10 +12,18 @@ export type PrPollerConfig = {
   enabled: boolean;
   /** High-lane desired interval (viewed / recent activity). Default 20 s. */
   highIntervalMs: number;
+  /** Low-lane desired interval for open PRs in merge queue or with pending CI. Default 60 s. */
+  activeStatusIntervalMs: number;
   /** Low-lane status desired interval. Default 5 min. */
   lowStatusIntervalMs: number;
   /** Low-lane discovery desired interval for sessions with no open/draft PR. Default 20 min. */
   lowDiscoveryIntervalMs: number;
+  /** Idle age before confirmed no-PR discovery backs off. Default 24 h. */
+  idleDiscoveryBackoffAfterMs: number;
+  /** Backed-off discovery interval for idle sessions with no open/draft PR. Default 4 h. */
+  idleDiscoveryIntervalMs: number;
+  /** Idle age before confirmed no-PR discovery pauses until activity/view/context change. Default 7 d. */
+  idleDiscoveryStopAfterMs: number;
   /** Hard floor between low-lane attempts. Default 60 s. */
   lowMinIntervalMs: number;
   /** High-candidacy window after conversation activity. Default 10 min. */
@@ -45,8 +53,12 @@ export type PrPollerConfig = {
 export const PR_POLLER_DEFAULTS: PrPollerConfig = {
   enabled: true,
   highIntervalMs: 20_000,
+  activeStatusIntervalMs: 60_000,
   lowStatusIntervalMs: 5 * 60_000,
   lowDiscoveryIntervalMs: 20 * 60_000,
+  idleDiscoveryBackoffAfterMs: 24 * 60 * 60_000,
+  idleDiscoveryIntervalMs: 4 * 60 * 60_000,
+  idleDiscoveryStopAfterMs: 7 * 24 * 60 * 60_000,
   lowMinIntervalMs: 60_000,
   activityWindowMs: 10 * 60_000,
   highOwnerCap: 100,
@@ -83,6 +95,11 @@ export function loadPrPollerConfig(env: NodeJS.ProcessEnv = process.env): PrPoll
       'LODY_PR_POLL_HIGH_INTERVAL_MS',
       PR_POLLER_DEFAULTS.highIntervalMs
     ),
+    activeStatusIntervalMs: readEnvNumber(
+      env,
+      'LODY_PR_POLL_ACTIVE_STATUS_INTERVAL_MS',
+      PR_POLLER_DEFAULTS.activeStatusIntervalMs
+    ),
     lowStatusIntervalMs: readEnvNumber(
       env,
       'LODY_PR_POLL_LOW_STATUS_INTERVAL_MS',
@@ -92,6 +109,21 @@ export function loadPrPollerConfig(env: NodeJS.ProcessEnv = process.env): PrPoll
       env,
       'LODY_PR_POLL_LOW_DISCOVERY_INTERVAL_MS',
       PR_POLLER_DEFAULTS.lowDiscoveryIntervalMs
+    ),
+    idleDiscoveryBackoffAfterMs: readEnvNumber(
+      env,
+      'LODY_PR_POLL_IDLE_DISCOVERY_BACKOFF_AFTER_MS',
+      PR_POLLER_DEFAULTS.idleDiscoveryBackoffAfterMs
+    ),
+    idleDiscoveryIntervalMs: readEnvNumber(
+      env,
+      'LODY_PR_POLL_IDLE_DISCOVERY_INTERVAL_MS',
+      PR_POLLER_DEFAULTS.idleDiscoveryIntervalMs
+    ),
+    idleDiscoveryStopAfterMs: readEnvNumber(
+      env,
+      'LODY_PR_POLL_IDLE_DISCOVERY_STOP_AFTER_MS',
+      PR_POLLER_DEFAULTS.idleDiscoveryStopAfterMs
     ),
     lowMinIntervalMs: readEnvNumber(
       env,

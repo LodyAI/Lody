@@ -1,23 +1,29 @@
 import {
   type KeyboardEvent,
   type ReactElement,
+  type ReactNode,
   type RefObject,
   useMemo,
   useRef,
   useState,
 } from 'react';
-import { Check, Search, X } from 'lucide-react';
+import { Check, Search, UserRound, X } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space, text } from '@lody/ui/tokens/scales.stylex';
-import { Button } from '@lody/ui/button';
+import { space } from '@lody/ui/tokens/scales.stylex';
 import { Popover } from '@lody/ui/popover';
+import { Tooltip } from '@lody/ui/tooltip';
 import { UserAvatar } from '@/components/user-avatar';
 import { filterFuzzyOptions } from '@/lib/fuzzy-option-filter';
 import { isImeComposingNativeKeyboardEvent } from '@/lib/ime';
 import { themeColors } from '../style/theme-colors.stylex';
-import { themeRadius, themeSpace } from '../style/theme-scale.stylex';
-import { filterOptionStyles, filterOptionTypography } from './sidebar-filter-option-styles';
+import { themeSpace } from '../style/theme-scale.stylex';
+import {
+  filterChipStyles,
+  filterOptionStyles,
+  filterOptionTypography,
+  filterTooltipStyles,
+} from './sidebar-filter-option-styles';
 
 /** A workspace member the Owner filter can choose. */
 export type SidebarFilterMember = {
@@ -35,6 +41,9 @@ export type OwnerFilterLabels = {
   empty: string;
   clear: string;
   you: string;
+  tooltipTitle: string;
+  tooltipEditHint: string;
+  formatTooltipMore: (count: number) => string;
 };
 
 export const defaultOwnerFilterLabels: OwnerFilterLabels = {
@@ -45,10 +54,16 @@ export const defaultOwnerFilterLabels: OwnerFilterLabels = {
   empty: 'No matching people',
   clear: 'Clear owner filter',
   you: 'You',
+  tooltipTitle: 'Only showing tasks by owner',
+  tooltipEditHint: 'Click to edit filter',
+  formatTooltipMore: (count) => `+${count} more`,
 };
 
 /** Names shown before the rest fold into "+N". */
 const SUMMARY_NAME_LIMIT = 2;
+
+/** Maximum rows listed inside the chip hover tooltip before collapsing into "+N more". */
+const TOOLTIP_ITEM_LIMIT = 5;
 
 const styles = stylex.create({
   panel: { display: 'flex', flexDirection: 'column', width: 240 },
@@ -98,53 +113,19 @@ const styles = stylex.create({
     color: themeColors.mutedForeground,
   },
   you: { flexShrink: 0, color: themeColors.mutedForeground },
-  bar: {
-    display: 'flex',
-    alignItems: 'center',
-    minWidth: 0,
-    gap: themeSpace[1],
-    marginInline: themeSpace[2],
-    marginBottom: themeSpace[1],
-    paddingInlineStart: themeSpace[2],
-    borderRadius: themeRadius.md,
-    backgroundColor: 'hsl(var(--foreground) / 0.05)',
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    color: themeColors.sidebarForegroundMuted,
-  },
-  barTerm: { flexShrink: 0, whiteSpace: 'nowrap' },
-  barNames: {
-    minWidth: 0,
-    flexShrink: 1,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-    color: themeColors.sidebarForeground,
-  },
-  barExtra: { flexShrink: 0, color: themeColors.sidebarForegroundMuted },
-  /** Layout only: the names give way before the remove button does. */
-  barValue: {
-    display: 'inline-flex',
-    minWidth: 0,
-    maxWidth: '100%',
-    flexShrink: 1,
-    overflow: 'hidden',
-    gap: themeSpace[1],
-  },
-  barClear: { flexShrink: 0 },
-  barSpacer: { flexGrow: 1 },
 });
 
 /** The chosen people in the list's own order, as names plus how many were folded away. */
 export function summarizeOwners(
   members: readonly SidebarFilterMember[],
-  selectedMemberIds: readonly string[]
+  selectedMemberIds: readonly string[],
+  limit = SUMMARY_NAME_LIMIT
 ): { names: string[]; extra: number; all: string[] } {
   const byId = new Map(members.map((member) => [member.userId, member.name]));
   const all = selectedMemberIds.map((id) => byId.get(id) ?? id);
   return {
-    names: all.slice(0, SUMMARY_NAME_LIMIT),
-    extra: Math.max(0, all.length - SUMMARY_NAME_LIMIT),
+    names: all.slice(0, limit),
+    extra: Math.max(0, all.length - limit),
     all,
   };
 }
@@ -298,6 +279,7 @@ export type OwnerFilterPopoverProps = Omit<OwnerFilterPanelProps, 'inputRef' | '
   labels?: Partial<OwnerFilterLabels>;
   /** The element that opens the list, passed through Base UI's `render`. */
   trigger: ReactElement;
+  tooltip?: ReactNode;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** Open as a submenu does, on hover, as well as on press. */
@@ -309,6 +291,7 @@ export type OwnerFilterPopoverProps = Omit<OwnerFilterPanelProps, 'inputRef' | '
 /** The searchable people list, Linear's Assignee submenu: typing narrows, Enter ticks the top match. */
 export function OwnerFilterPopover({
   trigger,
+  tooltip,
   open,
   onOpenChange,
   openOnHover = false,
@@ -319,9 +302,19 @@ export function OwnerFilterPopover({
 }: OwnerFilterPopoverProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const merged = { ...defaultOwnerFilterLabels, ...labels };
+  const popoverTrigger = <Popover.Trigger openOnHover={openOnHover} delay={100} render={trigger} />;
   return (
     <Popover.Root open={open} onOpenChange={onOpenChange}>
-      <Popover.Trigger openOnHover={openOnHover} delay={100} render={trigger} />
+      {tooltip ? (
+        <Tooltip.Root disabled={open}>
+          <Tooltip.Trigger render={popoverTrigger} />
+          <Tooltip.Content side="bottom" align="start" xstyle={filterTooltipStyles.content}>
+            {tooltip}
+          </Tooltip.Content>
+        </Tooltip.Root>
+      ) : (
+        popoverTrigger
+      )}
       <Popover.Content
         side={side}
         align={align}
@@ -351,12 +344,15 @@ export type SidebarOwnerFilterBarProps = {
   /** Controlled so a keyboard shortcut can open the list from outside. */
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
+  /** Compact single-name chip when sharing a row with another active filter chip. */
+  compact?: boolean;
+  /** Omit the outer row wrapper when placed inside a shared filter row. */
+  inline?: boolean;
 };
 
 /**
- * The applied filter as Linear writes it — "Owner is Alice" or "Owner is any
- * of Alice, Bob +3" — kept above the list while it narrows. The names reopen
- * the people list; the cross returns to All Tasks.
+ * The applied owner filter chip kept above the sidebar list while it narrows.
+ * Clicking the chip reopens the searchable people list; the cross returns to All Tasks.
  */
 export function SidebarOwnerFilterBar({
   members,
@@ -366,6 +362,8 @@ export function SidebarOwnerFilterBar({
   labels,
   open: controlledOpen,
   onOpenChange,
+  compact = false,
+  inline = false,
 }: SidebarOwnerFilterBarProps) {
   const merged = { ...defaultOwnerFilterLabels, ...labels };
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
@@ -375,13 +373,46 @@ export function SidebarOwnerFilterBar({
     onOpenChange?.(next);
   };
   if (selectedMemberIds.length === 0) return null;
-  const summary = summarizeOwners(members, selectedMemberIds);
-  return (
-    <div data-sidebar-owner-filter-bar="" {...stylex.props(styles.bar)}>
-      <span {...stylex.props(styles.barTerm)}>{merged.owner}</span>
-      <span {...stylex.props(styles.barTerm)}>
-        {selectedMemberIds.length > 1 ? merged.isAnyOf : merged.is}
-      </span>
+  const summary = summarizeOwners(members, selectedMemberIds, compact ? 1 : SUMMARY_NAME_LIMIT);
+  const fullSummary = `${merged.owner}: ${summary.all.join(', ')}`;
+  const membersById = new Map(members.map((member) => [member.userId, member]));
+  const tooltipItems = selectedMemberIds.slice(0, TOOLTIP_ITEM_LIMIT).map((id) => {
+    const found = membersById.get(id);
+    return found ?? { userId: id, name: id };
+  });
+  const tooltipOverflow = Math.max(0, selectedMemberIds.length - TOOLTIP_ITEM_LIMIT);
+  const tooltipBody = (
+    <div {...stylex.props(filterTooltipStyles.body)}>
+      <div {...stylex.props(filterTooltipStyles.header)}>
+        <span>{merged.tooltipTitle}</span>
+        {selectedMemberIds.length > 1 ? (
+          <span {...stylex.props(filterTooltipStyles.count)}>{selectedMemberIds.length}</span>
+        ) : null}
+      </div>
+      <div {...stylex.props(filterTooltipStyles.list)}>
+        {tooltipItems.map((member) => (
+          <div key={member.userId} {...stylex.props(filterTooltipStyles.item)}>
+            <UserAvatar
+              user={{ id: member.userId, name: member.name, image: member.image }}
+              size="mini"
+            />
+            <span {...stylex.props(filterTooltipStyles.itemName)}>{member.name}</span>
+          </div>
+        ))}
+        {tooltipOverflow > 0 ? (
+          <div {...stylex.props(filterTooltipStyles.more)}>
+            {merged.formatTooltipMore(tooltipOverflow)}
+          </div>
+        ) : null}
+      </div>
+      <div {...stylex.props(filterTooltipStyles.hint)}>{merged.tooltipEditHint}</div>
+    </div>
+  );
+  const chip = (
+    <div
+      data-sidebar-owner-filter-bar=""
+      {...stylex.props(filterChipStyles.chip, compact && filterChipStyles.chipCompact)}
+    >
       <OwnerFilterPopover
         members={members}
         selectedMemberIds={selectedMemberIds}
@@ -391,33 +422,46 @@ export function SidebarOwnerFilterBar({
         onOpenChange={setOpen}
         side="right"
         align="start"
+        tooltip={tooltipBody}
         trigger={
-          <Button
+          <button
             type="button"
-            variant="ghost"
-            size="mini"
-            title={summary.all.join(', ')}
-            xstyle={styles.barValue}
+            aria-label={fullSummary}
+            {...stylex.props(filterChipStyles.trigger)}
           >
-            <span {...stylex.props(styles.barNames)}>{summary.names.join(', ')}</span>
+            <UserRound
+              {...stylex.props(filterChipStyles.icon)}
+              strokeWidth={1.85}
+              aria-hidden="true"
+            />
+            <span {...stylex.props(filterChipStyles.names)}>{summary.names.join(', ')}</span>
             {summary.extra > 0 ? (
-              <span {...stylex.props(styles.barExtra)}>+{summary.extra}</span>
+              <span {...stylex.props(filterChipStyles.extra)}>+{summary.extra}</span>
             ) : null}
-          </Button>
+          </button>
         }
       />
-      <span {...stylex.props(styles.barSpacer)} />
-      <Button
-        type="button"
-        variant="ghost"
-        size="mini"
-        icon
-        aria-label={merged.clear}
-        onClick={onClear}
-        xstyle={styles.barClear}
-      >
-        <X {...stylex.props(filterOptionStyles.optionIcon)} strokeWidth={1.75} aria-hidden="true" />
-      </Button>
+      <Tooltip.Root>
+        <Tooltip.Trigger
+          render={
+            <button
+              type="button"
+              aria-label={merged.clear}
+              onClick={onClear}
+              {...stylex.props(filterChipStyles.clear)}
+            >
+              <X {...stylex.props(filterChipStyles.clearIcon)} strokeWidth={2} aria-hidden="true" />
+            </button>
+          }
+        />
+        <Tooltip.Content side="bottom">{merged.clear}</Tooltip.Content>
+      </Tooltip.Root>
     </div>
+  );
+  if (inline) return chip;
+  return (
+    <Tooltip.Provider delay={300}>
+      <div {...stylex.props(filterChipStyles.row)}>{chip}</div>
+    </Tooltip.Provider>
   );
 }

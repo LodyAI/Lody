@@ -1,17 +1,21 @@
+import { getGithubProjectKey } from '@lody/shared/session-visibility';
+import { ProjectPluginSettings } from '../../plugins/shell-surfaces';
 import {
   control,
   corner,
   duration,
   ease,
+  focus,
   radius,
   radius as sharedRadius,
   space,
   text as uiText,
 } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
+import { useGitLabProjects } from '@/hooks/use-gitlab-machine-repos';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import type { TFunction } from 'i18next';
 import { formatDistanceToNow, type Locale } from 'date-fns';
@@ -19,6 +23,7 @@ import { getDateFnsLocale } from '@/lib/date-fns-locale';
 import { getSiteLocalizedUrl } from '@/lib/lody-urls';
 import {
   AlertCircle,
+  ArrowLeft,
   BrushCleaning,
   ChevronRight,
   Download,
@@ -28,6 +33,7 @@ import {
   FolderPlus,
   Folders,
   Github,
+  Gitlab,
   Info,
   LockKeyhole,
   Plus,
@@ -50,6 +56,7 @@ import {
   type LocalProjectHistorySyncSummary,
   type LocalProjectMeta,
   type MachineId,
+  type McpServerId,
   type WorktreeCleanupScriptConfig,
   type WorktreeSetupScriptConfig,
   type WorktreeSetupShell,
@@ -76,9 +83,14 @@ import {
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { type LocalProjectRemovalState } from '@/components/loro-app-sidebar';
 import { getIpcServices } from '@/lib/electron-ipc-client';
-import { CompactRow, CompactSection, SettingsEmptyList } from './compact-layout';
+import {
+  CompactRow,
+  CompactSection,
+  SettingsEmptyList,
+  SettingsEmptyState,
+  settingsRecordsCard,
+} from './compact-layout';
 import { Button, type ButtonProps } from '@lody/ui/button';
-import { Dialog } from '@/ui/dialog';
 import { Checkbox } from '@lody/ui/checkbox';
 import { Menu } from '@/ui/menu';
 import { Switch } from '@lody/ui/switch';
@@ -95,7 +107,12 @@ import { openExternalUrl } from '@/lib/native-browser';
 import { withClassName } from '@/lib/stylex';
 import { MobileProjectSettings } from '@/components/mobile/mobile-project-settings';
 import { settingsFlat, settingsMaterial as material } from './material.stylex';
-import { SettingsPageActions, useInSettingsPane } from './settings-page-header';
+import {
+  SettingsPageActions,
+  SettingsPageBreadcrumb,
+  SettingsPageLead,
+  useInSettingsPane,
+} from './settings-page-header';
 import { SettingsLineTabs } from './settings-line-tabs';
 import { settingsSurface as surface } from './surface';
 import { AgentIcon, getAgentDisplayName } from '@/components/icons/agent-icon';
@@ -105,6 +122,7 @@ import {
   AddLocalProjectDialogContainer,
   useAddLocalProjectMachines,
 } from '@/components/local-projects/add-local-project-dialog-container';
+import { canAddProjectsToPickerMachine } from '@/components/local-projects/use-remote-directory-picker';
 import { ProjectSkillsTab } from './project-skills-tab';
 import { ProjectDefaultMcpTab } from './project-default-mcp-tab';
 import type {
@@ -113,10 +131,37 @@ import type {
 } from '@/lib/workspace-catalog-write';
 import type { ProjectSkillsSource } from '@/hooks/use-project-skills';
 import { useAppCapability } from '@/lib/app-platform';
-import { useLegacyWorkspaceQueriesEnabled } from '@/hooks/use-workspace-feature';
+import { useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
 import { getVisibleLocalProjectHistoryFailures } from '@/lib/local-project-history-catalog';
 import { settingsType as type } from './type.stylex';
 import { copyTextToClipboard } from '@/lib/clipboard';
+
+export type LocalProjectSharingState =
+  | { readonly kind: 'workspace_cloud_shared' }
+  | {
+      readonly kind: 'preparing';
+      readonly sharedWithTeam: boolean;
+      readonly machineSharedWithTeam: boolean;
+    }
+  | {
+      readonly kind: 'toggleable';
+      readonly sharedWithTeam: boolean;
+      readonly machineSharedWithTeam: boolean;
+      readonly isUpdating: boolean;
+    };
+
+export function isLocalProjectSharingEnabled(sharing: LocalProjectSharingState): boolean {
+  return sharing.kind === 'workspace_cloud_shared' ? true : sharing.sharedWithTeam;
+}
+
+export function CloudMachineSharedBadge() {
+  const { t } = useTranslation();
+  return (
+    <Badge tone="success" icon={<Users {...stylex.props(styles.glyph)} aria-hidden="true" />}>
+      {t('workspace.projects.shareState.shared', 'Shared')}
+    </Badge>
+  );
+}
 
 export type ProjectSettingsRow = {
   key: string;
@@ -128,12 +173,8 @@ export type ProjectSettingsRow = {
      projects only edit this shell; the value drives which textarea we show. */
   shell: WorktreeSetupShell;
   project: LocalProjectMeta;
-  sharedWithTeam: boolean;
-  /** Sharing status of the machine that owns this project, if known. */
-  machineSharedWithTeam?: boolean;
+  sharing: LocalProjectSharingState;
   conversationCount: number;
-  isUpdating: boolean;
-  canUpdateSharing: boolean;
   worktreeSetup: WorktreeSetupScriptConfig;
   isWorktreeSetupLoading: boolean;
   isWorktreeSetupSaving: boolean;
@@ -244,9 +285,12 @@ export type ProjectSettingsViewProps = {
   /** Opens the folder picker; a machine id pre-selects that machine. */
   onAddLocalProject?: (machineId?: MachineId | null) => void;
   onAddGitHubProject?: () => void;
-  onOpenGitHubSettings?: () => void;
+  onAddGitLabProject?: (machineId?: MachineId, instanceId?: string) => void;
+  onOpenGitHubSettings?: (target?: { repoFullName?: string }) => void;
   /** Opens Settings > MCP, where the workspace catalog a project draws on is managed. */
-  onOpenMcpSettings?: () => void;
+  onOpenMcpSettings?: (target?: { serverId?: McpServerId; machineId?: MachineId }) => void;
+  /** Opens Settings > Agents on the owning machine. */
+  onOpenAgentSettings?: (machineId: MachineId) => void;
   /** Opens Settings > Machines focused on the owning machine. */
   onOpenMachineSettings?: (machineId: MachineId) => void;
   canRemoveLocalProject?: (row: ProjectSettingsRow) => boolean;
@@ -277,30 +321,12 @@ const SCROLLBAR_CLASS = 'scrollbar-pro';
 
 const MONO = 'var(--font-mono, ui-monospace, monospace)';
 
-/* The project editor is a wider panel than a dialog's default column, and its
-   body scrolls edge to edge, so the panel drops its own padding and gap. */
-/** A project is a window of its own: a rail of pages beside the page. */
-const EDITOR_PANEL_STYLE: CSSProperties = {
-  width: 'min(960px, 96vw)',
-  height: 'min(680px, 88dvh)',
-  maxWidth: 'none',
-  padding: 0,
-  gap: 0,
-  overflow: 'hidden',
-};
-
-/** A script is code: it reads in the monospace face, a step under the field text. */
-const SCRIPT_TEXTAREA_STYLE: CSSProperties = {
-  fontFamily: MONO,
-  fontSize: '12px',
-  lineHeight: 1.625,
-};
-
 const styles = stylex.create({
-  /* The page column, filling the panel height. */
-  page: {
-    height: '100%',
-    minHeight: 0,
+  /** A script is code: it reads in the monospace face, a step under the field text. */
+  scriptTextarea: {
+    fontFamily: MONO,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
   },
   pageHeader: {
     display: 'flex',
@@ -316,7 +342,7 @@ const styles = stylex.create({
     margin: 0,
     marginTop: '2px',
     fontSize: uiText.footnoteSize,
-    lineHeight: 1.375,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   loading: {
@@ -327,6 +353,7 @@ const styles = stylex.create({
     paddingInline: space[3],
     paddingBlock: '40px',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
 
@@ -360,13 +387,19 @@ const styles = stylex.create({
     paddingInlineEnd: space[2],
     paddingBlock: '8px',
     borderWidth: 0,
+    borderRadius: radius.medium,
     backgroundColor: 'transparent',
     color: 'inherit',
     fontFamily: 'inherit',
-    fontSize: '1em',
+    fontSize: uiText.bodySize,
+    lineHeight: uiText.bodyLeading,
     textAlign: 'start',
     cursor: 'pointer',
     outlineStyle: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
   },
   lineText: { display: 'flex', flexDirection: 'column', gap: '2px', flexGrow: 1, minWidth: 0 },
   lineTitle: { display: 'flex', alignItems: 'center', gap: space[2], minWidth: 0 },
@@ -375,7 +408,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    lineHeight: type.leading,
+    lineHeight: uiText.bodyLeading,
     color: colors.label,
   },
   lineCaption: {
@@ -384,12 +417,13 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontFamily: MONO,
     fontSize: uiText.footnoteSize,
-    lineHeight: type.leading,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   lineMeta: {
     flexShrink: 0,
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.tertiaryLabel,
     fontVariantNumeric: 'tabular-nums',
     whiteSpace: 'nowrap',
@@ -430,7 +464,7 @@ const styles = stylex.create({
     margin: 0,
     fontSize: uiText.footnoteSize,
     fontWeight: 400,
-    lineHeight: type.leading,
+    lineHeight: uiText.footnoteLeading,
     color: colors.label,
   },
   folderList: {
@@ -450,6 +484,7 @@ const styles = stylex.create({
     paddingTop: space[1],
     paddingBottom: '2px',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     fontWeight: 400,
     color: colors.secondaryLabel,
   },
@@ -464,7 +499,7 @@ const styles = stylex.create({
   note: {
     margin: 0,
     fontSize: uiText.footnoteSize,
-    lineHeight: 1.375,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
 
@@ -482,7 +517,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: uiText.footnoteSize,
-    lineHeight: type.leading,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   rowCaptionMono: { fontFamily: MONO },
@@ -539,21 +574,14 @@ const styles = stylex.create({
     marginInlineEnd: space[1],
     color: colors.tertiaryLabel,
   },
-  srOnly: {
-    position: 'absolute',
-    width: '1px',
-    height: '1px',
-    overflow: 'hidden',
-    clip: 'rect(0 0 0 0)',
-    whiteSpace: 'nowrap',
-    margin: '-1px',
-    padding: 0,
-    borderWidth: 0,
-  },
 
   /* Menu rows that say what they add under their name. */
   menuText: { display: 'flex', flexDirection: 'column', minWidth: 0, paddingBlock: space[1] },
-  menuHint: { fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
+  menuHint: {
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
   buttonIcon: { width: '14px', height: '14px', flexShrink: 0 },
 
   /* The project editor: a scroll body of stacked settings sections. */
@@ -576,9 +604,9 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     margin: 0,
-    fontSize: '1em',
+    fontSize: uiText.bodySize,
     fontWeight: 400,
-    lineHeight: type.leading,
+    lineHeight: uiText.bodyLeading,
     color: colors.label,
   },
   pathRow: {
@@ -596,13 +624,14 @@ const styles = stylex.create({
     margin: 0,
     fontFamily: MONO,
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   detailNote: {
     margin: 0,
     marginTop: space[1],
     fontSize: uiText.footnoteSize,
-    lineHeight: 1.375,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   cardLine: { paddingInline: space[4], paddingBlock: space[3] },
@@ -617,6 +646,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[1.5],
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     fontWeight: 400,
     color: colors.label,
   },
@@ -625,7 +655,7 @@ const styles = stylex.create({
     margin: 0,
     marginTop: space[1],
     fontSize: uiText.footnoteSize,
-    lineHeight: 1.375,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   /* A link inside prose: the accent, underlined under the pointer. */
@@ -654,6 +684,7 @@ const styles = stylex.create({
     gap: space[2],
     paddingBlock: space[6],
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   stack: { display: 'flex', flexDirection: 'column', gap: space[2] },
@@ -664,7 +695,7 @@ const styles = stylex.create({
     alignItems: 'flex-start',
     gap: space[1.5],
     fontSize: uiText.footnoteSize,
-    lineHeight: 1.375,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   hintIcon: { width: '14px', height: '14px', flexShrink: 0, marginTop: '1px' },
@@ -674,6 +705,7 @@ const styles = stylex.create({
     justifyContent: 'flex-end',
     gap: space[1],
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   error: {
@@ -681,7 +713,7 @@ const styles = stylex.create({
     alignItems: 'flex-start',
     gap: space[2],
     fontSize: uiText.footnoteSize,
-    lineHeight: 1.375,
+    lineHeight: uiText.footnoteLeading,
     color: colors.destructive,
   },
   breakWords: { minWidth: 0, overflowWrap: 'anywhere' },
@@ -702,6 +734,7 @@ const styles = stylex.create({
     color: { default: colors.secondaryLabel, ':hover': colors.label },
     fontFamily: 'inherit',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     fontWeight: 400,
     textAlign: 'start',
     cursor: 'pointer',
@@ -727,6 +760,7 @@ const styles = stylex.create({
     flexGrow: 1,
     minHeight: 0,
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
   },
   panelBar: {
     display: 'flex',
@@ -790,7 +824,12 @@ const styles = stylex.create({
     paddingInline: space[4],
     paddingBlock: '10px',
   },
-  historyEmptyText: { margin: 0, lineHeight: 1.375, color: colors.secondaryLabel },
+  historyEmptyText: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
   sessionList: {
     flexGrow: 1,
     minHeight: 0,
@@ -829,6 +868,8 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   conflict: { display: 'flex', flexShrink: 0, alignItems: 'center', gap: space[1] },
@@ -973,7 +1014,7 @@ export function ProjectSettingsComponent({
   const addableMachines = useMemo<AddableProjectMachine[]>(
     () =>
       pickerMachines
-        .filter((machine) => machine.canAddProjects)
+        .filter((machine) => canAddProjectsToPickerMachine(machine))
         .map((machine) => ({
           machineId: machine.id,
           machineName: machine.name,
@@ -1016,7 +1057,7 @@ export function ProjectSettingsComponent({
       const [owner] = repo.repoFullName.split('/');
       const ownerName = owner?.trim() || 'GitHub';
       const row: GithubProjectSettingsRow = {
-        key: `github:${repo.repoFullName}`,
+        key: getGithubProjectKey(repo.repoFullName),
         owner: ownerName,
         repoFullName: repo.repoFullName,
         name: repo.name,
@@ -1060,16 +1101,37 @@ export function ProjectSettingsComponent({
     await saveGithubWorktreeCleanup(row.repoFullName, config);
   };
 
-  const handleOpenMcpSettings = useCallback(() => openSettings('mcp'), [openSettings]);
+  const handleOpenMcpSettings = useCallback(
+    (target?: { serverId?: McpServerId; machineId?: MachineId }) =>
+      openSettings('mcp', {
+        machineId: target?.machineId,
+        ...(target?.serverId
+          ? {
+              action: { kind: 'settings' as const, tab: 'mcp' as const, serverId: target.serverId },
+            }
+          : {}),
+      }),
+    [openSettings]
+  );
   const handleOpenMachineSettings = useCallback(
     (machineId: MachineId) => openSettings('machines', { machineId }),
     [openSettings]
   );
+  const handleOpenAgentSettings = useCallback(
+    (machineId: MachineId) => openSettings('agents', { machineId }),
+    [openSettings]
+  );
 
-  const handleAddGitHubProject = useCallback(() => {
-    if (!workspaceSlug) return;
-    openSettings('github');
-  }, [openSettings, workspaceSlug]);
+  const handleOpenGitHubSettings = useCallback(
+    (target?: { repoFullName?: string }) => {
+      if (!workspaceSlug) return;
+      openSettings(
+        'github',
+        target?.repoFullName ? { projectKey: getGithubProjectKey(target.repoFullName) } : undefined
+      );
+    },
+    [openSettings, workspaceSlug]
+  );
 
   const onlineMachineIds = useOnlineMachineIds();
   const visibleMachineIds = useMemo(() => sections.map((section) => section.machineId), [sections]);
@@ -1136,9 +1198,16 @@ export function ProjectSettingsComponent({
         onGithubWorktreeCleanupChange={onGithubWorktreeCleanupChange}
         addableMachines={addableMachines}
         onAddLocalProject={handleAddLocalProject}
-        onAddGitHubProject={workspaceSlug ? handleAddGitHubProject : undefined}
-        onOpenGitHubSettings={workspaceSlug ? handleAddGitHubProject : undefined}
+        onAddGitLabProject={
+          workspaceSlug
+            ? (machineId, instanceId) =>
+                openSettings('github', { machineId, projectKey: 'gitlab:' + (instanceId ?? '') })
+            : undefined
+        }
+        onAddGitHubProject={workspaceSlug ? () => handleOpenGitHubSettings() : undefined}
+        onOpenGitHubSettings={workspaceSlug ? handleOpenGitHubSettings : undefined}
         onOpenMcpSettings={handleOpenMcpSettings}
+        onOpenAgentSettings={handleOpenAgentSettings}
         onOpenMachineSettings={handleOpenMachineSettings}
         canRemoveLocalProject={canRemoveLocalProject}
         onRequestRemoveLocalProject={handleRequestRemoveLocalProject}
@@ -1182,8 +1251,10 @@ function ProjectSettingsDesktop({
   addableMachines,
   onAddLocalProject,
   onAddGitHubProject,
+  onAddGitLabProject,
   onOpenGitHubSettings,
   onOpenMcpSettings,
+  onOpenAgentSettings,
   onOpenMachineSettings,
   canRemoveLocalProject,
   onRequestRemoveLocalProject,
@@ -1200,6 +1271,7 @@ function ProjectSettingsDesktop({
   const onlineMachineIds = useOnlineMachineIds();
   const localMachineId = useAtomValue(localMachineIdAtom);
 
+  const { forMachine } = useGitLabProjects();
   const totalProjects = sections.reduce((sum, section) => sum + section.rows.length, 0);
   const totalGithubProjects = githubSections.reduce((sum, section) => sum + section.rows.length, 0);
   const totalCount = totalProjects + totalGithubProjects + multiRepoProjects.length;
@@ -1246,25 +1318,18 @@ function ProjectSettingsDesktop({
       setEditingProjectKey(initialProjectKey ?? null);
     }
   }, [initialProjectKey]);
-  const rawEditingProject =
+  const editingProject =
     allSelections.find((selection) => selection.key === editingProjectKey) ?? null;
-  const editingProject = useMemo<ProjectSettingsSelection | null>(() => {
-    if (!rawEditingProject || rawEditingProject.kind !== 'local') return rawEditingProject;
-    if (rawEditingProject.row.machineSharedWithTeam !== undefined) return rawEditingProject;
-    const section = sections.find((entry) => entry.machineId === rawEditingProject.row.machineId);
-    if (!section) return rawEditingProject;
-    return {
-      ...rawEditingProject,
-      row: { ...rawEditingProject.row, machineSharedWithTeam: section.sharedWithTeam },
-    };
-  }, [rawEditingProject, sections]);
 
   const inSettingsPane = useInSettingsPane();
   const addProjectActions =
-    onAddLocalProject || onAddGitHubProject ? (
+    onAddLocalProject || onAddGitHubProject || onAddGitLabProject ? (
       <ProjectAddMenu
         onAddLocalProject={onAddLocalProject ? () => onAddLocalProject() : undefined}
         onAddGitHubProject={onAddGitHubProject}
+        onAddGitLabProject={
+          onAddGitLabProject ? () => onAddGitLabProject(initialMachineId ?? undefined) : undefined
+        }
         onCreateMultiRepoProject={onCreateMultiRepoProject}
         variant="secondary"
       />
@@ -1289,8 +1354,24 @@ function ProjectSettingsDesktop({
     onWorktreeCleanupChange,
     onGithubWorktreeSetupChange,
     onGithubWorktreeCleanupChange,
-    onOpenGitHubSettings,
-    onOpenMcpSettings,
+    onOpenGitHubSettings: onOpenGitHubSettings
+      ? (target?: { repoFullName?: string }) => {
+          setEditingProjectKey(null);
+          onOpenGitHubSettings(target);
+        }
+      : undefined,
+    onOpenMcpSettings: onOpenMcpSettings
+      ? (target?: { serverId?: McpServerId; machineId?: MachineId }) => {
+          setEditingProjectKey(null);
+          onOpenMcpSettings(target);
+        }
+      : undefined,
+    onOpenAgentSettings: onOpenAgentSettings
+      ? (machineId: MachineId) => {
+          setEditingProjectKey(null);
+          onOpenAgentSettings(machineId);
+        }
+      : undefined,
     onOpenMachineSettings: onOpenMachineSettings
       ? (machineId: MachineId) => {
           setEditingProjectKey(null);
@@ -1324,175 +1405,201 @@ function ProjectSettingsDesktop({
     />
   );
 
-  return (
-    <>
-      <div {...stylex.props(surface.container, styles.page)}>
-        {inSettingsPane ? (
-          // The pane names the page; the sources below say what it holds.
-          <SettingsPageActions>{addProjectActions}</SettingsPageActions>
-        ) : (
-          <div {...stylex.props(styles.pageHeader)}>
-            <div {...stylex.props(styles.pageHeading)}>
-              <h2 {...stylex.props(surface.pageTitle)}>
-                {t('settings.tabs.projects', 'Projects')}
-              </h2>
-              <p {...stylex.props(styles.pageSubtitle)}>
-                {t(
-                  'workspace.projects.settingsSubtitle',
-                  'Local folders and GitHub repositories available in this workspace.'
-                )}
-              </p>
-            </div>
-            {addProjectActions}
-          </div>
-        )}
+  const isEmpty = !isAnyLoading && totalCount === 0 && machineEntries.length === 0;
+  const showEmptyStateActions = isEmpty && addProjectActions !== null;
 
-        {isAnyLoading && totalCount === 0 ? (
-          <div {...stylex.props(styles.loading)}>
-            <Spinner size="small" />
-            {t('workspace.projects.loading', 'Loading local projects')}
+  if (editingProject) {
+    return (
+      <div {...stylex.props(surface.container)}>
+        <ProjectWindow
+          key={editingProject.key}
+          selection={editingProject}
+          initialPage={initialProjectPage}
+          onBack={() => setEditingProjectKey(null)}
+          {...detailHandlers}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div {...stylex.props(surface.container)}>
+      {inSettingsPane ? (
+        // The pane names the page; the sources below say what it holds.
+        <SettingsPageActions>
+          {showEmptyStateActions ? null : addProjectActions}
+        </SettingsPageActions>
+      ) : (
+        <div {...stylex.props(styles.pageHeader)}>
+          <div {...stylex.props(styles.pageHeading)}>
+            <h2 {...stylex.props(surface.pageTitle)}>{t('settings.tabs.projects', 'Projects')}</h2>
+            <p {...stylex.props(styles.pageSubtitle)}>
+              {t(
+                'workspace.projects.settingsSubtitle',
+                'Local folders, GitHub repositories and GitLab projects in this workspace.'
+              )}
+            </p>
           </div>
-        ) : totalCount === 0 && machineEntries.length === 0 ? (
+          {showEmptyStateActions ? null : addProjectActions}
+        </div>
+      )}
+
+      {isAnyLoading && totalCount === 0 ? (
+        <div {...stylex.props(styles.loading)}>
+          <Spinner size="small" />
+          {t('workspace.projects.loading', 'Loading local projects')}
+        </div>
+      ) : isEmpty ? (
+        addProjectActions ? (
+          <SettingsEmptyState
+            title={t('workspace.projects.empty', 'No local projects yet')}
+            description={
+              inSettingsPane
+                ? t(
+                    'workspace.projects.settingsSubtitle',
+                    'Local folders, GitHub repositories and GitLab projects in this workspace.'
+                  )
+                : undefined
+            }
+            action={addProjectActions}
+          />
+        ) : (
           <SettingsEmptyList>
             {t('workspace.projects.empty', 'No local projects yet')}
           </SettingsEmptyList>
-        ) : (
-          /* Every source at once, each a section: its name above, its projects
+        )
+      ) : (
+        /* Every source at once, each a section: its name above, its projects
              as the ruled rows of one card. Nothing is hidden behind a picked
              source, and a project opens its editor in place. */
-          <div {...stylex.props(styles.sources)}>
-            {machineEntries.map((machine) => {
-              const rows =
-                sections.find((section) => section.machineId === machine.machineId)?.rows ?? [];
-              const boundProjects = multiRepoProjects.filter(
-                (project) => project.boundMachineId === machine.machineId
-              );
-              const isThisMachine = Boolean(localMachineId && machine.machineId === localMachineId);
-              const online = machine.online || isThisMachine;
-              const status = [
-                isThisMachine
-                  ? t('workspace.projects.thisMachine', 'This machine')
-                  : online
-                    ? t('workspace.machines.online', 'Online')
-                    : t('workspace.machines.offline', 'Offline'),
-                machine.sharedWithTeam ? t('workspace.projects.sharedBadge', 'Shared') : null,
-              ]
-                .filter(Boolean)
-                .join(' · ');
-              return (
-                <div
-                  key={machine.machineId}
-                  ref={(node) => {
-                    if (node) sectionRefs.current.set(machine.machineId, node);
-                    else sectionRefs.current.delete(machine.machineId);
-                  }}
-                >
-                  <CompactSection title={machine.machineName} description={status} boxed>
-                    {rows.length === 0 && boundProjects.length === 0 ? (
-                      <p {...stylex.props(surface.cardNote)}>
-                        {t(
-                          'workspace.projects.machineEmpty',
-                          'No folders added on this machine yet.'
-                        )}
-                      </p>
-                    ) : (
-                      rows.map((row) => (
-                        <ProjectLine
-                          key={row.key}
-                          title={row.project.name}
-                          icon={Folder}
-                          caption={projectPathTail(row.project.rootPath)}
-                          shared={row.sharedWithTeam}
-                          conversationCount={row.conversationCount}
-                          removalState={localProjectRemovalStateByKey?.get(row.key) ?? null}
-                          canRemove={canRemoveLocalProject?.(row) === true}
-                          onRemove={() => onRequestRemoveLocalProject?.(row)}
-                          onOpen={() => setEditingProjectKey(row.key)}
-                        />
-                      ))
-                    )}
-                    {boundProjects.map(multiRepoLine)}
-                  </CompactSection>
-                </div>
-              );
-            })}
-            {anyMachineProjects.length > 0 ? (
-              <CompactSection
-                title={t('workspace.projects.anyMachineTitle', 'Any machine')}
-                description={t(
-                  'workspace.projects.anyMachineHint',
-                  'Projects of several repositories; conversations run wherever a copy is available.'
-                )}
-                boxed
+        <div {...stylex.props(styles.sources)}>
+          {machineEntries.map((machine) => {
+            const rows =
+              sections.find((section) => section.machineId === machine.machineId)?.rows ?? [];
+            const gitlabProjects = onAddGitLabProject ? forMachine(machine.machineId) : [];
+            const boundProjects = multiRepoProjects.filter(
+              (project) => project.boundMachineId === machine.machineId
+            );
+            const isThisMachine = Boolean(localMachineId && machine.machineId === localMachineId);
+            const online = machine.online || isThisMachine;
+            const status = [
+              isThisMachine
+                ? t('workspace.projects.thisMachine', 'This machine')
+                : online
+                  ? t('workspace.machines.online', 'Online')
+                  : t('workspace.machines.offline', 'Offline'),
+              machine.sharedWithTeam ? t('workspace.projects.sharedBadge', 'Shared') : null,
+            ]
+              .filter(Boolean)
+              .join(' · ');
+            return (
+              <div
+                key={machine.machineId}
+                ref={(node) => {
+                  if (node) sectionRefs.current.set(machine.machineId, node);
+                  else sectionRefs.current.delete(machine.machineId);
+                }}
               >
-                {anyMachineProjects.map(multiRepoLine)}
-              </CompactSection>
-            ) : null}
-            {githubSections.map((section, index) => (
-              <CompactSection
-                key={section.owner}
-                title={section.owner}
-                description={t('chat.contextSwitch.github', 'GitHub')}
-                boxed
-                headerRight={
-                  index === 0 && onOpenGitHubSettings ? (
+                <CompactSection
+                  title={machine.machineName}
+                  description={status}
+                  boxed
+                  headerRight={
                     <Button
                       type="button"
                       variant="ghost"
                       size="small"
-                      onClick={onOpenGitHubSettings}
+                      onClick={() => onOpenMachineSettings?.(machine.machineId)}
                     >
-                      <Github {...stylex.props(styles.buttonIcon)} />
-                      {t('workspace.projects.manageInGithubSettings', 'Manage in GitHub settings')}
+                      {t('workspace.projects.machineSettings', 'Machine settings')}
                     </Button>
-                  ) : null
-                }
-              >
-                {section.rows.map((row) => (
-                  <ProjectLine
-                    key={row.key}
-                    title={row.name}
-                    icon={Github}
-                    privateRepo={row.private}
-                    onOpen={() => setEditingProjectKey(row.key)}
-                  />
-                ))}
-              </CompactSection>
-            ))}
-          </div>
-        )}
-      </div>
-      <Dialog.Root
-        open={editingProject != null}
-        onOpenChange={(open) => {
-          if (!open) setEditingProjectKey(null);
-        }}
-      >
-        <Dialog.Content style={EDITOR_PANEL_STYLE}>
-          <Dialog.Title className={stylex.props(styles.srOnly).className}>
-            {editingProject?.kind === 'local'
-              ? editingProject.row.project.name
-              : editingProject?.kind === 'github'
-                ? editingProject.row.name
-                : t('settings.tabs.projects', 'Projects')}
-          </Dialog.Title>
-          <Dialog.Description className={stylex.props(styles.srOnly).className}>
-            {t(
-              'workspace.projects.settingsSubtitle',
-              'Local folders and GitHub repositories available in this workspace.'
-            )}
-          </Dialog.Description>
-          {editingProject ? (
-            <ProjectWindow
-              key={editingProject.key}
-              selection={editingProject}
-              initialPage={initialProjectPage}
-              {...detailHandlers}
-            />
+                  }
+                >
+                  {rows.length === 0 &&
+                  boundProjects.length === 0 &&
+                  gitlabProjects.length === 0 ? (
+                    <p {...stylex.props(surface.cardNote)}>
+                      {t(
+                        'workspace.projects.machineEmpty',
+                        'No folders added on this machine yet.'
+                      )}
+                    </p>
+                  ) : (
+                    rows.map((row) => (
+                      <ProjectLine
+                        key={row.key}
+                        title={row.project.name}
+                        icon={Folder}
+                        caption={projectPathTail(row.project.rootPath)}
+                        shared={isLocalProjectSharingEnabled(row.sharing)}
+                        conversationCount={row.conversationCount}
+                        removalState={localProjectRemovalStateByKey?.get(row.key) ?? null}
+                        canRemove={canRemoveLocalProject?.(row) === true}
+                        onRemove={() => onRequestRemoveLocalProject?.(row)}
+                        onOpen={() => setEditingProjectKey(row.key)}
+                      />
+                    ))
+                  )}
+                  {gitlabProjects.map(({ instanceId, remoteRepo }) => (
+                    <ProjectLine
+                      key={JSON.stringify([instanceId, remoteRepo.repoPath])}
+                      title={remoteRepo.repoPath}
+                      icon={Gitlab}
+                      caption={remoteRepo.baseUrl}
+                      onOpen={() => onAddGitLabProject?.(machine.machineId, instanceId)}
+                    />
+                  ))}
+                  {boundProjects.map(multiRepoLine)}
+                </CompactSection>
+              </div>
+            );
+          })}
+          {anyMachineProjects.length > 0 ? (
+            <CompactSection
+              title={t('workspace.projects.anyMachineTitle', 'Any machine')}
+              description={t(
+                'workspace.projects.anyMachineHint',
+                'Projects of several repositories; conversations run wherever a copy is available.'
+              )}
+              boxed
+            >
+              {anyMachineProjects.map(multiRepoLine)}
+            </CompactSection>
           ) : null}
-        </Dialog.Content>
-      </Dialog.Root>
-    </>
+          {githubSections.map((section, index) => (
+            <CompactSection
+              key={section.owner}
+              title={section.owner}
+              description={t('chat.contextSwitch.github', 'GitHub')}
+              boxed
+              headerRight={
+                index === 0 && onOpenGitHubSettings ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="small"
+                    onClick={() => onOpenGitHubSettings()}
+                  >
+                    <Github {...stylex.props(styles.buttonIcon)} />
+                    {t('workspace.projects.manageInGithubSettings', 'Manage GitHub connection')}
+                  </Button>
+                ) : null
+              }
+            >
+              {section.rows.map((row) => (
+                <ProjectLine
+                  key={row.key}
+                  title={row.name}
+                  icon={Github}
+                  privateRepo={row.private}
+                  onOpen={() => setEditingProjectKey(row.key)}
+                />
+              ))}
+            </CompactSection>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -1587,12 +1694,14 @@ function ProjectLine({
 function ProjectAddMenu({
   onAddLocalProject,
   onAddGitHubProject,
+  onAddGitLabProject,
   onCreateMultiRepoProject,
   size,
   variant,
 }: {
   readonly onAddLocalProject?: () => void;
   readonly onAddGitHubProject?: () => void;
+  readonly onAddGitLabProject?: () => void;
   readonly onCreateMultiRepoProject?: () => void;
   readonly size?: ButtonProps['size'];
   readonly variant?: ButtonProps['variant'];
@@ -1602,7 +1711,12 @@ function ProjectAddMenu({
   // Like every catalog's add action, it names what it adds. With one way in it
   // is that way; a menu of one item would be a second click for nothing. The
   // folder dialog asks which machine, so a source needs no add of its own.
-  if (onAddLocalProject && !onAddGitHubProject && !onCreateMultiRepoProject) {
+  if (
+    onAddLocalProject &&
+    !onAddGitHubProject &&
+    !onAddGitLabProject &&
+    !onCreateMultiRepoProject
+  ) {
     return (
       <Button
         type="button"
@@ -1647,6 +1761,11 @@ function ProjectAddMenu({
             </span>
           </Menu.Item>
         ) : null}
+        {onAddGitLabProject ? (
+          <Menu.Item icon={Gitlab} onClick={onAddGitLabProject}>
+            {t('settings.gitHosts.addProject', 'Add a GitLab project')}
+          </Menu.Item>
+        ) : null}
         {onCreateMultiRepoProject ? (
           <Menu.Item icon={Folders} onClick={() => onCreateMultiRepoProject()}>
             <span {...stylex.props(styles.menuText)}>
@@ -1669,6 +1788,7 @@ function ProjectAddMenu({
 
 function ProjectWindow({
   selection,
+  onBack,
   onSharedWithTeamChange,
   onSyncHistory,
   onImportHistory,
@@ -1681,6 +1801,7 @@ function ProjectWindow({
   onGithubWorktreeCleanupChange,
   onOpenGitHubSettings,
   onOpenMcpSettings,
+  onOpenAgentSettings,
   onOpenMachineSettings,
   canRemoveLocalProject,
   onRequestRemoveLocalProject,
@@ -1690,6 +1811,7 @@ function ProjectWindow({
   initialPage,
 }: {
   readonly selection: ProjectSettingsSelection;
+  readonly onBack: () => void;
 } & Omit<ProjectRowProps, 'row'> & {
     onGithubWorktreeSetupChange?: (
       row: GithubProjectSettingsRow,
@@ -1699,8 +1821,9 @@ function ProjectWindow({
       row: GithubProjectSettingsRow,
       config: WorktreeCleanupScriptConfig
     ) => Promise<void>;
-    onOpenGitHubSettings?: () => void;
-    onOpenMcpSettings?: () => void;
+    onOpenGitHubSettings?: (target?: { repoFullName?: string }) => void;
+    onOpenMcpSettings?: (target?: { serverId?: McpServerId; machineId?: MachineId }) => void;
+    onOpenAgentSettings?: (machineId: MachineId) => void;
     onOpenMachineSettings?: (machineId: MachineId) => void;
     canRemoveLocalProject?: (row: ProjectSettingsRow) => boolean;
     onRequestRemoveLocalProject?: (row: ProjectSettingsRow) => void;
@@ -1710,8 +1833,10 @@ function ProjectWindow({
     initialPage?: ProjectWindowPage;
   }) {
   const { t } = useTranslation();
+  const inSettingsPane = useInSettingsPane();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
-  const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
+  const workspaceSecurity = useWorkspaceSecurityContext(workspaceId);
+  const legacyQueriesEnabled = workspaceSecurity.mode === 'plaintext';
   const currentUserId = useAtomValue(userAtom)?.id ?? null;
   const isLocal = selection.kind === 'local';
   const localRow = selection.kind === 'local' ? selection.row : null;
@@ -1783,15 +1908,31 @@ function ProjectWindow({
   const locationHead = locationCut > 0 ? trimmedLocation.slice(0, locationCut) : '';
   const locationTail = locationCut > 0 ? trimmedLocation.slice(locationCut) : trimmedLocation;
 
+  const openMachineSettingsButton =
+    localRow && onOpenMachineSettings ? (
+      <Button
+        type="button"
+        variant="secondary"
+        size="mini"
+        onClick={() => onOpenMachineSettings(localRow.machineId)}
+      >
+        {t('workspace.projects.openMachineSettings', 'Open {{machine}} settings', {
+          machine: localRow.machineName,
+        })}
+      </Button>
+    ) : null;
   const offlineNote =
     localRow && !machineReachable ? (
-      <p {...stylex.props(win.note)}>
-        {t(
-          'workspace.projects.selectedMachineOffline',
-          '{{name}} is offline. Worktree setup and skills will load when it comes online.',
-          { name: localRow.machineName }
-        )}
-      </p>
+      <div {...stylex.props(win.note, win.noteWithAction)}>
+        <span>
+          {t(
+            'workspace.projects.selectedMachineOffline',
+            '{{name}} is offline. Worktree setup and skills will load when it comes online.',
+            { name: localRow.machineName }
+          )}
+        </span>
+        {openMachineSettingsButton}
+      </div>
     ) : null;
 
   // Only Conversations needs a lead: the other pages' tab names and their
@@ -1835,60 +1976,94 @@ function ProjectWindow({
             kind: 'local',
             currentUserId,
             machineOwnerUserId: localRow.machineOwnerUserId ?? null,
+            workspaceMode: workspaceSecurity.mode,
           }
         : // A GitHub project is listed here only while its repository is
           // connected to the workspace.
           { kind: 'github', currentUserId, repoInWorkspace: githubRow != null },
-    [currentUserId, githubRow, localRow]
+    [currentUserId, githubRow, localRow, workspaceSecurity.mode]
+  );
+
+  const projectName = localRow?.project.name ?? githubRow?.name ?? '';
+  const projectMeta = (
+    <span {...stylex.props(win.headMeta)}>
+      <span {...stylex.props(win.headPath)} title={location}>
+        <span {...stylex.props(win.headPathDim)}>{locationHead}</span>
+        {locationTail}
+      </span>
+      {localRow ? (
+        <>
+          <span aria-hidden="true" {...stylex.props(win.headSep)}>
+            ·
+          </span>
+          <span
+            aria-hidden="true"
+            {...stylex.props(win.statusDot, machineReachable && win.statusDotOnline)}
+          />
+          <span {...stylex.props(win.headMachine)}>
+            {onOpenMachineSettings ? (
+              <Button
+                type="button"
+                variant="link"
+                size="mini"
+                onClick={() => onOpenMachineSettings(localRow.machineId)}
+              >
+                {localRow.machineName}
+              </Button>
+            ) : (
+              localRow.machineName
+            )}{' '}
+            ·{' '}
+            {machineReachable
+              ? t('workspace.machines.online', 'Online')
+              : t('workspace.machines.offline', 'Offline')}
+          </span>
+        </>
+      ) : (
+        <>
+          <span aria-hidden="true" {...stylex.props(win.headSep)}>
+            ·
+          </span>
+          <span {...stylex.props(win.headMachine)}>
+            {githubRow?.private
+              ? t('workspace.projects.privateRepo', 'Private')
+              : t('workspace.projects.window.public', 'Public')}
+          </span>
+        </>
+      )}
+    </span>
   );
 
   return (
     <Tooltip.Provider delay={200}>
-      <div {...stylex.props(settingsFlat, win.window, surface.canvas)}>
-        {/* Four views of one project are a strip, not a sidebar: the name and
-            where it lives above, the views under it, the page at full width. */}
-        <header {...stylex.props(win.head)}>
-          <h2 {...stylex.props(win.headName)} title={localRow?.project.name ?? githubRow?.name}>
-            {localRow?.project.name ?? githubRow?.name}
-          </h2>
-          <p {...stylex.props(win.headMeta)}>
-            <span {...stylex.props(win.headPath)} title={location}>
-              <span {...stylex.props(win.headPathDim)}>{locationHead}</span>
-              {locationTail}
-            </span>
-            {localRow ? (
-              <>
-                <span aria-hidden="true" {...stylex.props(win.headSep)}>
-                  ·
-                </span>
-                <span
-                  aria-hidden="true"
-                  {...stylex.props(win.statusDot, machineReachable && win.statusDotOnline)}
-                />
-                <span {...stylex.props(win.headMachine)}>
-                  {localRow.machineName} ·{' '}
-                  {machineReachable
-                    ? t('workspace.machines.online', 'Online')
-                    : t('workspace.machines.offline', 'Offline')}
-                </span>
-              </>
-            ) : (
-              <>
-                <span aria-hidden="true" {...stylex.props(win.headSep)}>
-                  ·
-                </span>
-                <span {...stylex.props(win.headMachine)}>
-                  {githubRow?.private
-                    ? t('workspace.projects.privateRepo', 'Private')
-                    : t('workspace.projects.window.public', 'Public')}
-                </span>
-              </>
-            )}
-          </p>
-          <div {...stylex.props(win.pageTabsSlot)}>
-            <SettingsLineTabs tabs={pages} current={page} onChange={setPage} />
-          </div>
-        </header>
+      <div {...stylex.props(settingsFlat, win.window)}>
+        {inSettingsPane ? (
+          <>
+            <SettingsPageBreadcrumb label={projectName} onBack={onBack} />
+            <SettingsPageLead>{projectMeta}</SettingsPageLead>
+          </>
+        ) : (
+          <header {...stylex.props(win.head)}>
+            <div {...stylex.props(win.backRow)}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="small"
+                xstyle={win.backBtn}
+                onClick={onBack}
+              >
+                <ArrowLeft {...stylex.props(styles.buttonIcon)} />
+                {t('settings.tabs.projects', 'Projects')}
+              </Button>
+            </div>
+            <h2 {...stylex.props(win.headName)} title={projectName}>
+              {projectName}
+            </h2>
+            {projectMeta}
+          </header>
+        )}
+
+        <SettingsLineTabs tabs={pages} current={page} onChange={setPage} ruled />
 
         <section {...stylex.props(win.main)}>
           {pageDescription ? <p {...stylex.props(win.pageDescription)}>{pageDescription}</p> : null}
@@ -1896,13 +2071,21 @@ function ProjectWindow({
           {page === 'conversations' && localRow ? (
             <ConversationsPage
               row={localRow}
+              onOpenAgentSettings={onOpenAgentSettings}
               onSyncHistory={onSyncHistory}
               onImportHistory={onImportHistory}
               onResolveHistoryConflict={onResolveHistoryConflict}
               onHistorySelectionChange={onHistorySelectionChange}
             />
           ) : (
-            <div {...withClassName(stylex.props(win.pageBody), SCROLLBAR_CLASS)}>
+            <div {...stylex.props(win.pageBody)}>
+              {page === 'general' && workspaceId && localRow && (
+                <ProjectPluginSettings
+                  workspaceId={workspaceId}
+                  machineId={localRow.machineId}
+                  projectId={localRow.project.id}
+                />
+              )}
               {page === 'general' && localRow ? (
                 <>
                   {offlineNote}
@@ -1983,12 +2166,11 @@ function ProjectWindow({
                         type="button"
                         variant="secondary"
                         size="small"
-                        onClick={onOpenGitHubSettings}
+                        onClick={() =>
+                          onOpenGitHubSettings({ repoFullName: githubRow.repoFullName })
+                        }
                       >
-                        {t(
-                          'workspace.projects.manageInGithubSettings',
-                          'Manage in GitHub settings'
-                        )}
+                        {t('workspace.projects.manageInGithubSettings', 'Manage GitHub connection')}
                       </Button>
                     ) : null}
                   </CompactRow>
@@ -2068,17 +2250,26 @@ function ProjectWindow({
               {page === 'skills' ? (
                 localRow && !machineReachable ? (
                   <CompactSection>
-                    <p {...stylex.props(surface.cardNote)}>
-                      {t(
-                        'workspace.projects.machineUnreachable',
-                        'This machine isn’t connected. Worktree setup and skills will load when it comes online.'
-                      )}
-                    </p>
+                    <div {...stylex.props(surface.cardNote, win.noteWithAction)}>
+                      <span>
+                        {t(
+                          'workspace.projects.machineUnreachable',
+                          'This machine isn’t connected. Worktree setup and skills will load when it comes online.'
+                        )}
+                      </span>
+                      {openMachineSettingsButton}
+                    </div>
                   </CompactSection>
                 ) : (
                   <CompactSection>
                     <div {...stylex.props(styles.cardLine)}>
-                      <ProjectSkillsTab source={skillsSource} />
+                      <ProjectSkillsTab
+                        source={skillsSource}
+                        machineId={localRow?.machineId}
+                        machineName={localRow?.machineName}
+                        onOpenMachineSettings={onOpenMachineSettings}
+                        onOpenWorktreeSetup={githubRow ? () => setPage('worktree') : undefined}
+                      />
                     </div>
                   </CompactSection>
                 )
@@ -2089,7 +2280,15 @@ function ProjectWindow({
                   key={`${defaultMcpTarget.workspaceId}:${localRow?.key ?? githubRow?.key ?? ''}`}
                   target={defaultMcpTarget}
                   access={defaultMcpAccess}
-                  onManageMcp={onOpenMcpSettings}
+                  onManageMcp={
+                    onOpenMcpSettings
+                      ? (target) =>
+                          onOpenMcpSettings({
+                            machineId: localRow?.machineId,
+                            serverId: target?.serverId,
+                          })
+                      : undefined
+                  }
                 />
               ) : null}
             </div>
@@ -2124,6 +2323,7 @@ const historyStatusOf = (session: LocalProjectHistoryCatalogItem): HistoryStatus
  */
 function ConversationsPage({
   row,
+  onOpenAgentSettings,
   onSyncHistory,
   onImportHistory,
   onResolveHistoryConflict,
@@ -2135,7 +2335,7 @@ function ConversationsPage({
   | 'onImportHistory'
   | 'onResolveHistoryConflict'
   | 'onHistorySelectionChange'
->) {
+> & { onOpenAgentSettings?: (machineId: MachineId) => void }) {
   const { t, i18n } = useTranslation();
   const localeObj: Locale = getDateFnsLocale(i18n.resolvedLanguage ?? i18n.language);
   const intlLocale = toIntlLocale(i18n.resolvedLanguage ?? i18n.language);
@@ -2174,6 +2374,16 @@ function ConversationsPage({
               'No agents detected on this machine yet. Conversation sync becomes available once an ACP agent has run here.'
             )}
           </p>
+          {onOpenAgentSettings ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="small"
+              onClick={() => onOpenAgentSettings(row.machineId)}
+            >
+              {t('workspace.projects.configureAgents', 'Configure agents')}
+            </Button>
+          ) : null}
         </div>
       </div>
     );
@@ -2349,7 +2559,7 @@ function ConversationsPage({
             </div>
           ) : null}
 
-          <div {...stylex.props(surface.card, win.listCard)}>
+          <div {...stylex.props(...settingsRecordsCard, win.listCard)}>
             <div {...stylex.props(win.listHead)}>
               <label {...stylex.props(win.selectShown)}>
                 <Checkbox
@@ -2382,84 +2592,89 @@ function ConversationsPage({
                 {t('workspace.projects.history.noMatches', 'No conversations match.')}
               </p>
             ) : (
-              <VList {...withClassName(stylex.props(win.list, surface.lineRuled), SCROLLBAR_CLASS)}>
-                {shown.map((session, index) => {
-                  const status = historyStatusOf(session);
-                  const selectable = status === 'available' && canManage;
-                  const isSelected = selected.has(session.acpSessionId);
-                  const resolving = state.resolvingSessionIds.includes(session.acpSessionId);
-                  const updated = parseHistoryUpdatedAt(session.updatedAt);
-                  return (
-                    <div
-                      key={session.acpSessionId}
-                      role="checkbox"
-                      aria-checked={status === 'imported' || isSelected}
-                      aria-disabled={!selectable}
-                      tabIndex={selectable ? 0 : -1}
-                      onClick={() => selectable && toggle(session.acpSessionId)}
-                      onKeyDown={(event) => {
-                        if (!selectable) return;
-                        if (event.key === 'Enter' || event.key === ' ') {
-                          event.preventDefault();
-                          toggle(session.acpSessionId);
-                        }
-                      }}
-                      {...stylex.props(
-                        win.session,
-                        index > 0 && surface.lineRuled,
-                        selectable && surface.pressableLine
-                      )}
-                    >
-                      <Checkbox
-                        checked={status === 'imported' || isSelected}
-                        disabled={!selectable}
-                        tabIndex={-1}
-                        onClick={(event) => event.stopPropagation()}
-                        onCheckedChange={() => selectable && toggle(session.acpSessionId)}
-                      />
-                      <span {...stylex.props(win.sessionText)}>
-                        <span {...stylex.props(win.sessionTitle)}>{session.title}</span>
-                        <span
-                          {...stylex.props(win.sessionTime)}
-                          title={updated ? updated.toLocaleString(intlLocale) : undefined}
-                        >
-                          {formatHistoryUpdatedAt(session.updatedAt, localeObj, t)}
-                        </span>
-                      </span>
-                      {status === 'imported' ? (
-                        <Badge>{t('workspace.projects.historyImported', 'Imported')}</Badge>
-                      ) : null}
-                      {status === 'sync_conflict' ? (
-                        <span {...stylex.props(win.conflict)}>
-                          <Badge tone="danger">
-                            {t('workspace.projects.historyConflict', 'Conflict')}
-                          </Badge>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="small"
-                            disabled={
-                              resolving ||
-                              !state.canSync ||
-                              state.isSyncing ||
-                              state.isImporting ||
-                              !session.importedSessionId ||
-                              !onResolveHistoryConflict
-                            }
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              setConflictToResolve(session);
-                            }}
+              <div
+                {...stylex.props(win.listViewport, surface.lineRuled)}
+                style={{ height: `min(${Math.max(shown.length, 1) * 60}px, 420px, 50vh)` }}
+              >
+                <VList {...withClassName(stylex.props(win.list), SCROLLBAR_CLASS)}>
+                  {shown.map((session, index) => {
+                    const status = historyStatusOf(session);
+                    const selectable = status === 'available' && canManage;
+                    const isSelected = selected.has(session.acpSessionId);
+                    const resolving = state.resolvingSessionIds.includes(session.acpSessionId);
+                    const updated = parseHistoryUpdatedAt(session.updatedAt);
+                    return (
+                      <div
+                        key={session.acpSessionId}
+                        role="checkbox"
+                        aria-checked={status === 'imported' || isSelected}
+                        aria-disabled={!selectable}
+                        tabIndex={selectable ? 0 : -1}
+                        onClick={() => selectable && toggle(session.acpSessionId)}
+                        onKeyDown={(event) => {
+                          if (!selectable) return;
+                          if (event.key === 'Enter' || event.key === ' ') {
+                            event.preventDefault();
+                            toggle(session.acpSessionId);
+                          }
+                        }}
+                        {...stylex.props(
+                          win.session,
+                          index > 0 && surface.lineRuled,
+                          selectable && surface.pressableLine
+                        )}
+                      >
+                        <Checkbox
+                          checked={status === 'imported' || isSelected}
+                          disabled={!selectable}
+                          tabIndex={-1}
+                          onClick={(event) => event.stopPropagation()}
+                          onCheckedChange={() => selectable && toggle(session.acpSessionId)}
+                        />
+                        <span {...stylex.props(win.sessionText)}>
+                          <span {...stylex.props(win.sessionTitle)}>{session.title}</span>
+                          <span
+                            {...stylex.props(win.sessionTime)}
+                            title={updated ? updated.toLocaleString(intlLocale) : undefined}
                           >
-                            {resolving ? <Spinner size="small" /> : null}
-                            {t('workspace.projects.resolveHistoryConflict', 'Re-import')}
-                          </Button>
+                            {formatHistoryUpdatedAt(session.updatedAt, localeObj, t)}
+                          </span>
                         </span>
-                      ) : null}
-                    </div>
-                  );
-                })}
-              </VList>
+                        {status === 'imported' ? (
+                          <Badge>{t('workspace.projects.historyImported', 'Imported')}</Badge>
+                        ) : null}
+                        {status === 'sync_conflict' ? (
+                          <span {...stylex.props(win.conflict)}>
+                            <Badge tone="danger">
+                              {t('workspace.projects.historyConflict', 'Conflict')}
+                            </Badge>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="small"
+                              disabled={
+                                resolving ||
+                                !state.canSync ||
+                                state.isSyncing ||
+                                state.isImporting ||
+                                !session.importedSessionId ||
+                                !onResolveHistoryConflict
+                              }
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setConflictToResolve(session);
+                              }}
+                            >
+                              {resolving ? <Spinner size="small" /> : null}
+                              {t('workspace.projects.resolveHistoryConflict', 'Re-import')}
+                            </Button>
+                          </span>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </VList>
+              </div>
             )}
           </div>
         </>
@@ -2503,18 +2718,22 @@ function ConversationsPage({
   );
 }
 
-/** The project window's own layout: a rail of pages beside the page. */
+/** In-pane project detail layout: breadcrumb/header, line tabs, and active page. */
 const win = stylex.create({
-  window: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, minWidth: 0 },
+  window: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[4],
+    width: '100%',
+    minWidth: 0,
+  },
+  backRow: { display: 'flex', alignItems: 'center' },
+  backBtn: { marginInlineStart: `calc(-1 * ${space[2]})` },
   head: {
     display: 'flex',
     flexDirection: 'column',
-    gap: '4px',
-    flexShrink: 0,
-    paddingTop: space[4],
-    paddingInlineStart: space[6],
-    // The dialog's close cross sits in this corner.
-    paddingInlineEnd: '56px',
+    gap: space[1],
+    minWidth: 0,
   },
   headName: {
     margin: 0,
@@ -2523,18 +2742,20 @@ const win = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: uiText.titleSize,
     fontWeight: type.titleWeight,
-    lineHeight: type.leading,
-    letterSpacing: '-0.01em',
+    lineHeight: uiText.titleLeading,
+    letterSpacing: uiText.headingTracking,
     color: colors.label,
   },
   headMeta: {
-    display: 'flex',
+    display: 'inline-flex',
     alignItems: 'center',
+    flexWrap: 'wrap',
     gap: '6px',
     minWidth: 0,
+    maxWidth: '100%',
     margin: 0,
-    fontSize: '12px',
-    lineHeight: 1.4,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   headPath: {
@@ -2543,13 +2764,13 @@ const win = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontFamily: MONO,
-    fontSize: '11.5px',
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.label,
   },
   headPathDim: { color: colors.tertiaryLabel },
   headSep: { flexShrink: 0, color: colors.tertiaryLabel },
   headMachine: { flexShrink: 0, whiteSpace: 'nowrap' },
-  pageTabsSlot: { marginTop: space[3] },
   statusDot: {
     flexShrink: 0,
     width: '6px',
@@ -2558,36 +2779,33 @@ const win = stylex.create({
     backgroundColor: colors.tertiaryLabel,
   },
   statusDotOnline: { backgroundColor: colors.success },
-  main: { display: 'flex', flexDirection: 'column', flexGrow: 1, minWidth: 0, minHeight: 0 },
+  main: { display: 'flex', flexDirection: 'column', gap: space[4], minWidth: 0 },
   pageDescription: {
-    flexShrink: 0,
     margin: 0,
-    paddingTop: space[4],
-    paddingBottom: space[2],
-    paddingInline: space[6],
-    fontSize: '12px',
-    lineHeight: 1.45,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
-  /**
-   * The page scrolls, and a scroller clips what paints outside its padding box.
-   * A card's edge is a 0.5px ring in its shadow, so a card flush with the top
-   * of the scroller loses its top edge: the top padding is the ring's room.
-   */
   pageBody: {
     display: 'flex',
     flexDirection: 'column',
     gap: space[4],
-    flexGrow: 1,
-    minHeight: 0,
-    overflowY: 'auto',
-    paddingInline: space[6],
-    paddingTop: space[1],
-    paddingBottom: space[6],
+    minWidth: 0,
   },
-  note: { margin: 0, fontSize: '12px', lineHeight: 1.45, color: colors.secondaryLabel },
+  note: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
+  noteWithAction: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: space[2],
+    rowGap: space[1],
+  },
   mono: { fontFamily: MONO, overflowWrap: 'anywhere' },
-  value: { fontSize: '0.9em', color: colors.secondaryLabel },
   shareWarningHelper: {
     display: 'flex',
     flexDirection: 'column',
@@ -2599,10 +2817,7 @@ const win = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: space[3],
-    flexGrow: 1,
-    minHeight: 0,
-    paddingInline: space[6],
-    paddingBottom: space[6],
+    minWidth: 0,
   },
   agentGlyph: { width: '14px', height: '14px' },
   /** A strip hugs its tabs instead of taking the column. */
@@ -2612,10 +2827,16 @@ const win = stylex.create({
   /** Which agent's history, and when it was last read, with the way to re-read it. */
   sourceRow: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: space[2] },
   toolbarEnd: { display: 'flex', alignItems: 'center', gap: space[2], marginInlineStart: 'auto' },
-  status: { fontSize: '12px', color: colors.tertiaryLabel, whiteSpace: 'nowrap' },
+  status: {
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.tertiaryLabel,
+    whiteSpace: 'nowrap',
+  },
   report: {
-    fontSize: '12px',
-    lineHeight: 1.45,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
     paddingInline: space[3],
     paddingBlock: space[2],
@@ -2624,7 +2845,7 @@ const win = stylex.create({
     cornerShape: corner.shape,
   },
   reportError: { color: colors.destructive },
-  listCard: { display: 'flex', flexDirection: 'column', flexGrow: 1, minHeight: '160px' },
+  listCard: { display: 'flex', flexDirection: 'column', minWidth: 0 },
   listHead: {
     display: 'flex',
     alignItems: 'center',
@@ -2638,10 +2859,12 @@ const win = stylex.create({
     alignItems: 'center',
     gap: space[2],
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
     cursor: 'pointer',
   },
-  list: { flexGrow: 1, minHeight: 0 },
+  listViewport: { minWidth: 0, minHeight: '60px' },
+  list: { height: '100%' },
   session: {
     display: 'flex',
     alignItems: 'center',
@@ -2656,10 +2879,15 @@ const win = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    lineHeight: type.leading,
+    lineHeight: uiText.bodyLeading,
     color: colors.label,
   },
-  sessionTime: { fontSize: uiText.footnoteSize, color: colors.tertiaryLabel },
+  sessionTime: {
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.tertiaryLabel,
+  },
   conflict: { display: 'inline-flex', alignItems: 'center', gap: space[1], flexShrink: 0 },
   empty: {
     display: 'flex',
@@ -2674,11 +2902,17 @@ const win = stylex.create({
   emptyText: {
     margin: 0,
     maxWidth: '380px',
-    fontSize: '13px',
-    lineHeight: 1.5,
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
     color: colors.secondaryLabel,
   },
-  error: { margin: 0, maxWidth: '420px', fontSize: '12px', color: colors.destructive },
+  error: {
+    margin: 0,
+    maxWidth: '420px',
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.destructive,
+  },
 });
 
 function isUnreachableMachineError(message: string | null | undefined): boolean {
@@ -2731,15 +2965,33 @@ export function ProjectShareControl({
   }
 
   const toggleLabel = t('workspace.projects.shareToggle', 'Share project with team');
+  if (row.sharing.kind === 'workspace_cloud_shared') {
+    return (
+      <CompactSection>
+        <CompactRow
+          label={toggleLabel}
+          helper={t(
+            'workspace.projects.shareCloudMachineAlwaysShared',
+            'Folders on a workspace cloud machine are open to all workspace members.'
+          )}
+        >
+          <CloudMachineSharedBadge />
+        </CompactRow>
+      </CompactSection>
+    );
+  }
+  const { sharing } = row;
+  const isToggleable = sharing.kind === 'toggleable';
+  const isUpdating = isToggleable && sharing.isUpdating;
   const machineName = row.machineName;
-  const machinePrivate = row.machineSharedWithTeam === false;
-  const blockedByPrivateMachine = row.canUpdateSharing && row.sharedWithTeam && machinePrivate;
+  const machinePrivate = !sharing.machineSharedWithTeam;
+  const blockedByPrivateMachine = isToggleable && sharing.sharedWithTeam && machinePrivate;
 
-  const statusBadge = !row.canUpdateSharing ? null : blockedByPrivateMachine ? (
+  const statusBadge = !isToggleable ? null : blockedByPrivateMachine ? (
     <Badge tone="warning" icon={<AlertCircle {...stylex.props(styles.glyph)} aria-hidden="true" />}>
       {t('workspace.projects.shareState.machinePrivate', 'Machine private')}
     </Badge>
-  ) : row.sharedWithTeam ? (
+  ) : sharing.sharedWithTeam ? (
     <Badge tone="success" icon={<Users {...stylex.props(styles.glyph)} aria-hidden="true" />}>
       {t('workspace.projects.shareState.shared', 'Shared')}
     </Badge>
@@ -2749,7 +3001,7 @@ export function ProjectShareControl({
     </Badge>
   );
 
-  const helper = !row.canUpdateSharing ? (
+  const helper = !isToggleable ? (
     t(
       'workspace.projects.sharePreparing',
       'Sharing will be available when this machine finishes connecting.'
@@ -2776,7 +3028,7 @@ export function ProjectShareControl({
         </Button>
       ) : null}
     </div>
-  ) : row.sharedWithTeam ? (
+  ) : sharing.sharedWithTeam ? (
     t(
       'workspace.projects.shareEnabledSummary',
       'Teammates can open and continue conversations in this project.'
@@ -2807,13 +3059,13 @@ export function ProjectShareControl({
         info={info}
         helper={helper}
         helperBlock={blockedByPrivateMachine}
-        disabled={!row.canUpdateSharing}
+        disabled={!isToggleable}
       >
-        {row.isUpdating ? <Spinner size="small" /> : null}
+        {isUpdating ? <Spinner size="small" /> : null}
         {statusBadge}
         <Switch
-          checked={row.sharedWithTeam}
-          disabled={row.isUpdating || !row.canUpdateSharing || !onSharedWithTeamChange}
+          checked={sharing.sharedWithTeam}
+          disabled={isUpdating || !isToggleable || !onSharedWithTeamChange}
           aria-label={toggleLabel}
           onCheckedChange={(checked) => {
             void onSharedWithTeamChange?.(row, checked);
@@ -3000,7 +3252,7 @@ export function WorktreeSetupEditor({
           disabled={readOnly}
           rows={8}
           spellCheck={false}
-          style={SCRIPT_TEXTAREA_STYLE}
+          xstyle={styles.scriptTextarea}
           placeholder={getWorktreeShellPlaceholder(target, phase)}
           onChange={(event) => setValue(event.target.value)}
           onBlur={(event) =>

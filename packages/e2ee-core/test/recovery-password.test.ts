@@ -239,7 +239,7 @@ describe('recovery vault password & passkey-first workflows', () => {
             local: freshDeviceJournal,
           });
           const fromPassword = yield* viaPassword.readEntry(uploaded);
-          expect(Buffer.from(fromPassword.signingPrivate)).toEqual(Buffer.from(pkg.signingPrivate));
+          expect(Buffer.from(fromPassword.signatureSeed)).toEqual(Buffer.from(pkg.signatureSeed));
           wipeRecoveryPackage(fromPassword);
 
           // Unlock via recovery file
@@ -250,7 +250,7 @@ describe('recovery vault password & passkey-first workflows', () => {
             local: makeStores().journal,
           });
           const fromFile = yield* viaFile.readEntry(uploaded);
-          expect(Buffer.from(fromFile.signingPrivate)).toEqual(Buffer.from(pkg.signingPrivate));
+          expect(Buffer.from(fromFile.signatureSeed)).toEqual(Buffer.from(pkg.signatureSeed));
           wipeRecoveryPackage(fromFile);
 
           // Unlock via passkey
@@ -264,7 +264,7 @@ describe('recovery vault password & passkey-first workflows', () => {
           });
           disposePrf(secondCeremony.assertion);
           const fromPasskey = yield* viaPasskey.readEntry(uploaded);
-          expect(Buffer.from(fromPasskey.signingPrivate)).toEqual(Buffer.from(pkg.signingPrivate));
+          expect(Buffer.from(fromPasskey.signatureSeed)).toEqual(Buffer.from(pkg.signatureSeed));
           wipeRecoveryPackage(fromPasskey);
           wipeRecoveryPackage(pkg);
           recoveryFile.fill(0);
@@ -405,6 +405,13 @@ describe('recovery vault password & passkey-first workflows', () => {
           });
           expect(newOpened.vaultId).toBe(vault.vaultId);
 
+          const onlyWay = yield* Effect.result(vault.removePassword());
+          expect(Result.isFailure(onlyWay) ? onlyWay.failure : null).toMatchObject({
+            code: 'last-method',
+          });
+          expect(yield* vault.hasPassword()).toBe(true);
+          yield* vault.createRecoveryFile();
+
           // Remove password when delete fails once, then retry removePassword to finish cleanup
           harness.failDeleteOnce();
           const failedRemove = yield* Effect.result(vault.removePassword());
@@ -447,6 +454,39 @@ describe('recovery vault password & passkey-first workflows', () => {
           expect(Result.isFailure(rollbackAttempt) ? rollbackAttempt.failure : null).toMatchObject({
             code: 'rollback',
           });
+        })
+      )
+    );
+  });
+
+  it('keeps opening with the newest password after more than eight changes', async () => {
+    const harness = makeStores();
+    // The hosted store refuses more than eight ids per call.
+    const store: RecoveryVaultStore['Service'] = {
+      ...harness.store,
+      readEntries: (vaultId, ids) =>
+        ids.length > 8
+          ? Effect.fail({ code: 'invalid-input' })
+          : Effect.forEach(ids, (id) => harness.store.readEntry(vaultId, id)),
+    };
+    const locator = 'https://api.lody.test';
+    const base = { locator, store, local: harness.journal };
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { vault } = yield* createRecoveryVaultWithPassword({
+            ...base,
+            password: 'password-number-0',
+            kdf: FAST_KDF,
+          });
+          for (let n = 1; n <= 20; n++)
+            yield* vault.setPassword({ password: `password-number-${n}`, kdf: FAST_KDF });
+          const open = (password: string) =>
+            Effect.result(
+              openRecoveryVaultWithPassword({ ...base, vaultId: vault.vaultId, password })
+            );
+          expect(Result.isSuccess(yield* open('password-number-20'))).toBe(true);
+          expect(Result.isFailure(yield* open('password-number-19'))).toBe(true);
         })
       )
     );

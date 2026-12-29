@@ -57,6 +57,17 @@ it.each([
   }
 );
 
+it('a code the approver shows is used up once the service holds it for anyone', async () => {
+  const relay = relayOver(async () => {
+    throw Object.assign(new Error('synthetic'), {
+      data: { code: 'e2ee_account_pairing_conflict' },
+    });
+  });
+  const shown = await failure(relay.submit({ ...submission, direction: 'approver-shows' }));
+  expect(accountPairingErrorCode(shown)).toBe('pairing-used');
+  expect(accountPairingErrorCode(await failure(relay.submit(submission)))).toBeNull();
+});
+
 it('an unknown service failure stays the generic retryable relay failure', async () => {
   const relay = relayOver(async () => {
     throw Object.assign(new Error('synthetic-private-cause'), {
@@ -260,10 +271,13 @@ async function historyPairingFixture() {
     },
     () => 'acc1'
   );
+  const { deviceEvidence } = await import('../../../packages/e2ee-core/test/ledger-devices');
   const identity = {
-    signingPublicKey: new Uint8Array(32).fill(1),
-    encryptionPublicKey: new Uint8Array(32).fill(2),
-    possessionProof: new Uint8Array(64).fill(3),
+    possessionEvidence: deviceEvidence(signed.phone, {
+      genesis: signed.context.genesis.toBytes(),
+      membershipId: new Uint8Array(16).fill(10),
+      kind: 'personal',
+    }).evidence as Uint8Array,
     credentialHash: new Uint8Array(32).fill(4),
   };
   let prepared: unknown;
@@ -301,10 +315,6 @@ async function historyPairingFixture() {
               accepted = structuredClone(input);
             })
           ),
-        acceptAccountInvitation: (input) =>
-          Effect.sync(() => {
-            accepted = structuredClone(input);
-          }),
       }),
   });
   const store = makePersonalAccountPairingStore('synthetic-' + crypto.randomUUID());
@@ -358,18 +368,15 @@ it('a backend history page with capacity metadata prepares and submits the phone
   }
 });
 
-it('capacity metadata lets the verified requester route history and invitation approvals', async () => {
+it('capacity metadata lets the verified requester install an approval from history', async () => {
   const f = await historyPairingFixture();
   try {
     const [workspace] = await Effect.runPromise(f.requester());
     await Effect.runPromise(workspace!.identity());
-    await Effect.runPromise(workspace!.acceptHistory!(f.admission));
-    const original = structuredClone(f.accepted());
-    expect(original).toMatchObject({ pages: [{ recordsHex: f.page.recordsHex }] });
-    await Effect.runPromise(workspace!.accept(new Uint8Array([9]), f.admission));
+    await Effect.runPromise(workspace!.acceptHistory(f.admission, f.identity));
     expect(f.accepted()).toMatchObject({
-      invitationHex: '09',
       genesisRecordHex: f.page.recordsHex[0],
+      pages: [{ recordsHex: f.page.recordsHex }],
     });
     expect(await Effect.runPromise(workspace!.identity())).toEqual(f.identity);
   } finally {
@@ -439,7 +446,9 @@ it('capacity normalization never authorizes mismatched scope, incomplete history
       f.reply(invalid);
       expect(Exit.isFailure(await Effect.runPromiseExit(workspace!.identity()))).toBe(true);
       expect(
-        Exit.isFailure(await Effect.runPromiseExit(workspace!.acceptHistory!(f.admission)))
+        Exit.isFailure(
+          await Effect.runPromiseExit(workspace!.acceptHistory(f.admission, f.identity))
+        )
       ).toBe(true);
       expect(f.prepared()).toBeUndefined();
       expect(f.accepted()).toBeUndefined();

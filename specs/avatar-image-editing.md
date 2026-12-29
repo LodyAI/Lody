@@ -47,7 +47,5 @@ The implementation lives in
 [`avatar-editor.tsx`](../packages/components/src/components/settings/avatar-editor.tsx),
 [`avatar-crop-dialog.tsx`](../packages/components/src/components/settings/avatar-crop-dialog.tsx),
 and [`avatar-crop.ts`](../packages/components/src/lib/avatar-crop.ts). The
-export path is covered by
-`avatar-crop.test.ts` (implementation-only test retired), and
-the component has a Storybook state in
+component has a Storybook state in
 [`ProfileSettings.stories.tsx`](../packages/components/src/stories/ProfileSettings.stories.tsx).

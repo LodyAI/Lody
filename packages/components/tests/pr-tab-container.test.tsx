@@ -2,6 +2,8 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { atom, Provider, createStore, type Store } from 'jotai';
+import { Toast } from '@lody/ui';
+import { toastManager } from '@/lib/toast';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GitHubCheckRunsSummary, GitHubPullRequestDetails, WorkspaceId } from '@lody/shared';
 
@@ -16,8 +18,8 @@ const mocks = vi.hoisted(() => {
   return {
     markReadyForReview: vi.fn(),
     mergePullRequest: vi.fn(),
+    openSettings: vi.fn(),
     refresh: vi.fn(),
-    toastError: vi.fn(),
     useGitHubPrDetails: vi.fn(),
     useGitHubPrDiff: vi.fn(),
     ReadyForReviewStillDraftError,
@@ -32,12 +34,6 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (_key: string, fallback?: string) => fallback ?? _key,
   }),
-}));
-
-vi.mock('@/lib/toast', () => ({
-  toast: {
-    error: mocks.toastError,
-  },
 }));
 
 vi.mock('@/lib/github-token', () => ({
@@ -78,7 +74,35 @@ vi.mock('@/hooks/use-github-pr-diff', () => ({
   useGitHubPrDiff: mocks.useGitHubPrDiff,
 }));
 
-import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
+vi.mock('@/hooks/use-machine-github-pr-fallback', () => ({
+  useMachineGitHubPrFallbackMachineId: () => null,
+}));
+
+vi.mock('../src/hooks/use-machine-github-pr-fallback', () => ({
+  useMachineGitHubPrFallbackMachineId: () => null,
+}));
+
+vi.mock('@/hooks/use-open-settings', () => ({
+  useOpenSettings: () => ({ openSettings: mocks.openSettings }),
+}));
+
+vi.mock('../src/hooks/use-open-settings', () => ({
+  useOpenSettings: () => ({ openSettings: mocks.openSettings }),
+}));
+
+vi.mock('@/hooks/use-github-workspace', () => ({
+  useGithubWorkspaceStatus: () => 'allowed',
+}));
+
+vi.mock('../src/hooks/use-github-workspace', () => ({
+  useGithubWorkspaceStatus: () => 'allowed',
+}));
+
+vi.mock('@lody/platform/react', () => ({
+  usePlatformCapability: (capability: string) => capability === 'githubIntegration',
+}));
+
+import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
 import { PrTabContainer } from '../src/components/sessions/pr-tab-container';
 import { resolveConflictsActionAtomFamily } from '../src/components/sessions/session-pr-agent-action';
 
@@ -184,7 +208,6 @@ describe('PrTabContainer ready-for-review auth recovery', () => {
     mocks.markReadyForReview.mockReset();
     mocks.mergePullRequest.mockReset();
     mocks.refresh.mockReset();
-    mocks.toastError.mockReset();
     mocks.useGitHubPrDetails.mockReset();
     mocks.useGitHubPrDiff.mockReset();
 
@@ -226,6 +249,7 @@ describe('PrTabContainer ready-for-review auth recovery', () => {
       root?.render(
         <Provider store={store}>
           <PrTabContainer repoFullName="loro-dev/lody" prNumber={42} actionSessionId={null} />
+          <Toast.Provider manager={toastManager} />
         </Provider>
       );
     });
@@ -260,6 +284,15 @@ describe('PrTabContainer ready-for-review auth recovery', () => {
     }
     return button;
   }
+
+  it('shows the queue confirmation without switching the PR to merged', async () => {
+    mocks.useGitHubPrDetails.mockReturnValue(createPrDetailsResult(mergeablePullRequest));
+    mocks.mergePullRequest.mockResolvedValue('enqueued');
+    await renderContainer();
+    await act(async () => getMergeButton().click());
+    expect(document.body.textContent).toContain('Added to the merge queue');
+    expect(getMergeButton().disabled).toBe(false);
+  });
 
   it('shows public PR details without mutation controls or a comment composer', async () => {
     mocks.useGitHubPrDetails.mockReturnValue({
@@ -337,5 +370,84 @@ describe('PrTabContainer ready-for-review auth recovery', () => {
       )
     ).toBe(false);
     expect(store.get(dispatchedSessionAtom)).toBeNull();
+  });
+
+  it('wires GitHub settings and link settings actions on load error', async () => {
+    mocks.openSettings.mockClear();
+    store.set(currentWorkspaceSlugAtom, 'acme');
+    mocks.useGitHubPrDetails.mockReturnValue({
+      ...createPrDetailsResult(pullRequest),
+      state: 'error',
+      data: null,
+      error: new Error('Repository "recall-org/Recall" is not linked to your workspace.'),
+      canWrite: false,
+    });
+
+    await act(async () => {
+      root?.render(
+        <Provider store={store}>
+          <PrTabContainer
+            repoFullName="recall-org/Recall"
+            prNumber={661}
+            sessionId={null}
+            actionSessionId={null}
+          />
+        </Provider>
+      );
+    });
+
+    const buttons = Array.from(container?.querySelectorAll('button') ?? []);
+    const githubSettingsButton = buttons.find((button) =>
+      button.textContent?.includes('GitHub settings')
+    );
+    const linkSettingsButton = buttons.find((button) =>
+      button.textContent?.includes('Link settings')
+    );
+    expect(githubSettingsButton).toBeDefined();
+    expect(linkSettingsButton).toBeDefined();
+
+    await act(async () => githubSettingsButton?.click());
+    expect(mocks.openSettings).toHaveBeenCalledWith('github');
+
+    await act(async () => linkSettingsButton?.click());
+    expect(mocks.openSettings).toHaveBeenCalledWith('preferences');
+  });
+
+  it('settles offline GitLab MR views to an actionable error instead of hanging on loading, and invokes onAfterPreferExternalBrowser', async () => {
+    const onAfterPreferExternalBrowser = vi.fn();
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
+    store.set(currentWorkspaceSlugAtom, 'acme');
+
+    try {
+      await act(async () => {
+        root?.render(
+          <Provider store={store}>
+            <PrTabContainer
+              provider="gitlab"
+              baseUrl="https://gitlab.example.com"
+              machineId={null}
+              repoFullName="acme/platform"
+              prNumber={19}
+              sessionId={null}
+              actionSessionId={null}
+              onAfterPreferExternalBrowser={onAfterPreferExternalBrowser}
+            />
+          </Provider>
+        );
+      });
+
+      const unavailable = container?.querySelector('[data-pr-unavailable]');
+      expect(unavailable).not.toBeNull();
+      expect(unavailable?.textContent).toContain('No online machine with GitLab integration');
+
+      const preferBrowserButton = Array.from(container?.querySelectorAll('button') ?? []).find(
+        (button) => button.textContent?.includes('Always open in browser')
+      );
+      expect(preferBrowserButton).toBeDefined();
+      await act(async () => preferBrowserButton?.click());
+      expect(onAfterPreferExternalBrowser).toHaveBeenCalledTimes(1);
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 });

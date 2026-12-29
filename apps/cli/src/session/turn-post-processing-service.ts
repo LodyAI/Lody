@@ -3,6 +3,7 @@ import { WorkspaceGitService } from './workspace-git-service';
 import {
   getSessionRoomId,
   resolveProjectGitHubRepo,
+  resolveProjectRemoteRepo,
   type ProjectRef,
   type SessionId,
   type SessionMeta,
@@ -116,7 +117,7 @@ export class TurnPostProcessingService {
       // `project`; it shares the owner's checkout, so the owner's binding is the
       // correct fallback.
       const project = workspace.activeMeta?.project ?? workspace.ownerMeta?.project;
-      if (!resolveProjectGitHubRepo(project)) {
+      if (!resolveProjectRemoteRepo(project)) {
         return;
       }
       const runGit = this.gitRunner(session, signal);

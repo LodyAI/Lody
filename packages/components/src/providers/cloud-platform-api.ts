@@ -258,6 +258,10 @@ export const cloudPlatformApi: CloudApi = {
 
 markPersistentWorkspaceSenderCloudApi(cloudPlatformApi);
 
+export function useHasConvexClient(): boolean {
+  return Boolean(useConvex() as unknown);
+}
+
 /** Imperative operations for the app-owned workspace control lifecycle. Callers
  * still supply the same public descriptors as reactive UI, never private APIs.
  */

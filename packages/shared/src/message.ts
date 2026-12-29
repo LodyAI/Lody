@@ -36,7 +36,7 @@ import type {
   SessionPreviewStatusResponse,
 } from './preview';
 import type { ProjectSkillsResult } from './acp/skills';
-import type { RpcSecretPublicKey } from './rpc-secret';
+import type { RpcSecretPublicKeyV2 } from './rpc-secret';
 import type { SessionHistoryContentPatch } from './session-data/history-patches';
 import type { BugReportClientLog } from './bug-report';
 import type { RequestPermissionRequest, RequestPermissionResponse } from '@agentclientprotocol/sdk';
@@ -402,10 +402,12 @@ export interface MachineAcpCapabilitiesRefreshResponse {
   }>;
   /** Complete persisted entry for immediate renderer convergence after the refresh RPC. */
   capability?: AcpCapabilityCacheEntry;
-  /** Available slash commands advertised by the agent. */
+  /** Available slash commands and agent skills advertised by the agent. */
   availableCommands?: Array<{
     name: string;
     description?: string;
+    kind?: 'command' | 'skill';
+    inputHint?: string;
   }>;
   /** True when initialize succeeded but session creation requires login. */
   authRequired?: boolean;
@@ -421,6 +423,7 @@ export type MachineAcpAuthenticationFormField =
       type: 'text';
       label: string;
       description?: string;
+      placeholder?: string;
       required: boolean;
       defaultValue?: string;
     }
@@ -429,6 +432,7 @@ export type MachineAcpAuthenticationFormField =
       type: 'secret';
       label: string;
       description?: string;
+      placeholder?: string;
       required: boolean;
     }
   | {
@@ -541,9 +545,9 @@ export interface MachineAcpAuthenticationProgressMessage {
   /** The provider may return a code that must be submitted back to the CLI. */
   acceptsAuthorizationCode?: boolean;
   /** Ephemeral target-machine key used only to encrypt the one-time browser code. */
-  authorizationCodePublicKey?: RpcSecretPublicKey;
+  authorizationCodePublicKey?: RpcSecretPublicKeyV2;
   /** Ephemeral target-machine key for generic authentication interaction input. */
-  authenticationInputPublicKey?: RpcSecretPublicKey;
+  authenticationInputPublicKey?: RpcSecretPublicKeyV2;
   /** URL-mode ACP elicitation requires an explicit user action before navigation. */
   requiresAuthorizationConsent?: boolean;
   expiresInSeconds?: number;
@@ -565,6 +569,8 @@ export interface MachineAcpBinaryStatusRequest {
   machineId: MachineId;
   workspaceId: WorkspaceId;
   agentType: string;
+  /** Opt in only on machines advertising managedRuntimeUpdates. */
+  includeRuntimeUpdate?: true;
 }
 
 export interface MachineAcpBinaryStatusResponse {
@@ -582,7 +588,14 @@ export interface MachineAcpBinaryStatusResponse {
   command?: string;
   platformArch?: string;
   installPath?: string;
+  /** Launchable version when installed, otherwise the pin for a missing runtime. */
   version?: string;
+  /** Only present when this host can install a missing or replacement runtime. */
+  runtimeUpdate?: {
+    targetVersion: string;
+    phase: 'available' | 'downloading' | 'verifying' | 'extracting' | 'publishing' | 'failed';
+    percent?: number;
+  };
   current?: string;
   required?: string;
   error?: string;
@@ -756,6 +769,18 @@ export type SessionImageResolveLocalRequest = import('zod').infer<
 >;
 export type SessionImageResolveLocalResponse = import('zod').infer<
   typeof import('./message-schemas').SessionImageResolveLocalResponseSchema
+>;
+export type TodayAssetStoreLocalRequest = import('zod').infer<
+  typeof import('./message-schemas').TodayAssetStoreLocalRequestSchema
+>;
+export type TodayAssetStoreLocalResponse = import('zod').infer<
+  typeof import('./message-schemas').TodayAssetStoreLocalResponseSchema
+>;
+export type TodayAssetResolveLocalRequest = import('zod').infer<
+  typeof import('./message-schemas').TodayAssetResolveLocalRequestSchema
+>;
+export type TodayAssetResolveLocalResponse = import('zod').infer<
+  typeof import('./message-schemas').TodayAssetResolveLocalResponseSchema
 >;
 
 export type SessionAttachmentPrepareRequest = {
@@ -1035,6 +1060,8 @@ export type LocalSessionControlRequest =
   | SessionFileSendLocalRequest
   | SessionImagePrepareLocalRequest
   | SessionImageResolveLocalRequest
+  | TodayAssetStoreLocalRequest
+  | TodayAssetResolveLocalRequest
   | SessionAttachmentPrepareRequest
   | SessionHistoryReadRequest
   | SessionHistorySubscriptionRequest
@@ -1042,7 +1069,125 @@ export type LocalSessionControlRequest =
   | PreviewCandidateReportRequest
   | SessionPreviewCreateRequest
   | SessionPreviewRevokeRequest
-  | SessionPreviewStatusRequest;
+  | SessionPreviewStatusRequest
+  | SessionBotDiagnosticsRequest
+  | SessionBotTriggersRequest
+  | SessionBotRequestsRequest;
+
+type SessionBotRequestsRequest = {
+  type: 'session/bot-requests';
+  machineId: MachineId;
+  workspaceId: WorkspaceId;
+  sessionId: SessionId;
+  action: import('./bot-requests').BotCollabRequestAction;
+};
+
+export type SessionBotRequestsResponse = {
+  type: 'session/bot-requests_response';
+  sessionId: SessionId;
+  ok: boolean;
+  error?: string;
+  requestId?: string;
+  status?: import('./bot-requests').BotCollabRequestStatus;
+  /** Private owner-only draft text fetched on demand for `read_draft`; never published to shared Flock until owner sends. */
+  draftReplyText?: string;
+};
+
+type SessionBotTriggersRequest = {
+  type: 'session/bot-triggers';
+  machineId: MachineId;
+  workspaceId: WorkspaceId;
+  sessionId: SessionId;
+  action: import('./bot-triggers').BotTriggerAction;
+};
+
+export type SessionBotTriggersResponse = {
+  type: 'session/bot-triggers_response';
+  sessionId: SessionId;
+  ok: boolean;
+  error?: string;
+  triggerId?: string;
+  connectionId?: string;
+  matchedCount?: number;
+  remoteBotName?: string;
+  remoteBotId?: string;
+  connectors?: import('./bot-triggers').BotConnectorStatusSummary;
+  /** Daemon-published manifests of installed connector plugins (including channel UI schemas). */
+  pluginManifests?: import('./bot-connectors').ConnectorPluginManifest[];
+  /** Local SQLite poll timestamps keyed by triggerId, returned on demand without writing heartbeats to Workspace Flock. */
+  lastCheckAtByTriggerId?: Record<string, number>;
+  /** Authoritative snapshot of triggers owned by the local daemon for this Bot. */
+  triggers?: import('./bot-triggers').BotTriggerDoc[];
+  /** Non-sensitive snapshot of connections owned by the local daemon for this Bot. */
+  connections?: import('./bot-connectors').BotConnectionDoc[];
+  /** Live local runtime state for each persistent Connection (e.g. Feishu WebSocket state). */
+  connectionRuntimeById?: Record<string, import('./bot-connectors').BotConnectionRuntimeStatus>;
+  /** Pending owner pairing requests (codes withheld; owner enters code received in external IM). */
+  pendingPairings?: import('./bot-connectors').BotConnectionPendingPairing[];
+  /** Active persistent Channel conversations managed by this Bot. */
+  channelContexts?: import('./bot-connectors').BotChannelContextSummary[];
+  /** Discovered external group chats for per-group member authorization toggles. */
+  knownGroups?: import('./bot-connectors').BotConnectionGroupSummary[];
+};
+
+type SessionBotDiagnosticsRequest = {
+  type: 'session/bot-diagnostics';
+  machineId: MachineId;
+  workspaceId: WorkspaceId;
+  sessionId: SessionId;
+};
+
+export type BotDiagnosticsCursorEntry = {
+  targetSessionId: string;
+  latestUserMsgId?: string;
+  lastMessageAt: number;
+  statusSignature: string;
+  prSignature: string;
+  updatedAt: number;
+};
+
+export type BotDiagnosticsOperationEntry = {
+  operationId: string;
+  kind: string;
+  state: 'active' | 'finished';
+  createdAt: string;
+  finishedAt?: string;
+  targets: Array<{
+    sessionId?: string;
+    status: string;
+  }>;
+};
+
+export type BotDiagnosticsWaitEntry = {
+  id: string;
+  reason?: string;
+  program?: string;
+  state: string;
+  checks: number;
+  consecutiveErrors: number;
+  lastError?: string;
+  nextCheckAt: number;
+  expiresAt?: number;
+  reads?: string[];
+  continuation?: {
+    state: string;
+    reason?: string;
+  };
+};
+
+export type SessionBotDiagnosticsResponse = {
+  type: 'session/bot-diagnostics_response';
+  sessionId: SessionId;
+  observedAt: number;
+  cursors: BotDiagnosticsCursorEntry[];
+  lastTurnDelta?: {
+    userTurnId: string;
+    deltaText: string;
+    updatedAt: number;
+  };
+  operations: BotDiagnosticsOperationEntry[];
+  waits: BotDiagnosticsWaitEntry[];
+};
 
 export type LocalSessionControlResponse =
   | DshProvidersResponse
@@ -1069,6 +1214,8 @@ export type LocalSessionControlResponse =
   | SessionFileSendLocalResponse
   | SessionImagePrepareLocalResponse
   | SessionImageResolveLocalResponse
+  | TodayAssetStoreLocalResponse
+  | TodayAssetResolveLocalResponse
   | SessionAttachmentPrepareResponse
   | SessionHistoryReadResponse
   | SessionHistorySubscriptionResponse
@@ -1076,7 +1223,10 @@ export type LocalSessionControlResponse =
   | PreviewCandidateReportResponse
   | SessionPreviewCreateResponse
   | SessionPreviewRevokeResponse
-  | SessionPreviewStatusResponse;
+  | SessionPreviewStatusResponse
+  | SessionBotDiagnosticsResponse
+  | SessionBotTriggersResponse
+  | SessionBotRequestsResponse;
 
 export type LocalProjectFileListResult = {
   paths: string[];
@@ -1322,6 +1472,7 @@ export type LocalProjectControlRequest =
       localProjectId: LocalProjectId;
       skillDirs: string[];
       knownFingerprint?: string;
+      includeDisplayNames?: boolean;
       requestedByUserId?: string;
     }
   | {
@@ -1330,6 +1481,7 @@ export type LocalProjectControlRequest =
       machineId: MachineId;
       workspaceId: WorkspaceId;
       knownFingerprint?: string;
+      includeDisplayNames?: boolean;
       requestedByUserId?: string;
     }
   | {
@@ -1427,6 +1579,8 @@ export type LocalProjectControlErrorCode =
   | 'workspace_required'
   | 'workspace_not_found'
   | 'daemon_unavailable'
+  /** Desktop only: **Run local agent** is off, so there is no local machine to address. */
+  | 'local_agent_disabled'
   | 'access_denied'
   | 'local_project_not_found'
   | 'path_invalid'

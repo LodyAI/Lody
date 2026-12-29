@@ -5,7 +5,17 @@ import type { SessionId } from '@lody/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { buildChatStreamItems } from '../src/components/ai-gui/build-chat-stream-items';
-import { SessionChatStreamView } from '../src/components/ai-gui/view';
+import {
+  SCROLL_TO_LATEST_HIDE_THRESHOLD_PX,
+  SCROLL_TO_LATEST_THRESHOLD_PX,
+  SessionChatStreamView,
+  shouldShowScrollToLatestFab,
+  truncateMiddleToChars,
+} from '../src/components/ai-gui/view';
+import {
+  clearRetainedHistoryLiveWindows,
+  useHistoryLiveWindow,
+} from '../src/hooks/use-history-live-window';
 import { initI18n } from '../src/i18n';
 import { createConversationViewFromHistory } from '../src/lib/conversation-view';
 import type {
@@ -48,6 +58,32 @@ const liveTurn = (items: unknown[], assistant: Record<string, unknown> = {}) => 
   },
 ];
 
+describe('truncateMiddleToChars', () => {
+  it('keeps a value that already fits untouched', () => {
+    expect(truncateMiddleToChars('gpt-5.6-sol', 20)).toBe('gpt-5.6-sol');
+    expect(truncateMiddleToChars('gpt-5.6-sol', 11)).toBe('gpt-5.6-sol');
+  });
+
+  it('prefers separator boundaries so the provider and variant survive', () => {
+    expect(truncateMiddleToChars('magpie/deepseek/deepseek-flash', 24)).toBe(
+      'magpie/…deepseek-flash'
+    );
+  });
+
+  it('cuts the middle when there is no separator to prefer', () => {
+    expect(truncateMiddleToChars('abcdefghijklmnopqrst', 10)).toBe('abcde…qrst');
+  });
+
+  it('never exceeds the character budget', () => {
+    const text = 'magpie/deepseek/deepseek-flash';
+    for (let keep = 2; keep < text.length; keep += 1) {
+      const result = truncateMiddleToChars(text, keep);
+      expect(result.length).toBeLessThanOrEqual(keep);
+      expect(result).toContain('…');
+    }
+  });
+});
+
 describe('live agent status', () => {
   let root: Root;
   let container: HTMLDivElement;
@@ -55,6 +91,7 @@ describe('live agent status', () => {
   beforeEach(async () => {
     await initI18n('en');
     clearSavedScrollStates();
+    clearRetainedHistoryLiveWindows();
     // The live turn started at 00:00:01, so every live status reads 30s in.
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-09-19T00:00:31Z'));
@@ -86,7 +123,11 @@ describe('live agent status', () => {
       withTurnFooter?: boolean;
       scrollAway?: boolean;
       /** Presence and the live-sync window as the session page reports them. */
-      live?: { activity: LiveTurnActivity | null; window: HistoryLiveWindow };
+      live?: {
+        activity: LiveTurnActivity | null;
+        window: HistoryLiveWindow;
+        presenceLastOutputAt?: number | null;
+      };
     } = {}
   ) => {
     let current = history;
@@ -100,7 +141,10 @@ describe('live agent status', () => {
       },
     });
     const { items } = buildChatStreamItems(view, sessionId);
-    const renderWith = (window: HistoryLiveWindow | undefined) =>
+    const renderWith = (
+      window: HistoryLiveWindow | undefined,
+      presenceLastOutputAt: number | null | undefined = options.live?.presenceLastOutputAt
+    ) =>
       act(async () =>
         root.render(
           createElement(SessionChatStreamView, {
@@ -113,6 +157,7 @@ describe('live agent status', () => {
             agentActivityTone: status.tone ?? 'primary',
             liveTurnActivity: options.live?.activity ?? null,
             ...(window ? { historyLive: window } : {}),
+            ...(presenceLastOutputAt !== undefined ? { presenceLastOutputAt } : {}),
             // Copy-context makes a live turn render its footer (copy/fork actions).
             ...(options.withTurnFooter ? { onCopyContext: () => {} } : {}),
           })
@@ -125,7 +170,10 @@ describe('live agent status', () => {
         current = history.slice();
         await act(async () => notify());
       },
-      setLiveWindow: (window: HistoryLiveWindow) => renderWith(window),
+      setLiveWindow: (
+        window: HistoryLiveWindow,
+        presenceLastOutputAt?: number | null | undefined
+      ) => renderWith(window, presenceLastOutputAt),
     };
 
     if (options.scrollAway) {
@@ -134,11 +182,13 @@ describe('live agent status', () => {
       Object.defineProperties(viewport, {
         clientHeight: { configurable: true, value: 400 },
         scrollHeight: { configurable: true, value: 1000 },
-        // The synthetic wheel must start somewhere it can actually scroll up.
-        scrollTop: { configurable: true, writable: true, value: 600 },
+        // Position meaningfully above the bottom (> 120px) so the scroll-to-latest
+        // FAB threshold is genuinely met in jsdom (which does not mutate scrollTop on wheel).
+        scrollTop: { configurable: true, writable: true, value: 300 },
       });
       await act(async () => {
         viewport!.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -20 }));
+        viewport!.dispatchEvent(new Event('scroll'));
       });
     }
     return controls;
@@ -184,6 +234,53 @@ describe('live agent status', () => {
     expect(statusRow()?.textContent).toBe('Working (Worked for 5m 00s)');
     await advance(219_900);
     expect(statusRow()?.textContent).toBe('Working (Worked for 8m 40s · no output for 4m)');
+  });
+
+  it('uses presence lastOutputAt across a live-window reset and catch-up instead of resetting to blank', async () => {
+    useTickingClock('2026-09-19T00:04:29Z');
+    const presenceAt = Date.now() - 180_000;
+    const { deliverUpdate, setLiveWindow } = await render(
+      liveTurn([toolCall('a'), { type: 'text', text: 'Running the lint gate.' }]),
+      { label: 'Working' },
+      { live: { activity: 'working', window: liveNow(), presenceLastOutputAt: presenceAt } }
+    );
+    await advance(300);
+    expect(statusRow()?.textContent).toBe('Working (Worked for 4m 28s · no output for 3m)');
+
+    // A catch-up batch on reconnect cannot mask the real daemon output timestamp.
+    await setLiveWindow(liveNow(), presenceAt);
+    await deliverUpdate();
+    await advance(60_000);
+    expect(statusRow()?.textContent).toBe('Working (Worked for 5m 28s · no output for 4m)');
+  });
+
+  it('keeps useHistoryLiveWindow since across remounts while the session stays live', async () => {
+    useTickingClock('2026-09-19T00:04:00Z');
+    let observed: HistoryLiveWindow | null = null;
+    const Probe = ({ sync }: { sync: HistoryLiveWindow['sync'] }) => {
+      observed = useHistoryLiveWindow(sync, sessionId);
+      return null;
+    };
+    const mount = (sync: HistoryLiveWindow['sync']) =>
+      act(async () => root.render(createElement(Probe, { sync })));
+
+    await mount('live');
+    const firstSince = observed!.since;
+    expect(firstSince).toBe(Date.now());
+
+    // Unmount and remount later while still synced: since must not reset.
+    await act(async () => root.unmount());
+    await advance(15_000);
+    root = createRoot(container);
+    await mount('live');
+    expect(observed!.since).toBe(firstSince);
+
+    // Leaving live and re-entering opens a new window.
+    await mount('syncing');
+    expect(observed!.since).toBeNull();
+    await advance(5_000);
+    await mount('live');
+    expect(observed!.since).toBe(Date.now());
   });
 
   it('measures a streaming thought and its live status as one virtual row', async () => {
@@ -290,7 +387,7 @@ describe('live agent status', () => {
     expect(shimmering()).toEqual([]);
   });
 
-  it('keeps the scroll-to-latest button actionable while output streams', async () => {
+  it('keeps the scroll-to-latest arrow permanently visible with an outer working ring while output streams', async () => {
     await render(
       liveTurn([{ type: 'text', text: 'Still writing.' }]),
       { label: 'Working' },
@@ -298,12 +395,25 @@ describe('live agent status', () => {
     );
     const button = container.querySelector<HTMLButtonElement>('[data-scroll-to-latest]');
     expect(button).not.toBeNull();
-    expect(
-      button!.querySelector('[data-slot="icon-spinner"][data-spinning="true"]')
-    ).not.toBeNull();
     expect(button!.querySelector('.lucide-arrow-down')).not.toBeNull();
+    expect(button!.querySelector('[data-scroll-to-latest-working-ring]')).not.toBeNull();
+    expect(button!.querySelector('[data-slot="icon-spinner"]')).toBeNull();
+    expect(button!.getAttribute('aria-label')).toBe('Scroll to latest message (working)');
     await act(async () => button!.click());
     expect(container.querySelector('[data-scroll-to-latest]')).toBeNull();
+  });
+
+  it('omits the working ring on the scroll-to-latest button while waiting on permission', async () => {
+    await render(
+      liveTurn([{ type: 'text', text: 'May I run this?' }]),
+      { label: 'Waiting for permission', tone: 'warning' },
+      { scrollAway: true }
+    );
+    const button = container.querySelector<HTMLButtonElement>('[data-scroll-to-latest]');
+    expect(button).not.toBeNull();
+    expect(button!.querySelector('.lucide-arrow-down')).not.toBeNull();
+    expect(button!.querySelector('[data-scroll-to-latest-working-ring]')).toBeNull();
+    expect(button!.getAttribute('aria-label')).toBe('Scroll to latest message');
   });
 
   it('exposes the turn configuration while the reply is still streaming', async () => {
@@ -525,6 +635,66 @@ describe('live agent status', () => {
     expect(taskStop.textContent).toBe('{"task_id":"b7q2"}');
   });
 
+  it('shows the image a tool saved in its step, and says when an image was not saved', async () => {
+    await render(
+      liveTurn([
+        {
+          type: 'tool_call',
+          toolCallId: 'screenshot-1',
+          title: 'Take screenshot',
+          kind: 'other',
+          status: 'completed',
+          content: [
+            {
+              type: 'content',
+              content: {
+                type: 'image',
+                data: '',
+                mimeType: 'image/png',
+                _meta: {
+                  lody: {
+                    sessionImage: {
+                      imageId: 'tool-screenshot',
+                      mimeType: 'image/png',
+                      fileName: 'tool-image.png',
+                      sizeBytes: 68,
+                    },
+                  },
+                },
+              },
+            },
+            {
+              type: 'content',
+              content: {
+                type: 'image',
+                data: '',
+                mimeType: 'image/png',
+                _meta: { lody: { imageOmitted: true } },
+              },
+            },
+          ],
+        },
+      ]),
+      { label: 'Working' }
+    );
+    const button = (text: string) =>
+      [...container.querySelectorAll('button')].find((candidate) =>
+        candidate.textContent?.includes(text)
+      )!;
+    await expandActivityGroup();
+    if (button('Take screenshot').getAttribute('aria-expanded') !== 'true') {
+      await act(async () => button('Take screenshot').click());
+    }
+    const sheet = container.querySelector('[data-tool-detail-sheet]');
+    const sections = [...(sheet?.children ?? [])];
+    expect(sections).toHaveLength(2);
+    // The saved image loads through the conversation's image reader; this test has no
+    // image backend, so the reader reports the load failure with its Retry action.
+    expect(sections[0]!.textContent).toContain('Unable to load image');
+    expect(sections[0]!.textContent).toContain('Retry');
+    expect(sections[1]!.textContent).toBe('Image not saved');
+  });
+
   it('shows a shell step text result verbatim instead of reflowing it as Markdown', async () => {
     // Pi sessions recorded before its results became terminal output stored
     // them as plain text content.
@@ -606,11 +776,124 @@ describe('live agent status', () => {
     expect(value('Output')?.getAttribute('title')).toBe('500 · Reasoning 200');
     expect(value('Cache')?.textContent).toBe('1.5M');
     expect(value('Cache')?.getAttribute('title')).toBe('1,502,000 · Read 1,500,000 · Write 2,000');
+    // Without endedAt there is no turn duration, so output speed is omitted.
+    expect(value('Output speed')).toBeUndefined();
     // The cost estimate is one more row of the same token section.
     expect(document.body.textContent).toContain('Cost estimate');
     expect(value('Cost estimate')?.textContent).toBe('$0.0182');
     expect(value('Cost estimate')?.getAttribute('title')).toContain('not an invoice');
     expect(document.body.textContent).not.toContain('No configuration recorded');
+  });
+
+  it('excludes overlapping tool waits from output speed without shortening the displayed duration', async () => {
+    const start = Date.parse('2026-09-19T00:00:01Z');
+    await render(
+      liveTurn(
+        [
+          { ...toolCall('build'), startedAtMs: start + 2_000, endedAtMs: start + 10_000 },
+          { ...toolCall('test'), startedAtMs: start + 6_000, endedAtMs: start + 14_435 },
+          { type: 'text', text: 'Done.' },
+        ],
+        {
+          finished: true,
+          endedAt: start + 20_000,
+          tokenUsage: {
+            inputTokens: 100,
+            outputTokens: 600,
+            reasoningOutputTokens: 200,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+          },
+        }
+      ),
+      { label: 'Working' }
+    );
+    await openTurnInfo();
+    expect(popoverValue('Duration')?.textContent).toBe('20s');
+    expect(popoverValue('Output')?.textContent).toBe('800');
+    expect(popoverValue('Output speed')?.textContent).toBe('105.8 tok/s');
+    expect(popoverValue('Output speed')?.getAttribute('title')).toContain(
+      '800 output tokens (including reasoning) ÷ 7.565 s'
+    );
+  });
+
+  it('uses recorded permission wait without tool timings and updates speed in an open popover', async () => {
+    const startMs = Date.parse('2026-09-19T00:00:01Z');
+    await render(
+      liveTurn([{ type: 'text', text: 'Done.' }], {
+        finished: true,
+        // 90s wall-clock minus 18s permission wait = 72s effective duration;
+        // (8,640 + 2,112) / 72s = 149.333... -> 149.3 tok/s.
+        endedAt: startMs + 90_000,
+        permissionWaitMs: 18_000,
+        tokenUsage: {
+          inputTokens: 1234,
+          outputTokens: 8640,
+          cacheReadInputTokens: 100_000,
+          cacheCreationInputTokens: 0,
+          reasoningOutputTokens: 2112,
+        },
+      }),
+      { label: 'Working' }
+    );
+    await openTurnInfo();
+    expect(popoverValue('Output speed')?.textContent).toBe('149.3 tok/s');
+    expect(popoverValue('Output speed')?.getAttribute('title')).toContain(
+      '10,752 output tokens (including reasoning) ÷ 72 s'
+    );
+
+    // Sub-second turns display 0s duration and omit output speed rather than inflating it.
+    await render(
+      liveTurn([{ type: 'text', text: 'Quick.' }], {
+        finished: true,
+        endedAt: startMs + 400,
+        tokenUsage: {
+          inputTokens: 100,
+          outputTokens: 500,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 0,
+          reasoningOutputTokens: 0,
+        },
+      }),
+      { label: 'Working' }
+    );
+    expect(popoverValue('Output')?.textContent).toBe('500');
+    expect(popoverValue('Output speed')).toBeUndefined();
+
+    // Very slow multi-tool turns display <0.1 tok/s instead of rounding to 0 tok/s.
+    await render(
+      liveTurn([{ type: 'text', text: 'Slow.' }], {
+        finished: true,
+        endedAt: startMs + 600_000,
+        tokenUsage: {
+          inputTokens: 100,
+          outputTokens: 10,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 0,
+          reasoningOutputTokens: 0,
+        },
+      }),
+      { label: 'Working' }
+    );
+    expect(popoverValue('Output speed')?.textContent).toBe('<0.1 tok/s');
+
+    // Live (unfinished) turns never show a finished output speed even if usage arrived early.
+    await render(
+      liveTurn([{ type: 'text', text: 'Still running...' }], {
+        finished: false,
+        endedAt: startMs + 20_000,
+        tokenUsage: {
+          inputTokens: 100,
+          outputTokens: 1000,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 0,
+          reasoningOutputTokens: 0,
+        },
+      }),
+      { label: 'Working' }
+    );
+    expect(popoverValue('Output')?.textContent).toBe('1K');
+    expect(popoverValue('Output speed')).toBeUndefined();
   });
 
   it('keeps a live-expanded thought group open when the turn completes, without snapping the outer group shut on inner collapse', async () => {
@@ -653,5 +936,250 @@ describe('live agent status', () => {
 
     await act(async () => workedButton().click());
     expect(workedButton().getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('suppresses (Worked for 0s) on live status while elapsed time is under one second', async () => {
+    vi.setSystemTime(new Date('2026-09-19T00:00:01.400Z'));
+    await render(liveTurn([]), { label: 'Thinking' });
+    expect(statusRow()?.textContent).toBe('Thinking');
+    expect(statusRow()?.textContent).not.toContain('0s');
+  });
+
+  it('uses pending-approval wording instead of Ran 1 command and cleans backticks when a command awaits permission', async () => {
+    const pendingCommand = {
+      type: 'tool_call' as const,
+      toolCallId: 'cmd-awaiting',
+      title: 'Run `pnpm --filter @relay/web test -- --watch=false`',
+      kind: 'execute' as const,
+      status: 'pending' as const,
+      permissionRequest: {
+        requestId: 'req-awaiting',
+        options: [{ optionId: 'allow', name: 'Allow once', kind: 'allow_once' as const }],
+      },
+    };
+    await render(liveTurn([pendingCommand]), {
+      label: 'Waiting for your permission',
+      tone: 'warning',
+    });
+    expect(container.textContent).toContain('Wants to run 1 command');
+    expect(container.textContent).not.toContain('Ran 1 command');
+
+    const groupButton = [
+      ...container.querySelectorAll<HTMLButtonElement>(
+        'button[data-conversation-disclosure="group"]'
+      ),
+    ].find((button) => button.textContent?.includes('Wants to run 1 command'))!;
+    await act(async () => groupButton.click());
+    expect(container.textContent).toContain(
+      'Wants to run pnpm --filter @relay/web test -- --watch=false'
+    );
+    expect(container.textContent).not.toContain('`');
+  });
+
+  it('gates the scroll-to-bottom FAB to genuinely scrollable conversations scrolled past 120px', async () => {
+    // Short chat with 600px synthetic reply-room spacer: never show FAB even when !isSticky.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 900,
+        clientHeight: 600,
+        scrollTop: 100,
+        replyRoomHeight: 600,
+        isSticky: false,
+      })
+    ).toBe(false);
+    // Long conversation holding disclosure-collapse reply room near the bottom keeps the
+    // return FAB so the user can dismiss temporary disclosure space and re-arm follow.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 2400,
+        clientHeight: 600,
+        scrollTop: 1800,
+        replyRoomHeight: 240,
+        disclosureSpace: true,
+        isSticky: false,
+      })
+    ).toBe(true);
+    // Long conversation with residual sent-message reply room (not disclosure space)
+    // stays hidden when real content ends inside the viewport.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 2400,
+        clientHeight: 600,
+        scrollTop: 1800,
+        replyRoomHeight: 500,
+        disclosureSpace: false,
+        isSticky: false,
+      })
+    ).toBe(false);
+    // Once real content extends >120px below the viewport, residual sent reply room
+    // does not suppress the FAB.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 2400,
+        clientHeight: 600,
+        scrollTop: 1000,
+        replyRoomHeight: 500,
+        disclosureSpace: false,
+        isSticky: false,
+      })
+    ).toBe(true);
+    // Exact boundary (<= 120px scrollable overflow or <= 120px from bottom) stays hidden.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 600 + SCROLL_TO_LATEST_THRESHOLD_PX,
+        clientHeight: 600,
+        scrollTop: 0,
+        isSticky: false,
+      })
+    ).toBe(false);
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 1400,
+        clientHeight: 600,
+        scrollTop: 680,
+        isSticky: false,
+      })
+    ).toBe(false);
+    // Zero/invalid viewport dimensions never show FAB.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 1400,
+        clientHeight: 0,
+        scrollTop: 0,
+        isSticky: false,
+      })
+    ).toBe(false);
+    // Genuinely scrollable (> +120px) and scrolled away (> 120px from bottom).
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 1400,
+        clientHeight: 600,
+        scrollTop: 400,
+        isSticky: false,
+      })
+    ).toBe(true);
+    // Sticky at bottom always hides FAB.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 1400,
+        clientHeight: 600,
+        scrollTop: 400,
+        isSticky: true,
+      })
+    ).toBe(false);
+    // Hysteresis: once visible, the FAB stays steady until scrolled within 48px
+    // of the bottom so streaming around the 120px mark does not flicker it.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 1400,
+        clientHeight: 600,
+        scrollTop: 1400 - 600 - (SCROLL_TO_LATEST_HIDE_THRESHOLD_PX + 1),
+        isSticky: false,
+        currentlyVisible: true,
+      })
+    ).toBe(true);
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 1400,
+        clientHeight: 600,
+        scrollTop: 1400 - 600 - SCROLL_TO_LATEST_HIDE_THRESHOLD_PX,
+        isSticky: false,
+        currentlyVisible: true,
+      })
+    ).toBe(false);
+
+    // Component integration: short chat with reply room never mounts [data-scroll-to-latest]
+    // even after releasing follow (`scrollTop: 100` lets `canScroll(true)` enter read mode).
+    await render(liveTurn([{ type: 'text', text: 'Short reply.' }]), { label: 'Working' });
+    const viewport = container.querySelector<HTMLElement>('[data-message-selection-scroll]')!;
+    const replyRoom = viewport.querySelector<HTMLElement>('[data-conversation-reply-room]')!;
+    Object.defineProperties(replyRoom, { offsetHeight: { configurable: true, value: 600 } });
+    Object.defineProperties(viewport, {
+      clientHeight: { configurable: true, value: 600 },
+      scrollHeight: { configurable: true, value: 900 },
+      scrollTop: { configurable: true, writable: true, value: 100 },
+    });
+    await act(async () => {
+      viewport.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -20 }));
+      viewport.dispatchEvent(new Event('scroll'));
+    });
+    expect(container.querySelector('[data-scroll-to-latest]')).toBeNull();
+
+    // Growing into a long conversation scrolled away reveals the FAB, then returning
+    // within 120px of bottom marks the exiting overlay inert and clears [data-scroll-to-latest].
+    Object.defineProperties(replyRoom, { offsetHeight: { configurable: true, value: 0 } });
+    Object.defineProperties(viewport, {
+      clientHeight: { configurable: true, value: 600 },
+      scrollHeight: { configurable: true, value: 1600 },
+      scrollTop: { configurable: true, writable: true, value: 400 },
+    });
+    await act(async () => {
+      viewport.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -20 }));
+      viewport.dispatchEvent(new Event('scroll'));
+    });
+    const fab = container.querySelector<HTMLButtonElement>('[data-scroll-to-latest]');
+    expect(fab).not.toBeNull();
+    expect(fab?.closest('[inert]')).toBeNull();
+
+    // Hysteresis: returning to 80px from bottom keeps the already-visible FAB steady.
+    Object.defineProperty(viewport, 'scrollTop', {
+      configurable: true,
+      get: () => 920,
+      set: () => {},
+    });
+    await act(async () => {
+      viewport.dispatchEvent(new Event('scroll'));
+    });
+    expect(container.querySelector('[data-scroll-to-latest]')).not.toBeNull();
+
+    // Returning within 48px (hide threshold) marks the exiting overlay inert and clears [data-scroll-to-latest].
+    Object.defineProperty(viewport, 'scrollTop', {
+      configurable: true,
+      get: () => 960,
+      set: () => {},
+    });
+    await act(async () => {
+      viewport.dispatchEvent(new Event('scroll'));
+    });
+    expect(container.querySelector('[data-scroll-to-latest]')).toBeNull();
+    expect(
+      container.querySelector('[data-scroll-to-latest-state="hidden"]')?.closest('[inert]')
+    ).not.toBeNull();
+  });
+
+  it('clears an active viewport text selection and re-enters follow when the scroll-to-bottom FAB is clicked', async () => {
+    await render(
+      liveTurn([{ type: 'text', text: 'Selectable assistant prose.' }], { finished: true }),
+      { label: 'Working' },
+      { scrollAway: true }
+    );
+    const viewport = container.querySelector<HTMLElement>('[data-message-selection-scroll]')!;
+    const fab = container.querySelector<HTMLButtonElement>('[data-scroll-to-latest]');
+    expect(fab).not.toBeNull();
+
+    // Select prose inside the viewport, suppressing auto-follow until cleared.
+    const walker = document.createTreeWalker(viewport, NodeFilter.SHOW_TEXT);
+    let textNode: Node | null = null;
+    while (walker.nextNode()) {
+      if (walker.currentNode.textContent?.includes('Selectable assistant prose.')) {
+        textNode = walker.currentNode;
+        break;
+      }
+    }
+    expect(textNode).not.toBeNull();
+    await act(async () => {
+      document
+        .getSelection()!
+        .setBaseAndExtent(textNode!, 0, textNode!, textNode!.textContent!.length);
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+    expect(document.getSelection()!.isCollapsed).toBe(false);
+
+    // Clicking the FAB clears the viewport selection so follow resumes instead of no-oping.
+    await act(async () => {
+      fab!.click();
+    });
+    expect(document.getSelection()!.isCollapsed).toBe(true);
+    expect(container.querySelector('[data-scroll-to-latest]')).toBeNull();
   });
 });

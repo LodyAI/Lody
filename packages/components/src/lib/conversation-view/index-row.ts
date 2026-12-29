@@ -18,16 +18,34 @@ export function pickIndexInputConfig(value: unknown): TurnIndexInputConfig | und
     out.cliType = value.cliType as TurnIndexInputConfig['cliType'];
   }
   if (typeof value.agentType === 'string') out.agentType = value.agentType;
-  return {
-    ...out,
-    ...normalizeSessionTurnInputConfig({
+  let normalized: Record<string, unknown> | undefined;
+  try {
+    normalized = normalizeSessionTurnInputConfig({
+      agentConfigId: value.agentConfigId,
       memory: value.memory,
       agentRoleId: value.agentRoleId,
       agentRoleRevision: value.agentRoleRevision,
       agentRoleSnapshot: value.agentRoleSnapshot,
       mcpServerIds: value.mcpServerIds,
       configOptionValues: value.configOptionValues,
-    }),
+    }) as Record<string, unknown> | undefined;
+  } catch {
+    try {
+      normalized = normalizeSessionTurnInputConfig({
+        agentConfigId: value.agentConfigId,
+        agentRoleId: value.agentRoleId,
+        agentRoleRevision: value.agentRoleRevision,
+        agentRoleSnapshot: value.agentRoleSnapshot,
+        mcpServerIds: value.mcpServerIds,
+        configOptionValues: value.configOptionValues,
+      }) as Record<string, unknown> | undefined;
+    } catch {
+      normalized = undefined;
+    }
+  }
+  return {
+    ...out,
+    ...normalized,
   };
 }
 
@@ -48,6 +66,9 @@ export function pickIndexScalars(source: Record<string, unknown>): TurnIndexRow 
   if (typeof source.acpTurnId === 'string') row.acpTurnId = source.acpTurnId;
   if (typeof source.startedAt === 'number') row.startedAt = source.startedAt;
   if (typeof source.permissionWaitMs === 'number') row.permissionWaitMs = source.permissionWaitMs;
+  if (typeof source.threadRoots === 'string' && source.threadRoots.length > 0) {
+    row.threadRoots = source.threadRoots;
+  }
   return row;
 }
 

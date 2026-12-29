@@ -27,7 +27,8 @@ Translation: current
 谁生效取决于样式表顺序，而不是调用方。
 
 只移动行内轴。内容区与设置面板同高，而设置面板本身在窗口中居中，所以块轴上的中心本来就一致。
-没有元素时（composer 的 Role 选择器、移动端设置路由），面板仍以窗口居中。
+没有元素时（composer 的 Role 选择器、移动端设置路由，以及 860px 宽的 MCP 添加选择面板
+`McpSetting` `pick` 模式——它在默认最大设置宽度下几乎与右侧内容区等宽），面板保持以整个设置窗口居中。
 
 考虑过的方案：
 
@@ -52,6 +53,5 @@ Translation: current
 一个未提交的临时桌面 E2E 场景，在 1180px 宽的窗口里，于构建出的 Electron 应用中打开「设置 → Agent 角色 → 添加角色」。
 内容区中心和编辑器中心都在 710px。按下 Esc 后逐帧采样，编辑器在透明度降到 0 之前一直保留名称输入框和 606px 的高度，
 随后才卸载。`packages/ui/test/dialog.test.tsx` 覆盖了测得的中心、窗口缩放时的更新，以及以窗口居中的回退。
-`packages/components/tests/dialog-exit-snapshot.test.tsx` 保持退出动画不结束，断言 `data-ending-style`
-期间内容仍在；hook 改回直接返回实时值时，这个测试会失败。窄窗口下的夹紧只在独立的 Chromium 页面里验证过，
+目前没有随仓库提交的测试覆盖退出快照。窄窗口下的夹紧只在独立的 Chromium 页面里验证过，
 没有在 Electron 里验证。

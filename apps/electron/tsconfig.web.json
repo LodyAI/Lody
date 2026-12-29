@@ -4,12 +4,14 @@
     "src/renderer/src/env.d.ts",
     "src/renderer/src/**/*",
     "src/renderer/src/**/*.tsx",
+    "src/shared/**/*",
     "src/preload/*.d.ts"
   ],
   "compilerOptions": {
     "composite": true,
     "experimentalDecorators": true,
     "jsx": "react-jsx",
+    "resolveJsonModule": true,
     "noImplicitReturns": false,
     "types": ["node"],
     "paths": {
@@ -30,8 +32,11 @@
       "@/lib/*": ["../../packages/components/src/lib/*"],
       "@/hooks": ["../../packages/components/src/hooks"],
       "@/hooks/*": ["../../packages/components/src/hooks/*"],
+      "@/queries": ["../../packages/components/src/queries"],
+      "@/queries/*": ["../../packages/components/src/queries/*"],
       "@/atoms": ["../../packages/components/src/atoms"],
       "@/atoms/*": ["../../packages/components/src/atoms/*"],
+      "@/assets/*": ["../../packages/components/src/assets/*"],
       "@/i18n": ["../../packages/components/src/i18n"],
       "@/theme-provider": ["../../packages/components/src/theme-provider"],
       "@renderer/*": ["./src/renderer/src/*"]

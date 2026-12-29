@@ -1,0 +1,98 @@
+---
+title: Browser & Simulator Preview
+description: Preview local web dev servers, annotate UI elements directly into chat, import browser cookies, and stream interactive iOS Simulator and Android Emulator sessions inside Lody.
+---
+
+# Browser & Simulator Preview
+
+Lody provides an integrated **Browser Preview** for web dev servers and live interactive previews for **iOS Simulator** and **Android Emulator** — including side-by-side splits and floating windows.
+
+## Browser Preview
+
+<SessionActionSpotlightPreview locale="en" target="browser" />
+
+Open the preview panel by clicking the **Browser** button directly above the composer, or ask an agent to start your dev server and report it via `lody_report_preview_candidate`:
+
+```text
+Start the Vite dev server and report it for Browser Preview.
+```
+
+On the same desktop machine, Lody connects directly to your local dev server — reporting a candidate address does **not** create a public link.
+
+<BrowserPreview locale="en" />
+
+### Toolbar controls
+
+The Browser Preview toolbar gives you direct control over navigation, authentication, annotations, sharing, and server lifecycle:
+
+| Control | What it does |
+| --- | --- |
+| **Back / Forward / Reload** | Standard page navigation inside the embedded preview. |
+| **Editable URL bar & status badge** | Type or edit routes directly and see live connection state (local, tunneled, or disconnected). |
+| **`Preview active / Esc` indicator** | Shows when keyboard focus is captured inside the preview; press `Esc` to release focus back to Lody shortcuts. |
+| **Open in default browser** | Launch the current URL in your system browser when you need full DevTools or browser extensions. |
+| **Browser login & cookies** | Open **Browser login & cookies → Reuse browser login** to import existing local browser cookies for authenticated apps. Sessions persist across reloads; on desktop, use **Clear cookies & data** to reset preview storage. |
+| **Annotate page** | Available on local and private pages: click any UI element, write a comment, and send the anchored element reference straight into the chat composer. |
+| **Share preview** | Opens a remote preview via Quick Tunnel so teammates or your mobile device can view the running app (automatically closes after a **1-hour idle timeout**). |
+| **Close preview only** / **Close preview and stop server** | Detach the preview panel while leaving the dev server alive, or close the preview and terminate the underlying dev server process together. |
+
+<Callout type="warn" title="Remote and shared previews are plaintext">
+When you open a preview remotely or click **Share preview**, traffic passes through the Quick Tunnel as plaintext. Keep sensitive local-only pages on same-machine local previews.
+</Callout>
+
+## iOS Simulator & Android Emulator Preview
+
+Stream and interact with native mobile apps running on your machine directly inside Lody.
+
+<Tabs items={['iOS Simulator', 'Android Emulator']}>
+<Tab value="iOS Simulator">
+
+### Requirements
+
+- Apple Silicon Mac running **macOS 15 or newer**
+- **Xcode** with an installed **iOS Simulator** runtime
+
+### Interactive controls
+
+- **Direct gestures:** Touch, drag, and pinch inside the live stream.
+- **Hardware & navigation buttons:** Home, App Switcher, Lock, Rotate, Volume, Action button, and Shake.
+- **Text & deep links:** Keyboard input, **Type text**, and **Open URL** directly inside the simulator.
+- **Appearance & chrome:** Switch between **Light / Dark** mode and toggle the **Device frame**.
+- **Screenshots:** **Attach** a simulator screenshot straight to your chat draft or **Save** it to disk.
+- **Shutdown options:** Choose **Stop preview only** to keep the simulator booted, or shut down the simulator when closing the preview.
+
+</Tab>
+<Tab value="Android Emulator">
+
+### Requirements
+
+- **Android SDK** with a configured **AVD**
+- Local loopback **ADB** running on port `5037`
+
+### Streaming & interactive controls
+
+- **WebCodecs H.264 stream** with three selectable quality tiers: **Data saver**, **Balanced**, and **Clear**.
+- **Navigation & input:** Back, Home, App Switcher, Rotate, **Unicode text** entry, **Light / Dark** appearance toggle, and one-click **Screenshot**.
+- **Idle power management:** Automatically stops active screen capture after **30 seconds** of inactivity to save CPU and bandwidth.
+
+</Tab>
+</Tabs>
+
+### Side-by-side splits, floating windows & MCP control
+
+- **Multi-device layouts:** Open multiple preview instances side by side (for example, an iOS Simulator next to an Android Emulator or Browser Preview) or detach any preview into its own floating window.
+- **Agent MCP control:** Agents can list available simulators, start or inspect a preview, and stop it using the built-in `lody_simulator_preview` MCP tool. Building and installing the app binary remains a normal shell/build step, and `platform: "ios"` is offered on macOS hosts.
+
+## Next
+
+<Cards>
+  <Card href="/docs/diff-viewer" title="Diff Viewer & Line Comments">
+    Review code changes beside your live preview and send line feedback to the agent.
+  </Card>
+  <Card href="/docs/file-attachments" title="Files & Image Attachments">
+    Attach screenshots or ask the agent to return rendered captures directly in chat.
+  </Card>
+  <Card href="/docs/genui" title="GenUI & Visual Outputs">
+    Render interactive charts, timelines, wireframes, and Mermaid diagrams directly inside replies.
+  </Card>
+</Cards>

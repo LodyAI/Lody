@@ -80,6 +80,7 @@ export async function validateRecovery({ github, context, inputs, currentSha, fe
     'build-electron': 'skipped',
     'upload-electron-to-r2': 'skipped',
     'build-mobile-android': 'skipped',
+    'publish-mobile-android-google-play': 'skipped',
     'upload-mobile-ios-to-app-store-connect': 'skipped',
   };
   requireCondition(

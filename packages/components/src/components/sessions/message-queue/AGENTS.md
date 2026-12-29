@@ -19,6 +19,10 @@ While working, native steering serves every row. Without it, unpaused rows keep
 only the first-row interrupt fallback; a paused row can explicitly submit its new
 input and interrupt the current turn without releasing its paused siblings.
 
+A native removal keeps the row visible and busy until the local engine removes it.
+Natural completion may take the head without Stop. Track the pending action by
+user turn across container ID assignment and leave siblings usable.
+
 The queue intentionally stays OUT of the composer info bar's items
 ([.agents/docs/sessions-info-bar.md](../../../../../../.agents/docs/sessions-info-bar.md)).
 It renders through the bar's `queue` slot as an inset sheet (composer fill, rounded
@@ -26,8 +30,8 @@ top, square bottom) sitting directly on the bar, or on the composer when the bar
 has nothing to show; never with a gap, and never inside the input area.
 
 Rows are inset tiles without hairline dividers; desktop rows share a 16 px index
-gutter, mobile rows drop it. Actions always end the row and stay on the message line, because a separate action
-line looked detached and cost a full row per item. Mobile rows, and any sheet
+gutter, touch rows drop it. Actions always end the row and stay on the message line, because a separate action
+line looked detached and cost a full row per item. Mobile, native Capacitor (iOS/Android), and coarse-pointer rows — including in wide landscape viewports — as well as any sheet
 narrower than 520 px, fold them into one More button (a real 40 × 36 px box on 36 px touch rows)
 whose menu preserves Steer, move-to-top, details, edit and delete when applicable. One-line
 previews use ellipsis, not `display: -webkit-box`: that display ignores the clamp
@@ -40,9 +44,9 @@ Prior intent:
 
 Queue-bound sends held in memory (`runtime.pendingSends`) while attachments
 prepare render here as local rows (`pending-queue-row.tsx`) after the real items,
-never in `mq` and never in the conversation stream. They are display-only (retry
-and cancel only; no drag, edit or steer) and are hidden by `userTurnId` once the
-real item exists. A failed local row shows its failure reason under its text, so
+never in `mq` and never in the conversation stream. They have no drag or steer
+and are hidden by `userTurnId` once the real item exists; failed local rows and
+failed held queue edits can retry, cancel, or return to the composer for editing. A failed local row shows its failure reason under its text, so
 the sender can see what failed and what to do before choosing Continue sending.
 Continue sending replaces the button with a loading status for at least a short
 interval, so a retry that fails again at once still visibly registers; a
@@ -56,13 +60,14 @@ only `isEditing`/`editingStartedAt`; content and run config are written once on 
 through `saveMessageQueueEdit` (the shared admission with `queueReplace`), replacing
 the row under its message id. Renew the lock only while the edit is on screen; a
 held save renews it from the runtime until it lands. A vanished row turns the edit
-into a draft. Untouched saves cancel; real changes make the editor the author and
+into a draft. Untouched saves cancel and preserve any external author; real changes clear `author` so the editor becomes the author and
 keep a frozen Role revision when the run config is unchanged. Local writes never
 wait for remote synchronization. One row is edited at a time, and the edited row
-offers no drag, steer, move or delete.
+offers no drag, steer, move or delete. The composer confirms deletion by row id,
+keeps the lock through removal and restores the previous draft on success.
 [Decision](../../../../../../.agents/notes/implemented/feature/2026-11-27-queued-message-composer-edit.md).
 
-Details show the full message and frozen run config. Avatars appear only when
+Details show the full message and frozen run config. External-origin rows show their source tag and details origin without a human sender avatar. Avatars appear only when
 another member queued here; the difference tag only outside phones and sheets
 narrower than 520 px.
 

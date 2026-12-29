@@ -88,13 +88,13 @@ it('does not adopt an orphan native ready key as a usable installation', async (
 it('preserves first wrappers and reopens the exact originals without native rewrapping', async () => {
   const f = await setup();
   await f.run(f.custody.create());
-  const first = await f.run(f.custody.wrap('signing-private-key', payload));
-  expect(await f.run(f.custody.wrap('signing-private-key', payload))).toEqual(first);
+  const first = await f.run(f.custody.wrap('transport-private-key', payload));
+  expect(await f.run(f.custody.wrap('transport-private-key', payload))).toEqual(first);
   const rows = await f.run(f.originals.read());
-  expect(rows).toEqual([{ purpose: 'signing-private-key', blob: first }]);
+  expect(rows).toEqual([{ purpose: 'transport-private-key', blob: first }]);
   const plain = await f.run(
     Effect.acquireUseRelease(
-      f.custody.unwrap('signing-private-key', first),
+      f.custody.unwrap('transport-private-key', first),
       (value) => Effect.sync(() => new Uint8Array(value)),
       (value) => Effect.sync(() => value.fill(0))
     )
@@ -102,30 +102,32 @@ it('preserves first wrappers and reopens the exact originals without native rewr
   expect(plain).toEqual(payload);
   await f.app.dispose();
   const reopened = await setup(f.plugin);
-  expect(await reopened.run(reopened.custody.wrap('signing-private-key', payload))).toEqual(first);
+  expect(await reopened.run(reopened.custody.wrap('transport-private-key', payload))).toEqual(
+    first
+  );
   expect(f.plugin.wraps).toBe(1);
 });
 it('refuses changed identity material instead of replacing its first wrapper', async () => {
   const f = await setup();
   await f.run(f.custody.create());
-  const first = await f.run(f.custody.wrap('signing-private-key', payload));
+  const first = await f.run(f.custody.wrap('transport-private-key', payload));
   await expect(
-    f.run(f.custody.wrap('signing-private-key', Uint8Array.of(1, 2, 3)))
+    f.run(f.custody.wrap('transport-private-key', Uint8Array.of(1, 2, 3)))
   ).rejects.toBeDefined();
   expect(await f.run(f.originals.read())).toEqual([
-    { purpose: 'signing-private-key', blob: first },
+    { purpose: 'transport-private-key', blob: first },
   ]);
 });
 it('does not repeat an unknown native wrapping outcome after reopen', async () => {
   const f = await setup();
   await f.run(f.custody.create());
   f.plugin.failAfterWrap = true;
-  await expect(f.run(f.custody.wrap('signing-private-key', payload))).rejects.toBeDefined();
+  await expect(f.run(f.custody.wrap('transport-private-key', payload))).rejects.toBeDefined();
   await f.app.dispose();
   f.plugin.failAfterWrap = false;
   const reopened = await setup(f.plugin);
   await expect(
-    reopened.run(reopened.custody.wrap('signing-private-key', payload))
+    reopened.run(reopened.custody.wrap('transport-private-key', payload))
   ).rejects.toBeDefined();
   expect(f.plugin.wraps).toBe(1);
 });
@@ -138,7 +140,7 @@ it('checks native v1 before installation side effects', async () => {
 it('does not recreate a lost native key for the retained identity', async () => {
   const f = await setup();
   await f.run(f.custody.create());
-  await f.run(f.custody.wrap('signing-private-key', payload));
+  await f.run(f.custody.wrap('transport-private-key', payload));
   f.plugin.keys.clear();
   await expect(f.run(f.custody.create())).rejects.toBeDefined();
   expect(f.plugin.keys.size).toBe(0);
@@ -172,7 +174,7 @@ for (const phase of [null, 'installing'] as const) {
     it(`refuses KEK recreation with retained ${pending ? 'pending' : 'complete'} original and ${phase ?? 'missing'} marker`, async () => {
       const f = await setup();
       await f.run(f.custody.create());
-      await f.run(f.custody.wrap('signing-private-key', payload));
+      await f.run(f.custody.wrap('transport-private-key', payload));
       await f.app.dispose();
       f.plugin.keys.clear();
       const before = await editNativeJournal<unknown[]>((tx, done) => {
@@ -219,17 +221,17 @@ it('preserves another valid installation original without blocking explicit firs
   await f.plugin.install(foreign);
   const response = await f.plugin.wrap({
     ...foreign,
-    purpose: 'signing-private-key',
+    purpose: 'transport-private-key',
     plaintext: Buffer.from(payload).toString('base64'),
   });
   const original = {
     version: 1,
     binding: record(foreign),
-    purpose: 'signing-private-key',
+    purpose: 'transport-private-key',
     digest: Buffer.from(sha256(payload)).toString('hex'),
     blob: Uint8Array.from(Buffer.from(response.wrapped, 'base64')),
   };
-  const key = JSON.stringify([record(foreign), 'signing-private-key', 'identity']);
+  const key = JSON.stringify([record(foreign), 'transport-private-key', 'identity']);
   await editNativeJournal<void>((tx, done) => {
     tx.objectStore('wraps').add(original, key);
     done();
@@ -246,11 +248,11 @@ it('preserves another valid installation original without blocking explicit firs
 it('refuses a journal row whose key hides another binding without deleting it', async () => {
   const f = await setup();
   const foreign = { ...args, installationId: 'bc'.repeat(32) };
-  const key = JSON.stringify([record(foreign), 'signing-private-key', 'identity']);
+  const key = JSON.stringify([record(foreign), 'transport-private-key', 'identity']);
   const original = {
     version: 1,
     binding: record(args),
-    purpose: 'signing-private-key',
+    purpose: 'transport-private-key',
     digest: Buffer.from(sha256(payload)).toString('hex'),
     blob: Uint8Array.from([1, ...new Uint8Array(60)]),
   };
@@ -271,15 +273,15 @@ it('refuses a journal row whose key hides another binding without deleting it', 
 it('maps native lock failures without exposing the raw error and keeps originals', async () => {
   const f = await setup();
   await f.run(f.custody.create());
-  const original = await f.run(f.custody.wrap('signing-private-key', payload));
+  const original = await f.run(f.custody.wrap('transport-private-key', payload));
   f.plugin.fail = 'LOCKED';
-  const result = await f.run(Effect.result(f.custody.unwrap('signing-private-key', original)));
+  const result = await f.run(Effect.result(f.custody.unwrap('transport-private-key', original)));
   expect(Result.isFailure(result) && result.failure).toMatchObject({
     _tag: 'ClientCustodyError',
     reason: 'locked',
   });
   expect(await f.run(f.originals.read())).toEqual([
-    { purpose: 'signing-private-key', blob: original },
+    { purpose: 'transport-private-key', blob: original },
   ]);
 });
 
@@ -304,7 +306,7 @@ it('retains the native writer through close, queues same-realm calls and keeps a
   // Methods are captured by the acquired Layer, so acquire the gated bridge anew.
   await f.app.dispose();
   const gated = await setup(f.plugin);
-  const wrapping = gated.run(gated.custody.wrap('signing-private-key', payload)).then(
+  const wrapping = gated.run(gated.custody.wrap('transport-private-key', payload)).then(
     () => 'success',
     () => 'closed'
   );
@@ -332,7 +334,7 @@ it('retains the native writer through close, queues same-realm calls and keeps a
 it('atomically owns and wipes a late native plaintext after caller cancellation', async () => {
   const f = await setup();
   await f.run(f.custody.create());
-  const original = await f.run(f.custody.wrap('signing-private-key', payload));
+  const original = await f.run(f.custody.wrap('transport-private-key', payload));
   await f.app.dispose();
   const entered = signal(),
     release = signal(),
@@ -348,7 +350,7 @@ it('atomically owns and wipes a late native plaintext after caller cancellation'
   const pending = reopened.app
     .runPromise(
       Effect.acquireUseRelease(
-        reopened.custody.unwrap('signing-private-key', original),
+        reopened.custody.unwrap('transport-private-key', original),
         () => Effect.void,
         (bytes) =>
           Effect.sync(() => {
@@ -393,12 +395,12 @@ it('retries a failed local commit with the exact retained ciphertext, never rewr
     return originalPut.call(this, value, ...putArgs);
   });
   try {
-    await expect(f.run(f.custody.wrap('signing-private-key', payload))).rejects.toBeDefined();
+    await expect(f.run(f.custody.wrap('transport-private-key', payload))).rejects.toBeDefined();
     await expect(f.run(f.originals.read())).rejects.toBeDefined();
     block = false;
-    const recovered = await f.run(f.custody.wrap('signing-private-key', payload));
+    const recovered = await f.run(f.custody.wrap('transport-private-key', payload));
     expect(await f.run(f.originals.read())).toEqual([
-      { purpose: 'signing-private-key', blob: recovered },
+      { purpose: 'transport-private-key', blob: recovered },
     ]);
     expect(f.plugin.wraps).toBe(1);
   } finally {
@@ -408,17 +410,17 @@ it('retries a failed local commit with the exact retained ciphertext, never rewr
 it('retirement forbids status and wrapping while explicit deletion targets the exact incarnation', async () => {
   const f = await setup();
   await f.run(f.custody.create());
-  const first = await f.run(f.custody.wrap('signing-private-key', payload));
+  const first = await f.run(f.custody.wrap('transport-private-key', payload));
   await f.run(
     f.installed.compareAndSet(0, { binding, revision: 1, phase: 'retired', wrapped: [] })
   );
   await expect(f.run(f.custody.status())).rejects.toBeDefined();
-  await expect(f.run(f.custody.wrap('signing-private-key', payload))).rejects.toBeDefined();
+  await expect(f.run(f.custody.wrap('transport-private-key', payload))).rejects.toBeDefined();
   // Explicit deletion can still target this exact retired incarnation; close never did it.
   expect(f.plugin.keys.has(record(args))).toBe(true);
   await f.run(f.custody.delete());
   expect(f.plugin.keys.has(record(args))).toBe(false);
-  await expect(f.run(f.custody.unwrap('signing-private-key', first))).rejects.toBeDefined();
+  await expect(f.run(f.custody.unwrap('transport-private-key', first))).rejects.toBeDefined();
 });
 it('authenticates frozen purpose boundaries and enforces the 4096-byte native limit', async () => {
   const f = await setup();

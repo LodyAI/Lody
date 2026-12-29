@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import type { E2eeMailboxReplies, E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
+import {
+  E2EE_HISTORY_MAX_PAGE_RECORDS,
+  type E2eeMailboxReplies,
+  type E2eeWorkspaceHistoryPage,
+} from '@lody/cloud-api';
 
 // Foreign-boundary schemas for the CLI E2EE cloud port. They mirror the Electron
 // cloud client's checks: malformed replies fail here, never inside ledger ingest.
@@ -17,7 +21,7 @@ export const e2eeHistoryPageSchema: z.ZodType<E2eeWorkspaceHistoryPage> = z.obje
   genesisHash: hash,
   checkpoint: z.object({ headHash: hash, length: nonnegative }),
   startIndex: nonnegative,
-  recordsHex: z.array(bytesHex(16_384)).max(64),
+  recordsHex: z.array(bytesHex(16_384)).max(E2EE_HISTORY_MAX_PAGE_RECORDS),
   position: z.string().min(1),
   nextCursor: z.string().min(1).nullable(),
 });
@@ -36,12 +40,12 @@ export const mailboxStatusSchema = slot.extend({
 export const e2eeMailboxReplySchemas: {
   [K in keyof E2eeMailboxReplies]: z.ZodType<E2eeMailboxReplies[K]>;
 } = {
-  put: z.union([z.null(), z.object({ frameHex: bytesHex(512), slot: mailboxStatusSchema })]),
+  put: z.union([z.null(), z.object({ frameHex: bytesHex(2048), slot: mailboxStatusSchema })]),
   report: z.null(),
   repair: z.null(),
-  read: bytesHex(512).nullable(),
+  read: bytesHex(2048).nullable(),
   fetch: z.object({
-    items: z.array(z.object({ sender: hash, frameHex: bytesHex(512) })).max(100),
+    items: z.array(z.object({ sender: hash, frameHex: bytesHex(2048) })).max(100),
     next: z
       .string()
       .regex(/^[0-9a-f]{64}:[0-9a-f]{64}$/)

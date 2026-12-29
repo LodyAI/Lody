@@ -12,8 +12,8 @@ The `Tests` job took 6–11 minutes. Most of that was the `@lody/components`
 suite (≈351 s) followed by `apps/cli` (≈158 s), in one job on a 4-vCPU runner.
 Letting the two suites overlap in that job (`pnpm -r --no-sort`) did not help:
 the runner is CPU-saturated, so the overlapped suites took 509 s and 252 s.
-`Tests` is now a seven-runner matrix: two Vitest shards of components, two Vitest
-shards of cli, the rest, e2ee-lab, and electron, each on its own runner, with an aggregate job that
+`Tests` is now a six-runner matrix on `ubuntu-24.04-arm`: two Vitest shards of components, two Vitest
+shards of cli, the rest, and a shared `electron-e2ee` runner (`@lody/e2ee-lab` and `@lody/electron`), each on its own runner, with an aggregate job that
 keeps the required `Tests` check. In addition, `setup-node`'s pnpm cache matched
 only the exact lockfile key and let each PR write its own ~800 MB copy. A
 composite action now restores the store with a prefix fallback, and only `main`
@@ -52,24 +52,20 @@ and costs nothing, but it is not what shortens CI.
    - `cli`: two shards, `vitest --shard=k/2 --maxWorkers=4`.
    - `rest`: `test:scripts`, `@lody/site-docs`, single-boot `test:rest --maxWorkers=4`
      across the remaining Vitest workspace projects except e2ee-lab.
-   - `e2ee-lab`: the same single-boot `test:rest` limited to `--project=e2ee-lab:*`.
-     In CI run `45172325099` the aggregated Vitest pass took 165 s, and its file
-     durations summed to 534 s: e2ee-lab 251 s, e2ee-core 186 s, everything else
-     97 s. Vitest's `--shard` slices hash-sorted files by count, so on four cores it
-     split 74 s / 39 s; splitting by project gave 46 s (e2ee-lab) and 55 s (the rest).
-   - `electron`: `@lody/electron` alone. In the 2026-11-23 PR runs `rest` was the
-     longest job (p50 280 s): its 145 s Vitest pass was followed in the same job by
-     about 60 s of electron `node:test` suites and `test:release`.
+   - `electron-e2ee`: runs `--project=e2ee-lab:*` and `@lody/electron` on one runner
+     to save a concurrency slot on full runs while still filtering each package
+     independently on affected PR scopes. (Earlier, before P-384 OpenSSL verification,
+     incremental ledger fixtures, recovery-vault splitting and Electron LPT scheduling,
+     `e2ee-lab` and `electron` each needed separate runners.)
 
-   Each group runs scope selection, the YAML fail-open override, and `--plan`
-   before `.github/actions/setup-workspace`, so unaffected groups skip store
-   restore, `pnpm install`, and adapter preparation. Missing or invalid scope
-   output still falls back to a full run. The YAML override for CI-definition
-   changes passes `--full`. Active `cli` runs prepare all CLI ACP adapters,
+   The [merge queue and test planning decision](2026-12-05-merge-queue-ci.md)
+   replaces per-runner scope selection with one validated plan before the
+   matrix. Non-PR runs and unusable planning results run all groups. Active
+   `cli` runs prepare all CLI ACP adapters,
    while the other groups build only `acp-extension-dsh` (`acp-extension-core`
    builds during `pnpm install`). Nested `acp-extension-*` submodules are excluded
    from root test and typecheck filters. A final `Tests` job `needs` the matrix and
-   succeeds only if the matrix succeeded, so the required check name is unchanged.
+   reports successful test runs and valid empty plans under the same required name.
 
 2. **`.github/actions/setup-workspace`** replaces `pnpm/action-setup` plus
    `setup-node` `cache: pnpm` in `ci.yml` and the Desktop E2E workflows. It uses
@@ -78,9 +74,12 @@ and costs nothing, but it is not what shortens CI.
    `pnpm-store-v2-<os>-<arch>-` prefix fallback, followed by the v1 prefix.
    With a stale store, pnpm downloads only the missing packages.
 3. **`.github/workflows/pnpm-store-cache.yml` is the only writer.** It runs on
-   `main` pushes that change the lockfile or the cache definition, and on
-   manual dispatch. It covers Linux, macOS and Windows, installs with
-   `--package-import-method=hardlink`, and prunes the store before saving. It is
+   `main` pushes that change the lockfile, Vitest config, or the cache definition,
+   on a daily off-peak schedule, and on manual dispatch. It covers Linux (x64 and
+   `ubuntu-24.04-arm`), macOS and Windows, installs with
+   `--package-import-method=hardlink`, prunes the store before saving, and warms
+   the content-addressed Vitest `fsModuleCache` (`node_modules/.vitest-cache`)
+   consumed read-only by `Tests (components 1/2)` and `Tests (components 2/2)`. It is
    not a required check, so its `paths` filter does not conflict with the
    no-`paths` rule for `ci.yml`.
 
@@ -107,8 +106,7 @@ offline reuses the package. This pins the mechanism, not a CI timing improvement
 
 - Seven test runners instead of one. Active groups pay checkout, restore,
   install and adapter setup, so total runner minutes rise on full runs. Standard
-  runners are free for this public repository. Unaffected groups stop after
-  checkout and `--plan` without restoring the pnpm store or installing packages.
+  runners still consume shared concurrency. Unselected groups no longer allocate a runner.
 - **Reducing components per-file overhead** (`isolate: false`, lighter setup).
   Vitest 5 projects now reuse safe graphs and cache disk transforms while keeping
   module-mocked and long-lived owners isolated. Shared state still needs cleanup. See [components test module graph](2026-09-10-components-test-module-graph.md).

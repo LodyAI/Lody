@@ -1,4 +1,4 @@
-import type { SessionMeta } from '@lody/shared';
+import { resolveSessionLogicalParentId, type SessionMeta } from '@lody/shared';
 
 /** Existing descendants are candidates only; selection never inherits authorization. */
 export function getSessionShareCandidates(
@@ -7,7 +7,10 @@ export function getSessionShareCandidates(
 ): SessionMeta[] {
   const byParent = new Map<string, SessionMeta[]>();
   for (const session of sessions) {
-    for (const parent of new Set([session.parentSessionId, session.openedBySessionId])) {
+    for (const parent of new Set([
+      session.parentSessionId,
+      resolveSessionLogicalParentId(session),
+    ])) {
       if (!parent) continue;
       const children = byParent.get(parent) ?? [];
       children.push(session);

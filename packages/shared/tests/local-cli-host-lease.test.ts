@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -7,14 +8,18 @@ import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   acquireLocalCliHostLease,
+  getLocalCliHostEndpoint,
   inspectLocalCliHost,
   requestLocalCliHostShutdown,
   type LocalCliHostEndpoint,
   type LocalCliHostLease,
 } from '../src/node/local-cli-host-lease';
+import { MAX_UNIX_SOCKET_PATH_BYTES, shortDataDirHash } from '../src/node/local-socket-paths';
 
 const leases: LocalCliHostLease[] = [];
 const require = createRequire(import.meta.url);
+const commonJs =
+  require('../src/node/local-cli-host-lease.cjs') as typeof import('../src/node/local-cli-host-lease');
 
 async function createEndpoint(): Promise<LocalCliHostEndpoint> {
   if (process.platform === 'win32') {
@@ -28,8 +33,13 @@ async function createEndpoint(): Promise<LocalCliHostEndpoint> {
   return { kind: 'tcp', host: '127.0.0.1', port: address.port };
 }
 
-afterEach(async () => {
+async function closeTrackedLeases(): Promise<void> {
   for (const lease of leases.splice(0)) await lease.close();
+}
+
+afterEach(async () => {
+  await closeTrackedLeases();
+  vi.unstubAllEnvs();
 });
 
 describe('local CLI host lease', () => {
@@ -74,6 +84,96 @@ describe('local CLI host lease', () => {
       await expect(inspectLocalCliHost(endpoint)).resolves.toMatchObject({
         instanceId: 'reset-survivor',
       });
+    }
+  );
+
+  it.runIf(process.platform !== 'win32')(
+    'isolates default host leases by data directory so another OS user can run a daemon',
+    async () => {
+      const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-host-user-a-'));
+      const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-host-user-b-'));
+      try {
+        vi.stubEnv('LODY_DATA_DIR', dirA);
+        const userA = await acquireLocalCliHostLease({ instanceId: 'user-a', mode: 'daemon' });
+        expect(userA.status).toBe('acquired');
+        if (userA.status === 'acquired') leases.push(userA.lease);
+
+        vi.stubEnv('LODY_DATA_DIR', dirB);
+        const userB = await commonJs.acquireLocalCliHostLease({
+          instanceId: 'user-b',
+          mode: 'daemon',
+        });
+        expect(userB.status).toBe('acquired');
+        if (userB.status === 'acquired') leases.push(userB.lease);
+
+        await expect(inspectLocalCliHost()).resolves.toMatchObject({ instanceId: 'user-b' });
+        await expect(commonJs.inspectLocalCliHost()).resolves.toMatchObject({
+          instanceId: 'user-b',
+        });
+        vi.stubEnv('LODY_DATA_DIR', dirA);
+        await expect(inspectLocalCliHost()).resolves.toMatchObject({ instanceId: 'user-a' });
+        await expect(commonJs.inspectLocalCliHost()).resolves.toMatchObject({
+          instanceId: 'user-a',
+        });
+      } finally {
+        await closeTrackedLeases();
+        vi.unstubAllEnvs();
+        fs.rmSync(dirA, { recursive: true, force: true });
+        fs.rmSync(dirB, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it.runIf(process.platform !== 'win32')(
+    'reclaims a stale Unix host socket after its previous process exits',
+    async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-host-stale-'));
+      const socketPath = path.join(dir, 'agent-host.sock');
+      const child = spawn(
+        process.execPath,
+        [
+          '-e',
+          `const net = require('node:net');
+           const server = net.createServer((socket) => socket.end());
+           server.listen(${JSON.stringify(socketPath)}, () => process.stdout.write('ready\\n'));
+           setInterval(() => {}, 1000);`,
+        ],
+        { stdio: ['ignore', 'pipe', 'inherit'] }
+      );
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let output = '';
+          child.stdout.setEncoding('utf8');
+          child.stdout.on('data', (chunk: string) => {
+            output += chunk;
+            if (output.includes('ready')) resolve();
+          });
+          child.once('error', reject);
+          child.once('exit', (code, signal) =>
+            reject(new Error(`Host child exited before ready: ${code ?? signal}`))
+          );
+        });
+        child.removeAllListeners('exit');
+        child.kill('SIGKILL');
+        await new Promise<void>((resolve) => child.once('exit', () => resolve()));
+        expect(fs.lstatSync(socketPath).isSocket()).toBe(true);
+
+        const endpoint: LocalCliHostEndpoint = { kind: 'unix', path: socketPath };
+        const result = await acquireLocalCliHostLease({
+          endpoint,
+          instanceId: 'recovered',
+          mode: 'daemon',
+        });
+        expect(result.status).toBe('acquired');
+        if (result.status === 'acquired') leases.push(result.lease);
+        await expect(inspectLocalCliHost(endpoint)).resolves.toMatchObject({
+          instanceId: 'recovered',
+        });
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        await closeTrackedLeases();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
     }
   );
 
@@ -130,6 +230,67 @@ describe('local CLI host lease', () => {
       } finally {
         await new Promise<void>((resolve) => foreign.close(() => resolve()));
         fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it.runIf(process.platform !== 'win32')(
+    'acquires and inspects host lease for deep LODY_DATA_DIR via S1 private short dir and fails closed without one',
+    async () => {
+      const sandbox = fs.mkdtempSync('/tmp/ld-hl-');
+      const rt = path.join(sandbox, 'rt');
+      const sharedTmp = path.join(sandbox, 'shared');
+      const deepDataDir = path.join(
+        sandbox,
+        'worktree-segment-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        'nested-segment-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+      );
+      fs.mkdirSync(rt, { recursive: true });
+      fs.chmodSync(rt, 0o700);
+      fs.mkdirSync(sharedTmp, { recursive: true });
+      fs.chmodSync(sharedTmp, 0o777);
+      fs.mkdirSync(deepDataDir, { recursive: true });
+
+      try {
+        vi.stubEnv('LODY_DATA_DIR', deepDataDir);
+        vi.stubEnv('XDG_RUNTIME_DIR', rt);
+        vi.stubEnv('TMPDIR', sharedTmp);
+        vi.stubEnv('HOME', '');
+
+        const tsEndpoint = getLocalCliHostEndpoint('local');
+        const cjsEndpoint = commonJs.getLocalCliHostEndpoint('local');
+        expect(tsEndpoint).toEqual(cjsEndpoint);
+        expect(tsEndpoint).toEqual({
+          kind: 'unix',
+          path: path.join(rt, `ld-${shortDataDirHash(deepDataDir)}`, 'h.sock'),
+        });
+        if (tsEndpoint.kind !== 'unix') return;
+        expect(Buffer.byteLength(tsEndpoint.path, 'utf8')).toBeLessThanOrEqual(
+          MAX_UNIX_SOCKET_PATH_BYTES
+        );
+        expect(fs.lstatSync(path.dirname(tsEndpoint.path)).mode & 0o777).toBe(0o700);
+
+        const acquired = await acquireLocalCliHostLease({
+          endpoint: tsEndpoint,
+          instanceId: 'deep-host',
+          mode: 'daemon',
+        });
+        expect(acquired.status).toBe('acquired');
+        if (acquired.status !== 'acquired') return;
+        leases.push(acquired.lease);
+        await expect(commonJs.inspectLocalCliHost(cjsEndpoint)).resolves.toMatchObject({
+          instanceId: 'deep-host',
+        });
+
+        vi.stubEnv('XDG_RUNTIME_DIR', '');
+        expect(() => getLocalCliHostEndpoint('local')).toThrow(/local_ipc_socket_path_too_long/);
+        expect(() => commonJs.getLocalCliHostEndpoint('local')).toThrow(
+          /local_ipc_socket_path_too_long/
+        );
+      } finally {
+        await closeTrackedLeases();
+        vi.unstubAllEnvs();
+        fs.rmSync(sandbox, { recursive: true, force: true });
       }
     }
   );

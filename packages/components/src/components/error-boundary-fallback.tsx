@@ -219,7 +219,12 @@ export function ErrorBoundaryFallback({
 
   if (variant === 'inline') {
     return (
-      <div role="alert" {...stylex.props(styles.inline)}>
+      <div
+        role="alert"
+        data-testid="error-boundary"
+        data-error-summary={headline}
+        {...stylex.props(styles.inline)}
+      >
         <span {...stylex.props(styles.inlineText)} title={showErrorDetails ? headline : undefined}>
           <span {...stylex.props(styles.inlineTitle)}>
             {t('errorBoundary.inlineTitle', "This part couldn't be shown.")}
@@ -242,6 +247,8 @@ export function ErrorBoundaryFallback({
     <StatusPage
       layout={isRegion ? 'region' : 'window'}
       role="alert"
+      data-testid="error-boundary"
+      data-error-summary={headline}
       illustration="broken"
       title={
         isRegion

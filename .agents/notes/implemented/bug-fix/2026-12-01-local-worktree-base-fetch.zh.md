@@ -15,6 +15,7 @@ Translation: current
 - `refreshLocalProjectWorktreeBaseAtRootPath`（`packages/shared/src/node/local-project.ts`）负责拉取、比较和失败归类。它用 `--refmap=` 和 `--` 拉取 `+refs/heads/<b>:refs/remotes/<r>/<b>`，不拉 tag、不递归子模块、不自动 gc，所以只有那一个远端跟踪引用会动。
 - 调用方把返回的起点记到 Session 或 Project 成员原本记录起点的地方，且只在起点变化时写入。重试的启动保留首次尝试记录的起点。
 - 提示走 `SessionManager` 已有的 `onAgentWarning` 事件。它们的 `source` 取自共享的 `LOCAL_WORKTREE_BASE_WARNING_SOURCES`，界面文案用以它们为键的 `Record`。
+- 提示还会带上实际起点引用 `branch`。对话把它显示为第一轮之前的一条虚分割线，与 fork 来源提示并列，而不是轮次之后的警告框。没有 `branch` 的旧提示回退到 `sessionMeta.baseBranch`。
 
 ## 备选方案
 

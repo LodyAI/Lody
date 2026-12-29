@@ -1,5 +1,6 @@
-import { useCallback, type ReactNode } from 'react';
+import { useCallback, useMemo, type ReactNode } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 import { formatDistance, type Locale } from 'date-fns';
 import { getDateFnsLocale } from '@/lib/date-fns-locale';
 import { AlertTriangle, ExternalLink, TimerReset } from 'lucide-react';
@@ -19,15 +20,17 @@ import { Spinner } from '@lody/ui/spinner';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Dialog } from '@/ui/dialog';
+import { useCodexResetForecast } from '@/hooks/use-codex-reset-forecast';
 import { openExternalUrl } from '@/lib/native-browser';
 import {
-  type CodexScheduledReset,
-  type CodexResetSource,
-  type CodexResetStatus,
-  type CodexResetWatch,
   formatCodexResetExpiry,
+  resolveCodexResetForecast,
+  type CodexResetAnnouncement,
+  type CodexResetForecastState,
+  type CodexResetSource,
+  type CodexResetWatch,
+  type CodexScheduledReset,
 } from '@/lib/codex-reset-forecast';
-import type { CodexResetForecastState } from '@/lib/codex-reset-forecast-store';
 
 const CODEX_RESETS_ATTRIBUTION_URL = 'https://codex-resets.com/?utm_source=lody';
 
@@ -223,50 +226,39 @@ const styles = stylex.create({
 export type CodexResetForecastDialogProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-
   state: CodexResetForecastState;
-  /** The still-valid forecast, already selected against `nowMs` by the caller. */
-  watch: CodexResetWatch | null;
-  isExpired: boolean;
   nowMs: number;
   onRetry: () => void;
 };
 
 /**
- * Presentational dialog for the third-party Codex reset forecast. It takes the
- * already-selected watch and the caller's clock, so it renders deterministically
- * and never re-derives "is this still valid" on its own.
+ * Presentational dialog for the third-party Codex reset forecast.
  *
- * The layout is a single column ordered by how much the reader cares: the
- * probability, then the window it applies to, then the post it came from, then
- * the clock facts, then the attribution. Nothing else competes for attention.
+ * Derives its mutually exclusive view state from `(state, nowMs)` via
+ * `resolveCodexResetForecast`, so contradictory states (active + expired, idle
+ * flashing "No forecast" before the initial fetch) are unrepresentable.
  */
 export function CodexResetForecastDialog({
   open,
   onOpenChange,
   state,
-  watch,
-  isExpired,
   nowMs,
   onRetry,
 }: CodexResetForecastDialogProps) {
   const { t, i18n } = useTranslation();
-  const locale: Locale = getDateFnsLocale(i18n.resolvedLanguage ?? i18n.language);
+  const language = i18n.resolvedLanguage ?? i18n.language;
+  const dateLocale: Locale = getDateFnsLocale(language);
 
   const relative = useCallback(
     (epochMs: number) =>
       formatDistance(new Date(epochMs), new Date(nowMs), {
         addSuffix: true,
-        locale,
+        locale: dateLocale,
       }),
-    [locale, nowMs]
+    [dateLocale, nowMs]
   );
 
-  const isInitialLoading = state.status === 'loading' && state.data === null;
-  const hasLoadError = state.status === 'error';
-  // With nothing cached the failure IS the content, so it carries the retry.
-  // With a forecast on screen it is a footnote that must not displace it.
-  const hasNothingToShow = hasLoadError && state.data === null;
+  const view = useMemo(() => resolveCodexResetForecast(state, nowMs), [state, nowMs]);
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -281,35 +273,57 @@ export function CodexResetForecastDialog({
         </Dialog.Header>
 
         <div {...stylex.props(styles.body)}>
-          {isInitialLoading ? (
+          {view.phase === 'loading' ? (
             <p {...stylex.props(styles.loading)}>
               <Spinner size="small" aria-hidden="true" />
               {t('codexReset.loading', 'Loading the latest forecast…')}
             </p>
-          ) : state.data?.scheduledReset ? (
-            <ScheduledReset reset={state.data.scheduledReset} relative={relative} nowMs={nowMs} />
-          ) : watch ? (
-            <ActiveForecast watch={watch} relative={relative} nowMs={nowMs} />
-          ) : hasNothingToShow ? (
+          ) : view.phase === 'unavailable' ? (
             <div {...stylex.props(styles.unavailable)}>
               <p {...stylex.props(styles.prose)}>
                 {t('codexReset.unavailable', 'The reset forecast could not be loaded.')}
               </p>
-              <RetryButton onRetry={onRetry} />
+              <RetryButton t={t} onRetry={onRetry} />
             </div>
           ) : (
-            <NoForecast status={state.data} isExpired={isExpired} relative={relative} />
-          )}
+            <>
+              {view.content.kind === 'scheduled' ? (
+                <ScheduledReset
+                  t={t}
+                  language={language}
+                  reset={view.content.reset}
+                  awaitingExecution={view.content.awaitingExecution}
+                  relative={relative}
+                  nowMs={nowMs}
+                />
+              ) : view.content.kind === 'watch' ? (
+                <ActiveForecast
+                  t={t}
+                  language={language}
+                  watch={view.content.watch}
+                  relative={relative}
+                  nowMs={nowMs}
+                />
+              ) : (
+                <NoForecast
+                  t={t}
+                  latestReset={view.content.latestReset}
+                  isExpired={view.content.kind === 'expired'}
+                  relative={relative}
+                />
+              )}
 
-          {hasLoadError && !hasNothingToShow ? (
-            <div {...stylex.props(styles.notice)}>
-              <AlertTriangle {...stylex.props(styles.noticeMark)} aria-hidden="true" />
-              <p {...stylex.props(styles.noticeText)}>
-                {t('codexReset.refreshFailed', 'Could not refresh the forecast.')}
-              </p>
-              <RetryButton onRetry={onRetry} />
-            </div>
-          ) : null}
+              {view.refreshError ? (
+                <div {...stylex.props(styles.notice)}>
+                  <AlertTriangle {...stylex.props(styles.noticeMark)} aria-hidden="true" />
+                  <p {...stylex.props(styles.noticeText)}>
+                    {t('codexReset.refreshFailed', 'Could not refresh the forecast.')}
+                  </p>
+                  <RetryButton t={t} onRetry={onRetry} />
+                </div>
+              ) : null}
+            </>
+          )}
         </div>
 
         <Dialog.Description>
@@ -328,9 +342,38 @@ export function CodexResetForecastDialog({
   );
 }
 
-function RetryButton({ onRetry }: { onRetry: () => void }) {
-  const { t } = useTranslation();
+export type CodexResetForecastDialogHostProps = {
+  enabled: boolean;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+};
 
+/**
+ * Connected forecast dialog hosted as a sibling of its trigger surface (e.g. outside
+ * `Popover.Content`, because opening a modal dialog dismisses the popover and unmounts
+ * popover content). Loads and ticks only while `enabled && open`.
+ */
+export function CodexResetForecastDialogHost({
+  enabled,
+  open,
+  onOpenChange,
+}: CodexResetForecastDialogHostProps) {
+  const forecast = useCodexResetForecast(enabled, open);
+
+  if (!enabled) return null;
+
+  return (
+    <CodexResetForecastDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      state={forecast.state}
+      nowMs={forecast.nowMs}
+      onRetry={forecast.refresh}
+    />
+  );
+}
+
+function RetryButton({ t, onRetry }: { t: TFunction; onRetry: () => void }) {
   return (
     <Button variant="secondary" size="small" onClick={onRetry}>
       {t('codexReset.retry', 'Try again')}
@@ -339,31 +382,39 @@ function RetryButton({ onRetry }: { onRetry: () => void }) {
 }
 
 function ScheduledReset({
+  t,
+  language,
   reset,
+  awaitingExecution,
   relative,
   nowMs,
 }: {
+  t: TFunction;
+  language: string;
   reset: CodexScheduledReset;
+  awaitingExecution: boolean;
   relative: (epochMs: number) => string;
   nowMs: number;
 }) {
-  const { t, i18n } = useTranslation();
   const scheduledForMs = reset.scheduledForMs;
   return (
     <div {...stylex.props(styles.stack)}>
       <p {...stylex.props(styles.statement)}>{t('codexReset.scheduled', 'Reset scheduled')}</p>
-      {scheduledForMs !== null && reset.scheduledForIso ? (
+      {scheduledForMs !== null ? (
         <div {...stylex.props(styles.region, styles.expiry)}>
           <span {...stylex.props(styles.expiryLabel)}>
             {t('codexReset.scheduledFor', 'Scheduled for')}
           </span>
-          <time {...stylex.props(styles.expiryValue)} dateTime={reset.scheduledForIso}>
-            {formatCodexResetExpiry(scheduledForMs, nowMs, i18n.resolvedLanguage ?? i18n.language)}
+          <time
+            {...stylex.props(styles.expiryValue)}
+            dateTime={new Date(scheduledForMs).toISOString()}
+          >
+            {formatCodexResetExpiry(scheduledForMs, nowMs, language)}
           </time>
           <span {...stylex.props(styles.hint)}>
-            {scheduledForMs > nowMs
-              ? relative(scheduledForMs)
-              : t('codexReset.awaitingExecution', 'Awaiting confirmation of execution')}
+            {awaitingExecution
+              ? t('codexReset.awaitingExecution', 'Awaiting confirmation of execution')
+              : relative(scheduledForMs)}
           </span>
         </div>
       ) : (
@@ -371,28 +422,27 @@ function ScheduledReset({
           {t('codexReset.scheduleUnknown', 'Time not yet specified')}
         </p>
       )}
-      <SourceBlock text={reset.text} source={reset.source} />
+      <SourceBlock t={t} text={reset.text} source={reset.source} />
     </div>
   );
 }
 
 function ActiveForecast({
+  t,
+  language,
   watch,
   relative,
   nowMs,
 }: {
+  t: TFunction;
+  language: string;
   watch: CodexResetWatch;
   relative: (epochMs: number) => string;
   nowMs: number;
 }) {
-  const { t, i18n } = useTranslation();
   const percent = watch.chancePercent;
-  const meterPercent = percent === null ? null : Math.max(0, Math.min(100, percent));
-  const localExpiry = formatCodexResetExpiry(
-    watch.expiresAtMs,
-    nowMs,
-    i18n.resolvedLanguage ?? i18n.language
-  );
+  const expiresAtIso = new Date(watch.expiresAtMs).toISOString();
+  const observedAtIso = new Date(watch.observedAtMs).toISOString();
 
   return (
     <div {...stylex.props(styles.stack)}>
@@ -420,41 +470,40 @@ function ActiveForecast({
           ) : null}
         </div>
 
-        {meterPercent === null ? null : (
+        {percent === null ? null : (
           <div {...stylex.props(styles.meter)} aria-hidden="true">
             <div
               {...stylex.props(
                 styles.meterFill,
                 watch.level === 'strong' && styles.meterFillStrong,
-                styles.meterWidth(`${meterPercent}%`)
+                styles.meterWidth(`${percent}%`)
               )}
             />
           </div>
         )}
       </div>
 
-      {/* `expires_at` is an absolute UTC instant. Intl converts it to a semantic
-          time such as "Tomorrow 2:00 PM" in the browser/OS time zone. */}
+      {/* `expires_at` is an absolute UTC instant rendered semantically in the user's time zone. */}
       <div {...stylex.props(styles.region, styles.expiry)}>
         <span {...stylex.props(styles.expiryLabel)}>
           {t('codexReset.window', 'Forecast valid until')}
         </span>
-        <time {...stylex.props(styles.expiryValue)} dateTime={watch.expiresAtIso}>
-          {localExpiry}
+        <time {...stylex.props(styles.expiryValue)} dateTime={expiresAtIso}>
+          {formatCodexResetExpiry(watch.expiresAtMs, nowMs, language)}
         </time>
       </div>
 
-      <SourceBlock text={watch.text} source={watch.source} />
+      <SourceBlock t={t} text={watch.text} source={watch.source} />
 
       <p {...stylex.props(styles.facts)}>
         <span>
           {t('codexReset.observed', 'Observed')}{' '}
-          <time dateTime={watch.observedAtIso}>{relative(watch.observedAtMs)}</time>
+          <time dateTime={observedAtIso}>{relative(watch.observedAtMs)}</time>
         </span>
         <span aria-hidden="true">·</span>
         <span>
           {t('codexReset.expires', 'Forecast expires')}{' '}
-          <time dateTime={watch.expiresAtIso}>{relative(watch.expiresAtMs)}</time>
+          <time dateTime={expiresAtIso}>{relative(watch.expiresAtMs)}</time>
         </span>
       </p>
     </div>
@@ -462,17 +511,16 @@ function ActiveForecast({
 }
 
 function NoForecast({
-  status,
+  t,
+  latestReset,
   isExpired,
   relative,
 }: {
-  status: CodexResetStatus | null;
+  t: TFunction;
+  latestReset: CodexResetAnnouncement | null;
   isExpired: boolean;
   relative: (epochMs: number) => string;
 }) {
-  const { t } = useTranslation();
-  const latestReset = status?.latestReset ?? null;
-
   return (
     <div {...stylex.props(styles.none)}>
       <div {...stylex.props(styles.noneText)}>
@@ -492,17 +540,26 @@ function NoForecast({
         <div {...stylex.props(styles.region, styles.latestReset)}>
           <p {...stylex.props(styles.caption)}>
             {t('codexReset.latestReset', 'Last reset announced')}{' '}
-            <time dateTime={latestReset.announcedAtIso}>{relative(latestReset.announcedAtMs)}</time>
+            <time dateTime={new Date(latestReset.announcedAtMs).toISOString()}>
+              {relative(latestReset.announcedAtMs)}
+            </time>
           </p>
-          <SourceBlock text={latestReset.text} source={latestReset.source} />
+          <SourceBlock t={t} text={latestReset.text} source={latestReset.source} />
         </div>
       ) : null}
     </div>
   );
 }
 
-function SourceBlock({ text, source }: { text: string; source: CodexResetSource | null }) {
-  const { t } = useTranslation();
+function SourceBlock({
+  t,
+  text,
+  source,
+}: {
+  t: TFunction;
+  text: string;
+  source: CodexResetSource | null;
+}) {
   const trimmed = text.trim();
 
   if (!trimmed && !source) return null;

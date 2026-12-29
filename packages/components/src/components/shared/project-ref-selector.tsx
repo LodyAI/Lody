@@ -6,7 +6,7 @@ import {
   type UnifiedLocalProjectOption,
   type UnifiedProjectSelection,
 } from '@/components/chat/unified-project-selector';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import {
   projectRefToUnifiedSelection,
   unifiedSelectionToProjectRef,

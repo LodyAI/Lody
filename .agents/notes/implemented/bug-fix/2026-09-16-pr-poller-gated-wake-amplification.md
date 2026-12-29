@@ -137,8 +137,8 @@ at its pure-function contract rather than through a mock tally.
 ## Documentation gap found
 
 `specs/pr-status-reconciler.md` is cited as normative by `apps/cli/AGENTS.md`,
-`.agents/docs/cli-overview.md`, a session-execution comment, and by section name
-in ten pr-poller source files, but it has never existed in this repository —
+a session-execution comment, and by section name
+in the pr-poller source files, but it has never existed in this repository —
 `git log --all` finds no revision that added it. Rechecked on 2026-09-27 after
 rebasing: still absent. #958 repointed the module `AGENTS.md` at the new draft
 `local-github-pr-observation` Spec, but that Spec covers local authorization and
@@ -159,4 +159,4 @@ this revision there, or it needs to be written here.
 - `apps/cli/src/lib/pr-poller/pr-poll-scheduler.ts`,
   `pr-poll-quota.ts`, `pr-poll-targets.ts` — implementation.
 - `apps/cli/src/lib/pr-poller/pr-poll-scheduler.test.ts`,
-  `pr-poll-quota.test.ts`, `pr-poll-targets.test.ts` — tests and ablations.
+  `pr-poll-targets.test.ts` — tests and ablations.

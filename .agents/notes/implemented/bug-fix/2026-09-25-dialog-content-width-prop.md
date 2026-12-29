@@ -38,7 +38,7 @@ height/padding/gap) stays on `style`; the prop is for the one width dial.
 
 ## Changes
 
-- `packages/ui`: `ModalContentProps` gains `width`; `mergePanelWidth` in
+- `packages/ui`: `ModalContentProps` gains `width`; `mergePanelLayout` in
   `dialog/parts.tsx` composes it into the popup's `style`, whether the caller's
   style is an object or a state callback (Base UI permits both). The product
   adapter in `components/src/ui/dialog.tsx` forwards it untouched; `Drawer`

@@ -9,7 +9,7 @@ import {
 } from '../src/lib/session-deep-link';
 import { createStore } from 'jotai';
 import { vi } from 'vitest';
-import { parseAppSessionUrl } from '../src/lib/session-app-url';
+import { parseAppSessionUrl, readPastedWorkspaceSessionLink } from '../src/lib/session-app-url';
 
 describe('workspace-scoped resource links', () => {
   it('pastes compound links as the exact child, never as the parent', () => {
@@ -129,6 +129,58 @@ describe('parseAppSessionUrl', () => {
   it('rejects text that is not a lone URL', () => {
     expect(
       parseAppSessionUrl('see https://lody.ai/acme/sessions/ses_abc123 please', {
+        allowedOrigins,
+      })
+    ).toBeNull();
+  });
+});
+
+describe('readPastedWorkspaceSessionLink', () => {
+  const allowedOrigins = ['https://lody.ai', 'http://localhost:5173'];
+
+  it('resolves same-workspace deep links, app URLs, and Markdown links', () => {
+    const context = { workspaceId: 'ws_1', workspaceSlug: 'acme', allowedOrigins };
+    expect(readPastedWorkspaceSessionLink('lody://session/ses_1?workspace=ws_1', context)).toEqual({
+      sessionId: 'ses_1',
+    });
+    expect(readPastedWorkspaceSessionLink('https://lody.ai/acme/sessions/ses_2', context)).toEqual({
+      sessionId: 'ses_2',
+    });
+    expect(
+      readPastedWorkspaceSessionLink(
+        'https://lody.ai/ACME/sessions/ses_parent?tab=session:ses_child',
+        context
+      )
+    ).toEqual({ sessionId: 'ses_child' });
+    expect(
+      readPastedWorkspaceSessionLink('[@Review](lody://session/ses_3?workspace=ws_1)', context)
+    ).toEqual({ sessionId: 'ses_3' });
+    expect(
+      readPastedWorkspaceSessionLink('[Review](https://lody.ai/acme/sessions/ses_4)', context)
+    ).toEqual({ sessionId: 'ses_4' });
+  });
+
+  it('recognizes default https://lody.ai URLs even without explicit allowedOrigins', () => {
+    expect(
+      readPastedWorkspaceSessionLink('https://lody.ai/acme/sessions/ses_default', {
+        workspaceId: 'ws_1',
+        workspaceSlug: 'acme',
+      })
+    ).toEqual({ sessionId: 'ses_default' });
+  });
+
+  it('rejects links belonging to another workspace or missing workspace slug', () => {
+    const context = { workspaceId: 'ws_1', workspaceSlug: 'acme', allowedOrigins };
+    expect(
+      readPastedWorkspaceSessionLink('https://lody.ai/other/sessions/ses_1', context)
+    ).toBeNull();
+    expect(
+      readPastedWorkspaceSessionLink('lody://session/ses_1?workspace=ws_other', context)
+    ).toBeNull();
+    expect(
+      readPastedWorkspaceSessionLink('https://lody.ai/acme/sessions/ses_1', {
+        workspaceId: 'ws_1',
+        workspaceSlug: null,
         allowedOrigins,
       })
     ).toBeNull();

@@ -1,54 +1,68 @@
+import type { TFunction } from 'i18next';
 import { z } from 'zod';
 
-import { resolveAgentBrandId } from '@lody/shared';
-import type { AgentConfigCliType, AgentConfigMeta } from '@lody/shared';
+import {
+  isSubscriptionQuotaEligible,
+  type AgentConfigCliType,
+  type AgentConfigId,
+  type SubscriptionQuotaConfig,
+} from '@lody/shared';
+import { clamp } from './clamp';
+import { toIntlLocale } from './intl-locale';
 
 /**
- * Client half of the Codex reset forecast surface.
+ * Third-party Codex reset forecast client, domain model, and shared cache store.
  *
- * `codex-resets.com` is a third-party site that watches public posts and
- * publishes AI-classified forecasts and scheduled reset announcements. Forecasts
- * are not commitments; schedules remain pending until execution is reported.
- * The UI keeps third-party attribution visible. The endpoint is a public, unauthenticated, read-only GET.
+ * `codex-resets.com` is an unauthenticated public endpoint that classifies public posts into
+ * probabilistic watches and announced scheduled resets. Forecasts are not commitments; schedules
+ * remain pending until execution is reported.
  *
- * Everything the UI reads is normalized here at the parse boundary, so no
- * component touches the wire's snake_case shape or an unvalidated URL.
+ * Non-type-enforceable invariants maintained by this module:
+ * - Privacy & CSP: always `GET` with `credentials: 'omit'` (never send Lody credentials or account
+ *   data). The origin `https://codex-resets.com` must stay allowlisted in `connect-src` only in
+ *   `apps/electron/src/renderer/{index,devbar}.html`.
+ * - User-initiated loading only: nothing loads in the background on app boot or hidden tabs. Only
+ *   an active, revealed surface triggers `revalidate()`.
+ * - Single shared store & bounded failure containment: all surfaces share one module-level store
+ *   so concurrent callers coalesce onto one bounded-timeout in-flight request. Served `max-age`
+ *   (CDN 4h) is clamped to [1m, 5m] with `If-None-Match` 304 revalidation; stale `data` survives
+ *   revalidation and error, and negative clock deltas invalidate freshness.
+ * - Parse boundary: `chancePercent` is an integer in [0, 100] or `null`; `source.url` is validated
+ *   `http:`/`https:`; all `*Ms` timestamps are finite; unknown wire keys are stripped; malformed
+ *   ancillary `source` or unknown `level` degrades to `null` instead of dropping the forecast.
  */
 
-export const CODEX_RESETS_STATUS_URL = 'https://codex-resets.com/api/v1/status';
+const CODEX_RESETS_STATUS_URL = 'https://codex-resets.com/api/v1/status';
+const MIN_TTL_MS = 60 * 1000;
+const MAX_TTL_MS = 5 * 60 * 1000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 10 * 1000;
 
 export type CodexResetWatchLevel = 'elevated' | 'strong';
 
 export type CodexResetSource = {
   author: string;
-  /** Already checked to be http(s); safe to put in an `href`. */
+  /** Validated http(s) URL safe to place in an `href`. */
   url: string;
 };
 
 export type CodexResetWatch = {
   /** `null` when the API reports a level this build does not know. */
   level: CodexResetWatchLevel | null;
-  /** `null` when the forecast carries no numeric probability. */
+  /** Integer in [0, 100], or `null` when the forecast carries no numeric probability. */
   chancePercent: number | null;
-  /** Free-text forecast window with whitespace/trailing punctuation normalized. */
-  windowText: string;
-  observedAtIso: string;
   observedAtMs: number;
-  expiresAtIso: string;
   expiresAtMs: number;
   text: string;
   source: CodexResetSource | null;
 };
 
 export type CodexResetAnnouncement = {
-  announcedAtIso: string;
   announcedAtMs: number;
   text: string;
   source: CodexResetSource | null;
 };
 
 export type CodexScheduledReset = CodexResetAnnouncement & {
-  scheduledForIso: string | null;
   scheduledForMs: number | null;
 };
 
@@ -58,12 +72,61 @@ export type CodexResetStatus = {
   latestReset: CodexResetAnnouncement | null;
 };
 
-// Only the fields the UI renders are described. Unknown keys are stripped, and
-// `stats` is ignored on purpose, so an additive server change cannot break the
-// dialog.
+/** Discriminated store state: `ready` guarantees `data`; `error` guarantees `error`. */
+export type CodexResetForecastState =
+  | { status: 'idle' }
+  | { status: 'loading'; data: CodexResetStatus | null }
+  | { status: 'ready'; data: CodexResetStatus }
+  | { status: 'error'; data: CodexResetStatus | null; error: string };
+
+/** Mutually exclusive domain outcome derived against a specific `nowMs`. */
+export type CodexResetResolvedStatus =
+  | { kind: 'scheduled'; reset: CodexScheduledReset; awaitingExecution: boolean }
+  | { kind: 'watch'; watch: CodexResetWatch }
+  | { kind: 'expired'; latestReset: CodexResetAnnouncement | null }
+  | { kind: 'none'; latestReset: CodexResetAnnouncement | null };
+
+/** Unified view model consumed by dialog, usage popover row, and Home Now board. */
+export type CodexResetForecastView =
+  | { phase: 'loading' }
+  | { phase: 'unavailable'; error: string }
+  | {
+      phase: 'resolved';
+      content: CodexResetResolvedStatus;
+      refreshing: boolean;
+      refreshError: string | null;
+    };
+
+export type CodexResetCompactSummary = {
+  kind: 'scheduled' | 'watch';
+  chancePercent: number | null;
+  when: string;
+};
+
+export type CodexResetStatusFetchResult = {
+  /** `null` on a 304: the caller's cached status is still current. */
+  status: CodexResetStatus | null;
+  /** Echo back on the next request as `If-None-Match`. */
+  etag: string | null;
+  /** `max-age` from the response, or `null` when the server did not say. */
+  maxAgeMs: number | null;
+};
+
+export type CodexResetStatusFetcher = (options: {
+  etag: string | null;
+  signal?: AbortSignal;
+}) => Promise<CodexResetStatusFetchResult>;
+
+export type CodexResetForecastStore = {
+  subscribe: (listener: () => void) => () => void;
+  getState: () => CodexResetForecastState;
+  /** Fetch unless a fresh value or an in-flight request already covers it. */
+  revalidate: () => Promise<void>;
+  /** Fetch now, ignoring the TTL. Coalesces with an in-flight request. */
+  refresh: () => Promise<void>;
+};
+
 const sourceSchema = z.object({
-  // Source attribution is ancillary. The endpoint occasionally omits the
-  // author, which must not make the forecast status itself unusable.
   author: z.string().optional(),
   url: z.string().optional(),
 });
@@ -71,7 +134,6 @@ const sourceSchema = z.object({
 const watchSchema = z.object({
   level: z.string(),
   reset_chance_percent: z.number().nullish(),
-  forecast_window: z.string(),
   observed_at: z.string(),
   expires_at: z.string(),
   text: z.string(),
@@ -97,8 +159,7 @@ const statusResponseSchema = z.object({
   }),
 });
 
-/** Only http(s) reaches an `href`; anything else (javascript:, data:) is dropped. */
-export function sanitizeExternalUrl(raw: string | null | undefined): string | null {
+function sanitizeExternalUrl(raw: string | null | undefined): string | null {
   if (!raw) return null;
   try {
     const url = new URL(raw);
@@ -128,29 +189,73 @@ function parseLevel(raw: string): CodexResetWatchLevel | null {
 
 function parseChancePercent(raw: number | null | undefined): number | null {
   if (raw == null || !Number.isFinite(raw)) return null;
-  return Math.min(100, Math.max(0, Math.round(raw)));
+  return clamp(Math.round(raw), [0, 100]);
+}
+
+function parseCacheControlMaxAgeMs(header: string | null | undefined): number | null {
+  if (!header) return null;
+  const match = /(?:^|[\s,])max-age\s*=\s*"?(\d+)"?/i.exec(header);
+  if (!match) return null;
+  const seconds = Number(match[1]);
+  return Number.isFinite(seconds) ? seconds * 1000 : null;
+}
+
+function parseCodexResetStatusResponse(value: unknown): CodexResetStatus | null {
+  const parsed = statusResponseSchema.safeParse(value);
+  if (!parsed.success) return null;
+
+  const rawWatch = parsed.data.data.active_watch;
+  let watch: CodexResetWatch | null = null;
+  if (rawWatch) {
+    const observedAtMs = parseTimestamp(rawWatch.observed_at);
+    const expiresAtMs = parseTimestamp(rawWatch.expires_at);
+    if (observedAtMs !== null && expiresAtMs !== null) {
+      watch = {
+        level: parseLevel(rawWatch.level),
+        chancePercent: parseChancePercent(rawWatch.reset_chance_percent),
+        observedAtMs,
+        expiresAtMs,
+        text: rawWatch.text,
+        source: parseSource(rawWatch.source),
+      };
+    }
+  }
+
+  const rawReset = parsed.data.data.latest_reset;
+  let latestReset: CodexResetAnnouncement | null = null;
+  if (rawReset) {
+    const announcedAtMs = parseTimestamp(rawReset.announced_at);
+    if (announcedAtMs !== null) {
+      latestReset = {
+        announcedAtMs,
+        text: rawReset.text,
+        source: parseSource(rawReset.source),
+      };
+    }
+  }
+
+  const rawScheduled = parsed.data.data.scheduled_reset;
+  let scheduledReset: CodexScheduledReset | null = null;
+  if (rawScheduled) {
+    const announcedAtMs = parseTimestamp(rawScheduled.announced_at);
+    const scheduledForMs =
+      rawScheduled.scheduled_for === null ? null : parseTimestamp(rawScheduled.scheduled_for);
+    if (announcedAtMs !== null) {
+      scheduledReset = {
+        announcedAtMs,
+        scheduledForMs,
+        text: rawScheduled.text,
+        source: parseSource(rawScheduled.source),
+      };
+    }
+  }
+
+  return { watch, latestReset, scheduledReset };
 }
 
 /**
- * `forecast_window` is free text and is NOT a timestamp — it can be "the next 6
- * hours", "6-12h", or "later today". So this only tidies whitespace and a
- * trailing sentence period; the phrase itself is passed through verbatim and is
- * always presented as a labelled window, never spliced into a sentence that
- * would claim a reset happens at a particular time.
- */
-export function normalizeForecastWindowText(raw: string): string {
-  return raw
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/[.。]+$/, '')
-    .trim();
-}
-
-/**
- * Formats the API's UTC expiry instant as a semantic local time (for example,
- * "Tomorrow 2:00 PM" / "明天 14:00"). An explicit `timeZone` is accepted for
- * deterministic tests; production callers omit it so Intl uses the browser/OS
- * time zone.
+ * Formats an absolute UTC instant as a semantic local time (e.g. "Tomorrow 2:00 PM" / "明天 14:00")
+ * in the browser/OS time zone (or explicit `timeZone` for deterministic callers).
  */
 export function formatCodexResetExpiry(
   epochMs: number,
@@ -158,8 +263,7 @@ export function formatCodexResetExpiry(
   locale?: string,
   timeZone?: string
 ): string {
-  // i18next uses `zh_CN` in some compositions, while Intl requires `zh-CN`.
-  const intlLocale = locale?.replace(/_/g, '-') || undefined;
+  const intlLocale = toIntlLocale(locale);
 
   const calendarDay = (value: number): number => {
     const parts = new Intl.DateTimeFormat('en-US-u-ca-gregory-nu-latn', {
@@ -199,142 +303,103 @@ export function formatCodexResetExpiry(
 }
 
 /**
- * Returns `null` for any response shape this build does not understand, so a
- * caller can present "unavailable" instead of rendering half a forecast.
+ * Resolves the raw store state + clock into a single mutually exclusive view model.
+ * Precedence: `scheduled_reset` > active `watch` > expired `watch` > `none`.
+ * Maps `idle` to `loading` so opening a dialog never flashes "No reset forecast" for one frame.
  */
-export function parseCodexResetStatusResponse(value: unknown): CodexResetStatus | null {
-  const parsed = statusResponseSchema.safeParse(value);
-  if (!parsed.success) return null;
-
-  const rawWatch = parsed.data.data.active_watch;
-  let watch: CodexResetWatch | null = null;
-  if (rawWatch) {
-    const observedAtMs = parseTimestamp(rawWatch.observed_at);
-    const expiresAtMs = parseTimestamp(rawWatch.expires_at);
-    const windowText = normalizeForecastWindowText(rawWatch.forecast_window);
-    // A watch without a usable window or expiry cannot be shown honestly:
-    // both drive the copy and the "is this still valid" check.
-    if (observedAtMs !== null && expiresAtMs !== null && windowText.length > 0) {
-      watch = {
-        level: parseLevel(rawWatch.level),
-        chancePercent: parseChancePercent(rawWatch.reset_chance_percent),
-        windowText,
-        observedAtIso: new Date(observedAtMs).toISOString(),
-        observedAtMs,
-        expiresAtIso: new Date(expiresAtMs).toISOString(),
-        expiresAtMs,
-        text: rawWatch.text,
-        source: parseSource(rawWatch.source),
-      };
-    }
+export function resolveCodexResetForecast(
+  state: CodexResetForecastState,
+  nowMs: number
+): CodexResetForecastView {
+  if (state.status === 'idle') return { phase: 'loading' };
+  const data = state.data;
+  if (data === null) {
+    return state.status === 'error'
+      ? { phase: 'unavailable', error: state.error }
+      : { phase: 'loading' };
   }
 
-  const rawReset = parsed.data.data.latest_reset;
-  let latestReset: CodexResetAnnouncement | null = null;
-  if (rawReset) {
-    const announcedAtMs = parseTimestamp(rawReset.announced_at);
-    if (announcedAtMs !== null) {
-      latestReset = {
-        announcedAtIso: new Date(announcedAtMs).toISOString(),
-        announcedAtMs,
-        text: rawReset.text,
-        source: parseSource(rawReset.source),
-      };
-    }
+  let content: CodexResetResolvedStatus;
+  if (data.scheduledReset) {
+    const scheduledForMs = data.scheduledReset.scheduledForMs;
+    content = {
+      kind: 'scheduled',
+      reset: data.scheduledReset,
+      awaitingExecution: scheduledForMs !== null && scheduledForMs <= nowMs,
+    };
+  } else if (data.watch && data.watch.expiresAtMs > nowMs) {
+    content = { kind: 'watch', watch: data.watch };
+  } else if (data.watch) {
+    content = { kind: 'expired', latestReset: data.latestReset };
+  } else {
+    content = { kind: 'none', latestReset: data.latestReset };
   }
 
-  const rawScheduled = parsed.data.data.scheduled_reset;
-  let scheduledReset: CodexScheduledReset | null = null;
-  if (rawScheduled) {
-    const announcedAtMs = parseTimestamp(rawScheduled.announced_at);
-    const scheduledForMs =
-      rawScheduled.scheduled_for === null ? null : parseTimestamp(rawScheduled.scheduled_for);
-    if (announcedAtMs !== null) {
-      scheduledReset = {
-        announcedAtIso: new Date(announcedAtMs).toISOString(),
-        announcedAtMs,
-        scheduledForIso: scheduledForMs === null ? null : new Date(scheduledForMs).toISOString(),
-        scheduledForMs,
-        text: rawScheduled.text,
-        source: parseSource(rawScheduled.source),
-      };
-    }
-  }
-
-  return { watch, latestReset, scheduledReset };
+  return {
+    phase: 'resolved',
+    content,
+    refreshing: state.status === 'loading',
+    refreshError: state.status === 'error' ? state.error : null,
+  };
 }
 
-/** The watch, but only while it is still in force at `nowMs`. */
-export function selectActiveCodexResetWatch(
-  status: CodexResetStatus | null | undefined,
-  nowMs: number
-): CodexResetWatch | null {
-  const watch = status?.watch;
-  if (!watch) return null;
-  return watch.expiresAtMs > nowMs ? watch : null;
-}
-
-export function isCodexResetWatchExpired(
-  status: CodexResetStatus | null | undefined,
-  nowMs: number
-): boolean {
-  const watch = status?.watch;
-  return !!watch && watch.expiresAtMs <= nowMs;
+/** Formats an active forecast or scheduled reset for compact surfaces (usage popover, Home tile). */
+export function formatCodexResetCompactSummary(
+  view: CodexResetForecastView,
+  nowMs: number,
+  t: TFunction,
+  locale?: string
+): CodexResetCompactSummary | null {
+  if (view.phase !== 'resolved') return null;
+  if (view.content.kind === 'scheduled') {
+    const timeMs = view.content.reset.scheduledForMs;
+    const when =
+      timeMs === null
+        ? t('codexReset.scheduleUnknown', 'Time not yet specified')
+        : view.content.awaitingExecution
+          ? t('codexReset.awaitingExecution', 'Awaiting confirmation of execution')
+          : formatCodexResetExpiry(timeMs, nowMs, locale);
+    return { kind: 'scheduled', chancePercent: null, when };
+  }
+  if (view.content.kind === 'watch') {
+    return {
+      kind: 'watch',
+      chancePercent: view.content.watch.chancePercent,
+      when: formatCodexResetExpiry(view.content.watch.expiresAtMs, nowMs, locale),
+    };
+  }
+  return null;
 }
 
 /**
- * The forecast tracks OpenAI's own Codex subscription limits, so it is shown only on a
- * built-in Codex provider with no custom key or third-party brand behind it.
+ * The forecast tracks OpenAI's own Codex subscription limits, so it is eligible only on a
+ * built-in first-party Codex provider (reusing `@lody/shared`'s `isSubscriptionQuotaEligible`
+ * so custom API keys, gateways, Magpie imports, and account env overrides stay excluded while
+ * harmless tool env vars remain allowed). If `agentConfigId` is present before `config` resolves,
+ * returns `false` until the provider's full identity is known.
  */
 export function canShowCodexResetForecast({
   cliType,
   agentType,
+  agentConfigId,
   config,
 }: {
   cliType: AgentConfigCliType;
   agentType: string;
-  config?: Pick<AgentConfigMeta, 'brandId' | 'env'> | null;
+  agentConfigId?: AgentConfigId | null;
+  config?: Partial<Omit<SubscriptionQuotaConfig, 'cliType' | 'agentType'>> | null;
 }): boolean {
-  return (
-    cliType === 'builtin' &&
-    agentType === 'codex' &&
-    (!config ||
-      (Object.keys(config.env).length === 0 &&
-        !resolveAgentBrandId({ brandId: config.brandId, env: config.env })))
-  );
+  if (cliType !== 'builtin' || agentType !== 'codex') return false;
+  if (agentConfigId && !config) return false;
+  return !config || isSubscriptionQuotaEligible({ ...config, cliType, agentType });
 }
 
-export type CodexResetStatusFetchResult = {
-  /** `null` on a 304: the caller's cached status is still current. */
-  status: CodexResetStatus | null;
-  /** Echo back on the next request as `If-None-Match`. */
-  etag: string | null;
-  /** `max-age` from the response, or `null` when the server did not say. */
-  maxAgeMs: number | null;
-};
-
-export type CodexResetStatusFetcher = (options: {
-  etag: string | null;
-  signal?: AbortSignal;
-}) => Promise<CodexResetStatusFetchResult>;
-
-/** `max-age` only — `s-maxage` addresses shared caches, which we are not. */
-export function parseCacheControlMaxAgeMs(header: string | null | undefined): number | null {
-  if (!header) return null;
-  const match = /(?:^|[\s,])max-age\s*=\s*"?(\d+)"?/i.exec(header);
-  if (!match) return null;
-  const seconds = Number(match[1]);
-  return Number.isFinite(seconds) ? seconds * 1000 : null;
-}
-
-export const fetchCodexResetStatus: CodexResetStatusFetcher = async ({ etag, signal }) => {
+const fetchCodexResetStatus: CodexResetStatusFetcher = async ({ etag, signal }) => {
   const response = await fetch(CODEX_RESETS_STATUS_URL, {
     method: 'GET',
-    // Third-party public endpoint: never attach Lody credentials to it.
     credentials: 'omit',
     headers: {
       accept: 'application/json',
-      // Revalidate cheaply instead of re-downloading an unchanged forecast.
       ...(etag ? { 'if-none-match': etag } : {}),
     },
     signal,
@@ -355,3 +420,98 @@ export const fetchCodexResetStatus: CodexResetStatusFetcher = async ({ etag, sig
   }
   return { status: parsed, etag: nextEtag, maxAgeMs };
 };
+
+const IDLE_STATE: CodexResetForecastState = { status: 'idle' };
+
+function getCachedData(state: CodexResetForecastState): CodexResetStatus | null {
+  return state.status === 'idle' ? null : state.data;
+}
+
+export function createCodexResetForecastStore({
+  fetchStatus = fetchCodexResetStatus,
+  now = () => Date.now(),
+  defaultTtlMs = MAX_TTL_MS,
+  requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+}: {
+  fetchStatus?: CodexResetStatusFetcher;
+  now?: () => number;
+  defaultTtlMs?: number;
+  requestTimeoutMs?: number;
+} = {}): CodexResetForecastStore {
+  let state: CodexResetForecastState = IDLE_STATE;
+  let loadedAtMs: number | null = null;
+  let ttlMs = defaultTtlMs;
+  let etag: string | null = null;
+  let inFlight: Promise<void> | null = null;
+  const listeners = new Set<() => void>();
+
+  const setState = (next: CodexResetForecastState) => {
+    state = next;
+    for (const listener of listeners) listener();
+  };
+
+  const load = (): Promise<void> => {
+    if (inFlight) return inFlight;
+    setState({ status: 'loading', data: getCachedData(state) });
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timeout =
+      controller && requestTimeoutMs > 0
+        ? setTimeout(() => controller.abort(new Error('Codex reset status request timed out')), requestTimeoutMs)
+        : null;
+    const pending = fetchStatus({ etag, signal: controller?.signal })
+      .then((result) => {
+        const data = result.status ?? getCachedData(state);
+        if (!data) {
+          throw new Error('Codex reset status was revalidated without a cached forecast');
+        }
+        etag = result.etag;
+        ttlMs = clamp(result.maxAgeMs ?? defaultTtlMs, [MIN_TTL_MS, MAX_TTL_MS]);
+        loadedAtMs = now();
+        setState({ status: 'ready', data });
+      })
+      .catch((error: unknown) => {
+        setState({
+          status: 'error',
+          data: getCachedData(state),
+          error: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => {
+        if (timeout !== null) clearTimeout(timeout);
+        inFlight = null;
+      });
+    inFlight = pending;
+    return pending;
+  };
+
+  return {
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getState: () => state,
+    revalidate: () => {
+      if (inFlight) return inFlight;
+      if (state.status === 'ready' && loadedAtMs !== null) {
+        const elapsed = now() - loadedAtMs;
+        if (elapsed >= 0 && elapsed < ttlMs) return Promise.resolve();
+      }
+      return load();
+    },
+    refresh: () => load(),
+  };
+}
+
+let sharedStore: CodexResetForecastStore | null = null;
+
+export function getCodexResetForecastStore(): CodexResetForecastStore {
+  sharedStore ??= createCodexResetForecastStore();
+  return sharedStore;
+}
+
+/** Seam for Storybook/tests to replace (or clear with `null`) the process-wide store. */
+export function setCodexResetForecastStoreForTests(store: CodexResetForecastStore | null): void {
+  sharedStore = store;
+}

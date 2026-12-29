@@ -135,25 +135,46 @@ function SummaryCard({
 }
 
 function AttributionItem({ entry, ruled }: { entry: OpenSourceAttributionEntry; ruled: boolean }) {
+  const { t } = useTranslation();
   return (
     <div {...stylex.props(styles.item, ruled && styles.itemRuled)}>
       <div {...stylex.props(styles.itemText)}>
         <div {...stylex.props(styles.itemHeading)}>
           <p {...stylex.props(styles.itemName)}>{entry.name}</p>
           <Badge>{entry.license}</Badge>
-          {entry.scope === 'bundled-theme' ? <Badge>Theme</Badge> : null}
-          {entry.scope === 'vendored-icon-set' ? <Badge>Icons</Badge> : null}
+          {entry.scope === 'bundled-theme' ? (
+            <Badge>{t('settings.about.attribution.theme', 'Theme')}</Badge>
+          ) : null}
+          {entry.scope === 'vendored-icon-set' ? (
+            <Badge>{t('settings.about.attribution.icons', 'Icons')}</Badge>
+          ) : null}
         </div>
         {entry.versions?.length ? (
-          <p {...stylex.props(styles.itemMeta)}>Versions: {entry.versions.join(', ')}</p>
+          <p {...stylex.props(styles.itemMeta)}>
+            {t('settings.about.attribution.versions', 'Versions: {{list}}', {
+              list: entry.versions.join(', '),
+            })}
+          </p>
         ) : null}
         {entry.assets?.length ? (
-          <p {...stylex.props(styles.itemMeta)}>Assets: {entry.assets.join(', ')}</p>
+          <p {...stylex.props(styles.itemMeta)}>
+            {t('settings.about.attribution.assets', 'Assets: {{list}}', {
+              list: entry.assets.join(', '),
+            })}
+          </p>
         ) : null}
-        {entry.author ? <p {...stylex.props(styles.itemMeta)}>Author: {entry.author}</p> : null}
+        {entry.author ? (
+          <p {...stylex.props(styles.itemMeta)}>
+            {t('settings.about.attribution.author', 'Author: {{author}}', { author: entry.author })}
+          </p>
+        ) : null}
         {entry.description ? <p {...stylex.props(styles.itemMeta)}>{entry.description}</p> : null}
         {entry.noticePath ? (
-          <p {...stylex.props(styles.itemMeta)}>Notice file: {entry.noticePath}</p>
+          <p {...stylex.props(styles.itemMeta)}>
+            {t('settings.about.attribution.noticeFile', 'Notice file: {{path}}', {
+              path: entry.noticePath,
+            })}
+          </p>
         ) : null}
       </div>
       {entry.homepage ? (
@@ -163,7 +184,7 @@ function AttributionItem({ entry, ruled }: { entry: OpenSourceAttributionEntry; 
           nativeButton={false}
           render={<a href={entry.homepage} target="_blank" rel="noreferrer" />}
         >
-          Source
+          {t('settings.about.attribution.source', 'Source')}
           <ExternalLink {...stylex.props(styles.smallIcon)} />
         </Button>
       ) : null}

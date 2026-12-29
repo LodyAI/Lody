@@ -25,7 +25,8 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import * as codexProfiles from '../agent/codex-profile-store';
-import { registerCodexProfileProcess } from '../agent/codex-profile-process-usage';
+import * as agentProfiles from '../agent/agent-profile-store';
+import { registerProfileProcess } from '../agent/profile-process-usage';
 
 class FakeMachineFlock implements MachineFlockWritableFlock {
   readonly rows = new Map<string, { key: MachineFlockKey; value: unknown }>();
@@ -109,12 +110,6 @@ function createHarnessForFlock<TFlock extends MachineFlockWritableFlock>(
       success: true,
       status: 'installed' as const,
     })),
-    installMachineAcpBinary: vi.fn(async () => ({
-      type: 'machine/acp-binary-install_response' as const,
-      machineId,
-      agentType: 'codex',
-      success: true,
-    })),
     refreshMachineAcpCapabilities: vi.fn(async () => ({
       type: 'machine/acp-capabilities-refresh_response' as const,
       machineId,
@@ -177,7 +172,7 @@ it.each([false, true])(
         true
       );
       if (!profile) throw new Error('Missing synthetic profile');
-      const lease = await registerCodexProfileProcess(profile, { directNative: true });
+      const lease = await registerProfileProcess(profile.profileDir, { directNative: true });
       lease.recordNativePid(process.pid);
       await manager.kick();
       expect(credentialPresent).toBe(true);
@@ -255,33 +250,33 @@ describe('ProviderSetupManager', () => {
     }
   });
 
-  it.each(['bub', 'dimcode'])('verifies %s without managed downloads', async (agentType) => {
-    const harness = createHarness({
-      getMachineAcpBinaryStatus: async () => {
-        throw new Error('Non-managed builtin must not enter managed runtime preparation');
-      },
-      installMachineAcpBinary: async () => {
-        throw new Error('Non-managed builtin must not enter managed runtime installation');
-      },
-      refreshMachineAcpCapabilities: vi.fn(async () => ({
-        type: 'machine/acp-capabilities-refresh_response' as const,
-        machineId,
-        configId: setupId,
-        cliType: 'builtin' as const,
-        agentType,
-        success: true,
-        modes: [],
-        models: [],
-      })),
-    });
-    seedSetup(harness.flock, createSetup('queued', { name: 'Bub', agentType }));
+  it.each(['bub', 'dimcode', 'minimax'])(
+    'verifies %s without managed downloads',
+    async (agentType) => {
+      const harness = createHarness({
+        getMachineAcpBinaryStatus: async () => {
+          throw new Error('Non-managed builtin must not enter managed runtime preparation');
+        },
+        refreshMachineAcpCapabilities: vi.fn(async () => ({
+          type: 'machine/acp-capabilities-refresh_response' as const,
+          machineId,
+          configId: setupId,
+          cliType: 'builtin' as const,
+          agentType,
+          success: true,
+          modes: [],
+          models: [],
+        })),
+      });
+      seedSetup(harness.flock, createSetup('queued', { name: 'Bub', agentType }));
 
-    await harness.manager.kick();
+      await harness.manager.kick();
 
-    expect(readState(harness.flock).config?.agentType).toBe(agentType);
-    expect(readState(harness.flock).setup).toBeUndefined();
-    harness.manager.stop();
-  });
+      expect(readState(harness.flock).config?.agentType).toBe(agentType);
+      expect(readState(harness.flock).setup).toBeUndefined();
+      harness.manager.stop();
+    }
+  );
 
   it.each([
     ['bub', 'spawn bub ENOENT', 'runtime-unavailable'],
@@ -304,6 +299,23 @@ describe('ProviderSetupManager', () => {
       'Authentication required: Provider credentials are required',
       'verification-failed',
     ],
+    [
+      'minimax',
+      'MiniMax Code CLI (`mcode`) was not found. Install it from https://github.com/MiniMax-AI/minimax-code or set MINIMAX_CODE_PATH.',
+      'runtime-unavailable',
+    ],
+    ['minimax', 'spawn mcode ENOENT', 'runtime-unavailable'],
+    ['minimax', 'ACP handshake timed out', 'verification-failed'],
+    // Sorbet runs without a sandbox when these are missing and says so on stderr,
+    // which any later startup error carries. They are never why it did not start.
+    [
+      'sorbet',
+      'ACP handshake timed out: OS sandboxing is unavailable; sessions will run without sandboxing (bubblewrap (bwrap) not found)',
+      'verification-failed',
+    ],
+    ['sorbet', 'spawn socat ENOENT', 'verification-failed'],
+    ['codex', 'spawn bwrap ENOENT', 'runtime-unavailable'],
+    ['sorbet', 'ACP handshake timed out', 'verification-failed'],
   ] as const)('keeps failed %s probes unpublished: %s', async (agentType, error, failureCode) => {
     const harness = createHarness({
       refreshMachineAcpCapabilities: vi.fn(async () => ({
@@ -376,41 +388,44 @@ describe('ProviderSetupManager', () => {
     harness.manager.stop();
   });
 
-  it('waits for UI authentication and resumes from the durable row', async () => {
-    const refresh = vi
-      .fn()
-      .mockResolvedValueOnce({
-        type: 'machine/acp-capabilities-refresh_response',
-        machineId,
-        configId: setupId,
-        cliType: 'builtin',
-        agentType: 'codex',
-        success: false,
-        authRequired: true,
-      })
-      .mockResolvedValueOnce({
-        type: 'machine/acp-capabilities-refresh_response',
-        machineId,
-        configId: setupId,
-        cliType: 'builtin',
-        agentType: 'codex',
-        success: true,
-        modes: [],
-        models: [],
-      });
-    const harness = createHarness({ refreshMachineAcpCapabilities: refresh });
-    seedSetup(harness.flock);
+  it.each(['codex', 'sorbet'] as const)(
+    'waits for %s authentication and resumes the same durable config',
+    async (agentType) => {
+      const refresh = vi
+        .fn()
+        .mockResolvedValueOnce({
+          type: 'machine/acp-capabilities-refresh_response',
+          machineId,
+          configId: setupId,
+          cliType: 'builtin',
+          agentType,
+          success: false,
+          authRequired: true,
+        })
+        .mockResolvedValueOnce({
+          type: 'machine/acp-capabilities-refresh_response',
+          machineId,
+          configId: setupId,
+          cliType: 'builtin',
+          agentType,
+          success: true,
+          modes: [],
+          models: [],
+        });
+      const harness = createHarness({ refreshMachineAcpCapabilities: refresh });
+      seedSetup(harness.flock, createSetup('queued', { agentType }));
 
-    await harness.manager.kick();
-    expect(readState(harness.flock).setup?.status).toBe('awaiting-auth');
-    expect(readState(harness.flock).config).toBeUndefined();
+      await harness.manager.kick();
+      expect(readState(harness.flock).setup?.status).toBe('awaiting-auth');
+      expect(readState(harness.flock).config).toBeUndefined();
 
-    await harness.manager.resumeAfterAuthentication(setupId);
-    await harness.manager.kick();
-    expect(readState(harness.flock).config).toBeDefined();
-    expect(refresh).toHaveBeenCalledTimes(2);
-    harness.manager.stop();
-  });
+      await harness.manager.resumeAfterAuthentication(setupId);
+      await harness.manager.kick();
+      expect(readState(harness.flock).config).toBeDefined();
+      expect(refresh).toHaveBeenCalledTimes(2);
+      harness.manager.stop();
+    }
+  );
 
   it('recovers a task left in a non-interactive state after restart', async () => {
     const harness = createHarness();
@@ -444,7 +459,7 @@ describe('ProviderSetupManager', () => {
     harness.manager.stop();
   });
 
-  it('reports an unexpected installer error as a runtime download failure', async () => {
+  it('publishes a managed agent without starting it while its runtime is not downloaded', async () => {
     const harness = createHarness({
       getMachineAcpBinaryStatus: vi.fn(async () => ({
         type: 'machine/acp-binary-status_response',
@@ -453,54 +468,100 @@ describe('ProviderSetupManager', () => {
         success: true,
         status: 'not-installed',
       })),
-      installMachineAcpBinary: vi.fn(async () => {
-        throw new Error('download disconnected');
+      refreshMachineAcpCapabilities: vi.fn(async () => {
+        throw new Error('Probing would download the runtime');
       }),
     });
     seedSetup(harness.flock);
 
     await harness.manager.kick();
 
-    expect(readState(harness.flock).setup?.status).toBe('failed');
-    expect(readState(harness.flock).setup?.failureCode).toBe('runtime-install-failed');
-    expect(harness.execution.refreshMachineAcpCapabilities).not.toHaveBeenCalled();
+    expect(readState(harness.flock).config?.agentType).toBe('codex');
+    expect(readState(harness.flock).setup).toBeUndefined();
     harness.manager.stop();
   });
 
-  it('does not publish when the UI cancels an in-flight download', async () => {
-    const installStarted = createDeferred<void>();
-    const installFinished = createDeferred<{
-      type: 'machine/acp-binary-install_response';
-      machineId: MachineId;
-      agentType: string;
-      success: true;
-    }>();
-    const install = vi.fn(async () => {
-      installStarted.resolve();
-      return installFinished.promise;
+  it('still asks for sign-in when an account-bound agent has no downloaded runtime', async () => {
+    const harness = createHarness({
+      getMachineAcpBinaryStatus: vi.fn(async () => ({
+        type: 'machine/acp-binary-status_response',
+        machineId,
+        agentType: 'claude',
+        success: true,
+        status: 'not-installed',
+      })),
+      refreshMachineAcpCapabilities: vi.fn(async () => ({
+        type: 'machine/acp-capabilities-refresh_response' as const,
+        machineId,
+        configId: setupId,
+        cliType: 'builtin' as const,
+        agentType: 'claude',
+        success: false,
+        authRequired: true,
+      })),
     });
+    seedSetup(
+      harness.flock,
+      createSetup('queued', {
+        agentType: 'claude',
+        accountProfile: { mode: 'oauth', profileId: '3f1d7f54-563e-47a2-bb79-4d4a64a22345' },
+      })
+    );
+
+    await harness.manager.kick();
+
+    expect(readState(harness.flock).setup?.status).toBe('awaiting-auth');
+    expect(readState(harness.flock).config).toBeUndefined();
+    harness.manager.stop();
+  });
+
+  it('reports a runtime that cannot run on this machine without publishing', async () => {
     const harness = createHarness({
       getMachineAcpBinaryStatus: vi.fn(async () => ({
         type: 'machine/acp-binary-status_response',
         machineId,
         agentType: 'codex',
         success: true,
-        status: 'not-installed',
+        status: 'unsupported-platform',
       })),
-      installMachineAcpBinary: install,
+    });
+    seedSetup(harness.flock);
+
+    await harness.manager.kick();
+
+    expect(readState(harness.flock).config).toBeUndefined();
+    expect(readState(harness.flock).setup).toMatchObject({
+      status: 'failed',
+      failureCode: 'runtime-unavailable',
+    });
+    harness.manager.stop();
+  });
+
+  it('does not publish when the UI cancels during verification', async () => {
+    const probeStarted = createDeferred<void>();
+    const probeMayFinish = createDeferred<void>();
+    const harness = createHarness({
+      refreshMachineAcpCapabilities: vi.fn(async () => {
+        probeStarted.resolve();
+        await probeMayFinish.promise;
+        return {
+          type: 'machine/acp-capabilities-refresh_response' as const,
+          machineId,
+          configId: setupId,
+          cliType: 'builtin' as const,
+          agentType: 'codex',
+          success: true,
+          modes: [],
+          models: [],
+        };
+      }),
     });
     seedSetup(harness.flock);
 
     const drain = harness.manager.kick();
-    await installStarted.promise;
-    expect(install).toHaveBeenCalledTimes(1);
+    await probeStarted.promise;
     deleteMachineFlockRowFromFlock(harness.flock, machineFlockKeys.providerSetup(setupId));
-    installFinished.resolve({
-      type: 'machine/acp-binary-install_response',
-      machineId,
-      agentType: 'codex',
-      success: true,
-    });
+    probeMayFinish.resolve();
     await drain;
 
     expect(readState(harness.flock)).toEqual({
@@ -508,7 +569,6 @@ describe('ProviderSetupManager', () => {
       config: undefined,
       cancellation: undefined,
     });
-    expect(harness.execution.refreshMachineAcpCapabilities).not.toHaveBeenCalled();
     harness.manager.stop();
   });
 
@@ -576,5 +636,59 @@ describe('ProviderSetupManager', () => {
       });
     }
     harness.manager.stop();
+  });
+
+  it('reconciles orphaned non-Codex agent profiles and publishes verified setups with accountProfile', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'lody-agent-setup-test-'));
+    let logoutCount = 0;
+    const store = new agentProfiles.AgentProfileStore(root, async () => {
+      logoutCount += 1;
+    });
+    const storeSpy = vi.spyOn(agentProfiles, 'getAgentProfileStore').mockReturnValue(store);
+    try {
+      const orphanProfile = await store.resolve(
+        workspaceId,
+        {
+          id: 'orphan-agent-config' as AgentConfigId,
+          machineId,
+          name: 'Orphan Claude',
+          cliType: 'builtin',
+          agentType: 'claude',
+          env: {},
+          accountProfile: {
+            mode: 'oauth',
+            profileId: '2c5fa318-1744-4a5b-8d5c-9a8d8e8f1234',
+          },
+        },
+        true
+      );
+      if (!orphanProfile) throw new Error('Expected orphan profile');
+      await store.markReady(orphanProfile);
+
+      const managedSetup = createSetup('queued', {
+        name: 'Work Claude',
+        agentType: 'claude',
+        accountProfile: {
+          mode: 'oauth',
+          profileId: '3f1d7f54-563e-47a2-bb79-4d4a64a22345',
+        },
+        profileSharedAssets: true,
+      });
+      const resolvedPending = await store.resolve(workspaceId, managedSetup.config, true);
+      if (!resolvedPending) throw new Error('Expected managed setup profile');
+      await store.markReady(resolvedPending);
+
+      const harness = createHarness();
+      seedSetup(harness.flock, managedSetup);
+      await harness.manager.kick();
+      expect(logoutCount).toBe(1);
+      const published = readState(harness.flock).config;
+      expect(published?.accountProfile).toEqual(managedSetup.config.accountProfile);
+      expect(published?.profileSharedAssets).toBe(true);
+      harness.manager.stop();
+    } finally {
+      storeSpy.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

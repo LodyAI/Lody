@@ -12,7 +12,7 @@ import {
   StatusPageCode,
   StatusPageDetails,
 } from '@/components/status-page';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import {
   buildErrorBoundaryReport,
   collectErrorBoundaryEnvironment,
@@ -40,6 +40,7 @@ export function MessageListErrorFallback({
   componentStack,
   resetErrorBoundary,
 }: ErrorBoundaryFallbackProps) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [detailsOpen, setDetailsOpen] = useState(false);

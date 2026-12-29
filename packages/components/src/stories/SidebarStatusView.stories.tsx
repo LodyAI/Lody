@@ -5,6 +5,7 @@ import type { Meta, StoryObj } from '@storybook/react';
 import { useState } from 'react';
 import type { PinSection } from '@lody/shared';
 import { LoroSidebar } from '@/components/loro-sidebar';
+import { SidebarIdleSessionsSync, SidebarWokenSessionsSync } from '@/components/sidebar-row-shared';
 import { isSidebarBucketCollapsed } from '@/lib/sidebar-status-group';
 import type {
   SidebarUpdatedBucketKey,
@@ -31,6 +32,7 @@ type DemoSession = {
   snoozedUntil?: number;
   settledAt?: number;
   focusRestoredAt?: number;
+  openedByRowSessionId?: string;
   prStatus?: 'open' | 'draft' | 'merged' | 'closed';
   prCiState?: 's' | 'f' | 'p';
   prUrl?: string;
@@ -90,6 +92,28 @@ const INITIAL_SESSIONS: DemoSession[] = [
     prUrl: 'https://github.com/lodyai/lody/pull/412',
   },
   {
+    // Expired snooze (2h ago) on a 3-day-old conversation: stays in its manual slot, not unread.
+    id: 'woken-1',
+    title: 'Review mobile drawer spacing notes',
+    subtitle: 'lodyai/lody',
+    latestMessageAt: NOW - 3 * DAY,
+    isPinned: false,
+    orderKey: '8280',
+    snoozedUntil: NOW - 2 * HOUR,
+  },
+  {
+    id: 'woken-2',
+    title: 'Check retry backoff on flaky stream',
+    subtitle: 'lodyai/lody',
+    latestMessageAt: NOW - 3 * DAY,
+    isPinned: false,
+    orderKey: '8380',
+    snoozedUntil: NOW - 45 * MINUTE,
+    prStatus: 'open',
+    prCiState: 's',
+    prUrl: 'https://github.com/lodyai/lody/pull/418',
+  },
+  {
     id: 'focus-4',
     title: 'Nightly benchmark sweep',
     subtitle: 'lodyai/lody',
@@ -99,10 +123,11 @@ const INITIAL_SESSIONS: DemoSession[] = [
     hasUnreadMessages: true,
   },
   {
+    // Quiet for ten days but never settled: stays in Focus with the idle mark.
     id: 'focus-5',
     title: 'Audit E2EE recovery key backup flow',
     subtitle: 'lodyai/lody',
-    latestMessageAt: NOW - 6 * HOUR,
+    latestMessageAt: NOW - 10 * DAY,
     isPinned: false,
     orderKey: '84',
   },
@@ -144,6 +169,7 @@ const INITIAL_SESSIONS: DemoSession[] = [
     subtitle: 'lodyai/lody',
     latestMessageAt: NOW - 9 * DAY,
     isPinned: false,
+    settledAt: NOW - 8 * DAY,
   },
   {
     id: 'settled-3',
@@ -151,7 +177,30 @@ const INITIAL_SESSIONS: DemoSession[] = [
     subtitle: 'lodyai/lody',
     latestMessageAt: NOW - 14 * DAY,
     isPinned: false,
+    settledAt: NOW - 13 * DAY,
   },
+];
+
+/** An orchestrator with sub-conversations: they follow it wherever it is moved. */
+const SUB_CONVERSATION_SESSIONS: DemoSession[] = [
+  ...INITIAL_SESSIONS,
+  ...(
+    [
+      ['child-tests', 'Add sidebar regression tests', {}],
+      ['child-docs', 'Update the sidebar docs', {}],
+      ['child-done', 'Survey how other apps nest rows', { settledAt: NOW - 60_000 }],
+    ] as const
+  ).map(([id, title, fields]) => ({
+    ...INITIAL_SESSIONS.find((session) => session.id === 'focus-1')!,
+    id,
+    title,
+    orderKey: undefined,
+    isWorking: false,
+    hasUnreadMessages: false,
+    latestMessageAt: NOW - 5 * 60_000,
+    openedByRowSessionId: 'focus-1',
+    ...fields,
+  })),
 ];
 
 const toItem = (session: DemoSession): SidebarUpdatedItem => ({
@@ -169,6 +218,8 @@ const toItem = (session: DemoSession): SidebarUpdatedItem => ({
   hasUnreadMessages: session.hasUnreadMessages,
   snoozedUntil: session.snoozedUntil ?? null,
   settledAt: session.settledAt ?? null,
+  lastReadAt: session.hasUnreadMessages ? null : session.latestMessageAt,
+  openedByRowSessionId: session.openedByRowSessionId ?? null,
   focusRestoredAt: session.focusRestoredAt ?? null,
   prStatus: session.prStatus,
   prCiState: session.prCiState,
@@ -177,10 +228,12 @@ const toItem = (session: DemoSession): SidebarUpdatedItem => ({
 
 function StatusViewPlayground({
   initialCollapsedBuckets = {},
+  initialSessions = INITIAL_SESSIONS,
 }: {
+  initialSessions?: DemoSession[];
   initialCollapsedBuckets?: Partial<Record<SidebarUpdatedBucketKey, boolean>>;
 }) {
-  const state = useStatusViewStoryState(INITIAL_SESSIONS, INITIAL_PIN_SECTIONS, toItem);
+  const state = useStatusViewStoryState(initialSessions, INITIAL_PIN_SECTIONS, toItem);
   const { conversations: sessions, setConversations: setSessions } = state;
   const [selectedId, setSelectedId] = useState<string>('focus-1');
   const [pinnedCollapsed, setPinnedCollapsed] = useState(false);
@@ -192,6 +245,8 @@ function StatusViewPlayground({
 
   return (
     <div {...stylex.props(themeStyles.row)}>
+      <SidebarIdleSessionsSync idleSessionIds={state.idleSessionIds} />
+      <SidebarWokenSessionsSync wokenSessionIds={state.wokenSessionIds} />
       <LoroSidebar
         workspaceName="Lody"
         userEmail="alex@lody.ai"
@@ -208,6 +263,7 @@ function StatusViewPlayground({
         }
         pinSectionActions={state.pinSectionActions}
         updatedItems={state.updatedItems}
+        statusTiers={state.statusTiers}
         updatedSelectedItemId={selectedId}
         updatedBucketsCollapsed={collapsedBuckets}
         onToggleUpdatedBucket={(key) =>
@@ -248,9 +304,10 @@ function StatusViewPlayground({
             <code>3d</code>). Drag a row into Focus or use the context menu to restore.
           </p>
           <p>
-            <strong>Settled (已完成)</strong>: collapsed by default; includes manually settled and
-            7+ day inactive sessions. Right-click any row to test <strong>Later</strong>,{' '}
-            <strong>Settle</strong>, and <strong>Move to Focus</strong>.
+            <strong>Settled (已完成)</strong>: collapsed by default; only explicitly settled
+            sessions, newest settle first. A Focus row quiet for 7 days shows a faint idle mark
+            instead. Right-click any row to test <strong>Later</strong>, <strong>Settle</strong>,
+            and <strong>Move to Focus</strong>.
           </p>
         </div>
       </div>
@@ -279,6 +336,14 @@ export const ExpandedLaterAndSettled: Story = {
       later: false,
       settled: false,
     },
+  },
+};
+
+/** Sub-conversations nest under their parent and move with it; a settled one stays in Settled. */
+export const SubConversations: Story = {
+  args: {
+    initialSessions: SUB_CONVERSATION_SESSIONS,
+    initialCollapsedBuckets: { later: false, settled: false },
   },
 };
 

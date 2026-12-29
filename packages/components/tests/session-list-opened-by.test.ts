@@ -4,7 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
-import { buildOpenedBySessionTree } from '../src/lib/session-opened-by-tree';
+import {
+  buildOpenedBySessionTree,
+  buildSidebarParentLookup,
+} from '../src/lib/session-opened-by-tree';
 import {
   buildGroups,
   getVisibleSessionGroupRows,
@@ -102,6 +105,78 @@ describe('session group opened-by tree', () => {
     expect(visible).toHaveLength(MAX_VISIBLE_SESSIONS);
     expect(visible).not.toContain('opened');
   });
+
+  it('detaches parentConversationId=null rows to top-level and own workspace group while keeping provenance', () => {
+    const parentMeta: SessionMeta = {
+      id: 'parent' as SessionId,
+      machineId: 'machine-1' as MachineId,
+      userId: 'user-1',
+      cliType: 'builtin',
+      agentType: 'codex',
+      createdAt: '2026-04-22T09:00:00.000Z',
+      lastMessageAt: 1000,
+      project: { kind: 'github', repoFullName: 'org/repo-a' },
+    };
+    const detachedMeta: SessionMeta = {
+      id: 'detached' as SessionId,
+      machineId: 'machine-1' as MachineId,
+      userId: 'user-1',
+      cliType: 'builtin',
+      agentType: 'codex',
+      createdAt: '2026-04-22T09:05:00.000Z',
+      lastMessageAt: 2000,
+      openedBySessionId: 'parent' as SessionId,
+      parentConversationId: null,
+      project: { kind: 'github', repoFullName: 'org/repo-b' },
+    };
+    const attachedMeta: SessionMeta = {
+      id: 'attached' as SessionId,
+      machineId: 'machine-1' as MachineId,
+      userId: 'user-1',
+      cliType: 'builtin',
+      agentType: 'codex',
+      createdAt: '2026-04-22T09:10:00.000Z',
+      lastMessageAt: 3000,
+      parentConversationId: 'parent' as SessionId,
+      project: { kind: 'github', repoFullName: 'org/repo-b' },
+    };
+    const all = [parentMeta, detachedMeta, attachedMeta];
+    const rows = buildSessionListRows(
+      all,
+      { scope: 'my', currentUserId: 'user-1', defaultTitle: 'Untitled' },
+      all
+    );
+    const detachedRow = rows.find((row) => row.sessionId === 'detached')!;
+    const attachedRow = rows.find((row) => row.sessionId === 'attached')!;
+    expect(detachedRow.openedBySessionId).toBe('parent');
+    expect(detachedRow.openerRootSessionId).toBe('parent');
+    expect(detachedRow.openedByRowSessionId).toBeNull();
+    expect(attachedRow.openedBySessionId).toBeNull();
+    expect(attachedRow.openerRootSessionId).toBeNull();
+    expect(attachedRow.openedByRowSessionId).toBe('parent');
+
+    const placed = placeWorkspaceSessionsWithOpeners(
+      {
+        chatSessions: [],
+        repoSessions: rows,
+        projectGroupSessions: [],
+        localProjectSessionsByKey: new Map(),
+      } satisfies WorkspaceSidebarGroups,
+      {
+        sessions: all,
+        isRenderedLocalProject: () => false,
+        parentLookup: buildSidebarParentLookup(all),
+        toTaskRows: () => [],
+        latestMessageAt: (s) => s.lastMessageAt ?? 0,
+      }
+    );
+    expect(placed.repoSessions.find((r) => r.sessionId === 'detached')?.repoFullName).toBe(
+      'org/repo-b'
+    );
+    expect(placed.repoSessions.find((r) => r.sessionId === 'attached')?.repoFullName).toBe(
+      'org/repo-a'
+    );
+  });
 });
 
 describe('SessionList opened-by rendering', () => {
@@ -178,7 +253,7 @@ describe('SessionList opened-by rendering', () => {
   // A pinned section header sticks only within its parent box, so that box must hold the rows.
   it.each([
     { state: 'loaded', sessions: [makeRow({ sessionId: 'opener' })], props: {} },
-    // Folded: GitHub Worktrees hands the list no rows or repos.
+    // Folded: Repositories hands the list no rows or repos.
     { state: 'folded', sessions: [], props: { repos: [] } },
     { state: 'loading', sessions: [], props: { repos: [], isLoading: true } },
   ])('keeps its section header in the list root while $state', ({ sessions, props }) => {
@@ -234,11 +309,11 @@ describe('SessionList opened-by rendering', () => {
       ?.querySelector('[data-session-row-leading-slot]');
     expect(openerLeading?.querySelectorAll('button')).toHaveLength(1);
     expect(openerLeading?.querySelector('[data-session-opened-by-toggle]')).not.toBeNull();
-    // A child keeps both connectors there instead.
+    // A child keeps its connector there instead.
     const childLeading = container
       ?.querySelector('[data-sidebar-session-id="opened-1"]')
       ?.querySelector('[data-session-row-leading-slot]');
-    expect(childLeading?.querySelectorAll('[data-session-tree-connector]')).toHaveLength(2);
+    expect(childLeading?.querySelector('[data-session-tree-connector="trunk"]')).not.toBeNull();
   });
 
   it('lets the disclosure toggle own keyboard activation without navigating', () => {
@@ -317,6 +392,100 @@ describe('SessionList opened-by rendering', () => {
 
     expect(container?.querySelector('[data-sidebar-session-id="opened-1"]')).toBeNull();
   });
+
+  it('aggregates hidden child failure, waiting, and working priority onto a folded opener row', () => {
+    // Failed child surfaces failed-turn indicator and summary label on a quiet folded opener.
+    renderList(
+      [
+        makeRow({ sessionId: 'opener', latestMessageAt: '2026-04-22T10:00:00.000Z' }),
+        makeRow({
+          sessionId: 'child-failed',
+          openedBySessionId: 'opener',
+          hasFailedTurn: true,
+          latestMessageAt: '2026-04-22T09:30:00.000Z',
+        }),
+      ],
+      { opener: true }
+    );
+    const failedIndicator = container?.querySelector(
+      '[data-sidebar-session-id="opener"] [data-session-row-indicator]'
+    );
+    expect(failedIndicator).not.toBeNull();
+    expect(failedIndicator?.getAttribute('data-session-failed-turn')).toBe('');
+    expect(failedIndicator?.getAttribute('aria-label')).toContain('1 failed');
+
+    // Waiting outranks failed: `data-session-failed-turn` must not be stamped when waiting wins.
+    flushSync(() => root?.unmount());
+    container?.remove();
+    renderList(
+      [
+        makeRow({ sessionId: 'opener', latestMessageAt: '2026-04-22T10:00:00.000Z' }),
+        makeRow({
+          sessionId: 'child-failed',
+          openedBySessionId: 'opener',
+          hasFailedTurn: true,
+          latestMessageAt: '2026-04-22T09:30:00.000Z',
+        }),
+        makeRow({
+          sessionId: 'child-waiting',
+          openedBySessionId: 'opener',
+          isWaitingPermission: true,
+          latestMessageAt: '2026-04-22T09:40:00.000Z',
+        }),
+      ],
+      { opener: true }
+    );
+    const mixedIndicator = container?.querySelector(
+      '[data-sidebar-session-id="opener"] [data-session-row-indicator]'
+    );
+    expect(mixedIndicator?.hasAttribute('data-session-failed-turn')).toBe(false);
+    expect(mixedIndicator?.getAttribute('aria-label')).toContain('1 waiting for approval');
+    expect(mixedIndicator?.getAttribute('aria-label')).toContain('1 failed');
+
+    // Parent's own higher-priority `working` is not overwritten by a lower-priority folded child `failedTurn`.
+    flushSync(() => root?.unmount());
+    container?.remove();
+    renderList(
+      [
+        makeRow({
+          sessionId: 'opener',
+          isWorking: true,
+          latestMessageAt: '2026-04-22T10:00:00.000Z',
+        }),
+        makeRow({
+          sessionId: 'child-failed',
+          openedBySessionId: 'opener',
+          hasFailedTurn: true,
+          latestMessageAt: '2026-04-22T09:30:00.000Z',
+        }),
+      ],
+      { opener: true }
+    );
+    const workingOpenerIndicator = container?.querySelector(
+      '[data-sidebar-session-id="opener"] [data-session-row-indicator]'
+    );
+    expect(workingOpenerIndicator).not.toBeNull();
+    expect(workingOpenerIndicator?.hasAttribute('data-session-failed-turn')).toBe(false);
+    expect(workingOpenerIndicator?.getAttribute('aria-label')).toBeNull();
+
+    // Quiet hidden children keep the folded opener row quiet.
+    flushSync(() => root?.unmount());
+    container?.remove();
+    renderList(
+      [
+        makeRow({ sessionId: 'opener', latestMessageAt: '2026-04-22T10:00:00.000Z' }),
+        makeRow({
+          sessionId: 'child-quiet',
+          openedBySessionId: 'opener',
+          latestMessageAt: '2026-04-22T09:30:00.000Z',
+        }),
+      ],
+      { opener: true }
+    );
+    expect(
+      container?.querySelector('[data-sidebar-session-id="opener"] [data-session-row-indicator]')
+    ).toBeNull();
+  });
 });
 
 describe('Workspace placement under openers across groups', () => {
@@ -349,7 +518,7 @@ describe('Workspace placement under openers across groups', () => {
     placeWorkspaceSessionsWithOpeners(natural, {
       sessions,
       isRenderedLocalProject: rendered,
-      resolveOpenerRowId: (id) => id ?? null,
+      parentLookup: buildSidebarParentLookup(sessions),
       toTaskRows,
       latestMessageAt: (session) => session.lastMessageAt ?? 0,
     });
@@ -421,6 +590,35 @@ describe('Workspace placement under openers across groups', () => {
     // A hidden project (or a pinned opener, absent from every Workspace group)
     // cannot host the row, so it stays where it was.
     expect(place(natural, [opener], () => false)).toBe(natural);
+  });
+
+  it('merges GitHub repository groups whose names differ only by casing and displays the newest casing', () => {
+    const legacyLower = makeRow({
+      sessionId: 'legacy-lower',
+      repoFullName: 'LodyAI/lody',
+      latestMessageAt: 100,
+    });
+    const currentUpper = makeRow({
+      sessionId: 'current-upper',
+      repoFullName: 'LodyAI/Lody',
+      latestMessageAt: 200,
+    });
+
+    const groups = buildGroups(
+      [legacyLower, currentUpper],
+      [
+        { repoFullName: 'LodyAI/lody', collapsed: true },
+        { repoFullName: 'LodyAI/Lody', collapsed: false },
+      ],
+      false
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.repoFullName).toBe('LodyAI/Lody');
+    expect(groups[0]?.collapsed).toBe(true);
+    expect(groups[0]?.sessions.map((row) => row.sessionId)).toEqual([
+      'current-upper',
+      'legacy-lower',
+    ]);
   });
 });
 

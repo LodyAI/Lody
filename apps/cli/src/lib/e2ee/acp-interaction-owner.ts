@@ -8,7 +8,7 @@ import {
   e2eeAcpInteractionInputContext,
   e2eeAcpInteractionResponseContext,
 } from '@lody/shared/e2ee-rpc';
-import type { RpcSecretEnvelope, RpcSecretPublicKey } from '@lody/shared';
+import type { RpcSecretEnvelopeV2, RpcSecretPublicKeyV2 } from '@lody/shared';
 
 type Params = z.infer<typeof E2eeAcpInteractionParamsSchema>;
 type Start = Extract<Params, { action: 'start' }>;
@@ -20,8 +20,10 @@ type Context = {
   authority?: { isCurrent(): boolean; signal: AbortSignal };
 };
 type Recipient = {
-  publicKey: RpcSecretPublicKey;
-  decrypt(envelope: RpcSecretEnvelope, context: string): Promise<string>;
+  publicKey: RpcSecretPublicKeyV2;
+  decrypt(envelope: RpcSecretEnvelopeV2, context: string): Promise<string>;
+  /** Zeroes the seed; called whenever the session drops its recipient. */
+  dispose(): void;
 };
 type Work = { result: Promise<unknown>; cancel(): Promise<void> | void };
 
@@ -33,8 +35,8 @@ type Session = {
   controller: AbortController;
   recipient?: Recipient;
   work?: Work;
-  progress: Array<{ cursor: number; value: unknown; bytes: number; pinned?: boolean }>;
-  progressBytes: number;
+  /** An item gets its cursor when it is first sent, so dropping a queued one leaves no gap. */
+  progress: Array<{ cursor?: number; value: unknown }>;
   nextCursor: number;
   deliveredCursor: number;
   acknowledgedCursor: number;
@@ -49,6 +51,19 @@ type Session = {
   onRevoke?: () => void;
 };
 
+/** Beyond this many queued items, the oldest display-only one is dropped. */
+const progressBacklog = 32;
+
+/** Output and download snapshots only inform; sign-in links and prompts must always arrive. */
+const isDisplayOnly = (value: unknown): boolean => {
+  const item = value as { status?: unknown; type?: unknown } | null;
+  return (
+    item?.status === 'output' ||
+    item?.status === 'runtime-download' ||
+    item?.type === 'machine/acp-binary-progress'
+  );
+};
+
 /** Owns one machine/workspace's encrypted ACP interactions. Call close when its runtime stops.
  * The caller must provide the verified feature context, and journal original requests before invoking.
  */
@@ -56,7 +71,11 @@ export function createAcpInteractionOwner(options: {
   workspaceId: string;
   machineId: string;
   createRecipient(): Promise<Recipient>;
-  encrypt(key: RpcSecretPublicKey, plaintext: string, context: string): Promise<RpcSecretEnvelope>;
+  encrypt(
+    key: RpcSecretPublicKeyV2,
+    plaintext: string,
+    context: string
+  ): Promise<RpcSecretEnvelopeV2>;
   start(args: {
     requestId: string;
     configId: Start['configId'];
@@ -85,7 +104,12 @@ export function createAcpInteractionOwner(options: {
   if (!Number.isFinite(closeTimeout) || closeTimeout <= 0 || closeTimeout > 30_000)
     throw new Error('e2ee_acp_invalid_close_timeout');
   let closed = false;
+  const dropRecipient = (session: Session) => {
+    session.recipient?.dispose();
+    session.recipient = undefined;
+  };
   const remove = (id: string, session: Session) => {
+    dropRecipient(session);
     if (session.authority && session.onRevoke)
       session.authority.signal.removeEventListener('abort', session.onRevoke);
     if (sessions.get(id) === session) sessions.delete(id);
@@ -95,17 +119,15 @@ export function createAcpInteractionOwner(options: {
       if (state === 'expired') {
         session.state = state;
         session.progress = [];
-        session.progressBytes = 0;
         session.result = undefined;
-        session.recipient = undefined;
+        dropRecipient(session);
       }
       return;
     }
     session.state = state;
     session.progress = [];
-    session.progressBytes = 0;
     session.result = undefined;
-    session.recipient = undefined;
+    dropRecipient(session);
     session.controller.abort();
     if (session.work)
       void Promise.resolve()
@@ -127,9 +149,8 @@ export function createAcpInteractionOwner(options: {
       else {
         session.state = 'cancelled';
         session.progress = [];
-        session.progressBytes = 0;
         session.result = undefined;
-        session.recipient = undefined;
+        dropRecipient(session);
       }
     }
     return current;
@@ -143,17 +164,12 @@ export function createAcpInteractionOwner(options: {
     checkAuthority(session);
     if (now() >= session.deadline) expire(id, session);
   };
-  const bounded = (value: unknown): unknown => {
-    const text = JSON.stringify(value);
-    if (text === undefined || Buffer.byteLength(text) > 65536)
-      throw new Error('e2ee_acp_content_limit');
-    return JSON.parse(text) as unknown;
-  };
+  const detached = (value: unknown): unknown => JSON.parse(JSON.stringify(value)) as unknown;
   const reply = async (id: string, session: Session, context: Context): Promise<Result> => {
     if (!checkAuthority(session)) throw new Error('e2ee_acp_authority_revoked');
     ensureLive(id, session);
     const progress = session.progress[0];
-    if (progress) progress.pinned = true;
+    if (progress) progress.cursor ??= session.nextCursor++;
     const state = progress ? 'running' : session.state;
     const result: Result = { type: 'machine/acp-interaction', interactionRequestId: id, state };
     if (state === 'running' && session.recipient)
@@ -177,7 +193,7 @@ export function createAcpInteractionOwner(options: {
       );
       if (!checkAuthority(session)) throw new Error('e2ee_acp_authority_revoked');
       ensureLive(id, session);
-      if (progress && session.progress[0]?.cursor === progress.cursor) {
+      if (progress?.cursor !== undefined && session.progress[0] === progress) {
         session.deliveredCursor = Math.max(session.deliveredCursor, progress.cursor);
       } else if (!progress && session.state !== state) return reply(id, session, context);
       if (progress && now() >= session.deadline) return reply(id, session, context);
@@ -210,7 +226,6 @@ export function createAcpInteractionOwner(options: {
           consumed: new Set(),
           submitted: new Set(),
           progress: [],
-          progressBytes: 0,
           nextCursor: 1,
           deliveredCursor: 0,
           acknowledgedCursor: 0,
@@ -236,7 +251,7 @@ export function createAcpInteractionOwner(options: {
           if (now() >= context.expiresAt) throw new Error('e2ee_acp_start_expired');
           if (!checkAuthority(session)) throw new Error('e2ee_acp_authority_revoked');
           if (closed || session.state !== 'running') {
-            session.recipient = undefined;
+            dropRecipient(session);
             session.settled = true;
             expire(id, session);
             return reply(id, session, context);
@@ -295,8 +310,7 @@ export function createAcpInteractionOwner(options: {
               if (!checkAuthority(session) || session.state !== 'running' || now() >= deadline)
                 return;
               try {
-                const value = bounded(progress);
-                const bytes = Buffer.byteLength(JSON.stringify(value));
+                const value = detached(progress);
                 const previous = session.progress[session.progress.length - 1];
                 const current = value as Record<string, unknown> | null;
                 const prior = previous?.value as Record<string, unknown> | null;
@@ -306,7 +320,7 @@ export function createAcpInteractionOwner(options: {
                   !Array.isArray(current) &&
                   !Array.isArray(prior) &&
                   previous &&
-                  !previous.pinned &&
+                  previous.cursor === undefined &&
                   ((current.status === 'runtime-download' &&
                     prior.status === current.status &&
                     prior.runtimeName === current.runtimeName &&
@@ -320,32 +334,23 @@ export function createAcpInteractionOwner(options: {
                       current.stream === prior.stream &&
                       typeof current.output === 'string' &&
                       typeof prior.output === 'string'));
-                if (replaceable && previous) {
-                  const merged =
+                if (replaceable) {
+                  previous.value =
                     current.status === 'output'
                       ? {
                           ...current,
-                          output: (String(prior?.output) + String(current.output)).slice(-8192),
+                          output: (String(prior.output) + String(current.output)).slice(-8192),
                         }
                       : value;
-                  const mergedBytes = Buffer.byteLength(JSON.stringify(merged));
-                  if (session.progressBytes - previous.bytes + mergedBytes <= 262144) {
-                    session.progressBytes += mergedBytes - previous.bytes;
-                    previous.value = merged;
-                    previous.bytes = mergedBytes;
-                    return;
-                  }
-                }
-                if (session.progress.length >= 32 || session.progressBytes + bytes > 262144) {
-                  const queued = session.progress;
-                  const queuedBytes = session.progressBytes;
-                  stop(session, 'cancelled');
-                  session.progress = queued;
-                  session.progressBytes = queuedBytes;
                   return;
                 }
-                session.progress.push({ cursor: session.nextCursor++, value, bytes });
-                session.progressBytes += bytes;
+                if (session.progress.length >= progressBacklog) {
+                  const stale = session.progress.findIndex(
+                    (item) => item.cursor === undefined && isDisplayOnly(item.value)
+                  );
+                  if (stale >= 0) session.progress.splice(stale, 1);
+                }
+                session.progress.push({ value });
               } catch {
                 stop(session, 'cancelled');
               }
@@ -363,9 +368,9 @@ export function createAcpInteractionOwner(options: {
                 if (!checkAuthority(session) || session.state !== 'running' || now() >= deadline)
                   return;
                 try {
-                  session.result = bounded(result);
+                  session.result = detached(result);
                   session.state = 'completed';
-                  session.recipient = undefined;
+                  dropRecipient(session);
                 } catch {
                   stop(session, 'cancelled');
                 }
@@ -392,10 +397,8 @@ export function createAcpInteractionOwner(options: {
         if (params.progressAck > session.deliveredCursor) throw new Error('e2ee_acp_invalid_ack');
         if (params.progressAck > session.acknowledgedCursor) {
           session.acknowledgedCursor = params.progressAck;
-          while (session.progress[0] && session.progress[0].cursor <= params.progressAck) {
-            const removed = session.progress.shift();
-            if (removed) session.progressBytes -= removed.bytes;
-          }
+          while ((session.progress[0]?.cursor ?? Infinity) <= params.progressAck)
+            session.progress.shift();
         }
       }
       if (params.action === 'cancel') stop(session, 'cancelled');
@@ -422,20 +425,26 @@ export function createAcpInteractionOwner(options: {
         session.submitted.add(params.interactionId);
         let invoked = false;
         try {
-          const input = await session.recipient.decrypt(
-            params.inputEnvelope,
-            e2eeAcpInteractionInputContext({
-              workspaceId: options.workspaceId,
-              machineId: options.machineId,
-              requesterDevice: session.requester,
-              interactionRequestId: id,
-              interactionId: params.interactionId,
-            })
-          );
+          const input = await session.recipient
+            .decrypt(
+              params.inputEnvelope,
+              e2eeAcpInteractionInputContext({
+                workspaceId: options.workspaceId,
+                machineId: options.machineId,
+                requesterDevice: session.requester,
+                interactionRequestId: id,
+                interactionId: params.interactionId,
+              })
+            )
+            .catch((cause: unknown) => {
+              // Revocation or cancellation disposes the recipient under a pending decrypt.
+              if (!checkAuthority(session)) throw new Error('e2ee_acp_authority_revoked');
+              if (session.state !== 'running') throw new Error('e2ee_acp_input_unavailable');
+              throw cause;
+            });
           if (!checkAuthority(session)) throw new Error('e2ee_acp_authority_revoked');
           ensureLive(id, session);
-          if (session.state !== 'running' || Buffer.byteLength(input) > 65536)
-            throw new Error('e2ee_acp_input_unavailable');
+          if (session.state !== 'running') throw new Error('e2ee_acp_input_unavailable');
           invoked = true;
           await options.submit({ requestId: id, interactionId: params.interactionId, input });
         } finally {

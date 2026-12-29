@@ -1,9 +1,11 @@
 import * as stylex from '@stylexjs/stylex';
 import type { LodyMachinePresenceResources } from '@lody/shared';
-import { Cpu, HardDrive, MemoryStick } from 'lucide-react';
+import type { ReactNode } from 'react';
+import { Cpu, HardDrive, MemoryStick, type LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { Tooltip } from '@lody/ui/tooltip';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 
 type MetricTone = 'normal' | 'warning' | 'critical';
 
@@ -15,9 +17,9 @@ const styles = stylex.create({
     display: 'flex',
     flexWrap: 'wrap',
     alignItems: 'center',
-    columnGap: space[2],
+    columnGap: space[3],
     rowGap: '2px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: '15px',
     fontWeight: 400,
     fontVariantNumeric: 'tabular-nums',
@@ -26,8 +28,35 @@ const styles = stylex.create({
   item: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: '3px',
+    gap: '4px',
     whiteSpace: 'nowrap',
+  },
+  track: {
+    position: 'relative',
+    width: '28px',
+    height: '5px',
+    flexShrink: 0,
+    overflow: 'hidden',
+    borderRadius: '999px',
+    backgroundColor: colors.trayBackground,
+  },
+  fill: {
+    position: 'absolute',
+    insetBlock: 0,
+    insetInlineStart: 0,
+    minWidth: '2px',
+    borderRadius: '999px',
+    backgroundColor: colors.tertiaryLabel,
+  },
+  fillWidth: (width: string) => ({ width }),
+  fillWarning: {
+    backgroundColor: colors.warning,
+  },
+  fillCritical: {
+    backgroundColor: colors.destructive,
+  },
+  value: {
+    minWidth: '3ch',
   },
   icon: {
     width: '11px',
@@ -64,6 +93,12 @@ function formatCompactNumber(value: number): string {
 function pickUnit(tenthsGiB: number): { divisor: number; suffix: string } {
   if (tenthsGiB >= TIB_IN_TENTHS_GIB) return { divisor: TIB_IN_TENTHS_GIB, suffix: 'T' };
   return { divisor: 10, suffix: 'G' };
+}
+
+function formatTenthsGiB(tenthsGiB: number): string {
+  const safe = Math.max(0, tenthsGiB);
+  const unit = pickUnit(safe);
+  return `${formatCompactNumber(safe / unit.divisor)}${unit.suffix}`;
 }
 
 function formatTenthsGiBPair(numeratorTenthsGiB: number, totalTenthsGiB: number): string {
@@ -103,20 +138,124 @@ function getDiskTone(freeTenthsGiB: number, totalTenthsGiB: number): MetricTone 
   return 'normal';
 }
 
+export type MachineResourceSummaryData = {
+  cpuPercent: number;
+  cpuCores: number;
+  cpuRatio: number;
+  cpuPct: number;
+  cpuTone: MetricTone;
+  memRatio: number;
+  memPct: number;
+  memTone: MetricTone;
+  memText: string;
+  disk: {
+    usedRatio: number;
+    usedPct: number;
+    tone: MetricTone;
+    freeText: string;
+    pairText: string;
+  } | null;
+};
+
+export function summarizeMachineResources(
+  resources: LodyMachinePresenceResources
+): MachineResourceSummaryData {
+  const cpuPercent = Math.max(0, Math.round(resources.cp));
+  const cpuCores = Math.max(1, Math.round(resources.cc));
+  const cpuRatio = clampRatio(cpuPercent / (cpuCores * 100));
+  const memRatio = resources.mt > 0 ? clampRatio(resources.mu / resources.mt) : 0;
+  const hasDisk =
+    typeof resources.df === 'number' && typeof resources.dt === 'number' && resources.dt > 0;
+  const diskUsedRatio = hasDisk ? clampRatio(1 - resources.df! / resources.dt!) : 0;
+  return {
+    cpuPercent,
+    cpuCores,
+    cpuRatio,
+    cpuPct: Math.round(cpuRatio * 100),
+    cpuTone: getCpuTone(cpuPercent, cpuCores),
+    memRatio,
+    memPct: Math.round(memRatio * 100),
+    memTone: getMemoryTone(resources.mu, resources.mt),
+    memText: formatTenthsGiBPair(resources.mu, resources.mt),
+    disk: hasDisk
+      ? {
+          usedRatio: diskUsedRatio,
+          usedPct: Math.round(diskUsedRatio * 100),
+          tone: getDiskTone(resources.df!, resources.dt!),
+          freeText: formatTenthsGiB(resources.df!),
+          pairText: formatTenthsGiBPair(resources.df!, resources.dt!),
+        }
+      : null,
+  };
+}
+
 export function formatMachineResourceText(
   resources: LodyMachinePresenceResources,
   freeSuffix = 'free'
 ): string {
-  const cpuPercent = Math.max(0, Math.round(resources.cp));
-  const cpuCores = Math.max(1, Math.round(resources.cc));
-  const memText = formatTenthsGiBPair(resources.mu, resources.mt);
-  const hasDisk =
-    typeof resources.df === 'number' && typeof resources.dt === 'number' && resources.dt > 0;
-  if (!hasDisk) {
-    return `${cpuPercent}%/${cpuCores}c · ${memText}`;
+  const summary = summarizeMachineResources(resources);
+  if (!summary.disk) {
+    return `${summary.cpuPercent}%/${summary.cpuCores}c · ${summary.memText}`;
   }
-  const diskText = formatTenthsGiBPair(resources.df!, resources.dt!);
-  return `${cpuPercent}%/${cpuCores}c · ${memText} · ${diskText} ${freeSuffix}`;
+  return `${summary.cpuPercent}%/${summary.cpuCores}c · ${summary.memText} · ${summary.disk.pairText} ${freeSuffix}`;
+}
+
+function clampRatio(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(1, Math.max(0, value));
+}
+
+function MetricMeter({
+  icon: Icon,
+  ratio,
+  tone,
+  title,
+  children,
+}: {
+  icon: LucideIcon;
+  ratio: number;
+  tone: MetricTone;
+  title: string;
+  children: ReactNode;
+}) {
+  return (
+    <Tooltip.Root>
+      <Tooltip.Trigger
+        delay={300}
+        render={<span {...stylex.props(styles.item)} aria-label={title} />}
+      >
+        <Icon
+          {...stylex.props(
+            styles.icon,
+            tone === 'warning' && styles.iconWarning,
+            tone === 'critical' && styles.iconCritical
+          )}
+          aria-hidden="true"
+        />
+        <span {...stylex.props(styles.track)} aria-hidden="true">
+          <span
+            {...stylex.props(
+              styles.fill,
+              tone === 'warning' && styles.fillWarning,
+              tone === 'critical' && styles.fillCritical,
+              styles.fillWidth(`${Math.round(clampRatio(ratio) * 100)}%`)
+            )}
+          />
+        </span>
+        <span
+          {...stylex.props(
+            styles.value,
+            tone === 'warning' && styles.valueWarning,
+            tone === 'critical' && styles.valueCritical
+          )}
+          aria-hidden="true"
+        >
+          {children}
+        </span>
+      </Tooltip.Trigger>
+      <Tooltip.Content side="top">{title}</Tooltip.Content>
+    </Tooltip.Root>
+  );
 }
 
 export function MachineResourceSummary({
@@ -127,89 +266,52 @@ export function MachineResourceSummary({
   xstyle?: stylex.StyleXStyles;
 }) {
   const { t } = useTranslation();
-  const cpuPercent = Math.max(0, Math.round(resources.cp));
-  const cpuCores = Math.max(1, Math.round(resources.cc));
-  const cpuTone = getCpuTone(cpuPercent, cpuCores);
-  const memTone = getMemoryTone(resources.mu, resources.mt);
-  const hasDisk =
-    typeof resources.df === 'number' && typeof resources.dt === 'number' && resources.dt > 0;
-  const diskTone = hasDisk ? getDiskTone(resources.df!, resources.dt!) : 'normal';
-
-  const memText = formatTenthsGiBPair(resources.mu, resources.mt);
-  const diskText = hasDisk ? formatTenthsGiBPair(resources.df!, resources.dt!) : null;
+  const summary = summarizeMachineResources(resources);
 
   return (
-    <span {...stylex.props(styles.row, xstyle)}>
-      <span
-        {...stylex.props(
-          styles.item,
-          cpuTone === 'warning' && styles.valueWarning,
-          cpuTone === 'critical' && styles.valueCritical
-        )}
-        title={t('chat.machineSelector.cpuTitle', 'CPU usage {{percent}}% across {{cores}} cores', {
-          percent: cpuPercent,
-          cores: cpuCores,
-        })}
-      >
-        <Cpu
-          {...stylex.props(
-            styles.icon,
-            cpuTone === 'warning' && styles.iconWarning,
-            cpuTone === 'critical' && styles.iconCritical
+    <Tooltip.Provider>
+      <span {...stylex.props(styles.row, xstyle)}>
+        <MetricMeter
+          icon={Cpu}
+          ratio={summary.cpuRatio}
+          tone={summary.cpuTone}
+          title={t(
+            'chat.machineSelector.cpuTitle',
+            'CPU usage {{percent}}% across {{cores}} cores',
+            {
+              percent: summary.cpuPercent,
+              cores: summary.cpuCores,
+            }
           )}
-          aria-hidden="true"
-        />
-        <span>
-          {cpuPercent}%/{cpuCores}c
-        </span>
-      </span>
-
-      <span
-        {...stylex.props(
-          styles.item,
-          memTone === 'warning' && styles.valueWarning,
-          memTone === 'critical' && styles.valueCritical
-        )}
-        title={t('chat.machineSelector.memoryTitle', 'Memory used: {{pair}}', { pair: memText })}
-      >
-        <MemoryStick
-          {...stylex.props(
-            styles.icon,
-            memTone === 'warning' && styles.iconWarning,
-            memTone === 'critical' && styles.iconCritical
-          )}
-          aria-hidden="true"
-        />
-        <span>{memText}</span>
-      </span>
-
-      {diskText ? (
-        <span
-          {...stylex.props(
-            styles.item,
-            diskTone === 'warning' && styles.valueWarning,
-            diskTone === 'critical' && styles.valueCritical
-          )}
-          title={t('chat.machineSelector.diskTitle', 'Disk available: {{pair}}', {
-            pair: diskText,
+        >
+          {summary.cpuPct}%
+        </MetricMeter>
+        <MetricMeter
+          icon={MemoryStick}
+          ratio={summary.memRatio}
+          tone={summary.memTone}
+          title={t('chat.machineSelector.memoryTitle', 'Memory used: {{pair}}', {
+            pair: summary.memText,
           })}
         >
-          <HardDrive
-            {...stylex.props(
-              styles.icon,
-              diskTone === 'warning' && styles.iconWarning,
-              diskTone === 'critical' && styles.iconCritical
-            )}
-            aria-hidden="true"
-          />
-          <span>
-            {diskText}{' '}
-            <span {...stylex.props(diskTone === 'normal' && styles.suffix)}>
+          {summary.memPct}%
+        </MetricMeter>
+        {summary.disk ? (
+          <MetricMeter
+            icon={HardDrive}
+            ratio={summary.disk.usedRatio}
+            tone={summary.disk.tone}
+            title={t('chat.machineSelector.diskTitle', 'Disk available: {{pair}}', {
+              pair: summary.disk.pairText,
+            })}
+          >
+            {summary.disk.freeText}{' '}
+            <span {...stylex.props(summary.disk.tone === 'normal' && styles.suffix)}>
               {t('chat.machineSelector.diskFreeSuffix', 'free')}
             </span>
-          </span>
-        </span>
-      ) : null}
-    </span>
+          </MetricMeter>
+        ) : null}
+      </span>
+    </Tooltip.Provider>
   );
 }

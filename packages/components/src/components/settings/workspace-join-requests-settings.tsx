@@ -1,5 +1,6 @@
 import { seatBillingErrorKey } from './billing-errors';
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
+import { useSeatInvitePreviewRefresh } from '@/hooks/use-seat-invite-preview-refresh';
 import {
   useLegacyWorkspaceMutation,
   useLegacyWorkspaceQuery,
@@ -13,7 +14,7 @@ import { space } from '@lody/ui/tokens/scales.stylex';
 import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
-import { useCloudAction, useCloudQuery } from '@lody/platform/react';
+import { useCloudQuery } from '@lody/platform/react';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { getAppShareUrl } from '@/lib/app-location';
 import { Button } from '@lody/ui/button';
@@ -120,7 +121,6 @@ export function WorkspaceJoinRequestsSettings({
   });
   const rotateLink = useLegacyWorkspaceMutation(cloudOperations.workspaceJoinRequests.rotateLink);
   const revokeLink = useLegacyWorkspaceMutation(cloudOperations.workspaceJoinRequests.revokeLink);
-  const refreshSeatTerms = useCloudAction(cloudOperations.billing.purchaseWorkspaceMemberSeat);
   const reviewRequest = useLegacyWorkspaceMutation(
     cloudOperations.workspaceJoinRequests.reviewRequest
   );
@@ -129,6 +129,11 @@ export function WorkspaceJoinRequestsSettings({
   const seatPreview = useCloudQuery(cloudOperations.billing.getWorkspaceSeatInvitePreview, {
     workspaceId,
     ...(seatPolicyRefreshKey > 0 ? { policyRefreshKey: seatPolicyRefreshKey } : {}),
+  });
+  const { refreshSeatPreview, refreshingSeatPreview } = useSeatInvitePreviewRefresh({
+    workspaceId,
+    preview: seatPreview,
+    enabled: approvalId !== null,
   });
   useReferralPolicyRefresh(
     seatPreview?.status === 'billed'
@@ -394,15 +399,16 @@ export function WorkspaceJoinRequestsSettings({
         }}
         preview={seatPreview}
         pending={busyAction !== null}
+        refreshing={refreshingSeatPreview}
         onOpenBilling={onOpenBilling}
-        onRefresh={() => void run('refresh-billing', () => refreshSeatTerms({ workspaceId }))}
+        onRefresh={() => {
+          refreshSeatPreview?.();
+        }}
         onApprove={() => {
           if (!approvalId || !isSeatAdmissionReady(seatPreview)) return;
+          setApprovalId(null);
           void run(`approve:${approvalId}`, async () => {
-            await refreshSeatTerms({ workspaceId });
             await reviewRequest({ requestId: approvalId, decision: 'approved' });
-            if (!live.current) return;
-            setApprovalId(null);
             void refreshMembers();
           });
         }}
@@ -426,6 +432,7 @@ export function SeatApprovalDialog({
   onOpenChange,
   preview,
   pending,
+  refreshing = false,
   onOpenBilling,
   onRefresh,
   onApprove,
@@ -434,26 +441,27 @@ export function SeatApprovalDialog({
   onOpenChange: (open: boolean) => void;
   preview?: SeatInvitePreview | null;
   pending: boolean;
+  refreshing?: boolean;
   onOpenBilling?: () => void;
   onRefresh: () => void;
   onApprove: () => void;
 }) {
   const { t } = useTranslation();
   return (
-    <Dialog.Root
-      open={open}
-      onOpenChange={(value) => {
-        if (!pending) onOpenChange(value);
-      }}
-    >
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content>
         <Dialog.Header>
           <Dialog.Title>{t('joinRequest.admin.approve')}</Dialog.Title>
           <Dialog.Description>{t('billing.seatApprovalConfirm')}</Dialog.Description>
         </Dialog.Header>
-        <SeatCostNotice preview={preview} />
+        <SeatCostNotice
+          preview={preview}
+          mode="approve"
+          onRefresh={onRefresh}
+          refreshing={refreshing || pending}
+        />
         <Dialog.Footer>
-          <Button variant="ghost" disabled={pending} onClick={() => onOpenChange(false)}>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>
             {t('common.cancel')}
           </Button>
           <Button

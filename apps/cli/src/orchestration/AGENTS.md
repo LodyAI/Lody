@@ -19,11 +19,9 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
   `FiberMap` fibers with Effect Clock timeout and bounded concurrency so slow
   syncs never block unrelated reconciliation; retries arm bounded backoff and
   recheck the fixed user Turn id first.
-- Successful item completion copies only visible assistant text into an 8 KiB
-  `output` preview. The store may further head/tail-bound it to keep the whole
-  completion at 64 KiB; preserve both per-output and aggregate omission metadata.
-  Previews name the omitted code-point range and the history read that returns it;
-  the Session history copy keeps the older strict preview shape ([previews](README.md#output-previews)).
+- Successful item completion copies visible assistant text into an 8,000-token (48 KiB cap)
+  `output` preview; the store bounds completions to 128 KiB and keeps the synced history copy
+  at 8 KiB per item in the legacy strict shape ([previews](README.md#output-previews)).
 - Operation files hold prompts and assistant output; keep them account-private
   (0700/0600 on Unix).
 - Create Operations freeze each target's effective dispatch config at
@@ -38,9 +36,11 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
   Missing authors retain frozen Session/Turn provenance, never human identity.
 - `operation-coordinator.ts` is owned only by the local Host-lease Worker. MCP
   subprocesses may accept Operations but never schedule completion Turns.
-- Reconciliation is level-checked. Loro subscriptions and SQLite directory
-  watch events are hints; startup/lease acquisition scans active Operations and
-  durable Inbox intents and unsettled progress once. The watcher never carries result data.
+- Loro and SQLite watches only signal changes. Scan active Operations, durable Inbox
+  intents and unsettled progress once on startup/lease acquisition.
+  [Watch failures](README.md) keep Inbox available. Poll every five seconds,
+  retry watches with capped backoff and rescan on replacement. Only events reset
+  backoff. Stop cancels both.
 - Synchronous Inbox startup failure disables only Inbox orchestration. Keep ordinary
   dispatch available, reject Inbox-dependent tools before storage access, report no
   Inbox turn work (schedules must not wait on it), and report a runtime warning. Coordinator owns capped startup retry and cancels it on stop;
@@ -60,7 +60,8 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
   exploration and concrete traces whenever scheduling semantics change.
 - Receipts coalesce into one intent when idle, unpaused and released; busy Sessions wait
   for normal release. Claim requires a wakeable result and freezes all available members.
-  Later arrivals wait; pause, empty queues and duplicates cannot wake.
+  Later arrivals wait; pause, empty queues and duplicates cannot wake. Read acknowledgement
+  consumes only unclaimed rows (`claim IS NULL`), keeping claimed batches and `operations` intact.
 - Automatic batches deeper than `LODY_MAX_CHAIN_DEPTH` keep their results queued and
   are reported to the human once ([chain cap](README.md#chain-depth-cap)).
 - The Inbox continuation prompt and `batchPreview` header only describe the delegated
@@ -117,4 +118,7 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
   Session/Turn quotas. Preserve the bypass in both MCP-process materialization
   and daemon recovery replay; otherwise quota rejection degrades into a false
   `TARGET_TIMEOUT`.
+- `standalone: true` create Operations persist terminal item state into `items_json` inside
+  `LodyOperationStore.finish` once target input is durable, skip Inbox wake-ups, and settle
+  `operation_progress` cards at `'created'` rather than `'succeeded'`.
 - Tests use injected clocks and explicit reconciliation/idle barriers.

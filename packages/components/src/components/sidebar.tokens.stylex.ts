@@ -9,11 +9,14 @@ import * as stylex from '@stylexjs/stylex';
  */
 export const sidebar = stylex.defineVars({
   rowText: 'hsl(var(--sidebar-row-foreground))',
-  selectedText: 'hsl(var(--sidebar-selection-foreground))',
+  selectedText: 'var(--lody-paint-sidebar-selected-ink, hsl(var(--sidebar-selection-foreground)))',
   mutedText: 'hsl(var(--sidebar-foreground-muted))',
   faintText: 'hsl(var(--sidebar-foreground-muted) / 0.7)',
   hoverFill: 'hsl(var(--sidebar-hover))',
   selectedFill: 'hsl(var(--sidebar-selection))',
+  innerImage: 'var(--lody-paint-sidebar-inner-image, none)',
+  selectedImage: 'var(--lody-paint-sidebar-selected-image, none)',
+  headerImage: 'var(--lody-paint-sidebar-header-image, none)',
   /**
    * A top-level section header's height. It is also where subsection headers
    * pin (`SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS`), so the two never drift.

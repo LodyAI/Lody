@@ -181,4 +181,4 @@ render of the new conversation (~50ms of script) remains; a clock atom of relati
 re-renders every sidebar row when it ticks, and machine Flock readers re-encode version vectors
 (~4ms) on every mount. The
 bootstrap meta scan is still one synchronous Flock call (~700ms here); `scan` has no
-limit/cursor, so it cannot yield between batches. `includeRaw: false` would cut ~20%. Related scrolling work: [conversation follow modes](../architecture/2026-09-23-conversation-follow-modes.md).
+limit/cursor, so it cannot yield between batches. `includeRaw: false` would cut ~20%. Related scrolling work: conversation follow modes.

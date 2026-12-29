@@ -12,7 +12,7 @@ PR: [#2122](https://github.com/LodyAI/Lody/pull/2122)
 
 ## 决策
 
-- **分类。** 只有这个精确码才会变成 `E2eeDeviceRevokedError`。它仍然继承 `BackendError`、reason 为 `unauthorized`，因此其他调用方的行为不变。[成员控制与本地移除](../../proposed/architecture/2026-10-28-e2ee-member-controls-and-local-removal.zh.md) 中的否决仍然成立：通用无权限响应、未分类的消息、网络失败或账号问题都不会触发删除。
+- **分类。** 只有这个精确码才会变成 `E2eeDeviceRevokedError`。它仍然继承 `BackendError`、reason 为 `unauthorized`，因此其他调用方的行为不变。[成员控制与本地移除](2026-10-28-e2ee-member-controls-and-local-removal.zh.md) 中的否决仍然成立：通用无权限响应、未分类的消息、网络失败或账号问题都不会触发删除。
 - **同一回执、同一清理。** 原来处理成员移除的每个 IPC 位置，现在都把两种类型化的失权传给 `removeLocalWorkspace`，并带上明确原因。宿主写入已有的移除回执；它绑定到具体设备，因为写入时会核对账号、工作区、创世、签名公钥和凭据是否对应当前身份。随后宿主关闭该工作区条目，`cleanupRemovedDesktopWorkspace` 只删除该账号/工作区的身份目录，并只在 custody 中遗忘这一台设备。其他工作区、其他账号以及该成员的其他设备都不受影响。
 - **持久化原因。** 新增的 `revoked_devices` 表在同一个 SQLite 事务中为这条精确回执记录原因。没有这条记录即表示整成员移除，因此已有回执的含义不变，也不需要迁移。打开工作区和清理进行中的门禁都报告 `e2ee_device_revoked`，而不是 `member_removed`。已有的加入安装流程只有在核实换成了不同的签名密钥后，才会同时清除这两条记录。
 - **渲染进程。** `e2eeAccessLoss`识别这两种精确的原生结果。内容桥接会停止 seal、token 和上传，并通过已有的成员移除路径退役运行时，该路径会保留并执行按窗口划分的 IndexedDB 清理。工作区门禁显示"此设备已被移出工作区"，并提供"重新配对此设备"按钮，跳转到已有的加密控制页。控制页把被撤销的身份归类为 `approval-required`，从而显示已有的配对引导。如果撤销发生时控制页正持有 reader，它会先清理再重新打开，而不是显示终止性的"已移除"。

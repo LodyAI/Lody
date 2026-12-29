@@ -1,0 +1,8 @@
+{
+  "title": "使用量・リソース・制御",
+  "pages": [
+    "usage-and-quota",
+    "device-resource-monitoring",
+    "session-orchestration"
+  ]
+}

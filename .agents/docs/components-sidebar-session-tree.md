@@ -16,21 +16,35 @@ unread in the shared ⋯ menu. When a row's whole surface is a navigation anchor
 browser starts its own link drag unless `draggable` sits on the row and the anchor
 opts out.
 
-## Two fields, not one
+## Three fields, distinct roles
 
-`SessionMeta.openedBySessionId` records the Session that created another one — for
-example through the `lody_session_create` MCP tool. Opened Sessions keep their own
-workspace and stay first-class rows. Archive follows the opened-by descendants as
-well as contained Tabs; restore and deletion still use direct containment only. See
-[Session relations](../../specs/session-relations.md). Meanwhile,
-`parentSessionId` children never reach the sidebar at all, so nothing can nest twice.
+`SessionMeta.openedBySessionId` records immutable creation provenance — the Session or Tab
+that created another one (e.g. via `lody_session_create`). `SessionMeta.parentConversationId`
+(`SessionId | null | undefined`) is the mutable logical parent used for sidebar nesting,
+Workspace group placement, Info Bar relations, Status-tree actions, opted-in archive trees,
+and collaboration stop (`null` detaches as standalone, a root id attaches/reparents, and
+`undefined` falls back to `openedBySessionId`). Opened and attached Sessions keep their own
+workspace and stay first-class rows. Restore and permanent deletion still use direct
+containment (`parentSessionId`) only. See [Session relations](../../specs/session-relations.md)
+and the [orchestration hierarchy and unread decision](../notes/implemented/feature/2026-12-06-orchestration-hierarchy-and-unread.md).
+Meanwhile, `parentSessionId` children never reach the sidebar at all, so nothing can nest twice.
 
-`openedByRowSessionId` exists because the precise opener may be a child Tab, which has
-no sidebar row of its own. `buildSidebarOpenerRowResolver` walks `parentSessionId` up to
-the root row to find something that can be indented under. Collapsing the two fields
-into one by rewriting `openedBySessionId` to the root would break "Go to Opener Session"
-and the conversation's "Opened by" entry, which must land on the exact Tab that created
-the Session.
+`openedByRowSessionId` on sidebar row models carries the resolved logical parent row id
+(`resolveSidebarLogicalParentRowId`), keeping explicit `null` distinct from omitted `undefined`
+so detached conversations never fall back to `openedBySessionId`. `openerRootSessionId`
+(`resolveSidebarOpenerProvenanceRootId`) independently preserves the creation opener's root
+route so "Go to Opener Session" and the conversation's "Opened by" entry keep landing on the
+exact Tab that created the Session even after detachment or reparenting.
+
+Manually collapsed opener rows aggregate the highest-priority status of their hidden children
+(`sendFailed > waiting > working > sending > failedTurn > unread`) into the parent row's single
+trailing status mark via memoized `buildFoldedChildrenActivityMap` and
+`sidebarGroupActivityToStatusFlags` in `SidebarRowEndSlot` (`foldedChildrenActivity`), matching
+`SidebarGroupActivityMark` without inline count badges. Changing a root conversation's parent
+opens the workspace-singleton `<ParentConversationPickerHost />` (via
+`useOpenParentConversationPicker`, deriving live root parent and candidates from
+`allActiveSessionsAtom`) and runs inline detaches through `detachSessionParentWithToast`
+(sidebar drag-to-reparent is deferred).
 
 The resolver needs `allActiveSessions` because that is the only view that still contains
 child Tabs; a list that re-derives the set from its own rows cannot resolve openers that
@@ -38,12 +52,25 @@ live outside it.
 
 ## Nesting inside one rendered list
 
-Desktop section membership is resolved before nesting: `getPinnedSessionTreeIds`
-keeps a pinned opener and its visible opened-by descendants together in Pinned.
-Workspace and Updated exclude that same set, so rows never appear twice. This
-does not change descendants' own pin flags: unpinning an opener returns its tree
-to the ordinary list, while an independently pinned descendant keeps its subtree
-in Pinned. Missing or filtered openers do not pull otherwise visible rows into Pinned.
+The shared layout (`resolvePlacements` in `packages/shared/src/status-view/layout.ts`)
+decides where a tree is listed: a sub-conversation takes its parent's place unless
+either is settled, with an approval under a parent in Later standing in Focus
+([Spec](../../specs/sidebar-status-view.md#sub-conversations)). Workspace and Updated
+exclude the layout's pinned and settled rows, so rows never appear twice.
+
+A settled child of an unsettled parent is listed in Settled away from it. The layout
+names that parent (`placeholderParentId`) and keeps its settled children consecutive;
+the desktop list draws a `PlaceholderRow` in front of them, with its own collapse state.
+The placeholder is only a list item: `withoutPlaceholderRows` keeps it out of the count
+and Archive all, and `sidebar-navigation-model.ts` skips it.
+
+The place is derived, not stored. Giving each conversation its own section was tried
+first: moving a parent left its children behind as unkeyed rows at the bottom of Focus,
+which users reported as lost conversations. Copying the parent's section to its children
+on each move was rejected as well: it misses conversations already split, reparenting,
+and writes from older clients. Values those paths stored on a child stay in its metadata
+and take effect again only if it is detached.
+
 Nesting is then resolved inside each rendered list. The tree never hides a Session — a missing,
 cross-section, cycling, or deeper-than-one-level opener degrades to a top-level
 row — and the preview cap counts top-level rows so a bucket's visible size does not
@@ -112,10 +139,15 @@ row's height instead of assuming one. A row is a 1px border, 3px of padding and 
 centered in it, so the trunk reaches `(row - 14px) / 2` above the slot and that plus the
 list's 1px `gap-px` below it. One row's trunk then ends where the next one's begins and a
 nested group reads as one continuous line. The row height is `--sidebar-row-height`;
-unset, it is the app's one-line row, and a list with a different box (the anonymous
-share reader's `py-1` around a body line) publishes its own on its row container. A
-first child under a two-line Updated-mode opener also climbs the opener's project line
-(4px gap plus one footnote line). Every row type draws its title, leading slot and end
+unset, it is the one-line row of Updated and Status. A list with a different box
+publishes its own: the anonymous share reader (`py-1` around a body line), and Workspace
+and local-project rows, which stand on their 20px end slot (28px and 30px). A list that
+forgets to breaks the trunk into one dash per row. A
+first child also climbs a few pixels into its opener's row, so the line starts near the
+disclosure, plus the opener's second line when it has one. One line runs the length of the group
+and only the last child turns it into its title, through a rounded corner; a tick per row
+read as noise once a section held several groups. Trunk and corner are drawn in solid ink
+inside one translucent layer (`connectorInk`), so they do not darken where they overlap. Every row type draws its title, leading slot and end
 slot in `SIDEBAR_ROW_LINE_CLASS` (one subheadline line), never a fixed `h-5`: a fixed
 height is how Updated rows stayed 30px after Workspace rows became 28px and the trunk
 began to overlap into a darker notch at every row. Row lists also paint-contain every
@@ -142,7 +174,7 @@ So status moved to the row's END slot instead, where it replaces the resting met
 cluster (line diff, `Mergeable`, worktree glyph, PR icon, time) for as long as it lasts.
 Both halves of that are deliberate. The leading slot now draws the tree unconditionally,
 so nesting is a stable fact about the list rather than a function of activity. And the
-end slot still shows one thing at a time: a running row reads `[├─ title ......... ◌]`,
+end slot still shows one thing at a time: a running row reads `[│  title ......... ◌]`,
 with nothing competing for the right edge and more room for the title. Nothing is lost —
 the diff, branch, and PR detail were already in the desktop hover info card, which is
 where a user goes when they want numbers rather than a glance.
@@ -159,3 +191,13 @@ The mobile chat rows still keep status on their leading node; their geometry (48
 indent, a selection checkbox in the same slot, a chevron that has to sit outside the row
 button and lift above the edge-back swipe zone) is different enough that the change is a
 separate one to make.
+
+## Proposed: projects as the sidebar unit
+
+The sidebar's main session tree still uses the conversation as its unit, while the
+Bot workspace model has since been implemented alongside it (Primary and Specialist Bot
+sidebar entries, Bot views, and task boards; see
+[Bot UI rules](../../packages/components/src/components/bot/AGENTS.md) and the
+[Bot workspace collaboration draft](../../specs/bot-workspace-collaboration.md)).
+The earlier proposal to list projects instead is recorded in the
+[project mode note](../notes/proposed/feature/2026-11-11-project-coordinator-mode.md).

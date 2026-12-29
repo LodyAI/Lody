@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
+import { WorktreeCheckboxPill } from '@lody/views/shared/workdir-mode-selector';
 import {
   Bot,
-  Check,
   ChevronDown,
   Compass,
   Eye,
@@ -14,6 +14,7 @@ import {
   ShieldCheck,
   ShieldOff,
 } from 'lucide-react';
+import { SiteViewsPreviewScope } from '../views-preview-scope';
 import { Button } from './button';
 import { AgentIcon } from './icons';
 import type { ReplicaAgent, ReplicaLocale } from './types';
@@ -126,7 +127,6 @@ export function ReplicaBranchWorktreePill({
   showWorktree: boolean;
   locale: ReplicaLocale;
 }) {
-  const state = worktree ? 'checked' : 'unchecked';
   return (
     <div className="flex h-6 min-w-0 max-w-full items-center overflow-hidden rounded-md bg-[hsl(var(--composer))] dark:bg-foreground/[0.08]">
       <span className="inline-flex min-w-0 items-center" data-demo="branch">
@@ -145,28 +145,9 @@ export function ReplicaBranchWorktreePill({
         <>
           <span aria-hidden="true" className="h-4 w-px shrink-0 bg-border" />
           <span data-demo="workdir" className="inline-flex shrink-0">
-            <label className="flex h-6 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-none bg-transparent px-2 text-xs font-normal text-foreground/80 transition-colors hover:bg-foreground/[0.06] hover:text-foreground">
-              <button
-                type="button"
-                role="checkbox"
-                aria-checked={worktree}
-                aria-label="Use worktree"
-                data-state={state}
-                data-slot="checkbox"
-                className="peer size-3 shrink-0 rounded-[3px] border border-transparent bg-muted-foreground/15 shadow-none outline-hidden transition-shadow dark:bg-muted-foreground/15 data-[state=checked]:border-transparent data-[state=checked]:bg-muted-foreground/25 data-[state=checked]:text-foreground/80 dark:data-[state=checked]:bg-muted-foreground/25 [&_svg]:size-3"
-              >
-                {worktree ? (
-                  <span
-                    data-state={state}
-                    data-slot="checkbox-indicator"
-                    className="flex items-center justify-center text-current transition-none"
-                  >
-                    <Check />
-                  </span>
-                ) : null}
-              </button>
-              <span>worktree</span>
-            </label>
+            <SiteViewsPreviewScope locale={locale}>
+              <WorktreeCheckboxPill checked={worktree} onCheckedChange={() => {}} />
+            </SiteViewsPreviewScope>
           </span>
         </>
       ) : null}

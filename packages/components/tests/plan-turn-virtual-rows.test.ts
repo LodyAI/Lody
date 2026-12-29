@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { MessageContent, SessionHistoryParsed, SessionId, SessionDoc } from '@lody/shared';
 import { buildChatVirtualRows } from '../src/components/ai-gui/view';
-import { collectSubagentTasks } from '../src/components/ai-gui/subagent-task-panel';
 import { getMessageItemPrefix } from '../src/lib/session-chat-search';
 import {
   CODEX_COLLABORATION_MODE_CONFIG_ID,
@@ -131,8 +130,8 @@ describe('plan-turn-virtual-rows', () => {
     const row = rows.find(
       (candidate) => candidate.type === 'assistant' && candidate.content.kind === 'subagent_tasks'
     );
-    return row?.type === 'assistant'
-      ? collectSubagentTasks(row.item.message.items).map(({ taskId }) => taskId)
+    return row?.type === 'assistant' && row.content.kind === 'subagent_tasks'
+      ? row.content.tasks.map(({ taskId }) => taskId)
       : [];
   };
 

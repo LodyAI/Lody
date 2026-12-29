@@ -6,6 +6,9 @@ import { ElectronMenuHandler } from '@/components/electron-menu-handler';
 import { AppCommands } from '@/components/app-commands';
 import { CommandPalette } from '@/components/commands/command-palette';
 import { SessionSubConversationConfirmationDialog } from '@/components/sessions/session-sub-conversation-confirmation';
+import { ParentConversationPickerHost } from '@/components/sessions/parent-conversation-picker-dialog';
+import { MachinePairingHost } from '@/components/chat/use-machine-pairing-flow';
+import { WorkspaceDetachedPanelHost } from '@/components/sessions/side-panel/workspace-detached-panel-host';
 import { useObserveWindowReadEngagement } from '@/lib/window-read-engagement';
 
 export function AuthenticatedWorkspaceContent({
@@ -23,6 +26,9 @@ export function AuthenticatedWorkspaceContent({
       <AppCommands />
       <CommandPalette />
       <SessionSubConversationConfirmationDialog />
+      <ParentConversationPickerHost />
+      <MachinePairingHost />
+      <WorkspaceDetachedPanelHost />
       {showWorkspaceCheckout && <WorkspaceCheckoutPendingDialog />}
     </>
   );

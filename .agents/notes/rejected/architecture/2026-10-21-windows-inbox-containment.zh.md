@@ -11,7 +11,7 @@ PR: [#1778](https://github.com/LodyAI/Lody/pull/1778)
 
 2026-11-16 拒绝：#2090 已删除本阶段要扩展的 Inbox 进程身份日志、释放证明和 `unreleased` 结果；执行 owner 只保留有界清理用的终止句柄。保留本记录，是因为记录的根 PID 或父进程退出仍不能证明整棵进程树已释放。
 
-Windows 启动恢复不能仅凭已记录的根 PID 推断整棵进程树已经释放：父进程退出后后代仍可能存活，PID 复用也会改变身份。第二阶段拟在资源 acquisition 时使用 Windows Job Object 或等价受控容器，持久化代际身份并验证整个容器实际退出。[本次人工恢复](../../archived/bug-fix/2026-10-21-manual-inbox-recovery.zh.md) 不实现该方案。[可用性决定](../../implemented/bug-fix/2026-10-29-inbox-no-durable-block.zh.md) 已取代离线证明与持久准入阻塞；本提案仅涉及未来清理的容器归属。
+Windows 启动恢复不能仅凭已记录的根 PID 推断整棵进程树已经释放：父进程退出后后代仍可能存活，PID 复用也会改变身份。第二阶段拟在资源 acquisition 时使用 Windows Job Object 或等价受控容器，持久化代际身份并验证整个容器实际退出。本次人工恢复 不实现该方案。[可用性决定](../../implemented/bug-fix/2026-10-29-inbox-no-durable-block.zh.md) 已取代离线证明与持久准入阻塞；本提案仅涉及未来清理的容器归属。
 
 ## 重新评估的触发条件与拟议边界
 

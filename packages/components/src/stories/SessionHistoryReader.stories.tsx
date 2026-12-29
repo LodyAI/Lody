@@ -161,3 +161,43 @@ export const NarrowMacWindowChinese: Story = {
 };
 
 export const MissingMachineName: Story = { args: { machineName: undefined } };
+
+export const DesktopMultiTab: Story = {
+  args: {
+    onBack: undefined,
+    onSelect: fn(),
+    parentSession: {
+      id: sessionId,
+      userId: 'owner',
+      title: 'Switch branch and finish lodyd',
+      machineId: 'm' as MachineId,
+      cliType: 'builtin',
+      agentType: 'codex',
+      branchName: 'feat/lodyd',
+      repoFullName: 'LodyAI/lody',
+      createdAt: '2026-10-01T00:00:00Z',
+    },
+    childSessions: [
+      {
+        id: 'readable-child-1' as SessionId,
+        parentSessionId: sessionId,
+        userId: 'owner',
+        title: 'Verify cargo tests',
+        machineId: 'm' as MachineId,
+        cliType: 'builtin',
+        agentType: 'codex',
+        createdAt: '2026-10-01T00:05:00Z',
+      },
+      {
+        id: 'readable-child-2' as SessionId,
+        parentSessionId: sessionId,
+        userId: 'owner',
+        title: 'Review E2EE vault checks',
+        machineId: 'm' as MachineId,
+        cliType: 'builtin',
+        agentType: 'codex',
+        createdAt: '2026-10-01T00:10:00Z',
+      },
+    ],
+  },
+};

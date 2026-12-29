@@ -1,5 +1,26 @@
+import { parseSessionLink } from '@lody/shared/session-link';
 import { selectTranscriptHistoryPositions } from '@lody/shared/session-data';
-import type { SessionBackend } from '@/session/session-backend';
+import {
+  DEFAULT_GITLAB_BASE_URL,
+  GIT_HOST_CONTROL_MR_PROTOCOL_VERSION,
+  MachineGitHostControlResultSchema,
+  MachineGitHostRequestSecretEnvelopeSchema,
+  MachineGitHostResultSecretEnvelopeSchema,
+  isDefaultGitHubRemoteRepo,
+  isManagedRemoteProject,
+  machineSupportsGitHostControl,
+  normalizeRemoteRepoRef,
+  readSessionBotId,
+  type BotId,
+  type GitLabRepoRef,
+  type RemoteRepoRef,
+} from '@lody/shared';
+import { GitHostService, getDefaultGitHostService } from '@/lib/git-hosts';
+import type {
+  SessionBackend,
+  SessionHistoryReadPort,
+  SessionTranscriptSource,
+} from '@/session/session-backend';
 import {
   readProjectDefaultMcpIds,
   syncMcpCatalog,
@@ -13,10 +34,15 @@ import {
 } from '@/lib/session-command-environment';
 import { FlockSyncUnavailableError } from '@/lib/loro/flock-sync-errors';
 import type { SessionSteerResponse } from '@lody/shared';
-import { normalizeMcpServerIdSelection, resolveSessionConversationConfig } from '@lody/shared';
+import {
+  computeActivityWatermarkPatch,
+  normalizeMcpServerIdSelection,
+  resolveSessionConversationConfig,
+} from '@lody/shared';
 import type { SessionLiveActivity } from '@lody/shared/local-machine-rpc';
 import {
   getMachineRoomId,
+  machineSupportsE2eeRoostStreams,
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
   OPERATION_INBOX_PROTOCOL_VERSION,
@@ -32,6 +58,8 @@ export {
   MachineFlockReadUnavailableError,
   SessionRunConfigValidationError,
 } from './session-catalog-read';
+import { sessionInboxCommand } from './session-inbox';
+import { completionItems, summarizeCompletionCounts } from '@/orchestration/inbox/model';
 import {
   formatDidYouMeanSuffix,
   resolveMcpAgentConfigSelection,
@@ -56,6 +84,7 @@ import {
   getAcpModelEffortChoices,
   getAcpModelFastSupport,
   getAcpModelSpeedTiers,
+  isAcpPermissionConfigOption,
   withAcpConfigOptionsForModel,
   machineSupportsPreparedSessionInputProtocol,
   machineSupportsMemoryProviders,
@@ -73,11 +102,13 @@ import {
   matchesSessionDiscovery,
   type SessionDiscoveryFilters,
 } from '@/lib/discovery-query';
+import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { v4 as uuidV4 } from 'uuid';
 import {
+  extractLocalProjectLocalBranchNames,
   localProjectsLegacy,
   selectLocalProjectBranchSelector,
 } from '@lody/shared/node/local-project';
@@ -87,13 +118,13 @@ import {
   MachineStatusResponseSchema,
   SessionCancelResponseSchema,
   SessionStatusFactory,
+  canPermanentlyDeleteSession,
+  isWorkspaceAdminRole,
   readSessionOperationTargets,
   type BillingQuotaAdmission,
-  countBillableSessionTurns,
-  evaluateBillingQuota,
   evaluateSessionCreateQuota,
+  evaluateSessionTurnQuota,
   formatSessionQuotaRejection,
-  FREE_SESSION_TURN_LIMIT,
   isBillingQuotaExempt,
   getAcpCapabilityCacheKey,
   getBuiltinDefaultModeId,
@@ -101,8 +132,11 @@ import {
   getReadableAcpCapabilityCacheEntry,
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
   getMachineFlockDocId,
+  planStatusViewCommand,
   readMachineFlockRowsFromFlock,
   resolveActiveAssistantTurnId,
+  resolveLogicalParentRowId,
+  statusViewSessionsFromMetas,
   getServerNow,
   getSessionRoomId,
   getSessionIdFromRoomId,
@@ -117,6 +151,11 @@ import {
   isAcpFastModeConfigId,
   isAcpNormalSpeedAlias,
   isAcpThoughtLevelConfigOption,
+  formatBranchAlreadyExistsError,
+  formatBranchNotFoundError,
+  githubBranchExists,
+  hasGitBranchRefConflict,
+  isValidGitBranchName,
   reconcileAgentRoleRunConfig,
   resolveAgentRunConfigSelection,
   resolveBaseBranchPreference,
@@ -147,6 +186,8 @@ import {
 } from '@lody/shared';
 import { readSessionHistoryMetadata, type SessionTurn } from '@lody/shared/session-data';
 import { AuthClient } from '@/lib/auth';
+import { setCliAnalyticsUserId } from '@/lib/analytics/posthog';
+import { createCliDailyActiveTracker } from './analytics-events';
 import {
   dispatchLocalControl,
   withWorkspaceManager as withCommandWorkspaceManager,
@@ -161,6 +202,7 @@ import {
   printJson,
   resolveStructuredOutputMode as resolveOutputMode,
   resolveWorkspaceOrThrow,
+  resolveWorkspaceSelectorEnv,
   selectWorkspaceSummary,
   syncDocForRead,
   syncCommandTime,
@@ -169,20 +211,37 @@ import {
   type CommonCommandOptions,
 } from '@/lib/command-runtime';
 import { LoroDocumentManager, type SessionDocument } from '@/lib/loro/doc';
+import {
+  archiveLocalSessionViaRustIpc,
+  assertSupportedLocalIpcOptions,
+  cancelLocalSessionViaRustIpc,
+  chatLocalSessionViaRustIpc,
+  createLocalSessionViaRustIpc,
+  historyLocalSessionViaRustIpc,
+  listLocalSessionsViaRustIpc,
+  resolveRustLocalControlTarget,
+  statusLocalSessionViaRustIpc,
+} from '@/lib/rust-local-session-ipc';
 import { renderTerminalTable } from '@/lib/terminal-table';
 import {
   canDelegateMachineUseForCliToken,
   canRequestMachineForCliToken,
   canUseMachineForCliToken,
+  ensureCloudMachineAwakeForCliToken,
+  type EnsureCloudMachineAwakeForCliResult,
   type WorkspaceBillingEntitlement,
+  type WorkspaceGitHubRepository,
   listWorkspaceGitHubRepositoriesForCliToken,
   listWorkspacesForToken,
   type MachineAccessCheckResult,
   type WorkspaceSummary,
 } from '@/lib/workspace';
+import { getWorkspaceGitHubAccessTokenForCliToken } from '@/lib/github-token-manager';
+import { LODY_AUTH_URL } from '@/utils/const';
 import { readMachineLocalProjects } from '@/lib/local-project-meta';
 import { getSessionCommandEnvironment } from '@/lib/session-command-environment';
 import { listMergedAgentConfigs } from '@/lib/agent-config-machine-flock';
+import { openMachineAgentRows } from '@/lib/machine-agent-rows';
 import {
   applyAgentRoleCreateTarget,
   composeAgentRolePrompt,
@@ -201,7 +260,11 @@ import {
 import { flushTelemetry } from '@/instrument';
 import { captureSessionCommandEvent } from './analytics-events';
 import { readMachineAccessWithBoundedRetry } from '@/session/session-access-retry';
-import { createSessionBackend, readHistoryEntry } from '@/session/session-backend';
+import {
+  createSessionBackend,
+  openSessionReadPort,
+  readHistoryEntry,
+} from '@/session/session-backend';
 import { Effect } from 'effect';
 import { createSessionObserveWriter, resolveObserveSelection } from './session-observe';
 import { acquireSessionObservation } from './session-observe-runtime';
@@ -278,6 +341,10 @@ type PromptOptions = {
   promptFile?: string;
 };
 
+export type SessionCreatePlacement =
+  | { readonly kind: 'standalone' }
+  | { readonly kind: 'subconversation'; readonly parentConversationId?: SessionId };
+
 export type CreateOptions = CommonOptions &
   PromptOptions & {
     inputAttachments?: SessionInputAttachment[];
@@ -295,10 +362,17 @@ export type CreateOptions = CommonOptions &
     sessionOwnerUserId?: string;
     parent?: string;
     useCurrentSessionAsParent?: boolean;
+    /** CLI `--standalone`: `conversationPlacement` of kind `standalone`. */
+    standalone?: boolean;
+    /** Mutually exclusive logical placement: standalone fire-and-forget vs sub-conversation. */
+    conversationPlacement?: SessionCreatePlacement;
     repo?: string;
+    gitlabRepo?: string;
+    gitlabBaseUrl?: string;
     localProject?: string;
     worktree?: boolean;
     branch?: string;
+    newBranch?: string;
     mode?: string;
     model?: string;
     configOption?: string[];
@@ -330,6 +404,7 @@ export type CreateOptions = CommonOptions &
      * Materialization/replay must not add a second remote read barrier.
      */
     workspaceMetaPrewriteSatisfied?: boolean;
+    cloudMachineWakeSatisfied?: boolean;
   };
 
 export type ChatOptions = CommonOptions &
@@ -338,6 +413,8 @@ export type ChatOptions = CommonOptions &
     model?: string;
     configOption?: string[];
     mcpServerIds?: string;
+    deliveryMode?: string;
+    steer?: boolean;
     wait?: boolean;
     timeout?: number;
   };
@@ -425,6 +502,7 @@ type SessionStatusResult = {
   };
   openedBySessionId?: SessionId;
   openedByRootSessionId?: SessionId;
+  parentConversationId?: SessionId | null;
   parentSessionId?: SessionId;
   latestUserMsgId?: string;
   processingUserMsgId?: string;
@@ -439,6 +517,7 @@ export type SessionTranscriptEntry = {
   role: SessionTranscriptRole;
   author?: MessageAuthor;
   timestamp: string;
+  completedAt?: string;
   text: string;
 };
 
@@ -467,6 +546,7 @@ type ResolvedCreateContext = {
   parentSessionId?: SessionId;
   openedBySessionId?: SessionId;
   openedByRootSessionId?: SessionId;
+  openedByBotId?: BotId;
 };
 
 type SessionActivityTimestampManager = {
@@ -587,6 +667,40 @@ function parsePositiveIntOption(value: string): number {
 
 const resolveStructuredOutputMode = resolveOutputMode;
 
+export function resolveChatDeliveryMode(options: {
+  deliveryMode?: string;
+  steer?: boolean;
+  wait?: boolean;
+}): SessionChatDeliveryMode {
+  const normalizedDeliveryMode = normalizeCliValue(options.deliveryMode);
+  if (
+    options.deliveryMode !== undefined &&
+    normalizedDeliveryMode !== 'queue' &&
+    normalizedDeliveryMode !== 'steer' &&
+    normalizedDeliveryMode !== 'interrupt'
+  ) {
+    throw new Error(
+      `Invalid --delivery-mode value: ${normalizedDeliveryMode ?? JSON.stringify(options.deliveryMode)}. Expected "queue", "steer" or "interrupt".`
+    );
+  }
+  if (options.steer && normalizedDeliveryMode && normalizedDeliveryMode !== 'steer') {
+    throw new Error(`Cannot combine --steer with --delivery-mode ${normalizedDeliveryMode}.`);
+  }
+  const deliveryMode: SessionChatDeliveryMode =
+    normalizedDeliveryMode === 'interrupt'
+      ? 'interrupt'
+      : options.steer || normalizedDeliveryMode === 'steer'
+        ? 'steer'
+        : 'queue';
+  if (deliveryMode === 'steer' && options.wait) {
+    throw new Error(
+      'Cannot combine --wait with steer delivery (--steer or --delivery-mode steer). ' +
+        'Steered messages inject into the active turn instead of creating a new assistant turn to wait on.'
+    );
+  }
+  return deliveryMode;
+}
+
 export function shouldWaitForSessionCompletion(options: {
   wait?: boolean;
   json?: boolean;
@@ -604,7 +718,34 @@ function formatTranscriptImage(item: Extract<MessageContent, { type: 'image' }>)
   return fileName ? `[image: ${fileName}]` : '[image]';
 }
 
-function formatVisibleTranscriptItem(item: MessageContent): string | undefined {
+function formatOperationCompletionSummary(
+  item: Extract<MessageContent, { type: 'operation_completion' }>
+): string {
+  const { completion } = item;
+  if (completion.type === 'error') {
+    const msg = completion.error.message.replace(/\s+/g, ' ').trim().slice(0, 200);
+    return `[operation_completion ${item.operationId} (${item.operationKind}): error ${completion.error.code}${msg ? ` - ${msg}` : ''}]`;
+  }
+  const items = completionItems(completion);
+  const targets: string[] = [];
+  for (const entry of items) {
+    if (targets.length < 5 && entry.target?.sessionId) {
+      targets.push(
+        entry.label ? `${entry.label}(${entry.target.sessionId})` : entry.target.sessionId
+      );
+    }
+  }
+  const counts = summarizeCompletionCounts(items);
+  const targetSuffix = targets.length
+    ? `; targets: ${targets.join(', ')}${items.length > targets.length ? `, +${items.length - targets.length} more` : ''}`
+    : '';
+  return `[operation_completion ${item.operationId} (${item.operationKind}): ${completion.type}${counts ? ` (${counts})` : ''}${targetSuffix}]`;
+}
+
+function formatVisibleTranscriptItem(
+  item: MessageContent,
+  options?: { summarizeOperationCompletions?: boolean }
+): string | undefined {
   if (item.type === 'text') {
     return normalizeCliValue(item.text);
   }
@@ -619,6 +760,9 @@ function formatVisibleTranscriptItem(item: MessageContent): string | undefined {
   }
 
   if (item.type === 'operation_completion') {
+    if (options?.summarizeOperationCompletions) {
+      return formatOperationCompletionSummary(item);
+    }
     return JSON.stringify({
       type: item.type,
       deliveryId: item.deliveryId,
@@ -634,12 +778,13 @@ function formatVisibleTranscriptItem(item: MessageContent): string | undefined {
 
 function extractTranscriptText(
   items: MessageContent[] | undefined,
-  role: SessionTranscriptRole
+  role: SessionTranscriptRole,
+  options?: { summarizeOperationCompletions?: boolean }
 ): string | undefined {
   if (role === 'assistant') {
     let lastVisible: string | undefined;
     for (const item of items ?? []) {
-      const visible = formatVisibleTranscriptItem(item);
+      const visible = formatVisibleTranscriptItem(item, options);
       if (visible) {
         lastVisible = visible;
       }
@@ -649,7 +794,7 @@ function extractTranscriptText(
 
   const parts: string[] = [];
   for (const item of items ?? []) {
-    const visible = formatVisibleTranscriptItem(item);
+    const visible = formatVisibleTranscriptItem(item, options);
     if (visible) {
       parts.push(visible);
     }
@@ -684,17 +829,27 @@ export function isVisibleTranscriptTurn(
 /** Format one raw row at its raw position, or `undefined` when not displayable. */
 export function toSessionTranscriptEntry(
   index: number,
-  entry: SessionTurn
+  entry: SessionTurn,
+  options?: { summarizeOperationCompletions?: boolean }
 ): SessionTranscriptEntry | undefined {
   if (!isVisibleTranscriptTurn(entry)) return undefined;
-  const text = extractTranscriptText(entry.items as MessageContent[] | undefined, entry.role);
+  const text = extractTranscriptText(
+    entry.items as MessageContent[] | undefined,
+    entry.role,
+    options
+  );
   if (!text) return undefined;
+  const completedAt =
+    typeof entry.endedAt === 'number' && Number.isFinite(entry.endedAt)
+      ? new Date(entry.endedAt).toISOString()
+      : undefined;
   return {
     index,
     id: entry.id,
     role: entry.role,
     ...(entry.author ? { author: entry.author } : {}),
     timestamp: entry.timestamp,
+    ...(completedAt ? { completedAt } : {}),
     text,
   };
 }
@@ -722,39 +877,49 @@ export function selectSessionTranscriptEntries(
   return selected;
 }
 
-/** Count visible rows and hydrate the requested transcript positions. */
+/**
+ * The visible transcript: the last `limit` visible turns (or all of them), with
+ * `hasMore` and, where the reader counts them, `total`. A local replica selects
+ * over its whole history and always reports `total`; a native engine reader
+ * reads back from the tail only and reports `hasMore` alone.
+ */
 export async function readSessionTranscript(
-  backend: Pick<SessionBackend, 'readHistory' | 'readHistorySelection' | 'readHistoryTranscript'>,
+  backend: Pick<SessionHistoryReadPort, 'readHistory'> & SessionTranscriptSource,
   options: { all?: boolean; limit?: number; reverse?: boolean }
-): Promise<{ total: number; entries: SessionTranscriptEntry[] }> {
+): Promise<{ total?: number; hasMore: boolean; entries: SessionTranscriptEntry[] }> {
   if (options.all) {
     const transcript = toSessionTranscriptEntries(await backend.readHistory());
     return {
       total: transcript.length,
+      hasMore: false,
       entries: selectSessionTranscriptEntries(transcript, options),
     };
   }
-  let total = 0,
+  let hasMore = false,
+    total: number | undefined,
     positions: number[] = [];
   let selected: SessionHistoryInput[];
   if (backend.readHistoryTranscript) {
     const result = await backend.readHistoryTranscript(options);
     total = result.total;
+    hasMore = result.hasMore;
     positions = result.positions;
     selected = result.entries;
-  } else {
+  } else if ('readHistorySelection' in backend) {
     selected = await backend.readHistorySelection(
       (rows) => {
         const result = selectTranscriptHistoryPositions(rows, options);
         total = result.total;
+        hasMore = result.total > result.positions.length;
         positions = result.positions;
         return positions;
       },
       { transcriptVisibility: true }
     );
-  }
+  } else throw new Error('session_transcript_unavailable');
   return {
-    total,
+    ...(total === undefined ? {} : { total }),
+    hasMore,
     entries: selected.flatMap((entry, index) => {
       const formatted = toSessionTranscriptEntry(positions[index]!, entry);
       return formatted ? [formatted] : [];
@@ -1002,12 +1167,16 @@ export async function rollbackPendingSessionCreate(
   }
 }
 
+const sessionCommandDailyActive = createCliDailyActiveTracker();
+
 function getAuthContextOrThrow(): AuthContext {
   const authClient = new AuthClient(getLogger('session'));
   const authInfo = authClient.getAuthInfo();
   if (!authInfo) {
     throw new Error('Not logged in. Run `lody login` first.');
   }
+  setCliAnalyticsUserId(authInfo.user.id);
+  sessionCommandDailyActive.recordIfNewDay();
 
   return {
     token: authInfo.token,
@@ -1022,9 +1191,10 @@ function getAuthContextOrThrow(): AuthContext {
 async function withWorkspaceManager<T>(
   auth: AuthContext,
   workspace: WorkspaceSummary,
-  fn: (manager: LoroDocumentManager) => Promise<T>
+  fn: (manager: LoroDocumentManager) => Promise<T>,
+  options?: { offline?: boolean }
 ): Promise<T> {
-  return withCommandWorkspaceManager(auth, workspace, 'session', fn);
+  return withCommandWorkspaceManager(auth, workspace, 'session', fn, options);
 }
 
 async function listSessionMetasForWorkspace(manager: LoroDocumentManager): Promise<SessionMeta[]> {
@@ -1130,15 +1300,18 @@ async function assertSessionCreateQuota(args: {
   );
 }
 
-async function checkSessionTurnQuotaAndReadHistory(args: {
+export async function checkSessionTurnQuotaAndReadHistory(args: {
   manager: LoroDocumentManager;
   workspace: WorkspaceSummary;
   sessionDoc: SessionDocument;
   userTurnId?: string;
 }): Promise<Awaited<ReturnType<typeof readSessionHistoryMetadata>> | undefined> {
-  // Same ordering as session create: settle the plan before reading the doc.
+  // Settle the entitlement before reading the doc; only checkout-pending workspaces
+  // are blocked from sending turns.
   const entitlement = await getWorkspaceBillingEntitlementBestEffort(args.manager, args.workspace);
-  if (!entitlement || isBillingQuotaExempt(entitlement)) return undefined;
+  if (!entitlement) return undefined;
+  const admission = evaluateSessionTurnQuota(entitlement);
+  if (admission.allowed) return undefined;
   const backend = await createSessionBackend(args.sessionDoc, await args.sessionDoc.getMetaState());
   const [history, queue] = await Promise.all([
     readSessionHistoryMetadata(backend.history),
@@ -1151,14 +1324,7 @@ async function checkSessionTurnQuotaAndReadHistory(args: {
   ) {
     return history;
   }
-  assertQuotaAdmission(
-    evaluateBillingQuota({
-      ...entitlement,
-      current: countBillableSessionTurns({ history, queue }),
-      limit: FREE_SESSION_TURN_LIMIT,
-    }),
-    'session_turn'
-  );
+  assertQuotaAdmission(admission, 'session_turn');
   return history;
 }
 
@@ -1210,11 +1376,98 @@ export async function assertSessionManagementAccess(args: {
   return current;
 }
 
+/**
+ * Agents may only archive sessions; permanent deletion via CLI requires running
+ * outside an agent session and being the conversation owner, workspace owner,
+ * or workspace admin (tabs/side chats follow their main conversation).
+ */
+export function assertCliSessionDeleteAllowed(args: {
+  session: Pick<SessionMeta, 'id' | 'userId' | 'parentSessionId'>;
+  parentSession?: Pick<SessionMeta, 'id' | 'userId'> | null;
+  currentUserId: string;
+  workspaceRole: string | null | undefined;
+  env?: NodeJS.ProcessEnv;
+}): void {
+  const env = args.env ?? process.env;
+  if (normalizeCliValue(env.LODY_SESSION_ID)) {
+    throw new Error(
+      'Permanent deletion is not allowed inside an agent session. Use `lody session archive` instead.'
+    );
+  }
+  if (
+    !canPermanentlyDeleteSession({
+      session: args.session,
+      parentSession: args.parentSession,
+      currentUserId: args.currentUserId,
+      workspaceRole: args.workspaceRole,
+      isLocalOnly: false,
+    })
+  ) {
+    throw new Error(
+      'Only the conversation owner, workspace owner, or a workspace admin can permanently delete this session.'
+    );
+  }
+}
+
+/**
+ * Verifies CLI permanent-deletion access for a discovered target. Verified
+ * workspace owners and admins skip the machine/project editing access check;
+ * plain members and unknown roles still require machine editing access.
+ *
+ * In an encrypted workspace, the server's `workspace.role` is never trusted:
+ * the role is read fresh from the encrypted runtime's own member ledger.
+ */
+export async function assertCliSessionDeleteTargetAccess(args: {
+  manager: Pick<LoroDocumentManager, 'repo'> &
+    Partial<Pick<LoroDocumentManager, 'isEncryptedWorkspace' | 'getVerifiedEncryptedMemberRole'>>;
+  targetId: SessionId;
+  currentUserId: string;
+  workspaceRole: string | null | undefined;
+  resolveWorkspaceRole?: () => Promise<string | null | undefined>;
+  env?: NodeJS.ProcessEnv;
+  assertManagementAccess: (targetId: SessionId) => Promise<SessionMeta>;
+}): Promise<void> {
+  const env = args.env ?? process.env;
+  if (normalizeCliValue(env.LODY_SESSION_ID)) {
+    throw new Error(
+      'Permanent deletion is not allowed inside an agent session. Use `lody session archive` instead.'
+    );
+  }
+  const effectiveWorkspaceRole = args.manager.isEncryptedWorkspace?.()
+    ? ((await args.manager.getVerifiedEncryptedMemberRole?.()) ?? null)
+    : args.resolveWorkspaceRole
+      ? await args.resolveWorkspaceRole()
+      : args.workspaceRole;
+  const targetMeta = isWorkspaceAdminRole(effectiveWorkspaceRole)
+    ? await resolveSessionMetaOrThrow(args.manager as LoroDocumentManager, args.targetId)
+    : await args.assertManagementAccess(args.targetId);
+  const parentEntry = targetMeta.parentSessionId
+    ? await args.manager.repo.getDocMeta(getSessionRoomId(targetMeta.parentSessionId))
+    : undefined;
+  const parentSession =
+    parentEntry && !isLoroRepoDocDeleted(parentEntry)
+      ? ({
+          ...(parentEntry.meta as SessionMeta),
+          id: targetMeta.parentSessionId!,
+        } as SessionMeta)
+      : null;
+  assertCliSessionDeleteAllowed({
+    session: targetMeta,
+    parentSession,
+    currentUserId: args.currentUserId,
+    workspaceRole: effectiveWorkspaceRole,
+    env,
+  });
+}
+
 export async function runSessionOperationWithSyncedMetadata(
   manager: LoroDocumentManager,
   sessionId: SessionId,
   operation: Extract<SessionOperation, 'archive' | 'restore' | 'delete'>,
-  assertCanManage: (sessionId: SessionId) => Promise<unknown>
+  assertCanManage: (sessionId: SessionId) => Promise<unknown>,
+  options?: {
+    onBeforePhase?: (phase: 'preflight' | 'write') => Promise<void>;
+  }
 ): Promise<SessionId[]> {
   const reason = `session.${operation}:${sessionId}`;
   await syncWorkspaceMetaForRead(manager, `${reason}:prewrite`);
@@ -1224,9 +1477,11 @@ export async function runSessionOperationWithSyncedMetadata(
     throw new Error(`Session ${sessionId} is not archived.`);
   }
   // Preflight the entire discovered set before any write or cleanup.
+  await options?.onBeforePhase?.('preflight');
   for (const target of targets) await assertCanManage(target.id);
   // Keep the root discoverable if deleting a child fails. Writes are not a
   // transaction; each owning machine observes state and reconciles resources.
+  await options?.onBeforePhase?.('write');
   for (const target of operation === 'delete' ? [...targets].reverse() : targets) {
     await assertCanManage(target.id);
     const roomId = getSessionRoomId(target.id);
@@ -1424,7 +1679,7 @@ export async function resolveLocalProjectBranchForCreate(
 
   if (gitState.branches.length === 0) {
     if (requestedBranch?.trim()) {
-      throw new Error(`Local project branch not found: ${requestedBranch.trim()}`);
+      throw new Error(formatBranchNotFoundError('local', requestedBranch.trim()));
     }
     if (options.requireGit === true) {
       throw new Error('The local project does not have a branch to use as a worktree base.');
@@ -1440,9 +1695,16 @@ export async function resolveLocalProjectBranchForCreate(
   // `branch` is either a selector this project reported or a name a human typed
   // as `--branch`. A typed `main` may match both refs/heads/main and
   // refs/remotes/origin/main, so validate it the way git resolves it.
-  await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(project.rootPath, branch, {
-    preferLocalOnCollision: true,
-  });
+  try {
+    await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(project.rootPath, branch, {
+      preferLocalOnCollision: true,
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('Local project branch not found:')) {
+      throw new Error(formatBranchNotFoundError('local', branch), { cause: error });
+    }
+    throw error;
+  }
   return branch;
 }
 
@@ -1499,32 +1761,83 @@ export function filterAuthorizedLocalProjectCandidates<T extends LocalProjectSel
   return localProjects.filter((project) => authorizedLocalProjectIds.has(project.id));
 }
 
+export function parseCliSessionTarget(raw: string): {
+  sessionId: SessionId;
+  linkWorkspaceId?: string;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed.includes('://')) {
+    return { sessionId: trimmed as SessionId };
+  }
+  const parsed = parseSessionLink(trimmed);
+  if (!parsed) {
+    throw new Error(`Invalid session link: ${trimmed}`);
+  }
+  if (parsed.tabSessionId) {
+    throw new Error('Use the child session ID directly instead of a compound tab link.');
+  }
+  return {
+    sessionId: parsed.sessionId as SessionId,
+    ...(parsed.workspaceId ? { linkWorkspaceId: parsed.workspaceId } : {}),
+  };
+}
+
+function resolveCliSessionTarget(sessionIdArg: string | undefined): {
+  sessionId: SessionId;
+  linkWorkspaceId?: string;
+} {
+  const rawSessionId =
+    normalizeCliValue(sessionIdArg) ?? normalizeCliValue(process.env.LODY_SESSION_ID);
+  if (!rawSessionId) {
+    throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
+  }
+  return parseCliSessionTarget(rawSessionId);
+}
+
+function mergeSessionWorkspaceSelector(
+  explicitSelector: string | undefined,
+  linkWorkspaceId: string | undefined
+): string | undefined {
+  const normalizedExplicit = resolveWorkspaceSelectorEnv(explicitSelector);
+  if (linkWorkspaceId && normalizedExplicit && normalizedExplicit !== linkWorkspaceId) {
+    throw new Error(
+      `Session link targets workspace ${linkWorkspaceId}, which conflicts with workspace selector ${normalizedExplicit}. Pass --workspace ${linkWorkspaceId} explicitly.`
+    );
+  }
+  return linkWorkspaceId ?? normalizedExplicit;
+}
+
 async function resolveWorkspaceForSessionOrThrow(
   auth: AuthContext,
   sessionId: SessionId,
-  options?: ResolveWorkspaceForSessionOptions
+  options?: ResolveWorkspaceForSessionOptions & { linkWorkspaceId?: string }
 ): Promise<WorkspaceSummary> {
   const offline = typeof options === 'object' && options.offline === true;
   const selector = typeof options === 'string' ? options : options?.workspace;
+  const linkWorkspaceId = typeof options === 'object' ? options.linkWorkspaceId : undefined;
   const shouldSync = !offline;
   const syncReason = typeof options === 'object' ? options.reason : undefined;
-  const effectiveSelector =
-    normalizeCliValue(selector) ?? normalizeCliValue(process.env.LODY_WORKSPACE_ID);
+  const effectiveSelector = mergeSessionWorkspaceSelector(selector, linkWorkspaceId);
   const workspaces = await listWorkspaceCandidates(auth, {
     offline,
     selector: effectiveSelector,
   });
   const sessionExistsInWorkspace = async (workspace: WorkspaceSummary): Promise<boolean> =>
-    await withWorkspaceManager(auth, workspace, async (manager) => {
-      if (shouldSync) {
-        await syncWorkspaceMetaForRead(
-          manager,
-          syncReason ?? `session.resolve:${sessionId}:${workspace.id}`
-        );
-      }
-      const raw = await manager.repo.getDocMeta(getSessionRoomId(sessionId));
-      return !!raw?.meta && !isLoroRepoDocDeleted(raw);
-    });
+    await withWorkspaceManager(
+      auth,
+      workspace,
+      async (manager) => {
+        if (shouldSync) {
+          await syncWorkspaceMetaForRead(
+            manager,
+            syncReason ?? `session.resolve:${sessionId}:${workspace.id}`
+          );
+        }
+        const raw = await manager.repo.getDocMeta(getSessionRoomId(sessionId));
+        return !!raw?.meta && !isLoroRepoDocDeleted(raw);
+      },
+      { offline }
+    );
 
   if (effectiveSelector) {
     const workspace = selectWorkspaceSummary(workspaces, effectiveSelector);
@@ -2040,22 +2353,43 @@ export function validateTurnConfigOptionValues(
    * them here would reject values that are valid for the target model.
    */
   skipIds?: ReadonlySet<string>,
-  freshness: MachineFlockFreshness = { confirmed: true }
+  freshness: MachineFlockFreshness = { confirmed: true },
+  options?: { skipModelValidation?: boolean }
 ): void {
   const entries = Object.entries(values ?? {}).filter(([id]) => !skipIds?.has(id));
   if (entries.length === 0) {
+    return;
+  }
+  const optionsById = new Map(
+    (capability?.configOptions ?? []).map((option) => [option.id, option])
+  );
+  const isModelSelectorEntry = (id: string, option?: AcpConfigOptionSummary) =>
+    option?.category === 'model' || (!option && id === 'model');
+  if (options?.skipModelValidation) {
+    for (const [id, value] of entries) {
+      if (isModelSelectorEntry(id, optionsById.get(id)) && typeof value !== 'string') {
+        throw new SessionRunConfigValidationError(
+          `Config option "${id}" expects a select value.`,
+          'agent_config'
+        );
+      }
+    }
+  }
+  const checkedEntries = options?.skipModelValidation
+    ? entries.filter(([id]) => !isModelSelectorEntry(id, optionsById.get(id)))
+    : entries;
+  if (checkedEntries.length === 0) {
     return;
   }
   if (!capability?.configOptions) {
     assertMachineFlockCacheSufficient(
       freshness,
       'ACP config options are unavailable in the local replica.',
-      { kind: 'ACP option', id: entries[0]?.[0] }
+      { kind: 'ACP option', id: checkedEntries[0]?.[0] }
     );
     throw new Error('ACP config options are unavailable for the selected agent.');
   }
-  const optionsById = new Map(capability.configOptions.map((option) => [option.id, option]));
-  for (const [id, value] of entries) {
+  for (const [id, value] of checkedEntries) {
     const option = optionsById.get(id);
     if (!option) {
       assertMachineFlockCacheSufficient(
@@ -2065,7 +2399,7 @@ export function validateTurnConfigOptionValues(
       );
       throw new SessionRunConfigValidationError(
         `Unknown ACP config option for the selected agent: ${id}.`,
-        'agent_config'
+        isAcpPermissionConfigOption({ id }) || id === 'mode' ? 'permission' : 'agent_config'
       );
     }
     const error = validateConfigOptionValue(option, value);
@@ -2326,7 +2660,8 @@ function getSupportedTurnSelectorIds(
 export function validateTurnModeAndModel(
   config: Pick<ResolvedTurnDispatchConfig, 'modeId' | 'modelId'>,
   capability: AcpCapabilityCacheEntry | undefined,
-  freshness: MachineFlockFreshness = { confirmed: true }
+  freshness: MachineFlockFreshness = { confirmed: true },
+  options?: { skipModelValidation?: boolean }
 ): void {
   if (config.modeId && !getSupportedTurnSelectorIds(capability, 'mode').has(config.modeId)) {
     assertMachineFlockCacheSufficient(
@@ -2338,7 +2673,11 @@ export function validateTurnModeAndModel(
     if (capability) throw new SessionRunConfigValidationError(message, 'permission');
     throw new Error(message);
   }
-  if (config.modelId && !getSupportedTurnSelectorIds(capability, 'model').has(config.modelId)) {
+  if (
+    !options?.skipModelValidation &&
+    config.modelId &&
+    !getSupportedTurnSelectorIds(capability, 'model').has(config.modelId)
+  ) {
     assertMachineFlockCacheSufficient(
       freshness,
       `ACP model is absent from the local replica: ${config.modelId}.`,
@@ -2443,9 +2782,7 @@ async function readAgentAcpCapabilityFromRepo(
   if (!args.agentConfigId) {
     return undefined;
   }
-  const handle = await args.manager.repo.openFlockDoc(
-    getMachineFlockDocId(args.workspaceId, args.machineId)
-  );
+  const handle = await openMachineAgentRows(args.manager.repo, args.workspaceId, args.machineId);
   const capabilities = getMachineFlockAcpCapabilities(
     readMachineFlockRowsFromFlock(handle.flock, {
       families: ACP_CAPABILITY_ROW_FAMILIES,
@@ -2698,7 +3035,8 @@ async function removeHistoryEntryById(
 
 export async function updateSessionActivityTimestamps(
   manager: SessionActivityTimestampManager,
-  sessionId: SessionId
+  sessionId: SessionId,
+  options?: { skipReadReceipt?: boolean; alertUser?: boolean }
 ): Promise<void> {
   const nowMs = getServerNow();
   const roomId = getSessionRoomId(sessionId);
@@ -2706,10 +3044,19 @@ export async function updateSessionActivityTimestamps(
   if (isLoroRepoDocDeleted(existing)) return;
   const meta = existing?.meta as SessionMeta | undefined;
 
-  await manager.repo.upsertDocMeta(roomId, {
-    lastMessageAt: nowMs,
-    lastReadAt: nowMs,
-  } satisfies Partial<SessionMeta>);
+  const patch = computeActivityWatermarkPatch(meta, nowMs, { alertUser: options?.alertUser });
+  if (!options?.skipReadReceipt) {
+    const currentLastReadAt =
+      typeof meta?.lastReadAt === 'number' && Number.isFinite(meta.lastReadAt)
+        ? meta.lastReadAt
+        : null;
+    if (currentLastReadAt === null || nowMs > currentLastReadAt) {
+      patch.lastReadAt = nowMs;
+    }
+  }
+  if (Object.keys(patch).length > 0) {
+    await manager.repo.upsertDocMeta(roomId, patch);
+  }
 
   const parentSessionId = meta?.parentSessionId;
   if (!parentSessionId || parentSessionId === sessionId) {
@@ -2720,21 +3067,9 @@ export async function updateSessionActivityTimestamps(
   const parentExisting = await manager.repo.getDocMeta(parentRoomId);
   if (isLoroRepoDocDeleted(parentExisting)) return;
   const parentMeta = parentExisting?.meta as SessionMeta | undefined;
-  const parentPatch: Partial<SessionMeta> = {};
-  const parentLastMessageAt =
-    typeof parentMeta?.lastMessageAt === 'number' && Number.isFinite(parentMeta.lastMessageAt)
-      ? parentMeta.lastMessageAt
-      : null;
-  if (parentLastMessageAt === null || nowMs > parentLastMessageAt) {
-    parentPatch.lastMessageAt = nowMs;
-  }
-  const parentLastReadAt =
-    typeof parentMeta?.lastReadAt === 'number' && Number.isFinite(parentMeta.lastReadAt)
-      ? parentMeta.lastReadAt
-      : null;
-  if (parentLastReadAt === null || nowMs > parentLastReadAt) {
-    parentPatch.lastReadAt = nowMs;
-  }
+  // Activity only: unread and read receipts stay per tab, so a child's turn
+  // neither lights nor clears the main tab's own output.
+  const parentPatch = computeActivityWatermarkPatch(parentMeta, nowMs, { alertUser: false });
   if (Object.keys(parentPatch).length > 0) {
     await manager.repo.upsertDocMeta(parentRoomId, parentPatch);
   }
@@ -2743,10 +3078,11 @@ export async function updateSessionActivityTimestamps(
 export async function updateSessionActivityTimestampsBestEffort(
   manager: SessionActivityTimestampManager,
   sessionId: SessionId,
-  logger: Pick<ReturnType<typeof getLogger>, 'warn'> = getLogger('session')
+  logger: Pick<ReturnType<typeof getLogger>, 'warn'> = getLogger('session'),
+  options?: { skipReadReceipt?: boolean; alertUser?: boolean }
 ): Promise<void> {
   try {
-    await updateSessionActivityTimestamps(manager, sessionId);
+    await updateSessionActivityTimestamps(manager, sessionId, options);
   } catch (error) {
     logger.warn(
       `Failed to update session activity timestamps for ${sessionId}: ${formatErrorMessage(error)}`
@@ -2796,6 +3132,29 @@ async function ensureLocalRuntimeAvailable(
   }
 }
 
+export type CloudMachineWakeMemo = Map<string, Promise<EnsureCloudMachineAwakeForCliResult | null>>;
+
+export type CloudMachineWakeOptions = {
+  requesterUserId?: string;
+  localProjectId?: string;
+  memo?: CloudMachineWakeMemo;
+};
+
+function isCloudMachineWakeAuthorizationError(error: unknown): boolean {
+  const authPattern = /\b(?:not_authorized|unauthorized)\b/i;
+  if (authPattern.test(formatErrorMessage(error))) return true;
+  if (typeof error === 'object' && error !== null && 'data' in error) {
+    const data = (error as { data?: unknown }).data;
+    if (typeof data === 'string' && authPattern.test(data)) return true;
+    if (typeof data === 'object' && data !== null) {
+      const record = data as { code?: unknown; message?: unknown };
+      if (typeof record.code === 'string' && authPattern.test(record.code)) return true;
+      if (typeof record.message === 'string' && authPattern.test(record.message)) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Rejects only a target that presence reports definitively offline. Delivery
  * runs through the synced Session document, so no one-shot RPC probe gates it:
@@ -2806,7 +3165,11 @@ export async function ensureTargetMachineNotOffline(args: {
   auth: AuthContext;
   workspaceId: WorkspaceId;
   machineId: MachineId;
-  manager: Pick<LoroDocumentManager, 'getMachinePresenceView'>;
+  manager: Pick<LoroDocumentManager, 'getMachinePresenceView'> & {
+    repo?: Pick<LoroDocumentManager['repo'], 'getDocMeta'>;
+    isEncryptedWorkspace?: () => boolean;
+  };
+  wakeCloudMachine?: CloudMachineWakeOptions;
 }): Promise<MachinePresence> {
   const target = await resolveDaemonTarget({
     auth: args.auth,
@@ -2828,7 +3191,85 @@ export async function ensureTargetMachineNotOffline(args: {
     return 'online';
   }
   const presence = await readMachinePresence(args.manager, args.machineId);
-  if (presence === 'offline') throw new MachineOfflineError({ machineId: args.machineId });
+  const wakeOptions = args.wakeCloudMachine;
+  if (!wakeOptions || args.manager.isEncryptedWorkspace?.()) {
+    if (presence === 'offline') throw new MachineOfflineError({ machineId: args.machineId });
+    return presence;
+  }
+  const machineRecord = await args.manager.repo
+    ?.getDocMeta(getMachineRoomId(args.machineId))
+    .catch(() => undefined);
+  const rawHostType =
+    machineRecord?.meta && !isLoroRepoDocDeleted(machineRecord)
+      ? (machineRecord.meta as MachineMeta).hostType
+      : undefined;
+  const runEnsureAwake = (callerObservedOffline: boolean) =>
+    ensureCloudMachineAwakeForCliToken({
+      cliToken: args.auth.token,
+      workspaceId: args.workspaceId,
+      lodyMachineId: args.machineId,
+      ...(wakeOptions.requesterUserId !== undefined
+        ? { requesterUserId: wakeOptions.requesterUserId }
+        : {}),
+      ...(wakeOptions.localProjectId !== undefined
+        ? { localProjectId: wakeOptions.localProjectId }
+        : {}),
+      callerObservedOffline,
+    });
+  const callEnsureAwake = (callerObservedOffline: boolean) => {
+    const memo = wakeOptions.memo;
+    if (!memo) return runEnsureAwake(callerObservedOffline);
+    const memoKey = `${args.machineId}\0${wakeOptions.requesterUserId ?? ''}\0${wakeOptions.localProjectId ?? ''}\0${callerObservedOffline ? '1' : '0'}`;
+    let pending = memo.get(memoKey);
+    if (!pending) {
+      const request = runEnsureAwake(callerObservedOffline).catch((error: unknown) => {
+        if (memo.get(memoKey) === request) {
+          memo.delete(memoKey);
+        }
+        throw error;
+      });
+      pending = request;
+      memo.set(memoKey, request);
+    }
+    return pending;
+  };
+  if (presence === 'offline') {
+    if (rawHostType === 'user' || !args.auth.token || !LODY_AUTH_URL) {
+      throw new MachineOfflineError({ machineId: args.machineId });
+    }
+    let wakeResult: EnsureCloudMachineAwakeForCliResult | null;
+    try {
+      wakeResult = await callEnsureAwake(true);
+    } catch (error) {
+      if (isCloudMachineWakeAuthorizationError(error)) {
+        throw error;
+      }
+      throw new MachineOfflineError({
+        machineId: args.machineId,
+        ...(rawHostType === 'cloud'
+          ? { detail: `Cloud Machine wake failed: ${formatErrorMessage(error)}` }
+          : {}),
+      });
+    }
+    if (wakeResult?.kind === 'cloud_machine' && wakeResult.wakeable) {
+      return 'unknown';
+    }
+    throw new MachineOfflineError({
+      machineId: args.machineId,
+      ...(wakeResult?.kind === 'cloud_machine'
+        ? { detail: `Cloud Machine is not wakeable (${wakeResult.lifecycleState})` }
+        : {}),
+    });
+  }
+  if (rawHostType === 'cloud' && args.auth.token && LODY_AUTH_URL) {
+    try {
+      await callEnsureAwake(false);
+    } catch (error) {
+      getLogger('session').warn(
+        `[session] Best-effort Cloud Machine wake failed for ${args.machineId}: ${formatErrorMessage(error)}`
+      );
+    }
+  }
   return presence;
 }
 
@@ -2988,7 +3429,7 @@ async function dispatchTurnFastPath(args: {
   timestamp: string;
   inputOrigin: 'human' | 'agent';
   inputConfig: SessionTurnInputConfig | undefined;
-}): Promise<void> {
+}): Promise<boolean> {
   const { localHost } = await resolveDaemonTarget({
     auth: args.auth,
     manager: args.manager,
@@ -3007,13 +3448,13 @@ async function dispatchTurnFastPath(args: {
           }
         : undefined
     );
-    return;
+    return true;
   }
   if (!args.inputConfig) {
-    return;
+    return false;
   }
   try {
-    await withMachineRpcClient(
+    const receipt = await withMachineRpcClient(
       args,
       async (client) =>
         await client.requestSessionDispatchTurn({
@@ -3026,8 +3467,15 @@ async function dispatchTurnFastPath(args: {
           timeoutMs: 15_000,
         })
     );
+    return (
+      receipt?.accepted === true &&
+      receipt.sessionId === args.sessionId &&
+      receipt.userTurnId === args.userTurnId &&
+      (receipt.disposition === 'accepted' || receipt.disposition === 'duplicate')
+    );
   } catch {
     // The synchronized Session document is the durable delivery path.
+    return false;
   }
 }
 
@@ -3532,7 +3980,7 @@ async function assertGitHubRepoAccess(args: {
   workspaceId: WorkspaceId;
   repoFullName: string;
   requesterUserId: string;
-}): Promise<void> {
+}): Promise<WorkspaceGitHubRepository> {
   if (getSessionCommandEnvironment())
     throw new Error('Hosted repository contexts are unavailable; use a registered local project.');
   const repos = await listWorkspaceGitHubRepositoriesForCliToken({
@@ -3542,8 +3990,170 @@ async function assertGitHubRepoAccess(args: {
     enabledOnly: true,
   });
   const normalized = args.repoFullName.toLowerCase();
-  if (!repos.some((repo) => repo.fullName.toLowerCase() === normalized)) {
+  const matched = repos.find((repo) => repo.fullName.toLowerCase() === normalized);
+  if (!matched) {
     throw new Error(`GitHub repository is not available in this workspace: ${args.repoFullName}`);
+  }
+  return matched;
+}
+
+const MAX_GITLAB_PREFLIGHT_PAGES = 5;
+const REMOTE_BRANCH_PREFLIGHT_TIMEOUT_MS = 10_000;
+
+/**
+ * Shared fail-closed / fail-open remote branch preflight.
+ * Definitive verdicts (`false` for `--branch`, `true` for `--new-branch`) reject
+ * creation before any Session is written; inconclusive probes (`null` or thrown
+ * network/auth errors) fail open and defer enforcement to the target daemon.
+ */
+async function preflightRemoteSessionBranches(args: {
+  kind: 'github' | 'gitlab';
+  explicitBranch?: string;
+  newBranch?: string;
+  probe: (branch: string) => Promise<boolean | null>;
+}): Promise<void> {
+  const explicitBranch = normalizeCliValue(args.explicitBranch);
+  const newBranch = normalizeCliValue(args.newBranch);
+  if (!explicitBranch && !newBranch) return;
+
+  const safeProbe = async (branch: string): Promise<boolean | null> => {
+    try {
+      return await args.probe(branch);
+    } catch {
+      return null;
+    }
+  };
+  if (explicitBranch && (await safeProbe(explicitBranch)) === false) {
+    throw new Error(formatBranchNotFoundError(args.kind, explicitBranch));
+  }
+  if (newBranch && (await safeProbe(newBranch)) === true) {
+    throw new Error(formatBranchAlreadyExistsError(args.kind, newBranch));
+  }
+}
+
+async function probeGitLabBranchPages(
+  branch: string,
+  listPage: (
+    page: number
+  ) => Promise<{ readonly branches: readonly string[]; readonly nextPage?: number } | null>
+): Promise<boolean | null> {
+  for (let page = 1; page <= MAX_GITLAB_PREFLIGHT_PAGES; page += 1) {
+    const result = await listPage(page);
+    if (!result) return null;
+    if (result.branches.includes(branch)) return true;
+    if (!result.nextPage) return false;
+  }
+  return null;
+}
+
+async function probeGitLabBranchOnMachine(args: {
+  auth: AuthContext;
+  workspaceId: WorkspaceId;
+  targetMachineId: MachineId;
+  remoteRepo: GitLabRepoRef;
+  branch: string;
+}): Promise<boolean | null> {
+  if (args.targetMachineId === args.auth.machineId) {
+    const gitHostService = new GitHostService();
+    try {
+      return await probeGitLabBranchPages(args.branch, async (page) => {
+        const res = await gitHostService.executeControlOperation({
+          action: 'list-branches',
+          remoteRepo: args.remoteRepo,
+          query: args.branch,
+          page,
+          perPage: 100,
+        });
+        return res.ok && res.branches ? res.branches : null;
+      });
+    } catch {
+      return null;
+    } finally {
+      await gitHostService.dispose().catch(() => {});
+    }
+  }
+  if (!args.auth.token) {
+    return null;
+  }
+  try {
+    const { createRpcSecretRecipient, encryptRpcSecret } = await import('@lody/loro-streams-rpc');
+    return await withMachineRpcClient(
+      {
+        auth: args.auth,
+        workspaceId: args.workspaceId,
+        machineId: args.targetMachineId,
+      },
+      async (client) =>
+        await probeGitLabBranchPages(args.branch, async (page) => {
+          const requestId = crypto.randomUUID();
+          const prepared = await client.requestMachineGitHostControl(
+            { action: 'prepare', requestId, rpcSecretVersion: 2 as const },
+            15_000
+          );
+          if (
+            !prepared ||
+            !('action' in prepared) ||
+            prepared.action !== 'prepare' ||
+            prepared.machineId !== args.targetMachineId
+          ) {
+            return null;
+          }
+          const responseRecipient = await createRpcSecretRecipient();
+          try {
+            const context = JSON.stringify([
+              'machine/git-host-control',
+              args.workspaceId,
+              args.targetMachineId,
+              requestId,
+              prepared.runtimeNonce,
+            ]);
+            const operationEnvelope = await encryptRpcSecret(
+              prepared.operationPublicKey,
+              JSON.stringify({
+                action: 'list-branches',
+                remoteRepo: args.remoteRepo,
+                query: args.branch,
+                page,
+                perPage: 100,
+              }),
+              context,
+              MachineGitHostRequestSecretEnvelopeSchema
+            );
+            const executed = await client.requestMachineGitHostControl(
+              {
+                action: 'execute',
+                requestId,
+                runtimeNonce: prepared.runtimeNonce,
+                operationEnvelope,
+                responseKey: responseRecipient.publicKey,
+              },
+              15_000
+            );
+            if (
+              !executed ||
+              !('action' in executed) ||
+              executed.action !== 'execute' ||
+              executed.machineId !== args.targetMachineId ||
+              executed.requestId !== requestId
+            ) {
+              return null;
+            }
+            const decoded = JSON.parse(
+              await responseRecipient.decrypt(
+                executed.resultEnvelope,
+                context,
+                MachineGitHostResultSecretEnvelopeSchema
+              )
+            ) as { result?: unknown };
+            const parsed = MachineGitHostControlResultSchema.parse(decoded.result);
+            return parsed.ok && parsed.branches ? parsed.branches : null;
+          } finally {
+            responseRecipient.dispose();
+          }
+        })
+    );
+  } catch {
+    return null;
   }
 }
 
@@ -3565,7 +4175,9 @@ export async function readLocalProjectGitStateOnMachine(args: {
     try {
       return {
         success: true,
-        state: await localProjectsLegacy.getLocalProjectGitStateAtRootPath(args.localRootPath),
+        state: await localProjectsLegacy.getLocalProjectGitStateAtRootPath(args.localRootPath, {
+          gitHostInstances: getDefaultGitHostService().listDescriptors(),
+        }),
       };
     } catch (error) {
       return { success: false, error: formatErrorMessage(error) };
@@ -3596,7 +4208,9 @@ export async function readLocalProjectGitStateOnMachine(args: {
  */
 type LocalProjectCreateGitContext = {
   branch?: string;
+  newBranch?: string;
   githubRepoFullName?: string;
+  remoteRepo?: RemoteRepoRef;
 };
 
 /**
@@ -3613,9 +4227,11 @@ type LocalProjectCreateGitContext = {
 export function resolveLocalProjectCreateGitContext(args: {
   gitState: LocalProjectGitState;
   requestedBranch?: string;
+  newBranch?: string;
   useWorktree?: boolean;
 }): LocalProjectCreateGitContext {
   const requestedBranch = normalizeCliValue(args.requestedBranch);
+  const newBranch = normalizeCliValue(args.newBranch);
   if (!args.gitState.git) {
     if (args.useWorktree === true) {
       throw new Error('Cannot use --worktree with a local project that is not a git repository.');
@@ -3623,19 +4239,35 @@ export function resolveLocalProjectCreateGitContext(args: {
     if (requestedBranch) {
       throw new Error('Cannot use --branch with a local project that is not a git repository.');
     }
+    if (newBranch) {
+      throw new Error('Cannot use --new-branch with a local project that is not a git repository.');
+    }
     return {};
   }
+  if (newBranch) {
+    if (!isValidGitBranchName(newBranch)) {
+      throw new Error(`Invalid --new-branch name "${newBranch}": must be a valid git branch name.`);
+    }
+    const localBranches = extractLocalProjectLocalBranchNames(args.gitState.branches);
+    if (hasGitBranchRefConflict(newBranch, localBranches)) {
+      throw new Error(formatBranchAlreadyExistsError('local', newBranch));
+    }
+  }
   const githubRepoFullName = normalizeCliValue(args.gitState.githubRepoFullName);
-  const identity = githubRepoFullName ? { githubRepoFullName } : {};
+  const remoteRepo = args.gitState.remoteRepo;
+  const identity: Pick<LocalProjectCreateGitContext, 'githubRepoFullName' | 'remoteRepo'> = {
+    ...(githubRepoFullName ? { githubRepoFullName } : {}),
+    ...(remoteRepo ? { remoteRepo } : {}),
+  };
   // Keep direct local sessions branchless. The target daemon must use the
   // directory as it exists at dispatch time rather than switching back to a
   // branch observed by this remote preflight.
   if (!requestedBranch && args.useWorktree !== true) {
-    return identity;
+    return { ...(newBranch ? { newBranch } : {}), ...identity };
   }
   if (args.gitState.branches.length === 0) {
     if (requestedBranch) {
-      throw new Error(`Local project branch not found: ${requestedBranch}`);
+      throw new Error(formatBranchNotFoundError('local', requestedBranch));
     }
     throw new Error('The local project does not have a branch to use as a worktree base.');
   }
@@ -3648,9 +4280,9 @@ export function resolveLocalProjectCreateGitContext(args: {
   // onto one of the selectors it reported instead of demanding an exact match.
   const selected = selectLocalProjectBranchSelector(args.gitState.branches, branch);
   if (!selected) {
-    throw new Error(`Local project branch not found: ${branch}`);
+    throw new Error(formatBranchNotFoundError('local', branch));
   }
-  return { branch: selected, ...identity };
+  return { branch: selected, ...(newBranch ? { newBranch } : {}), ...identity };
 }
 
 async function resolveLocalProjectCreateGitContextOnMachine(args: {
@@ -3661,13 +4293,18 @@ async function resolveLocalProjectCreateGitContextOnMachine(args: {
   localRootPath: string;
   requesterUserId: string;
   requestedBranch?: string;
+  newBranch?: string;
   useWorktree?: boolean;
 }): Promise<LocalProjectCreateGitContext> {
   const response = await readLocalProjectGitStateOnMachine(args);
   if (!response.success) {
-    // Only an explicit branch or a worktree base depends on this read; a direct
-    // local session must still be creatable when the state cannot be read.
-    if (normalizeCliValue(args.requestedBranch) || args.useWorktree === true) {
+    // Only an explicit branch, new branch, or a worktree base depends on this read;
+    // a direct local session must still be creatable when the state cannot be read.
+    if (
+      normalizeCliValue(args.requestedBranch) ||
+      normalizeCliValue(args.newBranch) ||
+      args.useWorktree === true
+    ) {
       throw new Error(response.message ?? response.error);
     }
     return {};
@@ -3675,6 +4312,7 @@ async function resolveLocalProjectCreateGitContextOnMachine(args: {
   return resolveLocalProjectCreateGitContext({
     gitState: response.state,
     ...(args.requestedBranch ? { requestedBranch: args.requestedBranch } : {}),
+    ...(args.newBranch ? { newBranch: args.newBranch } : {}),
     ...(args.useWorktree !== undefined ? { useWorktree: args.useWorktree } : {}),
   });
 }
@@ -3687,7 +4325,8 @@ async function resolveLocalProjectRefOnMachineOrThrow(
   selector: string,
   requester: ResolvedSessionRequester,
   requestedBranch?: string,
-  useWorktree?: boolean
+  useWorktree?: boolean,
+  requestedNewBranch?: string
 ): Promise<ProjectRef> {
   const normalizedSelector = normalizeCliValue(selector);
   if (!normalizedSelector) {
@@ -3770,28 +4409,39 @@ async function resolveLocalProjectRefOnMachineOrThrow(
       `Local project not found on ${machineId}: ${normalizedSelector}. Candidates: ${authorizedLocalProjects.map((e) => `${e.name} (${e.id})`).join(', ')}${hints}`
     );
   }
-  const { branch, githubRepoFullName } = await resolveLocalProjectCreateGitContextOnMachine({
-    auth,
-    workspaceId,
-    machineId,
-    localProjectId: project.id,
-    localRootPath: project.rootPath,
-    requesterUserId: requester.userId,
-    requestedBranch,
-    useWorktree,
-  });
+  const { branch, newBranch, githubRepoFullName, remoteRepo } =
+    await resolveLocalProjectCreateGitContextOnMachine({
+      auth,
+      workspaceId,
+      machineId,
+      localProjectId: project.id,
+      localRootPath: project.rootPath,
+      requesterUserId: requester.userId,
+      requestedBranch,
+      newBranch: requestedNewBranch,
+      useWorktree,
+    });
+  const effectiveRemoteRepo = remoteRepo ?? project.remoteRepo;
+  const effectiveGitHubRepo =
+    githubRepoFullName ??
+    project.githubRepoFullName ??
+    (effectiveRemoteRepo && isDefaultGitHubRemoteRepo(effectiveRemoteRepo)
+      ? effectiveRemoteRepo.repoPath
+      : undefined);
   return {
     kind: 'local',
     localProjectId: project.id,
     ...(branch ? { branch } : {}),
-    ...(githubRepoFullName ? { githubRepoFullName } : {}),
+    ...(newBranch ? { newBranch } : {}),
+    ...(effectiveGitHubRepo ? { githubRepoFullName: effectiveGitHubRepo } : {}),
+    ...(effectiveRemoteRepo ? { remoteRepo: effectiveRemoteRepo } : {}),
     ...(useWorktree === true ? { useWorktree: true } : {}),
   };
 }
 
 function resolveParentProjectRef(parentSession: SessionMeta): ProjectRef | undefined {
   const project = parentSession.project;
-  if (project?.kind === 'github') {
+  if (isManagedRemoteProject(project)) {
     return {
       ...project,
       branch: normalizeCliValue(project.branch) ?? parentSession.baseBranch ?? 'main',
@@ -3822,14 +4472,16 @@ export function resolveCreateCurrentSessionId(
 }
 
 export function resolveOpenedBySessionRelation(
-  currentSession: Pick<SessionMeta, 'id' | 'parentSessionId'> | undefined
-): { openedBySessionId?: SessionId; openedByRootSessionId?: SessionId } {
+  currentSession: Pick<SessionMeta, 'id' | 'parentSessionId' | 'bot'> | undefined
+): { openedBySessionId?: SessionId; openedByRootSessionId?: SessionId; openedByBotId?: BotId } {
   if (!currentSession) return {};
+  const openedByBotId = readSessionBotId(currentSession) ?? undefined;
   return {
     openedBySessionId: currentSession.id,
     ...(currentSession.parentSessionId
       ? { openedByRootSessionId: currentSession.parentSessionId }
       : {}),
+    ...(openedByBotId ? { openedByBotId } : {}),
   };
 }
 
@@ -3841,6 +4493,165 @@ export function assertSupportedParentDepth(
       `Nested child sessions are not supported. Use the root parent session ${parentSession.parentSessionId}.`
     );
   }
+}
+
+function resolveSessionCreateHistoryBackend(args: {
+  workspace: WorkspaceSummary;
+  manager: LoroDocumentManager;
+  targetMachine: MachineMeta;
+  requested?: CreateOptions['historyBackend'];
+}): NonNullable<SessionMeta['historyBackend']> {
+  if (
+    (args.requested ?? NEW_SESSION_HISTORY_BACKEND) === 'roost' &&
+    (args.workspace.contentMode === 'e2ee' || args.manager.isEncryptedWorkspace()) &&
+    !machineSupportsE2eeRoostStreams(args.targetMachine)
+  ) {
+    if (args.requested === 'roost') {
+      throw new Error('Update Lody on the conversation machine to use encrypted Roost history.');
+    }
+    return 'loro';
+  }
+  return resolveNewSessionHistoryBackend(args.targetMachine, {
+    requested: args.requested,
+    preferred: NEW_SESSION_HISTORY_BACKEND,
+  });
+}
+
+export type CreateProjectSelection =
+  | {
+      readonly kind: 'github';
+      readonly repoFullName: string;
+      /** Explicitly requested base branch; omitted means use the repository default branch. */
+      readonly branch?: string;
+      readonly newBranch?: string;
+    }
+  | {
+      readonly kind: 'gitlab';
+      readonly remoteRepo: GitLabRepoRef;
+      /** Explicitly requested base branch; omitted means use the repository default branch. */
+      readonly branch?: string;
+      readonly newBranch?: string;
+    }
+  | {
+      readonly kind: 'local';
+      readonly selector: string;
+      readonly branch?: string;
+      readonly newBranch?: string;
+      readonly worktree: boolean;
+    };
+
+/**
+ * Pure validation and normalization of CLI/MCP project-target flags into a
+ * mutually exclusive selection. Runs before async catalog/wake I/O so invalid
+ * flags never wake a sleeping Cloud Machine.
+ */
+export function parseCreateProjectSelection(
+  options: Pick<
+    CreateOptions,
+    'repo' | 'gitlabRepo' | 'gitlabBaseUrl' | 'localProject' | 'worktree' | 'branch' | 'newBranch'
+  >,
+  context: { readonly hasParent: boolean }
+): CreateProjectSelection | undefined {
+  const normalizedRepo = normalizeCliValue(options.repo);
+  const normalizedGitLabRepo = normalizeCliValue(options.gitlabRepo);
+  const normalizedGitLabBaseUrl = normalizeCliValue(options.gitlabBaseUrl);
+  const normalizedLocalProject = normalizeCliValue(options.localProject);
+  const requestedBranch = normalizeCliValue(options.branch);
+  const requestedNewBranch = normalizeCliValue(options.newBranch);
+
+  if (
+    context.hasParent &&
+    (normalizedRepo ||
+      normalizedGitLabRepo ||
+      normalizedGitLabBaseUrl ||
+      normalizedLocalProject ||
+      options.worktree ||
+      requestedBranch ||
+      requestedNewBranch)
+  ) {
+    throw new Error(
+      '--parent cannot be used with --repo, --gitlab-repo, --gitlab-base-url, --local-project, --worktree, --branch, or --new-branch.'
+    );
+  }
+
+  const projectTargetCount =
+    Number(Boolean(normalizedRepo)) +
+    Number(Boolean(normalizedGitLabRepo)) +
+    Number(Boolean(normalizedLocalProject));
+  if (projectTargetCount > 1) {
+    throw new Error('Pass at most one of --repo, --gitlab-repo, or --local-project.');
+  }
+  if (normalizedGitLabBaseUrl && !normalizedGitLabRepo) {
+    throw new Error('Pass --gitlab-base-url together with --gitlab-repo.');
+  }
+  if (options.worktree === true && !normalizedLocalProject) {
+    throw new Error(
+      'Pass --worktree together with --local-project (--repo and --gitlab-repo always use an isolated worktree).'
+    );
+  }
+  if (requestedBranch && !normalizedRepo && !normalizedGitLabRepo && !normalizedLocalProject) {
+    throw new Error('Pass --branch together with --repo, --gitlab-repo, or --local-project.');
+  }
+  if (requestedNewBranch && !normalizedRepo && !normalizedGitLabRepo && !normalizedLocalProject) {
+    throw new Error('Pass --new-branch together with --repo, --gitlab-repo, or --local-project.');
+  }
+  if (requestedNewBranch && !isValidGitBranchName(requestedNewBranch)) {
+    throw new Error(
+      `Invalid --new-branch name "${requestedNewBranch}": must be a valid git branch name.`
+    );
+  }
+
+  if (normalizedLocalProject) {
+    if (
+      requestedBranch &&
+      (requestedBranch.startsWith('-') || /[\x00-\x1f\x7f]/.test(requestedBranch))
+    ) {
+      throw new Error(
+        `Invalid --branch name "${requestedBranch}": must be a valid git branch name or selector.`
+      );
+    }
+    return {
+      kind: 'local',
+      selector: normalizedLocalProject,
+      ...(requestedBranch ? { branch: requestedBranch } : {}),
+      ...(requestedNewBranch ? { newBranch: requestedNewBranch } : {}),
+      worktree: options.worktree === true,
+    };
+  }
+
+  if (!normalizedRepo && !normalizedGitLabRepo) {
+    return undefined;
+  }
+
+  if (requestedBranch && !isValidGitBranchName(requestedBranch)) {
+    throw new Error(`Invalid --branch name "${requestedBranch}": must be a valid git branch name.`);
+  }
+
+  if (normalizedRepo) {
+    return {
+      kind: 'github',
+      repoFullName: normalizedRepo,
+      ...(requestedBranch ? { branch: requestedBranch } : {}),
+      ...(requestedNewBranch ? { newBranch: requestedNewBranch } : {}),
+    };
+  }
+
+  const remoteRepo = normalizeRemoteRepoRef({
+    provider: 'gitlab',
+    baseUrl: normalizedGitLabBaseUrl ?? DEFAULT_GITLAB_BASE_URL,
+    repoPath: normalizedGitLabRepo!,
+  });
+  if (!remoteRepo || remoteRepo.provider !== 'gitlab') {
+    throw new Error(
+      'Invalid GitLab repository reference: expected a valid repo path (e.g. group/repo) and http(s) baseUrl.'
+    );
+  }
+  return {
+    kind: 'gitlab',
+    remoteRepo,
+    ...(requestedBranch ? { branch: requestedBranch } : {}),
+    ...(requestedNewBranch ? { newBranch: requestedNewBranch } : {}),
+  };
 }
 
 async function resolveCreateContext(args: {
@@ -3867,17 +4678,9 @@ async function resolveCreateContext(args: {
     throw new Error('No current session is available for --use-current-session-as-parent.');
   }
 
-  const normalizedRepo = normalizeCliValue(args.options.repo);
-  const normalizedLocalProject = normalizeCliValue(args.options.localProject);
-  const requestedBranch = normalizeCliValue(args.options.branch);
-  if (
-    parentSessionId &&
-    (normalizedRepo || normalizedLocalProject || args.options.worktree || requestedBranch)
-  ) {
-    throw new Error(
-      '--parent cannot be used with --repo, --local-project, --worktree, or --branch.'
-    );
-  }
+  const projectSelection = parseCreateProjectSelection(args.options, {
+    hasParent: Boolean(parentSessionId),
+  });
 
   const currentSession = currentSessionId
     ? await resolveSessionMetaOrThrow(args.manager, currentSessionId)
@@ -3902,12 +4705,25 @@ async function resolveCreateContext(args: {
     machineId: targetMachine.id,
     requester: args.requester,
   });
-  if (args.skipMachineAvailabilityCheck !== true) {
+  if (
+    args.skipMachineAvailabilityCheck !== true &&
+    args.options.cloudMachineWakeSatisfied !== true
+  ) {
+    const wakeLocalProjectId =
+      parentSession?.project?.kind === 'local'
+        ? parentSession.project.localProjectId
+        : projectSelection?.kind === 'local'
+          ? projectSelection.selector
+          : undefined;
     await ensureTargetMachineNotOffline({
       auth: args.auth,
       workspaceId,
       machineId: targetMachine.id,
       manager: args.manager,
+      wakeCloudMachine: {
+        requesterUserId,
+        ...(wakeLocalProjectId ? { localProjectId: wakeLocalProjectId } : {}),
+      },
     });
   }
   const agentConfig = await resolveAgentConfigForCreate({
@@ -3918,16 +4734,15 @@ async function resolveCreateContext(args: {
     currentSession,
   });
 
+  const assertGitLabControlSupport = () => {
+    if (!machineSupportsGitHostControl(targetMachine, GIT_HOST_CONTROL_MR_PROTOCOL_VERSION)) {
+      throw new Error(
+        `Target machine ${targetMachine.id} does not support managed GitLab worktrees (update Lody on that machine).`
+      );
+    }
+  };
+
   let project: ProjectRef | undefined;
-  if (normalizedRepo && normalizedLocalProject) {
-    throw new Error('Pass either --repo or --local-project, not both.');
-  }
-  if (args.options.worktree === true && !normalizedLocalProject) {
-    throw new Error('Pass --worktree together with --local-project.');
-  }
-  if (requestedBranch && !normalizedRepo && !normalizedLocalProject) {
-    throw new Error('Pass --branch together with --repo or --local-project.');
-  }
   if (parentSession) {
     project = resolveParentProjectRef(parentSession);
     const parentRepoFullName = project?.kind === 'github' ? project.repoFullName : undefined;
@@ -3939,29 +4754,94 @@ async function resolveCreateContext(args: {
         requesterUserId,
       });
     }
-  } else if (normalizedRepo) {
-    await assertGitHubRepoAccess({
-      auth: args.auth,
-      workspaceId,
-      repoFullName: normalizedRepo,
-      requesterUserId,
-    });
-    const branch = resolveBaseBranchPreference({
-      preferredBranch: requestedBranch,
-      fallbackBranch: 'main',
-    });
-    project = { kind: 'github', repoFullName: normalizedRepo, branch };
-  } else if (normalizedLocalProject) {
-    project = await resolveLocalProjectRefOnMachineOrThrow(
-      args.manager,
-      workspaceId,
-      args.auth,
-      targetMachine.id,
-      normalizedLocalProject,
-      args.requester,
-      requestedBranch,
-      args.options.worktree === true
-    );
+  } else if (projectSelection) {
+    switch (projectSelection.kind) {
+      case 'github': {
+        const matchedRepo = await assertGitHubRepoAccess({
+          auth: args.auth,
+          workspaceId,
+          repoFullName: projectSelection.repoFullName,
+          requesterUserId,
+        });
+        if (projectSelection.branch || projectSelection.newBranch) {
+          let token: string | null = null;
+          try {
+            token = await getWorkspaceGitHubAccessTokenForCliToken({
+              token: args.auth.token,
+              workspaceId,
+              repoFullName: matchedRepo.fullName,
+            });
+          } catch {
+            token = null;
+          }
+          if (token || !matchedRepo.private) {
+            await preflightRemoteSessionBranches({
+              kind: 'github',
+              explicitBranch: projectSelection.branch,
+              newBranch: projectSelection.newBranch,
+              probe: (branch) =>
+                githubBranchExists(token ?? '', matchedRepo.fullName, branch, {
+                  signal: AbortSignal.timeout(REMOTE_BRANCH_PREFLIGHT_TIMEOUT_MS),
+                }),
+            });
+          }
+        }
+        const baseBranch =
+          projectSelection.branch ??
+          normalizeCliValue(matchedRepo.defaultBranch ?? undefined) ??
+          'main';
+        project = {
+          kind: 'github',
+          repoFullName: matchedRepo.fullName,
+          branch: baseBranch,
+          ...(projectSelection.newBranch ? { newBranch: projectSelection.newBranch } : {}),
+        };
+        break;
+      }
+      case 'gitlab':
+        assertGitLabControlSupport();
+        await preflightRemoteSessionBranches({
+          kind: 'gitlab',
+          explicitBranch: projectSelection.branch,
+          newBranch: projectSelection.newBranch,
+          probe: (branch) =>
+            probeGitLabBranchOnMachine({
+              auth: args.auth,
+              workspaceId,
+              targetMachineId: targetMachine.id,
+              remoteRepo: projectSelection.remoteRepo,
+              branch,
+            }),
+        });
+        project = {
+          kind: 'gitlab',
+          remoteRepo: projectSelection.remoteRepo,
+          branch: projectSelection.branch ?? 'main',
+          ...(projectSelection.newBranch ? { newBranch: projectSelection.newBranch } : {}),
+        };
+        break;
+      case 'local':
+        project = await resolveLocalProjectRefOnMachineOrThrow(
+          args.manager,
+          workspaceId,
+          args.auth,
+          targetMachine.id,
+          projectSelection.selector,
+          args.requester,
+          projectSelection.branch,
+          projectSelection.worktree,
+          projectSelection.newBranch
+        );
+        break;
+      default: {
+        const _exhaustive: never = projectSelection;
+        throw new Error(`Unsupported create project selection: ${String(_exhaustive)}`);
+      }
+    }
+  }
+
+  if (project?.kind === 'gitlab') {
+    assertGitLabControlSupport();
   }
 
   await assertMachineAccess({
@@ -4159,7 +5039,9 @@ export async function resolveEffectiveSessionCreateDispatchConfig(args: {
     freshness,
     inheritedModelId
   );
-  validateTurnModeAndModel(requested.config, capability, freshness);
+  validateTurnModeAndModel(requested.config, capability, freshness, {
+    skipModelValidation: Boolean(args.agentRoleId),
+  });
   const requestedModelId =
     requested.config.modelId ??
     getTurnSelectorConfigOptionValue(requested.config.configOptionValues, capability, 'model');
@@ -4211,7 +5093,8 @@ export async function resolveEffectiveSessionCreateDispatchConfig(args: {
     requested.config.configOptionValues,
     capability && withAcpConfigOptionsForModel(capability, targetModelId),
     validatedConfigIds,
-    freshness
+    freshness,
+    { skipModelValidation: Boolean(args.agentRoleId) }
   );
   const inheritedSnapshot = {
     ...(requested.config.modeId === undefined && inherited?.modeId !== undefined
@@ -4249,7 +5132,45 @@ export function buildSessionRestoreMetaPatch(): Partial<SessionMeta> {
   };
 }
 
+async function planNewTopLevelSessionOrderKey(
+  manager: LoroDocumentManager,
+  meta: Pick<SessionMeta, 'id' | 'parentSessionId' | 'parentConversationId' | 'openedBySessionId'>
+): Promise<string | undefined> {
+  if (meta.parentSessionId || resolveLogicalParentRowId(meta) !== undefined) {
+    return undefined;
+  }
+  const existingMetas = await listSessionMetasForWorkspace(manager);
+  const existing = existingMetas.find((entry) => entry.id === meta.id);
+  if (existing) {
+    return existing.orderKey;
+  }
+  const nowMs = getServerNow();
+  const write = planStatusViewCommand(
+    {
+      sessions: [],
+      sections: [],
+      sectionsLoaded: false,
+      canManageSections: true,
+      nowMs,
+      related: statusViewSessionsFromMetas(existingMetas),
+    },
+    { type: 'newSessionOrder', sessionId: meta.id },
+    { nowMs, randomByte: () => randomBytes(1)[0]! }
+  )[0];
+  return write?.type === 'session' ? write.patch.orderKey : undefined;
+}
+
 /** Resolve once, then persist this JSON before retryable Session materialization. */
+function resolveCreatePlacement(options: CreateOptions): SessionCreatePlacement | undefined {
+  if (!options.standalone) return options.conversationPlacement;
+  if (normalizeCliValue(options.parent) || options.useCurrentSessionAsParent === true) {
+    throw new Error(
+      'Pass --standalone without --parent or --use-current-session-as-parent: those open a Tab.'
+    );
+  }
+  return { kind: 'standalone' };
+}
+
 export async function prepareSessionInput(
   auth: AuthContext,
   workspace: WorkspaceSummary,
@@ -4265,6 +5186,7 @@ export async function prepareSessionInput(
       'Per-session --env overrides are no longer persisted. Configure environment variables on the agent config instead.'
     );
   }
+  const conversationPlacement = resolveCreatePlacement(options);
   await ensureSessionCreateWorkspaceMetaFresh({
     manager,
     workspaceId: workspace.id as WorkspaceId,
@@ -4305,6 +5227,7 @@ export async function prepareSessionInput(
     parentSessionId,
     openedBySessionId,
     openedByRootSessionId,
+    openedByBotId,
   } = resolved;
   const authoredDispatchOverrides: Pick<
     ResolvedTurnDispatchConfig,
@@ -4417,6 +5340,20 @@ export async function prepareSessionInput(
   // the generated title lands, which for ACP-owned titles is after the first turn.
   const title = normalizeCliValue(options.title);
   const draftTitle = title ? undefined : deriveDraftSessionTitle(prompt);
+  const isStandaloneCreate = !parentSessionId && conversationPlacement?.kind === 'standalone';
+  const logicalParentConversationId: SessionId | null | undefined = parentSessionId
+    ? undefined
+    : conversationPlacement?.kind === 'standalone'
+      ? null
+      : conversationPlacement?.parentConversationId;
+  const orderKey = await planNewTopLevelSessionOrderKey(manager, {
+    id: sessionId,
+    ...(parentSessionId ? { parentSessionId } : {}),
+    ...(openedBySessionId ? { openedBySessionId } : {}),
+    ...(logicalParentConversationId !== undefined
+      ? { parentConversationId: logicalParentConversationId }
+      : {}),
+  });
   const meta = {
     id: sessionId,
     machineId: targetMachine.id,
@@ -4426,11 +5363,14 @@ export async function prepareSessionInput(
     isArchived: false,
     cliType: agentConfig.cliType,
     agentType: agentConfig.agentType,
-    historyBackend: resolveNewSessionHistoryBackend(targetMachine, {
+    historyBackend: resolveSessionCreateHistoryBackend({
+      workspace,
+      manager,
+      targetMachine,
       requested: options.historyBackend,
-      preferred: NEW_SESSION_HISTORY_BACKEND,
     }),
     agentConfigId: agentConfig.id,
+    ...(orderKey ? { orderKey } : {}),
     ...(title ? { title, titleSource: 'user' as const } : {}),
     ...(draftTitle ? { title: draftTitle, titleSource: 'draft' as const } : {}),
     ...(project ? { project } : {}),
@@ -4439,6 +5379,11 @@ export async function prepareSessionInput(
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(openedBySessionId ? { openedBySessionId } : {}),
     ...(openedByRootSessionId ? { openedByRootSessionId } : {}),
+    ...(openedByBotId ? { openedByBotId } : {}),
+    ...(logicalParentConversationId !== undefined
+      ? { parentConversationId: logicalParentConversationId }
+      : {}),
+    ...(options.delegatedRequester ? { unreadMessageAt: null } : {}),
     ...(options.agentRoleId ? { agentRoleId: options.agentRoleId as AgentRoleId } : {}),
     ...(options.agentRoleRevision !== undefined
       ? { agentRoleRevision: options.agentRoleRevision }
@@ -4493,6 +5438,7 @@ export async function prepareSessionInput(
         configOptionValues: effectiveDispatchConfig.configOptionValues,
         chainDepth: options.chainDepth,
       }),
+      ...(isStandaloneCreate ? { _lodyStandaloneCreate: true as const } : {}),
     },
     fileDiff: [],
     finished: true,
@@ -4522,6 +5468,7 @@ export async function createSessionResult(
   parentSessionId?: SessionId;
   openedBySessionId?: SessionId;
   openedByRootSessionId?: SessionId;
+  parentConversationId?: SessionId | null;
   completionPromise?: Promise<Awaited<ReturnType<typeof waitForTurnCompletion>>>;
 }> {
   const prepared = await prepareSessionInput(
@@ -4534,7 +5481,13 @@ export async function createSessionResult(
   );
   const { sessionId, meta } = prepared;
   const sessionRoomId = getSessionRoomId(sessionId);
-  const { project, parentSessionId, openedBySessionId, openedByRootSessionId } = meta;
+  const {
+    project,
+    parentSessionId,
+    openedBySessionId,
+    openedByRootSessionId,
+    parentConversationId,
+  } = meta;
   const requesterUserId = prepared.userTurn.userId!;
   const targetMachine = { id: meta.machineId };
   const agentConfig = { id: meta.agentConfigId! };
@@ -4564,7 +5517,12 @@ export async function createSessionResult(
       : undefined;
 
     if (!(await isPreparedSessionDispatched(manager, prepared))) {
-      await updateSessionActivityTimestampsBestEffort(manager, sessionId);
+      await updateSessionActivityTimestampsBestEffort(
+        manager,
+        sessionId,
+        undefined,
+        options.delegatedRequester ? { skipReadReceipt: true, alertUser: false } : undefined
+      );
       await manager.repo.upsertDocMeta(sessionRoomId, {
         status: SessionStatusFactory.idle(),
       } satisfies Partial<SessionMeta>);
@@ -4607,6 +5565,7 @@ export async function createSessionResult(
       ...(parentSessionId ? { parentSessionId } : {}),
       ...(openedBySessionId ? { openedBySessionId } : {}),
       ...(openedByRootSessionId ? { openedByRootSessionId } : {}),
+      ...(parentConversationId !== undefined ? { parentConversationId } : {}),
       completionPromise,
     };
   } catch (error) {
@@ -4632,6 +5591,7 @@ export async function validateSessionChatTarget(args: {
   requesterUserIdOverride?: string;
   delegatedRequester?: DelegatedSessionRequester;
   workspaceMetaPrewriteSatisfied?: boolean;
+  wakeMemo?: CloudMachineWakeMemo;
 }): Promise<SessionMeta> {
   const requester = resolveSessionRequester(
     args.auth,
@@ -4645,6 +5605,7 @@ export async function validateSessionChatTarget(args: {
     sessionId: args.sessionId,
     requester,
     workspaceMetaPrewriteSatisfied: args.workspaceMetaPrewriteSatisfied,
+    wakeMemo: args.wakeMemo,
   });
 }
 
@@ -4655,6 +5616,7 @@ async function validateSessionChatTargetForRequester(args: {
   sessionId: SessionId;
   requester: ResolvedSessionRequester;
   workspaceMetaPrewriteSatisfied?: boolean;
+  wakeMemo?: CloudMachineWakeMemo;
 }): Promise<SessionMeta> {
   let needsMetaSync = args.workspaceMetaPrewriteSatisfied !== true;
   if (needsMetaSync) {
@@ -4693,6 +5655,13 @@ async function validateSessionChatTargetForRequester(args: {
     workspaceId: args.workspace.id as WorkspaceId,
     machineId: session.machineId,
     manager: args.manager,
+    wakeCloudMachine: {
+      requesterUserId: args.requester.userId,
+      ...(session.project?.kind === 'local'
+        ? { localProjectId: session.project.localProjectId }
+        : {}),
+      ...(args.wakeMemo ? { memo: args.wakeMemo } : {}),
+    },
   });
   return session;
 }
@@ -4700,11 +5669,14 @@ async function validateSessionChatTargetForRequester(args: {
 // Cold token/gateway lookup and subscription setup need more time than an offer.
 const REMOTE_STEER_CONNECT_TIMEOUT_MS = 15_000;
 
+export const SESSION_CHAT_DELIVERY_MODES = ['queue', 'steer', 'interrupt'] as const;
+export type SessionChatDeliveryMode = (typeof SESSION_CHAT_DELIVERY_MODES)[number];
+
 /**
  * What actually happened to an Agent chat at send time. Advisory: absent when
  * the outcome is uncertain or was decided by an earlier attempt or replay.
  */
-export type SessionChatDelivery = 'steered' | 'queued' | 'dispatched';
+export type SessionChatDelivery = 'steered' | 'queued' | 'dispatched' | 'interrupt_requested';
 
 const withDelivery = <T extends object>(
   result: T,
@@ -4728,6 +5700,58 @@ export const deliveryFromSteerResponse = (
   }
 };
 
+async function requestRemoteChatInterrupt(
+  auth: AuthContext,
+  workspaceId: WorkspaceId,
+  manager: LoroDocumentManager,
+  machineId: MachineId,
+  sessionId: SessionId,
+  turnId: string
+): Promise<boolean> {
+  const machine = await manager.repo.getDocMeta(getMachineRoomId(machineId));
+  const fields = getSessionCancelProtocolFields(machine?.meta, uuidV4(), false);
+  if (fields.pauseInbox !== false) return false;
+  const response = await withMachineRpcClient({ auth, workspaceId, machineId }, async (client) =>
+    client.requestSessionCancel({ sessionId, turnId, timeoutMs: 10_000, ...fields })
+  );
+  return response?.success === true && response.sessionId === sessionId;
+}
+
+type SessionChatStructuredOutput = {
+  outputMode: StructuredSessionOutputMode;
+  timeoutMs: number;
+  onEvent?: (event: SessionTurnOutputEvent) => void;
+};
+
+type SessionChatOrchestrationOptions<
+  DeliveryMode extends SessionChatDeliveryMode = SessionChatDeliveryMode,
+> = {
+  userTurnId?: string;
+  chainDepth?: number;
+  bypassSessionQuota?: boolean;
+  /** Only the original chat request may steer or interrupt. Replays omit the mode. */
+  deliveryMode?: DeliveryMode;
+  workspaceMetaPrewriteSatisfied?: boolean;
+  prevalidatedTarget?: SessionMeta;
+};
+
+type SessionChatResult = {
+  sessionId: SessionId;
+  machineId: MachineId;
+  workspaceId: WorkspaceId;
+  userTurnId: string;
+  delivery?: SessionChatDelivery;
+  completionPromise?: Promise<Awaited<ReturnType<typeof waitForTurnCompletion>>>;
+};
+
+/**
+ * Steered messages inject into an already-running assistant turn and return
+ * without creating a new assistant turn, so `structuredOutput` completion waits
+ * are forbidden with `deliveryMode: 'steer'` at both compile time and runtime.
+ * Out-of-process callers (`!localHost`, including standalone CLI targeting the
+ * same machine) route steers via Machine RPC and await `persistDispatchedSessionWrite`
+ * before returning so writes do not strand on one-shot transport teardown.
+ */
 export async function sendSessionChatResult(
   auth: AuthContext,
   workspace: WorkspaceSummary,
@@ -4735,31 +5759,41 @@ export async function sendSessionChatResult(
   sessionId: SessionId,
   prompt: string,
   dispatchConfig: ResolvedTurnDispatchConfig,
-  structuredOutput?: {
-    outputMode: StructuredSessionOutputMode;
-    timeoutMs: number;
-    onEvent?: (event: SessionTurnOutputEvent) => void;
-  },
+  structuredOutput?: SessionChatStructuredOutput,
   requesterUserIdOverride?: string,
-  orchestration?: {
-    userTurnId: string;
-    chainDepth: number;
-    bypassSessionQuota?: boolean;
-    /** Agent chat: steer a running turn instead of queueing behind it. */
-    steerActiveTurn?: boolean;
-    workspaceMetaPrewriteSatisfied?: boolean;
-    prevalidatedTarget?: SessionMeta;
-  },
+  orchestration?: SessionChatOrchestrationOptions<Exclude<SessionChatDeliveryMode, 'steer'>>,
   delegatedRequester?: DelegatedSessionRequester,
   input?: { paths?: string[]; attachments?: SessionInputAttachment[] }
-): Promise<{
-  sessionId: SessionId;
-  machineId: MachineId;
-  workspaceId: WorkspaceId;
-  userTurnId: string;
-  delivery?: SessionChatDelivery;
-  completionPromise?: Promise<Awaited<ReturnType<typeof waitForTurnCompletion>>>;
-}> {
+): Promise<SessionChatResult>;
+export async function sendSessionChatResult(
+  auth: AuthContext,
+  workspace: WorkspaceSummary,
+  manager: LoroDocumentManager,
+  sessionId: SessionId,
+  prompt: string,
+  dispatchConfig: ResolvedTurnDispatchConfig,
+  structuredOutput: undefined,
+  requesterUserIdOverride?: string,
+  orchestration?: SessionChatOrchestrationOptions,
+  delegatedRequester?: DelegatedSessionRequester,
+  input?: { paths?: string[]; attachments?: SessionInputAttachment[] }
+): Promise<SessionChatResult>;
+export async function sendSessionChatResult(
+  auth: AuthContext,
+  workspace: WorkspaceSummary,
+  manager: LoroDocumentManager,
+  sessionId: SessionId,
+  prompt: string,
+  dispatchConfig: ResolvedTurnDispatchConfig,
+  structuredOutput?: SessionChatStructuredOutput,
+  requesterUserIdOverride?: string,
+  orchestration?: SessionChatOrchestrationOptions,
+  delegatedRequester?: DelegatedSessionRequester,
+  input?: { paths?: string[]; attachments?: SessionInputAttachment[] }
+): Promise<SessionChatResult> {
+  if (structuredOutput && orchestration?.deliveryMode === 'steer') {
+    throw new Error('Cannot combine structured completion waiting with steer delivery.');
+  }
   const requester = resolveSessionRequester(auth, requesterUserIdOverride, delegatedRequester);
   const requesterUserId = requester.userId;
   const author = resolveSessionInputAuthor(requesterUserId, delegatedRequester);
@@ -4865,7 +5899,8 @@ export async function sendSessionChatResult(
         : {}),
     }));
   const inputBlocks = buildCommandInputBlocks(prompt, attachments);
-  const localHost = daemonTarget.localHost;
+  const remoteMachine = session.machineId !== auth.machineId;
+  const localHost = remoteMachine ? undefined : daemonTarget.localHost;
   const derivedInputId = orchestration?.userTurnId ?? uuidV4();
   const derivation = await classifyDelegatedEncryptedInput(
     manager,
@@ -4875,14 +5910,13 @@ export async function sendSessionChatResult(
   );
   const derivedFrom = derivation?.derivedFrom;
   const maySteer = derivation?.principal !== 'member';
-  const remoteMachine = session.machineId !== auth.machineId;
+  const activeTurnId = maySteer
+    ? localHost
+      ? localHost.readActiveTurnId(sessionId)
+      : resolveActiveAssistantTurnId(historyForDefaults)
+    : undefined;
   // A shared member's derivation never steers another principal's running turn.
-  const steerTurnId =
-    orchestration?.steerActiveTurn && maySteer
-      ? remoteMachine
-        ? resolveActiveAssistantTurnId(historyForDefaults)
-        : localHost?.readActiveTurnId(sessionId)
-      : undefined;
+  const steerTurnId = orchestration?.deliveryMode === 'steer' ? activeTurnId : undefined;
   const userTurn = await appendUserPromptHistory({
     steer: steerTurnId !== undefined,
     ...(derivedFrom ? { derivedFrom } : {}),
@@ -4921,10 +5955,10 @@ export async function sendSessionChatResult(
     workspaceId: workspace.id as WorkspaceId,
     userTurnId,
   };
-  // Local steer recovery stays execution-owned. A remote replay may instead be
-  // an orphan left by a sender crash or failed fallback write; never offer it twice.
+  // Local steer recovery stays execution-owned. A remote or out-of-process replay
+  // may instead be an orphan left by a sender crash or failed fallback write; never offer it twice.
   if (userTurn.existingStatus === 'pending_apply') {
-    if (!remoteMachine) return result;
+    if (localHost) return result;
     const promoted = await backend.applyHistoryAction({
       kind: 'user-status',
       turnId: userTurnId,
@@ -4933,6 +5967,13 @@ export async function sendSessionChatResult(
     });
     if (!promoted.matched) return result;
   }
+  const persistWrite = () =>
+    persistDispatchedSessionWrite({
+      sameReplica: daemonTarget.sameReplica,
+      manager,
+      sessionDoc,
+      reason: `session.chat:${sessionId}:${userTurnId}`,
+    });
   const steerInputConfig =
     userTurn.inputConfig && !hasExplicitRunConfigOverride
       ? (() => {
@@ -4945,16 +5986,29 @@ export async function sendSessionChatResult(
           return rest;
         })()
       : userTurn.inputConfig;
-  if (
-    remoteMachine &&
-    steerTurnId !== undefined &&
-    userTurn.existingStatus === undefined &&
-    steerInputConfig
-  ) {
+  const chatActivityOptions = delegatedRequester
+    ? ({ skipReadReceipt: true, alertUser: false } as const)
+    : undefined;
+  if (steerTurnId !== undefined && userTurn.existingStatus === undefined && steerInputConfig) {
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
-    await updateSessionActivityTimestampsBestEffort(manager, sessionId);
-    // Bound setup separately: cold connections must not consume the offer's
-    // five-second response budget. Late setup must never send after fallback.
+    await updateSessionActivityTimestampsBestEffort(
+      manager,
+      sessionId,
+      undefined,
+      chatActivityOptions
+    );
+    if (localHost) {
+      const response = await localHost.steerSession({
+        sessionId,
+        expectedTurnId: steerTurnId,
+        userTurnId,
+        userId: requesterUserId,
+        timestamp: userTurn.timestamp,
+        inputConfig: steerInputConfig,
+      });
+      return withDelivery(result, deliveryFromSteerResponse(response));
+    }
+    // Bound setup separately. Late setup must never send after fallback.
     let accepting = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const inputConfig = steerInputConfig;
@@ -4965,7 +6019,12 @@ export async function sendSessionChatResult(
       }, REMOTE_STEER_CONNECT_TIMEOUT_MS);
     });
     const request = withMachineRpcClient(
-      { auth, workspaceId: workspace.id as WorkspaceId, machineId: session.machineId },
+      {
+        auth,
+        workspaceId: workspace.id as WorkspaceId,
+        control: { session, manager },
+        machineId: session.machineId,
+      },
       async (client) => {
         if (!accepting) return null;
         clearTimeout(timer);
@@ -4977,23 +6036,23 @@ export async function sendSessionChatResult(
           userId: requesterUserId,
           timestamp: userTurn.timestamp,
           inputConfig,
-          timeoutMs: 5_000,
+          timeoutMs: client.sessionSteerTimeoutMs ?? 5_000,
         });
       }
     );
     try {
       const response = await Promise.race([request, setupTimeout]);
-      if (response?.applied) {
-        await backend.applyHistoryAction({
-          kind: 'user-status',
-          turnId: userTurnId,
-          status: 'processing',
-          deliveredSteer: true,
-          onlyPendingApply: true,
-        });
-        return { ...result, delivery: 'steered' };
-      }
-      if (response?.recoveryOwned) {
+      if (response?.applied || response?.recoveryOwned) {
+        if (response.applied) {
+          await backend.applyHistoryAction({
+            kind: 'user-status',
+            turnId: userTurnId,
+            status: 'processing',
+            deliveredSteer: true,
+            onlyPendingApply: true,
+          });
+        }
+        await persistWrite();
         return withDelivery(result, deliveryFromSteerResponse(response));
       }
     } catch {
@@ -5018,31 +6077,11 @@ export async function sendSessionChatResult(
     if (!promoted.matched && current?.status !== 'pending' && current?.status !== 'seen')
       return result;
   }
-  if (
-    steerTurnId !== undefined &&
-    userTurn.existingStatus === undefined &&
-    !remoteMachine &&
-    localHost &&
-    steerInputConfig
-  ) {
-    if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
-    await updateSessionActivityTimestampsBestEffort(manager, sessionId);
-    const response = await localHost.steerSession({
-      sessionId,
-      expectedTurnId: steerTurnId,
-      userTurnId,
-      userId: requesterUserId,
-      timestamp: userTurn.timestamp,
-      inputConfig: steerInputConfig,
-    });
-    return withDelivery(result, deliveryFromSteerResponse(response));
-  }
-  // A busy target without an applied steer (including an unconfirmed remote one)
-  // runs this input after the current turn. Retries keep their earlier outcome.
-  const ordinaryDelivery: SessionChatDelivery | undefined =
-    !orchestration?.steerActiveTurn || !maySteer || userTurn.existingStatus !== undefined
+  // Retries and replays must never steer or interrupt a successor.
+  let ordinaryDelivery: SessionChatDelivery | undefined =
+    orchestration?.deliveryMode === undefined || !maySteer || userTurn.existingStatus !== undefined
       ? undefined
-      : steerTurnId === undefined
+      : activeTurnId === undefined
         ? 'dispatched'
         : 'queued';
   const completionAbortController = structuredOutput ? new AbortController() : undefined;
@@ -5062,17 +6101,17 @@ export async function sendSessionChatResult(
   // running the turn, so a later failure must not un-dispatch it.
   let dispatched = false;
   try {
-    await updateSessionActivityTimestampsBestEffort(manager, sessionId);
+    await updateSessionActivityTimestampsBestEffort(
+      manager,
+      sessionId,
+      undefined,
+      chatActivityOptions
+    );
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await writeDispatchPointer({ manager, sessionId, userTurnId });
     dispatched = true;
-    await persistDispatchedSessionWrite({
-      sameReplica: daemonTarget.sameReplica,
-      manager,
-      sessionDoc,
-      reason: `session.chat:${sessionId}:${userTurnId}`,
-    });
-    await dispatchTurnFastPath({
+    await persistWrite();
+    const machineAccepted = await dispatchTurnFastPath({
       auth,
       manager,
       workspaceId: workspace.id as WorkspaceId,
@@ -5084,6 +6123,32 @@ export async function sendSessionChatResult(
       inputOrigin: delegatedRequester ? 'agent' : 'human',
       inputConfig: userTurn.inputConfig,
     });
+    if (
+      orchestration?.deliveryMode === 'interrupt' &&
+      ordinaryDelivery === 'queued' &&
+      machineAccepted &&
+      activeTurnId &&
+      requesterUserId === auth.userId &&
+      session.userId === requesterUserId &&
+      delegatedRequester?.author?.sessionId !== sessionId
+    ) {
+      try {
+        const stopped = !localHost
+          ? await requestRemoteChatInterrupt(
+              auth,
+              workspace.id as WorkspaceId,
+              manager,
+              session.machineId,
+              sessionId,
+              activeTurnId
+            )
+          : localHost.readActiveTurnId(sessionId) === activeTurnId &&
+            (await localHost.cancelSession?.(sessionId, activeTurnId, 'interrupt'))?.success;
+        if (stopped) ordinaryDelivery = 'interrupt_requested';
+      } catch {
+        // A missing stop reply does not undo the accepted chat.
+      }
+    }
     return {
       sessionId,
       machineId: session.machineId,
@@ -5116,8 +6181,7 @@ async function buildSessionShowResult(
   sessionId: SessionId
 ): Promise<SessionShowResult> {
   const session = await resolveSessionMetaOrThrow(manager, sessionId);
-  const sessionDoc = await manager.getOrCreateSessionDoc(sessionId);
-  const backend = await createSessionBackend(sessionDoc, await sessionDoc.getMetaState());
+  const backend = await openSessionReadPort(manager, sessionId);
   const [directory, queue] = await Promise.all([
     backend.readHistoryDirectory(0, Number.MAX_SAFE_INTEGER),
     backend.getMessageQueue(),
@@ -5347,8 +6411,7 @@ async function buildSessionStatusResult(
   sessionId: SessionId
 ): Promise<SessionStatusResult> {
   const session = await resolveSessionMetaOrThrow(manager, sessionId);
-  const sessionDoc = await manager.getOrCreateSessionDoc(sessionId);
-  const backend = await createSessionBackend(sessionDoc, await sessionDoc.getMetaState());
+  const backend = await openSessionReadPort(manager, sessionId);
   const history = await readSessionHistoryMetadata(backend.history);
   const assistantTurnId = resolveActiveAssistantTurnId(history);
   const live = await readSessionLiveStatus({
@@ -5540,11 +6603,30 @@ const sessionCreateCommand = new Command('create')
   )
   .option('--parent <sessionId>', 'Parent session whose work context should be reused')
   .option('--use-current-session-as-parent', 'Use LODY_SESSION_ID as the parent session')
+  .option(
+    '--standalone',
+    'Create a top-level conversation even when run inside a session, instead of a sub-conversation'
+  )
   .option('--title <title>', 'Fixed session title (default: generated from the prompt)')
-  .option('--repo <owner/repo>', 'GitHub repository to attach')
+  .option('--repo <owner/repo>', 'GitHub repository to attach (always runs in a worktree)')
+  .option(
+    '--gitlab-repo <group/repo>',
+    'GitLab repository path to attach (always runs in a worktree)'
+  )
+  .option('--gitlab-base-url <url>', 'GitLab host base URL (default: https://gitlab.com)')
   .option('--local-project <id|name|path>', 'Local project id, name, or root path')
-  .option('--worktree', 'Create an isolated git worktree for --local-project')
-  .option('--branch <name>', 'Git branch to use for GitHub repos or local git projects')
+  .option(
+    '--worktree',
+    'Create an isolated git worktree (only for --local-project; --repo/--gitlab-repo always use a worktree)'
+  )
+  .option(
+    '--branch <name>',
+    'Existing base branch to start from (must exist on origin for --repo/--gitlab-repo, or in git for --local-project; omit to use the default/current branch and auto-create session/<id>)'
+  )
+  .option(
+    '--new-branch <name>',
+    'Create a new git branch with this exact name from --branch (or default/current branch)'
+  )
   .option('--mode <modeId>', 'ACP mode override')
   .option('--mcp-server-ids <json>', 'MCP ids as a JSON array; [] disables all')
   .option('--model <modelId>', 'ACP model override')
@@ -5580,6 +6662,51 @@ const sessionCreateCommand = new Command('create')
       const createStartMs = Date.now();
       captureSessionCommandEvent('session_create_started', { output_mode: outputMode });
       try {
+        const rustTarget = await resolveRustLocalControlTarget(options.workspace);
+        if (rustTarget) {
+          assertSupportedLocalIpcOptions('session create', [
+            ['--wait', shouldWaitForSessionCompletion(options)],
+            ['--agent-role', Boolean(options.agentRole)],
+            ['--machine', Boolean(options.machine)],
+            ['--parent', Boolean(options.parent)],
+            ['--use-current-session-as-parent', options.useCurrentSessionAsParent === true],
+            ['--repo', Boolean(options.repo)],
+            ['--gitlab-repo', Boolean(options.gitlabRepo)],
+            ['--gitlab-base-url', Boolean(options.gitlabBaseUrl)],
+            ['--config-option', Boolean(options.configOption?.length)],
+            ['--env', Boolean(options.env?.length)],
+            ['--attach', Boolean(options.attach?.length)],
+            ['--history-backend', Boolean(options.historyBackend)],
+          ]);
+          const prompt = await readPromptText(options, promptArg);
+          const localSelection = parseCreateProjectSelection(options, {
+            hasParent: Boolean(
+              normalizeCliValue(options.parent) || options.useCurrentSessionAsParent === true
+            ),
+          });
+          const mcpServerIds =
+            options.mcpServerIds !== undefined
+              ? parseCliMcpServerIds(options.mcpServerIds)
+              : undefined;
+          const response = await createLocalSessionViaRustIpc(rustTarget, prompt, {
+            agent: normalizeCliValue(options.agent),
+            agentConfig: normalizeCliValue(options.agentConfig),
+            localProject: localSelection?.kind === 'local' ? localSelection.selector : undefined,
+            worktree: localSelection?.kind === 'local' ? localSelection.worktree : undefined,
+            branch: localSelection?.branch,
+            newBranch: localSelection?.newBranch,
+            mode: normalizeCliValue(options.mode),
+            model: normalizeCliValue(options.model),
+            mcpServerIds,
+            title: normalizeCliValue(options.title),
+          });
+          if (outputMode === 'human') {
+            console.log(response.sessionId);
+          } else {
+            printJson(response);
+          }
+          return;
+        }
         const auth = getAuthContextOrThrow();
         const workspace = await resolveWorkspaceOrThrow(auth, options.workspace);
         const prompt = await readPromptText(options, promptArg);
@@ -5742,7 +6869,33 @@ const sessionCreateCommand = new Command('create')
         throw error;
       }
     });
-  });
+  })
+  .addHelpText(
+    'after',
+    `
+Examples:
+  GitHub / GitLab repo mode (always creates an isolated worktree; do not pass --worktree):
+    # Branch from the repo default branch and auto-create session/<id>
+    lody session create --repo owner/repo "Fix login redirect"
+
+    # Branch from an existing origin branch (--branch must already exist on origin)
+    lody session create --repo owner/repo --branch release/1.2 "Backport fix"
+
+    # Create a new branch with an explicit name (from default branch or --branch <base>)
+    lody session create --repo owner/repo --new-branch fix/login-redirect "Fix login redirect"
+    lody session create --repo owner/repo --branch release/1.2 --new-branch fix/backport "Backport fix"
+
+  Local project mode (--local-project <id|name|path>):
+    # Run directly in the local directory (omit --branch to keep current checkout)
+    lody session create --local-project . "Inspect build errors"
+
+    # Run in an isolated git worktree from current/default branch (auto-creates a new branch)
+    lody session create --local-project . --worktree "Refactor parser"
+
+    # Run in an isolated git worktree with an explicit new branch name from an existing base
+    lody session create --local-project . --worktree --branch main --new-branch feat/parser "Refactor parser"
+`
+  );
 
 const sessionChatCommand = new Command('chat')
   .description('Send a new user prompt to an existing session')
@@ -5757,6 +6910,14 @@ const sessionChatCommand = new Command('chat')
     []
   )
   .option('--attach <path>', 'Attach a file from this machine; repeatable', collectListOption, [])
+  .option(
+    '--delivery-mode <mode>',
+    'Delivery mode for a busy target session: queue, steer or interrupt (stop the current turn and send)'
+  )
+  .option(
+    '--steer',
+    'Steer an active turn instead of queueing (shorthand for --delivery-mode steer)'
+  )
   .option('--prompt <text>', 'Prompt text')
   .option('--prompt-file <path>', 'Read prompt text from file, or - for stdin')
   .option('--json', 'Print JSON output')
@@ -5774,7 +6935,7 @@ const sessionChatCommand = new Command('chat')
     ) => {
       await runSessionCommand(options, async () => {
         const outputMode = resolveStructuredOutputMode(options);
-        const auth = getAuthContextOrThrow();
+        const deliveryMode = resolveChatDeliveryMode(options);
         const stdinState = shouldReadStdinForChatArgResolution({
           sessionIdArg,
           promptArg,
@@ -5785,7 +6946,7 @@ const sessionChatCommand = new Command('chat')
         })
           ? await readPromptStdinState()
           : { wasRead: false };
-        const { sessionId, positionalPrompt } = resolveChatArgs({
+        const { sessionId: rawSessionId, positionalPrompt } = resolveChatArgs({
           sessionIdArg,
           promptArg,
           envSessionId: process.env.LODY_SESSION_ID,
@@ -5797,12 +6958,45 @@ const sessionChatCommand = new Command('chat')
               stdinText: stdinState.text,
             }),
         });
+        const { sessionId, linkWorkspaceId } = parseCliSessionTarget(rawSessionId);
+        const rustTarget = await resolveRustLocalControlTarget(options.workspace, {
+          linkWorkspaceId,
+        });
+        if (rustTarget) {
+          assertSupportedLocalIpcOptions('session chat', [
+            ['--wait', shouldWaitForSessionCompletion(options)],
+            ['--attach', Boolean(options.attach?.length)],
+            ['--config-option', Boolean(options.configOption?.length)],
+          ]);
+          const prompt = await readPromptText(options, positionalPrompt, stdinState);
+          const mcpServerIds =
+            options.mcpServerIds !== undefined
+              ? parseCliMcpServerIds(options.mcpServerIds)
+              : undefined;
+          const response = await chatLocalSessionViaRustIpc(rustTarget, sessionId, prompt, {
+            mode: normalizeCliValue(options.mode),
+            model: normalizeCliValue(options.model),
+            mcpServerIds,
+            deliveryMode,
+          });
+          if (outputMode === 'human') {
+            console.log(
+              response.delivery
+                ? `${response.userTurnId}\ndelivery: ${response.delivery}`
+                : response.userTurnId
+            );
+          } else {
+            printJson(response);
+          }
+          return;
+        }
 
-        const workspace = await resolveWorkspaceForSessionOrThrow(
-          auth,
-          sessionId,
-          options.workspace
-        );
+        const auth = getAuthContextOrThrow();
+        const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
+          workspace: options.workspace,
+          linkWorkspaceId,
+          reason: 'session-chat',
+        });
         const prompt = await readPromptText(options, positionalPrompt, stdinState);
 
         await withWorkspaceManager(auth, workspace, async (manager) => {
@@ -5813,25 +7007,38 @@ const sessionChatCommand = new Command('chat')
             mcpServerIds: options.mcpServerIds,
           });
           const shouldWaitForCompletion = shouldWaitForSessionCompletion(options);
-          const result = await sendSessionChatResult(
-            auth,
-            workspace,
-            manager,
-            sessionId,
-            prompt,
-            dispatchConfig,
-            shouldWaitForCompletion
-              ? {
-                  outputMode: outputMode === 'human' ? 'json' : outputMode,
-                  timeoutMs: resolveStructuredOutputTimeoutMs(options.timeout),
-                  onEvent: outputMode === 'jsonl' ? (event) => printJson(event) : undefined,
-                }
-              : undefined,
-            undefined,
-            undefined,
-            undefined,
-            { paths: options.attach }
-          );
+          const result =
+            shouldWaitForCompletion && deliveryMode !== 'steer'
+              ? await sendSessionChatResult(
+                  auth,
+                  workspace,
+                  manager,
+                  sessionId,
+                  prompt,
+                  dispatchConfig,
+                  {
+                    outputMode: outputMode === 'human' ? 'json' : outputMode,
+                    timeoutMs: resolveStructuredOutputTimeoutMs(options.timeout),
+                    onEvent: outputMode === 'jsonl' ? (event) => printJson(event) : undefined,
+                  },
+                  undefined,
+                  { deliveryMode },
+                  undefined,
+                  { paths: options.attach }
+                )
+              : await sendSessionChatResult(
+                  auth,
+                  workspace,
+                  manager,
+                  sessionId,
+                  prompt,
+                  dispatchConfig,
+                  undefined,
+                  undefined,
+                  { deliveryMode },
+                  undefined,
+                  { paths: options.attach }
+                );
           const completionPromise = result.completionPromise;
           const response = {
             ok: true,
@@ -5839,11 +7046,16 @@ const sessionChatCommand = new Command('chat')
             workspaceId: result.workspaceId,
             machineId: result.machineId,
             userTurnId: result.userTurnId,
+            ...(result.delivery ? { delivery: result.delivery } : {}),
           };
 
           if (!shouldWaitForCompletion) {
             if (outputMode === 'human') {
-              console.log(result.userTurnId);
+              console.log(
+                result.delivery
+                  ? `${result.userTurnId}\ndelivery: ${result.delivery}`
+                  : result.userTurnId
+              );
             } else {
               printJson(response);
             }
@@ -5962,7 +7174,7 @@ export async function cancelSessionTurn(args: {
           })
         )
       : await withMachineRpcClient(
-          { auth, workspaceId, machineId: session.machineId },
+          { auth, workspaceId, control: { session, manager }, machineId: session.machineId },
           async (client) =>
             await client.requestSessionCancel({
               sessionId,
@@ -5997,12 +7209,30 @@ const sessionCancelCommand = new Command('cancel')
       options: CommonOptions & { turnId?: string; operationCancel?: boolean }
     ) => {
       await runSessionCommand(options, async () => {
-        const auth = getAuthContextOrThrow();
         const sessionId = (normalizeCliValue(sessionIdArg) ??
           normalizeCliValue(process.env.LODY_SESSION_ID)) as SessionId | undefined;
         if (!sessionId) {
           throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
         }
+        const rustTarget = await resolveRustLocalControlTarget(options.workspace);
+        if (rustTarget) {
+          const result = await cancelLocalSessionViaRustIpc(rustTarget, sessionId, {
+            turnId: options.turnId,
+          });
+          if (options.json) {
+            printJson(result);
+          } else if (result.response) {
+            console.log(`Cancelled ${sessionId}`);
+          } else if (result.expectedTurnId) {
+            console.log(
+              `Target turn ${result.expectedTurnId} is no longer active in ${sessionId}.`
+            );
+          } else {
+            console.log(`Session ${sessionId} has no active turn.`);
+          }
+          return;
+        }
+        const auth = getAuthContextOrThrow();
 
         const workspace = await resolveWorkspaceForSessionOrThrow(
           auth,
@@ -6049,10 +7279,6 @@ const sessionListCommand = new Command('list')
   .option('--debug', 'Enable debug output')
   .action(async (options: ListOptions) => {
     await runSessionCommand(options, async () => {
-      const auth = getAuthContextOrThrow();
-      const workspace = await resolveWorkspaceOrThrow(auth, options.workspace, {
-        offline: options.offline,
-      });
       if (options.openedBy && options.openedByCurrent === true) {
         throw new Error('Pass either --opened-by or --opened-by-current, not both.');
       }
@@ -6063,38 +7289,70 @@ const sessionListCommand = new Command('list')
       if (options.openedByCurrent === true && !openedBySessionId) {
         throw new Error('No current session is available for --opened-by-current.');
       }
-
-      await withWorkspaceManager(auth, workspace, async (manager) => {
-        if (options.offline !== true) {
-          await syncWorkspaceMetaForRead(manager, `session.list:${workspace.id}`);
-        }
-        const sessions = sortSessionMetas(
-          filterSessionMetas(await listSessionMetasForWorkspace(manager), {
-            archivedOnly: options.archived,
-            includeAll: options.all,
-            openedBySessionId,
-            ...z.object(SessionDiscoveryFilterShape).parse({
-              query: options.query,
-              machineId: options.machineId,
-              agentConfigId: options.agentConfigId,
-              agentRoleId: options.agentRoleId,
-            }),
-          })
-        );
-        const limited =
-          typeof options.limit === 'number' ? sessions.slice(0, options.limit) : sessions;
-
+      const rustTarget = await resolveRustLocalControlTarget(options.workspace);
+      if (rustTarget) {
+        const { workspaceId, sessions } = await listLocalSessionsViaRustIpc(rustTarget, {
+          archived: options.archived,
+          all: options.all,
+          query: options.query,
+          machineId: options.machineId,
+          agentConfigId: options.agentConfigId,
+          agentRoleId: options.agentRoleId,
+          openedBySessionId,
+          limit: options.limit,
+        });
         if (options.json) {
           printJson({
             ok: true,
-            workspaceId: workspace.id,
-            sessions: limited,
+            workspaceId,
+            sessions,
           });
           return;
         }
-
-        printHumanSessionList(limited);
+        printHumanSessionList(sessions);
+        return;
+      }
+      const auth = getAuthContextOrThrow();
+      const workspace = await resolveWorkspaceOrThrow(auth, options.workspace, {
+        offline: options.offline,
       });
+
+      await withWorkspaceManager(
+        auth,
+        workspace,
+        async (manager) => {
+          if (options.offline !== true) {
+            await syncWorkspaceMetaForRead(manager, `session.list:${workspace.id}`);
+          }
+          const sessions = sortSessionMetas(
+            filterSessionMetas(await listSessionMetasForWorkspace(manager), {
+              archivedOnly: options.archived,
+              includeAll: options.all,
+              openedBySessionId,
+              ...z.object(SessionDiscoveryFilterShape).parse({
+                query: options.query,
+                machineId: options.machineId,
+                agentConfigId: options.agentConfigId,
+                agentRoleId: options.agentRoleId,
+              }),
+            })
+          );
+          const limited =
+            typeof options.limit === 'number' ? sessions.slice(0, options.limit) : sessions;
+
+          if (options.json) {
+            printJson({
+              ok: true,
+              workspaceId: workspace.id,
+              sessions: limited,
+            });
+            return;
+          }
+
+          printHumanSessionList(limited);
+        },
+        { offline: options.offline }
+      );
     });
   });
 
@@ -6171,6 +7429,7 @@ const sessionObserveCommand = new Command('observe')
                     })
                 );
                 if (selection.all) {
+                  const observeLogger = getLogger('session');
                   const reader = new WorkspaceSessionObserver({
                     listMetas: () => listSessionMetasForWorkspace(manager),
                     async readMeta(id) {
@@ -6179,16 +7438,24 @@ const sessionObserveCommand = new Command('observe')
                       if (!raw?.meta) throw new Error(`Session metadata is unavailable: ${id}`);
                       return raw.meta as SessionMeta;
                     },
-                    open: (id, onEvent) =>
+                    open: (id, onEvent, onError) =>
                       acquireSessionObservation({
                         manager,
                         sessionId: id,
                         signal: stop.signal,
                         emit: onEvent,
-                        onError: fail,
+                        onError,
                       }),
                     emit,
                     onError: fail,
+                    onSessionError: (id, error, retry) => {
+                      const action = retry
+                        ? `${retry.rateLimited ? 'rate limited' : 'sync failed'}, retrying in ${Math.round(retry.retryInMs / 1000)}s`
+                        : 'reader cleanup failed';
+                      observeLogger.warn(
+                        `[session.observe] [${id}] ${action}: ${formatErrorMessage(error)}`
+                      );
+                    },
                     follow: options.follow === true,
                   });
                   yield* Effect.acquireRelease(Effect.succeed(reader), (owned) =>
@@ -6295,10 +7562,10 @@ const sessionHistoryCommand = new Command('history')
   .option('--workspace <selector>', 'Target workspace id, slug, or name')
   .option(
     '--limit <count>',
-    `Maximum number of transcript turns to print (default: ${DEFAULT_SESSION_HISTORY_LIMIT})`,
+    `Print the latest transcript turns, at most this many (default: ${DEFAULT_SESSION_HISTORY_LIMIT}); JSON reports hasMore, and total for a local Session`,
     parsePositiveIntOption
   )
-  .option('--all', 'Include all transcript turns')
+  .option('--all', 'Include all transcript turns; JSON also reports the total')
   .option('--reverse', 'Print newest transcript turns first')
   .option('--offline', 'Read the local cache without syncing first')
   .option('--json', 'Print JSON output')
@@ -6312,59 +7579,92 @@ const sessionHistoryCommand = new Command('history')
         throw new Error('Pass either --limit or --all, not both.');
       }
 
-      const auth = getAuthContextOrThrow();
-      const sessionId = (normalizeCliValue(sessionIdArg) ??
-        normalizeCliValue(process.env.LODY_SESSION_ID)) as SessionId | undefined;
-      if (!sessionId) {
-        throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
-      }
-
-      const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
-        workspace: options.workspace,
-        offline: options.offline,
-        reason: `session.history.resolve:${sessionId}`,
+      const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
+      const rustTarget = await resolveRustLocalControlTarget(options.workspace, {
+        linkWorkspaceId,
       });
-      await withWorkspaceManager(auth, workspace, async (manager) => {
-        await syncSessionReadData(
-          manager,
+      if (rustTarget) {
+        const { workspaceId, total, hasMore, entries } = await historyLocalSessionViaRustIpc(
+          rustTarget,
           sessionId,
-          options.offline,
-          `session.history:${sessionId}`
+          { all: options.all, limit: options.limit, reverse: options.reverse }
         );
-        await resolveSessionMetaOrThrow(manager, sessionId);
-        const sessionDoc = await manager.getOrCreateSessionDoc(sessionId);
-        const backend = await createSessionBackend(sessionDoc, await sessionDoc.getMetaState());
-        const { total, entries } = await readSessionTranscript(backend, {
-          all: options.all,
-          limit: options.limit,
-          reverse: options.reverse,
-        });
-
         if (outputMode === 'json') {
           printJson({
             ok: true,
-            workspaceId: workspace.id,
+            workspaceId,
             sessionId,
-            total,
+            ...(total === undefined ? {} : { total }),
+            hasMore,
             returned: entries.length,
             entries,
           });
           return;
         }
-
         if (outputMode === 'jsonl') {
           for (const entry of entries) {
-            printJson({
-              workspaceId: workspace.id,
-              sessionId,
-              ...entry,
-            });
+            printJson({ workspaceId, sessionId, ...entry });
           }
           return;
         }
-
         console.log(renderSessionTranscript(entries));
+        return;
+      }
+
+      const auth = getAuthContextOrThrow();
+
+      const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
+        workspace: options.workspace,
+        linkWorkspaceId,
+        offline: options.offline,
+        reason: `session.history.resolve:${sessionId}`,
       });
+      await withWorkspaceManager(
+        auth,
+        workspace,
+        async (manager) => {
+          await syncSessionReadData(
+            manager,
+            sessionId,
+            options.offline,
+            `session.history:${sessionId}`
+          );
+          await resolveSessionMetaOrThrow(manager, sessionId);
+          const backend = await openSessionReadPort(manager, sessionId);
+          const { total, hasMore, entries } = await readSessionTranscript(backend, {
+            all: options.all,
+            limit: options.limit,
+            reverse: options.reverse,
+          });
+
+          if (outputMode === 'json') {
+            printJson({
+              ok: true,
+              workspaceId: workspace.id,
+              sessionId,
+              ...(total === undefined ? {} : { total }),
+              hasMore,
+              returned: entries.length,
+              entries,
+            });
+            return;
+          }
+
+          if (outputMode === 'jsonl') {
+            for (const entry of entries) {
+              printJson({
+                workspaceId: workspace.id,
+                sessionId,
+                ...entry,
+              });
+            }
+            return;
+          }
+
+          console.log(renderSessionTranscript(entries));
+        },
+        { offline: options.offline }
+      );
     });
   });
 
@@ -6378,27 +7678,34 @@ const sessionShowCommand = new Command('show')
   .action(async (sessionIdArg: string | undefined, options: CommonOptions) => {
     await runSessionCommand(options, async () => {
       const auth = getAuthContextOrThrow();
-      const sessionId = (normalizeCliValue(sessionIdArg) ??
-        normalizeCliValue(process.env.LODY_SESSION_ID)) as SessionId | undefined;
-      if (!sessionId) {
-        throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
-      }
+      const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
         workspace: options.workspace,
+        linkWorkspaceId,
         offline: options.offline,
         reason: `session.show.resolve:${sessionId}`,
       });
-      await withWorkspaceManager(auth, workspace, async (manager) => {
-        await syncSessionReadData(manager, sessionId, options.offline, `session.show:${sessionId}`);
-        const result = await buildSessionShowResult(workspace, manager, sessionId);
-        if (options.json) {
-          printJson({ ok: true, ...result });
-          return;
-        }
+      await withWorkspaceManager(
+        auth,
+        workspace,
+        async (manager) => {
+          await syncSessionReadData(
+            manager,
+            sessionId,
+            options.offline,
+            `session.show:${sessionId}`
+          );
+          const result = await buildSessionShowResult(workspace, manager, sessionId);
+          if (options.json) {
+            printJson({ ok: true, ...result });
+            return;
+          }
 
-        printHumanSessionShow(result);
-      });
+          printHumanSessionShow(result);
+        },
+        { offline: options.offline }
+      );
     });
   });
 
@@ -6411,33 +7718,48 @@ const sessionStatusCommand = new Command('status')
   .argument('[sessionId]', 'Session ID; falls back to LODY_SESSION_ID')
   .action(async (sessionIdArg: string | undefined, options: CommonOptions) => {
     await runSessionCommand(options, async () => {
-      const auth = getAuthContextOrThrow();
-      const sessionId = (normalizeCliValue(sessionIdArg) ??
-        normalizeCliValue(process.env.LODY_SESSION_ID)) as SessionId | undefined;
-      if (!sessionId) {
-        throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
-      }
-
-      const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
-        workspace: options.workspace,
-        offline: options.offline,
-        reason: `session.status.resolve:${sessionId}`,
+      const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
+      const rustTarget = await resolveRustLocalControlTarget(options.workspace, {
+        linkWorkspaceId,
       });
-      await withWorkspaceManager(auth, workspace, async (manager) => {
-        await syncSessionReadData(
-          manager,
-          sessionId,
-          options.offline,
-          `session.status:${sessionId}`
-        );
-        const result = await buildSessionStatusResult(auth, workspace, manager, sessionId);
+      if (rustTarget) {
+        const result = await statusLocalSessionViaRustIpc(rustTarget, sessionId);
         if (options.json) {
           printJson({ ok: true, ...result });
           return;
         }
-
         printHumanSessionStatus(result);
+        return;
+      }
+
+      const auth = getAuthContextOrThrow();
+
+      const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
+        workspace: options.workspace,
+        linkWorkspaceId,
+        offline: options.offline,
+        reason: `session.status.resolve:${sessionId}`,
       });
+      await withWorkspaceManager(
+        auth,
+        workspace,
+        async (manager) => {
+          await syncSessionReadData(
+            manager,
+            sessionId,
+            options.offline,
+            `session.status:${sessionId}`
+          );
+          const result = await buildSessionStatusResult(auth, workspace, manager, sessionId);
+          if (options.json) {
+            printJson({ ok: true, ...result });
+            return;
+          }
+
+          printHumanSessionStatus(result);
+        },
+        { offline: options.offline }
+      );
     });
   });
 
@@ -6497,12 +7819,22 @@ const sessionArchiveCommand = new Command('archive')
   .argument('[sessionId]', 'Session ID; falls back to LODY_SESSION_ID')
   .action(async (sessionIdArg: string | undefined, options: CommonOptions) => {
     await runSessionCommand(options, async () => {
-      const auth = getAuthContextOrThrow();
       const sessionId = (normalizeCliValue(sessionIdArg) ??
         normalizeCliValue(process.env.LODY_SESSION_ID)) as SessionId | undefined;
       if (!sessionId) {
         throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
       }
+      const rustTarget = await resolveRustLocalControlTarget(options.workspace);
+      if (rustTarget) {
+        const result = await archiveLocalSessionViaRustIpc(rustTarget, sessionId);
+        if (options.json) {
+          printJson(result);
+          return;
+        }
+        console.log(`Archived ${sessionId}`);
+        return;
+      }
+      const auth = getAuthContextOrThrow();
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
         workspace: options.workspace,
@@ -6570,14 +7902,18 @@ const sessionDeleteCommand = new Command('delete')
   .option('--workspace <selector>', 'Target workspace id, slug, or name')
   .option('--json', 'Print JSON output')
   .option('--debug', 'Enable debug output')
-  .argument('[sessionId]', 'Session ID; falls back to LODY_SESSION_ID')
+  .argument('[sessionId]', 'Archived session ID to permanently delete')
   .action(async (sessionIdArg: string | undefined, options: CommonOptions) => {
     await runSessionCommand(options, async () => {
+      if (normalizeCliValue(process.env.LODY_SESSION_ID)) {
+        throw new Error(
+          'Permanent deletion is not allowed inside an agent session. Use `lody session archive` instead.'
+        );
+      }
       const auth = getAuthContextOrThrow();
-      const sessionId = (normalizeCliValue(sessionIdArg) ??
-        normalizeCliValue(process.env.LODY_SESSION_ID)) as SessionId | undefined;
+      const sessionId = normalizeCliValue(sessionIdArg) as SessionId | undefined;
       if (!sessionId) {
-        throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
+        throw new Error('Missing session ID. Pass the archived session ID explicitly.');
       }
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
@@ -6585,12 +7921,47 @@ const sessionDeleteCommand = new Command('delete')
         reason: `session.delete:${sessionId}:resolve`,
       });
       await withWorkspaceManager(auth, workspace, async (manager) => {
+        let phaseWorkspaceRole: string | null = null;
+        const refreshPhaseRole = async () => {
+          if (manager.isEncryptedWorkspace()) {
+            phaseWorkspaceRole = await manager.getVerifiedEncryptedMemberRole();
+            return;
+          }
+          try {
+            const freshWorkspaces = await listWorkspacesForToken(auth.token);
+            phaseWorkspaceRole =
+              freshWorkspaces.find((entry) => entry.id === workspace.id)?.role ?? null;
+          } catch {
+            phaseWorkspaceRole = null;
+          }
+        };
         const childSessionIds = await runSessionOperationWithSyncedMetadata(
           manager,
           sessionId,
           'delete',
-          (targetId) =>
-            assertSessionManagementAccess({ auth, workspace, manager, sessionId: targetId })
+          async (targetId) => {
+            await assertCliSessionDeleteTargetAccess({
+              manager: manager.isEncryptedWorkspace()
+                ? {
+                    repo: manager.repo,
+                    isEncryptedWorkspace: () => true,
+                    getVerifiedEncryptedMemberRole: async () =>
+                      phaseWorkspaceRole as 'owner' | 'admin' | 'member' | 'guest' | null,
+                  }
+                : manager,
+              targetId,
+              currentUserId: auth.userId,
+              workspaceRole: phaseWorkspaceRole,
+              assertManagementAccess: (id) =>
+                assertSessionManagementAccess({
+                  auth,
+                  workspace,
+                  manager,
+                  sessionId: id,
+                }),
+            });
+          },
+          { onBeforePhase: refreshPhaseRole }
         );
 
         if (options.json) {
@@ -6607,6 +7978,7 @@ export const sessionCommand = new Command('session')
   .description('Manage sessions without the web UI')
   .addCommand(sessionCreateCommand)
   .addCommand(sessionChatCommand)
+  .addCommand(sessionInboxCommand)
   .addCommand(sessionCancelCommand)
   .addCommand(sessionListCommand)
   .addCommand(sessionHistoryCommand)
@@ -6686,4 +8058,28 @@ export async function readSessionMcpIdsForAuthoring(
     resolveSessionConversationConfig(await readSessionHistoryMetadata(backend.history))
       .mcpServerIds ?? []
   );
+}
+
+export async function readSessionEffectiveAgentRoleId(
+  manager: LoroDocumentManager,
+  target: Pick<SessionMeta, 'id' | 'agentRoleId'>,
+  authorityContext?: SessionDocReadAuthorityContext
+): Promise<string | undefined> {
+  await syncSessionDocUnlessLocalDaemon({
+    manager,
+    sessionId: target.id,
+    reason: 'session-role-check',
+    authorityContext,
+  });
+  const doc = await manager.getOrCreateSessionDoc(target.id);
+  const backend = await createSessionBackend(doc, await doc.getMetaState());
+  const history = await readSessionHistoryMetadata(backend.history);
+  const queue =
+    typeof backend.getMessageQueue === 'function' ? await backend.getMessageQueue() : [];
+  const conversationConfig = resolveSessionConversationConfig(history, queue);
+  if (conversationConfig.agentRoleId !== undefined) {
+    return conversationConfig.agentRoleId ?? undefined;
+  }
+  const metaRoleId = target.agentRoleId?.trim();
+  return metaRoleId || undefined;
 }

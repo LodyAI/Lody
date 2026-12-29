@@ -8,7 +8,9 @@ import {
   type BillingOverviewData,
   type BillingUpcomingInvoice,
 } from '@/components/settings/billing-setting-pure';
+import type { CheckoutReferralOffer } from '@/components/settings/checkout-offer';
 import { ReferralSettingsView } from '@/components/settings/referral-settings-pure';
+import referrerAvatar from './site-workspace/cat.webp';
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -134,6 +136,7 @@ const paidOverview: BillingOverviewData = {
   currentPeriodEnd: Date.now() + 21 * DAY,
   seatCount: 5,
   canManageBilling: true,
+  billingDetailsPortalSupported: true,
   pricing: {
     monthlyAmountCents: 1000,
     yearlyAmountCents: 9600,
@@ -167,7 +170,7 @@ function Harness({
   switchIntervalPending?: boolean;
   canManageBillingKnown?: boolean;
   workspaceOwnerName?: string | null;
-  referralOffer?: { onRemove?: () => void } | null;
+  referralOffer?: CheckoutReferralOffer | null;
   referral?: ReactNode;
   referralCreditCents?: number;
 }) {
@@ -197,11 +200,15 @@ function Harness({
       onSwitchInterval={() => {}}
       switchIntervalPending={switchIntervalPending}
       onPaymentMethod={() => {}}
+      onBillingDetails={() => {}}
       onCancelSubscription={() => {}}
       onResumeSubscription={() => {}}
       onRedeemCode={() => {}}
       onRetryInvoices={() => {}}
       onViewInvoice={() => {}}
+      onCancelCheckout={() => {}}
+      onCancelPendingSwitch={() => {}}
+      onViewPendingSwitch={() => {}}
       referralOffer={referralOffer}
       referral={referral}
       referralCreditCents={referralCreditCents}
@@ -220,6 +227,16 @@ type Story = StoryObj<typeof Harness>;
 
 export const Unavailable: Story = { args: { overview: null } };
 export const Free: Story = { args: { overview: freeOverview } };
+
+export const MonthlyDiscount: Story = {
+  args: {
+    overview: {
+      ...freeOverview,
+      monthlyDiscount: { startsAt: Date.UTC(2026, 11, 1), pending: false, standardMonthly: 1000 },
+      pricing: { ...freeOverview.pricing, monthlyAmountCents: 700 },
+    },
+  },
+};
 
 export const FreeNearLimit: Story = {
   // Above the 0.8 "near limit" threshold whatever the free cap is set to.
@@ -507,6 +524,38 @@ export const PaidPastDue: Story = {
   args: { overview: { ...paidOverview, subscriptionStatus: 'past_due' }, invoices: mockInvoices },
 };
 
+/* Live pending interval switch (month -> year): payment has not completed yet,
+   so the current monthly plan stays unchanged and a dedicated banner lets the
+   admin pay or cancel the switch without showing a duplicate open-invoice banner. */
+export const PendingIntervalSwitch: Story = {
+  args: {
+    overview: {
+      ...paidOverview,
+      pendingUpdate: {
+        invoiceId: 'in_pending_switch',
+        targetInterval: 'year',
+        expiresAt: Date.now() + 22 * 60 * 60 * 1000,
+      },
+    },
+    invoices: [
+      {
+        ...mockInvoices[0]!,
+        id: 'in_pending_switch',
+        number: 'A1B2-0004',
+        status: 'open',
+        amountPaid: 0,
+        amountDue: 46500,
+        amountRemaining: 46500,
+        total: 46500,
+        interval: 'year',
+        reason: 'plan_changed',
+        createdAt: Date.now() - 10 * 60 * 1000,
+      },
+      ...mockInvoices,
+    ],
+  },
+};
+
 export const PaidHistoryLoading: Story = {
   args: { overview: paidOverview, invoices: undefined },
 };
@@ -572,12 +621,52 @@ export const PendingSeatInvoice: Story = {
   },
 };
 
+const storyAvatarUrl = () =>
+  typeof window === 'undefined'
+    ? 'https://example.com/avatar.png'
+    : new URL(referrerAvatar, window.location.href).href;
+
 export const FreeWithReferralOffer: Story = {
-  args: { overview: freeOverview, referralOffer: { onRemove: () => {} } },
+  args: {
+    overview: freeOverview,
+    referralOffer: {
+      kind: 'eligible',
+      referrer: {
+        avatarUrl: storyAvatarUrl(),
+        maskedEmail: 'a***@lody.ai',
+      },
+      onRemove: () => {},
+    },
+  },
 };
 
 export const FreeWithBoundReferralOffer: Story = {
-  args: { overview: freeOverview, referralOffer: {} },
+  args: {
+    overview: freeOverview,
+    referralOffer: {
+      kind: 'bound',
+      ignoredDifferentCode: true,
+      referrer: {
+        avatarUrl: null,
+        maskedEmail: 'l***@example.com',
+      },
+    },
+  },
+};
+
+export const FreeWithExpiredReferralOffer: Story = {
+  args: {
+    overview: freeOverview,
+    referralOffer: {
+      kind: 'status',
+      bound: true,
+      status: 'expired',
+      referrer: {
+        avatarUrl: null,
+        maskedEmail: 'm***@example.com',
+      },
+    },
+  },
 };
 
 const referralCard = (

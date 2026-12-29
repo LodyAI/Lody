@@ -2,13 +2,11 @@
   "title": "核心概念",
   "pages": [
     "concepts",
+    "machines",
     "session",
-    "session-tabs",
     "local-project",
     "github",
-    "worktrees",
-    "encrypted-workspaces",
-    "encrypted-workspaces-ledger",
-    "encrypted-workspaces-security-code"
+    "gitlab",
+    "worktrees"
   ]
 }

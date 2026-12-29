@@ -1,3 +1,5 @@
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
+import { rendererStreamsHost } from '@/lib/streams-host';
 import {
   Cause,
   Duration,
@@ -25,11 +27,14 @@ import {
 import type { BatchReceiptEntry, ExplicitSync } from '@loro-dev/roost/sync';
 import {
   LORO_STREAMS_BUCKET_ID,
+  ROOST_STREAM_PROGRESS_VERSION,
   ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES,
   RoostCloudHistoryRequestError,
   RoostCloudHistoryTransportError,
   createLoroStreamUrl,
   createLoroStreamsWebSocketAuth,
+  decodeRoostDownloadCursor,
+  encodeRoostDownloadCursor,
   getLoroStreamsShardUrls,
   loroStreamsWebSocketOptions,
   type RoostCloudSyncState,
@@ -38,6 +43,7 @@ import type { SessionDataChangeListener, SessionTurnRead } from '@lody/shared/se
 import type { RoostHistoryReplicaOptions } from '../roost-history-replica';
 import type { ReplicaChannelClient } from './channel-rpc';
 import {
+  RoostLocalReadOnlyError,
   getTransportErrorStatus,
   isTerminalRefusalStatus,
   isWriteBlockedTransportError,
@@ -53,9 +59,9 @@ import {
   MAX_PREFIX_BACKFILL_PAGES,
   MAX_TAIL_JOIN_PAGES,
   PAGE_SIZE,
-  decodeStoredCursor,
   hasSameTurnSequenceGaps,
   readBackwardState,
+  readDownloadRecovery,
   readIndexJson,
   saveBackwardState,
   writeIndexJson,
@@ -72,6 +78,7 @@ export type LeaderRuntime = {
   readonly runtime: ManagedRuntime.ManagedRuntime<StreamsAuth, never>;
   readonly healthFiber: Fiber.Fiber<void, never>;
   readonly missingStreamProbeFiber?: Fiber.Fiber<void, never>;
+  readonly readOnlyPullSkipSeq: number;
   teardownPromise?: Promise<void>;
 };
 
@@ -89,6 +96,11 @@ export type ReplicaCore = {
   writeBlockedError: RoostCloudHistoryRequestError | undefined;
   hasAuthorizedWindow: boolean;
   isLeader: boolean;
+  pendingFollowerWrite: boolean;
+  pendingFollowerWriteSeq: number;
+  peerLocalWritePending: boolean;
+  peerLocalWriteSeq: number;
+  onReadOnlyPullSkip?: () => void;
   leaderAttemptSeq: number;
   bootingLeader: LeaderRuntime | undefined;
   leaderRuntime: LeaderRuntime | undefined;
@@ -110,7 +122,7 @@ export type ReplicaCore = {
   ): Promise<void>;
   ensureBackfilledToStart(local: OpenedLocalReplica): Promise<void>;
   readTurnById(turnId: string): Promise<SessionTurnRead>;
-  report(next: RoostCloudSyncState, failure?: unknown): void;
+  report(next: RoostCloudSyncState): void;
   latchRefusal(error: RoostCloudHistoryRequestError): void;
   onFollowerRefused(httpStatus: number): RoostCloudHistoryRequestError;
   notifyLocalChange(change: Parameters<SessionDataChangeListener>[0]): void;
@@ -205,23 +217,17 @@ export function createLeaderOperations(core: ReplicaCore) {
       core.writeBlockedError = new RoostCloudHistoryRequestError(httpStatus ?? 403);
       if (health.ready && health.online) {
         core.hasAuthorizedWindow = true;
-        core.report(
-          {
-            phase: 'ready',
-            writeBlocked: true,
-            ...(httpStatus !== undefined ? { httpStatus } : {}),
-          },
-          undefined
-        );
+        core.report({
+          phase: 'ready',
+          writeBlocked: true,
+          ...(httpStatus !== undefined ? { httpStatus } : {}),
+        });
       } else {
-        core.report(
-          {
-            phase: 'retrying',
-            writeBlocked: true,
-            ...(httpStatus !== undefined ? { httpStatus } : {}),
-          },
-          new RoostCloudHistoryTransportError()
-        );
+        core.report({
+          phase: 'retrying',
+          writeBlocked: true,
+          ...(httpStatus !== undefined ? { httpStatus } : {}),
+        });
       }
       return;
     }
@@ -237,18 +243,15 @@ export function createLeaderOperations(core: ReplicaCore) {
         core.writeBlockedError = undefined;
       }
       core.hasAuthorizedWindow = true;
-      core.report(
-        {
-          phase: health.writeBlocked || health.pendingLocalCount === 0 ? 'ready' : 'syncing',
-          ...(health.writeBlocked
-            ? {
-                writeBlocked: true,
-                ...(core.writeBlockedError ? { httpStatus: core.writeBlockedError.status } : {}),
-              }
-            : {}),
-        },
-        undefined
-      );
+      core.report({
+        phase: health.writeBlocked || health.pendingLocalCount === 0 ? 'ready' : 'syncing',
+        ...(health.writeBlocked
+          ? {
+              writeBlocked: true,
+              ...(core.writeBlockedError ? { httpStatus: core.writeBlockedError.status } : {}),
+            }
+          : {}),
+      });
       return;
     }
     if (
@@ -258,11 +261,11 @@ export function createLeaderOperations(core: ReplicaCore) {
       (health.status === 'reconnecting' && err !== undefined) ||
       (!health.ready && err !== undefined)
     ) {
-      const { retryStatus, failure } = toRetryFailure(httpStatus);
-      core.report(
-        { phase: 'retrying', ...(retryStatus !== undefined ? { httpStatus: retryStatus } : {}) },
-        failure
-      );
+      const { retryStatus } = toRetryFailure(httpStatus);
+      core.report({
+        phase: 'retrying',
+        ...(retryStatus !== undefined ? { httpStatus: retryStatus } : {}),
+      });
       return;
     }
     if (core.status.phase !== 'retrying') core.report({ phase: 'syncing' });
@@ -287,10 +290,11 @@ export function createLeaderOperations(core: ReplicaCore) {
     mapHealthToSyncState(health);
     if (!core.status.writeBlocked && !core.refusedError) {
       const readable = health.ready && health.online;
-      core.report(
-        { phase: readable ? 'ready' : 'retrying', writeBlocked: true, httpStatus: blocked.status },
-        readable ? undefined : new RoostCloudHistoryTransportError()
-      );
+      core.report({
+        phase: readable ? 'ready' : 'retrying',
+        writeBlocked: true,
+        httpStatus: blocked.status,
+      });
     }
     core.channel.broadcastSyncStatus(core.status, health.ready);
     return blocked;
@@ -349,7 +353,7 @@ export function createLeaderOperations(core: ReplicaCore) {
       page.atStart || page.atRetainedStart || !page.startOffset || madeNoProgress
     );
     await saveBackwardState(local, {
-      version: 1,
+      version: ROOST_STREAM_PROGRESS_VERSION,
       streamUrl: leader.streamUrl,
       initialized: true,
       reachedStart,
@@ -431,16 +435,19 @@ export function createLeaderOperations(core: ReplicaCore) {
     uploadOptions?: { readonly resumeWriteBlocked?: boolean }
   ): Promise<boolean> => {
     const resumeWriteBlocked = uploadOptions?.resumeWriteBlocked === true;
-    if (resumeWriteBlocked) {
-      core.assertNotRefused();
-      if (!core.isSyncAllowed()) throw new RoostCloudHistoryTransportError();
-    } else {
-      core.assertWritable();
+    core.assertNotRefused();
+    if (core.options.canWrite && !core.options.canWrite()) {
+      throw new RoostLocalReadOnlyError();
     }
+    if (!resumeWriteBlocked && core.writeBlockedError) {
+      throw core.writeBlockedError;
+    }
+    if (!core.isSyncAllowed()) throw new RoostCloudHistoryTransportError();
     if (core.abort.signal.aborted || core.syncAbort.signal.aborted || signal?.aborted) return false;
     const combinedSignal = signal
       ? AbortSignal.any([core.abort.signal, core.syncAbort.signal, signal])
       : AbortSignal.any([core.abort.signal, core.syncAbort.signal]);
+    const beforeSkipSeq = leader.readOnlyPullSkipSeq;
     if (resumeWriteBlocked && (core.writeBlockedError || leader.subscription.health.writeBlocked)) {
       await leader.runtime
         .runPromise(leader.durableStream.resumeWrites, { signal: combinedSignal })
@@ -449,7 +456,10 @@ export function createLeaderOperations(core: ReplicaCore) {
     await leader.runtime
       .runPromise(leader.durableStream.nudgeLocalWrite, { signal: combinedSignal })
       .catch(() => {});
-    if (combinedSignal.aborted) return false;
+    if (combinedSignal.aborted || !core.isSyncAllowed()) return false;
+    if (core.options.canWrite && !core.options.canWrite()) {
+      throw new RoostLocalReadOnlyError();
+    }
     let outcome: { kind: string };
     try {
       outcome = await leader.runtime.runPromise(leader.durableStream.awaitUploaded, {
@@ -459,6 +469,7 @@ export function createLeaderOperations(core: ReplicaCore) {
       if (core.refusedError) throw core.refusedError;
       if (error instanceof DurableFailure) {
         if (isWriteBlockedTransportError(error.transport)) {
+          if (!core.isSyncAllowed()) throw new RoostCloudHistoryTransportError();
           throw latchWriteBlockedOnLeader(leader, getTransportErrorStatus(error.transport));
         }
         const st = getTransportErrorStatus(error.transport);
@@ -473,6 +484,13 @@ export function createLeaderOperations(core: ReplicaCore) {
     }
     if (core.refusedError) throw core.refusedError;
     if (outcome.kind === 'acked') {
+      if (combinedSignal.aborted || !core.isSyncAllowed()) return false;
+      if (core.options.canWrite && !core.options.canWrite()) {
+        throw new RoostLocalReadOnlyError();
+      }
+      if (leader.readOnlyPullSkipSeq !== beforeSkipSeq) {
+        return false;
+      }
       clearWriteBlockedAfterRecovery(leader);
       return true;
     }
@@ -510,8 +528,18 @@ export function createLeaderOperations(core: ReplicaCore) {
     const initialAccess = await core.options.resolveStreamsTransport({ signal: runSignal });
     assertAttemptActive();
 
+    const bucketId = core.options.e2ee
+      ? initialAccess.bucketId
+      : (initialAccess.bucketId ?? core.options.bucketId ?? LORO_STREAMS_BUCKET_ID);
+    if (
+      core.options.e2ee &&
+      (!bucketId || bucketId === LORO_STREAMS_BUCKET_ID || bucketId !== local.bucketId)
+    ) {
+      throw new Error('e2ee_content_bucket_unavailable');
+    }
+
     const streamUrl = createLoroStreamUrl({
-      bucketId: LORO_STREAMS_BUCKET_ID,
+      bucketId: bucketId ?? LORO_STREAMS_BUCKET_ID,
       streamId: core.physicalStreamId,
       baseUrl: initialAccess.gatewayBaseUrl,
     });
@@ -563,38 +591,52 @@ export function createLeaderOperations(core: ReplicaCore) {
       initialAccess.shardHostSuffix
     );
 
+    const recovery = await readDownloadRecovery(local, streamUrl);
     const persistence: ExplicitDurablePersistence = {
       load: (io) =>
         io.fromPromise(async () =>
-          decodeStoredCursor(
+          decodeRoostDownloadCursor(
             await readIndexJson<unknown>(local.stream, EXPLICIT_CURSOR_TABLE, local.remoteId),
             streamUrl
           )
         ),
       checkpoint: ({ cursor }, io) =>
         io.fromPromise(async () => {
-          await writeIndexJson(local.stream, EXPLICIT_CURSOR_TABLE, local.remoteId, {
-            version: 1,
-            streamUrl: cursor.streamUrl,
-            nextOffset: cursor.nextOffset,
-            updatedAtMs: cursor.updatedAtMs,
-          });
+          await writeIndexJson(
+            local.stream,
+            EXPLICIT_CURSOR_TABLE,
+            local.remoteId,
+            encodeRoostDownloadCursor(cursor)
+          );
           core.options.onSyncState?.({ checkpoint: cursor.nextOffset });
         }),
     };
 
     let activeLeader: LeaderRuntime | undefined;
     let pendingDependenciesDuringBoot = false;
+    let readOnlyPullSkipSeq = 0;
     tailJoinPages = 0;
 
     const adapter: ExplicitDurableAdapter<BatchReceiptEntry[]> = {
       pullPendingBatch: (io, { maxPlaintextBytes }) =>
         io.fromPromise(async () => {
+          if (core.options.canWrite && !core.options.canWrite()) {
+            readOnlyPullSkipSeq += 1;
+            core.onReadOnlyPullSkip?.();
+            return null;
+          }
+          const beforeSeq = core.peerLocalWriteSeq;
           const maxBytes = Math.min(maxPlaintextBytes, ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES);
           const batch = await local.explicitSync.pullPendingBatch(local.stream, local.scope, {
             maxBytes,
             partial: true,
           });
+          if (core.options.canWrite && !core.options.canWrite()) {
+            readOnlyPullSkipSeq += 1;
+            core.onReadOnlyPullSkip?.();
+            return null;
+          }
+          if (!batch && core.peerLocalWriteSeq === beforeSeq) core.peerLocalWritePending = false;
           return batch ? { items: batch.items, receipt: batch.receipt } : null;
         }),
       ackPendingBatch: (receipt, _ack, io) =>
@@ -632,11 +674,13 @@ export function createLeaderOperations(core: ReplicaCore) {
               context.atStart || context.atRetainedStart || !context.startOffset
             );
             const nextBackward: BackwardReplicaState = {
-              version: 1,
+              version: ROOST_STREAM_PROGRESS_VERSION,
               streamUrl,
               initialized: true,
               reachedStart,
-              ...(!reachedStart && context.startOffset ? { beforeOffset: context.startOffset } : {}),
+              ...(!reachedStart && context.startOffset
+                ? { beforeOffset: context.startOffset }
+                : {}),
             };
             await saveBackwardState(local, nextBackward);
             hasPendingDependencies = await hasSameTurnSequenceGaps(local);
@@ -649,9 +693,9 @@ export function createLeaderOperations(core: ReplicaCore) {
               stopBackward = true;
             }
           } else {
-            if (!prevBackward.initialized) {
+            if (!prevBackward.initialized && !recovery.recovering) {
               await saveBackwardState(local, {
-                version: 1,
+                version: ROOST_STREAM_PROGRESS_VERSION,
                 streamUrl,
                 initialized: true,
                 reachedStart: prevBackward.reachedStart || context.atStart === true,
@@ -711,12 +755,26 @@ export function createLeaderOperations(core: ReplicaCore) {
       const durableStream = await runtime.runPromise(
         makeDurableStream<BatchReceiptEntry[]>({
           mode: 'explicit',
-          initialReadStrategy: 'tail-join',
-          allowMissingStream: true,
+          initialReadStrategy: recovery.recovering ? 'full' : 'tail-join',
+          allowMissingStream: !recovery.streamExisted,
           streamUrl,
           ...(shardUrls ? { shardUrls } : {}),
           ...(wsOptions ? { webSocket: wsOptions } : {}),
-          ...(core.options.fetch ? { fetch: core.options.fetch } : {}),
+          fetch: createStreamsAttribution(rendererStreamsHost(), {
+            target: streamUrl,
+            shardUrls,
+            fetch: core.options.fetch,
+          }).fetch,
+          ...(core.options.e2ee
+            ? {
+                payloadProtectionRequired: true,
+                e2ee: {
+                  provider: core.options.e2ee.provider,
+                  readPolicy: core.options.e2ee.readPolicy ?? 'encrypted-only',
+                  writePolicy: core.options.e2ee.writePolicy ?? 'encrypt',
+                },
+              }
+            : {}),
           maxBatchPlaintextBytes: ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES,
           backwardPageBytes: BACKWARD_PAGE_BYTES,
           adapter,
@@ -798,6 +856,9 @@ export function createLeaderOperations(core: ReplicaCore) {
         runtime,
         healthFiber,
         missingStreamProbeFiber,
+        get readOnlyPullSkipSeq() {
+          return readOnlyPullSkipSeq;
+        },
       };
       activeLeader = nextLeader;
       core.bootingLeader = nextLeader;
@@ -821,13 +882,15 @@ export function createLeaderOperations(core: ReplicaCore) {
       if (core.refusedError) throw core.refusedError;
       if (initialHealthFailure) throw initialHealthFailure;
       const backState = await readBackwardState(local, streamUrl);
-      if (!backState.initialized) {
+      if (recovery.recovering || !backState.initialized) {
         await saveBackwardState(local, {
-          version: 1,
+          version: ROOST_STREAM_PROGRESS_VERSION,
           streamUrl,
           initialized: true,
-          reachedStart: !subscription.health.streamExists,
-          ...(backState.beforeOffset ? { beforeOffset: backState.beforeOffset } : {}),
+          reachedStart: recovery.recovering || !subscription.health.streamExists,
+          ...(!recovery.recovering && backState.beforeOffset
+            ? { beforeOffset: backState.beforeOffset }
+            : {}),
         });
       }
       if (runSignal.aborted) {
@@ -838,6 +901,9 @@ export function createLeaderOperations(core: ReplicaCore) {
       if (core.refusedError) throw core.refusedError;
       if (core.bootingLeader === nextLeader) core.bootingLeader = undefined;
       core.leaderRuntime = nextLeader;
+      if (readOnlyPullSkipSeq > 0 && (!core.options.canWrite || core.options.canWrite())) {
+        triggerLeaderRefresh(nextLeader);
+      }
       mapHealthToSyncState(subscription.health);
       core.channel.broadcastSyncStatus(core.status, true);
       return nextLeader;
@@ -872,8 +938,7 @@ export function createLeaderOperations(core: ReplicaCore) {
       core.report(
         writeBlockedStatus !== undefined
           ? { phase: 'ready', writeBlocked: true, httpStatus: writeBlockedStatus }
-          : { phase: 'ready' },
-        undefined
+          : { phase: 'ready' }
       );
     }
     if (core.status.phase !== 'retrying') {
@@ -914,14 +979,11 @@ export function createLeaderOperations(core: ReplicaCore) {
         }
         const retryFailure = new RoostCloudHistoryTransportError();
         const { retryStatus } = toRetryFailure(st);
-        core.report(
-          {
-            phase: 'retrying',
-            writeBlocked: true,
-            ...(retryStatus !== undefined ? { httpStatus: retryStatus } : {}),
-          },
-          retryFailure
-        );
+        core.report({
+          phase: 'retrying',
+          writeBlocked: true,
+          ...(retryStatus !== undefined ? { httpStatus: retryStatus } : {}),
+        });
         throw retryFailure;
       }
       if (!core.isSyncAllowed()) throw new RoostCloudHistoryTransportError();
@@ -932,7 +994,7 @@ export function createLeaderOperations(core: ReplicaCore) {
         throw refusal;
       }
       if (classified instanceof RoostCloudHistoryRequestError) {
-        core.report({ phase: 'retrying', httpStatus: classified.status }, classified);
+        core.report({ phase: 'retrying', httpStatus: classified.status });
       }
       throw classified;
     }

@@ -1,4 +1,5 @@
 import { matchesKeyboardEvent } from './key-matcher';
+import { hasBlockingOverlay, isElementVisible } from '../blocking-overlay';
 
 export type SemanticActionResult = 'handled' | 'unhandled';
 export type SemanticActionInteraction =
@@ -25,18 +26,7 @@ export type SemanticActionScope = {
   actions: Record<string, () => SemanticActionResult>;
 };
 
-const BLOCKING_LAYER_SELECTOR =
-  '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], ' +
-  '[aria-modal="true"], [role="menu"][data-state="open"], [role="listbox"][data-state="open"]';
-
-function isVisible(element: HTMLElement): boolean {
-  if (!element.isConnected || element.closest('[hidden], [inert], [aria-hidden="true"]')) {
-    return false;
-  }
-  return typeof element.checkVisibility === 'function'
-    ? element.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true })
-    : element.getClientRects().length > 0;
-}
+const isVisible = isElementVisible;
 
 /** Tracks action ownership without moving the text caret on hover. */
 export function createSemanticActionRouter(
@@ -56,8 +46,7 @@ export function createSemanticActionRouter(
 
   const visibleScopes = () =>
     getScopes().filter((scope) => scope.element && isVisible(scope.element));
-  const blocked = () =>
-    Array.from(doc.querySelectorAll<HTMLElement>(BLOCKING_LAYER_SELECTOR)).some(isVisible);
+  const blocked = () => hasBlockingOverlay(doc, { includeMenus: true });
   const scopeAt = (target: EventTarget | null, scopes = visibleScopes()) => {
     if (!(target instanceof win.Node)) return undefined;
     return scopes
@@ -244,7 +233,7 @@ export function createSemanticActionRouter(
   // boundaries, including ancestor visibility, instead of measuring every commit.
   const boundarySelector =
     '[data-lody-action-scope], [role="dialog"], [role="alertdialog"], ' +
-    '[aria-modal], [role="menu"], [role="listbox"]';
+    '[aria-modal], [role="menu"], [role="listbox"], [cmdk-root]';
   const hasBoundary = (node: Node) =>
     node instanceof win.Element &&
     (node.matches(boundarySelector) || node.querySelector(boundarySelector) !== null);
@@ -268,6 +257,8 @@ export function createSemanticActionRouter(
       'aria-hidden',
       'aria-modal',
       'data-state',
+      'data-open',
+      'data-closed',
       'data-lody-action-scope',
       'class',
       'style',

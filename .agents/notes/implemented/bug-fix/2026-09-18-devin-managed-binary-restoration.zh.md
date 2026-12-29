@@ -14,7 +14,7 @@ distribution，并复用 Lody 现有的 registry 下载、缓存和 setup 进度
 
 ## 决策
 
-本决策部分取代[Devin 改用用户本地 CLI](../simplification/2026-09-16-devin-local-runtime.zh.md)
+本决策部分取代Devin 改用用户本地 CLI
 中的启动方式选择。从 `LOCAL_REGISTRY_AGENTS` 删除 Devin 后，生成器不再丢弃其上游
 distribution。生成的 catalog 会将 Devin 分类为 `binary`，产品中已有的下列流程会随之生效：
 

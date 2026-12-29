@@ -18,6 +18,7 @@ export const SESSION_FILE_TEXT_EXTENSIONS: ReadonlySet<string> = new Set([
   'text',
   'log',
   'json',
+  'excalidraw',
   'jsonl',
   'ndjson',
   'csv',

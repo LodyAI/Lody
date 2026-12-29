@@ -16,6 +16,7 @@ import type {
   SidebarPinnedSection,
 } from '@/components/sidebar-pinned-sections';
 import type { SidebarUpdatedItem } from '@/components/sidebar-updated-session-list';
+import { sidebarIdleSessionIds, sidebarWokenSessionIds } from '@/lib/sidebar-status-group';
 import {
   focusDropBeforeId,
   pinnedDropBeforeId,
@@ -36,6 +37,7 @@ export type StoryConversation = {
   snoozedUntil?: number;
   settledAt?: number;
   focusRestoredAt?: number;
+  openedByRowSessionId?: string;
 };
 
 const toStatusViewSession = (conversation: StoryConversation): StatusViewSession => ({
@@ -49,7 +51,7 @@ const toStatusViewSession = (conversation: StoryConversation): StatusViewSession
   snoozedUntil: conversation.snoozedUntil ?? null,
   settledAt: conversation.settledAt ?? null,
   focusRestoredAt: conversation.focusRestoredAt ?? null,
-  openedById: null,
+  openedById: conversation.openedByRowSessionId ?? null,
   isWorking: Boolean(conversation.isWorking),
   isWaitingPermission: Boolean(conversation.isWaitingPermission),
   canManage: true,
@@ -130,6 +132,28 @@ export function useStatusViewStoryState<T extends StoryConversation>(
     () => new Map(conversations.map((conversation) => [conversation.id, conversation])),
     [conversations]
   );
+  // As in the desktop sidebar: a row its parent places shows no pin or Later of its own.
+  const placedItem = useCallback(
+    (conversation: T): SidebarUpdatedItem => {
+      const rows = [
+        ...layout.pinned.flatMap((section) => section.rows),
+        ...layout.focus,
+        ...layout.later,
+        ...layout.settled,
+      ];
+      const row = flattenStatusViewRows(rows).find((entry) => entry.id === conversation.id);
+      const item = toItem(conversation);
+      const withReadAt = {
+        ...item,
+        lastReadAt:
+          item.lastReadAt ?? (conversation.hasUnreadMessages ? null : conversation.latestMessageAt),
+      };
+      return row?.followsParent
+        ? { ...withReadAt, followsParent: true, isPinned: false, snoozedUntil: null }
+        : withReadAt;
+    },
+    [layout, toItem]
+  );
   const pinnedSections = useMemo<SidebarPinnedSection[]>(
     () =>
       layout.pinned.map((entry) => ({
@@ -137,15 +161,15 @@ export function useStatusViewStoryState<T extends StoryConversation>(
         name: entry.name ?? '',
         items: flattenStatusViewRows(entry.rows).flatMap((row) => {
           const conversation = byId.get(row.id);
-          return conversation ? [toItem(conversation)] : [];
+          return conversation ? [placedItem(conversation)] : [];
         }),
       })),
-    [byId, layout, toItem]
+    [byId, layout, placedItem]
   );
   const updatedItems = useMemo(() => {
-    const pinnedIds = statusViewPinnedIds(input.sessions);
-    return conversations.filter((entry) => !pinnedIds.has(entry.id)).map(toItem);
-  }, [conversations, input, toItem]);
+    const pinnedIds = statusViewPinnedIds(input.sessions, input);
+    return conversations.filter((entry) => !pinnedIds.has(entry.id)).map(placedItem);
+  }, [conversations, input, placedItem]);
 
   const pinSectionActions = useMemo<SidebarPinSectionActions>(
     () => ({
@@ -154,13 +178,7 @@ export function useStatusViewStoryState<T extends StoryConversation>(
           type: 'move',
           sessionId: itemId,
           to: { area: 'pinned', sectionId },
-          beforeId: pinnedDropBeforeId(
-            layoutRef.current,
-            inputRef.current.sessions,
-            sectionId,
-            itemId,
-            toIndex
-          ),
+          beforeId: pinnedDropBeforeId(layoutRef.current, sectionId, itemId, toIndex),
         });
       },
       onMoveSection: (sectionId, toIndex) => {
@@ -213,6 +231,15 @@ export function useStatusViewStoryState<T extends StoryConversation>(
     setConversations,
     pinnedSections,
     updatedItems,
+    /** The layout's tiers, as the desktop sidebar passes them to every organize mode. */
+    statusTiers: {
+      ...layout,
+      placeholderParents: new Map(conversations.map((entry) => [entry.id, toItem(entry)] as const)),
+    },
+    /** The idle mark the desktop sidebar provides from the same layout. */
+    idleSessionIds: sidebarIdleSessionIds(layout, input.sessions, 'status', input.nowMs),
+    /** The quiet woken alarm mark the desktop sidebar provides from the same layout. */
+    wokenSessionIds: sidebarWokenSessionIds(layout),
     pinSectionActions,
     onDropFocusItem,
     togglePin: (sessionId: string, pinned: boolean) =>

@@ -1,36 +1,373 @@
 'use client';
 
-import { scheduleAfterLoadIdle } from '@site/lib/after-first-paint';
 import {
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type CSSProperties,
-  type KeyboardEvent,
-  type TransitionEvent,
-} from 'react';
+  Boxes,
+  GitFork,
+  ChartColumn,
+  GitBranch,
+  AtSign,
+  ListChecks,
+  Rocket,
+  PanelsTopLeft,
+  Smartphone,
+  Tablet,
+  BellRing,
+  Clock,
+  Notebook,
+  Repeat,
+  SlidersHorizontal,
+  Check,
+  Copy,
+  ChevronLeft,
+  ChevronRight,
+  X,
+} from 'lucide-react';
+import type { MemphisTheme } from './landing-memphis';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { useHydrated } from '@tanstack/react-router';
+import { useTheme } from 'fumadocs-ui/provider/base';
+import type { LandingCopy } from './landing-copy';
 
-export function LandingEffects() {
-  useEffect(() => {
-    const root = document.documentElement;
-    root.classList.add('lody-landing');
-
-    const cleanupScrollReveal = installLandingScrollRevealEffect();
-    const cleanupHeroPause = installHeroAnimationPauseEffect();
-
-    return () => {
-      cleanupScrollReveal();
-      cleanupHeroPause();
-      root.classList.remove('lody-landing');
-    };
-  }, []);
-
-  return null;
+/** Use the theme selected before hydration. Hidden lazy images stay unloaded. */
+export function ThemedCapture({
+  base,
+  alt = '',
+  width,
+  height,
+  className,
+}: {
+  base: string;
+  alt?: string;
+  width?: number;
+  height?: number;
+  className?: string;
+}) {
+  const props = {
+    className,
+    width,
+    height,
+    alt,
+    loading: 'lazy',
+    fetchPriority: 'low',
+    decoding: 'async',
+  } as const;
+  return (
+    <>
+      <img {...props} data-theme="dark" src={`${base}.webp`} />
+      <picture className="landing-capture-light">
+        {/* Without scripts the site stays dark and browsers ignore loading="lazy". */}
+        <source media="(scripting: none)" srcSet={`${base}.webp`} />
+        <img {...props} data-theme="light" src={`${base}-light.webp`} />
+      </picture>
+    </>
+  );
 }
 
-export function CopyCommand(props: { command: string; className?: string }) {
+const tools = [
+  'mcp',
+  'repositories',
+  'usage',
+  'worktrees',
+  'roles',
+  'checks',
+  'automation',
+  'preview',
+  'mobile',
+  'split',
+  'progress',
+  'schedule',
+  'today',
+  'switching',
+  'genui',
+] as const;
+
+const icons = {
+  mcp: Boxes,
+  repositories: GitFork,
+  usage: ChartColumn,
+  worktrees: GitBranch,
+  roles: AtSign,
+  checks: ListChecks,
+  automation: Rocket,
+  preview: PanelsTopLeft,
+  mobile: Smartphone,
+  split: Tablet,
+  progress: BellRing,
+  schedule: Clock,
+  today: Notebook,
+  switching: Repeat,
+  genui: SlidersHorizontal,
+};
+type Tool = (typeof tools)[number];
+function hasDemo(key: Tool) {
+  return key === 'usage' || key === 'genui';
+}
+
+function InlineDemo({ src, poster }: { src: string; poster: string }) {
+  const player = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const video = player.current;
+    const { connection } = navigator as Navigator & { connection?: { saveData?: boolean } };
+    if (!video || !window.IntersectionObserver || connection?.saveData) return;
+
+    let visible = false;
+    const motion = matchMedia('(prefers-reduced-motion: reduce)');
+    const sync = () => {
+      if (!visible || document.hidden || motion.matches) {
+        video.pause();
+        return;
+      }
+      // Keep the poster and the link to the full player if autoplay is blocked.
+      void video.play().catch(() => {});
+    };
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        visible = entry.intersectionRatio >= 0.25;
+        sync();
+      },
+      { threshold: 0.25 }
+    );
+    observer.observe(video);
+    motion.addEventListener('change', sync);
+    document.addEventListener('visibilitychange', sync);
+    return () => {
+      observer.disconnect();
+      motion.removeEventListener('change', sync);
+      document.removeEventListener('visibilitychange', sync);
+      video.pause();
+    };
+  }, [src]);
+
+  return (
+    <video
+      ref={player}
+      muted
+      playsInline
+      loop
+      preload="none"
+      src={src}
+      poster={poster}
+      aria-hidden="true"
+    />
+  );
+}
+
+export function FeatureExplorer({
+  memphis,
+  diagrams,
+  copy,
+  language,
+}: {
+  diagrams: Record<'roles' | 'checks' | 'worktrees', ReactNode>;
+  language: string;
+  memphis: MemphisTheme;
+  copy: LandingCopy['workflow'];
+}) {
+  const { title, previous, next } = copy;
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [accordion, setAccordion] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
+  const [selected, setSelected] = useState<Tool>(tools[0]);
+  const [index, setIndex] = useState<number | null>(null);
+  const active = index === null ? null : tools[index];
+  const { resolvedTheme } = useTheme();
+  const light = useHydrated() && resolvedTheme === 'light';
+  const base = (key: Tool) => `/landing/${key === 'today' ? '' : 'workflow/'}${key}-${language}`;
+  const src = (key: Tool, extension = 'webp') =>
+    `${base(key)}${light ? '-light' : ''}.${extension}`;
+
+  useEffect(() => {
+    const narrow = matchMedia('(max-width: 768px)');
+    const sync = () => setAccordion(narrow.matches);
+    sync();
+    narrow.addEventListener('change', sync);
+    return () => narrow.removeEventListener('change', sync);
+  }, []);
+
+  useEffect(() => {
+    if (active && !dialog.current?.open) dialog.current?.showModal();
+  }, [active]);
+
+  function step(direction: number) {
+    setIndex((current) =>
+      current === null ? null : (current + direction + tools.length) % tools.length
+    );
+  }
+
+  function preview(key: Tool, enlarged = false) {
+    if (memphis && enlarged && !hasDemo(key))
+      return <memphis.MemphisScene cell={tools.indexOf(key)} />;
+    if (!memphis && (key === 'roles' || key === 'checks' || key === 'worktrees')) {
+      return (
+        <div className="flow-diagram" aria-hidden="true">
+          {diagrams[key]}
+        </div>
+      );
+    }
+    if (enlarged) {
+      return hasDemo(key) ? (
+        <video
+          controls
+          playsInline
+          muted
+          autoPlay
+          loop
+          src={src(key, 'mp4')}
+          poster={src(key)}
+          aria-label={copy[key][0]}
+        />
+      ) : (
+        <img key={key} src={src(key)} alt={copy[key][0]} />
+      );
+    }
+    return (
+      <a
+        href={hasDemo(key) ? src(key, 'mp4') : src(key)}
+        aria-haspopup="dialog"
+        aria-label={hasDemo(key) ? copy[key][0] : copy[key][0] + ' — ' + copy.inspect}
+        onClick={(event) => {
+          if (
+            event.metaKey ||
+            event.ctrlKey ||
+            event.shiftKey ||
+            event.altKey ||
+            !dialog.current?.showModal
+          )
+            return;
+          event.preventDefault();
+          setIndex(tools.indexOf(key));
+        }}
+      >
+        {memphis ? (
+          <memphis.MemphisScene cell={tools.indexOf(key)} />
+        ) : selected === key && (!accordion || !collapsed) && hasDemo(key) && !active ? (
+          <InlineDemo src={src(key, 'mp4')} poster={src(key)} />
+        ) : (
+          <ThemedCapture base={base(key)} />
+        )}
+      </a>
+    );
+  }
+  return (
+    <section className="landing-tools" id="workflow" aria-labelledby="workflow-title">
+      <h2 id="workflow-title">{title}</h2>
+      <ul
+        id="workflow-list"
+        aria-labelledby="workflow-title"
+        style={{ gridTemplateRows: 'repeat(' + tools.length + ',auto)' }}
+      >
+        {tools.map((key, i) => {
+          const Icon = icons[key];
+          const [heading, body] = copy[key];
+          const expanded = selected === key && !collapsed;
+          const label = (
+            <>
+              <Icon size={18} aria-hidden="true" />
+              {heading}
+            </>
+          );
+          return (
+            <li key={key}>
+              {accordion ? (
+                <button
+                  type="button"
+                  className="tool-trigger"
+                  aria-expanded={expanded}
+                  aria-controls={'stage-' + key}
+                  onClick={(event) => {
+                    const button = event.currentTarget;
+                    setCollapsed(expanded);
+                    setSelected(key);
+                    if (!expanded)
+                      requestAnimationFrame(() => {
+                        const rect = button.parentElement?.getBoundingClientRect();
+                        if (rect && (rect.top < 84 || rect.bottom > window.innerHeight))
+                          button.scrollIntoView({ block: 'start' });
+                      });
+                  }}
+                >
+                  {label}
+                </button>
+              ) : (
+                <>
+                  <input
+                    className="sr-only"
+                    id={'tool-' + key}
+                    name="landing-tool"
+                    type="radio"
+                    defaultChecked={selected === key}
+                    onChange={() => {
+                      setSelected(key);
+                      setCollapsed(false);
+                    }}
+                  />
+                  <label className="tool-trigger" htmlFor={'tool-' + key}>
+                    {label}
+                  </label>
+                </>
+              )}
+              <div className="tool-stage" id={'stage-' + key}>
+                <div className="tool-shot" data-feature={key}>
+                  {preview(key)}
+                </div>
+                <h3>{heading}</h3>
+                <p>{body}</p>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+      <dialog
+        ref={dialog}
+        className="tool-dialog"
+        aria-labelledby="tool-title"
+        onClose={() => setIndex(null)}
+        onClick={(event) => {
+          if (event.target === event.currentTarget) dialog.current?.close();
+        }}
+        onKeyDown={(event) => {
+          if (event.target instanceof HTMLVideoElement) return;
+          if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+            event.preventDefault();
+            step(event.key === 'ArrowLeft' ? -1 : 1);
+          }
+        }}
+      >
+        {active && index !== null && (
+          <div>
+            <div className="tool-toolbar">
+              <button
+                type="button"
+                aria-label={copy.dismiss}
+                onClick={() => dialog.current?.close()}
+              >
+                <X size={19} />
+              </button>
+              <span>
+                {index + 1} / {tools.length}
+              </span>
+              <button type="button" aria-label={previous} onClick={() => step(-1)}>
+                <ChevronLeft size={20} />
+              </button>
+              <button type="button" aria-label={next} onClick={() => step(1)}>
+                <ChevronRight size={20} />
+              </button>
+            </div>
+            <div className="tool-detail" aria-live="polite" aria-atomic="true">
+              {preview(active, true)}
+              <h3 id="tool-title">{copy[active][0]}</h3>
+              <p>{copy[active][1]}</p>
+            </div>
+          </div>
+        )}
+      </dialog>
+    </section>
+  );
+}
+
+export function CopyCommand(props: { command: string; label: string; confirmation: string }) {
   const [copied, setCopied] = useState(false);
+  const commandRef = useRef<HTMLElement>(null);
   const resetTimerRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
@@ -45,16 +382,16 @@ export function CopyCommand(props: { command: string; className?: string }) {
     try {
       await navigator.clipboard.writeText(props.command);
     } catch {
-      const textarea = document.createElement('textarea');
-      textarea.value = props.command;
-      textarea.setAttribute('readonly', 'true');
-      textarea.style.position = 'fixed';
-      textarea.style.left = '-9999px';
-      textarea.style.top = '0';
-      document.body.appendChild(textarea);
-      textarea.select();
-      document.execCommand('copy');
-      document.body.removeChild(textarea);
+      // Leave the command selected for manual copying if the browser denies both APIs.
+      const selection = window.getSelection();
+      if (!selection || !commandRef.current) return;
+      selection.selectAllChildren(commandRef.current);
+      try {
+        if (!document.execCommand('copy')) return;
+      } catch {
+        return;
+      }
+      selection.removeAllRanges();
     }
 
     setCopied(true);
@@ -62,327 +399,22 @@ export function CopyCommand(props: { command: string; className?: string }) {
     resetTimerRef.current = window.setTimeout(() => setCopied(false), 5000);
   }
 
-  function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key !== 'Enter' && event.key !== ' ') return;
-    event.preventDefault();
-    void copy();
-  }
-
   return (
-    <div
-      aria-label={copied ? `Copied: ${props.command}` : `Copy command: ${props.command}`}
-      className={['alpha-pill alpha-pill--command', props.className].filter(Boolean).join(' ')}
-      data-copied={copied ? 'true' : 'false'}
-      onClick={() => void copy()}
-      onKeyDown={handleKeyDown}
-      role="button"
-      tabIndex={0}
-      title={copied ? 'Copied' : 'Click to copy'}
-    >
-      <span aria-hidden="true" className="alpha-pill__prompt">
-        $
+    <>
+      <button
+        type="button"
+        className="landing-terminal__command"
+        data-copied={copied}
+        onClick={() => void copy()}
+        aria-label={props.label + ' ' + props.command}
+      >
+        <span aria-hidden="true">$</span>
+        <code ref={commandRef}>{props.command}</code>
+        {copied ? <Check aria-hidden="true" size={20} /> : <Copy aria-hidden="true" size={18} />}
+      </button>
+      <span role="status" className="sr-only">
+        {copied ? props.confirmation : ''}
       </span>
-      <code className="alpha-pill__cmd">{props.command}</code>
-      <span aria-hidden="true" className="alpha-pill__sep" />
-      <span aria-hidden="true" className="alpha-pill__copy">
-        {copied ? (
-          <svg className="alpha-pill__copy-icon" fill="none" viewBox="0 0 24 24">
-            <path
-              d="M20 6L9 17l-5-5"
-              stroke="currentColor"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              strokeWidth="1.8"
-            />
-          </svg>
-        ) : (
-          <svg className="alpha-pill__copy-icon" fill="none" viewBox="0 0 24 24">
-            <path
-              d="M9 9V6.8C9 5.81 9.81 5 10.8 5H18.2C19.19 5 20 5.81 20 6.8V14.2C20 15.19 19.19 16 18.2 16H16"
-              stroke="currentColor"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              strokeWidth="1.6"
-            />
-            <path
-              d="M6.8 9H14.2C15.19 9 16 9.81 16 10.8V18.2C16 19.19 15.19 20 14.2 20H6.8C5.81 20 5 19.19 5 18.2V10.8C5 9.81 5.81 9 6.8 9Z"
-              stroke="currentColor"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              strokeWidth="1.6"
-            />
-          </svg>
-        )}
-      </span>
-    </div>
+    </>
   );
-}
-
-export function RotatingWords(props: {
-  prefix?: string;
-  words: readonly string[];
-  suffix?: string;
-  intervalMs?: number;
-  align?: 'auto' | 'start' | 'end' | 'center';
-}) {
-  const { prefix = '', words, suffix = '', intervalMs = 2000, align = 'auto' } = props;
-  const [index, setIndex] = useState(0);
-  const [transitionDisabled, setTransitionDisabled] = useState(false);
-  const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
-  const [motionArmed, setMotionArmed] = useState(false);
-  const timerRef = useRef<number | undefined>(undefined);
-  const wordRefs = useRef<Array<HTMLSpanElement | null>>([]);
-  const [widths, setWidths] = useState<number[]>([]);
-  const [animateWidth, setAnimateWidth] = useState(false);
-
-  const renderedWords = useMemo(() => {
-    const first = words[0];
-    if (words.length <= 1 || !first) return words;
-    return [...words, first];
-  }, [words]);
-
-  useEffect(() => {
-    return scheduleAfterLoadIdle(() => setMotionArmed(true));
-  }, []);
-
-  useEffect(() => {
-    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    setPrefersReducedMotion(reducedMotion);
-    if (!motionArmed || reducedMotion || words.length <= 1) return undefined;
-
-    const stopTimer = () => {
-      if (timerRef.current !== undefined) window.clearInterval(timerRef.current);
-      timerRef.current = undefined;
-    };
-
-    const startTimer = () => {
-      if (timerRef.current !== undefined) return;
-      timerRef.current = window.setInterval(() => {
-        setIndex((current) => current + 1);
-      }, intervalMs);
-    };
-
-    const handleVisibilityChange = () => {
-      if (document.hidden) {
-        stopTimer();
-        return;
-      }
-
-      startTimer();
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange, { passive: true });
-    handleVisibilityChange();
-
-    return () => {
-      stopTimer();
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
-  }, [intervalMs, motionArmed, words.length]);
-
-  // Measure each word's natural width so the viewport can size to the CURRENT
-  // word instead of the widest one. The suffix then slides in to sit against it
-  // (animated) rather than leaving a gap after short words. Wait until after
-  // first paint so the H1 LCP box does not resize during the LCP window.
-  useEffect(() => {
-    if (!motionArmed) return undefined;
-    const measure = () => {
-      const next = wordRefs.current.map((el) => (el ? el.getBoundingClientRect().width : 0));
-      setWidths((prev) =>
-        prev.length === next.length && prev.every((v, i) => Math.abs(v - next[i]) < 0.5)
-          ? prev
-          : next
-      );
-    };
-    measure();
-    const raf = requestAnimationFrame(() => setAnimateWidth(true));
-    let cancelled = false;
-    void document.fonts.ready.then(() => {
-      if (!cancelled) measure();
-    });
-    window.addEventListener('resize', measure, { passive: true });
-    return () => {
-      cancelled = true;
-      cancelAnimationFrame(raf);
-      window.removeEventListener('resize', measure);
-    };
-  }, [motionArmed, renderedWords]);
-
-  function disableTransitionBriefly() {
-    setTransitionDisabled(true);
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => setTransitionDisabled(false));
-    });
-  }
-
-  function handleTransitionEnd(event: TransitionEvent<HTMLSpanElement>) {
-    if (event.propertyName !== 'transform' || words.length <= 1) return;
-    if (index !== words.length) return;
-
-    setIndex(0);
-    disableTransitionBriefly();
-  }
-
-  useEffect(() => {
-    if (words.length <= 1 || index <= words.length) return;
-    setIndex(0);
-    disableTransitionBriefly();
-  }, [index, words.length]);
-
-  const wordAlign = align === 'auto' ? getAutoAlign(prefix, suffix) : align;
-  const renderedPrefix = needsSpaceAfterEnglishPrefix(prefix) ? `${prefix}\u00A0` : prefix;
-  const srPrefix = needsSpaceAfterEnglishPrefix(prefix) ? `${prefix} ` : prefix;
-  const srText = `${srPrefix}${words.join(' / ')}${suffix}`;
-  const rootStyle = { '--rw-index': String(index) } as CSSProperties;
-  const currentWidth = widths[index];
-  const viewportStyle: CSSProperties | undefined =
-    currentWidth != null
-      ? {
-          width: `${currentWidth}px`,
-          transition: animateWidth ? 'width 360ms cubic-bezier(0.2, 0.9, 0.2, 1)' : 'none',
-        }
-      : undefined;
-
-  return (
-    <span className={`rw rw-align-${wordAlign}`} style={rootStyle}>
-      <span className="sr-only">{srText}</span>
-      <span aria-hidden="true" className="rw-prefix">
-        {renderedPrefix}
-      </span>
-      <span aria-hidden="true" className="rw-viewport" style={viewportStyle}>
-        <span
-          className={[
-            'rw-strip',
-            prefersReducedMotion ? 'rw-strip-static' : '',
-            transitionDisabled ? 'rw-strip-no-transition' : '',
-          ]
-            .filter(Boolean)
-            .join(' ')}
-          onTransitionEnd={handleTransitionEnd}
-        >
-          {renderedWords.map((word, wordIndex) => (
-            <span className="rw-item" key={`${wordIndex}-${word}`}>
-              <span
-                className="rw-word"
-                ref={(el) => {
-                  wordRefs.current[wordIndex] = el;
-                }}
-              >
-                {word}
-              </span>
-            </span>
-          ))}
-        </span>
-      </span>
-      <span aria-hidden="true" className="rw-suffix">
-        {suffix}
-      </span>
-    </span>
-  );
-}
-
-function installHeroAnimationPauseEffect() {
-  const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-  if (prefersReducedMotion.matches) return () => undefined;
-
-  const heroSection = document.querySelector<HTMLElement>('.landing .band.hero');
-  if (!heroSection) return () => undefined;
-
-  let rafId = 0;
-  let lastOutOfView = false;
-
-  const updateScrollState = () => {
-    rafId = 0;
-    const outOfView = heroSection.getBoundingClientRect().bottom < 0;
-
-    if (outOfView !== lastOutOfView) {
-      lastOutOfView = outOfView;
-      document.documentElement.classList.toggle('lody-hero-out-of-view', outOfView);
-    }
-  };
-
-  const requestScrollUpdate = () => {
-    if (rafId) return;
-    rafId = window.requestAnimationFrame(updateScrollState);
-  };
-
-  const handleVisibilityChange = () => {
-    document.documentElement.classList.toggle('lody-page-hidden', document.hidden);
-  };
-
-  window.addEventListener('scroll', requestScrollUpdate, { passive: true });
-  document.addEventListener('visibilitychange', handleVisibilityChange, { passive: true });
-
-  requestScrollUpdate();
-  handleVisibilityChange();
-
-  return () => {
-    window.removeEventListener('scroll', requestScrollUpdate);
-    document.removeEventListener('visibilitychange', handleVisibilityChange);
-    if (rafId) window.cancelAnimationFrame(rafId);
-    document.documentElement.classList.remove('lody-hero-out-of-view', 'lody-page-hidden');
-  };
-}
-
-function installLandingScrollRevealEffect() {
-  const targets = Array.from(document.querySelectorAll<HTMLElement>('.landing .scroll-reveal'));
-  if (targets.length === 0) return () => undefined;
-
-  document.documentElement.classList.add('lody-scroll-reveal');
-  for (const target of targets) target.classList.remove('is-inview');
-
-  const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-  if (prefersReducedMotion.matches) {
-    for (const target of targets) target.classList.add('is-inview');
-    return () => {
-      document.documentElement.classList.remove('lody-scroll-reveal');
-    };
-  }
-
-  const observer = new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) {
-        const target = entry.target;
-        if (!(target instanceof HTMLElement)) continue;
-
-        const isVisibleEnough = entry.isIntersecting && entry.intersectionRatio >= 0.25;
-        const isGoneEnough = !entry.isIntersecting || entry.intersectionRatio <= 0.1;
-
-        window.requestAnimationFrame(() => {
-          if (isVisibleEnough) {
-            target.classList.add('is-inview');
-            return;
-          }
-
-          if (isGoneEnough) target.classList.remove('is-inview');
-        });
-      }
-    },
-    {
-      rootMargin: '0px 0px -10% 0px',
-      threshold: [0, 0.1, 0.25],
-    }
-  );
-
-  const rafId = window.requestAnimationFrame(() => {
-    for (const target of targets) observer.observe(target);
-  });
-
-  return () => {
-    window.cancelAnimationFrame(rafId);
-    observer.disconnect();
-    document.documentElement.classList.remove('lody-scroll-reveal');
-  };
-}
-
-function getAutoAlign(prefix: string, suffix: string): 'start' | 'end' | 'center' {
-  if (prefix && !suffix) return 'start';
-  if (!prefix && suffix) return 'end';
-  return 'start';
-}
-
-function needsSpaceAfterEnglishPrefix(prefix: string) {
-  if (!prefix) return false;
-  if (/[\s\u00A0]$/.test(prefix)) return false;
-  return /[A-Za-z0-9]$/.test(prefix);
 }

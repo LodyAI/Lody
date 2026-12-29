@@ -16,9 +16,10 @@ import { conversationFontSizeAtom } from '@/atoms/settings';
 import * as stylex from '@stylexjs/stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { withClassName } from '@/lib/stylex';
-import { conversation } from './conversation.tokens.stylex';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { conversation } from '@lody/views/conversation/tokens.stylex';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { useMarkdownCodeTokens, type MarkdownCodeToken } from './markdown-code-highlight';
+import { MARKDOWN_DOM } from './markdown-selection-copy';
 
 export type MarkdownCodeBlockProps = {
   code: string;
@@ -99,6 +100,7 @@ const typography = stylex.create({
     paddingInline: space[3],
     borderBottom: `0.5px solid ${conversation.codeBorder}`,
     color: conversation.codeMeta,
+    userSelect: 'none',
   },
   header: {
     display: 'flex',
@@ -187,6 +189,7 @@ export function CodeBlockContainer({
 }
 
 export function CodeBlockCopyButton({ code }: { code: string }) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   const timeoutRef = useRef(0);
@@ -302,7 +305,11 @@ export const MarkdownCodeToolbar = memo(function MarkdownCodeToolbar({
     : t('sessions.fileViewer.preview.show', 'Preview');
 
   return (
-    <div data-streamdown="code-block-toolbar" {...stylex.props(typography.toolbar)}>
+    <div
+      data-streamdown="code-block-toolbar"
+      {...{ [MARKDOWN_DOM.copyChromeAttr]: '' }}
+      {...stylex.props(typography.toolbar)}
+    >
       <div
         data-streamdown="code-block-header"
         {...stylex.props(typography.header, typography.caption)}

@@ -25,7 +25,8 @@ export class LabEpochStagingError extends Data.TaggedError('LabEpochStagingError
 export interface LabEpochStagingStore extends EpochStagingPort {
   /** Authenticated server boundary. Read/check/delete is one native transaction. */
   readonly deleteGroupFor: (
-    principal: Bytes.SigningPublicKey,
+    /** The caller's deviceId, taken from the host's verified ledger state. */
+    principal: Bytes.DeviceId,
     key: EpochStagedGroupKey,
     occupied: { readonly epoch: number; readonly commitment: string }
   ) => Effect.Effect<void, LabEpochStagingError>;
@@ -60,7 +61,7 @@ export const makeLabEpochStaging = Effect.fnUntraced(function* (input: {
       connection
         .transaction(() =>
           connection.exec(`CREATE TABLE staged_groups(genesis TEXT NOT NULL,epoch INTEGER NOT NULL,commitment TEXT NOT NULL,record_hash TEXT NOT NULL,record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 8192),PRIMARY KEY(genesis,epoch,commitment,record_hash)) STRICT;
-      CREATE TABLE staged_envelopes(genesis TEXT NOT NULL,epoch INTEGER NOT NULL,commitment TEXT NOT NULL,record_hash TEXT NOT NULL,recipient TEXT NOT NULL,frame BLOB NOT NULL CHECK(length(frame) BETWEEN 1 AND 512),PRIMARY KEY(genesis,epoch,commitment,record_hash,recipient),FOREIGN KEY(genesis,epoch,commitment,record_hash) REFERENCES staged_groups ON DELETE CASCADE) STRICT;`)
+      CREATE TABLE staged_envelopes(genesis TEXT NOT NULL,epoch INTEGER NOT NULL,commitment TEXT NOT NULL,record_hash TEXT NOT NULL,recipient TEXT NOT NULL,frame BLOB NOT NULL CHECK(length(frame) BETWEEN 1 AND 2048),PRIMARY KEY(genesis,epoch,commitment,record_hash,recipient),FOREIGN KEY(genesis,epoch,commitment,record_hash) REFERENCES staged_groups ON DELETE CASCADE) STRICT;`)
         )
         .immediate();
     },
@@ -87,7 +88,7 @@ export const makeLabEpochStaging = Effect.fnUntraced(function* (input: {
     const envelopes = Schema.decodeUnknownResult(Schema.Array(Envelope))(
       db
         .prepare(
-          'SELECT recipient,CASE WHEN length(frame)<=512 THEN frame END AS frame FROM staged_envelopes WHERE genesis=? AND epoch=? AND commitment=? AND record_hash=? ORDER BY recipient LIMIT 4097'
+          'SELECT recipient,CASE WHEN length(frame)<=2048 THEN frame END AS frame FROM staged_envelopes WHERE genesis=? AND epoch=? AND commitment=? AND record_hash=? ORDER BY recipient LIMIT 4097'
         )
         .all(...args(key))
     );
@@ -103,7 +104,7 @@ export const makeLabEpochStaging = Effect.fnUntraced(function* (input: {
   const remove = (
     key: EpochStagedGroupKey,
     occupied: { readonly epoch: number; readonly commitment: string },
-    principal?: Bytes.SigningPublicKey
+    principal?: Bytes.DeviceId
   ) =>
     sql(() =>
       db
@@ -161,11 +162,11 @@ export const makeLabEpochStaging = Effect.fnUntraced(function* (input: {
       return yield* remove(key, occupied);
     }),
     deleteGroupFor: Effect.fnUntraced(function* (
-      principal: Bytes.SigningPublicKey,
+      principal: Bytes.DeviceId,
       source: EpochStagedGroupKey,
       occupied: { readonly epoch: number; readonly commitment: string }
     ) {
-      const caller = yield* Effect.fromResult(Bytes.signingPublicKey(principal.toBytes())).pipe(
+      const caller = yield* Effect.fromResult(Bytes.deviceId(principal.toBytes())).pipe(
         Effect.mapError(() => fail('invalid-input'))
       );
       const key = yield* Effect.fromResult(ownEpochStagedGroupKey(source)).pipe(

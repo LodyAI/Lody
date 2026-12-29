@@ -1,3 +1,4 @@
+import { localWorkspacesSupported } from '@/lib/app-composition';
 import { assertGithubWorkspaceAccess } from '@/lib/github-workspace-admission';
 import i18next from 'i18next';
 import { normalizeSupportedLanguage } from '@lody/shared/language';
@@ -28,7 +29,10 @@ import {
 import {
   CLOUD_PLATFORM_CAPABILITIES,
   accountPairingErrorCode,
+  createCapabilitySet,
+  createCloudFsMemoryStoragePort,
   createStore,
+  type CloudMemoryStoragePort,
   type PlatformProvider,
   type MutableStore,
   type E2eeRuntimeFactory,
@@ -47,7 +51,8 @@ import { cloudPlatformApi, useCloudPlatformClient } from './cloud-platform-api';
 import { accountPairingHints, withAccountPairingCode } from '@/lib/e2ee-account-pairing-ipc';
 import { createCloudE2eeWorkspaces } from './cloud-e2ee-workspaces';
 import { cloudOperations } from '@/lib/cloud-api-operations';
-import { getIpcServices } from '@/lib/electron-ipc-client';
+import type { E2eeWorkspaceRuntime } from '@lody/platform';
+import { getElectronIpcBridgeOverride, getIpcServices } from '@/lib/electron-ipc-client';
 import { installGitHubTokenPort } from '@/lib/github-token-port';
 import { createCloudGitHubTokenPort } from './cloud-github-token-port';
 import { installAttachmentWorkspaceAccess } from '@/lib/attachment-workspace-access';
@@ -74,6 +79,7 @@ function toWorkspaceSummary(
     contentModeVersion?: number;
     cryptoOrgId?: string;
     genesisHash?: string;
+    membershipId?: string;
   },
   role: string | undefined
 ): WorkspaceSummary {
@@ -88,6 +94,7 @@ function toWorkspaceSummary(
       : { contentModeVersion: organization.contentModeVersion }),
     ...(organization.cryptoOrgId === undefined ? {} : { cryptoOrgId: organization.cryptoOrgId }),
     ...(organization.genesisHash === undefined ? {} : { genesisHash: organization.genesisHash }),
+    ...(organization.membershipId === undefined ? {} : { membershipId: organization.membershipId }),
   };
 }
 
@@ -100,10 +107,12 @@ export function CloudPlatformProvider({
   children,
   createE2eeRuntime,
   prepareE2eeCreation,
+  cloudMemory,
 }: {
   children: ReactNode;
   createE2eeRuntime?: E2eeRuntimeFactory;
   prepareE2eeCreation?: PlatformE2eeWorkspaces['prepareCreation'];
+  cloudMemory?: CloudMemoryStoragePort | null;
 }) {
   const electron = isElectronRenderer();
   const cloudClient = useCloudPlatformClient();
@@ -197,8 +206,13 @@ export function CloudPlatformProvider({
   useEffect(() => uninstallCloudHttpPort, [uninstallCloudHttpPort]);
 
   useEffect(() => {
+    if (session.loginReplaced) {
+      sessionStore.set({ status: 'unauthenticated' });
+      return;
+    }
     if (session.isPending || session.isRetrying || session.isOptimistic) {
-      sessionStore.set({ status: 'loading' });
+      const localAccountId = session.confirmedUnauthenticated ? undefined : session.data?.user?.id;
+      sessionStore.set({ status: 'loading', ...(localAccountId ? { localAccountId } : {}) });
       return;
     }
     const user = session.data?.user;
@@ -225,6 +239,7 @@ export function CloudPlatformProvider({
     session.isOptimistic,
     session.isPending,
     session.isRetrying,
+    session.loginReplaced,
     sessionStore,
   ]);
 
@@ -249,8 +264,74 @@ export function CloudPlatformProvider({
     });
   }, [createE2eeRuntime, electron, hasAuthenticatedConvex, sessionStore]);
 
+  const bridge = electron ? getElectronIpcBridgeOverride() : null;
   const baseE2eeWorkspaces = useMemo(() => {
     const native = electron ? getIpcServices()?.e2ee : undefined;
+    const command = <T,>(ws: string, op: string, fields = {}): Promise<T> =>
+      bridge?.privateSessions
+        ? (bridge.invoke('e2ee.privateSession', ws, { op, ...fields }) as Promise<T>)
+        : Promise.reject(new Error('private_session_unavailable'));
+    type Directory = { member: string; sessions: string[] };
+    const directories = new Map<string, { until: number; result: Promise<Directory> }>();
+    const sending = new Set<string>();
+    const account = () => {
+      const auth = sessionStore.get();
+      return auth.status === 'authenticated' ? auth.user.id : undefined;
+    };
+    // Revisit each user version and machine to pick up newly admitted devices.
+    // Rust skips recipients with a local receipt. Delivery never holds a write.
+    const deliver = (user: string | undefined, ws: string, session: string) => {
+      if (!user || user !== account()) return;
+      // The first 100 characters bind the member, version and machine, before the random salt.
+      const key = JSON.stringify([user, ws, session.slice(0, 100)]);
+      if (sending.has(key)) return;
+      sending.add(key);
+      void command(ws, 'deliver', { session })
+        .catch(() => {})
+        .finally(() => sending.delete(key));
+    };
+    const privateMethods: Partial<
+      Pick<
+        E2eeWorkspaceRuntime,
+        | 'preparePrivateConversation'
+        | 'privateRole'
+        | 'privateDirectory'
+        | 'privateSharing'
+        | 'setPrivateSharing'
+      >
+    > = bridge?.privateSessions
+      ? {
+          preparePrivateConversation: async (ws, machineId) => {
+            const user = account();
+            const session = await command<string>(ws, 'prepare', { machineId });
+            deliver(user, ws, session);
+            return session;
+          },
+          privateRole: async (ws, session) => {
+            const user = account();
+            const role = await command<'owner' | 'reader'>(ws, 'role', { session });
+            if (role === 'owner') deliver(user, ws, session);
+            return role;
+          },
+          privateDirectory: (ws) => {
+            const user = account();
+            if (!user) return Promise.reject(new Error('private_session_unavailable'));
+            const key = JSON.stringify([user, ws]);
+            const cached = directories.get(key);
+            if (cached && cached.until > Date.now()) return cached.result;
+            void command(ws, 'resume').catch(() => {});
+            const result = command<Directory>(ws, 'directory');
+            directories.set(key, { until: Date.now() + 30_000, result });
+            void result.catch(() => {
+              if (directories.get(key)?.result === result) directories.delete(key);
+            });
+            return result;
+          },
+          privateSharing: (ws, session) => command(ws, 'sharing', { session }),
+          setPrivateSharing: (ws, session, expected, audience) =>
+            command(ws, 'save', { session, expected, audience }),
+        }
+      : {};
     return createCloudE2eeWorkspaces({
       session: () => sessionStore.get(),
       ...(prepareE2eeCreation ? { prepareCreation: prepareE2eeCreation } : {}),
@@ -258,12 +339,15 @@ export function CloudPlatformProvider({
         ? {
             prepareCreation: (request) => native.prepareCreation(request),
             runtime: {
+              ...privateMethods,
               createMemberInvitation: (input) => native.createMemberInvitation(input),
-              prepareMemberJoin: (offer) => native.prepareMemberJoin(offer),
+              prepareMemberJoin: (offer, options) => native.prepareMemberJoin(offer, options),
               pendingMemberJoin: (workspaceId) => native.pendingMemberJoin(workspaceId),
+              cancelPendingMemberJoin: (workspaceId, expectedRequestId) =>
+                native.cancelPendingMemberJoin(workspaceId, expectedRequestId),
               memberJoinRequests: (workspaceId) => native.memberJoinRequests(workspaceId),
-              approveMemberJoin: (workspaceId, requestId, mode) =>
-                native.approveMemberJoin(workspaceId, requestId, mode),
+              approveMemberJoin: (workspaceId, requestId, mode, keyPackageHex) =>
+                native.approveMemberJoin(workspaceId, requestId, mode, keyPackageHex),
               memberKeyDeliveries: (workspaceId) => native.memberKeyDeliveries(workspaceId),
               retryMemberKeyDelivery: (workspaceId, requestId) =>
                 native.retryMemberKeyDelivery(workspaceId, requestId),
@@ -271,8 +355,8 @@ export function CloudPlatformProvider({
                 native.rejectMemberJoin(workspaceId, requestId),
               revokeMemberInvitation: (workspaceId, token) =>
                 native.revokeMemberInvitation(workspaceId, token),
-              claimMemberJoin: (workspaceId, requestId) =>
-                native.claimMemberJoin(workspaceId, requestId),
+              claimMemberJoin: (workspaceId, requestId, recoveryAnchor) =>
+                native.claimMemberJoin(workspaceId, requestId, recoveryAnchor),
               personalPairingOffer: (workspaceId) => native.personalPairingOffer(workspaceId),
               preparePersonalJoin: (offer) => native.preparePersonalJoin(offer),
               pendingPersonalJoin: (workspaceId) => native.pendingPersonalJoin(workspaceId),
@@ -284,18 +368,28 @@ export function CloudPlatformProvider({
                 native.claimPersonalJoin(workspaceId, pairingSessionId),
               cancelPersonalJoin: (workspaceId, pairingSessionId) =>
                 native.cancelPersonalJoin(workspaceId, pairingSessionId),
-              requestAccountPairing: (input) =>
-                withAccountPairingCode(
+              requestAccountPairing: (input) => {
+                const allHints = accountPairingHints(workspacesStore.get());
+                const targetWorkspaceId = input.workspace?.workspaceId ?? input.workspaceId;
+                const matchedHint = targetWorkspaceId
+                  ? allHints.find((item) => item.workspaceId === targetWorkspaceId)
+                  : undefined;
+                const hints = input.workspace
+                  ? [matchedHint ? { ...matchedHint, ...input.workspace } : input.workspace]
+                  : allHints;
+                return withAccountPairingCode(
                   native.requestAccountPairing(
                     {
                       pairingString: input.pairingString,
                       expiresAt: input.expiresAt,
                       preserveExisting: input.preserveExisting,
-                      workspaceId: input.workspace?.workspaceId,
+                      workspaceId: targetWorkspaceId,
+                      primaryWorkspace: input.primaryWorkspace,
                     },
-                    input.workspace ? [input.workspace] : accountPairingHints(workspacesStore.get())
+                    hints
                   )
-                ),
+                );
+              },
               accountPairingRequest: () =>
                 withAccountPairingCode(
                   native.accountPairingRequest(accountPairingHints(workspacesStore.get()))
@@ -318,6 +412,7 @@ export function CloudPlatformProvider({
                 withAccountPairingCode(
                   native.declineAccountPairing(input, accountPairingHints(workspacesStore.get()))
                 ),
+              ownerRemovalRotatesKey: bridge?.ownerRemovalRotatesKey === true,
               removeMember: (workspaceId, membershipId) =>
                 native.removeMember(workspaceId, membershipId),
               setMemberRole: (workspaceId, membershipId, role) =>
@@ -340,9 +435,17 @@ export function CloudPlatformProvider({
               updateKeys: (workspaceId) => native.updateKeys(workspaceId),
               revokeDevice: (workspaceId, signingPublicKey, confirmation) =>
                 native.revokeDevice(workspaceId, signingPublicKey, confirmation),
+              revokeDeviceAndRotate: (workspaceId, signingPublicKey) =>
+                native.revokeDeviceAndRotate(workspaceId, signingPublicKey),
               refresh: (workspaceId, options) => native.refresh(workspaceId, options),
               contentStreamsToken: (workspaceId, rejectedToken, rpcOnly) =>
                 native.contentStreamsToken(workspaceId, rejectedToken, rpcOnly),
+              ...(typeof native.contentStreamGcToken === 'function'
+                ? {
+                    contentStreamGcToken: (workspaceId, rejectedToken) =>
+                      native.contentStreamGcToken!(workspaceId, rejectedToken),
+                  }
+                : {}),
               prepareFeatureRpc: (workspaceId, input) =>
                 native.prepareFeatureRpc(workspaceId, input),
               acceptFeatureRpcResponse: (workspaceId, input, frame) =>
@@ -355,6 +458,14 @@ export function CloudPlatformProvider({
                 native.prepareDispatch(workspaceId, machineId, input),
               signScheduleDeclaration: (workspaceId, document, manualRunKey) =>
                 native.signScheduleDeclaration(workspaceId, document, manualRunKey),
+              ...(native.signForkClaimResolution
+                ? {
+                    signForkClaimResolution: (workspaceId, input) =>
+                      native.signForkClaimResolution!(workspaceId, input),
+                  }
+                : {}),
+              signPermissionResponse: (workspaceId, input) =>
+                native.signPermissionResponse(workspaceId, input),
               acceptDispatchResponse: (workspaceId, machineId, input, frame) =>
                 native.acceptDispatchResponse(workspaceId, machineId, input, frame),
               irohPath: (workspaceId, machineId) => native.irohPath(workspaceId, machineId),
@@ -364,7 +475,15 @@ export function CloudPlatformProvider({
               seal: (workspaceId, input) => native.seal(workspaceId, input),
               openContent: (workspaceId, input) => native.openContent(workspaceId, input),
               account: (options) => native.account(options),
-              resetIdentity: (request) => native.resetIdentity(request),
+              resetIdentity: (request) => {
+                const liveSession = sessionStore.get();
+                const expectedAccountId =
+                  request.expectedAccountId ??
+                  (liveSession.status === 'authenticated' ? liveSession.user.id : undefined);
+                return native.resetIdentity(
+                  expectedAccountId ? { ...request, expectedAccountId } : request
+                );
+              },
               resetLocalAgent: (request) => native.resetLocalAgent(request),
               recordCreated: (request) => native.recordCreated(request),
               open: (workspaceId, observed, expectedAccountId) =>
@@ -373,6 +492,7 @@ export function CloudPlatformProvider({
                 native.close(workspaceId, expectedAccountId, readerOwner),
               readIdentity: (input) => native.readIdentity(input),
               status: (workspaceId) => native.status(workspaceId),
+              upgradeHalt: (workspaceId) => native.upgradeHalt(workspaceId),
               ingestLedgerRecords: (workspaceId, page) =>
                 native.ingestLedgerRecords(workspaceId, page),
               ledgerView: (workspaceId) => native.ledgerView(workspaceId),
@@ -416,6 +536,7 @@ export function CloudPlatformProvider({
       },
     });
   }, [
+    bridge,
     cloudClient,
     electron,
     portableRuntime,
@@ -604,6 +725,25 @@ export function CloudPlatformProvider({
     [cloudClient, e2eeWorkspaces, atomStore, sessionStore, workspacesStore]
   );
 
+  const resolvedCloudMemory = useMemo<CloudMemoryStoragePort | null>(() => {
+    if (cloudMemory !== undefined) return cloudMemory;
+    if (!CLOUD_HTTP_PORT.authBaseUrl) return null;
+    return createCloudFsMemoryStoragePort({
+      apiBaseUrl: CLOUD_HTTP_PORT.authBaseUrl,
+      getBearerToken: () => {
+        const live = telemetryLive.current;
+        if (
+          !live.hasAuthenticatedConvex ||
+          live.session.loginReplaced ||
+          live.session.confirmedUnauthenticated
+        ) {
+          return null;
+        }
+        return live.session.data?.session?.token ?? null;
+      },
+    });
+  }, [cloudMemory]);
+
   const provider = useMemo<PlatformProvider>(
     () => ({
       kind: 'cloud',
@@ -654,7 +794,11 @@ export function CloudPlatformProvider({
           return toWorkspaceSummary(created, 'owner');
         },
       },
-      capabilities: CLOUD_PLATFORM_CAPABILITIES,
+      cloudMemory: resolvedCloudMemory,
+      capabilities: createCapabilitySet([
+        ...CLOUD_PLATFORM_CAPABILITIES.list(),
+        ...(localWorkspacesSupported() ? (['localWorkspaces'] as const) : []),
+      ]),
       cloudApi: cloudPlatformApi,
       sync: {
         mode: localAgentSyncMode,
@@ -662,6 +806,7 @@ export function CloudPlatformProvider({
     }),
     [
       e2eeWorkspaces,
+      resolvedCloudMemory,
       sessionAccess,
       localAgentSyncMode,
       readOrganization,
@@ -699,7 +844,7 @@ export function CloudPlatformProvider({
     <PlatformContext.Provider value={provider}>
       <CloudWorkspaceBridge organizationRef={organizationRef} workspacesStore={workspacesStore} />
       <E2eeAutomaticPairingInbox
-        key={session.data?.user?.id ?? 'signed-out'}
+        accountKey={session.data?.user?.id ?? 'signed-out'}
         runtime={e2eeWorkspaces.runtime}
       >
         {children}
@@ -737,12 +882,12 @@ function AuthenticatedCloudWorkspaceBridge({
   );
 
   useEffect(() => {
-    if (organization.error) {
+    if (organization.organizationsError) {
       workspacesStore.set({
         status: 'error',
         message:
-          organization.error instanceof Error
-            ? organization.error.message
+          organization.organizationsError instanceof Error
+            ? organization.organizationsError.message
             : 'Failed to load workspaces',
       });
       return;
@@ -760,11 +905,13 @@ function AuthenticatedCloudWorkspaceBridge({
         )
       ),
       activeWorkspaceId: organization.activeOrganization?.id ?? null,
+      ...(organization.encryptedDirectoryPending ? { incomplete: true as const } : {}),
     });
   }, [
     organization.activeOrganization?.id,
-    organization.error,
+    organization.encryptedDirectoryPending,
     organization.organizations,
+    organization.organizationsError,
     organization.role,
     workspacesStore,
   ]);

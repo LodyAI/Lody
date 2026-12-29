@@ -58,7 +58,7 @@ struct LodyKekScope {
             .map { String(format: "%02x", $0) }.joined()
     }
 
-    static let purposes = ["signing-private-key", "encryption-private-key", "device-credential", "installed-epoch-key", "rotation-candidate"]
+    static let purposes = ["signature-seed", "transport-private-key", "encryption-private-key", "device-credential", "installed-epoch-key", "rotation-candidate"]
 
     private static func decodeHex32(_ value: String) throws -> Data {
         let bytes = Array(value.utf8)

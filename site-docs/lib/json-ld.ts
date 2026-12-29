@@ -1,4 +1,21 @@
-/** JSON-LD builders reused by route `head()` functions. */
+import { absolutePageUrl } from './site-url.mjs';
+
+/** Follow the public navigation, not intermediate slug folders without an index. */
+export function articleBreadcrumbs(
+  section: string,
+  sectionPath: string,
+  title: string,
+  path: string
+) {
+  return {
+    '@context': 'https://schema.org',
+    '@type': 'BreadcrumbList',
+    itemListElement: [
+      { '@type': 'ListItem', position: 1, name: section, item: absolutePageUrl(sectionPath) },
+      { '@type': 'ListItem', position: 2, name: title, item: absolutePageUrl(path) },
+    ],
+  };
+}
 
 export type FaqItem = {
   question: string;

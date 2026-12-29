@@ -1,13 +1,17 @@
+import { getGithubProjectKey } from '@lody/shared/session-visibility';
 import { navigateToResolvedPath } from '@/lib/deep-link-path';
 import { receiveMagpieImportAtom } from '@/atoms/magpie-import';
 import { isMagpieImportLink } from '@lody/shared';
+import { QueryClientProvider, useQueryClient } from '@tanstack/react-query';
 import {
   createRootRouteWithContext,
   Outlet,
   useLocation,
   useNavigate,
   useRouter,
+  useRouterState,
 } from '@tanstack/react-router';
+import { machineRpcKeys } from '@/lib/query-client';
 import { usePostHog } from '@/lib/posthog-context';
 import AppInitializer from '@/components/AppInitializer';
 import { ThemeProvider } from '../theme-provider';
@@ -20,7 +24,7 @@ import { RuntimeProvider } from '../providers/runtime-provider';
 import { markStartupNavigationForEagerSync } from '../providers/startup-network-idle';
 import { trackDeferredPostHogPageView } from '../lib/deferred-posthog';
 import { scheduleIdleTask } from '../lib/idle-task';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { keepAppRootOffBodyTail } from '../lib/body-tail-sentinel';
 import { BootShellBoundary } from '@/components/boot-shell-boundary';
 import { ErrorBoundary } from '@/components/error-boundary';
@@ -29,7 +33,11 @@ import { isMissingEmail } from '@lody/shared';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { ConvexProvider, useAuthClient } from '../providers/convex-provider';
 import type { RouterContext } from '../router';
-import { persistAuthToken, signOutWithoutRedirect } from '../lib/auth';
+import {
+  persistAuthToken,
+  signOutWithoutRedirect,
+  subscribeLocalAuthStateCleared,
+} from '../lib/auth';
 import { setLoginHintCookie } from '../lib/login-hint-cookie';
 import i18next from 'i18next';
 import { getAppCurrentPathWithSearch } from '@/lib/app-location';
@@ -57,6 +65,7 @@ import { formatExplicitSessionTabSearch } from '@/lib/session-tab-url';
 import { usePlatformWorkspaces } from '@lody/platform/react';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { onIpcEvent, getIpcServices } from '@/lib/electron-ipc-client';
+import { useLeaveReplacedLogin } from '@/hooks/use-leave-replaced-login';
 import { useStableSession } from '@/hooks/useStableSession';
 import { safeNormalizeCurrentUserFromSessionUser } from '@/lib/current-user';
 import { writeAuthBootstrapSnapshot } from '@/lib/auth-bootstrap';
@@ -93,13 +102,25 @@ import { useAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
 import { useConvexErrorMessage } from '@/hooks/use-convex-error-message';
 import { AuthenticatedConvexProvider } from '../providers/authenticated-convex-provider';
 import { InterfaceFontController } from '@/components/interface-font-controller';
-import { PlatformContext } from '@lody/platform/react';
+import { PlatformContext, useStoreValue } from '@lody/platform/react';
 import { isLocalAppPlatform, useAppCapability } from '@/lib/app-platform';
+import {
+  AppCompositionContext,
+  readLastLocalWorkspace,
+  localWorkspacesSupported,
+  resolveAppComposition,
+  signInRequestStore,
+  useIsLocalComposition,
+} from '@/lib/app-composition';
+import { readStoredAuthToken } from '@/lib/auth-bootstrap';
 import { getLocalPlatformProvider } from '../providers/local-platform-provider';
 import { LocalPlatformAuthProvider } from '../providers/local-platform-auth-provider';
 import { CloudPlatformProvider } from '../providers/cloud-platform-provider';
 import { TodayCompanionHost } from '@/components/today/today-companion-host';
 import { useOpenToday } from '@/components/today/use-open-today';
+const LazyE2eBridgeMount = lazy(() =>
+  import('@/lib/e2e-bridge').then((module) => ({ default: module.E2eBridgeMount }))
+);
 
 const PENDING_MACHINE_PAIRING_KEY = 'lody:pending-machine-pairing-request';
 
@@ -119,37 +140,86 @@ export const Route = createRootRouteWithContext<RouterContext>()({
   }),
 });
 
+function MachineRpcQueryCacheGuard() {
+  const queryClient = useQueryClient();
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const previousWorkspaceIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const previous = previousWorkspaceIdRef.current;
+    previousWorkspaceIdRef.current = workspaceId ?? null;
+    if (previous && previous !== workspaceId) {
+      queryClient.removeQueries({ queryKey: machineRpcKeys.workspace(previous) });
+    }
+  }, [queryClient, workspaceId]);
+
+  return null;
+}
+
+function useAppComposition() {
+  const signInRequested = useStoreValue(signInRequestStore) !== 'none';
+  const [desktopSignedIn, setDesktopSignedIn] = useState(
+    () => typeof window !== 'undefined' && window.__LODY_DESKTOP_SIGNED_IN__ === true
+  );
+  useEffect(() => subscribeLocalAuthStateCleared(() => setDesktopSignedIn(false)), []);
+  // The committed matches, not the pending location: the tree and the page it renders
+  // change in one step.
+  const pathname = useRouterState({
+    select: (state) => state.matches.at(-1)?.pathname ?? state.location.pathname,
+  });
+  if (isLocalAppPlatform()) return 'local';
+  if (!localWorkspacesSupported()) return 'cloud';
+  return resolveAppComposition({
+    pathname,
+    signedIn: readStoredAuthToken() !== null || desktopSignedIn,
+    signInRequested,
+    lastOpenedLocal: readLastLocalWorkspace() !== null,
+  });
+}
+
 function RootComponent() {
-  const { authClient, createE2eeRuntime, prepareE2eeCreation } = useRouter().options.context;
+  const { authClient, queryClient, createE2eeRuntime, prepareE2eeCreation } =
+    useRouter().options.context;
   useLayoutEffect(() => keepAppRootOffBodyTail(), []);
 
-  // Local (open-source) platform: same inner app shell, but the auth/Convex
-  // layers are replaced by static no-op contexts and the platform contract is
-  // provided instead. Cloud builds render unchanged (their PlatformProvider
-  // implementation lands later); the branch is build-time constant.
-  if (isLocalAppPlatform()) {
+  const composition = useAppComposition();
+
+  // Local workspaces: same inner app shell, but the auth/Convex layers are replaced by
+  // static no-op contexts. Opening the other kind of workspace remounts everything below,
+  // so within one tree the platform never changes.
+  if (composition === 'local') {
     return (
-      <PlatformContext.Provider value={getLocalPlatformProvider()}>
-        <LocalPlatformAuthProvider authClient={authClient}>
-          <RootApp />
-        </LocalPlatformAuthProvider>
-      </PlatformContext.Provider>
+      <AppCompositionContext.Provider key="local" value="local">
+        <QueryClientProvider client={queryClient}>
+          <MachineRpcQueryCacheGuard />
+          <PlatformContext.Provider value={getLocalPlatformProvider()}>
+            <LocalPlatformAuthProvider authClient={authClient}>
+              <RootApp />
+            </LocalPlatformAuthProvider>
+          </PlatformContext.Provider>
+        </QueryClientProvider>
+      </AppCompositionContext.Provider>
     );
   }
 
   return (
-    <ConvexProvider authClient={authClient}>
-      <StableSessionProvider>
-        <AuthenticatedConvexProvider>
-          <CloudPlatformProvider
-            createE2eeRuntime={createE2eeRuntime}
-            prepareE2eeCreation={prepareE2eeCreation}
-          >
-            <RootApp />
-          </CloudPlatformProvider>
-        </AuthenticatedConvexProvider>
-      </StableSessionProvider>
-    </ConvexProvider>
+    <AppCompositionContext.Provider key="cloud" value="cloud">
+      <QueryClientProvider client={queryClient}>
+        <MachineRpcQueryCacheGuard />
+        <ConvexProvider authClient={authClient}>
+          <StableSessionProvider>
+            <AuthenticatedConvexProvider>
+              <CloudPlatformProvider
+                createE2eeRuntime={createE2eeRuntime}
+                prepareE2eeCreation={prepareE2eeCreation}
+              >
+                <RootApp />
+              </CloudPlatformProvider>
+            </AuthenticatedConvexProvider>
+          </StableSessionProvider>
+        </ConvexProvider>
+      </QueryClientProvider>
+    </AppCompositionContext.Provider>
   );
 }
 
@@ -182,10 +252,13 @@ function RootApp() {
     isPending,
     isRetrying,
     error,
+    loginReplaced,
   } = useStableSession();
   const isElectron = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
   const isNativeApp = isNativeAppShell();
   const telemetryEnabled = useAppCapability('telemetry');
+  const cloudAccount = useAppCapability('cloudAccount');
+  const isLocalComposition = useIsLocalComposition();
   const setUser = useSetAtom(userAtom);
   const setAuthToken = useSetAtom(authTokenAtom);
   const currentUser = useMemo(() => {
@@ -212,34 +285,36 @@ function RootApp() {
   }, [isNativeApp]);
 
   useEffect(() => {
-    if (isPending || isRetrying || error || isOptimistic) {
+    if (!cloudAccount || isPending || isRetrying || error || isOptimistic) {
       return;
     }
     setLoginHintCookie(hasRawUser);
-  }, [error, hasRawUser, isOptimistic, isPending, isRetrying]);
+  }, [cloudAccount, error, hasRawUser, isOptimistic, isPending, isRetrying]);
 
   useEffect(() => {
     if (currentUser) {
       setUser(currentUser);
-      writeAuthBootstrapSnapshot(currentUser);
+      // The signed-in account's copy stays while a local workspace is open.
+      if (cloudAccount) writeAuthBootstrapSnapshot(currentUser);
       return;
     }
-    if (!hasLocalToken) {
+    if (!hasLocalToken || loginReplaced) {
       setUser(null);
     }
-  }, [currentUser, hasLocalToken, setUser]);
+  }, [cloudAccount, currentUser, hasLocalToken, loginReplaced, setUser]);
 
   useEffect(() => {
+    if (!cloudAccount) return;
     const token = session?.session?.token ?? null;
     if (token) {
       setAuthToken(token);
       persistAuthToken(token);
       return;
     }
-    if (!hasLocalToken) {
+    if (!hasLocalToken || loginReplaced) {
       setAuthToken(null);
     }
-  }, [hasLocalToken, session?.session?.token, setAuthToken]);
+  }, [cloudAccount, hasLocalToken, loginReplaced, session?.session?.token, setAuthToken]);
 
   return (
     <LodyPostHogProvider>
@@ -270,8 +345,13 @@ function RootApp() {
                 {isElectron && <StorageFullGuard />}
                 <ErrorBoundary name="RootRuntime" variant="page" propagateAuthErrors={false}>
                   <RuntimeProvider>
+                    {isElectron && window.__LODY_E2E__ === true && (
+                      <Suspense fallback={null}>
+                        <LazyE2eBridgeMount />
+                      </Suspense>
+                    )}
                     <RootOutletBoundary />
-                    {isElectron && isLocalAppPlatform() && <TodayCompanionHost />}
+                    {isElectron && isLocalComposition && <TodayCompanionHost />}
                   </RuntimeProvider>
                 </ErrorBoundary>
                 {telemetryEnabled && !isElectron && <WebCookieConsentBanner />}
@@ -303,6 +383,7 @@ function RootLocationEffects() {
     isRetrying,
     error,
     confirmedUnauthenticated,
+    loginReplaced,
   } = useStableSession();
   const userEmail = session?.user?.email;
   const electronSignInInProgress = useAtomValue(electronDeepLinkSignInInProgressAtom);
@@ -360,6 +441,8 @@ function RootLocationEffects() {
       authInvalidationRef.current = false;
     }
   }, [confirmedUnauthenticated, hasRawUser]);
+
+  useLeaveReplacedLogin(Boolean(loginReplaced), electronSignInInProgress || nativeSignInInProgress);
 
   useEffect(() => {
     if (!confirmedUnauthenticated || authInvalidationRef.current) {
@@ -544,16 +627,23 @@ function SessionDeepLinkRouter() {
     const projectKey =
       pendingAction.tab === 'projects'
         ? pendingAction.repoFullName
-          ? `github:${pendingAction.repoFullName}`
+          ? getGithubProjectKey(pendingAction.repoFullName)
           : pendingAction.localProjectId && pendingAction.machineId
             ? getLocalProjectVisibilityKey(pendingAction.machineId, pendingAction.localProjectId)
             : undefined
         : undefined;
-    store.set(settingsActionIntentAtom, nextSettingsActionIntent(pendingAction));
     if (sameWorkspace) {
-      openSettings(pendingAction.tab, { machineId, projectKey });
+      // Appearance is part of Preferences; older links still name it.
+      // Dynamic deep-link dispatch: tab and action are correlated by construction,
+      // which the per-tab options type cannot express for a union-typed action.
+      openSettings(pendingAction.tab === 'appearance' ? 'preferences' : pendingAction.tab, {
+        machineId,
+        projectKey,
+        action: pendingAction,
+      } as never);
       return;
     }
+    store.set(settingsActionIntentAtom, nextSettingsActionIntent(pendingAction));
     void navigate({
       to: `/$workspaceName/settings/${pendingAction.tab}`,
       params: { workspaceName: resolution.slug },
@@ -588,6 +678,7 @@ function SessionDeepLinkRouter() {
       sameWorkspace: resolution.workspaceId === currentWorkspaceId,
       member: pendingToday.userId,
       date: pendingToday.date,
+      focus: pendingToday.focus,
     });
   }, [currentWorkspaceId, openToday, pendingToday, workspaces]);
   useEffect(() => {

@@ -1,27 +1,58 @@
 import { describe, expect, it } from 'vitest';
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { generateKeyPairSync } from 'node:crypto';
 import { Effect, Result } from 'effect';
 import { LoroDoc, LoroMap } from 'loro-crdt';
-import { Bytes, signExecutionIntent } from '@lody/e2ee-core/protocol';
+import {
+  Bytes,
+  decodeCbor,
+  executionIntentBytes,
+  makeDeviceKeySigner,
+  signExecutionIntent,
+} from '@lody/e2ee-core/protocol';
+import { deriveXWingPublicKey } from '../../../packages/e2ee-core/src/internal/crypto/xwing';
 import { E2EE_INTENT_KIND, encodeE2eeIntentRecord, turnExecutionDigest } from '@lody/shared';
 import { makeVerifiedExecutionIntent } from '../src/lib/e2ee/execution-intent-verification';
 
 const genesis = Result.getOrThrow(Bytes.genesisHash(new Uint8Array(32).fill(0x11)));
+const ledgerHead = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0x22)));
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
-/** A real Ed25519 device, as custody would provide it. */
-const device = () => {
-  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
-  const raw = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32);
-  const key = Result.getOrThrow(Bytes.signingPublicKey(new Uint8Array(raw)));
+const makeDevice = async (seedByte: number) => {
+  const { publicKey } = generateKeyPairSync('ed25519');
+  const raw = new Uint8Array(publicKey.export({ format: 'der', type: 'spki' }).subarray(-32));
+  const signer = await Effect.runPromise(
+    Effect.scoped(
+      makeDeviceKeySigner({
+        signatureSeed: new Uint8Array(32).fill(seedByte),
+        encryptionPublicKey: deriveXWingPublicKey(new Uint8Array(32).fill(seedByte + 1))!,
+        transportPublicKey: raw,
+      })
+    )
+  );
+  // Keep a live signer for the duration of the test file.
+  const opened = await Effect.runPromise(
+    Effect.gen(function* () {
+      const { openDeviceKeySigner } = yield* Effect.promise(
+        () => import('../../../packages/e2ee-core/src/internal/crypto/device-signer')
+      );
+      return yield* openDeviceKeySigner({
+        signatureSeed: new Uint8Array(32).fill(seedByte),
+        encryptionPublicKey: deriveXWingPublicKey(new Uint8Array(32).fill(seedByte + 1))!,
+        transportPublicKey: raw,
+      });
+    })
+  );
+  void signer;
   return {
-    publicKey: key,
-    sign: (message: Uint8Array) =>
-      Effect.succeed(Result.getOrThrow(Bytes.signature(sign(null, message, privateKey)))),
+    publicKey: Result.getOrThrow(Bytes.signingPublicKey(raw)),
+    deviceId: opened.signer.deviceId,
+    ledgerSigner: opened.signer,
   };
 };
-const machine = device();
-const member = device();
-const outsider = device();
+const [machine, member, outsider] = await Promise.all([
+  makeDevice(11),
+  makeDevice(22),
+  makeDevice(33),
+]);
 const config = { prompt: 'Synthetic member input', cliType: 'builtin', agentType: 'codex' };
 const intent = {
   workspaceId: 'workspace',
@@ -31,30 +62,34 @@ const intent = {
 };
 
 const signRow = async (
-  signer: ReturnType<typeof device>,
-  overrides: { targetMachineId?: string; inputConfig?: unknown } = {}
-) =>
-  encodeE2eeIntentRecord({
+  signer: Awaited<ReturnType<typeof makeDevice>>,
+  overrides: { targetMachineId?: string; inputConfig?: unknown; ledgerPosition?: number } = {}
+) => {
+  const ledgerPosition = overrides.ledgerPosition ?? 3;
+  return encodeE2eeIntentRecord({
     kind: E2EE_INTENT_KIND.memberInput,
-    signer: signer.publicKey.toBytes(),
-    signature: (
-      await Effect.runPromise(
-        signExecutionIntent({
-          kind: E2EE_INTENT_KIND.memberInput,
-          genesis,
-          workspaceId: 'workspace',
-          targetMachineId: overrides.targetMachineId ?? 'machine',
-          scope: 'session',
-          messageId: 'turn',
-          contentDigest: Buffer.from(
-            turnExecutionDigest({ inputConfig: overrides.inputConfig ?? config })!,
-            'hex'
-          ),
-          signer,
-        })
-      )
-    ).toBytes(),
+    signerDeviceId: signer.deviceId,
+    ledgerPosition,
+    ledgerHead: ledgerHead.toBytes(),
+    signature: await Effect.runPromise(
+      signExecutionIntent({
+        kind: E2EE_INTENT_KIND.memberInput,
+        genesis,
+        workspaceId: 'workspace',
+        targetMachineId: overrides.targetMachineId ?? 'machine',
+        scope: 'session',
+        messageId: 'turn',
+        contentDigest: Buffer.from(
+          turnExecutionDigest({ inputConfig: overrides.inputConfig ?? config })!,
+          'hex'
+        ),
+        ledgerPosition,
+        ledgerHead,
+        signer: signer.ledgerSigner,
+      })
+    ),
   });
+};
 
 const documentWith = (row: Record<string, unknown>) => {
   const doc = new LoroDoc();
@@ -74,10 +109,20 @@ const verifier = (options: { members?: boolean; refresh?: 'ok' | 'down' } = {}) 
   let refreshed = 0;
   const devices = new Map([
     [
-      hex(machine.publicKey.toBytes()),
-      { machineId: 'machine', membershipId: { toBytes: () => Uint8Array.of(1) } },
+      hex(machine.deviceId),
+      {
+        machineId: 'machine',
+        keyBundle: machine.ledgerSigner.keyBundle,
+        membershipId: { toBytes: () => Uint8Array.of(1) },
+      },
     ],
-    [hex(member.publicKey.toBytes()), { membershipId: { toBytes: () => Uint8Array.of(2) } }],
+    [
+      hex(member.deviceId),
+      {
+        keyBundle: member.ledgerSigner.keyBundle,
+        membershipId: { toBytes: () => Uint8Array.of(2) },
+      },
+    ],
   ]);
   const members = new Map([
     ...[['01', { userId: { toBytes: () => new Uint8Array(32).fill(0xaa) } }] as const],
@@ -198,5 +243,134 @@ describe('encrypted execution intent verification', () => {
       state: 'refused',
       reason: 'e2ee_signature_invalid',
     });
+  });
+
+  it('refuses conflicting ledger claims, continues on unknown claims, persists canonical signed-body evidence without plaintext, and requires execution authority before checking claims', async () => {
+    const doc = documentWith({ e2eeIntent: await signRow(member, { ledgerPosition: 5 }) });
+    let capturedEvidence: Uint8Array | undefined;
+    let checkCalls = 0;
+    const withClaim = (
+      result:
+        | { status: 'match' }
+        | { status: 'unknown'; reason: 'behind' | 'before-anchor' | 'pending-verification' }
+        | { status: 'conflict'; ownerMembership: boolean; halted: boolean },
+      authorizeResult: { _tag: 'Authorized' } | { _tag: 'Denied'; reason: string } = {
+        _tag: 'Authorized',
+      }
+    ) =>
+      makeVerifiedExecutionIntent({
+        workspaceId: 'workspace',
+        genesis,
+        selfDevice: hex(machine.publicKey.toBytes()),
+        isClosed: () => false,
+        readIncoming: () => Effect.succeed(null),
+        openDispatch: () => Effect.fail(new Error('unexpected')),
+        ledger: () =>
+          Effect.succeed({
+            inspectState: () => ({
+              devices: new Map([
+                [
+                  hex(machine.deviceId),
+                  {
+                    machineId: 'machine',
+                    keyBundle: machine.ledgerSigner.keyBundle,
+                    membershipId: { toBytes: () => Uint8Array.of(1) },
+                  },
+                ],
+                [
+                  hex(member.deviceId),
+                  {
+                    keyBundle: member.ledgerSigner.keyBundle,
+                    membershipId: { toBytes: () => Uint8Array.of(2) },
+                  },
+                ],
+              ]),
+              members: new Map([
+                ['01', { userId: { toBytes: () => Uint8Array.of(10) } }],
+                ['02', { userId: { toBytes: () => Uint8Array.of(20) } }],
+              ]),
+            }),
+          }),
+        refreshLedger: Effect.void,
+        authorizeExecution: () => Effect.succeed(authorizeResult),
+        checkLedgerClaim: (input) => {
+          checkCalls += 1;
+          capturedEvidence = input.evidence;
+          return Effect.succeed(result);
+        },
+      });
+
+    expect(
+      await Effect.runPromise(
+        withClaim({ status: 'conflict', ownerMembership: true, halted: true })(intent, doc)
+      )
+    ).toEqual({ state: 'refused', reason: 'e2ee_fork_halted' });
+
+    const decodedEvidence = Result.getOrThrow(decodeCbor(capturedEvidence!));
+    expect(Array.isArray(decodedEvidence) && decodedEvidence.length === 2).toBe(true);
+    const expectedBody = Result.getOrThrow(
+      executionIntentBytes({
+        kind: E2EE_INTENT_KIND.memberInput,
+        genesis,
+        workspaceId: 'workspace',
+        targetMachineId: 'machine',
+        scope: 'session',
+        messageId: 'turn',
+        contentDigest: Buffer.from(turnExecutionDigest({ inputConfig: config })!, 'hex'),
+        ledgerPosition: 5,
+        ledgerHead,
+      })
+    );
+    expect(Buffer.from((decodedEvidence as Uint8Array[])[0]!).equals(expectedBody)).toBe(true);
+    expect((decodedEvidence as Uint8Array[])[1]!.byteLength).toBe(96);
+    expect(Buffer.from(capturedEvidence!).toString('utf8')).not.toContain('Synthetic member input');
+
+    expect(
+      await Effect.runPromise(
+        withClaim({ status: 'conflict', ownerMembership: false, halted: false })(intent, doc)
+      )
+    ).toEqual({ state: 'refused', reason: 'e2ee_ledger_fork_conflict' });
+
+    expect(
+      await Effect.runPromise(withClaim({ status: 'unknown', reason: 'behind' })(intent, doc))
+    ).toEqual({
+      requesterDevice: hex(member.publicKey.toBytes()),
+      requesterCryptoUserId: '14',
+    });
+
+    expect(
+      await Effect.runPromise(
+        withClaim({ status: 'unknown', reason: 'before-anchor' })(intent, doc)
+      )
+    ).toEqual({
+      requesterDevice: hex(member.publicKey.toBytes()),
+      requesterCryptoUserId: '14',
+    });
+
+    checkCalls = 0;
+    expect(
+      await Effect.runPromise(
+        withClaim(
+          { status: 'conflict', ownerMembership: true, halted: true },
+          { _tag: 'Denied', reason: 'not-authorized' }
+        )(intent, doc)
+      )
+    ).toEqual({
+      state: 'refused',
+      reason: 'e2ee_sender_not_authorized',
+    });
+    expect(checkCalls).toBe(0);
+
+    expect(
+      await Effect.runPromise(
+        withClaim(
+          { status: 'conflict', ownerMembership: true, halted: true },
+          { _tag: 'Denied', reason: 'unavailable' }
+        )(intent, doc)
+      )
+    ).toEqual({
+      state: 'pending-evidence',
+    });
+    expect(checkCalls).toBe(0);
   });
 });

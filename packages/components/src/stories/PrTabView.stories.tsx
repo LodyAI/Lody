@@ -425,6 +425,18 @@ const storyCallbacks = {
     // eslint-disable-next-line no-console
     console.log('[story] mark ready for review');
   },
+  onPreferExternalBrowser: () => {
+    // eslint-disable-next-line no-console
+    console.log('[story] prefer external browser');
+  },
+  onOpenGitHostSettings: () => {
+    // eslint-disable-next-line no-console
+    console.log('[story] open git host settings');
+  },
+  onOpenLinkSettings: () => {
+    // eslint-disable-next-line no-console
+    console.log('[story] open link settings');
+  },
   mergeMethod: 'merge' as const,
 };
 
@@ -655,6 +667,19 @@ export const ErrorState: Story = {
   },
 };
 
+export const ErrorUnlinkedExternalLink: Story = {
+  args: {
+    repoFullName: 'recall-org/Recall',
+    prNumber: 661,
+    isAssociated: false,
+    state: 'error',
+    data: null,
+    error:
+      'Repository "recall-org/Recall" is not linked to your workspace. Add it in Settings → Integrations → GitHub.',
+    ...storyCallbacks,
+  },
+};
+
 /** Association/identity not yet confirmed server-side: the verified cause stays inline. */
 export const ErrorIdentityBlocked: Story = {
   args: {
@@ -733,6 +758,59 @@ export const MergeBlocked: Story = {
       ...baseData,
       pullRequest: { ...basePr, mergeable: true, mergeableState: 'blocked' },
     },
+    ...storyCallbacks,
+  },
+};
+
+export const QueuedInMergeQueue: Story = {
+  args: {
+    repoFullName: 'loro-dev/lody',
+    prNumber: 42,
+    state: 'ready',
+    data: {
+      ...baseData,
+      pullRequest: {
+        ...basePr,
+        mergeQueue: {
+          enabled: true,
+          inQueue: true,
+          mergeMethod: 'squash',
+          entry: { id: 'MQE_storybook_1', position: 2, state: 'AWAITING_CHECKS' },
+        },
+      },
+    },
+    onDequeuePullRequest: async () => {},
+    ...storyCallbacks,
+  },
+};
+
+export const AutoMergeWhenReady: Story = {
+  args: {
+    repoFullName: 'loro-dev/lody',
+    prNumber: 42,
+    state: 'ready',
+    data: {
+      ...baseData,
+      pullRequest: {
+        ...basePr,
+        mergeable: true,
+        mergeableState: 'blocked',
+        mergeQueue: {
+          enabled: true,
+          inQueue: false,
+          mergeMethod: 'squash',
+          entry: null,
+        },
+        autoMerge: {
+          enabled: true,
+          allowed: true,
+          mergeMethod: 'squash',
+          viewerCanEnable: true,
+          viewerCanDisable: true,
+        },
+      },
+    },
+    onDisableAutoMerge: async () => {},
     ...storyCallbacks,
   },
 };

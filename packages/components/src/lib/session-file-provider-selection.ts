@@ -10,7 +10,6 @@ import type {
   SessionFileOpenResult,
   SessionFileProvider,
   SessionFileProviderEntry,
-  SessionFileProviderMode,
   SessionFileProviderState,
 } from './session-file-provider';
 
@@ -78,10 +77,7 @@ export class UnavailableSessionFileProvider implements SessionFileProvider {
     return null;
   }
 
-  async openFile(
-    _pathOrFileId: string,
-    _mode?: SessionFileProviderMode
-  ): Promise<SessionFileOpenResult> {
+  async openFile(_pathOrFileId: string): Promise<SessionFileOpenResult> {
     return {
       status: 'unavailable',
       reason: 'metadata-only',

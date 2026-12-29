@@ -14,12 +14,17 @@ import {
   type WorkspaceRestrictedFeature,
 } from '@lody/shared/workspace-streams-content';
 
-/** Local display guard. The operation must also check its explicit runtime/content. */
-export function useWorkspaceFeature(feature: WorkspaceRestrictedFeature): boolean {
+/** Display only: the routed workspace was admitted as end-to-end encrypted. */
+export function useIsEncryptedWorkspace(): boolean {
   const mode = useAtomValue(workspaceContentModeAtom);
-  const encrypted = Boolean(
+  return Boolean(
     mode?.descriptor && 'contentMode' in mode.descriptor && mode.descriptor.contentMode === 'e2ee'
   );
+}
+
+/** Local display guard. The operation must also check its explicit runtime/content. */
+export function useWorkspaceFeature(feature: WorkspaceRestrictedFeature): boolean {
+  const encrypted = useIsEncryptedWorkspace();
   return workspaceSupports({ mode: encrypted ? 'protected' : 'plaintext' }, feature);
 }
 

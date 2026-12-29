@@ -15,7 +15,7 @@ It does not introduce a shared fan-out budget or detect message meaning at runti
 
 ## Decision and evidence
 
-This supersedes the numeric limit in the [earlier chain-depth decision](2026-09-08-raise-async-chain-depth.md).
+This supersedes the numeric limit in the earlier chain-depth decision.
 The [orchestration Spec](../../../../specs/session-orchestration.md) remains draft.
 The shared constant feeds the MCP acceptance guard and executable Operation model;
 create/chat, batch dispatch, recovery and completion continue propagating existing
@@ -51,6 +51,27 @@ could delegate, but the target's result could never come back automatically.
   invisible; deriving continuation depth only from members, which would contradict the
   Spec's current/member rule; and a new notice type, which older clients could not parse.
   Reusing `agent_warning` with a `source` renders everywhere.
+
+## Receipt delivery no longer consumes a hop (2026-12-05)
+
+Incrementing `batchDepth` by one on automatic Inbox continuations turned ordinary
+two-agent exchanges (`A -> B`, receipt back to `A`, follow-up `A -> B`) into a growing
+hop chain until `A` hit the cap.
+
+- `batchDepth` in `apps/cli/src/orchestration/inbox/model.ts` now preserves
+  `Math.max(input.config.chainDepth ?? 0, sessionChainDepth, ...depths)` for
+  `automatic` continuations without adding a hop, and `describeLodyChainBudget` no
+  longer states that returned results consume a hop. `inbox_sessions.last_chain_depth`
+  prevents an older depth-0 receipt arriving while idle from regressing a Session below
+  an intervening deeper agent turn; fresh human input resets it to zero.
+- Chained dispatches (`A -> B -> C -> ...` or `A -> B -> C -> A`) still advance by one
+  per `create`/`chat` (and automation continuation), and turns at `LODY_MAX_CHAIN_DEPTH`
+  remain blocked from delegating further.
+- Model-checking the `depth_limited` lifecycle also caught and fixed three edge bugs:
+  `depthLimitedIntents` now scopes pending counts by `user_id`, fresh input acceptance
+  and zero-pending reporting retire stale `depth_limited` intents without writing a
+  `0 delegated results` notice, and transitioning an intent to `depth_limited` wakes
+  coordinator reconciliation directly via `onDepthLimited`.
 
 ## Verification and limits
 

@@ -1,14 +1,35 @@
 // @vitest-environment jsdom
+import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
+import { Tooltip } from '@lody/ui/tooltip';
+import { Provider, createStore } from 'jotai';
 import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  getLodyMachinePresenceKey,
+  getServerNow,
   SESSION_GOAL_COMMANDS,
+  type LodyPresenceInstanceId,
+  type MachineId,
+  type MessageQueueItem,
   type RoostHistorySyncState,
   type SessionGoalMessage,
+  type SessionId,
+  type SessionMeta,
 } from '@lody/shared';
+import { toastManager } from '../src/lib/toast';
+import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
+import { DraftSessionChatInterface } from '../src/components/sessions/draft-session-chat-interface';
+import { MessageQueueDisplay } from '../src/components/sessions/message-queue';
 import { SessionInfoBar } from '../src/components/sessions/session-info-bar';
 import type { SessionMachineInfo } from '../src/components/sessions/session-machine-info';
+import { SessionStatusStrip } from '../src/components/sessions/session-status-strip';
+import {
+  AuthenticatedConvexContext,
+  type AuthenticatedConvexContextValue,
+} from '../src/hooks/use-authenticated-convex';
+import { createDraftSessionTab } from '../src/lib/session-draft-tabs';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n();
@@ -418,5 +439,573 @@ describe('SessionInfoBar ambient information', () => {
 
     act(() => resumeButton?.click());
     expect(onGoalCommand).toHaveBeenCalledWith('resume', blockedGoal);
+  });
+
+  it.each([false, true])(
+    'shows CPU, memory, and disk usage inside the opened machine card (compact=%s)',
+    (compact) => {
+      act(() =>
+        root.render(
+          withTestI18n(
+            <SessionInfoBar
+              {...CONTEXT_LESS_PROPS}
+              compactMachineInfo={compact}
+              machine={{
+                ...MACHINE,
+                resources: { cp: 340, cc: 14, mu: 184, mt: 360, df: 4120, dt: 10240 },
+              }}
+            />,
+            testI18n
+          )
+        )
+      );
+
+      expect(container.textContent).not.toContain('24%');
+      expect(container.textContent).not.toContain('51%');
+      expect(container.textContent).not.toContain('412G free');
+
+      act(() =>
+        container
+          .querySelector<HTMLButtonElement>(
+            `button[aria-label="Machine details: ${MACHINE.name}"]`
+          )!
+          .click()
+      );
+      const card = document.body.querySelector('[role="dialog"]')!;
+      expect(card.querySelector('[role="separator"]')).not.toBeNull();
+      expect(card.querySelector('[aria-label="CPU usage 340% across 14 cores"]')?.textContent).toBe(
+        '24%'
+      );
+      expect(card.querySelector('[aria-label="Memory used: 18.4/36G"]')?.textContent).toBe('51%');
+      expect(card.querySelector('[aria-label="Disk available: 412G/1T"]')?.textContent).toBe(
+        '412G free'
+      );
+    }
+  );
+
+  it('renders CPU and memory cleanly when disk metrics are omitted', () => {
+    act(() =>
+      root.render(
+        withTestI18n(
+          <SessionInfoBar
+            {...CONTEXT_LESS_PROPS}
+            machine={{ ...MACHINE, resources: { cp: 200, cc: 8, mu: 90, mt: 160 } }}
+          />,
+          testI18n
+        )
+      )
+    );
+
+    act(() => container.querySelector<HTMLButtonElement>('button')!.click());
+    const card = document.body.querySelector('[role="dialog"]')!;
+    expect(card.querySelector('[role="separator"]')).not.toBeNull();
+    expect(card.querySelector('[aria-label="CPU usage 200% across 8 cores"]')?.textContent).toBe(
+      '25%'
+    );
+    expect(card.querySelector('[aria-label="Memory used: 9/16G"]')?.textContent).toBe('56%');
+    expect(card.querySelector('[aria-label^="Disk available"]')).toBeNull();
+  });
+
+  it('hides machine resources when offline, unavailable, asleep cloud, or null', () => {
+    const resources = { cp: 340, cc: 14, mu: 184, mt: 360, df: 4120, dt: 10240 };
+    const cases: SessionMachineInfo[] = [
+      { ...MACHINE, onlineStatus: 'offline', resources },
+      { ...MACHINE, onlineStatus: 'unknown', resources },
+      {
+        ...MACHINE,
+        onlineStatus: 'online',
+        cloud: {
+          shape: 'b-16',
+          region: 'ap-southeast-1',
+          displayState: 'asleep',
+          provisionStage: null,
+        },
+        resources,
+      },
+      { ...MACHINE, onlineStatus: 'online', resources: null },
+    ];
+
+    for (const machine of cases) {
+      act(() =>
+        root.render(
+          withTestI18n(<SessionInfoBar {...CONTEXT_LESS_PROPS} machine={machine} />, testI18n)
+        )
+      );
+      act(() => container.querySelector<HTMLButtonElement>('button')!.click());
+      const card = document.body.querySelector('[role="dialog"]')!;
+      expect(card.querySelector('[role="separator"]')).toBeNull();
+      expect(card.querySelector('[aria-label^="CPU usage"]')).toBeNull();
+      // Close before next iteration so each case opens cleanly.
+      act(() => container.querySelector<HTMLButtonElement>('button')!.click());
+    }
+  });
+
+  it('reads live presence resources only while the machine card is open', () => {
+    const store = createStore();
+    const now = getServerNow();
+    const instanceId = 'inst-live' as LodyPresenceInstanceId;
+    const cloudMachineId = 'cloud-machine-live' as SessionMachineInfo['machineId'];
+    const cloudInstanceId = 'inst-cloud' as LodyPresenceInstanceId;
+
+    store.set(setLodyPresenceStatesAtom, {
+      [getLodyMachinePresenceKey(MACHINE.machineId, instanceId)]: {
+        kind: 'machine',
+        machineId: MACHINE.machineId,
+        instanceId,
+        updatedAt: now,
+        r: { cp: 140, cc: 14, mu: 108, mt: 360, df: 5120, dt: 10240 },
+      },
+      [getLodyMachinePresenceKey(cloudMachineId, cloudInstanceId)]: {
+        kind: 'machine',
+        machineId: cloudMachineId,
+        instanceId: cloudInstanceId,
+        updatedAt: now,
+        r: { cp: 400, cc: 16, mu: 160, mt: 320, df: 512, dt: 10240 },
+      },
+    });
+
+    act(() =>
+      root.render(
+        <Provider store={store}>
+          {withTestI18n(<SessionInfoBar {...CONTEXT_LESS_PROPS} machine={MACHINE} />, testI18n)}
+        </Provider>
+      )
+    );
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+    // Presence heartbeat updates while closed keep the popover content unmounted.
+    act(() =>
+      store.set(setLodyPresenceStatesAtom, {
+        [getLodyMachinePresenceKey(MACHINE.machineId, instanceId)]: {
+          kind: 'machine',
+          machineId: MACHINE.machineId,
+          instanceId,
+          updatedAt: now + 1000,
+          r: { cp: 280, cc: 14, mu: 144, mt: 360, df: 4120, dt: 10240 },
+        },
+        [getLodyMachinePresenceKey(cloudMachineId, cloudInstanceId)]: {
+          kind: 'machine',
+          machineId: cloudMachineId,
+          instanceId: cloudInstanceId,
+          updatedAt: now + 1000,
+          r: { cp: 400, cc: 16, mu: 160, mt: 320, df: 512, dt: 10240 },
+        },
+      })
+    );
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+    act(() => container.querySelector<HTMLButtonElement>('button')!.click());
+    const card = document.body.querySelector('[role="dialog"]')!;
+    expect(card.querySelector('[aria-label="CPU usage 280% across 14 cores"]')?.textContent).toBe(
+      '20%'
+    );
+    expect(card.querySelector('[aria-label="Memory used: 14.4/36G"]')?.textContent).toBe('40%');
+    expect(card.querySelector('[aria-label="Disk available: 412G/1T"]')?.textContent).toBe(
+      '412G free'
+    );
+
+    // Live updates while open refresh the mounted card.
+    act(() =>
+      store.set(setLodyPresenceStatesAtom, {
+        [getLodyMachinePresenceKey(MACHINE.machineId, instanceId)]: {
+          kind: 'machine',
+          machineId: MACHINE.machineId,
+          instanceId,
+          updatedAt: now + 2000,
+          r: { cp: 700, cc: 14, mu: 180, mt: 360, df: 3000, dt: 10240 },
+        },
+        [getLodyMachinePresenceKey(cloudMachineId, cloudInstanceId)]: {
+          kind: 'machine',
+          machineId: cloudMachineId,
+          instanceId: cloudInstanceId,
+          updatedAt: now + 2000,
+          r: { cp: 400, cc: 16, mu: 160, mt: 320, df: 512, dt: 10240 },
+        },
+      })
+    );
+    expect(card.querySelector('[aria-label="CPU usage 700% across 14 cores"]')?.textContent).toBe(
+      '50%'
+    );
+    expect(card.querySelector('[aria-label="Memory used: 18/36G"]')?.textContent).toBe('50%');
+    expect(card.querySelector('[aria-label="Disk available: 300G/1T"]')?.textContent).toBe(
+      '300G free'
+    );
+
+    // Closing unmounts the popover portal again.
+    act(() => container.querySelector<HTMLButtonElement>('button')!.click());
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+    // Awake Cloud Machines also read live presence resources when opened.
+    act(() =>
+      root.render(
+        <Provider store={store}>
+          {withTestI18n(
+            <SessionInfoBar
+              {...CONTEXT_LESS_PROPS}
+              machine={{
+                machineId: cloudMachineId,
+                name: 'Lody Cloud Machine',
+                isOwn: true,
+                onlineStatus: 'online',
+                cloud: {
+                  shape: 'b-16',
+                  region: 'ap-southeast-1',
+                  displayState: 'awake',
+                  provisionStage: null,
+                },
+              }}
+            />,
+            testI18n
+          )}
+        </Provider>
+      )
+    );
+    act(() => container.querySelector<HTMLButtonElement>('button')!.click());
+    const cloudCard = document.body.querySelector('[role="dialog"]')!;
+    expect(
+      cloudCard.querySelector('[aria-label="CPU usage 400% across 16 cores"]')?.textContent
+    ).toBe('25%');
+    expect(cloudCard.querySelector('[aria-label="Memory used: 16/32G"]')?.textContent).toBe('50%');
+    expect(cloudCard.querySelector('[aria-label="Disk available: 51.2G/1T"]')?.textContent).toBe(
+      '51.2G free'
+    );
+  });
+
+  it('offers manual Wake on sleeping cloud status chip and machine info popover and hides it when waking or awake', async () => {
+    const cloudMachineId = 'cloud-machine-wake' as SessionMachineInfo['machineId'];
+    const onWakeCloudMachine = vi.fn().mockResolvedValue(undefined);
+    const baseCloudMachine: SessionMachineInfo = {
+      machineId: cloudMachineId,
+      name: 'Lody Cloud Machine',
+      isOwn: true,
+      onlineStatus: 'online',
+      cloud: {
+        shape: 'm-8',
+        region: 'us-east-1',
+        displayState: 'asleep',
+        provisionStage: null,
+      },
+    };
+
+    act(() =>
+      root.render(
+        withTestI18n(
+          <SessionInfoBar
+            {...CONTEXT_LESS_PROPS}
+            status={{
+              kind: 'cloud-machine-sleeping',
+              machineName: 'Lody Cloud Machine',
+              machineId: cloudMachineId,
+            }}
+            machine={baseCloudMachine}
+            onWakeCloudMachine={onWakeCloudMachine}
+          />,
+          testI18n
+        )
+      )
+    );
+
+    const statusWakeBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Wake"]');
+    expect(statusWakeBtn?.textContent).toBe('Wake');
+    act(() => statusWakeBtn!.click());
+    expect(onWakeCloudMachine).toHaveBeenCalledWith(cloudMachineId);
+
+    const machineTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label^="Machine details"]'
+    )!;
+    act(() => machineTrigger.click());
+    const card = document.body.querySelector('[role="dialog"]')!;
+    const popoverWakeBtn = Array.from(card.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'Wake'
+    );
+    expect(popoverWakeBtn).toBeDefined();
+    await act(async () => {
+      popoverWakeBtn!.click();
+    });
+    expect(onWakeCloudMachine).toHaveBeenCalledTimes(2);
+    expect(onWakeCloudMachine).toHaveBeenLastCalledWith(cloudMachineId);
+    act(() => machineTrigger.click());
+
+    // Waking and awake hide the Wake action in both the status strip and machine popover.
+    for (const nextState of ['waking', 'awake'] as const) {
+      act(() =>
+        root.render(
+          withTestI18n(
+            <SessionInfoBar
+              {...CONTEXT_LESS_PROPS}
+              status={
+                nextState === 'waking'
+                  ? { kind: 'cloud-machine-waking', machineName: 'Lody Cloud Machine' }
+                  : null
+              }
+              machine={{
+                ...baseCloudMachine,
+                cloud: { ...baseCloudMachine.cloud!, displayState: nextState },
+              }}
+              onWakeCloudMachine={onWakeCloudMachine}
+            />,
+            testI18n
+          )
+        )
+      );
+      expect(container.querySelector('button[aria-label="Wake"]')).toBeNull();
+      act(() =>
+        container.querySelector<HTMLButtonElement>('button[aria-label^="Machine details"]')!.click()
+      );
+      const openCard = document.body.querySelector('[role="dialog"]')!;
+      expect(
+        Array.from(openCard.querySelectorAll<HTMLButtonElement>('button')).find(
+          (btn) => btn.textContent?.trim() === 'Wake'
+        )
+      ).toBeUndefined();
+      act(() =>
+        container.querySelector<HTMLButtonElement>('button[aria-label^="Machine details"]')!.click()
+      );
+    }
+  });
+
+  it('prevents duplicate clicks while wake is in flight and surfaces wake errors via toast across bar and standalone strip', async () => {
+    const cloudMachineId = 'cloud-machine-err' as SessionMachineInfo['machineId'];
+    const baseCloudMachine: SessionMachineInfo = {
+      machineId: cloudMachineId,
+      name: 'Lody Cloud Machine',
+      isOwn: true,
+      onlineStatus: 'online',
+      cloud: {
+        shape: 'm-4',
+        region: 'iad',
+        displayState: 'asleep',
+        provisionStage: null,
+      },
+    };
+    const toastSpy = vi.spyOn(toastManager, 'add');
+
+    let resolveWake!: () => void;
+    let rejectWake!: (error: unknown) => void;
+    const onWakeCloudMachine = vi
+      .fn<(id: string) => Promise<void>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            resolveWake = resolve;
+            rejectWake = reject;
+          })
+      )
+      .mockImplementationOnce(() => {
+        throw new Error('machine_busy');
+      });
+
+    act(() =>
+      root.render(
+        withTestI18n(
+          <>
+            <SessionInfoBar
+              {...CONTEXT_LESS_PROPS}
+              status={{
+                kind: 'cloud-machine-sleeping',
+                machineName: 'Lody Cloud Machine',
+                machineId: cloudMachineId,
+              }}
+              machine={baseCloudMachine}
+              onWakeCloudMachine={onWakeCloudMachine}
+            />
+            <SessionStatusStrip
+              state={{
+                kind: 'cloud-machine-sleeping',
+                machineName: 'Lody Cloud Machine',
+                machineId: cloudMachineId,
+              }}
+              onWakeCloudMachine={onWakeCloudMachine}
+            />
+          </>,
+          testI18n
+        )
+      )
+    );
+
+    const statusWakeBtns = container.querySelectorAll<HTMLButtonElement>(
+      'button[aria-label="Wake"]'
+    );
+    expect(statusWakeBtns).toHaveLength(2);
+    const barWakeBtn = statusWakeBtns[0]!;
+    const stripWakeBtn = statusWakeBtns[1]!;
+
+    // First click puts the chip Wake button into disabled/pending state and dedupes repeat clicks.
+    act(() => barWakeBtn.click());
+    expect(barWakeBtn.disabled).toBe(true);
+    act(() => barWakeBtn.click());
+    expect(onWakeCloudMachine).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      rejectWake(new Error('machine_busy'));
+    });
+    expect(barWakeBtn.disabled).toBe(false);
+    expect(toastSpy).toHaveBeenCalled();
+
+    // Synchronous throw in wake handler must also be caught cleanly and re-enable standalone strip button.
+    await act(async () => {
+      stripWakeBtn.click();
+    });
+    expect(stripWakeBtn.disabled).toBe(false);
+    expect(onWakeCloudMachine).toHaveBeenCalledTimes(2);
+    expect(toastSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+    // Stopping cloud machine keeps manual Wake available in Machine details popover, but absent handler or machineId hides Wake.
+    act(() =>
+      root.render(
+        withTestI18n(
+          <SessionInfoBar
+            {...CONTEXT_LESS_PROPS}
+            status={{ kind: 'cloud-machine-sleeping', machineName: 'Lody Cloud Machine' }}
+            machine={{
+              ...baseCloudMachine,
+              cloud: { ...baseCloudMachine.cloud!, displayState: 'stopping' },
+            }}
+          />,
+          testI18n
+        )
+      )
+    );
+    expect(container.querySelector('button[aria-label="Wake"]')).toBeNull();
+    act(() =>
+      container.querySelector<HTMLButtonElement>('button[aria-label^="Machine details"]')!.click()
+    );
+    const openCard = document.body.querySelector('[role="dialog"]')!;
+    expect(
+      Array.from(openCard.querySelectorAll<HTMLButtonElement>('button')).find(
+        (btn) => btn.textContent?.trim() === 'Wake'
+      )
+    ).toBeUndefined();
+    toastSpy.mockRestore();
+    void resolveWake;
+  });
+
+  it('preserves parent project, branch, diff stat, and All Changes entry on a new draft child tab', async () => {
+    const platform = createLocalPlatformProvider({
+      session: createStaticStore({ status: 'unauthenticated' }),
+      workspaces: createStaticStore({ status: 'ready', workspaces: [], activeWorkspaceId: null }),
+    });
+    const authConvexValue: AuthenticatedConvexContextValue = {
+      canQuery: false,
+      isLoading: false,
+      isAuthenticated: false,
+      authSessionId: null,
+      confirmedUnauthenticated: true,
+      isRecovering: false,
+      claimAutomaticCommand: () => false,
+      requestAuthRecovery: () => {},
+    };
+    const onOpenAllChanges = vi.fn();
+    const draftTab = createDraftSessionTab({
+      cliType: 'builtin',
+      agentType: 'codex',
+      modeId: null,
+      modelId: null,
+    });
+    const parentWithBranch: SessionMeta = {
+      id: 'session-parent' as SessionId,
+      machineId: 'machine-1' as MachineId,
+      createdAt: '2026-08-26T00:00:00.000Z',
+      title: 'Main session',
+      userId: 'user-1',
+      status: { type: 'idle' },
+      cliType: 'builtin',
+      agentType: 'codex',
+      repoFullName: 'loro-dev/lody',
+      project: { kind: 'github', repoFullName: 'loro-dev/lody', branch: 'main' },
+      branchName: 'feat/child-tab-context',
+      isWorktree: true,
+    };
+
+    await act(async () => {
+      root.render(
+        <PlatformContext.Provider value={platform}>
+          <AuthenticatedConvexContext.Provider value={authConvexValue}>
+            <Provider store={createStore()}>
+              <Tooltip.Provider>
+                {withTestI18n(
+                  <DraftSessionChatInterface
+                    draft={draftTab}
+                    parentSession={parentWithBranch}
+                    changesDiffStat={{ add: 42, del: 12, files: 4 }}
+                    onOpenAllChanges={onOpenAllChanges}
+                    onDraftChange={vi.fn()}
+                    onSendDraft={vi.fn().mockResolvedValue(true)}
+                  />,
+                  testI18n
+                )}
+              </Tooltip.Provider>
+            </Provider>
+          </AuthenticatedConvexContext.Provider>
+        </PlatformContext.Provider>
+      );
+    });
+
+    const infoBar = container.querySelector<HTMLElement>('[data-info-bar-surface]');
+    expect(infoBar).not.toBeNull();
+    expect(infoBar?.textContent).toContain('loro-dev/lody');
+    expect(infoBar?.textContent).toContain('feat/child-tab-context');
+
+    const allChangesButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="All Changes"]'
+    );
+    expect(allChangesButton).not.toBeNull();
+    expect(allChangesButton?.textContent).toBe('+42−12');
+
+    await act(async () => {
+      allChangesButton!.click();
+    });
+    expect(onOpenAllChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it('unifies queue and info bar into one docked tray when both exist, and sits flush when queue renders alone', () => {
+    // Synthetic Loro mirror fixture omits runtime-managed schema internals.
+    const queueItem = {
+      $cid: 'cid-dock',
+      task: 'Run follow-up checks',
+      userId: 'user-1',
+      userTurnId: 'turn-dock',
+      timestamp: '2026-01-01T00:00:00.000Z',
+      acpSessionConfig: { prompt: 'Run follow-up checks', cliType: 'codex', agentType: 'codex' },
+    } as unknown as MessageQueueItem;
+
+    const queueNode = (
+      <MessageQueueDisplay
+        sessionId={'session-dock' as SessionId}
+        items={[queueItem]}
+        onRemove={() => undefined}
+        onReorder={() => undefined}
+        onEditStart={() => undefined}
+        onSteer={() => undefined}
+      />
+    );
+
+    // Queue alone (no info bar surface or machine): standalone sheet sitting flush (no unified dock).
+    act(() =>
+      root.render(
+        withTestI18n(<SessionInfoBar {...CONTEXT_LESS_PROPS} queue={queueNode} />, testI18n)
+      )
+    );
+    expect(container.querySelector('[data-info-bar-dock="unified"]')).toBeNull();
+    expect(container.querySelector('[data-info-bar-surface]')).toBeNull();
+    expect(container.querySelector('[data-info-bar-flush]')).not.toBeNull();
+    expect(container.querySelector('[data-queue-dock="standalone"]')).not.toBeNull();
+
+    // Queue + info bar surface: single unified tray with queue docked inside.
+    act(() =>
+      root.render(
+        withTestI18n(
+          <SessionInfoBar {...CONTEXT_LESS_PROPS} projectName="LodyAI/Lody" queue={queueNode} />,
+          testI18n
+        )
+      )
+    );
+    const unifiedDock = container.querySelector('[data-info-bar-dock="unified"]');
+    expect(unifiedDock).not.toBeNull();
+    expect(container.querySelector('[data-info-bar-flush]')).toBeNull();
+    expect(unifiedDock?.querySelector('[data-queue-dock="infobar"]')).not.toBeNull();
+    expect(unifiedDock?.querySelector('[data-info-bar-surface]')).not.toBeNull();
+    expect(unifiedDock?.textContent).toContain('Run follow-up checks');
+    expect(unifiedDock?.textContent).toContain('LodyAI/Lody');
   });
 });

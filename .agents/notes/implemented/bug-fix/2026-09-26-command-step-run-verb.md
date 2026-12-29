@@ -18,12 +18,12 @@ same tense map every other step uses.
 ## Problem and evidence
 
 `ToolTitleWithHighlight` only highlights a verb the agent's own title already
-opens with (`/^[A-Z][a-z]+/` in `TOOL_VERB_FORMS`). Command titles are lowercase
+opens with (`/^[A-Z][a-z]+/` in `TOOL_TITLE_VERBS`). Command titles are lowercase
 shell text or start with punctuation (`"sed …`), so nothing matched and the row
 stayed verb-less. Reads and searches never had this problem because their
 titles carry a verb or their kind label supplies one.
 
-## Approach
+## Decision
 
 - `assistant-turn-render-blocks.ts` exports `isCommandToolCall`, the same
   predicate `summarizeAssistantActivity` counts with (`execute`/`bash` kinds,
@@ -35,7 +35,7 @@ titles carry a verb or their kind label supplies one.
   capitalized word, so agent-authored labels like "Shell: cat x" keep their own
   wording and titles already opening with a known verb keep the tense swap.
 - Like every other step verb it renders brightened and shimmers while the step
-  runs. Verbs stay English in every locale, matching the existing verb map.
+  runs. Its label comes from the same translated verb map (`tool-verb.ts`).
 - Since the shimmering verb is itself the running signal, `ToolCallCard` drops
   the trailing spinner on any in-flight row whose title carries a tense verb
   ("Running …", "Searching …", file rows with a recognized kind label). The

@@ -154,8 +154,10 @@ const styles = stylex.create({
     flex: '1 1 0%',
     minWidth: 0,
     gap: `${WALL_GAP_PX}px`,
+  },
+  wallAnimated: {
     animationName: fadeIn,
-    animationDuration: { default: '0s', [MOTION]: '400ms' },
+    animationDuration: { default: '0s', [MOTION]: '220ms' },
     animationTimingFunction: 'ease-out',
     animationFillMode: 'backwards',
   },
@@ -383,7 +385,7 @@ export function WeekBento({
             aria-label={activityLabel}
             onPointerOver={pointOverWall}
             onPointerLeave={() => setWallTipOpen(false)}
-            {...stylex.props(styles.wall)}
+            {...stylex.props(styles.wall, animate && styles.wallAnimated)}
             style={{ gridTemplateRows: `repeat(${HOME_WEEK_WALL_ROWS}, auto)` }}
           >
             {wall.flatMap((week, weekIndex) =>
@@ -468,7 +470,7 @@ export function WeekBento({
                   <div aria-hidden="true" {...stylex.props(tileStyles.track)}>
                     <i
                       data-testid={index === 0 ? 'home-week-mix' : undefined}
-                      {...stylex.props(tileStyles.fill)}
+                      {...stylex.props(tileStyles.fill, animate && tileStyles.fillAnimated)}
                       style={{ width: `${percent}%` }}
                     />
                   </div>
@@ -504,7 +506,8 @@ export function WeekSummary({ model }: { model: HomeWeekModel }) {
         })}
       </span>
       <span>
-        {numberFormat.format(model.lines)}{' '}
+        {numberFormat.format(model.lines)}
+        {'\u00A0'}
         <span {...stylex.props(styles.summaryUnit)}>
           {t('home.week.linesUnit', 'lines', { count: model.lines })}
         </span>

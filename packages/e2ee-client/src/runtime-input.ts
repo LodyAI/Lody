@@ -5,10 +5,12 @@ import { fail } from './errors';
 
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
 const bytes = (max: number) => z.instanceof(Uint8Array).refine((v) => v.length <= max);
+const content = z.instanceof(Uint8Array);
 const room = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('meta') }).strict(),
   z.object({ kind: z.literal('doc'), docId: z.string().min(1).max(1000) }).strict(),
   z.object({ kind: z.literal('flock'), flockDocId: z.string().min(1).max(1000) }).strict(),
+  z.object({ kind: z.literal('roost'), streamId: z.string().min(1).max(1000) }).strict(),
 ]);
 const context = z
   .object({
@@ -23,19 +25,21 @@ const seal = z
     epoch: z.number().int().min(0),
     room,
     context,
-    plaintext: bytes(16 * 1024 * 1024),
+    plaintext: content,
     additionalData: bytes(65536),
   })
-  .strict();
+  .strict()
+  .refine((v) => v.room.kind !== 'roost' || v.context.kind !== 'snapshot');
 const open = z
   .object({
     room,
     context,
-    sealed: bytes(16 * 1024 * 1024 + 4096),
+    sealed: content,
     header: bytes(512),
     additionalData: bytes(65536),
   })
-  .strict();
+  .strict()
+  .refine((v) => v.room.kind !== 'roost' || v.context.kind !== 'snapshot');
 const page = z
   .object({
     workspaceId: z.string().min(1).max(128),
@@ -46,10 +50,10 @@ const page = z
       .array(
         z
           .string()
-          .max(16384)
+          .max(32768)
           .regex(/^(?:[0-9a-f]{2})+$/)
       )
-      .max(64),
+      .max(129),
     position: z.string().max(4096),
     nextCursor: z.string().max(4096).nullable(),
   })

@@ -51,11 +51,13 @@
  * with the capping above, the reasoning that is still live survives longest.
  */
 
-import type { MessageContent, ToolCallContent } from './ai';
+import type { MessageContent, SessionImagePayload, ToolCallContent } from './ai';
 import {
   formatCommentReferenceForPrompt,
   formatVisualAnnotationReferenceForPrompt,
 } from './comment-reference-format';
+import { isForkedConversationBlock } from './forked-conversation';
+import { sanitizeMessageTextSpans, type MessageTextSpan } from './message-text-spans';
 import type { SessionHistoryInput } from './schema';
 import { redactSensitiveTokens } from './replay-prompt-builder';
 import { normalizeSessionLinksForExport } from './session-link-export';
@@ -72,11 +74,18 @@ type ToolCallItem = Extract<MessageContent, { type: 'tool_call' }>;
 /**
  * A prose-only display message with an optional estimate for its full persisted
  * turn. Thinking, plans and tools contribute to the estimate, not to `text`.
+ *
+ * `images` carries image *references* (payload metadata, never bytes) from the
+ * turn's `image` / `image_group` items, in order. Surfaces that render the
+ * conversation as an image resolve them; the Markdown builder ignores them and
+ * keeps stating that image contents are not included.
  */
 export interface ConversationMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  images?: SessionImagePayload[];
+  spans?: MessageTextSpan[];
   /** Includes stored working content; excludes binary media and unavailable
    * output. Not provider usage or repeated context costs. Omitted for prose-only inputs. */
   estimatedTokens?: number;
@@ -97,9 +106,10 @@ export function resolveTurnModelName(
 }
 
 /**
- * Collect the plain-text conversation from session history. Entries with no
- * text content (pure tool-call turns) are skipped; multiple text items in one
- * entry join with a blank line.
+ * Collect the conversation from session history as prose plus image
+ * references. Entries with neither text nor image content (pure tool-call
+ * turns) are skipped; multiple text items in one entry join with a blank line.
+ * An image-only turn is kept so a selected screenshot still shares.
  */
 export function collectConversationMessages(history: SessionHistoryInput[]): ConversationMessage[] {
   const messages: ConversationMessage[] = [];
@@ -107,23 +117,65 @@ export function collectConversationMessages(history: SessionHistoryInput[]): Con
     if (entry.role !== 'user' && entry.role !== 'assistant') {
       continue;
     }
-    const texts: string[] = [];
+    let joined = '';
+    const rawSpans: MessageTextSpan[] = [];
+    const images: SessionImagePayload[] = [];
     for (const item of (entry.items ?? []) as MessageContent[]) {
       if (item.type === 'text' && item.text?.trim()) {
-        texts.push(item.text);
+        if (joined) {
+          joined += '\n\n';
+        }
+        const offset = joined.length;
+        joined += item.text;
+        const itemSpans = sanitizeMessageTextSpans(item.text, (item as { spans?: unknown }).spans);
+        if (itemSpans) {
+          for (const span of itemSpans) {
+            rawSpans.push({
+              ...span,
+              start: span.start + offset,
+              end: span.end + offset,
+            });
+          }
+        }
+      } else if (item.type === 'image') {
+        images.push(toConversationImageReference(item));
+      } else if (item.type === 'image_group') {
+        for (const image of item.images) {
+          images.push(toConversationImageReference(image));
+        }
       }
     }
-    if (texts.length > 0) {
+    if (joined || images.length > 0) {
+      const spans = joined ? sanitizeMessageTextSpans(joined, rawSpans) : undefined;
       messages.push({
         id: entry.id,
         role: entry.role,
-        text: texts.join('\n\n'),
+        text: joined,
+        ...(images.length > 0 ? { images } : {}),
+        ...(spans ? { spans } : {}),
         estimatedTokens: estimateStoredMessageTokens((entry.items ?? []) as MessageContent[]),
         modelName: resolveTurnModelName(entry),
       });
     }
   }
   return messages;
+}
+
+/** Project an image item onto its reference payload; bytes stay behind. */
+function toConversationImageReference(image: SessionImagePayload): SessionImagePayload {
+  return {
+    imageId: image.imageId,
+    mimeType: image.mimeType,
+    sizeBytes: image.sizeBytes,
+    ...(image.width !== undefined ? { width: image.width } : {}),
+    ...(image.height !== undefined ? { height: image.height } : {}),
+    ...(image.fileName !== undefined ? { fileName: image.fileName } : {}),
+    ...(image.transport !== undefined ? { transport: image.transport } : {}),
+    ...(image.machineId !== undefined ? { machineId: image.machineId } : {}),
+    ...(image.localImageId !== undefined ? { localImageId: image.localImageId } : {}),
+    ...(image.storageSessionId !== undefined ? { storageSessionId: image.storageSessionId } : {}),
+    ...(image.encryption !== undefined ? { encryption: image.encryption } : {}),
+  };
 }
 
 function estimateStoredMessageTokens(items: readonly MessageContent[]): number {
@@ -142,6 +194,14 @@ function estimateStoredMessageTokens(items: readonly MessageContent[]): number {
         break;
       case 'proposed_plan':
         count(item.markdown);
+        break;
+      case 'bot_message':
+        count(item.body);
+        if (item.card) {
+          count(item.card.title);
+          count(item.card.summary);
+          for (const act of item.card.actions) count(act.label);
+        }
         break;
       case 'tool_call': {
         count(item.toolName ?? item.title);
@@ -227,6 +287,12 @@ export interface BuildConversationMarkdownOptions {
    * not append their own trailing note instead.
    */
   incompleteFinalResponse?: string;
+  /**
+   * Text of the history this conversation was itself forked from. It is placed
+   * first, whole, so a fork of a fork keeps everything the agent had seen, and
+   * its size counts against the budget of the turns that follow.
+   */
+  forkedHistory?: string;
   maxChars?: number;
   maxTokens?: number;
   recentEntryCount?: number;
@@ -590,15 +656,25 @@ function summarizeToolCalls(items: readonly ToolCallItem[], tally: RenderTally):
   return detailsBlock(label, breakdown);
 }
 
-function renderItem(item: MessageContent, level: LevelConfig, tally: RenderTally): string | null {
+const FORKED_HISTORY_ABOVE =
+  '- **Forked conversation:** _this conversation continues from the history above._';
+
+function renderItem(
+  item: MessageContent,
+  level: LevelConfig,
+  tally: RenderTally,
+  forkedHistoryIncluded: boolean
+): string | null {
   switch (item.type) {
     case 'text':
       // Message text is never trimmed; resource links were normalized at entry.
       return item.text?.trim() ? demoteMarkdownHeadings(item.text) : null;
 
     case 'local_attachment':
+      if (forkedHistoryIncluded && isForkedConversationBlock(item)) return FORKED_HISTORY_ABOVE;
       return `- **Local attachment:** ${toSummaryLine(item.fileName)}. _Available only on the original computer; file contents not included._`;
     case 'file':
+      if (forkedHistoryIncluded && isForkedConversationBlock(item)) return FORKED_HISTORY_ABOVE;
       return `- **Attachment:** ${toSummaryLine(item.fileName)} (${item.sizeBytes} bytes). _File contents not included._`;
 
     case 'image':
@@ -620,6 +696,26 @@ function renderItem(item: MessageContent, level: LevelConfig, tally: RenderTally
         return null;
       }
       return demoteMarkdownHeadings(item.markdown);
+
+    case 'bot_message': {
+      const parts: string[] = [];
+      if (item.body?.trim()) {
+        parts.push(demoteMarkdownHeadings(item.body));
+      }
+      if (item.card) {
+        const cardLines = [`**[${item.card.title}]**`];
+        if (item.card.summary) cardLines.push(item.card.summary);
+        for (const act of item.card.actions) {
+          cardLines.push(`- ${act.label}${act.description ? ` — ${act.description}` : ''}`);
+        }
+        parts.push(cardLines.join('\n'));
+      }
+      return parts.length > 0 ? parts.join('\n\n') : null;
+    }
+
+    case 'bot_status':
+    case 'bot_reaction':
+      return null;
 
     case 'thought': {
       if (!item.text?.trim()) {
@@ -794,6 +890,7 @@ function renderConversation(
     source?: string;
     participants?: Record<string, string>;
     incompleteFinalResponse?: string;
+    forkedHistory?: string;
     oldLevel: number;
     recentLevel: number;
     recentEntryCount: number;
@@ -866,7 +963,7 @@ function renderConversation(
           continue;
         }
       }
-      const rendered = renderItem(item, level, tally);
+      const rendered = renderItem(item, level, tally, Boolean(options.forkedHistory));
       if (rendered) {
         parts.push(rendered);
       }
@@ -962,6 +1059,10 @@ function renderConversation(
   }
   sections.push(...bodySections);
 
+  if (options.forkedHistory) {
+    sections.unshift(options.forkedHistory, '---');
+  }
+
   return {
     markdown: `${sections.join('\n\n')}\n`,
     tally,
@@ -1002,9 +1103,17 @@ export function buildConversationMarkdown(
           markdown: normalizeSessionLinksForExport(item.markdown, options.workspaceId),
         };
       }
+      if (item.type === 'bot_message' && typeof item.body === 'string') {
+        return {
+          ...item,
+          body: normalizeSessionLinksForExport(item.body, options.workspaceId),
+        };
+      }
       return item;
     }),
   }));
+
+  const forkedHistory = options.forkedHistory?.trim() || undefined;
 
   let last: RenderResult | null = null;
   let estimatedTokens = 0;
@@ -1015,6 +1124,7 @@ export function buildConversationMarkdown(
       source,
       participants,
       incompleteFinalResponse,
+      forkedHistory,
       oldLevel: pass.oldLevel,
       recentLevel: pass.recentLevel,
       recentEntryCount,

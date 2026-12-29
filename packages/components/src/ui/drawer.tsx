@@ -3,7 +3,7 @@ import { Drawer as DrawerPrimitive } from 'vaul';
 import * as stylex from '@stylexjs/stylex';
 import { ModalContainerProvider, PopupContainerProvider } from '@lody/ui/popup-container';
 
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { MobileBackDepthProvider, useMobileBackHandler } from '@/hooks/use-mobile-back-handler';
 import { isNativeAppShell, isNativeIOSAppShell } from '@/lib/native-platform';
 import { themeColors } from '../style/theme-colors.stylex';

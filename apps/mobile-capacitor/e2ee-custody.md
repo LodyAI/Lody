@@ -1,11 +1,8 @@
 # Native E2EE custody (B0)
 
-Rebased private baseline: `13cd664e0` (2026-10-30). The feature does not
-change its pinned OSS gitlink. Approved public contract audit: `e52ce6d3b29f822c40270db7cada87d610996917`.
 Product authorization: [approved proposal](../../specs/e2ee/client-custody.md).
 The native wrapping format follows A0 #2038 (`specs/e2ee/client-custody.md`).
-The approved public custody/host contracts are adopted. This low-level bridge
-does not enable the mobile host or change the OSS gitlink. Its
+This low-level bridge does not enable the mobile host. Its
 [native adapter](e2ee-native-adapter.md) supplies the public custody Layer;
 the [application entry](e2ee-runtime.md) composes the portable host. Installed-app
 and physical-device acceptance remain distinct from adapter tests.
@@ -24,7 +21,7 @@ must not adopt a native ready key merely because `status` succeeds.
 
 `wrap` accepts `purpose` and base64 `plaintext` (0..4096 bytes); `unwrap` accepts
 `purpose` and base64 `wrapped`. Output is base64 `wrapped` / `plaintext`.
-The complete closed purposes are `signing-private-key`, `encryption-private-key`,
+The complete closed purposes are `signature-seed`, `transport-private-key`, `encryption-private-key`,
 `device-credential`, `installed-epoch-key`, `rotation-candidate`.
 The unqualified old `epoch-key` and internal `installation-probe` are rejected.
 
@@ -33,8 +30,8 @@ so 32-byte input produces 61 bytes). AAD is canonical DAG-CBOR of
 `["lody-e2ee/client-custody/v1\0", 1, accountId, workspaceId, genesis, device, installationId, purpose]`.
 The NUL is one byte; genesis/device are **32-byte CBOR byte strings**, not text.
 For the JSON bridge, `genesisHash` and `deviceId` carry their lowercase 64-digit
-hex representations: `deviceId` means the expected **signing public key**, never
-a display/device identifier. `installationId` is also lowercase hex of 32 secure
+hex representations: `deviceId` means the 32-byte deviceId, the SHA-256 fingerprint
+of the device's four public keys, never a single key or a display identifier. `installationId` is also lowercase hex of 32 secure
 random bytes, durably retained by the host. Native code validates and decodes these
 fields itself, builds the fixed canonical array and rejects unknown versions,
 malformed lengths and noncanonical hex. The host never supplies arbitrary AAD.
@@ -92,13 +89,13 @@ deployment target); the production web assets and affected local checks passed.
 It does not touch the
 user's Keychain and does not prove actual iOS persistence or lock semantics.
 
-The shared fixture is copied **byte for byte** from public A0 #2038, source SHA
-`e1e3b5a10f65d94655d097cd262f008a35c2688e`, path
-`packages/e2ee-core/test/client-custody-vector.json`, to
+The shared fixture is copied **byte for byte** from
+`packages/e2ee-core/test/client-custody-vector.json` (six purposes since the
+post-quantum custody change, #3797; first published in public A0 #2038) to
 `tests/fixtures/client-custody-vector.json`. SHA-256:
-`df29e783c922c419e195f53351526975f390c9ed2bf448b9089c67275e4c597c`.
+`661155be3759d9d0ab29d38697f36df72965b646f44a499094933fef60c914e7`.
 The runner pins these bytes; it never regenerates expected AAD or ciphertext.
-Both native suites compare all five AADs and full fixed-nonce wrappers bytewise,
+Both native suites compare all six AADs and full fixed-nonce wrappers bytewise,
 unwrap the original blobs, and compare real random-nonce wrap output against the
 fixture binding/key/payload. Tag/version tampering is rejected. JVM input is a
 lossless TSV projection of this same JSON, not independently generated vectors.
@@ -107,9 +104,7 @@ creation and the five-method native bridge are unchanged; the KEK is not exporte
 
 Use `node scripts/test-kek-ios.mjs --unit-only` or
 `JAVA_HOME=<JDK> node scripts/test-kek-android.mjs --unit-only` for the current
-memory-limited gate. It omits adapter compilation and full App builds. Full App
-compilation and `check:affected` for the new fixture change are explicitly deferred
-by the coordinator; prior full-build/check evidence refers to the preceding head.
+memory-limited gate. It omits adapter compilation and full App builds.
 
 Pending: simulator native API/process-reopen probe (V1/L0 must be
 scheduled); packaged app and minimum iOS 16.4 device; real reboot/first unlock,
@@ -127,7 +122,7 @@ that main exactly; format/domain/purposes did not change after initial review.
 | Boundary                 | Audit and correction                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Platform protection      | iOS adds/reads `AfterFirstUnlockThisDeviceOnly`, non-synchronizing data-protection Keychain. KEK is native-readable, never exported by the bridge; no Secure Enclave claim. Android generates inside AndroidKeyStore, checks non-exportability and KeyInfo, requires CE storage and user-unlocked state; no per-use auth, DE context, Preferences KEK or hardware claim. Actual native attributes/first-unlock remain scheduled acceptance.                                                                  |
-| A0 v1 wrapping           | Same five purposes, version byte, canonical text/byte-string AAD and frozen vector bytes. The native 4096-byte material limit is explicit; larger inputs fail closed and preserve originals.                                                                                                                                                                                                                                                                                                                 |
+| A0 v1 wrapping           | Same six purposes, version byte, canonical text/byte-string AAD and frozen vector bytes. The native 4096-byte material limit is explicit; larger inputs fail closed and preserve originals.                                                                                                                                                                                                                                                                                                                 |
 | Install reconciliation   | Fixed: a fully settled same-binding retry re-reads the retained key/probe and changes nothing. Pending, corrupt or missing halves never regenerate an identity.                                                                                                                                                                                                                                                                                                                                              |
 | Availability             | Fixed: fresh absence is observable as `missing`; residual state still fails. Native `ready` maps only to public custody `available`, never host installation-ready, login or device approval.                                                                                                                                                                                                                                                                                                                |
 | Scoped deletion          | Fixed: absent marker plus a residual key refuses deletion. Require marker version/scope/incarnation before writing a tombstone. Old deletion spares a fresh replacement and other accounts.                                                                                                                                                                                                                                                                                                                  |
@@ -141,16 +136,5 @@ The new native queue tests block an admitted call with explicit signals, prove a
 independent route completes while a same-route replacement waits, and prove late
 settlement preserves order. JVM also cancels its observer. These tests establish
 application queue ownership, not behavior of a globally stalled OS service, the
-A5 product runtime, or a destroyed/reinstalled WebView. B2 product composition is
-not enabled or claimed here; full host/lifecycle acceptance remains separate.
-
-This round runs native unit tests and private `check:affected`, serially with one
-Node test-file worker; normal pre-push remains enabled. Full Xcode/Gradle App
-builds and all stack/VM/simulator work are deferred by the coordinator.
-
-Scheduling estimates (not measurements of the new head): allow 3–8 minutes and
-2–4 GiB for a serial Xcode build, 2–5 minutes and 1–2 GiB for Gradle with one
-worker. If fresh web assets are required, reserve a separate 2–5 minute slot and
-roughly 6–10 GiB; the earlier Vite build needed a larger-than-default Node heap.
-Native builds should reuse those assets and run one platform at a time. Installed
-simulator probes need a separate V1 slot per platform and explicit scheduling.
+A5 product runtime, or a destroyed/reinstalled WebView; full host/lifecycle
+acceptance remains separate.

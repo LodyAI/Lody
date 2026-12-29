@@ -220,6 +220,22 @@ describe('usage-share-stats', () => {
       expect(JSON.stringify(slices)).not.toContain('@example.com');
     });
 
+    it.each(['day', 'month'] as const)(
+      'keeps a partial cost estimate labeled on %s exports without exposing model names',
+      (range) => {
+        const calendar = createUsageCalendarModel(createCalendar({ 0: 100 }), 'costUSD');
+        const timeline = createTimeline({
+          range,
+          totals: { tokens: 100, costUSD: 2, unpricedModels: ['private-model'] },
+        });
+        const cost = computeUsageShareStats(calendar, timeline, range, 'costUSD');
+        expect(cost.total).toBe(2);
+        expect(cost.costIncomplete).toBe(true);
+        expect(JSON.stringify(cost)).not.toContain('private-model');
+        expect(computeUsageShareStats(calendar, timeline, range).costIncomplete).toBeFalsy();
+      }
+    );
+
     it('denominates the whole card in the chosen metric', () => {
       const calendar = createUsageCalendarModel(createCalendar({ 0: 100 }), 'costUSD');
       const timeline = createTimeline({

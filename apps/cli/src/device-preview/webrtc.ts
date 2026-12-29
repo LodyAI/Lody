@@ -1,224 +1,198 @@
-import { RTCPeerConnection, type RTCDataChannel } from 'werift';
-import { WebSocket } from 'ws';
-import {
-  DevicePreviewControlRequestSchema,
-  type IosSimulatorDeviceControlResult,
-} from '@lody/shared';
-import { simulatorRtcChunks, type SimulatorIceServer } from './webrtc-protocol';
+import { RTCPeerConnection, type RTCDataChannel as DC } from 'werift';
+import { WebSocket, type RawData } from 'ws';
+import { z } from 'zod';
+import type { IosSimulatorDeviceControlResult as CtrlResult } from '@lody/shared';
 
-/** One authenticated viewer. No user-controlled upstream URLs or ICE servers.
- * Loop back through the existing stream boundary so touch/lease/codec validation
- * is identical for WS and RTC. Only the external hop changes transport.
- */
-export async function createSimulatorRtcPeer(options: {
+const iceUrl = z
+  .string()
+  .max(512)
+  .regex(/^(stun|turn|turns):/);
+export const SimulatorIceServersSchema = z
+  .array(
+    z.strictObject({
+      urls: z.array(iceUrl).min(1).max(8),
+      username: z.string().max(1024).optional(),
+      credential: z.string().max(4096).optional(),
+    })
+  )
+  .max(8);
+export type SimulatorIceServer = z.infer<typeof SimulatorIceServersSchema>[number];
+export const SimulatorOfferSchema = z.strictObject({
+  sdp: z.string().min(1).max(65536),
+  codec: z.enum(['h264', 'mjpeg']),
+  width: z.number().int().min(1).max(8192).optional(),
+  height: z.number().int().min(1).max(8192).optional(),
+  dpr: z.number().min(0.5).max(2).optional(),
+});
+export const RTC_CHUNK_BYTES = 16 * 1024;
+export const RTC_MAX_FRAME_BYTES = 16 * 1024 * 1024 + 8;
+
+export function* simulatorRtcChunks(frame: Buffer): Generator<Buffer> {
+  if (frame.length < 1 || frame.length > RTC_MAX_FRAME_BYTES) throw Error('Invalid RTC frame');
+  for (let o = 0, step = RTC_CHUNK_BYTES - 8; o < frame.length; o += step) {
+    const p = frame.subarray(o, o + step);
+    const c = Buffer.allocUnsafe(p.length + 8);
+    (c.writeUInt32BE(frame.length, 0), c.writeUInt32BE(o, 4), p.copy(c, 8));
+    yield c;
+  }
+}
+
+export const rawDataToBuffer = (d: RawData): Buffer =>
+  Buffer.isBuffer(d) ? d : d instanceof ArrayBuffer ? Buffer.from(d) : Buffer.concat(d);
+
+const t443 = (u: string) => u.startsWith('turns:') && /:443(?:\?|$)/.test(u);
+
+/** One authenticated viewer. Loops back through the stream boundary for identical validation. */
+export async function createSimulatorRtcPeer(o: {
   sdp: string;
   iceServers: SimulatorIceServer[];
   streamUrl: string;
   origin: string;
   signal: AbortSignal;
   active(): boolean;
-  control(request: unknown): Promise<IosSimulatorDeviceControlResult>;
+  control(req: unknown): Promise<CtrlResult>;
   onClose(): void;
 }) {
-  // Werift selects only the first TURN URL, unlike browsers. Prefer TLS/443 so
-  // hosts behind UDP-blocking networks actually use the advertised relay fallback.
-  const iceServers = options.iceServers
-    .map((server) => ({
-      ...server,
-      urls: [...server.urls].sort(
-        (a, b) =>
-          Number(b.startsWith('turns:') && /:443(?:\?|$)/.test(b)) -
-          Number(a.startsWith('turns:') && /:443(?:\?|$)/.test(a))
-      ),
-    }))
-    .sort(
-      (a, b) =>
-        Number(b.urls.some((url) => url.startsWith('turns:') && /:443(?:\?|$)/.test(url))) -
-        Number(a.urls.some((url) => url.startsWith('turns:') && /:443(?:\?|$)/.test(url)))
-    );
+  const iceServers = o.iceServers
+    .map((s) => ({ ...s, urls: [...s.urls].sort((a, b) => +t443(b) - +t443(a)) }))
+    .sort((a, b) => +b.urls.some(t443) - +a.urls.some(t443));
   const pc = new RTCPeerConnection({ iceServers });
-  let upstream: WebSocket | undefined;
-  let media: RTCDataChannel | undefined;
-  let control: RTCDataChannel | undefined;
-  let closing: Promise<void> | undefined;
-  let lastInput = performance.now();
-  let sending = false;
   const frames: Buffer[] = [];
-  let queuedBytes = 0;
-  let pendingControl = false;
-  const subscriptions: Array<() => void> = [];
-  const cancel = () => {
-    void close();
-  };
+  const unsubs: Array<() => void> = [];
+  let up: WebSocket | undefined;
+  let media: DC | undefined;
+  let ctrl: DC | undefined;
+  let closing: Promise<void> | undefined;
+  let lastIn = performance.now();
+  let sending = false;
+  let busy = false;
+  let qBytes = 0;
+  const sub = <T>(
+    e: { subscribe(f: (v: T) => void): { unSubscribe(): void } },
+    f: (v: T) => void
+  ) => unsubs.push(e.subscribe(f).unSubscribe);
+  const cancel = () => void close();
   const expiry = setTimeout(cancel, 20_000);
-  const watchdog = setInterval(() => {
-    if (!options.active() || performance.now() - lastInput > 45_000) cancel();
-  }, 5000);
-  watchdog.unref?.();
-  const close = (): Promise<void> => {
+  const watch = setInterval(
+    () => (!o.active() || performance.now() - lastIn > 45_000) && cancel(),
+    5000
+  );
+  watch.unref?.();
+  const close = () => {
     if (closing) return closing;
-    clearTimeout(expiry);
-    clearInterval(watchdog);
-    options.signal.removeEventListener('abort', cancel);
-    for (const unsubscribe of subscriptions) unsubscribe();
-    frames.length = 0;
-    queuedBytes = 0;
-    upstream?.terminate();
-    closing = pc.close().finally(options.onClose);
-    return closing;
+    (clearTimeout(expiry), clearInterval(watch), o.signal.removeEventListener('abort', cancel));
+    for (const u of unsubs) u();
+    (frames.splice(0), (qBytes = 0), up?.terminate());
+    return (closing = pc.close().finally(o.onClose));
   };
-  const sendControl = (value: string) => {
-    if (control?.readyState !== 'open' || control.bufferedAmount > 128 * 1024) return cancel();
+  const sendCtrl = (v: string) => {
+    if (ctrl?.readyState !== 'open' || ctrl.bufferedAmount > 131072) return cancel();
     try {
-      control.send(value);
+      ctrl.send(v);
     } catch {
       cancel();
     }
   };
-  const start = () => {
-    if (closing || upstream || media?.readyState !== 'open' || control?.readyState !== 'open')
-      return;
-    if (!options.active()) return cancel();
-    clearTimeout(expiry);
-    lastInput = performance.now();
-    upstream = new WebSocket(options.streamUrl, {
-      origin: options.origin,
-      maxPayload: 17 * 1024 * 1024,
-    });
-    upstream.on('error', cancel);
-    upstream.on('close', (code) => {
-      // Preserve codec fallback semantics without exposing native errors.
-      sendControl(JSON.stringify({ type: 'rtc-close', code: code === 4002 ? 4002 : 1000 }));
-      cancel();
-    });
-    upstream.on('open', () => sendControl(JSON.stringify({ type: 'rtc-ready' })));
-    upstream.on('message', (data, binary) => {
-      if (closing || !options.active()) return cancel();
-      if (!binary) return sendControl(data.toString());
-      // The inner flow already limits in-flight frames by decoded ACKs. Reject
-      // overload instead of accumulating another unbounded transport queue.
-      if (media?.readyState !== 'open') return cancel();
-      const frame = Buffer.isBuffer(data)
-        ? data
-        : data instanceof ArrayBuffer
-          ? Buffer.from(data)
-          : Buffer.concat(data);
-      if (queuedBytes + frame.length > 4 * 1024 * 1024 || frames.length >= 64) return cancel();
-      frames.push(frame);
-      queuedBytes += frame.length;
-      if (sending) return;
-      sending = true;
-      void (async () => {
-        while (frames.length) {
-          if (closing) return;
-          const next = frames.shift();
-          if (!next) break;
-          for (const chunk of simulatorRtcChunks(next)) {
-            for (;;) {
-              if (closing || !options.active() || media?.readyState !== 'open') return;
-              if (media.bufferedAmount <= 256 * 1024) break;
-              await media.bufferedAmountLow.asPromise(5000);
-            }
-            media.send(chunk);
-          }
-          queuedBytes -= next.length;
+  const drain = async () => {
+    while (frames.length && !closing) {
+      const next = frames.shift()!;
+      for (const chunk of simulatorRtcChunks(next)) {
+        while (media && media.bufferedAmount > 262144) {
+          if (closing || !o.active() || media.readyState !== 'open') return;
+          await media.bufferedAmountLow.asPromise(5000);
         }
-      })()
-        .catch(cancel)
-        .finally(() => {
-          sending = false;
-        });
-    });
+        if (closing || !o.active() || media?.readyState !== 'open') return;
+        media.send(chunk);
+      }
+      qBytes -= next.length;
+    }
   };
-  subscriptions.push(
-    pc.onDataChannel.subscribe((channel) => {
+  const start = () => {
+    if (closing || up || media?.readyState !== 'open' || ctrl?.readyState !== 'open') return;
+    if (!o.active()) return cancel();
+    (clearTimeout(expiry), (lastIn = performance.now()));
+    up = new WebSocket(o.streamUrl, { origin: o.origin, maxPayload: 17 * 1024 * 1024 });
+    up.on('error', cancel).on('open', () => sendCtrl('{"type":"rtc-ready"}'));
+    up.on(
+      'close',
+      (c) => (
+        sendCtrl(JSON.stringify({ type: 'rtc-close', code: c === 4002 ? 4002 : 1000 })),
+        cancel()
+      )
+    );
+    up.on('message', (data, binary) => {
+      if (closing || !o.active()) return cancel();
+      if (!binary) return sendCtrl(data.toString());
+      const f = rawDataToBuffer(data);
       if (
-        (channel.label !== 'media' && channel.label !== 'control') ||
-        !channel.ordered ||
-        channel.maxRetransmits != null ||
-        channel.maxPacketLifeTime != null
+        media?.readyState !== 'open' ||
+        qBytes + f.length > 4 * 1024 * 1024 ||
+        frames.length >= 64
       )
         return cancel();
-      if (channel.label === 'media') {
-        if (media) return cancel();
-        media = channel;
-        media.bufferedAmountLowThreshold = 128 * 1024;
-        subscriptions.push(channel.onMessage.subscribe(cancel).unSubscribe);
-      } else {
-        if (control) return cancel();
-        control = channel;
-        subscriptions.push(
-          channel.onMessage.subscribe((message) => {
-            if (
-              closing ||
-              !options.active() ||
-              typeof message !== 'string' ||
-              message.length > 128 * 1024
-            )
-              return cancel();
-            lastInput = performance.now();
-            let raw: unknown;
-            try {
-              raw = JSON.parse(message);
-            } catch {
-              return cancel();
-            }
-            const parsed = DevicePreviewControlRequestSchema.safeParse(raw);
-            if (parsed.success) {
-              if (pendingControl) return cancel();
-              pendingControl = true;
-              void options
-                .control(parsed.data)
-                .then((result) => {
-                  if (!closing && options.active())
-                    sendControl(
-                      JSON.stringify({
-                        type: 'rtc-control-result',
-                        requestId: parsed.data.requestId,
-                        ...result,
-                      })
-                    );
-                })
-                .catch(cancel)
-                .finally(() => {
-                  pendingControl = false;
-                });
-            } else {
-              if (
-                message.length > 4096 ||
-                upstream?.readyState !== WebSocket.OPEN ||
-                upstream.bufferedAmount > 65536
-              )
-                return cancel();
-              upstream.send(message);
-            }
-          }).unSubscribe
-        );
-      }
-      subscriptions.push(
-        channel.stateChanged.subscribe((state) => {
-          if (state === 'open') start();
-          if (state === 'closed') cancel();
-        }).unSubscribe
-      );
-      start();
-    }).unSubscribe
+      (frames.push(f), (qBytes += f.length));
+      if (!sending)
+        ((sending = true),
+          void drain()
+            .catch(cancel)
+            .finally(() => (sending = false)));
+    });
+  };
+  const onCtrl = (msg: string | Buffer) => {
+    if (closing || !o.active() || typeof msg !== 'string' || msg.length > 131072) return cancel();
+    lastIn = performance.now();
+    let raw: unknown;
+    try {
+      raw = JSON.parse(msg);
+    } catch {
+      return cancel();
+    }
+    const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : undefined;
+    const rid = r && 'control' in r && typeof r.requestId === 'string' ? r.requestId : undefined;
+    if (rid !== undefined) {
+      if (busy) return cancel();
+      busy = true;
+      const done = (res: CtrlResult) =>
+        !closing &&
+        o.active() &&
+        sendCtrl(JSON.stringify({ type: 'rtc-control-result', requestId: rid, ...res }));
+      void o
+        .control(raw)
+        .then(done)
+        .catch(cancel)
+        .finally(() => (busy = false));
+    } else if (
+      msg.length <= 4096 &&
+      up?.readyState === WebSocket.OPEN &&
+      up.bufferedAmount <= 65536
+    )
+      up.send(msg);
+    else cancel();
+  };
+  sub(pc.onDataChannel, (ch) => {
+    const ok = ch.ordered && ch.maxRetransmits == null && ch.maxPacketLifeTime == null;
+    const isMedia = ch.label === 'media';
+    if (!ok || (!isMedia && ch.label !== 'control') || (isMedia ? media : ctrl)) return cancel();
+    if (isMedia)
+      ((media = ch), (media.bufferedAmountLowThreshold = 131072), sub(ch.onMessage, cancel));
+    else ((ctrl = ch), sub(ch.onMessage, onCtrl));
+    sub(ch.stateChanged, (s) => (s === 'open' ? start() : s === 'closed' ? cancel() : undefined));
+    start();
+  });
+  sub(
+    pc.connectionStateChange,
+    (s) => ['failed', 'closed', 'disconnected'].includes(s) && cancel()
   );
-  subscriptions.push(
-    pc.connectionStateChange.subscribe((state) => {
-      if (state === 'failed' || state === 'closed' || state === 'disconnected') cancel();
-    }).unSubscribe
-  );
-  options.signal.addEventListener('abort', cancel, { once: true });
+  o.signal.addEventListener('abort', cancel, { once: true });
   try {
-    options.signal.throwIfAborted();
-    await pc.setRemoteDescription({ type: 'offer', sdp: options.sdp });
+    o.signal.throwIfAborted();
+    await pc.setRemoteDescription({ type: 'offer', sdp: o.sdp });
     await pc.setLocalDescription(await pc.createAnswer());
-    if (closing || !options.active() || options.signal.aborted || !pc.localDescription)
+    if (closing || !o.active() || o.signal.aborted || !pc.localDescription)
       throw Error('RTC cancelled');
     return { sdp: pc.localDescription.sdp, close };
-  } catch (error) {
+  } catch (e) {
     await close();
-    throw error;
+    throw e;
   }
 }

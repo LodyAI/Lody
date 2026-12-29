@@ -1,19 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useVirtualizer } from '@tanstack/react-virtual';
+import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
-import { getBasename } from '@/lib';
+import { Command as CommandPrimitive } from 'cmdk';
+import { Search, X } from 'lucide-react';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { popup } from '@lody/ui/popup/popup.tokens.stylex';
+import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { isImeComposingNativeKeyboardEvent } from '@/lib/ime';
 import type { SessionFileProvider, SessionFileProviderEntry } from '@/lib/session-file-provider';
 import { Dialog } from '@/ui/dialog';
-import {
-  Command,
-  CommandEmpty,
-  CommandGroup,
-  CommandInput,
-  CommandItem,
-  CommandList,
-} from '@/ui/command';
+import { Command, CommandItem, CommandList } from '@/ui/command';
 import { FileIcon } from '@/components/icons/file-icons';
 
 export type SessionFileQuickOpenItem = {
@@ -23,51 +22,139 @@ export type SessionFileQuickOpenItem = {
 };
 
 const QUICK_OPEN_VIRTUALIZE_THRESHOLD = 50;
-const QUICK_OPEN_ROW_ESTIMATE_PX = 52;
+const QUICK_OPEN_ROW_ESTIMATE_PX = 48;
 const QUICK_OPEN_OVERSCAN = 8;
 const EMPTY_QUICK_OPEN_FALLBACK_PATHS: readonly string[] = [];
 
+const PANEL_Z_INDEX = 'var(--z-command-palette, 85)';
+const PANEL_STYLE = {
+  insetBlockStart: '14vh',
+  transform: 'translate(-50%, 0)',
+  maxHeight: 'min(540px, 74vh)',
+  zIndex: PANEL_Z_INDEX,
+} as const;
+const BACKDROP_STYLE = { zIndex: PANEL_Z_INDEX } as const;
 const styles = stylex.create({
   dialog: { overflow: 'hidden' },
-  listCap: { maxHeight: 420 },
-  group: { padding: 'calc(var(--spacing) * 0)' },
-  fileIcon: { width: '1rem', height: '1rem', flexShrink: 0 },
-  fileDetails: { minWidth: 0, flex: 1 },
-  basename: {
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-    fontSize: '0.875rem',
-    lineHeight: '1.25rem',
-  },
-  path: {
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-    fontFamily: 'var(--font-mono)',
-    fontSize: '11px',
-    color: 'hsl(var(--muted-foreground))',
-  },
-  empty: {
+  command: { height: 'auto', minHeight: 0 },
+  field: {
     display: 'flex',
     alignItems: 'center',
-    justifyContent: 'center',
-    gap: '8px',
-    paddingInline: '12px',
-    color: 'hsl(var(--muted-foreground))',
+    gap: space[3],
+    height: '52px',
+    flexShrink: 0,
+    paddingInline: space[4],
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.separator,
   },
-  virtualContainer: { position: 'relative', width: '100%' },
-  /** A command row may shrink below its content, so a long path truncates. */
-  item: { minWidth: 0, paddingBlock: 'calc(var(--spacing) * 2)' },
-  /** The virtualized row is placed by the virtualizer. */
-  virtualItem: {
-    position: 'absolute',
-    left: 0,
-    top: 0,
+  icon: { flexShrink: 0, width: '16px', height: '16px', color: colors.tertiaryLabel },
+  input: {
+    flexGrow: 1,
     minWidth: 0,
-    paddingBlock: 'calc(var(--spacing) * 2)',
+    height: '100%',
+    padding: 0,
+    borderWidth: 0,
+    outlineStyle: 'none',
+    boxShadow: 'none',
+    backgroundColor: 'transparent',
+    color: colors.label,
+    fontFamily: 'inherit',
+    fontSize: text.calloutSize,
+    '::placeholder': { color: colors.tertiaryLabel },
+    '@media (forced-colors: active)': { outlineStyle: 'auto' },
   },
+  listCap: { maxHeight: 'calc(min(540px, 74vh) - 86px)', minHeight: 0 },
+  results: { padding: space[1.5] },
+  item: {
+    height: QUICK_OPEN_ROW_ESTIMATE_PX,
+    minWidth: 0,
+    paddingInline: space[3],
+    gap: space[3],
+    borderRadius: radius.small,
+  },
+  virtualContainer: { position: 'relative' },
+  virtualItem: { position: 'absolute', top: 0, left: 0, width: '100%' },
+  fileDetails: { minWidth: 0, flex: 1 },
+  truncate: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  basename: {
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    fontWeight: 500,
+    color: colors.label,
+  },
+  path: {
+    fontFamily: 'var(--font-mono, monospace)',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.tertiaryLabel,
+  },
+  match: {
+    fontWeight: 600,
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.accent} 14%)`,
+    color: colors.label,
+  },
+  readOnly: { flexShrink: 0, color: popup.hint, fontSize: text.captionSize },
+  empty: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: space[2],
+    minHeight: '160px',
+    overflowY: 'auto',
+    padding: space[4],
+    fontSize: text.subheadlineSize,
+    textAlign: 'center',
+    overflowWrap: 'anywhere',
+    color: colors.secondaryLabel,
+  },
+  footer: {
+    display: 'flex',
+    alignItems: 'center',
+    flexShrink: 0,
+    height: '34px',
+    paddingInline: space[4],
+    gap: space[2],
+    borderTopWidth: '1px',
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
+    color: colors.tertiaryLabel,
+    fontSize: text.captionSize,
+    userSelect: 'none',
+    whiteSpace: 'nowrap',
+  },
+  hints: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    '@media (max-width: 480px)': { display: 'none' },
+  },
+  key: { color: colors.secondaryLabel },
+  end: { marginInlineStart: 'auto', fontVariantNumeric: 'tabular-nums' },
 });
+
+// Match the whole path so a query crossing the final slash marks both lines.
+function highlightPath(path: string, pattern: RegExp | null, start: number, end: number) {
+  if (!pattern) return path.slice(start, end);
+  const parts: ReactNode[] = [];
+  let cursor = start;
+  for (const match of path.matchAll(pattern)) {
+    const from = Math.max(match.index, start);
+    const to = Math.min(match.index + match[0].length, end);
+    if (from >= to) continue;
+    if (from > cursor) parts.push(path.slice(cursor, from));
+    parts.push(
+      <mark key={from} {...stylex.props(styles.match)}>
+        {path.slice(from, to)}
+      </mark>
+    );
+    cursor = to;
+  }
+  if (parts.length === 0) return path.slice(start, end);
+  if (cursor < end) parts.push(path.slice(cursor, end));
+  return parts;
+}
 
 export function mapSessionFileProviderEntriesToQuickOpenItems(
   entries: readonly SessionFileProviderEntry[],
@@ -112,7 +199,7 @@ export async function loadSessionFileQuickOpenItems(input: {
   }
   const providerState = input.provider.getState();
   if (!providerState.ready) {
-    throw new Error(providerState.message ?? 'Files are unavailable.');
+    throw new Error(providerState.message);
   }
   const entries = await input.provider.searchFiles(input.query);
   return mapSessionFileProviderEntriesToQuickOpenItems(entries);
@@ -144,8 +231,12 @@ export function SessionFileQuickOpen({
   const [query, setQuery] = useState('');
   const [items, setItems] = useState<SessionFileQuickOpenItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
-  const listViewportRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  // The dialog portal can attach after synchronous fallback results have arrived.
+  const [listViewport, setListViewport] = useState<HTMLDivElement | null>(null);
+  const searchGeneration = useRef(0);
 
   useEffect(() => {
     if (!open) {
@@ -154,6 +245,8 @@ export function SessionFileQuickOpen({
   }, [open]);
 
   useEffect(() => {
+    searchGeneration.current++;
+    setLoadingMore(false);
     if (!open) return undefined;
 
     if (providerPending === true && !provider) {
@@ -186,7 +279,11 @@ export function SessionFileQuickOpen({
         if (cancelled) return;
         setItems([]);
         setLoading(false);
-        setMessage(error instanceof Error ? error.message : 'Failed to search files.');
+        setMessage(
+          error instanceof Error && error.message
+            ? error.message
+            : t('sessions.fileQuickOpen.failed', 'Failed to search files.')
+        );
       });
 
     return () => {
@@ -194,6 +291,18 @@ export function SessionFileQuickOpen({
     };
   }, [fallbackPaths, open, provider, providerMessage, providerPending, query, t]);
 
+  const trimmedQuery = query.trim();
+  const pattern = useMemo(
+    () =>
+      trimmedQuery ? new RegExp(trimmedQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu') : null,
+    [trimmedQuery]
+  );
+  const clearLabel = t('sessions.fileQuickOpen.clear', 'Clear search');
+  const clearSearch = () => {
+    setQuery('');
+    inputRef.current?.focus();
+  };
+  const noMatches = !loading && !message && trimmedQuery.length > 0 && items.length === 0;
   const emptyLabel = useMemo(() => {
     if (loading) {
       return message ?? t('sessions.fileQuickOpen.loading', 'Loading files…');
@@ -201,11 +310,43 @@ export function SessionFileQuickOpen({
     if (message) {
       return message;
     }
+    if (noMatches) {
+      return t('sessions.fileQuickOpen.noMatches', 'No files matching “{{query}}”', {
+        query: trimmedQuery,
+      });
+    }
     if (!provider && fallbackPaths.length === 0) {
       return t('sessions.fileQuickOpen.noIndex', 'No file index is available yet.');
     }
     return t('sessions.fileQuickOpen.empty', 'No matching files.');
-  }, [fallbackPaths.length, loading, message, provider, t]);
+  }, [fallbackPaths.length, loading, message, noMatches, provider, t, trimmedQuery]);
+
+  const searchPaging = provider?.getSearchPagingState?.(query) ?? null;
+  const handleLoadMoreSearch = useCallback(() => {
+    if (!provider?.loadMoreSearchFiles || loadingMore) return;
+    const generation = searchGeneration.current;
+    setLoadingMore(true);
+    void provider
+      .loadMoreSearchFiles(query)
+      .then((entries) => {
+        if (generation !== searchGeneration.current) return;
+        setItems(mapSessionFileProviderEntriesToQuickOpenItems(entries));
+      })
+      .catch((error: unknown) => {
+        if (generation !== searchGeneration.current) return;
+        setItems([]);
+        setMessage(
+          error instanceof Error && error.message
+            ? error.message
+            : t('sessions.fileQuickOpen.failed', 'Failed to search files.')
+        );
+      })
+      .finally(() => {
+        if (generation === searchGeneration.current) {
+          setLoadingMore(false);
+        }
+      });
+  }, [loadingMore, provider, query, t]);
 
   const handleSelect = (path: string) => {
     onOpenFile(path);
@@ -217,8 +358,9 @@ export function SessionFileQuickOpen({
     [items]
   );
   const rowVirtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
+    enabled: open && shouldVirtualizeItems,
     count: items.length,
-    getScrollElement: () => listViewportRef.current,
+    getScrollElement: () => listViewport,
     estimateSize: () => QUICK_OPEN_ROW_ESTIMATE_PX,
     getItemKey: getVirtualItemKey,
     overscan: QUICK_OPEN_OVERSCAN,
@@ -227,89 +369,159 @@ export function SessionFileQuickOpen({
   const virtualItems = rowVirtualizer.getVirtualItems();
 
   useEffect(() => {
-    if (!open) return;
-    listViewportRef.current?.scrollTo({ top: 0 });
-  }, [open, provider, query]);
+    if (open && listViewport) listViewport.scrollTop = 0;
+  }, [listViewport, open, provider, query]);
 
-  const renderItem = (item: SessionFileQuickOpenItem) => (
-    <>
-      <FileIcon filePath={item.path} {...stylex.props(styles.fileIcon)} />
-      <div {...stylex.props(styles.fileDetails)}>
-        <div {...stylex.props(styles.basename)}>{getBasename(item.path)}</div>
-        <div {...stylex.props(styles.path)}>{item.path}</div>
-      </div>
-    </>
-  );
+  const renderItem = (item: SessionFileQuickOpenItem, start?: number) => {
+    const path = item.path.replace(/\\/g, '/');
+    const slash = path.lastIndexOf('/');
+    return (
+      <CommandItem
+        key={item.fileId ?? item.path}
+        value={item.path}
+        onSelect={() => handleSelect(item.path)}
+        xstyle={[styles.item, start !== undefined && styles.virtualItem]}
+        style={start === undefined ? undefined : { transform: `translateY(${start}px)` }}
+      >
+        <FileIcon filePath={item.path} {...stylex.props(styles.icon)} />
+        <div {...stylex.props(styles.fileDetails)}>
+          <div {...stylex.props(styles.truncate, styles.basename)}>
+            {highlightPath(path, pattern, slash + 1, path.length)}
+          </div>
+          {slash > 0 ? (
+            <div {...stylex.props(styles.truncate, styles.path)}>
+              {highlightPath(path, pattern, 0, slash)}
+            </div>
+          ) : null}
+        </div>
+        {item.readonly ? (
+          <span {...stylex.props(styles.readOnly)}>
+            {t('sessions.fileQuickOpen.readOnly', 'Read-only')}
+          </span>
+        ) : null}
+      </CommandItem>
+    );
+  };
 
+  const title = t('sessions.fileQuickOpen.title', 'Quick open file');
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Content width="42rem" padding="none" xstyle={styles.dialog}>
-        <Dialog.Title visuallyHidden>
-          {t('sessions.fileQuickOpen.title', 'Quick open file')}
-        </Dialog.Title>
+      <Dialog.Content
+        closeButton={false}
+        noAnimation
+        padding="none"
+        gap="none"
+        width="min(640px, calc(100vw - 32px))"
+        initialFocus={inputRef}
+        xstyle={styles.dialog}
+        style={PANEL_STYLE}
+        backdropStyle={BACKDROP_STYLE}
+        onKeyDownCapture={(event) => {
+          if (event.key !== 'Escape' || isImeComposingNativeKeyboardEvent(event.nativeEvent))
+            return;
+          event.preventDefault();
+          event.stopPropagation();
+          onOpenChange(false);
+        }}
+      >
+        <Dialog.Title visuallyHidden>{title}</Dialog.Title>
         <Dialog.Description visuallyHidden>
           {t('sessions.fileQuickOpen.description', 'Search indexed files and open one.')}
         </Dialog.Description>
-        <Command shouldFilter={false}>
-          <CommandInput
-            value={query}
-            onValueChange={setQuery}
-            placeholder={t('sessions.fileQuickOpen.placeholder', 'Search files…')}
-          />
+        <Command shouldFilter={false} label={title} xstyle={styles.command}>
+          <div {...stylex.props(styles.field)}>
+            <Search aria-hidden="true" {...stylex.props(styles.icon)} />
+            <CommandPrimitive.Input
+              ref={inputRef}
+              value={query}
+              onValueChange={setQuery}
+              placeholder={t('sessions.fileQuickOpen.placeholder', 'Search files…')}
+              {...stylex.props(styles.input)}
+            />
+            {query.length > 0 ? (
+              <Button
+                type="button"
+                size="mini"
+                variant="ghost"
+                icon
+                aria-label={clearLabel}
+                onKeyDown={(event) => {
+                  // Keep cmdk from opening the selected file when activating this button.
+                  if (event.key === 'Enter') event.stopPropagation();
+                }}
+                onClick={clearSearch}
+              >
+                <X aria-hidden="true" />
+              </Button>
+            ) : null}
+          </div>
           <CommandList
             containerXstyle={styles.listCap}
             viewportXstyle={styles.listCap}
-            viewportRef={listViewportRef}
+            viewportRef={setListViewport}
+            label={title}
           >
-            <CommandEmpty>
-              <div {...stylex.props(styles.empty)}>
-                {loading ? <Spinner size="small" /> : null}
-                <span>{emptyLabel}</span>
-              </div>
-            </CommandEmpty>
-            {items.length > 0 && shouldVirtualizeItems ? (
-              <CommandGroup xstyle={styles.group}>
-                <div
-                  {...stylex.props(styles.virtualContainer)}
-                  style={{ height: `${rowVirtualizer.getTotalSize()}px` }}
-                >
-                  {virtualItems.map((virtualItem) => {
-                    const item = items[virtualItem.index];
-                    if (!item) return null;
-                    return (
-                      <CommandItem
-                        key={virtualItem.key}
-                        value={item.path}
-                        onSelect={() => handleSelect(item.path)}
-                        xstyle={styles.virtualItem}
-                        style={{
-                          height: `${virtualItem.size}px`,
-                          transform: `translateY(${virtualItem.start}px)`,
-                          width: '100%',
-                        }}
-                      >
-                        {renderItem(item)}
-                      </CommandItem>
-                    );
-                  })}
-                </div>
-              </CommandGroup>
-            ) : items.length > 0 ? (
-              <CommandGroup>
-                {items.map((item) => (
-                  <CommandItem
-                    key={item.fileId ?? item.path}
-                    value={item.path}
-                    onSelect={() => handleSelect(item.path)}
-                    xstyle={styles.item}
+            {items.length > 0 ? (
+              <div {...stylex.props(styles.results)}>
+                {shouldVirtualizeItems ? (
+                  <div
+                    {...stylex.props(styles.virtualContainer)}
+                    style={{ height: rowVirtualizer.getTotalSize() }}
                   >
-                    {renderItem(item)}
-                  </CommandItem>
-                ))}
-              </CommandGroup>
+                    {virtualItems.map(({ index, start }) => {
+                      const item = items[index];
+                      return item ? renderItem(item, start) : null;
+                    })}
+                  </div>
+                ) : (
+                  items.map((item) => renderItem(item))
+                )}
+              </div>
             ) : null}
           </CommandList>
         </Command>
+        {items.length === 0 ? (
+          <div {...stylex.props(styles.empty)}>
+            {loading ? <Spinner size="small" label={null} /> : null}
+            <span role="status">{emptyLabel}</span>
+            {noMatches ? (
+              <Button type="button" size="mini" variant="secondary" onClick={clearSearch}>
+                {clearLabel}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+        <footer {...stylex.props(styles.footer)}>
+          <span {...stylex.props(styles.hints)}>
+            <span {...stylex.props(styles.key)}>↑↓</span>
+            {t('commands.palette.hintNavigate', 'Navigate')}
+            <span aria-hidden="true">·</span>
+            <span {...stylex.props(styles.key)}>↵</span>
+            {t('common.open', 'Open')}
+            <span aria-hidden="true">·</span>
+            <span {...stylex.props(styles.key)}>{t('sessions.fileQuickOpen.escape', 'Esc')}</span>
+            {t('common.close', 'Close')}
+          </span>
+          <div {...stylex.props(styles.end)}>
+            {searchPaging?.hasMore && !loading ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="mini"
+                disabled={loadingMore || searchPaging.loadingMore}
+                onClick={handleLoadMoreSearch}
+              >
+                {loadingMore || searchPaging.loadingMore
+                  ? t('common.loading', 'Loading…')
+                  : t('sessions.fileQuickOpen.loadMore', 'Load more')}
+              </Button>
+            ) : !loading && !message ? (
+              <span role={items.length > 0 ? 'status' : undefined}>
+                {t('sessions.fileProvider.fileCount', '{{count}} files', { count: items.length })}
+              </span>
+            ) : null}
+          </div>
+        </footer>
       </Dialog.Content>
     </Dialog.Root>
   );

@@ -28,17 +28,25 @@ function element(tag = 'div') {
   };
 }
 
-function boot({ native = true, plugin, storageThrows = false, confirmed = true } = {}) {
+function boot({
+  native = true,
+  plugin,
+  storageThrows = false,
+  confirmed = true,
+  navigator = {},
+  storedLanguage = null,
+} = {}) {
   const root = element();
   root.querySelector = () => root.children.find((child) => child.className === 'bf-actions');
   const timers = new Map();
   const context = {
     document: { getElementById: () => root, createElement: element, body: element() },
-    navigator: {},
+    URL,
+    navigator,
     localStorage: {
-      getItem() {
+      getItem(key) {
         if (storageThrows) throw Error('WebKit unavailable');
-        return 'install-before-reset';
+        return key === 'lody-language' ? storedLanguage : 'install-before-reset';
       },
     },
     location: { reload() {} },
@@ -66,13 +74,53 @@ for (const config of [{ native: false, plugin: {} }, { native: true }]) {
   void test(`does not advertise reset on ${config.native ? 'an old shell' : 'web'}`, () => {
     const { context, root, timers } = boot(config);
     assert.equal(context.__LODY_NATIVE_RESET__, undefined);
-    timers.get(12000)();
+    timers.get(25000)();
     assert.equal(
       buttons(root).some((b) => b.textContent === 'Reset app data'),
       false
     );
   });
 }
+
+void test('the bundle-less fallback speaks the stored product language, else the WebView language', () => {
+  const textOf = (root) => {
+    const texts = [];
+    const walk = (node) => {
+      if (node.textContent) texts.push(node.textContent);
+      node.children.forEach(walk);
+    };
+    walk(root);
+    return texts;
+  };
+
+  // First run on a Traditional Chinese device: no stored choice yet.
+  const taiwan = boot({ plugin: { resetAllData() {} }, navigator: { language: 'zh-TW' } });
+  taiwan.timers.get(25000)();
+  assert.ok(textOf(taiwan.root).includes('Lody 無法啟動'));
+  assert.ok(buttons(taiwan.root).some((b) => b.textContent === '重設應用程式資料'));
+  assert.ok(buttons(taiwan.root).some((b) => b.textContent === '不載入外掛並重新載入'));
+
+  // The product setting (stored as JSON) wins over the device language.
+  const chosen = boot({
+    plugin: { resetAllData() {} },
+    navigator: { language: 'zh-TW', languages: ['zh-TW'] },
+    storedLanguage: '"fr"',
+  });
+  chosen.timers.get(25000)();
+  assert.ok(textOf(chosen.root).includes('Lody n’a pas pu démarrer'));
+  assert.ok(buttons(chosen.root).some((b) => b.textContent === 'Copier l’erreur'));
+
+  // An unsupported device language falls through its list, then to English.
+  const dutch = boot({
+    native: false,
+    navigator: { language: 'nl-NL', languages: ['nl', 'ja-JP'] },
+  });
+  dutch.timers.get(25000)();
+  assert.ok(textOf(dutch.root).includes('Lody を起動できませんでした'));
+  const unknown = boot({ native: false, navigator: { language: 'nl-NL' } });
+  unknown.timers.get(25000)();
+  assert.ok(textOf(unknown.root).includes('Lody could not start'));
+});
 
 void test('bridge preserves rejection for renderer fallback and passes only the diagnostic ID', async () => {
   const failure = Error('native failed');
@@ -114,7 +162,7 @@ void test('watchdog offers reset without the bundle, confirms and permits retry 
       },
     },
   });
-  timers.get(12000)();
+  timers.get(25000)();
   const reset = buttons(root).find((b) => b.textContent === 'Reset app data');
   assert.ok(reset);
   context.confirm = () => false;
@@ -143,7 +191,7 @@ void test('styled boot renderer also receives the reset action; throwing rendere
     assert.equal(buttons(root).filter((b) => b.textContent === 'Reset app data').length, 1);
     if (!throws)
       assert.equal(
-        root.querySelector('.bf-actions').children[0].className,
+        buttons(root).find((button) => button.textContent === 'Reset app data').className,
         'bf-button bf-secondary'
       );
   }
@@ -165,7 +213,7 @@ void test('pending native navigation keeps reset disabled and native diagnostic 
     },
   });
   context.__LODY_APP_INFO__ = { install_id: 'native-install' };
-  timers.get(12000)();
+  timers.get(25000)();
   const reset = buttons(root).find((b) => b.textContent === 'Reset app data');
   void reset.listeners.click();
   await nativeInvoked;
@@ -253,4 +301,40 @@ void test('pre-React failure beacon excludes an error name carrying private meta
   platformEnv = 'local';
   module.namespace.showMobileBootFailure({}, error);
   assert.equal(beacons.length, 1);
+});
+
+void test('reopens the same workspace route without plugin activation or resetting native data', () => {
+  const { context, root, timers } = boot();
+  let destination;
+  context.location = {
+    href: 'capacitor://localhost/workspace/session?tab=chat#latest',
+    replace(url) {
+      destination = url;
+    },
+  };
+  timers.get(25000)();
+  buttons(root)
+    .find((b) => b.textContent === 'Reload without plugins')
+    .listeners.click();
+  assert.equal(destination, 'capacitor://localhost/workspace/session?tab=chat&safeMode=1#latest');
+});
+
+void test('hard timeout routes through __LODY_BOOT__.fail and preserves message with WebKit stack', () => {
+  const { context, root, timers } = boot();
+  const reported = [];
+  const origFail = context.__LODY_BOOT__.fail.bind(context.__LODY_BOOT__);
+  context.__LODY_BOOT__.fail = (err) => {
+    reported.push(err);
+    if (err && typeof err === 'object') err.stack = '@capacitor://localhost:290:41';
+    return origFail(err);
+  };
+  timers.get(25000)();
+  assert.equal(reported.length, 1);
+  assert.match(reported[0].message, /did not finish loading in time/);
+  const pre = root.children
+    .flatMap((child) => child.children ?? [])
+    .find((child) => child.tag === 'pre');
+  assert.ok(pre);
+  assert.ok(pre.textContent.includes('Error: Lody did not finish loading in time. Please reload.'));
+  assert.ok(pre.textContent.includes('@capacitor://localhost:290:41'));
 });

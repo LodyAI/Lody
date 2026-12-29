@@ -192,6 +192,43 @@ describe('AgentRoleRow', () => {
     expect(view.querySelector('button[aria-label="Remove"]')).toBeNull();
   });
 
+  it('renders Claude effort before permissions to match Codex field order', async () => {
+    const runConfig = {
+      modelId: 'fable-5-2',
+      modeId: 'bypassPermissions',
+      configOptionValues: { effort: 'default' },
+    };
+    const selectorOptions: NonNullable<RowTarget['selectorOptions']> = {
+      modelOptions: [{ value: 'fable-5-2', label: 'Fable 5.2' }],
+      modeOptions: [{ value: 'bypassPermissions', label: 'Bypass permissions' }],
+      configOptionSelectors: [
+        {
+          type: 'select',
+          configId: 'effort',
+          category: 'thought_level',
+          label: 'Effort',
+          currentValue: 'default',
+          options: [
+            { value: 'default', label: 'Default' },
+            { value: 'high', label: 'High' },
+          ],
+        },
+      ],
+    };
+    const claudeAgentConfig: RowTarget['agentConfig'] = {
+      ...agentConfig,
+      agentType: 'claude',
+      name: 'Claude Code',
+    };
+    const view = await render({
+      targets: [target({ agentConfig: claudeAgentConfig, runConfig, selectorOptions })],
+    });
+    expect(view.textContent).toContain('Fable 5.2 · Default · Bypass permissions');
+
+    await render({ targets: [target({ agentConfig: claudeAgentConfig, runConfig })] });
+    expect(view.textContent).toContain('fable-5-2 · default · bypassPermissions');
+  });
+
   it('says the role is configured per machine instead of picking one summary', async () => {
     const view = await render({
       targets: [target(), { ...linux, runConfig: { modelId: 'luna' } }],

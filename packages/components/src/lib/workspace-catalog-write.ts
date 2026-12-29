@@ -1,25 +1,44 @@
 import {
+  BOT_AVATAR_ROW_VERSION,
+  botAvatarsFlockKeys,
+  botRequestsFlockKeys,
+  botStateFlockKeys,
+  getBotAvatarsFlockDocId,
+  getBotRequestsFlockDocId,
+  getBotStateFlockDocId,
+  getMachineFlockDocId,
   getProjectMcpKey,
   getWorkspaceFlockDocId,
+  machineFlockKeys,
+  normalizeBotAvatarRow,
+  normalizeMcpDefaultSelection,
   normalizeMemberGitIdentityPreference,
+  normalizeBotCollabRequestDoc,
+  normalizeBotWorkItemDoc,
   normalizePinSection,
-  normalizeProjectMcpDefault,
   serializeAgentRoleRow,
   serializeMemberGitIdentityRow,
+  serializeWorkspaceBotRow,
   assertPublicMcpServer,
   workspaceFlockKeys,
   type AgentRole,
   type AgentRoleId,
+  type BotCollabRequestDoc,
+  type BotId,
+  type BotWorkItemDoc,
+  type MachineId,
   type McpServerId,
   type MemberGitIdentityPreference,
   type PinSection,
   type ProjectId,
   type ProjectRef,
+  type WorkspaceBot,
   type WorkspaceId,
   type WorkspaceMcpServerMeta,
   type WorkspaceProject,
 } from '@lody/shared';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
+import { resolveMachineAccess, type WorkspaceSecurityContext } from './machine-access';
 
 /**
  * Catalog mutations: durable locally, shared optimistically.
@@ -45,6 +64,19 @@ export type WorkspaceCatalogWriteDeps = {
   repo: Pick<WorkspaceRuntime['repo'], 'openFlockDoc'>;
 };
 
+const uploadFlockDoc = async (
+  deps: WorkspaceCatalogWriteDeps,
+  docId: string,
+  label: string
+): Promise<void> => {
+  try {
+    const handle = await deps.repo.openFlockDoc(docId);
+    await handle.syncOnce();
+  } catch (error) {
+    console.warn(`${label} upload deferred to room sync`, error);
+  }
+};
+
 /**
  * Push the committed document to the workspace, best effort.
  *
@@ -52,24 +84,27 @@ export type WorkspaceCatalogWriteDeps = {
  * nothing for it — or the user — to do about a failed upload but let the room
  * carry it later.
  */
-export const uploadWorkspaceCatalog = async (deps: WorkspaceCatalogWriteDeps): Promise<void> => {
-  try {
-    const handle = await deps.repo.openFlockDoc(getWorkspaceFlockDocId(deps.workspaceId));
-    await handle.syncOnce();
-  } catch (error) {
-    console.warn('Workspace catalog upload deferred to room sync', error);
-  }
-};
+export const uploadWorkspaceCatalog = (deps: WorkspaceCatalogWriteDeps): Promise<void> =>
+  uploadFlockDoc(deps, getWorkspaceFlockDocId(deps.workspaceId), 'Workspace catalog');
 
 /** Durable write, then an upload nobody waits on. */
-const putRow = async (
+const putFlockRow = async (
+  deps: WorkspaceCatalogWriteDeps,
+  docId: string,
+  key: Parameters<WorkspaceRuntime['writer']['flockRowPut']>[1],
+  value: unknown,
+  label: string
+): Promise<void> => {
+  await deps.writer.flockRowPut(docId, key, value);
+  void uploadFlockDoc(deps, docId, label);
+};
+
+const putRow = (
   deps: WorkspaceCatalogWriteDeps,
   key: Parameters<WorkspaceRuntime['writer']['flockRowPut']>[1],
   value: unknown
-): Promise<void> => {
-  await deps.writer.flockRowPut(getWorkspaceFlockDocId(deps.workspaceId), key, value);
-  void uploadWorkspaceCatalog(deps);
-};
+): Promise<void> =>
+  putFlockRow(deps, getWorkspaceFlockDocId(deps.workspaceId), key, value, 'Workspace catalog');
 
 const deleteRow = async (
   deps: WorkspaceCatalogWriteDeps,
@@ -110,6 +145,82 @@ export const deleteWorkspaceAgentRole = (
   deps: WorkspaceCatalogWriteDeps,
   id: AgentRoleId
 ): Promise<void> => deleteRow(deps, workspaceFlockKeys.agentRole(id));
+
+/** Write a first-class Bot entity — created, edited, reset (`activeSessionId`), or archived. */
+export const writeWorkspaceBot = (
+  deps: WorkspaceCatalogWriteDeps,
+  bot: WorkspaceBot
+): Promise<void> => putRow(deps, workspaceFlockKeys.bot(bot.id), serializeWorkspaceBotRow(bot));
+
+/** Write a Bot-owned WorkItem row (`['workItem', workItemId]`) in its lazy per-Bot state Flock. */
+export const writeWorkspaceBotWorkItem = (
+  deps: WorkspaceCatalogWriteDeps,
+  botId: BotId,
+  workItem: BotWorkItemDoc
+): Promise<void> => {
+  const normalized = normalizeBotWorkItemDoc(workItem, workItem.id);
+  if (!normalized) throw new Error('Invalid Bot WorkItem');
+  return putFlockRow(
+    deps,
+    getBotStateFlockDocId(deps.workspaceId, botId),
+    botStateFlockKeys.workItem(normalized.id),
+    normalized,
+    'Bot state flock'
+  );
+};
+
+/** Write a cross-member Bot collaboration request (`['request', toBotId, requestId]`) in `{workspaceId}:br`. */
+export const writeWorkspaceBotCollabRequest = (
+  deps: WorkspaceCatalogWriteDeps,
+  request: BotCollabRequestDoc
+): Promise<void> => {
+  const normalized = normalizeBotCollabRequestDoc(request, request.id);
+  if (!normalized) throw new Error('Invalid Bot collaboration request');
+  return putFlockRow(
+    deps,
+    getBotRequestsFlockDocId(deps.workspaceId),
+    botRequestsFlockKeys.request(normalized.toBotId, normalized.id),
+    normalized,
+    'Bot requests flock'
+  );
+};
+
+/** Write a custom Bot avatar blob (`['avatar', botId]`) in lazy `{workspaceId}:ba` and return its new `avatarRev`. */
+export const writeWorkspaceBotAvatar = async (
+  deps: WorkspaceCatalogWriteDeps,
+  botId: BotId,
+  dataUrl: string
+): Promise<string> => {
+  const rev =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  const normalized = normalizeBotAvatarRow({
+    v: BOT_AVATAR_ROW_VERSION,
+    rev,
+    dataUrl,
+    updatedAt: Date.now(),
+  });
+  if (!normalized) throw new Error('Invalid Bot avatar image');
+  await putFlockRow(
+    deps,
+    getBotAvatarsFlockDocId(deps.workspaceId),
+    botAvatarsFlockKeys.avatar(botId),
+    normalized,
+    'Bot avatars flock'
+  );
+  return normalized.rev;
+};
+
+/** Delete a Bot's custom avatar blob (`['avatar', botId]`) from `{workspaceId}:ba`. */
+export const deleteWorkspaceBotAvatar = async (
+  deps: WorkspaceCatalogWriteDeps,
+  botId: BotId
+): Promise<void> => {
+  const docId = getBotAvatarsFlockDocId(deps.workspaceId);
+  await deps.writer.flockRowDelete(docId, botAvatarsFlockKeys.avatar(botId));
+  void uploadFlockDoc(deps, docId, 'Bot avatars flock');
+};
 
 /** Write a Project group — created or edited. Each content change bumps `revision`. */
 export const writeWorkspaceProject = (
@@ -175,7 +286,12 @@ export const deleteWorkspaceMemberGitIdentity = (
  * repository is connected to.
  */
 export type ProjectMcpDefaultAccess =
-  | { kind: 'local'; currentUserId: string | null; machineOwnerUserId: string | null }
+  | {
+      kind: 'local';
+      currentUserId: string | null;
+      machineOwnerUserId: string | null;
+      workspaceMode: WorkspaceSecurityContext['mode'];
+    }
   | { kind: 'github'; currentUserId: string | null; repoInWorkspace: boolean };
 
 /** The project a default belongs to; `machineId` identifies a local project only. */
@@ -189,31 +305,109 @@ export type ProjectMcpDefaultManagement =
   | { kind: 'manage'; projectKey: string }
   | { kind: 'read_only'; reason: 'signed_out' | 'not_owner' | 'not_in_workspace' | 'no_project' };
 
+export type McpDefaultWriteErrorCode = 'forbidden' | 'workspace_mismatch' | 'invalid_selection';
+
+export class McpDefaultWriteError extends Error {
+  constructor(
+    readonly code: McpDefaultWriteErrorCode,
+    scope: 'Project' | 'Machine'
+  ) {
+    super(`${scope} default MCP write rejected: ${code}`);
+    this.name = 'McpDefaultWriteError';
+  }
+}
+
+export const ProjectMcpDefaultWriteError = McpDefaultWriteError;
+
+export type MachineMcpDefaultAccess = {
+  currentUserId: string | null;
+  machineOwnerUserId: string | null;
+  workspaceMode: WorkspaceSecurityContext['mode'];
+  isLocalMachine?: boolean;
+};
+
+export type MachineMcpDefaultTarget = {
+  workspaceId: WorkspaceId;
+  machineId: MachineId;
+};
+
+export type MachineMcpDefaultManagement =
+  | { kind: 'manage'; machineId: MachineId }
+  | { kind: 'read_only'; reason: 'signed_out' | 'not_owner' | 'no_machine' };
+
+const MACHINE_ACCESS_PLACEHOLDER_ID = '__mcp_machine__' as MachineId;
+
+const mcpSecurityContext = (
+  workspaceMode: WorkspaceSecurityContext['mode'],
+  workspaceId: WorkspaceId | string | null | undefined
+): WorkspaceSecurityContext => {
+  const trimmed = workspaceId?.trim();
+  if (workspaceMode === 'plaintext' && trimmed) {
+    return { mode: 'plaintext', workspaceId: trimmed as WorkspaceId };
+  }
+  if (workspaceMode === 'e2ee') {
+    return { mode: 'e2ee' };
+  }
+  return { mode: 'unverified' };
+};
+
+const resolveMachineOwnerAccess = (
+  target: {
+    workspaceId: WorkspaceId | string | null | undefined;
+    machineId?: string | null;
+  },
+  access: MachineMcpDefaultAccess
+): { kind: 'manage' } | { kind: 'read_only'; reason: 'signed_out' | 'not_owner' } => {
+  const machineId = (target.machineId?.trim() || MACHINE_ACCESS_PLACEHOLDER_ID) as MachineId;
+  const resolved = resolveMachineAccess({
+    machineId,
+    machineOwnerUserId: access.machineOwnerUserId,
+    currentUserId: access.currentUserId,
+    localMachineId: access.isLocalMachine ? machineId : null,
+    security: mcpSecurityContext(access.workspaceMode, target.workspaceId),
+    shareEvidence: { kind: 'meta_only' },
+  });
+  if (resolved.canManageResources) {
+    return { kind: 'manage' };
+  }
+  return access.currentUserId
+    ? { kind: 'read_only', reason: 'not_owner' }
+    : { kind: 'read_only', reason: 'signed_out' };
+};
+
 export const resolveProjectMcpDefaultManagement = (
-  target: Pick<ProjectMcpDefaultTarget, 'project' | 'machineId'>,
+  target: Pick<ProjectMcpDefaultTarget, 'workspaceId' | 'project' | 'machineId'>,
   access: ProjectMcpDefaultAccess
 ): ProjectMcpDefaultManagement => {
   const projectKey = getProjectMcpKey(target.project, target.machineId);
   if (!projectKey || access.kind !== target.project.kind) {
     return { kind: 'read_only', reason: 'no_project' };
   }
-  if (!access.currentUserId) return { kind: 'read_only', reason: 'signed_out' };
   if (access.kind === 'local') {
-    return access.machineOwnerUserId === access.currentUserId
-      ? { kind: 'manage', projectKey }
-      : { kind: 'read_only', reason: 'not_owner' };
+    const owned = resolveMachineOwnerAccess(target, access);
+    return owned.kind === 'manage' ? { kind: 'manage', projectKey } : owned;
   }
+  if (!access.currentUserId) return { kind: 'read_only', reason: 'signed_out' };
   return access.repoInWorkspace
     ? { kind: 'manage', projectKey }
     : { kind: 'read_only', reason: 'not_in_workspace' };
 };
 
-export class ProjectMcpDefaultWriteError extends Error {
-  constructor(readonly code: 'forbidden' | 'workspace_mismatch' | 'invalid_selection') {
-    super(`Project default MCP write rejected: ${code}`);
-    this.name = 'ProjectMcpDefaultWriteError';
-  }
-}
+export const resolveMachineMcpDefaultManagement = (
+  target: {
+    workspaceId: WorkspaceId | string | null | undefined;
+    machineId: MachineId | string | null | undefined;
+  },
+  access: MachineMcpDefaultAccess
+): MachineMcpDefaultManagement => {
+  const trimmed = target.machineId?.trim();
+  if (!trimmed) return { kind: 'read_only', reason: 'no_machine' };
+  const owned = resolveMachineOwnerAccess(
+    { workspaceId: target.workspaceId, machineId: trimmed },
+    access
+  );
+  return owned.kind === 'manage' ? { kind: 'manage', machineId: trimmed as MachineId } : owned;
+};
 
 /**
  * Replace a project's whole default selection; `[]` turns every server off.
@@ -230,11 +424,37 @@ export const putProjectMcpDefault = async (
   ids: readonly McpServerId[]
 ): Promise<void> => {
   if (target.workspaceId !== deps.workspaceId) {
-    throw new ProjectMcpDefaultWriteError('workspace_mismatch');
+    throw new McpDefaultWriteError('workspace_mismatch', 'Project');
   }
   const management = resolveProjectMcpDefaultManagement(target, access);
-  if (management.kind !== 'manage') throw new ProjectMcpDefaultWriteError('forbidden');
-  const value = normalizeProjectMcpDefault({ ids });
-  if (!value) throw new ProjectMcpDefaultWriteError('invalid_selection');
+  if (management.kind !== 'manage') throw new McpDefaultWriteError('forbidden', 'Project');
+  const value = normalizeMcpDefaultSelection({ ids });
+  if (!value) throw new McpDefaultWriteError('invalid_selection', 'Project');
   await putRow(deps, workspaceFlockKeys.projectMcpDefault(management.projectKey), value);
+};
+
+/**
+ * Replace one machine's default MCP selection; `[]` turns every default off on
+ * that machine. Resolves on local durability; upload runs best effort.
+ */
+export const putMachineMcpDefault = async (
+  deps: WorkspaceCatalogWriteDeps,
+  target: MachineMcpDefaultTarget,
+  access: MachineMcpDefaultAccess,
+  ids: readonly McpServerId[]
+): Promise<void> => {
+  if (target.workspaceId !== deps.workspaceId) {
+    throw new McpDefaultWriteError('workspace_mismatch', 'Machine');
+  }
+  const management = resolveMachineMcpDefaultManagement(target, access);
+  if (management.kind !== 'manage') throw new McpDefaultWriteError('forbidden', 'Machine');
+  const value = normalizeMcpDefaultSelection({ ids });
+  if (!value) throw new McpDefaultWriteError('invalid_selection', 'Machine');
+  await putFlockRow(
+    deps,
+    getMachineFlockDocId(deps.workspaceId, management.machineId),
+    machineFlockKeys.mcpDefault(),
+    value,
+    'Machine Flock'
+  );
 };

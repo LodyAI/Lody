@@ -1,3 +1,4 @@
+const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
@@ -40,4 +41,28 @@ function getLodyDataDir(platform, homeDir = os.homedir()) {
   return path.join(homeDir, getInstallationProfile(platform).dataDirectoryName);
 }
 
-module.exports = { getInstallationProfile, getLodyDataDir };
+function getLocalDaemonRunDir(platform) {
+  return path.join(getLodyDataDir(platform), 'run');
+}
+
+function ensureLocalDaemonRunDir(runDir = getLocalDaemonRunDir()) {
+  const existed = fs.existsSync(runDir);
+  fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32' && (!existed || runDir === getLocalDaemonRunDir())) {
+    fs.chmodSync(runDir, 0o700);
+    if (typeof process.getuid === 'function') {
+      const stat = fs.statSync(runDir);
+      const uid = process.getuid();
+      if (stat.uid !== uid) {
+        throw new Error(`local_ipc_run_dir_not_owned:${runDir}:uid=${stat.uid}:expected=${uid}`);
+      }
+    }
+  }
+}
+
+module.exports = {
+  getInstallationProfile,
+  getLodyDataDir,
+  getLocalDaemonRunDir,
+  ensureLocalDaemonRunDir,
+};

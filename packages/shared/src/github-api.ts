@@ -8,6 +8,7 @@ import { z } from 'zod';
 import type {
   CommentAnchor,
   GitHubAuthorAssociation,
+  GitHubAutoMergeState,
   GitHubCheckRun,
   GitHubCheckRunConclusion,
   GitHubCheckRunStatus,
@@ -15,6 +16,8 @@ import type {
   GitHubIssueComment,
   GitHubMergeableState,
   GitHubMergeMethod,
+  GitHubMergeQueueEntryState,
+  GitHubMergeQueueState,
   GitHubPullRequestDetails,
   GitHubCommitComparison,
   GitHubPullRequestCommit,
@@ -28,11 +31,30 @@ import type {
   GitHubUser,
 } from './session-comment-types';
 import type { SessionPullRequestMeta, SessionPullRequestLegacyMetaFields } from './schema';
+import { DEFAULT_GITHUB_BASE_URL, remoteRepoKey } from './git-host';
+import { formatPullRequestUrl, parsePullRequestUrl } from './pull-request-url';
 import {
+  resolveSessionPullRequestDisplayStatus,
+  type PrStatus,
+  type SessionPullRequestCiState,
+  type SessionPullRequestMergeState,
+} from './session-pull-request-meta';
+import type {
+  PrOverviewReviewDecision,
+  PrOverviewStateFilter,
+  RemotePullRequestSummary,
+} from './pr-overview/types';
+import {
+  SKILLS_LOCK_FILE,
   applyProjectSkillsResultBudget,
   buildProjectSkill,
+  extractProjectSkillMetadata,
+  getSkillMarkdownBody,
+  parseSkillsLockFile,
+  type ParsedSkillsLockEntry,
   type ProjectSkill,
   type ProjectSkillGroup,
+  type ProjectSkillLockfileMeta,
   type ProjectSkillsResult,
 } from './acp/skills';
 
@@ -373,6 +395,53 @@ export class GitHubAuthError extends Error {
 }
 
 /**
+ * Thrown when GitHub rejects a request due to primary or secondary rate limits
+ * (typically HTTP 403 with `x-ratelimit-remaining: 0` or HTTP 429).
+ */
+export class GitHubRateLimitError extends Error {
+  readonly code = 'github_rate_limit';
+  readonly status: number;
+  readonly resetAtMs: number | null;
+
+  constructor(options: { status: number; resetAtMs?: number | null; message?: string }) {
+    const resetHint =
+      typeof options.resetAtMs === 'number' && Number.isFinite(options.resetAtMs)
+        ? ` Resets at ${new Date(options.resetAtMs).toLocaleTimeString()}.`
+        : '';
+    super(
+      options.message ??
+        `GitHub API rate limit exceeded.${resetHint} Authenticate with gh on this machine or link this repository in Settings -> Integrations -> GitHub for higher limits.`
+    );
+    this.name = 'GitHubRateLimitError';
+    this.status = options.status;
+    this.resetAtMs =
+      typeof options.resetAtMs === 'number' && Number.isFinite(options.resetAtMs)
+        ? options.resetAtMs
+        : null;
+  }
+}
+
+export function parseGitHubRateLimitResetMs(headers: Headers): number | null {
+  const raw = headers.get('x-ratelimit-reset');
+  if (!raw) return null;
+  const epochSec = Number(raw.trim());
+  if (!Number.isFinite(epochSec) || epochSec <= 0) return null;
+  return epochSec * 1000;
+}
+
+export function isGitHubRateLimitResponse(
+  status: number,
+  headers: Headers,
+  bodyText: string
+): boolean {
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  if (headers.get('x-ratelimit-remaining')?.trim() === '0') return true;
+  const lower = bodyText.toLowerCase();
+  return lower.includes('rate limit') || lower.includes('secondary rate limit');
+}
+
+/**
  * Thrown when a GitHub App installation lacks the permission to access a
  * resource (e.g. missing `checks:read`). Callers should surface a CTA to
  * update the app installation permissions.
@@ -440,17 +509,33 @@ export class GitHubFileTooLargeError extends Error {
   }
 }
 
+const GITHUB_API_VERSION = '2022-11-28';
+/** Merge queue and stacked-PR reads/actions need the newer REST version. */
+const GITHUB_MERGE_QUEUE_API_VERSION = '2026-03-10';
+
 const GITHUB_API_HEADERS = {
   accept: 'application/vnd.github+json',
-  'x-github-api-version': '2022-11-28',
 } as const;
 
 export interface GitHubReadRequestOptions {
   cache?: RequestCache;
 }
 
-function authHeaders(token: string) {
-  return { ...GITHUB_API_HEADERS, ...(token ? { authorization: `Bearer ${token}` } : {}) };
+/**
+ * Build request headers with exactly one API version header. Header names are
+ * case-insensitive on the wire, so an override spelled differently from the
+ * default would otherwise be sent twice and GitHub rejects the joined value
+ * (e.g. `2022-11-28,2026-03-10`) with a 400.
+ */
+function authHeaders(
+  token: string,
+  apiVersion: string = GITHUB_API_VERSION
+): Record<string, string> {
+  return {
+    ...GITHUB_API_HEADERS,
+    'x-github-api-version': apiVersion,
+    ...(token ? { authorization: `Bearer ${token}` } : {}),
+  };
 }
 
 const DEFAULT_GITHUB_FILE_READ_MAX_BYTES = 1024 * 1024;
@@ -512,6 +597,29 @@ async function readGitHubFileTextWithLimit(
   return new TextDecoder().decode(await readGitHubFileBytesWithLimit(response, options));
 }
 
+const PUBLIC_GITHUB_ETAG_CACHE_MAX_ENTRIES = 128;
+
+type PublicGitHubEtagCacheEntry = {
+  etag: string;
+  text: string;
+};
+
+const publicGitHubEtagCache = new Map<string, PublicGitHubEtagCacheEntry>();
+
+function touchPublicGitHubEtagCache(key: string, entry: PublicGitHubEtagCacheEntry): void {
+  publicGitHubEtagCache.delete(key);
+  publicGitHubEtagCache.set(key, entry);
+  while (publicGitHubEtagCache.size > PUBLIC_GITHUB_ETAG_CACHE_MAX_ENTRIES) {
+    const oldest = publicGitHubEtagCache.keys().next().value;
+    if (oldest === undefined) break;
+    publicGitHubEtagCache.delete(oldest);
+  }
+}
+
+export function clearPublicGitHubEtagCacheForTest(): void {
+  publicGitHubEtagCache.clear();
+}
+
 async function requestGithubJson<T>(
   url: string,
   token: string,
@@ -524,16 +632,41 @@ async function requestGithubJson<T>(
       headers.set(key, value);
     });
   }
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const usePublicEtag = !token && method === 'GET';
+  const etagKey = usePublicEtag
+    ? `${url}|${headers.get('x-github-api-version') ?? ''}|${headers.get('accept') ?? ''}`
+    : null;
+  const cached = etagKey ? publicGitHubEtagCache.get(etagKey) : undefined;
+  if (cached && !headers.has('if-none-match')) {
+    headers.set('if-none-match', cached.etag);
+  }
   const res = await fetch(url, {
     ...init,
     headers,
   });
+  if (res.status === 304 && cached) {
+    touchPublicGitHubEtagCache(etagKey!, cached);
+    return schema.parse(JSON.parse(cached.text) as unknown);
+  }
   const text = await res.text();
   if (!res.ok) {
     if (res.status === 401) {
       throw new GitHubAuthError();
     }
+    if (isGitHubRateLimitResponse(res.status, res.headers, text)) {
+      throw new GitHubRateLimitError({
+        status: res.status,
+        resetAtMs: parseGitHubRateLimitResetMs(res.headers),
+      });
+    }
     throw new Error(`GitHub API error: ${res.status} ${text}`);
+  }
+  if (etagKey) {
+    const etag = res.headers.get('etag')?.trim();
+    if (etag) {
+      touchPublicGitHubEtagCache(etagKey, { etag, text });
+    }
   }
   const json = JSON.parse(text) as unknown;
   return schema.parse(json);
@@ -820,6 +953,7 @@ async function addGitHubTreeSkillFromDirectory(args: {
   realSkillDir: string;
   inheritedSymlink: boolean;
   skills: ProjectSkill[];
+  fetchRepoText: (pathValue: string) => Promise<string>;
 }): Promise<'added' | 'missing' | 'external-symlink'> {
   const skillMd = await resolveGitHubTreeFile({
     token: args.token,
@@ -834,13 +968,7 @@ async function addGitHubTreeSkillFromDirectory(args: {
     return 'external-symlink';
   }
 
-  const markdown = await githubFetchFileAtCommit(
-    args.token,
-    args.repoFullName,
-    skillMd.path,
-    args.commitHash,
-    { maxBytes: DEFAULT_GITHUB_SKILL_MD_MAX_BYTES }
-  );
+  const markdown = await args.fetchRepoText(skillMd.path);
   const isSymlink = args.inheritedSymlink || skillMd.isSymlink;
   args.skills.push(
     buildProjectSkill({
@@ -861,6 +989,7 @@ async function scanGitHubTreeProjectSkillGroup(args: {
   commitHash: string;
   treeByPath: ReadonlyMap<string, GitHubTreeEntry>;
   skillDir: string;
+  fetchRepoText: (pathValue: string) => Promise<string>;
 }): Promise<ProjectSkillGroup | null> {
   const groupDir = normalizeGitHubSkillDir(args.skillDir);
   const resolvedGroup = await resolveGitHubTreeDirectory({
@@ -897,6 +1026,7 @@ async function scanGitHubTreeProjectSkillGroup(args: {
     realSkillDir: resolvedGroup.path,
     inheritedSymlink: resolvedGroup.isSymlink,
     skills,
+    fetchRepoText: args.fetchRepoText,
   });
   if (rootSkillResult === 'external-symlink') {
     skippedExternalSymlinks += 1;
@@ -935,6 +1065,7 @@ async function scanGitHubTreeProjectSkillGroup(args: {
       realSkillDir: resolvedChild.path,
       inheritedSymlink: resolvedGroup.isSymlink || resolvedChild.isSymlink,
       skills,
+      fetchRepoText: args.fetchRepoText,
     });
     if (addResult === 'external-symlink') {
       skippedExternalSymlinks += 1;
@@ -1100,6 +1231,7 @@ async function addGitHubContentsSkillFromDirectory(args: {
   realSkillDir: string;
   inheritedSymlink: boolean;
   skills: ProjectSkill[];
+  fetchRepoText: (pathValue: string) => Promise<string>;
 }): Promise<'added' | 'missing' | 'external-symlink'> {
   const skillMd = await resolveGitHubContentsFile({
     token: args.token,
@@ -1114,13 +1246,7 @@ async function addGitHubContentsSkillFromDirectory(args: {
     return 'external-symlink';
   }
 
-  const markdown = await githubFetchFileAtCommit(
-    args.token,
-    args.repoFullName,
-    skillMd.path,
-    args.commitHash,
-    { maxBytes: DEFAULT_GITHUB_SKILL_MD_MAX_BYTES }
-  );
+  const markdown = await args.fetchRepoText(skillMd.path);
   const isSymlink = args.inheritedSymlink || skillMd.isSymlink;
   args.skills.push(
     buildProjectSkill({
@@ -1140,6 +1266,7 @@ async function scanGitHubContentsProjectSkillGroup(args: {
   repoFullName: string;
   commitHash: string;
   skillDir: string;
+  fetchRepoText: (pathValue: string) => Promise<string>;
 }): Promise<ProjectSkillGroup | null> {
   const groupDir = normalizeGitHubSkillDir(args.skillDir);
   const resolvedGroup = await resolveGitHubContentsDirectory({
@@ -1174,6 +1301,7 @@ async function scanGitHubContentsProjectSkillGroup(args: {
     realSkillDir: resolvedGroup.path,
     inheritedSymlink: resolvedGroup.isSymlink,
     skills,
+    fetchRepoText: args.fetchRepoText,
   });
   if (rootSkillResult === 'external-symlink') {
     skippedExternalSymlinks += 1;
@@ -1210,6 +1338,7 @@ async function scanGitHubContentsProjectSkillGroup(args: {
       realSkillDir,
       inheritedSymlink: resolvedGroup.isSymlink || entryIsSymlink,
       skills,
+      fetchRepoText: args.fetchRepoText,
     });
     if (addResult === 'external-symlink') {
       skippedExternalSymlinks += 1;
@@ -1230,6 +1359,194 @@ async function scanGitHubContentsProjectSkillGroup(args: {
     skills,
     truncated: false,
     ...(skippedExternalSymlinks > 0 ? { skippedExternalSymlinks } : {}),
+  };
+}
+
+function normalizeGitHubLocalLockSource(source: string): string | null {
+  const trimmed = source.trim().replace(/\\/g, '/');
+  if (!trimmed || trimmed.includes('\0') || trimmed.startsWith('/')) {
+    return null;
+  }
+  const parts: string[] = [];
+  for (const rawPart of trimmed.split('/')) {
+    if (!rawPart || rawPart === '.') {
+      continue;
+    }
+    if (rawPart === '..') {
+      if (parts.length === 0) {
+        return null;
+      }
+      parts.pop();
+      continue;
+    }
+    parts.push(rawPart);
+  }
+  return parts.join('/');
+}
+
+function ensureSkillMdPath(rawPath: string): string {
+  const trimmed = rawPath.replace(/\/+$/, '');
+  const lower = trimmed.toLowerCase();
+  if (lower === 'skill.md' || lower.endsWith('/skill.md')) {
+    return trimmed;
+  }
+  return `${trimmed}/SKILL.md`;
+}
+
+function getLocalLockSkillCandidatePaths(entry: ParsedSkillsLockEntry): string[] {
+  const normalizedSource = normalizeGitHubLocalLockSource(entry.source);
+  if (normalizedSource === null) {
+    return [];
+  }
+  const candidates: string[] = [];
+  const addCandidate = (rawPath: string) => {
+    const normalized = normalizeGitHubRepoPath(rawPath);
+    if (normalized && !candidates.includes(normalized)) {
+      candidates.push(normalized);
+    }
+  };
+
+  if (entry.skillPath) {
+    addCandidate(ensureSkillMdPath(entry.skillPath));
+    if (normalizedSource) {
+      addCandidate(ensureSkillMdPath(`${normalizedSource}/${entry.skillPath}`));
+    }
+  }
+
+  const isSafeKeySegment =
+    !entry.key.includes('/') &&
+    !entry.key.includes('\\') &&
+    entry.key !== '.' &&
+    entry.key !== '..';
+  if (normalizedSource) {
+    if (isSafeKeySegment) {
+      addCandidate(`${normalizedSource}/${entry.key}/SKILL.md`);
+    }
+    addCandidate(`${normalizedSource}/SKILL.md`);
+  } else if (isSafeKeySegment) {
+    addCandidate(`${entry.key}/SKILL.md`);
+  }
+
+  return candidates;
+}
+
+function buildLockfileProjectSkill(args: {
+  entry: ParsedSkillsLockEntry;
+  resolved?: { path: string; isSymlink: boolean };
+  markdown?: string;
+}): ProjectSkill {
+  const { entry, resolved, markdown } = args;
+  const lockfile: ProjectSkillLockfileMeta = {
+    source: entry.source,
+    sourceType: entry.sourceType,
+    ...(entry.ref ? { ref: entry.ref } : {}),
+    ...(entry.commit ? { commit: entry.commit } : {}),
+    ...(entry.skillPath ? { skillPath: entry.skillPath } : {}),
+  };
+
+  if (resolved && markdown !== undefined) {
+    let metadata: ReturnType<typeof extractProjectSkillMetadata>;
+    try {
+      metadata = extractProjectSkillMetadata(markdown, entry.key);
+    } catch {
+      metadata = { name: entry.key };
+    }
+    const content = getSkillMarkdownBody(markdown);
+    return {
+      id: `${SKILLS_LOCK_FILE}/${entry.key}`,
+      relativePath: resolved.path,
+      isSymlink: resolved.isSymlink,
+      ...(resolved.isSymlink
+        ? { symlinkTarget: resolved.path.split('/').slice(0, -1).join('/') }
+        : {}),
+      ...(content ? { content } : {}),
+      ...metadata,
+      lockfile,
+    };
+  }
+
+  return {
+    id: `${SKILLS_LOCK_FILE}/${entry.key}`,
+    name: entry.key,
+    relativePath: entry.skillPath ?? entry.source,
+    isSymlink: false,
+    lockfile,
+  };
+}
+
+async function scanGitHubLockfileProjectSkillGroup(args: {
+  resolveFile: (
+    pathValue: string
+  ) => Promise<{ kind: 'file'; path: string; isSymlink: boolean } | 'external-symlink' | null>;
+  fetchRepoText: (pathValue: string) => Promise<string>;
+}): Promise<ProjectSkillGroup | null> {
+  const lockFile = await args.resolveFile(SKILLS_LOCK_FILE);
+  if (!lockFile || lockFile === 'external-symlink') {
+    return null;
+  }
+
+  let rawLockJson: string;
+  try {
+    rawLockJson = await args.fetchRepoText(lockFile.path);
+  } catch (error) {
+    if (error instanceof GitHubAuthError) {
+      throw error;
+    }
+    return null;
+  }
+
+  const entries = parseSkillsLockFile(rawLockJson);
+  if (entries.length === 0) {
+    return null;
+  }
+
+  const skills: ProjectSkill[] = [];
+  for (const entry of entries) {
+    if (entry.sourceType === 'local') {
+      let resolved: { path: string; isSymlink: boolean } | undefined;
+      let markdown: string | undefined;
+      for (const candidatePath of getLocalLockSkillCandidatePaths(entry)) {
+        let match: { kind: 'file'; path: string; isSymlink: boolean } | 'external-symlink' | null;
+        try {
+          match = await args.resolveFile(candidatePath);
+        } catch (error) {
+          if (error instanceof GitHubAuthError) {
+            throw error;
+          }
+          continue;
+        }
+        if (!match || match === 'external-symlink') {
+          continue;
+        }
+        try {
+          markdown = await args.fetchRepoText(match.path);
+          resolved = { path: match.path, isSymlink: match.isSymlink };
+          break;
+        } catch (error) {
+          if (error instanceof GitHubAuthError) {
+            throw error;
+          }
+        }
+      }
+      skills.push(buildLockfileProjectSkill({ entry, resolved, markdown }));
+      continue;
+    }
+
+    // External locked entries stay read-only metadata without cross-repo API fetches.
+    skills.push(buildLockfileProjectSkill({ entry }));
+  }
+
+  skills.sort((left, right) => {
+    const nameCompare = left.name.localeCompare(right.name);
+    return nameCompare === 0 ? left.id.localeCompare(right.id) : nameCompare;
+  });
+
+  return {
+    scope: 'project',
+    dir: SKILLS_LOCK_FILE,
+    sourceKind: 'lockfile',
+    skills,
+    truncated: false,
   };
 }
 
@@ -1361,7 +1678,7 @@ async function githubFetchFileBodyAtCommit<T>(
     headers: {
       accept: 'application/vnd.github.raw',
       ...(token ? { authorization: `Bearer ${token}` } : {}),
-      'x-github-api-version': '2022-11-28',
+      'x-github-api-version': GITHUB_API_VERSION,
     },
   });
 
@@ -1378,6 +1695,12 @@ async function githubFetchFileBodyAtCommit<T>(
   }
 
   const body = await res.text();
+  if (isGitHubRateLimitResponse(res.status, res.headers, body)) {
+    throw new GitHubRateLimitError({
+      status: res.status,
+      resetAtMs: parseGitHubRateLimitResetMs(res.headers),
+    });
+  }
   if (res.status === 403 && body.toLowerCase().includes('too large')) {
     const rawUrl = `https://raw.githubusercontent.com/${repoFullName}/${encodeURIComponent(
       commitHash
@@ -1671,6 +1994,18 @@ export async function githubFetchProjectSkillsAtCommit(
     GithubTreeSchema
   );
 
+  const fileTextCache = new Map<string, Promise<string>>();
+  const fetchRepoText = (pathValue: string): Promise<string> => {
+    let pending = fileTextCache.get(pathValue);
+    if (!pending) {
+      pending = githubFetchFileAtCommit(token, repoFullName, pathValue, commitHash, {
+        maxBytes: DEFAULT_GITHUB_SKILL_MD_MAX_BYTES,
+      });
+      fileTextCache.set(pathValue, pending);
+    }
+    return pending;
+  };
+
   const groups: ProjectSkillGroup[] = [];
   if (tree.truncated === true) {
     for (const skillDir of normalizedSkillDirs) {
@@ -1680,6 +2015,7 @@ export async function githubFetchProjectSkillsAtCommit(
           repoFullName,
           commitHash,
           skillDir,
+          fetchRepoText,
         });
         if (group) {
           groups.push(group);
@@ -1692,6 +2028,21 @@ export async function githubFetchProjectSkillsAtCommit(
           truncated: false,
           error: error instanceof Error ? error.message : String(error),
         });
+      }
+    }
+
+    try {
+      const lockfileGroup = await scanGitHubLockfileProjectSkillGroup({
+        resolveFile: (pathValue) =>
+          resolveGitHubContentsFile({ token, repoFullName, commitHash, pathValue }),
+        fetchRepoText,
+      });
+      if (lockfileGroup) {
+        groups.push(lockfileGroup);
+      }
+    } catch (error) {
+      if (error instanceof GitHubAuthError) {
+        throw error;
       }
     }
   } else {
@@ -1712,6 +2063,7 @@ export async function githubFetchProjectSkillsAtCommit(
           commitHash,
           treeByPath,
           skillDir,
+          fetchRepoText,
         });
         if (group) {
           groups.push(group);
@@ -1724,6 +2076,21 @@ export async function githubFetchProjectSkillsAtCommit(
           truncated: false,
           error: error instanceof Error ? error.message : String(error),
         });
+      }
+    }
+
+    try {
+      const lockfileGroup = await scanGitHubLockfileProjectSkillGroup({
+        resolveFile: (pathValue) =>
+          resolveGitHubTreeFile({ token, repoFullName, treeByPath, pathValue }),
+        fetchRepoText,
+      });
+      if (lockfileGroup) {
+        groups.push(lockfileGroup);
+      }
+    } catch (error) {
+      if (error instanceof GitHubAuthError) {
+        throw error;
       }
     }
   }
@@ -2009,6 +2376,30 @@ function normalizeMergeableState(value: string | null | undefined): GitHubMergea
     : 'unknown';
 }
 
+function normalizeMergeMethod(value: string | null | undefined): GitHubMergeMethod | null {
+  if (!value) return null;
+  const lower = value.toLowerCase();
+  if (lower === 'merge' || lower === 'squash' || lower === 'rebase') return lower;
+  return null;
+}
+
+const MERGE_QUEUE_ENTRY_STATES = new Set<GitHubMergeQueueEntryState>([
+  'QUEUED',
+  'AWAITING_CHECKS',
+  'MERGEABLE',
+  'UNMERGEABLE',
+  'LOCKED',
+]);
+
+function normalizeMergeQueueEntryState(
+  value: string | null | undefined
+): GitHubMergeQueueEntryState | null {
+  if (!value) return null;
+  return MERGE_QUEUE_ENTRY_STATES.has(value as GitHubMergeQueueEntryState)
+    ? (value as GitHubMergeQueueEntryState)
+    : null;
+}
+
 const GithubPullRequestDetailsSchema = z
   .object({
     number: z.number(),
@@ -2032,6 +2423,13 @@ const GithubPullRequestDetailsSchema = z
     commits: z.number().optional(),
     mergeable: z.boolean().nullable().optional(),
     mergeable_state: z.string().nullable().optional(),
+    auto_merge: z
+      .object({
+        merge_method: z.string().nullable().optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
     stack: z
       .object({
         number: z.number().int().positive(),
@@ -2073,6 +2471,12 @@ const GithubPullRequestDetailsSchema = z
           position: item.stack.position,
           size: item.stack.size,
           baseRef: item.stack.base.ref,
+        }
+      : null,
+    autoMerge: item.auto_merge
+      ? {
+          enabled: true,
+          mergeMethod: normalizeMergeMethod(item.auto_merge.merge_method),
         }
       : null,
   }));
@@ -2162,6 +2566,141 @@ const GithubCheckRunsResponseSchema = z
   })
   .passthrough();
 
+const GithubPullRequestMergeQueueGraphQlSchema = z
+  .object({
+    data: z
+      .object({
+        repository: z
+          .object({
+            autoMergeAllowed: z.boolean().optional(),
+            mergeCommitAllowed: z.boolean().optional(),
+            squashMergeAllowed: z.boolean().optional(),
+            rebaseMergeAllowed: z.boolean().optional(),
+            mergeQueue: z
+              .object({
+                id: z.string(),
+                configuration: z
+                  .object({ mergeMethod: z.string().nullable().optional() })
+                  .passthrough()
+                  .nullable()
+                  .optional(),
+              })
+              .passthrough()
+              .nullable()
+              .optional(),
+            pullRequest: z
+              .object({
+                isInMergeQueue: z.boolean().optional(),
+                mergeQueueEntry: z
+                  .object({
+                    id: z.string(),
+                    position: z.number().nullable().optional(),
+                    state: z.string().nullable().optional(),
+                  })
+                  .passthrough()
+                  .nullable()
+                  .optional(),
+                autoMergeRequest: z
+                  .object({
+                    enabledAt: z.string().nullable().optional(),
+                    mergeMethod: z.string().nullable().optional(),
+                  })
+                  .passthrough()
+                  .nullable()
+                  .optional(),
+                viewerCanEnableAutoMerge: z.boolean().optional(),
+                viewerCanDisableAutoMerge: z.boolean().optional(),
+              })
+              .passthrough()
+              .nullable()
+              .optional(),
+          })
+          .passthrough()
+          .nullable()
+          .optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
+    errors: z.array(z.object({ message: z.string() }).passthrough()).optional(),
+  })
+  .passthrough();
+
+async function fetchPullRequestMergeQueueMetadata(
+  token: string,
+  repoFullName: string,
+  prNumber: number,
+  baseRef: string,
+  options?: GitHubReadRequestOptions
+): Promise<{
+  mergeQueue: GitHubMergeQueueState;
+  autoMerge: GitHubAutoMergeState;
+  allowedMergeMethods?: GitHubMergeMethod[];
+} | null> {
+  const [owner, name] = repoFullName.split('/');
+  if (!token || !owner || !name || !baseRef) return null;
+  const query = `query PullRequestMergeQueueState($owner: String!, $name: String!, $number: Int!, $baseRef: String!) {
+    repository(owner: $owner, name: $name) {
+      autoMergeAllowed
+      mergeCommitAllowed
+      squashMergeAllowed
+      rebaseMergeAllowed
+      mergeQueue(branch: $baseRef) { id configuration { mergeMethod } }
+      pullRequest(number: $number) {
+        isInMergeQueue
+        mergeQueueEntry { id position state }
+        autoMergeRequest { enabledAt mergeMethod }
+        viewerCanEnableAutoMerge
+        viewerCanDisableAutoMerge
+      }
+    }
+  }`;
+  const res = await fetch('https://api.github.com/graphql', {
+    method: 'POST',
+    headers: { ...authHeaders(token), 'content-type': 'application/json' },
+    body: JSON.stringify({ query, variables: { owner, name, number: prNumber, baseRef } }),
+    cache: options?.cache,
+  });
+  if (!res.ok) return null;
+  const parsed = GithubPullRequestMergeQueueGraphQlSchema.safeParse(
+    JSON.parse(await res.text()) as unknown
+  );
+  if (!parsed.success) return null;
+  const repo = parsed.data.data?.repository;
+  const pr = repo?.pullRequest;
+  if (!repo || !pr) return null;
+  const entry = pr.mergeQueueEntry
+    ? {
+        id: pr.mergeQueueEntry.id,
+        position: pr.mergeQueueEntry.position ?? null,
+        state: normalizeMergeQueueEntryState(pr.mergeQueueEntry.state),
+      }
+    : null;
+  const inQueue = Boolean(pr.isInMergeQueue || entry);
+  const mergeQueue: GitHubMergeQueueState = {
+    enabled: Boolean(repo.mergeQueue) || inQueue,
+    inQueue,
+    mergeMethod: normalizeMergeMethod(repo.mergeQueue?.configuration?.mergeMethod),
+    entry,
+  };
+  const autoMerge: GitHubAutoMergeState = {
+    enabled: Boolean(pr.autoMergeRequest),
+    mergeMethod: normalizeMergeMethod(pr.autoMergeRequest?.mergeMethod),
+    allowed: repo.autoMergeAllowed ?? false,
+    viewerCanEnable: pr.viewerCanEnableAutoMerge ?? false,
+    viewerCanDisable: pr.viewerCanDisableAutoMerge ?? false,
+  };
+  const allowedMergeMethods: GitHubMergeMethod[] = [];
+  if (repo.mergeCommitAllowed) allowedMergeMethods.push('merge');
+  if (repo.squashMergeAllowed) allowedMergeMethods.push('squash');
+  if (repo.rebaseMergeAllowed) allowedMergeMethods.push('rebase');
+  return {
+    mergeQueue,
+    autoMerge,
+    ...(allowedMergeMethods.length > 0 ? { allowedMergeMethods } : {}),
+  };
+}
+
 /**
  * Fetch the full Pull Request payload (title/body/branches/diff stats/etc.).
  */
@@ -2171,12 +2710,33 @@ export async function githubFetchPullRequestDetails(
   prNumber: number,
   options?: GitHubReadRequestOptions
 ): Promise<GitHubPullRequestDetails> {
-  const details = await fetchGithubJson(
+  let details = await fetchGithubJson(
     `https://api.github.com/repos/${repoFullName}/pulls/${prNumber}`,
     token,
     GithubPullRequestDetailsSchema,
-    { ...options, headers: { 'x-github-api-version': '2026-03-10' } }
+    { ...options, headers: { 'x-github-api-version': GITHUB_MERGE_QUEUE_API_VERSION } }
   );
+  if (token && details.state === 'open' && !details.merged) {
+    try {
+      const queueMeta = await fetchPullRequestMergeQueueMetadata(
+        token,
+        repoFullName,
+        prNumber,
+        details.baseRef,
+        options
+      );
+      if (queueMeta) {
+        details = {
+          ...details,
+          mergeQueue: queueMeta.mergeQueue,
+          autoMerge: queueMeta.autoMerge,
+          ...(queueMeta.allowedMergeMethods
+            ? { allowedMergeMethods: queueMeta.allowedMergeMethods }
+            : {}),
+        };
+      }
+    } catch {}
+  }
   if (!details.stack) return details;
   try {
     const stack = await fetchGithubJson(
@@ -2193,7 +2753,7 @@ export async function githubFetchPullRequestDetails(
           })
         ),
       }),
-      { ...options, headers: { 'x-github-api-version': '2026-03-10' } }
+      { ...options, headers: { 'x-github-api-version': GITHUB_MERGE_QUEUE_API_VERSION } }
     );
     return {
       ...details,
@@ -2423,11 +2983,9 @@ const GithubMergeResponseSchema = z
   .object({ sha: z.string(), merged: z.boolean().optional(), message: z.string().optional() })
   .passthrough();
 
-export interface GitHubMergeResult {
-  sha: string;
-  merged: boolean;
-  message: string;
-}
+export type GitHubMergeResult =
+  | { sha: string; merged: boolean; queued?: false; message: string }
+  | { merged: false; queued: true; message: string };
 
 export class GitHubMergeError extends Error {
   readonly status: number;
@@ -2439,6 +2997,12 @@ export class GitHubMergeError extends Error {
   }
 }
 
+export function isGitHubAutoMergeCleanStatusError(error: unknown): boolean {
+  return (
+    error instanceof GitHubMergeError && /pull request is in clean status/i.test(error.message)
+  );
+}
+
 /**
  * Check whether a branch exists in a repo. Returns false on 404, true on
  * 200. Any other status surfaces as an error so the UI can choose not to
@@ -2447,11 +3011,12 @@ export class GitHubMergeError extends Error {
 export async function githubBranchExists(
   token: string,
   repoFullName: string,
-  branchName: string
+  branchName: string,
+  options?: { signal?: AbortSignal }
 ): Promise<boolean> {
   const encoded = encodeGitHubPath(branchName);
   const url = `https://api.github.com/repos/${repoFullName}/branches/${encoded}`;
-  const res = await fetch(url, { headers: authHeaders(token) });
+  const res = await fetch(url, { headers: authHeaders(token), signal: options?.signal });
   if (res.status === 200) return true;
   if (res.status === 404) return false;
   const text = await res.text();
@@ -2527,27 +3092,231 @@ export async function githubMarkPullRequestReadyForReview(
       pullRequest { id isDraft }
     }
   }`;
+  await requestGithubGraphQl(token, query, { id: pullRequestNodeId }, GithubGraphQlErrorsSchema, {
+    errorMode: 'api',
+  });
+}
+
+const GitHubAsyncMergeResponseSchema = z.object({
+  status: z.enum(['pending', 'merged', 'enqueued', 'failed']),
+  details: z.object({
+    message: z.string(),
+    uuid: z.string().optional(),
+    sha: z.string().optional(),
+    merge_action: z.string().optional(),
+    expected_head_sha: z.string().optional(),
+  }),
+});
+
+function githubMergeError(status: number, text: string): GitHubMergeError {
+  if (status === 401) throw new GitHubAuthError();
+  let message = `GitHub merge failed: ${status}`;
+  try {
+    const body = JSON.parse(text) as { message?: string };
+    if (body.message) message = body.message;
+  } catch {
+    if (text.trim()) message = text;
+  }
+  return new GitHubMergeError({ status, message });
+}
+
+function readGitHubAsyncMergeError(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+async function githubEnqueuePullRequest(
+  token: string,
+  mergeUrl: string,
+  sha: string | undefined
+): Promise<GitHubMergeResult> {
+  const endpoint = `${mergeUrl}-async`;
+  const signal = AbortSignal.timeout(15_000);
+  const headers = authHeaders(token, GITHUB_MERGE_QUEUE_API_VERSION);
+  let response = await fetch(endpoint, {
+    method: 'PUT',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ merge_action: 'merge_queue', sha }),
+    signal,
+  });
+  let statusUrl: string | undefined;
+  for (let attempt = 0; attempt < 13; attempt += 1) {
+    const text = await response.text();
+    const httpError =
+      !response.ok && response.status !== 409 ? githubMergeError(response.status, text) : undefined;
+    const parsed = GitHubAsyncMergeResponseSchema.safeParse(
+      httpError ? readGitHubAsyncMergeError(text) : (JSON.parse(text) as unknown)
+    );
+    if (!parsed.success) throw httpError ?? parsed.error;
+    const { status, details } = parsed.data;
+    if (httpError) {
+      if (status === 'failed')
+        throw new GitHubMergeError({ status: response.status, message: details.message });
+      throw httpError;
+    }
+    if (
+      response.status === 409 &&
+      (status !== 'pending' ||
+        details.merge_action !== 'merge_queue' ||
+        (sha !== undefined && details.expected_head_sha !== sha))
+    ) {
+      throw new GitHubMergeError({ status: 409, message: details.message });
+    }
+    if (status === 'enqueued') return { merged: false, queued: true, message: details.message };
+    if (status === 'merged' && details.sha) {
+      return { sha: details.sha, merged: true, message: details.message };
+    }
+    if (status !== 'pending') {
+      throw new GitHubMergeError({ status: response.status, message: details.message });
+    }
+    if (!statusUrl && details.uuid) statusUrl = `${endpoint}/${encodeURIComponent(details.uuid)}`;
+    if (!statusUrl || attempt === 12 || signal.aborted) break;
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 750));
+    response = await fetch(statusUrl, { headers, signal, cache: 'no-store' });
+  }
+  throw new GitHubMergeError({
+    status: 504,
+    message:
+      'GitHub accepted the merge request but has not confirmed the result yet. Check the pull request on GitHub.',
+  });
+}
+
+export interface GitHubAutoMergeResult {
+  enabled: boolean;
+  queued: boolean;
+  mergeMethod: GitHubMergeMethod | null;
+}
+
+const GithubGraphQlErrorsSchema = z
+  .object({
+    errors: z.array(z.object({ message: z.string() }).passthrough()).optional(),
+  })
+  .passthrough();
+
+async function requestGithubGraphQl<T>(
+  token: string,
+  query: string,
+  variables: Record<string, unknown>,
+  schema: z.ZodType<T>,
+  options?: { errorMode?: 'api' | 'merge' }
+): Promise<T> {
+  const errorMode = options?.errorMode ?? 'merge';
   const res = await fetch('https://api.github.com/graphql', {
     method: 'POST',
     headers: { ...authHeaders(token), 'content-type': 'application/json' },
-    body: JSON.stringify({ query, variables: { id: pullRequestNodeId } }),
+    body: JSON.stringify({ query, variables }),
   });
   const text = await res.text();
   if (!res.ok) {
     if (res.status === 401) throw new GitHubAuthError();
-    throw new Error(`GitHub API error: ${res.status} ${text}`);
+    if (errorMode === 'api') throw new Error(`GitHub API error: ${res.status} ${text}`);
+    throw githubMergeError(res.status, text);
   }
-  // GraphQL returns 200 even for application errors — surface them explicitly
-  // so the UI can show why marking-ready failed (e.g. PR no longer in draft).
-  const parsed = z
-    .object({
-      errors: z.array(z.object({ message: z.string() }).passthrough()).optional(),
-    })
-    .passthrough()
-    .parse(JSON.parse(text) as unknown);
-  if (parsed.errors && parsed.errors.length > 0) {
-    throw new Error(parsed.errors.map((e) => e.message).join('; '));
+  const json = JSON.parse(text) as unknown;
+  const errCheck = GithubGraphQlErrorsSchema.parse(json);
+  if (errCheck.errors && errCheck.errors.length > 0) {
+    const message = errCheck.errors.map((e) => e.message).join('; ');
+    if (errorMode === 'api') throw new Error(message);
+    throw new GitHubMergeError({ status: 422, message });
   }
+  return schema.parse(json);
+}
+
+const GithubEnableAutoMergeResponseSchema = z
+  .object({
+    data: z
+      .object({
+        enablePullRequestAutoMerge: z
+          .object({
+            pullRequest: z
+              .object({
+                isInMergeQueue: z.boolean().optional(),
+                mergeQueueEntry: z.object({ id: z.string() }).passthrough().nullable().optional(),
+                autoMergeRequest: z
+                  .object({
+                    mergeMethod: z.string().nullable().optional(),
+                  })
+                  .passthrough()
+                  .nullable()
+                  .optional(),
+              })
+              .passthrough()
+              .nullable()
+              .optional(),
+          })
+          .passthrough()
+          .nullable()
+          .optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
+  })
+  .passthrough();
+
+export async function githubEnablePullRequestAutoMerge(
+  token: string,
+  pullRequestNodeId: string,
+  input?: {
+    method?: GitHubMergeMethod;
+    expectedHeadOid?: string;
+  }
+): Promise<GitHubAutoMergeResult> {
+  const mutationInput: Record<string, unknown> = { pullRequestId: pullRequestNodeId };
+  if (input?.method) {
+    mutationInput.mergeMethod = input.method.toUpperCase();
+  }
+  if (input?.expectedHeadOid) {
+    mutationInput.expectedHeadOid = input.expectedHeadOid;
+  }
+  const query = `mutation EnableAutoMerge($input: EnablePullRequestAutoMergeInput!) {
+    enablePullRequestAutoMerge(input: $input) {
+      pullRequest {
+        isInMergeQueue
+        mergeQueueEntry { id }
+        autoMergeRequest { mergeMethod }
+      }
+    }
+  }`;
+  const parsed = await requestGithubGraphQl(
+    token,
+    query,
+    { input: mutationInput },
+    GithubEnableAutoMergeResponseSchema
+  );
+  const pr = parsed.data?.enablePullRequestAutoMerge?.pullRequest;
+  return {
+    enabled: Boolean(pr?.autoMergeRequest ?? true),
+    queued: Boolean(pr?.isInMergeQueue || pr?.mergeQueueEntry),
+    mergeMethod: normalizeMergeMethod(pr?.autoMergeRequest?.mergeMethod) ?? input?.method ?? null,
+  };
+}
+
+export async function githubDisablePullRequestAutoMerge(
+  token: string,
+  pullRequestNodeId: string
+): Promise<void> {
+  const query = `mutation DisableAutoMerge($id: ID!) {
+    disablePullRequestAutoMerge(input: { pullRequestId: $id }) {
+      pullRequest { id }
+    }
+  }`;
+  await requestGithubGraphQl(token, query, { id: pullRequestNodeId }, GithubGraphQlErrorsSchema);
+}
+
+export async function githubDequeuePullRequest(
+  token: string,
+  pullRequestNodeId: string
+): Promise<void> {
+  const query = `mutation DequeuePullRequest($id: ID!) {
+    dequeuePullRequest(input: { id: $id }) {
+      mergeQueueEntry { id }
+    }
+  }`;
+  await requestGithubGraphQl(token, query, { id: pullRequestNodeId }, GithubGraphQlErrorsSchema);
 }
 
 /**
@@ -2564,29 +3333,33 @@ export async function githubMergePullRequest(
     commitTitle?: string;
     commitMessage?: string;
     sha?: string;
+    mergeQueue?: boolean;
   }
 ): Promise<GitHubMergeResult> {
+  const mergeUrl = `https://api.github.com/repos/${repoFullName}/pulls/${prNumber}/merge`;
+  if (input.mergeQueue) {
+    return githubEnqueuePullRequest(token, mergeUrl, input.sha);
+  }
   const payload: Record<string, unknown> = { merge_method: input.method };
   if (input.commitTitle) payload.commit_title = input.commitTitle;
   if (input.commitMessage) payload.commit_message = input.commitMessage;
   if (input.sha) payload.sha = input.sha;
 
-  const res = await fetch(`https://api.github.com/repos/${repoFullName}/pulls/${prNumber}/merge`, {
+  const res = await fetch(mergeUrl, {
     method: 'PUT',
     headers: { ...authHeaders(token), 'content-type': 'application/json' },
     body: JSON.stringify(payload),
   });
   const text = await res.text();
   if (!res.ok) {
-    if (res.status === 401) throw new GitHubAuthError();
-    let message = `GitHub merge failed: ${res.status}`;
-    try {
-      const body = JSON.parse(text) as { message?: string };
-      if (body.message) message = body.message;
-    } catch {
-      if (text.trim()) message = text;
+    const error = githubMergeError(res.status, text);
+    if (
+      res.status === 405 &&
+      /^changes must be made through the merge queue\.?$/iu.test(error.message.trim())
+    ) {
+      return githubEnqueuePullRequest(token, mergeUrl, input.sha);
     }
-    throw new GitHubMergeError({ status: res.status, message });
+    throw error;
   }
   const parsed = GithubMergeResponseSchema.parse(JSON.parse(text) as unknown);
   return {
@@ -2617,6 +3390,12 @@ export async function githubFetchCheckRuns(
     if (res.status === 401) {
       throw new GitHubAuthError();
     }
+    if (isGitHubRateLimitResponse(res.status, res.headers, text)) {
+      throw new GitHubRateLimitError({
+        status: res.status,
+        resetAtMs: parseGitHubRateLimitResetMs(res.headers),
+      });
+    }
     if (res.status === 403 || res.status === 503) {
       throw new GitHubPermissionError({
         resource: 'check-runs',
@@ -2630,4 +3409,446 @@ export async function githubFetchCheckRuns(
   }
   const payload = GithubCheckRunsResponseSchema.parse(JSON.parse(text) as unknown);
   return summarizeLatestCheckRuns(payload.check_runs);
+}
+
+const GithubRepoPullRequestsGraphQlNodeSchema = z
+  .object({
+    number: z.number(),
+    title: z.string(),
+    url: z.string().url().optional(),
+    state: z.string(),
+    isDraft: z.boolean().optional(),
+    isInMergeQueue: z.boolean().optional(),
+    mergeStateStatus: z.string().nullable().optional(),
+    mergeable: z.string().nullable().optional(),
+    reviewDecision: z.string().nullable().optional(),
+    headRefName: z.string().nullable().optional(),
+    baseRefName: z.string().nullable().optional(),
+    updatedAt: z.string(),
+    createdAt: z.string().nullable().optional(),
+    additions: z.number().nullable().optional(),
+    deletions: z.number().nullable().optional(),
+    comments: z.object({ totalCount: z.number().optional() }).passthrough().nullable().optional(),
+    author: z
+      .object({
+        login: z.string(),
+        avatarUrl: z.string().nullable().optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
+    commits: z
+      .object({
+        nodes: z
+          .array(
+            z
+              .object({
+                commit: z
+                  .object({
+                    statusCheckRollup: z
+                      .object({ state: z.string().nullable().optional() })
+                      .passthrough()
+                      .nullable()
+                      .optional(),
+                  })
+                  .passthrough()
+                  .nullable()
+                  .optional(),
+              })
+              .passthrough()
+              .nullable()
+          )
+          .nullable()
+          .optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
+  })
+  .passthrough();
+
+const GithubRepoPullRequestsGraphQlResponseSchema = z
+  .object({
+    data: z
+      .object({
+        repository: z
+          .object({
+            nameWithOwner: z.string().optional(),
+            pullRequests: z
+              .object({
+                nodes: z
+                  .array(GithubRepoPullRequestsGraphQlNodeSchema.nullable())
+                  .nullable()
+                  .optional(),
+              })
+              .passthrough()
+              .nullable()
+              .optional(),
+          })
+          .passthrough()
+          .nullable()
+          .optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
+    errors: z
+      .array(
+        z
+          .object({
+            message: z.string(),
+            type: z.string().optional(),
+          })
+          .passthrough()
+      )
+      .optional(),
+  })
+  .passthrough();
+
+const GithubRepoPullRequestRestItemSchema = z
+  .object({
+    number: z.number(),
+    title: z.string(),
+    html_url: z.string().url().optional(),
+    state: z.string(),
+    draft: z.boolean().optional(),
+    merged_at: z.string().nullable().optional(),
+    updated_at: z.string(),
+    created_at: z.string().nullable().optional(),
+    user: z
+      .object({
+        login: z.string(),
+        avatar_url: z.string().nullable().optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
+    head: z.object({ ref: z.string().nullable().optional() }).passthrough().nullable().optional(),
+    base: z.object({ ref: z.string().nullable().optional() }).passthrough().nullable().optional(),
+  })
+  .passthrough();
+
+const GithubRepoPullRequestsRestListSchema = z.array(GithubRepoPullRequestRestItemSchema);
+
+function mapGraphQlRollupCiState(
+  state: string | null | undefined
+): SessionPullRequestCiState | null {
+  switch (state) {
+    case 'SUCCESS':
+      return 's';
+    case 'FAILURE':
+      return 'f';
+    case 'PENDING':
+      return 'p';
+    case 'ERROR':
+      return 'e';
+    case 'EXPECTED':
+      return 'x';
+    default:
+      return null;
+  }
+}
+
+function mapGraphQlMergeState(args: {
+  status: PrStatus;
+  isInMergeQueue?: boolean;
+  mergeStateStatus?: string | null;
+  mergeable?: string | null;
+}): SessionPullRequestMergeState | null {
+  if (args.status === 'open' && args.isInMergeQueue) return 'q';
+  switch (args.mergeStateStatus) {
+    case 'CLEAN':
+      return 'c';
+    case 'BLOCKED':
+      return 'b';
+    case 'DIRTY':
+      return 'd';
+    case 'BEHIND':
+      return 'h';
+    case 'UNSTABLE':
+    case 'HAS_HOOKS':
+      return 'u';
+    case 'DRAFT':
+      return null;
+    default:
+      return args.mergeable === 'CONFLICTING' ? 'd' : null;
+  }
+}
+
+function mapGraphQlReviewDecision(
+  value: string | null | undefined
+): PrOverviewReviewDecision | null {
+  if (value === 'APPROVED' || value === 'CHANGES_REQUESTED' || value === 'REVIEW_REQUIRED') {
+    return value;
+  }
+  return null;
+}
+
+function parseIsoTimestampMs(value: string | null | undefined): number | undefined {
+  if (!value) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+const DEFAULT_REPO_PRS_TIMEOUT_MS = 15_000;
+
+export interface GitHubFetchRepoPullRequestsOptions extends GitHubReadRequestOptions {
+  /** Which PR states to request. Defaults to `'open'`. */
+  states?: PrOverviewStateFilter;
+  /** Maximum number of pull requests to return (clamped to 1..100). Defaults to `50`. */
+  limit?: number;
+  /** Optional abort signal (combined with a 15-second request timeout). */
+  signal?: AbortSignal;
+}
+
+/**
+ * Fetch repository pull request summaries for the PR overview.
+ *
+ * When `token` is provided, uses a single GraphQL query that includes CI rollup,
+ * merge-queue / conflict state, review decision, and diff stats. When `token` is
+ * empty (anonymous public-repository read), falls back to the unauthenticated
+ * GitHub REST pulls endpoint with `credentials: 'omit'` and `redirect: 'error'`.
+ */
+export async function githubFetchRepoPullRequests(
+  token: string,
+  repoFullName: string,
+  options?: GitHubFetchRepoPullRequestsOptions
+): Promise<RemotePullRequestSummary[]> {
+  const trimmedRepo = repoFullName.trim();
+  if (!/^[\w.-]+\/[\w.-]+$/.test(trimmedRepo)) {
+    return [];
+  }
+  const [owner, name] = trimmedRepo.split('/');
+  if (!owner || !name) {
+    return [];
+  }
+
+  const states = options?.states ?? 'open';
+  const limit = Math.max(1, Math.min(100, Math.floor(options?.limit ?? 50)));
+  const trimmedToken = token.trim();
+  const timeoutSignal = AbortSignal.timeout(DEFAULT_REPO_PRS_TIMEOUT_MS);
+  const requestSignal = options?.signal
+    ? AbortSignal.any([options.signal, timeoutSignal])
+    : timeoutSignal;
+
+  if (!trimmedToken) {
+    const restState = states === 'open' ? 'open' : states === 'all' ? 'all' : 'closed';
+    const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls?state=${restState}&sort=updated&direction=desc&per_page=${limit}`;
+    const res = await fetch(url, {
+      headers: authHeaders(''),
+      credentials: 'omit',
+      redirect: 'error',
+      cache: options?.cache,
+      signal: requestSignal,
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      if (res.status === 403 || res.status === 404) {
+        throw new GitHubPermissionError({
+          resource: 'pull-requests',
+          status: res.status,
+          message: `Cannot read pull requests for ${trimmedRepo} (${res.status}).`,
+        });
+      }
+      throw new Error(`GitHub API error: ${res.status} ${text}`);
+    }
+    const items = GithubRepoPullRequestsRestListSchema.parse(JSON.parse(text) as unknown);
+    const repoKey = remoteRepoKey({
+      provider: 'github',
+      baseUrl: DEFAULT_GITHUB_BASE_URL,
+      repoPath: trimmedRepo,
+    });
+    const summaries: RemotePullRequestSummary[] = [];
+    for (const item of items) {
+      const isMerged = Boolean(item.merged_at);
+      if (states === 'merged' && !isMerged) continue;
+      if (states === 'closed' && (isMerged || item.state !== 'closed')) continue;
+      const status: PrStatus = isMerged
+        ? 'merged'
+        : item.state === 'closed'
+          ? 'closed'
+          : item.draft
+            ? 'draft'
+            : 'open';
+      const canonicalUrl = formatPullRequestUrl({
+        provider: 'github',
+        repoFullName: trimmedRepo,
+        number: item.number,
+      });
+      const parsedUrl = parsePullRequestUrl(canonicalUrl);
+      const updatedAtMs = parseIsoTimestampMs(item.updated_at) ?? 0;
+      const createdAtMs = parseIsoTimestampMs(item.created_at);
+      summaries.push({
+        key: parsedUrl?.key ?? canonicalUrl.toLowerCase(),
+        provider: 'github',
+        baseUrl: DEFAULT_GITHUB_BASE_URL,
+        repoFullName: trimmedRepo,
+        repoKey,
+        number: item.number,
+        url: canonicalUrl,
+        title: item.title,
+        status,
+        displayStatus: resolveSessionPullRequestDisplayStatus(status, null),
+        ...(item.user?.login ? { authorLogin: item.user.login } : {}),
+        ...(item.user?.avatar_url ? { authorAvatarUrl: item.user.avatar_url } : {}),
+        ...(item.head?.ref ? { headRefName: item.head.ref } : {}),
+        ...(item.base?.ref ? { baseRefName: item.base.ref } : {}),
+        updatedAtMs,
+        ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+        ci: null,
+        merge: null,
+        reviewDecision: null,
+      });
+    }
+    return summaries;
+  }
+
+  const graphQlStates =
+    states === 'open'
+      ? ['OPEN']
+      : states === 'merged'
+        ? ['MERGED']
+        : states === 'closed'
+          ? ['CLOSED']
+          : ['OPEN', 'MERGED', 'CLOSED'];
+
+  const query = `query RepoPullRequestsOverview($owner: String!, $name: String!, $first: Int!, $states: [PullRequestState!]) {
+    repository(owner: $owner, name: $name) {
+      nameWithOwner
+      pullRequests(first: $first, states: $states, orderBy: { field: UPDATED_AT, direction: DESC }) {
+        nodes {
+          number
+          title
+          url
+          state
+          isDraft
+          isInMergeQueue
+          mergeStateStatus
+          mergeable
+          reviewDecision
+          headRefName
+          baseRefName
+          updatedAt
+          createdAt
+          additions
+          deletions
+          comments { totalCount }
+          author { login avatarUrl }
+          commits(last: 1) {
+            nodes {
+              commit {
+                statusCheckRollup { state }
+              }
+            }
+          }
+        }
+      }
+    }
+  }`;
+
+  const res = await fetch('https://api.github.com/graphql', {
+    method: 'POST',
+    headers: { ...authHeaders(trimmedToken), 'content-type': 'application/json' },
+    body: JSON.stringify({
+      query,
+      variables: { owner, name, first: limit, states: graphQlStates },
+    }),
+    cache: options?.cache,
+    signal: requestSignal,
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    if (res.status === 401) {
+      throw new GitHubAuthError();
+    }
+    if (res.status === 403 || res.status === 404) {
+      throw new GitHubPermissionError({
+        resource: 'pull-requests',
+        status: res.status,
+      });
+    }
+    throw new Error(`GitHub API error: ${res.status} ${text}`);
+  }
+
+  const parsed = GithubRepoPullRequestsGraphQlResponseSchema.parse(JSON.parse(text) as unknown);
+  const repo = parsed.data?.repository;
+  const nodes = repo?.pullRequests?.nodes;
+  if (!nodes) {
+    const errors = parsed.errors ?? [];
+    if (errors.some((e) => e.type === 'FORBIDDEN' || e.type === 'NOT_FOUND')) {
+      throw new GitHubPermissionError({
+        resource: 'pull-requests',
+        status: errors.some((e) => e.type === 'NOT_FOUND') ? 404 : 403,
+        message: errors.map((e) => e.message).join('; '),
+      });
+    }
+    if (errors.length > 0) {
+      throw new Error(errors.map((e) => e.message).join('; '));
+    }
+    return [];
+  }
+
+  const canonicalRepo = repo.nameWithOwner?.trim() || trimmedRepo;
+  const repoKey = remoteRepoKey({
+    provider: 'github',
+    baseUrl: DEFAULT_GITHUB_BASE_URL,
+    repoPath: canonicalRepo,
+  });
+
+  const summaries: RemotePullRequestSummary[] = [];
+  for (const node of nodes) {
+    if (!node) continue;
+    const status: PrStatus =
+      node.state === 'MERGED'
+        ? 'merged'
+        : node.state === 'CLOSED'
+          ? 'closed'
+          : node.isDraft
+            ? 'draft'
+            : 'open';
+    const merge = mapGraphQlMergeState({
+      status,
+      isInMergeQueue: node.isInMergeQueue,
+      mergeStateStatus: node.mergeStateStatus,
+      mergeable: node.mergeable,
+    });
+    const ci = mapGraphQlRollupCiState(node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state);
+    const displayStatus = resolveSessionPullRequestDisplayStatus(status, merge);
+    const canonicalUrl = formatPullRequestUrl({
+      provider: 'github',
+      repoFullName: canonicalRepo,
+      number: node.number,
+    });
+    const parsedUrl = parsePullRequestUrl(canonicalUrl);
+    const updatedAtMs = parseIsoTimestampMs(node.updatedAt) ?? 0;
+    const createdAtMs = parseIsoTimestampMs(node.createdAt);
+
+    summaries.push({
+      key: parsedUrl?.key ?? canonicalUrl.toLowerCase(),
+      provider: 'github',
+      baseUrl: DEFAULT_GITHUB_BASE_URL,
+      repoFullName: canonicalRepo,
+      repoKey,
+      number: node.number,
+      url: canonicalUrl,
+      title: node.title,
+      status,
+      displayStatus,
+      ...(node.author?.login ? { authorLogin: node.author.login } : {}),
+      ...(node.author?.avatarUrl ? { authorAvatarUrl: node.author.avatarUrl } : {}),
+      ...(node.headRefName ? { headRefName: node.headRefName } : {}),
+      ...(node.baseRefName ? { baseRefName: node.baseRefName } : {}),
+      updatedAtMs,
+      ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+      ci,
+      merge,
+      reviewDecision: mapGraphQlReviewDecision(node.reviewDecision),
+      ...(typeof node.comments?.totalCount === 'number'
+        ? { commentCount: node.comments.totalCount }
+        : {}),
+      ...(typeof node.additions === 'number' ? { additions: node.additions } : {}),
+      ...(typeof node.deletions === 'number' ? { deletions: node.deletions } : {}),
+    });
+  }
+  return summaries;
 }

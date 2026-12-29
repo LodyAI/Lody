@@ -6,13 +6,17 @@ import {
   createSurface,
   evaluate,
   evalValue,
+  isEvaluatedElement,
   surfaceScope,
 } from '../src/index.js';
-import type { UiElement, UiText } from '../src/index.js';
+import type { EvaluatedElement, UiElement, UiText } from '../src/index.js';
 import { Parser } from 'acorn';
+import jsx from 'acorn-jsx';
+
+const JsxParser = Parser.extend(jsx());
 
 const expr = (src: string) =>
-  Parser.parseExpressionAt(src, 0, {
+  JsxParser.parseExpressionAt(src, 0, {
     ecmaVersion: 'latest',
   }) as never as import('../src/index.js').AstNode;
 
@@ -57,6 +61,39 @@ describe('evaluate', () => {
   it('enforces a step budget on runaway programs', () => {
     expect(() => run('(() => { while (true) {} })()')).toThrow(/budget/);
   });
+
+  it('evaluates JSX elements and fragments inside conditionals and map arrows', () => {
+    const active = run('ok ? <Badge tone="success">Ready</Badge> : <Badge>Idle</Badge>', {
+      ok: true,
+    });
+    expect(isEvaluatedElement(active)).toBe(true);
+    expect(active).toEqual({
+      kind: 'genui-element',
+      tag: 'Badge',
+      props: { tone: 'success' },
+      children: ['Ready'],
+    });
+
+    const frag = run('show && <><Badge>A</Badge><Badge>B</Badge></>', { show: true });
+    expect(isEvaluatedElement(frag)).toBe(true);
+    expect((frag as EvaluatedElement).tag).toBe('#fragment');
+    expect((frag as EvaluatedElement).children).toHaveLength(2);
+
+    const clicked: string[] = [];
+    const buttons = run(
+      'items.map((item) => <Button key={item} onClick={() => pick(item)}>Run {item}</Button>)',
+      {
+        items: ['lint', 'test'],
+        pick: (name: string) => clicked.push(name),
+      }
+    ) as EvaluatedElement[];
+    expect(buttons).toHaveLength(2);
+    expect(buttons[0].children).toEqual(['Run ', 'lint']);
+    expect(buttons[1].children).toEqual(['Run ', 'test']);
+    callValue(buttons[1].props.onClick, undefined, []);
+    callValue(buttons[0].props.onClick, undefined, []);
+    expect(clicked).toEqual(['test', 'lint']);
+  });
 });
 
 describe('compileSurface', () => {
@@ -74,6 +111,46 @@ describe('compileSurface', () => {
   it('reports malformed markup instead of throwing', () => {
     const program = compileSurface('<Card><oops');
     expect(program.diagnostics.length).toBeGreaterThan(0);
+  });
+
+  it('reports unclosed directives as diagnostics instead of throwing and mounts safely', () => {
+    const program = compileSurface('{@state const [a, setA] = useState(1)');
+    expect(program.declarations).toEqual([]);
+    expect(program.derived).toEqual([]);
+    expect(program.intervals).toEqual([]);
+    expect(program.view).toEqual({ kind: 'text', parts: [] });
+    expect(program.diagnostics).toHaveLength(1);
+    expect(program.diagnostics[0].phase).toBe('directives');
+
+    const surface = createSurface('unclosed', program);
+    expect(surface.diagnostics).toHaveLength(1);
+    expect(surface.diagnostics[0].phase).toBe('directives');
+    expect(surfaceScope(surface)).toEqual({});
+  });
+
+  it('mounts legacy SurfaceProgram shapes without optional derived/intervals fields', () => {
+    const legacyProgram = {
+      declarations: [],
+      view: { kind: 'text', parts: [] },
+      diagnostics: [{ phase: 'directives', message: 'unclosed' }],
+    } as unknown as import('../src/index.js').SurfaceProgram;
+    const surface = createSurface('legacy', legacyProgram);
+    expect(surface.diagnostics).toEqual([{ phase: 'directives', message: 'unclosed' }]);
+    expect(surfaceScope(surface)).toEqual({});
+  });
+
+  it('preserves standard JSX inline spaces around {expr} while dropping inter-tag indentation', () => {
+    const program = compileSurface(
+      '<Card>\n  <Text>Count: {n} items</Text>\n  <Text>{first} {last}</Text>\n</Card>'
+    );
+    expect(program.diagnostics).toEqual([]);
+    const card = (program.view as UiElement).children[0] as UiElement;
+    expect(card.children).toHaveLength(2);
+    const firstText = card.children[0] as UiElement;
+    expect((firstText.children[0] as UiText).parts).toEqual(['Count: ']);
+    expect((firstText.children[2] as UiText).parts).toEqual([' items']);
+    const secondText = card.children[1] as UiElement;
+    expect((secondText.children[1] as UiText).parts).toEqual([' ']);
   });
 });
 
@@ -151,6 +228,21 @@ describe('compileSurfacePartial', () => {
     const surface = createSurface('s', later);
     expect(surfaceScope(surface).v).toBe(1);
   });
+
+  it('parses JSX inside expression holes during streaming and holds incomplete holes as pending', () => {
+    const waiting = compileSurfacePartial('<Row>{ok ? <Badge>Yes</Badge');
+    expect(waiting.diagnostics).toEqual([]);
+    expect(waiting.pending).toBe('{ok ? <Badge>Yes</Badge');
+
+    const committed = compileSurfacePartial(
+      '<Row>{ok ? <Badge>Yes</Badge> : <Badge>No</Badge>}</Row>'
+    );
+    expect(committed.diagnostics).toEqual([]);
+    expect(committed.pending).toBe('');
+    const row = kids(committed.view as UiElement)[0] as UiElement;
+    const hole = (row.children[0] as UiText).parts[0];
+    expect(hole).toMatchObject({ kind: 'expr' });
+  });
 });
 
 describe('createSurface', () => {
@@ -199,5 +291,126 @@ describe('createSurface', () => {
 
     const emptyScope = surfaceScope(surface, { lody: {} });
     expect(() => callValue(evalValue(onClick, emptyScope), undefined, [])).toThrow();
+  });
+
+  it('evaluates standard top-level JS state, derived values, data tables, Array.from, and helper functions live', () => {
+    const derivedSource = `const PLANS = [
+  { value: 'plus', price: 20 },
+  { value: 'pro', price: 200 },
+]
+const [plan, setPlan] = useState(PLANS[1].value)
+const [seats, setSeats] = useState(3)
+const active = PLANS.find((p) => p.value === plan) ?? PLANS[0]
+const total = active.price * seats
+const series = Array.from({ length: 3 }, (_, i) => ({ step: i + 1, cost: active.price * (i + 1) }))
+function fmt(v) { return '$' + v }
+const doubleTotal = total * 2
+
+<Card><Text>{fmt(total)}</Text></Card>`;
+    const program = compileSurface(derivedSource);
+    expect(program.diagnostics).toEqual([]);
+    const surface = createSurface('derived', program);
+    const scope1 = surfaceScope(surface);
+    expect(scope1.plan).toBe('pro');
+    expect(scope1.total).toBe(600);
+    expect(scope1.doubleTotal).toBe(1200);
+    expect(scope1.series).toEqual([
+      { step: 1, cost: 200 },
+      { step: 2, cost: 400 },
+      { step: 3, cost: 600 },
+    ]);
+    expect(callValue(scope1.fmt, undefined, [scope1.total])).toBe('$600');
+
+    (scope1.setPlan as (v: string) => void)('plus');
+    const scope2 = surfaceScope(surface);
+    expect(scope2.total).toBe(60);
+    expect(scope2.doubleTotal).toBe(120);
+  });
+
+  it('holds incomplete streaming top-level JS declarations in pending without diagnostics', () => {
+    const streaming = `const [seats, setSeats] = useState(4)
+const total = seats * 10
+const label = 'still typing`;
+    const partial = compileSurfacePartial(streaming);
+    expect(partial.diagnostics).toEqual([]);
+    expect(partial.declarations).toHaveLength(1);
+    expect(partial.derived).toHaveLength(1);
+    expect(partial.pending).toBe("const label = 'still typing");
+  });
+
+  it('rejects invented directive names like {@const} or {@body}', () => {
+    const withConst = compileSurface('{@const x = 1}\n<Text>{x}</Text>');
+    expect(withConst.diagnostics[0]?.phase).toBe('directives');
+    const withBody = compileSurface('{@body const x = 1}\n<Text>{x}</Text>');
+    expect(withBody.diagnostics[0]?.phase).toBe('directives');
+  });
+
+  it('isolates errors inside one derived binding without breaking siblings', () => {
+    const brokenDerived = `const [n, setN] = useState(2)
+const bad = nope.prop
+const good = n * 10
+<Text>{good}</Text>`;
+    const surface = createSurface('iso', compileSurface(brokenDerived));
+    const diags: import('../src/index.js').GenuiDiagnostic[] = [];
+    const scope = surfaceScope(surface, undefined, diags);
+    expect(scope.bad).toBeUndefined();
+    expect(scope.good).toBe(20);
+    expect(diags).toHaveLength(1);
+    expect(diags[0].phase).toBe('eval');
+  });
+
+  it('auto-declares missing controlled state pairs seeded from control props', () => {
+    const implicit = `<Card>
+  <SegmentedControl value={tier} onChange={setTier} options={[{ value: 'free', label: 'Free' }, { value: 'pro', label: 'Pro' }]} />
+  <Slider value={seats} onChange={setSeats} min={5} max={50} />
+  <Checkbox checked={annual} onChange={setAnnual}>Annual</Checkbox>
+  <Input value={query} onChange={setQuery} />
+</Card>`;
+    const program = compileSurface(implicit);
+    expect(program.diagnostics).toEqual([]);
+    const surface = createSurface('implicit', program);
+    const scope = surfaceScope(surface);
+    expect(scope.tier).toBe('free');
+    expect(scope.seats).toBe(5);
+    expect(scope.annual).toBe(false);
+    expect(scope.query).toBe('');
+    (scope.setSeats as (v: number) => void)(12);
+    expect(surface.state.get('seats')).toBe(12);
+  });
+
+  it('tracks dirty state snapshots separately from untouched defaults', () => {
+    const surface = createSurface('dirty', compileSurface(source));
+    expect(surface.state.isDirty).toBe(false);
+    expect(surface.state.dirtySnapshot()).toEqual({});
+    const setValue = surfaceScope(surface).setValue as (v: number) => void;
+    setValue(80);
+    expect(surface.state.isDirty).toBe(true);
+    expect(surface.state.dirtySnapshot()).toEqual({ value: 80 });
+    expect(surface.state.snapshot()).toEqual({ value: 80, enabled: true });
+  });
+
+  it('supports allowlisted pure built-in constructors (RegExp, Date, Map, Set, Intl) and blocks unsafe constructors', () => {
+    expect(run("new RegExp('^foo\\\\d+$', 'i').test('FOO42')")).toBe(true);
+    expect(run("new Set(['a', 'b', 'a']).size")).toBe(2);
+    expect(run("new Map([['k', 7]]).get('k')")).toBe(7);
+    expect(run('new Date(Date.UTC(2026, 0, 15)).getUTCFullYear()')).toBe(2026);
+    expect(run("new Intl.NumberFormat('en-US').format(12345)")).toBe('12,345');
+    expect(() => run("new Function('return 1')")).toThrow();
+    expect(() => run(`new RegExp('${'a'.repeat(600)}')`)).toThrow(/512/);
+  });
+
+  it('parses top-level useInterval declarations for both full and partial compiles', () => {
+    const src = `const [tick, setTick] = useState(0)
+const [running, setRunning] = useState(true)
+useInterval(() => setTick((t) => t + 1), running ? 250 : null)
+<Text>{tick}</Text>`;
+    const program = compileSurface(src);
+    expect(program.diagnostics).toEqual([]);
+    expect(program.intervals).toHaveLength(1);
+    const partial = compileSurfacePartial(
+      'const [n, setN] = useState(0)\nuseInterval(() => setN(n + 1'
+    );
+    expect(partial.diagnostics).toEqual([]);
+    expect(partial.pending).toContain('useInterval');
   });
 });

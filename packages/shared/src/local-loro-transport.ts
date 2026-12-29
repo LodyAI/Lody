@@ -10,19 +10,27 @@ import type {
 import {
   base64ToBytes,
   buildDocUpdateChunkPayloads,
+  buildFlockDirtyKeyBundle,
   bytesToBase64,
   chunkFlockBundle,
+  computeDataPlanePayloadBudget,
   createDocUpdateTransferId,
   decodeFlockVersion,
   DocUpdateChunkAssembler,
+  encodeFlockKey,
   encodeFlockVersion,
+  extractFlockBundleVersion,
   isEmptyFlockBundle,
+  LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES,
   LOCAL_LORO_DATA_PLANE_MAX_PAYLOAD_BYTES,
   LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE,
   LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
   mergeFlockVersions,
   roomKey,
   sameRoom,
+  type FlockEntryInfoLike,
+  type FlockKeyPart,
+  type FlockSubscribeBatchLike,
   type FlockVersionVector,
   type LocalLoroDataPlaneClientMessage,
   type LocalLoroDataPlanePayload,
@@ -53,8 +61,9 @@ type FlockLike = {
   importJson(bundle: unknown): void | Promise<void>;
   /** Exclusive/visible flock version vector — the incremental-export baseline. */
   version(): FlockVersionVector;
+  getEntry?: (key: FlockKeyPart[]) => FlockEntryInfoLike | undefined;
   commit?: () => void;
-  subscribe(listener: (batch: { source?: string; by?: string }) => void): () => void;
+  subscribe(listener: (batch: FlockSubscribeBatchLike) => void): () => void;
 };
 
 type Deferred<T> = {
@@ -86,6 +95,21 @@ function createPeerId(): string {
   return globalThis.crypto?.randomUUID?.() ?? `local:${Date.now()}:${Math.random().toString(36)}`;
 }
 
+/** Pointwise max of two LoroDoc version vectors so the known server frontier never regresses. */
+function mergeVersionVectors(a: VersionVector | null, b: VersionVector): VersionVector {
+  if (!a) {
+    return b;
+  }
+  const merged = new Map(a.toJSON());
+  for (const [peer, counter] of b.toJSON()) {
+    const existing = merged.get(peer);
+    if (existing === undefined || counter > existing) {
+      merged.set(peer, counter);
+    }
+  }
+  return VersionVector.parseJSON(merged);
+}
+
 type RoomState = {
   room: LocalLoroDataPlaneRoom;
   target: LoroDoc | FlockLike;
@@ -110,15 +134,24 @@ type RoomState = {
   // Invalidates async Flock exports started before a newer join request. An old
   // export must never overwrite the authoritative baseline returned on rejoin.
   syncGeneration: number;
-  // Serializes flock up-sync passes (export is async); the queued latch bounds
-  // a burst of local changes to one running + one queued export.
+  // Serializes flock up-sync passes; live local edits coalesce on a 0ms timer.
   flockFlushChain: Promise<void>;
   flockFlushQueued: boolean;
+  flockFlushTimer: unknown | null;
+  needsFullFlockExport: boolean;
+  pendingDirtyFlockKeys: Map<string, FlockKeyPart[]>;
   // Reassembles chunked doc-update pushes from the server. Reset on (re)join
   // and on connection loss: frames of an interrupted transfer must never be
   // concatenated with a later transfer's.
   docChunkAssembler: DocUpdateChunkAssembler | null;
   pendingJoinRequestId: string | null;
+  /** Trailing catch-up `update` chunks promised by a decoupled `joined` reply. */
+  pendingJoinCatchUp: {
+    requestId: string;
+    remainingChunks: number;
+    importChain: Promise<void>;
+    syncGeneration: number;
+  } | null;
   /** Timer for the currently sent join, retained through Flock reconciliation. */
   joinAttemptTimer: unknown | null;
   joinAttemptGeneration: number | null;
@@ -134,6 +167,7 @@ export type LocalLoroTransportAdapterOptions = {
   peerId?: string;
   connection: LocalLoroDataPlaneConnection;
   maxPayloadBytes?: number;
+  maxFrameBytes?: number;
   /** Bounded lifetime for one connected join attempt (defaults to 120 seconds). */
   joinAttemptTimeoutMs?: number;
   /** Injectable scheduling seam for deterministic lifecycle tests. */
@@ -141,11 +175,15 @@ export type LocalLoroTransportAdapterOptions = {
   cancelTimeout?: (handle: unknown) => void;
 };
 
+const SUBSCRIBE_RETRY_BASE_MS = 200;
+const SUBSCRIBE_RETRY_MAX_MS = 5_000;
+
 export class LocalLoroTransportAdapter implements TransportAdapter {
   private readonly workspaceId: string;
   private readonly peerId: string;
   private readonly connection: LocalLoroDataPlaneConnection;
   private readonly maxPayloadBytes: number;
+  private readonly maxFrameBytes: number;
   private readonly joinAttemptTimeoutMs: number;
   private readonly scheduleTimeout: (callback: () => void, delayMs: number) => unknown;
   private readonly cancelTimeout: (handle: unknown) => void;
@@ -153,12 +191,16 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
   private readonly statusListeners = new Set<(status: TransportConnectionStatus) => void>();
   private readonly disposers: Array<() => void> = [];
   private requestSeq = 0;
+  private closed = false;
+  private subscribeRetryTimer: unknown | null = null;
+  private subscribeRetryAttempt = 0;
 
   constructor(options: LocalLoroTransportAdapterOptions) {
     this.workspaceId = options.workspaceId;
     this.peerId = options.peerId ?? createPeerId();
     this.connection = options.connection;
     this.maxPayloadBytes = options.maxPayloadBytes ?? LOCAL_LORO_DATA_PLANE_MAX_PAYLOAD_BYTES;
+    this.maxFrameBytes = options.maxFrameBytes ?? LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES;
     this.joinAttemptTimeoutMs = options.joinAttemptTimeoutMs ?? 120_000;
     if (!Number.isFinite(this.joinAttemptTimeoutMs) || this.joinAttemptTimeoutMs <= 0) {
       throw new RangeError('joinAttemptTimeoutMs_must_be_a_positive_finite_number');
@@ -174,10 +216,55 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
   }
 
   async connect(): Promise<void> {
+    this.subscribeWorkspace();
     notify(this.statusListeners, this.getStatus());
   }
 
+  /**
+   * Receive this workspace's presence and other workspace-level pushes on the
+   * current socket, whether or not any room is joined (a native renderer joins
+   * no Meta room). Sent again after every reconnect.
+   */
+  private subscribeWorkspace(): void {
+    if (this.closed || !this.connection.isConnected()) return;
+    try {
+      this.connection.send({
+        type: 'subscribe',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        workspaceId: this.workspaceId,
+        peerId: this.peerId,
+      });
+    } catch {}
+  }
+
+  private clearSubscribeRetry(resetBackoff: boolean): void {
+    if (this.subscribeRetryTimer !== null) {
+      this.cancelTimeout(this.subscribeRetryTimer);
+      this.subscribeRetryTimer = null;
+    }
+    if (resetBackoff) {
+      this.subscribeRetryAttempt = 0;
+    }
+  }
+
+  private scheduleSubscribeRetry(): void {
+    if (this.closed || !this.connection.isConnected() || this.subscribeRetryTimer !== null) {
+      return;
+    }
+    const delayMs = Math.min(
+      SUBSCRIBE_RETRY_BASE_MS * 2 ** this.subscribeRetryAttempt,
+      SUBSCRIBE_RETRY_MAX_MS
+    );
+    this.subscribeRetryAttempt += 1;
+    this.subscribeRetryTimer = this.scheduleTimeout(() => {
+      this.subscribeRetryTimer = null;
+      this.subscribeWorkspace();
+    }, delayMs);
+  }
+
   async close(): Promise<void> {
+    this.closed = true;
+    this.clearSubscribeRetry(true);
     for (const state of this.rooms.values()) {
       this.closeRoom(state);
     }
@@ -313,8 +400,12 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
       syncGeneration: 0,
       flockFlushChain: Promise.resolve(),
       flockFlushQueued: false,
+      flockFlushTimer: null,
+      needsFullFlockExport: true,
+      pendingDirtyFlockKeys: new Map(),
       docChunkAssembler: null,
       pendingJoinRequestId: null,
+      pendingJoinCatchUp: null,
       joinAttemptTimer: null,
       joinAttemptGeneration: null,
       firstSynced: createDeferred<void>(),
@@ -341,7 +432,7 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
     // Live rooms upload only local events. An explicit sync must also export
     // imported state the server lacks, e.g. operations recovered from another
     // replica's storage; otherwise it would report success without sending.
-    this.flushLocal(state, { force: true });
+    this.flushLocal(state, { force: true, immediate: true });
     if (!state.isDoc) await state.flockFlushChain;
   }
 
@@ -360,11 +451,27 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
       });
     }
     const flock = state.target as FlockLike;
-    return flock.subscribe((batch: { source?: string }) => {
+    return flock.subscribe((batch: FlockSubscribeBatchLike) => {
       if (batch.source !== 'local') {
         return;
       }
       state.dirty = true;
+      if (typeof flock.getEntry === 'function' && Array.isArray(batch.events)) {
+        let hasAllKeys = true;
+        for (const event of batch.events) {
+          if (Array.isArray(event?.key)) {
+            state.pendingDirtyFlockKeys.set(encodeFlockKey(event.key), event.key);
+          } else {
+            hasAllKeys = false;
+            break;
+          }
+        }
+        if (!hasAllKeys) {
+          state.needsFullFlockExport = true;
+        }
+      } else {
+        state.needsFullFlockExport = true;
+      }
       this.flushLocal(state);
     });
   }
@@ -415,7 +522,11 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
       state.pendingJoinRequestId = null;
       state.syncGeneration += 1;
     }
+    this.clearFlockFlushTimer(state);
     state.joined = false;
+    state.pendingJoinCatchUp = null;
+    state.needsFullFlockExport = true;
+    state.pendingDirtyFlockKeys.clear();
     this.sendJoin(state);
   }
 
@@ -443,6 +554,13 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
     state.joinAttemptGeneration = null;
   }
 
+  private clearFlockFlushTimer(state: RoomState): void {
+    if (state.flockFlushTimer !== null) {
+      this.cancelTimeout(state.flockFlushTimer);
+      state.flockFlushTimer = null;
+    }
+  }
+
   /** Invalidate one attempt and expose a retryable error to the existing supervisor. */
   private failRecoverably(
     state: RoomState,
@@ -460,8 +578,12 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
       return;
     }
     this.clearJoinAttemptDeadline(state);
+    this.clearFlockFlushTimer(state);
     state.pendingJoinRequestId = null;
+    state.pendingJoinCatchUp = null;
     state.joined = false;
+    state.needsFullFlockExport = true;
+    state.pendingDirtyFlockKeys.clear();
     // Supersede all delayed exports/imports belonging to this failed attempt.
     state.syncGeneration += 1;
     this.setRoomStatus(state, 'error');
@@ -489,7 +611,10 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
    * reconciles against `serverVersion` unconditionally — used on every
    * (re)join so convergence never depends on in-memory state (R3/F5).
    */
-  private flushLocal(state: RoomState, options: { force?: boolean } = {}): void {
+  private flushLocal(
+    state: RoomState,
+    options: { force?: boolean; immediate?: boolean } = {}
+  ): void {
     if (state.closed || state.terminalError || !state.joined || !this.connection.isConnected()) {
       return;
     }
@@ -508,7 +633,24 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
         }
         const dataBase64 = bytesToBase64(delta);
         const haveVersion = bytesToBase64(doc.oplogVersion().encode());
-        if (dataBase64.length > this.maxPayloadBytes) {
+        const updateEnvelope = {
+          type: 'update' as const,
+          protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION as 7,
+          workspaceId: this.workspaceId,
+          peerId: this.peerId,
+          room: state.room,
+          haveVersion,
+        };
+        const payloadBudget = computeDataPlanePayloadBudget({
+          maxPayloadBytes: this.maxPayloadBytes,
+          maxFrameBytes: this.maxFrameBytes,
+          envelope: updateEnvelope,
+        });
+        if (payloadBudget <= 0) {
+          this.markTerminal(state, LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
+          return;
+        }
+        if (dataBase64.length > payloadBudget) {
           // Sender-side frame discipline: never write one oversized frame.
           // Slice into `doc-update-chunk` frames the server reassembles before
           // one import (realistic when a long offline run reconciles at join).
@@ -516,45 +658,64 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
           // starts a fresh transferId, which supersedes the server's partial.
           for (const payload of buildDocUpdateChunkPayloads(
             dataBase64,
-            this.maxPayloadBytes,
+            payloadBudget,
             createDocUpdateTransferId()
           )) {
             this.connection.send({
-              type: 'update',
-              protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
-              workspaceId: this.workspaceId,
-              peerId: this.peerId,
-              room: state.room,
-              haveVersion,
+              ...updateEnvelope,
               payload,
             });
           }
         } else {
           this.connection.send({
-            type: 'update',
-            protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
-            workspaceId: this.workspaceId,
-            peerId: this.peerId,
-            room: state.room,
-            haveVersion,
+            ...updateEnvelope,
             payload: { kind: 'doc-update', dataBase64 },
           });
         }
-        // The server now has at least everything we hold, so advance our
-        // baseline to avoid re-sending these ops on the next local edit.
-        state.serverVersion = doc.oplogVersion();
+        // The server now holds everything it previously reported plus everything
+        // we just uploaded; merge monotonically so an upload before a chunked
+        // catch-up finishes never regresses the server frontier.
+        state.serverVersion = mergeVersionVectors(state.serverVersion, doc.oplogVersion());
         state.dirty = false;
         this.resolveSyncedWaiters(state);
         return;
       }
-      this.flushLocalFlock(state);
+      if (options.force) {
+        state.needsFullFlockExport = true;
+      }
+      this.flushLocalFlock(state, { immediate: options.immediate === true });
     } catch (error) {
       // Stay dirty; a reconnect (or the next local edit) retries.
       this.failRecoverably(state, 'flush', error);
     }
   }
 
-  private flushLocalFlock(state: RoomState): void {
+  private flushLocalFlock(state: RoomState, options: { immediate?: boolean } = {}): void {
+    if (options.immediate) {
+      this.clearFlockFlushTimer(state);
+      this.enqueueFlockFlush(state);
+      return;
+    }
+    if (state.flockFlushQueued || state.flockFlushTimer !== null) {
+      return;
+    }
+    const syncGeneration = state.syncGeneration;
+    state.flockFlushTimer = this.scheduleTimeout(() => {
+      state.flockFlushTimer = null;
+      if (
+        state.closed ||
+        state.terminalError ||
+        !state.joined ||
+        !this.connection.isConnected() ||
+        state.syncGeneration !== syncGeneration
+      ) {
+        return;
+      }
+      this.enqueueFlockFlush(state);
+    }, 0);
+  }
+
+  private enqueueFlockFlush(state: RoomState): void {
     // Serialize passes; the queued latch folds a burst of local changes into
     // one export that observes them all.
     if (state.flockFlushQueued) {
@@ -573,10 +734,58 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
   }
 
   private async flushLocalFlockOnce(state: RoomState, syncGeneration: number): Promise<void> {
+    if (
+      state.closed ||
+      state.terminalError ||
+      !state.joined ||
+      !this.connection.isConnected() ||
+      state.syncGeneration !== syncGeneration
+    ) {
+      return;
+    }
     const flock = state.target as FlockLike;
-    // Capture the frontier BEFORE exporting: entries landing in between are
-    // re-sent by the next pass (idempotent) instead of silently skipped.
-    const have = flock.version();
+    const dirtyKeys = state.pendingDirtyFlockKeys;
+    state.pendingDirtyFlockKeys = new Map();
+    const useFullExport = state.needsFullFlockExport || typeof flock.getEntry !== 'function';
+    state.needsFullFlockExport = false;
+
+    if (!useFullExport) {
+      if (dirtyKeys.size === 0) {
+        this.markFlockFlushIdleIfSettled(state);
+        return;
+      }
+      const bundle = buildFlockDirtyKeyBundle(flock, dirtyKeys);
+      if (isEmptyFlockBundle(bundle)) {
+        this.markFlockFlushIdleIfSettled(state);
+        return;
+      }
+      const updateEnvelope = {
+        type: 'update' as const,
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION as 7,
+        workspaceId: this.workspaceId,
+        peerId: this.peerId,
+        room: state.room,
+      };
+      const payloadBudget = computeDataPlanePayloadBudget({
+        maxPayloadBytes: this.maxPayloadBytes,
+        maxFrameBytes: this.maxFrameBytes,
+        envelope: updateEnvelope,
+      });
+      const chunks = chunkFlockBundle(bundle, payloadBudget);
+      if (!chunks) {
+        this.markTerminal(state, LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
+        return;
+      }
+      for (const chunk of chunks) {
+        this.connection.send({
+          ...updateEnvelope,
+          payload: { kind: 'flock-json', bundle: chunk },
+        });
+      }
+      this.markFlockFlushIdleIfSettled(state);
+      return;
+    }
+
     const from = state.serverFlockVersion ?? {};
     const bundle = await flock.exportJson(from);
     if (
@@ -589,33 +798,50 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
       return;
     }
     if (isEmptyFlockBundle(bundle)) {
-      state.serverFlockVersion = mergeFlockVersions(from, have);
-      state.dirty = false;
-      this.resolveSyncedWaiters(state);
+      this.markFlockFlushIdleIfSettled(state);
       return;
     }
-    const chunks = chunkFlockBundle(bundle, this.maxPayloadBytes);
+    const bundleVersion = extractFlockBundleVersion(bundle);
+    const have = bundleVersion !== null ? mergeFlockVersions(from, bundleVersion) : flock.version();
+    const haveVersion = encodeFlockVersion(have);
+    const updateEnvelope = {
+      type: 'update' as const,
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION as 7,
+      workspaceId: this.workspaceId,
+      peerId: this.peerId,
+      room: state.room,
+      haveVersion,
+    };
+    const payloadBudget = computeDataPlanePayloadBudget({
+      maxPayloadBytes: this.maxPayloadBytes,
+      maxFrameBytes: this.maxFrameBytes,
+      envelope: updateEnvelope,
+    });
+    const chunks = chunkFlockBundle(bundle, payloadBudget);
     if (!chunks) {
-      // A single flock ENTRY above the frame budget — pathological; chunking
-      // handles every realistic oversize without failing the room.
       this.markTerminal(state, LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
       return;
     }
-    const haveVersion = encodeFlockVersion(have);
     for (const chunk of chunks) {
       this.connection.send({
-        type: 'update',
-        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
-        workspaceId: this.workspaceId,
-        peerId: this.peerId,
-        room: state.room,
-        haveVersion,
+        ...updateEnvelope,
         payload: { kind: 'flock-json', bundle: chunk },
       });
     }
     state.serverFlockVersion = mergeFlockVersions(from, have);
-    state.dirty = false;
-    this.resolveSyncedWaiters(state);
+    this.markFlockFlushIdleIfSettled(state);
+  }
+
+  private markFlockFlushIdleIfSettled(state: RoomState): void {
+    if (
+      !state.flockFlushQueued &&
+      state.flockFlushTimer === null &&
+      state.pendingDirtyFlockKeys.size === 0 &&
+      !state.needsFullFlockExport
+    ) {
+      state.dirty = false;
+      this.resolveSyncedWaiters(state);
+    }
   }
 
   private handleServerMessage(message: LocalLoroDataPlaneServerMessage): void {
@@ -628,6 +854,12 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
       message.type === 'machine-monitor' ||
       message.type === 'prompt-suggestions'
     ) {
+      if (
+        (message.type === 'presence' || message.type === 'prompt-suggestions') &&
+        message.workspaceId === this.workspaceId
+      ) {
+        this.clearSubscribeRetry(true);
+      }
       // Workspace-level ephemeral state is consumed by the runtime layer, not
       // the repo transport; ignore it here.
       return;
@@ -656,11 +888,18 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
       if (state.terminalError) {
         return;
       }
-      this.setRoomStatus(state, message.status);
       if (message.status === 'joined') {
+        // Only the client's own join catch-up and local reconcile may promote
+        // the room to `joined`; a server-pushed `room-status: joined` must not
+        // bypass pending catch-up or overwrite a local import `error`.
+        if (!state.joined || state.pendingJoinRequestId !== null) {
+          return;
+        }
+        this.setRoomStatus(state, 'joined');
         this.resolveSyncedWaiters(state);
         return;
       }
+      this.setRoomStatus(state, message.status);
       // A server-pushed TERMINAL status means this one room is gone and must be
       // re-established (today the only publisher is the CLI's
       // `invalidateDocRoom`, after the repo evicted the room's doc). Repair it
@@ -699,7 +938,16 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
       if (!state || !sameRoom(state.room, message.room)) {
         return;
       }
-      this.handleJoined(state, message.serverVersion, message.payload);
+      if (state.pendingJoinCatchUp?.requestId === message.requestId) {
+        return;
+      }
+      this.handleJoined(
+        state,
+        message.requestId,
+        message.serverVersion,
+        message.payload,
+        message.catchUpChunks
+      );
       return;
     }
     // type === 'update'
@@ -707,8 +955,27 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
     if (!state || state.closed || !sameRoom(state.room, message.room)) {
       return;
     }
+    if (!state.isDoc && message.requestId) {
+      // Catch-up chunks tagged with `requestId` belong strictly to that join
+      // attempt. If the join failed, timed out, or was superseded, drop stale
+      // trailing chunks so they cannot advance the local Flock clock past an
+      // unimported earlier chunk.
+      if (state.pendingJoinCatchUp?.requestId === message.requestId) {
+        if (message.serverVersion) {
+          state.serverFlockVersion = mergeFlockVersions(
+            state.serverFlockVersion ?? {},
+            decodeFlockVersion(message.serverVersion)
+          );
+        }
+        this.handleFlockJoinCatchUpChunk(state, message.payload);
+      }
+      return;
+    }
     if (state.isDoc && message.serverVersion) {
-      state.serverVersion = VersionVector.decode(base64ToBytes(message.serverVersion));
+      state.serverVersion = mergeVersionVectors(
+        state.serverVersion,
+        VersionVector.decode(base64ToBytes(message.serverVersion))
+      );
     } else if (!state.isDoc && message.serverVersion) {
       // The server already holds everything under the frontier it pushed with
       // this delta — advance our up-sync baseline so we never re-upload it.
@@ -722,14 +989,17 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
 
   private handleJoined(
     state: RoomState,
+    requestId: string,
     serverVersion: string | undefined,
-    payload: LocalLoroDataPlanePayload | undefined
+    payload: LocalLoroDataPlanePayload | undefined,
+    catchUpChunks: number | undefined
   ): void {
-    state.joined = true;
     // A (re)join restarts the catch-up stream; a partial chunk transfer from
     // before must never be concatenated with post-join frames.
     state.docChunkAssembler = null;
+    state.pendingJoinCatchUp = null;
     if (state.isDoc) {
+      state.joined = true;
       if (serverVersion) {
         state.serverVersion = VersionVector.decode(base64ToBytes(serverVersion));
       }
@@ -763,8 +1033,80 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
     // we advanced it, so merge-only would keep claiming the server has entries
     // it never received (notably lastCanceledTurn).
     state.serverFlockVersion = serverVersion ? decodeFlockVersion(serverVersion) : {};
+    state.pendingDirtyFlockKeys.clear();
     const receivedBundle = payload && payload.kind === 'flock-json' ? payload.bundle : undefined;
     const syncGeneration = state.syncGeneration;
+    if (catchUpChunks && catchUpChunks > 0) {
+      const importChain =
+        receivedBundle !== undefined
+          ? this.importFlockJoinChunk(state, receivedBundle, syncGeneration, requestId)
+          : Promise.resolve();
+      state.pendingJoinCatchUp = {
+        requestId,
+        remainingChunks: catchUpChunks,
+        importChain,
+        syncGeneration,
+      };
+      return;
+    }
+    state.joined = true;
+    this.finishFlockJoinReconcile(state, receivedBundle, syncGeneration, requestId);
+  }
+
+  private importFlockJoinChunk(
+    state: RoomState,
+    bundle: unknown,
+    syncGeneration: number,
+    requestId: string
+  ): Promise<void> {
+    const flock = state.target as FlockLike;
+    return Promise.resolve()
+      .then(async () => {
+        if (state.closed || state.syncGeneration !== syncGeneration || state.terminalError) {
+          return;
+        }
+        await flock.importJson(bundle);
+        flock.commit?.();
+      })
+      .catch((error) => {
+        this.failRecoverably(state, 'flock-reconcile', error, syncGeneration, requestId);
+      });
+  }
+
+  private handleFlockJoinCatchUpChunk(
+    state: RoomState,
+    payload: LocalLoroDataPlanePayload
+  ): void {
+    const catchUp = state.pendingJoinCatchUp;
+    if (!catchUp) {
+      return;
+    }
+    const { requestId, syncGeneration } = catchUp;
+    catchUp.remainingChunks -= 1;
+    if (payload.kind === 'flock-json') {
+      catchUp.importChain = catchUp.importChain.then(() =>
+        this.importFlockJoinChunk(state, payload.bundle, syncGeneration, requestId)
+      );
+    }
+    if (catchUp.remainingChunks > 0) {
+      return;
+    }
+    state.pendingJoinCatchUp = null;
+    void catchUp.importChain.then(() => {
+      if (state.closed || state.syncGeneration !== syncGeneration || state.terminalError) {
+        return;
+      }
+      state.joined = true;
+      this.finishFlockJoinReconcile(state, undefined, syncGeneration, requestId);
+    });
+  }
+
+  private finishFlockJoinReconcile(
+    state: RoomState,
+    receivedBundle: unknown,
+    syncGeneration: number,
+    requestId: string
+  ): void {
     void this.reconcileFlockAfterJoin(state, receivedBundle, syncGeneration)
       .then(() => {
         if (
@@ -781,13 +1123,7 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
         state.firstSynced.resolve();
       })
       .catch((error) => {
-        this.failRecoverably(
-          state,
-          'flock-reconcile',
-          error,
-          syncGeneration,
-          state.pendingJoinRequestId ?? undefined
-        );
+        this.failRecoverably(state, 'flock-reconcile', error, syncGeneration, requestId);
       });
   }
 
@@ -813,7 +1149,8 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
     // relative to its returned frontier — regardless of the in-memory dirty
     // flag, so offline writes from a previous process run converge here (F5).
     // An empty delta costs nothing.
-    this.flushLocalFlock(state);
+    state.needsFullFlockExport = true;
+    this.flushLocalFlock(state, { immediate: true });
   }
 
   private handleServerError(message: LocalLoroServerErrorMessage): void {
@@ -821,6 +1158,14 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
     const pendingState = message.requestId ? this.findByPendingJoin(message.requestId) : undefined;
     const state = pendingState ?? roomState;
     if (!state) {
+      if (
+        message.code === 'workspace_runtime_unavailable' &&
+        !message.room &&
+        !message.requestId &&
+        !message.terminal
+      ) {
+        this.scheduleSubscribeRetry();
+      }
       return;
     }
     if (message.requestId && state.pendingJoinRequestId === message.requestId) {
@@ -838,7 +1183,9 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
 
   private markTerminal(state: RoomState, code: string): void {
     this.clearJoinAttemptDeadline(state);
+    this.clearFlockFlushTimer(state);
     state.pendingJoinRequestId = null;
+    state.pendingJoinCatchUp = null;
     state.terminalError = code;
     this.setRoomStatus(state, 'error');
     // Never leave waiters hanging on a room that will not converge.
@@ -875,12 +1222,17 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
 
   private handleConnectionStatus(connected: boolean): void {
     notify(this.statusListeners, this.getStatus());
+    this.clearSubscribeRetry(true);
     if (!connected) {
       for (const state of this.rooms.values()) {
         this.clearJoinAttemptDeadline(state);
+        this.clearFlockFlushTimer(state);
         state.pendingJoinRequestId = null;
+        state.pendingJoinCatchUp = null;
         state.syncGeneration += 1;
         state.joined = false;
+        state.needsFullFlockExport = true;
+        state.pendingDirtyFlockKeys.clear();
         // Frames of an in-flight chunked transfer are lost with the socket.
         state.docChunkAssembler = null;
         if (!state.terminalError) {
@@ -889,6 +1241,7 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
       }
       return;
     }
+    this.subscribeWorkspace();
     for (const state of this.rooms.values()) {
       if (state.terminalError) {
         continue;
@@ -919,6 +1272,9 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
       waitUntilSynced: async () => {
         if (state.terminalError || (!state.dirty && state.joined)) {
           return;
+        }
+        if (!state.isDoc && state.joined && state.flockFlushTimer !== null) {
+          this.flushLocalFlock(state, { immediate: true });
         }
         const waiter = createDeferred<void>();
         state.syncedWaiters.add(waiter);
@@ -951,7 +1307,10 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
   private closeRoom(state: RoomState): void {
     state.closed = true;
     this.clearJoinAttemptDeadline(state);
+    this.clearFlockFlushTimer(state);
     state.pendingJoinRequestId = null;
+    state.pendingJoinCatchUp = null;
+    state.pendingDirtyFlockKeys.clear();
     state.syncGeneration += 1;
     state.unsubscribeLocal();
     this.setRoomStatus(state, 'disconnected');

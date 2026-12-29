@@ -1,0 +1,24 @@
+[
+  {
+    "text": "Intro",
+    "children": [
+      {
+        "text": "Quoted note\ncontinues here",
+        "children": []
+      },
+      {
+        "text": "Setext two",
+        "children": [
+          {
+            "text": "print(\"hi\")",
+            "block": {
+              "kind": "code",
+              "lang": "python"
+            },
+            "children": []
+          }
+        ]
+      }
+    ]
+  }
+]

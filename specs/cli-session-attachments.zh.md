@@ -15,8 +15,8 @@ CLI 的 `session create` 和 `session chat` 接受可重复的 `--attach <path>`
 允许只有附件的输入。
 
 单次 MCP `lody_session_create` 和 `lody_session_chat` 接受可选
-`attachments: string[]`。路径属于调用会话所在机器和工作目录，不属于目标机器。
-路径规范化后的包含关系检查和不跟随符号链接的文件打开，沿用现有 agent 上传权限边界。
+`attachments: string[]`。相对路径基于调用会话所在机器和工作目录解析，不属于目标机器；
+绝对路径允许指向调用机器上任意可读的常规非符号链接文件（`O_NOFOLLOW`），与 `lody_upload` 一致。
 附件要求持久化的 `operationId`；旧 wait 适配器和批量工具本次不增加附件支持。
 
 每条输入最多八个附件，每个非空且不超过 100 MiB。拒绝目录。中转上传中，符合现有

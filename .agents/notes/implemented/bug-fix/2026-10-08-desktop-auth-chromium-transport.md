@@ -32,9 +32,12 @@ promise identical default roots to every system browser.
 `auth.ts` injects a narrow fetch adapter for all existing authentication-client
 requests. The adapter waits for readiness, rejects an already-aborted request,
 converts URL inputs to strings, and forwards Request/init/Response without rebuilding
-the response. The current cross-domain plugin reads `set-better-auth-cookie`, stores
-it through the existing auth storage, and sends `Better-Auth-Cookie` with credentials
-omitted. Ordinary Set-Cookie visibility is also relevant to other cookie hooks.
+the response. `electronClient` owns cookie storage. `auth-fetch.ts` forwards non-empty `Cookie` headers
+as `Better-Auth-Cookie` (stripping `Cookie`) so Chromium's `Origin: null` on custom-scheme
+POST requests does not trigger Better Auth's `403 MISSING_OR_NULL_ORIGIN` check on
+`Cookie`-bearing non-GET requests, and mirrors `Set-Better-Auth-Cookie` into `Set-Cookie`
+when no session `Set-Cookie` header is present. Ordinary Set-Cookie visibility is also
+relevant to other cookie hooks.
 No transport fallback, global dispatcher, certificate override or credential format
 change is introduced. Local OSS composition continues to prohibit cloud authentication.
 

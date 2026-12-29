@@ -124,6 +124,12 @@ const retiredFacades = new Set([
 const legacyFacades = new Set([...retiredFacades].map((name) => `${name}Legacy`));
 
 function checkFacadeBindings(file, text) {
+  if (
+    file !== 'packages/shared/src/node/process.ts' &&
+    !text.includes('@lody/shared/node/process') &&
+    !(file.startsWith('packages/shared/src/node/') && text.includes('./process'))
+  )
+    return;
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
   const report = (node, label) =>
     violations.push(`${file}:${lineOf(text, node.getStart(source))} ${label}`);

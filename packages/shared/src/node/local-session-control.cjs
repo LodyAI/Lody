@@ -135,6 +135,7 @@ function isAcpAuthenticationFormField(value) {
     typeof value.label === 'string' &&
     value.label.trim().length > 0 &&
     isOptionalString(value.description) &&
+    isOptionalString(value.placeholder) &&
     typeof value.required === 'boolean' &&
     isOptionalString(value.defaultValue) &&
     (value.type !== 'secret' || typeof value.defaultValue === 'undefined') &&
@@ -282,11 +283,28 @@ function isProjectRef(value) {
     return typeof value.repoFullName === 'string' && typeof value.branch === 'string';
   }
 
+  if (value.kind === 'gitlab') {
+    return (
+      isObjectRecord(value.remoteRepo) &&
+      value.remoteRepo.provider === 'gitlab' &&
+      typeof value.remoteRepo.baseUrl === 'string' &&
+      typeof value.remoteRepo.repoPath === 'string' &&
+      typeof value.branch === 'string'
+    );
+  }
+
   if (value.kind === 'local') {
+    const remoteRepoValid =
+      value.remoteRepo === undefined ||
+      (isObjectRecord(value.remoteRepo) &&
+        (value.remoteRepo.provider === 'github' || value.remoteRepo.provider === 'gitlab') &&
+        typeof value.remoteRepo.baseUrl === 'string' &&
+        typeof value.remoteRepo.repoPath === 'string');
     return (
       typeof value.localProjectId === 'string' &&
       isOptionalString(value.branch) &&
       isOptionalString(value.githubRepoFullName) &&
+      remoteRepoValid &&
       (value.useWorktree === undefined || typeof value.useWorktree === 'boolean')
     );
   }
@@ -471,6 +489,7 @@ function isACPSessionConfig(value) {
     agentType === 'deepseek' ||
     agentType === 'bub' ||
     agentType === 'dimcode' ||
+    agentType === 'minimax' ||
     agentType === 'sorbet';
   if (
     typeof value.prompt !== 'string' ||
@@ -532,6 +551,24 @@ function isLocalSessionControlRequest(value) {
       typeof value.machineId === 'string' &&
       typeof value.workspaceId === 'string' &&
       typeof value.turnId === 'string'
+    );
+  }
+
+  if (value.type === 'session/bot-diagnostics') {
+    return (
+      typeof value.sessionId === 'string' &&
+      typeof value.machineId === 'string' &&
+      typeof value.workspaceId === 'string'
+    );
+  }
+
+  if (value.type === 'session/bot-triggers' || value.type === 'session/bot-requests') {
+    return (
+      typeof value.sessionId === 'string' &&
+      typeof value.machineId === 'string' &&
+      typeof value.workspaceId === 'string' &&
+      isObjectRecord(value.action) &&
+      typeof value.action.kind === 'string'
     );
   }
 
@@ -667,6 +704,8 @@ function isLocalSessionControlRequest(value) {
 
   if (value.type === 'machine/acp-binary-status' || value.type === 'machine/acp-binary-install') {
     return (
+      (value.includeRuntimeUpdate === undefined ||
+        (value.type === 'machine/acp-binary-status' && value.includeRuntimeUpdate === true)) &&
       typeof value.machineId === 'string' &&
       typeof value.workspaceId === 'string' &&
       typeof value.agentType === 'string' &&
@@ -708,6 +747,25 @@ function isLocalSessionControlRequest(value) {
         (typeof source.base64 === 'string' &&
           source.base64.length > 0 &&
           source.base64.length <= 27962028))
+    );
+  }
+
+  if (value.type === 'today/asset-store-local' || value.type === 'today/asset-resolve-local') {
+    if (
+      !['machineId', 'workspaceId'].every(
+        (key) => typeof value[key] === 'string' && value[key].trim().length > 0
+      ) ||
+      typeof value.assetId !== 'string' ||
+      !/^ta_[0-9A-HJKMNP-TV-Z]{26}$/.test(value.assetId)
+    )
+      return false;
+    if (value.type === 'today/asset-resolve-local') return true;
+    return (
+      typeof value.mime === 'string' &&
+      SESSION_IMAGE_ALLOWED_MIME_TYPES.has(value.mime) &&
+      typeof value.base64 === 'string' &&
+      value.base64.length > 0 &&
+      value.base64.length <= 13981016
     );
   }
 
@@ -891,6 +949,37 @@ function isLocalSessionControlResponse(value) {
     );
   }
 
+  if (value.type === 'session/bot-diagnostics_response') {
+    return (
+      typeof value.sessionId === 'string' &&
+      typeof value.observedAt === 'number' &&
+      Array.isArray(value.cursors) &&
+      Array.isArray(value.operations) &&
+      Array.isArray(value.waits)
+    );
+  }
+
+  if (value.type === 'session/bot-triggers_response') {
+    return (
+      typeof value.sessionId === 'string' &&
+      typeof value.ok === 'boolean' &&
+      isOptionalString(value.error) &&
+      isOptionalString(value.triggerId) &&
+      isOptionalString(value.connectionId)
+    );
+  }
+
+  if (value.type === 'session/bot-requests_response') {
+    return (
+      typeof value.sessionId === 'string' &&
+      typeof value.ok === 'boolean' &&
+      isOptionalString(value.error) &&
+      isOptionalString(value.requestId) &&
+      isOptionalString(value.status) &&
+      isOptionalString(value.draftReplyText)
+    );
+  }
+
   if (value.type === 'machine/dsh-providers_response') {
     return (
       Array.isArray(value.providers) &&
@@ -1051,7 +1140,20 @@ function isLocalSessionControlResponse(value) {
   }
 
   if (value.type === 'machine/acp-binary-status_response') {
+    const update = value.runtimeUpdate;
     return (
+      (update === undefined ||
+        (isObjectRecord(update) &&
+          typeof update.targetVersion === 'string' &&
+          update.targetVersion.trim().length > 0 &&
+          typeof update.phase === 'string' &&
+          ['available', 'downloading', 'verifying', 'extracting', 'publishing', 'failed'].includes(
+            update.phase
+          ) &&
+          (update.percent === undefined ||
+            (typeof update.percent === 'number' &&
+              update.percent >= 0 &&
+              update.percent <= 100)))) &&
       typeof value.machineId === 'string' &&
       typeof value.agentType === 'string' &&
       value.agentType.trim().length > 0 &&
@@ -1194,6 +1296,19 @@ function isLocalSessionControlResponse(value) {
     );
   }
 
+  if (value.type === 'today/asset-store-local_response') {
+    return typeof value.success === 'boolean' && isOptionalString(value.error);
+  }
+
+  if (value.type === 'today/asset-resolve-local_response') {
+    return (
+      typeof value.success === 'boolean' &&
+      isOptionalString(value.error) &&
+      isOptionalString(value.path) &&
+      (!value.success || (typeof value.path === 'string' && value.path.trim().length > 0))
+    );
+  }
+
   if (value.type === 'session/attachment-prepare_response') {
     return (
       typeof value.sessionId === 'string' &&
@@ -1252,7 +1367,8 @@ function isLocalSessionControlResponse(value) {
       isOptionalNonnegativeInteger(value.historyCount) &&
       (typeof value.historyChange === 'undefined' || isSessionHistoryChange(value.historyChange)) &&
       (!value.success ||
-        (typeof value.historyRevision === 'number' && typeof value.historyChange !== 'undefined')) &&
+        (typeof value.historyRevision === 'number' &&
+          typeof value.historyChange !== 'undefined')) &&
       isOptionalString(value.error)
     );
   }

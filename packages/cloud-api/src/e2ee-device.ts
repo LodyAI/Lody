@@ -13,6 +13,19 @@ export type E2eeContentToken = {
   token: string;
   bucketId: string;
   gatewayBaseUrl: string;
+  /** Server-selected alternative Streams routes (currently `tokyo`); absent means the gateway only. */
+  routeCandidates?: string[];
+  expiresIn: number;
+  expiresAt: number;
+};
+export type E2eeContentStreamGcTokenRequest = E2eeDeviceAccess & {
+  rejectedToken?: string;
+};
+export type E2eeContentStreamGcToken = {
+  token: string;
+  bucketId: string;
+  gatewayBaseUrl: string;
+  shardHostSuffix?: string;
   expiresIn: number;
   expiresAt: number;
 };
@@ -53,6 +66,12 @@ export type E2eeAppendRecordRequest = {
   workspaceId: string;
   requestId: string;
   recordHex: string;
+  /**
+   * Exact possession evidence of an admission (tag 1 or 4) as hex (formats-v1 §5,
+   * at most 16 KiB); absent for every other record. The service checks it against the
+   * record's `possessionDigest`, verifies it and retains it for the workspace's lifetime.
+   */
+  evidenceHex?: string;
   credentialHash?: string;
   /** R's derived credential, when a recovery device signs this record. */
   signerCredential?: string;

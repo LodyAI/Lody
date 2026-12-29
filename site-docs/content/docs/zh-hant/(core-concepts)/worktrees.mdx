@@ -1,116 +1,160 @@
 ---
-title: "工作樹"
-description: "了解 Lody 如何使用 Git worktree 隔離併發編碼 Agent 任務、同步變更並避免衝突。"
+title: 工作樹
+description: 了解 Lody 如何在 GitHub、GitLab 與本機 Git 專案中使用隔離的 Git worktree 並行執行多個 Agent，包括目錄結構、初始化與清理腳本以及自動回收保護邊界。
 ---
 
 # 工作樹
 
-工作樹是 Lody 隔離與管理併發任務的基礎。
+**Git 工作樹（Worktree）** 是 Lody 在同一儲存庫上並行執行多個 Coding Agent 而不互相覆蓋檔案的核心基礎。Lody 在 **[GitHub](/zh-hant/docs/github)**、**[GitLab](/zh-hant/docs/gitlab)** 以及 **[本機 Git 專案](/zh-hant/docs/local-project)** 上提供一致的託管工作樹體驗。
 
 ## 什麼是工作樹？
 
-Git worktree（工作樹）是你儲存庫的一個連結工作複本。每個工作樹都有各自獨立的工作目錄與簽出的分支，但會與主儲存庫共用相同的 Git 歷史紀錄。
+Git 工作樹是掛載在同一個共享 Git 儲存庫下的獨立工作目錄。每個工作樹檢出自己的分支、擁有獨立檔案目錄，同時複用底層 Git 歷史物件——因此建立快、Diff 乾淨，且多任務之間互不干擾。
 
-## Lody 如何使用工作樹
+## Lody 如何建立與組織工作樹
 
-當你在 Lody 中建立任務時，系統會自動執行以下步驟：
+當你啟用 Worktree 發起一個 Git 工作階段時，Lody 會自動完成四步：
 
-1. **建立新分支** - 預設名稱為 `session/<shortSessionId>`（`sessionId` 的前 8 個字元；你也可以重新命名）
-2. **設定工作樹** - 供 Agent 運作的隔離目錄（每個工作階段一個）
-3. **執行 setup 腳本** - 可選的專案層級指令，例如安裝相依套件或複製環境變數範本
-4. **同步變更** - 在 Web UI 中即可查看即時更新
+1. **建立獨立分支**：預設命名為 `session/<shortSessionId>`（取 `sessionId` 前 8 位，後續可隨時重新命名）。
+2. **檢出獨立工作樹目錄**：每個根工作階段對應一個獨立目錄。
+3. **執行 Setup 腳本**：可選的專案級初始化指令（如複製 `.env.example`、安裝相依套件）。
+4. **即時同步改動**：檔案變更即時呈現到桌面端、Web 與行動端，絕不改動你原本的工作檢出。
 
-```
-~/.lody/repos/<repoId>/
-├── bare.git/                # Bare Git repository (shared history)
-├── cache/                   # Build cache, etc.
-└── worktrees/
-    ├── <sessionId-1>/       # Worktree for session 1
-    └── <sessionId-2>/       # Worktree for session 2
-```
+<Files>
+  <Folder name="~/.lody/repos/<repoId>" defaultOpen>
+    <Folder name="bare.git" />
+    <Folder name="cache" />
+    <Folder name="worktrees" defaultOpen>
+      <Folder name="<sessionId-1>" defaultOpen>
+        <File name="…（工作階段 1 的獨立工作目錄）" />
+      </Folder>
+      <Folder name="<sessionId-2>" defaultOpen>
+        <File name="…（工作階段 2 的獨立工作目錄）" />
+      </Folder>
+    </Folder>
+  </Folder>
+</Files>
 
-## 優勢
+<span id="automatic-cleanup" />
 
-### 平行執行
+## 自動清理
 
-每個任務都有自己專屬的工作樹，因此 Agent 之間絕不會互相干擾彼此的變更。
-
-### 純淨隔離
-
-- 各任務間未提交的變更不會混雜在一起
-- 輕鬆審查、核准或捨棄單一任務
-- 方便為每個任務建立獨立的 PR
-
-### 自動清理
-
-封存根工作階段後，其由 Lody 託管的工作樹便會進入可清理狀態。對話在永久刪除前仍會保留於封存清單中，而工作目錄則可能提前遭到移除。
+封存根工作階段會讓該工作階段對應的 Lody 託管工作樹進入可回收狀態。工作階段在永久刪除前仍保留在封存清單中，而磁碟上的工作樹目錄則可更早由所屬機器回收。
 
 | 資源 | 封存並清理之後 | 永久刪除工作階段之後 |
 | --- | --- | --- |
-| 對話歷史紀錄 | 保留；可還原該工作階段 | 刪除；刪除工作階段後無法復原 |
-| Lody 託管的 worktree 目錄 | 由所屬機器移除 | 若仍存在，則可進行清理 |
-| 本機 Git 分支與提交紀錄 | 保留，包含備份提交 | 保留；刪除工作階段不會回收該分支 |
-| 待處理的非 ignored 變更 | 移除前會先在本機暫存並提交 | 相同的備份規則亦適用於剩餘的工作樹 |
-| 被忽略的檔案，例如 `.env`、相依套件與建置產物 | 可能隨目錄一同捨棄 | 不保證能復原 |
-| 原始本機專案目錄 | 不在託管工作樹的清理範圍內 | 不在託管工作樹的清理範圍內 |
+| **對話歷史** | 保留，可隨時還原工作階段 | 永久刪除（無法復原） |
+| **Lody 託管的 worktree 目錄** | 由所屬機器從磁碟移除 | 若尚未移除，繼續依規則清理 |
+| **本機 Git 分支與提交** | 保留，包含清理前的本機備份提交 | 保留；刪除工作階段不會刪掉分支 |
+| **待提交的非忽略改動** | 移除目錄前自動暫存並提交到本機分支 | 剩餘工作樹遵循相同備份規則 |
+| **Git 忽略檔案（`.env`、`node_modules`、建置產物）** | **不納入備份**——隨目錄回收一併丟棄 | 無復原保障 |
+| **原始本機專案目錄** | 不在託管工作樹清理範圍內 | 不在託管工作樹清理範圍內 |
 
-所屬機器的 daemon 只會在工作區中繼資料同步完成並釋放工作階段 runtime 後，清理其 Lody 資料目錄下的工作樹。若該機器離線或移除失敗，清理作業可能會延遲。使用中或歸屬不明的項目會保持不動；僅封存子分頁並不會移除其根工作階段共用的工作樹。如果無法解析儲存庫或備份提交失敗，系統會保留該目錄以便重試。
+<Callout type="warn" title="封存前請注意：忽略檔案與 Cleanup 腳本的保護邊界">
+  自動備份是一次**本機 Git 提交**，並非遠端推送或整目錄壓縮備份：
 
-此備份為本機 Git 提交，並非遠端推送或完整目錄備份。已設定的 cleanup 腳本會在備份前執行，因此該腳本所刪除或修改的檔案不在此保護範圍內；腳本執行失敗亦不會阻止目錄移除。封存前，請務必將所需的 ignored 檔案以及可能受腳本影響的檔案另存於工作樹之外。
+  - **Cleanup 腳本在備份提交之前執行**：腳本刪除或改寫的檔案不受備份提交保護，且腳本執行失敗不會阻止後續目錄回收。
+  - **`.env` 等被 Git 忽略的檔案不會備份**：本機金鑰、未追蹤的忽略檔案、相依套件與建置快取會隨工作樹目錄回收而遺失。封存前請把需要保留的忽略檔案另存到工作樹之外。
+</Callout>
 
-當你還原並繼續執行工作樹已被移除的工作階段時，Lody 會從保留的本機分支重新建立工作樹，並再次執行 setup 腳本；ignored 檔案則需另外重建。復原作業要求所屬儲存庫與分支依然存在；已移除的本機專案必須重新加入。手動刪除 Lody 儲存庫資料也會一併刪除這些本機分支與備份，因此不等同於封存或刪除工作階段。
+### 歸屬保護與還原行為
+
+- **安全歸屬邊界**：所屬機器的 Daemon 只會清理位於 Lody 資料目錄下的託管目錄，且必須等待工作區中繼資料同步完成並釋放工作階段執行環境。正在執行的工作階段不會被誤刪；單獨封存一個子對話分頁也不會刪除根工作階段共享的工作樹。若備份提交失敗，目錄會保留等待重試。
+- **還原已清理的工作階段**：當你取消封存並繼續一個已回收工作樹的工作階段時，Lody 會從保留的本機分支重新建立工作樹並重新執行 Setup 腳本；被忽略的檔案需另行重建。手動刪除 `~/.lody/repos` 會一併抹除本機分支與備份，切勿用手動刪目錄代替應用程式內封存。
 
 ## Worktree Setup 與 Cleanup 腳本
 
-專案層級腳本能讓你以一致的方式為每個新工作階段做好準備。
+專案級腳本可以讓每個新建工作樹在 Agent 收到首條訊息前自動完成環境準備，並在封存回收前清理大體積暫存產物。
 
-使用 **setup 腳本**來執行 Lody 建立工作樹之後、Agent 收到第一個 prompt 之前需要執行的指令，例如：
+<Steps>
+<Step>
 
-```bash
+### 1. 開啟專案設定
+
+進入 **設定 → 專案**，選擇一個本機 Git 專案或 GitHub 儲存庫。
+
+</Step>
+<Step>
+
+### 2. 填寫 Setup 與 Cleanup 指令
+
+分別打開 **Worktree setup**（在建立工作樹之後、首輪對話開始前執行）和 **Worktree cleanup**（在封存後、備份提交與移除目錄前執行），離開編輯框即自動儲存。
+
+<Tabs items={['Bash (macOS / Linux)', 'PowerShell (Windows)']}>
+<Tab value="Bash (macOS / Linux)">
+
+```bash title="Worktree setup（Bash）"
 cp .env.example .env
-pnpm install
+pnpm install --frozen-lockfile
 ```
 
-使用 **cleanup 腳本**來執行封存對話時、Lody 從磁碟移除工作樹之前需要執行的指令，例如：
-
-```bash
-rm -rf node_modules
+```bash title="Worktree cleanup（Bash）"
+rm -rf node_modules .next
 ```
 
-### 設定腳本
+</Tab>
+<Tab value="PowerShell (Windows)">
 
-1. 開啟 **Settings** -> **Projects**。
-2. 選擇一個本機專案或 GitHub 儲存庫。
-3. 開啟 **Worktree setup** 與 **Worktree cleanup**。
-4. 填入專案所需的 shell 指令，離開編輯器後即可儲存。
-
-針對本機專案，Lody 會顯示該專案所在機器使用的 shell：Windows 使用 PowerShell；macOS、Linux 與 WSL 使用 Bash。針對 GitHub 儲存庫，你可以同時填寫 Bash 與 PowerShell，讓工作階段能在不同作業系統的機器上運作。
-
-腳本會在 worktree 目錄中執行。在腳本內部匯出（export）的環境變數僅在該腳本程序期間有效；如果 Agent 本身需要環境變數，請在 [Agent Config](/zh-hant/docs/quickstart) 中設定。
-
-### 可用環境變數
-
-Lody 會為 setup 與 cleanup 腳本設定下列環境變數：
-
-| 變數                         | 說明                                        |
-| ---------------------------- | ------------------------------------------- |
-| `LODY_WORKSPACE_ID`          | 目前工作區 ID                               |
-| `LODY_SESSION_ID`            | 目前對話／工作階段 ID                       |
-| `LODY_WORKTREE_PATH`         | 該工作階段 worktree 的絕對路徑              |
-| `LODY_WORKTREE_BRANCH`       | worktree 中簽出的分支                       |
-| `LODY_WORKTREE_SCRIPT_PHASE` | `setup` 或 `cleanup`                        |
-| `LODY_GITHUB_REPO`           | GitHub 儲存庫完整名稱，僅適用於 GitHub 專案 |
-| `LODY_LOCAL_PROJECT_ID`      | 本機專案 ID，僅適用於本機專案               |
-
-腳本程序啟動時也會將目前工作目錄設為 `LODY_WORKTREE_PATH`，因此指令可以使用 `pwd` 或明確指定的環境變數：
-
-```bash
-echo "$LODY_SESSION_ID"
-echo "$LODY_WORKTREE_PATH"
-pnpm install
+```powershell title="Worktree setup（PowerShell）"
+Copy-Item .env.example .env
+pnpm install --frozen-lockfile
 ```
+
+```powershell title="Worktree cleanup（PowerShell）"
+Remove-Item -Recurse -Force node_modules, .next -ErrorAction SilentlyContinue
+```
+
+</Tab>
+</Tabs>
+
+本機專案會自動展示該機器對應的 Shell（Windows 為 PowerShell，macOS / Linux / WSL 為 Bash）；跨平台使用的 GitHub 儲存庫可同時設定 Bash 與 PowerShell 兩套腳本。
+
+</Step>
+</Steps>
+
+<Callout type="info" title="腳本環境變數 vs Agent 執行環境變數">
+  在工作樹腳本中 `export` 的環境變數僅對該腳本處理程序生效。如果 Agent 處理程序本身需要特定環境變數，請前往 [AI Providers](/zh-hant/docs/ai-providers) 設定。
+</Callout>
+
+<Accordions>
+  <Accordion title="Worktree 腳本可用環境變數一覽">
+    腳本啟動時預設以 `LODY_WORKTREE_PATH` 作為目前工作目錄，並自動注入以下環境變數：
+
+    | 變數 | 說明 |
+    | --- | --- |
+    | `LODY_WORKSPACE_ID` | 目前工作區 ID |
+    | `LODY_SESSION_ID` | 目前工作階段 ID |
+    | `LODY_WORKTREE_PATH` | 目前工作階段工作樹的絕對路徑 |
+    | `LODY_WORKTREE_BRANCH` | 工作樹目前檢出的 Git 分支 |
+    | `LODY_WORKTREE_SCRIPT_PHASE` | 階段識別：`setup` 或 `cleanup` |
+    | `LODY_GITHUB_REPO` | GitHub 儲存庫全名（僅 GitHub 專案） |
+    | `LODY_LOCAL_PROJECT_ID` | 本機專案 ID（僅本機專案） |
+  </Accordion>
+</Accordions>
+
+## 常見問題
+
+### 使用工作樹會修改我原本的本機儲存庫檢出目錄嗎？
+
+不會。Lody 在 `~/.lody/repos/<repoId>/worktrees/` 中以獨立分支維護託管工作樹，你原本的本機目錄和目前分支保持原封不動。
+
+### 為什麼封存工作階段後磁碟空間沒有立刻釋放？
+
+目錄回收由工作樹所屬機器在釋放工作階段執行環境並完成中繼資料同步後執行；如果該機器當時離線，回收會在重新上線後自動完成。
 
 ## 下一步
 
-- [設定 Agent](/zh-hant/docs/quickstart) - 設定你偏好的 AI 編碼 Agent
-- [平行編碼 Agent](/zh-hant/docs/parallel-agents) - 多個工作階段、隔離的 worktree 與團隊可見性
+<Cards>
+  <Card href="/zh-hant/docs/ai-providers" title="AI Providers">
+    依機器設定 Agent 執行環境及 Agent 級環境變數。
+  </Card>
+  <Card href="/zh-hant/docs/workflow" title="日常開發工作流程">
+    把多工作樹並行開發融入日常任務拆解與 PR 交付。
+  </Card>
+  <Card href="/zh-hant/docs/session" title="工作階段與多分頁">
+    分清何時 Fork 到新 Worktree、何時共用目前工作區。
+  </Card>
+  <Card href="/zh-hant/docs/local-project" title="本機專案">
+    檢視本機 Git 專案建立工作樹時的本機/遠端分支判定規則。
+  </Card>
+</Cards>

@@ -1,0 +1,64 @@
+---
+title: 上下文、Token 用量与订阅额度
+description: 查看会话内双环上下文与 /compact 实时压缩进度、工作区 Token 用量与预估费用热力图，以及各 Provider 的订阅配额窗口。
+---
+
+# 上下文、Token 用量与订阅额度
+
+Lody 在会话与设置中统一呈现三个维度的资源消耗：**会话内上下文窗口占用**、**历史 Token 与预估费用统计**，以及 **Provider 订阅额度窗口**。
+
+## 1. 会话内上下文窗口与双环指示器
+
+在活跃会话的输入框旁，只要当前 Provider 上报了对应数据，**双环指示器**就会同时展示两项实时指标：
+
+- **上下文环**：当前模型上下文窗口的已用比例。点击或悬停即可打开 **会话内用量浮层**，查看精确 Token 分布与配额详情。
+- **配额环**：当前 Provider 订阅周期（例如 5 小时 / 7 天滚动窗口）的已用比例。
+
+### 内联 `/compact` 压缩进度
+
+长对话接近上下文上限时，可运行 `/compact` 或等待运行时自动压缩。对于声明了上下文压缩能力的 Provider（包括 Claude Code、Codex、Kimi Code、Devin、Pi、DeepSeek Harness、Dimcode 与 MiniMax Code），Lody 会在对话时间线中**实时展示压缩中进度与完成状态**。
+
+## 2. Token 用量与预估费用
+
+前往 **设置 → 用量与账单 → AI 用量** 查看工作区的 Token 消耗与预估费用：
+
+- 支持按 **24 小时**、**7 天**、**30 天** 与 **全部历史** 切换统计区间。
+- 提供 **交互式日历热力图**、**可分享用量卡片**，以及 **按模型** 与 **按成员** 的分项图表（点击图例即可聚焦单个序列）。
+
+<UsagePreview locale="zh" />
+
+### `Partial cost (USD)`（部分费用）说明
+
+没有公开定价的模型所消耗的 Token 仍会完整计入 Token 总数：
+
+- 若所选区间内部分模型有单价、部分模型无单价，Lody 会将已知部分标为 **Partial cost (USD)**。
+- 若已知单价的小计为零，费用栏显示 `-`，表示无法估算总费用。
+
+## 3. 订阅额度（Quotas）
+
+Lody 基于能力协商自动展示订阅额度窗口（如 5 小时与 7 天窗口及重置倒计时），覆盖 **Claude Code**、**Codex**、**Antigravity**、**Grok**、**Kimi Code**、**Dimcode** 以及实现 `_lody/rate_limits/update` 的兼容 ACP 适配器。
+
+你可以在三处随时查看订阅额度：
+
+1. **设置 → 机器**：总览你自己的机器与团队共享机器上的各 Provider 额度条。
+2. **设置 → AI Providers**：查看单个 Provider 的额度状态，并支持点击 **Refresh（刷新）** 主动拉取最新快照。
+3. **会话内用量浮层**：直接在对话中点击输入框旁的双环指示器查看。
+
+<QuotaPreview locale="zh" />
+
+## 下一步
+
+<Cards>
+  <Card href="/zh/docs/acp-feature-support" title="ACP 能力支持矩阵">
+    核对各 Provider 是否支持 Token 上报、订阅配额与上下文压缩提示。
+  </Card>
+  <Card href="/zh/docs/device-resource-monitoring" title="设备资源监控">
+    排查机器上常驻 Agent 进程的实时 CPU 与内存占用，并安全释放。
+  </Card>
+  <Card href="/zh/docs/ai-providers" title="AI Providers">
+    管理多账号 Profile 与手动刷新 Provider 能力。
+  </Card>
+  <Card href="/zh/docs/slash-commands" title="Slash Command Hub">
+    在输入框中使用 `/compact` 与切换模型。
+  </Card>
+</Cards>

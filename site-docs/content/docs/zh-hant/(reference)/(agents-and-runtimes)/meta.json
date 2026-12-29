@@ -1,9 +1,0 @@
-{
-  "title": "Agent 與執行環境",
-  "pages": [
-    "cli-runtimes",
-    "claude-codex-capabilities",
-    "skills",
-    "device-resource-monitoring"
-  ]
-}

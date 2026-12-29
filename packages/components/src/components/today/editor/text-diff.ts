@@ -48,7 +48,9 @@ export type RichSplice = { start: number; deleteCount: number; insert: TodayRich
  */
 export function safeRichDiff(previous: TodayRichText, next: TodayRichText): RichSplice | null {
   const keyed = (rich: TodayRichText) => {
-    const keys = new Map(rich.mentions.map((m) => [m.start, `${m.kind}\u0000${m.id}`]));
+    const keys = new Map(
+      rich.mentions.map((m) => [m.start, `${m.kind}\u0000${m.id}\u0000${m.label ?? ''}`])
+    );
     return (index: number) =>
       rich.text[index] === TODAY_MENTION_CHAR
         ? `${TODAY_MENTION_CHAR}${keys.get(index) ?? ''}`

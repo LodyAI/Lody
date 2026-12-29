@@ -144,7 +144,7 @@ flowchart LR
 它，独立完成后台持久化与所属机器接纳。确认丢失后的重试也沿用同一 ID 和内容，查询
 缺失不能证明未投递；已删除的所属历史不会恢复。控制队列继续使用 Loro writer，并在
 同一会话锁内等待先前输入。只有所属机器确认历史后才允许 dispatch 或 guide 交接。
-存储和对账职责见[所属方案](../.agents/notes/proposed/architecture/2026-10-13-backend-independent-send-acceptance.zh.md)。
+存储和对账职责见[所属方案](../.agents/notes/implemented/architecture/2026-10-13-backend-independent-send-acceptance.zh.md)。
 
 本地接受、同步和 daemon 执行是不同的事实。UI 不能把本地接受呈现为 daemon 已收到。
 
@@ -226,7 +226,7 @@ flowchart LR
 
 ### 11.1 范围
 
-工作区只在其发送资源所有者（`sendResources`）内部使用仓库锁定的 **Effect 3.18.4**：附件准备、取消和 store 借用。组件保留普通 Promise 接口；React/Jotai 保留草稿和视图状态。暂存发送是一个普通的内存队列，不是 Effect 服务，也没有持久状态。
+工作区只在其发送资源所有者（`sendResources`）内部使用仓库锁定的 **Effect 4.0.2**：附件准备、取消和 store 借用。组件保留普通 Promise 接口；React/Jotai 保留草稿和视图状态。暂存发送是一个普通的内存队列，不是 Effect 服务，也没有持久状态。
 
 ### 11.2 生命周期
 

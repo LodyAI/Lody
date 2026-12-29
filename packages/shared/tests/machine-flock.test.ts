@@ -9,6 +9,7 @@ import {
   getMachineFlockAgentConfigs,
   getMachineFlockBuiltinAgentOptOuts,
   getMachineFlockLocalProjects,
+  getMachineFlockMcpDefault,
   getMachineFlockMcpReadiness,
   getMachineFlockRateLimits,
   getMachineFlockSorbetStore,
@@ -42,7 +43,7 @@ import {
   type SessionMeta,
 } from '../src';
 import { normalizePersistedRateLimit } from '../src/acp/lody-rate-limit-migration';
-import { isLegacyPiProvider, migratePiProvider } from '../src/pi-provider-migration';
+import { isLegacyPiProvider } from '../src/pi-provider-migration';
 
 class FakeMachineFlock implements MachineFlockWritableFlock {
   readonly rows = new Map<string, { key: MachineFlockKey; value: unknown }>();
@@ -482,6 +483,7 @@ describe('machine Flock helpers', () => {
 
       const capabilities = getMachineFlockAcpCapabilities(readMachineFlockRowsFromFlock(flock));
       expect(capabilities[key]?.observedModelConfigOptions).toEqual({ a: [effort(['low'])] });
+      expect(capabilities[key]?.observedModelConfigOptionSourceVersions).toEqual({ a: 'v1' });
       expect(Object.keys(capabilities)).toEqual([key]);
     });
   });
@@ -733,6 +735,26 @@ describe('machine Flock helpers', () => {
 
       expect(optOuts(flock)).toEqual(new Set());
     });
+
+    it('records and retracts the opt-out for DeepSeek Harness configs', () => {
+      const flock = new FakeMachineFlock();
+      const deepseek = (id: string): AgentConfigMeta =>
+        ({
+          id: id as AgentConfigId,
+          machineId,
+          name: 'DeepSeek Harness',
+          cliType: 'builtin',
+          agentType: 'deepseek',
+          env: {},
+        }) as AgentConfigMeta;
+
+      writeAgentConfigToFlock(flock, deepseek('dsh-1'));
+      expect(deleteAgentConfigFromFlock(flock, deepseek('dsh-1'), 1700)).toBe(true);
+      expect(optOuts(flock)).toEqual(new Set(['deepseek']));
+
+      expect(writeAgentConfigToFlock(flock, deepseek('dsh-2'))).toBe(true);
+      expect(optOuts(flock)).toEqual(new Set());
+    });
   });
 });
 
@@ -830,34 +852,22 @@ describe('rate limit entry keys and legacy persistence migrations', () => {
     ]);
   });
 
-  it('migrates legacy Pi providers while preserving unknown fields and skipping changed rows', () => {
+  it('recognizes only the registry Pi provider as legacy', () => {
     const legacy = {
       id: 'provider',
       machineId: 'machine',
       cliType: 'registry',
       agentType: 'pi-acp',
-      name: 'My Pi',
-      env: { API_KEY: 'synthetic-secret' },
-      prompt: 'Instructions',
-      titleGeneration: { enabled: false },
-      futureField: 'preserved',
     };
-
-    const upgraded = migratePiProvider(legacy);
-    expect(upgraded).toEqual({ ...legacy, cliType: 'builtin', agentType: 'pi' });
-    expect(legacy.cliType).toBe('registry');
-    expect(migratePiProvider(upgraded)).toBeUndefined();
-
+    expect(isLegacyPiProvider(legacy)).toBe(true);
     for (const value of [
       undefined,
       null,
       { ...legacy, agentType: 'codex-acp' },
       { ...legacy, cliType: 'custom' },
-      { ...legacy, agentType: 'pi' },
-    ]) {
+      { ...legacy, cliType: 'builtin', agentType: 'pi' },
+    ])
       expect(isLegacyPiProvider(value)).toBe(false);
-      expect(migratePiProvider(value)).toBeUndefined();
-    }
   });
 });
 
@@ -1055,4 +1065,42 @@ describe('MCP readiness rows', () => {
       writeMcpReadinessToFlock(flock, id, { ...readiness('ready', 1), token: 'secret' } as never, 1)
     ).toThrow();
   });
+});
+
+describe('machine Flock MCP default rows', () => {
+  it('reads, deduplicates, preserves empty lists, and drops malformed machine MCP default rows', () => {
+    const flock = new FakeMachineFlock();
+    expect(getMachineFlockMcpDefault(readMachineFlockRowsFromFlock(flock))).toBeUndefined();
+
+    flock.set(machineFlockKeys.mcpDefault(), { ids: ['mac-mcp', 'mac-mcp'] });
+    expect(
+      getMachineFlockMcpDefault(readMachineFlockRowsFromFlock(flock, { families: ['mcpDefault'] }))
+    ).toEqual({ ids: ['mac-mcp'] });
+
+    flock.set(machineFlockKeys.mcpDefault(), { ids: [] });
+    expect(
+      getMachineFlockMcpDefault(readMachineFlockRowsFromFlock(flock, { families: ['mcpDefault'] }))
+    ).toEqual({ ids: [] });
+
+    flock.set(machineFlockKeys.mcpDefault(), { ids: [''] });
+    expect(getMachineFlockMcpDefault(readMachineFlockRowsFromFlock(flock))).toBeUndefined();
+  });
+});
+
+it('preserves bounded namespaced plugin annotations in the synced project row', async () => {
+  const { writePluginAnnotation } = await import('../src/plugins/annotations');
+  const flock = new FakeMachineFlock();
+  const id = 'example' as LocalProjectId;
+  const project = { id, name: 'Example', rootPath: '/repo', createdAtMs: 0 };
+  const first = writePluginAnnotation(undefined, 'one', { value: { color: 'red' } });
+  const exact = 'é'.repeat(2047);
+  const annotations = writePluginAnnotation(first, 'two', { value: exact });
+  expect(() => writePluginAnnotation(annotations, 'two', { value: exact + 'x' })).toThrow('4 KiB');
+  writeMachineFlockRowToFlock(flock, {
+    key: machineFlockKeys.localProject(id),
+    value: { ...project, annotations },
+  });
+  expect(
+    getMachineFlockLocalProjects(readMachineFlockRowsFromFlock(flock))[id]?.annotations
+  ).toEqual({ one: { color: 'red' }, two: exact });
 });

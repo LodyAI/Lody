@@ -82,15 +82,20 @@ export const own = <S extends object>(service: S): S => {
   return Object.freeze(captured) as S;
 };
 
-/** {@link own} for a device identity: captures the signer and copies the key pair. */
+/** {@link own} for a device identity: captures both signers and copies the key pair. */
 export const ownIdentity = <
-  I extends { readonly signer: object; readonly encryptionKeyPair: CryptoKeyPair },
+  I extends {
+    readonly signer: object;
+    readonly ledgerSigner?: object;
+    readonly encryptionKeyPair: CryptoKeyPair;
+  },
 >(
   identity: I
 ): I =>
   Object.freeze({
     ...identity,
     signer: own(identity.signer),
+    ...(identity.ledgerSigner ? { ledgerSigner: own(identity.ledgerSigner) } : {}),
     encryptionKeyPair: Object.freeze({
       publicKey: identity.encryptionKeyPair.publicKey,
       privateKey: identity.encryptionKeyPair.privateKey,

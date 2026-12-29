@@ -2,21 +2,27 @@ import { useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getSessionOwnerAccessReason, type SessionMachineRecord } from '@/lib/session-visibility';
 import { useVisibleLocalProjects } from './use-visible-local-projects';
+import { useVisibleMachineIdSet } from './use-visible-session-metas';
 
 /** Both menus and the write path use the current machine/project access projection. */
 export function useSessionOwnerAccess() {
   const { t } = useTranslation();
   const index = useVisibleLocalProjects({ includeMachineFlock: false, includeMemberOnly: true });
-  const latest = useRef(index);
-  latest.current = index;
+  const { openLocalProjectMachineIds } = useVisibleMachineIdSet();
+  const latest = useRef({ index, openLocalProjectMachineIds });
+  latest.current = { index, openLocalProjectMachineIds };
   return useCallback(
     (session: SessionMachineRecord, userId: string): string | null => {
-      const { accessByMachineId, accessByProjectKey } = latest.current;
+      const {
+        index: { accessByMachineId, accessByProjectKey },
+        openLocalProjectMachineIds: openMachines,
+      } = latest.current;
       const reason = getSessionOwnerAccessReason(
         session,
         userId,
         accessByMachineId,
-        accessByProjectKey
+        accessByProjectKey,
+        openMachines
       );
       switch (reason) {
         case 'machineUnavailable':
@@ -29,6 +35,6 @@ export function useSessionOwnerAccess() {
           return null;
       }
     },
-    [t, index]
+    [t, index, openLocalProjectMachineIds]
   );
 }

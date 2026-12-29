@@ -365,6 +365,7 @@ export function selectIosSimulatorTarget(simctlData) {
   }
 
   const allDeviceTypes = simctlData?.devicetypes ?? [];
+  const runtimeBestTargets = [];
   for (const runtime of runtimes) {
     const candidates =
       Array.isArray(runtime.supportedDeviceTypes) && runtime.supportedDeviceTypes.length > 0
@@ -374,13 +375,21 @@ export function selectIosSimulatorTarget(simctlData) {
       .filter((dt) => String(dt.name ?? '').startsWith('iPhone'))
       .sort((a, b) => scoreIphoneDeviceType(b) - scoreIphoneDeviceType(a));
     if (iphones.length > 0) {
-      return {
+      runtimeBestTargets.push({
         runtimeId: runtime.identifier,
         runtimeName: runtime.name,
         deviceTypeId: iphones[0].identifier,
         deviceTypeName: iphones[0].name,
-      };
+        score: scoreIphoneDeviceType(iphones[0]),
+      });
     }
+  }
+
+  const preferred =
+    runtimeBestTargets.find((candidate) => candidate.score >= 100) ?? runtimeBestTargets[0];
+  if (preferred) {
+    const { score: _score, ...target } = preferred;
+    return target;
   }
 
   throw new Error('No compatible iPhone Simulator device type found for installed iOS runtimes');
@@ -485,17 +494,21 @@ export async function startSmokeStubServer({ expectedPlatform, timeoutMs = 60_00
     timeoutMs,
   };
   let diagnostics;
+  let scenarioStartedAt = Date.now();
   let settled = false;
   let resolveResult;
   let rejectResult;
   let timeoutTimer = null;
   let resultPromise;
 
+  const elapsedMs = () => Date.now() - scenarioStartedAt;
+
   function initScenarioState(nextScenario = {}) {
     if (timeoutTimer) {
       clearTimeout(timeoutTimer);
       timeoutTimer = null;
     }
+    scenarioStartedAt = Date.now();
     scenario = {
       name: nextScenario.name ?? 'fresh-cold-start',
       expectedBearerToken: nextScenario.expectedBearerToken ?? null,
@@ -507,6 +520,7 @@ export async function startSmokeStubServer({ expectedPlatform, timeoutMs = 60_00
       scenario: scenario.name,
       expectedPlatform,
       probeLoaded: false,
+      probeLoads: [],
       authRequests: [],
       otherRequests: [],
       snapshots: [],
@@ -623,16 +637,18 @@ export async function startSmokeStubServer({ expectedPlatform, timeoutMs = 60_00
         res.end();
         try {
           const event = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          const stamped = { ...event, elapsedMs: elapsedMs() };
           if (event.type === 'probe_loaded') {
             diagnostics.probeLoaded = true;
+            diagnostics.probeLoads.push({ href: event.href ?? '', elapsedMs: stamped.elapsedMs });
           } else if (event.type === 'error') {
-            diagnostics.errors.push(event);
+            diagnostics.errors.push(stamped);
           } else if (event.type === 'unhandledrejection') {
-            diagnostics.unhandledRejections.push(event);
+            diagnostics.unhandledRejections.push(stamped);
           } else if (event.type === 'boot_failed') {
-            diagnostics.bootFailures.push(event);
+            diagnostics.bootFailures.push(stamped);
           } else if (event.type === 'snapshot' || event.type === 'settled') {
-            diagnostics.snapshots.push(event);
+            diagnostics.snapshots.push(stamped);
           }
           checkCompletion(event.type);
         } catch {
@@ -652,6 +668,7 @@ export async function startSmokeStubServer({ expectedPlatform, timeoutMs = 60_00
         capacitorOrigin: req.headers['capacitor-origin'] ?? null,
         betterAuthCookie: req.headers['better-auth-cookie'] ?? null,
         ok: check.ok,
+        elapsedMs: elapsedMs(),
       });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end('null');
@@ -672,7 +689,11 @@ export async function startSmokeStubServer({ expectedPlatform, timeoutMs = 60_00
       return;
     }
 
-    diagnostics.otherRequests.push({ method: req.method, url: req.url });
+    diagnostics.otherRequests.push({
+      method: req.method,
+      url: req.url,
+      elapsedMs: elapsedMs(),
+    });
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end('{}');
   });

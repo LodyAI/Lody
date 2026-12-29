@@ -1,8 +1,16 @@
-import type { CSSProperties, ReactNode } from 'react';
+import { Fragment, type CSSProperties, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { readMessageQuote, sanitizeMessageTextSpans, type MessageTextSpan } from '@lody/shared';
+import { cn } from '@lody/views/lib/cn';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
-import { scopedConversationTheme } from '@/components/ai-gui/conversation.tokens.stylex';
+import { scopedConversationTheme } from '@lody/views/conversation/tokens.stylex';
+import { scopedThemeColors as scopedViewsThemeColors } from '@lody/views/tokens/theme-colors.stylex';
+import { scopedThemeSpace as scopedViewsThemeSpace } from '@lody/views/tokens/theme-scale.stylex';
+import {
+  getMentionKindIcon,
+  MENTION_CHIP_CLASS_NAME,
+  MENTION_ICON_CLASS_NAME,
+} from '@/components/mentions/mention-chips';
 import { productDarkPalette, productLightPalette } from '@/lib/vscode-theme/lody-ui-palette.stylex';
 import { ensureShareThemeScopes } from '@/components/share-theme-scope';
 import { scopedThemeColors, themeColors } from '../../style/theme-colors.stylex';
@@ -14,44 +22,33 @@ import {
 } from '../../style/theme-scale.stylex';
 import lodyLogo from '@/assets/lody-icon.png';
 
+export interface ChatShareCardImage {
+  /** Stable identity for the message+image pair. */
+  key: string;
+  /** Data URL; the capture pipeline serializes data URLs, never live refs. */
+  src: string;
+  width?: number;
+  height?: number;
+}
+
 export interface ChatShareCardMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  /** Already-resolved image data URLs, in message order. Unresolved or
+   * failed references are absent — the card never renders a placeholder. */
+  images?: ChatShareCardImage[];
+  spans?: MessageTextSpan[];
 }
 
 /**
- * The card's own size, which is a content decision: it sets the measure, so it
- * decides how much prose fits on a line and whether a line of code survives
- * without wrapping. It is discrete because the useful answers are, and because
- * a measure is not something to nudge.
- *
- * `chat` is 360pt — a handset's own content width, so an image opened in a
- * message thread sets its text at the size the reader's other apps set theirs.
- * `post` is 560pt — room for a ~70-character line of prose and a real line of
- * code, which is what a feed, a README or a slide wants.
- *
- * Named for where the image is going rather than for a number, because the
- * width is chosen by how the image will be read, and the person exporting knows
- * that. It also seeds the mat, which is then free.
- *
- * The device doing the exporting decides nothing here. It used to, as a proxy
- * for the destination, which was wrong in both directions: a desktop user
- * sending a card into a group chat got a wide card, and a phone user posting to
- * a feed got a narrow one.
- *
- * The two differ in measure and interior scale only — type sizes are shared —
- * so a chat card and a post card set the same words at the same size.
+ * Destination presets seed the card width (360px for chat, 560px for a post)
+ * and mat independently. The width slider reflows prose and code within the
+ * chosen preset's gutters while keeping type sizes fixed.
  */
 export type ChatShareCardDestination = 'chat' | 'post';
 
-/**
- * How much ground shows around the card, in CSS pixels, and the one dimension of
- * this template that is continuous. It is not a taste the card can guess: a
- * 560pt card flush in a README wants none of it and the same card on a feed
- * wants a lot, and both are the same destination. `mat` is what the preview's
- * slider writes.
- */
+/** Padding around the card, in CSS pixels. */
 export const MIN_MAT = 0;
 export const MAX_MAT = 96;
 /** The slider lands on the same 4px grid every other dimension sits on. */
@@ -86,6 +83,8 @@ export interface ChatShareCardProps {
   title?: string;
   /** The card's own size; also what the caller seeded `mat` from. */
   destination: ChatShareCardDestination;
+  /** Layout width before the optional mat, in CSS pixels. */
+  cardWidth?: number;
   /** Ground showing around the card, in px. Ignored when `backdrop` is `none`. */
   mat: number;
   /**
@@ -105,6 +104,8 @@ export interface ChatShareCardProps {
 interface CardLayout {
   /** Card width in CSS pixels; the mat adds to it on every side. */
   width: number;
+  /** Horizontal inset shared across bands, in CSS pixels. */
+  gutterPx: number;
   radius: stylex.StyleXStyles;
   /**
    * The one horizontal inset every band uses — title, conversation and caption
@@ -173,9 +174,25 @@ const postLayoutStyles = stylex.create({
 });
 
 const LAYOUT: Record<ChatShareCardDestination, CardLayout> = {
-  chat: { ...chatLayoutStyles, width: 360, exchangeGap: 24, replyGap: 12 },
-  post: { ...postLayoutStyles, width: 560, exchangeGap: 28, replyGap: 14 },
+  chat: { ...chatLayoutStyles, width: 360, gutterPx: 20, exchangeGap: 24, replyGap: 12 },
+  post: { ...postLayoutStyles, width: 560, gutterPx: 28, exchangeGap: 28, replyGap: 14 },
 };
+
+export function defaultChatShareCardWidth(destination: ChatShareCardDestination): number {
+  return LAYOUT[destination].width;
+}
+
+/**
+ * The conversation band's content width per destination: the card width less
+ * its shared gutter. Image budget planning measures against this, because the
+ * display height of a screenshot depends on the width the card gives it.
+ */
+export function chatShareCardContentWidth(
+  destination: ChatShareCardDestination,
+  cardWidth: number
+): number {
+  return cardWidth - LAYOUT[destination].gutterPx * 2;
+}
 
 /**
  * The canvas the card is printed on. It is part of the exported image, not a
@@ -285,14 +302,185 @@ const CODE_CSS = [
   `.${CODE_SCOPE} .markdown-renderer [data-streamdown=code-block][data-language]:not([data-language=''])` +
     ` [data-streamdown=code-block-body] pre{padding-block-start:${CODE_LABEL_CLEARANCE};}`,
   `.${CODE_SCOPE} .markdown-renderer [data-streamdown=code-block-actions]{display:none;}`,
+  `.${CODE_SCOPE} .markdown-renderer [data-markdown-table-frame] > button{display:none;}`,
+  `.${CODE_SCOPE} [data-share-quote-block] .markdown-renderer > :first-child{margin-block-start:0;}`,
+  `.${CODE_SCOPE} [data-share-quote-block] .markdown-renderer > :last-child{margin-block-end:0;}`,
 ].join('');
+
+type SharePromptSegment =
+  | { kind: 'quote'; snapshot: string }
+  | { kind: 'text'; text: string; spans: MessageTextSpan[]; followsQuote: boolean };
+
+function splitSharePromptSegments(
+  text: string,
+  spans: readonly MessageTextSpan[] | undefined
+): SharePromptSegment[] | null {
+  const valid = sanitizeMessageTextSpans(text, spans);
+  if (!valid?.length) return null;
+
+  const quoteSpans = valid.filter((span) => span.kind === 'message_quote');
+  const mentionSpans = valid.filter(
+    (span) => span.kind !== 'message_quote' && span.kind !== 'pasted_text'
+  );
+
+  if (quoteSpans.length === 0) {
+    if (mentionSpans.length === 0) return null;
+    return [{ kind: 'text', text, spans: mentionSpans, followsQuote: false }];
+  }
+
+  const segments: SharePromptSegment[] = [];
+  const pushTextSlice = (from: number, to: number, followsQuote: boolean) => {
+    let start = from;
+    let end = to;
+    const minStart = mentionSpans.reduce(
+      (acc, span) => (span.start >= from && span.end <= to ? Math.min(acc, span.start) : acc),
+      to
+    );
+    const maxEnd = mentionSpans.reduce(
+      (acc, span) => (span.start >= from && span.end <= to ? Math.max(acc, span.end) : acc),
+      from
+    );
+    while (start < minStart && /\s/.test(text[start]!)) start += 1;
+    while (end > maxEnd && /\s/.test(text[end - 1]!)) end -= 1;
+    if (start >= end) return;
+    const sliceSpans = mentionSpans
+      .filter((span) => span.start >= start && span.end <= end)
+      .map((span) => ({
+        ...span,
+        start: span.start - start,
+        end: span.end - start,
+      }));
+    segments.push({
+      kind: 'text',
+      text: text.slice(start, end),
+      spans: sliceSpans,
+      followsQuote,
+    });
+  };
+
+  let cursor = 0;
+  for (const quote of quoteSpans) {
+    const snapshot = readMessageQuote(text.slice(quote.start, quote.end), quote.quoteVersion);
+    if (snapshot === undefined) continue;
+    pushTextSlice(cursor, quote.start, segments.at(-1)?.kind === 'quote');
+    segments.push({ kind: 'quote', snapshot });
+    cursor = quote.end;
+  }
+  pushTextSlice(cursor, text.length, segments.at(-1)?.kind === 'quote');
+
+  return segments.length > 0 ? segments : null;
+}
+
+function SharePromptTextWithMentions({
+  text,
+  spans,
+}: {
+  text: string;
+  spans: readonly MessageTextSpan[];
+}) {
+  if (spans.length === 0) return <>{text}</>;
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  for (const span of spans) {
+    if (span.start > cursor) {
+      nodes.push(<Fragment key={`t-${cursor}`}>{text.slice(cursor, span.start)}</Fragment>);
+    }
+    const icon = span.mark ? (
+      <span
+        aria-hidden="true"
+        className={stylex.props(styles.mentionMark, styles.mentionIcon).className}
+      >
+        {span.mark}
+      </span>
+    ) : (
+      getMentionKindIcon(span.kind, {
+        path: span.kind === 'attachment' ? span.label : span.target,
+        className: cn(MENTION_ICON_CLASS_NAME, stylex.props(styles.mentionIcon).className),
+      })
+    );
+    const displayLabel =
+      span.kind === 'attachment'
+        ? span.label.replace(/^\u2007?\[(.*)\]\u2007?$/, '$1')
+        : span.label;
+    nodes.push(
+      <span
+        key={`m-${span.start}`}
+        data-share-mention-kind={span.kind}
+        className={cn(stylex.props(styles.mentionChip).className, MENTION_CHIP_CLASS_NAME)}
+      >
+        {icon}
+        {displayLabel}
+      </span>
+    );
+    cursor = span.end;
+  }
+  if (cursor < text.length) {
+    nodes.push(<Fragment key="t-end">{text.slice(cursor)}</Fragment>);
+  }
+  return <>{nodes}</>;
+}
+
+function SharePromptContent({ text, spans }: { text: string; spans?: readonly MessageTextSpan[] }) {
+  const segments = splitSharePromptSegments(text, spans);
+  if (!segments) {
+    return (
+      <div
+        className={stylex.props(styles.promptText).className}
+        style={{ fontSize: BODY_FONT_SIZE }}
+      >
+        {text}
+      </div>
+    );
+  }
+  return (
+    <div {...stylex.props(styles.promptSegments)}>
+      {segments.map((segment, index) => {
+        const gapStyle =
+          index === 0
+            ? undefined
+            : segment.kind === 'text' && segment.followsQuote
+              ? styles.segmentCommentGap
+              : styles.segmentBlockGap;
+        if (segment.kind === 'quote') {
+          return (
+            <div
+              key={`q-${index}`}
+              data-share-quote-block=""
+              {...stylex.props(styles.quoteBlock, gapStyle)}
+            >
+              <div aria-hidden="true" {...stylex.props(styles.quoteBar)} />
+              <div {...stylex.props(styles.quoteBody)}>
+                <MarkdownRenderer
+                  text={segment.snapshot}
+                  size={BODY_FONT_SIZE}
+                  isStreaming={false}
+                  muted
+                  flush
+                />
+              </div>
+            </div>
+          );
+        }
+        return (
+          <div
+            key={`p-${index}`}
+            className={stylex.props(styles.promptText, gapStyle).className}
+            style={{ fontSize: BODY_FONT_SIZE }}
+          >
+            <SharePromptTextWithMentions text={segment.text} spans={segment.spans} />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 /**
  * Static, full-height conversation card for capturing a chat as one shareable
  * image. No scrolling container and no virtualization: the card hugs its
  * content, and a long selection simply makes a long image.
  *
- * One fixed template in two sizes, chosen by where the image is going. Every
+ * One template with two destination presets and adjustable width. Every
  * turn is left-aligned against the same gutter — a
  * shared image has no "me" side to hang a bubble from — with the human prompt
  * as a tinted block and the reply as ordinary prose through `MarkdownRenderer`,
@@ -305,6 +493,7 @@ export function ChatShareCard({
   messages,
   title,
   destination,
+  cardWidth = defaultChatShareCardWidth(destination),
   mat,
   theme,
   backdrop,
@@ -324,10 +513,15 @@ export function ChatShareCard({
       theme === 'light' ? productLightPalette : productDarkPalette,
       scopedConversationTheme,
       scopedThemeColors,
-      scopedThemeSpace
+      scopedThemeSpace,
+      scopedViewsThemeColors,
+      scopedViewsThemeSpace
     ).className
   );
   const captionParams = meta?.params?.filter((param) => param.trim().length > 0) ?? [];
+  const visibleMessages = messages.filter(
+    (message) => message.text.trim().length > 0 || (message.images?.length ?? 0) > 0
+  );
 
   const card = (
     <>
@@ -339,7 +533,7 @@ export function ChatShareCard({
           styles.cardRing,
           matPx >= MIN_SIGN_OFF_MAT && styles.cardLift
         )}
-        style={{ width: layout.width }}
+        style={{ width: cardWidth }}
       >
         {title ? (
           <div {...stylex.props(layout.gutter, layout.top)}>
@@ -354,8 +548,8 @@ export function ChatShareCard({
               .className
           )}
         >
-          {messages.map((message, index) => {
-            const previous = index === 0 ? undefined : messages[index - 1];
+          {visibleMessages.map((message, index) => {
+            const previous = index === 0 ? undefined : visibleMessages[index - 1];
             // A reply belongs to the prompt above it; anything else opens a new
             // exchange and gets the wider gap.
             const marginTop =
@@ -364,20 +558,45 @@ export function ChatShareCard({
                 : message.role === 'assistant' && previous.role === 'user'
                   ? layout.replyGap
                   : layout.exchangeGap;
+            const hasText = message.text.trim().length > 0;
+            const images = message.images ?? [];
             return (
               <div key={message.id} style={{ marginTop }}>
-                {message.role === 'user' ? (
-                  <div {...stylex.props(styles.prompt, layout.promptRadius, layout.promptPad)}>
-                    <div
-                      className={stylex.props(styles.promptText).className}
-                      style={{ fontSize: BODY_FONT_SIZE }}
-                    >
-                      {message.text}
+                {hasText ? (
+                  message.role === 'user' ? (
+                    <div {...stylex.props(styles.prompt, layout.promptRadius, layout.promptPad)}>
+                      <SharePromptContent text={message.text} spans={message.spans} />
                     </div>
+                  ) : (
+                    <MarkdownRenderer
+                      text={message.text}
+                      size={BODY_FONT_SIZE}
+                      isStreaming={false}
+                    />
+                  )
+                ) : null}
+                {images.length > 0 ? (
+                  <div
+                    {...stylex.props(
+                      styles.messageImages,
+                      hasText && styles.messageImagesAfterText
+                    )}
+                  >
+                    {images.map((image) => (
+                      <img
+                        key={image.key}
+                        src={image.src}
+                        alt=""
+                        {...stylex.props(styles.messageImage)}
+                        style={
+                          image.width && image.height
+                            ? { aspectRatio: `${image.width} / ${image.height}` }
+                            : undefined
+                        }
+                      />
+                    ))}
                   </div>
-                ) : (
-                  <MarkdownRenderer text={message.text} size={BODY_FONT_SIZE} isStreaming={false} />
-                )}
+                ) : null}
               </div>
             );
           })}
@@ -410,8 +629,7 @@ export function ChatShareCard({
   );
 
   // Without a ground there is nothing to inset from and nothing to sign on: the
-  // card itself is the whole exported image. Its width still follows the
-  // destination.
+  // card itself is the whole exported image.
   const rootProps = stylex.props(styles.root);
   if (backdrop === 'none') {
     return <div className={cn(themeScopeClass, rootProps.className, className)}>{card}</div>;
@@ -498,6 +716,71 @@ const styles = stylex.create({
     lineHeight: '1.55',
     overflowWrap: 'anywhere',
     color: themeColors.foreground,
+  },
+  /** Screenshots attached to a turn: full content width, natural aspect. */
+  messageImages: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[2],
+  },
+  messageImagesAfterText: {
+    marginTop: themeSpace[2],
+  },
+  messageImage: {
+    boxSizing: 'border-box',
+    display: 'block',
+    width: '100%',
+    height: 'auto',
+    borderRadius: themeRadius.md,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: {
+      default: 'hsl(var(--foreground) / 0.1)',
+      '@supports (color: color-mix(in lab, red, red))':
+        'color-mix(in oklab, hsl(var(--foreground) / 1) 8%, transparent)',
+    },
+  },
+  promptSegments: {
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  segmentCommentGap: {
+    marginTop: themeSpace[1.5],
+  },
+  segmentBlockGap: {
+    marginTop: themeSpace[3],
+  },
+  quoteBlock: {
+    display: 'flex',
+    alignItems: 'stretch',
+    gap: themeSpace[2.5],
+  },
+  quoteBar: {
+    width: '3px',
+    flexShrink: 0,
+    borderRadius: themeRadius.full,
+    backgroundColor: {
+      default: 'hsl(var(--foreground) / 0.22)',
+      '@supports (color: color-mix(in lab, red, red))':
+        'color-mix(in oklab, hsl(var(--foreground) / 1) 24%, transparent)',
+    },
+  },
+  quoteBody: {
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+  },
+  mentionChip: {
+    overflowWrap: 'anywhere',
+  },
+  mentionIcon: {
+    marginRight: 'calc(var(--spacing) * 1)',
+    display: 'inline-block',
+    verticalAlign: 'middle',
+  },
+  mentionMark: {
+    fontSize: '1.05em',
+    lineHeight: 1,
   },
   /** The caption band, camera-style: the runtime on the left, its parameters
       and the capture date on the right. */

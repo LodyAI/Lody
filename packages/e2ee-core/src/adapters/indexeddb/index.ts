@@ -1,10 +1,15 @@
-import { MAX_RETAINED_STATE_BYTES } from '../../internal/foundation/cbor';
+import { MAX_FEED_ORIGIN_BYTES } from '../../internal/foundation/cbor';
 /** Browser persistence only. Stored bytes and receipts never establish approval or ledger authority. @module */
 import { Context, Effect, Layer, Result, Schema } from 'effect';
 import * as Bytes from '../../internal/foundation/bytes';
 import { bytesEqual } from '../../internal/foundation/cbor';
 import { keyId } from '../../internal/foundation/identifiers';
-import { LedgerPinStore, SubmissionJournal, type SubmissionOutcome } from '../../services/ledger';
+import {
+  LedgerPinStore,
+  SubmissionJournal,
+  type SubmissionOutcome,
+  type UpgradeHalt,
+} from '../../services/ledger';
 import { LedgerFeedStore, type LedgerFeedTail } from '../../services/stores';
 import { WorkspaceScope } from '../../services/workspace';
 import { LocalStoreError } from '../../services/errors';
@@ -14,7 +19,7 @@ import {
   type ClientPairingOriginal,
 } from '../../services/client-pairing';
 import type { ClientCustodyBinding } from '../../services/client-custody';
-import type { LedgerCheckpoint } from '../../internal/ledger';
+import type { LedgerTip } from '../../internal/ledger';
 import { DatabaseOwner, failure, type Transaction, type TABLES } from './database';
 
 /** Stable database routing. Never change the name on device replacement or ordinary cache cleanup. */
@@ -52,6 +57,7 @@ const Feed = Schema.Struct({
   version: Schema.Literal(1),
   revision: Schema.Int,
   origin: Schema.NullOr(Schema.Uint8Array),
+  originBytes: Schema.optionalKey(Schema.Int),
   originCount: Schema.Int,
   tail: Schema.NullOr(Tail),
 });
@@ -59,6 +65,8 @@ const Submission = Schema.Struct({
   version: Schema.Literal(1),
   revision: Schema.Int,
   record: Schema.NullOr(Schema.Uint8Array),
+  /** Possession evidence journaled with an admission original. */
+  evidence: Schema.optionalKey(Schema.NullOr(Schema.Uint8Array)),
   outcome: Schema.NullOr(Schema.Literals(['Committed', 'Conflict'])),
   checkpoint: Schema.NullOr(Checkpoint),
 });
@@ -67,6 +75,7 @@ const Binding = Schema.Struct({
   workspaceId: Schema.String,
   genesis: Schema.String,
   device: Schema.String,
+  deviceId: Schema.String,
   installationId: Schema.String,
 });
 const Pairing = Schema.Struct({
@@ -95,8 +104,8 @@ const integer = (n: number, min = 0) => Number.isSafeInteger(n) && n >= min;
 const blob = (value: Uint8Array, max = MAX_BLOB) => value.length > 0 && value.length <= max;
 const sameBytes = (a: Uint8Array | null, b: Uint8Array | null) =>
   a === null ? b === null : b !== null && bytesEqual(a, b);
-const validCheckpoint = (v: typeof Checkpoint.Type) => v.head.length === 32 && integer(v.length, 1);
-const sameCheckpoint = (a: typeof Checkpoint.Type | null, b: typeof Checkpoint.Type | null) =>
+const validTip = (v: typeof Checkpoint.Type) => v.head.length === 32 && integer(v.length, 1);
+const sameTip = (a: typeof Checkpoint.Type | null, b: typeof Checkpoint.Type | null) =>
   a === null ? b === null : b !== null && a.length === b.length && bytesEqual(a.head, b.head);
 const sameTail = (a: LedgerFeedTail | null, b: LedgerFeedTail | null) =>
   a === null
@@ -111,13 +120,13 @@ const nextRevision = (store: string, revision: number) => {
   if (!integer(revision) || revision === Number.MAX_SAFE_INTEGER) throw failure(store, 'capacity');
   return revision + 1;
 };
-const rawCheckpoint = (store: string, value: LedgerCheckpoint) =>
+const rawTip = (store: string, value: LedgerTip) =>
   parse(store, () => {
     const next = { head: value.head.toBytes(), length: value.length };
-    if (!validCheckpoint(next)) throw failure(store, 'corrupt');
+    if (!validTip(next)) throw failure(store, 'corrupt');
     return next;
   });
-const publicCheckpoint = (value: typeof Checkpoint.Type | null) =>
+const publicTip = (value: typeof Checkpoint.Type | null) =>
   value === null
     ? null
     : { head: Result.getOrThrow(Bytes.recordHash(value.head)), length: value.length };
@@ -142,30 +151,35 @@ const pinRow = (value: unknown) =>
     if (
       !integer(r.revision) ||
       (r.checkpoint === null) !== (r.revision === 0) ||
-      (r.checkpoint && !validCheckpoint(r.checkpoint))
+      (r.checkpoint && !validTip(r.checkpoint))
     )
       throw failure('LedgerPinStore', 'corrupt');
     return r;
   });
+const feedOriginLength = (r: typeof Feed.Type): number | null =>
+  r.originBytes !== undefined ? r.originBytes : null;
 const feedRow = (value: unknown) =>
   parse('LedgerFeedStore', () => {
     const r = decodeFeed(value);
+    const originLength = feedOriginLength(r);
     if (
       !integer(r.revision) ||
       !integer(r.originCount) ||
-      (r.origin === null) !== (r.tail === null) ||
-      (r.origin === null) !== (r.revision === 0)
+      r.origin !== null ||
+      (originLength === null) !== (r.tail === null) ||
+      (originLength === null) !== (r.revision === 0)
     )
       throw failure('LedgerFeedStore', 'corrupt');
-    if (r.origin === null) {
+    if (originLength === null) {
       if (r.originCount !== 0) throw failure('LedgerFeedStore', 'corrupt');
     } else {
       if (
-        !blob(r.origin, MAX_RETAINED_STATE_BYTES) ||
+        !integer(originLength, 1) ||
+        originLength > MAX_FEED_ORIGIN_BYTES ||
         !integer(r.originCount, 1) ||
         !r.tail ||
         r.tail.count < r.originCount ||
-        r.tail.bytes < r.origin.length
+        r.tail.bytes < originLength
       )
         throw failure('LedgerFeedStore', 'corrupt');
       copyTail('LedgerFeedStore', r.tail);
@@ -178,10 +192,11 @@ const submissionRow = (value: unknown) =>
     if (
       !integer(r.revision) ||
       (r.record !== null && !blob(r.record, 8192)) ||
+      (r.evidence != null && (r.record === null || !blob(r.evidence, 16384))) ||
       (r.outcome !== null && (r.record === null || r.checkpoint === null)) ||
       (r.revision === 0 && (r.record !== null || r.outcome !== null || r.checkpoint !== null)) ||
       (r.revision > 0 && r.record === null && r.checkpoint === null) ||
-      (r.checkpoint !== null && !validCheckpoint(r.checkpoint))
+      (r.checkpoint !== null && !validTip(r.checkpoint))
     )
       throw failure('SubmissionJournal', 'corrupt');
     return r;
@@ -191,6 +206,7 @@ const sameBinding = (a: typeof Binding.Type, b: typeof Binding.Type) =>
   a.workspaceId === b.workspaceId &&
   a.genesis === b.genesis &&
   a.device === b.device &&
+  a.deviceId === b.deviceId &&
   a.installationId === b.installationId;
 const pairingId = (b: typeof Binding.Type, purpose: string, session: string) =>
   JSON.stringify([
@@ -249,14 +265,14 @@ function verifiedWrite<A>(
 /** Load and destructive rebase must accept exactly the same stored suffix structure. */
 function readSuffix(
   tx: Transaction,
-  origin: Uint8Array,
+  originLength: number,
   originCount: number,
   tail: LedgerFeedTail,
   accept: ((record: Uint8Array) => void) | undefined,
   done: () => void
 ) {
   let position = originCount,
-    total = origin.length;
+    total = originLength;
   tx.request(tx.store('records').openCursor(), (cursor) => {
     if (!cursor) {
       if (position !== tail.count || total !== tail.bytes)
@@ -328,9 +344,46 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           )
             throw failure('IndexedDbClientStores', 'corrupt');
         });
-      yield* db.run('IndexedDbClientStores', [], 'readonly', checkBinding, (_tx, done) =>
-        done(undefined)
+      const feedLayoutKey = 'feed-origin-external-v1';
+      const hasExternalFeedLayout = yield* db.run<boolean>(
+        'IndexedDbClientStores',
+        ['meta'],
+        'readonly',
+        checkBinding,
+        (tx, done) => tx.request(tx.store('meta').get(feedLayoutKey), (v) => done(v === 1))
       );
+      if (!hasExternalFeedLayout) {
+        yield* db.run<void>(
+          'IndexedDbClientStores',
+          ['meta', 'feed', 'records'],
+          'readwrite',
+          checkBinding,
+          (tx, done) =>
+            tx.request(tx.store('meta').get(feedLayoutKey), (current) => {
+              if (current === 1) {
+                done(undefined);
+                return;
+              }
+              tx.request(tx.store('feed').clear(), () =>
+                tx.request(tx.store('records').clear(), () =>
+                  tx.request(
+                    tx.store('feed').put(
+                      {
+                        version: 1 as const,
+                        revision: 0,
+                        origin: null,
+                        originCount: 0,
+                        tail: null,
+                      },
+                      0
+                    ),
+                    () => tx.request(tx.store('meta').put(1, feedLayoutKey), () => done(undefined))
+                  )
+                )
+              );
+            })
+        );
+      }
       const run = <A>(
         store: string,
         tables: readonly (typeof TABLES)[number][],
@@ -353,7 +406,123 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           throw failure('EpochWriteObservations', 'corrupt');
         return new Uint8Array(value);
       };
+      const legacyUpgradeKey = 'upgrade-halt';
+      const upgradeKey = 'upgrade-halts';
+      const upgradeHalt = (value: unknown) => {
+        const row = value as { position?: unknown; head?: unknown } | null;
+        const head = Bytes.recordHash(row?.head);
+        if (
+          typeof row?.position !== 'number' ||
+          !Number.isSafeInteger(row.position) ||
+          row.position < 0 ||
+          Result.isFailure(head)
+        )
+          throw failure('LedgerPinStore', 'corrupt');
+        return { position: row.position, head: head.success };
+      };
+      /** Every recorded halt, earliest first. A single-slot row from an earlier build counts too. */
+      const upgradeHalts = (value: unknown, legacy: unknown) => {
+        if (value !== undefined && !Array.isArray(value))
+          throw failure('LedgerPinStore', 'corrupt');
+        const halts = [
+          ...(value ?? []).map(upgradeHalt),
+          ...(legacy === undefined ? [] : [upgradeHalt(legacy)]),
+        ];
+        return halts
+          .filter((halt, index) => halts.findIndex((other) => sameHalt(other, halt)) === index)
+          .sort(
+            (x, y) => x.position - y.position || compareBytes(x.head.toBytes(), y.head.toBytes())
+          );
+      };
+      const sameHalt = (x: UpgradeHalt, y: UpgradeHalt) =>
+        x.position === y.position && x.head.equals(y.head);
+      const compareBytes = (x: Uint8Array, y: Uint8Array) => {
+        for (let i = 0; i < Math.min(x.length, y.length); i++)
+          if (x[i] !== y[i]) return x[i]! - y[i]!;
+        return x.length - y.length;
+      };
+      /** The pin read's same-transaction halt, valid only until the next `record`/`clear`
+       * starts or ends (and at most one tick); never a cache of "not halted". */
+      let haltGeneration = 0;
+      let prefetchedHalt: { generation: number; value: UpgradeHalt | null } | undefined;
+      const invalidateHalt = () => {
+        haltGeneration++;
+        prefetchedHalt = undefined;
+      };
+      const readHalts = (tx: Transaction, next: (halts: UpgradeHalt[]) => void) =>
+        tx.request(tx.store('meta').get(upgradeKey), (value) =>
+          tx.request(tx.store('meta').get(legacyUpgradeKey), (legacy) =>
+            next(upgradeHalts(value, legacy))
+          )
+        );
+      const writeHalts = (tx: Transaction, halts: readonly UpgradeHalt[], done: () => void) =>
+        tx.request(
+          tx.store('meta').put(
+            halts.map((halt) => ({ position: halt.position, head: halt.head.toBytes() })),
+            upgradeKey
+          ),
+          () => tx.request(tx.store('meta').delete(legacyUpgradeKey), done)
+        );
+      const changeHalts = (
+        change: (halts: UpgradeHalt[]) => UpgradeHalt[] | null,
+        check: (halts: UpgradeHalt[]) => boolean
+      ) =>
+        Effect.suspend(() => {
+          invalidateHalt();
+          return run<void>('LedgerPinStore', ['meta'], 'readwrite', (tx, done) =>
+            readHalts(tx, (halts) => {
+              const next = change(halts);
+              if (next === null) {
+                done(undefined);
+                return;
+              }
+              writeHalts(tx, next, () =>
+                readHalts(tx, (saved) => {
+                  if (!check(saved)) throw failure('LedgerPinStore', 'corrupt');
+                  done(undefined);
+                })
+              );
+            })
+          ).pipe(Effect.ensuring(Effect.sync(invalidateHalt)));
+        });
+      const checkedHalt = (halt: UpgradeHalt) =>
+        Number.isSafeInteger(halt.position) && halt.position >= 0
+          ? Effect.void
+          : Effect.fail(failure('LedgerPinStore', 'corrupt'));
       const pins = LedgerPinStore.of({
+        upgradeRequired: {
+          read: () => {
+            const prefetched = prefetchedHalt;
+            prefetchedHalt = undefined;
+            return prefetched !== undefined && prefetched.generation === haltGeneration
+              ? Effect.succeed(prefetched.value)
+              : run<UpgradeHalt | null>('LedgerPinStore', ['meta'], 'readonly', (tx, done) =>
+                  readHalts(tx, (halts) => done(halts[0] ?? null))
+                );
+          },
+          record: (halt) =>
+            attempt('LedgerPinStore', () =>
+              checkedHalt(halt).pipe(
+                Effect.andThen(
+                  changeHalts(
+                    (halts) => (halts.some((h) => sameHalt(h, halt)) ? null : [...halts, halt]),
+                    (saved) => saved.some((h) => sameHalt(h, halt))
+                  )
+                )
+              )
+            ),
+          clear: (halt) =>
+            attempt('LedgerPinStore', () =>
+              checkedHalt(halt).pipe(
+                Effect.andThen(
+                  changeHalts(
+                    (halts) => halts.filter((h) => !sameHalt(h, halt)),
+                    (saved) => !saved.some((h) => sameHalt(h, halt))
+                  )
+                )
+              )
+            ),
+        },
         writeGrace: {
           read: () =>
             run<Uint8Array | null>('EpochWriteObservations', ['meta'], 'readonly', (tx, done) =>
@@ -389,12 +558,25 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
             }),
         },
         read: () =>
-          run<typeof Pin.Type>('LedgerPinStore', ['pin'], 'readonly', (tx, done) =>
-            tx.request(tx.store('pin').get(0), (v) => done(pinRow(v)))
-          ).pipe(
+          run<typeof Pin.Type>('LedgerPinStore', ['pin', 'meta'], 'readonly', (tx, done) => {
+            const generation = haltGeneration;
+            readHalts(tx, (halts) =>
+              tx.request(tx.store('pin').get(0), (v) => {
+                const pin = pinRow(v);
+                if (generation === haltGeneration) {
+                  const prefetch = { generation, value: halts[0] ?? null };
+                  prefetchedHalt = prefetch;
+                  setTimeout(() => {
+                    if (prefetchedHalt === prefetch) prefetchedHalt = undefined;
+                  }, 0);
+                }
+                done(pin);
+              })
+            );
+          }).pipe(
             Effect.map((r) => {
               pinRevision = r.revision;
-              return publicCheckpoint(r.checkpoint);
+              return publicTip(r.checkpoint);
             }),
             Effect.tapError(() =>
               Effect.sync(() => {
@@ -404,13 +586,13 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           ),
         write: (checkpoint) =>
           attempt('LedgerPinStore', () => {
-            const next = rawCheckpoint('LedgerPinStore', checkpoint),
+            const next = rawTip('LedgerPinStore', checkpoint),
               expected = pinRevision;
             if (expected === undefined) return Effect.fail(failure('LedgerPinStore', 'conflict'));
             return run<typeof Pin.Type>('LedgerPinStore', ['pin'], 'readwrite', (tx, done) =>
               tx.request(tx.store('pin').get(0), (v) => {
                 const r = pinRow(v);
-                if (sameCheckpoint(r.checkpoint, next)) {
+                if (sameTip(r.checkpoint, next)) {
                   done(r);
                   return;
                 }
@@ -427,7 +609,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                   0,
                   updated,
                   pinRow,
-                  (a, b) => a.revision === b.revision && sameCheckpoint(a.checkpoint, b.checkpoint),
+                  (a, b) => a.revision === b.revision && sameTip(a.checkpoint, b.checkpoint),
                   done,
                   'LedgerPinStore'
                 );
@@ -452,32 +634,70 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
               done(r.tail ? copyTail('LedgerFeedStore', r.tail) : null);
             })
           ),
-        load: (maxRecords) =>
-          attempt('LedgerFeedStore', () => {
-            if (!integer(maxRecords)) throw failure('LedgerFeedStore', 'capacity');
-            return run('LedgerFeedStore', ['feed', 'records'], 'readonly', (tx, done) =>
+        recordAt: (count) =>
+          attempt('LedgerFeedStore', () =>
+            run<Uint8Array | null>('LedgerFeedStore', ['feed', 'records'], 'readonly', (tx, done) =>
               tx.request(tx.store('feed').get(0), (v) => {
                 const r = feedRow(v);
-                if (!r.origin || !r.tail) {
+                if (
+                  feedOriginLength(r) === null ||
+                  !r.tail ||
+                  !integer(count) ||
+                  count <= r.originCount ||
+                  count > r.tail.count
+                ) {
                   done(null);
                   return;
                 }
-                const origin = new Uint8Array(r.origin),
-                  tail = copyTail('LedgerFeedStore', r.tail),
-                  originCount = r.originCount;
-                if (tail.count - originCount > maxRecords)
+                tx.request(tx.store('records').get(count), (record) => {
+                  if (!(record instanceof Uint8Array) || !blob(record, 8192))
+                    throw failure('LedgerFeedStore', 'corrupt');
+                  done(new Uint8Array(record));
+                });
+              })
+            )
+          ),
+        load: (maxRecords, maxBytes) =>
+          attempt('LedgerFeedStore', () => {
+            if (!integer(maxRecords)) throw failure('LedgerFeedStore', 'capacity');
+            if (maxBytes !== undefined && (!integer(maxBytes) || maxBytes < 1))
+              throw failure('LedgerFeedStore', 'capacity');
+            return run('LedgerFeedStore', ['feed', 'records'], 'readonly', (tx, done) =>
+              tx.request(tx.store('feed').get(0), (v) => {
+                const r = feedRow(v);
+                const originLength = feedOriginLength(r);
+                if (originLength === null || !r.tail) {
+                  done(null);
+                  return;
+                }
+                if (maxBytes !== undefined && (originLength > maxBytes || r.tail.bytes > maxBytes))
                   throw failure('LedgerFeedStore', 'capacity');
-                const records: Uint8Array[] = [];
-                readSuffix(
-                  tx,
-                  origin,
-                  originCount,
-                  tail,
-                  (value) => {
-                    records.push(new Uint8Array(value));
-                  },
-                  () => done({ origin, originCount, tail, records })
-                );
+                if (r.tail.count - r.originCount > maxRecords)
+                  throw failure('LedgerFeedStore', 'capacity');
+                const tail = copyTail('LedgerFeedStore', r.tail),
+                  originCount = r.originCount;
+                const finishWithOrigin = (origin: Uint8Array) => {
+                  let totalBytes = origin.byteLength;
+                  const records: Uint8Array[] = [];
+                  readSuffix(
+                    tx,
+                    origin.length,
+                    originCount,
+                    tail,
+                    (value) => {
+                      totalBytes += value.byteLength;
+                      if (maxBytes !== undefined && totalBytes > maxBytes)
+                        throw failure('LedgerFeedStore', 'capacity');
+                      records.push(new Uint8Array(value));
+                    },
+                    () => done({ origin, originCount, tail, records })
+                  );
+                };
+                tx.request(tx.store('feed').get(1), (rawOrigin) => {
+                  if (!(rawOrigin instanceof Uint8Array) || rawOrigin.length !== originLength)
+                    throw failure('LedgerFeedStore', 'corrupt');
+                  finishWithOrigin(new Uint8Array(rawOrigin));
+                });
               })
             );
           }),
@@ -485,7 +705,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           attempt('LedgerFeedStore', () => {
             if (
               !(input instanceof Uint8Array) ||
-              !blob(input, MAX_RETAINED_STATE_BYTES) ||
+              !blob(input, MAX_FEED_ORIGIN_BYTES) ||
               !integer(originCount, 1)
             )
               throw failure('LedgerFeedStore', 'corrupt');
@@ -496,23 +716,40 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
             return run<void>('LedgerFeedStore', ['feed', 'records'], 'readwrite', (tx, done) =>
               tx.request(tx.store('feed').get(0), (v) => {
                 const r = feedRow(v);
-                if (r.origin) throw failure('LedgerFeedStore', 'conflict');
+                if (feedOriginLength(r) !== null) throw failure('LedgerFeedStore', 'conflict');
                 tx.request(tx.store('records').count(), (count) => {
                   if (count !== 0) throw failure('LedgerFeedStore', 'corrupt');
-                  const updated = { version: 1 as const, revision: 1, origin, originCount, tail };
-                  verifiedWrite(
-                    tx,
-                    'feed',
-                    0,
-                    updated,
-                    feedRow,
-                    (a, b) =>
-                      a.revision === b.revision &&
-                      a.originCount === b.originCount &&
-                      sameBytes(a.origin, b.origin) &&
-                      sameTail(a.tail, b.tail),
-                    () => done(undefined),
-                    'LedgerFeedStore'
+                  const updated = {
+                    version: 1 as const,
+                    revision: 1,
+                    origin: null,
+                    originBytes: origin.length,
+                    originCount,
+                    tail,
+                  };
+                  tx.request(tx.store('feed').put(origin, 1), () =>
+                    tx.request(tx.store('feed').get(1), (actualOrigin) => {
+                      if (
+                        !(actualOrigin instanceof Uint8Array) ||
+                        !bytesEqual(actualOrigin, origin)
+                      )
+                        throw failure('LedgerFeedStore', 'corrupt');
+                      verifiedWrite(
+                        tx,
+                        'feed',
+                        0,
+                        updated,
+                        feedRow,
+                        (a, b) =>
+                          a.revision === b.revision &&
+                          a.originCount === b.originCount &&
+                          a.originBytes === b.originBytes &&
+                          sameBytes(a.origin, b.origin) &&
+                          sameTail(a.tail, b.tail),
+                        () => done(undefined),
+                        'LedgerFeedStore'
+                      );
+                    })
                   );
                 });
               })
@@ -536,7 +773,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
             return run<void>('LedgerFeedStore', ['feed', 'records'], 'readwrite', (tx, done) =>
               tx.request(tx.store('feed').get(0), (v) => {
                 const r = feedRow(v);
-                if (!r.origin || !sameTail(r.tail, expected))
+                if (feedOriginLength(r) === null || !sameTail(r.tail, expected))
                   throw failure('LedgerFeedStore', 'conflict');
                 const write = (i: number): void => {
                   if (i === records.length) {
@@ -554,6 +791,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                       (a, b) =>
                         a.revision === b.revision &&
                         a.originCount === b.originCount &&
+                        a.originBytes === b.originBytes &&
                         sameBytes(a.origin, b.origin) &&
                         sameTail(a.tail, b.tail),
                       () => done(undefined),
@@ -580,7 +818,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
               tail = copyTail('LedgerFeedStore', tailInput),
               origin = new Uint8Array(input);
             if (
-              !blob(origin, MAX_RETAINED_STATE_BYTES) ||
+              !blob(origin, MAX_FEED_ORIGIN_BYTES) ||
               originCount !== tail.count ||
               tail.count < expected.count ||
               tail.bootstrap ||
@@ -591,29 +829,40 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
             return run<void>('LedgerFeedStore', ['feed', 'records'], 'readwrite', (tx, done) =>
               tx.request(tx.store('feed').get(0), (v) => {
                 const r = feedRow(v);
-                if (!r.origin || !sameTail(r.tail, expected))
+                if (feedOriginLength(r) === null || !sameTail(r.tail, expected))
                   throw failure('LedgerFeedStore', 'conflict');
                 tx.request(tx.store('records').clear(), () => {
                   const updated = {
-                    ...r,
+                    version: 1 as const,
                     revision: nextRevision('LedgerFeedStore', r.revision),
-                    origin,
+                    origin: null,
+                    originBytes: origin.length,
                     originCount,
                     tail,
                   };
-                  verifiedWrite(
-                    tx,
-                    'feed',
-                    0,
-                    updated,
-                    feedRow,
-                    (a, b) =>
-                      a.revision === b.revision &&
-                      a.originCount === b.originCount &&
-                      sameBytes(a.origin, b.origin) &&
-                      sameTail(a.tail, b.tail),
-                    () => done(undefined),
-                    'LedgerFeedStore'
+                  tx.request(tx.store('feed').put(origin, 1), () =>
+                    tx.request(tx.store('feed').get(1), (actualOrigin) => {
+                      if (
+                        !(actualOrigin instanceof Uint8Array) ||
+                        !bytesEqual(actualOrigin, origin)
+                      )
+                        throw failure('LedgerFeedStore', 'corrupt');
+                      verifiedWrite(
+                        tx,
+                        'feed',
+                        0,
+                        updated,
+                        feedRow,
+                        (a, b) =>
+                          a.revision === b.revision &&
+                          a.originCount === b.originCount &&
+                          a.originBytes === b.originBytes &&
+                          sameBytes(a.origin, b.origin) &&
+                          sameTail(a.tail, b.tail),
+                        () => done(undefined),
+                        'LedgerFeedStore'
+                      );
+                    })
                   );
                 });
               })
@@ -625,7 +874,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
               tail = copyTail('LedgerFeedStore', tailInput);
             if (
               !(input instanceof Uint8Array) ||
-              !blob(input, MAX_RETAINED_STATE_BYTES) ||
+              !blob(input, MAX_FEED_ORIGIN_BYTES) ||
               originCount !== expected.count ||
               tail.count !== originCount ||
               tail.bootstrap ||
@@ -638,7 +887,8 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
             return run<void>('LedgerFeedStore', ['feed', 'records'], 'readwrite', (tx, done) =>
               tx.request(tx.store('feed').get(0), (v) => {
                 const r = feedRow(v);
-                if (!r.origin || !sameTail(r.tail, expected))
+                const priorOriginLength = feedOriginLength(r);
+                if (priorOriginLength === null || !sameTail(r.tail, expected))
                   throw failure('LedgerFeedStore', 'conflict');
                 const finish = () =>
                   tx.request(tx.store('records').count(), (count) => {
@@ -646,28 +896,39 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                     const updated = {
                       version: 1 as const,
                       revision: nextRevision('LedgerFeedStore', r.revision),
-                      origin,
+                      origin: null,
+                      originBytes: origin.length,
                       originCount,
                       tail,
                     };
-                    verifiedWrite(
-                      tx,
-                      'feed',
-                      0,
-                      updated,
-                      feedRow,
-                      (a, b) =>
-                        a.revision === b.revision &&
-                        a.originCount === b.originCount &&
-                        sameBytes(a.origin, b.origin) &&
-                        sameTail(a.tail, b.tail),
-                      () => done(undefined),
-                      'LedgerFeedStore'
+                    tx.request(tx.store('feed').put(origin, 1), () =>
+                      tx.request(tx.store('feed').get(1), (actualOrigin) => {
+                        if (
+                          !(actualOrigin instanceof Uint8Array) ||
+                          !bytesEqual(actualOrigin, origin)
+                        )
+                          throw failure('LedgerFeedStore', 'corrupt');
+                        verifiedWrite(
+                          tx,
+                          'feed',
+                          0,
+                          updated,
+                          feedRow,
+                          (a, b) =>
+                            a.revision === b.revision &&
+                            a.originCount === b.originCount &&
+                            a.originBytes === b.originBytes &&
+                            sameBytes(a.origin, b.origin) &&
+                            sameTail(a.tail, b.tail),
+                          () => done(undefined),
+                          'LedgerFeedStore'
+                        );
+                      })
                     );
                   });
                 // Validate every row before any deletion, under the same readwrite lock.
                 // A count or a numeric range alone misses fractional/extra keys and malformed rows.
-                readSuffix(tx, r.origin, r.originCount, expected, undefined, () => {
+                readSuffix(tx, priorOriginLength, r.originCount, expected, undefined, () => {
                   if (originCount === r.originCount) finish();
                   else
                     tx.request(
@@ -696,7 +957,8 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
             a.revision === b.revision &&
             a.outcome === b.outcome &&
             sameBytes(a.record, b.record) &&
-            sameCheckpoint(a.checkpoint, b.checkpoint),
+            sameBytes(a.evidence ?? null, b.evidence ?? null) &&
+            sameTip(a.checkpoint, b.checkpoint),
           () => done(undefined),
           'SubmissionJournal'
         );
@@ -712,21 +974,21 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
       const transition = (
         anchor: Bytes.GenesisHash,
         input: Uint8Array,
-        beforeInput: LedgerCheckpoint | null,
-        afterInput: LedgerCheckpoint,
+        beforeInput: LedgerTip | null,
+        afterInput: LedgerTip,
         outcome: SubmissionOutcome | null
       ) =>
         attempt('SubmissionJournal', () => {
           checkAnchor(anchor);
           const record = ownedRecord(input),
-            before = beforeInput ? rawCheckpoint('SubmissionJournal', beforeInput) : null,
-            after = rawCheckpoint('SubmissionJournal', afterInput);
+            before = beforeInput ? rawTip('SubmissionJournal', beforeInput) : null,
+            after = rawTip('SubmissionJournal', afterInput);
           return submission<number>((tx, done) =>
             tx.request(tx.store('submission').get(0), (v) => {
               const r = submissionRow(v);
               if (
                 !sameBytes(r.record, record) ||
-                !sameCheckpoint(r.checkpoint, before) ||
+                !sameTip(r.checkpoint, before) ||
                 (r.outcome !== null && r.outcome !== outcome) ||
                 after.length < (before?.length ?? 0) ||
                 (before && after.length === before.length && !bytesEqual(after.head, before.head))
@@ -755,21 +1017,26 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                 const r = submissionRow(v);
                 done({
                   record: r.record === null ? null : new Uint8Array(r.record),
+                  evidence: r.evidence == null ? null : new Uint8Array(r.evidence),
                   outcome: r.outcome,
-                  checkpoint: publicCheckpoint(r.checkpoint),
+                  checkpoint: publicTip(r.checkpoint),
                 });
               })
             );
           }),
-        prepare: (anchor, input) =>
+        prepare: (anchor, input, evidenceInput) =>
           attempt('SubmissionJournal', () => {
             checkAnchor(anchor);
             const record = ownedRecord(input);
+            if (evidenceInput !== null && !blob(evidenceInput, 16384))
+              throw failure('SubmissionJournal', 'corrupt');
+            const evidence = evidenceInput && new Uint8Array(evidenceInput);
             return submission<number | null>((tx, done) =>
               tx.request(tx.store('submission').get(0), (v) => {
                 const r = submissionRow(v);
                 if (r.record !== null) {
-                  if (!bytesEqual(r.record, record)) throw failure('SubmissionJournal', 'conflict');
+                  if (!bytesEqual(r.record, record) || !sameBytes(r.evidence ?? null, evidence))
+                    throw failure('SubmissionJournal', 'conflict');
                   done(null);
                   return;
                 }
@@ -779,6 +1046,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                     ...r,
                     revision: nextRevision('SubmissionJournal', r.revision),
                     record,
+                    evidence,
                     outcome: null,
                   },
                   () => done(r.revision + 1)
@@ -797,7 +1065,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           attempt('SubmissionJournal', () => {
             checkAnchor(anchor);
             const record = ownedRecord(input),
-              expected = rawCheckpoint('SubmissionJournal', checkpoint);
+              expected = rawTip('SubmissionJournal', checkpoint);
             return submission<boolean>((tx, done) =>
               tx.request(tx.store('submission').get(0), (value) => {
                 const r = submissionRow(value);
@@ -805,7 +1073,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                   r.revision !== revision ||
                   r.outcome !== null ||
                   !sameBytes(r.record, record) ||
-                  !sameCheckpoint(r.checkpoint, expected)
+                  !sameTip(r.checkpoint, expected)
                 ) {
                   done(false);
                   return;
@@ -816,6 +1084,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                     ...r,
                     revision: nextRevision('SubmissionJournal', r.revision),
                     record: null,
+                    evidence: null,
                     outcome: null,
                   },
                   () => done(true)
@@ -839,6 +1108,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                     ...r,
                     revision: nextRevision('SubmissionJournal', r.revision),
                     record: null,
+                    evidence: null,
                     outcome: null,
                   },
                   done
@@ -850,7 +1120,8 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
       const ownBinding = (binding: ClientCustodyBinding) =>
         parse('ClientPairingOriginalStore', () => {
           const g = Result.getOrThrow(Bytes.genesisHash(binding.genesis.toBytes())),
-            device = Result.getOrThrow(Bytes.signingPublicKey(binding.device.toBytes()));
+            device = Result.getOrThrow(Bytes.signingPublicKey(binding.device.toBytes())),
+            deviceId = Result.getOrThrow(Bytes.deviceId(binding.deviceId.toBytes()));
           if (
             binding.accountId !== bound.accountId ||
             binding.workspaceId !== bound.workspaceId ||
@@ -861,6 +1132,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           const raw = {
             ...bound,
             device: keyId(device.toBytes()),
+            deviceId: keyId(deviceId.toBytes()),
             installationId: binding.installationId,
           };
           return {
@@ -870,6 +1142,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
               workspaceId: bound.workspaceId,
               genesis: g,
               device,
+              deviceId,
               installationId: binding.installationId,
             },
           };

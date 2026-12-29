@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useReducedMotion } from 'framer-motion';
+import { ArrowLeft, ArrowRight } from 'lucide-react';
 import { normalizeSupportedLanguage } from '@lody/shared/language';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import queueCurrent from '@/assets/onboarding/intro/queue-current.png';
 import quietWork from '@/assets/onboarding/intro/quiet-work.png';
 import continuousScroll from '@/assets/onboarding/intro/continuous-scroll.png';
 import readyToBegin from '@/assets/onboarding/intro/ready-to-begin.png';
 import { Button } from '@lody/ui/button';
+import { isDomNode, isEditableFormControl } from '@lody/ui/dom-realm';
 import { WINDOW_DRAG_EXEMPT_CLASS } from '@/ui/window-drag-region';
 import type { AudioLayers } from './use-onboarding-audio';
-import { playClick, playCut, playReveal, playSelect } from './ui-sounds';
+import { playBack, playClick, playCut, playReveal, playSelect } from './ui-sounds';
 import { ceremonySurface } from './ceremony-surface';
 
 // The ceremony is ONE composition, not two half-screens: a block of words and
@@ -27,7 +30,7 @@ import { ceremonySurface } from './ceremony-surface';
 // as one stable object instead of breathing with each illustration's ratio).
 
 type IntroBeat = {
-  /** The final beat waits for the user to start setup. */
+  /** Hold duration in seconds before auto-advancing; final beat waits for the user. */
   hold: number;
   art: string;
   titleKey: string;
@@ -40,7 +43,7 @@ type IntroBeat = {
 
 const INTRO_BEATS: IntroBeat[] = [
   {
-    hold: 2,
+    hold: 4.5,
     art: queueCurrent,
     titleKey: 'onboarding.intro.problem',
     titleFallback: 'Stay in the flow.',
@@ -49,7 +52,7 @@ const INTRO_BEATS: IntroBeat[] = [
     score: { energy: 0.22, layers: { pad: 1, arp: 0.08, bass: 0.2 } },
   },
   {
-    hold: 3,
+    hold: 5.0,
     art: quietWork,
     titleKey: 'onboarding.intro.turn',
     titleFallback: 'Step away with confidence.',
@@ -58,7 +61,7 @@ const INTRO_BEATS: IntroBeat[] = [
     score: { energy: 0.5, layers: { pad: 0.95, arp: 0.48, bass: 0.52 }, cue: 'cut' },
   },
   {
-    hold: 3,
+    hold: 5.5,
     art: continuousScroll,
     titleKey: 'onboarding.intro.multiDevice',
     titleFallback: 'Pick up anytime.',
@@ -145,6 +148,10 @@ const INTRO_MOTION_CSS = `
 @keyframes lody-intro-copy-out {
   from { opacity: 1; transform: translateY(0); }
   to { opacity: 0; transform: translateY(-8px); }
+}
+@keyframes lody-intro-pill-fill {
+  from { transform: scaleX(0); }
+  to { transform: scaleX(1); }
 }
 /* Keep departing copy hidden when reduced motion removes its animation.
    A running animation still overrides this resting state for the crossfade. */
@@ -293,7 +300,15 @@ export function IntroSequence({
   setLayers: (layers: Partial<AudioLayers>) => void;
 }): React.JSX.Element {
   const [current, setCurrent] = useState(0);
+  const [manualPaused, setManualPaused] = useState(false);
+  const [controlsHovered, setControlsHovered] = useState(false);
+  const [controlsFocused, setControlsFocused] = useState(false);
   const handoffTimer = useRef<number | null>(null);
+  const remainingRef = useRef<{ beatIndex: number; remainingMs: number }>({
+    beatIndex: 0,
+    remainingMs: INTRO_BEATS[0]!.hold * 1000,
+  });
+  const shouldReduceMotion = useReducedMotion() ?? false;
   const { t, i18n } = useTranslation();
   const resolvedLang = normalizeSupportedLanguage(i18n.resolvedLanguage ?? i18n.language) ?? 'en';
   const chinese =
@@ -320,20 +335,67 @@ export function IntroSequence({
   );
 
   const beginSetup = useCallback(() => {
+    if (departing) return;
     playSelect();
     setDeparting(true);
     if (handoffTimer.current !== null) window.clearTimeout(handoffTimer.current);
-    handoffTimer.current = window.setTimeout(onStart, 480);
-  }, [onStart]);
+    handoffTimer.current = window.setTimeout(onStart, shouldReduceMotion ? 0 : 480);
+  }, [departing, onStart, shouldReduceMotion]);
+
+  const stepTo = useCallback((nextIndex: number, direction: 'forward' | 'back') => {
+    setManualPaused(true);
+    if (direction === 'back') playBack();
+    else playClick();
+    setCurrent(Math.max(0, Math.min(LAST, nextIndex)));
+  }, []);
+
+  const controlsEngaged = controlsHovered || controlsFocused;
+  const autoAdvanceAllowed =
+    playing && !departing && current < LAST && !manualPaused && !shouldReduceMotion;
 
   useEffect(() => {
-    if (!playing || current >= LAST) return undefined;
-    const timer = window.setTimeout(
-      () => setCurrent((step) => step + 1),
-      INTRO_BEATS[current]!.hold * 1000
-    );
-    return () => window.clearTimeout(timer);
-  }, [current, playing]);
+    if (!autoAdvanceAllowed) {
+      remainingRef.current = { beatIndex: -1, remainingMs: 0 };
+      return undefined;
+    }
+    if (controlsEngaged) return undefined;
+    if (remainingRef.current.beatIndex !== current) {
+      remainingRef.current = {
+        beatIndex: current,
+        remainingMs: INTRO_BEATS[current]!.hold * 1000,
+      };
+    }
+    const beatIndex = current;
+    const delay = Math.max(100, remainingRef.current.remainingMs);
+    const startedAt = Date.now();
+    const timer = window.setTimeout(() => {
+      setCurrent((step) => Math.min(LAST, step + 1));
+    }, delay);
+    return () => {
+      window.clearTimeout(timer);
+      remainingRef.current = {
+        beatIndex,
+        remainingMs: Math.max(100, delay - (Date.now() - startedAt)),
+      };
+    };
+  }, [autoAdvanceAllowed, controlsEngaged, current]);
+
+  useEffect(() => {
+    if (!playing || departing) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (isEditableFormControl(event.target, { includeNonTextInputs: true })) return;
+      if (event.key === 'ArrowRight' && current < LAST) {
+        event.preventDefault();
+        stepTo(current + 1, 'forward');
+      } else if (event.key === 'ArrowLeft' && current > 0) {
+        event.preventDefault();
+        stepTo(current - 1, 'back');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [current, departing, playing, stepTo]);
 
   useEffect(() => {
     if (!playing) return;
@@ -362,7 +424,18 @@ export function IntroSequence({
   const copySlot = stylex.props(ceremonySurface.copySlot);
   const copyLayer = stylex.props(ceremonySurface.copyLayer);
   const controlAnchor = stylex.props(ceremonySurface.controlAnchor);
+  const pillFill = stylex.props(ceremonySurface.pillFill);
   const skip = stylex.props(ceremonySurface.skip, ceremonySurface.skipHover);
+  const prevButton = stylex.props(
+    ceremonySurface.stepButton,
+    current === 0 || departing
+      ? ceremonySurface.stepButtonDisabled
+      : ceremonySurface.stepButtonHover
+  );
+  const nextButton = stylex.props(
+    ceremonySurface.stepButton,
+    departing ? ceremonySurface.stepButtonDisabled : ceremonySurface.stepButtonHover
+  );
 
   return (
     <div
@@ -405,34 +478,126 @@ export function IntroSequence({
             </div>
           </div>
 
-          {/* One control anchor, fixed height, on the headline's left rule:
-              "skip" occupies it during the beats and the CTA takes it over at
-              the end, so nothing jumps and nothing hides in a far corner. */}
-          <div className={controlAnchor.className}>
-            {beat.final ? (
-              <Button
-                size="large"
-                disabled={departing}
-                autoFocus
-                className="lody-intro-motion"
-                style={{ animation: `lody-intro-copy-in 520ms ${INTRO_EASE} 300ms both` }}
-                onClick={beginSetup}
+          {/* One control anchor, fixed height, aligned to the headline's left
+              rule: interactive beat pills + quiet stepper + Skip on beats 0–2,
+              and the Configure Lody primary CTA revealed on beat 4. */}
+          <div
+            className={cn(controlAnchor.className, WINDOW_DRAG_EXEMPT_CLASS)}
+            onMouseEnter={() => setControlsHovered(true)}
+            onMouseLeave={() => setControlsHovered(false)}
+            onFocus={() => setControlsFocused(true)}
+            onBlur={(event) => {
+              const related = event.relatedTarget;
+              if (!isDomNode(related) || !event.currentTarget.contains(related)) {
+                setControlsFocused(false);
+              }
+            }}
+          >
+            <div {...stylex.props(ceremonySurface.controlRow)}>
+              <div
+                role="group"
+                aria-label={t('onboarding.intro.progressLabel', 'Intro progress')}
+                {...stylex.props(ceremonySurface.pillBar)}
               >
-                {t('onboarding.intro.cta', 'Configure Lody')}
-              </Button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  playClick();
-                  setCurrent(LAST);
-                }}
-                {...skip}
-                className={cn(skip.className, WINDOW_DRAG_EXEMPT_CLASS)}
-              >
-                {t('onboarding.intro.skip', 'Skip intro')}
-              </button>
-            )}
+                {INTRO_BEATS.map((item, index) => {
+                  const isActive = index === current;
+                  const isDone = index < current;
+                  const itemTitle = t(item.titleKey, item.titleFallback);
+                  return (
+                    <button
+                      key={item.titleKey}
+                      type="button"
+                      disabled={departing}
+                      aria-current={isActive ? 'step' : undefined}
+                      aria-label={t(
+                        'onboarding.intro.beatLabel',
+                        'Step {{current}} of {{total}}: {{title}}',
+                        {
+                          current: index + 1,
+                          total: INTRO_SHOT_COUNT,
+                          title: itemTitle,
+                        }
+                      )}
+                      onClick={() => stepTo(index, index < current ? 'back' : 'forward')}
+                      {...stylex.props(ceremonySurface.pillButton)}
+                    >
+                      <span
+                        aria-hidden
+                        {...stylex.props(
+                          ceremonySurface.pillTrack,
+                          isActive && ceremonySurface.pillTrackActive,
+                          isDone && ceremonySurface.pillTrackDone
+                        )}
+                      >
+                        {isActive ? (
+                          <span
+                            key={`fill-${current}-${autoAdvanceAllowed ? 'auto' : 'static'}`}
+                            className={cn(pillFill.className, 'lody-intro-motion')}
+                            style={
+                              autoAdvanceAllowed
+                                ? {
+                                    animation: `lody-intro-pill-fill ${beat.hold}s linear both`,
+                                    animationPlayState: controlsEngaged ? 'paused' : 'running',
+                                  }
+                                : { transform: 'scaleX(1)' }
+                            }
+                          />
+                        ) : null}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div {...stylex.props(ceremonySurface.stepper)}>
+                <button
+                  type="button"
+                  disabled={current === 0 || departing}
+                  aria-label={t('onboarding.intro.previous', 'Previous step')}
+                  onClick={() => stepTo(current - 1, 'back')}
+                  {...prevButton}
+                >
+                  <ArrowLeft {...stylex.props(ceremonySurface.stepGlyph)} aria-hidden />
+                </button>
+                {!beat.final ? (
+                  <button
+                    type="button"
+                    disabled={departing}
+                    aria-label={t('onboarding.intro.next', 'Next step')}
+                    onClick={() => stepTo(current + 1, 'forward')}
+                    {...nextButton}
+                  >
+                    <ArrowRight {...stylex.props(ceremonySurface.stepGlyph)} aria-hidden />
+                  </button>
+                ) : null}
+              </div>
+
+              {!beat.final ? (
+                <button
+                  type="button"
+                  disabled={departing}
+                  onClick={() => stepTo(LAST, 'forward')}
+                  {...skip}
+                >
+                  {t('onboarding.intro.skip', 'Skip intro')}
+                </button>
+              ) : null}
+            </div>
+
+            <div {...stylex.props(ceremonySurface.ctaSlot)}>
+              {beat.final ? (
+                <Button
+                  size="large"
+                  disabled={departing}
+                  autoFocus
+                  className="lody-intro-motion"
+                  style={{ animation: `lody-intro-copy-in 520ms ${INTRO_EASE} 180ms both` }}
+                  onClick={beginSetup}
+                >
+                  {t('onboarding.intro.cta', 'Configure Lody')}
+                </Button>
+              ) : null}
+            </div>
           </div>
         </div>
 

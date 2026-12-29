@@ -10,7 +10,7 @@ import type { Logger } from '@/utils/logger';
 import { SessionDocument } from '@/lib/loro/doc';
 import { composeTestSessionDoc } from '../../tests/session-doc-fixture';
 import { createSessionBackend } from '@/session/session-backend';
-import { getSessionRoomId, type SessionId } from '@lody/shared';
+import { getSessionRoomId, type AcpCommandSummary, type SessionId } from '@lody/shared';
 import {
   remoteAutomationSecretEnvelopeSchema,
   type AutomationInvocation,
@@ -52,6 +52,8 @@ async function workspaceFixture(
     agentType?: string;
     latestUserMsgId?: string;
     acpSessionId?: string;
+    agentConfigId?: string;
+    contextWindowUsage?: { used: number; size: number };
   } = { id: 'session-a', machineId: 'machine', userId: 'user', collaborationStopped: false },
   existingRoot?: string,
   verifyRemoteControl?: (input: {
@@ -88,6 +90,7 @@ async function workspaceFixture(
     | undefined;
   let rewriteBarrier = false;
   let beforeArchiveAdmission: (() => Promise<void> | void) | undefined;
+  let acpCapabilities: { availableCommands?: AcpCommandSummary[] } | undefined;
   const editors = new Set(['user']);
   const authors = new Map([['session-a', 'user']]);
   const authority = {
@@ -170,6 +173,7 @@ async function workspaceFixture(
         signMachineInput: async () => undefined,
         getOrCreateSessionDoc: async () => doc,
         getAgentConfigForMachineLaunch: async () => quota?.config,
+        getAcpCapabilities: async () => acpCapabilities,
       },
       hasAutomationSessionWork: () => false,
       resolveAutomationWorkdir: async () => root,
@@ -204,6 +208,9 @@ async function workspaceFixture(
       hook: (() => Promise<{ value: 'yes' | 'no' | 'unknown'; reason: string }>) | undefined
     ) => {
       settledOverride = hook;
+    },
+    testSetAcpCapabilities: (value: { availableCommands?: AcpCommandSummary[] } | undefined) => {
+      acpCapabilities = value;
     },
     testBeforeArchiveAdmission: (hook: (() => Promise<void> | void) | undefined) => {
       beforeArchiveAdmission = hook;
@@ -384,6 +391,32 @@ describe('Automation control authority', () => {
     }>;
     expect(listed.map((wait) => wait.id)).toEqual([registered.id]);
     expect(host.ledger.wait(completed.id)?.state).toBe('matched');
+
+    // A terminal check failure ends the same way: its outcome card leaves the
+    // inventory once the failure continuation settles or is dismissed.
+    const { wait: broken } = host.ledger.registerWait(
+      { program, key: 'broken', intervalMs: 30000 },
+      'session-a',
+      'user',
+      Date.now()
+    );
+    host.ledger.updateWait(broken.id, 'waiting', { state: 'checking' }, Date.now());
+    const failed = host.ledger.failWait(broken, 'check error', 1, Date.now());
+    const failedReceipt = failed?.invocationId && host.ledger.receipt(failed.invocationId);
+    if (!failedReceipt) throw new Error('missing failure continuation receipt');
+    const liveListed = (await host.command(
+      { type: 'list', sessionId: 'session-a' },
+      'session-a'
+    )) as Array<{ id: string }>;
+    expect(liveListed.map((wait) => wait.id).sort()).toEqual([registered.id, broken.id].sort());
+    await host.command({ type: 'cancel', id: broken.id }, 'session-a');
+    const afterCancel = (await host.command(
+      { type: 'list', sessionId: 'session-a' },
+      'session-a'
+    )) as Array<{ id: string }>;
+    expect(afterCancel.map((wait) => wait.id)).toEqual([registered.id]);
+    expect(host.ledger.wait(broken.id)?.state).toBe('cancelled');
+    expect(host.ledger.receipt(failedReceipt.id)?.state).toBe('cancelled');
   });
   it.skipIf(process.platform === 'win32')(
     'passes the enclosing Session as the causal requester from the CLI',
@@ -582,6 +615,122 @@ describe('Automation control authority', () => {
           action: expect.objectContaining({ kind: 'session.archive' }),
         }),
       }),
+    ]);
+  });
+
+  it.each([
+    ['current observed merge', 'merged', true, false, true],
+    ['metadata without an observation', 'merged', false, false, false],
+    ['open PR', 'open', true, false, false],
+    ['closed PR', 'closed', true, false, false],
+    ['superseded merge', 'merged', true, true, false],
+  ] as const)(
+    'checks the current linked PR when archiveAfterMerge is enabled: %s',
+    async (_description, status, observed, superseded, shouldArchive) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+      const url = 'https://github.com/owner/repo/pull/7';
+      const meta = {
+        id: 'session-a',
+        machineId: 'machine',
+        userId: 'user',
+        collaborationStopped: false,
+        isArchived: false,
+        pullRequests: [{ url, status }],
+      };
+      const host = await workspaceFixture(meta, undefined, undefined, undefined, 'plaintext', true);
+      const configure = (enabled: boolean) =>
+        host.command({
+          type: 'configure',
+          sessionId: meta.id,
+          settings: { archiveAfterMerge: enabled },
+        });
+      await configure(false);
+      if (observed) {
+        await host.recordObservations(
+          meta as never,
+          'owner/repo',
+          [
+            {
+              number: 7,
+              url,
+              status,
+              headRefName: 'feature',
+              headSha: 'abc',
+              updatedAt: '2026-01-01T00:00:00Z',
+              ciState: 's',
+              mergeState: 'c',
+            },
+          ],
+          100_000
+        );
+      }
+      if (superseded) {
+        meta.pullRequests.push({ url: 'https://github.com/owner/repo/pull/8', status: 'open' });
+      }
+      await vi.advanceTimersByTimeAsync(1);
+      expect(meta.isArchived).toBe(false);
+      expect(host.ledger.activities()).toEqual([]);
+
+      await configure(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(meta.isArchived).toBe(shouldArchive);
+      expect(host.ledger.activities()).toEqual(
+        shouldArchive
+          ? [expect.objectContaining({ state: 'settled', reason: 'session_archived' })]
+          : []
+      );
+    }
+  );
+
+  it('archives an idle Session after its self-hosted GitLab MR merges', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(100_000);
+    const url = 'https://git.corp.internal/gitlab/org/team/app/-/merge_requests/19';
+    const meta = {
+      id: 'session-a',
+      machineId: 'machine',
+      userId: 'user',
+      collaborationStopped: false,
+      isArchived: false,
+      project: {
+        kind: 'gitlab' as const,
+        branch: 'main',
+        remoteRepo: {
+          provider: 'gitlab' as const,
+          baseUrl: 'https://git.corp.internal/gitlab',
+          repoPath: 'org/team/app',
+        },
+      },
+      pullRequests: [{ url, status: 'merged' as const }],
+    };
+    const host = await workspaceFixture(meta, undefined, undefined, undefined, 'plaintext', true);
+    await host.recordObservations(
+      meta as never,
+      'org/team/app',
+      [
+        {
+          number: 19,
+          url,
+          status: 'merged',
+          headRefName: 'feat/gitlab',
+          headSha: 'abc123',
+          updatedAt: '2026-01-01T00:00:00Z',
+          ciState: 's',
+          mergeState: 'c',
+        },
+      ],
+      100_000
+    );
+    await host.command({
+      type: 'configure',
+      sessionId: meta.id,
+      settings: { archiveAfterMerge: true },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(meta.isArchived).toBe(true);
+    expect(host.ledger.activities()).toEqual([
+      expect.objectContaining({ state: 'settled', reason: 'session_archived' }),
     ]);
   });
 
@@ -787,6 +936,208 @@ describe('Automation control authority', () => {
     host.testNotifyIdle('session-a' as SessionId);
     await vi.advanceTimersByTimeAsync(1);
     const backend = await createSessionBackend(host.testDocument);
+    expect(await backend.getMessageQueue()).toHaveLength(1);
+    expect(meta.autoDelivery).toMatchObject({ state: 'merge', prUrl });
+  });
+  it('dispatches a queued mark_ready request even when the local workspace is dirty or unpushed', async () => {
+    vi.useFakeTimers();
+    const prUrl = 'https://gitlab.com/team/service/-/merge_requests/11';
+    const meta = {
+      id: 'session-a',
+      machineId: 'machine',
+      userId: 'user',
+      cliType: 'builtin',
+      agentType: 'antigravity',
+      collaborationStopped: false,
+      workspaceDirty: false,
+      workspaceUnpushed: false,
+      pullRequests: [{ url: prUrl, status: 'draft' as const }],
+      autoDelivery: undefined as Record<string, unknown> | null | undefined,
+    };
+    const host = await workspaceFixture(meta, undefined, undefined, undefined, 'plaintext', true);
+    host.testSetSettled(async () => ({ value: 'no', reason: 'session_work_active' }));
+    await host.recordObservations(
+      meta as never,
+      'team/service',
+      [
+        {
+          provider: 'gitlab',
+          number: 11,
+          url: prUrl,
+          status: 'draft',
+          headSha: 'd'.repeat(40),
+          ciState: 'pending',
+          mergeState: 'unknown',
+          updatedAt: new Date(Date.now()).toISOString(),
+        },
+      ],
+      Date.now()
+    );
+    await host.command({
+      type: 'configure',
+      sessionId: 'session-a',
+      settings: { autoDeliver: { fixCi: true, resolveConflicts: true, merge: true } },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    const receiptsBefore = host.ledger
+      .activities()
+      .filter((receipt) => receipt.event.source === 'lody/auto-delivery');
+    expect(receiptsBefore).toHaveLength(1);
+    expect(receiptsBefore[0]).toMatchObject({ state: 'blocked', reason: 'session_work_active' });
+
+    // Local dirty/unpushed flags (e.g. submodule updates or another repo checkout) do not block delivery.
+    meta.workspaceDirty = true;
+    meta.workspaceUnpushed = true;
+    host.testSetSettled(async () => ({ value: 'yes', reason: 'group_settled' }));
+    host.testNotifyIdle('session-a' as SessionId);
+    await vi.advanceTimersByTimeAsync(1);
+
+    const backend = await createSessionBackend(host.testDocument);
+    expect(await backend.getMessageQueue()).toHaveLength(1);
+    expect(
+      host.ledger.activities().filter((receipt) => receipt.event.source === 'lody/auto-delivery')
+    ).toHaveLength(1);
+    expect(meta.autoDelivery).toMatchObject({ state: 'pr', prUrl });
+  });
+  it('re-checks CI preconditions before dispatching a deferred merge request and ignores dirty local workspaces', async () => {
+    vi.useFakeTimers();
+    const prUrl = 'https://github.com/owner/project/pull/88';
+    const head1 = 'a'.repeat(40);
+    const meta = {
+      id: 'session-a',
+      machineId: 'machine',
+      userId: 'user',
+      cliType: 'builtin',
+      agentType: 'antigravity',
+      collaborationStopped: false,
+      workspaceDirty: true,
+      workspaceUnpushed: true,
+      pullRequests: [{ url: prUrl, status: 'open' as const }],
+      autoDelivery: undefined as Record<string, unknown> | null | undefined,
+    };
+    const host = await workspaceFixture(meta, undefined, undefined, undefined, 'plaintext', true);
+    const observe = (ciState: 's' | 'p' | 'f', headSha = head1) =>
+      host.recordObservations(
+        meta as never,
+        'owner/project',
+        [
+          {
+            number: 88,
+            url: prUrl,
+            status: 'open',
+            headSha,
+            ciState,
+            mergeState: 'c',
+            updatedAt: new Date(Date.now()).toISOString(),
+          },
+        ],
+        Date.now()
+      );
+
+    host.testSetSettled(async () => ({ value: 'no', reason: 'session_work_active' }));
+    await observe('s');
+    await host.command({
+      type: 'configure',
+      sessionId: 'session-a',
+      settings: { autoDeliver: { fixCi: true, resolveConflicts: true, merge: true } },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    const mergeReceipt = required(
+      host.ledger.activities().find((receipt) => receipt.event.source === 'lody/auto-delivery')
+    );
+
+    // 1. CI begins re-running on head1 before idle -> merge defers on guard:delivery_ci_pending.
+    await observe('p');
+    host.testSetSettled(async () => ({ value: 'yes', reason: 'group_settled' }));
+    host.testNotifyIdle('session-a' as SessionId);
+    await vi.advanceTimersByTimeAsync(1);
+    const backend = await createSessionBackend(host.testDocument);
+    expect(await backend.getMessageQueue()).toHaveLength(0);
+    expect(host.ledger.receipt(mergeReceipt.id)).toMatchObject({
+      state: 'blocked',
+      reason: 'guard:delivery_ci_pending',
+    });
+    expect(meta.autoDelivery).toMatchObject({ state: 'ci', prUrl });
+
+    // 2. Fresh observation shows same head1 with CI failed -> old merge supersedes and fix_ci dispatches instead.
+    await observe('f');
+    await host.wake();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(host.ledger.receipt(mergeReceipt.id)).toMatchObject({
+      state: 'superseded',
+      reason: 'guard:delivery_pr_changed',
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    const queue = await backend.getMessageQueue();
+    expect(queue).toHaveLength(1);
+    expect(queue[0]?.task).not.toContain('Merge');
+    expect(meta.autoDelivery).toMatchObject({ state: 'fix', prUrl });
+  });
+  it('re-issues merge for the same head when an unsent merge was superseded by a temporary block or failed CI rerun', async () => {
+    vi.useFakeTimers();
+    const prUrl = 'https://github.com/owner/project/pull/89';
+    const head1 = 'e'.repeat(40);
+    const meta = {
+      id: 'session-a',
+      machineId: 'machine',
+      userId: 'user',
+      cliType: 'builtin',
+      agentType: 'antigravity',
+      collaborationStopped: false,
+      workspaceUnpushed: false,
+      pullRequests: [{ url: prUrl, status: 'open' as const }],
+      autoDelivery: undefined as Record<string, unknown> | null | undefined,
+    };
+    const host = await workspaceFixture(meta, undefined, undefined, undefined, 'plaintext', true);
+    const observe = (ciState: 's' | 'f', mergeState: 'c' | 'b') =>
+      host.recordObservations(
+        meta as never,
+        'owner/project',
+        [
+          {
+            number: 89,
+            url: prUrl,
+            status: 'open',
+            headSha: head1,
+            ciState,
+            mergeState,
+            updatedAt: new Date(Date.now()).toISOString(),
+          },
+        ],
+        Date.now()
+      );
+
+    // 1. PR is mergeable while agent is busy -> unsent merge waits on session_work_active.
+    host.testSetSettled(async () => ({ value: 'no', reason: 'session_work_active' }));
+    await observe('s', 'c');
+    await host.command({
+      type: 'configure',
+      sessionId: 'session-a',
+      settings: { autoDeliver: { fixCi: false, resolveConflicts: false, merge: true } },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    const firstMerge = required(
+      host.ledger.activities().find((receipt) => receipt.event.source === 'lody/auto-delivery')
+    );
+
+    // 2. Approval becomes required (`blocked`) before dispatch -> unsent merge supersedes without burning the head.
+    await observe('s', 'b');
+    host.testSetSettled(async () => ({ value: 'yes', reason: 'group_settled' }));
+    host.testNotifyIdle('session-a' as SessionId);
+    await vi.advanceTimersByTimeAsync(1);
+    const backend = await createSessionBackend(host.testDocument);
+    expect(await backend.getMessageQueue()).toHaveLength(0);
+    expect(host.ledger.receipt(firstMerge.id)).toMatchObject({
+      state: 'superseded',
+      reason: 'guard:delivery_pr_changed',
+    });
+    expect(meta.autoDelivery).toMatchObject({ state: 'stalled', reason: 'merge_blocked', prUrl });
+
+    // 3. Reviewer approves the same head -> fresh merge step dispatches (does NOT stall as merge_failed).
+    await observe('s', 'c');
+    await host.wake();
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(1);
     expect(await backend.getMessageQueue()).toHaveLength(1);
     expect(meta.autoDelivery).toMatchObject({ state: 'merge', prUrl });
   });
@@ -1113,6 +1464,66 @@ describe('Automation control authority', () => {
     ]);
     expect(await host.command({ type: 'settings', sessionId: 'session-a' })).toMatchObject({
       recoverCapacity: true,
+    });
+  });
+  it('reports detected compact facts on settings and configure responses', async () => {
+    const host = await workspaceFixture({
+      id: 'session-a',
+      machineId: 'machine',
+      userId: 'user',
+      collaborationStopped: false,
+      agentConfigId: 'config',
+      contextWindowUsage: { used: 120_000, size: 200_000 },
+    });
+    host.testSetAcpCapabilities({ availableCommands: [{ name: '/compact' }] });
+    host.ledger.publish({
+      id: 'event-1',
+      source: 'session/session-a',
+      type: 'session.turn.finalized',
+      version: 1,
+      subject: 'turn-1',
+      observedAt: 1_000_000,
+      scope: { workspaceId: 'workspace', sessionId: 'session-a' },
+      data: {
+        turnId: 'turn-1',
+        outcome: 'completed',
+        released: true,
+        finalized: true,
+        context: { used: 110_000, size: 200_000 },
+        promptCache: {
+          retention: 'short',
+          ttlMs: 300_000,
+          warm: true,
+          lastSettledAtUnixMs: 1_000_000,
+          expiresAtUnixMs: 1_300_000,
+          compactedSince: false,
+        },
+      },
+      provenance: 'callback',
+      completeness: 'observed',
+      depth: 0,
+    });
+    expect(await host.command({ type: 'settings', sessionId: 'session-a' })).toMatchObject({
+      compactWhenIdleDetection: {
+        nativeCompact: 'supported',
+        context: { used: 120_000, size: 200_000 },
+        promptCache: { ttlMs: 300_000, warm: true, observedAt: 1_000_000 },
+      },
+    });
+    expect(
+      await host.command({
+        type: 'configure',
+        sessionId: 'session-a',
+        settings: {
+          compactWhenIdle: { contextTokens: 160_000, cacheTtlMs: 300_000, leadTimeMs: 60_000 },
+        },
+      })
+    ).toMatchObject({
+      compactWhenIdle: { contextTokens: 160_000, cacheTtlMs: 300_000, leadTimeMs: 60_000 },
+      compactWhenIdleDetection: {
+        nativeCompact: 'supported',
+        promptCache: { ttlMs: 300_000, observedAt: 1_000_000 },
+      },
     });
   });
   it('rejects a proof when the response recipient is substituted', async () => {

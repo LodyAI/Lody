@@ -10,11 +10,14 @@ import {
 import {
   activateUserTurn,
   dispatchUserTurn,
+  e2eeSendErrorKey,
   prepareSignedIntent,
   steerUserTurn,
+  writeUserTurn,
   type SessionSendRuntime,
 } from '../src/lib/session-send-delivery';
 import { SessionInputNotSentError } from '../src/lib/session-accepted-inputs';
+import { createEncryptedDispatchLegacy } from '../src/providers/encrypted-dispatch-legacy';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -65,6 +68,77 @@ describe('prepareSignedIntent error classification', () => {
   });
 
   it.each([
+    { code: 'sealing-held' },
+    { code: 'sealing_held' },
+    { code: 'e2ee_sealing_held' },
+    new Error('e2ee_sealing_held'),
+    new Error('e2ee_sealing_held:epoch=1'),
+    { code: 'key-pending' },
+    new Error("Error invoking remote method 'e2ee.openContent': Error: e2ee_key-pending"),
+    { code: 'keys-unavailable' },
+    { code: 'key_unavailable' },
+    { code: 'key-update-required' },
+    new Error("Error invoking remote method 'e2ee.seal': Error: e2ee_key-update-required"),
+    'e2ee_sealing_held',
+  ])('maps key-wait / sealing-held failure %j to e2eeSealingHeld', async (err) => {
+    const spy = vi.spyOn(i18next, 't').mockImplementation((key) => String(key));
+    expect(e2eeSendErrorKey(err)).toBe('sessions.sendError.e2eeSealingHeld');
+    const runtime = makeRuntime(err);
+    await expect(
+      prepareSignedIntent(runtime, 'sess-1' as SessionId, {
+        id: 'turn-1',
+        userId: 'user-1',
+        timestamp: '2026-11-26T00:00:00.000Z',
+        machineId: 'machine-1' as MachineId,
+        inputConfig: {
+          cliType: 'builtin',
+          agentType: 'codex',
+          inputBlocks: [{ type: 'text', text: 'hello' }],
+        },
+      })
+    ).rejects.toEqual(new SessionInputNotSentError('sessions.sendError.e2eeSealingHeld'));
+    expect(spy).toHaveBeenCalledWith('sessions.sendError.e2eeSealingHeld');
+  });
+
+  it('maps sealing-held thrown from writeUserTurn writer to SessionInputNotSentError', async () => {
+    vi.spyOn(i18next, 't').mockImplementation((key) => String(key));
+    const runtime = {
+      contentMode: 'e2ee',
+      repo: { getDocMeta: async () => ({ meta: { id: 'sess-1', machineId: 'machine-1' } }) },
+      writer: {
+        appendSessionTurn: async () => {
+          throw new Error('e2ee_sealing_held');
+        },
+      },
+      sendResources: {
+        withSessionStore: async (_id: SessionId, fn: (store: unknown) => unknown) =>
+          fn({
+            getState: () => ({ humanInputReceipts: { 'turn-1': { userId: 'user-1' } } }),
+          }),
+      },
+      requestSessionDispatchTurn: async () => null,
+      requestSessionSteer: async () => null,
+      prepareEncryptedDispatch: async () => ({ original: { e2eeIntent: 'sig-1' } }),
+    } as unknown as SessionSendRuntime;
+    await expect(
+      writeUserTurn(runtime, {
+        sessionId: 'sess-1' as SessionId,
+        delivery: { kind: 'history' },
+        entry: {
+          id: 'turn-1',
+          userId: 'user-1',
+          timestamp: '2026-11-26T00:00:00.000Z',
+          inputConfig: {
+            cliType: 'builtin',
+            agentType: 'codex',
+            inputBlocks: [{ type: 'text', text: 'hello' }],
+          },
+        } as SessionHistory,
+      })
+    ).rejects.toEqual(new SessionInputNotSentError('sessions.sendError.e2eeSealingHeld'));
+  });
+
+  it.each([
     { code: 'unauthorized' },
     { code: 'e2ee_device_revoked' },
     { code: 'e2ee_member_removed' },
@@ -85,6 +159,51 @@ describe('prepareSignedIntent error classification', () => {
         },
       })
     ).rejects.toEqual(new SessionInputNotSentError('sessions.sendError.e2eeRevoked'));
+  });
+});
+
+describe('a host halted after upgrade-required asks to update Lody instead of a generic send error', () => {
+  it.each([
+    ['portable host', Object.assign(new Error('PersonalHostError'), { code: 'upgrade-required' })],
+    [
+      'desktop host',
+      new Error(
+        "Error invoking remote method 'e2ee.prepareDispatch': Error: e2ee_upgrade-required"
+      ),
+    ],
+  ])('%s', async (_host, halt) => {
+    vi.spyOn(i18next, 't').mockImplementation((key) => String(key));
+    const dispatcher = createEncryptedDispatchLegacy({
+      workspaceId: 'workspace-halted',
+      prepare: async () => {
+        throw halt;
+      },
+      accept: async () => ({}) as never,
+      client: async () => {
+        throw new Error('no Streams client is needed');
+      },
+    });
+    try {
+      const runtime = {
+        ...makeRuntime(null),
+        prepareEncryptedDispatch: dispatcher.prepare,
+      } as unknown as SessionSendRuntime;
+      await expect(
+        prepareSignedIntent(runtime, 'sess-1' as SessionId, {
+          id: 'turn-1',
+          userId: 'user-1',
+          timestamp: '2026-11-26T00:00:00.000Z',
+          machineId: 'machine-1' as MachineId,
+          inputConfig: {
+            cliType: 'builtin',
+            agentType: 'codex',
+            inputBlocks: [{ type: 'text', text: 'hello' }],
+          },
+        })
+      ).rejects.toEqual(new SessionInputNotSentError('sessions.sendError.e2eeUpgradeRequired'));
+    } finally {
+      await dispatcher.close();
+    }
   });
 });
 
@@ -165,10 +284,7 @@ describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', 
         withSessionStore: async (_sessionId: SessionId, fn: (s: typeof store) => unknown) =>
           fn(store),
       } as unknown as SessionSendRuntime['sendResources'],
-      requestSessionDispatchTurn: async (
-        machineId: MachineId,
-        args: Record<string, unknown>
-      ) => {
+      requestSessionDispatchTurn: async (machineId: MachineId, args: Record<string, unknown>) => {
         dispatchCalls.push({ machineId, args });
         return options.dispatchResponse ?? { accepted: true };
       },
@@ -234,13 +350,19 @@ describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', 
       historyBackend: 'loro',
     });
     const origWithStore = loro.runtime.sendResources.withSessionStore;
-    loro.runtime.sendResources.withSessionStore = (async (_id: SessionId, fn: (s: unknown) => unknown) =>
+    loro.runtime.sendResources.withSessionStore = (async (
+      _id: SessionId,
+      fn: (s: unknown) => unknown
+    ) =>
       origWithStore(_id, (s: unknown) => {
         const store = s as {
           sessionData: {
             history: {
               count: () => Promise<number>;
-              readDirectory: (from: number, to: number) => Promise<Array<{ turnId: string; position: number }>>;
+              readDirectory: (
+                from: number,
+                to: number
+              ) => Promise<Array<{ turnId: string; position: number }>>;
             };
           };
         };
@@ -257,8 +379,32 @@ describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', 
     await activateUserTurn(loro.runtime, 'sess-roost' as SessionId, 'u-new-tail');
     expect(readDirectoryCalls).toBe(1);
     expect(loro.upserts).toEqual([
-      { roomId: getSessionRoomId('sess-roost' as SessionId), patch: { latestUserMsgId: 'u-new-tail' } },
+      {
+        roomId: getSessionRoomId('sess-roost' as SessionId),
+        patch: { latestUserMsgId: 'u-new-tail' },
+      },
     ]);
+  });
+
+  it('activates private turns without sending their prompt through either dispatch accelerator', async () => {
+    const turn = userTurn('private-input');
+    const h = makeRoostRuntime({ turn });
+    const prepare = vi.fn();
+    const runtime = {
+      ...h.runtime,
+      contentMode: 'e2ee' as const,
+      prepareEncryptedDispatch: prepare,
+    };
+    await dispatchUserTurn(runtime, 'ps1_reserved' as SessionId, turn.id, {
+      entry: turn,
+      machineId: 'machine-1' as MachineId,
+    });
+    expect(prepare).not.toHaveBeenCalled();
+    expect(h.dispatchCalls).toEqual([]);
+    expect(h.upserts).toContainEqual({
+      roomId: 'session-ps1_reserved',
+      patch: { latestUserMsgId: turn.id },
+    });
   });
 
   it('dispatchUserTurn gates Roost fast-path RPC on waitForUploadAck while always advancing latestUserMsgId', async () => {
@@ -350,9 +496,15 @@ describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', 
       steerResponse: { applied: true },
     });
     expect(
-      await steerUserTurn(missingInReader.runtime, 'sess-roost' as SessionId, 'a-running', turn.id, {
-        entry: turn,
-      })
+      await steerUserTurn(
+        missingInReader.runtime,
+        'sess-roost' as SessionId,
+        'a-running',
+        turn.id,
+        {
+          entry: turn,
+        }
+      )
     ).toBe(true);
     expect(missingInReader.steerCalls).toHaveLength(1);
   });
@@ -398,20 +550,14 @@ describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', 
       steerResponse: { applied: true },
     });
     expect(
-      await steerUserTurn(
-        appliedSteer.runtime,
-        'sess-roost' as SessionId,
-        'a-running',
-        turn.id,
-        {
-          waitForUploadAck: (_timeoutMs, signal) => {
-            signal?.addEventListener('abort', () => {
-              ackSignalAborted = true;
-            });
-            return neverSettlingUpload;
-          },
-        }
-      )
+      await steerUserTurn(appliedSteer.runtime, 'sess-roost' as SessionId, 'a-running', turn.id, {
+        waitForUploadAck: (_timeoutMs, signal) => {
+          signal?.addEventListener('abort', () => {
+            ackSignalAborted = true;
+          });
+          return neverSettlingUpload;
+        },
+      })
     ).toBe(true);
     expect(appliedSteer.steerCalls).toHaveLength(1);
     expect(ackSignalAborted).toBe(true);

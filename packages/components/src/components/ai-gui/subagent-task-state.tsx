@@ -1,7 +1,7 @@
 import type { SubagentRunHistorySource } from '@/lib/conversation-view/types';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
-import type { MessageContent } from '@lody/shared';
+import { formatAgentModelIdFallback, type MessageContent } from '@lody/shared';
 import { formatDurationCompact, getDurationUnitLabels } from '@/lib/format-duration';
 import { formatCompactNumber } from '@/lib/format-compact-number';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
@@ -66,18 +66,30 @@ export const isRunning = (task: SubagentTask): boolean => {
  * deduped by taskId. Ambient/housekeeping tasks (`skipTranscript`) are omitted
  * from the inline panel per the SDK's guidance.
  */
-export const collectSubagentTasks = (items: readonly MessageContent[]): SubagentTask[] => {
+export const collectSubagentTasks = (
+  items: readonly MessageContent[],
+  candidates: readonly MessageContent[] = items
+): SubagentTask[] => {
   const byId = new Map<string, SubagentTask>();
-  const commands = new Map<string, string>();
-  for (const item of items) {
-    if (item.type === 'tool_call' && item.kind === 'execute') {
-      const block = item.content?.find((content) => content.type === 'terminal_command');
-      if (block) commands.set(item.toolCallId, formatToolCommand(block));
-    }
+  for (const item of candidates) {
     if (item.type !== 'subagent_task' || item.skipTranscript) continue;
     byId.set(item.taskId, item);
   }
-  return [...byId.values()].map((task) => {
+  const tasks = [...byId.values()];
+  // Only linked Bash tasks need a command label. Reading every tool's
+  // content here would eagerly open unrelated terminal output.
+  const linked = new Set(
+    tasks.flatMap((task) => (isBashTask(task) && task.toolUseId ? [task.toolUseId] : []))
+  );
+  if (!linked.size) return tasks;
+  const commands = new Map<string, string>();
+  for (const item of items) {
+    if (item.type === 'tool_call' && item.kind === 'execute' && linked.has(item.toolCallId)) {
+      const block = item.content?.find((content) => content.type === 'terminal_command');
+      if (block) commands.set(item.toolCallId, formatToolCommand(block));
+    }
+  }
+  return tasks.map((task) => {
     const command = isBashTask(task) && task.toolUseId ? commands.get(task.toolUseId) : undefined;
     return command ? { ...task, command, history: task.history } : task;
   });
@@ -171,7 +183,7 @@ export const actorOf = (task: SubagentTask, t: TFunction): string =>
 export const configurationLabelOf = (task: SubagentTask, t: TFunction): string => {
   const snapshot = task.run?.snapshot;
   const modelId = snapshot ? snapshot.modelId : task.modelId;
-  const model = typeof modelId === 'string' ? modelId.trim() : '';
+  const model = typeof modelId === 'string' ? formatAgentModelIdFallback(modelId.trim()) : '';
   const effort =
     typeof snapshot?.reasoningEffort === 'string' ? snapshot.reasoningEffort.trim() : '';
   const labels: string[] = [];

@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import type { SessionHistory, SessionId } from '@lody/shared';
+import {
+  LOCAL_WORKTREE_BASE_WARNING_SOURCES,
+  type SessionHistory,
+  type SessionId,
+} from '@lody/shared';
 import { buildChatStreamItems as buildChatStreamItemsFromView } from '../src/components/ai-gui/build-chat-stream-items';
 import { createConversationViewFromHistory } from '../src/lib/conversation-view';
 import { resolveSessionHistoryDurationMs } from '../src/lib/session-history-duration';
@@ -36,6 +40,20 @@ const entry = (partial: {
   }) as unknown as SessionHistory;
 
 const text = (value: string) => ({ type: 'text', text: value });
+
+const warningEntry = (id: string, source: string, branch?: string): SessionHistory =>
+  ({
+    id,
+    role: 'system',
+    timestamp: '2026-06-18T00:00:00.000Z',
+    items: [
+      {
+        type: 'system_notice',
+        name: 'agent_warning',
+        meta: { message: `${id} warning`, source, ...(branch ? { branch } : {}) },
+      },
+    ],
+  }) as unknown as SessionHistory;
 
 const renderedIds = (items: ReturnType<typeof buildChatStreamItems>['items']): string[] =>
   items.map((item) => (item.type === 'message' ? item.message.id : 'empty'));
@@ -119,6 +137,48 @@ describe('buildChatStreamItems', () => {
 
     expect(renderedIds(items)).toEqual(['a-plan']);
     expect(lastAssistantMessageId).toBe('a-plan');
+  });
+
+  it('opens the conversation with a worktree base notice even when it was recorded later', () => {
+    const history = [
+      entry({ id: 'u1', role: 'user', items: [text('task')] }),
+      entry({ id: 'a1', role: 'assistant', items: [text('done')] }),
+      warningEntry(
+        'worktree-origin',
+        LOCAL_WORKTREE_BASE_WARNING_SOURCES.remoteAhead,
+        'refs/remotes/origin/main'
+      ),
+    ] satisfies SessionHistory[];
+
+    const { items } = buildChatStreamItems(history, sessionId);
+
+    expect(renderedIds(items)).toEqual(['worktree-origin', 'u1', 'a1']);
+    const origin = items[0];
+    expect(origin?.type === 'message' && origin.message.items).toEqual([
+      {
+        type: 'system_notice',
+        name: 'agent_warning',
+        meta: {
+          message: 'worktree-origin warning',
+          source: LOCAL_WORKTREE_BASE_WARNING_SOURCES.remoteAhead,
+          branch: 'refs/remotes/origin/main',
+        },
+      },
+    ]);
+  });
+
+  it('leaves other agent warnings where they were recorded', () => {
+    const history = [
+      entry({ id: 'u1', role: 'user', items: [text('first')] }),
+      warningEntry('capacity', 'contextNearlyFull'),
+      entry({ id: 'u2', role: 'user', items: [text('second')] }),
+    ] satisfies SessionHistory[];
+
+    expect(renderedIds(buildChatStreamItems(history, sessionId).items)).toEqual([
+      'u1',
+      'capacity',
+      'u2',
+    ]);
   });
 
   it('copies permissionWaitMs onto rendered assistant messages so Worked-for can subtract it', () => {

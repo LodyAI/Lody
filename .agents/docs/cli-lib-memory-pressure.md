@@ -33,8 +33,17 @@ The commit limit is NOT a hard ceiling. With the default system-managed page fil
 once commit charge reaches 90% of the limit, so a healthy machine sits permanently a few
 hundred MB under its CURRENT limit. `utils/memory.ts` therefore also measures the page
 file configuration (`computeWindowsCommitGrowthBytes`, pure and testable) and refuses
-only on `effectiveAvailableCommitBytes = availableCommit + growth`; raw commit headroom
-and low `AvailableBytes` may only RECLAIM.
+only when `effectiveAvailableCommitBytes = availableCommit + growth` is below a fixed
+200 MB floor. The percentage threshold (10% of RAM, clamped to 512 MB-2 GB), raw commit
+headroom and low `AvailableBytes` may only RECLAIM.
+
+The floor is Firefox's `browser.low_commit_space_threshold_mb` default
+([bug 1711610](https://bugzilla.mozilla.org/show_bug.cgi?id=1711610)); its crash telemetry
+put most commit-exhaustion OOMs below 100-300 MB free. Firefox and Chromium both respond to
+memory pressure by shedding background work, never by refusing the user's action, and
+Chromium's allocator retries a failed commit because page file growth often clears it.
+The earlier percentage refusal blocked a 16 GB machine with a fixed page file, 4 GB of
+physical memory free and 824 MB of commit left.
 
 The documented system-managed ceiling is `min(max(3 x RAM, 4GB), volume size / 8)`, and
 the volume/8 term is load-bearing: it binds on small disks, which are exactly the
@@ -62,25 +71,35 @@ a day on an idle daemon.
 
 Loro runs in one 32-bit WebAssembly instance, and every Session doc the daemon caches lives
 there. None of the host signals above see it: a 128 GiB Linux host filled it with no host or
-cgroup pressure. `configureLoroWasmBudget` (`packages/shared/src/loro-wasm-budget.ts`) sets
-two separate hard limits: 512 MiB of live heap (`LORO_WASM_MAX_HEAP_BYTES`) and 2 GiB of
-linear memory (`LORO_WASM_MAX_LINEAR_BYTES`). Loro starts its own reclamation at 200 MiB and
-aims for 160 MiB.
+cgroup pressure. Renderer and eager-sync workers use `configureLoroWasmBudget`
+(`packages/shared/src/loro-wasm-budget.ts`) with 512 MiB of live heap (`LORO_WASM_MAX_HEAP_BYTES`)
+and 2 GiB of linear memory (`LORO_WASM_MAX_LINEAR_BYTES`), reclaiming at 200 / 160 MiB. The CLI
+daemon calls `configureCliLoroWasmBudget` (`lib/loro/wasm-runtime-health.ts`), scaling the live
+heap limit to 25% of effective host/cgroup memory in `[512 MiB, 2.5 GiB]` and the linear ceiling
+in `[2 GiB, 3 GiB]` (leaving 1 GiB below WASM32's 4 GiB trap ceiling for the 5-minute drain),
+with `LODY_LORO_WASM_MAX_HEAP_MB` and `LODY_LORO_WASM_MAX_LINEAR_MB` operator overrides and
+proportional Loro reclaim watermarks.
 
-The two metrics behave differently, so each is compared only with its own limit. Live heap
+The two metrics behave differently, so each is compared only with its own active limit. Live heap
 (`globalMemoryStats().allocatedHeapBytes`) shrinks when docs unload. Linear memory
 (`wasmLinearMemoryBytes`) is a high-water mark that never shrinks, and Loro rejects a growing
 operation once it is past its ceiling. The idle sweep reads both through
-`readLoroWasmMemoryStats`. When live heap reaches `wasmPressureHeapBytes` (384 MiB) or linear
-memory reaches `wasmPressureLinearBytes` (1.5 GiB), the sweep hands over to the process-wide
-recovery in `lib/loro/wasm-memory-recovery.ts`. Recovery runs `evictIdleForWasmPressure` on
-every hosted workspace, which collects sessions idle for `wasmPressureIdleTimeoutMs`
-(2 minutes) with the idle sweep's eligibility rules, then calls `reclaimGlobalMemory`. A
-global-budget `MemoryLimitExceeded` from a doc open or an ACP flush starts the same pass
-immediately, followed by `tryReclaimGlobalToBudget`. None of this refuses a turn.
+`readLoroWasmMemoryStats`. When live heap reaches `wasmPressureHeapBytes` (75% of the active heap
+limit) or linear memory reaches `wasmPressureLinearBytes` (75% of the active linear limit), the
+sweep hands over to the process-wide recovery in `lib/loro/wasm-memory-recovery.ts`. Routine
+pressure passes run `evictIdleForWasmPressure('pressure')` on every hosted workspace, which
+collects sessions idle for `wasmPressureIdleTimeoutMs` (2 minutes) with the idle sweep's
+eligibility rules, then calls `reclaimGlobalMemory`. A global-budget `MemoryLimitExceeded` from a
+doc open or an ACP flush starts `recover('memory_limit')` immediately: it drops the idle delay to
+0 seconds and uses `memory_pressure` eligibility (still protecting active turns, running native
+work, active goals, pending updates/work, archive-in-flight, and brand-new sessions without an
+activity record) before running `tryReclaimGlobalToBudget`. Background SQLite doc compaction
+(`lib/loro/sqlite-repo-maintenance.ts`) keeps its per-doc cap at 256 MiB and defers remaining
+compactions while either Loro metric is at or above 75% of its active limit. None of this refuses
+a turn.
 
-Two states cannot recover inside the process: linear memory past 2 GiB, and a live heap still
-over 512 MiB after the pass. Either one requests a restart, once per process. When a supervisor
+Two states cannot recover inside the process: linear memory past its ceiling, and a live heap still
+over its limit after the pass. Either one requests a restart, once per process. When a supervisor
 will relaunch the Worker (daemon runner, which systemd and launchd start, or Electron),
 `start.ts` stops admitting turns, waits for running turns (5 minutes past the linear ceiling,
 30 seconds over the heap limit), and then runs the ordinary shutdown with exit code 1. A

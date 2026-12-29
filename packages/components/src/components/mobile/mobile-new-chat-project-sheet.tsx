@@ -1,4 +1,4 @@
-import { control, radius as sharedRadius } from '@lody/ui/tokens/scales.stylex';
+import { control, radius as sharedRadius, text } from '@lody/ui/tokens/scales.stylex';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -6,6 +6,7 @@ import {
   Check,
   ChevronsUpDown,
   CircleSlash2,
+  Cloud,
   FolderKanban,
   FolderOpen,
   FolderPlus,
@@ -18,19 +19,27 @@ import {
 import type { LocalProjectId, LodyMachinePresenceResources, MachineId } from '@lody/shared';
 
 import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
+import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { useKeyboardAwareSheet } from '@/hooks/use-keyboard-aware-scroll-into-view';
 import * as stylex from '@stylexjs/stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { sheetSurface } from './sheet-surface';
 import type { UnifiedProjectSelection } from '@/components/chat/unified-project-selector';
+import { CloudMachineStatusIndicator } from '@/components/shared/cloud-machine-status';
 import { MachineResourceSummary } from '@/components/shared/machine-resource-summary';
+import {
+  formatCloudMachineDisplayStateShortLabel,
+  formatCloudMachineShapeCompactLabel,
+  type CloudMachineDisplayInfo,
+} from '@/lib/cloud-machines';
 import { filterMobileProjectOptions } from './mobile-new-chat-project-options';
 
 export type MobileProjectMachine = {
   id: MachineId;
   name: string;
   online: boolean;
+  cloud?: CloudMachineDisplayInfo | null;
   disabledReason?: string;
   resources?: LodyMachinePresenceResources;
 };
@@ -232,8 +241,22 @@ export function MobileNewChatProjectSheet({
               <span {...stylex.props(styles.machineLabel)}>
                 {t('chat.mobileNewChat.machineLabel', 'Machine')}
               </span>
-              <Monitor {...stylex.props(styles.machineGlyph)} aria-hidden="true" />
-              <span {...stylex.props(styles.truncateGrow)}>{machineName}</span>
+              {selectedMachine?.cloud ? (
+                <Cloud {...stylex.props(styles.machineGlyph)} aria-hidden="true" />
+              ) : (
+                <Monitor {...stylex.props(styles.machineGlyph)} aria-hidden="true" />
+              )}
+              <span {...stylex.props(styles.truncateGrow)}>
+                {selectedMachine?.cloud
+                  ? `${machineName} (${formatCloudMachineShapeCompactLabel(selectedMachine.cloud.shape, t)})`
+                  : machineName}
+              </span>
+              {selectedMachine?.cloud ? (
+                <CloudMachineStatusIndicator
+                  displayState={selectedMachine.cloud.displayState}
+                  size="xs"
+                />
+              ) : null}
               {lockedMachineId ? (
                 <LockKeyhole
                   {...stylex.props(styles.lockedGlyph)}
@@ -243,7 +266,7 @@ export function MobileNewChatProjectSheet({
               <ChevronsUpDown {...stylex.props(styles.hintGlyph)} aria-hidden="true" />
             </button>
             {machineOpen ? (
-              <div {...stylex.props(styles.machineList)}>
+              <div data-vaul-no-drag="" {...stylex.props(styles.machineList)}>
                 {machines.map((machine) => {
                   const locked = lockedMachineId !== null && machine.id !== lockedMachineId;
                   const disabledReason =
@@ -252,7 +275,32 @@ export function MobileNewChatProjectSheet({
                       ? (lockedMachineReason ?? t('chat.mobileNewChat.roleMachineLocked'))
                       : undefined);
                   const selected = machine.id === selectedMachineId;
-                  const showResources = machine.online && machine.resources != null;
+                  const showResources =
+                    (machine.cloud ? machine.cloud.displayState === 'awake' : machine.online) &&
+                    machine.resources != null;
+                  const cloudMeta = machine.cloud
+                    ? machine.cloud.displayState === 'provisioning' && disabledReason
+                      ? formatCloudMachineShapeCompactLabel(machine.cloud.shape, t)
+                      : `${formatCloudMachineShapeCompactLabel(machine.cloud.shape, t)} · ${formatCloudMachineDisplayStateShortLabel(machine.cloud.displayState, t)}`
+                    : null;
+                  const MachineIcon = machine.cloud ? Cloud : Monitor;
+                  const rowTrailing = (
+                    <>
+                      {disabledReason ? (
+                        <span {...stylex.props(styles.disabledReason)}>{disabledReason}</span>
+                      ) : null}
+                      {machine.cloud &&
+                      (!disabledReason || machine.cloud.displayState === 'provisioning') ? (
+                        <CloudMachineStatusIndicator
+                          displayState={machine.cloud.displayState}
+                          size="xs"
+                        />
+                      ) : null}
+                      {!disabledReason && selected ? (
+                        <Check {...stylex.props(styles.checkGlyph)} aria-hidden="true" />
+                      ) : null}
+                    </>
+                  );
                   return (
                     <button
                       key={machine.id}
@@ -262,35 +310,32 @@ export function MobileNewChatProjectSheet({
                       aria-pressed={selected}
                       {...stylex.props(
                         styles.machineRow,
-                        showResources && styles.machineRowStacked,
+                        Boolean(showResources || cloudMeta) && styles.machineRowStacked,
                         selected && styles.selectedRow,
                         Boolean(disabledReason) && styles.disabledRow
                       )}
                     >
-                      {showResources ? (
+                      {showResources || cloudMeta ? (
                         <>
                           <span {...stylex.props(styles.machineRowHeader)}>
-                            <Monitor {...stylex.props(styles.hintGlyph)} aria-hidden="true" />
+                            <MachineIcon {...stylex.props(styles.hintGlyph)} aria-hidden="true" />
                             <span {...stylex.props(styles.truncateGrow)}>{machine.name}</span>
-                            {disabledReason ? (
-                              <span {...stylex.props(styles.disabledReason)}>{disabledReason}</span>
-                            ) : selected ? (
-                              <Check {...stylex.props(styles.checkGlyph)} aria-hidden="true" />
-                            ) : null}
+                            {rowTrailing}
                           </span>
-                          <span {...stylex.props(styles.machineRowMetrics)}>
-                            <MachineResourceSummary resources={machine.resources!} />
-                          </span>
+                          {cloudMeta ? (
+                            <span {...stylex.props(styles.machineRowMeta)}>{cloudMeta}</span>
+                          ) : null}
+                          {showResources ? (
+                            <span {...stylex.props(styles.machineRowMetrics)}>
+                              <MachineResourceSummary resources={machine.resources!} />
+                            </span>
+                          ) : null}
                         </>
                       ) : (
                         <>
-                          <Monitor {...stylex.props(styles.hintGlyph)} aria-hidden="true" />
+                          <MachineIcon {...stylex.props(styles.hintGlyph)} aria-hidden="true" />
                           <span {...stylex.props(styles.truncateGrow)}>{machine.name}</span>
-                          {disabledReason ? (
-                            <span {...stylex.props(styles.disabledReason)}>{disabledReason}</span>
-                          ) : selected ? (
-                            <Check {...stylex.props(styles.checkGlyph)} aria-hidden="true" />
-                          ) : null}
+                          {rowTrailing}
                         </>
                       )}
                     </button>
@@ -312,7 +357,25 @@ export function MobileNewChatProjectSheet({
                 'Search local folders and GitHub repos'
               )}
               aria-label={t('chat.projectPicker.searchPlaceholder', 'Search projects')}
-              controlHeight="36px"
+              controlHeight="44px"
+              trailing={
+                query ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    icon
+                    width={36}
+                    height={36}
+                    aria-label={t('common.clear', 'Clear')}
+                    onClick={() => {
+                      setQuery('');
+                      searchRef.current?.focus();
+                    }}
+                  >
+                    <X {...stylex.props(styles.glyph)} aria-hidden="true" />
+                  </Button>
+                ) : null
+              }
             />
           </div>
         </div>
@@ -410,7 +473,7 @@ export function MobileNewChatProjectSheet({
           ) : null}
         </div>
 
-        <div {...stylex.props(styles.footer)}>
+        <div {...stylex.props(styles.footer, sheetSurface.footerPadKeyboard)}>
           <button
             type="button"
             onClick={() => {
@@ -441,6 +504,7 @@ export function MobileNewChatProjectSheet({
 
 const styles = stylex.create({
   row: {
+    minHeight: '44px',
     display: 'flex',
     width: '100%',
     minWidth: 0,
@@ -487,16 +551,16 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '15px',
-    lineHeight: '20px',
+    fontSize: text.calloutSize,
+    lineHeight: text.calloutLeading,
     color: themeColors.foreground,
   },
   rowDescription: {
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '12px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: themeColors.mutedForeground,
   },
   rowCheck: {
@@ -510,15 +574,16 @@ const styles = stylex.create({
     paddingInline: '8px',
     paddingBottom: '4px',
     paddingTop: '12px',
-    fontSize: '10px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     fontWeight: 600,
-    textTransform: 'uppercase',
-    letterSpacing: '0.08em',
+    overflowWrap: 'anywhere',
     color: themeColors.mutedForeground,
   },
   sheet: {
-    height: 'calc(90dvh - var(--native-keyboard-height,0px))',
-    maxHeight: 'calc(90dvh - var(--native-keyboard-height,0px))',
+    height: 'min(90dvh, calc(100dvh - var(--native-keyboard-height,0px)))',
+    maxHeight: 'calc(100dvh - var(--native-keyboard-height,0px))',
+    overflowY: 'auto',
     borderTopLeftRadius: 'var(--radius-2xl)',
     borderTopRightRadius: 'var(--radius-2xl)',
     borderColor: `color-mix(in oklab,${themeColors.border} 60%,transparent)`,
@@ -532,14 +597,19 @@ const styles = stylex.create({
     justifyContent: 'center',
     paddingInline: '48px',
   },
-  title: { userSelect: 'none', fontSize: '17px', fontWeight: 600, lineHeight: '24px' },
+  title: {
+    userSelect: 'none',
+    fontSize: text.headlineSize,
+    fontWeight: 600,
+    lineHeight: text.headlineLeading,
+  },
   closeButton: {
     position: 'absolute',
-    right: '12px',
-    top: '6px',
+    insetInlineEnd: '8px',
+    top: '4px',
     display: 'flex',
-    height: '32px',
-    width: '32px',
+    height: '40px',
+    width: '40px',
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: sharedRadius.full,
@@ -573,14 +643,14 @@ const styles = stylex.create({
     gap: '10px',
     paddingInline: '12px',
     textAlign: 'left',
-    fontSize: '14px',
-    lineHeight: '20px',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
   },
   machineLabel: {
     width: '56px',
     flexShrink: 0,
-    fontSize: '12px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     fontWeight: 600,
     color: themeColors.mutedForeground,
   },
@@ -599,16 +669,24 @@ const styles = stylex.create({
   },
   lockedGlyph: { width: '14px', height: '14px', flexShrink: 0, color: themeColors.mutedForeground },
   machineList: {
+    maxHeight: 'min(25dvh, 14rem)',
+    overflowY: 'auto',
     borderTopWidth: 1,
     borderTopStyle: 'solid',
     borderTopColor: `color-mix(in oklab,${themeColors.border} 60%,transparent)`,
     padding: '4px',
   },
-  disabledReason: { flexShrink: 0, fontSize: '10px', color: themeColors.mutedForeground },
+  disabledReason: {
+    maxWidth: '50%',
+    overflowWrap: 'anywhere',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: themeColors.mutedForeground,
+  },
   searchWrap: { paddingTop: '10px' },
   searchGlyph: { width: '16px', height: '16px', color: themeColors.mutedForeground },
   body: {
-    minHeight: 0,
+    minHeight: '88px',
     flex: '1 1 0%',
     overflowY: 'auto',
     paddingInline: '16px',
@@ -618,8 +696,8 @@ const styles = stylex.create({
     paddingInline: '8px',
     paddingBlock: '40px',
     textAlign: 'center',
-    fontSize: '14px',
-    lineHeight: '20px',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     color: themeColors.mutedForeground,
   },
   footer: {
@@ -628,9 +706,10 @@ const styles = stylex.create({
     borderTopStyle: 'solid',
     borderTopColor: `color-mix(in oklab,${themeColors.border} 60%,transparent)`,
     paddingInline: '12px',
-    paddingBlock: '6px',
+    paddingTop: '6px',
   },
   clearRow: {
+    minHeight: '44px',
     display: 'flex',
     width: '100%',
     alignItems: 'center',
@@ -639,7 +718,7 @@ const styles = stylex.create({
     paddingInline: '8px',
     paddingBlock: '10px',
     textAlign: 'left',
-    fontSize: '15px',
+    fontSize: text.calloutSize,
     transitionProperty:
       'color,background-color,border-color,outline-color,text-decoration-color,fill,stroke',
     transitionDuration: '150ms',
@@ -652,6 +731,7 @@ const styles = stylex.create({
     },
   },
   machineRow: {
+    minHeight: '44px',
     display: 'flex',
     width: '100%',
     alignItems: 'center',
@@ -660,8 +740,8 @@ const styles = stylex.create({
     paddingInline: '10px',
     paddingBlock: '8px',
     textAlign: 'left',
-    fontSize: '14px',
-    lineHeight: '20px',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     backgroundColor: {
       default: 'transparent',
       ':active': `color-mix(in oklab,${themeColors.muted} 70%,transparent)`,
@@ -682,10 +762,17 @@ const styles = stylex.create({
     gap: '10px',
     minWidth: 0,
   },
+  machineRowMeta: {
+    paddingInlineStart: '26px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: themeColors.mutedForeground,
+  },
   machineRowMetrics: {
     paddingInlineStart: '26px',
   },
   footerAction: {
+    minHeight: '44px',
     display: 'flex',
     width: '100%',
     alignItems: 'center',
@@ -694,8 +781,8 @@ const styles = stylex.create({
     paddingInline: '8px',
     paddingBlock: '10px',
     textAlign: 'left',
-    fontSize: '14px',
-    lineHeight: '20px',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     backgroundColor: {
       default: 'transparent',
       ':active': `color-mix(in oklab,${themeColors.muted} 70%,transparent)`,

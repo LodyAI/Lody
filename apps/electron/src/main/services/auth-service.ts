@@ -3,6 +3,7 @@ import { authClient, offlineAuthIdentity } from '../auth'
 import { captureElectronMainException } from '../posthog-error-reporting'
 import { DesktopLogin, DesktopLoginFailure } from './desktop-login'
 import { isLocalPlatform, desktopInstallationProfile } from '../platform'
+import { localWorkspacesAvailable } from '../app-server-cutover-switch'
 import {
   decodeBetterAuthActiveOrganization,
   decodeBetterAuthOrganizations,
@@ -309,22 +310,34 @@ const AUTH_SESSION_NETWORK_TIMEOUT_MS = 5_000
 // receives that answer so it is not discarded.
 async function withSessionNetworkTimeout<T>(
   promise: Promise<T>,
-  onLateResult?: (result: T) => void
+  onLateResult?: (result: T) => void,
+  signal?: AbortSignal
 ): Promise<T> {
+  signal?.throwIfAborted()
   let timeoutId: ReturnType<typeof setTimeout> | null = null
-  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+  let onAbort: (() => void) | null = null
+  const abortPromise = new Promise<never>((_resolve, reject) => {
     timeoutId = setTimeout(() => {
       if (onLateResult) promise.then(onLateResult, () => {})
       reject(
         new Error(`getSession network call timed out after ${AUTH_SESSION_NETWORK_TIMEOUT_MS}ms`)
       )
     }, AUTH_SESSION_NETWORK_TIMEOUT_MS)
+    if (signal) {
+      onAbort = () => {
+        reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
   })
   try {
-    return await Promise.race([promise, timeoutPromise])
+    return await Promise.race([promise, abortPromise])
   } finally {
     if (timeoutId) {
       clearTimeout(timeoutId)
+    }
+    if (signal && onAbort) {
+      signal.removeEventListener('abort', onAbort)
     }
   }
 }
@@ -344,6 +357,48 @@ function readResponseErrorStatus(response: unknown): number | null {
 // resolved session and either a clean empty body or an auth-shaped rejection.
 // 5xx/status-0 error bodies are NOT definitive — the server (or the path to
 // it) is broken, which must not be conflated with being logged out.
+const SIGNED_OUT_RESPONSE = {
+  data: null,
+  error: { status: 401, code: 'UNAUTHORIZED', message: 'Not signed in' }
+}
+
+function readStoredSessionCookieState(): 'present' | 'absent' | 'unreadable' {
+  try {
+    return readSessionTokenFromCookieHeader(getElectronAuthCookieHeader()) !== null
+      ? 'present'
+      : 'absent'
+  } catch {
+    return 'unreadable'
+  }
+}
+
+/**
+ * Nobody signed in, so there is nothing to ask the server. An app with local workspaces
+ * promises no contact with it before that.
+ */
+function signedOutLocally(options: unknown): boolean {
+  if (!localWorkspacesAvailable() || readBearerTokenFromInput(options)) return false
+  // Unreadable storage is no proof of being signed out.
+  return readStoredSessionCookieState() === 'absent'
+}
+
+/**
+ * Whether Electron main holds a stored cloud auth session at window creation time.
+ * Shares `readStoredSessionCookieState()` with `signedOutLocally()` so a cleared cookie
+ * never contradicts main's signed-out short-circuit; falls back to `offlineAuthIdentity`
+ * only when reading the cookie store throws.
+ */
+export function hasStoredDesktopAuthSession(): boolean {
+  if (isLocalPlatform()) return false
+  const cookieState = readStoredSessionCookieState()
+  if (cookieState !== 'unreadable') return cookieState === 'present'
+  try {
+    return offlineAuthIdentity.exists()
+  } catch {
+    return false
+  }
+}
+
 function isDefinitiveUnauthenticatedResponse(response: unknown): boolean {
   if (hasResolvedSession(response)) {
     return false
@@ -554,6 +609,15 @@ export class AuthService {
   // unauthenticated responses clear it; transport failures never sign the user
   // out by themselves.
   private lastResolvedSessionResponse: unknown = null
+  private readonly inFlightSessionRequests = new Map<
+    string,
+    {
+      promise: Promise<unknown>
+      controller: AbortController
+      waiters: number
+    }
+  >()
+  private sessionCookieErrorSeq = 0
   private identityListeners = new Set<() => void>()
 
   subscribeCachedSessionIdentity(listener: () => void): () => void {
@@ -604,6 +668,25 @@ export class AuthService {
     }
   }
 
+  /**
+   * Returns a verified account id only when paired with the currently verified
+   * session or directly bound to the persisted auth cookie. Never borrows a
+   * cached renderer bearer's identity when an unrecognized cookie is present.
+   */
+  getVerifiedSessionAccountId(): string | null {
+    const resolved = readSessionFromResponse(this.lastResolvedSessionResponse)
+    if (resolved.token && resolved.userId) return resolved.userId
+    try {
+      const cookie = readSessionTokenFromCookieHeader(getElectronAuthCookieHeader())
+      if (cookie) {
+        return offlineAuthIdentity.read(cookie)
+      }
+    } catch {
+      console.warn('[Auth] e2ee_identity_cookie_unavailable')
+    }
+    return null
+  }
+
   private retainOfflineIdentity(token: string | null, userId: string | null): void {
     if (!token || !userId) return
     try {
@@ -649,6 +732,7 @@ export class AuthService {
 
     const generation = ++this.authGeneration
     this.lastResolvedSessionResponse = null
+    this.clearInFlightSessionRequests()
     this.login.cancel()
     return await this.enqueueAuthOperation(async () => {
       if (generation !== this.authGeneration) {
@@ -658,13 +742,30 @@ export class AuthService {
       // Password login stays in Electron's own Better Auth client so its session
       // cookie is stored in the Desktop profile, never borrowed from the browser.
       // Do not log this input: it contains the user's password.
-      return await authClient.signIn.email(input)
+      const result = await authClient.signIn.email(input)
+      if (generation !== this.authGeneration) {
+        throw new Error('Dev email/password login was superseded')
+      }
+      const { token, userId } = readSessionFromResponse(result)
+      if (!result.error && token && userId) {
+        const data = asRecord(result.data)
+        const session = ElectronAuthCallbackSessionSchema.parse({
+          session: { ...asRecord(data?.session), token },
+          user: data?.user
+        })
+        this.authGeneration += 1
+        this.clearInFlightSessionRequests()
+        this.commitResolvedSession(session, token, token)
+        this.login.publishAuthenticated(session)
+      }
+      return result
     })
   }
 
   async signOut(): Promise<void> {
     this.authGeneration += 1
     this.lastResolvedSessionResponse = null
+    this.clearInFlightSessionRequests()
     this.clearOfflineIdentity()
     this.notifyCachedSessionIdentity()
     this.login.cancel()
@@ -678,7 +779,8 @@ export class AuthService {
     })
   }
 
-  async getSessionToken(options?: unknown): Promise<string | null> {
+  async getSessionToken(options?: unknown, signal?: AbortSignal): Promise<string | null> {
+    signal?.throwIfAborted()
     const explicitBearerToken = readBearerTokenFromInput(options)
     if (explicitBearerToken) {
       // A renderer-supplied bearer (localStorage `lody_auth_token`) can be stale
@@ -689,8 +791,9 @@ export class AuthService {
       // actually yields, so both entry points agree on the same session.
       let verified: unknown
       try {
-        verified = await this.getSession(options)
+        verified = await this.getSession(options, signal)
       } catch (error) {
+        if (signal?.aborted) throw error
         // A transport failure is no verdict on either credential. Hand the
         // request the durable cookie (else this bearer) for the server to
         // authenticate, instead of failing it or waiting on a second hung check.
@@ -705,18 +808,19 @@ export class AuthService {
       }
     }
 
-    const session = await this.getBootstrapSession()
+    const session = await this.getBootstrapSession(signal)
     return session?.token ?? null
   }
 
-  async getBootstrapSession(): Promise<BootstrapSession | null> {
+  async getBootstrapSession(signal?: AbortSignal): Promise<BootstrapSession | null> {
+    signal?.throwIfAborted()
     const generation = this.authGeneration
     try {
       // Through this.getSession() (not the raw client) so CLI bootstrap gets
       // the same bounded network timeout + cached-session fallback: an offline
       // desktop that already resolved a session this run can still hand the
       // CLI its token instead of hanging on a dead network.
-      const response = await this.getSession()
+      const response = await this.getSession(undefined, signal)
       const { token, userId } = readSessionFromResponse(response)
       if (token) {
         if (generation !== this.authGeneration) return null
@@ -724,13 +828,14 @@ export class AuthService {
         return { token, userId }
       }
     } catch (error) {
+      if (signal?.aborted) throw error
       console.warn('[Auth] Failed to resolve session for CLI bootstrap', error)
     }
 
+    signal?.throwIfAborted()
     const cookieToken = readSessionTokenFromCookieHeader(getElectronAuthCookieHeader())
     if (cookieToken) {
       if (generation !== this.authGeneration) return null
-      this.rememberSessionToken(cookieToken)
       return { token: cookieToken, userId: null }
     }
 
@@ -741,9 +846,12 @@ export class AuthService {
     const cachedToken = this.lastKnownSessionToken
     if (cachedToken) {
       try {
-        const verified = await this.getSession({
-          fetchOptions: { headers: { Authorization: `Bearer ${cachedToken}` } }
-        })
+        const verified = await this.getSession(
+          {
+            fetchOptions: { headers: { Authorization: `Bearer ${cachedToken}` } }
+          },
+          signal
+        )
         if (hasResolvedSession(verified)) {
           if (generation !== this.authGeneration) return null
           const { token, userId } = readSessionFromResponse(verified)
@@ -752,7 +860,9 @@ export class AuthService {
           return { token: token ?? cachedToken, userId }
         }
       } catch (error) {
+        if (signal?.aborted) throw error
         console.warn('[Auth] Failed to verify cached session token for CLI bootstrap', error)
+        return null
       }
       if (generation === this.authGeneration) this.lastKnownSessionToken = null
     }
@@ -806,12 +916,113 @@ export class AuthService {
     this.commitResolvedSession(response, token, readSessionTokenFromResponse(response) ?? token)
   }
 
-  async getSession(options?: unknown) {
+  private clearInFlightSessionRequests(): void {
+    this.inFlightSessionRequests.clear()
+  }
+
+  async getSession(options?: unknown, signal?: AbortSignal) {
+    signal?.throwIfAborted()
     const generation = this.authGeneration
-    const answerRevision = this.sessionAnswerRevision
     const parsedOptions = parseSessionQueryOptions(options)
+    let cookieKey = ''
+    try {
+      cookieKey = readSessionTokenFromCookieHeader(getElectronAuthCookieHeader()) ?? ''
+    } catch {
+      cookieKey = `unreadable:${++this.sessionCookieErrorSeq}`
+    }
+    const dedupeKey = `${generation}\0${parsedOptions?.fetchOptions?.headers?.Authorization ?? ''}\0${cookieKey}`
+    let entry = this.inFlightSessionRequests.get(dedupeKey)
+    if (!entry) {
+      const controller = new AbortController()
+      const created: {
+        promise: Promise<unknown>
+        controller: AbortController
+        waiters: number
+      } = {
+        promise: Promise.resolve(undefined),
+        controller,
+        waiters: 0
+      }
+      created.promise = this.fetchAndResolveSession(
+        generation,
+        options,
+        parsedOptions,
+        controller.signal
+      ).finally(() => {
+        if (this.inFlightSessionRequests.get(dedupeKey) === created) {
+          this.inFlightSessionRequests.delete(dedupeKey)
+        }
+      })
+      // Prevent unhandled rejections if all waiters abort before the shared request settles.
+      void created.promise.catch(() => {})
+      this.inFlightSessionRequests.set(dedupeKey, created)
+      entry = created
+    }
+    entry.waiters += 1
+    const activeEntry = entry
+    let released = false
+    const releaseWaiter = (abortIfLast: boolean, reason?: unknown) => {
+      if (released) return
+      released = true
+      activeEntry.waiters -= 1
+      if (abortIfLast && activeEntry.waiters <= 0) {
+        if (this.inFlightSessionRequests.get(dedupeKey) === activeEntry) {
+          this.inFlightSessionRequests.delete(dedupeKey)
+        }
+        activeEntry.controller.abort(reason)
+      }
+    }
+    if (!signal) {
+      try {
+        return await activeEntry.promise
+      } finally {
+        releaseWaiter(false)
+      }
+    }
+    return await new Promise<unknown>((resolve, reject) => {
+      const onAbort = () => {
+        const reason = signal.reason ?? new DOMException('Aborted', 'AbortError')
+        releaseWaiter(true, reason)
+        reject(reason)
+      }
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      activeEntry.promise.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort)
+          releaseWaiter(false)
+          resolve(value)
+        },
+        (error) => {
+          signal.removeEventListener('abort', onAbort)
+          releaseWaiter(false)
+          reject(error)
+        }
+      )
+    })
+  }
+
+  private async fetchAndResolveSession(
+    generation: number,
+    options: unknown,
+    parsedOptions: SessionQueryOptions | undefined,
+    signal: AbortSignal
+  ) {
+    if (signedOutLocally(options)) {
+      if (generation === this.authGeneration) this.commitDefinitiveRejection()
+      return { data: null, error: null }
+    }
+    const answerRevision = this.sessionAnswerRevision
     const onLateResult = (late: unknown) => {
-      const cookie = readSessionTokenFromCookieHeader(getElectronAuthCookieHeader())
+      let cookie: string | null = null
+      try {
+        cookie = readSessionTokenFromCookieHeader(getElectronAuthCookieHeader())
+      } catch {
+        cookie = null
+      }
       this.commitLateSession(
         generation,
         answerRevision,
@@ -819,12 +1030,24 @@ export class AuthService {
         readBearerTokenFromInput(options) ?? cookie
       )
     }
+    const requestOptions = {
+      ...parsedOptions,
+      fetchOptions: {
+        ...parsedOptions?.fetchOptions,
+        signal
+      }
+    }
     let response: unknown
     try {
-      response = parsedOptions
-        ? await withSessionNetworkTimeout(authClient.getSession(parsedOptions), onLateResult)
-        : await withSessionNetworkTimeout(authClient.getSession(), onLateResult)
+      response = await withSessionNetworkTimeout(
+        authClient.getSession(requestOptions),
+        onLateResult,
+        signal
+      )
     } catch (error) {
+      if (signal.aborted) {
+        throw error
+      }
       // Transport-level failure (offline, hung network, DNS): serve the last
       // resolved session instead of surfacing a timeout to every consumer.
       // Definitive "no session" answers flow through below and clear the
@@ -836,6 +1059,7 @@ export class AuthService {
       }
       throw error
     }
+    signal.throwIfAborted()
     const cookieToken = readSessionTokenFromCookieHeader(getElectronAuthCookieHeader())
     const existingAuthorization = parsedOptions?.fetchOptions?.headers?.Authorization
     if (hasResolvedSession(response)) {
@@ -869,10 +1093,12 @@ export class AuthService {
           fetchOptions: {
             headers: {
               Authorization: `Bearer ${cookieToken}`
-            }
+            },
+            signal
           }
         }),
-        (late) => this.commitLateSession(generation, fallbackAnswerRevision, late, cookieToken)
+        (late) => this.commitLateSession(generation, fallbackAnswerRevision, late, cookieToken),
+        signal
       )
       if (hasResolvedSession(fallbackResponse)) {
         if (generation !== this.authGeneration) {
@@ -896,6 +1122,9 @@ export class AuthService {
       }
       return unresolvedResponse
     } catch (error) {
+      if (signal.aborted) {
+        throw error
+      }
       console.warn('[Auth] Failed to resolve session through cookie bearer fallback', error)
       const cached = this.lastResolvedSessionResponse
       if (generation === this.authGeneration && cached !== null) {
@@ -906,6 +1135,7 @@ export class AuthService {
   }
 
   async listOrganizations(options?: unknown) {
+    if (signedOutLocally(options)) return SIGNED_OUT_RESPONSE
     const sessionToken = await this.getSessionToken(options)
     const response = await authClient.organization.list(withAuthorization({}, sessionToken))
     return sanitizeOrganizationsResponse('electron.main.listOrganizations', response)
@@ -915,6 +1145,7 @@ export class AuthService {
     options?: unknown,
     query?: { organizationId?: string; organizationSlug?: string }
   ) {
+    if (signedOutLocally(options)) return SIGNED_OUT_RESPONSE
     if (query) {
       const token = await this.getSessionToken(options)
       const response = await authClient.organization.getFullOrganization(
@@ -1054,7 +1285,7 @@ export class AuthService {
    * session lookup before it is already bounded by its own network timeout. */
   async convexToken(options?: unknown, signal?: AbortSignal) {
     signal?.throwIfAborted()
-    const sessionToken = await this.getSessionToken(options)
+    const sessionToken = await this.getSessionToken(options, signal)
     signal?.throwIfAborted()
     const request = withAuthorization({}, sessionToken)
     return await authClient.convex.token(
@@ -1069,7 +1300,10 @@ export class AuthService {
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
-        const response = await authClient.crossDomain.oneTimeToken.verify({ token })
+        const response = await authClient.$fetch('/cross-domain/one-time-token/verify', {
+          method: 'POST',
+          body: { token }
+        })
         const sessionToken = readSessionTokenFromResponse(response)
         if (sessionToken) {
           console.info('[Auth] One-time token verified, hydrating session with bearer token')

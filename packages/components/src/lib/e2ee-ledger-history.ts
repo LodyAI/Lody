@@ -4,6 +4,7 @@ import {
   decodeRecord,
   extendLedger,
   hashRecordBytes,
+  deviceIdOf,
   verifyLedger,
   restoreVerifiedState,
   exportVerifiedState,
@@ -45,7 +46,7 @@ export class E2eeHistoryError extends Error {
   }
 }
 
-export interface ObservedLedgerCheckpoint {
+export interface ObservedLedgerTip {
   genesisHash: string;
   headHash: string;
   length: number;
@@ -67,7 +68,7 @@ export function appendLedgerHistory(
     workspaceId: string;
     genesisHash: string;
     localPin: string | null;
-    observed?: ObservedLedgerCheckpoint | null;
+    observed?: ObservedLedgerTip | null;
   }
 ): VerifiedLedgerHistory {
   const start = previous?.view.length ?? 0;
@@ -181,7 +182,8 @@ export function ledgerRecordFields(
       ...signing,
       userId: bytesToHex(body.userId.toBytes()),
       membershipId: bytesToHex(body.membershipId.toBytes()),
-      encryptionPublicKey: bytesToHex(body.encryptionPublicKey.toBytes()),
+      transportPublicKey: bytesToHex(body.keyBundle.transportPublicKey),
+      encryptionPublicKey: bytesToHex(body.keyBundle.encryptionPublicKey),
       epochCommitment: bytesToHex(body.epochCommitment.toBytes()),
     };
   const base = { ...signing, previousHash: bytesToHex(body.previousHash.toBytes()) };
@@ -192,8 +194,10 @@ export function ledgerRecordFields(
         ...base,
         membershipId: bytesToHex(op.membershipId.toBytes()),
         userId: bytesToHex(op.request.userId.toBytes()),
-        signingPublicKey: bytesToHex(op.request.signingPublicKey.toBytes()),
-        encryptionPublicKey: bytesToHex(op.request.encryptionPublicKey.toBytes()),
+        deviceId: bytesToHex(deviceIdOf(op.request.keyBundle)),
+        transportPublicKey: bytesToHex(op.request.keyBundle.transportPublicKey),
+        encryptionPublicKey: bytesToHex(op.request.keyBundle.encryptionPublicKey),
+        possessionDigest: bytesToHex(op.request.possessionDigest.toBytes()),
         requestId: bytesToHex(op.request.requestId.toBytes()),
         expiresAt: op.request.expiresAt,
       };
@@ -203,8 +207,10 @@ export function ledgerRecordFields(
       return {
         ...base,
         kind: op.kind,
-        signingPublicKey: bytesToHex(op.signingPublicKey.toBytes()),
-        encryptionPublicKey: bytesToHex(op.encryptionPublicKey.toBytes()),
+        deviceId: bytesToHex(deviceIdOf(op.keyBundle)),
+        transportPublicKey: bytesToHex(op.keyBundle.transportPublicKey),
+        encryptionPublicKey: bytesToHex(op.keyBundle.encryptionPublicKey),
+        possessionDigest: bytesToHex(op.possessionDigest.toBytes()),
       };
     case 'revokeDevice':
       return { ...base, target: bytesToHex(op.target.toBytes()) };
@@ -230,6 +236,31 @@ export function ledgerRecordFields(
       };
     case 'declareCapabilities':
       return { ...base, capabilities: op.capabilities.join(', ') };
+    case 'revokeDeviceAndPublishEpoch':
+    case 'revokeCloudMachineAndPublishEpoch':
+      return {
+        ...base,
+        target: bytesToHex(op.target.toBytes()),
+        epoch: op.epoch,
+        commitment: bytesToHex(op.commitment.toBytes()),
+      };
+    case 'admitCloudMachine':
+      return {
+        ...base,
+        cloudDeviceId: bytesToHex(deviceIdOf(op.keyBundle)),
+        machineId: op.machineId,
+        replaces: op.replaces ? bytesToHex(op.replaces.toBytes()) : null,
+        transportPublicKey: bytesToHex(op.keyBundle.transportPublicKey),
+        possessionDigest: bytesToHex(op.possessionDigest.toBytes()),
+      };
+    case 'revokeCloudMachine':
+      return { ...base, target: bytesToHex(op.target.toBytes()) };
+    case 'checkpoint':
+      return {
+        ...base,
+        parentPosition: op.parentPosition,
+        stateDigest: bytesToHex(op.stateDigest.toBytes()),
+      };
   }
   throw new Error('Unsupported ledger operation');
 }

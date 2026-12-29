@@ -25,6 +25,10 @@ vi.mock('../../../apps/electron/src/main/platform', () => ({
   isLocalPlatform: () => false,
   desktopInstallationProfile: { releaseChannel: 'stable' },
 }));
+const localWorkspaces = vi.hoisted(() => ({ available: false }));
+vi.mock('../../../apps/electron/src/main/app-server-cutover-switch', () => ({
+  localWorkspacesAvailable: () => localWorkspaces.available,
+}));
 vi.mock('../../../apps/electron/src/main/services/desktop-login', () => ({
   DesktopLogin: class {
     cancel() {}
@@ -51,6 +55,36 @@ beforeEach(() => {
   client.signOut.mockResolvedValue(undefined);
 });
 afterEach(() => vi.useRealTimers());
+
+describe('an app that also works without an account', () => {
+  beforeEach(() => {
+    localWorkspaces.available = true;
+  });
+  afterEach(() => {
+    localWorkspaces.available = false;
+  });
+
+  it('asks the server nothing while no credential is stored', async () => {
+    client.getCookie.mockReturnValue('');
+    const service = new AuthService();
+    expect(await service.getSession()).toEqual({ data: null, error: null });
+    expect(await service.listOrganizations()).toMatchObject({ error: { status: 401 } });
+    expect(await service.getActiveOrganization()).toMatchObject({ error: { status: 401 } });
+    expect(client.getSession).not.toHaveBeenCalled();
+    expect(client.organization.list).not.toHaveBeenCalled();
+    expect(client.organization.getFullOrganization).not.toHaveBeenCalled();
+  });
+
+  it('checks a stored credential, and one that cannot be read, with the server', async () => {
+    client.getSession.mockResolvedValue(session);
+    expect(await new AuthService().getSession()).toEqual(session);
+    client.getCookie.mockImplementation(() => {
+      throw new Error('storage locked');
+    });
+    await new AuthService().getSession().catch(() => {});
+    expect(client.getSession).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe('desktop session recovery with a stale renderer bearer', () => {
   it.each([0, 429, 500, 503])(
@@ -225,6 +259,18 @@ describe('desktop session recovery with a stale renderer bearer', () => {
     client.getCookie.mockReturnValue('');
     client.getSession.mockRejectedValueOnce(new Error('synthetic offline'));
     expect(await service.getSessionToken(staleBearer)).toBe('synthetic-stale');
+  });
+
+  it('serves the cached offline session when reading the durable cookie throws transiently', async () => {
+    const service = new AuthService();
+    client.getSession.mockResolvedValueOnce(session);
+    expect(await service.getSession()).toEqual(session);
+
+    client.getCookie.mockImplementationOnce(() => {
+      throw new Error('EBUSY: config.json locked');
+    });
+    client.getSession.mockRejectedValueOnce(new Error('synthetic offline'));
+    expect(await service.getSession()).toEqual(session);
   });
 
   it('filters null and malformed organizations in listOrganizations and skips leading null in getActiveOrganization', async () => {

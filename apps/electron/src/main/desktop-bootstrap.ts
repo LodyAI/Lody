@@ -6,6 +6,23 @@ import { installDesktopLog } from './desktop-log'
 import { enableRendererHangStacks } from './renderer-hang-diagnostics'
 import { registerLocalFileResourceScheme } from './services/local-file-resource-protocol'
 import { initialDevbarControl } from './services/devbar/control'
+import { resolveProcessMainWindowRuntimePolicy } from './window-runtime-policy'
+
+if (
+  process.platform === 'darwin' &&
+  resolveProcessMainWindowRuntimePolicy(app.isPackaged).suppressAppActivation
+) {
+  app.dock?.hide()
+  app.setActivationPolicy?.('prohibited')
+}
+
+if (
+  process.platform === 'darwin' &&
+  !app.isPackaged &&
+  process.env['LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE'] === '1'
+) {
+  app.commandLine.appendSwitch('use-mock-keychain')
+}
 
 // This module must be the first main entry import: auth/onboarding modules open
 // stores during module evaluation, before index.ts's own statements execute.

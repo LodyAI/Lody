@@ -3,6 +3,7 @@
 import { act, createElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
+import { getDefaultStore } from 'jotai';
 import type {
   MachineLifecycleCapability,
   AgentConfigId,
@@ -13,6 +14,7 @@ import {
   MachineBatchUpdateDialog,
   type BatchUpdateMachine,
 } from '../src/components/settings/machine-batch-update-dialog';
+import { developerModeEnabledAtom, rustDaemonBetaEnabledAtom } from '../src/atoms/settings';
 import { initI18n } from '../src/i18n';
 import { MachineConnectedResources } from '../src/components/settings/my-machine-connected-resources';
 
@@ -66,6 +68,7 @@ describe('machine-batch-update-dialog', () => {
       open: boolean;
       machines: BatchUpdateMachine[];
       probe: (id: string) => Promise<{ lifecycle: MachineLifecycleCapability }>;
+      latestByChannel?: Partial<Record<'stable' | 'nightly', string>> | null;
       requestUpgrade?: () => Promise<void>;
     }) => {
       await act(async () => {
@@ -80,6 +83,36 @@ describe('machine-batch-update-dialog', () => {
       });
       await flush();
     };
+
+    it('shows a status loading indicator with label while probing and before channel versions arrive', async () => {
+      const deferred = Promise.withResolvers<{ lifecycle: MachineLifecycleCapability }>();
+      await render({
+        open: true,
+        machines: [studio(true)],
+        latestByChannel: null,
+        probe: () => deferred.promise,
+      });
+
+      const statuses = document.body.querySelectorAll('[role="status"]');
+      expect(statuses).toHaveLength(1);
+      expect(statuses[0]?.textContent).toContain('Loading');
+      expect(button('Update 0 machines')?.disabled).toBe(true);
+
+      await act(async () => deferred.resolve({ lifecycle: daemon }));
+      await flush();
+      expect(document.body.querySelector('[role="status"]')?.textContent).toContain('Loading');
+      expect(button('Update 0 machines')?.disabled).toBe(true);
+
+      await render({
+        open: true,
+        machines: [studio(true)],
+        latestByChannel: { stable: '1.1.0' },
+        probe: () => deferred.promise,
+      });
+
+      expect(document.body.querySelector('[data-machine-id="studio"]')).not.toBeNull();
+      expect(document.body.textContent).toContain('v1.0.0 → v1.1.0');
+    });
 
     it('a machine going offline and new parent callbacks mid-run do not reset the dialog', async () => {
       await render({
@@ -100,6 +133,27 @@ describe('machine-batch-update-dialog', () => {
       });
       expect(document.body.textContent).toContain('Restarting on the new version');
       expect(button('Update 1 machines')).toBeUndefined();
+    });
+
+    it('tells an existing machine to reinstall the standard daemon even with the Rust switch on', async () => {
+      const store = getDefaultStore();
+      try {
+        store.set(developerModeEnabledAtom, true);
+        store.set(rustDaemonBetaEnabledAtom, true);
+        // A daemon without managed updates is reinstalled, not updated. `--runtime rust` would
+        // install a second daemon beside its service on the same data directory.
+        await render({
+          open: true,
+          machines: [{ ...studio(true), supportsManagedUpdates: false }],
+          probe: async () => ({ lifecycle: daemon }),
+        });
+        const text = document.body.textContent ?? '';
+        expect(text).toContain('curl -fsSL');
+        expect(text).not.toContain('--runtime');
+      } finally {
+        store.set(developerModeEnabledAtom, false);
+        store.set(rustDaemonBetaEnabledAtom, false);
+      }
     });
 
     it('closing the dialog stops polling machines', async () => {

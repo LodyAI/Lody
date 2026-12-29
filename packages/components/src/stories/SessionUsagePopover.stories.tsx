@@ -176,3 +176,71 @@ function LocalUsageFixture() {
   );
 }
 export const LocalSurface: Story = { render: () => <LocalUsageFixture /> };
+
+function DesktopStripResponsiveFixture() {
+  const widths = [680, 520, 420, 260];
+  const urgentLimits = {
+    [getRateLimitEntryKey('codex', 'codex')]: {
+      planName: 'ChatGPT Plus',
+      limitId: 'codex',
+      scope: { providerId: 'codex' },
+      windows: [
+        {
+          usedPercent: 52,
+          windowDurationSeconds: 5 * 60 * 60,
+          resetsAtEpochSeconds: resetIn(2 * 60 * 60),
+        },
+        {
+          usedPercent: 89,
+          windowDurationSeconds: 7 * 24 * 60 * 60,
+          resetsAtEpochSeconds: resetIn(4 * 24 * 60 * 60),
+        },
+      ],
+    },
+  };
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {widths.map((width) => (
+        <div key={width} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ fontSize: 12, opacity: 0.7 }}>{width}px (healthy vs urgent 89% used)</div>
+          <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+            <SessionUsagePopover
+              agentType="codex"
+              modelId="gpt-5.4"
+              modelLabel="GPT-5.4"
+              contextWindowUsage={{ size: 256_000, used: 174_080 }}
+              rateLimits={codexLimits}
+              showRateLimitWithoutContext
+              displayMode="desktop-strip"
+              stripLayoutBudget={{
+                containerWidth: width,
+                leftNaturalWidth: 220,
+                leftUnshrinkableWidth: 140,
+                hasTruncatingLeftLabel: true,
+              }}
+            />
+            <SessionUsagePopover
+              agentType="codex"
+              modelId="gpt-5.4"
+              modelLabel="GPT-5.4"
+              contextWindowUsage={{ size: 256_000, used: 174_080 }}
+              rateLimits={urgentLimits}
+              showRateLimitWithoutContext
+              displayMode="desktop-strip"
+              stripLayoutBudget={{
+                containerWidth: width,
+                leftNaturalWidth: 220,
+                leftUnshrinkableWidth: 140,
+                hasTruncatingLeftLabel: true,
+              }}
+            />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export const DesktopStripResponsive: Story = {
+  render: () => <DesktopStripResponsiveFixture />,
+};

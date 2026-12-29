@@ -5,6 +5,7 @@ import {
   collectMachinePresenceResourcesFromPresence,
   collectOnlineMachineIdsFromPresence,
   collectViewedSessionIdsFromPresence,
+  encodeSessionPresenceOutputAgeSec,
   findFreshMachinePresenceState,
   findFreshSessionPresenceState,
   hasFreshDesktopForegroundPresence,
@@ -12,6 +13,7 @@ import {
   getLodySessionPresenceKey,
   getLodySessionViewingPresenceKey,
   parseLodyPresenceStates,
+  resolveSessionPresenceLastOutputAtMs,
   type LodyPresenceInstanceId,
   type LodyPresenceStateMap,
   type LodySessionViewingPresenceState,
@@ -329,6 +331,8 @@ describe('presence helpers', () => {
     expect(findFreshMachinePresenceState(states, machineId, 100, 20)?.instanceId).toBe(
       freshInstance
     );
+    expect(findFreshSessionPresenceState(states, sessionId, 70, 20)).toBeUndefined();
+    expect(findFreshSessionPresenceState(states, sessionId, 110, 20)).toBeUndefined();
     expect(findFreshSessionPresenceState(states, sessionId, 100, 20)?.status).toEqual({
       type: 'running',
       activity: 'image_generation',
@@ -409,7 +413,7 @@ describe('presence helpers', () => {
     expect([...viewed]).toEqual([sessionId]);
   });
 
-  it('suppresses a mobile push only for a fresh focused desktop of the same user, in any hosted workspace', () => {
+  it('suppresses a mobile push only for a fresh open desktop of the same user, in any hosted workspace', () => {
     const userId = 'Abcdef0123456789Abcdef0123456789';
     const nowMs = 1_790_000_000_000;
     const desktop = (forUser: string, updatedAt: number) => ({
@@ -524,5 +528,72 @@ describe('presence helpers', () => {
       instanceId,
       updatedAt: nowMs - 1_000,
     });
+  });
+
+  it('encodes and parses compact second-precision session output age (o) in standard and minimal modes', () => {
+    expect(encodeSessionPresenceOutputAgeSec(50_900, 42_100)).toBe(8);
+    expect(encodeSessionPresenceOutputAgeSec(40_000, 42_000)).toBe(0);
+
+    const withOutput = {
+      running: {
+        kind: 'session',
+        sessionId,
+        machineId,
+        instanceId,
+        status: { type: 'running' },
+        updatedAt: 50_000,
+        o: 8,
+      },
+      nullOutput: {
+        kind: 'session',
+        sessionId,
+        machineId,
+        instanceId,
+        status: { type: 'running' },
+        updatedAt: 50_000,
+        o: null,
+      },
+      fractionalOutput: {
+        kind: 'session',
+        sessionId,
+        machineId,
+        instanceId,
+        status: { type: 'running' },
+        updatedAt: 50_000,
+        o: 1.5,
+      },
+    };
+    for (const options of [{}, { minimal: true }]) {
+      const parsed = parseLodyPresenceStates(withOutput, options);
+      expect(parsed).toEqual({
+        running: {
+          kind: 'session',
+          sessionId,
+          machineId,
+          instanceId,
+          status: { type: 'running' },
+          updatedAt: 50_000,
+          o: 8,
+        },
+        nullOutput: {
+          kind: 'session',
+          sessionId,
+          machineId,
+          instanceId,
+          status: { type: 'running' },
+          updatedAt: 50_000,
+        },
+      });
+      expect(
+        resolveSessionPresenceLastOutputAtMs(
+          parsed.running?.kind === 'session' ? parsed.running : null
+        )
+      ).toBe(42_000);
+      expect(
+        resolveSessionPresenceLastOutputAtMs(
+          parsed.nullOutput?.kind === 'session' ? parsed.nullOutput : null
+        )
+      ).toBeNull();
+    }
   });
 });

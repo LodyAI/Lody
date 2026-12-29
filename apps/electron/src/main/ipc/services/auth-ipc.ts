@@ -1,3 +1,4 @@
+import { isLocalWorkspaceId } from '@lody/shared/platform-kind'
 import { ProductWindowIpcService } from '../product-window-ipc-service'
 import { closeDesktopE2eeAccount } from '../../services/e2ee-account-runtime'
 import { productWindows } from '../../window-state'
@@ -8,6 +9,22 @@ import {
 } from '@lody/shared/electron-ipc'
 import { assertProductWindowSender } from '../assert-sender'
 import { getIpcServiceDeps } from '../ipc-service-deps'
+import {
+  dropAllWorkspaceConversationSearch,
+  dropWorkspaceConversationSearch
+} from './native-workspace-meta-ipc'
+
+function organizationIdFromPayload(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== 'object') return undefined
+  const record = payload as { organizationId?: unknown; workspaceId?: unknown }
+  if (typeof record.organizationId === 'string' && record.organizationId) {
+    return record.organizationId
+  }
+  if (typeof record.workspaceId === 'string' && record.workspaceId) {
+    return record.workspaceId
+  }
+  return undefined
+}
 
 function assertAuthSender(): void {
   const { event } = getIpcContext()
@@ -48,7 +65,18 @@ export class AuthIpc extends ProductWindowIpcService {
     for (const window of productWindows) {
       if (window.webContents !== sender) window.destroy()
     }
-    await closeDesktopE2eeAccount({ signOut: () => getIpcServiceDeps().authService.signOut() })
+    await dropAllWorkspaceConversationSearch().catch(() => {})
+    const { appServerRuntime, authService, cliService } = getIpcServiceDeps()
+    await appServerRuntime?.prepareSignOut().catch(() => {})
+    try {
+      await closeDesktopE2eeAccount({ signOut: () => authService.signOut() })
+    } finally {
+      if (appServerRuntime?.isHostControlActive) {
+        await appServerRuntime.finishSignOut().catch(() => {})
+      } else {
+        await cliService.terminateAutoStart().catch(() => {})
+      }
+    }
   }
 
   @IpcMethod()
@@ -70,6 +98,8 @@ export class AuthIpc extends ProductWindowIpcService {
     const url = new URL(sender.getURL())
     const path = url.protocol === 'file:' ? url.hash.slice(1) : url.pathname
     const slug = path.split('/')[1]?.split('?')[0]
+    // The account knows nothing about local workspaces, and their ids stay on this computer.
+    if (slug && isLocalWorkspaceId(slug)) return { data: null, error: null }
     const query =
       workspaceSelections.get(sender) ??
       (slug && !['onboarding', 'sign-in', 'login'].includes(slug)
@@ -204,12 +234,22 @@ export class AuthIpc extends ProductWindowIpcService {
   @IpcMethod()
   async deleteOrganization(payload: unknown) {
     assertAuthSender()
-    return await getIpcServiceDeps().authService.organizationDelete(payload)
+    const organizationId = organizationIdFromPayload(payload)
+    const result = await getIpcServiceDeps().authService.organizationDelete(payload)
+    if (organizationId) {
+      await dropWorkspaceConversationSearch(organizationId).catch(() => {})
+    }
+    return result
   }
 
   @IpcMethod()
   async leaveOrganization(payload: unknown) {
     assertAuthSender()
-    return await getIpcServiceDeps().authService.organizationLeave(payload)
+    const organizationId = organizationIdFromPayload(payload)
+    const result = await getIpcServiceDeps().authService.organizationLeave(payload)
+    if (organizationId) {
+      await dropWorkspaceConversationSearch(organizationId).catch(() => {})
+    }
+    return result
   }
 }

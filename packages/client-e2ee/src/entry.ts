@@ -1,5 +1,6 @@
+import { browserDeviceLabel } from '@lody/shared/e2ee-device-notes';
 import { memberPairingOffer } from '@lody/e2ee-client/member';
-import { Cause, Effect, Exit, Result, Scope, Semaphore, type Layer } from 'effect';
+import { Cause, Context, Effect, Exit, Layer, Result, Scope, Semaphore } from 'effect';
 import {
   makePersonalWorkspaceRuntime,
   personalRuntimeAccountRequester,
@@ -9,6 +10,7 @@ import {
   accountPairingOffer,
   PersonalCloseIncomplete,
   PersonalHostError,
+  PersonalHostPlatform,
   verifyPersonalOffer,
   type PersonalPairingOffer,
   type PersonalHostPorts,
@@ -22,7 +24,12 @@ import type {
   E2eeWorkspaceHistoryRequest,
   E2eeWorkspaceHistoryPage,
 } from '@lody/cloud-api';
-import type { ClientCustodyBinding } from '@lody/e2ee-core/services';
+import {
+  ClientKeyCustody,
+  LedgerLogError,
+  type ClientCustodyBinding,
+  type LedgerJoinSource,
+} from '@lody/e2ee-core/services';
 import {
   makeAccountPairing,
   type AccountPairingRelay,
@@ -39,18 +46,27 @@ import {
 import type {
   E2eeAccountApprovalSession,
   E2eeAccountPairingRuntime,
+  E2eeManagementState,
   E2eeRuntimeFactory,
   E2eeWorkspaceRuntime,
   PlatformSessionState,
   ReadonlyStore,
 } from '@lody/platform';
-import { assertPersonalEntryOffer, samePersonalOffer, type PersonalEntryPins } from './entry-pins';
+import {
+  assertPersonalEntryOffer,
+  samePersonalOffer,
+  type PersonalAccessLossCode,
+  type PersonalEntryPins,
+  type PinnedIdentity,
+} from './entry-pins';
 import { E2eeAccessRefusal } from './network';
 
 const fail = (code: PersonalHostError['code']) => new PersonalHostError({ code });
 /** The shared workflow's typed pairing refusal (`@lody/platform` `accountPairingErrorCode`). */
 const pairingFail = (code: 'invalid-input' | 'pairing-tampered') =>
   Object.assign(new Error(`e2ee_${code}`), { code });
+const toHex = (value: Uint8Array) =>
+  Array.from(value, (byte) => byte.toString(16).padStart(2, '0')).join('');
 const fromHex = (value: string) =>
   Uint8Array.from(value.match(/../g) ?? [], (pair) => Number.parseInt(pair, 16));
 export interface PersonalEntryOptions {
@@ -63,6 +79,7 @@ export interface PersonalEntryOptions {
     offer: PersonalPairingOffer;
     drainOld: (binding: ClientCustodyBinding) => Effect.Effect<void, unknown>;
     currentAccount: () => Effect.Effect<string | null>;
+    localAccount: () => Effect.Effect<string | null>;
     mode: 'create-or-open' | 'open-existing';
     remoteMachineEndpoints?: { deploymentUrl: string; ingressUrl: string };
   }) => Layer.Layer<PersonalHostPorts, unknown>;
@@ -82,7 +99,10 @@ export interface PersonalEntryOptions {
   readonly accountPairing?: {
     readonly store: (accountId: string) => AccountPairingStore;
     readonly relay: AccountPairingRelay;
+    /** Fallback when neither `deviceLabel` nor the browser can name this device. */
     readonly deviceName: string;
+    /** A native shell's model and OS, read when a request is created. */
+    readonly deviceLabel?: () => string | undefined;
     readonly appendRecord: (request: E2eeAppendRecordRequest) => Promise<unknown>;
     readonly historyBatch?: (
       items: E2eeWorkspaceHistoryRequest[]
@@ -100,6 +120,12 @@ export interface PersonalEntryOptions {
       readonly historyBatch?: (
         items: E2eeWorkspaceHistoryRequest[]
       ) => Promise<E2eeWorkspaceBatchReply<E2eeWorkspaceHistoryPage>>;
+      readonly joinSource?: (
+        accountId: string,
+        workspaceId: string,
+        genesis: Bytes.GenesisHash,
+        credential?: string
+      ) => LedgerJoinSource['Service'];
     };
     /** Observes the background key delivery the shared approver starts after each
      * committed admission; it retries on its own bounded schedule until mailbox
@@ -131,6 +157,8 @@ export interface PersonalEntryRecovery {
     workspaceId: string,
     input: Parameters<PersonalRuntimeRecovery['abandonRecovery']>[0]
   ): Promise<Effect.Success<ReturnType<PersonalRuntimeRecovery['abandonRecovery']>>>;
+  /** The workspace's devices in this device's stored verified ledger, without a network read. */
+  ledgerDevices(workspaceId: string): Promise<E2eeManagementState['devices']>;
 }
 const recoveries = new WeakMap<E2eeWorkspaceRuntime, PersonalEntryRecovery>();
 /** Closed commands borrowing the application's existing identity owner. */
@@ -148,11 +176,24 @@ type RecordEntry = {
   close?: Promise<void>;
   failure?: unknown;
   recovery?: Promise<void>;
+  /** The installation whose credential this entry's sessions send. */
+  identity?: ClientCustodyBinding;
 };
+const LIVE_ACCOUNT_WAIT_MS = 15_000;
 const key = (accountId: string, workspaceId: string) => JSON.stringify([accountId, workspaceId]);
 const sameOffer = samePersonalOffer;
-/** The exact public codes the shared providers recognise as terminal access loss. */
-type AccessLoss = 'e2ee_device_revoked' | 'e2ee_member_removed';
+/**
+ * A terminal access loss, by the exact public code the shared providers recognise.
+ * `confirmed`: a signed removal in this device's verified ledger, or the service's typed
+ * refusal of this device's own credential, the bar desktop deletes keys on. A device merely
+ * missing from a ledger view stops routing but keeps its key.
+ */
+type AccessLoss = { readonly code: PersonalAccessLossCode; readonly confirmed: boolean };
+const pinnedIdentity = (binding: ClientCustodyBinding): PinnedIdentity => ({
+  device: toHex(binding.device.toBytes()),
+  deviceId: toHex(binding.deviceId.toBytes()),
+  installationId: binding.installationId,
+});
 /**
  * What a failed runtime call proves about access. Only two sources count: a credential-bound
  * endpoint's refusal (typed by the network adapter, never a matching message or another
@@ -160,7 +201,8 @@ type AccessLoss = 'e2ee_device_revoked' | 'e2ee_member_removed';
  * ledger. Transport, JWT, parsing and every other failure prove nothing.
  */
 const failureLoss = (error: unknown): AccessLoss | null => {
-  if (error instanceof PersonalHostError && error.code === 'revoked') return 'e2ee_device_revoked';
+  if (error instanceof PersonalHostError && error.code === 'revoked')
+    return { code: 'e2ee_device_revoked', confirmed: false };
   // The public runtime's own exact result for a typed verified-ledger loss: a plain `Error`
   // whose message is the code. Only its direct rejection counts; the network adapter wraps
   // every cloud failure in its own types, so no server message reaches here in this shape.
@@ -169,13 +211,13 @@ const failureLoss = (error: unknown): AccessLoss | null => {
     Object.getPrototypeOf(error) === Error.prototype &&
     (error.message === 'e2ee_device_revoked' || error.message === 'e2ee_member_removed')
   )
-    return error.message;
+    return { code: error.message, confirmed: true };
   // The refusal is nested: a ledger read wraps it in the feed error, which the session wraps
   // again, and multi-reason runtime failures keep it inside their Cause.
   const pending: unknown[] = [error];
   for (let seen = 0; pending.length && seen < 64; seen++) {
     const current = pending.shift();
-    if (current instanceof E2eeAccessRefusal) return current.code;
+    if (current instanceof E2eeAccessRefusal) return { code: current.code, confirmed: true };
     if (Cause.isCause(current))
       for (const reason of current.reasons)
         pending.push(
@@ -190,14 +232,36 @@ const failureLoss = (error: unknown): AccessLoss | null => {
   }
   return null;
 };
-/** A verified-ledger status in which this device, or its membership, is no longer active. */
+/** A verified-ledger status without this device or its membership. The runtime refuses a signed
+ * removal with its exact loss before it returns any status, so this proves only an absence:
+ * routing stops, but the key stays. */
 const statusLoss = (value: unknown): AccessLoss | null => {
   if (!value || typeof value !== 'object' || !('deviceKind' in value) || !('memberRole' in value))
     return null;
-  if (value.deviceKind === null) return 'e2ee_device_revoked';
-  if (value.memberRole === null) return 'e2ee_member_removed';
+  if (value.deviceKind === null) return { code: 'e2ee_device_revoked', confirmed: false };
+  if (value.memberRole === null) return { code: 'e2ee_member_removed', confirmed: false };
   return null;
 };
+/** Reports the installation behind each ledger control: the one whose credential is sent. */
+const observeIdentity = (
+  ports: Layer.Layer<PersonalHostPorts, unknown>,
+  pins: PersonalEntryPins,
+  observe: (binding: ClientCustodyBinding) => void
+): Layer.Layer<PersonalHostPorts, unknown> =>
+  Layer.effectContext(
+    Effect.map(Layer.build(ports), (services) => {
+      const platform = Context.get(services, PersonalHostPlatform);
+      return Context.add(services, PersonalHostPlatform, {
+        ...platform,
+        confirmsMemberRemoval: (binding, next) =>
+          pins.confirmsMemberRemoval(binding.accountId, next, binding.installationId),
+        control: (binding, credential, approval) => {
+          observe(binding);
+          return platform.control(binding, credential, approval);
+        },
+      });
+    })
+  );
 const unwrap = <A>(exit: Exit.Exit<A, unknown>): A => {
   if (Exit.isSuccess(exit)) return exit.value;
   if (exit.cause.reasons.length === 1) throw Cause.squash(exit.cause);
@@ -212,6 +276,10 @@ export function personalEntry(options: PersonalEntryOptions) {
   const facades = new WeakMap<ReadonlyStore<PlatformSessionState>, E2eeWorkspaceRuntime>();
   const subscriptions = new Map<ReadonlyStore<PlatformSessionState>, () => void>();
   let closed = false;
+  /** Running deletions of lost identities' protection keys, by account and workspace. */
+  const erasures = new Map<string, Promise<void>>();
+  /** Accounts whose unfinished deletions this process already resumed. */
+  const resumed = new Set<string>();
   const accountWaiters = new Set<() => void>();
   const finish = (entry: RecordEntry) => {
     entry.failure = undefined;
@@ -222,7 +290,9 @@ export function personalEntry(options: PersonalEntryOptions) {
   const retire = (entry: RecordEntry): Promise<void> => {
     entry.retired = true;
     for (const publish of accountWaiters) publish();
-    return (entry.close ??= (async () => {
+    if (entry.close) return entry.close;
+    let closing: Promise<void> | undefined;
+    closing = (async () => {
       await entry.ready.catch(() => {});
       const result = await executeExit(Scope.close(entry.scope, Exit.void));
       if (Exit.isSuccess(result)) {
@@ -249,12 +319,17 @@ export function personalEntry(options: PersonalEntryOptions) {
         void entry.recovery.catch((error) => {
           entry.failure = error;
         });
+      } else if (entry.close === closing) {
+        entry.close = undefined;
       }
       unwrap(result);
     })().catch((error) => {
       if (entry.failure === undefined) entry.failure = error;
+      if (!entry.recovery && entry.close === closing) entry.close = undefined;
       throw error;
-    }));
+    });
+    entry.close = closing;
+    return closing;
   };
   const createRuntime: E2eeRuntimeFactory = ({ session }) => {
     const existingFacade = facades.get(session);
@@ -284,22 +359,103 @@ export function personalEntry(options: PersonalEntryOptions) {
       const state = session.get();
       return state.status === 'authenticated'
         ? state.user.id
-        : state.status === 'unauthenticated' && state.uncertain
-          ? lastAccount
-          : null;
+        : state.status === 'loading'
+          ? (state.localAccountId ?? null)
+          : state.uncertain
+            ? lastAccount
+            : null;
     };
     const check = (accountId: string) => {
       if (closed || identity() !== accountId) throw fail('scope-mismatch');
     };
+    /**
+     * Deletes the protection key of every identity this pin names as lost, which makes that
+     * installation's wrapped identity, credential and epoch keys unreadable. Receipts, the
+     * ledger, trust pins and every other installation stay, so pairing or recovery installs a
+     * new identity as before. A failure keeps the name in the pin: the next acquisition of the
+     * workspace or the next start retries, and nothing else waits on it.
+     */
+    const eraseLost = (accountId: string, workspaceId: string): Promise<void> => {
+      const id = key(accountId, workspaceId);
+      const running = erasures.get(id);
+      if (running) return running;
+      const local = () => (!closed && identity() === accountId ? accountId : null);
+      const work = (async () => {
+        if (!local()) return;
+        const pin = await execute(options.pins.read(accountId, workspaceId));
+        for (const lost of pin?.lost?.erase ?? []) {
+          // An entry still draining this identity ends first; its retirement erases again.
+          if (
+            [...all].some(
+              (entry) =>
+                entry.identity !== undefined &&
+                key(entry.accountId, entry.workspaceId) === id &&
+                entry.identity.installationId === lost.installationId
+            )
+          )
+            continue;
+          const binding: ClientCustodyBinding = {
+            accountId,
+            workspaceId,
+            genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(pin!.offer.genesisHash))),
+            device: Result.getOrThrow(Bytes.signingPublicKey(fromHex(lost.device))),
+            deviceId: Result.getOrThrow(Bytes.deviceId(fromHex(lost.deviceId))),
+            installationId: lost.installationId,
+          };
+          await execute(
+            Effect.scoped(
+              Effect.gen(function* () {
+                const ports = yield* Layer.build(
+                  options.ports({
+                    accountId,
+                    offer: { ...pin!.offer },
+                    drainOld: () => Effect.void,
+                    currentAccount: () => Effect.sync(local),
+                    localAccount: () => Effect.sync(local),
+                    mode: 'open-existing',
+                  })
+                );
+                const custody = yield* Layer.build(
+                  Context.get(ports, PersonalHostPlatform)
+                    .custody(binding)
+                    .pipe(Layer.provide(Layer.succeedContext(ports)))
+                );
+                yield* Context.get(custody, ClientKeyCustody).delete();
+              })
+            )
+          );
+          await execute(options.pins.erased(accountId, workspaceId, lost));
+        }
+      })()
+        .catch(() => {})
+        .finally(() => erasures.delete(id));
+      erasures.set(id, work);
+      return work;
+    };
+    /** Finishes deletions an earlier process recorded, for workspaces nobody opens again. */
+    const resumeErasures = (accountId: string) => {
+      if (closed || resumed.has(accountId)) return;
+      resumed.add(accountId);
+      void execute(options.pins.listAccountPins(accountId)).then(
+        ({ erasing }) => {
+          for (const workspaceId of erasing) void eraseLost(accountId, workspaceId);
+        },
+        () => resumed.delete(accountId)
+      );
+    };
     const observe = () => {
       if (subscriptions.has(session)) return;
       const initial = session.get();
-      if (initial.status === 'authenticated') lastAccount = initial.user.id;
+      if (initial.status === 'authenticated') {
+        lastAccount = initial.user.id;
+        resumeErasures(lastAccount);
+      }
       const stop = session.subscribe(() => {
         const state = session.get();
         if (state.status === 'loading' || (state.status === 'unauthenticated' && state.uncertain))
           return;
         lastAccount = state.status === 'authenticated' ? state.user.id : null;
+        if (lastAccount) resumeErasures(lastAccount);
         for (const [workspaceId, held] of [...admittedJoins.entries()])
           if (held.accountId !== lastAccount) void releaseAdmittedJoin(workspaceId);
         for (const entry of all)
@@ -309,12 +465,14 @@ export function personalEntry(options: PersonalEntryOptions) {
     };
     // A refresh does not prove logout. Hold the account guard until a definite
     // session result; a retained in-page identity may continue local offline reads.
-    const resolveAccount = (live: () => boolean = () => true) =>
+    const awaitsLogin = (local: boolean) =>
+      session.get().status === 'loading' && !(local && identity());
+    const resolveAccount = (live: () => boolean = () => true, local = false) =>
       Effect.callback<string | null>((resume) => {
         let done = false,
           stop = () => {};
         const publish = () => {
-          if (done || (!closed && live() && session.get().status === 'loading')) return;
+          if (done || (!closed && live() && awaitsLogin(local))) return;
           done = true;
           stop();
           accountWaiters.delete(publish);
@@ -330,9 +488,16 @@ export function personalEntry(options: PersonalEntryOptions) {
           accountWaiters.delete(publish);
         });
       });
+    const liveAccount = (live?: () => boolean) =>
+      resolveAccount(live).pipe(
+        Effect.timeoutOrElse({
+          duration: LIVE_ACCOUNT_WAIT_MS,
+          orElse: () => Effect.fail(fail('network')),
+        })
+      );
     const account = async () => {
       observe();
-      const id = await execute(resolveAccount());
+      const id = await execute(resolveAccount(undefined, true));
       return id
         ? {
             userId: id,
@@ -351,9 +516,17 @@ export function personalEntry(options: PersonalEntryOptions) {
      * earlier loss, as after a relaunch) confirm it; otherwise the caller keeps its original
      * failure. A cancelled pairing that was never admitted cannot reach here: its identity
      * never opens, so it has no status, ledger verdict or credential. Retirement drains in
-     * the background; the next acquisition waits for it.
+     * the background; the next acquisition waits for it. A confirmed loss also records the
+     * lost installation in the same transaction, and its protection key is deleted once the
+     * entry has drained. A restore (`allowPending`) may be about a candidate identity, so it
+     * records none; the replacement it installs removes the old key.
      */
-    const lose = async (entry: RecordEntry, accountId: string, allowPending = false) => {
+    const lose = async (
+      entry: RecordEntry,
+      accountId: string,
+      loss: AccessLoss,
+      allowPending = false
+    ) => {
       const definite = () => {
         const state = session.get();
         return !closed && state.status === 'authenticated' && state.user.id === accountId;
@@ -368,11 +541,22 @@ export function personalEntry(options: PersonalEntryOptions) {
           !definite()
         )
           return false;
-        await execute(options.pins.retire(accountId, entry.offer, allowPending));
+        await execute(
+          options.pins.retire(
+            accountId,
+            entry.offer,
+            allowPending,
+            loss.confirmed && entry.identity && !allowPending
+              ? { code: loss.code, identity: pinnedIdentity(entry.identity) }
+              : undefined
+          )
+        );
       } catch {
         return false;
       }
-      void retire(entry).catch(() => {});
+      void retire(entry)
+        .then(() => eraseLost(accountId, entry.workspaceId))
+        .catch(() => {});
       return true;
     };
     const project = async (
@@ -382,7 +566,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       allowPending = false
     ) => {
       const loss = failureLoss(error);
-      if (loss && (await lose(entry, accountId, allowPending))) throw new Error(loss);
+      if (loss && (await lose(entry, accountId, loss, allowPending))) throw new Error(loss.code);
       throw error;
     };
     type AcquireMode =
@@ -407,10 +591,9 @@ export function personalEntry(options: PersonalEntryOptions) {
       if (source && typeof source !== 'function' && Result.isFailure(verifyPersonalOffer(source)))
         throw fail('invalid-input');
       observe();
+      const local = !source;
       const accountId =
-        live() && session.get().status !== 'loading'
-          ? identity()
-          : await execute(resolveAccount(live));
+        live() && !awaitsLogin(local) ? identity() : await execute(resolveAccount(live, local));
       if (!live()) throw fail('closed');
       if (!accountId) throw fail('scope-mismatch');
       const id = key(accountId, workspaceId);
@@ -422,8 +605,15 @@ export function personalEntry(options: PersonalEntryOptions) {
       // earlier synchronous read that an account switch may have overtaken.
       const supplied = typeof source === 'function' ? source(accountId) : source;
       if (supplied && Result.isFailure(verifyPersonalOffer(supplied))) throw fail('invalid-input');
-      const saved = await execute(options.pins.read(accountId, workspaceId));
+      let saved = await execute(options.pins.read(accountId, workspaceId));
       check(accountId);
+      if (local && saved?.phase !== 'ready' && session.get().status === 'loading') {
+        await execute(liveAccount(live));
+        if (!live()) throw fail('closed');
+        check(accountId);
+        saved = await execute(options.pins.read(accountId, workspaceId));
+        check(accountId);
+      }
       if (supplied) assertPersonalEntryOffer(saved, supplied);
       const offer = supplied ?? saved?.offer;
       if (!offer) throw fail('approval-required');
@@ -432,6 +622,13 @@ export function personalEntry(options: PersonalEntryOptions) {
         await retire(previous);
         check(accountId);
         previous = undefined;
+      }
+      if (saved?.lost) {
+        // Before a new pairing or restore starts, finish deleting what a confirmed loss left.
+        if (saved.lost.erase.length) await eraseLost(accountId, workspaceId);
+        check(accountId);
+        // That identity can no longer open; only a new offer replaces it.
+        if (!supplied && saved.phase === 'cancelled') throw new Error(saved.lost.code);
       }
       if (supplied) {
         await execute(options.pins.prepare(accountId, supplied, kind));
@@ -467,33 +664,41 @@ export function personalEntry(options: PersonalEntryOptions) {
             catch: (error) => error,
           });
         const run = <A>(program: Effect.Effect<A, unknown>) => execute(program);
+        const recordAccount = (local: boolean) =>
+          resolveAccount(() => !record.retired, local).pipe(
+            Effect.map((observedAccount) => (record.retired ? null : observedAccount))
+          );
         record.ready = executeExit(
           makePersonalWorkspaceRuntime({
             accountId,
             workspaceId,
             genesisHash: offer.genesisHash,
             remoteMachinePairing: Boolean(options.remoteMachineEndpoints),
-            ports: options.ports({
-              ...(options.remoteMachineEndpoints
-                ? { remoteMachineEndpoints: { ...options.remoteMachineEndpoints } }
-                : {}),
-              accountId,
-              offer: { ...offer },
-              drainOld,
-              currentAccount: () =>
-                resolveAccount(() => !record.retired).pipe(
-                  Effect.map((observedAccount) => (record.retired ? null : observedAccount))
-                ),
-              mode: saved?.phase === 'ready' ? 'open-existing' : 'create-or-open',
-            }),
+            ports: observeIdentity(
+              options.ports({
+                ...(options.remoteMachineEndpoints
+                  ? { remoteMachineEndpoints: { ...options.remoteMachineEndpoints } }
+                  : {}),
+                accountId,
+                offer: { ...offer },
+                drainOld,
+                currentAccount: () => recordAccount(false),
+                localAccount: () => recordAccount(true),
+                mode: saved?.phase === 'ready' ? 'open-existing' : 'create-or-open',
+              }),
+              options.pins,
+              (binding) => {
+                record.identity = binding;
+              }
+            ),
             retainedOffer: () =>
               options.pins
                 .read(accountId, workspaceId)
                 .pipe(Effect.map((pin) => pin?.offer ?? null)),
             account: () =>
-              resolveAccount(() => !record.retired).pipe(
+              recordAccount(true).pipe(
                 Effect.map((observedAccount) =>
-                  !record.retired && observedAccount === accountId
+                  observedAccount === accountId
                     ? {
                         userId: accountId,
                         source:
@@ -526,7 +731,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       const { entry, runtime, accountId } = await get(workspaceId, mode);
       const value = await work(runtime).catch((error: unknown) => project(entry, accountId, error));
       const loss = inspect?.(value) ?? null;
-      if (loss && (await lose(entry, accountId))) throw new Error(loss);
+      if (loss && (await lose(entry, accountId, loss))) throw new Error(loss.code);
       try {
         check(accountId);
         if (entry.retired) throw fail('closed');
@@ -555,9 +760,10 @@ export function personalEntry(options: PersonalEntryOptions) {
       );
     /**
      * A new invitation for a workspace whose earlier join is still pinned as pending: ask
-     * that join once and stop routing to it if it ended (rejected, cancelled, or its
-     * invitation expired). The pin grants nothing; the host still retires the old request
-     * through the relay before a new identity, and an admitted join claims as committed.
+     * that join once and stop routing to it only if it is confirmed ended (rejected,
+     * cancelled, or expired) or if only an orphan pin was written before any local claim
+     * original existed. Uncertain claim failures preserve the original pending request;
+     * explicit cancellation happens only when the user chooses it.
      */
     const settleEndedMemberJoin = async (invitation: import('@lody/cloud-api').E2eeMemberOffer) => {
       observe();
@@ -570,7 +776,11 @@ export function personalEntry(options: PersonalEntryOptions) {
       const { runtime, entry } = await get(invitation.workspaceId);
       const pending = await runtime.pendingMemberJoin!(invitation.workspaceId);
       check(accountId);
-      if (!pending?.requestId) return;
+      if (!pending?.requestId) {
+        await execute(options.pins.finish(accountId, entry.offer, 'cancelled'));
+        check(accountId);
+        return;
+      }
       const { state } = await runtime.claimMemberJoin!(invitation.workspaceId, pending.requestId);
       check(accountId);
       const ended =
@@ -579,6 +789,41 @@ export function personalEntry(options: PersonalEntryOptions) {
         (state === 'pending' && pending.offer.expiresAt <= Date.now());
       if (ended) await execute(options.pins.finish(accountId, entry.offer, 'cancelled'));
       check(accountId);
+    };
+    /** A new invitation can reach an already removed member: a temporary reader refreshes
+     * so `lose()` retires the stale ready pin on confirmed loss; else `already_member`. */
+    const settleRemovedMemberPin = async (workspaceId: string) => {
+      observe();
+      const accountId = await execute(resolveAccount());
+      if (!accountId) return;
+      const pin = await execute(options.pins.read(accountId, workspaceId));
+      check(accountId);
+      if (!pin || pin.phase !== 'ready') return;
+      const { entry, runtime } = await get(workspaceId);
+      const reader = crypto.randomUUID();
+      let opened = false;
+      try {
+        const status = await runtime
+          .open(workspaceId, undefined, accountId, reader)
+          .catch((error: unknown) => project(entry, accountId, error));
+        opened = true;
+        check(accountId);
+        const openLoss = statusLoss(status);
+        if (openLoss && (await lose(entry, accountId, openLoss))) throw new Error(openLoss.code);
+        const refreshed = await runtime
+          .refresh(workspaceId, { keyMode: 'none' })
+          .catch((error: unknown) => project(entry, accountId, error));
+        const refreshLoss = statusLoss(refreshed);
+        if (refreshLoss && (await lose(entry, accountId, refreshLoss)))
+          throw new Error(refreshLoss.code);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '';
+        if (message === 'e2ee_member_removed' || message === 'e2ee_device_revoked') return;
+        throw error;
+      } finally {
+        if (opened) await runtime.close(workspaceId, accountId, reader).catch(() => {});
+      }
+      throw Object.assign(new Error('already_member'), { code: 'already_member' });
     };
     /**
      * The single way to an approval session. Acquiring it opens the workspace, and every
@@ -597,7 +842,7 @@ export function personalEntry(options: PersonalEntryOptions) {
        * it; only that typed result counts, and any other status failure proves nothing. */
       const verifiedAccess = async () => {
         const loss = await runtime.status(workspaceId).then(statusLoss, failureLoss);
-        if (loss && (await lose(entry, accountId))) throw new Error(loss);
+        if (loss && (await lose(entry, accountId, loss))) throw new Error(loss.code);
       };
       type ModeApprovalSession = Omit<E2eeAccountApprovalSession, 'keyRound'> & {
         keyRound(mode?: 'full' | 'distribute'): Promise<void>;
@@ -611,8 +856,15 @@ export function personalEntry(options: PersonalEntryOptions) {
       }
       const session: ModeApprovalSession = {
         device: approval.device,
+        deviceId: approval.deviceId,
         sign: (row) => guarded(() => approval.sign(row)),
         settle: (record, refresh) => guarded(() => approval.settle(record, refresh)),
+        ...(approval.original
+          ? {
+              original: (row: { possessionEvidence: Uint8Array }) =>
+                guarded(() => approval.original!(row)),
+            }
+          : {}),
         ...(approval.checkpoint ? { checkpoint: () => guarded(() => approval.checkpoint!()) } : {}),
         ...(approval.ingest
           ? {
@@ -625,7 +877,6 @@ export function personalEntry(options: PersonalEntryOptions) {
                 guarded(() => approval.prepareDelivery!(recipient)),
             }
           : {}),
-        invitation: (record) => guarded(() => approval.invitation(record)),
         access: () => guarded(() => approval.access()),
         refresh: () =>
           guarded(async () => {
@@ -686,7 +937,7 @@ export function personalEntry(options: PersonalEntryOptions) {
               // The opened ledger already proves this device is gone: retire, never publish.
               // Decided before the fence below, so its await cannot outlive a close.
               const loss = statusLoss(value);
-              if (loss && (await lose(entry, accountId))) throw new Error(loss);
+              if (loss && (await lose(entry, accountId, loss))) throw new Error(loss.code);
               if (state.cancelled || entry.retired || identity() !== accountId) {
                 await runtime.close(id, accountId, reader);
                 throw fail('closed');
@@ -766,6 +1017,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       refresh: (id, input) => call(id, 'refresh', [id, input], statusLoss),
       readIdentity: (input) => call(input.workspaceId, 'readIdentity', [input]),
       contentStreamsToken: (id, ...args) => call(id, 'contentStreamsToken', [id, ...args]),
+      contentStreamGcToken: (id, ...args) => call(id, 'contentStreamGcToken', [id, ...args]),
       seal: async (id, input) => {
         // Snapshot before lazy account/pin lookup. Copy plaintext last, then
         // synchronously establish cleanup even if no lower runtime starts.
@@ -805,11 +1057,20 @@ export function personalEntry(options: PersonalEntryOptions) {
           captured.sealed.fill(0);
         }
       },
+      upgradeHalt: (id) => call(id, 'upgradeHalt', [id]),
       ingestLedgerRecords: (id, page) => call(id, 'ingestLedgerRecords', [id, page]),
       ledgerView: (id) => call(id, 'ledgerView', [id]),
+      privateRole: (id, session) => call(id, 'privateRole', [id, session]),
+      privateDirectory: (id) => call(id, 'privateDirectory', [id]),
+      privateSharing: (id, session) => call(id, 'privateSharing', [id, session]),
+      setPrivateSharing: (id, ...args) => call(id, 'setPrivateSharing', [id, ...args]),
+      preparePrivateConversation: (id, machine) =>
+        call(id, 'preparePrivateConversation', [id, machine]),
       prepareDispatch: (id, ...args) => call(id, 'prepareDispatch', [id, ...args]),
       // Encrypted schedules saved from this host carry its own signed declaration.
       signScheduleDeclaration: (id, ...args) => call(id, 'signScheduleDeclaration', [id, ...args]),
+      signForkClaimResolution: (id, ...args) => call(id, 'signForkClaimResolution', [id, ...args]),
+      signPermissionResponse: (id, ...args) => call(id, 'signPermissionResponse', [id, ...args]),
       acceptDispatchResponse: (id, ...args) => call(id, 'acceptDispatchResponse', [id, ...args]),
       prepareFeatureRpc: (id, ...args) => call(id, 'prepareFeatureRpc', [id, ...args]),
       // Machine sharing is the shared host every Web/mobile runtime carries; the facade
@@ -822,6 +1083,8 @@ export function personalEntry(options: PersonalEntryOptions) {
       updateKeys: (id) => call(id, 'updateKeys', [id]),
       revokeDevice: (id, device, confirmation) =>
         call(id, 'revokeDevice', [id, device, confirmation]),
+      revokeDeviceAndRotate: (id, device) => call(id, 'revokeDeviceAndRotate', [id, device]),
+      ownerRemovalRotatesKey: true,
       removeMember: (id, member) => call(id, 'removeMember', [id, member]),
       setMemberRole: (id, member, role) => call(id, 'setMemberRole', [id, member, role]),
       // Team management on the portable runtime (admin side). The member relay port is
@@ -830,8 +1093,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       createMemberInvitation: (input) =>
         call(input.workspaceId, 'createMemberInvitation', [{ ...input }]),
       memberJoinRequests: (id) => call(id, 'memberJoinRequests', [id]),
-      approveMemberJoin: (id, requestId, mode) =>
-        call(id, 'approveMemberJoin', [id, requestId, mode]),
+      approveMemberJoin: (id, ...args) => call(id, 'approveMemberJoin', [id, ...args]),
       memberKeyDeliveries: (id) => call(id, 'memberKeyDeliveries', [id]),
       retryMemberKeyDelivery: (id, requestId) =>
         call(id, 'retryMemberKeyDelivery', [id, requestId]),
@@ -869,16 +1131,45 @@ export function personalEntry(options: PersonalEntryOptions) {
       },
       // Joining a team: the identity offer derives from the invitation and is pinned as a
       // member join, so personal pairing never shows it; the portable host verifies admission.
-      prepareMemberJoin: async (invitation) => {
+      prepareMemberJoin: async (invitation, options) => {
         await settleEndedMemberJoin(invitation);
+        await settleRemovedMemberPin(invitation.workspaceId);
         const { runtime, accountId, entry } = await get(invitation.workspaceId, {
           kind: 'reconcile-pin',
           source: (account) => memberPairingOffer(account, invitation),
           pinKind: 'member',
         });
-        const value = await runtime.prepareMemberJoin!(invitation);
+        const value = await runtime.prepareMemberJoin!(invitation, options);
         check(accountId);
         if (entry.retired) throw fail('closed');
+        return value;
+      },
+      cancelPendingMemberJoin: async (id, expectedRequestId) => {
+        observe();
+        const accountId = await execute(resolveAccount());
+        if (!accountId) return { state: 'cancelled' };
+        const pin = await execute(options.pins.read(accountId, id));
+        check(accountId);
+        if (!pin || pin.phase === 'cancelled' || pin.kind !== 'member')
+          return { state: 'cancelled' };
+        if (pin.phase === 'ready') return { state: 'committed' };
+        if (expectedRequestId !== undefined && pin.offer.pairingSessionId !== expectedRequestId)
+          throw fail('conflict');
+        const { runtime, entry } = await get(id);
+        const pending = await runtime.pendingMemberJoin!(id);
+        check(accountId);
+        if (!pending?.requestId) {
+          await execute(options.pins.finish(accountId, entry.offer, 'cancelled'));
+          check(accountId);
+          return { state: 'cancelled' };
+        }
+        const value = await runtime.cancelPendingMemberJoin!(id, expectedRequestId);
+        check(accountId);
+        if (entry.retired) throw fail('closed');
+        if (value.state === 'cancelled') {
+          await execute(options.pins.finish(accountId, entry.offer, 'cancelled'));
+          check(accountId);
+        }
         return value;
       },
       pendingMemberJoin: async (id) => {
@@ -901,7 +1192,7 @@ export function personalEntry(options: PersonalEntryOptions) {
         if (entry.retired) throw fail('closed');
         return value;
       },
-      claimMemberJoin: async (id, requestId) => {
+      claimMemberJoin: async (id, requestId, recoveryAnchor) => {
         const currentAccount = identity();
         const held = admittedJoins.get(id);
         if (
@@ -929,7 +1220,7 @@ export function personalEntry(options: PersonalEntryOptions) {
         }
         if (held) await releaseAdmittedJoin(id);
         const { runtime, accountId, entry } = await get(id);
-        const value = await runtime.claimMemberJoin!(id, requestId);
+        const value = await runtime.claimMemberJoin!(id, requestId, recoveryAnchor);
         check(accountId);
         if (entry.retired) throw fail('closed');
         if (value.state === 'rejected' || value.state === 'cancelled') {
@@ -1084,10 +1375,19 @@ export function personalEntry(options: PersonalEntryOptions) {
                 const promise = <A>(work: () => Promise<A>) =>
                   Effect.tryPromise({ try: work, catch: (cause) => cause });
                 return {
-                  binding: { device: { toBytes: () => fromHex(approval.device) } },
+                  binding: {
+                    device: { toBytes: () => fromHex(approval.device) },
+                    deviceId: { toBytes: () => fromHex(approval.deviceId) },
+                  },
                   accountApproval: {
                     sign: (row) => promise(() => approval.sign(row)),
                     settle: (bytes, refresh) => promise(() => approval.settle(bytes, refresh)),
+                    ...(approval.original
+                      ? {
+                          original: (row: { possessionEvidence: Uint8Array }) =>
+                            promise(() => approval.original!(row)),
+                        }
+                      : {}),
                     ...(approval.checkpoint
                       ? { checkpoint: () => promise(() => approval.checkpoint!()) }
                       : {}),
@@ -1103,7 +1403,6 @@ export function personalEntry(options: PersonalEntryOptions) {
                             promise(() => approval.prepareDelivery!(recipient)),
                         }
                       : {}),
-                    invitation: (bytes) => promise(() => approval.invitation(bytes)),
                     access: () => promise(() => approval.access()),
                   },
                   refresh: () => promise(() => approval.refresh()),
@@ -1132,15 +1431,106 @@ export function personalEntry(options: PersonalEntryOptions) {
           ...(configured.onKeyDelivery ? { onKeyDelivery: configured.onKeyDelivery } : {}),
           ...(configured.keyDeliveryRetry ? { keyDeliveryRetry: configured.keyDeliveryRetry } : {}),
         });
+        const localRequesterCredential = (workspaceId: string) =>
+          Effect.gen(function* () {
+            const pin = yield* options.pins.read(owner, workspaceId);
+            if (
+              !pin ||
+              // A confirmed loss: that credential reads nothing more here.
+              (pin.lost && pin.phase === 'cancelled') ||
+              (pin.phase !== 'ready' && pin.phase !== 'pending' && pin.phase !== 'cancelled')
+            )
+              return undefined;
+            const opened = yield* Effect.tryPromise({
+              try: () => get(workspaceId),
+              catch: (error) => (error instanceof PersonalHostError ? error : fail('storage')),
+            }).pipe(
+              Effect.catch((error) =>
+                pin.phase !== 'ready' &&
+                (error.code === 'identity-lost' || error.code === 'corrupt')
+                  ? Effect.succeed(undefined)
+                  : Effect.fail(error)
+              )
+            );
+            if (!opened) return undefined;
+            const requester = personalRuntimeAccountRequester(opened.runtime);
+            if (!requester?.deviceCredential) return undefined;
+            return (
+              (yield* requester.deviceCredential().pipe(
+                Effect.catch((error) => {
+                  const code =
+                    error && typeof error === 'object' && 'code' in error
+                      ? (error as { code: unknown }).code
+                      : null;
+                  return pin.phase !== 'ready' && (code === 'identity-lost' || code === 'corrupt')
+                    ? Effect.succeed(null)
+                    : Effect.fail(error);
+                })
+              )) ?? undefined
+            );
+          });
         const portableRequester = configured.requester
           ? makePortableAccountPairingRequester({
               accountId: owner,
               workspaces: () => requesterHints,
-              history: (request) => bounded(() => configured.requester!.history(request)),
+              history: (request, opts) =>
+                Effect.flatMap(
+                  request.credential
+                    ? Effect.succeed(request.credential)
+                    : opts?.useDeviceCredential === false
+                      ? Effect.succeed(undefined)
+                      : localRequesterCredential(request.workspaceId),
+                  (credential) =>
+                    bounded(() =>
+                      configured.requester!.history(
+                        credential ? { ...request, credential } : request
+                      )
+                    )
+                ),
               ...(configured.requester.historyBatch
                 ? {
                     historyBatch: (items: E2eeWorkspaceHistoryRequest[]) =>
                       bounded(() => configured.requester!.historyBatch!(items)),
+                  }
+                : {}),
+              ...(configured.requester.joinSource
+                ? {
+                    joinSource: (workspaceId: string, genesis: Bytes.GenesisHash, opts) => {
+                      if (opts?.useDeviceCredential === false) {
+                        return configured.requester!.joinSource!(
+                          owner,
+                          workspaceId,
+                          genesis,
+                          undefined
+                        );
+                      }
+                      const resolveCredential = () =>
+                        localRequesterCredential(workspaceId).pipe(
+                          Effect.mapError((cause) =>
+                            cause instanceof LedgerLogError ? cause : new LedgerLogError({ cause })
+                          )
+                        );
+                      return {
+                        readRecords: (fromIndex, limit) =>
+                          Effect.flatMap(resolveCredential(), (credential) =>
+                            configured.requester!.joinSource!(
+                              owner,
+                              workspaceId,
+                              genesis,
+                              credential
+                            ).readRecords(fromIndex, limit)
+                          ),
+                        readSnapshot: (stateDigest, budget) =>
+                          Effect.flatMap(resolveCredential(), (credential) =>
+                            configured.requester!.joinSource!(
+                              owner,
+                              workspaceId,
+                              genesis,
+                              credential
+                            ).readSnapshot(stateDigest, budget)
+                          ),
+                      } satisfies LedgerJoinSource['Service'];
+                    },
                   }
                 : {}),
               host: (workspaceId, suppliedHint) =>
@@ -1182,20 +1572,27 @@ export function personalEntry(options: PersonalEntryOptions) {
                     const opened = await target(input);
                     await execute(action(opened.requester));
                     check(owner);
-                    await execute(options.pins.finish(owner, opened.entry.offer, 'ready'));
                   };
                   return {
                     workspaceId,
                     genesisHash: hint.genesisHash,
+                    deviceCredential: () =>
+                      Effect.map(localRequesterCredential(workspaceId), (cred) => cred ?? null),
                     pendingPersonalJoin: () => Effect.succeed(null),
                     prepareAccountIdentity: (pin) =>
                       call(async () =>
                         execute((await target(pin)).requester.prepareAccountIdentity(pin))
                       ),
                     acceptAccountHistory: (input) =>
-                      call(() => accept(input, (host) => host.acceptAccountHistory!(input))),
-                    acceptAccountInvitation: (input) =>
-                      call(() => accept(input, (host) => host.acceptAccountInvitation(input))),
+                      call(() => accept(input, (host) => host.acceptAccountHistory(input))),
+                    acceptAccountCheckpoint: (input) =>
+                      call(() =>
+                        accept(input, (host) =>
+                          host.acceptAccountCheckpoint
+                            ? host.acceptAccountCheckpoint(input)
+                            : Effect.fail(fail('unsupported'))
+                        )
+                      ),
                     activate: (preview) =>
                       call(async () => {
                         const opened = await target();
@@ -1204,6 +1601,8 @@ export function personalEntry(options: PersonalEntryOptions) {
                           if (opened.runtime.activateAccountPairing)
                             await opened.runtime.activateAccountPairing(workspaceId, preview);
                           else await opened.runtime.refresh(workspaceId, { keyMode: 'receive' });
+                          check(owner);
+                          await execute(options.pins.finish(owner, opened.entry.offer, 'ready'));
                         } finally {
                           await opened.runtime.close(workspaceId, owner, state.readerOwner);
                         }
@@ -1215,7 +1614,13 @@ export function personalEntry(options: PersonalEntryOptions) {
         const effects = makeAccountPairing({
           store: configured.store(owner),
           account: owner,
-          deviceName: configured.deviceName,
+          get deviceName() {
+            return (
+              (configured.deviceLabel
+                ? configured.deviceLabel()
+                : browserDeviceLabel(globalThis.navigator)) ?? configured.deviceName
+            );
+          },
           relay: configured.relay,
           // Every workspace this account is ready in on this device, opened or not.
           approverWorkspaces: (filter?: {
@@ -1252,7 +1657,12 @@ export function personalEntry(options: PersonalEntryOptions) {
             ? Effect.fnUntraced(function* (hints, filter) {
                 // A retained request already fixes the workspace/genesis set. Its
                 // verified identity prefixes belong to this account's live workflow.
-                if (!filter?.geneses || requesterHints.length === 0)
+                const missingGenesis =
+                  filter?.geneses !== undefined &&
+                  [...filter.geneses].some(
+                    (g) => !requesterHints.some((row) => row.genesisHash.toLowerCase() === g)
+                  );
+                if (!filter?.geneses || requesterHints.length === 0 || missingGenesis)
                   requesterHints = yield* readRequesterHints();
                 return yield* portableRequester(hints, filter);
               })
@@ -1307,13 +1717,21 @@ export function personalEntry(options: PersonalEntryOptions) {
       // Route selection keys on these methods; a failure means "use Streams RPC".
       facade.irohPath = (id, target) =>
         call(id, 'irohPath', [id, target]).catch(() => 'none' as const);
-      facade.irohReady = (id, target) => call(id, 'irohReady', [id, target]).catch(() => false);
-      facade.irohCall = (id, target, envelope, timeoutMs) =>
-        call(id, 'irohCall', [id, target, envelope, timeoutMs]);
+      facade.irohReady = (id, target) =>
+        execute(liveAccount())
+          .then(() => call(id, 'irohReady', [id, target]))
+          .catch(() => false);
+      facade.irohCall = async (id, target, envelope, timeoutMs) => {
+        await execute(liveAccount());
+        return call(id, 'irohCall', [id, target, envelope, timeoutMs]);
+      };
     }
     const withTemporaryReader = async <A>(
       workspaceId: string,
-      work: (commands: PersonalRuntimeRecovery) => Effect.Effect<A, unknown>
+      work: (
+        commands: PersonalRuntimeRecovery,
+        runtime: E2eeWorkspaceRuntime
+      ) => Effect.Effect<A, unknown>
     ) => {
       const opened = await get(workspaceId);
       const commands = personalRuntimeRecovery(opened.runtime);
@@ -1323,7 +1741,7 @@ export function personalEntry(options: PersonalEntryOptions) {
         await opened.runtime.open(workspaceId, undefined, opened.accountId, reader);
         check(opened.accountId);
         if (opened.entry.retired) throw fail('closed');
-        const result = await execute(work(commands));
+        const result = await execute(work(commands, opened.runtime));
         check(opened.accountId);
         if (opened.entry.retired) throw fail('closed');
         return result;
@@ -1360,6 +1778,13 @@ export function personalEntry(options: PersonalEntryOptions) {
         withTemporaryReader(workspaceId, (commands) =>
           commands.abandonRecovery({ ...input, skipInitialRefresh: true })
         ),
+      ledgerDevices: (workspaceId) =>
+        withTemporaryReader(workspaceId, (_commands, runtime) =>
+          Effect.map(
+            Effect.tryPromise(() => runtime.managementState!(workspaceId)),
+            (state) => state.devices
+          )
+        ),
     });
     facades.set(session, facade);
     return facade;
@@ -1384,6 +1809,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       subscriptions.clear();
       try {
         await Promise.all([...all].map(retire));
+        await Promise.all(erasures.values());
       } finally {
         options.pins.close?.();
       }

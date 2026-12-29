@@ -107,7 +107,21 @@ describe('BillingSettingsView', () => {
       .find((text) => text === 'Free' || text === 'Plus' || text === 'Enterprise');
   }
 
-  it('offers a yearly switch during the first paid month after a gift ends', async () => {
+  it('shows the retained monthly price without advertising savings on the more expensive annual plan', async () => {
+    await renderView({
+      interval: 'month',
+      overview: {
+        ...freeOverview,
+        monthlyDiscount: { startsAt: 1, pending: false, standardMonthly: 1000 },
+        pricing: { ...freeOverview.pricing, monthlyAmountCents: 700 },
+      },
+    });
+    expect(container?.textContent).toContain('30% off monthly seats');
+    expect(container?.textContent).toContain('$7');
+    expect(container?.textContent).not.toContain('Save 20%');
+  });
+
+  it('hides the yearly switch while a gift schedule is still attached so payment never releases a schedule prematurely', async () => {
     await renderView({
       overview: {
         ...freeOverview,
@@ -124,7 +138,7 @@ describe('BillingSettingsView', () => {
     const button = Array.from(container!.querySelectorAll('button')).find(
       (item) => item.textContent === 'Switch to yearly'
     );
-    expect(button?.disabled).toBe(false);
+    expect(button).toBeUndefined();
   });
 
   it('shows the activating Plus plan instead of falling back to Free after checkout', async () => {
@@ -157,6 +171,38 @@ describe('BillingSettingsView', () => {
         (item) => item.textContent === 'Change payment method'
       );
       expect(Boolean(button)).toBe(canManageBilling);
+      if (button) {
+        await act(async () => button.click());
+        expect(opened).toBe(1);
+      }
+    }
+  );
+
+  it.each([
+    { canManageBilling: true, billingDetailsPortalSupported: true, visible: true },
+    { canManageBilling: true, billingDetailsPortalSupported: false, visible: false },
+    { canManageBilling: false, billingDetailsPortalSupported: true, visible: false },
+  ])(
+    'gates updating billing details on billing permission ($canManageBilling) and backend support ($billingDetailsPortalSupported)',
+    async ({ canManageBilling, billingDetailsPortalSupported, visible }) => {
+      let opened = 0;
+      await renderView({
+        overview: {
+          ...freeOverview,
+          billingAccountId: 'billing_1',
+          effectivePlanTier: 'plus',
+          entitlementSource: 'stripe',
+          canManageBilling,
+          billingDetailsPortalSupported,
+        },
+        onBillingDetails: () => {
+          opened += 1;
+        },
+      });
+      const button = Array.from(container!.querySelectorAll('button')).find(
+        (item) => item.textContent === 'Update billing details'
+      );
+      expect(Boolean(button)).toBe(visible);
       if (button) {
         await act(async () => button.click());
         expect(opened).toBe(1);
@@ -487,8 +533,39 @@ describe('BillingSettingsView', () => {
       },
     });
 
-    expect(container?.textContent).toContain('Apply a Plus gift code');
+    expect(container?.textContent).toContain('Apply a Plus code');
     expect(container?.querySelector('#billing-redemption-code')).not.toBeNull();
+  });
+
+  it('keeps code redemption enabled while a pending paid-workspace checkout has not been paid yet', async () => {
+    const redeemed: string[] = [];
+    await renderView({
+      overview: {
+        ...freeOverview,
+        billingAccountId: 'billing_pending',
+        checkoutPending: true,
+        checkoutInterval: 'month',
+      },
+      onRedeemCode: (code) => redeemed.push(code),
+    });
+
+    const input = container?.querySelector('#billing-redemption-code') as HTMLInputElement | null;
+    expect(input).not.toBeNull();
+    const applyButton = () =>
+      Array.from(container!.querySelectorAll('button')).find(
+        (item) => item.textContent === 'Apply'
+      );
+    expect(applyButton()?.disabled).toBe(true);
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(input, 'EFF39HMN');
+      input!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(applyButton()?.disabled).toBe(false);
+    await act(async () => {
+      applyButton()!.click();
+    });
+    expect(redeemed).toEqual(['EFF39HMN']);
   });
 
   it('does not expose paid stacking before the backend advertises support', async () => {
@@ -504,7 +581,7 @@ describe('BillingSettingsView', () => {
       },
     });
 
-    expect(container?.textContent).not.toContain('Apply a Plus gift code');
+    expect(container?.textContent).not.toContain('Apply a Plus code');
   });
 
   it('offers deferred billing during an active gift without claiming an immediate charge', async () => {
@@ -552,5 +629,106 @@ describe('BillingSettingsView', () => {
     expect(container?.textContent).toContain('Resume subscription');
     expect(container?.textContent).not.toContain('Keep Plus after the gift ends');
     expect(container?.textContent).not.toContain('Subscribe after gift');
+  });
+
+  it('surfaces a top-of-page unpaid-invoice banner with direct pay link even while the subscription is active', async () => {
+    const viewed: string[] = [];
+    await renderView({
+      overview: {
+        ...freeOverview,
+        billingAccountId: 'billing_1',
+        effectivePlanTier: 'plus',
+        entitlementSource: 'stripe',
+        subscriptionStatus: 'active',
+        billingInterval: 'year',
+        currentPeriodEnd: Date.now() + 300 * 86400_000,
+      },
+      invoices: [
+        {
+          id: 'in_open_seat',
+          number: 'INV-OPEN-1',
+          status: 'open',
+          reason: 'seats_added',
+          seatChange: { from: 1, to: 2 },
+          amountPaid: 0,
+          amountDue: 5589,
+          amountRemaining: 5589,
+          total: 5589,
+          currency: 'USD',
+          periodStart: null,
+          periodEnd: null,
+          interval: null,
+          kind: 'subscription',
+          giftDurationMonths: null,
+          createdAt: Date.now() - 86400_000,
+          hostedInvoiceUrl: 'https://invoice.stripe.com/i/open-seat',
+        },
+      ],
+      onViewInvoice: (invoice) => {
+        viewed.push(invoice.id);
+      },
+    });
+
+    const banner = container?.querySelector('[role="status"]');
+    expect(banner?.textContent).toContain('Unpaid invoice');
+    expect(banner?.textContent).toContain('$55.89');
+    const payLink = banner?.querySelector('a');
+    expect(payLink?.getAttribute('href')).toBe('https://invoice.stripe.com/i/open-seat');
+    expect(payLink?.textContent).toContain('Pay invoice');
+    const viewButton = Array.from(banner?.querySelectorAll('button') ?? []).find((btn) =>
+      btn.textContent?.includes('View invoice')
+    );
+    expect(viewButton).toBeDefined();
+    await act(async () => viewButton!.click());
+    expect(viewed).toEqual(['in_open_seat']);
+  });
+
+  it('hides interval switching when past due and exposes Update payment method in the plan card for billing managers', async () => {
+    let portalOpened = 0;
+    await renderView({
+      overview: {
+        ...freeOverview,
+        billingAccountId: 'billing_past_due',
+        effectivePlanTier: 'plus',
+        entitlementSource: 'stripe',
+        subscriptionStatus: 'past_due',
+        billingInterval: 'month',
+        canManageBilling: true,
+      },
+      invoices: [],
+      onPaymentMethod: () => {
+        portalOpened += 1;
+      },
+    });
+
+    const buttons = Array.from(container!.querySelectorAll('button'));
+    expect(buttons.some((b) => b.textContent?.includes('Switch to yearly'))).toBe(false);
+    const updateButton = buttons.find((b) => b.textContent === 'Update payment method');
+    expect(updateButton).toBeDefined();
+    await act(async () => updateButton!.click());
+    expect(portalOpened).toBe(1);
+  });
+
+  it('formats plan dates according to the selected product language', async () => {
+    const currentPeriodEnd = Date.UTC(2030, 0, 25);
+    await initI18n('zh_CN');
+    try {
+      await renderView({
+        overview: {
+          ...freeOverview,
+          billingAccountId: 'billing_zh',
+          effectivePlanTier: 'plus',
+          entitlementSource: 'stripe',
+          subscriptionStatus: 'active',
+          billingInterval: 'month',
+          currentPeriodEnd,
+        },
+        invoices: [],
+      });
+
+      expect(container?.textContent).toContain(formatDate(currentPeriodEnd, 'zh_CN'));
+    } finally {
+      await initI18n('en');
+    }
   });
 });

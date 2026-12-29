@@ -1,5 +1,6 @@
 import { Context, type Effect, type Layer } from 'effect';
-import type { E2eeWorkflows, LedgerView, WorkspaceInvitationSnapshot } from '@lody/e2ee-core';
+import type { E2eeWorkflows, LedgerJoin, LedgerView } from '@lody/e2ee-core';
+import type { RetainedLedgerState } from '@lody/e2ee-core/protocol';
 import {
   ClientKeyCustody,
   ClientIdentityOriginals,
@@ -8,6 +9,7 @@ import {
   ClientPairingOriginalStore,
   DeviceIdentity,
   WorkspaceScope,
+  LedgerJoinSource,
   LedgerSync,
   LedgerLog,
   LedgerPinStore,
@@ -24,6 +26,8 @@ import {
 import type {
   E2eeContentToken,
   E2eeContentTokenRequest,
+  E2eeContentStreamGcToken,
+  E2eeContentStreamGcTokenRequest,
   E2eeDeviceAccess,
   E2eeMemberOffer,
   E2eeMemberReplies,
@@ -40,10 +44,10 @@ import type { PersonalHistoryPages } from './admission';
 export type PersonalApproval = {
   readonly view: LedgerView;
   readonly offer: PersonalPairingOffer;
-  readonly originalOrigin?: import('./ledger').PersonalLedgerOrigin;
 } & (
-  | { readonly kind: 'snapshot'; readonly invitation: WorkspaceInvitationSnapshot }
   | { readonly kind: 'history'; readonly pages: PersonalHistoryPages }
+  | { readonly kind: 'checkpoint'; readonly origin: LedgerJoin['origin'] }
+  | { readonly kind: 'retained'; readonly state: RetainedLedgerState; readonly offset: string }
 );
 /** Ledger owners remain independent of key I/O. Preserve the existing origin, exact suffix and rollback pin across incarnations. */
 export type PersonalControlPorts = LedgerSync | LedgerLog | LedgerPinStore | SubmissionJournal;
@@ -79,6 +83,12 @@ export class PersonalHostPlatform extends Context.Service<
   {
     readonly scope: ClientCustodyScope;
     readonly protection: 'web-crypto' | 'os-keystore';
+    /** Lazy, installation-specific sealed originals and device-authenticated delivery.
+     * Never acquired by ordinary document or workspace-key operations. */
+    privateKeys?(
+      binding: ClientCustodyBinding,
+      credential: Uint8Array
+    ): import('./private-sessions').PrivateKeyPorts;
     /** Captures the full binding. create is only called by explicit preparation under the custody writer. */
     custody(
       binding: ClientCustodyBinding,
@@ -121,6 +131,12 @@ export class PersonalHostPlatform extends Context.Service<
       credential: Uint8Array,
       request: Omit<E2eeContentTokenRequest, 'workspaceId' | 'credential' | 'cliToken'>
     ): Effect.Effect<E2eeContentToken, unknown>;
+    /** Device-authenticated short-lived stream-GC grant for deleted conversations. Credentials stay inside the session. */
+    contentStreamGcToken?(
+      binding: ClientCustodyBinding,
+      credential: Uint8Array,
+      request: Omit<E2eeContentStreamGcTokenRequest, 'workspaceId' | 'credential' | 'cliToken'>
+    ): Effect.Effect<E2eeContentStreamGcToken, unknown>;
     /** Optional device-authenticated member invitation relay. The session supplies its
      * own credential; product callers never see it. Absence does not advertise team
      * management. Replies are untrusted until the session verifies them. */
@@ -147,6 +163,7 @@ export class PersonalHostPlatform extends Context.Service<
       submit?(input: {
         token: string;
         keyPackageHex: string;
+        requestMac?: string;
       }): Effect.Effect<E2eeMemberReplies['submit'], unknown>;
       /** Relay state for this account's own request. `committed` is a hint; only the
        * verified signed history admits the device. */
@@ -155,10 +172,12 @@ export class PersonalHostPlatform extends Context.Service<
         requestId: string;
       }): Effect.Effect<E2eeMemberReplies['claim'], unknown>;
       /** Retire this account's earlier request before joining from another invitation.
-       * Only `cancelled` (terminal, expired or revoked) lets the old identity move on. */
+       * Only `cancelled` (terminal, expired, revoked, or explicitly cancelled pre-CAS)
+       * lets the old identity move on. */
       retire?(input: {
         token: string;
         keyPackageHex: string;
+        cancelPending?: boolean;
       }): Effect.Effect<E2eeMemberReplies['retire'], unknown>;
     };
     /** Real optional policy host. Uses existing core policy verification/pins; absence does not advertise sharing. */
@@ -178,6 +197,12 @@ export class PersonalHostPlatform extends Context.Service<
       binding: ClientCustodyBinding,
       credential: Uint8Array
     ): import('./remote-machine').PersonalRemoteMachinePorts;
+    /** Confirmed removal of the current installation's membership for this pending
+     * invitation. Permits preparing a replacement only, never admission. */
+    confirmsMemberRemoval?(
+      binding: ClientCustodyBinding,
+      next: PersonalPairingOffer
+    ): Effect.Effect<boolean, unknown>;
     /** Replacement requires actual quiescence of every owner of the old incarnation before its atomic switch. */
     drainOld?(binding: ClientCustodyBinding): Effect.Effect<void, unknown>;
     /** Upper bound of each remote round held under a serial permit; see `boundedBy`. */
@@ -195,10 +220,9 @@ export interface PersonalExchange {
   readonly pairingSessionId: string;
   readonly requestHex: string;
 }
-/** Relay hints are not consent. Approved responses must contain independently verifiable original evidence. */
+/** Relay hints are not consent. Approved responses must be verified from the pinned ledger anchor or signed history. */
 export interface PersonalExchangeResponse extends Omit<PersonalExchange, 'action'> {
   readonly status: 'pending' | 'admitting' | 'cancelled' | 'conflict' | 'approved';
-  readonly invitationHex?: string;
   readonly history?: PersonalHistoryPages;
 }
 /** Remote capability captures the authenticated account; the host additionally compares every echoed scope and request. */
@@ -210,6 +234,8 @@ export class PersonalHostRemote extends Context.Service<
     /** Full signed originals for qualifying an already approved snapshot's prefix.
      * The credential is borrowed only through settlement; pages never grant admission. */
     history?(credential: Uint8Array): Effect.Effect<PersonalHistoryPages, unknown>;
+    /** Positional history and streamed checkpoint snapshot routes for `joinFromAnchor`. */
+    joinSource?(credential: Uint8Array): LedgerJoinSource['Service'];
   }
 >()('@lody/e2ee-client/Remote') {}
 

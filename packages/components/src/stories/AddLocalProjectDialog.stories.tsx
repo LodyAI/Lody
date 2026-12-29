@@ -120,13 +120,21 @@ const offlineOps: RemoteDirectoryOps = {
   addProject: async () => ({ ok: false, errorCode: 'timeout', message: 'No response' }),
 };
 
+const localAgentOffOps: RemoteDirectoryOps = {
+  ...fakeOps,
+  listRoots: async () => ({
+    ok: false,
+    errorCode: 'local_agent_disabled',
+    message: 'The local agent is turned off.',
+  }),
+};
+
 const ONE_MACHINE: RemoteDirectoryPickerMachine[] = [
   {
     id: 'm_macbook' as MachineId,
     name: 'MacBook Pro',
     online: true,
-    ownerName: 'Zoe',
-    canAddProjects: true,
+    ownership: { kind: 'own' },
     supportsCreateDirectory: true,
   },
 ];
@@ -137,15 +145,13 @@ const MANY_MACHINES: RemoteDirectoryPickerMachine[] = [
     id: 'm_build' as MachineId,
     name: 'build-server-01',
     online: true,
-    ownerName: 'Alex Chen',
-    canAddProjects: false,
+    ownership: { kind: 'teammate', ownerName: 'Alex Chen' },
   },
   {
     id: 'm_old' as MachineId,
     name: 'old-laptop',
     online: false,
-    ownerName: 'Zoe',
-    canAddProjects: true,
+    ownership: { kind: 'own' },
     supportsCreateDirectory: true,
   },
 ];
@@ -206,6 +212,10 @@ export const DesktopLoadingMachines: Story = {
 
 export const DesktopMachineOffline: Story = {
   args: { machines: ONE_MACHINE, ops: offlineOps },
+};
+
+export const DesktopLocalAgentOff: Story = {
+  args: { initialMachineId: ONE_MACHINE[0].id, ops: localAgentOffOps },
 };
 
 export const DesktopLongCurrentPath: Story = {

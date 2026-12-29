@@ -1,5 +1,5 @@
 import { Bytes } from '@lody/e2ee-core';
-import { verifyLedger, hasVerifiedCheckpoint } from '@lody/e2ee-core/protocol';
+import { verifyLedger, hasVerifiedTip } from '@lody/e2ee-core/protocol';
 import { Result } from 'effect';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -131,7 +131,7 @@ export const makeLabProcessActor = Effect.fnUntraced(function* (
               ),
               length: reply.localPoint.length,
             };
-            if (!(yield* Effect.fromResult(hasVerifiedCheckpoint(checked, observed))))
+            if (!(yield* Effect.fromResult(hasVerifiedTip(checked, observed))))
               return yield* new LabProcessError({ code: 'reply' });
             localPoint = { ...reply.localPoint };
           }

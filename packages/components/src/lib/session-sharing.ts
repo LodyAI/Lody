@@ -22,6 +22,8 @@ export type SessionSharingState = {
   openMachineSettings?: () => void;
   /** Narrow owner action supplied by the bound session-access port. */
   setReadAccess?: (level: 'read' | null) => Promise<void>;
+  /** True when backed by SessionAccessStore displayViews so UI skips redundant local optimistic state. */
+  optimisticManaged?: boolean;
   privateReason?: SessionSharingPrivateReason;
   canManage: boolean;
   machineId: MachineId | null;
@@ -51,6 +53,7 @@ type ResolveSessionSharingStateArgs = {
   currentUserId: string | null;
   machineAccessByMachineId: ReadonlyMap<MachineId, MachineVisibilityAccess>;
   localProjectAccessByKey: ReadonlyMap<string, LocalProjectVisibilityAccess>;
+  openLocalProjectMachineIds?: ReadonlySet<MachineId>;
   machineName?: string | null;
   projectName?: string | null;
   isLoading: boolean;
@@ -93,6 +96,7 @@ export function resolveSessionSharingState({
   currentUserId,
   machineAccessByMachineId,
   localProjectAccessByKey,
+  openLocalProjectMachineIds,
   machineName,
   projectName,
   isLoading,
@@ -114,6 +118,7 @@ export function resolveSessionSharingState({
     currentUserId,
     machineAccessByMachineId,
     localProjectAccessByKey,
+    openLocalProjectMachineIds,
     machineName,
     projectName,
     isLoading,
@@ -128,6 +133,7 @@ export function resolveLocalProjectSharingState({
   currentUserId,
   machineAccessByMachineId,
   localProjectAccessByKey,
+  openLocalProjectMachineIds,
   machineName,
   projectName,
   isLoading,
@@ -138,6 +144,7 @@ export function resolveLocalProjectSharingState({
     currentUserId,
     machineAccessByMachineId,
     localProjectAccessByKey,
+    openLocalProjectMachineIds,
     machineName,
     projectName,
     isLoading,
@@ -150,6 +157,7 @@ function resolveSharingState({
   currentUserId,
   machineAccessByMachineId,
   localProjectAccessByKey,
+  openLocalProjectMachineIds,
   machineName,
   projectName,
   isLoading,
@@ -158,6 +166,9 @@ function resolveSharingState({
   localProjectId: LocalProjectId | null;
 }): SessionSharingState {
   const machineAccess = machineId ? machineAccessByMachineId.get(machineId) : undefined;
+  const isOpenLocalProjectMachine = Boolean(
+    machineId && openLocalProjectMachineIds?.has(machineId)
+  );
   const projectAccess =
     machineId && localProjectId
       ? localProjectAccessByKey.get(getSessionSharingProjectKey(machineId, localProjectId))
@@ -182,7 +193,9 @@ function resolveSharingState({
   // row arrives; cached/settled rows keep `isLoading` false.
   if (
     isLoading &&
-    (!machineAccess || machineAccess.updatedAt === 0 || (localProjectId && !projectAccess))
+    (!machineAccess ||
+      machineAccess.updatedAt === 0 ||
+      (localProjectId && !isOpenLocalProjectMachine && !projectAccess))
   ) {
     return { ...base, visibility: 'unknown' };
   }
@@ -196,7 +209,9 @@ function resolveSharingState({
   }
 
   const machineShared = machineAccess.sharedWithTeam;
-  const projectShared = localProjectId ? projectAccess?.sharedWithTeam === true : true;
+  const projectShared = localProjectId
+    ? isOpenLocalProjectMachine || projectAccess?.sharedWithTeam === true
+    : true;
 
   if (machineShared && projectShared) {
     return { ...base, visibility: 'team' };

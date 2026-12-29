@@ -147,4 +147,51 @@ describe('subscription quota account eligibility', () => {
       true
     );
   });
+
+  it('handles managed OAuth account profiles across grok and claude', () => {
+    const accountProfile = {
+      mode: 'oauth' as const,
+      profileId: '95f3c867-51f6-4347-9382-6fd3eb4c1e4a',
+    };
+    expect(
+      isSubscriptionQuotaEligible({
+        cliType: 'builtin',
+        agentType: 'grok',
+        accountProfile,
+        env: { OP_TOKEN: 'synthetic' },
+      })
+    ).toBe(true);
+    // Isolated Claude profiles stay ineligible until acp-extension-claude/src/usage.ts
+    // reads CLAUDE_CONFIG_DIR and its macOS Keychain path hash.
+    expect(
+      isSubscriptionQuotaEligible({
+        cliType: 'builtin',
+        agentType: 'claude',
+        accountProfile,
+        env: {},
+      })
+    ).toBe(false);
+  });
+
+  it.each(['codex', 'claude', 'grok', 'kimi', 'antigravity'] as const)(
+    'treats projected gateway and custom-api accountKind rows as ineligible for %s',
+    (agentType) => {
+      expect(
+        isSubscriptionQuotaEligible({
+          cliType: 'builtin',
+          agentType,
+          accountKind: 'gateway',
+          env: {},
+        })
+      ).toBe(false);
+      expect(
+        isSubscriptionQuotaEligible({
+          cliType: 'builtin',
+          agentType,
+          accountKind: 'custom-api',
+          env: {},
+        })
+      ).toBe(false);
+    }
+  );
 });

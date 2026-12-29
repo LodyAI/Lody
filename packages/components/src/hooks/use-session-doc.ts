@@ -6,25 +6,36 @@ import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 
 import { arrayMove } from '@dnd-kit/sortable';
 import {
   getServerNow,
+  getSessionRoomId,
   normalizeSessionInputBlocks,
   normalizeSessionTurnInputConfig,
   type MessageQueueItem,
   type MessageQueueItemInput,
+  type QueuedMessageEditPatch,
   type RoostHistorySyncState,
 } from '@lody/shared';
 import type { SessionHistory, SessionHistoryInput, SessionId, SessionMeta } from '@lody/shared';
 import { v4 as uuidv4 } from 'uuid';
-import { useAtomValue } from 'jotai';
+import { useAtomValue, useStore } from 'jotai';
+import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
+import { usePostHog } from '@/lib/posthog-context';
+import { captureSessionChatEvent } from '@/lib/session-chat-analytics';
 import {
   activeWorkspaceRuntimeAtom,
   type SessionDocInput,
   type SessionDocState,
   type SessionDocStore,
+  type WorkspaceRuntime,
 } from '@/atoms/runtime';
 import { browserOnlineAtom } from '@/atoms/control-connection';
 import type { RoomSyncState } from '@/lib/room-sync-state';
 import { subscribeLatestOnAnimationFrame } from '@/lib/latest-frame-subscription';
-import { subscribeOnFrame, type ConversationView } from '@/lib/conversation-view';
+import {
+  isLatestAssistantForkBlockedByAgentSwitch,
+  subscribeOnFrame,
+  type ConversationView,
+} from '@/lib/conversation-view';
+import type { HistorySendDelivery } from '@/lib/session-send-delivery';
 
 declare global {
   interface Window {
@@ -67,12 +78,11 @@ export type UseSessionDocResult = {
   addHistory: (
     history: Omit<SessionHistoryInput, 'id'> & { id?: string },
     options?: {
-      dispatch?: boolean;
-      guideExpectedTurnId?: string;
+      delivery?: HistorySendDelivery;
       attachments?: SessionAttachmentDraft[];
       onAccepted?: () => void;
     }
-  ) => Promise<{ entry: SessionHistory }>;
+  ) => Promise<{ entry: SessionHistory; accepted?: 'written' | 'pending' }>;
   pushMessageQueue: (
     item: PushMessageQueueInput,
     options?: { onAccepted?: () => void }
@@ -84,13 +94,10 @@ export type UseSessionDocResult = {
    */
   saveMessageQueueEdit: (
     cid: string,
-    patch: Pick<
-      MessageQueueItem,
-      'task' | 'userId' | 'userName' | 'isEditing' | 'editingStartedAt' | 'acpSessionConfig'
-    >,
+    patch: QueuedMessageEditPatch,
     options?: { attachments?: SessionAttachmentDraft[]; onAccepted?: () => void }
   ) => Promise<void>;
-  removeMessageQueueItem: (cid: string) => Promise<void>;
+  removeMessageQueueItem: (cid: string, reason?: 'after-send') => Promise<void>;
   updateMessageQueueItem: (
     cid: string,
     updater: (item: MessageQueueItem) => MessageQueueItem
@@ -118,6 +125,7 @@ export type UseSessionDocSyncStateResult = {
   synced: boolean;
   syncState: RoomSyncState;
   hasLocalHistory: boolean;
+  forkBlockedByAgentSwitch: boolean;
 };
 
 type SessionHistoryHint = Pick<
@@ -142,6 +150,8 @@ export function useSessionDoc(
 ): UseSessionDocResult {
   const enabled = options.enabled ?? true;
   const syncEnabled = options.syncEnabled ?? enabled;
+  const store = useStore();
+  const postHog = usePostHog();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const browserOnline = useAtomValue(browserOnlineAtom);
   const fallbackDoc = useMemo<SessionDocInput>(
@@ -157,6 +167,8 @@ export function useSessionDoc(
       preview: undefined,
       externalHistoryCursor: undefined,
       acpRuntimeConfig: undefined,
+      workItems: {},
+      botConfig: undefined,
     }),
     [sessionId]
   );
@@ -311,8 +323,7 @@ export function useSessionDoc(
     async (
       item: Omit<SessionHistoryInput, 'id'> & { id?: string },
       writeOptions?: {
-        dispatch?: boolean;
-        guideExpectedTurnId?: string;
+        delivery?: HistorySendDelivery;
         attachments?: SessionAttachmentDraft[];
         onAccepted?: () => void;
       }
@@ -320,23 +331,31 @@ export function useSessionDoc(
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
+      const delivery: HistorySendDelivery = writeOptions?.delivery ?? { kind: 'history' };
       const entry = { ...item, id: item.id ?? uuidv4() } as SessionHistory;
       if (entry.role === 'user') {
-        await acceptSessionUserTurn(
+        const accepted = await acceptSessionUserTurn(
           runtime,
           sessionId,
           entry,
-          writeOptions?.guideExpectedTurnId
-            ? { kind: 'guide', expectedTurnId: writeOptions.guideExpectedTurnId }
-            : { kind: writeOptions?.dispatch ? 'dispatch' : 'history' },
+          delivery,
           undefined,
           undefined,
           writeOptions?.attachments,
           writeOptions?.onAccepted
         );
-        return { entry };
+        const sessionMeta = store.get(sessionMetaCacheAtom)[getSessionRoomId(sessionId)];
+        captureSessionChatEvent(postHog, {
+          meta: sessionMeta,
+          workspaceId: runtime.workspaceId,
+          sessionId,
+          isFirstMessage: false,
+          items: entry.items,
+          fallbackUserId: entry.userId,
+        });
+        return { entry, accepted };
       }
-      if (writeOptions?.dispatch) {
+      if (delivery.kind === 'dispatch') {
         const inputConfig = normalizeSessionTurnInputConfig(entry.inputConfig);
         const userId = entry.userId?.trim();
         const timestamp = entry.timestamp?.trim();
@@ -354,7 +373,7 @@ export function useSessionDoc(
       }
       return { entry };
     },
-    [runtime, sessionId]
+    [postHog, runtime, sessionId, store]
   );
 
   const pushMessageQueue = useCallback(
@@ -406,8 +425,17 @@ export function useSessionDoc(
         attachments,
         writeOptions?.onAccepted
       );
+      const sessionMeta = store.get(sessionMetaCacheAtom)[getSessionRoomId(sessionId)];
+      captureSessionChatEvent(postHog, {
+        meta: sessionMeta,
+        workspaceId: runtime.workspaceId,
+        sessionId,
+        isFirstMessage: false,
+        items: pendingTurn.items,
+        fallbackUserId: entry.userId,
+      });
     },
-    [runtime, sessionId]
+    [postHog, runtime, sessionId, store]
   );
 
   const saveMessageQueueEdit = useCallback<UseSessionDocResult['saveMessageQueueEdit']>(
@@ -449,11 +477,11 @@ export function useSessionDoc(
   );
 
   const removeMessageQueueItem = useCallback(
-    async (cid: string) => {
+    async (cid: string, reason?: 'after-send') => {
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
-      await runtime.writer.removeSessionMessage(sessionId, cid);
+      await runtime.writer.removeSessionMessage(sessionId, cid, reason);
     },
     [runtime, sessionId]
   );
@@ -464,8 +492,7 @@ export function useSessionDoc(
       // skip the CRDT write AND the messageQueueUpdatedAt bump so the dispatch
       // watcher isn't woken for a write that didn't change anything. The updater
       // is a function that can't cross the intent wire, so we apply it against the
-      // current snapshot renderer-side and send the resulting full item as a
-      // replacement patch.
+      // current snapshot renderer-side and send only the fields it changed.
       const mq = await withStore((store) => (store.getState().mq ?? []) as MessageQueueItem[]);
       const idx = mq.findIndex((item) => item.$cid === cid);
       if (idx < 0) {
@@ -548,6 +575,53 @@ export function useSessionDoc(
   };
 }
 
+type SessionDocSyncStateFields = {
+  ready: boolean;
+  syncState: RoomSyncState;
+  hasLocalHistory: boolean;
+  forkBlockedByAgentSwitch: boolean;
+};
+
+type SessionDocSyncStateSnapshot = SessionDocSyncStateFields & {
+  sessionId: SessionId;
+  runtime: WorkspaceRuntime | null;
+  enabled: boolean;
+};
+
+function readSessionDocSyncStateFields(
+  store: SessionDocStore | null | undefined
+): SessionDocSyncStateFields {
+  if (!store) {
+    return {
+      ready: false,
+      syncState: 'idle',
+      hasLocalHistory: false,
+      forkBlockedByAgentSwitch: false,
+    };
+  }
+  return {
+    ready: true,
+    syncState: store.getSyncState(),
+    hasLocalHistory: store.history.turnCount > 0,
+    forkBlockedByAgentSwitch: isLatestAssistantForkBlockedByAgentSwitch(store.history),
+  };
+}
+
+function sameSessionDocSyncStateSnapshot(
+  prev: SessionDocSyncStateSnapshot,
+  next: SessionDocSyncStateSnapshot
+): boolean {
+  return (
+    prev.sessionId === next.sessionId &&
+    prev.runtime === next.runtime &&
+    prev.enabled === next.enabled &&
+    prev.ready === next.ready &&
+    prev.syncState === next.syncState &&
+    prev.hasLocalHistory === next.hasLocalHistory &&
+    prev.forkBlockedByAgentSwitch === next.forkBlockedByAgentSwitch
+  );
+}
+
 export function useSessionDocSyncState(
   sessionId: SessionId,
   options: UseSessionDocOptions = {}
@@ -555,9 +629,15 @@ export function useSessionDocSyncState(
   const enabled = options.enabled ?? true;
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const browserOnline = useAtomValue(browserOnlineAtom);
-  const [ready, setReady] = useState(false);
-  const [syncState, setSyncState] = useState<RoomSyncState>('idle');
-  const [hasLocalHistory, setHasLocalHistory] = useState(false);
+  // Peek any already-open store synchronously so switching between cached
+  // sessions or tabs does not flash a 1-frame reset of sync/fork state.
+  const peekedStore = enabled ? (runtime?.peekSessionStore?.(sessionId) ?? null) : null;
+  const [snapshot, setSnapshot] = useState<SessionDocSyncStateSnapshot>(() => ({
+    sessionId,
+    runtime,
+    enabled,
+    ...readSessionDocSyncStateFields(peekedStore),
+  }));
 
   useEffect(() => {
     let cancelled = false;
@@ -565,9 +645,17 @@ export function useSessionDocSyncState(
     let releaseSync: (() => void) | null = null;
     let unsubscribeStore: (() => void) | null = null;
     let unsubscribeSyncState: (() => void) | null = null;
-    setReady(false);
-    setSyncState('idle');
-    setHasLocalHistory(false);
+
+    const openStore = enabled ? (runtime?.peekSessionStore?.(sessionId) ?? null) : null;
+    const initialSnapshot: SessionDocSyncStateSnapshot = {
+      sessionId,
+      runtime,
+      enabled,
+      ...readSessionDocSyncStateFields(openStore),
+    };
+    setSnapshot((prev) =>
+      sameSessionDocSyncStateSnapshot(prev, initialSnapshot) ? prev : initialSnapshot
+    );
 
     if (!enabled || !runtime) {
       return () => {};
@@ -583,25 +671,35 @@ export function useSessionDocSyncState(
           return;
         }
 
-        const readHasLocalHistory = () => store.history.turnCount > 0;
-        setHasLocalHistory(readHasLocalHistory());
-        setSyncState(store.getSyncState());
-        setReady(true);
+        const commitFromStore = () => {
+          const next: SessionDocSyncStateSnapshot = {
+            sessionId,
+            runtime,
+            enabled,
+            ...readSessionDocSyncStateFields(store),
+          };
+          setSnapshot((prev) => (sameSessionDocSyncStateSnapshot(prev, next) ? prev : next));
+        };
+        commitFromStore();
         releaseSync = store.acquireSync();
         unsubscribeStore = subscribeOnFrame(
           (listener) => store.history.subscribe(listener),
           () => {
             if (!cancelled) {
-              const nextHasLocalHistory = readHasLocalHistory();
-              setHasLocalHistory((prev) =>
-                prev === nextHasLocalHistory ? prev : nextHasLocalHistory
-              );
+              commitFromStore();
             }
           }
         );
         unsubscribeSyncState = store.subscribeSyncState((nextState) => {
           if (!cancelled) {
-            setSyncState((prev) => (prev === nextState ? prev : nextState));
+            setSnapshot((prev) =>
+              prev.sessionId === sessionId &&
+              prev.runtime === runtime &&
+              prev.enabled === enabled &&
+              prev.syncState === nextState
+                ? prev
+                : { ...prev, sessionId, runtime, enabled, syncState: nextState }
+            );
           }
         });
       } catch (error) {
@@ -626,10 +724,16 @@ export function useSessionDocSyncState(
     };
   }, [enabled, runtime, sessionId]);
 
+  const effective =
+    snapshot.sessionId === sessionId && snapshot.runtime === runtime && snapshot.enabled === enabled
+      ? snapshot
+      : readSessionDocSyncStateFields(peekedStore);
+
   return {
-    ready,
-    syncState,
-    synced: browserOnline && syncState === 'synced',
-    hasLocalHistory,
+    ready: effective.ready,
+    syncState: effective.syncState,
+    synced: browserOnline && effective.syncState === 'synced',
+    hasLocalHistory: effective.hasLocalHistory,
+    forkBlockedByAgentSwitch: effective.forkBlockedByAgentSwitch,
   };
 }

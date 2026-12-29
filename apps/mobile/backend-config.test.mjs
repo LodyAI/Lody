@@ -3,7 +3,13 @@ import assert from 'node:assert/strict';
 import { defaults, resolveBackendConfig } from './backend-config.mjs';
 
 test('unconfigured mobile builds preserve production endpoints and existing credential namespace', () => {
-  const production = { ...defaults, STORAGE_SUFFIX: '', LORO_STREAMS_WS_ENABLED: '0' };
+  const production = {
+    ...defaults,
+    STORAGE_SUFFIX: '',
+    LORO_STREAMS_WS_ENABLED: '0',
+    POSTHOG_KEY: '',
+    POSTHOG_HOST: '',
+  };
   assert.deepEqual(resolveBackendConfig('', {}), production);
   assert.deepEqual(resolveBackendConfig('CONVEX_URL=\nCF_WORKER_URL=""', {}), production);
 });
@@ -20,6 +26,31 @@ test('mobile local builds select both Convex interfaces and Worker without shari
   const overridden = resolveBackendConfig(text, { CF_WORKER_URL: 'https://other.test' });
   assert.equal(overridden.CF_WORKER_URL, 'https://other.test');
   assert.notEqual(overridden.STORAGE_SUFFIX, config.STORAGE_SUFFIX);
+});
+
+test('split self-host keeps machine pairing and attachments on the Worker and isolates Streams data', () => {
+  const stack = {
+    CONVEX_URL: 'https://rpc.test',
+    CONVEX_SITE_URL: 'https://auth.test',
+    CF_WORKER_URL: 'https://worker.test',
+  };
+  const shared = resolveBackendConfig('', stack);
+  const file = 'LODY_MOBILE_STREAMS_URL=https://Streams.test:443/';
+  const split = resolveBackendConfig(file, stack);
+  assert.equal(split.CF_WORKER_URL, stack.CF_WORKER_URL);
+  assert.equal(split.LODY_MOBILE_STREAMS_URL, 'https://streams.test');
+  assert.notEqual(split.STORAGE_SUFFIX, shared.STORAGE_SUFFIX);
+  for (const value of ['', stack.CF_WORKER_URL]) {
+    assert.deepEqual(
+      resolveBackendConfig(file, { ...stack, LODY_MOBILE_STREAMS_URL: value }),
+      shared
+    );
+  }
+  assert.throws(() => resolveBackendConfig(file, {}), /self-host/);
+  assert.throws(
+    () => resolveBackendConfig('', { ...stack, LODY_MOBILE_STREAMS_URL: 'http://streams.test' }),
+    /Invalid LODY_MOBILE_STREAMS_URL/
+  );
 });
 
 test('invalid configured endpoints fail the build instead of silently sending credentials to production', () => {
@@ -79,5 +110,36 @@ test('the Streams WebSocket switch follows desktop rules and never moves stored 
   assert.equal(
     resolveBackendConfig('', { ...local, LODY_LORO_STREAMS_WS_ENABLED: '1' }).STORAGE_SUFFIX,
     resolveBackendConfig('', local).STORAGE_SUFFIX
+  );
+});
+
+test('optional PostHog settings validate HTTPS origins and never alter storage namespaces', () => {
+  const fromEnv = resolveBackendConfig('', {
+    VITE_PUBLIC_POSTHOG_KEY: 'phc_mobile_123',
+    VITE_PUBLIC_POSTHOG_HOST: 'https://us.i.posthog.com/',
+  });
+  assert.equal(fromEnv.POSTHOG_KEY, 'phc_mobile_123');
+  assert.equal(fromEnv.POSTHOG_HOST, 'https://us.i.posthog.com');
+  assert.equal(fromEnv.STORAGE_SUFFIX, '');
+
+  const fromFile = resolveBackendConfig(
+    'POSTHOG_KEY=phc_file_key\nPOSTHOG_HOST=https://eu.i.posthog.com',
+    {}
+  );
+  assert.equal(fromFile.POSTHOG_KEY, 'phc_file_key');
+  assert.equal(fromFile.POSTHOG_HOST, 'https://eu.i.posthog.com');
+  assert.equal(fromFile.STORAGE_SUFFIX, '');
+
+  assert.throws(
+    () => resolveBackendConfig('', { POSTHOG_HOST: 'http://us.i.posthog.com' }),
+    /Invalid POSTHOG_HOST/
+  );
+  assert.throws(
+    () => resolveBackendConfig('', { POSTHOG_HOST: 'https://us.i.posthog.com/path' }),
+    /Invalid POSTHOG_HOST/
+  );
+  assert.throws(
+    () => resolveBackendConfig('', { POSTHOG_KEY: 'bad key with spaces' }),
+    /Invalid POSTHOG_KEY/
   );
 });

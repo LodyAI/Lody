@@ -2,6 +2,8 @@ import { randomBytes } from 'node:crypto';
 import { closeSync, constants, fchmodSync, mkdirSync, openSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import Database from 'better-sqlite3';
+import type { NativeRoostOwner } from '@lody/shared/node/native-repo';
+import { nativeRoostOwnerFromLegacySeed } from '@lody/shared/node/native-roost-client';
 import { Identity } from '@loro-dev/roost';
 import { Cause, Context, Data, Effect, Exit, Layer, Option, Schema } from 'effect';
 
@@ -18,7 +20,12 @@ const decodeIdentity = Schema.decodeUnknownOption(
   Schema.Struct({ version: Schema.Literal(1), seedHex: hex32, ownerHex: hex32 })
 );
 
-/** Host-private metadata; never part of a history stream, RPC or export. */
+/**
+ * Host-private metadata; never part of a history stream, RPC or export. Rows keep the seed that wire
+ * v1 signed with, so earlier turns stay ours and an older daemon still opens the same data directory.
+ * Wire v2 needs only the derived public owner; the seed must never be passed as an owner, because
+ * every frame publishes its owner.
+ */
 export const roostIdentityDatabasePath = (dbPath: string): string =>
   `${resolve(dbPath)}.identity.sqlite3`;
 
@@ -58,10 +65,10 @@ const openIdentityDatabase = (filename: string): Database.Database => {
 
 const restoreIdentity = (raw: unknown, initialSeed?: Uint8Array): Uint8Array => {
   const decoded = decodeIdentity(raw);
-  // Do not retain Schema issues: their input can contain the signing seed.
+  // Do not retain Schema issues: their input can contain the stored seed.
   if (Option.isNone(decoded)) throw invalid();
   const seed = Uint8Array.from(Buffer.from(decoded.value.seedHex, 'hex'));
-  const ownerHex = Buffer.from(Identity.fromSeed(seed).owner()).toString('hex');
+  const ownerHex = Buffer.from(Identity.fromLegacySeed(seed).owner()).toString('hex');
   if (ownerHex !== decoded.value.ownerHex) throw invalid();
   if (initialSeed && !Buffer.from(seed).equals(initialSeed)) {
     throw new RoostIdentityError({
@@ -111,7 +118,7 @@ const readOrCreate = (db: Database.Database, dbPath: string, initialSeed?: Uint8
       )`);
         db.prepare('INSERT INTO writer_identity VALUES (1, 1, ?, ?)').run(
           Buffer.from(seed).toString('hex'),
-          Buffer.from(Identity.fromSeed(seed).owner()).toString('hex')
+          Buffer.from(Identity.fromLegacySeed(seed).owner()).toString('hex')
         );
       }
       return read(initialSeed);
@@ -127,7 +134,7 @@ export class RoostWriterIdentity extends Context.Service<
     readonly loadOrCreate: (
       dbPath: string,
       initialSeed?: Uint8Array
-    ) => Effect.Effect<Uint8Array, RoostIdentityError>;
+    ) => Effect.Effect<NativeRoostOwner, RoostIdentityError>;
   }
 >()('lody/session/RoostWriterIdentity') {}
 
@@ -142,7 +149,8 @@ export const RoostWriterIdentityLive = Layer.succeed(RoostWriterIdentity, {
         }),
         (db) =>
           Effect.try({
-            try: () => readOrCreate(db, resolve(dbPath), initialSeed),
+            try: () =>
+              nativeRoostOwnerFromLegacySeed(readOrCreate(db, resolve(dbPath), initialSeed)),
             catch: storageError,
           }),
         (db) => Effect.try({ try: () => db.close(), catch: storageError }).pipe(Effect.orDie)
@@ -154,10 +162,10 @@ export const RoostWriterIdentityLive = Layer.succeed(RoostWriterIdentity, {
  * @deprecated The Promise-based Roost owner calls this until its resource pool
  * receives RoostWriterIdentity through the daemon's Effect runtime.
  */
-export async function loadRoostOwnerSeedLegacy(
+export async function loadRoostOwnerLegacy(
   dbPath: string,
   initialSeed?: Uint8Array
-): Promise<Uint8Array> {
+): Promise<NativeRoostOwner> {
   const exit = await Effect.runPromiseExit(
     Effect.flatMap(RoostWriterIdentity, (identity) =>
       identity.loadOrCreate(dbPath, initialSeed)

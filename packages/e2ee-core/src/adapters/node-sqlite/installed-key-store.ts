@@ -1,10 +1,11 @@
 import { Effect, Layer } from 'effect';
+import * as Bytes from '../../internal/foundation/bytes';
 import { keyId } from '../../internal/foundation/identifiers';
 import { MAX_PROTECTED_EPOCH_BYTES } from '../../internal/keys/installed-keys';
 import { LocalStoreError } from '../../services/errors';
 import { InstalledKeyStore } from '../../services/stores';
 import { DeviceIdentity, WorkspaceScope } from '../../services/workspace';
-import { openSqliteStore, type SqliteFileOptions } from './store';
+import { bindingFault, openSqliteStore, type SqliteFileOptions } from './store';
 
 const APPLICATION_ID = 0x4c45504b;
 const fail = (reason: LocalStoreError['reason']) =>
@@ -21,7 +22,10 @@ export const sqliteInstalledKeyStore = (options: SqliteFileOptions) =>
     InstalledKeyStore,
     Effect.gen(function* () {
       const genesis = keyId((yield* WorkspaceScope).genesis.toBytes());
-      const recipient = keyId((yield* DeviceIdentity).signer.publicKey.toBytes());
+      const deviceId = yield* Effect.fromResult(
+        Bytes.deviceId((yield* DeviceIdentity).ledgerSigner?.deviceId)
+      ).pipe(Effect.mapError(() => fail('corrupt')));
+      const recipient = keyId(deviceId.toBytes());
       const db = yield* openSqliteStore({
         ...options,
         applicationId: APPLICATION_ID,
@@ -38,7 +42,8 @@ export const sqliteInstalledKeyStore = (options: SqliteFileOptions) =>
           const meta = connection
             .prepare('SELECT genesis,recipient FROM installed_key_meta WHERE id=1')
             .get() as { genesis?: unknown; recipient?: unknown } | undefined;
-          if (meta?.genesis !== genesis || meta?.recipient !== recipient) throw fail('corrupt');
+          if (meta?.genesis !== genesis || meta?.recipient !== recipient)
+            throw fail(bindingFault(meta, genesis));
         },
       });
       const sql = <A>(work: () => A) =>

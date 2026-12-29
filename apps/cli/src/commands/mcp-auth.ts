@@ -21,7 +21,7 @@ export type McpAuthenticationRequest = AuthenticationParams extends infer P
   : never;
 
 /**
- * This machine's daemon owns sign-in attempts and the OS vault, so every
+ * This machine's daemon owns sign-in attempts and the local credential store, so every
  * `lody mcp auth` action is a local Machine RPC to it. Nothing here reads or
  * writes credentials itself, and no other machine is ever addressed.
  */
@@ -82,7 +82,7 @@ const REASONS: Record<NonNullable<McpAuthenticationResult['reason']>, string> = 
   expired: 'the sign-in expired; sign in again',
   cancelled: 'sign-in was cancelled',
   connection_failed: 'the service could not be reached',
-  storage_unavailable: 'the system credential store is unavailable or locked on this machine',
+  storage_unavailable: 'the local credential store is unavailable on this machine',
 };
 
 export function describeMcpAuthentication(value: McpAuthenticationResult): string {

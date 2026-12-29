@@ -1,3 +1,4 @@
+import { stripLeadingSlashWindowsDrivePath } from '@lody/shared';
 import { isAbsoluteFilePath } from './session-local-file-path';
 import {
   normalizeMarkdownAgentFilePath,
@@ -28,7 +29,7 @@ export function resolveMarkdownImagePath(documentPath: string, src: string): str
     imagePath = src.split(/[?#]/, 1)[0]!;
   }
   if (!imagePath || imagePath.includes('\0')) return null;
-  imagePath = imagePath.replace(/\\/g, '/');
+  imagePath = stripLeadingSlashWindowsDrivePath(imagePath.replace(/\\/g, '/'));
   const base = documentPath.replace(/\\/g, '/');
   const joined = /^(?:\/|[a-z]:\/)/i.test(imagePath)
     ? imagePath
@@ -67,7 +68,7 @@ export function resolveDirectMarkdownFileOpenTarget(href: string): SessionFileOp
     Array.from(path).some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)
   )
     return null;
-  path = path.replace(/\\/gu, '/');
+  path = stripLeadingSlashWindowsDrivePath(path.replace(/\\/gu, '/'));
   return {
     filePath: normalizeIndexedRelativePath(path) ?? path,
     fromMarkdownLink: true,
@@ -127,7 +128,8 @@ export function resolveSessionFileOpenTarget(
     };
   }
 
-  let sourcePath = input.rawPath;
+  const parsedInput = parseMarkdownAgentFileHref(input.rawPath);
+  let sourcePath = parsedInput?.filePath ?? input.rawPath;
   try {
     sourcePath = decodeURIComponent(sourcePath);
   } catch {

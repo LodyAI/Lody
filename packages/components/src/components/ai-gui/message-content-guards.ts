@@ -1,5 +1,11 @@
+import { displayItemHints } from '@lody/shared';
 import { SessionLocalAttachmentSchema } from '@lody/shared/message-schemas';
-import { SESSION_IMAGE_MAX_COUNT, type MessageContent } from '@lody/shared';
+import {
+  LOCAL_WORKTREE_BASE_WARNING_SOURCES,
+  SESSION_IMAGE_MAX_COUNT,
+  type LocalWorktreeBaseWarningSource,
+  type MessageContent,
+} from '@lody/shared';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -14,6 +20,38 @@ const readStringLike = (value: unknown): string | null => {
   const text = toString.call(value);
   return typeof text === 'string' && text !== '[object Object]' ? text : null;
 };
+
+const LOCAL_WORKTREE_BASE_WARNING_SOURCE_VALUES = new Set<string>(
+  Object.values(LOCAL_WORKTREE_BASE_WARNING_SOURCES)
+);
+
+export type LocalWorktreeBaseWarningMeta = {
+  source: LocalWorktreeBaseWarningSource;
+  message: string;
+  branch?: string;
+};
+
+/**
+ * Reads the `agent_warning` meta that records how a fresh local worktree picked its
+ * base. Those notices render as the conversation's origin line, so both the stream
+ * projection and the notice row need the same recognition rule.
+ */
+export function readLocalWorktreeBaseWarningMeta(
+  meta: unknown
+): LocalWorktreeBaseWarningMeta | null {
+  if (!isRecord(meta)) return null;
+  const source = meta.source;
+  if (typeof source !== 'string' || !LOCAL_WORKTREE_BASE_WARNING_SOURCE_VALUES.has(source)) {
+    return null;
+  }
+  const message = readStringLike(meta.message) ?? '';
+  const branch = readStringLike(meta.branch);
+  return {
+    source: source as LocalWorktreeBaseWarningSource,
+    message,
+    ...(branch ? { branch } : {}),
+  };
+}
 
 const normalizeProposedPlanContent = (
   value: Record<string, unknown>
@@ -61,7 +99,11 @@ const isOperationItem = (value: unknown): boolean => {
     return value.target !== undefined && typeof value.inputDurable === 'boolean';
   }
   if (value.status === 'succeeded') {
-    return value.target !== undefined && typeof value.assistantTurnId === 'string';
+    if (value.target === undefined) return false;
+    if (value.standalone === true) {
+      return value.assistantTurnId === undefined && value.output === undefined;
+    }
+    return value.standalone === undefined && typeof value.assistantTurnId === 'string';
   }
   if (value.status === 'failed') return isLodyError(value.error);
   return value.status === 'cancelled';
@@ -87,7 +129,7 @@ export const isMessageContent = (value: unknown): value is MessageContent => {
   switch (type) {
     case 'text':
     case 'thought':
-      return typeof value.text === 'string';
+      return displayItemHints(value)?.proseLength !== undefined || typeof value.text === 'string';
     case 'image':
       return (
         typeof value.imageId === 'string' &&
@@ -125,7 +167,8 @@ export const isMessageContent = (value: unknown): value is MessageContent => {
     case 'proposed_plan':
       return (
         typeof value.turnId === 'string' &&
-        typeof value.markdown === 'string' &&
+        (displayItemHints(value)?.proseLength !== undefined ||
+          typeof value.markdown === 'string') &&
         typeof value.status === 'string' &&
         typeof value.isLatest === 'boolean'
       );
@@ -211,6 +254,31 @@ export const isMessageContent = (value: unknown): value is MessageContent => {
         typeof value.commentId === 'string' &&
         typeof value.body === 'string' &&
         isRecord(value.anchor)
+      );
+    case 'bot_message':
+      return (
+        typeof value.id === 'string' &&
+        value.id.length > 0 &&
+        typeof value.body === 'string' &&
+        (value.images === undefined || Array.isArray(value.images)) &&
+        (value.files === undefined || Array.isArray(value.files)) &&
+        (value.replyTo === undefined || isRecord(value.replyTo)) &&
+        (value.linkedSessionIds === undefined || Array.isArray(value.linkedSessionIds)) &&
+        (value.card === undefined || isRecord(value.card)) &&
+        (value.actionResolutions === undefined || isRecord(value.actionResolutions)) &&
+        (value.createdAt === undefined || typeof value.createdAt === 'number')
+      );
+    case 'bot_status':
+      return (
+        typeof value.status === 'string' &&
+        (value.updatedAt === undefined || typeof value.updatedAt === 'number')
+      );
+    case 'bot_reaction':
+      return (
+        typeof value.emoji === 'string' &&
+        value.emoji.trim().length > 0 &&
+        (value.targetTurnId === undefined || typeof value.targetTurnId === 'string') &&
+        (value.createdAt === undefined || typeof value.createdAt === 'number')
       );
     default:
       return false;

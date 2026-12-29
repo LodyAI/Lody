@@ -1,0 +1,119 @@
+const copy = lody.connectorCopy || {}
+const [domain, setDomain] = useState((CTX.settings && CTX.settings.domain) === 'lark' ? 'lark' : 'feishu')
+const [botEnabled, setBotEnabled] = useState(false)
+const [eventsConfigured, setEventsConfigured] = useState(false)
+
+const isLark = domain === 'lark'
+const portalUrl = isLark ? 'https://open.larksuite.com/app' : 'https://open.feishu.cn/app'
+const portalLabel = isLark ? (copy.openLark || 'Open Lark Developer Console') : (copy.openFeishu || 'Open Feishu Open Platform')
+const scopes =
+  Array.isArray(CTX.setupStepCodes) && Array.isArray(CTX.setupStepCodes[0]) && CTX.setupStepCodes[0].length > 0
+    ? CTX.setupStepCodes[0]
+    : [
+        'im:message.p2p_msg:readonly',
+        'im:message.group_at_msg:readonly',
+        'im:message:readonly',
+        'im:message:send_as_bot',
+        'im:message.reactions:write_only',
+        'im:resource',
+      ]
+const events =
+  Array.isArray(CTX.setupStepCodes) && Array.isArray(CTX.setupStepCodes[1]) && CTX.setupStepCodes[1].length > 0
+    ? CTX.setupStepCodes[1]
+    : ['im.message.receive_v1', 'card.action.trigger']
+
+<Card
+  title={copy.feishuCreate || "Step 1 · Create Feishu / Lark App & Credentials"}
+  subtitle={copy.feishuCredentials || "Create a custom enterprise app, enable Bot + permissions, then enter App ID & App Secret in Lody's secure dialog."}
+>
+  <Column gap={10}>
+    {CTX.lastError ? (
+      <Alert tone="warning" title={copy.previousError || "Previous connection error"}>
+        {CTX.lastError}
+      </Alert>
+    ) : null}
+
+    <SegmentedControl
+      block
+      value={domain}
+      onChange={setDomain}
+      options={[
+        { value: 'feishu', label: copy.regionFeishu || "Feishu (China)" },
+        { value: 'lark', label: copy.regionLark || "Lark (International)" },
+      ]}
+    />
+
+    <Row justify="between" align="center" gap={8}>
+      <Text weight="medium">{copy.console || "Developer Console"}</Text>
+      <Link href={portalUrl}>{portalLabel}</Link>
+    </Row>
+
+    <List marker="number" gap={6}>
+      <List:Item>
+        <Text>
+          {copy.customApp || "Create a Custom App and add the Bot capability."}
+        </Text>
+      </List:Item>
+      <List:Item>
+        <Text>
+          {copy.scopes || "Under Permissions & Scopes, enable the scopes below (click to copy):"}
+        </Text>
+      </List:Item>
+    </List>
+
+    <Row gap={6}>
+      {scopes.map((scope) => (
+        <Button key={scope} variant="secondary" size="mini" onClick={() => lody.copy(scope)}>
+          {copy.copy || 'Copy'} {scope}
+        </Button>
+      ))}
+    </Row>
+
+    <Box variant="subtle" padding={10} radius="md">
+      <Column gap={6}>
+        <Text weight="medium">{copy.callbacks || "Events & Callbacks (Persistent / Long Connection)"}</Text>
+        <Text muted size="sm">
+          {copy.subscribe || "After connecting credentials below, choose Long Connection mode, subscribe to these events, then publish an app version:"}
+        </Text>
+        <Row gap={6}>
+          {events.map((ev) => (
+            <Button key={ev} variant="secondary" size="mini" onClick={() => lody.copy(ev)}>
+              {copy.copy || 'Copy'} {ev}
+            </Button>
+          ))}
+        </Row>
+        <Checkbox checked={botEnabled} onChange={setBotEnabled}>
+          {copy.enabled || "Custom App created & Bot capability added"}
+        </Checkbox>
+        <Checkbox checked={eventsConfigured} onChange={setEventsConfigured}>
+          {copy.secretReady || "App ID & App Secret ready (do not paste secret into chat)"}
+        </Checkbox>
+      </Column>
+    </Box>
+
+    <Divider />
+    <Row justify="between" align="center" gap={8}>
+      <Button
+        variant="ghost"
+        size="small"
+        onClick={() => lody.sendPrompt(copy.feishuHelp || "I hit an issue configuring the Feishu / Lark app in the developer console. Can you help?")}
+      >
+        {copy.help || "Need help"}
+      </Button>
+      <Button
+        variant="primary"
+        size="small"
+        onClick={() =>
+          lody.openConnectorSetup({
+            pluginId: 'feishu',
+            mode: 'credentials',
+            ...(CTX.connectionId ? { connectionId: CTX.connectionId } : {}),
+            ...(CTX.targetBotId ? { botId: CTX.targetBotId } : {}),
+          })
+        }
+      >
+        {copy.enterSecret || "Enter App ID & Secret"}
+      </Button>
+    </Row>
+  </Column>
+</Card>

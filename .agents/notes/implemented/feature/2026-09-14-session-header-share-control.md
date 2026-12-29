@@ -150,8 +150,8 @@ keeps its existing private chip in `SessionInfoBar` and its separate share entry
 in `SessionShareMobileMenu`, and this change does not unify them. The
 publication flow itself, its confirmation and its credential handling are
 untouched; see
-[the dialog and reader layout note](2026-09-09-session-share-dialog-and-reader-layout.md)
-and [static session sharing](2026-09-09-session-sharing.md).
+[the dialog and reader layout note](../../archived/feature/2026-09-09-session-share-dialog-and-reader-layout.md)
+and [static session sharing](../../archived/feature/2026-09-09-session-sharing.md).
 
 ## Follow-up: the Share popover answers "who can open this"
 

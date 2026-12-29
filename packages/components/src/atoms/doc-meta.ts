@@ -7,6 +7,8 @@ import { atomEffect } from 'jotai-effect';
 import type { LoroRepo } from 'loro-repo';
 import {
   isLoroRepoDocDeleted,
+  resolveSessionLogicalParentId,
+  resolveSessionOperationTargetsFromMetas,
   resolveSessionPullRequests,
   getSessionRoomId,
   isAgentConfigDocRoomId,
@@ -122,6 +124,7 @@ const SESSION_LIST_VISIBLE_KEYS: readonly (keyof SessionMeta)[] = [
   'status',
   'lastRunningSeen',
   'lastMessageAt',
+  'unreadMessageAt',
   'lastReadAt',
   'createdAt',
   'userId',
@@ -140,11 +143,14 @@ const SESSION_LIST_VISIBLE_KEYS: readonly (keyof SessionMeta)[] = [
   'project',
   'parentSessionId',
   'childSessionPlacement',
+  'parentConversationId',
   'openedBySessionId',
   'openedByRootSessionId',
+  'openedByBotId',
   'latestUserMsgId',
   'lastHandledUserMsgId',
   'lastFailedUserMsgId',
+  'lastSeenFailedUserMsgId',
   'awaitingUserSince',
   'lastCanceledTurn',
 ] as const;
@@ -326,13 +332,58 @@ export const sessionMetaIdentityAtomFamily = atomFamily((sessionId: SessionId) =
  * The ready projection for `repo`, or null while it bootstraps or belongs to
  * another runtime. Lets runtime startup readers skip a second full meta scan.
  */
-export function readReadyDocMetaCache(
-  store: Pick<JotaiStore, 'get'>,
-  repo: LoroRepo
-): DocMetaCacheSnapshot | null {
+export function readReadyDocMetaCache(store: Pick<JotaiStore, 'get'>, repo: LoroRepo) {
   const scope = store.get(docMetaCacheScopeAtom);
   if (!scope?.ready || scope.runtime.repo !== repo) return null;
   return { sessions: store.get(sessionMetaCacheAtom), machines: store.get(machineMetaCacheAtom) };
+}
+
+/**
+ * Resolves `archive-tree` targets from the ready `sessionMetaCacheAtom` scoped
+ * to `runtime`, falling back to `runtime.readSessionOperationTargets`.
+ * Restricted to status-view and undo flows; Archive uses `readRepoArchiveTreeTargets`.
+ */
+export async function readWarmArchiveTreeTargets(
+  store: Pick<JotaiStore, 'get'>,
+  runtime: WorkspaceRuntime,
+  sessionId: SessionId
+): Promise<readonly [SessionMeta, ...SessionMeta[]]> {
+  const cached = readReadyDocMetaCache(store, runtime.repo);
+  if (cached && cached.sessions[getSessionRoomId(sessionId)]) {
+    try {
+      return resolveSessionOperationTargetsFromMetas(
+        Object.values(cached.sessions),
+        sessionId,
+        'archive-tree'
+      );
+    } catch {
+      /* Fall back to Repo snapshot if cache lookup fails. */
+    }
+  }
+  return runtime.readSessionOperationTargets(sessionId, 'archive-tree');
+}
+
+const repoArchiveTreeTargetsBrand: unique symbol = Symbol('RepoArchiveTreeTargets');
+
+/** Ready Repo `archive-tree` snapshot bound to its runtime and root session. */
+export type RepoArchiveTreeTargets = {
+  readonly [repoArchiveTreeTargetsBrand]: true;
+  readonly runtime: WorkspaceRuntime;
+  readonly rootId: SessionId;
+  readonly targets: readonly [SessionMeta, ...SessionMeta[]];
+};
+
+/** Reads one ready Repo `archive-tree` snapshot for immediate no-dialog archive reuse. */
+export async function readRepoArchiveTreeTargets(
+  runtime: WorkspaceRuntime,
+  sessionId: SessionId
+): Promise<RepoArchiveTreeTargets> {
+  return {
+    [repoArchiveTreeTargetsBrand]: true,
+    runtime,
+    rootId: sessionId,
+    targets: await runtime.readSessionOperationTargets(sessionId, 'archive-tree'),
+  };
 }
 
 /** Background readers can share an active bootstrap for this same Repo. */
@@ -427,6 +478,15 @@ export const allActiveSessionsAtom = createSessionListAtom(
   sessionMetaEqual
 );
 
+/**
+ * Every visible session, archived ones included. Project mode numbers a
+ * coordinator's tasks over this list so accepted (archived) tasks keep theirs.
+ */
+export const allSessionsIncludingArchivedAtom = createSessionListAtom(
+  () => true,
+  (_roomId, session) => session,
+  sessionMetaEqual
+);
 function createChildSessionsAtomFamily(
   relationship: 'contained' | 'opened',
   match: (session: SessionMeta, ownerId: SessionId, owner: SessionMeta | undefined) => boolean,
@@ -480,7 +540,7 @@ export const archivedChildSessionsAtomFamily = createChildSessionsAtomFamily(
 export const openedSessionsAtomFamily = createChildSessionsAtomFamily(
   'opened',
   (session, openerId) =>
-    session.openedBySessionId === openerId &&
+    resolveSessionLogicalParentId(session) === openerId &&
     !session.parentSessionId &&
     session.id !== openerId &&
     !session.isArchived,
@@ -495,6 +555,17 @@ export const sideSessionsAtomFamily = createChildSessionsAtomFamily(
     isContainedSession(session, parent) &&
     session.childSessionPlacement === 'side-panel' &&
     !session.isArchived,
+  byCreatedAtAscending
+);
+
+// Archived side-session conversations for a given parent — surfaced only when
+// reviewing an archived workspace so its side chats stay reachable.
+export const archivedSideSessionsAtomFamily = createChildSessionsAtomFamily(
+  'contained',
+  (session, _parentId, parent) =>
+    isContainedSession(session, parent) &&
+    session.childSessionPlacement === 'side-panel' &&
+    !!session.isArchived,
   byCreatedAtAscending
 );
 
@@ -604,6 +675,44 @@ export const triggerDocMetaRescanAtom = atom(null, (_get, set) => {
   set(docMetaRescanNonceAtom, (nonce) => nonce + 1);
 });
 
+type LocalDocMetaBatchState = {
+  depth: number;
+  flushers: Set<() => void>;
+};
+const localDocMetaBatchByRepo = new WeakMap<LoroRepo, LocalDocMetaBatchState>();
+
+function getLocalDocMetaBatchState(repo: LoroRepo): LocalDocMetaBatchState {
+  let state = localDocMetaBatchByRepo.get(repo);
+  if (!state) {
+    state = { depth: 0, flushers: new Set() };
+    localDocMetaBatchByRepo.set(repo, state);
+  }
+  return state;
+}
+
+/**
+ * Coalesces local `doc-metadata` watch projections for `repo` across an async
+ * batch (including multi-IPC external-metadata commits) into one Jotai update
+ * when `fn` settles, instead of re-sorting session lists on every document.
+ */
+export async function withBatchedLocalDocMetaEvents<T>(
+  repo: LoroRepo,
+  fn: () => Promise<T>
+): Promise<T> {
+  const state = getLocalDocMetaBatchState(repo);
+  state.depth += 1;
+  try {
+    return await fn();
+  } finally {
+    state.depth -= 1;
+    if (state.depth === 0) {
+      for (const flush of [...state.flushers]) {
+        flush();
+      }
+    }
+  }
+}
+
 export const docMetaSubscriptionAtom = atomEffect((get, set) => {
   get(docMetaRescanNonceAtom);
   const runtime = get(activeWorkspaceRuntimeAtom);
@@ -702,6 +811,7 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
 
   const clearCachedDocMeta = (docId: string) => {
     pendingFullMetas.delete(docId);
+    pendingLocalPatches.delete(docId);
     if (isSessionDocRoomId(docId)) {
       set(updateSessionMetasAtom, [[docId, undefined]], keepEqualSessionMeta);
     } else if (isMachineDocRoomId(docId)) {
@@ -734,9 +844,10 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
   };
 
   const hasCachedDocMeta = (docId: string): boolean => {
-    if (isSessionDocRoomId(docId)) return !!getCachedSessionMeta(get, docId);
-    if (isMachineDocRoomId(docId)) return !!get(machineMetaCacheAtom)[docId];
-    if (isAgentConfigDocRoomId(docId)) return !!get(agentConfigMetaCacheAtom)[docId];
+    // A watch callback needs the current projection, not a dependency that restarts the workspace scan on publication.
+    if (isSessionDocRoomId(docId)) return !!getCachedSessionMeta(get.peek, docId);
+    if (isMachineDocRoomId(docId)) return !!get.peek(machineMetaCacheAtom)[docId];
+    if (isAgentConfigDocRoomId(docId)) return !!get.peek(agentConfigMetaCacheAtom)[docId];
     return false;
   };
 
@@ -870,6 +981,9 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
   // mobile main thread. Rejected: microtask-only batching, which still blocks
   // paint until a large CRDT metadata burst is fully projected into Jotai.
   const pendingPatches = new Map<string, Record<string, unknown>>();
+  const pendingLocalPatches = new Map<string, Record<string, unknown>>();
+  let localPatchFlushQueued = false;
+  const localBatchState = getLocalDocMetaBatchState(runtime.repo);
   type ExistenceEvent = { docId: string; state: DocExistenceState };
   const pendingExistenceUpdates: ExistenceEvent[] = [];
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -893,14 +1007,29 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
       pendingReadEpochByDocId.has(docId) ||
         pendingMetaDocIds.has(docId) ||
         (pendingExistenceCounts.get(docId) ?? 0) > 0 ||
-        pendingPatches.has(docId)
+        pendingPatches.has(docId) ||
+        pendingLocalPatches.has(docId)
     );
   }
+
+  const flushLocalPatches = () => {
+    localPatchFlushQueued = false;
+    if (cancelled || pendingLocalPatches.size === 0) {
+      pendingLocalPatches.clear();
+      return;
+    }
+    const entries = [...pendingLocalPatches.entries()];
+    pendingLocalPatches.clear();
+    applyPatchBatchToCache(entries);
+    for (const [docId] of entries) updateProjectionPending(docId);
+  };
+  localBatchState.flushers.add(flushLocalPatches);
 
   const flushPending = () => {
     flushTimer = null;
     if (cancelled) {
       pendingPatches.clear();
+      pendingLocalPatches.clear();
       pendingExistenceUpdates.length = 0;
       return;
     }
@@ -916,7 +1045,11 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
       // Drop accumulated metadata patches for docs that are no longer active
       if (state !== 'active') {
         pendingPatches.delete(docId);
+        pendingLocalPatches.delete(docId);
       }
+    }
+    if (localBatchState.depth === 0 && pendingLocalPatches.size > 0) {
+      flushLocalPatches();
     }
 
     const remainingBudget = DOC_META_EVENT_FLUSH_BATCH_SIZE - existenceBatch.length;
@@ -959,21 +1092,53 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
     (event) => {
       if (cancelled) return;
       if (event.kind === 'doc-metadata') {
-        const patch = event.patch as Record<string, unknown>;
-        // Local writes have already been accepted by Meta Flock. Apply them to
-        // an existing UI projection immediately instead of placing a user
-        // action behind a potentially large reconnect/catch-up batch.
+        let patch = event.patch as Record<string, unknown>;
+        // A sync batch can deliver the legacy whole row after its individual
+        // fields. The watch patch then carries the old archive flag even though
+        // the Repo has the right value. Repeating archive emits no change.
+        if (
+          event.by !== 'local' &&
+          'isArchived' in patch &&
+          isSessionDocRoomId(event.docId) &&
+          runtime.repo.metadataMode === 'legacy'
+        ) {
+          const field = runtime.repo.getMeta().getEntry(['m', event.docId, 'isArchived']);
+          if (field && field.data !== patch.isArchived) {
+            patch = { ...patch, isArchived: field.data ?? null };
+          }
+        }
+        // Local writes have already been accepted by Meta Flock. Coalesce
+        // same-turn (or explicit batch) writes into one Jotai update ahead of
+        // any delayed reconnect/catch-up timer batch.
         if (event.by === 'local' && hasCachedDocMeta(event.docId)) {
           const pendingPatch = pendingPatches.get(event.docId);
           pendingPatches.delete(event.docId);
-          applyPatchBatchToCache([
-            [event.docId, pendingPatch ? { ...pendingPatch, ...patch } : patch],
-          ]);
-          updateProjectionPending(event.docId);
+          const existingLocal = pendingLocalPatches.get(event.docId);
+          if (existingLocal) {
+            if (pendingPatch) Object.assign(existingLocal, pendingPatch);
+            Object.assign(existingLocal, patch);
+          } else {
+            pendingLocalPatches.set(
+              event.docId,
+              pendingPatch ? { ...pendingPatch, ...patch } : { ...patch }
+            );
+          }
+          if (localBatchState.depth === 0 && !localPatchFlushQueued) {
+            localPatchFlushQueued = true;
+            queueMicrotask(flushLocalPatches);
+          }
           return;
         }
 
-        // Merge remote/live patches for the same docId within the same batch.
+        // Merge remote/live patches for the same docId in arrival order. If a
+        // local patch for this docId is still buffered (e.g. inside an active
+        // local batch), fold the newer remote patch onto it so the later local
+        // batch flush cannot overwrite newer remote state.
+        const bufferedLocal = pendingLocalPatches.get(event.docId);
+        if (bufferedLocal) {
+          Object.assign(bufferedLocal, patch);
+          return;
+        }
         const existing = pendingPatches.get(event.docId);
         if (existing) {
           Object.assign(existing, patch);
@@ -989,6 +1154,9 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
           // Invalidate edit leases immediately, not after the metadata batch.
           clearDeletedSessionDraft(e.docId.slice(SESSION_DOC_PREFIX.length));
         }
+        // Any existence transition supersedes an earlier buffered local patch:
+        // deletion/missing clears the doc and activation triggers a full fetch.
+        pendingLocalPatches.delete(e.docId);
         pendingExistenceCounts.set(e.docId, (pendingExistenceCounts.get(e.docId) ?? 0) + 1);
         setProjectionPending(e.docId, true);
         if (e.to === 'deleted') {
@@ -1099,6 +1267,8 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
       clearTimeout(flushTimer);
       flushTimer = null;
     }
+    localBatchState.flushers.delete(flushLocalPatches);
+    pendingLocalPatches.clear();
     handle.unsubscribe();
   };
 });

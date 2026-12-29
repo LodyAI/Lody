@@ -1,0 +1,3 @@
+# install deps first
+pip install -r requirements.txt
+python main.py

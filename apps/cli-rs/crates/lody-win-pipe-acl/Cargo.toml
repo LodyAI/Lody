@@ -1,0 +1,30 @@
+[package]
+name = "lody-win-pipe-acl"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tokio.workspace = true
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }
+
+[lints.rust]
+unused_must_use = "deny"
+
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+large_futures = "warn"
+let_underscore_must_use = "deny"
+result_large_err = "warn"
+todo = "deny"
+unimplemented = "deny"

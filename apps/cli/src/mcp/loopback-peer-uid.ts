@@ -75,7 +75,10 @@ export async function lookupLoopbackPeerUid(peer: LoopbackPeer): Promise<number 
   return null;
 }
 
-const ESTABLISHED_STATE = '01';
+// Active client socket states with kernel-owned peer uid:
+// 01 = TCP_ESTABLISHED, 04 = TCP_FIN_WAIT1, 05 = TCP_FIN_WAIT2, 08 = TCP_CLOSE_WAIT.
+// Excludes 06 (TCP_TIME_WAIT, uid=0) and 0A (TCP_LISTEN).
+const ACTIVE_CLIENT_STATES = new Set(['01', '04', '05', '08']);
 
 export interface ProcNetTcpQuery {
   /** Accepted hex encodings of the peer address (IPv4 and v4-mapped IPv6). */
@@ -95,7 +98,6 @@ export interface ProcNetTcpQuery {
  */
 export function findPeerUidInProcNetTcp(content: string, query: ProcNetTcpQuery): number | null {
   const lines = content.split('\n');
-  // Skip the header line.
   for (let i = 1; i < lines.length; i++) {
     const line = lines[i];
     if (!line) continue;
@@ -106,7 +108,7 @@ export function findPeerUidInProcNetTcp(content: string, query: ProcNetTcpQuery)
     const state = fields[3];
     const uidField = fields[7];
     if (!local || !remote || !state || !uidField) continue;
-    if (state !== ESTABLISHED_STATE) continue;
+    if (!ACTIVE_CLIENT_STATES.has(state.toUpperCase())) continue;
     if (!addressMatches(local, query.peerAddressHexes, query.peerPort)) continue;
     if (!addressMatches(remote, query.serverAddressHexes, query.serverPort)) continue;
     const uid = Number.parseInt(uidField, 10);
@@ -132,7 +134,8 @@ const addressMatches = (procAddress: string, addressHexes: string[], port: numbe
  * AF_INET6 socket — so both encodings are returned for IPv4 input.
  */
 export function ipToProcNetHexes(ip: string): string[] {
-  const v4 = parseIpv4(ip);
+  const trimmed = ip.trim();
+  const v4 = parseIpv4(trimmed);
   if (v4) {
     const v4Hex = bytesToProcNetHex(v4);
     // ::ffff:a.b.c.d — 10 zero bytes, 0xff 0xff, then the IPv4 bytes.
@@ -142,8 +145,15 @@ export function ipToProcNetHexes(ip: string): string[] {
     mapped.set(v4, 12);
     return [v4Hex, bytesToProcNetHex(mapped)];
   }
-  const v6 = parseIpv6(ip);
+  const v6 = parseIpv6(trimmed);
   if (v6) {
+    let isV4Mapped = v6[10] === 0xff && v6[11] === 0xff;
+    for (let i = 0; isV4Mapped && i < 10; i++) {
+      if (v6[i] !== 0) isV4Mapped = false;
+    }
+    if (isV4Mapped) {
+      return [bytesToProcNetHex(v6.subarray(12, 16)), bytesToProcNetHex(v6)];
+    }
     return [bytesToProcNetHex(v6)];
   }
   return [];

@@ -6,7 +6,7 @@ import * as stylex from '@stylexjs/stylex';
 import { withClassName } from '@/lib/stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeRadius, themeSpace } from '../../style/theme-scale.stylex';
-import { copyTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 
 export type DiffFileHeaderActionsProps = {
   readonly path: string;
@@ -52,6 +52,7 @@ export function DiffFileHeaderActions({
   className,
   xstyle,
 }: DiffFileHeaderActionsProps) {
+  const { copyTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
 

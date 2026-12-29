@@ -3,8 +3,7 @@ import {
   getAgentRoleTargets,
   getWorkspaceFlockDocId,
   isMultiTargetAgentRole,
-  listWorkspaceAgentRoles,
-  readWorkspaceFlockRowsFromFlock,
+  readWorkspaceAgentRolesFromFlock,
   snapshotAgentRole,
   type AgentRole,
   type MachineId,
@@ -40,10 +39,12 @@ export const loadWorkspaceAgentRoleCatalog = async (
   });
   const handle = await manager.repo.openFlockDoc(docId);
   return new Map(
-    listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(handle.flock)).map((role) => [
-      role.id,
-      role,
-    ])
+    [
+      ...(manager.workflowMachineId
+        ? await manager.workflowAgentRoles(manager.workflowMachineId)
+        : []),
+      ...readWorkspaceAgentRolesFromFlock(handle.flock),
+    ].map((role) => [role.id, role])
   );
 };
 

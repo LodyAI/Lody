@@ -1,8 +1,9 @@
-import { control } from '@lody/ui/tokens/scales.stylex';
+import { control, text } from '@lody/ui/tokens/scales.stylex';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import * as stylex from '@stylexjs/stylex';
+import { isShortIntervalForCloudRecurrence } from '@/hooks/use-cloud-machine-schedule-alarms';
 import {
   SCHEDULE_CUSTOM_HOURS_MAX,
   SCHEDULE_CUSTOM_MINUTES_MAX,
@@ -39,23 +40,53 @@ const styles = stylex.create({
     display: 'flex',
     minWidth: 0,
     alignItems: 'center',
-    justifyContent: 'flex-end',
-    gap: themeSpace[2],
+    justifyContent: { default: 'flex-start', '@media (min-width: 40rem)': 'flex-end' },
+    flexWrap: 'wrap',
+    rowGap: themeSpace[1.5],
+    columnGap: themeSpace[2],
+  },
+  stepAmount: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+  },
+  stepSelect: {
+    display: 'inline-flex',
+    flexShrink: 0,
   },
   stepField: { width: 'calc(var(--spacing) * 20)', flexShrink: 0 },
-  numeric: { fontVariantNumeric: 'tabular-nums' },
-  stepUnit: { flexShrink: 0, fontSize: '0.9em', color: 'hsl(var(--muted-foreground))' },
-  days: { display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-end', gap: themeSpace[1] },
+  stepUnit: {
+    flexShrink: 0,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    color: 'hsl(var(--muted-foreground))',
+  },
+  days: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    justifyContent: { default: 'flex-start', '@media (min-width: 40rem)': 'flex-end' },
+    gap: themeSpace[1],
+  },
   dateGrid: {
     display: 'grid',
     gridTemplateColumns: 'repeat(7, minmax(0, 1fr))',
     justifyItems: 'end',
   },
   day: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 0,
+    borderWidth: 0,
+    cursor: { default: 'pointer', ':disabled': 'not-allowed' },
+    boxShadow: { ':focus-visible': `0 0 0 2px ${themeColors.ring}` },
     width: themeSpace[7],
     height: themeSpace[7],
     borderRadius: themeRadius.md,
-    fontSize: '0.8em',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    letterSpacing: text.controlTracking,
     fontWeight: themeFontWeight.normal,
     fontVariantNumeric: 'tabular-nums',
     transitionProperty:
@@ -88,21 +119,34 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     color: themeColors.foreground,
   },
   replace: {
     flexShrink: 0,
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    letterSpacing: text.controlTracking,
     color: themeColors.primary,
     textUnderlineOffset: '2px',
     '@media (hover: hover)': { ':hover': { textDecorationLine: 'underline' } },
     ':disabled': { opacity: control.disabledOpacity },
   },
+  shortIntervalNote: {
+    margin: 0,
+    paddingInline: themeSpace[3.5],
+    paddingBottom: themeSpace[2],
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: themeColors.statusWarning,
+  },
   // In Chromium the indicator also opens the picker; hiding it leaves only
   // the editable segments for both time and date-time fields.
   manualTimeInput: {
     width: 'auto',
+    marginLeft: { default: 'calc(var(--spacing) * -2)', '@media (min-width: 40rem)': 0 },
+    boxShadow: { ':focus-visible': `inset 0 0 0 2px ${themeColors.ring}` },
     fontVariantNumeric: 'tabular-nums',
     '::-webkit-calendar-picker-indicator': { display: 'none' },
   },
@@ -191,6 +235,7 @@ export function ScheduleRecurrenceEditor({
   now,
   timeZone,
   disabled,
+  targetIsCloudMachine = false,
 }: {
   value: ScheduleRecurrence;
   onChange: (next: ScheduleRecurrence) => void;
@@ -201,6 +246,7 @@ export function ScheduleRecurrenceEditor({
    */
   timeZone: string;
   disabled?: boolean;
+  targetIsCloudMachine?: boolean;
 }) {
   const { t, i18n } = useTranslation();
   const kindLabels: Record<Exclude<ScheduleRecurrenceKind, 'unsupported'>, string> = {
@@ -315,7 +361,7 @@ export function ScheduleRecurrenceEditor({
             <PropertyRow label={t('schedules.repeat.every', 'Every')}>
               <div {...stylex.props(styles.stepRow)}>
                 {isCustomStep ? (
-                  <>
+                  <div {...stylex.props(styles.stepAmount)}>
                     <NumberField.Root
                       className={stylex.props(styles.stepField).className}
                       value={value.every}
@@ -336,7 +382,7 @@ export function ScheduleRecurrenceEditor({
                     >
                       <NumberField.Input
                         size="small"
-                        className={stylex.props(styles.numeric).className}
+                        style={{ textAlign: 'center', fontVariantNumeric: 'tabular-nums' }}
                         aria-label={
                           value.kind === 'minutes'
                             ? t('schedules.repeat.customMinutes', 'Number of minutes')
@@ -349,39 +395,49 @@ export function ScheduleRecurrenceEditor({
                         ? t('schedules.repeat.unitMinutes', 'minutes')
                         : t('schedules.repeat.unitHours', 'hours')}
                     </span>
-                  </>
+                  </div>
                 ) : null}
-                <Select.Root
-                  value={isCustomStep ? CUSTOM_STEP : String(value.every)}
-                  disabled={disabled}
-                  items={stepItems}
-                  // A controlled Select can emit an empty value while its option
-                  // list is swapped (hours → minutes); that is not a choice.
-                  onValueChange={(every) => {
-                    if (every === CUSTOM_STEP) {
-                      setCustomKind(value.kind);
-                      return;
-                    }
-                    const step = Number(every);
-                    if (Number.isInteger(step) && step > 0) {
-                      setCustomKind(null);
-                      onChange({ ...value, every: step });
-                    }
-                  }}
-                >
-                  <Select.Trigger size="small" aria-label={t('schedules.repeat.every', 'Every')}>
-                    <Select.Value />
-                  </Select.Trigger>
-                  <Select.Content>
-                    {stepItems.map((item) => (
-                      <Select.Item key={item.value} value={item.value}>
-                        {item.label}
-                      </Select.Item>
-                    ))}
-                  </Select.Content>
-                </Select.Root>
+                <div {...stylex.props(styles.stepSelect)}>
+                  <Select.Root
+                    value={isCustomStep ? CUSTOM_STEP : String(value.every)}
+                    disabled={disabled}
+                    items={stepItems}
+                    // A controlled Select can emit an empty value while its option
+                    // list is swapped (hours → minutes); that is not a choice.
+                    onValueChange={(every) => {
+                      if (every === CUSTOM_STEP) {
+                        setCustomKind(value.kind);
+                        return;
+                      }
+                      const step = Number(every);
+                      if (Number.isInteger(step) && step > 0) {
+                        setCustomKind(null);
+                        onChange({ ...value, every: step });
+                      }
+                    }}
+                  >
+                    <Select.Trigger size="small" aria-label={t('schedules.repeat.every', 'Every')}>
+                      <Select.Value />
+                    </Select.Trigger>
+                    <Select.Content>
+                      {stepItems.map((item) => (
+                        <Select.Item key={item.value} value={item.value}>
+                          {item.label}
+                        </Select.Item>
+                      ))}
+                    </Select.Content>
+                  </Select.Root>
+                </div>
               </div>
             </PropertyRow>
+            {targetIsCloudMachine && isShortIntervalForCloudRecurrence(value) ? (
+              <p role="note" {...stylex.props(styles.shortIntervalNote)}>
+                {t(
+                  'schedules.cloudMachineShortIntervalHint',
+                  'Cloud machines sleep automatically after 5 minutes of idle time. Intervals under 10 minutes will keep this cloud machine running continuously.'
+                )}
+              </p>
+            ) : null}
           </Reveal>
         ) : null}
 

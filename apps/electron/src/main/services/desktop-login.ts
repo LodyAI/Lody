@@ -254,13 +254,7 @@ export class DesktopLogin {
       try {
         const session = await Promise.race([operation, timeout])
         if (this.attempt !== attempt) return
-        this.update({ phase: 'authenticated', session, error: null, errorDetail: null })
-        // Post-login services (such as CLI restart) cannot undo authentication.
-        try {
-          this.dependencies.authenticated(session)
-        } catch {
-          /* best effort */
-        }
+        this.publishAuthenticated(session)
       } catch (error) {
         if (this.attempt !== attempt) return
         if (timedOut) {
@@ -279,6 +273,16 @@ export class DesktopLogin {
     this.completion = completion
     await completion
     if (this.completion === completion) this.completion = null
+  }
+
+  publishAuthenticated(session: ElectronAuthCallbackSession): void {
+    this.update({ phase: 'authenticated', session, error: null, errorDetail: null })
+    // Post-login services (such as CLI restart) cannot undo authentication.
+    try {
+      this.dependencies.authenticated(session)
+    } catch {
+      /* best effort */
+    }
   }
 
   cancel(): void {

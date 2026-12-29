@@ -7,7 +7,7 @@ Translation: current
 
 ## 摘要
 
-桌面端 sidebar 的过滤触发器原本是一个绝对定位的 `SidebarFilterPopover`，
+桌面端 sidebar 的过滤触发器原本是一个绝对定位的 `SidebarFilterMenu`，
 覆盖在恰好排第一的分区 header 上，由隐形占位 span 预留位置。它的对齐依赖
 三个没有写下来的常量（`h-7` 的 header 行、`pt-1` 的包裹偏移、占位盒尺寸）
 保持同步，而它们已经悄悄漂移：图标比 header 中线高 4px，比预留槽位偏左
@@ -19,7 +19,7 @@ Translation: current
 ## 决策
 
 `loro-app-sidebar` 创建一个受控 `open`/`onOpenChange` 的
-`SidebarFilterPopover` 元素，渲染进第一个本地项目分区 header（没有本地
+`SidebarFilterMenu` 元素，渲染进第一个本地项目分区 header（没有本地
 分区时则为 GitHub Worktrees / Chats header）。如果过滤条件隐藏了全部
 Workspace 分区，空的主 `SessionList` 会承载同一个行内触发器，让用户仍可切回
 All Tasks。此时空状态会说明当前视图没有任务，并提供“显示全部任务”的直接
@@ -31,7 +31,7 @@ All Tasks。此时空状态会说明当前视图没有任务，并提供“显�
 传给 `LoroSidebar`，用于它内部拥有的槽位——Pinned 和 Updated 列表 header。
 各处门控保持互斥，每次渲染只存在一个挂载点。`LoroSidebar` 保留一个本地
 非受控兜底实例，供未传该 prop 的直接使用方（如 stories）。覆盖层包裹和
-两种尺寸的占位 span 全部删除。`SidebarFilterPopover` 接受可选的受控
+两种尺寸的占位 span 全部删除。`SidebarFilterMenu` 接受可选的受控
 `open` props，否则保留内部状态，因此移动端底部的实例不受影响。
 
 每个 header action 渲染点统一给 action 加 `mr-2`/`pr-2` 内缩——

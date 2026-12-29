@@ -25,4 +25,4 @@ lockfile 存放的是 app 依赖而非 app manifest 版本，因此这个纯版�
 版本编辑操作与工作流结构；真实的 tag 发布未被执行。该嵌套 checkout 缺少依赖且 submodule 未
 初始化，限制了完整的仓库检查。
 
-意图：[tag releases](../../../../specs/tag-releases.md)。
+意图：tag releases。

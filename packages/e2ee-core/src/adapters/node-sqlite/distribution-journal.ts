@@ -7,7 +7,7 @@ import {
   type DistributionTaskRow,
 } from '../../services/stores';
 import { DeviceIdentity, WorkspaceScope } from '../../services/workspace';
-import { openSqliteStore, type SqliteFileOptions } from './store';
+import { bindingFault, deviceBindingKey, openSqliteStore, type SqliteFileOptions } from './store';
 
 const APPLICATION_ID = 0x4c454453;
 const fail = (reason: LocalStoreError['reason']) =>
@@ -35,7 +35,7 @@ export const sqliteDistributionJournal = (options: SqliteDistributionJournalOpti
       if (!Number.isSafeInteger(maxTasks) || maxTasks < 1 || maxTasks > 100000)
         return yield* fail('storage');
       const genesis = keyId((yield* WorkspaceScope).genesis.toBytes());
-      const sender = keyId((yield* DeviceIdentity).signer.publicKey.toBytes());
+      const sender = yield* deviceBindingKey(yield* DeviceIdentity, () => fail('corrupt'));
       const db = yield* openSqliteStore({
         path: options.path,
         mode: options.mode,
@@ -53,7 +53,8 @@ export const sqliteDistributionJournal = (options: SqliteDistributionJournalOpti
           const meta = connection
             .prepare('SELECT genesis,sender FROM distribution_meta WHERE id=1')
             .get() as { genesis?: unknown; sender?: unknown } | undefined;
-          if (meta?.genesis !== genesis || meta?.sender !== sender) throw fail('corrupt');
+          if (meta?.genesis !== genesis || meta?.sender !== sender)
+            throw fail(bindingFault(meta, genesis));
         },
       });
       const sql = <A>(work: () => A) =>
@@ -99,7 +100,8 @@ export const sqliteDistributionJournal = (options: SqliteDistributionJournalOpti
         const meta = db.prepare('SELECT genesis,sender FROM distribution_meta WHERE id=1').get() as
           | Record<string, unknown>
           | undefined;
-        if (meta?.genesis !== genesis || meta?.sender !== sender) throw fail('corrupt');
+        if (meta?.genesis !== genesis || meta?.sender !== sender)
+          throw fail(bindingFault(meta, genesis));
       };
       /** Read back a write inside its transaction; any difference rolls it back. */
       const verify = (expected: DistributionTaskRow) => {

@@ -1,11 +1,17 @@
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { hx } from './harness.tokens.stylex';
+
+const hxBreathe = stylex.keyframes({
+  '0%, 100%': { opacity: 1, transform: 'scale(1)' },
+  '50%': { opacity: 0.68, transform: 'scale(0.9)' },
+});
 
 /**
  * What every harness view draws, ported rule for rule from the design source
  * (`~/dev/ui/app/features/harness/harness.css`): the panel column, a card of
  * ruled rows, a provider record, a tag, a dot, a provider's mark, the segmented
- * track, the override pill and the inline empty state.
+ * track and the inline empty state.
  *
  * Two of the source sheet's mechanisms do not survive the move to StyleX, and
  * the difference is stated here rather than hidden:
@@ -24,18 +30,19 @@ export const parts = stylex.create({
     display: 'flex',
     alignItems: 'flex-start',
     gap: '7px',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: hx.faint,
   },
   footnoteGlyph: { flex: 'none', marginTop: '2px' },
 
-  error: { marginTop: '6px', fontSize: '12px', color: hx.err },
+  error: { marginTop: '6px', fontSize: text.footnoteSize, color: hx.err },
 
   /** A group of records: one card, a line between each pair of rows. */
   list: {
     display: 'grid',
     borderRadius: '12px',
-    boxShadow: `0 0 0 1px ${hx.line}`,
+    backgroundColor: hx.panel,
+    boxShadow: `${hx.card}, 0 0 0 1px ${hx.lineSoft}`,
     overflow: 'hidden',
   },
   /** The rule between two records: longhands, because a shorthand whose colour
@@ -46,52 +53,132 @@ export const parts = stylex.create({
   rows: {
     display: 'grid',
     borderRadius: '12px',
-    boxShadow: `0 0 0 1px ${hx.line}`,
+    boxShadow: `${hx.card}, 0 0 0 1px ${hx.lineSoft}`,
     backgroundColor: hx.panel,
+    overflow: 'hidden',
   },
   row: {
     display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: '20px',
-    padding: '13px 14px',
+    columnGap: '20px',
+    rowGap: '10px',
+    padding: {
+      default: '13px 16px',
+      '@media (max-width: 600px)': '12px 14px',
+    },
     minHeight: '58px',
   },
-  rowTitle: { display: 'flex', alignItems: 'center', gap: '7px', fontWeight: 540, color: hx.ink },
+  rowText: {
+    minWidth: 'min(10rem, 100%)',
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '10rem',
+  },
+  rowTitle: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: '7px',
+    fontWeight: 540,
+    color: hx.ink,
+  },
   rowTitleGlyph: { color: hx.muted },
-  rowHint: { marginTop: '1px', fontSize: '12px', color: hx.muted },
-  rowControl: { flex: 'none' },
+  rowHint: { marginTop: '2px', fontSize: text.footnoteSize, lineHeight: 1.45, color: hx.muted },
+  rowControl: {
+    flex: 'none',
+    display: 'inline-flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: '8px',
+    marginInlineStart: 'auto',
+    maxWidth: '100%',
+  },
 
   /** A provider: its mark, what it is and how it is reached, then its one action. */
   prov: {
-    display: 'grid',
-    gridTemplateColumns: 'auto 1fr auto',
+    display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
     columnGap: '12px',
-    padding: '12px 12px 12px 14px',
-    backgroundColor: hx.panel,
-    transitionProperty: 'background',
-    transitionDuration: '0.2s',
+    rowGap: '8px',
+    padding: '12px 14px',
+    minHeight: '58px',
+    backgroundColor: {
+      default: hx.panel,
+      '@media (hover: hover)': {
+        default: hx.panel,
+        ':hover': `color-mix(in oklab, ${hx.ink} 2.5%, ${hx.panel})`,
+      },
+    },
+    transitionProperty: 'background-color',
+    transitionDuration: '0.15s',
   },
   provConnected: {
-    backgroundImage: `linear-gradient(90deg, ${hx.okSoft}, transparent 45%)`,
+    backgroundImage: `linear-gradient(90deg, color-mix(in oklab, ${hx.ok} 8%, transparent), transparent 42%)`,
   },
-  provText: { minWidth: 0 },
-  provName: { display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 560, color: hx.ink },
-  provSub: {
-    fontSize: '12px',
+  provLead: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: '12px',
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '11rem',
+    minWidth: 'min(11rem, 100%)',
+  },
+  provText: { minWidth: 0, flex: 1 },
+  provName: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: '8px',
+    rowGap: '4px',
+    minWidth: 0,
+    fontWeight: 560,
+    color: hx.ink,
+  },
+  provTitleText: {
+    minWidth: 0,
+    overflowWrap: 'anywhere',
+    wordBreak: 'break-word',
+  },
+  provSpinner: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    flexShrink: 0,
     color: hx.muted,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
   },
-  provMeta: { fontSize: '11.5px', color: hx.faint },
-  provActions: { display: 'flex', alignItems: 'center', gap: '6px' },
+  provSub: {
+    fontSize: text.footnoteSize,
+    lineHeight: 1.4,
+    color: hx.muted,
+    display: '-webkit-box',
+    WebkitBoxOrient: 'vertical',
+    WebkitLineClamp: 2,
+    overflow: 'hidden',
+    overflowWrap: 'anywhere',
+  },
+  provMeta: { fontSize: text.captionSize, color: hx.faint },
+  provActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: '6px',
+    marginInlineStart: 'auto',
+  },
+  /**
+   * A select sitting in `provActions` beside another action. The field well
+   * fills its column (`width: 100%`) for stacked forms, which here would take
+   * the whole action cluster and wrap the button after it onto a second line.
+   */
+  provSelect: { width: 'auto' },
   provWait: {
     display: 'inline-flex',
     alignItems: 'center',
     gap: '8px',
-    fontSize: '12.5px',
+    fontSize: text.footnoteSize,
     color: hx.muted,
   },
   provKey: { gridColumn: '2 / -1', overflow: 'hidden' },
@@ -99,36 +186,114 @@ export const parts = stylex.create({
 
   /** A group that has nothing in it yet. */
   emptyInline: {
-    padding: '22px',
+    padding: '22px 20px',
     borderRadius: '12px',
     textAlign: 'center',
-    fontSize: '13px',
+    fontSize: text.footnoteSize,
+    lineHeight: 1.5,
     color: hx.muted,
-    outline: `1.5px dashed ${hx.guide}`,
-    outlineOffset: '-1.5px',
+    backgroundColor: hx.sunken,
+    boxShadow: `inset 0 0 0 1px ${hx.lineSoft}`,
   },
 
-  /** A value this device sets differently from the profile, and its reset. */
-  override: {
+  /** Machined inline notice banner replacing raw unstyled status/error text. */
+  notice: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: {
+      default: 'nowrap',
+      '@media (max-width: 600px)': 'wrap',
+    },
+    gap: '12px',
+    padding: '10px 12px 10px 13px',
+    borderRadius: '11px',
+    fontSize: text.footnoteSize,
+    lineHeight: 1.45,
+    color: hx.muted,
+    backgroundColor: hx.sunken,
+    boxShadow: `inset 0 0 0 1px ${hx.lineSoft}`,
+  },
+  noticeInfo: {
+    color: hx.text,
+    backgroundColor: `color-mix(in oklab, ${hx.accent} 6%, ${hx.sunken})`,
+    boxShadow: `inset 0 0 0 1px color-mix(in oklab, ${hx.accent} 22%, ${hx.lineSoft})`,
+  },
+  noticeWarning: {
+    color: hx.text,
+    backgroundColor: `color-mix(in oklab, ${hx.warn} 8%, ${hx.sunken})`,
+    boxShadow: `inset 0 0 0 1px color-mix(in oklab, ${hx.warn} 26%, ${hx.lineSoft})`,
+  },
+  noticeDanger: {
+    color: hx.err,
+    backgroundColor: `color-mix(in oklab, ${hx.err} 7%, ${hx.sunken})`,
+    boxShadow: `inset 0 0 0 1px color-mix(in oklab, ${hx.err} 25%, ${hx.lineSoft})`,
+  },
+  noticeLead: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: '9px',
+    minWidth: 0,
+    flex: 1,
+  },
+  noticeIcon: {
+    flexShrink: 0,
+    marginTop: '1.5px',
+    display: 'inline-grid',
+    placeItems: 'center',
+    color: 'inherit',
+    opacity: 0.85,
+  },
+  noticeBody: { minWidth: 0, flex: 1 },
+  noticeTitle: { display: 'block', fontWeight: 560, color: hx.ink, marginBottom: '1px' },
+  noticeAction: { flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: '6px' },
+
+  /** Calm architectural loading placeholders preserving exact row geometry. */
+  skeletonWrap: { display: 'grid', gap: '8px' },
+  skeletonCaption: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: '6px',
-    height: '19px',
-    padding: '0 3px 0 7px',
-    borderRadius: '999px',
-    fontSize: '11px',
-    fontWeight: 520,
-    color: hx.accent,
-    backgroundColor: hx.accentSoft,
+    gap: '7px',
+    paddingInline: '2px',
+    fontSize: text.footnoteSize,
+    color: hx.muted,
   },
-  overrideReset: {
-    height: '15px',
-    padding: '0 6px',
-    borderRadius: '999px',
-    fontSize: '10.5px',
-    color: hx.accent,
-    backgroundColor: hx.panel,
-    boxShadow: `0 0 0 1px color-mix(in srgb, ${hx.accent} 30%, transparent)`,
+  skeletonRow: {
+    display: 'grid',
+    gridTemplateColumns: 'auto 1fr auto',
+    alignItems: 'center',
+    columnGap: '12px',
+    padding: '12px 14px',
+    minHeight: '58px',
+  },
+  skeletonMark: {
+    width: '30px',
+    height: '30px',
+    borderRadius: '8px',
+    backgroundColor: hx.sunken,
+    boxShadow: `inset 0 0 0 1px ${hx.lineSoft}`,
+  },
+  skeletonLines: { display: 'grid', gap: '6px', minWidth: 0 },
+  skeletonTitle: {
+    height: '11px',
+    width: '34%',
+    minWidth: '88px',
+    borderRadius: '5px',
+    backgroundColor: `color-mix(in oklab, ${hx.ink} 8%, transparent)`,
+  },
+  skeletonSub: {
+    height: '9px',
+    width: '56%',
+    minWidth: '132px',
+    borderRadius: '4px',
+    backgroundColor: `color-mix(in oklab, ${hx.ink} 5%, transparent)`,
+  },
+  skeletonPill: {
+    height: '26px',
+    width: '74px',
+    borderRadius: '7px',
+    backgroundColor: hx.sunken,
+    boxShadow: `inset 0 0 0 1px ${hx.lineSoft}`,
   },
 
   /** A standing fact about the thing beside it. */
@@ -139,7 +304,7 @@ export const parts = stylex.create({
     height: '19px',
     padding: '0 7px',
     borderRadius: '999px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: 500,
     color: hx.muted,
     backgroundColor: hx.sunken,
@@ -149,6 +314,16 @@ export const parts = stylex.create({
   tagOk: {
     color: hx.ok,
     backgroundColor: hx.okSoft,
+    boxShadow: 'none',
+  },
+  tagWarn: {
+    color: hx.warn,
+    backgroundColor: `color-mix(in oklab, ${hx.warn} 12%, transparent)`,
+    boxShadow: 'none',
+  },
+  tagErr: {
+    color: hx.err,
+    backgroundColor: `color-mix(in oklab, ${hx.err} 12%, transparent)`,
     boxShadow: 'none',
   },
 
@@ -166,7 +341,10 @@ export const parts = stylex.create({
   dotLive: {
     backgroundColor: hx.ok,
     boxShadow: `0 0 0 3px ${hx.okSoft}`,
-    animationName: 'hx-breathe',
+    animationName: {
+      default: hxBreathe,
+      '@media (prefers-reduced-motion: reduce)': 'none',
+    },
     animationDuration: '2s',
     animationIterationCount: 'infinite',
     animationTimingFunction: 'ease-in-out',
@@ -196,6 +374,9 @@ export const parts = stylex.create({
     // block; without it the thumb lands on whatever ancestor is positioned.
     position: 'relative',
     display: 'inline-flex',
+    maxWidth: '100%',
+    overflowX: 'auto',
+    scrollbarWidth: 'none',
     padding: '2px',
     gap: '1px',
     borderRadius: '9px',
@@ -207,14 +388,22 @@ export const parts = stylex.create({
     height: '28px',
     padding: '0 11px',
     borderRadius: '7px',
-    color: hx.muted,
+    color: {
+      default: hx.muted,
+      '@media (hover: hover)': {
+        default: hx.muted,
+        ':hover': hx.ink,
+      },
+    },
     fontWeight: 500,
     transitionProperty: 'color',
     transitionDuration: '0.15s',
     whiteSpace: 'nowrap',
-    ':hover': { color: hx.ink },
+    WebkitTapHighlightColor: 'transparent',
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
+    boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${hx.accent}` },
   },
-  segItemSm: { height: '24px', padding: '0 9px', fontSize: '12px' },
+  segItemSm: { height: '24px', padding: '0 9px', fontSize: text.footnoteSize },
   segItemActive: { color: hx.ink },
   segDisabled: { opacity: 0.5 },
   segLabel: { position: 'relative', display: 'inline-flex', alignItems: 'center', gap: '5px' },
@@ -229,7 +418,7 @@ export const parts = stylex.create({
   },
   popLabel: {
     padding: '7px 9px 5px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: 500,
     letterSpacing: '0.01em',
     color: hx.faint,
@@ -246,7 +435,13 @@ export const parts = stylex.create({
     color: hx.text,
     transitionProperty: 'background',
     transitionDuration: '0.12s',
-    ':hover': { backgroundColor: hx.hover },
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
+    boxShadow: { default: 'none', ':focus-visible': `inset 0 0 0 2px ${hx.accent}` },
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': hx.hover,
+      ':focus-visible': hx.hover,
+    },
   },
   popItemDevice: { minHeight: '42px' },
   popGlyph: {
@@ -263,8 +458,7 @@ export const parts = stylex.create({
   },
   popTwo: { display: 'grid', minWidth: 0, flex: 1 },
   popTwoName: { fontWeight: 520, color: hx.ink },
-  popTwoMeta: { fontSize: '11.5px', color: hx.muted },
-  popMeta: { marginInlineStart: 'auto', fontSize: '11.5px', color: hx.faint },
+  popTwoMeta: { fontSize: text.captionSize, color: hx.muted },
   popCheck: { width: '14px', flexShrink: 0, color: hx.ink },
   popPlus: {
     width: '28px',
@@ -274,7 +468,6 @@ export const parts = stylex.create({
     color: hx.muted,
   },
   popSep: { height: '1px', marginBlock: '5px', marginInline: '-5px', backgroundColor: hx.lineSoft },
-  popGrow: { flex: 1, minWidth: 0 },
 
   /** The one layer a group measures and moves: a tab's tint, a control's thumb,
    *  a card's ring. It belongs to the container, so it never inherits an item's
@@ -318,6 +511,8 @@ export const parts = stylex.create({
     color: hx.muted,
     transitionProperty: 'background, color',
     transitionDuration: '0.15s',
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
+    boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${hx.accent}` },
     ':hover': { color: hx.ink, backgroundColor: hx.hover },
   },
 
@@ -326,8 +521,9 @@ export const parts = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: '5px',
+    borderRadius: '4px',
     color: hx.muted,
-    fontSize: '12.5px',
+    fontSize: text.subheadlineSize,
     fontWeight: 500,
     textDecoration: 'underline',
     textDecorationColor: hx.line,
@@ -335,11 +531,11 @@ export const parts = stylex.create({
     cursor: 'pointer',
     transitionProperty: 'color, text-decoration-color',
     transitionDuration: '0.15s',
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
+    boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${hx.accent}` },
     ':hover': { color: hx.ink, textDecorationColor: 'currentColor' },
   },
   linkDanger: { ':hover': { color: hx.err } },
-
-  copyIcon: { display: 'grid', placeItems: 'center' },
 
   /** A field's shell, where the control is not a design-system input. */
   input: {
@@ -349,19 +545,21 @@ export const parts = stylex.create({
     borderWidth: 0,
     borderRadius: '8px',
     fontFamily: 'inherit',
-    fontSize: 'inherit',
+    fontSize: { default: 'inherit', '@media (max-width: 639px)': text.headlineSize },
     color: hx.ink,
     backgroundColor: hx.panel,
-    boxShadow: `inset 0 1px 2px rgb(0 0 0 / 0.04), 0 0 0 1px ${hx.line}`,
-    outline: 'none',
+    boxShadow: {
+      default: `inset 0 1px 2px rgb(0 0 0 / 0.04), 0 0 0 1px ${hx.line}`,
+      ':focus-visible': `0 0 0 1px ${hx.accent}, 0 0 0 4px ${hx.accentSoft}`,
+    },
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
     transitionProperty: 'box-shadow',
     transitionDuration: '0.15s',
     '::placeholder': { color: hx.faint },
-    ':focus': { boxShadow: `0 0 0 1px ${hx.accent}, 0 0 0 4px ${hx.accentSoft}` },
   },
   inputMono: {
     fontFamily: 'var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace)',
-    fontSize: '12.5px',
+    fontSize: text.subheadlineSize,
   },
 
   /** The harness's own prose scale, at the surface's 13px base. */

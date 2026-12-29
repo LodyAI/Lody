@@ -15,7 +15,7 @@ Windows startup recovery cannot safely infer whole-tree release from recorded ro
 PIDs: descendants may outlive their parent and PID reuse changes identity. Stage 2
 proposes acquisition-time Windows Job Object or equivalent controlled-container
 ownership, with durable generation identities and verifiable whole-container exit.
-It is not implemented by the [manual recovery change](../../archived/bug-fix/2026-10-21-manual-inbox-recovery.md).
+It is not implemented by the manual recovery change.
 The [availability decision](../../implemented/bug-fix/2026-10-29-inbox-no-durable-block.md) replaces offline proof and durable admission blocking; this proposal concerns future cleanup containment only.
 
 ## Revisit trigger and proposed boundary

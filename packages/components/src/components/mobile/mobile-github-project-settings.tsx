@@ -104,7 +104,12 @@ export function MobileGithubProjectSettings({
             </MobileSettingsSection>
           </>
         }
-        lower={<MobileProjectSkillsRow source={skillsSource} />}
+        lower={
+          <MobileProjectSkillsRow
+            source={skillsSource}
+            onOpenWorktreeSetup={() => setSheetOpen(true)}
+          />
+        }
       />
 
       <MobileWorktreeConfigSheet

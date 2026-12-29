@@ -15,7 +15,7 @@ Electron 打包同时排除 Sparkle 构建归档，保留 native addon 和单独
 
 ## 决策与边界
 
-`scripts/cli-native-deps.mjs` 负责 CLI 运行时文件。清空暂存目录后，显式选择
+`apps/electron/scripts/cli-native-deps.mjs` 负责 CLI 运行时文件。清空暂存目录后，显式选择
 Node 发行目录，不再复制 browser、bundler、web 和 base64 版本。
 保持包元数据不变，使 Node 条件导出和 `require.resolve` 继续正常工作。
 renderer 单独构建浏览器 WASM，不能对其依赖应用这项裁剪。

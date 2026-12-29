@@ -4,14 +4,15 @@ import {
   AgentRoleSnapshotSchema,
   buildAgentMessageAuthor,
   MemoryBindingSchema,
+  type SessionTurnInputConfig,
 } from '@lody/shared';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { InboxSqlite } from './inbox/sqlite';
+import { buildDirectChildCompletionOperationId, InboxSqlite } from './inbox/sqlite';
 import type { InboxBatch, InboxScope } from './inbox/model';
 import { cancelManuallyStoppedTargets } from './inbox/rules';
-import { reboundOutputPreview } from './output-preview';
+import { reboundOutputPreview, truncateUtf8HeadTail } from './output-preview';
 
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
@@ -62,6 +63,7 @@ const FrozenConfigSchema = z
     agentConfigId: z.string().optional(),
     inputConfig: z.record(z.string(), z.unknown()),
     sourceTurnId: z.string().trim().min(1).optional(),
+    originThreadId: z.string().trim().min(1).max(320).optional(),
     notificationOriginTurnIds: z.array(z.string().min(1)).optional(),
     targetDispatchConfigs: z
       .array(
@@ -93,6 +95,33 @@ const FrozenConfigSchema = z
       .optional(),
   })
   .strict();
+
+const BotOperationItemsSchema = z.array(
+  z.object({
+    target: z
+      .object({
+        sessionId: z.string().optional(),
+        userTurnId: z.string().optional(),
+      })
+      .nullish(),
+    sessionId: z.string().optional(),
+    assistantTurnId: z.string().optional(),
+    status: z.string().optional(),
+  })
+);
+
+const BotFrozenConfigSummarySchema = z.object({
+  sourceTurnId: z.string().optional(),
+  inputConfig: z.record(z.string(), z.unknown()).optional(),
+});
+
+const parseJsonOr = <T>(text: string, schema: z.ZodType<T>, label: string, fallback: T): T => {
+  try {
+    return parseJson(text, schema, label);
+  } catch {
+    return fallback;
+  }
+};
 
 const OperationRowSchema = z
   .object({
@@ -198,57 +227,26 @@ const normalizeCanonicalValue = (value: unknown): unknown => {
   return value;
 };
 
-const truncateUtf8 = (value: string, maxBytes: number) => {
-  const originalBytes = Buffer.byteLength(value, 'utf8');
-  if (originalBytes <= maxBytes) return { value, omittedBytes: 0 };
-  const marker = maxBytes >= 5 ? '\n…\n' : '';
-  const chars = Array.from(value);
-  const render = (keptCharacters: number) => {
-    const headCount = Math.ceil(keptCharacters / 2);
-    const tailCount = keptCharacters - headCount;
-    return `${chars.slice(0, headCount).join('')}${marker}${chars
-      .slice(chars.length - tailCount)
-      .join('')}`;
-  };
-  let low = 0;
-  let high = chars.length;
-  let keptCharacters = 0;
-  while (low <= high) {
-    const middle = Math.floor((low + high) / 2);
-    if (Buffer.byteLength(render(middle), 'utf8') <= maxBytes) {
-      keptCharacters = middle;
-      low = middle + 1;
-    } else {
-      high = middle - 1;
-    }
-  }
-  const headCount = Math.ceil(keptCharacters / 2);
-  const tailCount = keptCharacters - headCount;
-  const kept = `${chars.slice(0, headCount).join('')}${chars.slice(chars.length - tailCount).join('')}`;
-  return {
-    value: render(keptCharacters),
-    omittedBytes: originalBytes - Buffer.byteLength(kept, 'utf8'),
-  };
-};
-
 const boundCompletionFreeText = (
   completion: LodyOperationCompletion,
   maxBytesPerText: number
 ): LodyOperationCompletion => {
   let omittedBytes = 0;
   const boundError = (error: LodyError): LodyError => {
-    const bounded = truncateUtf8(error.message, maxBytesPerText);
-    omittedBytes += bounded.omittedBytes;
-    if (error.detail === undefined) return { ...error, message: bounded.value };
-    const boundedDetail = truncateUtf8(error.detail, maxBytesPerText);
-    omittedBytes += boundedDetail.omittedBytes;
-    return { ...error, message: bounded.value, detail: boundedDetail.value };
+    const bounded = truncateUtf8HeadTail(error.message, maxBytesPerText);
+    omittedBytes += bounded.omittedBytes ?? 0;
+    if (error.detail === undefined) return { ...error, message: bounded.text };
+    const boundedDetail = truncateUtf8HeadTail(error.detail, maxBytesPerText);
+    omittedBytes += boundedDetail.omittedBytes ?? 0;
+    return { ...error, message: bounded.text, detail: boundedDetail.text };
   };
   const boundResult = (result: { items: LodyOperationItemResult[] }) => ({
     items: result.items.map((item): LodyOperationItemResult => {
-      const boundedLabel = item.label ? truncateUtf8(item.label, maxBytesPerText) : undefined;
-      if (boundedLabel) omittedBytes += boundedLabel.omittedBytes;
-      const label = boundedLabel?.value;
+      const boundedLabel = item.label
+        ? truncateUtf8HeadTail(item.label, maxBytesPerText)
+        : undefined;
+      if (boundedLabel) omittedBytes += boundedLabel.omittedBytes ?? 0;
+      const label = boundedLabel?.text;
       if (item.status === 'failed') {
         return {
           ...item,
@@ -256,7 +254,7 @@ const boundCompletionFreeText = (
           error: boundError(item.error),
         };
       }
-      if (item.status === 'succeeded' && item.output) {
+      if (item.status === 'succeeded' && !item.standalone && item.output) {
         const rebounded = reboundOutputPreview(item.output, maxBytesPerText, {
           sessionId: item.target.sessionId,
           turnId: item.assistantTurnId,
@@ -266,14 +264,16 @@ const boundCompletionFreeText = (
             Buffer.byteLength(item.output.text, 'utf8') - Buffer.byteLength(rebounded.text, 'utf8');
           return { ...item, ...(label !== undefined ? { label } : {}), output: rebounded };
         }
-        const boundedOutput = truncateUtf8(item.output.text, maxBytesPerText);
-        omittedBytes += boundedOutput.omittedBytes;
-        const outputOmittedBytes = (item.output.omittedBytes ?? 0) + boundedOutput.omittedBytes;
+        const boundedOutput = truncateUtf8HeadTail(item.output.text, maxBytesPerText);
+        const boundedOmitted = boundedOutput.omittedBytes ?? 0;
+        omittedBytes += boundedOmitted;
+        const outputOmittedBytes = (item.output.omittedBytes ?? 0) + boundedOmitted;
         return {
           ...item,
           ...(label !== undefined ? { label } : {}),
           output: {
-            text: boundedOutput.value,
+            text: boundedOutput.text,
+            ...(item.output.attachments?.length ? { attachments: item.output.attachments } : {}),
             ...(outputOmittedBytes > 0
               ? { truncated: true as const, omittedBytes: outputOmittedBytes }
               : {}),
@@ -343,6 +343,35 @@ export type AcceptOperationOptions = {
    * acceptance (quoted messages). Defaults to the canonical command itself.
    */
   fingerprintCommand?: unknown;
+};
+
+export type BotReadCursorRow = {
+  targetSessionId: string;
+  latestUserMsgId?: string;
+  lastMessageAt: number;
+  statusSignature: string;
+  prSignature: string;
+  updatedAt: number;
+};
+
+export type BotReadCursorInput = {
+  targetSessionId: string;
+  latestUserMsgId?: string;
+  lastMessageAt: number;
+  statusSignature: string;
+  prSignature: string;
+};
+
+export type BotCursorStorePort = {
+  readBotTurnDelta(coordinatorSessionId: SessionId, userTurnId: string): string | undefined;
+  readBotCursors(coordinatorSessionId: SessionId): Map<string, BotReadCursorRow>;
+  commitBotTurnDelta(args: {
+    coordinatorSessionId: SessionId;
+    userTurnId: string;
+    deltaText: string;
+    cursors: readonly BotReadCursorInput[];
+    removedTargetIds?: readonly string[];
+  }): void;
 };
 
 export class LodyOperationStore {
@@ -722,6 +751,11 @@ export class LodyOperationStore {
       if (current.state !== 'active') return current;
       const merged = items.map((item, index) => {
         const existing = current.items[index];
+        // Never regress an already-terminal item written by concurrent reconciliation
+        // (e.g. a fast tracked sibling in a mixed batch finishing during MCP create).
+        if (item.status === 'active' && existing && existing.status !== 'active') {
+          return existing;
+        }
         if (
           item.status === 'active' &&
           !item.inputDurable &&
@@ -880,13 +914,29 @@ export class LodyOperationStore {
 
       if (!durableCompletion) throw new Error('Finished Operation is missing its completion.');
       if (current.state === 'active') {
-        this.db
-          .prepare(
-            `UPDATE operations
-             SET state = 'finished', completion_json = ?, finished_at = ?
-             WHERE requester_session_id = ? AND operation_id = ? AND state = 'active'`
-          )
-          .run(JSON.stringify(terminal), finishedAt, requesterSessionId, operationId);
+        if (terminal.type === 'result') {
+          this.db
+            .prepare(
+              `UPDATE operations
+               SET state = 'finished', items_json = ?, completion_json = ?, finished_at = ?
+               WHERE requester_session_id = ? AND operation_id = ? AND state = 'active'`
+            )
+            .run(
+              JSON.stringify(terminal.value.items),
+              JSON.stringify(terminal),
+              finishedAt,
+              requesterSessionId,
+              operationId
+            );
+        } else {
+          this.db
+            .prepare(
+              `UPDATE operations
+               SET state = 'finished', completion_json = ?, finished_at = ?
+               WHERE requester_session_id = ? AND operation_id = ? AND state = 'active'`
+            )
+            .run(JSON.stringify(terminal), finishedAt, requesterSessionId, operationId);
+        }
       }
       this.inbox.indexCompletion({
         ...current,
@@ -930,7 +980,327 @@ export class LodyOperationStore {
       this.db
         .prepare('DELETE FROM operations WHERE requester_session_id = ?')
         .run(requesterSessionId);
+      this.db
+        .prepare('DELETE FROM bot_read_cursors WHERE bot_session_id = ? OR target_session_id = ?')
+        .run(requesterSessionId, requesterSessionId);
+      this.db
+        .prepare(
+          'DELETE FROM bot_child_watermarks WHERE bot_session_id = ? OR target_session_id = ?'
+        )
+        .run(requesterSessionId, requesterSessionId);
+      this.db
+        .prepare('DELETE FROM bot_turn_deltas WHERE bot_session_id = ?')
+        .run(requesterSessionId);
     }).immediate();
+  }
+
+  readBotChildWatermarks(coordinatorSessionId: SessionId): Map<string, string> {
+    const rows = this.db
+      .prepare(
+        `SELECT target_session_id, settled_turn_id
+         FROM bot_child_watermarks
+         WHERE bot_session_id = ?`
+      )
+      .all(coordinatorSessionId) as Array<{
+      target_session_id: string;
+      settled_turn_id: string;
+    }>;
+    const out = new Map<string, string>();
+    for (const row of rows) {
+      out.set(row.target_session_id, row.settled_turn_id);
+    }
+    return out;
+  }
+
+  inspectBotTarget(
+    coordinatorSessionId: SessionId,
+    targetSessionId: SessionId,
+    settledTurnId: string
+  ): {
+    active: boolean;
+    covered: boolean;
+    sourceTurnId?: string;
+    inputConfig?: SessionTurnInputConfig;
+  } {
+    const rows = this.db
+      .prepare(
+        `SELECT state, items_json, frozen_config_json
+         FROM operations
+         WHERE requester_session_id = ? AND items_json LIKE ?
+         ORDER BY created_at DESC`
+      )
+      .all(coordinatorSessionId, `%"sessionId":${JSON.stringify(targetSessionId)}%`) as Array<{
+      state: 'active' | 'finished';
+      items_json: string;
+      frozen_config_json: string;
+    }>;
+    let active = false;
+    let covered = false;
+    let sourceTurnId: string | undefined;
+    let inputConfig: SessionTurnInputConfig | undefined;
+    const expectedAssistantId = `assistant:${settledTurnId}`;
+    for (const row of rows) {
+      const items = parseJsonOr(row.items_json, BotOperationItemsSchema, 'Operation items', []);
+      const matchingItems = items.filter((item) => item.target?.sessionId === targetSessionId);
+      if (matchingItems.length === 0) continue;
+      if (row.state === 'active') active = true;
+      for (const item of matchingItems) {
+        if (
+          item.target?.userTurnId === settledTurnId ||
+          item.assistantTurnId === expectedAssistantId
+        ) {
+          covered = true;
+        }
+      }
+      if (!sourceTurnId || !inputConfig) {
+        const frozen = parseJsonOr(
+          row.frozen_config_json,
+          BotFrozenConfigSummarySchema,
+          'frozen continuation configuration',
+          undefined
+        );
+        if (!sourceTurnId && frozen?.sourceTurnId) {
+          sourceTurnId = frozen.sourceTurnId;
+        }
+        if (!inputConfig && frozen?.inputConfig) {
+          inputConfig = frozen.inputConfig as SessionTurnInputConfig;
+        }
+      }
+    }
+    return {
+      active,
+      covered,
+      ...(sourceTurnId ? { sourceTurnId } : {}),
+      ...(inputConfig ? { inputConfig } : {}),
+    };
+  }
+
+  recordBotDirectChildCompletion(args: {
+    workspaceId: WorkspaceId;
+    coordinatorSessionId: SessionId;
+    userId: string;
+    targetSessionId: SessionId;
+    settledTurnId: string;
+    sourceTurnId?: string;
+    inputConfig?: SessionTurnInputConfig;
+    completion?: LodyOperationCompletion;
+    createdAt?: string;
+    completedAt?: string;
+  }): boolean {
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    let inserted = false;
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO bot_child_watermarks (
+             bot_session_id,
+             target_session_id,
+             settled_turn_id,
+             updated_at
+           ) VALUES (?, ?, ?, ?)
+           ON CONFLICT(bot_session_id, target_session_id) DO UPDATE SET
+             settled_turn_id = excluded.settled_turn_id,
+             updated_at = excluded.updated_at`
+        )
+        .run(args.coordinatorSessionId, args.targetSessionId, args.settledTurnId, nowMs);
+      if (args.completion && args.settledTurnId) {
+        inserted = this.inbox.indexDirectCompletion({
+          workspaceId: args.workspaceId,
+          sessionId: args.coordinatorSessionId,
+          userId: args.userId,
+          operationId: buildDirectChildCompletionOperationId(
+            args.targetSessionId,
+            args.settledTurnId
+          ),
+          ...(args.sourceTurnId ? { sourceTurnId: args.sourceTurnId } : {}),
+          createdAt: args.createdAt ?? nowIso,
+          completedAt: args.completedAt ?? nowIso,
+          completion: args.completion,
+          ...(args.inputConfig ? { inputConfig: args.inputConfig } : {}),
+        });
+      }
+    }).immediate();
+    return inserted;
+  }
+
+  readBotTurnDelta(coordinatorSessionId: SessionId, userTurnId: string): string | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT delta_text FROM bot_turn_deltas WHERE bot_session_id = ? AND user_turn_id = ?'
+      )
+      .get(coordinatorSessionId, userTurnId) as { delta_text: string } | undefined;
+    return row?.delta_text;
+  }
+
+  readBotCursors(coordinatorSessionId: SessionId): Map<string, BotReadCursorRow> {
+    const rows = this.db
+      .prepare(
+        `SELECT target_session_id, latest_user_msg_id, last_message_at, status_signature, pr_signature, updated_at
+         FROM bot_read_cursors
+         WHERE bot_session_id = ?`
+      )
+      .all(coordinatorSessionId) as Array<{
+      target_session_id: string;
+      latest_user_msg_id: string | null;
+      last_message_at: number;
+      status_signature: string;
+      pr_signature: string;
+      updated_at: number;
+    }>;
+    const out = new Map<string, BotReadCursorRow>();
+    for (const row of rows) {
+      out.set(row.target_session_id, {
+        targetSessionId: row.target_session_id,
+        ...(row.latest_user_msg_id ? { latestUserMsgId: row.latest_user_msg_id } : {}),
+        lastMessageAt: row.last_message_at,
+        statusSignature: row.status_signature,
+        prSignature: row.pr_signature,
+        updatedAt: row.updated_at,
+      });
+    }
+    return out;
+  }
+
+  commitBotTurnDelta(args: {
+    coordinatorSessionId: SessionId;
+    userTurnId: string;
+    deltaText: string;
+    cursors: readonly BotReadCursorInput[];
+    removedTargetIds?: readonly string[];
+  }): void {
+    const nowMs = this.now();
+    this.transaction(() => {
+      if (args.removedTargetIds && args.removedTargetIds.length > 0) {
+        const deleteStmt = this.db.prepare(
+          'DELETE FROM bot_read_cursors WHERE bot_session_id = ? AND target_session_id = ?'
+        );
+        for (const targetId of args.removedTargetIds) {
+          deleteStmt.run(args.coordinatorSessionId, targetId);
+        }
+      }
+      if (args.cursors.length > 0) {
+        const upsertStmt = this.db.prepare(
+          `INSERT INTO bot_read_cursors (
+             bot_session_id,
+             target_session_id,
+             latest_user_msg_id,
+             last_message_at,
+             status_signature,
+             pr_signature,
+             updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(bot_session_id, target_session_id) DO UPDATE SET
+             latest_user_msg_id = excluded.latest_user_msg_id,
+             last_message_at = excluded.last_message_at,
+             status_signature = excluded.status_signature,
+             pr_signature = excluded.pr_signature,
+             updated_at = excluded.updated_at`
+        );
+        for (const cursor of args.cursors) {
+          upsertStmt.run(
+            args.coordinatorSessionId,
+            cursor.targetSessionId,
+            cursor.latestUserMsgId ?? null,
+            cursor.lastMessageAt,
+            cursor.statusSignature,
+            cursor.prSignature,
+            nowMs
+          );
+        }
+      }
+      this.db
+        .prepare(
+          `INSERT INTO bot_turn_deltas (
+             bot_session_id,
+             user_turn_id,
+             delta_text,
+             updated_at
+           ) VALUES (?, ?, ?, ?)
+           ON CONFLICT(bot_session_id) DO UPDATE SET
+             user_turn_id = excluded.user_turn_id,
+             delta_text = excluded.delta_text,
+             updated_at = excluded.updated_at`
+        )
+        .run(args.coordinatorSessionId, args.userTurnId, args.deltaText, nowMs);
+    }).immediate();
+  }
+
+  readBotStoreDiagnostics(coordinatorSessionId: SessionId): {
+    cursors: BotReadCursorRow[];
+    lastTurnDelta?: { userTurnId: string; deltaText: string; updatedAt: number };
+    operations: Array<{
+      operationId: string;
+      kind: string;
+      state: 'active' | 'finished';
+      createdAt: string;
+      finishedAt?: string;
+      targets: Array<{ sessionId?: string; status: string }>;
+    }>;
+  } {
+    const cursors = [...this.readBotCursors(coordinatorSessionId).values()].sort(
+      (a, b) =>
+        b.lastMessageAt - a.lastMessageAt || a.targetSessionId.localeCompare(b.targetSessionId)
+    );
+    const deltaRow = this.db
+      .prepare(
+        'SELECT user_turn_id, delta_text, updated_at FROM bot_turn_deltas WHERE bot_session_id = ?'
+      )
+      .get(coordinatorSessionId) as
+      | { user_turn_id: string; delta_text: string; updated_at: number }
+      | undefined;
+    const opRows = this.db
+      .prepare(
+        `SELECT operation_id, kind, state, created_at, finished_at, items_json
+         FROM operations
+         WHERE requester_session_id = ?
+         ORDER BY created_at DESC, operation_id DESC
+         LIMIT 20`
+      )
+      .all(coordinatorSessionId) as Array<{
+      operation_id: string;
+      kind: string;
+      state: 'active' | 'finished';
+      created_at: string;
+      finished_at: string | null;
+      items_json: string;
+    }>;
+    const operations = opRows.map((row) => {
+      const parsedItems = parseJsonOr(
+        row.items_json,
+        BotOperationItemsSchema,
+        'Operation items',
+        []
+      );
+      const targets = parsedItems.map((item) => {
+        const sid = item.target?.sessionId ?? item.sessionId;
+        return {
+          ...(sid ? { sessionId: sid } : {}),
+          status: item.status ?? 'unknown',
+        };
+      });
+      return {
+        operationId: row.operation_id,
+        kind: row.kind,
+        state: row.state,
+        createdAt: row.created_at,
+        ...(row.finished_at ? { finishedAt: row.finished_at } : {}),
+        targets,
+      };
+    });
+    return {
+      cursors,
+      ...(deltaRow
+        ? {
+            lastTurnDelta: {
+              userTurnId: deltaRow.user_turn_id,
+              deltaText: deltaRow.delta_text,
+              updatedAt: deltaRow.updated_at,
+            },
+          }
+        : {}),
+      operations,
+    };
   }
 
   snapshot(operation: StoredLodyOperation): LodyOperationSnapshot {
@@ -1142,7 +1512,9 @@ export class LodyOperationStore {
       }
     }
     if (Buffer.byteLength(JSON.stringify(best), 'utf8') > LODY_OPERATION_COMPLETION_MAX_BYTES) {
-      throw new Error('Operation completion structural envelope exceeds the 64 KiB bound.');
+      throw new Error(
+        `Operation completion structural envelope exceeds the ${Math.round(LODY_OPERATION_COMPLETION_MAX_BYTES / 1024)} KiB bound.`
+      );
     }
     return best;
   }
@@ -1244,6 +1616,11 @@ export class LodyOperationStore {
       CREATE INDEX IF NOT EXISTS operations_active_owner
       ON operations (workspace_id, owner_machine_id, state, deadline_at);
 
+      CREATE INDEX IF NOT EXISTS operations_progress_owner
+      ON operations (workspace_id, owner_machine_id, created_at, requester_session_id, operation_id)
+      WHERE state = 'finished'
+        AND kind IN ('session_create', 'session_create_many', 'session_chat', 'session_chat_many');
+
       CREATE TABLE IF NOT EXISTS operation_retired_ids (
         requester_session_id TEXT NOT NULL,
         operation_id TEXT NOT NULL,
@@ -1308,6 +1685,29 @@ export class LodyOperationStore {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS bot_read_cursors (
+        bot_session_id TEXT NOT NULL,
+        target_session_id TEXT NOT NULL,
+        latest_user_msg_id TEXT,
+        last_message_at INTEGER NOT NULL DEFAULT 0,
+        status_signature TEXT NOT NULL DEFAULT '',
+        pr_signature TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (bot_session_id, target_session_id)
+      );
+      CREATE TABLE IF NOT EXISTS bot_turn_deltas (
+        bot_session_id TEXT PRIMARY KEY,
+        user_turn_id TEXT NOT NULL,
+        delta_text TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS bot_child_watermarks (
+        bot_session_id TEXT NOT NULL,
+        target_session_id TEXT NOT NULL,
+        settled_turn_id TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (bot_session_id, target_session_id)
+      );
     `);
       if (hasInbox) {
         if (needsV2InboxCleanup) {
@@ -1360,6 +1760,7 @@ export class LodyOperationStore {
     const requiredObjects = new Set([
       'table:operations',
       'index:operations_active_owner',
+      'index:operations_progress_owner',
       'table:operation_retired_ids',
       'trigger:operations_retire_id',
       'trigger:operations_reject_retired_id',
@@ -1368,6 +1769,9 @@ export class LodyOperationStore {
       'table:orchestration_meta',
       'table:operation_authors',
       'table:operation_inputs',
+      'table:bot_read_cursors',
+      'table:bot_turn_deltas',
+      'table:bot_child_watermarks',
     ]);
     const existingObjects = this.db
       .prepare(

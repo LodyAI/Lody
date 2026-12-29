@@ -20,8 +20,8 @@ export const hx = stylex.defineVars({
 
   ink: 'hsl(var(--foreground))',
   text: 'hsl(var(--foreground))',
-  muted: 'hsl(var(--muted-foreground))',
-  faint: 'color-mix(in oklab, hsl(var(--muted-foreground)) 55%, transparent)',
+  muted: 'color-mix(in oklab, hsl(var(--foreground)) 26%, hsl(var(--muted-foreground)))',
+  faint: 'color-mix(in oklab, hsl(var(--foreground)) 18%, hsl(var(--muted-foreground)))',
 
   line: 'hsl(var(--border))',
   lineSoft: 'color-mix(in oklab, hsl(var(--border)) 55%, transparent)',
@@ -55,17 +55,4 @@ export const hx = stylex.defineVars({
   r: '10px',
   rLg: '14px',
   ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
-
-  /** The terminal block's own ink: a command is dark in both palettes. */
-  cmdBg: '#0f0f12',
-  cmdInk: '#e9e9ee',
-  cmdDim: '#6e6e78',
-  cmdShadow:
-    'inset 0 1px 0 rgb(255 255 255 / 0.06), 0 0 0 1px #000, 0 6px 14px -8px rgb(0 0 0 / 0.5)',
-
-  /** The file's token colours, which the source sheet lists per palette. */
-  tkKey: 'hsl(var(--foreground))',
-  tkEq: 'color-mix(in oklab, hsl(var(--muted-foreground)) 55%, transparent)',
-  tkStr: 'hsl(var(--status-success))',
-  tkBool: 'hsl(var(--status-warning))',
 });

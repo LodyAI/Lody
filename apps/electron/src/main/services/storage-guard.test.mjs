@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createStorageGuard, requiredFreeBytes } from './storage-guard.ts'
+import { createStorageGuard, IGNORE_COOLDOWN_MS, REQUIRED_FREE_BYTES } from './storage-guard.ts'
 
 const GIB = 1024 ** 3
 
@@ -42,23 +42,28 @@ function createHarness(volumes) {
   }
 }
 
-void test('requires 2% of the volume free, kept within 5-20 GiB', () => {
-  assert.equal(requiredFreeBytes(100 * GIB), 5 * GIB)
-  assert.equal(requiredFreeBytes(500 * GIB), 10 * GIB)
-  assert.equal(requiredFreeBytes(4096 * GIB), 20 * GIB)
+void test('the threshold is a fixed 2 GiB, whatever the volume size', async () => {
+  // 7 GiB free on a 1 TB disk used to block under the old 2%-of-capacity rule.
+  const roomy = createHarness({ '/profile': { freeBytes: 7 * GIB, totalBytes: 926 * GIB } })
+  await roomy.guard.reportWriteFailure('renderer')
+  assert.deepEqual(roomy.guard.getState(), { blocked: false })
+
+  const full = createHarness({ '/profile': { freeBytes: 1.5 * GIB, totalBytes: 4096 * GIB } })
+  await full.guard.reportWriteFailure('renderer')
+  assert.equal(full.guard.getState().blocked, true)
+  assert.equal(full.guard.getState().volume?.resumeFreeBytes, REQUIRED_FREE_BYTES + GIB)
 })
 
 void test('blocks after a write failure on a volume short of space', async () => {
-  // The reported incident: 99% full, 3.6 GiB free.
-  const h = createHarness({ '/profile': { freeBytes: 3.6 * GIB, totalBytes: 360 * GIB } })
+  const h = createHarness({ '/profile': { freeBytes: 1.6 * GIB, totalBytes: 360 * GIB } })
   await h.guard.reportWriteFailure('renderer')
   assert.deepEqual(h.guard.getState(), {
     blocked: true,
     source: 'renderer',
     volume: {
-      freeBytes: 3.6 * GIB,
+      freeBytes: 1.6 * GIB,
       totalBytes: 360 * GIB,
-      resumeFreeBytes: requiredFreeBytes(360 * GIB) + GIB
+      resumeFreeBytes: 3 * GIB
     }
   })
   assert.equal(h.broadcasts.length, 1)
@@ -96,18 +101,18 @@ void test('an unreadable volume is skipped, and no reading at all never blocks',
 })
 
 void test('relaunch refuses while the volume is still short, then relaunches once freed', async () => {
-  const profile = { freeBytes: 3.6 * GIB, totalBytes: 360 * GIB }
+  const profile = { freeBytes: 1.6 * GIB, totalBytes: 360 * GIB }
   const h = createHarness({ '/profile': profile })
   await h.guard.reportWriteFailure('renderer')
 
   // Just over the requirement is not enough: resuming needs 1 GiB of slack.
-  profile.freeBytes = 7.5 * GIB
+  profile.freeBytes = 2.5 * GIB
   assert.equal(await h.guard.relaunchIfSpaceFreed(), 'still_low')
   assert.equal(h.relaunches.length, 0)
   assert.equal(h.guard.getState().blocked, true)
-  assert.equal(h.guard.getState().volume?.freeBytes, 7.5 * GIB)
+  assert.equal(h.guard.getState().volume?.freeBytes, 2.5 * GIB)
 
-  profile.freeBytes = 30 * GIB
+  profile.freeBytes = 3 * GIB
   assert.equal(await h.guard.relaunchIfSpaceFreed(), 'quitting')
   assert.equal(h.relaunches.length, 1)
 })
@@ -136,4 +141,21 @@ void test('does not treat an unreadable disk as recovery', async () => {
   assert.equal(h.guard.getState().blocked, true)
   h.guard.quit()
   assert.equal(h.quits(), 1)
+})
+
+void test('ignoring closes the dialog and silences write failures for the cooldown', async () => {
+  const h = createHarness({ '/profile': { freeBytes: 1 * GIB, totalBytes: 250 * GIB } })
+  await h.guard.reportWriteFailure('renderer')
+  h.guard.ignore()
+  assert.deepEqual(h.guard.getState(), { blocked: false })
+  assert.deepEqual(h.broadcasts.at(-1), { blocked: false })
+
+  h.advance(IGNORE_COOLDOWN_MS - 1)
+  await h.guard.reportWriteFailure('cli')
+  assert.equal(h.guard.getState().blocked, false)
+
+  h.advance(1)
+  await h.guard.reportWriteFailure('cli')
+  assert.equal(h.guard.getState().blocked, true)
+  assert.equal(h.guard.getState().source, 'cli')
 })

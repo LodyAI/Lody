@@ -39,7 +39,11 @@ const machineFlockMocks = vi.hoisted(() => {
 });
 const sharedMachineProjectIndexProbeRender = vi.fn();
 const catalogMocks = vi.hoisted(() => ({ roles: [] as unknown[], synced: false }));
-vi.mock('../src/hooks/use-workspace-catalog', () => ({ useWorkspaceCatalog: () => catalogMocks }));
+vi.mock('../src/hooks/use-workspace-catalog', () => ({
+  useWorkspaceCatalog: () => catalogMocks,
+  useWorkspaceCatalogSelector: <T,>(selector: (snapshot: typeof catalogMocks) => T) =>
+    selector(catalogMocks),
+}));
 
 vi.mock('../src/hooks/use-authenticated-convex', () => ({
   useAuthenticatedConvex: () => ({ isAuthenticated: true, isLoading: false }),
@@ -53,6 +57,10 @@ vi.mock('../src/hooks/use-recoverable-convex-query', () => ({
 vi.mock('@/hooks/use-machine-flock-rows', () => machineFlockMocks);
 vi.mock('../src/hooks/use-machine-flock-rows', () => machineFlockMocks);
 
+import { createSessionSubmission } from '../src/lib/session-submission';
+import { buildDraftUserHistoryEntry } from '../src/lib/session-attachment-draft';
+import { createSessionMetaRepo } from './use-session-actions-test-helpers';
+import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { userAtom } from '../src/atoms';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { useWorkspaceAgentRoles } from '../src/hooks/use-workspace-agent-roles';
@@ -60,6 +68,7 @@ import {
   docMetaCacheReadyAtom,
   machineMetaCacheAtom,
   sessionMetaCacheAtom,
+  setDocMetaByRoomIdAtom,
 } from '../src/atoms/doc-meta';
 
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
@@ -82,11 +91,16 @@ import { PlatformContext } from '@lody/platform/react';
 import type { PlatformProvider } from '@lody/platform';
 import {
   notifyE2eeLedgerChanged,
+  notifyE2eeMachineSharingChanged,
   subscribeE2eeLedgerChanges,
 } from '../src/providers/e2ee-runtime-notifications';
 import { ENCRYPTED_SHARED_MACHINE_REFRESH_MS } from '../src/lib/encrypted-shared-machines';
 import { withoutEncryptedSharedMachines } from '../src/lib/visible-machine-index';
 import { availableLocalHistoryMachineIds } from '../src/lib/session-visibility';
+import {
+  SessionManagementDeniedError,
+  useSessionManagementGuard,
+} from '../src/hooks/use-session-management-guard';
 import { SessionHistoryAccessBoundary } from '../src/components/sessions/session-history-access-boundary';
 vi.mock('../src/components/sessions/session-history-reader', () => ({
   SessionHistoryReader: ({ sessionId }: { sessionId: string }) => (
@@ -435,6 +449,106 @@ describe('visible access hooks', () => {
     });
   });
 
+  it('replaces a written local root with the opening pane only after both machine ownership sources disappear', async () => {
+    const account = 'viewer-user';
+    const workspaceId = 'same-workspace' as WorkspaceId;
+    const machineId = 'local-cli' as MachineId;
+    const machine = {
+      id: machineId,
+      name: 'Local',
+      ownerUserId: account,
+      cliVersion: '0.1.0',
+      os: 'linux',
+      sessions: [],
+    };
+    const machineKey = getMachineRoomId(machineId);
+    const { repo, getSession } = createSessionMetaRepo([]);
+    const inputIds: string[] = [];
+    const receiptDoc = {};
+    const runtime = {
+      accountId: account,
+      workspaceId,
+      workspaceSlug: workspaceId,
+      contentMode: 'plaintext',
+      repo,
+      ensureDocStream: async () => {},
+      writer: {
+        upsertDocMeta: repo.upsertDocMeta,
+        appendSessionTurn: async (_id: string, turn: { id: string }) => {
+          inputIds.push(turn.id);
+        },
+      },
+      sendResources: {
+        withSessionStore: async (_id: string, run: (value: unknown) => unknown) =>
+          run({
+            getState: () => receiptDoc,
+            setState: (write: (doc: object) => void) => write(receiptDoc),
+          }),
+      },
+    } as unknown as WorkspaceRuntime;
+    store.set(runtimeAtom, runtime);
+    store.set(localProbeResultAtom, { ok: true, machineId });
+    store.set(machineMetaCacheAtom, { [machineKey]: machine });
+    queryMocks.machineRows = [
+      { machineId, ownerUserId: account, sharedWithTeam: false, updatedAt: 1 },
+    ];
+    await mount(workspaceId, <VisibleMachineProbe onSnapshot={() => {}} />);
+    const { startSession } = createSessionSubmission({
+      runtime,
+      assertSessionCreateAllowed: () => {},
+      recordWorkspaceActivity: () => {},
+      publishSessionMeta: (room, meta) => store.set(setDocMetaByRoomIdAtom, room, meta),
+      readSessionMeta: getSession,
+      recordChat: () => {},
+      onRpcDelivered: () => {},
+    });
+    const inputBlocks = [{ type: 'text' as const, text: 'Synthetic first turn' }];
+    const firstTurn = buildDraftUserHistoryEntry({
+      userId: account,
+      inputBlocks,
+      timestamp: '2026-01-01T00:00:00.000Z',
+      inputConfig: { inputBlocks },
+    });
+    const { sessionId, historyEntry } = await startSession(
+      {
+        sessionId: 'new-local-root' as SessionId,
+        userId: account,
+        machineId,
+        agentConfigId: 'local-agent' as AgentConfigId,
+        cliType: 'builtin',
+        agentType: 'codex',
+        env: {},
+      },
+      firstTurn!
+    );
+    expect(inputIds).toEqual([historyEntry.id]);
+    const detail = () => (
+      <SessionHistoryAccessBoundary sessionId={sessionId}>
+        <textarea aria-label="Composer" />
+      </SessionHistoryAccessBoundary>
+    );
+    await render(detail());
+    const original = container!.querySelector('textarea');
+    expect(original).not.toBeNull();
+
+    // The query is pending in both frames. The local owner row alone keeps the original composer mounted.
+    queryMocks.machineRows = undefined;
+    await render(detail());
+    expect(container!.querySelector('textarea')).toBe(original);
+    await act(async () => store.set(machineMetaCacheAtom, {}));
+    expect(original!.isConnected).toBe(false);
+    const wait = container!.querySelector('[data-loading-placeholder-scope="content"]');
+    expect(wait?.querySelector('img.lody-boot-shell__mark')).toBeTruthy();
+    expect(wait?.querySelector('[role="status"]')?.textContent).toBe('sessions.access.opening');
+    expect(store.get(sessionMetaCacheAtom)[getSessionRoomId(sessionId)]?.machineId).toBe(machineId);
+
+    await act(async () => store.set(machineMetaCacheAtom, { [machineKey]: machine }));
+    expect(container!.querySelector('[data-loading-placeholder-scope]')).toBeNull();
+    const restored = container!.querySelector('textarea');
+    expect(restored).not.toBeNull();
+    expect(restored).not.toBe(original);
+  });
+
   it('removes cached ordinary project authority when the guard consumer is disabled', async () => {
     queryMocks.localProjectRows = [
       {
@@ -669,6 +783,116 @@ describe('visible access hooks', () => {
       });
     });
   }
+
+  it('allows dispatching, editing, and viewing local-project sessions on a shared Cloud Machine without per-project Convex rows or legacy machine localProjects', async () => {
+    const workspaceId = 'ws-cloud-1' as WorkspaceId;
+    const cloudMachineId = 'cloud-machine-1' as MachineId;
+    const projectId = 'cloud-folder-1' as LocalProjectId;
+    const sessionId = 'cloud-session-1' as SessionId;
+    const sessionMeta: SessionMeta = {
+      ...createCachedSession('teammate-user'),
+      id: sessionId,
+      machineId: cloudMachineId,
+      project: { kind: 'local', localProjectId: projectId },
+    };
+    const cloudMachineMeta: MachineMeta = {
+      id: cloudMachineId,
+      name: 'Lody Cloud',
+      ownerUserId: `svc_ws_${workspaceId}`,
+      hostType: 'cloud',
+      cliVersion: '0.1.0',
+      os: 'linux',
+      sessions: [],
+    };
+    const { repo } = createSessionMetaRepo([sessionMeta]);
+    const runtime = {
+      workspaceId,
+      workspaceSlug: workspaceId,
+      contentMode: 'plaintext',
+      accountId: 'viewer-user',
+      repo,
+    } as unknown as WorkspaceRuntime;
+
+    queryMocks.machineRows = [
+      {
+        machineId: cloudMachineId,
+        ownerUserId: `svc_ws_${workspaceId}`,
+        sharedWithTeam: true,
+        updatedAt: 100,
+      },
+    ];
+    queryMocks.localProjectRows = [];
+    store.set(userAtom, { id: 'viewer-user', name: 'Viewer', email: 'viewer@example.test' });
+    store.set(runtimeAtom, runtime);
+    store.set(machineMetaCacheAtom, { [getMachineRoomId(cloudMachineId)]: cloudMachineMeta });
+    store.set(sessionMetaCacheAtom, { [getSessionRoomId(sessionId)]: sessionMeta });
+
+    let guardFn: ReturnType<typeof useSessionManagementGuard> | undefined;
+    let visibleIds: string[] = [];
+    let readOnlyIds: string[] = [];
+    function CloudProbe() {
+      guardFn = useSessionManagementGuard(runtime);
+      const visible = useVisibleSessionMetas();
+      useEffect(() => {
+        visibleIds = visible.sessions.map((row) => row.id);
+        readOnlyIds = [...visible.historyOnlySessionIds];
+      }, [visible]);
+      return (
+        <SessionHistoryAccessBoundary sessionId={sessionId}>
+          <input aria-label="Cloud execution composer" />
+        </SessionHistoryAccessBoundary>
+      );
+    }
+
+    const authenticatedSession = {
+      status: 'authenticated' as const,
+      user: { id: 'viewer-user', name: 'Viewer', email: 'viewer@example.test' },
+    };
+    const authenticatedPlatform: PlatformProvider = {
+      ...TEST_CLOUD_PLATFORM,
+      identity: {
+        ...TEST_CLOUD_PLATFORM.identity,
+        session: {
+          get: () => authenticatedSession,
+          subscribe: () => () => {},
+        },
+      },
+    };
+
+    await mount(
+      workspaceId,
+      createElement(
+        PlatformContext.Provider,
+        { value: authenticatedPlatform },
+        createElement(CloudProbe)
+      )
+    );
+    expect(visibleIds).toEqual([sessionId]);
+    expect(readOnlyIds).toEqual([]);
+    expect(container.querySelector('input[aria-label="Cloud execution composer"]')).not.toBeNull();
+    expect(container.querySelector('article[aria-label="Read-only history"]')).toBeNull();
+    await expect(guardFn!([sessionId])).resolves.toBeUndefined();
+
+    // Fail closed if the service principal belongs to a different workspace.
+    queryMocks.machineRows = [
+      {
+        machineId: cloudMachineId,
+        ownerUserId: 'svc_ws_other-workspace',
+        sharedWithTeam: true,
+        updatedAt: 100,
+      },
+    ];
+    await mount(
+      workspaceId,
+      createElement(
+        PlatformContext.Provider,
+        { value: authenticatedPlatform },
+        createElement(CloudProbe)
+      )
+    );
+    expect(container.querySelector('input[aria-label="Cloud execution composer"]')).toBeNull();
+    await expect(guardFn!([sessionId])).rejects.toBeInstanceOf(SessionManagementDeniedError);
+  });
 });
 
 describe('encrypted shared machine visibility', () => {
@@ -711,9 +935,18 @@ describe('encrypted shared machine visibility', () => {
   let reads: string[];
   // A machine whose policy read waits here until the test releases it.
   let held: Map<string, Promise<void>>;
-  let snapshot: { machines: string[]; projects: string[]; managed?: string[] } | undefined;
+  let snapshot:
+    | {
+        machines: string[];
+        projects: string[];
+        managed?: string[];
+        ownShared?: boolean;
+      }
+    | undefined;
 
   let renderTree: (node: ReactNode) => Promise<void>;
+  const privateDirectory = vi.fn(async (_workspace: string) => ({ member, sessions: [] }));
+  const privateRole = vi.fn<(workspace: string, session: string) => Promise<'owner' | 'reader'>>();
   const consumer: Record<string, string[]> = {};
   function Consumer({ name, enabled }: { name: string; enabled: boolean }) {
     const index = useVisibleMachineMetas({ includeMachineFlock: false, enabled });
@@ -730,6 +963,7 @@ describe('encrypted shared machine visibility', () => {
         machines: [...machines.machines.keys()].sort(),
         projects: [...projects.projects.keys()].sort(),
         managed: [...withoutEncryptedSharedMachines(machines.machines, machines).keys()].sort(),
+        ownShared: machines.accessByMachineId.get('own-machine' as MachineId)?.sharedWithTeam,
       };
     }, [machines, projects]);
     return null;
@@ -803,6 +1037,8 @@ describe('encrypted shared machine visibility', () => {
       e2eeWorkspaces: {
         ...TEST_CLOUD_PLATFORM.e2eeWorkspaces,
         runtime: {
+          privateRole,
+          privateDirectory,
           readMachineSharing: async (id: string, machineId: string) => {
             // Reads for another workspace are recorded apart and never share its views.
             reads.push(id === workspaceId ? machineId : `${id}/${machineId}`);
@@ -844,8 +1080,30 @@ describe('encrypted shared machine visibility', () => {
         'shared-machine:shared-project',
       ],
     });
-    // Own machines are never read through the sharing port.
-    expect(reads.sort()).toEqual(['failing-machine', 'private-machine', 'shared-machine']);
+    // Own machines are read for their verified sharing badge, while staying out of sharedProjectIdsByMachineId.
+    expect(reads.sort()).toEqual([
+      'failing-machine',
+      'own-machine',
+      'private-machine',
+      'shared-machine',
+    ]);
+    expect(snapshot?.ownShared).toBe(false);
+  });
+
+  it('reflects verified sharedWithTeam state for an owned machine and refreshes on sharing save', async () => {
+    views.set('own-machine', view('own-machine', { canManage: true, sharedWithTeam: true }));
+    await act(async () => notifyE2eeMachineSharingChanged(member, workspaceId));
+    expect(snapshot?.ownShared).toBe(true);
+    expect(snapshot?.managed).toEqual(['own-machine']);
+    expect(snapshot?.projects).toEqual([
+      'own-machine:private-project',
+      'own-machine:shared-project',
+      'shared-machine:shared-project',
+    ]);
+
+    views.set('own-machine', view('own-machine', { canManage: true, sharedWithTeam: false }));
+    await act(async () => notifyE2eeMachineSharingChanged(member, workspaceId));
+    expect(snapshot?.ownShared).toBe(false);
   });
 
   it('hides encrypted history on an unshared machine by default without adding execution access', async () => {
@@ -1009,6 +1267,54 @@ describe('encrypted shared machine visibility', () => {
       expect(container.querySelector('article')?.textContent).toBe(parent.id);
     }
   );
+
+  it('keeps a private chat editable through offline refresh and retries without a sidebar', async () => {
+    privateRole.mockResolvedValue('owner');
+    privateDirectory.mockClear().mockRejectedValueOnce(new Error('offline'));
+    await renderTree(
+      <SessionHistoryAccessBoundary sessionId={'ps1_private-draft' as SessionId}>
+        <input aria-label="Execution composer" />
+      </SessionHistoryAccessBoundary>
+    );
+    const composer = container.querySelector('input');
+    expect(composer).not.toBeNull();
+    expect(privateDirectory).toHaveBeenCalledWith(workspaceId);
+    privateDirectory.mockClear();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(privateDirectory).toHaveBeenCalledWith(workspaceId);
+    expect(container.querySelector('input')).toBe(composer);
+    await renderTree(null);
+    privateDirectory.mockClear();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(privateDirectory).not.toHaveBeenCalled();
+  });
+
+  it('owning a machine gives no private history and a later read grant never mounts the composer', async () => {
+    const chat = {
+      ...createCachedSession(owner),
+      id: 'ps1_private-on-my-machine' as SessionId,
+      machineId: 'own-machine' as MachineId,
+    };
+    store.set(sessionMetaCacheAtom, { [getSessionRoomId(chat.id)]: chat });
+    privateRole.mockRejectedValue(new Error('unauthorized'));
+    await renderTree(
+      <SessionHistoryAccessBoundary sessionId={chat.id}>
+        <input aria-label="Execution composer" />
+      </SessionHistoryAccessBoundary>
+    );
+    expect(container.querySelector('input, article')).toBeNull();
+    const retry = [...container.querySelectorAll('button')].find(
+      (button) => button.textContent === 'common.retry'
+    )!;
+    privateRole.mockResolvedValue('reader');
+    await act(async () => retry.click());
+    expect(container.querySelector('article')?.textContent).toBe(chat.id);
+    expect(container.querySelector('input')).toBeNull();
+  });
 
   it('says a failed sharing check failed, not that the session is unshared, and retries it', async () => {
     const shared = {

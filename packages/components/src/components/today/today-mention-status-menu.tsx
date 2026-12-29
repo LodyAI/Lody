@@ -13,13 +13,14 @@ import {
   useVisibleMachineIdSet,
 } from '@/hooks/use-visible-session-metas';
 import { isSessionEditableToUser } from '@/lib/session-visibility';
-import { Menu } from '@lody/ui/menu';
+import { Menu } from '@/ui/menu';
 import {
   CustomSnoozeDialog,
   type CustomSnoozeDialogTarget,
 } from '@/components/sidebar-status-snooze-dialog';
 import { useSessionActions } from '@/hooks/use-session-actions';
-import { buildSnoozePresets, type SnoozePresetId } from '@lody/shared';
+import { useSessionFollowsParent } from '@/hooks/use-session-follows-parent';
+import { buildLocalizedSnoozePresets } from '@/lib/sidebar-status-group';
 import { toast } from '@/lib/toast';
 import { useTodayEditor } from './editor/today-editor-context';
 import { useTodaySessionDisplay } from './today-session-mention';
@@ -37,6 +38,12 @@ export type TodayMentionStatusActions = {
 
 /** The status menu wired to `useSessionActions`, as the sidebar's row menu is. */
 export function TodayMentionStatusMenuHost() {
+  const state = useTodayMentionMenuState();
+  if (!state.target && !state.mobileSessionId && !state.custom) return null;
+  return <TodayMentionStatusMenuWired state={state} />;
+}
+
+function TodayMentionStatusMenuWired(props: { state: TodayMentionMenuState }) {
   const actions = useSessionActions();
   const wired = useMemo<TodayMentionStatusActions>(
     () => ({
@@ -48,7 +55,7 @@ export function TodayMentionStatusMenuHost() {
     }),
     [actions]
   );
-  return <TodayMentionStatusMenu actions={wired} />;
+  return <TodayMentionStatusMenuView state={props.state} actions={wired} />;
 }
 
 /**
@@ -58,6 +65,11 @@ export function TodayMentionStatusMenuHost() {
  * mentions).
  */
 export function TodayMentionStatusMenu(props: { actions: TodayMentionStatusActions }) {
+  const state = useTodayMentionMenuState();
+  return <TodayMentionStatusMenuView state={state} actions={props.actions} />;
+}
+
+function useTodayMentionMenuState() {
   const controller = useTodayEditor();
   const mobile = useContext(TodayMobileContext);
   const [target, setTarget] = useState<{ sessionId: SessionId; anchor: HTMLElement } | null>(null);
@@ -83,6 +95,34 @@ export function TodayMentionStatusMenu(props: { actions: TodayMentionStatusActio
       controller.onSessionMentionTap = null;
     };
   }, [controller, mobile]);
+  return {
+    controller,
+    mobile,
+    target,
+    setTarget,
+    mobileSessionId,
+    setMobileSessionId,
+    custom,
+    setCustom,
+  };
+}
+
+type TodayMentionMenuState = ReturnType<typeof useTodayMentionMenuState>;
+
+function TodayMentionStatusMenuView(props: {
+  state: TodayMentionMenuState;
+  actions: TodayMentionStatusActions;
+}) {
+  const {
+    controller,
+    mobile,
+    target,
+    setTarget,
+    mobileSessionId,
+    setMobileSessionId,
+    custom,
+    setCustom,
+  } = props.state;
   if (mobile) {
     return mobileSessionId ? (
       <TodayMobileSessionMentionHost
@@ -132,24 +172,28 @@ function TodayMentionStatusMenuContent(props: {
   const { sessionId, actions } = props;
   const display = useTodaySessionDisplay(sessionId);
   const canManage = useCanManageSessionStatus(sessionId);
+  const followsParent = useSessionFollowsParent(sessionId);
   const now = new Date(getServerNow());
   if (display.state !== 'ok') return null;
   const laterLabel = t('sessions.contextMenu.snooze', 'Later');
-  const presetLabel: Record<SnoozePresetId, string> = {
-    oneHour: t('sessions.contextMenu.snoozeOneHour', 'In 1 hour'),
-    laterToday: t('sessions.contextMenu.snoozeLaterToday', 'In 3 hours'),
-    tomorrowMorning: t('sessions.contextMenu.snoozeTomorrowMorning', 'Tomorrow morning'),
-    nextWeek: t('sessions.contextMenu.snoozeNextWeek', 'Next week'),
-  };
   return (
     <Menu.Root
       open
-      onOpenChange={(open, details) => {
-        // Anchored without a trigger, Base UI reads its own Later submenu
-        // opening as a sibling menu opening; that must not close it.
-        if (!open && details.reason !== 'sibling-open') props.onClose();
+      onOpenChange={(open) => {
+        if (!open) props.onClose();
       }}
     >
+      {/*
+       * Base UI only binds a root menu's FloatingTree node ID through a Trigger.
+       * Without one, the Later submenu has no parent node in the tree, so
+       * moving from the Later trigger toward the submenu closes it on focus-out.
+       */}
+      <Menu.Trigger
+        nativeButton={false}
+        aria-hidden="true"
+        tabIndex={-1}
+        render={<span hidden />}
+      />
       <Menu.Content anchor={props.anchor} align="start" finalFocus={false}>
         {display.unread ? (
           <Menu.Item
@@ -163,7 +207,7 @@ function TodayMentionStatusMenuContent(props: {
             {t('sessions.contextMenu.markUnread', 'Mark as unread')}
           </Menu.Item>
         )}
-        {canManage ? (
+        {canManage && !followsParent ? (
           <Menu.Submenu>
             <Menu.SubmenuTrigger icon={AlarmClock}>
               {display.snoozeCountdown
@@ -174,13 +218,13 @@ function TodayMentionStatusMenuContent(props: {
                 : laterLabel}
             </Menu.SubmenuTrigger>
             <Menu.Content>
-              {buildSnoozePresets(now).map((preset) => (
+              {buildLocalizedSnoozePresets(now, t).map((preset) => (
                 <Menu.Item
                   key={preset.id}
                   shortcut={preset.countdown}
                   onClick={() => run(actions.snooze(sessionId, preset.timestamp))}
                 >
-                  {presetLabel[preset.id]}
+                  {preset.label}
                 </Menu.Item>
               ))}
               <Menu.Separator />
@@ -195,7 +239,7 @@ function TodayMentionStatusMenuContent(props: {
             {t('today.markDone', 'Done')}
           </Menu.Item>
         ) : null}
-        {canManage && display.group !== 'focus' ? (
+        {canManage && (followsParent ? display.group === 'settled' : display.group !== 'focus') ? (
           <Menu.Item icon={ArrowUpCircle} onClick={() => run(actions.moveToFocus(sessionId))}>
             {t('sessions.contextMenu.moveToFocus', 'Move to Focus')}
           </Menu.Item>
@@ -213,7 +257,14 @@ function TodayMobileSessionMentionHost(props: {
   onClose: () => void;
 }) {
   const canManage = useCanManageSessionStatus(props.sessionId);
-  return <TodayMobileSessionMentionSheet {...props} canManage={canManage} />;
+  const followsParent = useSessionFollowsParent(props.sessionId);
+  return (
+    <TodayMobileSessionMentionSheet
+      {...props}
+      canManage={canManage}
+      followsParent={followsParent}
+    />
+  );
 }
 
 /**
@@ -226,7 +277,8 @@ function useCanManageSessionStatus(sessionId: SessionId): boolean {
   const writable = useStatusViewWritable(useOrganization().role);
   const meta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
   const userId = useAtomValue(userAtom)?.id ?? null;
-  const { visibleMachineIds, ownedMachineIds } = useVisibleMachineIdSet();
+  const { visibleMachineIds, ownedMachineIds, openLocalProjectMachineIds } =
+    useVisibleMachineIdSet();
   const { visibleLocalProjectKeys } = useVisibleLocalProjectKeySet();
   if (!writable || !meta || meta.isArchived === true) return false;
   if (platform.kind === 'local') return true;
@@ -235,6 +287,7 @@ function useCanManageSessionStatus(sessionId: SessionId): boolean {
     visibleMachineIds,
     visibleLocalProjectKeys,
     userId,
-    ownedMachineIds
+    ownedMachineIds,
+    openLocalProjectMachineIds
   );
 }

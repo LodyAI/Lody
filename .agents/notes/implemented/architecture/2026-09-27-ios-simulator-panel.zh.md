@@ -87,7 +87,7 @@ iframe、外层画面容器与固定 canvas 文档禁用浏览器选择和 iOS �
 
 ## 架构与依赖
 
-`SessionIosSimulatorPanel` 负责选择与状态；`SimulatorToolbar` 使用现有 React、StyleX 和 `@lody/ui`；连接 controller 处理 RPC/endpoint；一张 Lody 自有轻量 viewer 页面使用 canvas、原生 WebSocket 和浏览器解码能力。无需引入 Baguette 整套 SDK、播放器、WebRTC、状态管理库或 UI 框架。
+`SessionIosSimulatorPanel` 负责选择与状态；`ControlsBar` 使用现有 React、StyleX 和 `@lody/ui`；连接 controller 处理 RPC/endpoint；一张 Lody 自有轻量 viewer 页面使用 canvas、原生 WebSocket 和浏览器解码能力。无需引入 Baguette 整套 SDK、播放器、WebRTC、状态管理库或 UI 框架。
 
 viewer 使用专用 iframe 展示，通过同源的受限 endpoint 获取流。这样不需要把跨域 Cookie/CORS 处理散入 React，也不必让 CLI 打包第二份 React。自定义工具栏的设备操作走私有预览连接，播放器本地命令通过严格校验 origin、source、连接代际与 schema 的小型 postMessage 协议送入 viewer。跨源 iframe 内脚本由固定的 Lody 制品提供，不加载用户项目页面；关闭 annotation 注入。连续媒体帧不经过 postMessage、React state、RPC 或 Loro 文档；只有显式截图把图片返回父窗口。
 

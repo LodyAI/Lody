@@ -1,35 +1,32 @@
 ---
 title: Your First Session
-description: Run one small Lody session end to end — start it, steer the agent, review the diff, and decide what to do with the result.
+description: Start with "What can Lody do?" (powered by the built-in Lody Skill loaded via MCP), then run a small code edit, inspect round diffs, follow up, and wrap up.
 ---
 
 # Your First Session
 
-[Quick Start](/docs/quickstart) gets Lody installed and connected. This page covers the part it does
-not: one complete session, from an empty composer to a result you have reviewed. Everything here
-works on a local project, without GitHub and without running several agents at once.
+[Quick Start](/docs/quickstart) gets Lody installed and connected. This guide walks you through your first conversation — starting with a zero-friction **`What can Lody do?`** prompt, then completing a small code change from diff review to wrap-up.
 
 <Callout type="info" title="Before you start">
-- Lody is installed and you are signed in. If not, do [Quick Start](/docs/quickstart) first.
-- You added one project — a plain local directory is fine. See [Local Projects](/docs/local-project).
-- You have one Agent Config whose **Test** passed on that machine. See [Agent Config](/docs/quickstart).
+- Lody is installed and signed in ([Quick Start](/docs/quickstart)).
+- You have at least one working provider under **Settings → AI Providers** ([AI Providers](/docs/ai-providers)).
+- When you are ready to try code edits, add a local folder ([Local Projects](/docs/local-project)).
 </Callout>
 
-## Pick a task small enough for one session
+## Start with "What can Lody do?"
 
-A session is one conversation with one agent about one task. When the task is small, you can review
-the result quickly and the agent has enough context to finish it. Good first tasks look like:
+You do not need to think up a complex coding task for your first prompt — simply send **`What can Lody do?`**.
 
-- "Add a `/health` endpoint that returns the app version."
-- "Fix the failing test in `src/parser.test.ts` and explain the cause."
-- "Rename `fetchUser` to `getUser` across the package and update callers."
+Lody automatically loads the built-in **Lody Skill** through MCP, so the agent reads it and walks you through everything available in your workspace (parallel worktrees, Browser/Simulator preview, Today notes, scheduled tasks, cross-session workflows, and more).
 
-Avoid asking for a whole feature area in the first session. When you outgrow one session, the
-[Recommended Workflow](/docs/workflow) shows how to split the work.
+When you are ready to have the agent edit code, pick a small task you can verify in a couple of minutes:
+
+- "Add a `/health` endpoint that returns the app version from `package.json`."
+- "Fix the failing test in `src/parser.test.ts` and explain the root cause."
+- "Rename `fetchUser` to `getUser` and update all callers."
 
 <Callout title="One session, one task" type="idea">
-The rest of these docs build on this habit. If a session starts doing two unrelated things, stop it
-and start a second session instead of making the first one longer.
+Every workflow in Lody builds on this habit. If a conversation drifts into a second unrelated job, open a new session instead of stretching the first one.
 </Callout>
 
 ## Walk through one session
@@ -37,141 +34,115 @@ and start a second session instead of making the first one longer.
 <Steps>
 <Step>
 
-### 1. Start from the home-page composer
+### 1. Launch from the Home composer
 
-Open Lody and use the composer on the home page. Before you send, choose:
+Open the Home composer and check the controls around it (you do not even need a project for the intro question; select one when ready to edit code):
 
-- the **project** (and branch, for a Git project);
-- the **Agent Config** and **model**;
-- the **permission scope** you are comfortable with.
-
-Then write the task, including the file or behavior you care about and how you will judge success.
-
-```text
-Add a /health endpoint that returns { "status": "ok", "version": <package version> }.
-Add one test that asserts the status and version fields. Do not change other routes.
-```
-
-</Step>
-<Step>
-
-### 2. Watch the round
-
-Lody creates the session and streams the agent's work. A **round** is one agent turn plus the file
-changes it produced. While a round is running you can:
-
-- send a follow-up to [**steer**](/docs/claude-codex-capabilities#steer-a-running-task) the active
-  task instead of waiting for it to finish;
-- ask a question in a [**Side Chat**](/docs/session#right-sidebar-browser-and-side-chat) without
-  interrupting the main task, when the agent supports native forking;
-- stop the turn if the agent is heading in the wrong direction.
-
-</Step>
-<Step>
-
-### 3. Review the diff
-
-When the round ends, the reply shows the changed files and their added and removed line counts.
-Click any file to open it in a [diff tab](/docs/diff-viewer), or use the **Files** and **Changes**
-sidebar to browse the whole conversation.
-
-</Step>
-<Step>
-
-### 4. Ask for the next round
-
-Continue in the same session. Keep each follow-up scoped to one thing:
+1. **Project** (and base **branch** for Git repos — check **Worktree** if you want an isolated directory).
+2. **AI Provider** and **Model**.
+3. **Permission mode** you are comfortable with (`Ask`, `Plan`, or `Agent (full access)`).
+4. Send your first prompt:
 
 ```text
-The test passes, but the version is read from package.json at request time.
-Read it once in a module constant instead, and keep the response shape the same.
+What can Lody do?
 ```
 
-You can repeat "watch, review, follow up" as many times as the task needs. If the conversation grows
-long or the agent loses the thread, start a fresh session with a short summary instead.
+<GithubRepoPickerPreview locale="en" initialDraft="What can Lody do?" />
 
 </Step>
 <Step>
 
-### 5. Decide what to do with the result
+### 2. Try a small code task — and steer if needed
 
-When the change looks right, you have a few options:
+Once you have explored what Lody can do, send a focused edit on a project (for example, adding a `/health` endpoint with a unit test). Lody streams the agent's plan, tool calls, and file edits in real time. Each **round** is one assistant turn plus the file changes it produced. While a round is running, you can:
 
-- **Keep the branch.** Copy the current branch name from the session and test or push it from your
-  own editor.
-- **Open it locally.** On desktop, use **Open in** to launch the worktree in your editor.
-- **Create a pull request.** For a GitHub session, use **Create PR** above the conversation. Lody
-  links the PR back to the session and syncs CI status. This is the start of the
-  [recommended workflow](/docs/workflow).
-- **Archive the session.** Once the work is done, archive it from the sidebar. Archiving reclaims
-  the worktree but keeps the branch and conversation, so you can restore it later. See
-  [Archive Sessions](/docs/session#archive-sessions).
+- Send a follow-up message to [**steer**](/docs/claude-codex-capabilities#steer-a-running-task) the active turn without cancelling it.
+- Click the stop button in the composer if the agent heads in the wrong direction.
+
+</Step>
+<Step>
+
+### 3. Review the round diff
+
+When the round finishes, Lody lists every edited file with line counts right beneath the response. Click any file to inspect its patch, or open the **Files** / **Changes** sidebar to review all changes across the session.
+
+<ConversationDiffPreview locale="en" />
+
+If something needs adjustment, hover a line number in the diff, click `+` to leave a line comment, and click **Send to chat** — or simply reply directly in the composer.
+
+<DiffViewerPreview locale="en" />
+
+</Step>
+<Step>
+
+### 4. Follow up with one focused change
+
+```text
+Tests pass, but version is read from package.json on every request.
+Cache it once at module load and keep the response shape unchanged.
+```
+
+Repeat "review diff → follow up" as needed. If the thread grows long or context fills up, start a fresh session with a brief summary.
+
+</Step>
+<Step>
+
+### 5. Ship or wrap up
+
+Once the changes look right:
+
+- **Open in your editor:** Click **Open in** in the desktop session header to inspect or run checks locally.
+- **Create a PR / MR:** For [GitHub](/docs/github) or [GitLab](/docs/gitlab) sessions, click **Create PR** / **Create MR** in the session bar to link CI checks and review threads automatically.
+- **Archive the session:** When finished, archive it from the sidebar. Archiving reclaims managed [worktree](/docs/worktrees) disk space while keeping the conversation history and Git branch intact.
 
 </Step>
 </Steps>
 
-## Common first-session mistakes
+## Common first-session pitfalls
 
 <Accordions>
-<Accordion title="Asking for too much at once">
-Long, multi-part prompts make both the agent and the review harder. Split the work into sessions
-that each produce one reviewable change. See [Parallel Coding Agents](/docs/parallel-agents).
-</Accordion>
-<Accordion title="Not choosing the project or agent config">
-An empty or wrong project means the agent works in the wrong directory. Check the project, branch,
-Agent Config, and model in the composer before sending.
-</Accordion>
-<Accordion title="Reviewing only at the end">
-Round-level diffs are cheap to read and easy to comment on. Reviewing each round keeps a wrong
-direction from spreading through the whole change.
-</Accordion>
-<Accordion title="Never archiving">
-Finished sessions keep their worktree around. Archive them when the work is merged or abandoned so
-the machine reclaims the space.
-</Accordion>
+  <Accordion title="Asking for too much at once">
+    Multi-feature prompts produce huge diffs that are hard to verify. Split work into separate parallel sessions — see [Recommended Workflow](/docs/workflow).
+  </Accordion>
+  <Accordion title="Forgetting to check project or branch">
+    Verify the project and base branch chips above the composer before sending so the agent works in the right directory.
+  </Accordion>
+  <Accordion title="Waiting until the end to read diffs">
+    Per-round diffs take seconds to scan and let you correct course before mistakes compound.
+  </Accordion>
+  <Accordion title="Never archiving finished sessions">
+    Completed worktree sessions keep directories on disk until archived. Archive finished or abandoned tasks to keep your sidebar and machine clean.
+  </Accordion>
 </Accordions>
 
 ## FAQ
 
-### Do I need GitHub for a first session?
+### Do I need GitHub or GitLab for my first session?
 
-No. GitHub adds pull requests, CI status, and review-comment sync, but a local project session can
-chat, edit files, show diffs, and be reviewed entirely on its own. See
-[Local Projects](/docs/local-project).
+No. Local project sessions support full chat, file editing, per-round diffs, line comments, and embedded terminals. Connecting GitHub or GitLab later adds PR/MR creation, CI tracking, and remote review sync.
 
 ### What is a "round"?
 
-A round is one agent turn plus the file changes produced during it. Lody summarizes each round with
-a diff so you can review continuously instead of reading one large final diff. See
-[Diff Viewer](/docs/diff-viewer).
+A round is one agent reply together with the exact file changes made during that reply. Reviewing by round makes it easy to catch mistakes early.
 
-### What should I do if the agent changes something I did not ask for?
+### Can I stop a running session without losing progress?
 
-Open the file's diff, leave a comment or send a follow-up in the same session, and let the agent
-correct it. If the change is unrelated to the task, ask the agent to revert it and keep the session
-focused.
+Yes. Click the stop button in the composer to cancel the active turn. The conversation stays open and you can send a follow-up message immediately.
 
-### Can I stop a running session?
+### Where do archived sessions go?
 
-Yes. Use the stop control in the composer to cancel the active turn. A stopped session stays in the
-list and you can continue it with a new message.
-
-### Where does an archived session go?
-
-It moves to the archive list at the bottom-right of the sidebar. The conversation and branch are
-kept, and the worktree is recreated when you restore the session. See
-[Archive Sessions](/docs/session#archive-sessions).
+Click the Archive button at the bottom of the left sidebar. Your conversation and Git branch remain preserved and can be restored anytime. See [Sessions](/docs/session#archive-restore-and-delete).
 
 ## Next
 
 <Cards>
   <Card href="/docs/concepts" title="Concepts & Glossary">
-    Learn the objects behind sessions, agent configs, roles, runtimes, and worktrees.
+    Understand how workspaces, machines, projects, sessions, and worktrees connect.
   </Card>
   <Card href="/docs/workflow" title="Recommended Workflow">
-    Turn one session into a repeatable from-idea-to-PR workflow.
+    Scale from one session to parallel worktrees, PR loops, and Auto Delivery.
   </Card>
-  <Card href="/docs/diff-viewer" title="Diff Viewer">
-    Review round-level and whole-conversation changes in detail.
+  <Card href="/docs/slash-commands" title="Slash Command Hub">
+    Drive models, roles, MCP servers, and session actions without leaving the keyboard.
   </Card>
 </Cards>

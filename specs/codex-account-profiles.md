@@ -19,9 +19,11 @@ normalized endpoint. New ChatGPT profiles use Codex's native credential-storage
 default inside their private home; a machine without a keyring can store
 `auth.json` there. Existing keyring-backed profiles keep using keyring so an
 upgrade does not disconnect them. Lody never swaps or copies a global auth file
-between profiles. API keys use the host system credential store and fail closed
-when it is unavailable or locked. Existing providers without a profile keep
-their native behavior and history.
+between profiles. API keys are stored in owner-only private files (`0700`
+directory, `0600` atomic files, non-symlink verification, Windows owner-only
+DACL) under the host's Codex profile directory and fail closed when storage
+checks fail. Existing providers without a profile keep their native behavior
+and history.
 
 Remote secret input uses the existing request-bound encrypted Machine RPC. No
 hosted credential service or model proxy is introduced. OSS composition remains
@@ -52,9 +54,11 @@ Lody does not add credential-refresh coordination or account scheduling.
 When a managed ChatGPT session opens with a confirmed reused refresh-token
 error, Lody keeps the shared credentials, ends the failed native process, waits
 briefly, rechecks the live provider binding, and retries once with a new process.
-Other refresh failures do not trigger this retry. This is startup recovery, not
-cross-process refresh serialization. Reauthentication must not replace an
-existing ChatGPT identity; users add a new provider when a new login is required.
+Other refresh failures do not trigger this retry. This is startup recovery, not cross-process refresh serialization. Re-authentication in place
+is permitted inside the profile's private home (see also
+[builtin agent account profiles](agent-account-profiles.md) for cross-provider rules and
+optional read-only shared host assets); changing endpoint or mode still requires a new
+provider.
 
 API key replacement stages a new vault generation, verifies a tools-free synthetic
 Responses request, and only then atomically changes the active generation. Failure
@@ -74,7 +78,7 @@ only as part of the typed profile contract. Old peers must fail, not use native 
 
 Owners: [profile store](../apps/cli/src/agent/codex-profile-store.ts),
 [credential broker](../apps/cli/src/agent/codex-credential-broker.ts),
-[decision and validation limits](../.agents/notes/proposed/architecture/2026-09-26-codex-account-profiles.md),
+[decision and validation limits](../.agents/notes/implemented/architecture/2026-09-26-codex-account-profiles.md),
 [rate-limit isolation](../.agents/notes/implemented/bug-fix/2026-09-30-provider-rate-limit-isolation.md),
 [credential failure recovery and ablations](../.agents/notes/implemented/bug-fix/2026-10-07-codex-credential-failure-recovery.md).
 This draft does not assert completion of all lifecycle or platform acceptance tests.

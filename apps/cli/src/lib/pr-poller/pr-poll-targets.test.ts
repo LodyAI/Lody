@@ -4,6 +4,7 @@ import { LoroRepo } from 'loro-repo';
 import { Flock } from '@loro-dev/flock-wasm';
 import {
   getSessionRoomId,
+  githubRemoteRepoRef,
   planPullRequestLifecycle,
   resolveSessionPullRequests,
   type MachineId,
@@ -14,7 +15,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
 import type { Logger } from '@/utils/logger';
-import { selectHighOwners, type OwnerActivityInput } from './pr-poll-priority';
+import {
+  discoveryRefreshInterval,
+  selectHighOwners,
+  statusRefreshInterval,
+  type OwnerActivityInput,
+} from './pr-poll-priority';
+import { PR_POLLER_DEFAULTS } from './pr-poller-config';
 import {
   pickNextBatch,
   planDueBatches,
@@ -73,6 +80,7 @@ describe('enumeratePrPollTargets', () => {
       {
         memberId: 'api',
         repoFullName: 'owner/api',
+        remoteRepo: { provider: 'github', baseUrl: 'https://github.com', repoPath: 'owner/api' },
         branch: 'feature/task',
         nativeCredentials: true,
       },
@@ -129,7 +137,11 @@ describe('enumeratePrPollTargets', () => {
     ]);
 
     expect(entry?.statusTargets).toHaveLength(1);
-    expect(entry?.discoveryTarget).toEqual({ repoFullName: 'owner/repo', branch: 'feat/x' });
+    expect(entry?.discoveryTarget).toEqual({
+      repoFullName: 'owner/repo',
+      remoteRepo: { provider: 'github', baseUrl: 'https://github.com', repoPath: 'owner/repo' },
+      branch: 'feat/x',
+    });
   });
 
   it('invalidates legacy checkpoints and folds child activity independently of enumeration order', () => {
@@ -172,6 +184,151 @@ describe('enumeratePrPollTargets', () => {
     expect(entry?.discoveryTarget).toBeNull();
     expect(entry?.runtimeBranch).toBeNull();
   });
+
+  it('prunes discovery for zero-diff managed worktrees and projectRun members until local work appears', () => {
+    const zeroWorkMeta = makeMeta({
+      project: githubProject,
+      branchName: 'feat/empty',
+      baseBranch: 'main',
+      diffStats: { allChange: { add: 0, del: 0, files: 0 } },
+      workspaceDirty: false,
+      workspaceUnpushed: false,
+    });
+    expect(enumeratePrPollTargets([alive('s1', zeroWorkMeta)])[0]?.discoveryTarget).toBeNull();
+
+    // Direct local (non-worktree), unknown diffStats, and repos with an open PR stay eligible.
+    const directLocalZero = makeMeta({
+      project: { kind: 'local', localProjectId: 'lp-1', githubRepoFullName: 'owner/repo' } as never,
+      branchName: 'feat/local',
+      diffStats: { allChange: { add: 0, del: 0, files: 0 } },
+      workspaceDirty: false,
+      workspaceUnpushed: false,
+    });
+    expect(
+      enumeratePrPollTargets([alive('s2', directLocalZero)])[0]?.discoveryTarget
+    ).not.toBeNull();
+
+    const zeroWithOpenPr = makeMeta({
+      ...zeroWorkMeta,
+      pullRequests: [{ url: 'https://github.com/owner/repo/pull/7', status: 'open' }],
+    });
+    expect(
+      enumeratePrPollTargets([alive('s3', zeroWithOpenPr)])[0]?.discoveryTarget
+    ).not.toBeNull();
+
+    // An open PR in an unrelated repository must not bypass zero-diff pruning for the session's repo.
+    const zeroWithOtherRepoPr = makeMeta({
+      ...zeroWorkMeta,
+      pullRequests: [{ url: 'https://github.com/owner/other-repo/pull/7', status: 'open' }],
+    });
+    expect(
+      enumeratePrPollTargets([alive('s3b', zeroWithOtherRepoPr)])[0]?.discoveryTarget
+    ).toBeNull();
+
+    // Flipping from zero work to non-zero work restores discovery and changes signature,
+    // while raw line count edits on non-zero work keep the signature stable.
+    const dirtyMeta = makeMeta({ ...zeroWorkMeta, workspaceDirty: true });
+    expect(enumeratePrPollTargets([alive('s1', dirtyMeta)])[0]?.discoveryTarget).not.toBeNull();
+    expect(computePrPollMetaSignature(dirtyMeta)).not.toBe(
+      computePrPollMetaSignature(zeroWorkMeta)
+    );
+
+    const editedOne = makeMeta({
+      ...zeroWorkMeta,
+      diffStats: { allChange: { add: 3, del: 1, files: 1 } },
+    });
+    const editedMore = makeMeta({
+      ...zeroWorkMeta,
+      diffStats: { allChange: { add: 42, del: 9, files: 4 } },
+    });
+    expect(computePrPollMetaSignature(editedOne)).not.toBe(
+      computePrPollMetaSignature(zeroWorkMeta)
+    );
+    expect(computePrPollMetaSignature(editedMore)).toBe(computePrPollMetaSignature(editedOne));
+
+    // Multi-repo projectRun: prune zero-diff worktree member, keep changed and additional members.
+    const multiRepo = makeMeta({
+      projectRun: {
+        members: {
+          cleanWt: {
+            src: { kind: 'github', repoFullName: 'owner/clean' },
+            access: 'worktree',
+            branch: 'feat/task',
+            base: 'main',
+            diff: { add: 0, del: 0, files: 0 },
+            dirty: false,
+            unpushed: false,
+          },
+          changedWt: {
+            src: { kind: 'github', repoFullName: 'owner/changed' },
+            access: 'worktree',
+            branch: 'feat/task',
+            base: 'main',
+            diff: { add: 5, del: 0, files: 1 },
+            dirty: false,
+            unpushed: false,
+          },
+          additionalLocal: {
+            src: { kind: 'local', localProjectId: 'ext', machineId: 'machine' },
+            repoFullName: 'owner/ext',
+            access: 'additional',
+            branch: 'feat/task',
+            base: 'main',
+            diff: { add: 0, del: 0, files: 0 },
+            dirty: false,
+            unpushed: false,
+          },
+        },
+      } as never,
+    });
+    expect(
+      enumeratePrPollTargets([alive('s4', multiRepo)])[0]?.discoveryTargets?.map(
+        (target) => target.memberId
+      )
+    ).toEqual(['changedWt', 'additionalLocal']);
+  });
+
+  it('skips discovery when runtimeBranch matches baseBranch (including encoded selectors) without an open PR', () => {
+    const onBase = makeMeta({
+      project: {
+        kind: 'github',
+        repoFullName: 'owner/repo',
+        branch: 'lody:branch:remote:origin:main',
+      } as never,
+      branchName: 'main',
+    });
+    expect(enumeratePrPollTargets([alive('s1', onBase)])[0]?.discoveryTarget).toBeNull();
+
+    const onLocalBase = makeMeta({
+      project: githubProject,
+      baseBranch: 'lody:branch:local:release%2Fv2',
+      branchName: 'release/v2',
+    });
+    expect(enumeratePrPollTargets([alive('s2', onLocalBase)])[0]?.discoveryTarget).toBeNull();
+
+    const onBaseWithOpenPr = makeMeta({
+      ...onBase,
+      pullRequests: [{ url: 'https://github.com/owner/repo/pull/3', status: 'open' }],
+    });
+    expect(
+      enumeratePrPollTargets([alive('s3', onBaseWithOpenPr)])[0]?.discoveryTarget
+    ).not.toBeNull();
+
+    // Direct Local sessions may open directly on an existing feature branch whose
+    // PR targets `main`, so `branchName === project.branch` must not prune them.
+    const directLocalOnFeature = makeMeta({
+      project: {
+        kind: 'local',
+        localProjectId: 'lp-1',
+        githubRepoFullName: 'owner/repo',
+        branch: 'feat/x',
+      } as never,
+      branchName: 'feat/x',
+    });
+    expect(
+      enumeratePrPollTargets([alive('s4', directLocalOnFeature)])[0]?.discoveryTarget
+    ).not.toBeNull();
+  });
 });
 
 it('keeps one terminal refresh until the compatibility status is projected', () => {
@@ -184,7 +341,13 @@ it('keeps one terminal refresh until the compatibility status is projected', () 
   const meta = makeMeta({ pullRequests: [{ url, status: 'open' }], [write.field]: write.value });
   const [entry] = enumeratePrPollTargets([alive('s1', meta)]);
   expect(entry?.statusTargets).toEqual([
-    { url, repoFullName: 'owner/repo', prNumber: 42, status: 'merged' },
+    {
+      url,
+      repoFullName: 'owner/repo',
+      remoteRepo: { provider: 'github', baseUrl: 'https://github.com', repoPath: 'owner/repo' },
+      prNumber: 42,
+      status: 'merged',
+    },
   ]);
   const projected = { ...meta, pullRequests: [{ url, status: 'merged' as const }] };
   expect(computePrPollMetaSignature(projected)).not.toBe(computePrPollMetaSignature(meta));
@@ -223,47 +386,113 @@ describe('selectHighOwners', () => {
 
     expect(high).toEqual(new Set([sid('viewed'), sid('viewed-via-child'), sid('active')]));
   });
+
+  it('accelerates active low-lane PRs and backs off then pauses confirmed idle no-PR discovery', () => {
+    expect(statusRefreshInterval('low', false, PR_POLLER_DEFAULTS, true)).toBe(
+      PR_POLLER_DEFAULTS.activeStatusIntervalMs
+    );
+    expect(statusRefreshInterval('low', false, PR_POLLER_DEFAULTS, false)).toBe(
+      PR_POLLER_DEFAULTS.lowStatusIntervalMs
+    );
+
+    const base = {
+      lane: 'low' as const,
+      hasRepoStatusTarget: false,
+      fingerprintConfirmed: true,
+      config: PR_POLLER_DEFAULTS,
+    };
+    expect(discoveryRefreshInterval({ ...base, idleAgeMs: 60_000 })).toBe(
+      PR_POLLER_DEFAULTS.lowDiscoveryIntervalMs
+    );
+    expect(
+      discoveryRefreshInterval({
+        ...base,
+        idleAgeMs: PR_POLLER_DEFAULTS.idleDiscoveryBackoffAfterMs,
+      })
+    ).toBe(PR_POLLER_DEFAULTS.idleDiscoveryIntervalMs);
+    expect(
+      discoveryRefreshInterval({
+        ...base,
+        idleAgeMs: PR_POLLER_DEFAULTS.idleDiscoveryStopAfterMs,
+      })
+    ).toBeNull();
+    // Unconfirmed, viewed (high lane), or sharing a repo status target never pauses.
+    expect(
+      discoveryRefreshInterval({
+        ...base,
+        fingerprintConfirmed: false,
+        idleAgeMs: PR_POLLER_DEFAULTS.idleDiscoveryStopAfterMs,
+      })
+    ).toBe(PR_POLLER_DEFAULTS.lowDiscoveryIntervalMs);
+    expect(
+      discoveryRefreshInterval({
+        ...base,
+        lane: 'high',
+        idleAgeMs: PR_POLLER_DEFAULTS.idleDiscoveryStopAfterMs,
+      })
+    ).toBe(PR_POLLER_DEFAULTS.highIntervalMs);
+    expect(
+      discoveryRefreshInterval({
+        ...base,
+        hasRepoStatusTarget: true,
+        idleAgeMs: PR_POLLER_DEFAULTS.idleDiscoveryStopAfterMs,
+      })
+    ).toBe(PR_POLLER_DEFAULTS.lowStatusIntervalMs);
+  });
 });
 
 describe('pr-poll-select', () => {
   const T0 = 1_720_000_000_000;
 
-  function target(overrides: Partial<SchedulableTarget> = {}): SchedulableTarget {
+  function discoveryTarget(overrides: {
+    ownerSessionId?: SessionId;
+    repoFullName?: string;
+    branch: string;
+    nativeCredentials?: boolean;
+  }): SchedulableTarget {
     const ownerSessionId = overrides.ownerSessionId ?? sid('s1');
     const repoFullName = overrides.repoFullName ?? 'owner/repo';
-    const kind = overrides.kind ?? 'status';
+    const remoteRepo = githubRemoteRepoRef(repoFullName);
     return {
-      key: prPollTargetKey(overrides.workspaceId ?? 'ws1', ownerSessionId, repoFullName, kind, 'q'),
-      kind,
+      key: prPollTargetKey(
+        'ws1',
+        ownerSessionId,
+        repoFullName,
+        'discovery',
+        overrides.branch,
+        remoteRepo
+      ),
+      kind: 'discovery',
       workspaceId: 'ws1',
       ownerSessionId,
       repoFullName,
+      remoteRepo,
       lane: 'low',
       desiredIntervalMs: 300_000,
       minIntervalMs: 60_000,
       lastSuccessAtMs: null,
       lastAttemptAtMs: null,
-      ...overrides,
+      discovery: {
+        repoFullName,
+        remoteRepo,
+        branch: overrides.branch,
+        ...(overrides.nativeCredentials ? { nativeCredentials: true } : {}),
+      },
     };
   }
 
   it('keeps native and managed queries for the same repository in separate batches', () => {
     const batches = planDueBatches(
       [
-        target({
-          discovery: { repoFullName: 'owner/repo', branch: 'local', nativeCredentials: true },
-        }),
-        target({
-          ownerSessionId: sid('managed'),
-          discovery: { repoFullName: 'owner/repo', branch: 'managed' },
-        }),
+        discoveryTarget({ branch: 'local', nativeCredentials: true }),
+        discoveryTarget({ ownerSessionId: sid('managed'), branch: 'managed' }),
       ],
       T0
     );
     expect(
       batches.map((batch) => [
         batch.nativeCredentials,
-        batch.targets.map((t) => t.discovery?.branch),
+        batch.targets.map((t) => (t.kind === 'discovery' ? t.discovery.branch : null)),
       ])
     ).toEqual([
       [true, ['local']],
@@ -275,6 +504,7 @@ describe('pr-poll-select', () => {
     const high = (repo: string, oldestDueAtMs: number): PrPollBatchPlan => ({
       workspaceId: 'ws1',
       repoFullName: repo,
+      remoteRepo: githubRemoteRepoRef(repo),
       lane: 'high',
       oldestDueAtMs,
       targets: [],
@@ -282,6 +512,7 @@ describe('pr-poll-select', () => {
     const low = (repo: string, oldestDueAtMs: number): PrPollBatchPlan => ({
       workspaceId: 'ws1',
       repoFullName: repo,
+      remoteRepo: githubRemoteRepoRef(repo),
       lane: 'low',
       oldestDueAtMs,
       targets: [],
@@ -289,6 +520,55 @@ describe('pr-poll-select', () => {
     const batches = [low('r1', 1), high('r2', 5)];
     expect(pickNextBatch(batches, 3, 5)?.lane).toBe('high');
     expect(pickNextBatch(batches, 4, 5)?.lane).toBe('low');
+  });
+
+  it('prioritizes batches with status targets ahead of older discovery-only batches within the same lane', () => {
+    const statusTarget: SchedulableTarget = {
+      key: prPollTargetKey('ws1', sid('s2'), 'owner/active', 'status', '12'),
+      kind: 'status',
+      workspaceId: 'ws1',
+      ownerSessionId: sid('s2'),
+      repoFullName: 'owner/active',
+      remoteRepo: githubRemoteRepoRef('owner/active'),
+      lane: 'low',
+      desiredIntervalMs: 60_000,
+      minIntervalMs: 60_000,
+      lastSuccessAtMs: null,
+      lastAttemptAtMs: null,
+      status: {
+        url: 'https://github.com/owner/active/pull/12',
+        repoFullName: 'owner/active',
+        remoteRepo: githubRemoteRepoRef('owner/active'),
+        prNumber: 12,
+        status: 'open',
+      },
+    };
+    const olderDiscoveryBatch: PrPollBatchPlan = {
+      workspaceId: 'ws1',
+      repoFullName: 'owner/idle',
+      remoteRepo: githubRemoteRepoRef('owner/idle'),
+      lane: 'low',
+      oldestDueAtMs: 1,
+      targets: [discoveryTarget({ repoFullName: 'owner/idle', branch: 'feat/idle' })],
+    };
+    const newerStatusBatch: PrPollBatchPlan = {
+      workspaceId: 'ws1',
+      repoFullName: 'owner/active',
+      remoteRepo: githubRemoteRepoRef('owner/active'),
+      lane: 'low',
+      oldestDueAtMs: 500,
+      targets: [statusTarget],
+    };
+
+    expect(pickNextBatch([olderDiscoveryBatch, newerStatusBatch], 0, 5)?.repoFullName).toBe(
+      'owner/active'
+    );
+    // Bounded fairness within a lane: once every due status batch's scope has
+    // reached N-1 consecutive status dispatches, a waiting discovery-only batch
+    // must be picked so new PRs cannot starve.
+    expect(
+      pickNextBatch([olderDiscoveryBatch, newerStatusBatch], 0, 5, () => 4)?.repoFullName
+    ).toBe('owner/idle');
   });
 });
 

@@ -3,6 +3,7 @@ import * as stylex from '@stylexjs/stylex';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { ExternalLink, MessageSquare } from 'lucide-react';
 import type { ScheduleDestination } from '@lody/shared';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
 import { Combobox } from '@lody/ui/combobox';
 import { Select } from '@lody/ui/select';
@@ -14,17 +15,30 @@ const styles = stylex.create({
   reveal: { overflow: 'hidden' },
   ownChatButton: { maxWidth: 'calc(var(--spacing) * 56)' },
   chatPickerButton: { maxWidth: 'calc(var(--spacing) * 64)' },
+  chatPickerContent: { width: 'min(24rem, var(--available-width))' },
   ownSessionActions: { display: 'flex', alignItems: 'center', gap: 'calc(var(--spacing) * 1)' },
-  mutedValue: { fontSize: '0.9em', color: 'hsl(var(--muted-foreground) / 1)' },
+  mutedValue: {
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    color: 'hsl(var(--muted-foreground) / 1)',
+  },
   sessionName: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   sessionDetail: {
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '0.85em',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: 'hsl(var(--muted-foreground) / 1)',
   },
-  sessionSummary: { display: 'flex', minWidth: 0, flexDirection: 'column' },
+  sessionSummary: {
+    display: 'flex',
+    flex: '1 1 0%',
+    minWidth: 0,
+    flexDirection: 'column',
+    gap: '2px',
+    paddingBlock: 'calc(var(--spacing) * 1.5)',
+  },
   messageIcon: {
     width: 'calc(var(--spacing) * 3.5)',
     height: 'calc(var(--spacing) * 3.5)',
@@ -228,6 +242,7 @@ export function ScheduleDestinationRows({
 function SessionPicker({
   sessions,
   value,
+  label,
   onChange,
   disabled,
 }: {
@@ -238,7 +253,9 @@ function SessionPicker({
   disabled?: boolean;
 }) {
   const { t } = useTranslation();
-  const picked = sessions.find((session) => session.id === value) ?? null;
+  const picked =
+    sessions.find((session) => session.id === value) ??
+    (value && label ? { id: value, title: label } : null);
   // Picking one chat from a list you can filter as you type is the Combobox.
   return (
     <Combobox.Root
@@ -258,6 +275,8 @@ function SessionPicker({
         {...stylex.props(styles.chatPickerButton)}
       />
       <Combobox.Content
+        align="end"
+        className={stylex.props(styles.chatPickerContent).className}
         search={
           <Combobox.Search
             aria-label={t('schedules.destination.searchChats', 'Search chats')}

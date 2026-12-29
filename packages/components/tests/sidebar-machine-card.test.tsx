@@ -11,19 +11,24 @@ import {
 } from '@lody/shared';
 import { lodyPresenceStatesAtom, lodyPresenceSyncStateAtom } from '../src/atoms/presence';
 import {
-  SidebarMachineHoverCard,
+  SIDEBAR_MACHINE_MENU_BOUNDS,
+  SidebarMachineMenuContent,
   SidebarMachineOfflinePill,
+  type SidebarMachineInfo,
 } from '../src/components/sidebar-machine-card';
 import { SidebarSectionHeader } from '../src/components/sidebar-row-shared';
+import { SidebarSectionMenu, SidebarSectionReadItem } from '../src/components/sidebar-section-menu';
+import { ContextMenu } from '../src/ui/armed-overlays';
 import { initI18n } from '../src/i18n';
+
+const mockOpenSettings = vi.fn();
+
+vi.mock('@/hooks/use-open-settings', () => ({
+  useOpenSettings: () => ({ openSettings: mockOpenSettings }),
+}));
 
 const machineId = 'machine-sidebar-card' as MachineId;
 const instanceId = 'instance-sidebar-card' as LodyPresenceInstanceId;
-
-/** jsdom has no PointerEvent; React maps these mouse-shaped events. */
-function pointer(type: string, target: EventTarget, init: MouseEventInit = {}) {
-  target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, ...init }));
-}
 
 describe('sidebar machine group', () => {
   let container: HTMLDivElement;
@@ -32,6 +37,7 @@ describe('sidebar machine group', () => {
 
   beforeEach(async () => {
     await initI18n('en');
+    mockOpenSettings.mockReset();
     store = createStore();
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -72,61 +78,183 @@ describe('sidebar machine group', () => {
     expect(container.textContent).toBe('');
   });
 
-  it("keeps the card off the header's action buttons, whose own menus open there", async () => {
-    vi.useFakeTimers();
+  it('shows machine summary and actions inside the section menu instead of on hover', async () => {
     store.set(lodyPresenceSyncStateAtom, 'synced');
+    store.set(lodyPresenceStatesAtom, {
+      [getLodyMachinePresenceKey(machineId, instanceId)]: {
+        kind: 'machine',
+        machineId,
+        instanceId,
+        updatedAt: getServerNow(),
+      },
+    });
+    const onMarkRead = vi.fn();
+    const machine: SidebarMachineInfo = {
+      machineId,
+      name: 'Ark.local',
+      isOwn: true,
+      isCurrent: true,
+      os: 'darwin',
+      projectCount: 5,
+    };
+
     await render(
       <SidebarSectionHeader
         label="Ark"
         collapsed={false}
         onToggleCollapsed={() => undefined}
         toggleLabel="Toggle Ark"
-        wrapToggle={(toggle) => (
-          <SidebarMachineHoverCard
-            machine={{
-              machineId,
-              name: 'Ark.local',
-              isOwn: true,
-              isCurrent: true,
-              os: 'darwin',
-              projectCount: 5,
-            }}
-          >
-            {toggle}
-          </SidebarMachineHoverCard>
-        )}
-        action={<button type="button">View options</button>}
+        menu={
+          <SidebarSectionMenu
+            onMarkSectionRead={onMarkRead}
+            getUnreadIds={() => ['session-1']}
+            leading={<SidebarMachineMenuContent machine={machine} />}
+            {...SIDEBAR_MACHINE_MENU_BOUNDS}
+          />
+        }
       />
     );
-    const cardShown = () =>
-      [...document.body.children].some(
-        (node) => node !== container && node.textContent?.includes('Ark.local')
+
+    const openMenuNode = () => document.body.querySelector<HTMLElement>('[role="menu"]');
+    expect(openMenuNode()).toBeNull();
+
+    // Opening the section menu reveals the structured machine details and actions.
+    const menuTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Section actions"]'
+    );
+    expect(menuTrigger).not.toBeNull();
+    await act(async () => {
+      menuTrigger?.click();
+    });
+
+    const menu = openMenuNode();
+    expect(menu).not.toBeNull();
+    expect(menu?.textContent).toContain('Ark.local');
+    expect(menu?.textContent).toContain('Online');
+    expect(menu?.textContent).toContain('You');
+    expect(menu?.textContent).toContain('This device');
+    expect(menu?.textContent).toContain('macOS');
+    expect(menu?.textContent).toContain('5 projects');
+
+    const settingsItem = Array.from(
+      menu?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []
+    ).find((item) => item.textContent?.includes('Machine settings'));
+    expect(settingsItem).toBeDefined();
+    await act(async () => {
+      settingsItem?.click();
+    });
+    expect(mockOpenSettings).toHaveBeenCalledWith('machines', { machineId });
+  });
+
+  it('opens the same machine summary and actions on header context menu', async () => {
+    store.set(lodyPresenceSyncStateAtom, 'synced');
+    const onMarkRead = vi.fn();
+    const machine: SidebarMachineInfo = {
+      machineId,
+      name: 'Studio.local',
+      isOwn: true,
+      isCurrent: false,
+      os: 'linux',
+      projectCount: 1,
+    };
+
+    await render(
+      <ContextMenu.Root>
+        <ContextMenu.Trigger>
+          <SidebarSectionHeader
+            label="Studio"
+            collapsed={false}
+            onToggleCollapsed={() => undefined}
+            toggleLabel="Toggle Studio"
+          />
+        </ContextMenu.Trigger>
+        <ContextMenu.Content {...SIDEBAR_MACHINE_MENU_BOUNDS}>
+          <SidebarMachineMenuContent machine={machine} contextMenu />
+          <SidebarSectionReadItem
+            onMarkSectionRead={onMarkRead}
+            getUnreadIds={() => []}
+            contextMenu
+          />
+        </ContextMenu.Content>
+      </ContextMenu.Root>
+    );
+
+    const toggle = container.querySelector<HTMLElement>('[aria-label="Toggle Studio"]');
+    await act(async () => {
+      toggle?.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 80, clientY: 24 })
       );
+    });
 
-    const action = container.querySelector('button') as HTMLElement;
-    await act(async () => {
-      pointer('pointerover', action, { relatedTarget: document.body });
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(1000);
-    });
-    expect(cardShown()).toBe(false);
+    const menu = document.body.querySelector<HTMLElement>('[role="menu"]');
+    expect(menu).not.toBeNull();
+    expect(menu?.textContent).toContain('Studio.local');
+    expect(menu?.textContent).toContain('Offline');
+    expect(menu?.textContent).toContain('Linux');
+    expect(menu?.textContent).toContain('1 project');
+    expect(menu?.textContent).toContain('Machine settings');
+  });
 
-    const toggle = container.querySelector('[aria-label="Toggle Ark"]') as HTMLElement;
+  it('ignores contextmenu events bubbling from a portalled section dropdown menu', async () => {
+    store.set(lodyPresenceSyncStateAtom, 'synced');
+    const machine: SidebarMachineInfo = {
+      machineId,
+      name: 'Ark.local',
+      isOwn: true,
+      isCurrent: true,
+      os: 'darwin',
+      projectCount: 2,
+    };
+
+    await render(
+      <ContextMenu.Root>
+        <ContextMenu.Trigger>
+          <SidebarSectionHeader
+            label="Ark"
+            collapsed={false}
+            onToggleCollapsed={() => undefined}
+            toggleLabel="Toggle Ark"
+            menu={
+              <SidebarSectionMenu
+                onMarkSectionRead={() => undefined}
+                getUnreadIds={() => []}
+                leading={<SidebarMachineMenuContent machine={machine} />}
+                {...SIDEBAR_MACHINE_MENU_BOUNDS}
+              />
+            }
+          />
+        </ContextMenu.Trigger>
+        <ContextMenu.Content {...SIDEBAR_MACHINE_MENU_BOUNDS}>
+          <SidebarMachineMenuContent machine={machine} contextMenu />
+        </ContextMenu.Content>
+      </ContextMenu.Root>
+    );
+
+    const menuTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Section actions"]'
+    );
     await act(async () => {
-      pointer('pointerover', toggle, { relatedTarget: document.body });
+      menuTrigger?.click();
     });
+
+    const openMenusBefore = document.body.querySelectorAll('[role="menu"]');
+    expect(openMenusBefore.length).toBe(1);
+
     await act(async () => {
-      vi.advanceTimersByTime(1000);
+      openMenusBefore[0]?.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 80, clientY: 24 })
+      );
     });
-    expect(cardShown()).toBe(true);
+
+    // Right-clicking inside the portalled dropdown must not stack the header context menu on top.
+    expect(document.body.querySelectorAll('[role="menu"]').length).toBe(1);
   });
 
   it("draws the hidden Sessions' status on a folded section header only", async () => {
     const activity = { waiting: 1, working: 3, unread: 0 };
     await render(
       <SidebarSectionHeader
-        label="GitHub Worktrees"
+        label="Repositories"
         collapsed={false}
         activity={activity}
         onToggleCollapsed={() => undefined}
@@ -137,7 +265,7 @@ describe('sidebar machine group', () => {
 
     await render(
       <SidebarSectionHeader
-        label="GitHub Worktrees"
+        label="Repositories"
         collapsed
         activity={activity}
         onToggleCollapsed={() => undefined}
@@ -152,14 +280,14 @@ describe('sidebar machine group', () => {
     // Folded while everything is read: nothing to say.
     await render(
       <SidebarSectionHeader
-        label="GitHub Worktrees"
+        label="Repositories"
         collapsed={false}
         onToggleCollapsed={() => undefined}
       />
     );
     await render(
       <SidebarSectionHeader
-        label="GitHub Worktrees"
+        label="Repositories"
         collapsed
         activity={{ waiting: 0, working: 0, unread: 0 }}
         onToggleCollapsed={() => undefined}

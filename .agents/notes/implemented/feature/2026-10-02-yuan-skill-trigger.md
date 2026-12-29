@@ -18,7 +18,7 @@ Use a menu alias, following the [Chinese command-trigger decision](2026-09-24-ch
 rather than rewriting composer text. Registration retains skill availability gates;
 registry routing retains lazy activation and provider-filtered candidates. Existing
 candidate insertion already supplies the canonical dollar prefix.
-The [behavior draft](../../../../specs/skill-mention-triggers.md) records the intended behavior.
+The behavior draft records the intended behavior.
 
 The existing composer suite covers both prefixes, inline opening, query filtering,
 canonical keyboard selection, and cancellation without rewriting. Native Chinese

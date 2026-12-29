@@ -5,13 +5,19 @@ import path from 'path';
 import {
   AuthClient,
   isRetryableTokenValidationFailure,
+  loadAuthInfo,
   performLoginWithAuthCredential,
+  resolveDefaultMachineName,
   saveAuthInfo,
   validateExistingToken,
 } from './auth';
 import { loadEnv } from '@/utils/const';
 import { getConfigPath } from '@/utils';
 import type { Logger } from '@/utils/logger';
+import {
+  assertInsideTestDirectory,
+  useTestDataDirectory,
+} from '../../tests/temporary-installation';
 
 const authMocks = vi.hoisted(() => {
   const spinner = {
@@ -75,8 +81,7 @@ function createTestLogger(): Logger {
   return logger;
 }
 
-const originalEnv = { ...process.env };
-let tempHome: string | null = null;
+let tempHome: string;
 
 beforeEach(() => {
   authMocks.deviceCode.mockReset();
@@ -86,22 +91,16 @@ beforeEach(() => {
   authMocks.spinner.fail.mockClear();
   authMocks.spinner.succeed.mockClear();
   tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-auth-test-'));
-  process.env.HOME = tempHome;
-  delete process.env.XDG_STATE_HOME;
-  delete process.env.LOCALAPPDATA;
-  process.env.LODY_AUTH_URL = 'https://convex.example.com';
-  process.env.LODY_AUTH_SITE_URL = 'https://auth.example.com';
+  useTestDataDirectory(tempHome);
+  vi.stubEnv('LODY_AUTH_URL', 'https://convex.example.com');
+  vi.stubEnv('LODY_AUTH_SITE_URL', 'https://auth.example.com');
   loadEnv();
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
-  if (tempHome) {
-    fs.rmSync(tempHome, { recursive: true, force: true });
-    tempHome = null;
-  }
-
-  process.env = { ...originalEnv };
+  vi.unstubAllEnvs();
+  fs.rmSync(tempHome, { recursive: true, force: true });
   loadEnv();
 });
 
@@ -174,7 +173,7 @@ describe('AuthClient API key login', () => {
         return Response.json({ valid: false });
       })
     );
-    fs.rmSync(getConfigPath(), { force: true });
+    fs.rmSync(assertInsideTestDirectory(tempHome, getConfigPath()), { force: true });
 
     const authClient = new AuthClient(createTestLogger());
     const result = await authClient.loginWithApiKey('lody_cli_bad_key', 'test-machine');
@@ -188,8 +187,7 @@ describe('credential file security', () => {
   it.skipIf(process.platform === 'win32')(
     'creates credentials as 0600 before writing and atomically replaces the old file',
     async () => {
-      const root = path.join(tempHome as string, 'custom-data');
-      process.env.LODY_DATA_DIR = root;
+      const root = useTestDataDirectory(tempHome, path.join(tempHome, 'custom-data'));
       const user = { id: 'user-1', email: 'user@example.com' };
       const machine = { machineId: 'machine-1', machineName: 'test-machine' };
       await saveAuthInfo('old-token', user, machine);
@@ -233,10 +231,12 @@ describe('credential file security', () => {
   it.skipIf(process.platform === 'win32')(
     'preserves existing custom directory permissions and old credentials on publication failure',
     async () => {
-      const root = path.join(tempHome as string, 'shared-parent', 'custom-data');
+      const root = useTestDataDirectory(
+        tempHome,
+        path.join(tempHome, 'shared-parent', 'custom-data')
+      );
       fs.mkdirSync(root, { recursive: true, mode: 0o755 });
       fs.chmodSync(root, 0o755);
-      process.env.LODY_DATA_DIR = root;
       const user = { id: 'user-1', email: 'user@example.com' };
       const machine = { machineId: 'machine-1', machineName: 'test-machine' };
       await saveAuthInfo('old-token', user, machine);
@@ -274,8 +274,7 @@ describe('AuthClient rejected credential cleanup', () => {
   });
 
   it('persists machine-id before removing credentials on logout and rejected token cleanup', async () => {
-    const root = path.join(tempHome as string, 'preserve-id-data');
-    process.env.LODY_DATA_DIR = root;
+    const root = useTestDataDirectory(tempHome, path.join(tempHome, 'preserve-id-data'));
     const machineIdPath = path.join(root, 'machine-id');
     const authClient = new AuthClient(createTestLogger());
     const user = { id: 'user-1', email: 'user@example.com' };
@@ -340,7 +339,7 @@ describe('AuthClient machine pairing login', () => {
       'fetch',
       vi.fn(async () => Response.json({ error: 'expired' }, { status: 401 }))
     );
-    fs.rmSync(getConfigPath(), { force: true });
+    fs.rmSync(assertInsideTestDirectory(tempHome, getConfigPath()), { force: true });
 
     const authClient = new AuthClient(createTestLogger());
     const result = await authClient.loginWithMachinePairingToken(
@@ -446,5 +445,72 @@ describe('validateExistingToken', () => {
       retryable: false,
       reason: 'invalid_response',
     });
+  });
+});
+
+describe('resolveDefaultMachineName', () => {
+  it('prefers explicit override, then LODY_MACHINE_NAME, then os.hostname()', () => {
+    vi.stubEnv('LODY_MACHINE_NAME', '  tonbo-cloud-box  ');
+    expect(resolveDefaultMachineName('  cli-flag-name  ')).toBe('cli-flag-name');
+    expect(resolveDefaultMachineName(undefined)).toBe('tonbo-cloud-box');
+    expect(resolveDefaultMachineName('   ')).toBe('tonbo-cloud-box');
+
+    vi.stubEnv('LODY_MACHINE_NAME', '   ');
+    expect(resolveDefaultMachineName(undefined)).toBe(os.hostname());
+  });
+});
+
+describe('workspace service token (lody_svc_*) support', () => {
+  it('loads credentials.json with lody_svc_* token and svc_ws_* user when email is omitted or empty', async () => {
+    const root = useTestDataDirectory(tempHome, path.join(tempHome, 'svc-creds'));
+    fs.mkdirSync(root, { recursive: true });
+
+    fs.writeFileSync(
+      getConfigPath(),
+      JSON.stringify({
+        version: 3,
+        token: 'lody_svc_workspace_secret',
+        user: { id: 'svc_ws_ws123', name: 'Workspace Service' },
+        machine: { machineId: 'tonbo-ws123', machineName: 'tonbo-cloud' },
+      })
+    );
+
+    expect(loadAuthInfo()).toEqual({
+      token: 'lody_svc_workspace_secret',
+      user: { id: 'svc_ws_ws123', email: '', name: 'Workspace Service' },
+      machine: { machineId: 'tonbo-ws123', machineName: 'tonbo-cloud' },
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          valid: true,
+          userId: 'svc_ws_ws123',
+          user: { id: 'svc_ws_ws123', name: 'Workspace Service' },
+        })
+      )
+    );
+
+    const validation = await validateExistingToken(
+      'lody_svc_workspace_secret',
+      'https://auth.example.com'
+    );
+    expect(validation).toEqual({
+      valid: true,
+      userId: 'svc_ws_ws123',
+      user: { id: 'svc_ws_ws123', email: '', name: 'Workspace Service' },
+    });
+
+    const login = await performLoginWithAuthCredential(
+      new AuthClient(createTestLogger()),
+      createTestLogger(),
+      { credential: 'lody_svc_workspace_secret', machineName: 'tonbo-cloud' }
+    );
+    expect(login.success).toBe(true);
+    if (login.success) {
+      expect(login.token).toBe('lody_svc_workspace_secret');
+      expect(login.user).toEqual({ id: 'svc_ws_ws123', email: '', name: 'Workspace Service' });
+    }
   });
 });

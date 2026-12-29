@@ -47,7 +47,7 @@ ACP 表单 → 共享解析器 → Core 题目 + 备注
 
 ## 证据
 
-- [Core 发布契约](../packages/acp-extension-core/README.md#elicitation-answer-notes-016)
+- [Core 发布契约](../packages/acp-extension-core/README.md#shared-rules)
 - [共享桥接与历史测试](../packages/shared/tests/ask-user-question.test.ts)
 - [组件行为测试](../packages/components/tests/ask-user-question-card.test.ts)
 - [真实组件故事](../packages/components/src/stories/AskUserQuestionCard.stories.tsx)

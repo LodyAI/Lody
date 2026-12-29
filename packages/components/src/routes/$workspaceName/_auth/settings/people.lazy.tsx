@@ -6,5 +6,5 @@ export const Route = createLazyFileRoute('/$workspaceName/_auth/settings/people'
 });
 
 function PeopleSettingsRoute() {
-  return <WorkspaceSettings />;
+  return <WorkspaceSettings surface="members" />;
 }

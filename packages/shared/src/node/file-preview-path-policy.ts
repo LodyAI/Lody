@@ -1,6 +1,7 @@
 import {
   resolveSessionFilePath,
   encodeSessionFilePath,
+  stripLeadingSlashWindowsDrivePath,
   type SessionFileRoot,
 } from '../project-path';
 import fs from 'node:fs';
@@ -195,6 +196,9 @@ const HOME_SENSITIVE_SUBPATHS: readonly PathSegments[] = [
   ['.grok', 'config.toml'],
   ['.pi', 'agent', 'auth.json'],
   ['.pi', 'agent', 'models.json'],
+  ['.sorbet'],
+  ['.minimax', 'auth'],
+  ['.minimax', 'config.yaml'],
   ['Library', 'Application Support', 'Lody'],
   ['Library', 'Application Support', 'Lody OSS'],
   ['Library', 'Application Support', 'Cursor', 'User', 'globalStorage'],
@@ -329,12 +333,17 @@ const LODY_ALLOWED_DATA_SUBDIRS = new Set(['chats', 'repos', 'session-files']);
 
 const LODY_UNCONDITIONAL_SECRET_ENTRIES = new Set([
   'credentials.json',
+  'git-host-credentials.json',
   'local-identity.json',
   'desktop-local-reset.json',
   'broker.json',
   'run',
   'sorbet',
   'codex-profiles',
+  'agent-profiles',
+  'mcp-auth',
+  'plugin-config',
+  'bot-connectors',
   'magpie',
   'deepseek-harness',
   'share-delivery-keys',
@@ -342,6 +351,7 @@ const LODY_UNCONDITIONAL_SECRET_ENTRIES = new Set([
   'gh-session-bin',
   'shell-env',
   'loro-repo',
+  'memories',
 ]);
 
 function isMissing(code: string): boolean {
@@ -445,7 +455,10 @@ function isWindowsStylePath(value: string): boolean {
 function relativeSegmentsFromBase(baseRoot: string, targetPath: string): readonly string[] | null {
   if (isWindowsStylePath(baseRoot) || isWindowsStylePath(targetPath)) {
     const normalizeWin = (input: string) =>
-      path.resolve(input).replace(/[\\/]+$/u, '').toLocaleLowerCase('en-US');
+      path
+        .resolve(input)
+        .replace(/[\\/]+$/u, '')
+        .toLocaleLowerCase('en-US');
     const normBase = normalizeWin(baseRoot);
     const normTarget = normalizeWin(targetPath);
     if (normTarget === normBase) return [];
@@ -596,6 +609,21 @@ function collectLinkedRuleTargets(
   }
 }
 
+// Remote Collab additionally protects credential paths when a project root is
+// itself a home directory. Project .env files keep the Rust Host's policy.
+const COLLAB_ROOT_RULES = compileSubpathRules(
+  HOME_SENSITIVE_SUBPATHS.filter(([first]) => first !== '.env' && first !== '.env.local')
+);
+export function collabPathRestricted(root: string) {
+  const sensitive = createSensitivePathMatcher({
+    homeDir: os.homedir(),
+    env: process.env,
+    sessionRoots: [root],
+  });
+  return (target: string) =>
+    sensitive(target) || matchesCompiledRules([root], COLLAB_ROOT_RULES, target);
+}
+
 function createSensitivePathMatcher(args: {
   readonly homeDir: string;
   readonly env: NodeJS.ProcessEnv;
@@ -679,6 +707,7 @@ function createSensitivePathMatcher(args: {
   addEnvDirectory(env.KIMI_CODE_HOME, [['credentials'], ['config.toml']]);
   addEnvDirectory(env.GROK_HOME, [['auth.json'], ['config.toml']]);
   addEnvDirectory(env.PI_CODING_AGENT_DIR, [['auth.json'], ['models.json']]);
+  addEnvDirectory(env.MINIMAX_DATA_DIR, [['auth'], ['config.yaml']]);
 
   const posixEtcRoots = path.sep === '/' ? ['/etc', '/private/etc'] : [];
   const posixSystemRoots = path.sep === '/' ? ['/'] : [];
@@ -686,7 +715,9 @@ function createSensitivePathMatcher(args: {
     path.sep === '\\'
       ? [
           {
-            roots: expandBaseVariants([env.SystemRoot?.trim() || env.WINDIR?.trim() || 'C:\\Windows']),
+            roots: expandBaseVariants([
+              env.SystemRoot?.trim() || env.WINDIR?.trim() || 'C:\\Windows',
+            ]),
             rawRules: [['System32', 'config']] as readonly PathSegments[],
             rules: compileSubpathRules([['System32', 'config']]),
           },
@@ -698,7 +729,12 @@ function createSensitivePathMatcher(args: {
         ]
       : [];
 
-  collectLinkedRuleTargets(homeRoots, HOME_SENSITIVE_SUBPATHS, COMPILED_HOME_RULES, linkedSecretTargets);
+  collectLinkedRuleTargets(
+    homeRoots,
+    HOME_SENSITIVE_SUBPATHS,
+    COMPILED_HOME_RULES,
+    linkedSecretTargets
+  );
   collectLinkedRuleTargets(
     xdgConfigRoots,
     XDG_CONFIG_SENSITIVE_SUBPATHS,
@@ -800,31 +836,41 @@ function createSensitivePathMatcher(args: {
   };
 }
 
-function expandHome(input: string, homeDir: string): string {
+function expandHome(
+  input: string,
+  homeDir: string,
+  pathApi: typeof path.posix | typeof path.win32 = path
+): string {
   if (input === '~') return homeDir;
-  if (input.startsWith('~/') || input.startsWith(`~${path.sep}`)) {
-    return path.join(homeDir, input.slice(2));
+  if (input.startsWith('~/') || input.startsWith(`~${pathApi.sep}`)) {
+    return pathApi.join(homeDir, input.slice(2));
   }
   return input;
 }
 
-function toLexicalPath(
+export function resolveLexicalPreviewPath(
   input: string,
   workspaceRoot: string | null,
-  homeDir: string
+  homeDir: string,
+  platform: NodeJS.Platform = process.platform
 ): string | null {
-  const expanded = expandHome(input, homeDir);
-  if (path.isAbsolute(expanded)) return path.resolve(expanded);
-  return workspaceRoot === null ? null : path.resolve(workspaceRoot, expanded);
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const expanded = stripLeadingSlashWindowsDrivePath(expandHome(input, homeDir, pathApi), platform);
+  if (pathApi.isAbsolute(expanded)) return pathApi.resolve(expanded);
+  const normalizedWorkspaceRoot =
+    workspaceRoot === null ? null : stripLeadingSlashWindowsDrivePath(workspaceRoot, platform);
+  return normalizedWorkspaceRoot === null
+    ? null
+    : pathApi.resolve(normalizedWorkspaceRoot, expanded);
 }
 
 /**
-  * The spellings of one request we are willing to look for on disk, in priority
-  * order. The verbatim string always wins: a file really can be named `" a.md"`
-  * or `"draft .md"`, and trimming first would make it permanently unopenable.
-  * The trimmed spelling is only a fallback, for whitespace a caller picked up in
-  * transit rather than from the filename.
-  */
+ * The spellings of one request we are willing to look for on disk, in priority
+ * order. The verbatim string always wins: a file really can be named `" a.md"`
+ * or `"draft .md"`, and trimming first would make it permanently unopenable.
+ * The trimmed spelling is only a fallback, for whitespace a caller picked up in
+ * transit rather than from the filename.
+ */
 function buildLexicalCandidates(
   requested: string,
   workspaceRoot: string | null,
@@ -833,7 +879,7 @@ function buildLexicalCandidates(
   const spellings = requested.trim() === requested ? [requested] : [requested, requested.trim()];
   const candidates: string[] = [];
   for (const spelling of spellings) {
-    const lexicalPath = toLexicalPath(spelling, workspaceRoot, homeDir);
+    const lexicalPath = resolveLexicalPreviewPath(spelling, workspaceRoot, homeDir);
     if (lexicalPath !== null && !candidates.includes(lexicalPath)) candidates.push(lexicalPath);
   }
   return candidates;
@@ -930,7 +976,14 @@ export function resolveFilePreviewPath(args: {
 
   const homeDir = path.resolve(args.options?.homeDir ?? os.homedir());
   const env = args.options?.env ?? process.env;
-  const workspaceRoot = args.workspaceRoot === null ? null : path.resolve(args.workspaceRoot);
+  const workspaceRoot =
+    args.workspaceRoot === null
+      ? null
+      : path.resolve(stripLeadingSlashWindowsDrivePath(args.workspaceRoot, process.platform));
+  const relativeBase =
+    args.relativeBase === undefined
+      ? workspaceRoot
+      : path.resolve(stripLeadingSlashWindowsDrivePath(args.relativeBase, process.platform));
   if (workspaceRoot === null && !args.options?.allowArbitraryPaths) {
     return {
       ok: false,
@@ -940,11 +993,7 @@ export function resolveFilePreviewPath(args: {
       },
     };
   }
-  const lexicalCandidates = buildLexicalCandidates(
-    requested,
-    args.relativeBase ?? workspaceRoot,
-    homeDir
-  );
+  const lexicalCandidates = buildLexicalCandidates(requested, relativeBase, homeDir);
   if (!lexicalCandidates.length) {
     return {
       ok: false,

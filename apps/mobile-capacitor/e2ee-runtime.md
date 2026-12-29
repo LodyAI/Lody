@@ -5,7 +5,10 @@ The native app injects `mobilePersonalHost` into the shared router's
 `personalEntry` owner, supplies the fixed mobile database namespace and adapts the
 existing `LodyKek` plugin. Browser previews do not activate this native factory.
 A missing/old/locked plugin reports its explicit protection state; it cannot fall
-back to browser custody or ordinary workspace transports.
+back to browser custody or ordinary workspace transports. Private-key X-Wing HPKE
+requires WebAssembly with no JavaScript fallback: environments where WebAssembly
+is disabled (such as iOS Lockdown Mode WebViews) fail closed with guidance rather
+than opening an encrypted workspace, until the planned native iOS follow-up.
 
 The phone can now create an encrypted workspace itself. Creation signs the genesis
 with this device, keeps the initial epoch key and identity in native custody, binds
@@ -27,12 +30,10 @@ the full public recovery owner; a UI timeout never releases a native buffer or l
 Logout and ordinary local-cache cleanup retain identity. Lost protection requires
 fresh desktop approval; the replacement-offer recovery UI is not implemented here.
 
-Account-level requester assembly for a new portable device is separate; the phone
-uses the approver side. Machine-sharing administration and other capabilities
-without a real portable port stay explicitly unsupported; they do not prevent
-content and dispatch to an admitted machine owned by this account. Discovery of
-another member's shared machine also needs a real portable policy-read port and is
-not advertised here.
+Machine sharing uses the shared portable host: the app reads and updates sharing
+policies, and lists machines other members share, after core verifies each signed
+policy. Capabilities without a real portable port stay explicitly unsupported; they do
+not prevent content and dispatch to an admitted machine owned by this account.
 Public UI and transport capability gates remain responsible for secondary features.
 
 Tests exercise the real portable host, signed genesis creation, signed desktop

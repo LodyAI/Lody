@@ -68,7 +68,7 @@ false`) or when `mode` is `custom`, and are backed by a 5-minute TTL cache with
 stale-while-error reuse. In local-only desktop/CLI builds, synthetic local account placeholders
 (`local@lody.local`) are ignored and no cloud I/O is performed.
 
-Users configure this preference in **Settings → Preferences → Git commit identity** or via
+Users configure this preference in **Settings → Preferences → Advanced → Git commit identity** or via
 `lody git-identity show|set|reset`. Changing requester or Git identity updates host Session
 configuration without restarting running ACP processes or sandboxes; existing ACP processes
 retain their launch environment until restarted.

@@ -33,6 +33,8 @@ jobs:
       CF_WORKER_URL: ${{ vars.LODY_SERVER_URL || vars.SERVER_URL }}
       LODY_LORO_STREAMS_WS_ENABLED: ${{ vars.LODY_LORO_STREAMS_WS_ENABLED || '1' }}
       LODY_ONESIGNAL_APP_ID: ${{ vars.VITE_ONESIGNAL_APP_ID || vars.ONESIGNAL_APP_ID }}
+      POSTHOG_HOST: ${{ vars.VITE_PUBLIC_POSTHOG_HOST || vars.POSTHOG_HOST }}
+      POSTHOG_KEY: ${{ vars.VITE_PUBLIC_POSTHOG_KEY || vars.POSTHOG_KEY }}
       APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
       IOS_BUNDLE_ID: ai.lody.mobile
     steps:
@@ -276,7 +278,7 @@ jobs:
           IOS_PROFILE_MAP="${profiles}" BUILD_NUMBER="${MOBILE_BUILD_NUMBER}" python3 apps/ios/scripts/prebuild-native.py
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${MOBILE_VERSION_NAME}" apps/ios/.generated/Lody/Info.plist
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${MOBILE_BUILD_NUMBER}" apps/ios/.generated/Lody/Info.plist
-          /bin/bash .github/scripts/verify-ios-build-mode.sh apps/ios
+          LODY_REQUIRE_RUST_UNIFFI=1 /bin/bash .github/scripts/verify-ios-build-mode.sh apps/ios
       - name: Archive iOS app
         working-directory: apps/mobile/ios/apps/ios
         shell: bash
@@ -288,20 +290,15 @@ jobs:
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -archivePath "${RUNNER_TEMP}/Lody.xcarchive" \
+            LD_GENERATE_MAP_FILE=YES \
+            "LD_MAP_FILE_PATH=$RUNNER_TEMP/\$(TARGET_NAME)-\$(CURRENT_ARCH).map" \
             MARKETING_VERSION="${MOBILE_VERSION_NAME}" \
             CURRENT_PROJECT_VERSION="${MOBILE_BUILD_NUMBER}" \
             DEVELOPMENT_TEAM="${APPLE_TEAM_ID}" \
             archive
       - name: Verify native archive
         shell: bash
-        run: |
-          set -euo pipefail
-          app="${RUNNER_TEMP}/Lody.xcarchive/Products/Applications/Lody.app"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = "$IOS_BUNDLE_ID"
-          for bundle in "$app" "$app"/PlugIns/*.appex; do
-            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$bundle/Info.plist")" = "$MOBILE_BUILD_NUMBER"
-            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bundle/Info.plist")" = "$MOBILE_VERSION_NAME"
-          done
+        run: bash .github/scripts/verify-ios-native-archive.sh "${RUNNER_TEMP}/Lody.xcarchive"
       - name: Export iOS IPA
         shell: bash
         run: |

@@ -13,7 +13,13 @@ import type {
   IndexPut,
   IndexEntry,
 } from '@loro-dev/roost-node';
-import type { SessionHistoryInput } from '@lody/shared';
+import {
+  getLoroSessionHistoryStreamId,
+  roostHistorySourceId,
+  type SessionHistoryInput,
+  type SessionId,
+  type WorkspaceId,
+} from '@lody/shared';
 import { encodeRoostContent } from './roost-history-port';
 import {
   AGENT_RECEIPTS_TABLE,
@@ -57,12 +63,19 @@ export class RoostHistoryGeneration {
   externalHistoryCursor: import('@lody/shared').SessionExternalHistoryCursorDocState | undefined;
   history: NodeLodyHistory;
 
+  private readonly isCloudSynced?: () => boolean | Promise<boolean>;
+
   constructor(
-    private readonly client: RoostNativeClient,
+    private readonly client: Pick<RoostNativeClient, 'stream'>,
     private readonly owner: Uint8Array,
-    viewId: string
+    viewId: string,
+    workspaceId?: WorkspaceId,
+    options?: { readonly isSyncedToCloud?: () => boolean | Promise<boolean> }
   ) {
-    this.root = `lody-session:${viewId}`;
+    this.isCloudSynced = options?.isSyncedToCloud;
+    this.root = workspaceId
+      ? getLoroSessionHistoryStreamId(workspaceId, viewId as SessionId)
+      : roostHistorySourceId(viewId as SessionId, 'root');
     this.streamId = this.root;
     this.chain = [this.root];
     this.raw = client.stream(this.streamId);
@@ -387,6 +400,7 @@ export class RoostHistoryGeneration {
   }
 
   async isSyncedToCloud(): Promise<boolean> {
+    if (this.isCloudSynced && (await this.isCloudSynced())) return true;
     for (const stream of [this.raw, ...this.ancestors.map((h) => h.stream as RoostNodeStream)]) {
       const [syncedRows, cursorRows] = await Promise.all([
         stream.scanIndex('lody_streams_explicit_synced_v1', new Uint8Array(), 1n),

@@ -3,6 +3,7 @@ import * as stylex from '@stylexjs/stylex';
 import { forwardRef, type ComponentProps, type CSSProperties, type ReactNode } from 'react';
 import { Button } from '../button/button';
 import { appendClassName } from '../internal/class-name';
+import { useUiLabels } from '../labels/labels';
 import { CrossGlyph } from '../internal/glyphs';
 import {
   useModalContainer,
@@ -84,7 +85,7 @@ export interface DialogContentProps extends ModalContentProps {
    * whose only way out is its own footer says so with `closeButton={false}`.
    */
   closeButton?: boolean;
-  /** What a screen reader calls that cross. */
+  /** What a screen reader calls that cross; defaults to the host's `UiLabelsProvider` word. */
   closeLabel?: string;
 }
 
@@ -186,7 +187,7 @@ export const DialogContent = forwardRef<HTMLDivElement, DialogContentProps>(func
     backdropStyle,
     noAnimation,
     closeButton = true,
-    closeLabel = 'Close',
+    closeLabel: explicitCloseLabel,
     width,
     padding = 'default',
     gap = 'default',
@@ -199,6 +200,8 @@ export const DialogContent = forwardRef<HTMLDivElement, DialogContentProps>(func
   const modalContainer = useModalContainer();
   const { ref: panelRef, container: panel } = usePanelContainer<HTMLDivElement>(ref);
   const centre = useInlineCentre(centerOn);
+  const uiLabels = useUiLabels();
+  const closeLabel = explicitCloseLabel ?? uiLabels.close;
   const palette = useForcedThemeClassNames();
   const noTransition = noAnimation ? stylex.props(modal.noTransition).className : undefined;
   const panelStyle = mergePanelLayout(style, { width, centre });

@@ -111,7 +111,10 @@ async function initPool(): Promise<TinypoolInstance | null> {
     }) as unknown as TinypoolInstance;
     return pool;
   } catch (error) {
-    markInlineFallback('pool_init_failed', error);
+    // Allow later calls to retry initialization rather than permanently pinning inline mode
+    // on a transient worker startup error.
+    initPromise = null;
+    logInlineFallbackOnce('pool_init_failed', error);
     return null;
   }
 }

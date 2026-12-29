@@ -18,9 +18,17 @@ import { Schema } from 'effect';
  * @category Errors
  */
 export class LocalStoreError extends Schema.TaggedError<LocalStoreError>()('LocalStoreError', {
-  /** Stable store name, for diagnostics only. */
+  /** Stable store name, for diagnostics only. `incompatible`: local data written by an older, unsupported format. */
   store: Schema.String,
-  reason: Schema.Literals(['storage', 'corrupt', 'closed', 'conflict', 'capacity', 'missing']),
+  reason: Schema.Literals([
+    'storage',
+    'corrupt',
+    'closed',
+    'conflict',
+    'capacity',
+    'missing',
+    'incompatible',
+  ]),
 }) {}
 
 /**
@@ -78,4 +86,22 @@ export class BackendError extends Schema.TaggedError<BackendError>()('BackendErr
 export class KeyProtectorError extends Schema.TaggedError<KeyProtectorError>()(
   'KeyProtectorError',
   { cause: Schema.optional(Schema.Defect()) }
+) {}
+
+/**
+ * The local native engine connection refused or lost an engine keyring request.
+ *
+ * Retrying the whole {@link EngineKeyringSink} sync is safe: every request is
+ * idempotent. A failure never means the engine holds partial authority; it holds
+ * keys only to seal and open, and an uninstalled key or signer holds its rows.
+ *
+ * @category Errors
+ */
+export class EngineKeyringSinkError extends Schema.TaggedError<EngineKeyringSinkError>()(
+  'EngineKeyringSinkError',
+  {
+    /** Stable request name, for diagnostics only. */
+    operation: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  }
 ) {}

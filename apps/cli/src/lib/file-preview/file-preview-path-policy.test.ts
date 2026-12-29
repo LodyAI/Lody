@@ -8,6 +8,7 @@ import {
   RESTRICTED_PREVIEW_PATH_MESSAGE,
   resolveExistingPathIgnoringCaseAndNormalization,
   resolveFilePreviewPath,
+  resolveLexicalPreviewPath,
   type FilePreviewDirectoryReader,
 } from './file-preview-path-policy';
 
@@ -149,11 +150,13 @@ describe('resolveFilePreviewPath against a real filesystem', () => {
     await symlink(customAwsTarget, customAwsCreds);
     const customKubeConfig = path.join(tempDir, 'custom-kubeconfig');
     const customPiDir = path.join(tempDir, 'custom-pi-agent');
+    const customMinimaxDir = path.join(tempDir, 'custom-minimax-data');
     const env: NodeJS.ProcessEnv = {
       LODY_DATA_DIR: path.join(homeDir, '.lody'),
       AWS_SHARED_CREDENTIALS_FILE: customAwsCreds,
       KUBECONFIG: customKubeConfig,
       PI_CODING_AGENT_DIR: customPiDir,
+      MINIMAX_DATA_DIR: customMinimaxDir,
     };
 
     const allowedRelativeToHome = [
@@ -220,8 +223,13 @@ describe('resolveFilePreviewPath against a real filesystem', () => {
       path.join(homeDir, '.grok', 'config.toml'),
       path.join(homeDir, '.pi', 'agent', 'auth.json'),
       path.join(homeDir, '.pi', 'agent', 'models.json'),
+      path.join(homeDir, '.sorbet', 'credentials.json'),
       path.join(customPiDir, 'auth.json'),
       path.join(customPiDir, 'models.json'),
+      path.join(homeDir, '.minimax', 'auth', 'auth-state.json'),
+      path.join(homeDir, '.minimax', 'config.yaml'),
+      path.join(customMinimaxDir, 'auth', 'prod', 'cn', 'mcode-public', 'auth-state.json'),
+      path.join(customMinimaxDir, 'config.yaml'),
       path.join(homeDir, 'Library', 'Keychains', 'login.keychain-db'),
       path.join(
         homeDir,
@@ -241,7 +249,13 @@ describe('resolveFilePreviewPath against a real filesystem', () => {
       path.join(homeDir, '.lody', 'run', 'daemon.json'),
       path.join(homeDir, '.lody', 'sorbet', 'auth.json'),
       path.join(homeDir, '.lody', 'codex-profiles', 'default', 'auth.json'),
+      path.join(homeDir, '.lody', 'codex-profiles', 'credentials', 'abc.secret'),
+      path.join(homeDir, '.lody', 'agent-profiles', 'claude', 'default', '.credentials.json'),
+      path.join(homeDir, '.lody', 'mcp-auth', 'abc.secret'),
+      path.join(homeDir, '.lody', 'plugin-config', 'abc.secret'),
+      path.join(homeDir, '.lody', 'bot-connectors', 'abc.secret'),
       path.join(homeDir, '.lody', 'e2ee', 'custody', 'key'),
+      path.join(homeDir, '.lody', 'memories', 'primary', 'SOUL.md'),
       path.join(homeDir, '.lody', 'logs', 'daemon.log'),
       path.join(homeDir, '.lody-oss', 'local-identity.json'),
       customAwsCreds,
@@ -318,6 +332,29 @@ describe('resolveFilePreviewPath against a real filesystem', () => {
         options: { allowArbitraryPaths: true, homeDir, env },
       })
     ).toMatchObject({ ok: true, resolved: { external: true } });
+
+    // Even when a session workspace root is explicitly set inside Lody's private secret
+    // directories (including custom LODY_DATA_DIR), remote preview unconditionally refuses them.
+    const customDataDir = path.join(tempDir, 'custom-lody-data');
+    for (const secretDir of ['mcp-auth', 'plugin-config', 'bot-connectors']) {
+      const secretRoot = path.join(customDataDir, secretDir);
+      const secretFile = path.join(secretRoot, 'deadbeef.secret');
+      await mkdir(secretRoot, { recursive: true });
+      await writeFile(secretFile, 'synthetic-secret');
+      expect(
+        resolveFilePreviewPath({
+          workspaceRoot: secretRoot,
+          requestedPath: secretFile,
+          options: {
+            homeDir,
+            env: { ...env, LODY_DATA_DIR: customDataDir },
+          },
+        })
+      ).toEqual({
+        ok: false,
+        rejection: { code: 'path_not_allowed', message: RESTRICTED_PREVIEW_PATH_MESSAGE },
+      });
+    }
   });
 });
 
@@ -369,5 +406,56 @@ describe('filesystem error classification', () => {
       await rm(root, { recursive: true, force: true });
       await rm(homeDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Windows leading-slash drive path normalization', () => {
+  it('resolves leading-slash Windows drive paths onto the real drive root while preserving UNC and POSIX paths', () => {
+    expect(
+      resolveLexicalPreviewPath(
+        '/D:/work/models/scene.blend',
+        'D:\\work',
+        'C:\\Users\\dev',
+        'win32'
+      )
+    ).toBe('D:\\work\\models\\scene.blend');
+    expect(
+      resolveLexicalPreviewPath(
+        '\\D:\\work\\models\\scene.blend',
+        'D:\\work',
+        'C:\\Users\\dev',
+        'win32'
+      )
+    ).toBe('D:\\work\\models\\scene.blend');
+    expect(
+      resolveLexicalPreviewPath('models/scene.blend', '/D:/work', 'C:\\Users\\dev', 'win32')
+    ).toBe('D:\\work\\models\\scene.blend');
+    expect(
+      resolveLexicalPreviewPath(
+        '/C:/Users/dev/.ssh/id_ed25519',
+        'D:\\work',
+        'C:\\Users\\dev',
+        'win32'
+      )
+    ).toBe('C:\\Users\\dev\\.ssh\\id_ed25519');
+    expect(
+      resolveLexicalPreviewPath(
+        '//D:/work/models/scene.blend',
+        'D:\\work',
+        'C:\\Users\\dev',
+        'win32'
+      )
+    ).toBe('\\\\D:\\work\\models\\scene.blend');
+    expect(
+      resolveLexicalPreviewPath(
+        '\\\\server\\share\\scene.blend',
+        'D:\\work',
+        'C:\\Users\\dev',
+        'win32'
+      )
+    ).toBe('\\\\server\\share\\scene.blend');
+    expect(
+      resolveLexicalPreviewPath('/D:/work/models/scene.blend', '/ws', '/home/dev', 'linux')
+    ).toBe('/D:/work/models/scene.blend');
   });
 });

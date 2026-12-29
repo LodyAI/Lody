@@ -62,13 +62,15 @@ const receiveRound = Effect.fnUntraced(function* <E = never, R = never>(
 const distributeRound = Effect.fnUntraced(function* (
   limit: number,
   pages: WorkspaceKeyRoundCursors,
-  recipients?: readonly string[]
+  recipients?: readonly string[],
+  missingOnly?: boolean
 ) {
   const distributor = yield* KeyDistributor;
   const scheduled = yield* distributor.reconcileCurrentEpoch(
     limit,
     pages.reconciliation ?? null,
-    recipients
+    recipients,
+    missingOnly
   );
   const delivered = yield* distributor.resumePendingDeliveries(limit, pages.delivered ?? null);
   return {
@@ -104,7 +106,8 @@ export class WorkspaceKeyRoundFailure extends Schema.TaggedError<WorkspaceKeyRou
  * Receive (including `beforeReceive`) and distribution are attempted separately:
  * a receive failure cannot gate reconciliation/delivery. Successful rounds return
  * all phase results. Partial failures report both Results and retry cursors in
- * {@link WorkspaceKeyRoundFailure}. No timer or background work is created.
+ * {@link WorkspaceKeyRoundFailure}. `missingOnly` narrows new deliveries as
+ * `KeyDistributor.reconcileCurrentEpoch` does. No timer or background work is created.
  * Requires `KeyRepair`, `KeyReceiver` and `KeyDistributor`.
  * @category Workflows
  */
@@ -112,7 +115,7 @@ export const runWorkspaceKeyRound = Effect.fnUntraced(function* <E = never, R = 
   limit = 100,
   cursors: WorkspaceKeyRoundCursors = {},
   beforeReceive?: Effect.Effect<unknown, E, R>,
-  options?: { readonly recipients?: readonly string[] }
+  options?: { readonly recipients?: readonly string[]; readonly missingOnly?: boolean }
 ) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 100)
     return yield* new WorkspaceKeyRoundError({ reason: 'invalid-limit' });
@@ -120,7 +123,9 @@ export const runWorkspaceKeyRound = Effect.fnUntraced(function* <E = never, R = 
     Schema.decodeUnknownResult(WorkspaceKeyRoundCursors)(cursors)
   ).pipe(Effect.mapError(() => new WorkspaceKeyRoundError({ reason: 'invalid-cursor' })));
   const receive = yield* Effect.result(receiveRound(limit, pages, beforeReceive));
-  const distribution = yield* Effect.result(distributeRound(limit, pages, options?.recipients));
+  const distribution = yield* Effect.result(
+    distributeRound(limit, pages, options?.recipients, options?.missingOnly)
+  );
   const receiver = yield* KeyReceiver;
   const reportsAfterSend = yield* Effect.result(
     receiver.flushReports(limit, pages.reportsAfterSend ?? null)

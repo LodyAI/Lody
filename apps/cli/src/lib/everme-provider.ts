@@ -61,6 +61,7 @@ const EVERME_AGENTS: readonly {
     // `@everme/minimaxcode` installs pre/post-tool-use hooks, so capture is
     // automatic here even though an MCP server is registered alongside them.
     integration: 'hook',
+    aliases: ['minimax'],
   },
   { id: 'cursor', displayName: 'Cursor', platform: 'cursor', integration: 'mcp' },
   { id: 'devin', displayName: 'Devin', platform: 'devin', integration: 'mcp' },

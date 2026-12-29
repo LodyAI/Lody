@@ -33,6 +33,7 @@ import {
   roostStreamLsceUpdateBatchAad,
   roostStreamLsceUpdateBatchPrefix,
 } from '../src/roost-stream-format';
+import contentV1 from '../../e2ee-core/test/content-v1-vector.json';
 import type { SessionId, WorkspaceId } from '../src/ids';
 
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
@@ -107,8 +108,8 @@ describe('Roost stream wire format contract', () => {
     expect(ROOST_STREAM_LSCE_UPDATE_BATCH_KIND).toBe(1);
     expect(ROOST_STREAM_LSCE_PROVIDER_HEADER_BYTE).toBe(3);
     expect(ROOST_STREAM_MAX_CONTENT_BYTES).toBe(DEFAULT_EXPLICIT_MAX_BATCH_PLAINTEXT_BYTES);
-    expect(ROOST_STREAM_CONTENT_OVERHEAD_BYTES).toBe(143);
-    expect(ROOST_STREAM_LSCE_UPDATE_BATCH_OVERHEAD_BYTES).toBe(158);
+    expect(ROOST_STREAM_CONTENT_OVERHEAD_BYTES).toBe(175);
+    expect(ROOST_STREAM_LSCE_UPDATE_BATCH_OVERHEAD_BYTES).toBe(190);
     expect(ROOST_STREAM_MAX_SEAL_OVERHEAD_BYTES).toBe(4096);
     expect(ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES).toBe(16 * 1024 * 1024 - 4096);
     expect(
@@ -127,12 +128,18 @@ describe('Roost stream wire format contract', () => {
     aad.fill(0);
     expect(roostStreamLsceUpdateBatchAad().byteLength).toBe(51);
 
-    expect(isRoostStreamLsceUpdateBatchEnvelope(new Uint8Array([...roostStreamLsceUpdateBatchPrefix(), 0]))).toBe(true);
+    expect(
+      isRoostStreamLsceUpdateBatchEnvelope(
+        new Uint8Array([...roostStreamLsceUpdateBatchPrefix(), 0])
+      )
+    ).toBe(true);
     expect(isRoostStreamLsceUpdateBatchEnvelope(roostStreamLsceUpdateBatchPrefix())).toBe(false);
     const snapshotPrefix = roostStreamLsceUpdateBatchPrefix();
     snapshotPrefix[5] = 2;
     snapshotPrefix[10] = 4;
-    expect(isRoostStreamLsceUpdateBatchEnvelope(new Uint8Array([...snapshotPrefix, 0]))).toBe(false);
+    expect(isRoostStreamLsceUpdateBatchEnvelope(new Uint8Array([...snapshotPrefix, 0]))).toBe(
+      false
+    );
   });
 
   it('round-trips encodeItems framing with offset views and matches streams-crdt explicit-ack wire bytes', async () => {
@@ -169,12 +176,16 @@ describe('Roost stream wire format contract', () => {
     const mockFetch: typeof fetch = async (_input, init) => {
       const method = (init?.method ?? 'GET').toUpperCase();
       if (method === 'PUT') {
-        return new Response(null, { status: 201, headers: { 'Stream-Next-Offset': '0'.padStart(20, '0') } });
+        return new Response(null, {
+          status: 201,
+          headers: { 'Stream-Next-Offset': '0'.padStart(20, '0') },
+        });
       }
       if (method === 'POST') {
-        const body = init?.body instanceof Uint8Array
-          ? new Uint8Array(init.body)
-          : new Uint8Array(await new Response(init?.body).arrayBuffer());
+        const body =
+          init?.body instanceof Uint8Array
+            ? new Uint8Array(init.body)
+            : new Uint8Array(await new Response(init?.body).arrayBuffer());
         posted.push(body);
         return new Response(null, {
           status: 204,
@@ -194,7 +205,10 @@ describe('Roost stream wire format contract', () => {
       });
     };
 
-    const items = [new TextEncoder().encode('roost-frame-1'), new TextEncoder().encode('roost-frame-2-longer')];
+    const items = [
+      new TextEncoder().encode('roost-frame-1'),
+      new TextEncoder().encode('roost-frame-2-longer'),
+    ];
     let sent = false;
     await Effect.runPromise(
       Effect.scoped(
@@ -258,5 +272,22 @@ describe('Roost stream wire format contract', () => {
       'invalid-limit'
     );
     expectCode(() => measureRoostStreamItemsBytes([new Uint8Array()]), 'empty-item');
+  });
+
+  it('matches the independent content v1 Roost vector framing (formats-v1 §11, roost-streams-format)', () => {
+    const roost = contentV1.roost;
+    const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+    const items = roost.items.map((item) => Buffer.from(item, 'hex'));
+    expect(roost.purposeCode).toBe(ROOST_STREAM_CONTENT_PURPOSE_CODE);
+    expect(hex(encodeRoostStreamItems(items))).toBe(roost.clearBatch);
+    expect(hex(roostStreamLsceUpdateBatchPrefix())).toBe(roost.lscePrefix);
+    expect(hex(roostStreamLsceUpdateBatchAad())).toBe(roost.additionalData);
+    expect(roost.lsceEnvelope.length / 2).toBe(
+      11 + ROOST_STREAM_CONTENT_OVERHEAD_BYTES + roost.plaintext.length / 2
+    );
+    expect(roost.lsceEnvelope).toBe(roost.lscePrefix + roost.frame);
+    expect(hex(encodeRoostStreamItems([Buffer.from(roost.lsceEnvelope, 'hex')]))).toBe(
+      roost.lsceFramedMessage
+    );
   });
 });

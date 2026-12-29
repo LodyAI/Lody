@@ -419,6 +419,7 @@ describe('local Loro data plane — review regression suite (F1/F2/F3/F5/F8)', (
     };
 
     metaFlock.set('afterDrop', 'turn-2');
+    await vi.advanceTimersByTimeAsync(0);
     await exportStarted;
 
     harness.setConnected(false);

@@ -76,3 +76,24 @@ export function applyResolvedWindowTheme(
     window.setTitleBarOverlay?.(getMainWindowTitleBarOverlay(theme))
   }
 }
+
+export function getBaseWindowChromeOptions(theme: ResolvedWindowTheme, platform: NodeJS.Platform) {
+  return {
+    show: false,
+    backgroundColor: getMainWindowBackgroundColor(theme),
+    autoHideMenuBar: true,
+    // Keep equal 16px window insets and the first light's 23px centre on the
+    // sidebar navigation icons' 23px centreline (15px start + 8px half-width).
+    ...(platform === 'darwin'
+      ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 16, y: 16 } }
+      : {}),
+    // Windows: hide the native title bar and retain OS-drawn caption buttons
+    // over a transparent background, with glyphs tinted to match the theme.
+    ...(platform === 'win32'
+      ? {
+          titleBarStyle: 'hidden' as const,
+          titleBarOverlay: getMainWindowTitleBarOverlay(theme)
+        }
+      : {})
+  }
+}

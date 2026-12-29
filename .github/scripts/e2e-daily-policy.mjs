@@ -102,6 +102,7 @@ export function findPrEvidenceArtifact(artifacts, runId) {
   const supported = new Map([
     [`desktop-e2e-full-${runId}`, 'full'],
     [`desktop-e2e-smoke-${runId}`, 'smoke'],
+    [`desktop-e2e-targeted-${runId}`, 'targeted'],
   ]);
   const matches = artifacts.filter(
     (artifact) => !artifact.expired && supported.has(String(artifact.name ?? ''))

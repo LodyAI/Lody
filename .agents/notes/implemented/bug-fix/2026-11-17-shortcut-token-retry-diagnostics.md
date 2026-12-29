@@ -27,7 +27,7 @@ Handled rejections carry a dedicated error type so the deferred reporter, SDK
 `before_send`, and React boundary cannot report them again. Auth errors retain the
 existing ConvexError name/symbol/data contract. The Streams auth-provider cause is preserved through refresh so its handled identity is not lost in a generic wrapper. Only fixed failure codes appear in
 the first diagnostic, including in restricted telemetry scopes. This extends the
-[privacy projection](2026-10-29-workspace-telemetry-privacy.md), not its authorization.
+[privacy projection](../simplification/2026-12-05-remove-telemetry-allowlist.md), not its authorization.
 
 Deploy the additive backend V2 endpoint before shipping the client. V1's successful
 token and throwing contracts remain intact. A new client negotiates V1 only for the

@@ -14,11 +14,12 @@ import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import * as stylex from '@stylexjs/stylex';
-import { radius, space } from '@lody/ui/tokens/scales.stylex';
+import { focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { Box, Copy, Download, FileText, MousePointerClick, X } from 'lucide-react';
-import i18next from 'i18next';
+import i18next, { type TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
+import { costLabelKey, noCostEstimate, UsageCostLabel } from './usage-cost-label';
 import { toast } from '@/lib/toast';
 import { Avatar } from '@lody/ui/avatar';
 import { CachedAvatarImage } from '@/components/cached-avatar-img';
@@ -73,6 +74,10 @@ const loadingPulse = stylex.keyframes({
 
 const usageCellMarker = stylex.defaultMarker();
 
+const SEGMENT_FOCUS_RING = `0 0 0 ${focus.ringWidth} hsl(var(--ring))`;
+const SEGMENT_SELECTED_SHADOW =
+  '0 0 0 1px color-mix(in oklab, hsl(var(--border)) 70%, transparent), 0 1px 2px 0 rgb(0 0 0 / 0.05)';
+
 const styles = stylex.create({
   segmented: {
     display: 'inline-flex',
@@ -84,17 +89,22 @@ const styles = stylex.create({
   segmentSelected: {
     backgroundColor: 'hsl(var(--background))',
     color: 'hsl(var(--foreground))',
-    boxShadow:
-      '0 0 0 1px color-mix(in oklab, hsl(var(--border)) 70%, transparent), 0 1px 2px 0 rgb(0 0 0 / 0.05)',
+    boxShadow: {
+      default: SEGMENT_SELECTED_SHADOW,
+      ':focus-visible': `${SEGMENT_FOCUS_RING}, ${SEGMENT_SELECTED_SHADOW}`,
+    },
   },
   minWidth: { minWidth: 0 },
   peakShare: { color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 70%, transparent)' },
   segmentedItem: {
+    cursor: 'pointer',
+    boxShadow: { default: 'none', ':focus-visible': SEGMENT_FOCUS_RING },
     borderRadius: '5px',
     paddingBlock: '4px',
     paddingInline: '10px',
-    fontSize: '12px',
-    lineHeight: '1rem',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    letterSpacing: text.controlTracking,
     fontWeight: 400,
     transitionProperty: 'color, background-color',
     transitionDuration: '150ms',
@@ -112,7 +122,8 @@ const styles = stylex.create({
     flexShrink: 0,
     alignItems: 'center',
     gap: '8px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     color: 'hsl(var(--muted-foreground))',
   },
   legendRamp: { width: '80px', height: '8px', borderRadius: '9999px' },
@@ -125,8 +136,8 @@ const styles = stylex.create({
   },
   hourLabel: {
     textAlign: 'center',
-    fontSize: '9px',
-    lineHeight: 1,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     fontVariantNumeric: 'tabular-nums',
     color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 60%, transparent)',
   },
@@ -202,8 +213,8 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'flex-end',
     columnGap: '4px',
-    fontSize: '10px',
-    lineHeight: 1,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     color: 'hsl(var(--muted-foreground))',
   },
   dimmedText: {
@@ -228,11 +239,10 @@ const styles = stylex.create({
   },
   compositionLabel: {
     margin: 0,
-    fontSize: '10px',
-    fontWeight: 400,
-    letterSpacing: '0.08em',
-    textTransform: 'uppercase',
-    color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 80%, transparent)',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 500,
+    color: 'hsl(var(--muted-foreground))',
   },
   compositionTrack: {
     display: 'flex',
@@ -260,7 +270,8 @@ const styles = stylex.create({
     minWidth: 0,
     alignItems: 'center',
     gap: '4px',
-    fontSize: '10px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
   },
   colorDot: { width: '6px', height: '6px', flexShrink: 0, borderRadius: '9999px' },
   truncatedLabel: {
@@ -291,7 +302,7 @@ const styles = stylex.create({
     maxWidth: '100%',
     '@media (min-width: 640px)': { width: '10.5rem' },
   },
-  ring: { width: '100%', transform: 'rotate(-90deg)' },
+  ring: { display: 'block', width: '100%', transform: 'rotate(-90deg)' },
   ringCenter: {
     position: 'absolute',
     inset: 0,
@@ -308,46 +319,51 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '15px',
+    fontSize: text.calloutSize,
     fontWeight: 400,
-    lineHeight: 1.25,
+    lineHeight: text.calloutLeading,
     fontVariantNumeric: 'tabular-nums',
-    letterSpacing: '-0.025em',
+    letterSpacing: text.headingTracking,
     color: 'hsl(var(--foreground))',
-    '@media (min-width: 640px)': { fontSize: '16px' },
+    '@media (min-width: 640px)': { fontSize: text.headlineSize, lineHeight: text.headlineLeading },
   },
   ringTotalLabel: {
     width: '100%',
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
     marginTop: '4px',
-    fontSize: '9px',
-    fontWeight: 400,
-    letterSpacing: '0.08em',
-    textTransform: 'uppercase',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 500,
     color: 'hsl(var(--muted-foreground))',
   },
   ringCaption: {
     width: '100%',
     margin: 0,
     marginTop: '12px',
-    fontSize: '10px',
-    fontWeight: 400,
-    letterSpacing: '0.08em',
-    textTransform: 'uppercase',
-    color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 80%, transparent)',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 500,
+    color: 'hsl(var(--muted-foreground))',
   },
   ringLegend: {
     display: 'grid',
     width: '100%',
-    gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-    columnGap: '12px',
+    // Fit four token types or up to five fallback models in the same space.
+    height: '96px',
+    gridTemplateRows: 'repeat(4, minmax(0, 1fr))',
+    gridAutoRows: 'minmax(0, 1fr)',
     rowGap: '4px',
     margin: 0,
     marginTop: '6px',
     padding: 0,
     listStyle: 'none',
+  },
+  ringItem: {
+    display: 'flex',
+    minWidth: 0,
+    alignItems: 'center',
+    gap: '4px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
   },
   autoMargin: {
     flexShrink: 0,
@@ -365,13 +381,15 @@ const styles = stylex.create({
     rowGap: '4px',
   },
   smallTabularMuted: {
-    fontSize: '11px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--muted-foreground))',
   },
   rangeLabel: {
     minWidth: 0,
-    fontSize: '11px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--muted-foreground))',
   },
@@ -388,7 +406,7 @@ const styles = stylex.create({
   rangeFrame: { position: 'relative', minHeight: '10.5rem', minWidth: 0 },
   fixedReadout: {
     display: 'flex',
-    height: '20px',
+    minHeight: '20px',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: '16px',
@@ -401,11 +419,12 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '12px',
-    lineHeight: '1rem',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--muted-foreground))',
   },
+  hourValue: { flexShrink: 0, whiteSpace: 'pre' },
   clickHint: { display: 'inline-flex', alignItems: 'center', gap: '6px' },
   iconSmall: { width: '14px', height: '14px' },
   iconMedium: { width: '16px', height: '16px' },
@@ -423,8 +442,8 @@ const styles = stylex.create({
     gridTemplateRows: 'repeat(7, minmax(0, 1fr))',
     rowGap: '4px',
     marginTop: '1rem',
-    fontSize: '10px',
-    lineHeight: 1,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     color: 'hsl(var(--muted-foreground))',
   },
   scroller: { minWidth: 0, flex: 1, overflowX: 'auto', paddingBottom: '4px' },
@@ -437,8 +456,8 @@ const styles = stylex.create({
     display: 'grid',
     columnGap: '4px',
     marginBottom: '6px',
-    fontSize: '10px',
-    lineHeight: 1,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     color: 'hsl(var(--muted-foreground))',
   },
   noWrap: { whiteSpace: 'nowrap' },
@@ -485,8 +504,8 @@ const styles = stylex.create({
     backgroundColor: 'hsl(var(--popover))',
     paddingBlock: '6px',
     paddingInline: '8px',
-    fontSize: '11px',
-    lineHeight: 1.25,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     color: 'hsl(var(--popover-foreground))',
     boxShadow:
       '0 0 0 1px color-mix(in oklab, hsl(var(--border)) 70%, transparent), 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1)',
@@ -524,7 +543,8 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '11px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     fontWeight: 400,
     color: 'hsl(var(--foreground))',
   },
@@ -532,15 +552,17 @@ const styles = stylex.create({
     flexShrink: 0,
     marginInlineStart: 'auto',
     paddingInlineStart: '8px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     fontVariantNumeric: 'tabular-nums',
-    color: 'hsl(var(--muted-foreground))',
+    color: 'hsl(var(--foreground))',
   },
   rankedRest: {
     marginTop: '4px',
     paddingInline: '8px',
     paddingTop: '2px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     fontVariantNumeric: 'tabular-nums',
     color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 80%, transparent)',
   },
@@ -585,29 +607,31 @@ const styles = stylex.create({
   },
   detailDate: {
     margin: 0,
-    fontSize: '11px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     fontWeight: 400,
     color: 'hsl(var(--muted-foreground))',
   },
   detailTotal: { display: 'flex', alignItems: 'baseline', gap: '6px', margin: 0, marginTop: '4px' },
   detailValue: {
-    fontSize: '24px',
+    fontSize: 'calc(var(--ui-font-size, 14px) * 24 / 14)',
     fontWeight: 400,
-    lineHeight: 1,
+    lineHeight: 1.15,
+    letterSpacing: text.headingTracking,
     fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--foreground))',
   },
   detailUnits: {
-    fontSize: '0.75rem',
-    lineHeight: '1rem',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: 'hsl(var(--muted-foreground))',
   },
   detailCost: {
     minHeight: '16px',
     margin: 0,
     marginTop: '6px',
-    fontSize: '0.75rem',
-    lineHeight: '1rem',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--muted-foreground))',
   },
@@ -624,7 +648,8 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: '6px',
     marginTop: '4px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     ':first-child': { marginTop: 0 },
   },
   detailColorDot: { width: '6px', height: '6px', flexShrink: 0, borderRadius: '9999px' },
@@ -649,14 +674,15 @@ const styles = stylex.create({
   noUsage: {
     margin: 0,
     marginTop: '16px',
-    fontSize: '0.75rem',
-    lineHeight: '1rem',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: 'hsl(var(--muted-foreground))',
   },
   detailSectionLabel: {
     margin: 0,
     marginBottom: '8px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     fontWeight: 400,
     color: 'hsl(var(--muted-foreground))',
   },
@@ -670,7 +696,8 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '11px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     fontWeight: 400,
     color: 'hsl(var(--muted-foreground))',
   },
@@ -680,8 +707,8 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     margin: 0,
     marginTop: '2px',
-    fontSize: '0.875rem',
-    lineHeight: '1.25rem',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     fontWeight: 400,
     fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--foreground))',
@@ -691,7 +718,9 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     margin: 0,
-    fontSize: '11px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontVariantNumeric: 'tabular-nums',
     color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 80%, transparent)',
   },
   summaryStats: {
@@ -747,16 +776,16 @@ const styles = stylex.create({
   },
   cardTitle: {
     margin: 0,
-    fontSize: '0.875rem',
-    lineHeight: '1.25rem',
-    fontWeight: 400,
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
+    fontWeight: 500,
     color: 'hsl(var(--foreground))',
   },
   cardSubtitle: {
     margin: 0,
     marginTop: '2px',
-    fontSize: '0.75rem',
-    lineHeight: '1rem',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: 'hsl(var(--muted-foreground))',
   },
   controlGroup: { display: 'flex', alignItems: 'center', gap: '6px' },
@@ -768,7 +797,7 @@ const styles = stylex.create({
     alignItems: 'center',
     columnGap: '24px',
     rowGap: '20px',
-    '@media (min-width: 640px)': { gridTemplateColumns: 'minmax(0, 10.5rem) minmax(0, 1fr)' },
+    '@media (min-width: 640px)': { gridTemplateColumns: 'minmax(0, 11.5rem) minmax(0, 1fr)' },
   },
   fullWidth: { width: '100%', minWidth: 0 },
   expandingPanel: {
@@ -809,8 +838,8 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: '8px',
-    fontSize: '0.75rem',
-    lineHeight: '1rem',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     fontWeight: 400,
     color: 'hsl(var(--muted-foreground))',
   },
@@ -841,12 +870,32 @@ function formatCost(value: number, locale: string = usageIntlLocale()): string {
   return formatUsdAmount(value, locale);
 }
 
+function bucketMayLackPrice(
+  timeline: SettingsUsageTimelineData,
+  bucket: SettingsUsageTimelineData['buckets'][number]
+): boolean {
+  // Price coverage is reported for the range. Only suppress a zero in
+  // intervals containing usage of a model with a gap in that range.
+  const models = timeline.totals.unpricedModels;
+  if (bucket.costUSD !== 0 || !models?.length) return false;
+  return bucket.byModel.some((row) => row.tokens > 0 && models.includes(row.modelId));
+}
+
+function formatBucketValue(
+  timeline: SettingsUsageTimelineData,
+  bucket: SettingsUsageTimelineData['buckets'][number],
+  metric: UsageCalendarMetric
+) {
+  if (metric === 'tokens') return formatTokens(bucket.tokens);
+  return bucketMayLackPrice(timeline, bucket) ? '—' : formatCost(bucket.costUSD);
+}
+
 function formatMetric(
   value: number,
   metric: UsageCalendarMetric,
   locale: string = usageIntlLocale()
 ): string {
-  return metric === 'tokens' ? formatTokens(value, locale) : formatCost(value, locale);
+  return metric === 'tokens' ? formatTokens(Math.round(value), locale) : formatCost(value, locale);
 }
 
 function fileStem(value: string): string {
@@ -1124,7 +1173,7 @@ function UsageDayMatrix({
           const value = metric === 'tokens' ? bucket.tokens : bucket.costUSD;
           const intensity = intensityOf(value);
           const height = value > 0 && maxValue > 0 ? Math.max(7, (value / maxValue) * 100) : 0;
-          const label = `${formatUsageTimelineBucketInterval(timeline, bucket, formats.timeline)} · ${formatMetric(value, metric)}`;
+          const label = `${formatUsageTimelineBucketInterval(timeline, bucket, formats.timeline)} · ${formatBucketValue(timeline, bucket, metric)}`;
           const dayStartMs = Math.floor(bucket.bucketStartMs / DAY_MS) * DAY_MS;
           const selected = bucket.bucketStartMs === selectedCellMs;
           return (
@@ -1271,7 +1320,7 @@ function UsageWeekMatrix({
                     intensity > 0
                       ? WEEK_DOT_MIN_PX + (WEEK_DOT_MAX_PX - WEEK_DOT_MIN_PX) * intensity
                       : WEEK_DOT_MIN_PX - 1;
-                  const label = `${formatUsageTimelineBucketLabel(timeline, bucket, formats.timeline)} · ${formatMetric(value, metric)}`;
+                  const label = `${formatUsageTimelineBucketLabel(timeline, bucket, formats.timeline)} · ${formatBucketValue(timeline, bucket, metric)}`;
                   const selected = cellMs === selectedCellMs;
                   return (
                     <button
@@ -1509,6 +1558,41 @@ const RING_STROKE = 26;
 /** Tiny angular gap between donut slices so adjacent colours do not bleed. */
 const RING_SLICE_GAP = 0.006;
 
+function tokenSegments(
+  breakdown: SettingsUsageTimelineData['totals']['breakdown'],
+  t: TFunction
+): UsageRingSegment[] {
+  if (!breakdown) return [];
+  const rows = [
+    {
+      id: 'cache',
+      label: t('workspace.usage.breakdown.cache'),
+      value: breakdown.cacheReadInputTokens + breakdown.cacheCreationInputTokens,
+      color: RING_COLORS[0],
+    },
+    {
+      id: 'input',
+      label: t('workspace.usage.breakdown.input'),
+      value: breakdown.inputTokens,
+      color: RING_COLORS[1],
+    },
+    {
+      id: 'output',
+      label: t('workspace.usage.breakdown.output'),
+      value: breakdown.outputTokens,
+      color: RING_COLORS[2],
+    },
+    {
+      id: 'reasoning',
+      label: t('workspace.usage.breakdown.reasoning'),
+      value: breakdown.reasoningOutputTokens,
+      color: RING_COLORS[3],
+    },
+  ].filter((row) => row.value > 0);
+  const total = rows.reduce((sum, row) => sum + row.value, 0);
+  return rows.map((row) => ({ ...row, share: row.value / total }));
+}
+
 /**
  * Which composition the rings show. The token-type split is the intended one;
  * it is optional on the timeline contract, so when the range carries no
@@ -1521,41 +1605,9 @@ function useUsageRingComposition(timeline: SettingsUsageTimelineData | undefined
 } | null {
   const { t } = useTranslation();
   return useMemo(() => {
-    const breakdown = timeline?.totals.breakdown;
-    const typeRows = breakdown
-      ? [
-          {
-            id: 'cache',
-            label: t('workspace.usage.breakdown.cache'),
-            value: breakdown.cacheReadInputTokens + breakdown.cacheCreationInputTokens,
-          },
-          {
-            id: 'input',
-            label: t('workspace.usage.breakdown.input'),
-            value: breakdown.inputTokens,
-          },
-          {
-            id: 'output',
-            label: t('workspace.usage.breakdown.output'),
-            value: breakdown.outputTokens,
-          },
-          {
-            id: 'reasoning',
-            label: t('workspace.usage.breakdown.reasoning'),
-            value: breakdown.reasoningOutputTokens,
-          },
-        ].filter((row) => row.value > 0)
-      : [];
-    const typeTotal = typeRows.reduce((sum, row) => sum + row.value, 0);
-    if (typeTotal > 0) {
-      return {
-        caption: t('workspace.usage.breakdown.title'),
-        segments: typeRows.map((row, index) => ({
-          ...row,
-          share: row.value / typeTotal,
-          color: RING_COLORS[index % RING_COLORS.length]!,
-        })),
-      };
+    const segments = tokenSegments(timeline?.totals.breakdown, t);
+    if (segments.length) {
+      return { caption: t('workspace.usage.breakdown.title'), segments };
     }
 
     if (!timeline) return null;
@@ -1598,7 +1650,7 @@ function UsageTokenRings({
 }: {
   segments: UsageRingSegment[];
   caption: string;
-  total: number;
+  total: number | null;
   totalLabel: string;
   metric: UsageCalendarMetric;
   reduced: boolean;
@@ -1659,7 +1711,9 @@ function UsageTokenRings({
         </svg>
         <div {...stylex.props(styles.ringCenter)}>
           <span {...stylex.props(styles.ringValue)}>
-            {metric === 'tokens' ? (
+            {total === null ? (
+              '—'
+            ) : metric === 'tokens' ? (
               <NumberFlow
                 value={total}
                 locales={locale}
@@ -1676,7 +1730,7 @@ function UsageTokenRings({
       <p {...stylex.props(styles.ringCaption)}>{caption}</p>
       <ul {...stylex.props(styles.ringLegend)}>
         {segments.map((segment) => (
-          <li key={segment.id} {...stylex.props(styles.compositionItem)}>
+          <li key={segment.id} {...stylex.props(styles.ringItem)}>
             <span
               aria-hidden="true"
               {...stylex.props(styles.colorDot)}
@@ -1732,9 +1786,9 @@ function UsageRangePanel({
 
   const spanLabel = formatUsageTimelineWindow(timeline, formats.timeline);
 
-  /** Caret x for a cell, in coordinates of the panel root the detail panel shares. */
+  // The detail spans both columns, including the ring to the left of the matrix.
   const measureAnchorX = useCallback((element: HTMLElement | null) => {
-    const root = rootRef.current;
+    const root = rootRef.current?.closest('[data-usage-view-frame]');
     if (!element || !root) return 0;
     const cellRect = element.getBoundingClientRect();
     const rootRect = root.getBoundingClientRect();
@@ -1781,16 +1835,13 @@ function UsageRangePanel({
     return () => observer.disconnect();
   }, [measureAnchorX, onMoveDayAnchor, selectedDayMs]);
 
-  const selectedDayTotal = useMemo(() => {
-    if (selectedDayMs === null) return null;
-    let total = 0;
-    for (const bucket of timeline.buckets) {
-      if (Math.floor(bucket.bucketStartMs / DAY_MS) * DAY_MS === selectedDayMs) {
-        total += metric === 'tokens' ? bucket.tokens : bucket.costUSD;
-      }
-    }
-    return total;
-  }, [metric, selectedDayMs, timeline.buckets]);
+  const selectedBucket =
+    selectedDayMs === null
+      ? undefined
+      : timeline.buckets.find((bucket) => bucket.bucketStartMs === selectedCellMs);
+  const interval = selectedBucket
+    ? formatUsageTimelineBucketInterval(timeline, selectedBucket, formats.timeline)
+    : undefined;
 
   return (
     <div ref={rootRef} {...stylex.props(styles.minWidthZero)}>
@@ -1798,7 +1849,9 @@ function UsageRangePanel({
         <p title={spanLabel} {...stylex.props(styles.rangeLabel)}>
           {spanLabel}
           <span {...stylex.props(styles.mutedHalf)}>
-            {` · ${t('workspace.usage.skyline.activeIntervals')} ${activeCount}/${values.length}`}
+            {metric === 'costUSD' && noCostEstimate(timeline.totals)
+              ? ` · ${t('workspace.usage.noEstimate')}`
+              : ` · ${t('workspace.usage.skyline.activeIntervals')} ${activeCount}/${values.length}`}
           </span>
         </p>
         <div {...stylex.props(styles.peakLine)}>
@@ -1861,18 +1914,20 @@ function UsageRangePanel({
         </div>
       </div>
 
-      {/* Fixed height, single line: the idle hint and the selected-day readout
+      {/* Fixed height, single line: the idle hint and the selected-hour readout
           trade places without resizing the panel. */}
       <div {...stylex.props(styles.rangeReadout)}>
-        <p {...stylex.props(styles.readout)} aria-live="polite">
-          {selectedDayMs !== null && selectedDayTotal !== null ? (
+        <p {...stylex.props(styles.readout, styles.row)} aria-live="polite">
+          {selectedBucket ? (
             <>
-              {`${formats.day.format(selectedDayMs)} · UTC`}
-              {selectedDayTotal > 0
-                ? ` · ${formatMetric(selectedDayTotal, metric)}${
-                    metric === 'tokens' ? ` ${t('workspace.usage.tokens')}` : ''
-                  }`
-                : ` · ${t('workspace.usage.skyline.noUsage')}`}
+              <span title={interval} {...stylex.props(styles.truncatedLabel)}>
+                {interval}
+              </span>
+              <span {...stylex.props(styles.hourValue)}>
+                {' · '}
+                {formatBucketValue(timeline, selectedBucket, metric)}
+                {metric === 'tokens' ? ` ${t('workspace.usage.tokens')}` : ''}
+              </span>
             </>
           ) : (
             <span {...stylex.props(styles.clickHint)}>
@@ -2218,14 +2273,9 @@ function UsageHeatmap({
  * with eight bars reads as a wall of colour otherwise. The label sits on top in
  * the foreground colour, so contrast never depends on the fill.
  */
-const RANK_FILL_ALPHAS = [0.42, 0.33, 0.26, 0.2, 0.15] as const;
+const RANK_FILL_ALPHAS = [0.2, 0.16, 0.13, 0.1, 0.08] as const;
 const rankFill = (rank: number) =>
   heatColor(RANK_FILL_ALPHAS[Math.min(rank, RANK_FILL_ALPHAS.length - 1)]!);
-/** The composition rule is small, so it can carry more weight than the bars. */
-const COMPOSITION_ALPHAS = [0.75, 0.55, 0.38, 0.24] as const;
-const compositionFill = (index: number) =>
-  heatColor(COMPOSITION_ALPHAS[index % COMPOSITION_ALPHAS.length]!);
-
 /** Longest model/member list the panel shows before folding the rest into "other". */
 const DAY_DETAIL_ROW_LIMIT = 5;
 
@@ -2290,33 +2340,7 @@ function UsageDayDetailPanel({
   // render numbers once they belong to the day the user actually clicked.
   const day = detail?.dayStartMs === dayStartMs ? detail : undefined;
 
-  const composition = day
-    ? [
-        {
-          key: 'cache',
-          label: t('workspace.usage.breakdown.cache'),
-          value: day.totals.cacheReadInputTokens + day.totals.cacheCreationInputTokens,
-        },
-        {
-          key: 'input',
-          label: t('workspace.usage.breakdown.input'),
-          value: day.totals.inputTokens,
-        },
-        {
-          key: 'output',
-          label: t('workspace.usage.breakdown.output'),
-          value: day.totals.outputTokens,
-        },
-        {
-          key: 'reasoning',
-          label: t('workspace.usage.breakdown.reasoning'),
-          value: day.totals.reasoningOutputTokens,
-        },
-      ]
-        .filter((segment) => segment.value > 0)
-        .sort((a, b) => b.value - a.value)
-    : [];
-  const compositionTotal = composition.reduce((sum, segment) => sum + segment.value, 0);
+  const composition = tokenSegments(day?.totals, t);
   const hasUsage = Boolean(day && day.totals.tokens > 0);
 
   return (
@@ -2357,7 +2381,7 @@ function UsageDayDetailPanel({
             <p {...stylex.props(styles.detailCost)}>
               {day
                 ? [
-                    formatCost(day.totals.costUSD, locale),
+                    noCostEstimate(day.totals) ? null : formatCost(day.totals.costUSD, locale),
                     day.totals.webSearchRequests > 0
                       ? t('workspace.usage.skyline.webSearches', {
                           count: day.totals.webSearchRequests,
@@ -2367,32 +2391,38 @@ function UsageDayDetailPanel({
                     .filter(Boolean)
                     .join(' · ')
                 : ''}
+              {day?.totals.unpricedModels?.length ? (
+                <>
+                  {' '}
+                  <UsageCostLabel totals={day.totals} />
+                </>
+              ) : null}
             </p>
 
             {hasUsage ? (
               <>
                 <div aria-hidden="true" {...stylex.props(styles.detailComposition)}>
-                  {composition.map((segment, index) => (
+                  {composition.map((segment) => (
                     <span
-                      key={segment.key}
+                      key={segment.id}
                       style={{
-                        width: `${(segment.value / compositionTotal) * 100}%`,
-                        backgroundColor: compositionFill(index),
+                        width: `${segment.share * 100}%`,
+                        backgroundColor: segment.color,
                       }}
                     />
                   ))}
                 </div>
                 <ul {...stylex.props(styles.detailLegend)}>
-                  {composition.map((segment, index) => (
-                    <li key={segment.key} {...stylex.props(styles.detailItem)}>
+                  {composition.map((segment) => (
+                    <li key={segment.id} {...stylex.props(styles.detailItem)}>
                       <span
                         aria-hidden="true"
                         {...stylex.props(styles.detailColorDot)}
-                        style={{ backgroundColor: compositionFill(index) }}
+                        style={{ backgroundColor: segment.color }}
                       />
                       <span {...stylex.props(styles.truncatedLabel)}>{segment.label}</span>
                       <span {...stylex.props(styles.detailPercent)}>
-                        {formatTokens(segment.value)}
+                        {formatTokens(segment.value)} · {Math.round(segment.share * 100)}%
                       </span>
                     </li>
                   ))}
@@ -2594,6 +2624,13 @@ function UsageTimelineSummary({
   metric: UsageCalendarMetric;
 }) {
   const { t } = useTranslation();
+  if (metric === 'costUSD' && noCostEstimate(timeline.totals)) {
+    return (
+      <dl {...stylex.props(styles.summaryStats)}>
+        <SummaryStat label={t('workspace.usage.noEstimate')} value="—" />
+      </dl>
+    );
+  }
   const values = timeline.buckets.map((bucket) =>
     metric === 'tokens' ? bucket.tokens : bucket.costUSD
   );
@@ -2617,7 +2654,11 @@ function UsageTimelineSummary({
   return (
     <dl {...stylex.props(styles.summaryStats)}>
       <SummaryStat
-        label={t('workspace.usage.skyline.total')}
+        label={t(
+          metric === 'costUSD' && timeline.totals.unpricedModels?.length
+            ? 'workspace.usage.partialCost'
+            : 'workspace.usage.skyline.total'
+        )}
         value={formatMetric(
           metric === 'tokens' ? timeline.totals.tokens : timeline.totals.costUSD,
           metric
@@ -2806,6 +2847,9 @@ export function UsageCalendarVisualization({
   // metric toggle.
   const tokenModel = useMemo(() => createUsageCalendarModel(calendar, 'tokens'), [calendar]);
   const costModel = useMemo(() => createUsageCalendarModel(calendar, 'costUSD'), [calendar]);
+  const costLabel = t(
+    costLabelKey(timeline?.totals.costUSD ?? 0, Boolean(timeline?.totals.unpricedModels?.length))
+  );
   const model = metric === 'tokens' ? tokenModel : costModel;
   const reduced = useReducedMotion() ?? false;
   /**
@@ -2929,11 +2973,11 @@ export function UsageCalendarVisualization({
                   total={
                     metric === 'tokens'
                       ? hourlyTimeline.totals.tokens
-                      : hourlyTimeline.totals.costUSD
+                      : noCostEstimate(hourlyTimeline.totals)
+                        ? null
+                        : hourlyTimeline.totals.costUSD
                   }
-                  totalLabel={
-                    metric === 'tokens' ? t('workspace.usage.tokens') : t('workspace.usage.cost')
-                  }
+                  totalLabel={metric === 'tokens' ? t('workspace.usage.tokens') : costLabel}
                   metric={metric}
                   reduced={reduced}
                 />

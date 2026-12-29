@@ -16,3 +16,21 @@ export function notifyE2eeLedgerChanged(accountId: string, workspaceId: string) 
     if (listener.accountId === accountId && listener.workspaceId === workspaceId)
       listener.changed();
 }
+
+const sharingListeners = new Set<{ accountId: string; workspaceId: string; changed: () => void }>();
+export function subscribeE2eeMachineSharingChanges(
+  accountId: string,
+  workspaceId: string,
+  changed: () => void
+) {
+  const listener = { accountId, workspaceId, changed };
+  sharingListeners.add(listener);
+  return () => {
+    sharingListeners.delete(listener);
+  };
+}
+export function notifyE2eeMachineSharingChanged(accountId: string, workspaceId: string) {
+  for (const listener of sharingListeners)
+    if (listener.accountId === accountId && listener.workspaceId === workspaceId)
+      listener.changed();
+}

@@ -1,7 +1,16 @@
-import type { CSSProperties } from 'react';
+import { createContext, useContext, type CSSProperties } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { duration, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+
+export type QueueDockMode = 'standalone' | 'infobar';
+
+/** Tells `MessageQueueDisplay` when it is hosted inside `SessionInfoBar`'s unified tray. */
+export const QueueDockContext = createContext<QueueDockMode>('standalone');
+
+export function useQueueDockMode(): QueueDockMode {
+  return useContext(QueueDockContext);
+}
 
 const TOUCH = '@media (pointer: coarse), (max-width: 600px)';
 const NO_HOVER = '@media (hover: none)';
@@ -51,7 +60,7 @@ export const queueSurface = stylex.create({
     gap: space[2],
     paddingBlock: space[1.5],
     paddingInline: space[1.5],
-    borderRadius: radius.mini,
+    borderRadius: radius.small,
     backgroundColor: {
       default: 'transparent',
       ':hover': { default: colors.hoverFill, [NO_HOVER]: 'transparent' },
@@ -76,6 +85,22 @@ export const queueSurface = stylex.create({
     display: { default: 'flex', [TOUCH]: 'grid' },
     gridTemplateColumns: { default: null, [TOUCH]: `minmax(0, 1fr) ${TOUCH_MORE_WIDTH}px` },
   },
+  // Explicit touch row layout used by native Capacitor shells and coarse-pointer
+  // devices even in wide landscape viewports where `max-width: 600px` no longer matches.
+  touchRow: {
+    minHeight: TOUCH_ROW,
+    alignItems: 'center',
+    paddingInlineStart: space[1.5],
+    paddingInlineEnd: 0,
+    paddingBlock: 0,
+    columnGap: space[1],
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': { default: colors.hoverFill, [NO_HOVER]: 'transparent' },
+    },
+    display: 'grid',
+    gridTemplateColumns: `minmax(0, 1fr) ${TOUCH_MORE_WIDTH}px`,
+  },
   airyRow: { minHeight: 48, paddingInline: space[3], paddingBlock: space[1.5] },
   editingRow: { backgroundColor: { default: colors.hoverFill, ':hover': colors.hoverFill } },
   roomyBody: {
@@ -83,6 +108,7 @@ export const queueSurface = stylex.create({
     gridColumn: { default: null, [TOUCH]: 1 },
     gridRow: { default: null, [TOUCH]: 1 },
   },
+  touchBody: { minWidth: 0, gridColumn: 1, gridRow: 1 },
   inlineMeta: { gridColumn: { default: null, [TOUCH]: 1 }, gridRow: { default: null, [TOUCH]: 1 } },
   // Touch rows drop the index/gutter: the message starts the line.
   leading: { display: { default: 'contents', [TOUCH]: 'none' } },
@@ -121,6 +147,15 @@ export const queueSurface = stylex.create({
     gridColumn: { default: null, [TOUCH]: 2 },
     gridRow: { default: null, [TOUCH]: 1 },
   },
+  touchActions: {
+    display: 'flex',
+    justifyContent: 'flex-end',
+    height: 'auto',
+    gap: 0,
+    marginInlineStart: 'auto',
+    gridColumn: 2,
+    gridRow: 1,
+  },
   roomyAction: {
     minHeight: { default: 32, [TOUCH]: TOUCH_ROW },
     minWidth: { default: 32, [TOUCH]: TOUCH_MORE_WIDTH },
@@ -140,30 +175,59 @@ export const queueSurface = stylex.create({
     padding: 0,
     borderWidth: 0,
     borderRadius: radius.small,
-    backgroundColor: { default: 'transparent', ':hover': colors.selectedFill },
-    color: colors.secondaryLabel,
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': colors.selectedFill,
+      ':is([data-popup-open])': colors.selectedFill,
+    },
+    color: {
+      default: colors.secondaryLabel,
+      ':hover': colors.label,
+      ':is([data-popup-open])': colors.label,
+    },
     cursor: 'pointer',
     boxShadow: { default: 'none', ':focus-visible': `inset 0 0 0 2px ${colors.accent}` },
     outline: 'none',
   },
-  steer: {
-    display: 'inline-flex',
+  primaryActions: {
+    display: 'flex',
     alignItems: 'center',
     flexShrink: 0,
-    height: 20,
-    paddingInline: space[2],
-    borderRadius: radius.full,
-    borderWidth: 0,
-    backgroundColor: { default: colors.trayBackground, ':hover': colors.selectedFill },
-    color: colors.secondaryLabel,
-    fontSize: text.captionSize,
-    fontWeight: 500,
-    letterSpacing: text.controlTracking,
-    cursor: 'pointer',
-    transitionProperty: 'background-color, color',
+    gap: space[1],
+    marginInlineEnd: space[1],
+  },
+  // Secondary row controls rest hidden on hover-capable desktops and reveal on
+  // row hover, keyboard focus, or while a row menu/popover is open.
+  revealAction: {
+    opacity: {
+      default: 1,
+      '@media (hover: hover)': {
+        default: 0,
+        [stylex.when.ancestor(':is([data-queue-row]):hover')]: 1,
+        [stylex.when.ancestor(':is([data-queue-row]):focus-within')]: 1,
+        [stylex.when.ancestor(':is([data-queue-row][data-queue-row-open])')]: 1,
+        [stylex.when.ancestor(':is([data-queue-row]):has([data-popup-open])')]: 1,
+      },
+    },
+    transitionProperty: 'opacity',
     transitionDuration: duration.fast,
-    boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${colors.accent}` },
-    outline: 'none',
+  },
+  // On the first row where the primary steer/send button stays visible at rest,
+  // keep trailing icon actions subtly present so the button never floats
+  // stranded with an empty right gap and never shifts sideways on hover.
+  quietAction: {
+    opacity: {
+      default: 1,
+      '@media (hover: hover)': {
+        default: 0.45,
+        [stylex.when.ancestor(':is([data-queue-row]):hover')]: 1,
+        [stylex.when.ancestor(':is([data-queue-row]):focus-within')]: 1,
+        [stylex.when.ancestor(':is([data-queue-row][data-queue-row-open])')]: 1,
+        [stylex.when.ancestor(':is([data-queue-row]):has([data-popup-open])')]: 1,
+      },
+    },
+    transitionProperty: 'opacity',
+    transitionDuration: duration.fast,
   },
 
   sectionLabel: {

@@ -11,11 +11,15 @@ const styles = stylex.create({
 
 export function WorkspaceFeatureNotice({ feature }: { feature: WorkspaceRestrictedFeature }) {
   const reason = useWorkspaceFeatureReason(feature);
-  return reason ? (
+  return reason ? <WorkspaceFeatureReasonNotice reason={reason} /> : null;
+}
+
+export function WorkspaceFeatureReasonNotice({ reason }: { reason: string }) {
+  return (
     <p role="status" {...stylex.props(styles.notice)}>
       {reason}
     </p>
-  ) : null;
+  );
 }
 
 /** Keep full reasons readable inside the menu's normally truncated label slot. */

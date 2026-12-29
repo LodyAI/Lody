@@ -1,3 +1,4 @@
+import { useOwnerDocument } from '@/lib/popup-window-context';
 import * as stylex from '@stylexjs/stylex';
 import { DocumentCaptureButton, useDocumentSelection } from './document-selection-surface';
 import { useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from 'react';
@@ -59,21 +60,38 @@ const styles = stylex.create({
     flex: '0 0 auto',
     flexWrap: 'nowrap',
     alignItems: 'center',
-    gap: space[1],
+    minHeight: '38px',
+    boxSizing: 'border-box',
+    gap: space[1.5],
     paddingInline: space[2],
     paddingBlock: space[1],
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.separator,
+    backgroundColor: colors.background,
   },
-  group: { display: 'inline-flex', alignItems: 'center', gap: space[1] },
+  body: {
+    position: 'relative',
+    display: 'flex',
+    flexDirection: 'column',
+    flex: '1 1 auto',
+    minHeight: 0,
+    minWidth: 0,
+  },
+  group: { display: 'inline-flex', alignItems: 'center', gap: space[1], flexShrink: 0 },
+  divider: {
+    width: '1px',
+    height: '14px',
+    backgroundColor: colors.separator,
+    flexShrink: 0,
+  },
   spacer: { flex: '1 1 auto' },
   search: { minWidth: 0, flex: '1 1 auto' },
   find: {
     position: 'absolute',
     zIndex: 3,
     right: space[2],
-    top: 'calc(28px + 12px)',
+    top: space[2],
     width: 'min(380px, calc(100% - 16px))',
     display: 'flex',
     alignItems: 'center',
@@ -83,7 +101,29 @@ const styles = stylex.create({
     padding: space[1],
     borderRadius: radius.small,
   },
-  label: { color: colors.secondaryLabel, fontSize: '0.75rem' },
+  label: { color: colors.secondaryLabel, fontSize: '0.75rem', whiteSpace: 'nowrap' },
+  dimensions: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' },
+  tabularLabel: { fontVariantNumeric: 'tabular-nums' },
+  matches: {
+    minWidth: '2.25rem',
+    color: colors.secondaryLabel,
+    fontSize: '0.75rem',
+    textAlign: 'center',
+    whiteSpace: 'nowrap',
+  },
+  matchesEmpty: {
+    color: colors.warning,
+  },
+  copyBadge: {
+    paddingInline: space[1.5],
+    paddingBlock: '2px',
+    borderRadius: radius.mini,
+    backgroundColor: colors.secondaryBackground,
+    color: colors.secondaryLabel,
+    fontSize: '0.75rem',
+    whiteSpace: 'nowrap',
+    flexShrink: 0,
+  },
   gridViewport: {
     flex: '1 1 auto',
     minHeight: 0,
@@ -116,9 +156,8 @@ const styles = stylex.create({
   }),
   header: { backgroundColor: colors.secondaryBackground, color: colors.secondaryLabel },
   match: {
-    backgroundColor: colors.selectedFill,
-    borderBottomColor: colors.warning,
-    borderBottomWidth: 2,
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.warning} 22%)`,
+    boxShadow: `inset 0 0 0 1px color-mix(in oklab, transparent, ${colors.warning} 55%)`,
   },
   selected: { backgroundColor: colors.selectedFill },
   activeCell: { outline: `2px solid ${colors.accent}`, outlineOffset: '-2px' },
@@ -142,6 +181,10 @@ const styles = stylex.create({
     fontSize: '0.875rem',
   },
   warning: {
+    borderTopWidth: '1px',
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
+    backgroundColor: colors.secondaryBackground,
     paddingInline: space[3],
     paddingBlock: space[2],
     color: colors.secondaryLabel,
@@ -173,6 +216,7 @@ export function SessionFileCsvPreview({
   const select = useDocumentSelection();
   const workerRef = useRef<Worker | null>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [rows, setRows] = useState<string[][] | null>(null);
   const [truncated, setTruncated] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -182,6 +226,7 @@ export function SessionFileCsvPreview({
   const [selection, setSelection] = useState<{ anchor: CellAddress; end: CellAddress } | null>(
     null
   );
+  const ownerWindow = useOwnerDocument()?.defaultView ?? undefined;
   const [copyStatus, setCopyStatus] = useState<'copied' | 'copyFailed' | 'copyTooLarge' | null>(
     null
   );
@@ -194,6 +239,12 @@ export function SessionFileCsvPreview({
     setCopyStatus(null);
   }, [path, text]);
 
+  useEffect(() => {
+    if (!copyStatus) return undefined;
+    const timer = setTimeout(() => setCopyStatus(null), 2000);
+    return () => clearTimeout(timer);
+  }, [copyStatus]);
+
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
   const deferredQuery = useDeferredValue(query);
@@ -202,6 +253,11 @@ export function SessionFileCsvPreview({
   const [matches, setMatches] = useState<CellAddress[]>([]);
   const [matchTotal, setMatchTotal] = useState(0);
   const [matchIndex, setMatchIndex] = useState(0);
+  const [searchedQuery, setSearchedQuery] = useState('');
+
+  useEffect(() => {
+    if (searchOpen) searchInputRef.current?.focus();
+  }, [searchOpen]);
 
   useEffect(() => {
     setRows(null);
@@ -211,6 +267,7 @@ export function SessionFileCsvPreview({
     setFailed(false);
     setMatches([]);
     setMatchTotal(0);
+    setSearchedQuery('');
     if (!active) return undefined;
     let disposed = false;
     const cancelIdle = scheduleFilePreviewWhenIdle(() => {
@@ -232,6 +289,7 @@ export function SessionFileCsvPreview({
           setMatches(message.matches);
           setMatchTotal(message.total);
           setMatchIndex(0);
+          setSearchedQuery(message.query);
         } else {
           setFailed(true);
         }
@@ -324,7 +382,7 @@ export function SessionFileCsvPreview({
       const data = clipboardData();
       if (!data) return;
       setCopyStatus(null);
-      void writeSpreadsheetClipboard(data).then(
+      void writeSpreadsheetClipboard(data, ownerWindow).then(
         () => setCopyStatus('copied'),
         () => setCopyStatus('copyFailed')
       );
@@ -388,13 +446,47 @@ export function SessionFileCsvPreview({
     columnVirtualizer.scrollToIndex(matches[next].col, { align: 'center' });
   };
 
+  const closeSearch = () => {
+    setSearchOpen(false);
+    setQuery('');
+    setMatches([]);
+    setMatchTotal(0);
+    setMatchIndex(0);
+    setSearchedQuery('');
+  };
+
+  const hasActiveQuery = query.trim().length > 0;
+  const searchSettled = searchedQuery === query;
+  const hasEmptySearchResult = hasActiveQuery && searchSettled && matchTotal === 0;
+  const copySelectionLabel = t('sessions.fileViewer.spreadsheet.copySelection', 'Copy selection');
+  const annotateLabel = t('sessions.fileViewer.selection.annotateCells', 'Annotate selected cells');
+  const zoomOutLabel = t('sessions.fileViewer.pdf.zoomOut', 'Zoom out');
+  const zoomInLabel = t('sessions.fileViewer.pdf.zoomIn', 'Zoom in');
+  const searchCellsLabel = t('sessions.fileViewer.csv.search', 'Search cells');
+  const previousMatchLabel = t('sessions.fileViewer.csv.previousMatch', 'Previous match');
+  const nextMatchLabel = t('sessions.fileViewer.csv.nextMatch', 'Next match');
+  const closeSearchLabel = t('sessions.fileViewer.pdf.closeSearch', 'Close search');
+
   return (
     <section
       {...stylex.props(styles.root)}
       aria-label={t('sessions.fileViewer.csv.viewer', 'CSV viewer')}
+      onKeyDownCapture={(event) => {
+        if (
+          (event.metaKey || event.ctrlKey) &&
+          !event.shiftKey &&
+          !event.altKey &&
+          event.key.toLowerCase() === 'f'
+        ) {
+          event.preventDefault();
+          setSearchOpen(true);
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        }
+      }}
     >
       <div {...stylex.props(styles.toolbar)} data-document-toolbar>
-        <span {...stylex.props(styles.label)}>
+        <span {...stylex.props(styles.label, styles.tabularLabel, styles.dimensions)}>
           {rows
             ? t('sessions.fileViewer.csv.dimensions', '{{rows}} rows · {{columns}} columns', {
                 rows: rows.length,
@@ -403,105 +495,145 @@ export function SessionFileCsvPreview({
             : ''}
         </span>
         <span {...stylex.props(styles.spacer)} />
-        <Button
-          type="button"
-          variant="ghost"
-          size="mini"
-          icon
-          aria-label={t('sessions.fileViewer.spreadsheet.copySelection', 'Copy selection')}
-          disabled={!selection || !rows}
-          onClick={copySelection}
-        >
-          <Copy size={16} aria-hidden />
-        </Button>
-        {select ? (
-          <Tooltip
-            content={t('sessions.fileViewer.selection.annotateCells', 'Annotate selected cells')}
-          >
-            <Button
-              icon
-              aria-label={t(
-                'sessions.fileViewer.selection.annotateCells',
-                'Annotate selected cells'
-              )}
-              size="mini"
-              variant="ghost"
-              disabled={!selection || !rows}
-              onClick={(event) =>
-                select(async () => {
-                  const data = clipboardData();
-                  if (!data || !bounds) throw new Error('No selected cells');
-                  return {
-                    path,
-                    location: `${columnLabel(bounds.left)}${bounds.top + 1}:${columnLabel(bounds.right)}${bounds.bottom + 1}`,
-                    text: data.text,
-                  };
-                }, event.currentTarget)
-              }
-            >
-              <MessageSquarePlus size={16} aria-hidden />
-            </Button>
-          </Tooltip>
+        {copyStatus ? (
+          <span {...stylex.props(styles.copyBadge)} role="status" aria-live="polite">
+            {copyStatus === 'copied'
+              ? t('sessions.fileViewer.spreadsheet.copied', 'Selection copied')
+              : copyStatus === 'copyTooLarge'
+                ? t(
+                    'sessions.fileViewer.spreadsheet.copyTooLarge',
+                    'Select a smaller range to copy'
+                  )
+                : t('sessions.fileViewer.spreadsheet.copyFailed', 'Could not copy the selection')}
+          </span>
         ) : null}
-        <DocumentCaptureButton />
         <div {...stylex.props(styles.group)}>
           <Button
             type="button"
             variant="ghost"
             size="mini"
             icon
-            aria-label={t('sessions.fileViewer.pdf.zoomOut', 'Zoom out')}
+            aria-label={zoomOutLabel}
+            title={zoomOutLabel}
             disabled={zoom <= 50}
             onClick={() => setZoom((value) => value - 25)}
           >
             <ZoomOut size={16} aria-hidden />
           </Button>
-          <span {...stylex.props(styles.label)}>{zoom}%</span>
+          <span {...stylex.props(styles.label, styles.tabularLabel)}>{zoom}%</span>
           <Button
             type="button"
             variant="ghost"
             size="mini"
             icon
-            aria-label={t('sessions.fileViewer.pdf.zoomIn', 'Zoom in')}
+            aria-label={zoomInLabel}
+            title={zoomInLabel}
             disabled={zoom >= 200}
             onClick={() => setZoom((value) => value + 25)}
           >
             <ZoomIn size={16} aria-hidden />
           </Button>
         </div>
+        <span {...stylex.props(styles.divider)} aria-hidden="true" />
+        <div {...stylex.props(styles.group)}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="mini"
+            icon
+            aria-label={copySelectionLabel}
+            title={copySelectionLabel}
+            disabled={!selection || !rows}
+            onClick={copySelection}
+          >
+            <Copy size={16} aria-hidden />
+          </Button>
+          {select ? (
+            <Tooltip content={annotateLabel}>
+              <Button
+                type="button"
+                icon
+                aria-label={annotateLabel}
+                title={annotateLabel}
+                size="mini"
+                variant="ghost"
+                disabled={!selection || !rows}
+                onClick={(event) =>
+                  select(async () => {
+                    const data = clipboardData();
+                    if (!data || !bounds) throw new Error('No selected cells');
+                    return {
+                      path,
+                      location: `${columnLabel(bounds.left)}${bounds.top + 1}:${columnLabel(bounds.right)}${bounds.bottom + 1}`,
+                      text: data.text,
+                    };
+                  }, event.currentTarget)
+                }
+              >
+                <MessageSquarePlus size={16} aria-hidden />
+              </Button>
+            </Tooltip>
+          ) : null}
+          <DocumentCaptureButton />
+        </div>
+        <span {...stylex.props(styles.divider)} aria-hidden="true" />
         <Button
+          type="button"
           size="mini"
-          variant="ghost"
+          variant={searchOpen ? 'secondary' : 'ghost'}
           icon
-          aria-label={t('sessions.fileViewer.csv.search', 'Search cells')}
+          aria-label={searchCellsLabel}
+          title={searchCellsLabel}
           aria-expanded={searchOpen}
-          onClick={() => setSearchOpen((value) => !value)}
+          onClick={() => (searchOpen ? closeSearch() : setSearchOpen(true))}
         >
           <Search size={16} aria-hidden />
         </Button>
+      </div>
+      <div {...stylex.props(styles.body)}>
         {searchOpen ? (
           <div {...stylex.props(styles.find)}>
             <span {...stylex.props(styles.search)}>
               <Input
-                type="search"
+                ref={searchInputRef}
+                type="text"
                 size="small"
                 value={query}
                 onChange={(event) => setQuery(event.currentTarget.value)}
-                placeholder={t('sessions.fileViewer.csv.search', 'Search cells')}
-                aria-label={t('sessions.fileViewer.csv.search', 'Search cells')}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') {
+                    event.preventDefault();
+                    closeSearch();
+                  } else if (event.key === 'Enter') {
+                    event.preventDefault();
+                    goToMatch(matchIndex + (event.shiftKey ? -1 : 1));
+                  }
+                }}
+                placeholder={searchCellsLabel}
+                aria-label={searchCellsLabel}
               />
             </span>
-            <span {...stylex.props(styles.label)} aria-live="polite">
-              {matchTotal > 0
+            <span
+              {...stylex.props(
+                styles.matches,
+                styles.tabularLabel,
+                hasEmptySearchResult && styles.matchesEmpty
+              )}
+              aria-live="polite"
+            >
+              {hasActiveQuery && searchSettled && matchTotal > 0
                 ? `${matchIndex + 1}/${matches.length}${matchTotal > matches.length ? '+' : ''}`
-                : ''}
+                : hasEmptySearchResult
+                  ? '0/0'
+                  : ''}
             </span>
             <Button
               type="button"
               variant="ghost"
               size="mini"
               icon
-              aria-label={t('sessions.fileViewer.csv.previousMatch', 'Previous match')}
+              aria-label={previousMatchLabel}
+              title={previousMatchLabel}
               disabled={matches.length === 0}
               onClick={() => goToMatch(matchIndex - 1)}
             >
@@ -512,261 +644,266 @@ export function SessionFileCsvPreview({
               variant="ghost"
               size="mini"
               icon
-              aria-label={t('sessions.fileViewer.csv.nextMatch', 'Next match')}
+              aria-label={nextMatchLabel}
+              title={nextMatchLabel}
               disabled={matches.length === 0}
               onClick={() => goToMatch(matchIndex + 1)}
             >
               <ChevronDown size={16} aria-hidden />
-            </Button>{' '}
+            </Button>
             <Button
+              type="button"
               size="mini"
               variant="ghost"
               icon
-              aria-label={t('sessions.fileViewer.pdf.closeSearch', 'Close search')}
-              onClick={() => {
-                setSearchOpen(false);
-                setQuery('');
-              }}
+              aria-label={closeSearchLabel}
+              title={closeSearchLabel}
+              onClick={closeSearch}
             >
               <X size={16} aria-hidden />
             </Button>
           </div>
         ) : null}
-      </div>
-      {failed ? (
-        <div {...stylex.props(styles.status)} role="alert">
-          {t(
-            'sessions.fileViewer.csv.failed',
-            'This table could not be previewed. Switch to source view.'
-          )}
-        </div>
-      ) : rows ? (
-        <div
-          ref={viewportRef}
-          {...stylex.props(styles.gridViewport)}
-          role="grid"
-          aria-rowcount={rows.length}
-          aria-colcount={columnCount}
-          tabIndex={0}
-          onFocus={(event) => {
-            if (event.target === event.currentTarget && !selection && rows.length && columnCount) {
-              const first = { row: 0, col: 0 };
-              setSelection({ anchor: first, end: first });
+        {failed ? (
+          <div {...stylex.props(styles.status)} role="alert">
+            {t(
+              'sessions.fileViewer.csv.failed',
+              'This table could not be previewed. Switch to source view.'
+            )}
+          </div>
+        ) : rows && rows.length === 0 ? (
+          <div {...stylex.props(styles.status)}>
+            {t('sessions.fileViewer.csv.empty', 'No rows in this table')}
+          </div>
+        ) : rows ? (
+          <div
+            ref={viewportRef}
+            {...stylex.props(styles.gridViewport)}
+            role="grid"
+            aria-rowcount={rows.length}
+            aria-colcount={columnCount}
+            tabIndex={0}
+            onFocus={(event) => {
+              if (
+                event.target === event.currentTarget &&
+                !selection &&
+                rows.length &&
+                columnCount
+              ) {
+                const first = { row: 0, col: 0 };
+                setSelection({ anchor: first, end: first });
+              }
+            }}
+            aria-readonly="true"
+            aria-multiselectable="true"
+            aria-activedescendant={
+              selection ? `${gridId}-${selection.end.row}-${selection.end.col}` : undefined
             }
-          }}
-          aria-readonly="true"
-          aria-multiselectable="true"
-          aria-activedescendant={
-            selection ? `${gridId}-${selection.end.row}-${selection.end.col}` : undefined
-          }
-          onCopy={(event) => {
-            if (!selection) return;
-            event.preventDefault();
-            event.stopPropagation();
-            try {
-              const data = clipboardData();
-              if (!data) return;
-              event.clipboardData.setData('text/plain', data.text);
-              event.clipboardData.setData('text/html', data.html);
-              setCopyStatus('copied');
-            } catch (error) {
-              setCopyStatus(error instanceof RangeError ? 'copyTooLarge' : 'copyFailed');
-            }
-          }}
-          onPointerMove={(event) => {
-            if (dragRef.current) {
-              dragRef.current = { x: event.clientX, y: event.clientY };
-              extendSelection(event.clientX, event.clientY);
-            }
-          }}
-          onPointerUp={(event) => {
-            if (dragRef.current) extendSelection(event.clientX, event.clientY);
-            dragRef.current = null;
-            setDragging(false);
-          }}
-          onLostPointerCapture={() => {
-            dragRef.current = null;
-            setDragging(false);
-          }}
-          onKeyDown={(event) => {
-            if (event.target !== event.currentTarget || !rows.length || !columnCount) return;
-            const current = selection?.end ?? { row: 0, col: 0 };
-            let next = current;
-            if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+            onCopy={(event) => {
+              if (!selection) return;
+              event.preventDefault();
+              event.stopPropagation();
+              try {
+                const data = clipboardData();
+                if (!data) return;
+                event.clipboardData.setData('text/plain', data.text);
+                event.clipboardData.setData('text/html', data.html);
+                setCopyStatus('copied');
+              } catch (error) {
+                setCopyStatus(error instanceof RangeError ? 'copyTooLarge' : 'copyFailed');
+              }
+            }}
+            onPointerMove={(event) => {
+              if (dragRef.current) {
+                dragRef.current = { x: event.clientX, y: event.clientY };
+                extendSelection(event.clientX, event.clientY);
+              }
+            }}
+            onPointerUp={(event) => {
+              if (dragRef.current) extendSelection(event.clientX, event.clientY);
+              dragRef.current = null;
+              setDragging(false);
+            }}
+            onLostPointerCapture={() => {
+              dragRef.current = null;
+              setDragging(false);
+            }}
+            onKeyDown={(event) => {
+              if (event.target !== event.currentTarget || !rows.length || !columnCount) return;
+              const current = selection?.end ?? { row: 0, col: 0 };
+              let next = current;
+              if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+                event.preventDefault();
+                setCopyStatus(null);
+                setSelection({
+                  anchor: { row: 0, col: 0 },
+                  end: { row: rows.length - 1, col: columnCount - 1 },
+                });
+                return;
+              }
+              if (event.key === 'ArrowDown')
+                next = { ...current, row: Math.min(rows.length - 1, current.row + 1) };
+              else if (event.key === 'ArrowUp')
+                next = { ...current, row: Math.max(0, current.row - 1) };
+              else if (event.key === 'ArrowRight')
+                next = { ...current, col: Math.min(columnCount - 1, current.col + 1) };
+              else if (event.key === 'ArrowLeft')
+                next = { ...current, col: Math.max(0, current.col - 1) };
+              else if (event.key === 'Home')
+                next = { row: event.ctrlKey || event.metaKey ? 0 : current.row, col: 0 };
+              else if (event.key === 'End')
+                next = {
+                  row: event.ctrlKey || event.metaKey ? rows.length - 1 : current.row,
+                  col: columnCount - 1,
+                };
+              else return;
               event.preventDefault();
               setCopyStatus(null);
               setSelection({
-                anchor: { row: 0, col: 0 },
-                end: { row: rows.length - 1, col: columnCount - 1 },
+                anchor: event.shiftKey && selection ? selection.anchor : next,
+                end: next,
               });
-              return;
-            }
-            if (event.key === 'ArrowDown')
-              next = { ...current, row: Math.min(rows.length - 1, current.row + 1) };
-            else if (event.key === 'ArrowUp')
-              next = { ...current, row: Math.max(0, current.row - 1) };
-            else if (event.key === 'ArrowRight')
-              next = { ...current, col: Math.min(columnCount - 1, current.col + 1) };
-            else if (event.key === 'ArrowLeft')
-              next = { ...current, col: Math.max(0, current.col - 1) };
-            else if (event.key === 'Home')
-              next = { row: event.ctrlKey || event.metaKey ? 0 : current.row, col: 0 };
-            else if (event.key === 'End')
-              next = {
-                row: event.ctrlKey || event.metaKey ? rows.length - 1 : current.row,
-                col: columnCount - 1,
-              };
-            else return;
-            event.preventDefault();
-            setCopyStatus(null);
-            setSelection({
-              anchor: event.shiftKey && selection ? selection.anchor : next,
-              end: next,
-            });
-            rowVirtualizer.scrollToIndex(next.row, { align: 'auto' });
-            columnVirtualizer.scrollToIndex(next.col, { align: 'auto' });
-          }}
-        >
-          <div
-            {...stylex.props(
-              styles.gridSpace(
-                numberWidth + columnVirtualizer.getTotalSize(),
-                headerHeight + rowVirtualizer.getTotalSize()
-              )
-            )}
+              rowVirtualizer.scrollToIndex(next.row, { align: 'auto' });
+              columnVirtualizer.scrollToIndex(next.col, { align: 'auto' });
+            }}
           >
-            <div {...stylex.props(styles.cell(0, 0, numberWidth, headerHeight), styles.header)} />
-            {columnVirtualizer.getVirtualItems().map((column) => (
-              <div
-                key={`header-${column.index}`}
-                {...stylex.props(
-                  styles.cell(column.start, 0, column.size, headerHeight),
-                  styles.header
-                )}
-                role="columnheader"
-                aria-colindex={column.index + 1}
-              >
-                {columnLabel(column.index)}
+            <div
+              {...stylex.props(
+                styles.gridSpace(
+                  numberWidth + columnVirtualizer.getTotalSize(),
+                  headerHeight + rowVirtualizer.getTotalSize()
+                )
+              )}
+            >
+              <div {...stylex.props(styles.cell(0, 0, numberWidth, headerHeight), styles.header)} />
+              {columnVirtualizer.getVirtualItems().map((column) => (
                 <div
-                  {...stylex.props(styles.resizeHandle)}
-                  role="separator"
-                  aria-orientation="vertical"
-                  aria-label={t(
-                    'sessions.fileViewer.spreadsheet.resizeColumn',
-                    'Resize column {{column}}',
-                    { column: columnLabel(column.index) }
+                  key={`header-${column.index}`}
+                  {...stylex.props(
+                    styles.cell(column.start, 0, column.size, headerHeight),
+                    styles.header
                   )}
-                  aria-valuenow={Math.round(columnWidths[column.index] ?? 144)}
-                  aria-valuemin={48}
-                  aria-valuemax={800}
-                  tabIndex={0}
-                  onKeyDown={(event) => {
-                    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-                    event.preventDefault();
-                    resizeColumn(
-                      column.index,
-                      (columnWidths[column.index] ?? 144) + (event.key === 'ArrowRight' ? 16 : -16)
-                    );
-                  }}
-                  onPointerDown={(event) => {
-                    if (event.button !== 0) return;
-                    event.preventDefault();
-                    event.stopPropagation();
-                    const handle = event.currentTarget;
-                    const startX = event.clientX;
-                    const startWidth = columnWidths[column.index] ?? 144;
-                    handle.setPointerCapture(event.pointerId);
-                    handle.onpointermove = (move) =>
+                  role="columnheader"
+                  aria-colindex={column.index + 1}
+                >
+                  {columnLabel(column.index)}
+                  <div
+                    {...stylex.props(styles.resizeHandle)}
+                    role="separator"
+                    aria-orientation="vertical"
+                    aria-label={t(
+                      'sessions.fileViewer.spreadsheet.resizeColumn',
+                      'Resize column {{column}}',
+                      { column: columnLabel(column.index) }
+                    )}
+                    aria-valuenow={Math.round(columnWidths[column.index] ?? 144)}
+                    aria-valuemin={48}
+                    aria-valuemax={800}
+                    tabIndex={0}
+                    onKeyDown={(event) => {
+                      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+                      event.preventDefault();
                       resizeColumn(
                         column.index,
-                        startWidth + ((move.clientX - startX) * 100) / zoom
+                        (columnWidths[column.index] ?? 144) +
+                          (event.key === 'ArrowRight' ? 16 : -16)
                       );
-                    handle.onlostpointercapture = () => {
-                      handle.onpointermove = null;
-                      handle.onlostpointercapture = null;
-                    };
-                  }}
-                />
-              </div>
-            ))}
-            {rowVirtualizer.getVirtualItems().map((row) => (
-              <div key={row.index} role="row">
-                <div
-                  {...stylex.props(styles.cell(0, row.start, numberWidth, row.size), styles.header)}
-                  role="rowheader"
-                  aria-rowindex={row.index + 1}
-                >
-                  {row.index + 1}
-                </div>
-                {columnVirtualizer.getVirtualItems().map((column) => (
-                  <div
-                    key={`${row.index}:${column.index}`}
-                    {...stylex.props(
-                      styles.cell(column.start, row.start, column.size, row.size),
-                      currentMatch?.row === row.index &&
-                        currentMatch.col === column.index &&
-                        styles.match,
-                      bounds &&
-                        row.index >= bounds.top &&
-                        row.index <= bounds.bottom &&
-                        column.index >= bounds.left &&
-                        column.index <= bounds.right &&
-                        styles.selected,
-                      selection?.end.row === row.index &&
-                        selection.end.col === column.index &&
-                        styles.activeCell
-                    )}
-                    id={`${gridId}-${row.index}-${column.index}`}
-                    role="gridcell"
-                    aria-selected={
-                      !!bounds &&
-                      row.index >= bounds.top &&
-                      row.index <= bounds.bottom &&
-                      column.index >= bounds.left &&
-                      column.index <= bounds.right
-                    }
+                    }}
                     onPointerDown={(event) => {
                       if (event.button !== 0) return;
                       event.preventDefault();
-                      viewportRef.current?.focus({ preventScroll: true });
-                      const address = { row: row.index, col: column.index };
-                      setSelection({
-                        anchor: event.shiftKey && selection ? selection.anchor : address,
-                        end: address,
-                      });
-                      setCopyStatus(null);
-                      // Touch keeps native panning; tap and Shift-click still select a cell/range.
-                      if (event.pointerType === 'touch') return;
-                      viewportRef.current?.setPointerCapture(event.pointerId);
-                      dragRef.current = { x: event.clientX, y: event.clientY };
-                      setDragging(true);
+                      event.stopPropagation();
+                      const handle = event.currentTarget;
+                      const startX = event.clientX;
+                      const startWidth = columnWidths[column.index] ?? 144;
+                      handle.setPointerCapture(event.pointerId);
+                      handle.onpointermove = (move) =>
+                        resizeColumn(
+                          column.index,
+                          startWidth + ((move.clientX - startX) * 100) / zoom
+                        );
+                      handle.onlostpointercapture = () => {
+                        handle.onpointermove = null;
+                        handle.onlostpointercapture = null;
+                      };
                     }}
+                  />
+                </div>
+              ))}
+              {rowVirtualizer.getVirtualItems().map((row) => (
+                <div key={row.index} role="row">
+                  <div
+                    {...stylex.props(
+                      styles.cell(0, row.start, numberWidth, row.size),
+                      styles.header,
+                      styles.tabularLabel
+                    )}
+                    role="rowheader"
                     aria-rowindex={row.index + 1}
-                    aria-colindex={column.index + 1}
-                    title={rows[row.index]?.[column.index] ?? ''}
                   >
-                    {rows[row.index]?.[column.index] ?? ''}
+                    {row.index + 1}
                   </div>
-                ))}
-              </div>
-            ))}
+                  {columnVirtualizer.getVirtualItems().map((column) => (
+                    <div
+                      key={`${row.index}:${column.index}`}
+                      {...stylex.props(
+                        styles.cell(column.start, row.start, column.size, row.size),
+                        currentMatch?.row === row.index &&
+                          currentMatch.col === column.index &&
+                          styles.match,
+                        bounds &&
+                          row.index >= bounds.top &&
+                          row.index <= bounds.bottom &&
+                          column.index >= bounds.left &&
+                          column.index <= bounds.right &&
+                          styles.selected,
+                        selection?.end.row === row.index &&
+                          selection.end.col === column.index &&
+                          styles.activeCell
+                      )}
+                      id={`${gridId}-${row.index}-${column.index}`}
+                      role="gridcell"
+                      aria-selected={
+                        !!bounds &&
+                        row.index >= bounds.top &&
+                        row.index <= bounds.bottom &&
+                        column.index >= bounds.left &&
+                        column.index <= bounds.right
+                      }
+                      onPointerDown={(event) => {
+                        if (event.button !== 0) return;
+                        event.preventDefault();
+                        viewportRef.current?.focus({ preventScroll: true });
+                        const address = { row: row.index, col: column.index };
+                        setSelection({
+                          anchor: event.shiftKey && selection ? selection.anchor : address,
+                          end: address,
+                        });
+                        setCopyStatus(null);
+                        // Touch keeps native panning; tap and Shift-click still select a cell/range.
+                        if (event.pointerType === 'touch') return;
+                        viewportRef.current?.setPointerCapture(event.pointerId);
+                        dragRef.current = { x: event.clientX, y: event.clientY };
+                        setDragging(true);
+                      }}
+                      aria-rowindex={row.index + 1}
+                      aria-colindex={column.index + 1}
+                      title={rows[row.index]?.[column.index] ?? ''}
+                    >
+                      {rows[row.index]?.[column.index] ?? ''}
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
           </div>
-        </div>
-      ) : (
-        <div {...stylex.props(styles.status)} role="status">
-          <Spinner label={null} />
-          {t('sessions.fileViewer.csv.loading', 'Loading table…')}
-        </div>
-      )}
-      {copyStatus ? (
-        <div {...stylex.props(styles.warning)} role="status">
-          {copyStatus === 'copied'
-            ? t('sessions.fileViewer.spreadsheet.copied', 'Selection copied')
-            : copyStatus === 'copyTooLarge'
-              ? t('sessions.fileViewer.spreadsheet.copyTooLarge', 'Select a smaller range to copy')
-              : t('sessions.fileViewer.spreadsheet.copyFailed', 'Could not copy the selection')}
-        </div>
-      ) : null}
+        ) : (
+          <div {...stylex.props(styles.status)} role="status">
+            <Spinner label={null} />
+            {t('sessions.fileViewer.csv.loading', 'Loading table…')}
+          </div>
+        )}
+      </div>
       {truncated ? (
         <div {...stylex.props(styles.warning)}>
           {t(

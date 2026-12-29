@@ -27,7 +27,7 @@ rationale: [iroh transport decision](../../.agents/notes/implemented/architectur
   most four established connections per EndpointId. Refuse excess connections
   without spawning waiters. Length headers must not trigger full-body allocation;
   grow buffers only as payload arrives and reject truncated bodies.
-- Keep the iroh floor at 1.4.1 or later and follow upstream security advisories.
+- Keep the iroh floor at 1.6.0 or later and follow upstream security advisories.
   Mobile bindings must disable port mapping and `fast-apple-datapath`.
   `Cargo.lock` holds `libc` at 0.2.189: 0.2.190 limits `in6_ifreq` to macOS, which
   breaks `netdev`'s Darwin code on iOS. Raise it only after an iOS build passes.
@@ -38,9 +38,9 @@ rationale: [iroh transport decision](../../.agents/notes/implemented/architectur
   receive. Keep that plugin's bridge logging off and never return the seed to JS.
 - Rust tests (`cargo test -p lody-iroh`) cover the wire and endpoint rules; Node
   tests load the development build and skip when it is absent, except under
-  `LODY_IROH_REQUIRE=1`, where absence fails. CI runs that job on Linux and macOS
-  for main pushes and manual workflow runs only; pull requests never run it
-  (`.github/workflows/ci.yml`). Release builds
+  `LODY_IROH_REQUIRE=1`, where absence fails. CI runs that job on Linux for related
+  main pushes and manual workflow runs (`.github/workflows/ci.yml`) and daily on macOS
+  (`.github/workflows/macos-product-tests.yml`); pull requests never run it. Release builds
   are not stripped: Cargo's macOS strip step produced an unloadable dylib.
 - Every endpoint keeps UDP segmentation offload (GSO) off. iroh 1.4.1 caches the
   socket's segment limit when it creates the sender, so after a NIC refuses a

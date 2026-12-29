@@ -49,7 +49,7 @@ limits. The default verifier checks current code and catches deliberately broken
 variants; failed current properties remain nonzero. Dependencies and raw output stay
 outside the app workspace.
 
-`delete-comment` is authored in this repository. It is the audit procedure for
-the comment ratchet (`scripts/check-comment-ratchet.mjs`); the enforcement rules
-stay in that script and [scripts/AGENTS.md](../../scripts/AGENTS.md).
+`delete-comment` is authored in this repository. It is a manual comment audit
+procedure backed by `scripts/scan-comments.mjs`; comment counts are not enforced
+(see [scripts/AGENTS.md](../../scripts/AGENTS.md)).
 `.claude/skills/delete-comment` links to it.

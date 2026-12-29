@@ -62,8 +62,9 @@ protection, so it does not explain the plaintext reports.
    Otherwise it opens a temporary `SessionDocument` outside `sessions`, under the
    doc's local ownership chain, and destroys it with status preserved. The cloud
    room is joined outside that wrapper. History waits at most 8 s for the first
-   sync, unless a room retained by an earlier read is still pending; list and
-   status do not wait. The room is then kept until its first sync
+   sync, also on a room an earlier non-waiting read (status) retained; it skips
+   the wait only after one read has already spent its full bound on that room.
+   List and status do not wait. The room is then kept until its first sync
    completes or `TRANSIENT_DOC_ROOM_RETAIN_MS` (150 s, longer than the 120 s
    Streams deadline) elapses. Releasing it right after the read would abort every
    slow first sync, so a large transcript would never reach the replica and a

@@ -6,7 +6,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import type { SessionProjectMemberRow } from '@/lib/session-project-members';
 import { PopoverActionChip } from './info-chip';
-import { PR_STATUS_META } from './pull-request-badge';
+import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 
 const styles = stylex.create({
   header: {
@@ -226,7 +226,9 @@ function MemberRow({
   const { t } = useTranslation();
   const Glyph = row.isSubmodule ? GitBranch : row.kind === 'github' ? Github : Folder;
   const inPlace = row.access === 'additional' || row.access === 'link';
-  const statusMeta = row.pr ? PR_STATUS_META[row.pr.status] : null;
+  const prPresentation = row.pr ? resolveGitHostPresentationFromUrl(row.pr.url) : null;
+  const statusMeta =
+    row.pr && prPresentation ? prPresentation.getStatusVisual(row.pr.status) : null;
   const ciTone = row.pr?.ciState ? CI_ICON_TONE[row.pr.ciState] : undefined;
   const prIconProps = stylex.props(styles.prIcon, ciTone || statusMeta?.iconXstyle);
   const ciLabel = getCiLabel(t, row.pr?.ciState);
@@ -288,13 +290,17 @@ function MemberRow({
       ) : (
         <span {...stylex.props(styles.select, styles.selectStatic)}>{content}</span>
       )}
-      {row.pr && statusMeta ? (
+      {row.pr && statusMeta && prPresentation ? (
         <button
           type="button"
           {...stylex.props(styles.pr)}
-          aria-label={`${t('sessions.projectMembers.openPr', 'Open pull request #{{number}}', {
-            number: row.pr.number,
-          })}${ciLabel ? ` · ${ciLabel}` : ''}`}
+          aria-label={`${
+            prPresentation.kind === 'gitlab'
+              ? `${t('sessions.pr.openMr', 'Open merge request')} ${prPresentation.formatNumber(row.pr.number)}`
+              : t('sessions.projectMembers.openPr', 'Open pull request #{{number}}', {
+                  number: row.pr.number,
+                })
+          }${ciLabel ? ` · ${ciLabel}` : ''}`}
           onClick={() => {
             // Opening a PR from the panel also makes its repository the one
             // the stage and PR tab describe.
@@ -303,7 +309,7 @@ function MemberRow({
           }}
         >
           <statusMeta.icon aria-hidden="true" {...prIconProps} />
-          <span>#{row.pr.number}</span>
+          <span>{prPresentation.formatNumber(row.pr.number)}</span>
         </button>
       ) : null}
     </div>

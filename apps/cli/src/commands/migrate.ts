@@ -10,6 +10,7 @@ import {
   acquireLocalCliHostLease,
   getLocalCliHostEndpoint,
 } from '@lody/shared/node/local-cli-host-lease';
+import { detectRunningRustDaemon } from '@/lib/rust-daemon-detect';
 import { createLoroStreamsTokenProviderLegacy, type WorkspaceId } from '@lody/shared';
 import type { LoroStreamsTokenProvider, LoroStreamsTokenProviderLegacy } from '@lody/platform';
 import type { Scope } from 'effect';
@@ -28,6 +29,7 @@ import { SessionAttachmentTransfer } from '@/lib/session-attachment-transfer';
 import { fileLocksLegacy } from '@/utils/file-lock';
 import { getLogger } from '@/utils/logger';
 import { LODY_AUTH_URL, LODY_AUTH_SITE_URL, LODY_SERVER_URL } from '@/utils/const';
+import { createMigratedAgents, takeMachineAgents } from '@/lib/oss-migration/agents';
 import { hashBytes, manifestSchema } from '@/lib/oss-migration/model';
 import {
   exists,
@@ -38,6 +40,7 @@ import {
 } from '@/lib/oss-migration/source';
 import { openMigrationTarget } from '@/lib/oss-migration/target';
 import { migrateSnapshot, migrationStep, MigrationRuntime } from '@/lib/oss-migration/engine';
+import { requestOwnMachineAgents } from './machine-agent-control';
 
 type Options = {
   fromOss: boolean;
@@ -173,6 +176,14 @@ export const migrateCommand = new Command('migrate')
               );
           }
         } else {
+          const rustDaemon = await detectRunningRustDaemon({
+            dataDir: sourcePath,
+            skipTsHostCheck: true,
+          });
+          if (rustDaemon)
+            throw new Error(
+              'Close Lody OSS and stop its CLI before migrating, so all records are saved. Your running app was not stopped.'
+            );
           const host = await acquireLocalCliHostLease({
             instanceId: randomUUID(),
             mode: 'foreground',
@@ -221,6 +232,7 @@ export const migrateCommand = new Command('migrate')
             workspaceId: workspace.id,
             machineId: auth.machineId,
           });
+        const { manifest: uploaded, agents } = takeMachineAgents(manifest);
         const program = Effect.gen(function* () {
           const e2ee = encrypted
             ? yield* Effect.acquireRelease(
@@ -264,7 +276,7 @@ export const migrateCommand = new Command('migrate')
               (target) => migrationStep(() => target.close()).pipe(Effect.orDie)
             ).pipe(
               Effect.flatMap((target) =>
-                migrateSnapshot(manifest, journal, directory).pipe(
+                migrateSnapshot(uploaded, journal, directory).pipe(
                   Effect.provideService(MigrationRuntime, {
                     target,
                     transfer: new SessionAttachmentTransfer(
@@ -290,6 +302,18 @@ export const migrateCommand = new Command('migrate')
         const exit = await Effect.runPromiseExit(program, { signal });
         if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
         console.log(`Migration backup and resume journal: ${directory}`);
+        const failed = await createMigratedAgents(
+          agents,
+          requestOwnMachineAgents(workspace.id, auth.machineId)
+        );
+        if (failed.length)
+          throw new Error(
+            `The records were migrated, but these Agents were not added to this computer:\n${failed
+              .map(({ name, reason }) => `- ${name}: ${reason}`)
+              .join(
+                '\n'
+              )}\nStart the current version of Lody on this computer and run this command again, or add them in Settings > AI Providers.`
+          );
       });
     });
   });

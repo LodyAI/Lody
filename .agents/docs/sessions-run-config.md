@@ -27,7 +27,7 @@ when it was taken. A refresh a person asks for on a built-in agent switches the
 probe session to every model and stores each model's own options in
 `acpModelConfigOptions` rows, one stored list shared by every model that reported it; selectors and CLI/MCP validation compose the selected
 model's options from them, falling back to the snapshot for an unrecorded model
-([design](../notes/proposed/architecture/2026-11-11-observed-model-config-options.md)).
+([design](../notes/implemented/architecture/2026-11-11-observed-model-config-options.md)).
 Live ACP model switches and `config_option_update` events passively record the active
 model's options into the same rows, Role authoring skips borrowed model-dependent
 defaults, and session defaults and composer drafts scope effort and multi-tier speed
@@ -95,14 +95,11 @@ this page is the full text of the rules summarised there.
   Viewport collision handling and the cap still apply after a resize.
   `Menu.Content`'s `style` prop reaches the positioner, so putting the
   height cap there would let the popup outgrow its measured anchor geometry.
-  A search field inside a Radix menu must be
-  `DropdownMenuSearchInput`, which owns the fight with the menu's typeahead and
-  roving focus (its jsdoc has the details). `DropdownMenuSubTrigger` preserves
+  A search field inside a menu must be
+  `MenuSearchInput` (`src/ui/menu.tsx`), which owns the fight with the menu's typeahead and
+  roving focus (its jsdoc has the details). `Menu.SubmenuTrigger` preserves
   that field's focus when a precise pointer keeps moving or clicks over the
   parent row after opening; touch still requires explicit field activation.
-  The same tasks-side Model submenu
-  (`tasks/task-agent-run-config-menu.tsx`) is still an unsearchable clone and
-  should adopt it.
   `DesktopRunConfigMenu` gains a **Role** row when the caller passes
   `agentRoles`. It sits ABOVE Agent, since a Role answers every row under it at
   once. The callers split by whether a Session exists yet, and that difference
@@ -118,11 +115,33 @@ this page is the full text of the rules summarised there.
   draft, its current revision re-seeds the composer after an edit, and its
   instruction is frozen into the first Turn before draft promotion.
 
-  **An existing session** (`useSessionAgentRole`) can NOT: its agent, machine,
-  and runtime are fixed. So it offers only Roles bound to that exact machine +
-  Agent Config (the model provider shown by the composer) and applies only their
-  RUN CONFIG, which is exactly what transfers: model / reasoning / permission
-  are the values a session can still change every turn. Keep the Role's real
+  **An existing session** (`useSessionAgentRole`) keeps its machine fixed, so it
+  offers only Roles bound to that exact machine + active Agent Config (either
+  the committed `SessionMeta` config or a staged same-machine handover target)
+  and applies only their RUN CONFIG, which is what moves across turns: model /
+  reasoning / permission. When the target machine advertises `sessionAgentSwitch`,
+  non-empty conversations allow selecting another Agent Config on the same
+  machine at next handover through `useSessionAgentSwitch` and `AgentLockMode`
+  (`'unlocked' | 'switch-only' | 'locked'`; keep `agent_preset` locked in
+  `'switch-only'` mode and lock switching during `queuedEdit` while hiding the
+  switch banner): staging a switch captures a revision-fenced draft state in
+  `useSessionAgentSwitch`, resolves the baseline across active queue items
+  (skipping paused rows) and any in-flight promoted switch turn via
+  `resolveInFlightTurnAgentConfigId` before falling back to committed
+  `SessionMeta`, keeps `committedAgentConfig` isolated for non-composer
+  consumers (skills, queued-item config summaries, share images, and capacity
+  auto-retry, which pins its `agentConfigOverride` and durable run config to
+  the committed agent without consuming staged switch drafts),
+  resets run-config preferences and permissions to target saved defaults
+  (`readAgentStartDefaults` via `resolveSessionAgentSwitchPreferences`, avoiding
+  premature fallback before document hydration) so higher
+  source permissions never carry over, omits `agentConfigId` from turn inputs
+  when targeting daemons without `sessionAgentSwitch`, shows the next message's
+  target with an inline Revert action above the prompt, retires any live ACP
+  process on execution, starts a fresh native session
+  without passing the old `acpSessionId`, atomically commits `SessionMeta`, and
+  records an `agent_switched` notice divider that bounds `Edit & Resend` and
+  `Fork` to subsequent turns. Keep the Role's real
   availability so a stale binding stays visible but cannot be selected. The
   Role's INSTRUCTION is not applied, because a prompt prefix belongs to the
   first turn of a session the Role creates. The row is NOT gated on
@@ -225,7 +244,22 @@ this page is the full text of the rules summarised there.
   generations; remote Turns and navigation preserve unsent edits. Returning to the
   same target restores its draft. Confirmed deletion and account teardown invalidate
   stale callbacks. See [private run-config drafts](../../specs/session-run-config-drafts.md).
-  Landing and new-session drafts retain their component-local selection lifetime.
+  `useAcpSessionConfigSelectionState` chooses edit storage through a
+  discriminated `storage` union (`'local' | 'landing-draft' | 'session-draft'`),
+  and every storage mode shares one pure edit reducer (`applyAcpSessionConfigEditTable`
+  in `lib/acp-session-config-selection.ts`) for per-model option migration.
+  Chat Landing's unsent run-config edits and discriminated Role draft live in
+  `chatLandingRunConfigDraftsAtom` (mutated solely via
+  `updateChatLandingRunConfigDraftAtom`) keyed by `chatLandingDraftKey` and per
+  `${machineId}:${agentId}` target so desktop route unmounts preserve explicit
+  model, reasoning effort, mode, and option selections through first send;
+  reads fence purely without mutating the store so transient remount frames
+  (`targetKey === null` or unhydrated Role catalogs) never wipe stored edits.
+  Accepted sends, embedded-landing unmounts, and account teardown clear them;
+  keep this store separate from `sessionRunConfigDraftsAtom`, whose entries
+  `doc-meta.ts` probes as persisted session docs. Child-tab drafts persist
+  resolved selections on `DraftSessionTab` and merge flat overrides over
+  per-model agent defaults through `overlayFlatAcpSessionConfigPreferences`.
   Every accepted manual send (landing, child-tab draft or existing Session)
   records its run config through `learnAgentStartDefaults` as that Provider's
   device-local start values and as a Recently used entry, because a person who
@@ -337,12 +371,13 @@ this page is the full text of the rules summarised there.
   [#2211](https://github.com/LodyAI/Lody/pull/2211) fixes the demonstrated Plan hydration
   case through indexed Turn identity while retaining legacy behavior.
   `DesktopMachineMenu` is the matching elevated machine picker used by chat landing.
-  Both render on the app-wide DropdownMenu surface (color-mix bg + layered
+  Both render on the app-wide `Menu` surface (color-mix bg + layered
   float shadow). The old bottom bar row is gone: machine name + workdir badge moved to
   `SessionHeaderMenu` (`machineName` prop). Mobile keeps the single
   `MobileSessionRunConfig` button + sheet.
-  Images and files stay as local drafts until Send. Oversize images (>5 MiB)
-  degrade to files using the existing validation. On Send the composer hands the
+  Images and files stay as local drafts until Send. Oversize images
+  (>5 MiB; JPEG photos up to 50 MiB stay images and are compressed at Send)
+  degrade to files. On Send the composer hands the
   complete input to the shared send admission and clears. A send with unready
   attachments is held in the workspace runtime's memory, and its pending row owns
   progress, retry, and cancellation. Existing-session direct/queue/guide and new

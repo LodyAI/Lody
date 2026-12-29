@@ -10,7 +10,7 @@ import { ChevronsUpDown } from 'lucide-react';
 import { Fragment, type ReactNode } from 'react';
 
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { Spinner } from '@lody/ui/spinner';
 import { field } from '@lody/ui/field/field.tokens.stylex';
 import { control, text } from '@lody/ui/tokens/scales.stylex';

@@ -426,7 +426,7 @@ describe('Session relation cards', () => {
     expect(split).toHaveLength(3);
   });
 
-  it('renders session_chat progress as sent messages, groups chat calls separately from create calls, and keeps chat reply cards on completion', async () => {
+  it('renders session_chat progress as sent messages, merges adjacent create and chat calls into one row per session, and keeps chat reply cards on completion', async () => {
     const store = createStore();
     store.set(setDocMetaByRoomIdAtom, getSessionRoomId(createdSessionId), {
       id: createdSessionId,
@@ -580,7 +580,7 @@ describe('Session relation cards', () => {
       lastAssistantMessageId: null,
       expansionVersion: 0,
     });
-    expect(groupedRows).toHaveLength(3);
+    expect(groupedRows).toHaveLength(2);
 
     await act(async () =>
       root.render(
@@ -598,8 +598,41 @@ describe('Session relation cards', () => {
         </Provider>
       )
     );
-    expect(container.querySelectorAll('[data-created-session-list]')).toHaveLength(1);
-    expect(container.querySelectorAll('[data-sent-message-list]')).toHaveLength(1);
+    const activityPanels = container.querySelectorAll('[data-session-activity-panel]');
+    expect(activityPanels).toHaveLength(1);
+    expect(activityPanels[0]!.textContent).toContain('1 child session');
+    expect(activityPanels[0]!.textContent).toContain('6 sent messages');
+    expect(
+      Array.from(activityPanels[0]!.querySelectorAll('[data-session-activity-row]'), (node) =>
+        node.getAttribute('data-session-activity-row')
+      )
+    ).toEqual(['child-a', 'worker-0', 'worker-1', 'worker-2', 'worker-3', 'worker-4', 'worker-5']);
+    expect(
+      container.querySelector('[data-operation-reply-card="succeeded"]')?.textContent
+    ).toContain('Finished reviewing the follow-up task.');
+
+    const chatOnlyRows = buildChatVirtualRows({
+      items: chatItems,
+      lastAssistantMessageId: null,
+      expansionVersion: 0,
+    });
+    expect(chatOnlyRows).toHaveLength(1);
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          {chatOnlyRows.map((row) =>
+            row.type === 'standard' && row.item.type === 'message' ? (
+              <MessageRowView
+                key={row.key}
+                message={row.item.message}
+                sessionId={openerSessionId}
+                onNavigateSession={onNavigateSession}
+              />
+            ) : null
+          )}
+        </Provider>
+      )
+    );
     const sentPanel = container.querySelector('[data-sent-message-list]')!;
     const sentToggle = sentPanel.querySelector<HTMLButtonElement>('button[aria-expanded]')!;
     expect(sentToggle.getAttribute('aria-expanded')).toBe('false');
@@ -607,9 +640,6 @@ describe('Session relation cards', () => {
     await act(async () => sentToggle.click());
     expect(sentToggle.getAttribute('aria-expanded')).toBe('true');
     expect(sentToggle.textContent).toContain('Collapse · 6 sent messages');
-    expect(container.querySelector('[data-operation-reply-card="succeeded"]')?.textContent).toContain(
-      'Finished reviewing the follow-up task.'
-    );
 
     await act(async () =>
       root.render(
@@ -653,10 +683,9 @@ describe('Session relation cards', () => {
         </Provider>
       )
     );
-    expect(container.querySelectorAll('[data-created-session-list]')).toHaveLength(1);
-    expect(container.querySelectorAll('[data-sent-message-list]')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-session-activity-panel]')).toHaveLength(1);
     expect(
-      container.querySelector('[data-sent-message-list] [role="status"]')?.textContent
+      container.querySelector('[data-session-activity-row="mixed-m"] [role="status"]')?.textContent
     ).toBe('Sent');
   });
 
@@ -969,5 +998,303 @@ describe('Session relation cards', () => {
       document.querySelector<HTMLButtonElement>('[data-session-relation-row="opener-tab"]')?.click()
     );
     expect(opened).toEqual([{ sessionId: openerSessionId, tabSessionId: 'opener-tab' }]);
+  });
+
+  it('renders parent settled-session panels with live titles, deferred state, grouping, and bottom Show more toggle', async () => {
+    const store = createStore();
+    const children = Array.from({ length: 7 }, (_, i) => ({
+      id: `settled-child-${i + 1}` as SessionId,
+      title: `Settled task ${i + 1}`,
+      agentType: i % 2 === 0 ? 'claude' : 'codex',
+    }));
+    for (const child of children.slice(0, 6)) {
+      store.set(setDocMetaByRoomIdAtom, getSessionRoomId(child.id), {
+        id: child.id,
+        machineId: 'machine-1',
+        userId: 'user-1',
+        createdAt: '2026-12-17T04:00:00.000Z',
+        cliType: 'builtin',
+        agentType: child.agentType,
+        title: `${child.title} (live)`,
+      });
+    }
+
+    const streamItems: ChatStreamItem[] = [
+      {
+        type: 'message',
+        sessionId: openerSessionId,
+        turnIndex: 0,
+        message: {
+          id: 'settled-row-1',
+          role: 'system',
+          timestamp: '2026-12-17T04:05:00.000Z',
+          read: true,
+          items: [
+            {
+              type: 'system_notice',
+              name: 'session_settled',
+              meta: {
+                targets: [
+                  {
+                    sessionId: children[0]!.id,
+                    title: children[0]!.title,
+                    settledAt: 1797480200000,
+                    deferred: true,
+                  },
+                  {
+                    sessionId: children[1]!.id,
+                    title: children[1]!.title,
+                    settledAt: 1797480200000,
+                  },
+                ],
+                sourceTurnId: 'turn-1',
+              },
+            },
+          ],
+        },
+      },
+      {
+        type: 'message',
+        sessionId: openerSessionId,
+        turnIndex: 1,
+        message: {
+          id: 'settled-row-2',
+          role: 'system',
+          timestamp: '2026-12-17T04:06:00.000Z',
+          read: true,
+          items: [
+            {
+              type: 'system_notice',
+              name: 'session_settled',
+              meta: {
+                targets: children.slice(2).map((child) => ({
+                  sessionId: child.id,
+                  title: child.title,
+                  settledAt: 1797480300000,
+                })),
+                sourceTurnId: 'turn-2',
+              },
+            },
+          ],
+        },
+      },
+    ];
+
+    const rows = buildChatVirtualRows({
+      items: streamItems,
+      lastAssistantMessageId: null,
+      expansionVersion: 0,
+    });
+    expect(rows).toHaveLength(1);
+    const mergedRow = rows[0];
+    expect(mergedRow?.type).toBe('standard');
+
+    const navigated: unknown[] = [];
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          {mergedRow?.type === 'standard' && mergedRow.item.type === 'message' ? (
+            <MessageRowView
+              message={mergedRow.item.message}
+              sessionId={openerSessionId}
+              onNavigateSession={(target) => navigated.push(target)}
+            />
+          ) : null}
+        </Provider>
+      )
+    );
+
+    const panel = container.querySelector('[data-settled-session-list]');
+    expect(panel).not.toBeNull();
+    expect(panel?.textContent).toContain('Settled 7 sessions');
+    // Collapsed to 5 rows initially
+    expect(panel?.querySelectorAll('[data-settled-session-row]')).toHaveLength(5);
+    expect(panel?.textContent).toContain('Settled task 1 (live)');
+    expect(panel?.textContent).toContain('Settles on completion');
+
+    // Bottom Show more expands all 7 rows (including snapshot fallback on unsynced 7th child)
+    const toggle = panel?.querySelector<HTMLButtonElement>('button[aria-expanded="false"]');
+    expect(toggle?.textContent).toContain('Show more');
+    await act(async () => toggle?.click());
+    expect(panel?.querySelectorAll('[data-settled-session-row]')).toHaveLength(7);
+    expect(panel?.textContent).toContain('Settled task 7');
+    expect(
+      panel?.querySelector<HTMLButtonElement>('button[aria-expanded="true"]')?.textContent
+    ).toContain('Show less');
+
+    await act(async () =>
+      panel
+        ?.querySelector<HTMLButtonElement>('[data-settled-session-row="settled-child-1"] button')
+        ?.click()
+    );
+    expect(navigated).toEqual([{ sessionId: 'settled-child-1' }]);
+  });
+
+  it('merges alternating sent-message and settled records into one panel with one row per session', async () => {
+    const store = createStore();
+    const reviews = [
+      { id: 'review-android' as SessionId, title: 'Review android #307' },
+      { id: 'review-ios' as SessionId, title: 'Review ios #453' },
+    ];
+    const sent = (index: number, target: (typeof reviews)[number]): ChatStreamItem => ({
+      type: 'message',
+      sessionId: openerSessionId,
+      turnIndex: index,
+      message: {
+        id: `sent-${index}`,
+        role: 'system',
+        read: true,
+        timestamp: '2026-12-19T00:00:00.000Z',
+        items: [
+          {
+            type: 'operation_progress',
+            operationId: `op-sent-${index}`,
+            operationKind: 'session_chat',
+            items: [
+              {
+                status: 'succeeded',
+                label: target.title,
+                target: { sessionId: target.id, userTurnId: `turn-${index}` },
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const settled = (index: number, target: (typeof reviews)[number]): ChatStreamItem => ({
+      type: 'message',
+      sessionId: openerSessionId,
+      turnIndex: index,
+      message: {
+        id: `settled-${index}`,
+        role: 'system',
+        read: true,
+        timestamp: '2026-12-19T00:00:00.000Z',
+        items: [
+          {
+            type: 'system_notice',
+            name: 'session_settled',
+            meta: {
+              targets: [{ sessionId: target.id, title: target.title, settledAt: 1797480200000 }],
+              sourceTurnId: `source-${index}`,
+            },
+          },
+        ],
+      },
+    });
+    const [android, ios] = reviews as [(typeof reviews)[number], (typeof reviews)[number]];
+    const rows = buildChatVirtualRows({
+      items: [
+        sent(0, android),
+        settled(1, android),
+        sent(2, ios),
+        settled(3, ios),
+        sent(4, ios),
+        settled(5, ios),
+      ],
+      lastAssistantMessageId: null,
+      expansionVersion: 0,
+    });
+    expect(rows).toHaveLength(1);
+    const row = rows[0];
+    expect(
+      row?.type === 'standard' ? row.groupedItems?.map((entry) => entry.turnIndex) : null
+    ).toEqual([0, 1, 2, 3, 4, 5]);
+
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          {row?.type === 'standard' && row.item.type === 'message' ? (
+            <MessageRowView message={row.item.message} sessionId={openerSessionId} />
+          ) : null}
+        </Provider>
+      )
+    );
+
+    const panels = container.querySelectorAll('[data-session-activity-panel]');
+    expect(panels).toHaveLength(1);
+    expect(panels[0]!.textContent).toContain('3 sent messages · Settled 2 sessions');
+    const sessionRows = Array.from(panels[0]!.querySelectorAll('[data-session-activity-row]'));
+    expect(sessionRows.map((node) => node.getAttribute('data-session-activity-row'))).toEqual([
+      'review-android',
+      'review-ios',
+    ]);
+    expect(sessionRows[0]!.textContent).toContain('Review android #307');
+    for (const sessionRow of sessionRows) {
+      const mark = sessionRow.querySelector('[role="status"]');
+      expect(mark?.hasAttribute('data-session-settled')).toBe(true);
+      expect(mark?.textContent).toBe('Settled');
+    }
+  });
+
+  it('renders child-side and self-settled inline notices cleanly', async () => {
+    const store = createStore();
+    store.set(setDocMetaByRoomIdAtom, getSessionRoomId(openerSessionId), {
+      id: openerSessionId,
+      machineId: 'machine-1',
+      userId: 'user-1',
+      createdAt: '2026-12-17T04:00:00.000Z',
+      cliType: 'builtin',
+      agentType: 'claude',
+      title: 'Live Parent Title',
+    });
+    const navigated: unknown[] = [];
+
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <MessageRowView
+            sessionId={createdSessionId}
+            onNavigateSession={(target) => navigated.push(target)}
+            message={{
+              id: 'child-settled-notice',
+              role: 'system',
+              timestamp: '2026-12-17T04:05:00.000Z',
+              read: true,
+              items: [
+                {
+                  type: 'system_notice',
+                  name: 'session_settled',
+                  meta: {
+                    targets: [{ sessionId: createdSessionId, settledAt: 1797480200000 }],
+                    sourceSession: { sessionId: openerSessionId, title: 'Snapshot Parent' },
+                    sourceTurnId: 'turn-1',
+                  },
+                },
+              ],
+            }}
+          />
+          <MessageRowView
+            sessionId={createdSessionId}
+            message={{
+              id: 'self-settled-notice',
+              role: 'system',
+              timestamp: '2026-12-17T04:06:00.000Z',
+              read: true,
+              items: [
+                {
+                  type: 'system_notice',
+                  name: 'session_settled',
+                  meta: {
+                    targets: [{ sessionId: createdSessionId, settledAt: 1797480300000 }],
+                    sourceTurnId: 'turn-2',
+                  },
+                },
+              ],
+            }}
+          />
+        </Provider>
+      )
+    );
+
+    const byParent = container.querySelector('[data-session-settled-notice="by-parent"]');
+    expect(byParent?.textContent).toContain('Marked as settled by');
+    expect(byParent?.textContent).toContain('Live Parent Title');
+    await act(async () => byParent?.querySelector<HTMLButtonElement>('button')?.click());
+    expect(navigated).toEqual([{ sessionId: openerSessionId }]);
+
+    const selfNotice = container.querySelector('[data-session-settled-notice="self"]');
+    expect(selfNotice?.textContent).toContain('Marked as settled');
+    expect(selfNotice?.querySelector('button')).toBeNull();
   });
 });

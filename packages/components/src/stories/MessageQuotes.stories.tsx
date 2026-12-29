@@ -9,17 +9,19 @@ import type { CombinedMentionTextareaHandle } from '@/components/mentions/combin
 import { Dialog } from '@/ui/dialog';
 import { ChatComposer } from '@/components/chat/chat-composer';
 import { MessageQuoteAction } from '@/components/ai-gui/message-quote-action';
+import { useDraftQuoteHighlights } from '@/components/ai-gui/quote-draft-highlight';
 import { formatMessageQuoteExcerpt } from '@/components/ai-gui/message-quote-markdown';
 import {
   MessageRowView,
   SessionChatStreamView,
   type ChatStreamItem,
+  type SessionChatStreamHandle,
 } from '@/components/ai-gui/view';
 import { wrapPastedTextChipLabel } from '@/components/mentions/mention-chips';
 import {
   buildPastedTextRewrites,
-  getPastedTextDraftsAfterInsertion,
   insertPastedTextDraft,
+  toPastedTextMentionMeta,
   type PastedTextDraft,
 } from '@/lib/pasted-text-draft';
 import { SettingsStoryProviders } from './settings-story-shell';
@@ -62,68 +64,124 @@ const initialItems: ChatStreamItem[] = Array.from({ length: 12 }, (_, index) => 
   },
 }));
 
+const liveNarrationItems: ChatStreamItem[] = [
+  ...initialItems,
+  {
+    type: 'message',
+    sessionId,
+    turnIndex: 12,
+    message: {
+      id: 'quote-source-live',
+      role: 'assistant',
+      finished: false,
+      timestamp: '2026-11-01T00:01:00Z',
+      items: [
+        {
+          type: 'text',
+          text: 'While install runs — checking whether the user customized sidebar width.',
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'live-quote-read-a',
+          title: 'Read settings.ts',
+          kind: 'read',
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: 'file body' } }],
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'live-quote-read-b',
+          title: 'Search sidebar width',
+          kind: 'search',
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: 'matches' } }],
+        },
+        {
+          type: 'text',
+          text: 'Rows are rendering now. Measuring the geometry the user marked.',
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'live-quote-exec',
+          title: 'Measure row geometry',
+          kind: 'execute',
+          status: 'completed',
+          content: [
+            { type: 'terminal_command', command: 'measure-rows' },
+            {
+              type: 'terminal_output',
+              stream: 'combined',
+              output: 'x=275 x=285',
+              exitStatus: { exitCode: 0, signal: null },
+            },
+          ],
+        },
+        {
+          type: 'text',
+          text: 'Reproduced in the fixture: the end-slot centers at x=275 where padding ends at x=285.',
+        },
+      ],
+    },
+  },
+];
+
+/** `value` followed by each text as a quote. */
+function quoteAll(value: string, texts: readonly string[]) {
+  let drafts: PastedTextDraft[] = [];
+  for (const text of texts) {
+    const inserted = insertPastedTextDraft({
+      currentValue: value,
+      drafts,
+      pastedText: text,
+      displayText: wrapPastedTextChipLabel(`[${formatMessageQuoteExcerpt(text)}]`),
+      selectionStart: value.length,
+      selectionEnd: value.length,
+      kind: 'message_quote',
+    });
+    if (!inserted) continue;
+    value = inserted.nextValue;
+    drafts = inserted.nextDrafts;
+  }
+  return { value, drafts };
+}
+
 function QuoteHarness({
   reject = false,
   initialValue = 'Explain this passage: ',
   initialQuotes = [],
   initialSentQuotes,
   initiallySelected = false,
+  baseItems = initialItems,
 }: {
   reject?: boolean;
   initialValue?: string;
   initialQuotes?: string[];
   initialSentQuotes?: string[];
   initiallySelected?: boolean;
+  baseItems?: ChatStreamItem[];
 }) {
   const [area, setArea] = useState<HTMLDivElement | null>(null);
+  const stream = useRef<SessionChatStreamHandle>(null);
   const textarea = useRef<ComposerInputElement>(null);
   const mentions = useRef<CombinedMentionTextareaHandle>(null);
   const [initialDraft] = useState(() => {
-    let value = initialValue;
-    const drafts: PastedTextDraft[] = [];
-    for (const text of initialQuotes) {
-      const inserted = insertPastedTextDraft({
-        currentValue: value,
-        pastedText: text,
-        displayText: wrapPastedTextChipLabel(`[${formatMessageQuoteExcerpt(text)}]`),
-        selectionStart: value.length,
-        selectionEnd: value.length,
-        kind: 'message_quote',
-      });
-      if (!inserted) continue;
-      value = inserted.nextValue;
-      drafts.push(inserted.draft);
-    }
-    return { value, drafts };
+    return quoteAll(initialValue, initialQuotes);
   });
   const caretRef = useRef(initialDraft.value.length);
   const [value, setValue] = useState(initialDraft.value);
   const [drafts, setDrafts] = useState(initialDraft.drafts);
+  useDraftQuoteHighlights(area, drafts);
   const [items, setItems] = useState<ChatStreamItem[]>(() => {
-    if (!initialSentQuotes?.length) return initialItems;
-    let sentValue = 'Sent quotes: ';
-    const sentDrafts: PastedTextDraft[] = [];
-    for (const text of initialSentQuotes) {
-      const inserted = insertPastedTextDraft({
-        currentValue: sentValue,
-        pastedText: text,
-        displayText: wrapPastedTextChipLabel(`[${formatMessageQuoteExcerpt(text)}]`),
-        selectionStart: sentValue.length,
-        selectionEnd: sentValue.length,
-        kind: 'message_quote',
-      });
-      if (!inserted) continue;
-      sentValue = `${inserted.nextValue} `;
-      sentDrafts.push(inserted.draft);
-    }
+    if (!initialSentQuotes?.length) return baseItems;
+    const { value: sentValue, drafts: sentDrafts } = quoteAll('Sent quotes: ', initialSentQuotes);
     const expanded = applyTextRewrites(sentValue, buildPastedTextRewrites(sentDrafts, sentValue));
     const trimmedText = expanded.text.trim();
     const spans = reanchorMessageTextSpansForTrim(expanded.text, trimmedText, expanded.spans);
     return [
-      ...initialItems,
+      ...baseItems,
       {
         type: 'message',
-        turnIndex: initialItems.length,
+        turnIndex: baseItems.length,
         sessionId,
         message: {
           id: 'sent-initial',
@@ -160,6 +218,7 @@ function QuoteHarness({
     <div {...stylex.props(styles.page)}>
       <div ref={setArea} {...stylex.props(styles.stream)}>
         <SessionChatStreamView
+          ref={stream}
           sessionId={sessionId}
           items={items}
           renderMessageRow={({ message, sessionId: id }) => (
@@ -170,15 +229,17 @@ function QuoteHarness({
       <MessageQuoteAction
         root={area}
         enabled
-        onQuote={(text) => {
+        onQuote={(text, source) => {
           const caret = caretRef.current;
           const inserted = insertPastedTextDraft({
             currentValue: value,
+            drafts,
             pastedText: text,
             displayText: wrapPastedTextChipLabel(`[${formatMessageQuoteExcerpt(text)}]`),
             selectionStart: caret,
             selectionEnd: caret,
             kind: 'message_quote',
+            source,
           });
           if (!inserted) return false;
           if (
@@ -186,21 +247,15 @@ function QuoteHarness({
               text: inserted.draft.displayText,
               id: inserted.draft.id,
               at: inserted.draft.start,
+              suffix: inserted.suffix || undefined,
+              meta: toPastedTextMentionMeta(inserted.draft),
             })
           )
             return false;
-          caretRef.current = inserted.draft.end;
-          setDrafts((current) =>
-            getPastedTextDraftsAfterInsertion({
-              drafts: current,
-              draft: inserted.draft,
-              editStart: inserted.draft.start,
-              editEnd: inserted.draft.start,
-            })
-          );
+          caretRef.current = inserted.caret;
           requestAnimationFrame(() => {
             textarea.current?.focus({ preventScroll: true });
-            setComposerSelection(textarea.current, inserted.draft.end, inserted.draft.end);
+            setComposerSelection(textarea.current, inserted.caret, inserted.caret);
           });
           return true;
         }}
@@ -218,6 +273,7 @@ function QuoteHarness({
           onPromptChange={setValue}
           pastedTextDrafts={drafts}
           onPastedTextDraftsChange={setDrafts}
+          onNavigateToQuote={(request) => stream.current?.navigateToQuoteSource(request) ?? false}
           primaryAction={
             <Button
               onClick={() => {
@@ -309,6 +365,10 @@ export const QuoteSelection: Story = {
   ),
 };
 
+export const LiveNarration: Story = {
+  render: () => <QuoteHarness baseItems={liveNarrationItems} />,
+};
+
 export const SelectedQuote: Story = {
   render: () => (
     <QuoteHarness
@@ -341,6 +401,57 @@ export const MarkdownAndTruncation: Story = {
       initialValue="Compare "
       initialQuotes={MARKDOWN_QUOTE_SAMPLES}
       initialSentQuotes={MARKDOWN_QUOTE_SAMPLES}
+    />
+  ),
+};
+
+const feedbackTable = [
+  '## Open feedback',
+  '',
+  '| # | Source | Status | Summary |',
+  '| --- | --- | --- | --- |',
+  '| 12 | mcp | open | A new conversation can leave a **stuck** `unknown` entry in the outbox. |',
+  '| 13 | app | open | The task stops halfway with no further output. |',
+  '| 14 | mcp | open | Add **Fork to New Session** next to `Fork to New Tab`. |',
+  '',
+  'Repeated sentence. Repeated sentence.',
+  '',
+  'A formula, then code:',
+  '',
+  '$$',
+  'a + b',
+  '$$',
+  '',
+  '```ts',
+  'const quoted = true;',
+  '```',
+].join('\n');
+
+/** Long enough to unmount the quoted rows, with a table and repeated text to quote. */
+export const DraftHighlights: Story = {
+  render: () => (
+    <QuoteHarness
+      initialValue=""
+      baseItems={Array.from({ length: 60 }, (_, index) => ({
+        type: 'message',
+        sessionId,
+        turnIndex: index,
+        message: {
+          id: `highlight-${index}`,
+          role: index % 2 ? 'assistant' : 'user',
+          finished: true,
+          timestamp: '2026-11-01T00:00:00Z',
+          items: [
+            {
+              type: 'text',
+              text:
+                index === 59
+                  ? feedbackTable
+                  : `Passage ${index}: ${'Scroll far enough and this row unmounts. '.repeat(6)}`,
+            },
+          ],
+        },
+      }))}
     />
   ),
 };

@@ -353,4 +353,74 @@ describe('a draft with several kinds of mention keeps all of them', () => {
   it('keeps all four when the session mention comes last in the text', async () => {
     await roundTrip('see @src/app.ts $review #123 @fix-ci', ['file', 'issue', 'session', 'skill']);
   });
+
+  it('keeps Slash Hub closed for a restored command mention when availableCommands is empty, and re-enables /fork after clearing', async () => {
+    const onFork = vi.fn();
+    const slashHub = {
+      surface: 'session' as const,
+      currentMachineId: 'm1' as import('@lody/shared').MachineId,
+      sessionActions: {
+        isArchived: false as const,
+        getStatusGroup: () => 'focus' as const,
+        fork: {
+          isForking: false,
+          options: [{ id: 'current' as const, label: 'Current branch' }],
+          onFork,
+        },
+      },
+    };
+
+    function RestoredSlashComposer() {
+      const [value, setValue] = React.useState('/fork ');
+      const [persisted, setPersisted] = React.useState<PersistedMentionRange[]>([
+        { start: 0, end: 5, value: 'fork', kind: 'command' },
+      ]);
+      return (
+        <div data-mention-frame="">
+          <CombinedMentionTextarea
+            value={value}
+            onValueChange={setValue}
+            persistedMentions={persisted}
+            onMentionRangesChange={(ranges) => {
+              const next = toPersistedMentionRanges(ranges);
+              if (next.length === 0) {
+                setPersisted((current) => (current.length === 0 ? current : []));
+              }
+            }}
+            getMentionChip={getComposerMentionChip}
+            availableCommands={[]}
+            slashHub={slashHub}
+          />
+          <button type="button" data-testid="clear-draft" onClick={() => setValue('')}>
+            Clear
+          </button>
+          <button type="button" data-testid="retype-fork" onClick={() => setValue('/fork')}>
+            Retype
+          </button>
+        </div>
+      );
+    }
+
+    await act(async () => {
+      root.render(<RestoredSlashComposer />);
+    });
+
+    expect(document.body.querySelector('[data-testid="desktop-slash-command-hub"]')).toBeNull();
+    const editor = composerIn(container).element;
+    await act(async () => {
+      editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    expect(onFork).not.toHaveBeenCalled();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="clear-draft"]')!.click();
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="retype-fork"]')!.click();
+    });
+
+    const hub = document.body.querySelector('[data-testid="desktop-slash-command-hub"]');
+    expect(hub).not.toBeNull();
+    expect(hub?.querySelector('[data-slash-item-id="cat:session-fork"]')).not.toBeNull();
+  });
 });

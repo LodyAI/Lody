@@ -1,11 +1,24 @@
-import { colors, colors as linkColors, shadow as uiShadow } from '@lody/ui/tokens/colors.stylex';
-import { popup as linkPopup } from '@lody/ui/popup/popup.tokens.stylex';
-import { control, radius as uiRadius, space, text } from '@lody/ui/tokens/scales.stylex';
-import { useCallback, useMemo, useState, type ReactNode } from 'react';
+import { colors, shadow as uiShadow } from '@lody/ui/tokens/colors.stylex';
+import { control, space, text } from '@lody/ui/tokens/scales.stylex';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
 import * as stylex from '@stylexjs/stylex';
+import { Spinner } from '@lody/ui/spinner';
+import { formatAutoDeliveryDisabledReason } from '@/components/sessions/session-auto-delivery';
 import { toast } from '@/lib/toast';
 import {
   AlarmClock,
+  ArrowUpRight,
+  CalendarClock,
+  Check,
   ChevronDown,
   CircleAlert,
   CircleCheck,
@@ -17,35 +30,45 @@ import {
   Clock,
   Folder,
   GitBranch,
+  GitCommitHorizontal,
+  GitMerge,
+  GitPullRequestArrow,
+  GitPullRequestDraft,
   Github,
+  MoreHorizontal,
   Pause,
   Play,
+  Rocket,
   Target,
+  Wrench,
   X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
+  formatPullRequestNumber,
   getSessionPullRequestLegacyFields,
   hasWorkspaceChanges,
   isSessionGoalCleared,
   isSessionGoalResumable,
-  parseGitHubPrNumber,
+  parsePullRequestUrl,
+  pullRequestShortLabel,
   sanitizeGoalObjective,
+  type GitHostKind,
   type GitHubCheckRun,
   type GitHubMergeMethod,
   type LineChange,
+  type MachineId,
   type PendingScheduledTask,
-  type PrStatus,
+  type PrDisplayStatus,
   type SessionGoalCommand,
   type SessionGoalMessage,
   type SessionPullRequestCiState,
-  type SessionPullRequestMeta,
   type SessionPullRequestView,
 } from '@lody/shared';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { getGoalStatusPresentation } from '@/lib/session-goal-status';
 import { formatDurationCompact, getDurationUnitLabels } from '@/lib/format-duration';
 import { INFO_BAR_PROSE_CLASS, INFO_BAR_TEXT_CLASS } from './info-bar-type';
@@ -56,10 +79,22 @@ import { Popover } from '@lody/ui/popover';
 import { Menu } from '@/ui/menu';
 import { GoalActionButton, formatTokensCompact } from './session-goal-banner';
 import { ScheduledTaskList, useResolvedScheduledTasks } from './scheduled-tasks-panel';
+import {
+  describeScheduleState,
+  describeTrigger,
+  formatUpcoming,
+} from '../schedules/schedule-format';
+import type { SessionAssociatedSchedule } from './session-associated-schedules';
 import { SessionPrIcon } from '@/components/sidebar-row-shared';
-import { PR_STATUS_META } from './pull-request-badge';
+import type { PullRequestBadgeMeta } from './pull-request-badge';
+import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 import { useSessionStatusPresentation, type SessionStatusStripState } from './session-status-strip';
-import { PrMergeButton, PrMergeMethodLabel } from './pr-merge-button';
+import {
+  PrMergeMethodLabel,
+  PrMergeMethodRadioGroup,
+  type PrMergeButtonMode,
+} from './pr-merge-button';
+import type { SessionInfoBarAutoDeliveryDisabledReason } from './session-info-action-state';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
   themeDuration,
@@ -69,6 +104,19 @@ import {
   themeSpace,
   themeShadow,
 } from '../../style/theme-scale.stylex';
+
+const REDUCED_MOTION = '@media (prefers-reduced-motion: reduce)';
+
+const ACTION_WIDTH_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+const ACTION_WIDTH_DURATION_MS = 180;
+
+export function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
 
 const styles = stylex.create({
   textMuted: { color: 'hsl(var(--muted-foreground) / 1)' },
@@ -159,10 +207,77 @@ const styles = stylex.create({
     color: themeColors.foreground,
   },
   scheduleSummary: { color: themeColors.mutedForeground },
+  associatedScheduleList: {
+    display: 'flex',
+    maxHeight: '14rem',
+    flexDirection: 'column',
+    gap: themeSpace[1],
+    overflowY: 'auto',
+  },
+  associatedScheduleRow: {
+    display: 'flex',
+    width: '100%',
+    alignItems: 'flex-start',
+    gap: themeSpace[2],
+    borderRadius: themeRadius.md,
+    paddingInline: themeSpace[1.5],
+    paddingBlock: themeSpace[1.5],
+    textAlign: 'left',
+  },
+  associatedScheduleButton: {
+    backgroundColor: {
+      default: 'transparent',
+      '@media (hover: hover)': { ':hover': 'hsl(var(--muted-foreground) / 0.1)' },
+    },
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  associatedScheduleBody: {
+    display: 'flex',
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    flexDirection: 'column',
+    gap: themeSpace[0.5],
+  },
+  associatedScheduleTitle: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.foreground,
+  },
+  associatedScheduleMeta: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: themeSpace[1],
+    rowGap: themeSpace[0.5],
+    color: themeColors.mutedForeground,
+  },
+  associatedScheduleStatus: {
+    color: themeColors.mutedForeground,
+  },
+  associatedScheduleOpenGlyph: {
+    marginTop: '2px',
+    width: themeSpace[3.5],
+    height: themeSpace[3.5],
+    flexShrink: 0,
+    color: 'hsl(var(--muted-foreground) / 0.7)',
+  },
+  scheduleSeparator: {
+    height: '1px',
+    width: '100%',
+    backgroundColor: 'hsl(var(--border) / 0.6)',
+  },
 
   /* ── Context chip actions ─────────────────────────────────────────── */
   actionsShell: {
     display: 'flex',
+    height: themeSpace[5],
     minWidth: themeSpace[12],
     flexShrink: 8,
     alignItems: 'center',
@@ -175,14 +290,19 @@ const styles = stylex.create({
     },
   },
   actionButton: {
-    display: 'flex',
+    display: 'inline-grid',
+    gridTemplateColumns: 'minmax(0, 1fr)',
+    alignItems: 'center',
+    justifyItems: 'center',
+    height: themeSpace[5],
     minWidth: 0,
     flexShrink: 1,
+    overflow: 'hidden',
     userSelect: 'none',
-    alignItems: 'center',
     paddingInline: themeSpace[1.5],
-    paddingBlock: themeSpace[0.5],
+    paddingBlock: 0,
     fontWeight: themeFontWeight.medium,
+    cursor: { default: 'pointer', ':disabled': 'default' },
     color: {
       default: themeColors.mutedForeground,
       ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
@@ -210,12 +330,69 @@ const styles = stylex.create({
     // Keep it that way.
     boxShadow: { default: null, ':focus-visible': 'none' },
     transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
-    transitionDuration: themeDuration[150],
-    transitionTimingFunction: themeEasing['in-out'],
-    ':disabled': { opacity: control.disabledOpacity },
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, width',
+    transitionDuration: {
+      default: `${ACTION_WIDTH_DURATION_MS}ms`,
+      [REDUCED_MOTION]: '0ms',
+    },
+    transitionTimingFunction: ACTION_WIDTH_EASE,
+  },
+  actionButtonDisabled: {
+    opacity: control.disabledOpacity,
+  },
+  actionLabelSlot: {
+    gridRowStart: 1,
+    gridColumnStart: 1,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    minWidth: 0,
+    maxWidth: '100%',
+    opacity: 1,
+    transitionProperty: 'opacity',
+    transitionDuration: {
+      default: '160ms',
+      [REDUCED_MOTION]: '0ms',
+    },
+    transitionTimingFunction: ACTION_WIDTH_EASE,
+  },
+  actionLabelHidden: {
+    opacity: 0,
+    pointerEvents: 'none',
+    transitionDuration: {
+      default: '110ms',
+      [REDUCED_MOTION]: '0ms',
+    },
+  },
+  actionSpinnerSlot: {
+    gridRowStart: 1,
+    gridColumnStart: 1,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    pointerEvents: 'none',
+    opacity: 0,
+    transitionProperty: 'opacity',
+    transitionDuration: {
+      default: '110ms',
+      [REDUCED_MOTION]: '0ms',
+    },
+    transitionTimingFunction: 'ease-out',
+  },
+  actionSpinnerVisible: {
+    opacity: 1,
+    transitionDuration: {
+      default: '150ms',
+      [REDUCED_MOTION]: '0ms',
+    },
+    transitionDelay: {
+      default: '40ms',
+      [REDUCED_MOTION]: '0ms',
+    },
+    transitionTimingFunction: ACTION_WIDTH_EASE,
   },
   actionLabel: {
+    minWidth: 0,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
@@ -224,10 +401,11 @@ const styles = stylex.create({
     position: 'relative',
     display: 'flex',
     width: themeSpace[5],
+    height: themeSpace[5],
     flexShrink: 0,
-    alignSelf: 'stretch',
     alignItems: 'center',
     justifyContent: 'center',
+    cursor: { default: 'pointer', ':disabled': 'default' },
     color: 'hsl(var(--muted-foreground) / 0.75)',
     backgroundColor: {
       default: 'transparent',
@@ -235,8 +413,8 @@ const styles = stylex.create({
       ':focus-visible:where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
         'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 8%, transparent)',
       '@media (hover: hover)': {
-        ':hover': 'hsl(var(--foreground) / 0.05)',
-        ':hover:where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
+        ':enabled:hover': 'hsl(var(--foreground) / 0.05)',
+        ':enabled:hover:where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
           'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 8%, transparent)',
       },
     },
@@ -261,15 +439,90 @@ const styles = stylex.create({
       },
     },
     '@media (hover: hover)': {
+      ':enabled:hover': {
+        color: themeColors.foreground,
+      },
+    },
+    ':focus-visible': { color: themeColors.foreground },
+    ':disabled': { opacity: control.disabledOpacity },
+  },
+  overflowGlyph: {
+    width: themeSpace[3.5],
+    height: themeSpace[3.5],
+  },
+  standaloneMoreButton: {
+    position: 'relative',
+    display: 'inline-flex',
+    height: themeSpace[5],
+    width: themeSpace[6],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: themeRadius.md,
+    color: 'hsl(var(--muted-foreground) / 0.85)',
+    backgroundColor: {
+      default: 'transparent',
+      ':focus-visible': 'hsl(var(--foreground) / 0.06)',
+      '@media (hover: hover)': {
+        ':hover': 'hsl(var(--foreground) / 0.06)',
+        ':hover:where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
+          'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 12%, transparent)',
+      },
+    },
+    boxShadow: { default: null, ':focus-visible': 'none' },
+    transitionProperty: 'color, background-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+    '@media (hover: hover)': {
       ':hover': {
         color: themeColors.foreground,
       },
     },
     ':focus-visible': { color: themeColors.foreground },
   },
-  overflowGlyph: {
+  activeDot: {
+    position: 'absolute',
+    top: '3px',
+    right: '3px',
+    width: '5px',
+    height: '5px',
+    borderRadius: themeRadius.full,
+    backgroundColor: themeColors.statusSuccess,
+    pointerEvents: 'none',
+  },
+  autoDeliveryMenuIcon: {
     width: themeSpace[3.5],
     height: themeSpace[3.5],
+    color: themeColors.mutedForeground,
+  },
+  autoDeliveryMenuIconActive: {
+    color: themeColors.statusSuccess,
+  },
+  autoDeliveryActivePill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: themeSpace[1],
+    paddingInline: themeSpace[1.5],
+    paddingBlock: '1px',
+    borderRadius: themeRadius.full,
+    fontSize: text.captionSize,
+    fontWeight: themeFontWeight.medium,
+    backgroundColor: 'color-mix(in oklab, var(--color-emerald-500, #10b981) 12%, transparent)',
+    color: {
+      default: 'var(--color-emerald-600, oklch(59.6% 0.145 163.225))',
+      ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
+        'var(--color-emerald-400, oklch(76.5% 0.177 163.223))',
+    },
+  },
+  autoDeliveryActiveDot: {
+    width: '5px',
+    height: '5px',
+    borderRadius: themeRadius.full,
+    backgroundColor: themeColors.statusSuccess,
+  },
+  autoDeliveryHint: {
+    fontSize: text.captionSize,
+    color: themeColors.mutedForeground,
   },
 
   /* ── Workspace-location control ───────────────────────────────────── */
@@ -321,20 +574,40 @@ const styles = stylex.create({
   },
 
   /* ── Context chip summary ─────────────────────────────────────────── */
-  prButton: {
+  prCiGroup: {
     display: 'flex',
     height: themeSpace[6],
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: '1px',
+    borderRadius: themeRadius.md,
+    padding: themeSpace[0.5],
+    backgroundColor: 'hsl(var(--foreground) / 0.06)',
+  },
+  prCiCellInset: {
+    height: themeSpace[5],
+    borderRadius: themeRadius.sm,
+    paddingInline: themeSpace[1.5],
+    backgroundColor: {
+      default: 'transparent',
+      '@media (hover: hover)': { ':hover': 'hsl(var(--foreground) / 0.08)' },
+    },
+  },
+  prCiCellOpen: { backgroundColor: 'hsl(var(--foreground) / 0.08)' },
+  prButton: {
+    display: 'flex',
+    height: themeSpace[5],
     flexShrink: 0,
     userSelect: 'none',
     alignItems: 'center',
     gap: themeSpace[1],
-    borderRadius: themeRadius.md,
-    paddingInline: themeSpace[1],
+    borderRadius: themeRadius.sm,
+    paddingInline: themeSpace[1.5],
     fontWeight: themeFontWeight.medium,
-    color: themeColors.mutedForeground,
+    color: themeColors.foreground,
     backgroundColor: {
       default: 'transparent',
-      '@media (hover: hover)': { ':hover': 'hsl(var(--muted-foreground) / 0.1)' },
+      '@media (hover: hover)': { ':hover': 'hsl(var(--foreground) / 0.08)' },
     },
     transitionProperty:
       'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
@@ -343,13 +616,21 @@ const styles = stylex.create({
   },
   prStatic: {
     display: 'flex',
-    height: themeSpace[6],
+    height: themeSpace[5],
     flexShrink: 0,
     alignItems: 'center',
     gap: themeSpace[1],
-    paddingInline: themeSpace[1],
+    paddingInline: themeSpace[1.5],
     fontWeight: themeFontWeight.medium,
-    color: themeColors.mutedForeground,
+    color: themeColors.foreground,
+  },
+  prIconCompact: {
+    display: { default: 'inline-flex', '@container (min-width: 420px)': 'none' },
+    alignItems: 'center',
+  },
+  prIconExpanded: {
+    display: { default: 'none', '@container (min-width: 420px)': 'inline-flex' },
+    alignItems: 'center',
   },
   chipValue: {
     display: { default: 'none', '@container (min-width: 420px)': 'inline' },
@@ -372,12 +653,14 @@ const styles = stylex.create({
     color: themeColors.mutedForeground,
   },
   branchButton: {
-    marginInline: `calc(-1 * ${themeSpace[1]})`,
+    marginLeft: `calc(-1 * ${themeSpace[1]})`,
+    marginRight: `calc(-1 * ${themeSpace[1]})`,
     display: 'flex',
     height: themeSpace[6],
     minWidth: 0,
     flexShrink: 1,
     alignItems: 'center',
+    gap: themeSpace[1],
     borderRadius: themeRadius.md,
     paddingInline: themeSpace[1],
     color: themeColors.reading,
@@ -389,6 +672,17 @@ const styles = stylex.create({
       'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
     transitionDuration: themeDuration[150],
     transitionTimingFunction: themeEasing['in-out'],
+  },
+  // When branchButton leads summaryRow (no preceding projectName), zeroing
+  // marginLeft keeps its left padding and rounded corners inside StageChip's
+  // overflow-hidden summaryText container.
+  branchButtonLeading: { marginLeft: 0 },
+  branchGlyph: {
+    display: { default: 'none', '@container (min-width: 480px)': 'block' },
+    width: themeSpace[3],
+    height: themeSpace[3],
+    flexShrink: 0,
+    color: themeColors.mutedForeground,
   },
   branchName: {
     overflow: 'hidden',
@@ -438,7 +732,7 @@ const styles = stylex.create({
     gap: themeSpace[1.5],
   },
   ciOverall: { fontWeight: themeFontWeight.medium },
-  ciCount: { color: themeColors.mutedForeground },
+  ciCount: { color: themeColors.mutedForeground, fontVariantNumeric: 'tabular-nums' },
   ciList: {
     display: 'flex',
     maxHeight: '14rem',
@@ -561,11 +855,15 @@ export function ScheduleSourceChip({
 
 export function StatusChip({
   state,
+  onWakeCloudMachine,
   ...itemMode
-}: { state: SessionStatusStripState } & InfoBarItemMode) {
-  const presentation = useSessionStatusPresentation(state);
+}: {
+  state: SessionStatusStripState;
+  onWakeCloudMachine?: (machineId: MachineId) => Promise<void> | void;
+} & InfoBarItemMode) {
+  const presentation = useSessionStatusPresentation(state, { onWakeCloudMachine });
   if (!presentation) return null;
-  const { Icon, text, warning } = presentation;
+  const { Icon, text, warning, action } = presentation;
   const textClassName = stylex.props(warning ? styles.textWarning : styles.textMuted).className;
 
   if (itemMode.mode === 'cluster') {
@@ -578,7 +876,29 @@ export function StatusChip({
       />
     );
   }
-  return <StageChip icon={Icon} label={text} textClassName={textClassName} summary={text} />;
+  return (
+    <StageChip
+      icon={Icon}
+      label={text}
+      textClassName={textClassName}
+      summary={text}
+      trailing={
+        action ? (
+          <Button
+            type="button"
+            variant="secondary"
+            size="mini"
+            disabled={action.disabled}
+            aria-label={action.ariaLabel}
+            onClick={action.onClick}
+          >
+            {action.pending ? <Spinner size="small" /> : null}
+            {action.label}
+          </Button>
+        ) : null
+      }
+    />
+  );
 }
 
 /* ── Goal ────────────────────────────────────────────────────────────── */
@@ -769,6 +1089,8 @@ function formatCompactCountdown(
   return `${days}${t('time.unitShort.day', 'd')}`;
 }
 
+const EMPTY_ASSOCIATED_SCHEDULES: readonly SessionAssociatedSchedule[] = [];
+
 /**
  * Scheduled-tasks item. Both modes keep the countdown to the soonest fire as
  * the icon's short value (its glanceable core); the stage adds the heading +
@@ -776,49 +1098,226 @@ function formatCompactCountdown(
  */
 export function ScheduleChip({
   tasks,
+  associatedSchedules,
   ...itemMode
-}: { tasks: readonly PendingScheduledTask[] } & InfoBarItemMode) {
-  const { t } = useTranslation();
-  const { rows, nowMs } = useResolvedScheduledTasks(tasks);
-  if (rows.length === 0) return null;
+}: {
+  tasks?: readonly PendingScheduledTask[];
+  associatedSchedules?: readonly SessionAssociatedSchedule[];
+} & InfoBarItemMode) {
+  const { t, i18n } = useTranslation();
+  const associated = associatedSchedules ?? EMPTY_ASSOCIATED_SCHEDULES;
+  const associatedFireTimes = useMemo(
+    () => associated.map((item) => (item.queueState === 'blocked' ? undefined : item.nextRunAt)),
+    [associated]
+  );
+  const { rows, nowMs } = useResolvedScheduledTasks(tasks, associatedFireTimes);
+  if (rows.length === 0 && associated.length === 0) return null;
 
-  const soonest = rows[0];
-  const countdown =
-    soonest?.fireMs !== undefined ? formatCompactCountdown(soonest.fireMs - nowMs, t) : undefined;
-  const heading = t('sessions.scheduledTasks.heading');
-  const summary = t('sessions.scheduledTasks.summary', { count: rows.length });
-  const label = `${heading} · ${summary}`;
+  const Icon = associated.length > 0 && rows.length === 0 ? CalendarClock : AlarmClock;
+  const totalCount = rows.length + associated.length;
+  const soonestRow = rows[0];
+  const soonestAssociated = associated.find(
+    (item) =>
+      item.queueState !== 'blocked' &&
+      item.nextRunAt !== undefined &&
+      Number.isFinite(item.nextRunAt)
+  );
+  let soonestMs: number | undefined;
+  if (soonestRow?.fireMs !== undefined) soonestMs = soonestRow.fireMs;
+  if (
+    soonestAssociated?.nextRunAt !== undefined &&
+    (soonestMs === undefined || soonestAssociated.nextRunAt < soonestMs)
+  ) {
+    soonestMs = soonestAssociated.nextRunAt;
+  }
+  const value =
+    soonestMs !== undefined ? formatCompactCountdown(soonestMs - nowMs, t) : String(totalCount);
+
+  const describeAttentionState = (item: SessionAssociatedSchedule) =>
+    item.queueState
+      ? describeScheduleState(
+          t,
+          { enabled: true, trigger: item.trigger },
+          {
+            queueState: item.queueState,
+            blockedCode: item.blockedCode,
+            nextScheduledAt: item.nextRunAt,
+          },
+          { timeZone: item.timeZone, now: nowMs, locale: i18n.language }
+        )
+      : undefined;
+
+  const taskHeading = t('sessions.scheduledTasks.heading');
+  const taskSummary = t('sessions.scheduledTasks.summary', { count: rows.length });
+  const associatedHeading = t('sessions.associatedSchedules.heading', 'Scheduled tasks');
+  const countLabel = t('sessions.associatedSchedules.count', {
+    count: totalCount,
+    defaultValue: '{{count}} scheduled tasks',
+  });
+
+  const heading = associated.length > 0 ? associatedHeading : taskHeading;
+  const popoverSummary = associated.length > 0 ? countLabel : taskSummary;
+
+  let label: string;
+  let stageSummary: string;
+  if (associated.length === 0) {
+    label = `${taskHeading} · ${taskSummary}`;
+    stageSummary = `${taskHeading} · ${soonestRow?.task.summary ?? taskSummary}`;
+  } else if (rows.length === 0) {
+    const first = associated[0]!;
+    const firstTitle = first.title.trim() || t('schedules.source', 'Scheduled task');
+    const firstAttention = describeAttentionState(first);
+    if (associated.length === 1) {
+      const statusOrUpcoming =
+        firstAttention?.label ??
+        (first.nextRunAt !== undefined && Number.isFinite(first.nextRunAt)
+          ? formatUpcoming(first.nextRunAt, first.timeZone, nowMs, i18n.language)
+          : undefined);
+      stageSummary = `${firstTitle}${statusOrUpcoming ? ` · ${statusOrUpcoming}` : ''}`;
+      label = `${associatedHeading} · ${firstTitle}`;
+    } else {
+      const soonestLabel =
+        soonestAssociated?.nextRunAt !== undefined
+          ? formatUpcoming(
+              soonestAssociated.nextRunAt,
+              soonestAssociated.timeZone,
+              nowMs,
+              i18n.language
+            )
+          : firstAttention?.label;
+      stageSummary = `${countLabel}${soonestLabel ? ` · ${soonestLabel}` : ''}`;
+      label = `${associatedHeading} · ${countLabel}`;
+    }
+  } else {
+    const rowIsSoonest =
+      soonestRow?.fireMs !== undefined &&
+      (soonestAssociated?.nextRunAt === undefined ||
+        soonestRow.fireMs <= soonestAssociated.nextRunAt);
+    let soonestDetail: string | undefined;
+    if (rowIsSoonest) {
+      soonestDetail =
+        soonestRow.task.summary ?? formatCompactCountdown(soonestRow.fireMs! - nowMs, t);
+    } else if (soonestAssociated?.nextRunAt !== undefined) {
+      const title = soonestAssociated.title.trim() || t('schedules.source', 'Scheduled task');
+      soonestDetail = `${title} · ${formatUpcoming(soonestAssociated.nextRunAt, soonestAssociated.timeZone, nowMs, i18n.language)}`;
+    } else {
+      soonestDetail = describeAttentionState(associated[0]!)?.label ?? soonestRow?.task.summary;
+    }
+    stageSummary = `${countLabel}${soonestDetail ? ` · ${soonestDetail}` : ''}`;
+    label = `${associatedHeading} · ${countLabel}`;
+  }
 
   if (itemMode.mode === 'cluster') {
-    return (
-      <ClusterChip
-        icon={AlarmClock}
-        label={label}
-        value={countdown}
-        onPromote={itemMode.onPromote}
-      />
-    );
+    return <ClusterChip icon={Icon} label={label} value={value} onPromote={itemMode.onPromote} />;
   }
+
+  const schedulePanelProps = stylex.props(styles.schedulePanel);
+  const associatedListProps = stylex.props(styles.associatedScheduleList);
 
   return (
     <StageChip
-      icon={AlarmClock}
+      icon={Icon}
       label={label}
-      value={countdown}
-      summary={`${heading} · ${soonest?.task.summary ?? summary}`}
+      value={value}
+      summary={stageSummary}
       detail={{
         kind: 'popover',
         ariaLabel: heading,
-        content: (
-          <div {...stylex.props(styles.schedulePanel)}>
-            <div
-              className={cn(stylex.props(styles.scheduleHeaderRow).className, INFO_BAR_TEXT_CLASS)}
-            >
-              <AlarmClock {...stylex.props(styles.scheduleGlyph)} aria-hidden="true" />
+        content: (close) => (
+          <div
+            {...schedulePanelProps}
+            className={cn(schedulePanelProps.className, INFO_BAR_TEXT_CLASS)}
+          >
+            <div {...stylex.props(styles.scheduleHeaderRow)}>
+              <Icon {...stylex.props(styles.scheduleGlyph)} aria-hidden="true" />
               <span {...stylex.props(styles.scheduleTitle)}>{heading}</span>
-              <span {...stylex.props(styles.scheduleSummary)}>· {summary}</span>
+              <span {...stylex.props(styles.scheduleSummary)}>· {popoverSummary}</span>
             </div>
-            <ScheduledTaskList rows={rows} nowMs={nowMs} />
+            {associated.length > 0 ? (
+              <div
+                {...associatedListProps}
+                className={cn(associatedListProps.className, 'scrollbar-pro')}
+              >
+                {associated.map((item) => {
+                  const itemTitle = item.title.trim() || t('schedules.source', 'Scheduled task');
+                  const triggerText = describeTrigger(
+                    item.trigger,
+                    t,
+                    i18n.language,
+                    item.timeZone
+                  );
+                  const attentionState = describeAttentionState(item);
+                  const showUpcoming =
+                    item.trigger.kind !== 'once' &&
+                    (!item.queueState || item.queueState === 'retrying') &&
+                    item.nextRunAt !== undefined &&
+                    Number.isFinite(item.nextRunAt);
+                  const upcomingText = showUpcoming
+                    ? t('schedules.status.runsAt', 'Runs {{time}}', {
+                        time: formatUpcoming(item.nextRunAt!, item.timeZone, nowMs, i18n.language),
+                      })
+                    : undefined;
+                  const rowInner = (
+                    <>
+                      <div {...stylex.props(styles.associatedScheduleBody)}>
+                        <span {...stylex.props(styles.associatedScheduleTitle)}>{itemTitle}</span>
+                        <div {...stylex.props(styles.associatedScheduleMeta)}>
+                          <span>{triggerText}</span>
+                          {upcomingText ? <span>· {upcomingText}</span> : null}
+                        </div>
+                        {attentionState ? (
+                          <div
+                            {...stylex.props(
+                              styles.associatedScheduleStatus,
+                              attentionState.tone === 'attention' && styles.textWarning
+                            )}
+                          >
+                            {attentionState.label}
+                            {attentionState.detail ? ` · ${attentionState.detail}` : ''}
+                          </div>
+                        ) : null}
+                      </div>
+                      {item.onOpen ? (
+                        <ArrowUpRight
+                          {...stylex.props(styles.associatedScheduleOpenGlyph)}
+                          aria-hidden="true"
+                        />
+                      ) : null}
+                    </>
+                  );
+
+                  if (item.onOpen) {
+                    const open = item.onOpen;
+                    return (
+                      <button
+                        key={item.scheduleId}
+                        type="button"
+                        aria-label={itemTitle}
+                        onClick={() => {
+                          close();
+                          open();
+                        }}
+                        {...stylex.props(
+                          styles.associatedScheduleRow,
+                          styles.associatedScheduleButton
+                        )}
+                      >
+                        {rowInner}
+                      </button>
+                    );
+                  }
+                  return (
+                    <div key={item.scheduleId} {...stylex.props(styles.associatedScheduleRow)}>
+                      {rowInner}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+            {associated.length > 0 && rows.length > 0 ? (
+              <div role="separator" {...stylex.props(styles.scheduleSeparator)} />
+            ) : null}
+            {rows.length > 0 ? <ScheduledTaskList rows={rows} nowMs={nowMs} /> : null}
           </div>
         ),
       }}
@@ -849,99 +1348,402 @@ export type ContextChipStandardAction = {
   label: string;
   onClick: () => void;
   disabled?: boolean;
+  /** Renders an in-place centered spinner while locking the button's width to `label`. */
+  isPending?: boolean;
 };
 
 export type ContextChipMergeAction = {
   kind: 'merge';
   id: 'merge';
   method: GitHubMergeMethod;
+  mode?: PrMergeButtonMode;
   isMerging?: boolean;
   disabled?: boolean;
   onMerge: (method: GitHubMergeMethod) => void | Promise<void>;
-  onSelectMethod: (method: GitHubMergeMethod) => void;
+  onSelectMethod?: (method: GitHubMergeMethod) => void;
 };
 
 export type ContextChipAction = ContextChipStandardAction | ContextChipMergeAction;
 
-function ContextChipActions({ actions }: { actions: readonly ContextChipAction[] }) {
+export type ContextChipAutoDeliveryAction =
+  | {
+      disabledReason: SessionInfoBarAutoDeliveryDisabledReason;
+      active: boolean;
+    }
+  | {
+      disabledReason?: null;
+      active: true;
+      onOpen: () => void;
+    }
+  | {
+      disabledReason?: null;
+      active: false;
+      hasOpenPr: boolean;
+      provider?: GitHostKind;
+      onOpen: () => void;
+    };
+
+function standardActionIcon(id: string) {
+  switch (id) {
+    case 'create-draft-pr':
+      return GitPullRequestDraft;
+    case 'commit-and-push':
+      return GitCommitHorizontal;
+    case 'fix-ci-errors':
+      return Wrench;
+    case 'resolve-conflicts':
+    case 'create-pr':
+      return GitPullRequestArrow;
+    case 'ready-for-review':
+      return Check;
+    default:
+      return undefined;
+  }
+}
+
+function ContextOverflowMenu({
+  trigger,
+  primaryContent,
+  autoDeliveryItem,
+}: {
+  trigger: ReactElement;
+  primaryContent?: ReactNode;
+  autoDeliveryItem: ReactNode;
+}) {
+  return (
+    <Menu.Root>
+      <Menu.Trigger render={trigger} />
+      <Menu.Content side="top" align="end" sideOffset={6}>
+        {primaryContent}
+        {primaryContent && autoDeliveryItem ? <Menu.Separator /> : null}
+        {autoDeliveryItem}
+      </Menu.Content>
+    </Menu.Root>
+  );
+}
+
+function ContextChipActions({
+  actions,
+  autoDelivery,
+}: {
+  actions: readonly ContextChipAction[];
+  autoDelivery?: ContextChipAutoDeliveryAction | null;
+}) {
   const { t } = useTranslation();
   const [primaryAction, ...overflowActions] = actions;
-  if (!primaryAction) return null;
+  const moreActionsLabel = t('sessions.moreActions', 'More actions');
 
-  if (primaryAction.kind === 'merge') {
+  const isPrimaryPending = primaryAction
+    ? primaryAction.kind === 'merge'
+      ? Boolean(primaryAction.isMerging)
+      : Boolean(primaryAction.isPending)
+    : false;
+  const primaryTransitionKey = primaryAction
+    ? primaryAction.kind === 'merge'
+      ? `merge:${primaryAction.mode ?? 'merge'}:${primaryAction.method}`
+      : `action:${primaryAction.id}:${primaryAction.label}`
+    : null;
+
+  const mainButtonRef = useRef<HTMLButtonElement>(null);
+  const prevWidthRef = useRef<number | null>(null);
+  const prevKeyRef = useRef<string | null>(null);
+
+  const hasPrimaryAction = primaryTransitionKey !== null;
+  useEffect(() => {
+    const el = mainButtonRef.current;
+    if (!el || !hasPrimaryAction || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      // Only refresh the idle baseline; mid-glide inline widths are owned by the transition.
+      if (el.style.width !== '') return;
+      const entry = entries[entries.length - 1];
+      const width = entry?.borderBoxSize?.[0]?.inlineSize ?? el.getBoundingClientRect().width;
+      if (width > 0) prevWidthRef.current = width;
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasPrimaryAction]);
+
+  useLayoutEffect(() => {
+    const el = mainButtonRef.current;
+    if (!el || primaryTransitionKey === null) {
+      prevKeyRef.current = null;
+      prevWidthRef.current = null;
+      return;
+    }
+
+    const prevKey = prevKeyRef.current;
+    const prevWidth = prevWidthRef.current;
+    prevKeyRef.current = primaryTransitionKey;
+
+    if (
+      prevKey === null ||
+      prevKey === primaryTransitionKey ||
+      prevWidth === null ||
+      prevWidth <= 0 ||
+      prefersReducedMotion()
+    ) {
+      el.style.width = '';
+      if (typeof ResizeObserver === 'undefined') {
+        prevWidthRef.current = el.getBoundingClientRect().width;
+      }
+      return;
+    }
+
+    // Measure natural target width without transition, then glide smoothly from
+    // the previous label's width so the trailing slot never snaps in one frame.
+    el.style.transition = 'none';
+    el.style.width = '';
+    const targetWidth = el.getBoundingClientRect().width;
+
+    if (targetWidth <= 0 || Math.abs(targetWidth - prevWidth) < 1) {
+      el.style.transition = '';
+      prevWidthRef.current = targetWidth;
+      return;
+    }
+
+    el.style.width = `${prevWidth}px`;
+    void el.offsetWidth;
+    el.style.transition = '';
+    el.style.width = `${targetWidth}px`;
+
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      el.style.width = '';
+      prevWidthRef.current = targetWidth;
+    };
+    const onTransitionEnd = (event: TransitionEvent) => {
+      if (event.target !== el || event.propertyName !== 'width') return;
+      finish();
+      el.removeEventListener('transitionend', onTransitionEnd);
+      window.clearTimeout(fallbackTimer);
+    };
+    const fallbackTimer = window.setTimeout(() => {
+      finish();
+      el.removeEventListener('transitionend', onTransitionEnd);
+    }, ACTION_WIDTH_DURATION_MS + 40);
+    el.addEventListener('transitionend', onTransitionEnd);
+
+    return () => {
+      window.clearTimeout(fallbackTimer);
+      el.removeEventListener('transitionend', onTransitionEnd);
+      if (!settled) {
+        // Record the in-flight rendered width before clearing so a rapid
+        // follow-up transition continues from the current visual edge.
+        const currentWidth = el.getBoundingClientRect().width;
+        if (currentWidth > 0) prevWidthRef.current = currentWidth;
+      }
+      el.style.width = '';
+      el.style.transition = '';
+    };
+  }, [primaryTransitionKey]);
+
+  const autoDeliveryReason =
+    formatAutoDeliveryDisabledReason(autoDelivery?.disabledReason, t) ?? null;
+  const autoDeliveryUnavailable = Boolean(autoDelivery?.disabledReason);
+  const autoDeliveryEndContent = autoDelivery ? (
+    autoDelivery.active ? (
+      <span {...stylex.props(styles.autoDeliveryActivePill)}>
+        <span aria-hidden="true" {...stylex.props(styles.autoDeliveryActiveDot)} />
+        {t('sessions.autoDelivery.menuActive', 'Active')}
+      </span>
+    ) : !autoDelivery.disabledReason && !autoDelivery.hasOpenPr ? (
+      <span {...stylex.props(styles.autoDeliveryHint)}>
+        {autoDelivery.provider === 'gitlab'
+          ? t('sessions.autoDelivery.menuNoMr', 'No MR')
+          : t('sessions.autoDelivery.menuNoPr', 'No PR')}
+      </span>
+    ) : undefined
+  ) : undefined;
+  const autoDeliveryMenuItem = autoDelivery ? (
+    <Menu.Item
+      icon={
+        <Rocket
+          {...stylex.props(
+            styles.autoDeliveryMenuIcon,
+            autoDelivery.active && styles.autoDeliveryMenuIconActive
+          )}
+          aria-hidden="true"
+        />
+      }
+      endContent={autoDeliveryEndContent}
+      disabled={autoDeliveryUnavailable}
+      title={autoDeliveryReason ?? undefined}
+      aria-description={autoDeliveryReason ?? undefined}
+      data-auto-delivery-menu-item={autoDelivery.active ? 'on' : 'off'}
+      data-auto-delivery-disabled-reason={autoDelivery.disabledReason ?? undefined}
+      onClick={() => {
+        if (!autoDelivery.disabledReason) autoDelivery.onOpen();
+      }}
+    >
+      {autoDelivery.active
+        ? t('sessions.autoDelivery.title', 'Auto delivery')
+        : t('sessions.autoDelivery.menuOpen', 'Auto delivery…')}
+    </Menu.Item>
+  ) : null;
+
+  const activeDot = autoDelivery?.active ? (
+    <span aria-hidden="true" {...stylex.props(styles.activeDot)} />
+  ) : null;
+
+  const overflowItems =
+    overflowActions.length > 0 ? (
+      <>
+        {overflowActions.map((action) =>
+          // Merge can be demoted out of the primary slot (unpublished work
+          // outranks it) and must stay reachable rather than silently vanish.
+          // Here it collapses to one item performing the already-selected
+          // method; picking a different method remains the split button's
+          // job, which is back as soon as merge leads again.
+          action.kind === 'merge' ? (
+            <Menu.Item
+              key={action.id}
+              icon={GitMerge}
+              disabled={action.disabled || action.isMerging}
+              onClick={() => void action.onMerge(action.method)}
+            >
+              {action.isMerging ? (
+                t('sessions.prTab.merging', 'Merging…')
+              ) : (
+                <PrMergeMethodLabel method={action.method} mode={action.mode} />
+              )}
+            </Menu.Item>
+          ) : (
+            <Menu.Item
+              key={action.id}
+              icon={
+                action.isPending ? (
+                  <Spinner diameter="calc(var(--spacing) * 3.5)" label={null} />
+                ) : (
+                  standardActionIcon(action.id)
+                )
+              }
+              disabled={action.disabled || action.isPending}
+              onClick={action.onClick}
+            >
+              {action.label}
+            </Menu.Item>
+          )
+        )}
+      </>
+    ) : null;
+
+  if (!primaryAction) {
+    if (!autoDeliveryMenuItem) return null;
     return (
-      <PrMergeButton
-        compact
-        method={primaryAction.method}
-        isMerging={primaryAction.isMerging}
-        disabled={primaryAction.disabled}
-        onMerge={primaryAction.onMerge}
-        onSelectMethod={primaryAction.onSelectMethod}
+      <ContextOverflowMenu
+        trigger={
+          <button
+            type="button"
+            aria-label={moreActionsLabel}
+            title={moreActionsLabel}
+            data-context-more-trigger=""
+            {...stylex.props(styles.standaloneMoreButton)}
+          >
+            {activeDot}
+            <MoreHorizontal {...stylex.props(styles.overflowGlyph)} aria-hidden="true" />
+          </button>
+        }
+        autoDeliveryItem={autoDeliveryMenuItem}
       />
     );
   }
 
+  const showMethodPicker = primaryAction.kind === 'merge' && primaryAction.mode !== 'merge-queue';
+  const hasPrimaryMenuContent = showMethodPicker || Boolean(overflowItems);
+  const hasOverflowMenu = hasPrimaryMenuContent || Boolean(autoDeliveryMenuItem);
+  const triggerLabel = showMethodPicker
+    ? t('sessions.prTab.chooseMergeMethod', 'Choose merge method')
+    : moreActionsLabel;
+  const primaryMenuContent = hasPrimaryMenuContent ? (
+    <>
+      {primaryAction.kind === 'merge' && showMethodPicker ? (
+        <PrMergeMethodRadioGroup
+          method={primaryAction.method}
+          onSelectMethod={primaryAction.onSelectMethod}
+          labeled={Boolean(autoDeliveryMenuItem || overflowItems)}
+        />
+      ) : null}
+      {showMethodPicker && overflowItems ? <Menu.Separator /> : null}
+      {overflowItems}
+    </>
+  ) : null;
+
+  const isPrimaryDisabled =
+    primaryAction.kind === 'merge'
+      ? Boolean(primaryAction.disabled || primaryAction.isMerging || !primaryAction.onMerge)
+      : Boolean(primaryAction.disabled || primaryAction.isPending);
+  const isOverflowDisabled = Boolean(
+    primaryAction.kind === 'merge' &&
+    !autoDeliveryMenuItem &&
+    !overflowItems &&
+    (primaryAction.isMerging || !primaryAction.onSelectMethod)
+  );
+
+  const primaryLabel =
+    primaryAction.kind === 'merge' ? (
+      <PrMergeMethodLabel method={primaryAction.method} mode={primaryAction.mode} />
+    ) : (
+      primaryAction.label
+    );
+
   return (
-    <div {...stylex.props(styles.actionsShell)}>
+    <div
+      data-pr-merge-control={primaryAction.kind === 'merge' ? '' : undefined}
+      {...stylex.props(styles.actionsShell)}
+    >
       <button
+        ref={mainButtonRef}
         type="button"
-        onClick={primaryAction.onClick}
-        disabled={primaryAction.disabled}
-        title={primaryAction.label}
-        className={cn(stylex.props(styles.actionButton).className, INFO_BAR_TEXT_CLASS)}
+        onClick={
+          primaryAction.kind === 'merge'
+            ? () => void primaryAction.onMerge(primaryAction.method)
+            : primaryAction.onClick
+        }
+        disabled={isPrimaryDisabled}
+        aria-busy={isPrimaryPending || undefined}
+        title={primaryAction.kind === 'merge' ? undefined : primaryAction.label}
+        className={cn(
+          stylex.props(
+            styles.actionButton,
+            isPrimaryDisabled && !isPrimaryPending && styles.actionButtonDisabled
+          ).className,
+          INFO_BAR_TEXT_CLASS
+        )}
       >
-        <span {...stylex.props(styles.actionLabel)}>{primaryAction.label}</span>
+        <span
+          {...stylex.props(styles.actionLabelSlot, isPrimaryPending && styles.actionLabelHidden)}
+        >
+          <span {...stylex.props(styles.actionLabel)}>{primaryLabel}</span>
+        </span>
+        <span
+          aria-hidden="true"
+          {...stylex.props(
+            styles.actionSpinnerSlot,
+            isPrimaryPending && styles.actionSpinnerVisible
+          )}
+        >
+          {isPrimaryPending ? <Spinner diameter="calc(var(--spacing) * 3)" label={null} /> : null}
+        </span>
       </button>
-      {overflowActions.length > 0 ? (
-        <Menu.Root>
-          <Menu.Trigger
-            render={
-              <button
-                type="button"
-                aria-label={t('sessions.moreActions', 'More actions')}
-                title={t('sessions.moreActions', 'More actions')}
-                {...stylex.props(styles.overflowButton)}
-              >
-                <ChevronDown {...stylex.props(styles.overflowGlyph)} aria-hidden="true" />
-              </button>
-            }
-          >
+      {hasOverflowMenu ? (
+        <ContextOverflowMenu
+          trigger={
             <button
               type="button"
-              aria-label={t('sessions.moreActions', 'More actions')}
-              title={t('sessions.moreActions', 'More actions')}
+              disabled={isOverflowDisabled}
+              aria-label={triggerLabel}
+              title={triggerLabel}
               {...stylex.props(styles.overflowButton)}
             >
+              {activeDot}
               <ChevronDown {...stylex.props(styles.overflowGlyph)} aria-hidden="true" />
             </button>
-          </Menu.Trigger>
-          <Menu.Content side="top" align="end" sideOffset={6}>
-            {overflowActions.map((action) =>
-              // Merge can be demoted out of the primary slot (unpublished work
-              // outranks it) and must stay reachable rather than silently vanish.
-              // Here it collapses to one item performing the already-selected
-              // method; picking a different method remains the split button's
-              // job, which is back as soon as merge leads again.
-              action.kind === 'merge' ? (
-                <Menu.Item
-                  key={action.id}
-                  disabled={action.disabled || action.isMerging}
-                  onClick={() => void action.onMerge(action.method)}
-                >
-                  {action.isMerging ? (
-                    t('sessions.prTab.merging', 'Merging…')
-                  ) : (
-                    <PrMergeMethodLabel method={action.method} />
-                  )}
-                </Menu.Item>
-              ) : (
-                <Menu.Item key={action.id} disabled={action.disabled} onClick={action.onClick}>
-                  {action.label}
-                </Menu.Item>
-              )
-            )}
-          </Menu.Content>
-        </Menu.Root>
+          }
+          primaryContent={primaryMenuContent}
+          autoDeliveryItem={autoDeliveryMenuItem}
+        />
       ) : null}
     </div>
   );
@@ -958,14 +1760,19 @@ function ContextChipActions({ actions }: { actions: readonly ContextChipAction[]
 function LocationControl({
   kind,
   path,
+  projectName,
   className,
 }: {
   kind: WorkspaceLocationKind;
   path?: string | null;
+  /** Shown as the tooltip title when the repo/folder name is omitted from the bar summary. */
+  projectName?: string | null;
   className?: string;
 }) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const trimmedPath = path?.trim() || '';
+  const trimmedProjectName = projectName?.trim() || '';
   const canCopy = trimmedPath.length > 0;
   const isGitHub = kind === 'github-worktree';
   const isFolder = kind === 'folder';
@@ -978,6 +1785,8 @@ function LocationControl({
     : isFolder
       ? t('sessions.infoCard.folder', 'Folder')
       : t('sessions.infoCard.worktree', 'Worktree');
+  const tooltipLabel = trimmedProjectName || label;
+  const accessibleLabel = trimmedProjectName ? `${trimmedProjectName} · ${label}` : label;
   const copiedMessage = isFolder
     ? t('sessions.infoBar.folderPathCopied', 'Copied the path to the folder')
     : t('sessions.infoBar.worktreePathCopied', 'Copied the path to the worktree');
@@ -987,7 +1796,7 @@ function LocationControl({
     void writeTextToClipboard(trimmedPath).then((ok) => {
       if (ok) toast.success(copiedMessage);
     });
-  }, [trimmedPath, copiedMessage]);
+  }, [writeTextToClipboard, trimmedPath, copiedMessage]);
 
   const Icon = isGitHub ? Github : isFolder ? Folder : WorktreeIcon;
   const glyphProps = stylex.props(styles.locationGlyph);
@@ -1002,18 +1811,24 @@ function LocationControl({
               <button
                 type="button"
                 onClick={handleCopy}
-                aria-label={label}
+                aria-label={accessibleLabel}
                 {...stylex.props(styles.locationButton)}
               >
                 {glyph}
               </button>
             ) : (
-              <span {...stylex.props(styles.locationStatic)}>{glyph}</span>
+              <span
+                tabIndex={trimmedProjectName ? 0 : undefined}
+                aria-label={accessibleLabel}
+                {...stylex.props(styles.locationStatic)}
+              >
+                {glyph}
+              </span>
             )
           }
         />
         <Tooltip.Content side="top">
-          <span {...stylex.props(styles.tooltipLabel)}>{label}</span>
+          <span {...stylex.props(styles.tooltipLabel)}>{tooltipLabel}</span>
           {canCopy ? (
             <span {...stylex.props(styles.tooltipHint)}>
               {t('sessions.infoBar.copyPathHint', 'click to copy path')}
@@ -1035,6 +1850,7 @@ export function ContextChip({
   onOpenHistoryPr,
   prLinks,
   actions,
+  autoDelivery,
   onOpenAllChanges,
   diffStat,
   prCiRuns,
@@ -1049,7 +1865,7 @@ export function ContextChip({
    *  it a click-to-copy control for `path`. Omit for remote/repo-only sessions
    *  that have no local path to surface (leading icon stays an inert branch). */
   workspaceLocation?: { kind: WorkspaceLocationKind; path?: string | null } | null;
-  pr?: SessionPullRequestMeta | null;
+  pr?: PullRequestBadgeMeta | null;
   onOpenPr?: () => void;
   /** Every PR of this context, `pr` first (see `resolveSessionPullRequestHistory`).
    *  With more than one, the PR marker opens this list instead of `pr` directly. */
@@ -1061,6 +1877,8 @@ export function ContextChip({
   prLinks?: SessionPullRequestLinksProps;
   /** Agent-driven PR/worktree actions pinned after the context summary. */
   actions?: readonly ContextChipAction[];
+  /** Auto delivery entry inside the right-side More menu (GitHub/GitLab only). */
+  autoDelivery?: ContextChipAutoDeliveryAction | null;
   /** Open the complete working-tree diff. */
   onOpenAllChanges?: () => void;
   diffStat?: LineChange | null;
@@ -1070,15 +1888,25 @@ export function ContextChip({
    *  runs only list the checks; they never change this summary. */
   prCiState?: SessionPullRequestCiState | null;
 } & InfoBarItemMode) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const hasDiff = hasWorkspaceChanges(diffStat);
   const hasPrLinks = Boolean(prLinks && prLinks.items.length > 0);
   const trimmedBranch = branch?.trim() || '';
-  if (!pr && !hasPrLinks && !projectName && !trimmedBranch && !hasDiff && !actions?.length)
+  if (
+    !pr &&
+    !hasPrLinks &&
+    !projectName &&
+    !trimmedBranch &&
+    !hasDiff &&
+    !actions?.length &&
+    !autoDelivery
+  )
     return null;
 
-  const status: PrStatus | null = pr ? (pr.status ?? 'open') : null;
-  const statusMeta = status ? (PR_STATUS_META[status] ?? PR_STATUS_META.open) : null;
+  const status: PrDisplayStatus | null = pr ? (pr.status ?? 'open') : null;
+  const prPresentation = pr ? resolveGitHostPresentationFromUrl(pr.url) : null;
+  const statusMeta = status && prPresentation ? prPresentation.getStatusVisual(status) : null;
   // The neutral leading glyph reflects the session's location/identity: the
   // GitHub mark for a GitHub session (always a worktree, so its worktree-ness is
   // noise), a worktree mark for a local worktree, a folder for a local folder,
@@ -1097,13 +1925,19 @@ export function ContextChip({
   // cluster stays uniform-width (the "#1234" label lived only here and caused
   // the layout jump on hand-off).
   const StatusIcon = statusMeta?.icon ?? LocationIcon;
-  const prNumber = pr
-    ? (parseGitHubPrNumber(pr.url) ?? getSessionPullRequestLegacyFields(pr).number)
-    : null;
-  const value = pr ? (prNumber ? `#${prNumber}` : 'PR') : undefined;
+  const parsedPr = pr ? parsePullRequestUrl(pr.url) : null;
+  const prProvider = parsedPr?.provider ?? 'github';
+  const prNumber = pr ? (parsedPr?.number ?? getSessionPullRequestLegacyFields(pr).number) : null;
+  const value = pr
+    ? prNumber
+      ? formatPullRequestNumber(prProvider, prNumber)
+      : pullRequestShortLabel(prProvider)
+    : undefined;
   const label =
     pr || hasPrLinks
-      ? t('sessions.pr.openTab', 'Open pull request')
+      ? prProvider === 'gitlab'
+        ? t('sessions.pr.openMr', 'Open merge request')
+        : t('sessions.pr.openTab', 'Open pull request')
       : trimmedBranch || projectName || t('sessions.infoBar.context', 'Work context');
 
   if (itemMode.mode === 'cluster') {
@@ -1124,7 +1958,12 @@ export function ContextChip({
   const fallbackPrMarker = leadLinkItem ? (
     <>
       {leadLinkItem.kind === 'associated' ? (
-        <SessionPrIcon prStatus={leadLinkItem.view.status} prCiState={leadLinkItem.view.ci} />
+        <SessionPrIcon
+          prStatus={leadLinkItem.view.displayStatus}
+          prCiState={leadLinkItem.view.ci}
+          provider={leadLinkItem.view.provider}
+          prUrl={leadLinkItem.url}
+        />
       ) : leadLinkItem.reason === 'checking' ? (
         <CircleDashed {...stylex.props(themeStyles.glyph)} aria-hidden="true" />
       ) : (
@@ -1133,17 +1972,51 @@ export function ContextChip({
       <span {...stylex.props(themeStyles.layout)}>
         {leadLinkItem.kind === 'associated'
           ? leadLinkItem.view.number != null
-            ? `#${leadLinkItem.view.number}`
-            : 'PR'
-          : leadLinkItem.number != null
-            ? `#${leadLinkItem.number}`
-            : 'PR'}
+            ? formatPullRequestNumber(
+                leadLinkItem.view.provider ?? 'github',
+                leadLinkItem.view.number
+              )
+            : pullRequestShortLabel(leadLinkItem.view.provider ?? 'github')
+          : (() => {
+              const p = parsePullRequestUrl(leadLinkItem.url)?.provider ?? 'github';
+              return leadLinkItem.number != null
+                ? formatPullRequestNumber(p, leadLinkItem.number)
+                : pullRequestShortLabel(p);
+            })()}
       </span>
     </>
   ) : null;
+  const hasLiveCiPill = Boolean(pr && prCiRuns && prCiRuns.length > 0);
+  const prIcon = hasLiveCiPill ? (
+    <>
+      <span {...stylex.props(styles.prIconCompact)} data-context-pr-icon="compact">
+        <SessionPrIcon
+          prStatus={status ?? 'open'}
+          prCiState={prCiState}
+          provider={prProvider}
+          prUrl={pr?.url}
+        />
+      </span>
+      <span {...stylex.props(styles.prIconExpanded)} data-context-pr-icon="expanded">
+        <SessionPrIcon
+          prStatus={status ?? 'open'}
+          prCiState={null}
+          provider={prProvider}
+          prUrl={pr?.url}
+        />
+      </span>
+    </>
+  ) : (
+    <SessionPrIcon
+      prStatus={status ?? 'open'}
+      prCiState={prCiState}
+      provider={prProvider}
+      prUrl={pr?.url}
+    />
+  );
   const prMarker = (
     <>
-      <SessionPrIcon prStatus={status ?? 'open'} prCiState={prCiState} />
+      {prIcon}
       {value ? <span {...stylex.props(themeStyles.layout)}>{value}</span> : null}
     </>
   );
@@ -1158,8 +2031,16 @@ export function ContextChip({
       <button
         type="button"
         onClick={onOpenPr}
-        aria-label={t('sessions.pr.openTab', 'Open pull request')}
-        title={t('sessions.pr.openTab', 'Open pull request')}
+        aria-label={
+          prProvider === 'gitlab'
+            ? t('sessions.pr.openMr', 'Open merge request')
+            : t('sessions.pr.openTab', 'Open pull request')
+        }
+        title={
+          prProvider === 'gitlab'
+            ? t('sessions.pr.openMr', 'Open merge request')
+            : t('sessions.pr.openTab', 'Open pull request')
+        }
         className={cn(stylex.props(styles.prButton).className, INFO_BAR_TEXT_CLASS)}
       >
         {prMarker}
@@ -1171,17 +2052,52 @@ export function ContextChip({
     <LinkedPrControl links={prLinks}>{fallbackPrMarker}</LinkedPrControl>
   ) : undefined;
 
+  const prCiControl = prControl ? (
+    <div {...stylex.props(styles.prCiGroup)} data-context-pr-ci-group="">
+      {prControl}
+      {hasLiveCiPill ? (
+        <span {...stylex.props(styles.ciSlot)}>
+          <PrCiPill runs={prCiRuns} state={prCiState} onOpenRun={onOpenPrCiRun} inset />
+        </span>
+      ) : null}
+    </div>
+  ) : undefined;
+
+  // When a primary PR, an on-disk location control, and a branch are all
+  // present, omit the redundant inline projectName so the branch stays legible;
+  // LocationControl still exposes the full repo name in its tooltip and label.
+  const showProjectName = Boolean(projectName && !(pr && workspaceLocation && trimmedBranch));
+
+  const locationControl = workspaceLocation ? (
+    <LocationControl
+      kind={workspaceLocation.kind}
+      path={workspaceLocation.path}
+      projectName={showProjectName ? null : projectName}
+    />
+  ) : null;
+
+  // Omit the inline branch glyph when the stage's own leading icon already fell
+  // back to GitBranch (no PR and no on-disk location) so it never doubles up.
+  const showBranchGlyph = Boolean(prControl || locationControl);
+
   const summary = (
     <span {...stylex.props(styles.summaryRow)}>
-      {projectName ? <span {...stylex.props(styles.projectName)}>{projectName}</span> : null}
+      {showProjectName ? <span {...stylex.props(styles.projectName)}>{projectName}</span> : null}
       {trimmedBranch ? (
         <button
           type="button"
           onClick={handleCopyBranch}
           aria-label={`${copyBranchLabel}: ${trimmedBranch}`}
           title={copyBranchLabel}
-          {...stylex.props(styles.branchButton)}
+          {...stylex.props(styles.branchButton, !showProjectName && styles.branchButtonLeading)}
         >
+          {showBranchGlyph ? (
+            <GitBranch
+              {...stylex.props(styles.branchGlyph)}
+              data-context-branch-icon=""
+              aria-hidden="true"
+            />
+          ) : null}
           <span {...stylex.props(styles.branchName)}>{trimmedBranch}</span>
         </button>
       ) : null}
@@ -1215,16 +2131,14 @@ export function ContextChip({
       </button>
     ) : null;
   const trailing =
-    diffChip || actions?.length ? (
+    diffChip || actions?.length || autoDelivery ? (
       <>
         {diffChip}
-        {actions?.length ? <ContextChipActions actions={actions} /> : null}
+        {actions?.length || autoDelivery ? (
+          <ContextChipActions actions={actions ?? []} autoDelivery={autoDelivery} />
+        ) : null}
       </>
     ) : undefined;
-
-  const locationControl = workspaceLocation ? (
-    <LocationControl kind={workspaceLocation.kind} path={workspaceLocation.path} />
-  ) : null;
 
   return (
     <StageChip
@@ -1232,24 +2146,11 @@ export function ContextChip({
       // No PR: the leading icon IS the worktree/folder glyph, so make it the
       // interactive copy control. When a PR takes the leading (status) icon, the
       // control rides in the `leading` slot instead so both stay reachable.
-      iconOverride={prControl ?? locationControl ?? undefined}
+      iconOverride={prCiControl ?? locationControl ?? undefined}
       label={label}
       textClassName={stylex.props(styles.textMuted).className}
       summary={summary}
-      leading={
-        prControl ? (
-          <>
-            {/* CI pill stays adjacent to the PR number; the location control
-                trails it, sitting right before the repo/branch summary. */}
-            {pr ? (
-              <span {...stylex.props(styles.ciSlot)}>
-                <PrCiPill runs={prCiRuns} state={prCiState} onOpenRun={onOpenPrCiRun} />
-              </span>
-            ) : null}
-            {locationControl}
-          </>
-        ) : undefined
-      }
+      leading={prCiControl ? locationControl : undefined}
       trailing={trailing}
     />
   );
@@ -1314,7 +2215,7 @@ function PrHistoryControl({
             aria-label={label}
             title={label}
             className={cn(
-              stylex.props(linkStyles.trigger, open && linkStyles.open).className,
+              stylex.props(styles.prButton, open && styles.prCiCellOpen).className,
               INFO_BAR_TEXT_CLASS
             )}
           >
@@ -1348,9 +2249,16 @@ function PrHistoryControl({
                   : undefined;
               const content = (
                 <>
-                  <SessionPrIcon prStatus={view.status} prCiState={view.ci} />
+                  <SessionPrIcon
+                    prStatus={view.displayStatus}
+                    prCiState={view.ci}
+                    provider={view.provider}
+                    prUrl={view.url}
+                  />
                   <span {...stylex.props(prHistoryStyles.number)}>
-                    {view.number != null ? `#${view.number}` : 'PR'}
+                    {view.number != null
+                      ? formatPullRequestNumber(view.provider ?? 'github', view.number)
+                      : pullRequestShortLabel(view.provider ?? 'github')}
                   </span>
                   {isCurrent ? <Badge>{t('sessions.pr.historyCurrent', 'Current')}</Badge> : null}
                 </>
@@ -1409,7 +2317,7 @@ function LinkedPrControl({
             aria-label={label}
             title={label}
             className={cn(
-              stylex.props(linkStyles.trigger, open && linkStyles.open).className,
+              stylex.props(styles.prButton, open && styles.prCiCellOpen).className,
               INFO_BAR_TEXT_CLASS
             )}
           >
@@ -1623,12 +2531,15 @@ export function PrCiPill({
   runs,
   state,
   onOpenRun,
+  inset = false,
 }: {
   runs: readonly PrCiRun[] | undefined;
   /** Session metadata CI code; it decides the verdict when present. */
   state?: SessionPullRequestCiState | null;
   /** Open a check run (e.g. its GitHub Actions page). */
   onOpenRun?: (run: PrCiRun) => void;
+  /** Concentric inset sizing when grouped inside the unified PR·CI capsule. */
+  inset?: boolean;
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -1640,7 +2551,11 @@ export function PrCiPill({
   const label = overallLabel
     ? `${t('sessions.prCi.label', 'CI checks')} · ${overallLabel}`
     : t('sessions.prCi.label', 'CI checks');
-  const pillProps = stylex.props(styles.ciPillButton, open && styles.ciPillOpen);
+  const pillProps = stylex.props(
+    styles.ciPillButton,
+    inset && styles.prCiCellInset,
+    open && (inset ? styles.prCiCellOpen : styles.ciPillOpen)
+  );
   const ciRunGlyphProps = stylex.props(styles.ciRunGlyph);
 
   return (
@@ -1684,15 +2599,21 @@ export function PrCiPill({
 
 /** Stable identity signature for the schedule set (drives recency focus). */
 export function useScheduledTaskSignature(
-  tasks: readonly PendingScheduledTask[] | undefined
+  tasks: readonly PendingScheduledTask[] | undefined,
+  associatedSchedules?: readonly SessionAssociatedSchedule[]
 ): string | null {
   return useMemo(() => {
-    if (!tasks || tasks.length === 0) return null;
-    return tasks
-      .map((task) => task.id)
-      .sort()
-      .join(',');
-  }, [tasks]);
+    const parts: string[] = [];
+    if (tasks && tasks.length > 0) {
+      parts.push(...tasks.map((task) => `task:${task.id}`).sort());
+    }
+    if (associatedSchedules && associatedSchedules.length > 0) {
+      parts.push(
+        ...associatedSchedules.map((schedule) => `schedule:${schedule.scheduleId}`).sort()
+      );
+    }
+    return parts.length > 0 ? parts.join(',') : null;
+  }, [associatedSchedules, tasks]);
 }
 
 const themeStyles = stylex.create({
@@ -1709,21 +2630,4 @@ const themeStyles = stylex.create({
     boxShadow: uiShadow.popover,
   },
   panel2: { width: 'min(22rem,90vw)', padding: 0, boxShadow: uiShadow.popover },
-});
-
-const linkStyles = stylex.create({
-  trigger: {
-    display: 'flex',
-    height: 'calc(var(--spacing) * 6)',
-    flexShrink: 0,
-    userSelect: 'none',
-    alignItems: 'center',
-    gap: 'calc(var(--spacing) * 1)',
-    borderRadius: uiRadius.small,
-    paddingInline: 'calc(var(--spacing) * 1)',
-    fontWeight: 500,
-    color: linkColors.secondaryLabel,
-    backgroundColor: { default: 'transparent', ':hover': linkPopup.highlight },
-  },
-  open: { backgroundColor: linkPopup.highlight },
 });

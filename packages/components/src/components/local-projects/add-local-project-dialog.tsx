@@ -45,26 +45,32 @@ import { Skeleton } from '@lody/ui/skeleton';
 import { Dialog } from '@/ui/dialog';
 import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
 import {
+  canAddProjectsToPickerMachine,
   describeBrowseError,
   getTailPriorityBreadcrumbs,
   splitBreadcrumbs,
   splitPathForTailPriority,
   useRemoteDirectoryPicker,
+  type RemoteDirectoryBrowseErrorView,
   type RemoteDirectoryBrowseStatus,
   type RemoteDirectoryOps,
   type RemoteDirectoryPickerArgs,
   type RemoteDirectoryPickerMachine,
 } from './use-remote-directory-picker';
+import { formatLocalProjectMachineSubtitle } from './local-project-machine-options';
+import { LocalAgentDisabledActions } from './local-agent-disabled-actions';
 import { MobileAddLocalProjectFlow } from './mobile-add-local-project-flow';
 import {
   RemoteDirectoryNewFolderAction,
   RemoteDirectoryNewFolderControl,
 } from './remote-directory-new-folder-control';
+import { useSettingsPane } from '../settings/settings-page-header';
 
 export type {
   RemoteDirectoryOpResult,
   RemoteDirectoryOps,
   RemoteDirectoryPickerMachine,
+  RemoteDirectoryPickerMachineOwnership,
 } from './use-remote-directory-picker';
 
 /** Inside the panel a block is the region rung: a fill with no edge. */
@@ -72,6 +78,25 @@ const REGION = `color-mix(in oklab, transparent, ${colors.label} 3%)`;
 /** A row's answer to the pointer, a film over whatever it sits on. */
 const ROW_HOVER = `color-mix(in oklab, transparent, ${colors.label} 5%)`;
 const LIST_MAX_HEIGHT = 'min(52vh, 420px)';
+const MONO = 'var(--font-mono, ui-monospace, monospace)';
+
+/**
+ * Moves a trailing path separator from the ellipsizable `head` onto the start
+ * of the non-shrinking `tail`, so CSS truncation on `head` never swallows the
+ * separator between the truncated prefix and the visible tail segments.
+ */
+export function formatTailPriorityPathParts(
+  parts: { head: string; tail: string },
+  sep: '/' | '\\'
+): { head: string; tail: string } {
+  if (parts.head.endsWith(sep)) {
+    return {
+      head: parts.head.slice(0, -sep.length),
+      tail: `${sep}${parts.tail}`,
+    };
+  }
+  return parts;
+}
 
 const styles = stylex.create({
   mobileSheet: { height: '92dvh', maxHeight: '92dvh' },
@@ -122,6 +147,7 @@ const styles = stylex.create({
     margin: 0,
     fontSize: text.headlineSize,
     lineHeight: text.headlineLeading,
+    letterSpacing: text.headingTracking,
     fontWeight: 600,
     color: colors.label,
   },
@@ -194,9 +220,22 @@ const styles = stylex.create({
     gap: space[1],
     flexShrink: 0,
   },
-  machineOnline: { fontSize: text.footnoteSize, color: colors.success },
-  machineOffline: { fontSize: text.footnoteSize, color: colors.secondaryLabel },
-  ownerOnly: { fontSize: text.captionSize, color: colors.secondaryLabel },
+  machineOnline: {
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.success,
+  },
+  machineOffline: {
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
+  ownerOnly: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+  },
+  machineAgentActions: { paddingInline: space[3], paddingBlock: space[1.5] },
 
   /** A message is a tint and a mark, never a bordered box. */
   message: {
@@ -234,6 +273,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     whiteSpace: 'nowrap',
     fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
   crumbEllipsis: {
@@ -256,6 +296,11 @@ const styles = stylex.create({
     borderRadius: radius.mini,
     cornerShape: corner.shape,
     backgroundColor: { default: 'transparent', ':hover': ROW_HOVER },
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
+    outlineStyle: 'none',
     color: { default: 'inherit', ':hover': colors.label },
     fontFamily: 'inherit',
     fontSize: 'inherit',
@@ -298,6 +343,10 @@ const styles = stylex.create({
       ':hover': ROW_HOVER,
       ':focus-visible': ROW_HOVER,
     },
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
     outlineStyle: 'none',
     color: colors.label,
     fontFamily: 'inherit',
@@ -316,12 +365,19 @@ const styles = stylex.create({
   },
   entryName: { flexGrow: 1 },
   emptyFolder: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: space[3],
     paddingInline: space[4],
     paddingBlock: '40px',
     textAlign: 'center',
     fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     color: colors.secondaryLabel,
+    textWrap: 'pretty',
   },
+  emptyFolderText: { margin: 0 },
   loadMore: { paddingInline: space[3], paddingBlock: space[2] },
   fullWidth: { width: '100%' },
 
@@ -337,7 +393,7 @@ const styles = stylex.create({
   currentFolderLabel: {
     margin: 0,
     fontSize: text.captionSize,
-    letterSpacing: '0.025em',
+    lineHeight: text.captionLeading,
     color: colors.tertiaryLabel,
   },
   currentPath: {
@@ -346,7 +402,9 @@ const styles = stylex.create({
     minWidth: 0,
     margin: 0,
     overflow: 'hidden',
+    fontFamily: MONO,
     fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     fontWeight: 500,
     color: colors.label,
   },
@@ -384,11 +442,13 @@ const styles = stylex.create({
     lineHeight: text.bodyLeading,
     fontWeight: 500,
     color: colors.label,
+    textWrap: 'balance',
   },
   statusDescription: {
     maxWidth: '320px',
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
+    textWrap: 'pretty',
   },
   statusAction: { marginTop: space[2] },
 });
@@ -448,6 +508,7 @@ export function RemoteDirectoryPicker(props: RemoteDirectoryPickerArgs) {
           machinesLoading={c.machinesLoading}
           blockedMachine={c.blockedMachine}
           onSelect={c.selectMachine}
+          onSelectWhenOnline={c.selectMachineWhenOnline}
         />
       ) : (
         <BrowseStep
@@ -492,11 +553,13 @@ function MachineStep({
   machinesLoading,
   blockedMachine,
   onSelect,
+  onSelectWhenOnline,
 }: {
   machines: RemoteDirectoryPickerMachine[];
   machinesLoading: boolean;
   blockedMachine: RemoteDirectoryPickerMachine | null;
   onSelect: (machineId: RemoteDirectoryPickerMachine['id']) => void;
+  onSelectWhenOnline: (machineId: RemoteDirectoryPickerMachine['id']) => void;
 }) {
   const { t } = useTranslation();
   if (machinesLoading) {
@@ -529,7 +592,8 @@ function MachineStep({
       {blockedMachine ? <MachineOwnerNotice machine={blockedMachine} /> : null}
       <ul {...stylex.props(styles.list, styles.machineList)}>
         {machines.map((machine) => {
-          const unavailable = machine.canAddProjects && !machine.online;
+          const canAddProjects = canAddProjectsToPickerMachine(machine);
+          const unavailable = canAddProjects && !machine.online;
           return (
             <li key={machine.id}>
               <button
@@ -543,16 +607,7 @@ function MachineStep({
                 <span {...stylex.props(styles.machineText)}>
                   <span {...stylex.props(styles.machineName, styles.truncate)}>{machine.name}</span>
                   <span {...stylex.props(styles.machineMeta, styles.truncate)}>
-                    {machine.canAddProjects
-                      ? t('localProjects.add.yourMachine', 'Your machine')
-                      : machine.ownerName
-                        ? t('localProjects.add.ownedBy', 'Owned by {{owner}}', {
-                            owner: machine.ownerName,
-                          })
-                        : t(
-                            'localProjects.add.ownedByWorkspaceMember',
-                            'Owned by another workspace member'
-                          )}
+                    {formatLocalProjectMachineSubtitle(machine, t)}
                   </span>
                 </span>
                 <span {...stylex.props(styles.machineStatus)}>
@@ -561,15 +616,17 @@ function MachineStep({
                   >
                     {machine.online
                       ? t('localProjects.add.online', 'Online')
-                      : t('localProjects.add.offline', 'Offline')}
+                      : machine.localAgentOff
+                        ? t('localAgent.disabled.title', 'Local agent is off')
+                        : t('localProjects.add.offline', 'Offline')}
                   </span>
-                  {!machine.canAddProjects ? (
+                  {!canAddProjects ? (
                     <span {...stylex.props(styles.ownerOnly)}>
                       {t('localProjects.add.ownerOnly', 'Owner only')}
                     </span>
                   ) : null}
                 </span>
-                {machine.canAddProjects ? (
+                {canAddProjects ? (
                   <ChevronRight
                     {...stylex.props(
                       styles.icon16,
@@ -582,6 +639,11 @@ function MachineStep({
                   <Lock {...stylex.props(styles.icon16, styles.hint)} aria-hidden />
                 )}
               </button>
+              {machine.localAgentOff ? (
+                <div {...stylex.props(styles.machineAgentActions)}>
+                  <LocalAgentDisabledActions onReady={() => onSelectWhenOnline(machine.id)} />
+                </div>
+              ) : null}
             </li>
           );
         })}
@@ -592,15 +654,16 @@ function MachineStep({
 
 function MachineOwnerNotice({ machine }: { machine: RemoteDirectoryPickerMachine }) {
   const { t } = useTranslation();
+  const ownerName = machine.ownership.kind === 'teammate' ? machine.ownership.ownerName : null;
   return (
     <div role="alert" {...stylex.props(styles.message, styles.messageWarning)}>
       <Lock {...stylex.props(styles.icon14, styles.messageMark, styles.markWarning)} aria-hidden />
       <span>
-        {machine.ownerName
+        {ownerName
           ? t(
               'localProjects.add.ownerRequired',
               'This machine belongs to {{owner}}. Only {{owner}} can add a project from it.',
-              { owner: machine.ownerName }
+              { owner: ownerName }
             )
           : t(
               'localProjects.add.ownerRequiredUnknown',
@@ -650,7 +713,7 @@ function BrowseStep({
   visibleEntries: readonly LocalProjectBrowseDirectoryEntry[];
   onEntryQueryChange: (query: string) => void;
   status: RemoteDirectoryBrowseStatus;
-  errorView: { icon: LucideIcon; title: string; description: string } | null;
+  errorView: RemoteDirectoryBrowseErrorView | null;
   loadingMore: boolean;
   editingPath: boolean;
   pathDraft: string;
@@ -677,7 +740,12 @@ function BrowseStep({
   const { t } = useTranslation();
   const crumbs = current ? splitBreadcrumbs(current.path, sep) : [];
   const breadcrumbTrail = getTailPriorityBreadcrumbs(crumbs);
-  const currentPathParts = current ? splitPathForTailPriority(crumbs, sep) : null;
+  const hiddenPrefixPath = breadcrumbTrail.hiddenPrefix
+    ? crumbs[breadcrumbTrail.startIndex - 1]?.path
+    : undefined;
+  const currentPathParts = current
+    ? formatTailPriorityPathParts(splitPathForTailPriority(crumbs, sep), sep)
+    : null;
   const initialLoading = status === 'loading' && !current;
   const navigating = status === 'loading' && !!current;
 
@@ -706,6 +774,7 @@ function BrowseStep({
               variant="ghost"
               size="small"
               icon
+              aria-label={t('localProjects.add.go', 'Go')}
               title={t('localProjects.add.go', 'Go')}
               onClick={onPathSubmit}
             >
@@ -716,7 +785,9 @@ function BrowseStep({
           <>
             <div {...stylex.props(styles.crumbs)}>
               {breadcrumbTrail.hiddenPrefix ? (
-                <span {...stylex.props(styles.crumbEllipsis)}>…</span>
+                <span {...stylex.props(styles.crumbEllipsis)} title={hiddenPrefixPath}>
+                  …
+                </span>
               ) : null}
               {breadcrumbTrail.visibleCrumbs.map((crumb, index) => {
                 const originalIndex = breadcrumbTrail.startIndex + index;
@@ -754,6 +825,7 @@ function BrowseStep({
               variant="ghost"
               size="small"
               icon
+              aria-label={t('localProjects.add.editPath', 'Edit path')}
               title={t('localProjects.add.editPath', 'Edit path')}
               onClick={onStartEditPath}
               disabled={!current}
@@ -822,10 +894,14 @@ function BrowseStep({
             title={errorView.title}
             description={errorView.description}
             action={
-              <Button type="button" variant="secondary" size="small" onClick={onRetry}>
-                <RefreshCw {...stylex.props(styles.icon14)} />
-                {t('common.retry', 'Retry')}
-              </Button>
+              errorView.localAgentDisabled ? (
+                <LocalAgentDisabledActions onReady={onRetry} />
+              ) : (
+                <Button type="button" variant="secondary" size="small" onClick={onRetry}>
+                  <RefreshCw {...stylex.props(styles.icon14)} />
+                  {t('common.retry', 'Retry')}
+                </Button>
+              )
             }
           />
         ) : current ? (
@@ -853,15 +929,25 @@ function BrowseStep({
               </li>
             ) : visibleEntries.length === 0 ? (
               <li {...stylex.props(styles.emptyFolder)} role="status">
-                {current.truncated
-                  ? t(
-                      'localProjects.add.noMatchingFoldersLoaded',
-                      'No loaded folders match “{{query}}”. Load more to search the rest.',
-                      { query: entryQuery.trim() }
-                    )
-                  : t('localProjects.add.noMatchingFolders', 'No folders match “{{query}}”.', {
-                      query: entryQuery.trim(),
-                    })}
+                <p {...stylex.props(styles.emptyFolderText)}>
+                  {current.truncated
+                    ? t(
+                        'localProjects.add.noMatchingFoldersLoaded',
+                        'No loaded folders match “{{query}}”. Load more to search the rest.',
+                        { query: entryQuery.trim() }
+                      )
+                    : t('localProjects.add.noMatchingFolders', 'No folders match “{{query}}”.', {
+                        query: entryQuery.trim(),
+                      })}
+                </p>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="small"
+                  onClick={() => onEntryQueryChange('')}
+                >
+                  {t('common.clear', 'Clear')}
+                </Button>
               </li>
             ) : (
               visibleEntries.map((entry) => (
@@ -1086,6 +1172,7 @@ export function AddLocalProjectDialog({
   onLocateRegistered,
 }: AddLocalProjectDialogProps) {
   const { t } = useTranslation();
+  const settingsPane = useSettingsPane();
   const close = useCallback(() => onOpenChange(false), [onOpenChange]);
   const a11yTitle = selectionOnly
     ? t('settings.projectGroups.selectFolders')
@@ -1125,7 +1212,7 @@ export function AddLocalProjectDialog({
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Content>
+      <Dialog.Content centerOn={settingsPane}>
         <Dialog.Title {...stylex.props(styles.srOnly)}>{a11yTitle}</Dialog.Title>
         <Dialog.Description {...stylex.props(styles.srOnly)}>{a11yDescription}</Dialog.Description>
         <RemoteDirectoryPicker

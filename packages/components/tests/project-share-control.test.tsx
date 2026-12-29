@@ -46,7 +46,7 @@ import {
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
-function makeRow(overrides: Partial<ProjectSettingsRow> = {}): ProjectSettingsRow {
+function makeRow(sharingOverrides: Partial<ProjectSettingsRow> = {}): ProjectSettingsRow {
   return {
     key: 'machine-1:proj-1',
     machineId: 'machine-1' as MachineId,
@@ -57,11 +57,13 @@ function makeRow(overrides: Partial<ProjectSettingsRow> = {}): ProjectSettingsRo
       name: 'lody',
       rootPath: '/repo/lody',
     },
-    sharedWithTeam: false,
-    machineSharedWithTeam: true,
+    sharing: {
+      kind: 'toggleable',
+      sharedWithTeam: false,
+      machineSharedWithTeam: true,
+      isUpdating: false,
+    },
     conversationCount: 0,
-    isUpdating: false,
-    canUpdateSharing: true,
     worktreeSetup: { scripts: {} },
     isWorktreeSetupLoading: false,
     isWorktreeSetupSaving: false,
@@ -71,7 +73,7 @@ function makeRow(overrides: Partial<ProjectSettingsRow> = {}): ProjectSettingsRo
     isWorktreeCleanupSaving: false,
     worktreeCleanupError: null,
     historyImports: [],
-    ...overrides,
+    ...sharingOverrides,
   };
 }
 
@@ -103,7 +105,14 @@ describe('ProjectShareControl', () => {
   it('uses a static action label with a Private badge and machine-share consequence when machine is private', async () => {
     const onSharedWithTeamChange = vi.fn(async () => {});
     await render({
-      row: makeRow({ sharedWithTeam: false, machineSharedWithTeam: false }),
+      row: makeRow({
+        sharing: {
+          kind: 'toggleable',
+          sharedWithTeam: false,
+          machineSharedWithTeam: false,
+          isUpdating: false,
+        },
+      }),
       onSharedWithTeamChange,
     });
 
@@ -125,7 +134,14 @@ describe('ProjectShareControl', () => {
 
   it('omits the machine-sharing warning when the machine is already shared', async () => {
     await render({
-      row: makeRow({ sharedWithTeam: false, machineSharedWithTeam: true }),
+      row: makeRow({
+        sharing: {
+          kind: 'toggleable',
+          sharedWithTeam: false,
+          machineSharedWithTeam: true,
+          isUpdating: false,
+        },
+      }),
       onSharedWithTeamChange: async () => {},
     });
 
@@ -139,7 +155,14 @@ describe('ProjectShareControl', () => {
 
   it('shows Shared status and summary when both project and machine are shared', async () => {
     await render({
-      row: makeRow({ sharedWithTeam: true, machineSharedWithTeam: true }),
+      row: makeRow({
+        sharing: {
+          kind: 'toggleable',
+          sharedWithTeam: true,
+          machineSharedWithTeam: true,
+          isUpdating: false,
+        },
+      }),
       onSharedWithTeamChange: async () => {},
     });
 
@@ -155,7 +178,14 @@ describe('ProjectShareControl', () => {
   it('warns and offers a shortcut when project sharing is on while its machine is private', async () => {
     const onOpenMachineSettings = vi.fn();
     await render({
-      row: makeRow({ sharedWithTeam: true, machineSharedWithTeam: false }),
+      row: makeRow({
+        sharing: {
+          kind: 'toggleable',
+          sharedWithTeam: true,
+          machineSharedWithTeam: false,
+          isUpdating: false,
+        },
+      }),
       onSharedWithTeamChange: async () => {},
       onOpenMachineSettings,
     });
@@ -177,7 +207,9 @@ describe('ProjectShareControl', () => {
   it('disables the switch and shows the preparing notice while the machine connects', async () => {
     const onSharedWithTeamChange = vi.fn(async () => {});
     await render({
-      row: makeRow({ canUpdateSharing: false, sharedWithTeam: false }),
+      row: makeRow({
+        sharing: { kind: 'preparing', sharedWithTeam: false, machineSharedWithTeam: true },
+      }),
       onSharedWithTeamChange,
     });
 

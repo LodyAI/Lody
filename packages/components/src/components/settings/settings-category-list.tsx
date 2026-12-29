@@ -2,27 +2,27 @@ import { preloadSettingsPanel } from './settings-code';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useCallback, useId } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Bug, ChevronRight } from 'lucide-react';
+import { ChevronRight } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { duration, ease, space } from '@lody/ui/tokens/scales.stylex';
 import { Card } from '@lody/ui/card';
-import { useAtomValue, useSetAtom } from 'jotai';
+import { useAtomValue } from 'jotai';
 import { useNavigate } from '@tanstack/react-router';
-import { bugReportDialogOpenAtom, currentWorkspaceSlugAtom, userAtom } from '@/atoms';
+import { currentWorkspaceSlugAtom, userAtom } from '@/atoms';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { useAppCapability } from '@/lib/app-platform';
 import { useOrganization } from '@/hooks/useOrganization';
 import {
   useVisibleSettingsTabs,
   type SettingsTabConfig,
-  type SettingsSectionId,
+  SETTINGS_NAV_SECTIONS,
 } from './settings-tabs';
 import { SettingsAccountEntry } from './settings-account-entry';
 import { FocusScope, useListKeyboardNavigation } from '@/ui/focus-scope';
 import { settingsSurface as surface } from './surface';
 import { useMobileSettingsFold } from '@/components/mobile/mobile-settings-fold-context';
-import { useOptionalSettingsDataCache } from './settings-data-cache';
+import { useOptionalSettingsDataCache, useSettingsUsageTimeline } from './settings-data-cache';
 import { formatCompactNumber, formatUsdTight } from '@/lib/format-compact-number';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { computeUsageShareModelSlices } from './usage-share-stats';
@@ -107,7 +107,11 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
   },
   foldUsageValue: { fontSize: '1.5em', fontWeight: 600, fontVariantNumeric: 'tabular-nums' },
-  foldUsageCost: { color: colors.secondaryLabel, fontSize: uiText.footnoteSize },
+  foldUsageCost: {
+    color: colors.secondaryLabel,
+    fontSize: uiText.footnoteSize,
+    fontVariantNumeric: 'tabular-nums',
+  },
   foldUsageVisuals: { display: 'flex', alignItems: 'end', gap: space[3], marginTop: space[2] },
   foldUsageModel: {
     display: 'flex',
@@ -139,6 +143,7 @@ const styles = stylex.create({
     minWidth: 0,
     fontSize: '10px',
     lineHeight: 1.4,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   foldUsageModelName: {
@@ -170,6 +175,7 @@ const styles = stylex.create({
     color: colors.tertiaryLabel,
     fontSize: '10px',
     lineHeight: 1,
+    fontVariantNumeric: 'tabular-nums',
   },
   inset: { marginInline: space[3] },
   heading: {
@@ -180,22 +186,30 @@ const styles = stylex.create({
     fontWeight: 400,
     color: colors.secondaryLabel,
   },
-  footer: { marginTop: 'auto', paddingTop: '20px' },
-  /** A category is one line of the section's card; the whole line is the button. */
+  /** A compact single-line category row (46px target) matching Linear iOS Settings. */
   row: {
+    boxSizing: 'border-box',
     display: 'flex',
     alignItems: 'center',
     gap: space[3],
     width: '100%',
+    minHeight: '46px',
     margin: 0,
     paddingInline: space[4],
-    paddingBlock: space[3],
+    paddingBlock: '11px',
     borderWidth: 0,
     color: colors.label,
     fontFamily: 'inherit',
     fontSize: '1em',
     textAlign: 'start',
     cursor: 'pointer',
+  },
+  /** Subtle inset hairline starting under the label's left edge (16 + 24 + 12 = 52px). */
+  rowDivider: {
+    backgroundImage: `linear-gradient(to right, color-mix(in oklab, transparent, ${colors.label} 5.5%), color-mix(in oklab, transparent, ${colors.label} 5.5%))`,
+    backgroundRepeat: 'no-repeat',
+    backgroundSize: 'calc(100% - 68px) 1px',
+    backgroundPosition: '52px 0',
   },
   /** The whole line answers the pointer, and the finger on a phone. */
   rowPressed: {
@@ -204,39 +218,32 @@ const styles = stylex.create({
     transitionTimingFunction: ease.standard,
     backgroundColor: {
       default: 'transparent',
-      ':hover': `color-mix(in oklab, ${colors.elevatedBackground}, ${colors.label} 4%)`,
-      ':active': `color-mix(in oklab, ${colors.elevatedBackground}, ${colors.label} 6%)`,
+      ':hover': `color-mix(in oklab, transparent, ${colors.label} 3%)`,
+      ':active': `color-mix(in oklab, transparent, ${colors.label} 5%)`,
     },
   },
-  /** The category's glyph, a hint at rest like every other icon in a row. */
+  /** Fixed 24px icon slot centering an 18px glyph so label x-origin stays locked at 52px. */
   rowIcon: {
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
     flexShrink: 0,
-    width: '28px',
-    height: '28px',
+    width: '24px',
+    height: '24px',
     color: colors.secondaryLabel,
   },
   glyph: { width: '18px', height: '18px' },
-  rowText: { flexGrow: 1, minWidth: 0 },
   rowLabel: {
+    flexGrow: 1,
+    minWidth: 0,
     margin: 0,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '0.95em',
+    fontSize: uiText.calloutSize,
     fontWeight: 400,
+    lineHeight: uiText.calloutLeading,
     color: colors.label,
-  },
-  rowDescription: {
-    margin: 0,
-    marginTop: '2px',
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-    fontSize: uiText.footnoteSize,
-    color: colors.secondaryLabel,
   },
   chevron: { flexShrink: 0, width: '16px', height: '16px', color: colors.tertiaryLabel },
   grid: {
@@ -272,54 +279,25 @@ type SettingsCategoryListProps = {
   workspaceName?: string;
 };
 
-/* iOS-style grouped layout for the mobile settings list. Categories
-   are bucketed into three sections so the surface reads as ordered
-   rather than a single long undifferentiated list, mirroring the
-   home Chat-tab grouping conventions (`MobileChatSectionHeading` +
-   rounded card with inter-row dividers).
-
-   The section grouping isn't load-bearing — re-order or re-bucket
-   freely. The list still works if a tab id is missing from this map
-   (we render whichever ids exist) or unknown to it (those fall into
-   `misc`). */
-const SETTINGS_SECTIONS: Array<{
-  id: Exclude<SettingsSectionId, 'account'>;
-  headingKey: string;
-  defaultHeading: string;
-}> = [
-  {
-    id: 'personal',
-    headingKey: 'settings.sections.personal',
-    defaultHeading: 'Personal',
-  },
-  {
-    id: 'workspace',
-    headingKey: 'settings.sections.workspace',
-    defaultHeading: 'Workspace',
-  },
-  {
-    id: 'other',
-    headingKey: 'settings.sections.misc',
-    defaultHeading: 'Other',
-  },
-];
-
+/* iOS-style grouped layout for the mobile settings list: the same nav groups
+   as the desktop settings nav (`SETTINGS_NAV_SECTIONS`), each a rounded card
+   with inter-row dividers. Sub-pages (`parent`) are reached from their parent
+   page, not listed here. */
 export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProps) {
   const { t, i18n } = useTranslation();
   const fold = useMobileSettingsFold();
   const usageAvailable = useAppCapability('usageAnalytics');
   const multiWorkspaceAvailable = useAppCapability('multiWorkspace');
   const settingsData = useOptionalSettingsDataCache();
-  const weekUsage = usageAvailable ? settingsData?.usageTimelineByRange.week : undefined;
+  const weekUsage = useSettingsUsageTimeline(fold && usageAvailable ? 'week' : null);
   const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const scopeId = useId();
   const navigate = useNavigate();
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
-  const setBugReportDialogOpen = useSetAtom(bugReportDialogOpenAtom);
-  const canReportBug = useAppCapability('bugReport');
   const { activeOrganization } = useOrganization();
   const user = useAtomValue(userAtom);
   const visibleTabs = useVisibleSettingsTabs().filter((tab) => tab.desktopOnly !== true);
+  const navTabs = visibleTabs.filter((tab) => tab.parent === undefined);
   const resolvedWorkspaceName = workspaceName ?? workspaceSlug ?? null;
   const isNativeApp = isNativeAppShell();
   const accountTab = visibleTabs.find((tab) => tab.section === 'account') ?? null;
@@ -392,25 +370,26 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
       />
     </div>
   ) : null;
-  const renderSections = (sections: typeof SETTINGS_SECTIONS) => (
+  const renderSections = () => (
     <>
-      {sections.map((section) => {
-        const sectionTabs = visibleTabs.filter(
+      {SETTINGS_NAV_SECTIONS.map((section) => {
+        const sectionTabs = navTabs.filter(
           (tab) => tab.section === section.id && !(tab.id === 'billing' && isNativeApp)
         );
         if (sectionTabs.length === 0) return null;
+        const heading =
+          section.headingKey && section.defaultHeading
+            ? t(section.headingKey, section.defaultHeading)
+            : null;
         return (
-          <section key={section.id} aria-label={t(section.headingKey, section.defaultHeading)}>
-            <h2 {...stylex.props(styles.heading)}>
-              {t(section.headingKey, section.defaultHeading)}
-            </h2>
+          <section key={section.id} aria-label={heading ?? undefined}>
+            {heading ? <h2 {...stylex.props(styles.heading)}>{heading}</h2> : null}
             <div {...stylex.props(surface.card, styles.inset)}>
               {sectionTabs.map((tab, index) => (
                 <SettingsCategoryRow
                   key={tab.id}
                   tab={tab}
                   label={t(tab.labelKey)}
-                  description={t(tab.descriptionKey)}
                   hasDivider={index > 0}
                   onSelect={() => openCategory(tab)}
                 />
@@ -420,19 +399,6 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
         );
       })}
     </>
-  );
-  const footer = canReportBug && (
-    <div {...stylex.props(styles.footer)}>
-      <SettingsActionRow
-        icon={Bug}
-        label={t('bugReport.title', 'Report a bug')}
-        description={t(
-          'settings.bugReport.description',
-          'Send a report with optional machine logs'
-        )}
-        onSelect={() => setBugReportDialogOpen(true)}
-      />
-    </div>
   );
 
   return (
@@ -509,7 +475,7 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
                     <div {...stylex.props(styles.foldUsageCost)}>
                       {weekUsage
                         ? `${t('workspace.usage.cost')} · ${formatUsdTight(weekUsage.totals.costUSD, locale)}`
-                        : settingsData?.workspaceId
+                        : (settingsData?.workspaceId ?? activeOrganization?.id)
                           ? t('workspace.usage.loading', 'Loading usage data...')
                           : t('workspace.usage.empty', 'No usage data in this range')}
                     </div>
@@ -567,17 +533,15 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
           </div>
           <div aria-hidden="true" style={{ flex: `0 0 ${fold.gapHeight}px` }} />
           <div data-settings-fold-lower {...stylex.props(styles.foldPanel, styles.foldLower)}>
-            <div {...stylex.props(styles.groups)}>{renderSections(SETTINGS_SECTIONS)}</div>
-            {footer}
+            <div {...stylex.props(styles.groups)}>{renderSections()}</div>
           </div>
         </>
       ) : (
         <>
           <div {...stylex.props(styles.groups)}>
             {account}
-            {renderSections(SETTINGS_SECTIONS)}
+            {renderSections()}
           </div>
-          {footer}
         </>
       )}
     </FocusScope>
@@ -587,13 +551,11 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
 function SettingsCategoryRow({
   tab,
   label,
-  description,
   hasDivider,
   onSelect,
 }: {
   tab: SettingsTabConfig;
   label: string;
-  description: string;
   hasDivider: boolean;
   onSelect: () => void;
 }) {
@@ -607,49 +569,14 @@ function SettingsCategoryRow({
       onPointerEnter={() => void preloadSettingsPanel(tab.id).catch(() => {})}
       onFocus={() => void preloadSettingsPanel(tab.id).catch(() => {})}
       onClick={onSelect}
-      {...stylex.props(styles.row, styles.rowPressed, hasDivider && surface.lineRuled)}
+      {...stylex.props(styles.row, styles.rowPressed, hasDivider && styles.rowDivider)}
     >
       <span {...stylex.props(styles.rowIcon)}>
         <Icon {...stylex.props(styles.glyph)} aria-hidden="true" />
       </span>
-      <div {...stylex.props(styles.rowText)}>
-        <h3 {...stylex.props(styles.rowLabel)}>{label}</h3>
-        <p {...stylex.props(styles.rowDescription)}>{description}</p>
-      </div>
+      <span {...stylex.props(styles.rowLabel)}>{label}</span>
       <ChevronRight {...stylex.props(styles.chevron)} aria-hidden="true" />
     </button>
-  );
-}
-
-function SettingsActionRow({
-  icon: Icon,
-  label,
-  description,
-  onSelect,
-}: {
-  icon: typeof Bug;
-  label: string;
-  description: string;
-  onSelect: () => void;
-}) {
-  return (
-    <div {...stylex.props(surface.card, styles.inset)}>
-      <button
-        type="button"
-        data-id="settings:report-bug"
-        data-scope-item="row"
-        onClick={onSelect}
-        {...stylex.props(styles.row, styles.rowPressed)}
-      >
-        <span {...stylex.props(styles.rowIcon)}>
-          <Icon {...stylex.props(styles.glyph)} aria-hidden="true" />
-        </span>
-        <div {...stylex.props(styles.rowText)}>
-          <h3 {...stylex.props(styles.rowLabel)}>{label}</h3>
-          <p {...stylex.props(styles.rowDescription)}>{description}</p>
-        </div>
-      </button>
-    </div>
   );
 }
 

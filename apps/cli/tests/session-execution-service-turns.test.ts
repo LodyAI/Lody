@@ -6,6 +6,7 @@ import {
   type PromptResponse,
 } from '@agentclientprotocol/sdk';
 import {
+  type AcpConfigOptionSummary,
   SessionStatusFactory,
   type ACPSessionId,
   type ChatFailedReason,
@@ -31,18 +32,22 @@ import { Session } from '../src/session/session';
 import { SessionEditAndResendService } from '../src/session/session-edit-and-resend-service';
 import { SessionExecutionService } from '../src/session/session-execution-service';
 import type { SessionManager } from '../src/session/session-manager';
+import { TURN_BUDGETS } from '../src/session/turn-budgets';
 import {
   recordIncompleteStartCleanup,
   type SessionStartStage,
 } from '../src/session/session-start-stage';
 import type { SessionConfig } from '../src/session/types';
 import { GitExecutableNotFoundError } from '../src/session/worktree/git-process-error';
+import type { AgentConfigId } from '@lody/shared';
+import type { SessionActivePresencePhase } from '../src/lib/loro/session-active-presence';
 import { withHistoryPort } from './history-port-fixture';
 import { composeTestSessionDoc } from './session-doc-fixture';
 import {
   cancelCompletions,
   createBaseDeps,
   createDeferred,
+  registerTestTurnRuntime,
   createGitLocalProject,
   createRetryFixture,
   createSilentLogger,
@@ -1075,6 +1080,381 @@ describe('SessionExecutionService', () => {
     expect(notices()).toHaveLength(0);
   });
 
+  const createDegradedHarness = (
+    attempts: Array<{
+      capabilities: {
+        modes: Array<{ id: string; name: string }>;
+        models: Array<{ modelId: string; name: string }>;
+        configOptions?: AcpConfigOptionSummary[];
+        sessionFork: boolean;
+      };
+      onRetire?: () => Promise<void>;
+      onTerminate?: () => Promise<void>;
+      getNativeWork?: () => 'running' | 'requires_action' | 'background' | null;
+      promptError?: Error;
+    }>,
+    options?: {
+      onNativeWorkChangedRegistered?: (count: number) => void;
+      getAcpCapabilities?: () => Promise<undefined | Record<string, unknown>>;
+    }
+  ) => {
+    const events: string[] = [];
+    const resumeFlags: Array<boolean | undefined> = [];
+    const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+    let nativeWorkListenerCount = 0;
+    const emit = (event: string, ...args: unknown[]) => {
+      for (const listener of [...(listeners.get(event) ?? [])]) {
+        listener(...args);
+      }
+    };
+    let attemptIndex = 0;
+    let activeSession: unknown = null;
+    const sessionIds: string[] = [];
+    const fixture = createRetryFixture(
+      async (config) => {
+        const index = attemptIndex++;
+        const spec = attempts[Math.min(index, attempts.length - 1)]!;
+        resumeFlags.push(config.resume);
+        events.push(`create-${index + 1}`);
+        const acpSessionId = `acp-degraded-${index + 1}` as ACPSessionId;
+        sessionIds.push(acpSessionId);
+        const session = {
+          sessionId: 'session-start-retry' as SessionId,
+          acpSessionId,
+          agentClient: {
+            isCreated: vi.fn(() => true),
+            cancel: vi.fn(async () => {}),
+            prompt: vi.fn(async () => {
+              events.push(`prompt-${index + 1}`);
+              if (spec.promptError) throw spec.promptError;
+              return { stopReason: 'end_turn' as const };
+            }),
+            getConfigOptions: () => spec.capabilities.configOptions ?? [],
+            getNativeWork: () => spec.getNativeWork?.() ?? null,
+            currentModel: undefined,
+          },
+          terminalManager: {} as unknown,
+          getWorkdir: () => '/tmp',
+          getGitHubCredentials: () => nativeSessionCredentials,
+          getHostWorkdir: () => '/tmp',
+          getParentSessionId: () => undefined,
+          getAcpCapabilities: () => spec.capabilities,
+          getAcpCapabilitySourceVersion: () => 'src-1',
+          hasLiveAgentProcess: () => activeSession === session,
+          exec: vi.fn(async () => ''),
+          terminate: vi.fn(async () => {
+            events.push(`terminate-${index + 1}`);
+            if (spec.onTerminate) await spec.onTerminate();
+          }),
+          updateGitIdentity: vi.fn(),
+          createAgent: vi.fn(async () => acpSessionId),
+          applyExecutionPlaneLimits: vi.fn(async () => {}),
+        };
+        activeSession = session;
+        return session;
+      },
+      {
+        acpSessionConfig: {
+          cliType: 'builtin',
+          agentType: 'antigravity',
+          agentConfigId: 'cfg-1' as AgentConfigId,
+          modelId: 'm1',
+        },
+        backoffDetail: 'Retrying after an incomplete agent startup',
+        createAssistantEntry: true,
+        getAcpCapabilities: (options?.getAcpCapabilities ?? (async () => undefined)) as never,
+        sessionManagerOverrides: {
+          getSession: vi.fn(() => activeSession),
+          on: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
+            const set = listeners.get(event) ?? new Set();
+            set.add(listener);
+            listeners.set(event, set);
+            if (event === 'onNativeWorkChanged') {
+              nativeWorkListenerCount += 1;
+              options?.onNativeWorkChangedRegistered?.(nativeWorkListenerCount);
+            }
+          }),
+          off: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
+            listeners.get(event)?.delete(listener);
+          }),
+          retireSessionForReconfiguration: vi.fn(async (session: { acpSessionId: string }) => {
+            const idx = sessionIds.indexOf(session.acpSessionId);
+            events.push(`retire-${idx + 1}`);
+            const spec = attempts[Math.min(Math.max(idx, 0), attempts.length - 1)]!;
+            if (spec.onRetire) await spec.onRetire();
+            if (activeSession === session) activeSession = null;
+          }),
+          detachSession: vi.fn((session: unknown) => {
+            events.push('detach');
+            if (activeSession === session) activeSession = null;
+          }),
+          terminateSession: vi.fn(async () => {
+            activeSession = null;
+          }),
+        },
+      }
+    );
+    return { ...fixture, events, resumeFlags, emit, getActiveSession: () => activeSession };
+  };
+
+  const emptyModelSelect: AcpConfigOptionSummary = {
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    type: 'select',
+    options: [],
+  };
+  const degradedCaps = {
+    modes: [{ id: 'default', name: 'Default' }],
+    models: [],
+    configOptions: [emptyModelSelect],
+    sessionFork: false,
+  };
+  const healthyCaps = {
+    modes: [{ id: 'default', name: 'Default' }],
+    models: [{ modelId: 'm1', name: 'Model 1' }],
+    configOptions: [],
+    sessionFork: false,
+  };
+
+  it('recovers from a degraded ACP startup by retiring attempt 1 before retrying once with resume', async () => {
+    vi.useFakeTimers();
+    const fx = createDegradedHarness([
+      { capabilities: degradedCaps },
+      { capabilities: healthyCaps },
+    ]);
+    const execution = fx.start();
+    await fx.backoff;
+    await vi.advanceTimersByTimeAsync(2000);
+    await execution;
+    vi.useRealTimers();
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2']);
+    expect(fx.resumeFlags).toEqual([undefined, true]);
+    expect(fx.updateAcpCapabilities).toHaveBeenCalledTimes(1);
+    expect(fx.getActiveSession()).not.toBeNull();
+    expect(fx.notices()).toHaveLength(0);
+  });
+
+  it('quarantines a persistently degraded ACP startup and retires it after the turn', async () => {
+    vi.useFakeTimers();
+    const fx = createDegradedHarness([
+      { capabilities: degradedCaps },
+      { capabilities: degradedCaps },
+    ]);
+    const execution = fx.start();
+    await fx.backoff;
+    await vi.advanceTimersByTimeAsync(2000);
+    await execution;
+    vi.useRealTimers();
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2', 'retire-2']);
+    expect(fx.updateAcpCapabilities).not.toHaveBeenCalled();
+    expect(fx.getActiveSession()).toBeNull();
+  });
+
+  it('does not spawn a replacement ACP session after Stop during degraded startup retry delay', async () => {
+    vi.useFakeTimers();
+    const fx = createDegradedHarness([{ capabilities: degradedCaps }]);
+    const execution = fx.start();
+    await fx.backoff;
+    const cancelling = fx.service.cancelSession({
+      type: 'session/cancel',
+      sessionId: 'session-start-retry' as SessionId,
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      turnId: 'assistant-start-retry',
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    await expect(cancelling).resolves.toEqual({ success: true });
+    await execution;
+    vi.useRealTimers();
+
+    expect(fx.events).toEqual(['create-1', 'retire-1']);
+    expect(fx.notices()).toHaveLength(0);
+  });
+
+  it('does not spawn an overlapping replacement when retiring degraded attempt 1 fails', async () => {
+    vi.useFakeTimers();
+    const fx = createDegradedHarness([
+      {
+        capabilities: degradedCaps,
+        onRetire: async () => {
+          throw new Error('terminate failed');
+        },
+      },
+    ]);
+    const execution = fx.start();
+    await vi.advanceTimersByTimeAsync(2000);
+    await execution;
+    vi.useRealTimers();
+
+    expect(fx.events).toEqual([
+      'create-1',
+      'retire-1',
+      'prompt-1',
+      'retire-1',
+      'detach',
+      'terminate-1',
+    ]);
+    expect(fx.updateAcpCapabilities).not.toHaveBeenCalled();
+    expect(fx.getActiveSession()).toBeNull();
+  });
+
+  it('bounds hung degraded session retirement at agentCleanupMs and releases the turn slot', async () => {
+    vi.useFakeTimers();
+    const retire2Started = createDeferred<void>();
+    const fx = createDegradedHarness([
+      { capabilities: degradedCaps },
+      {
+        capabilities: degradedCaps,
+        onRetire: () => {
+          retire2Started.resolve();
+          return new Promise<void>(() => {});
+        },
+        onTerminate: () => new Promise<void>(() => {}),
+      },
+    ]);
+    const execution = fx.start();
+    await fx.backoff;
+    await vi.advanceTimersByTimeAsync(2000);
+    await retire2Started.promise;
+    await vi.advanceTimersByTimeAsync(TURN_BUDGETS.agentCleanupMs);
+    await execution;
+    vi.useRealTimers();
+
+    expect(fx.events).toEqual([
+      'create-1',
+      'retire-1',
+      'create-2',
+      'prompt-2',
+      'retire-2',
+      'detach',
+      'terminate-2',
+    ]);
+    expect(fx.getActiveSession()).toBeNull();
+    expect(fx.service.getActiveTurnIds()).toEqual([]);
+  });
+
+  it('keeps a quarantined session alive while native background work runs and retires it once idle', async () => {
+    vi.useFakeTimers();
+    let nativeWork: 'running' | null = 'running';
+    const fx = createDegradedHarness([
+      { capabilities: degradedCaps },
+      { capabilities: degradedCaps, getNativeWork: () => nativeWork },
+    ]);
+    const execution = fx.start();
+    await fx.backoff;
+    await vi.advanceTimersByTimeAsync(2000);
+    await execution;
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2']);
+    expect(fx.getActiveSession()).not.toBeNull();
+    expect(
+      fx.service.getExecutionSnapshot('session-start-retry' as SessionId).hasReusableSession
+    ).toBe(false);
+
+    nativeWork = null;
+    fx.emit('onNativeWorkChanged', 'session-start-retry' as SessionId);
+    await vi.advanceTimersByTimeAsync(0);
+    await Promise.resolve();
+    vi.useRealTimers();
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2', 'retire-2']);
+    expect(fx.getActiveSession()).toBeNull();
+  });
+
+  it('keeps a quarantined session alive for background native work and retires it once idle', async () => {
+    vi.useFakeTimers();
+    let nativeWork: 'background' | null = 'background';
+    const fx = createDegradedHarness([
+      { capabilities: degradedCaps },
+      { capabilities: degradedCaps, getNativeWork: () => nativeWork },
+    ]);
+    const execution = fx.start();
+    await fx.backoff;
+    await vi.advanceTimersByTimeAsync(2000);
+    await execution;
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2']);
+    expect(fx.getActiveSession()).not.toBeNull();
+    expect(
+      fx.service.getExecutionSnapshot('session-start-retry' as SessionId).hasReusableSession
+    ).toBe(false);
+
+    nativeWork = null;
+    fx.emit('onNativeWorkChanged', 'session-start-retry' as SessionId);
+    await Promise.resolve();
+    await Promise.resolve();
+    vi.useRealTimers();
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2', 'retire-2']);
+    expect(fx.getActiveSession()).toBeNull();
+  });
+
+  it('retains a quarantined session across running-to-background transition until native work clears', async () => {
+    vi.useFakeTimers();
+    let nativeWork: 'running' | 'background' | null = 'running';
+    const bgWatcherReady = createDeferred<void>();
+    const retire2Finished = createDeferred<void>();
+    const fx = createDegradedHarness(
+      [
+        { capabilities: degradedCaps },
+        {
+          capabilities: degradedCaps,
+          getNativeWork: () => nativeWork,
+          onRetire: async () => {
+            retire2Finished.resolve();
+          },
+        },
+      ],
+      {
+        onNativeWorkChangedRegistered: (count) => {
+          if (count === 2) bgWatcherReady.resolve();
+        },
+      }
+    );
+    const execution = fx.start();
+    await fx.backoff;
+    await vi.advanceTimersByTimeAsync(2000);
+    await execution;
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2']);
+    expect(fx.getActiveSession()).not.toBeNull();
+
+    nativeWork = 'background';
+    fx.emit('onNativeWorkChanged', 'session-start-retry' as SessionId);
+    await bgWatcherReady.promise;
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2']);
+    expect(fx.getActiveSession()).not.toBeNull();
+
+    nativeWork = null;
+    fx.emit('onNativeWorkChanged', 'session-start-retry' as SessionId);
+    await retire2Finished.promise;
+    await Promise.resolve();
+    vi.useRealTimers();
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2', 'retire-2']);
+    expect(fx.getActiveSession()).toBeNull();
+  });
+
+  it('retires a quarantined session via acquireRelease when a non-inbox prompt fails', async () => {
+    vi.useFakeTimers();
+    const fx = createDegradedHarness([
+      { capabilities: degradedCaps },
+      { capabilities: degradedCaps, promptError: new Error('prompt boom') },
+    ]);
+    const execution = fx.start();
+    await fx.backoff;
+    await vi.advanceTimersByTimeAsync(2000);
+    await execution;
+    vi.useRealTimers();
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2', 'retire-2']);
+    expect(fx.getActiveSession()).toBeNull();
+  });
+
   it.each<{
     name: string;
     errors: unknown[];
@@ -1520,7 +1900,10 @@ describe('SessionExecutionService', () => {
       error: new Error(
         'Error running remote compact task: Connection failed: error sending request'
       ),
-      expectedFailure: null,
+      expectedFailure: [
+        'acp_unknown_error',
+        'Error running remote compact task: Connection failed: error sending request',
+      ] as const,
     },
   ])('settles context compaction after a provider prompt rejects ($name)', async (testCase) => {
     const upsertDocMeta = vi.fn(async () => {});
@@ -1616,11 +1999,7 @@ describe('SessionExecutionService', () => {
       userEmail: 'user@example.com',
     });
 
-    if (testCase.expectedFailure) {
-      expect(deps.recordChatFailure).toHaveBeenCalledWith(sessionDoc, ...testCase.expectedFailure);
-    } else {
-      expect(deps.recordChatFailure).not.toHaveBeenCalled();
-    }
+    expect(deps.recordChatFailure).toHaveBeenCalledWith(sessionDoc, ...testCase.expectedFailure);
     expect(history[0]).toMatchObject({
       finished: true,
       items: [expect.objectContaining({ toolCallId: 'compact-1', status: 'failed' })],
@@ -2158,7 +2537,6 @@ describe('SessionExecutionService', () => {
         activeTurnId = 'assistant-turn-1';
         return activeTurnId;
       }),
-      getActiveTurnId: vi.fn(() => activeTurnId),
       clearActiveTurnId: vi.fn((_sessionId, turnId) => {
         if (activeTurnId === turnId) {
           activeTurnId = undefined;
@@ -2289,10 +2667,13 @@ describe('SessionExecutionService', () => {
       onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
     });
     // Keep the real AgentClient's local abort and raw ACP tracking behavior.
-    // @ts-expect-error - inject an already-created ACP session at the transport boundary
-    agentClient.acpSessionId = 'acp-prompt-cancel' as ACPSessionId;
-    // @ts-expect-error - only prompt and cancel transport methods are needed here
-    agentClient.connection = {
+    const fakeConn = {
+      protocolVersion: 1 as const,
+      signal: new AbortController().signal,
+      closed: new Promise<void>(() => {}),
+      close: () => {},
+      rawRequest: async () => ({}),
+      rawNotify: async () => {},
       request: async (_method: string, request: { prompt: ContentBlock[] }) => {
         deliveredSteers.push(request.prompt);
         steerSubmitted.resolve();
@@ -2318,6 +2699,39 @@ describe('SessionExecutionService', () => {
         }
       },
     };
+    // @ts-expect-error - inject an already-created ACP session at the transport boundary
+    agentClient.acpSessionId = 'acp-prompt-cancel' as ACPSessionId;
+    // @ts-expect-error - inject a focused V1 transport at the boundary
+    agentClient.transport = {
+      kind: 'v1',
+      connection: fakeConn,
+      ports: {
+        cancelSession: () => fakeConn.cancel(),
+      },
+      capabilities: { protocolVersion: 1 },
+      lodyCapabilities: {},
+      agentInfo: undefined,
+      authMethods: [],
+      supportsHttpMcp: false,
+      supportsLoadSession: false,
+      supportsResume: false,
+      supportsClose: false,
+      supportsDelete: false,
+      supportsFork: false,
+      supportsForkAtTurn: false,
+      supportsAdditionalDirectories: false,
+      acknowledgedSteer:
+        completion === 'stalled-steer-request'
+          ? {
+              transport: 'request' as const,
+              requestMethod: '_session/steering',
+              appliedNotificationMethod: 'codex/steerApplied',
+              upstreamTurn: 'same' as const,
+              configPolicy: 'active' as const,
+            }
+          : null,
+      closeListener: () => {},
+    };
     const sendPrompt = agentClient.prompt.bind(agentClient);
     vi.spyOn(agentClient, 'prompt').mockImplementation((id, blocks, options) => {
       promptSignal = options?.signal;
@@ -2325,7 +2739,8 @@ describe('SessionExecutionService', () => {
     });
     if (lateApplied) {
       vi.spyOn(agentClient, 'getAcknowledgedSteerCapability').mockReturnValue({
-        provider: 'codex',
+        transport: 'request',
+        requestMethod: '_session/steering',
         appliedNotificationMethod: 'codex/steerApplied',
         upstreamTurn: 'same',
         configPolicy: 'active',
@@ -2341,15 +2756,6 @@ describe('SessionExecutionService', () => {
           completion: nativeTerminal.promise,
         };
       });
-    }
-    if (completion === 'stalled-steer-request') {
-      agentClient['acknowledgedSteerCapability'] = {
-        provider: 'codex',
-        requestMethod: '_session/steering',
-        appliedNotificationMethod: 'codex/steerApplied',
-        upstreamTurn: 'same',
-        configPolicy: 'active',
-      };
     }
     const session = {
       sessionId: 'session-prompt-cancel' as SessionId,
@@ -2390,7 +2796,6 @@ describe('SessionExecutionService', () => {
             : `assistant:${userTurnId}`;
         return activeTurnId;
       }),
-      getActiveTurnId: vi.fn(() => activeTurnId),
       clearActiveTurnId: vi.fn((_sessionId, turnId) => {
         if (activeTurnId === turnId) {
           activeTurnId = undefined;
@@ -2805,7 +3210,6 @@ describe('SessionExecutionService', () => {
           activeTurnId = `assistant:${turn}`;
           return activeTurnId;
         },
-        getActiveTurnId: () => activeTurnId,
         clearActiveTurnId: (_id, turn) => {
           if (activeTurnId === turn) activeTurnId = undefined;
         },
@@ -2861,9 +3265,11 @@ describe('SessionExecutionService', () => {
         ).resolves.toEqual({ success: true });
         const owner = (
           service as unknown as {
-            turnRuntimeBySession: Map<SessionId, { fiber?: Fiber.Fiber<unknown, unknown> }>;
+            turnControl: {
+              get(id: SessionId): { data: { fiber?: Fiber.Fiber<unknown, unknown> } } | undefined;
+            };
           }
-        ).turnRuntimeBySession.get(sessionId);
+        ).turnControl.get(sessionId)?.data;
         if (!owner?.fiber) throw new Error('Expected the running turn owner');
         const released = service
           .waitForTurnRelease(sessionId, `assistant:${userTurnId}`)
@@ -3018,7 +3424,6 @@ describe('SessionExecutionService', () => {
           activeTurnId = 'assistant-prompt-cancel-resolved';
           return activeTurnId;
         }),
-        getActiveTurnId: vi.fn(() => activeTurnId),
         clearActiveTurnId: vi.fn((_sessionId, turnId) => {
           if (activeTurnId === turnId) {
             activeTurnId = undefined;
@@ -3077,7 +3482,8 @@ describe('SessionExecutionService', () => {
       expect(deps.turnFinalization.finalizeACPState).toHaveBeenCalledTimes(2);
       expect(deps.turnFinalization.finalizeACPState).toHaveBeenLastCalledWith(
         'session-prompt-cancel-resolved',
-        'assistant-prompt-cancel-resolved'
+        'assistant-prompt-cancel-resolved',
+        'cancelled'
       );
       expect(deps.processMessageQueue).not.toHaveBeenCalled();
       expect(upsertDocMeta).toHaveBeenCalledWith('session-session-prompt-cancel-resolved', {
@@ -3154,7 +3560,6 @@ describe('SessionExecutionService', () => {
       },
       sessionManager,
       beginConversationTurn: vi.fn(() => 'assistant-finalizing-turn'),
-      getActiveTurnId: vi.fn(() => undefined),
       workspaceDocument: {
         repo: {
           upsertDocMeta,
@@ -3296,17 +3701,39 @@ describe('SessionExecutionService', () => {
 
   it('cancels an active session and reports success', async () => {
     const upsertDocMeta = vi.fn(async () => {});
+    const promptStarted = createDeferred<void>();
+    const finishPrompt = createDeferred<void>();
     const sessionDoc = withHistoryPort({
+      getMetaState: vi.fn(async () => ({ isArchived: false })),
+      setBaseBranch: vi.fn(async () => {}),
       getHistory: vi.fn(() => []),
       setStatus: vi.fn(async () => {}),
       updateHistory: vi.fn(async () => {}),
+      waitUntilSynced: vi.fn(async () => {}),
     });
     const session = {
+      sessionId: 'session-3' as SessionId,
       acpSessionId: 'acp-3' as ACPSessionId,
       agentClient: {
         isCreated: vi.fn(() => true),
-        cancel: vi.fn(async () => {}),
+        prompt: vi.fn(async () => {
+          promptStarted.resolve();
+          await finishPrompt.promise;
+          return { stopReason: 'cancelled' };
+        }),
+        cancel: vi.fn(async () => {
+          finishPrompt.resolve();
+        }),
       },
+      getWorkdir: () => '/tmp',
+      getHostWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
+      getParentSessionId: () => undefined,
+      exec: vi.fn(async () => ''),
+      terminate: vi.fn(async () => {}),
+      createAgent: vi.fn(async () => 'acp-3'),
+      updateGitIdentity: vi.fn(),
+      applyExecutionPlaneLimits: vi.fn(async () => {}),
     };
     const sessionManager = {
       getSession: vi.fn(() => session),
@@ -3318,7 +3745,7 @@ describe('SessionExecutionService', () => {
     } as unknown as SessionManager;
     const deps = createBaseDeps({
       sessionManager,
-      getActiveTurnId: vi.fn(() => 'assistant-turn-1'),
+      beginConversationTurn: vi.fn(() => 'assistant-turn-1'),
       workspaceDocument: {
         repo: {
           upsertDocMeta,
@@ -3335,6 +3762,20 @@ describe('SessionExecutionService', () => {
     });
 
     const service = new SessionExecutionService(deps);
+    const running = service.continueSession({
+      type: 'session/chat',
+      sessionId: 'session-3' as SessionId,
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+      acpSessionConfig: { prompt: 'hello', cliType: 'builtin', agentType: 'codex' },
+      userTurnId: 'turn-cancel-1',
+      userId: 'user-1',
+      userName: 'User',
+      userEmail: 'user@example.com',
+    });
+    await promptStarted.promise;
+
     const result = await service.cancelSession({
       type: 'session/cancel',
       sessionId: 'session-3' as SessionId,
@@ -3342,6 +3783,7 @@ describe('SessionExecutionService', () => {
       workspaceId: 'workspace-1' as WorkspaceId,
       turnId: 'assistant-turn-1',
     });
+    await running;
 
     expect(result).toEqual({ success: true });
     expect(session.agentClient.cancel).toHaveBeenCalledWith('acp-3');
@@ -3356,19 +3798,43 @@ describe('SessionExecutionService', () => {
   });
 
   it('keeps cancel successful when cancellation finalization side effects fail', async () => {
+    const promptStarted = createDeferred<void>();
+    const finishPrompt = createDeferred<void>();
     const sessionDoc = withHistoryPort({
+      getMetaState: vi.fn(async () => ({ isArchived: false })),
+      setBaseBranch: vi.fn(async () => {}),
       getHistory: vi.fn(() => []),
-      setStatus: vi.fn(async () => {
-        throw new Error('status write failed');
+      setStatus: vi.fn(async (status: SessionStatus) => {
+        if (status.type === 'idle') {
+          throw new Error('status write failed');
+        }
       }),
       updateHistory: vi.fn(async () => {}),
+      waitUntilSynced: vi.fn(async () => {}),
     });
     const session = {
+      sessionId: 'session-cancel-finalizer-fail' as SessionId,
       acpSessionId: 'acp-cancel-finalizer-fail' as ACPSessionId,
       agentClient: {
         isCreated: vi.fn(() => true),
-        cancel: vi.fn(async () => {}),
+        prompt: vi.fn(async () => {
+          promptStarted.resolve();
+          await finishPrompt.promise;
+          return { stopReason: 'cancelled' };
+        }),
+        cancel: vi.fn(async () => {
+          finishPrompt.resolve();
+        }),
       },
+      getWorkdir: () => '/tmp',
+      getHostWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
+      getParentSessionId: () => undefined,
+      exec: vi.fn(async () => ''),
+      terminate: vi.fn(async () => {}),
+      createAgent: vi.fn(async () => 'acp-cancel-finalizer-fail'),
+      updateGitIdentity: vi.fn(),
+      applyExecutionPlaneLimits: vi.fn(async () => {}),
     };
     const sessionManager = {
       getSession: vi.fn(() => session),
@@ -3380,7 +3846,7 @@ describe('SessionExecutionService', () => {
     } as unknown as SessionManager;
     const deps = createBaseDeps({
       sessionManager,
-      getActiveTurnId: vi.fn(() => 'assistant-turn-finalizer-fail'),
+      beginConversationTurn: vi.fn(() => 'assistant-turn-finalizer-fail'),
       workspaceDocument: {
         repo: {
           upsertDocMeta: vi.fn(async () => {}),
@@ -3397,6 +3863,20 @@ describe('SessionExecutionService', () => {
     });
 
     const service = new SessionExecutionService(deps);
+    const running = service.continueSession({
+      type: 'session/chat',
+      sessionId: 'session-cancel-finalizer-fail' as SessionId,
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+      acpSessionConfig: { prompt: 'hello', cliType: 'builtin', agentType: 'codex' },
+      userTurnId: 'turn-cancel-finalizer-fail',
+      userId: 'user-1',
+      userName: 'User',
+      userEmail: 'user@example.com',
+    });
+    await promptStarted.promise;
+
     const result = await service.cancelSession({
       type: 'session/cancel',
       sessionId: 'session-cancel-finalizer-fail' as SessionId,
@@ -3404,10 +3884,11 @@ describe('SessionExecutionService', () => {
       workspaceId: 'workspace-1' as WorkspaceId,
       turnId: 'assistant-turn-finalizer-fail',
     });
+    await running;
 
     expect(result).toEqual({ success: true });
     expect(session.agentClient.cancel).toHaveBeenCalledWith('acp-cancel-finalizer-fail');
-    expect(deps.turnFinalization.finalizeACPState).toHaveBeenCalledTimes(1);
+    expect(deps.turnFinalization.finalizeACPState).toHaveBeenCalled();
   });
 
   it('ignores a cancel request for a stale turn id', async () => {
@@ -3434,7 +3915,6 @@ describe('SessionExecutionService', () => {
     } as unknown as SessionManager;
     const deps = createBaseDeps({
       sessionManager,
-      getActiveTurnId: vi.fn(() => 'assistant-turn-2'),
       workspaceDocument: {
         repo: {
           upsertDocMeta,
@@ -3451,6 +3931,12 @@ describe('SessionExecutionService', () => {
     });
 
     const service = new SessionExecutionService(deps);
+    const liveHandle = registerTestTurnRuntime(service, 'session-stale-cancel' as SessionId, {
+      turnId: 'assistant-turn-2',
+      userTurnId: 'turn-running-2',
+      session,
+      promptInFlight: true,
+    });
     const result = await service.cancelSession({
       type: 'session/cancel',
       sessionId: 'session-stale-cancel' as SessionId,
@@ -3461,6 +3947,7 @@ describe('SessionExecutionService', () => {
 
     expect(result).toEqual({ success: true });
     expect(session.agentClient.cancel).not.toHaveBeenCalled();
+    expect(liveHandle.isCancelled).toBe(false);
     expect(upsertDocMeta).toHaveBeenCalledWith('session-session-stale-cancel', {
       lastCanceledTurn: undefined,
     });
@@ -3500,7 +3987,6 @@ describe('SessionExecutionService', () => {
     } as unknown as SessionManager;
     const deps = createBaseDeps({
       sessionManager,
-      getActiveTurnId: vi.fn(() => undefined),
       workspaceDocument: {
         repo: {
           upsertDocMeta,

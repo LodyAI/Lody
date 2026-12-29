@@ -85,7 +85,7 @@ export function createCloudPrAssociationPort(options: {
             : 'network failure';
         const recovery =
           repositoryNotLinked || status === 403
-            ? 'Ask a workspace administrator to check Settings > GitHub, the active GitHub App installation and repository access.'
+            ? 'Ask a workspace administrator to check Settings > Projects > GitHub connection, the active GitHub App installation and repository access.'
             : status === 401
               ? 'Check this machine’s Lody credentials.'
               : 'Check the network and backend availability.';

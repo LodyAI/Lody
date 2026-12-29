@@ -7,21 +7,21 @@ import {
   applyAgentRoleProposal,
   getServerNow,
   getWorkspaceFlockDocId,
-  listWorkspaceAgentRoles,
-  readWorkspaceFlockRowsFromFlock,
+  readWorkspaceAgentRolesFromFlock,
   type AgentRoleProposalCommand,
   type AgentRoleProposalMeta,
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
-import type { SessionBackend } from '@/session/session-backend';
+import type { SessionHistoryReadPort, SessionHistoryWritePort } from '@/session/session-backend';
 import { createSessionBackend } from '@/session/session-backend';
 import type { LoroDocumentManager } from './loro/doc';
 import { WorkspaceSyncUnavailableError } from './command-runtime';
 
 /** The durable notice is the retry receipt. Publishing never changes the Role catalog. */
 export async function publishAgentRoleProposal(
-  backend: Pick<SessionBackend, 'readTurn' | 'appendHistoryTurn'>,
+  backend: Pick<SessionHistoryReadPort, 'readTurn'> &
+    Pick<SessionHistoryWritePort, 'appendHistoryTurn'>,
   command: AgentRoleProposalCommand,
   userId: string,
   prepare: () => Promise<AgentRoleProposalMeta>,
@@ -92,7 +92,7 @@ export async function proposeAgentRole(args: {
       }
     }
     const handle = await manager.repo.openFlockDoc(docId);
-    const roles = listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(handle.flock));
+    const roles = readWorkspaceAgentRolesFromFlock(handle.flock);
     const existing =
       command.action === 'update' ? roles.find((role) => role.id === command.roleId) : undefined;
     if (command.action === 'create')

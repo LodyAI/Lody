@@ -19,25 +19,35 @@ const INTERACTIVE_TAB_CONTEXT = [
   'input',
   'textarea',
   'select',
+  'form',
   '[contenteditable=""]',
   '[contenteditable="true"]',
   '[role="dialog"]',
+  '[role="alertdialog"]',
   '[role="menu"]',
   '[role="listbox"]',
   '[role="grid"]',
   '[role="tree"]',
   '[cmdk-root]',
-  '[data-radix-focus-guard]'
+  '[data-radix-focus-guard]',
+  '[data-native-tab-scope]'
 ].join(', ')
 
-export function installNativeTabBehavior(): void {
+export function installNativeTabBehavior(
+  options: { readonly isPreviewFocused?: () => boolean } = {}
+): void {
   if (typeof window === 'undefined') return
   window.addEventListener(
     'keydown',
     (event) => {
       if (event.key !== 'Tab' || event.defaultPrevented) return
+      if (options.isPreviewFocused?.()) return
       const target = event.target instanceof Element ? event.target : document.activeElement
-      if (target instanceof Element && target.closest(INTERACTIVE_TAB_CONTEXT)) return
+      if (
+        target instanceof Element &&
+        (target.tagName === 'IFRAME' || target.closest(INTERACTIVE_TAB_CONTEXT))
+      )
+        return
       // General app chrome: swallow the focus-traversal so it feels like a native window.
       event.preventDefault()
     },

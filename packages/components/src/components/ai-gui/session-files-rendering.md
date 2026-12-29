@@ -52,14 +52,15 @@ File attachments use `file` blocks; the product contract is in
   one toolbar under the tab strip and lets the body fill the panel, with no card,
   border, radius or close button. Hosts without a side panel keep the modal:
   mobile uses the Drawer below, and the desktop history reader the Dialog.
-  Complete HTML fallback attachments open in the shared `ReadOnlyHtmlPreview`, with
-  an eye toggle beside Copy in the existing header. Source mode and Copy retain
-  the original text; loading, errors and truncated HTML never mount the iframe.
+  Complete standalone HTML attachments open in `StaticHtmlScriptPreview` on
+  credentialless Electron, with inline scripts enabled automatically. Other hosts
+  use `ReadOnlyHtmlPreview`. The eye button and Copy preserve the original source.
+  Only the active rendered view mounts a frame. Loading, errors and truncated HTML
+  never mount one. See [static preview policy](../../../../../.agents/docs/sessions-browser.md).
   On mobile, all these file types use a bottom Drawer/Sheet taking approximately
   94dvh (respecting top and bottom safe areas), with a fixed header and scrolling
   body; HTML fills the available body. The desktop Dialog fallback keeps its
-  55vh content cap. Preview uses the script-free sandbox, with no
-  live-file provenance or Browser connection required.
+  55vh content cap. Standalone preview requires no live-file provenance or Browser connection.
   Story: `SessionFilePreviewPanel.stories.tsx` (`SidePanel*` for the pane).
 - `view.tsx` `SessionFileGroup` routes previews (HTML surface, side-panel tab, modal
   fallback) and resolves the pending machine name. Both render switches and `UserChatBubble` route `file` blocks through it.
@@ -74,9 +75,9 @@ File attachments use `file` blocks; the product contract is in
   (`isNativeAppShell()`): web/electron uses blob + `<a download>`; native mobile routes to
   `@/lib/session-file-native-save.ts` (Capacitor Filesystem chunked base64 write to the
   cache dir → Share sheet → best-effort cleanup; never buffers the whole file). Base64
-  streaming math is in `@/lib/base64-chunk.ts` (tested by `tests/base64-chunk.test.ts`).
+  streaming math is in `@/lib/base64-chunk.ts`.
   Capacitor plugins stay dynamically imported so web/electron bundles remain clean.
-- A group of image attachments is ONE wrapping row (`IMAGE_ATTACHMENT_ROW_CLASS` in
+- A group of image attachments is ONE wrapping row (`viewStyles.imageRow` in
   `view.tsx`), used by `ImageGroupBubble` and the user row's grouped `image` items.
   Never give it a fixed column count or a max width: the thumbnail is a fixed square,
   so a `grid-cols-2` turned a thirteen-image turn into a two-wide tower that scrolled
@@ -207,7 +208,9 @@ the extra thumbnail-load gap documented in the
 - `react-photo-view@1.2.7` is patched in root `patches/` to hard-clamp the MINIMUM
   pinch scale at `1` (no shrink-below-fit rubber band; max stays 6×). Do not replace
   this with an outer `overlayRender`/React state clamp; that fights PhotoView's touch
-  state.
+  state. The same patch cancels the open animation's timer and frames when a photo
+  unmounts; upstream leaves a 400 ms timer that fires after jsdom teardown in
+  tests as `window is not defined`.
 - One viewer, two presentations (`zoomable-image-viewer.css`): touch keeps the
   full-bleed overlay; desktop (`useIsMobile() === false`) gets a lightbox — the
   photo inset by a `transform: scale()`, a translucent + blurred mask
@@ -217,15 +220,26 @@ the extra thumbnail-load gap documented in the
   the photo by capping `width`/`height` (PhotoView centers the box IT sized, so a
   capped box lands off center) or by padding (it erases an image smaller than the
   inset).
-- Right-click inside the viewer opens a NATIVE Copy / Save menu, Electron only
-  (`../../lib/image-preview-export.ts` + `apps/electron/.../image-export-service.ts`).
-  The image is a `blob:` URL, so main cannot download it: main pops the menu and
-  the renderer sends bytes for the chosen action — PNG re-encoded through a canvas
-  for the clipboard, original encoding for the save. Callers pass `fileName` on
-  each `ZoomableImageViewerItem` for the save-dialog default. With no preload
-  bridge the handler must not `preventDefault()`: web keeps the browser's menu.
-- Still plain non-zoomable `<img>`, by scope not by accident: tool-call `image`
-  content blocks in `view.tsx` and markdown images in `markdown-renderer.tsx`.
+- Right-click inside the viewer or directly on inline conversation/file images
+  opens a NATIVE Copy / Save menu, Electron only
+  (`../../lib/image-preview-export.ts` + `useImageExportContextMenu` in
+  `../shared/zoomable-image-viewer.tsx` + `apps/electron/.../image-export-service.ts`).
+  The image lives in the renderer as a `blob:`/`data:`/`lody-resource:` URL, so
+  main cannot download it: main pops the menu and the renderer sends bytes for
+  the chosen action — PNG re-encoded through a canvas for the clipboard,
+  original encoding for the save. Inline attachment thumbnails fetch original
+  bytes on demand only after Copy or Save is picked, and `data:` URLs decode
+  directly without `fetch()` so Electron's `connect-src` CSP never rejects them.
+  Callers pass `fileName` on each `ZoomableImageViewerItem` (or derive it from a
+  non-opaque URL) for the save-dialog default. With no preload bridge the
+  handler must not `preventDefault()`: web keeps the browser's menu. Read-only
+  history views suppress export on both inline and full-screen images.
+- Tool-call `image` content blocks (`view.tsx`), live workspace Markdown images
+  (`markdown-file-image.tsx`), and non-linked Markdown images
+  (`markdown-renderer.tsx`) also reuse `ZoomableImageViewer` on click. Markdown
+  images wrapped in a link (such as badges) keep normal link navigation and
+  avoid nesting a button inside an anchor, while retaining inline right-click
+  export in Electron.
 
 Path-based local image attachments on the original desktop use their payload path
 and display an inline image through Electron’s file-resource URL, with the existing zoomable

@@ -25,6 +25,7 @@ export function filterMachineFleetItems(
   options: {
     preset: MachineFleetFilterPreset;
     query: string;
+    ownerUserId?: string;
     ownerByUserId?: ReadonlyMap<string, MachineTabOwner>;
   }
 ): MachineTabItem[] {
@@ -32,6 +33,7 @@ export function filterMachineFleetItems(
   return items.filter((item) => {
     if (options.preset === 'online' && !item.isOnline) return false;
     if (options.preset === 'mine' && !item.isOwn) return false;
+    if (options.ownerUserId && item.machine.ownerUserId !== options.ownerUserId) return false;
     if (!normalizedQuery) return true;
     const ownerName = item.machine.ownerUserId
       ? (options.ownerByUserId?.get(item.machine.ownerUserId)?.name ?? '')

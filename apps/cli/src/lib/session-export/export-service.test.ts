@@ -2,7 +2,7 @@ import { ScheduleRepository } from '@lody/shared/schedule-repository';
 import { LoroRepo } from 'loro-repo';
 import { uploadEncryptedAttachment } from '@lody/shared';
 import { type SessionMeta, type WorkspaceId } from '@lody/shared';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -10,7 +10,7 @@ import type { LoroDocumentManager } from '../loro/doc';
 import { exportWorkspaceData } from './export-service';
 import { toExportSessionSummary } from './formatters';
 import { buildTranscriptMarkdown } from './markdown';
-import { prepareExportOutputDir } from './output-dir';
+import { ensureExportDir, prepareExportOutputDir } from './output-dir';
 
 vi.mock('@/utils/const', () => ({ LODY_SERVER_URL: 'https://api.example.test' }));
 
@@ -147,6 +147,31 @@ it.each(['download', 'no-download', 'missing-manifest', 'unavailable-key'])(
       expect(
         await readFile(path.join(outputDir, 'schedules/synthetic-schedule/schedule.md'), 'utf8')
       ).toContain('SYNTHETIC_SCHEDULE_EXPORT');
+      if (process.platform !== 'win32') {
+        const modeOf = async (rel: string) => (await stat(path.join(outputDir, rel))).mode & 0o777;
+        expect(await modeOf('.')).toBe(0o700);
+        expect(await modeOf('sessions')).toBe(0o700);
+        expect(await modeOf('sessions/synthetic')).toBe(0o700);
+        expect(await modeOf('sessions/synthetic/artifacts')).toBe(0o700);
+        expect(await modeOf('sessions/synthetic/artifacts/attachments')).toBe(0o700);
+        expect(await modeOf('schedules')).toBe(0o700);
+        expect(await modeOf('schedules/synthetic-schedule')).toBe(0o700);
+        expect(await modeOf('manifest.json')).toBe(0o600);
+        expect(await modeOf('meta.json')).toBe(0o600);
+        expect(await modeOf('sessions/index.json')).toBe(0o600);
+        expect(await modeOf('sessions/synthetic/transcript.json')).toBe(0o600);
+        expect(await modeOf('sessions/synthetic/transcript.md')).toBe(0o600);
+        expect(await modeOf('sessions/synthetic/artifacts/attachments/index.json')).toBe(0o600);
+        expect(await modeOf('schedules/index.json')).toBe(0o600);
+        expect(await modeOf('schedules/synthetic-schedule/schedule.json')).toBe(0o600);
+        expect(await modeOf('schedules/synthetic-schedule/schedule.md')).toBe(0o600);
+        if (scenario === 'download') {
+          expect(await modeOf('sessions/synthetic/artifacts/attachments/files')).toBe(0o700);
+          expect(
+            await modeOf(path.posix.join('sessions/synthetic', attachments[0].relativePath))
+          ).toBe(0o600);
+        }
+      }
     } finally {
       vi.unstubAllGlobals();
       await repo.destroy();
@@ -233,5 +258,73 @@ describe('prepareExportOutputDir', () => {
     await writeFile(path.join(target, 'notes.txt'), 'keep out', 'utf8');
 
     await expect(prepareExportOutputDir(target)).rejects.toThrow(/Output directory is not empty/);
+  });
+
+  it('tightens empty directories to 0700 for encrypted exports', async () => {
+    if (process.platform === 'win32') return;
+    const target = await mkdtemp(path.join(tmpdir(), 'lody-export-mode-'));
+    tempDirs.push(target);
+    await chmod(target, 0o755);
+
+    await prepareExportOutputDir(target, { encrypted: true });
+    expect((await stat(target)).mode & 0o777).toBe(0o700);
+  });
+
+  it('preserves existing parent directory permissions on encrypted export success and failure', async () => {
+    if (process.platform === 'win32') return;
+    const parent = await mkdtemp(path.join(tmpdir(), 'lody-export-parent-'));
+    tempDirs.push(parent);
+    await chmod(parent, 0o775);
+
+    // ensureExportDir only tightens newly created subdirectories.
+    const nested = path.join(parent, 'new-workspace', 'sessions');
+    await ensureExportDir(nested, { encrypted: true });
+    expect((await stat(parent)).mode & 0o777).toBe(0o775);
+    expect((await stat(path.join(parent, 'new-workspace'))).mode & 0o777).toBe(0o700);
+    expect((await stat(nested)).mode & 0o777).toBe(0o700);
+
+    // Full encrypted export into a fresh workspace subdir preserves parent mode on success.
+    const repo = await LoroRepo.create({});
+    await repo.upsertDocMeta('session-synthetic', {
+      id: 'synthetic',
+      title: 'Private export',
+      createdAt: '2026-01-01T00:00:00Z',
+    });
+    const successDir = path.join(parent, 'ws-ok');
+    const failDir = path.join(parent, 'ws-fail');
+    try {
+      await exportWorkspaceData({
+        manager: {
+          repo,
+          getSessionHistorySnapshot: async () => [],
+        } as unknown as LoroDocumentManager,
+        workspace: { id: 'ws-ok', slug: 'ws-ok', name: 'Protected', contentMode: 'e2ee' },
+        cliToken: 'synthetic',
+        outputDir: successDir,
+        downloadImages: false,
+      });
+      expect((await stat(parent)).mode & 0o777).toBe(0o775);
+      expect((await stat(successDir)).mode & 0o777).toBe(0o700);
+      expect((await stat(path.join(successDir, 'manifest.json'))).mode & 0o777).toBe(0o600);
+
+      // Failed export also leaves the existing parent directory untouched.
+      await expect(
+        exportWorkspaceData({
+          manager: {
+            repo,
+            getSessionHistorySnapshot: async () => {
+              throw new Error('synthetic export failure');
+            },
+          } as unknown as LoroDocumentManager,
+          workspace: { id: 'ws-fail', slug: 'ws-fail', name: 'Protected', contentMode: 'e2ee' },
+          cliToken: 'synthetic',
+          outputDir: failDir,
+          downloadImages: false,
+        })
+      ).rejects.toThrow('synthetic export failure');
+      expect((await stat(parent)).mode & 0o777).toBe(0o775);
+    } finally {
+      await repo.destroy();
+    }
   });
 });

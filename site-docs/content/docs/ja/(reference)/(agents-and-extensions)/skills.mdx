@@ -1,0 +1,82 @@
+---
+title: スキル
+description: 標準スキルディレクトリからプロジェクトおよびマシングローバルの SKILL.md 指示セットを自動検出し、読み取り専用の skills-lock.json エントリを確認し、@ または $ でスキルを呼び出します。
+---
+
+# スキル
+
+Lody はプロジェクトやエージェント実行マシンから、再利用可能な Agent Skills（`SKILL.md` ファイルを含むディレクトリ）を自動検出します。Lody におけるスキルは**読み取り専用**です。Lody は参照時にスキャン・表示・展開を行い、ファイルのインストールや編集はリポジトリまたは CLI ツール側が管理します。
+
+<Callout type="idea" title="Lody 公式のインストール可能スキルをお探しですか？">
+Grok Bot、Muse、Claude Code、Codex などの外部エージェントやボットに Lody の使い方と `lody` CLI でのタスク委譲を学ばせるには、[Lody Skills（`LodyAI/skills`）](/ja/docs/lody-skills)を参照してください。
+</Callout>
+
+## スキルのスキャン対象ディレクトリ
+
+| スコープ | 標準スキャン対象ディレクトリ | 補足 |
+| --- | --- | --- |
+| **Project** | `.agents/skills`、`.claude/skills`、`.codex/skills` | ローカルプロジェクトディレクトリ、または GitHub リポジトリのデフォルトブランチからスキャンします。対応ランタイム向けにはプロバイダー固有ディレクトリ（`.agent/skills`、`.dsh/skills`、`.minimax/skills` 等）も検出されます。 |
+| **Global** | `~/.agents/skills`、`~/.claude/skills`、`~/.codex/skills` | 対象マシン上でデーモンを実行している OS ユーザー配下をスキャンします。マシン固有であり、アクティブな ACP プロバイダーが対応するディレクトリに絞り込まれます（Codex では `~/.codex/skills/.system` 配下の組み込みシステムスキルも表示されます）。 |
+| **`skills-lock.json`** | リポジトリルートの `skills-lock.json` | インストール済みスキルディレクトリを gitignore し `skills-lock.json` をコミットする GitHub リポジトリでは、ロックファイルに宣言されたエントリを読み取り専用メタデータ（ソース、ref / コミット、ローカルエントリの場合はリポジトリ内 `SKILL.md`）として表示します。 |
+
+<Callout type="info" title="gitignore されたスキルディレクトリと Worktree セットアップ">
+ローカルプロジェクトでは、ディスク上に存在する gitignore 済みスキルディレクトリも自動でスキャンされます。一方 `skills-lock.json` を使う GitHub リポジトリでは、ロックされた外部スキルは Git ツリー内に実体が存在しないため、[Worktree セットアップ](/ja/docs/worktrees)中にインストールするまで `$` メンション候補から除外されます。
+
+```bash
+# Worktree セットアップスクリプトの例（Settings → Projects → [repo] → Worktree setup）
+npx -y skills install --frozen-lockfile
+```
+</Callout>
+
+## 最小の `SKILL.md` テンプレート
+
+スキャン対象のスキルディレクトリ配下にフォルダーを作成し（例：`.agents/skills/code-review/SKILL.md`）、YAML フロントマターを記述します。
+
+```markdown
+---
+name: code-review
+display_name: Code Review
+description: Audit a pull request for correctness, security, and regressions.
+---
+
+1. Read the full diff and linked issue before commenting.
+2. Report P0/P1 findings with file paths and concrete reproduction steps.
+```
+
+- `name` は `$code-review` として呼び出す際の正規トリガーです。
+- `display_name`（任意）を設定すると、メンショントークンは `$name` のまま維持しつつ、スキル一覧に分かりやすい表示名を表示できます。
+
+## `@` または `$` でスキルを呼び出す
+
+任意のプロンプトにスキルを添付する方法は 2 つあります。
+
+- **`$`**（日本語・中国語 IME の全角 **`¥`** / **`￥`** にも対応）を入力してスキルピッカーへ直接移動し、名前または表示名で絞り込む。
+- **`@`** を入力して **Skills** を選ぶ（または 6 種類のメンションカテゴリを横断検索する）。
+
+<MentionPreview locale="ja" kind="skill" />
+
+コンポーザーにはコンパクトな `$skill-name` チップが挿入されます。メッセージを送信すると、Lody が該当する `SKILL.md` のパスを解決して選択中のエージェントが読み込んで従えるようにします。ピッカーにはアクティブな ACP プロバイダーと互換性のあるディレクトリのみが表示されます。
+
+## 閲覧、更新、シンボリックリンクのルール
+
+- **デスクトップ / Web：** **Settings → Projects** を開いてプロジェクトを選び、**Skills** タブに切り替えると、ソースパスごとに整理されたスキル一覧とレンダリング済み `SKILL.md` を閲覧できます。
+- **モバイル（iOS / Android）：** チャット入力欄から `$` または `@` でプロジェクトおよびマシングローバルのスキルを直接呼び出せます。
+- **キャッシュとオフライン表示：** スキルメタデータはローカルにキャッシュされバックグラウンドで更新されます。マシンがオフラインの間も、キャッシュ済みエントリが古い可能性を示すインジケーター付きで閲覧できます。
+- **シンボリックリンク：** プロジェクトルートまたはユーザーホームの境界内に収まるシンボリックリンクのみ辿られます。安全でないリンクやリンク切れは自動でスキップされます。
+
+## 次のステップ
+
+<Cards>
+  <Card href="/ja/docs/lody-skills" title="Lody Skills">
+    `LodyAI/skills` から公式の `lody` / `lody-cli` スキルを外部エージェントやボットへ導入します。
+  </Card>
+  <Card href="/ja/docs/mention" title="メンション (@ & $)">
+    ファイル、セッション、Agent Roles、Issue、PR、スキルの全 6 カテゴリを確認します。
+  </Card>
+  <Card href="/ja/docs/worktrees" title="Worktree とセットアップスクリプト">
+    新しい Worktree の起動時に、ロック済みスキルやプロジェクト依存関係を自動インストールします。
+  </Card>
+  <Card href="/ja/docs/mcp" title="MCP サーバー">
+    再利用可能な `SKILL.md` 指示セットを外部 MCP ツールと組み合わせます。
+  </Card>
+</Cards>

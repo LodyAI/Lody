@@ -1,67 +1,61 @@
-import { useCallback, useSyncExternalStore } from 'react';
-import { getServerNow } from '@lody/shared';
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
+import { getServerTimeOffset } from '@lody/shared';
 
 import { useStableNow } from '@/hooks/use-stable-now';
 import {
   getCodexResetForecastStore,
+  resolveCodexResetForecast,
   type CodexResetForecastState,
-} from '@/lib/codex-reset-forecast-store';
-import {
-  isCodexResetWatchExpired,
-  selectActiveCodexResetWatch,
-  type CodexResetWatch,
+  type CodexResetForecastView,
 } from '@/lib/codex-reset-forecast';
+
+const IDLE_STATE: CodexResetForecastState = { status: 'idle' };
+const noopSubscribe = () => () => {};
+const getIdleSnapshot = () => IDLE_STATE;
 
 export type UseCodexResetForecastResult = {
   state: CodexResetForecastState;
-  /** The forecast only while it is still in force; `null` otherwise. */
-  watch: CodexResetWatch | null;
-  /** A forecast was loaded but has already lapsed. */
-  isExpired: boolean;
+  view: CodexResetForecastView;
+  /** Server-synced timestamp updated on the shared 60s tick while active. */
   nowMs: number;
-  /**
-   * Call when the user OPENS a surface that shows the forecast. Nothing loads
-   * on mount, so a surface that never opens never requests anything.
-   */
-  revalidate: () => void;
-  /** Force a fetch, ignoring the store's freshness window. */
+  /** Force a refresh (e.g. from the dialog's retry button). */
   refresh: () => void;
 };
 
 /**
- * Reads the shared Codex reset forecast. `enabled` is false on every surface
- * that is not a first-party Codex provider, and no request is made there.
+ * Connects a surface to the shared Codex reset forecast store.
  *
- * This hook deliberately has NO load effect: mounting a chip, a popover trigger
- * or a closed dialog must not hit the network. Each entry point calls
- * `revalidate()` from the interaction that reveals the forecast.
+ * - `enabled === false`: zero store subscriptions, zero timer subscriptions, no requests, idle state.
+ * - `enabled === true, active === false` (e.g. a closed dialog finishing its exit transition):
+ *   unsubscribed from both the store and the 60s clock, triggers no requests, yet keeps reading
+ *   the last cached snapshot so closing animations never flash a loading state.
+ * - `enabled && active`: subscribed to store + 60s clock and revalidates once on reveal.
  */
-export function useCodexResetForecast(enabled: boolean): UseCodexResetForecastResult {
+export function useCodexResetForecast(
+  enabled: boolean,
+  active = enabled
+): UseCodexResetForecastResult {
+  const isLive = enabled && active;
   const store = getCodexResetForecastStore();
-  const state = useSyncExternalStore(store.subscribe, store.getState, store.getState);
+  const state = useSyncExternalStore(
+    isLive ? store.subscribe : noopSubscribe,
+    enabled ? store.getState : getIdleSnapshot,
+    getIdleSnapshot
+  );
+  const clock = useStableNow(60_000, isLive);
+  const nowMs = clock.getTime() + getServerTimeOffset();
 
-  const revalidate = useCallback(() => {
-    if (!enabled) return;
+  useEffect(() => {
+    if (!isLive) return;
     void store.revalidate();
-  }, [enabled, store]);
+  }, [isLive, store]);
 
-  // A watch expires on a wall-clock deadline, not on any event this component
-  // observes, so `now` must advance on its own or a lapsed forecast would linger
-  // until something unrelated re-rendered. The shared minute ticker supplies the
-  // cadence (no timer per consumer); the value itself still comes from the
-  // synced server clock, matching the rate-limit reset copy this sits beside.
-  useStableNow();
-  const nowMs = getServerNow();
+  const refresh = useCallback(() => {
+    if (!isLive) return;
+    void store.refresh();
+  }, [isLive, store]);
 
-  return {
-    state,
-    watch: enabled ? selectActiveCodexResetWatch(state.data, nowMs) : null,
-    isExpired: enabled && isCodexResetWatchExpired(state.data, nowMs),
-    nowMs,
-    revalidate,
-    refresh: () => {
-      if (!enabled) return;
-      void store.refresh();
-    },
-  };
+  const view = useMemo(() => resolveCodexResetForecast(state, nowMs), [state, nowMs]);
+
+  return { state, view, nowMs, refresh };
 }

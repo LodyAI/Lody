@@ -1,0 +1,125 @@
+---
+title: Magpie を接続する
+description: デスクトップのインポートリンクまたはサーバー CLI のワンコマンドで、ローカルの Magpie モデルゲートウェイのエンドポイントを Lody AI Providers へインポートします。
+---
+
+# Magpie を接続する
+
+<Callout type="info" title="Magpie とは？">
+**Magpie** は、上流モデルプロバイダーの API キーやカタログをマシン上の単一ループバックエンドポイント配下に集約するローカルモデルゲートウェイコンパニオンです。それらのエンドポイントを Lody の **AI Providers** へインポートすることで、上流の API キーを各エージェントへ重複設定せず Magpie 内に一元管理できます。
+
+Magpie インポートには**クラウド有効な Lody ワークスペース**が必要であり、ローカル専用の OSS モードでは利用できません。
+</Callout>
+
+## セットアップ方法を選ぶ
+
+<Tabs items={['デスクトップアプリ（リンク）', 'ヘッドレスサーバー（CLI）']}>
+<Tab value="デスクトップアプリ（リンク）">
+
+Lody デスクトップと Magpie を同じコンピューターで動かしている場合：
+
+<Steps>
+<Step>
+
+Magpie がローカルで起動して少なくとも 1 つのモデルが有効になっており、Lody デスクトップがクラウドワークスペースにサインイン済みであることを確認します。
+
+</Step>
+<Step>
+
+Magpie が生成したインポートリンク（`lody://provider/import?v=1&data=…`）を開きます。
+
+</Step>
+<Step>
+
+Lody の確認ダイアログで対象ターゲットを確認して確定します。インポートされたプロバイダーエントリがこのデスクトップマシンの **Settings → AI Providers** に保存されます。
+
+</Step>
+</Steps>
+
+</Tab>
+<Tab value="ヘッドレスサーバー（CLI）">
+
+Magpie と Lody デーモンの双方が動いている**サーバー上で直接**インポートコマンドを実行します（`--machine` フラグは存在せず、`127.0.0.1` は常にそのサーバー自身を指します）。
+
+```bash
+# 1. CLI 対応を確認し、必要に応じてデーモンを起動、ワークスペーススラッグを確認
+lody agent-config import-magpie --help
+lody daemon start
+lody workspace list
+
+# 2. デフォルトのループバックポート（3425）から対応 7 プロバイダーすべてをインポート
+lody agent-config import-magpie --workspace my-team --json
+```
+
+`my-team` の部分は、ご自身のワークスペース ID・名前・スラッグに置き換えてください。
+
+</Tab>
+</Tabs>
+
+## 対応する `--targets`（7 プロバイダー）
+
+デフォルトでは `http://127.0.0.1:3425` からインポートすると、次の 7 つのプロバイダー構成が作成されます。
+
+| `--targets` の値 | 作成されるプロバイダー名 | 補足 |
+| --- | --- | --- |
+| `claude` | `Claude-magpie` | 管理版 Claude Code ランタイム |
+| `codex` | `Codex-magpie` | 管理版 Codex ランタイム |
+| `kimi` | `Kimi Code-magpie` | 管理版 Kimi Code ランタイム |
+| `dsh` | `DSH-magpie` | DeepSeek Harness ランタイム |
+| `pi` | `Pi-magpie` | 管理版 Pi ランタイム |
+| `grok` | `Grok-magpie` | 管理版 Grok ランタイム |
+| `bub` | `Bub-magpie` | 事前インストール済みの `bub acp` コマンドと ACP プラグインが必要 |
+
+### よく使う CLI オプション
+
+```bash
+# 特定のプロバイダーだけをインポート（カンマ区切り）
+lody agent-config import-magpie --workspace my-team --targets pi,codex --json
+
+# カスタムのローカル Magpie ポートを使用（/v1 を含まないゲートウェイルート URL）
+lody agent-config import-magpie --workspace my-team --gateway http://127.0.0.1:4000 --json
+
+# ゲートウェイ URL の代わりに明示的な Magpie リンクからインポート
+lody agent-config import-magpie --workspace my-team --link 'lody://provider/import?v=1&data=…' --json
+```
+
+- `--link` と `--gateway` はどちらか一方のみ指定できます（併用不可）。
+- `--link` を指定した場合のデフォルトはそのリンクが提示する全ターゲットであり、`--targets` はその範囲内での絞り込みのみ行えます。
+- セキュリティ上、`--gateway` に指定できるのはローカルの HTTP ループバックアドレス（`127.0.0.1`、`localhost`、`[::1]`）のみです。
+
+## インポートステータスの見方
+
+**Settings → AI Providers**（または `--json` が返す `providers` 配列）で進捗を確認できます。
+
+| ステータス | 意味 |
+| --- | --- |
+| `queued` | 設定を保存済み。ローカルデーモンがランタイムの導入または検証を実行予定 |
+| `preparing-runtime` / `verifying` | 既存セットアップがランタイム準備または機能検証を実行中 |
+| `ready` | 検証済みで、セッション開始時に選択可能 |
+| `awaiting-auth` | プロバイダー側の追加認証が必要 |
+| `created` | 設定は保存済みだが、上流モデルリクエストはまだ未テスト |
+| `existing` | このゲートウェイとエージェントタイプに一致する設定がすでに存在し、そのまま保持された |
+
+<Callout type="idea" title="実際のプロンプトで動作確認する">
+インポート完了が確認するのはローカル設定の保存までであり、Magpie 内の上流推論キーが有効であることまでは保証しません。インポートしたプロバイダーでセッションを開始し、テストメッセージを送ってエンドツーエンドの推論を確認してください。
+</Callout>
+
+## モデルの更新と再インポート
+
+- 有効化するモデルは Magpie 側で管理します。Lody は次回起動時に更新されたカタログを読み込みます（稼働中のセッションは自動再読み込みしません）。
+- インポートされた Magpie プロバイダー用に生成されたネイティブ設定ファイルは Lody が管理するため、手動編集すると次回起動時に上書きされる場合があります。
+- `import-magpie` を再実行すると既存設定を保持したまま、前回失敗したセットアップを再試行します。インポート中はローカルの Lody デーモンが起動している必要があります。
+
+## 次のステップ
+
+<Cards>
+  <Card href="/ja/docs/ai-providers" title="AI Providers">
+    11 種類の組み込みプロバイダー、プリセット、マシン単位のプロバイダー管理を確認します。
+  </Card>
+  <Card href="/ja/docs/cli-automation" title="CLI：エージェント・MCP・Today・オートメーション">
+    `lody agent-config` の完全なコマンドリファレンスを参照します。
+  </Card>
+  <Card href="/ja/docs/machines" title="マシンと接続">
+    ヘッドレス Linux サーバーの接続とデーモンライフサイクル管理を確認します。
+  </Card>
+</Cards>

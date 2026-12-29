@@ -1,444 +1,222 @@
 import { Buffer } from 'node:buffer';
-import {
-  VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT,
-  removePreviewQueryParamFromSearch,
-  type HeaderEntry,
-} from '@lody/shared';
-import {
-  PREVIEW_PROXY_RESPONSE_HEADER,
-  PREVIEW_PROXY_RESPONSE_VERSION,
-  VISUAL_ANNOTATION_RUNTIME_RESPONSE_HEADER,
-  VISUAL_ANNOTATION_RUNTIME_RESPONSE_VERSION,
-} from './preview-tunnel-readiness';
+import type { IncomingHttpHeaders, OutgoingHttpHeaders } from 'node:http';
+import { promisify } from 'node:util';
+import * as zlib from 'node:zlib';
+import * as S from '@lody/shared';
+import * as R from './preview-tunnel-readiness';
 
-type LocalPreviewRequestHeaderOptions = {
+const setOf = (v: string) => new Set(v.split(' '));
+const HOP =
+  'connection keep-alive proxy-authenticate proxy-authorization te trailer transfer-encoding upgrade host cookie authorization x-forwarded-for x-forwarded-host x-forwarded-proto cf-connecting-ip forwarded x-real-ip x-lody-preview-probe';
+const REQ_EXCL = setOf(`${HOP} referer`);
+const WS_EXCL = setOf(
+  `${HOP} referer sec-websocket-extensions sec-websocket-key sec-websocket-protocol sec-websocket-version`
+);
+const RES_EXCL = setOf(
+  `${HOP} set-cookie set-cookie2 x-frame-options cache-control cross-origin-embedder-policy cross-origin-resource-policy ${R.PREVIEW_PROXY_RESPONSE_HEADER}`
+);
+const MARKER = 'data-lody-visual-annotation-runtime';
+const CTRL_RE = /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/;
+export type HeaderContext = {
   localOrigin: URL;
-  previewOrigin: URL;
-  localPreviewTokenQueryParam: string;
+  proxyOrigin: URL;
+  cookieScope: string;
+  remote: boolean;
+  visualAnnotation: boolean;
 };
+export const headerString = (v: string | string[] | undefined) =>
+  Array.isArray(v) ? v.join(', ') : v;
 
-const HTTP_HOP_BY_HOP_HEADERS = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-authenticate',
-  'proxy-authorization',
-  'te',
-  'trailer',
-  'transfer-encoding',
-  'upgrade',
-  'host',
-  'cookie',
-  'authorization',
-  'x-forwarded-for',
-  'x-forwarded-host',
-  'x-forwarded-proto',
-  'cf-connecting-ip',
-  'forwarded',
-  'x-real-ip',
-  'x-lody-preview-probe',
-]);
-
-const LOCAL_WEBSOCKET_HEADER_EXCLUSIONS = new Set([
-  ...HTTP_HOP_BY_HOP_HEADERS,
-  'sec-websocket-extensions',
-  'sec-websocket-key',
-  'sec-websocket-protocol',
-  'sec-websocket-version',
-]);
-
-const LOCAL_PREVIEW_REQUEST_HEADER_EXCLUSIONS = new Set([
-  ...HTTP_HOP_BY_HOP_HEADERS,
-  'if-modified-since',
-  'if-none-match',
-  'referer',
-]);
-
-const LOCAL_RESPONSE_HEADER_EXCLUSIONS = new Set([
-  ...HTTP_HOP_BY_HOP_HEADERS,
-  'set-cookie',
-  'set-cookie2',
-]);
-
-const VISUAL_ANNOTATION_INJECTED_MARKER = 'data-lody-visual-annotation-runtime';
-const LOCAL_PREVIEW_ACCEPT_ENCODING = 'identity';
-
-const containsControlCharacter = (value: string): boolean => {
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    if (
-      code <= 0x1f ||
-      code === 0x7f ||
-      (code >= 0x202a && code <= 0x202e) ||
-      (code >= 0x2066 && code <= 0x2069)
-    ) {
-      return true;
-    }
-  }
-  return false;
-};
-
-const containsUnsafePathSegment = (value: string): boolean => {
-  const pathOnly = value.split(/[?#]/, 1)[0] ?? '';
-  for (const segment of pathOnly.split('/')) {
-    let decodedSegment: string;
+export function assertRelativePreviewPath(value: string) {
+  let bad = !/^\/(?!\/)/.test(value) || value.includes('\\') || CTRL_RE.test(value);
+  if (!bad)
     try {
-      decodedSegment = decodeURIComponent(segment);
+      const segs = (value.split(/[?#]/, 1)[0] ?? '').split('/');
+      bad =
+        CTRL_RE.test(decodeURIComponent(value)) ||
+        segs.some((seg) => {
+          const d = decodeURIComponent(seg);
+          return d === '..' || /[\\/]/.test(d) || CTRL_RE.test(d);
+        });
     } catch {
-      return true;
+      bad = true;
     }
-    if (
-      decodedSegment === '..' ||
-      decodedSegment.includes('/') ||
-      decodedSegment.includes('\\') ||
-      containsControlCharacter(decodedSegment)
-    ) {
-      return true;
-    }
-  }
-  return false;
-};
-
-const containsUnsafeDecodedCharacters = (value: string): boolean => {
-  try {
-    return containsControlCharacter(decodeURIComponent(value));
-  } catch {
-    return true;
-  }
-};
-
-export const assertRelativePreviewPath = (value: string): void => {
-  if (
-    !value.startsWith('/') ||
-    value.startsWith('//') ||
-    value.includes('\\') ||
-    containsControlCharacter(value) ||
-    containsUnsafeDecodedCharacters(value) ||
-    containsUnsafePathSegment(value) ||
-    /^https?:\/\//i.test(value)
-  ) {
-    throw new Error('Preview tunnel rejected a non-relative request URL.');
-  }
-};
-
-export const assertBoundLocalUrl = (url: URL, localOrigin: URL): void => {
-  if (
-    url.protocol !== localOrigin.protocol ||
-    url.hostname !== localOrigin.hostname ||
-    url.port !== localOrigin.port
-  ) {
+  if (bad) throw new Error('Preview tunnel rejected a non-relative request URL.');
+}
+export function assertBoundLocalUrl(url: URL, local: URL) {
+  if (url.protocol !== local.protocol || url.hostname !== local.hostname || url.port !== local.port)
     throw new Error('Preview tunnel rejected a request outside the bound local origin.');
-  }
-};
-
-function stripLocalPreviewRequestHeaders(headers: HeaderEntry[]): HeaderEntry[] {
-  const connectionHeaders = connectionHeaderNames(headers);
-  return headers.filter(
-    ([name]) =>
-      !LOCAL_PREVIEW_REQUEST_HEADER_EXCLUSIONS.has(name.toLowerCase()) &&
-      !connectionHeaders.has(name.toLowerCase()) &&
-      !name.toLowerCase().startsWith('x-forwarded-')
-  );
 }
-
-function connectionHeaderNames(headers: HeaderEntry[]): Set<string> {
-  return new Set(
-    headers
-      .filter(([name]) => name.toLowerCase() === 'connection')
-      .flatMap(([, value]) =>
-        value
-          .toLowerCase()
-          .split(',')
-          .map((name) => name.trim())
-      )
-  );
-}
-
-function getHeaderValue(headers: HeaderEntry[], headerName: string): string | null {
-  const normalizedHeaderName = headerName.toLowerCase();
-  const entry = headers.find(([name]) => name.toLowerCase() === normalizedHeaderName);
-  return entry?.[1] ?? null;
-}
-
-function rewriteLocalPreviewReferer(
-  referer: string,
-  options: LocalPreviewRequestHeaderOptions
-): string | null {
-  try {
-    const refererUrl = new URL(referer);
-    if (refererUrl.origin !== options.previewOrigin.origin) {
-      return null;
-    }
-    refererUrl.search = removePreviewQueryParamFromSearch(
-      refererUrl.search,
-      options.localPreviewTokenQueryParam
-    );
-    return new URL(
-      `${refererUrl.pathname}${refererUrl.search}${refererUrl.hash}`,
-      options.localOrigin
-    ).toString();
-  } catch {
-    return null;
-  }
-}
-
-export function stripLocalWebSocketHeaders(headers: HeaderEntry[]): HeaderEntry[] {
-  const connectionHeaders = connectionHeaderNames(headers);
-  return headers.filter(
-    ([name]) =>
-      !LOCAL_WEBSOCKET_HEADER_EXCLUSIONS.has(name.toLowerCase()) &&
-      !connectionHeaders.has(name.toLowerCase()) &&
-      !name.toLowerCase().startsWith('x-forwarded-')
-  );
-}
-
-function rewriteLocalRedirectLocation(value: string, requestUrl: URL, previewOrigin: URL): string {
-  const locationUrl = new URL(value, requestUrl);
-  assertBoundLocalUrl(locationUrl, requestUrl);
-  const viewerUrl = new URL(previewOrigin.origin);
-  viewerUrl.pathname = locationUrl.pathname;
-  viewerUrl.search = locationUrl.search;
-  viewerUrl.hash = locationUrl.hash;
-  return viewerUrl.href;
-}
-
-function canInjectVisualAnnotationRuntime(response: Response, method: string): boolean {
-  if (method === 'HEAD' || response.body === null) {
-    return false;
-  }
-  const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
-  if (!contentType.includes('text/html')) {
-    return false;
-  }
-  return true;
-}
-
-export async function maybeInjectVisualAnnotationRuntime(
-  response: Response,
-  method: string,
-  maxResponseBodyBytes: number
-): Promise<{ body: Uint8Array; runtimeInjected: boolean } | null> {
-  if (!canInjectVisualAnnotationRuntime(response, method)) {
-    return null;
-  }
-  const responseBody = await readResponseBodyBytesWithinLimit(response, maxResponseBodyBytes);
-  const html = Buffer.from(responseBody).toString('utf8');
-  // Node's fetch transparently decodes compressed responses but preserves the
-  // original content-encoding header. If a non-fetch Response still contains
-  // encoded bytes, do not append JS to binary data.
-  if (response.headers.has('content-encoding') && !looksLikeDecodedHtml(html)) {
-    throw new Error('Preview HTML response was not decoded by the HTTP client.');
-  }
-  if (html.includes(VISUAL_ANNOTATION_INJECTED_MARKER)) {
-    return { body: responseBody, runtimeInjected: true };
-  }
-  const scriptTag = `<script ${VISUAL_ANNOTATION_INJECTED_MARKER}="true">\n${escapeHtmlScriptContent(
-    VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT
-  )}\n</script>`;
-  const lowerHtml = html.toLowerCase();
-  let injectedHtml: Uint8Array;
-  const bodyCloseIndex = lowerHtml.lastIndexOf('</body>');
-  if (bodyCloseIndex >= 0) {
-    injectedHtml = Buffer.from(
-      `${html.slice(0, bodyCloseIndex)}${scriptTag}${html.slice(bodyCloseIndex)}`,
-      'utf8'
-    );
-  } else if (lowerHtml.lastIndexOf('</html>') >= 0) {
-    const htmlCloseIndex = lowerHtml.lastIndexOf('</html>');
-    injectedHtml = Buffer.from(
-      `${html.slice(0, htmlCloseIndex)}${scriptTag}${html.slice(htmlCloseIndex)}`,
-      'utf8'
-    );
-  } else {
-    injectedHtml = Buffer.from(`${html}${scriptTag}`, 'utf8');
-  }
-  if (injectedHtml.byteLength > maxResponseBodyBytes) {
-    // Optional instrumentation must not reject an otherwise valid response.
-    return { body: responseBody, runtimeInjected: false };
-  }
-  return { body: injectedHtml, runtimeInjected: true };
-}
-
-function looksLikeDecodedHtml(value: string): boolean {
-  return /<(?:!doctype|html|head|body|script|main|div|section|article|meta|title)\b/i.test(value);
-}
-
 export function buildLocalPreviewRequestHeaders(
-  headers: HeaderEntry[],
-  options?: LocalPreviewRequestHeaderOptions
-): Headers {
-  const proxyHeaders = new Headers(stripLocalPreviewRequestHeaders(headers));
-  const fetchMode = proxyHeaders.get('sec-fetch-mode');
-  if (fetchMode === 'navigate' || fetchMode === 'nested-navigate') {
-    // Node fetch replaces navigation mode with "cors". Forwarding the browser's
-    // cross-site metadata alongside that mode makes Astro reject an otherwise
-    // permitted iframe navigation. Treat this hop as a server-side navigation
-    // fetch, while retaining metadata on subresources and cross-site Origin.
-    for (const name of ['sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest', 'sec-fetch-user']) {
-      proxyHeaders.delete(name);
-    }
-  }
-  if (options) {
-    // This endpoint represents the local app under one explicitly bound viewer
-    // origin. Translate only that same-origin identity, as with Referer below;
-    // foreign/opaque/missing origins must retain the app's cross-site checks.
-    if (proxyHeaders.get('origin') === options.previewOrigin.origin) {
-      proxyHeaders.set('origin', options.localOrigin.origin);
-    }
-    const rewrittenReferer = rewriteLocalPreviewReferer(getHeaderValue(headers, 'referer') ?? '', {
-      localOrigin: options.localOrigin,
-      previewOrigin: options.previewOrigin,
-      localPreviewTokenQueryParam: options.localPreviewTokenQueryParam,
-    });
-    if (rewrittenReferer) {
-      proxyHeaders.set('referer', rewrittenReferer);
-    }
-  }
-  // Most local dev servers honor this and return plain HTML, which keeps the
-  // annotation runtime injectable. Node fetch also decodes gzip/br bodies for
-  // servers that ignore it, but avoiding compression is the safer fast path.
-  proxyHeaders.set('accept-encoding', LOCAL_PREVIEW_ACCEPT_ENCODING);
-  return proxyHeaders;
-}
-
-function escapeHtmlScriptContent(value: string): string {
-  return value.replace(/<\/script/gi, '<\\/script');
-}
-
-async function readResponseBodyBytesWithinLimit(
-  response: Response,
-  maxResponseBodyBytes: number
-): Promise<Uint8Array> {
-  const reader: ReadableStreamDefaultReader<Uint8Array> | undefined = response.body?.getReader();
-  if (!reader) {
-    return new Uint8Array();
-  }
-  const chunks: Uint8Array[] = [];
-  let totalByteLength = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      const chunk = value;
-      totalByteLength += chunk.byteLength;
-      if (totalByteLength > maxResponseBodyBytes) {
-        await reader.cancel();
-        throw new Error(`Preview response exceeds ${maxResponseBodyBytes} byte limit`);
-      }
-      chunks.push(chunk);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return concatUint8Arrays(chunks, totalByteLength);
-}
-
-export function buildInjectedHtmlHeaders(
-  sourceHeaders: Headers,
-  bodyByteLength: number,
-  runtimeInjected = true
-): Headers {
-  const headers = new Headers(sourceHeaders);
-  headers.delete('content-encoding');
-  headers.delete('content-length');
-  if (runtimeInjected) {
-    headers.delete('content-security-policy');
-    headers.delete('content-security-policy-report-only');
-  }
-  headers.delete('etag');
-  headers.delete('last-modified');
-  headers.set('cache-control', 'no-store');
-  headers.set('content-length', String(bodyByteLength));
-  headers.delete(VISUAL_ANNOTATION_RUNTIME_RESPONSE_HEADER);
-  if (runtimeInjected) {
-    headers.set(
-      VISUAL_ANNOTATION_RUNTIME_RESPONSE_HEADER,
-      VISUAL_ANNOTATION_RUNTIME_RESPONSE_VERSION
-    );
-  }
-  if (!headers.has('content-type')) {
-    headers.set('content-type', 'text/html; charset=utf-8');
-  }
-  return headers;
-}
-
-// Namespacing applies to both local and remote endpoints so only cookies issued
-// by this endpoint can be sent to the target, never the capability cookie.
-export function rewritePreviewRequestCookies(value: string | undefined, prefix: string): string {
-  return (value ?? '')
-    .split(';')
-    .map((part) => part.trim())
-    .filter((part) => {
-      const separator = part.indexOf('=');
-      return separator > prefix.length && part.slice(0, separator).startsWith(prefix);
-    })
-    .map((part) => part.slice(prefix.length))
-    .join('; ');
-}
-
-export function rewritePreviewSetCookie(value: string, prefix: string): string | null {
-  const [pair, ...attributes] = value.split(';');
-  const separator = pair?.indexOf('=') ?? -1;
-  if (!pair || separator <= 0) return null;
-  const name = pair.slice(0, separator).trim();
-  if (!name || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) return null;
-  const retained = attributes
-    .map((attribute) => attribute.trim())
-    .filter((attribute) => {
-      const key = attribute.split('=', 1)[0]?.trim().toLowerCase();
-      return attribute && !['domain', 'secure', 'samesite', 'partitioned'].includes(key ?? '');
-    });
-  return [
-    `${prefix}${name}=${pair.slice(separator + 1)}`,
-    ...retained,
-    'Secure',
-    'SameSite=None',
-    'Partitioned',
-  ].join('; ');
-}
-
-export function headersToEntries(
-  headers: Headers,
-  options?: { requestUrl: URL; previewOrigin: URL }
-): HeaderEntry[] {
-  const responseHeaders: HeaderEntry[] = [];
-  // Undici decodes fetch bodies but retains the local server's compression metadata.
-  const bodyWasDecoded = headers.has('content-encoding');
-  for (const [name, value] of headers) {
-    const lowerName = name.toLowerCase();
+  inc: IncomingHttpHeaders,
+  ctx: HeaderContext,
+  isWs = false
+): OutgoingHttpHeaders {
+  const conn = setOf((headerString(inc.connection) ?? '').toLowerCase().replace(/\s*,\s*/g, ' '));
+  const excl = isWs ? WS_EXCL : REQ_EXCL;
+  const nav = /^(nested-)?navigate$/.test(headerString(inc['sec-fetch-mode']) ?? '');
+  const out: OutgoingHttpHeaders = {};
+  for (const [k, v] of Object.entries(inc)) {
+    const l = k.toLowerCase();
+    const dropNav = nav && /^sec-fetch-(site|mode|dest|user)$/.test(l);
     if (
-      !LOCAL_RESPONSE_HEADER_EXCLUSIONS.has(lowerName) &&
-      lowerName !== PREVIEW_PROXY_RESPONSE_HEADER &&
-      !(bodyWasDecoded && (lowerName === 'content-encoding' || lowerName === 'content-length'))
-    ) {
-      responseHeaders.push([
-        name,
-        options && lowerName === 'location'
-          ? rewriteLocalRedirectLocation(value, options.requestUrl, options.previewOrigin)
-          : value,
-      ]);
+      v !== undefined &&
+      !excl.has(l) &&
+      !conn.has(l) &&
+      !l.startsWith('x-forwarded-') &&
+      !dropNav
+    )
+      out[l] = v;
+  }
+  if (headerString(out.origin) === ctx.proxyOrigin.origin) out.origin = ctx.localOrigin.origin;
+  try {
+    const ref = new URL(headerString(inc.referer) ?? '');
+    if (ref.origin === ctx.proxyOrigin.origin) {
+      const s = S.removePreviewQueryParamFromSearch(ref.search, S.PREVIEW_ACCESS_TOKEN_QUERY_PARAM);
+      out.referer = new URL(`${ref.pathname}${s}${ref.hash}`, ctx.localOrigin).toString();
+    }
+  } catch {}
+  const dest = headerString(inc['sec-fetch-dest']) ?? '';
+  const acc = (headerString(inc.accept) ?? '').toLowerCase();
+  if (
+    !isWs &&
+    ctx.visualAnnotation &&
+    (/^(document|iframe)$/.test(dest) || acc.includes('text/html'))
+  )
+    out['accept-encoding'] = 'identity';
+  else {
+    const encs = new Set<string>();
+    for (const m of (headerString(inc['accept-encoding']) ?? '').toLowerCase().split(',')) {
+      const [, e, q] = /^\s*(gzip|deflate|br)\b(?:[^;]*;\s*q=([0-9.]+))?/.exec(m) ?? [];
+      if (e && (!q || Number(q) > 0)) encs.add(e);
+    }
+    out['accept-encoding'] = encs.size ? [...encs].join(', ') : 'identity';
+  }
+  const pfx = `lody_app_${ctx.cookieScope}_`;
+  const kept = (headerString(inc.cookie) ?? '')
+    .split(';')
+    .map((p) => p.trim())
+    .filter((p) => p.indexOf('=') > pfx.length && p.startsWith(pfx));
+  if (kept.length) out.cookie = kept.map((p) => p.slice(pfx.length)).join('; ');
+  return out;
+}
+
+export function buildLocalPreviewResponseHeaders(
+  up: IncomingHttpHeaders,
+  ctx: HeaderContext,
+  reqUrl: URL,
+  o: {
+    injected?: boolean;
+    runtime?: boolean;
+    keepEnc?: boolean;
+    len?: number;
+    tokenCookie?: string;
+    forceCookie?: boolean;
+  }
+): OutgoingHttpHeaders {
+  const out: OutgoingHttpHeaders = {};
+  const stripEnc = !!o.injected && !o.keepEnc;
+  const pfx = `lody_app_${ctx.cookieScope}_`;
+  const rawC = up['set-cookie'];
+  const cookies = (Array.isArray(rawC) ? rawC : rawC ? [rawC] : []).flatMap((val) => {
+    const [pair = '', ...attrs] = val.split(';');
+    const sep = pair.indexOf('=');
+    const name = sep > 0 ? pair.slice(0, sep).trim() : '';
+    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) return [];
+    const kept = attrs
+      .map((a) => a.trim())
+      .filter((a) => a && !/^(domain|secure|samesite|partitioned)(\s*=|$)/i.test(a));
+    return [
+      `${pfx}${name}=${pair.slice(sep + 1)}; ${[...kept, 'Secure', 'SameSite=None', 'Partitioned'].join('; ')}`,
+    ];
+  });
+  for (const [k, raw] of Object.entries(up)) {
+    if (raw === undefined) continue;
+    const l = k.toLowerCase();
+    const skip =
+      RES_EXCL.has(l) ||
+      (stripEnc && /^content-(encoding|length)$/.test(l)) ||
+      (o.injected &&
+        (/^(etag|last-modified|x-lody-preview-runtime)$/.test(l) ||
+          (o.runtime && /^content-security-policy(-report-only)?$/.test(l))));
+    if (skip) continue;
+    if (l === 'location') {
+      const loc = new URL(headerString(raw) ?? '', reqUrl);
+      assertBoundLocalUrl(loc, reqUrl);
+      out.location = `${ctx.proxyOrigin.origin}${loc.pathname}${loc.search}${loc.hash}`;
+    } else if (l === 'content-security-policy') {
+      const vals = (Array.isArray(raw) ? raw : [raw]).map((v): [string, string] => [l, v]);
+      const kept = S.sanitizePreviewProxyResponseHeaders(vals).map(([, v]) => v);
+      if (kept.length)
+        (out as Record<string, string | string[]>)[l] = kept.length === 1 ? kept[0]! : kept;
+    } else out[l] = raw;
+  }
+  const rawCc = headerString(up['cache-control'])?.trim();
+  if (o.injected) out['cache-control'] = 'no-store';
+  else if (!rawCc && ctx.remote) out['cache-control'] = 'private';
+  else if (rawCc && !ctx.remote) out['cache-control'] = rawCc;
+  else if (rawCc) {
+    const dirs = rawCc
+      .split(',')
+      .map((d) => d.trim())
+      .filter((d) => d && !/^public(\s*=|$)/i.test(d));
+    if (!dirs.some((d) => /^(private|no-store)(\s*=|$)/i.test(d))) dirs.unshift('private');
+    out['cache-control'] = dirs.join(', ');
+  }
+  if (o.injected) {
+    if (!o.keepEnc && o.len !== undefined) out['content-length'] = String(o.len);
+    if (o.runtime)
+      out[R.VISUAL_ANNOTATION_RUNTIME_RESPONSE_HEADER] =
+        R.VISUAL_ANNOTATION_RUNTIME_RESPONSE_VERSION;
+    out['content-type'] ??= 'text/html; charset=utf-8';
+  }
+  out[R.PREVIEW_PROXY_RESPONSE_HEADER] = R.PREVIEW_PROXY_RESPONSE_VERSION;
+  out['cross-origin-embedder-policy'] = S.PREVIEW_EMBEDDER_POLICY;
+  out['cross-origin-resource-policy'] = S.PREVIEW_RESOURCE_POLICY;
+  if (o.tokenCookie && (o.forceCookie || cookies.length > 0)) cookies.push(o.tokenCookie);
+  if (cookies.length) out['set-cookie'] = cookies;
+  return out;
+}
+
+export async function injectVisualAnnotationIntoHtmlBuffer(
+  rawBody: Buffer,
+  contentEncoding: string | undefined,
+  maxBytes: number
+) {
+  const isLim = (e: unknown) =>
+    e instanceof RangeError ||
+    (e instanceof Error &&
+      ((e as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE' ||
+        /Cannot create a Buffer larger than/i.test(e.message)));
+  const limErr = () => new Error(`Preview response exceeds ${maxBytes} byte limit`);
+  const enc = contentEncoding?.trim().toLowerCase() ?? '';
+  let decoded = rawBody;
+  if (enc && enc !== 'identity') {
+    const z = { maxOutputLength: maxBytes };
+    try {
+      if (enc === 'gzip' || enc === 'x-gzip') decoded = await promisify(zlib.gunzip)(rawBody, z);
+      else if (enc === 'br') decoded = await promisify(zlib.brotliDecompress)(rawBody, z);
+      else if (enc === 'deflate')
+        decoded = await promisify(zlib.inflate)(rawBody, z).catch((e) =>
+          isLim(e) ? Promise.reject(e) : promisify(zlib.inflateRaw)(rawBody, z)
+        );
+      else return { body: rawBody, runtime: false, keepEnc: true };
+    } catch (e) {
+      throw isLim(e) ? limErr() : e;
     }
   }
-  for (const cookie of headers.getSetCookie()) responseHeaders.push(['set-cookie', cookie]);
-  responseHeaders.push([PREVIEW_PROXY_RESPONSE_HEADER, PREVIEW_PROXY_RESPONSE_VERSION]);
-  return responseHeaders;
-}
-
-export function buildLocalWebSocketUrl(localOrigin: URL, path: string): string {
-  const proxyUrl = new URL(path, localOrigin);
-  assertBoundLocalUrl(proxyUrl, localOrigin);
-  proxyUrl.protocol = proxyUrl.protocol === 'https:' ? 'wss:' : 'ws:';
-  return proxyUrl.toString();
-}
-
-function concatUint8Arrays(chunks: Uint8Array[], totalByteLength: number): Uint8Array {
-  if (chunks.length === 1) return chunks[0] ?? new Uint8Array();
-  const merged = new Uint8Array(totalByteLength);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return merged;
+  if (decoded.byteLength > maxBytes) throw limErr();
+  const html = decoded.toString('utf8');
+  if (html.includes(MARKER)) return { body: decoded, runtime: true, keepEnc: false };
+  const js = S.VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT.replace(/<\/script/gi, '<\\/script');
+  const script = `<script ${MARKER}="true">\n${js}\n</script>`;
+  const lo = html.toLowerCase();
+  const idx =
+    lo.lastIndexOf('</body>') >= 0 ? lo.lastIndexOf('</body>') : lo.lastIndexOf('</html>');
+  const inj = Buffer.from(
+    idx >= 0 ? `${html.slice(0, idx)}${script}${html.slice(idx)}` : `${html}${script}`,
+    'utf8'
+  );
+  const ok = inj.byteLength <= maxBytes;
+  return { body: ok ? inj : decoded, runtime: ok, keepEnc: false };
 }

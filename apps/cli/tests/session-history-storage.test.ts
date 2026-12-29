@@ -446,6 +446,77 @@ describe('stored history operations', () => {
     }
   });
 
+  it('syncs a single preview for successful shell steps and never logs their output, even on retry', async () => {
+    const doc = new Loro();
+    const { data } = makeHarness(doc);
+    await data.commands.appendTurn({ ...assistantTurn('turn'), items: [] });
+    const start = (id: string, command: string) =>
+      parseSessionNotification({
+        sessionId: 'root',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: id,
+          kind: 'execute',
+          _meta: { lody: { toolName: 'exec_command' } },
+          title: command,
+          rawInput: { command, cwd: '/project' },
+          status: 'in_progress',
+        },
+      });
+    const done = (id: string, command?: string) =>
+      parseSessionNotification({
+        sessionId: 'root',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: id,
+          status: 'completed',
+          ...(command ? { rawInput: { command } } : {}),
+          rawOutput: { exit_code: 0, aggregated_output: 'unsynced-result' },
+        },
+      });
+    const send = (second: number, ...notifications: ReturnType<typeof start>[]) =>
+      data.commands.applyAgentBatch({
+        targetAssistantEntryId: 'turn',
+        notifications,
+        now: () => new Date(second * 1000).toISOString(),
+      });
+    const quick = 'export PATH=unsynced-setup; git status';
+    await send(1, start('quick', quick), done('quick'));
+    await send(2, start('slow', 'pnpm test'));
+    await send(5, done('slow'));
+    await send(6, done('slow'), done('quick', quick));
+    await send(7, start('quick', quick));
+    await send(8, done('quick'));
+
+    const peer = new Loro();
+    peer.import(doc.export({ mode: 'snapshot' }));
+    const [turn] = makeHarness(peer).readStored();
+    expect(turn?.items).toEqual([
+      {
+        type: 'tool_call',
+        toolName: 'exec_command',
+        kind: 'execute',
+        status: 'completed',
+        toolCallId: 'quick',
+        title: '… git status',
+        startedAtMs: 1000,
+        endedAtMs: 1000,
+      },
+      {
+        type: 'tool_call',
+        toolName: 'exec_command',
+        kind: 'execute',
+        status: 'completed',
+        toolCallId: 'slow',
+        title: 'pnpm test',
+        startedAtMs: 2000,
+        endedAtMs: 5000,
+      },
+    ]);
+    // Removing detail after a write would still send the bytes to every peer.
+    expect(JSON.stringify(peer.exportJsonUpdates())).not.toContain('unsynced-');
+  });
+
   it('keeps mixed subagent batches equivalent to whole-history writes across roots and older turns', async () => {
     const doc = new Loro();
     const writer = createHistoryWriter(doc);
@@ -574,7 +645,11 @@ describe('stored history operations', () => {
       const options = { targetAssistantEntryId: 'active', now: () => '2026-01-01T00:00:02Z' };
       await writes.applyAgentBatch({ notifications, ...options });
       full.update((history) =>
-        applyNotificationOnHistory(history, notifications, undefined, options)
+        applyNotificationOnHistory(history, notifications, undefined, {
+          ...options,
+          stampToolTimings: true,
+          summarizeSuccessfulCommands: true,
+        })
       );
       expect(writer.readStored()).toEqual(full.readStored());
     }
@@ -1043,7 +1118,11 @@ describe('stored history operations', () => {
         ...options,
       });
       whole.update((turns) =>
-        applyNotificationOnHistory(turns, notifications(batch), undefined, options)
+        applyNotificationOnHistory(turns, notifications(batch), undefined, {
+          ...options,
+          stampToolTimings: true,
+          summarizeSuccessfulCommands: true,
+        })
       );
       expect(harness.readStored()).toEqual(whole.readStored());
     }

@@ -1,0 +1,141 @@
+---
+title: "支援手機控制的 Conductor 替代方案：用 Git Worktree 平行執行 Coding Agent"
+date: 2026-12-28
+description: "比較 Conductor、T3 Code、Orca、Claude Squad、Paradev 與 Lody，在 macOS、Windows 與 Linux 上用 Git worktree 平行執行 Agent，並兼顧 iOS/Android 遠端控制與本機優先退出路徑。"
+image: /_docs-assets/conductor-alternative/cover.jpg
+imageAlt: "多條平行的 Git worktree 分支透過虛線連接到一部智慧型手機。"
+tag: 指南
+---
+
+*最後核對：2026 年 12 月。Lody 是我們自己開發的產品，請帶著這個前提來參考。*
+
+Conductor 本機 Mac 版免費，約 $50/月 的 Pro 方案買的是託管雲端 microVM 與 iOS 遠端監控。Meta 收購 Conductor 並在 2026 年 11 月 4–12 日經歷關停與反轉後，不少工程師開始找一個同樣能平行跑 Git worktree、支援 Linux 或 Windows，且離開座位還能用手機解除阻塞的替代工具。
+
+目前主流的選項有四個：
+- [T3 Code](https://github.com/pingdotgg/t3code)（MIT）：輕快的桌面、Web 加行動端方案，除 Claude Code 與 Codex 外還支援 Cursor 與 Copilot，可直接走區域網路或 Tailscale 連線。
+- [Orca](https://github.com/stablyai/orca)（MIT）：更接近完整的桌面 IDE，內建 Chromium DOM 選取器，手機端走終端機鏡像，不依賴託管中繼。
+- Claude Code Remote Control（`claude remote-control --spawn worktree`）：如果你只用付費方案跑 Claude Code，CLI 內建就有了。
+- [Lody](https://github.com/LodyAI/Lody)（我們自己的用戶端；Apache 2.0 開源應用 + 託管同步）：跨 Mac、Windows 與 Linux 的本機多機背景服務，搭配原生 iOS 與 Android App。
+
+與 Conductor Cloud 的託管 microVM 不同，這四款本機主機工具都把 Agent 跑在你自己的硬體上。MacBook 闔蓋塞進背包後 macOS 會進入睡眠，本機任務也會跟著暫停直到機器喚醒。如果沒留常開桌機又想闔蓋繼續跑，配一台小規格 Linux VPS，或直接用 Conductor Cloud、Codex Cloud、Claude Code on the web 這類雲端沙盒。
+
+## 主流 Worktree 工具比較
+
+如果你根本不在手機上看 Agent，直接略過行動端工具就行。[Claude Squad](https://github.com/smtg-ai/claude-squad) 是很俐落的 Go/`tmux` TUI，[Paradev](https://github.com/paradevai/paradev)（原 Superset）則是支援 MCP 的桌面指揮中心。
+
+需要納入 iOS 或 Android 的話，可以對照這四款：
+
+| | [**Conductor**](https://conductor.build) | [**Orca**](https://github.com/stablyai/orca) | [**T3 Code**](https://github.com/pingdotgg/t3code) | [**Lody**](https://github.com/LodyAI/Lody) |
+| --- | --- | --- | --- | --- |
+| **授權條款** | 閉源（Meta） | MIT | MIT | Apache 2.0 用戶端與 CLI；託管同步 |
+| **主機系統** | macOS + 雲端 VM | Mac、Win、Linux、遠端主機 | Mac、Win、Linux、Web | Mac、Win、Linux、Web、無介面 CLI |
+| **闔蓋繼續跑** | 支援（雲端 VM） | 需要主機在線 | 需要主機在線 | 需要主機在線 |
+| **行動端接入** | 經由雲端，僅 iOS（無 Android） | iOS 與 Android 配對桌面版 | iOS、Android、`app.t3.codes`（LAN/Tailscale/T3 Connect） | 經由出站 TLS 的原生 iOS 與 Android App |
+| **行動端體驗** | 雲端狀態、審批、審查 | 終端機鏡像 | 行內 diff、審批、PR/合併 | 即時動態、審批、行內 diff 留言、PR/CI、新開 worktree |
+| **Worktree** | 依工作區隔離 | 依任務隔離 | 依執行緒隔離或原地編輯 | GitHub/GitLab 自動隔離；本機資料夾依需求開啟 |
+| **Agent** | Claude Code、Codex、Antigravity、Cursor、OpenCode | Claude Code、Codex、OpenCode、Grok、Gemini CLI | Claude Code、Codex、Cursor、Copilot、Antigravity | Claude Code、Codex、Antigravity、[ACP Agent](/zh-hant/docs/ai-providers/) |
+| **中繼 / 隱私** | Meta / Conductor Cloud | 直連 / 自行管理 | 直連 LAN/Tailscale；T3 Connect 走 Cloudflare Tunnels（非端對端加密） | 託管 TLS 中繼（伺服器可讀；不用於模型訓練） |
+| **定價** | 本機 Mac 免費；雲端與 iOS 約 $50/月 | 免費（BYOK） | 免費（BYOK） | 免費（200 個工作階段，單工作階段 30 次使用者提問）或 [Plus](/zh-hant/price/)（$8–10/月） |
+
+### 在 T3 Code、Orca、Conductor 與 Lody 之間怎麼選
+
+如果所有裝置本來就掛在 Tailscale 上，或重度依賴 Cursor 與 Copilot，直接用 **T3 Code 走 Tailscale 直連**就好。MIT 授權、免費，而且手機端已經做好行內 diff 與 PR 合併。
+
+談傳輸隱私，T3 Connect（透過 `cloudflared` 建隧道，TLS 在 Cloudflare 邊緣終止）與 Lody 的託管同步都不是端對端加密。差別在於 T3 Code 讓你跳過 T3 Connect 直接走 Tailscale；Lody 的手機遠端同步目前只能走我們閉源的託管後端，暫時還不支援自架。
+
+Lody 桌面版採用 Electron，是因為以我們團隊規模同時維護 macOS、Windows 與 Linux 三套原生桌面不切實際；行動端走主動出站 TLS 中繼，則是為了讓手機免設 VPN 也能連上公司 Wi-Fi 後面的工作 Mac。省下的心力讓我們能做出原生 Swift 與 Kotlin 手機 App、可靠的推播提醒以及 GitHub PR 審查同步——代價是桌面版記憶體用量比原生 Swift 應用高，且在端對端加密與自架版本推出前，中繼層為伺服器可讀。
+
+如果你大半天都在調前端 UI，想要比較重的桌面 IDE 與內建瀏覽器 DOM 選取器，選 **Orca**；它手機端是終端機鏡像而非結構化 diff，沒有託管中繼。只用 Mac 又真的需要託管遠端 microVM，留在 **Conductor** 就行。只用付費方案跑 Claude Code 的話，`claude remote-control --spawn worktree` 完全不用裝第三方工具，只是它碰不到 Codex、Antigravity 與 API Key 驗證。
+
+## 退出成本、離線備案與資料邊界
+
+Lody 在 `~/.lody/repos/<repoId>/worktrees/<sessionId>` 下檢出的是標準本機 Git worktree，並直接呼叫你機器上的 `claude` 或 `codex` 執行檔。就算明天不用 Lody 了，所有分支與本機 CLI 對話紀錄依然原樣留在磁碟上。
+
+想徹底切掉雲端的話，公開的 Apache 2.0 儲存庫（[LodyAI/Lody](https://github.com/LodyAI/Lody)）內建純本機桌面與 CLI 模式（`local` 平台），免雲端帳號，也沒有免費方案的工作階段上限。目前只有手機對桌面的遠端同步需要託管後端。
+
+使用託管工作區時，你的程式碼目錄、API Key 與 OAuth 權杖始終留在本機。同步的對話紀錄與在手機打開的 diff 會走 TLS 傳輸，並以伺服器可讀形式存放在 Lody 伺服器上，好讓手機隨時載入歷史。我們不會拿使用者資料訓練模型，工作區或帳號資料隨時可刪（[隱私權政策](/zh-hant/privacy/)）。如果公司規範嚴禁任何伺服器可讀的中繼，選 T3 Code + Tailscale 或 Orca。
+
+託管免費方案提供 2 個工作區、每工作區最多 200 個現有工作階段、單工作階段 30 次使用者提問，並包含行動端。封存會清掉該工作階段的 worktree 資料夾並從側邊欄隱藏，同時保留歷史紀錄；要空出 200 個名額，必須**刪除**舊工作階段。Plus（年繳 $8/席位/月或月繳 $10/月）解除這兩項限制。
+
+## 在 iOS 與 Android 上解除平行 Worktree 阻塞
+
+幫每個 Agent 各自開一個 Git worktree，能徹底避開 `.git/index.lock` 衝突，也不會發生一個 Agent 正在跑測試、另一個 Agent 突然 `git checkout` 把分支切走的慘劇。人離開座位後，平行分支卡住多半就兩種原因：要嘛停在一個需要拍板的小決定（核准一條 bash 指令或確認 schema 取捨），要嘛修到一半撞上 Claude 的 5 小時限額。
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/mobile-remote/ios-live-activity-real.webp"
+    width="1600"
+    height="1100"
+    alt="iPhone 鎖定畫面左側顯示 Lody 即時動態追蹤的四個平行 worktree 工作階段，右側顯示精簡動態島膠囊，標示 26 個活躍工作階段。"
+  />
+  <figcaption>
+    鎖定畫面即時動態追蹤四個平行 worktree（左），以及顯示 26 個活躍工作階段的精簡動態島計數膠囊（右）。
+  </figcaption>
+</figure>
+
+在 iOS 上，活躍的 worktree 會常駐在動態島與鎖定畫面即時動態裡，主畫面也能擺小工具看工作階段進度與剩餘的 5 小時 / 7 天配額。Android 16 採用 Live Updates，Android 14 與 15 退回標準通知（[行動端存取](/zh-hant/docs/mobile/)）。
+
+Agent 停在工具核准時，點開推播就能看到確切的指令與 diff，直接在手機上核准或拒絕。搭車時手機斷訊，主機背景服務上的執行不會中斷，排隊送出的回覆等訊號回來自動補發；如果是主機中途離線，任務會暫停直到背景服務重新連線。
+
+手機上點 **+ New** 也能直接在任何在線的 Mac、Windows 或 Linux 主機上開新的 worktree，在 [diff 檢視器](/zh-hant/docs/diff-viewer/)裡留行內留言，或在同一台機器上[把卡住的對話從 Claude Code 交棒給 Codex](/zh-hant/blog/guides/switch-claude-code-codex-antigravity/)。交接會傳遞你的需求摘要與近期對話輪次，並保留磁碟上的未提交變更——拿來收尾一條失敗測試很順手，但若是牽扯甚廣的多檔大重構，沒辦法把所有深層上下文完整帶過去。
+
+<div className="guide-media-grid">
+  <figure className="guide-media">
+    <img
+      src="/landing/continuation-zh-hant.webp"
+      width="680"
+      height="1479"
+      alt="Lody iOS App 顯示 fix/windows-startup 分支上正在進行的 Codex worktree 工作階段。"
+    />
+    <figcaption>在 iOS 上查看測試輸出並推進 worktree 分支。</figcaption>
+  </figure>
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/PR-panel.webp"
+      width="1440"
+      height="1024"
+      alt="Lody 桌面版並排顯示 GitHub Worktree 側邊欄、對話區，以及包含 CI 通過狀態與合併資訊的 Pull Request 面板。"
+    />
+    <figcaption>桌面版視圖：worktree 側邊欄、對話區與 PR/CI 面板並排呈現。</figcaption>
+  </figure>
+</div>
+
+## 連接埠、資料庫、PR 與磁碟清理
+
+透過 GitHub 或 GitLab 連接的儲存庫會自動建立隔離分支（`session/<shortSessionId>`，隨時可更名），不碰你的主簽出目錄。經由 **設定 → 專案** 或 `lody app .` 開啟的本機資料夾預設原地修改，想開隔離分支時把輸入框裡的 **Worktree** 開關打開就行。
+
+Git worktree 仍共用本機連接埠與本機資料庫，因此可以在 **設定 → 專案** 中用 `$LODY_SESSION_ID` 與 `$LODY_WORKTREE_PATH` 設定 **Worktree setup** 掛鉤。macOS、Linux 或 WSL（Bash）範例：
+
+```bash
+[ -f ~/.secrets/myapp.env ] || { echo "missing ~/.secrets/myapp.env" >&2; exit 1; }
+grep -vE '^(PORT|DATABASE_URL)=' ~/.secrets/myapp.env > .env || true
+PORT=$((4100 + $(printf '%s' "$LODY_SESSION_ID" | cksum | awk '{print $1 % 900}')))
+printf '\nPORT=%s\n' "$PORT" >> .env
+printf 'DATABASE_URL="file:%s/dev.db"\n' "$LODY_WORKTREE_PATH" >> .env
+pnpm install --frozen-lockfile && pnpm db:push
+```
+
+同時開 3–5 個開發伺服器時，上面這段 `cksum` 雜湊分埠夠用了；如果要同時開幾十個，改成探測空閒埠比較穩。WSL 之外的原生 Windows 上，**Worktree setup** 用 PowerShell 執行，對應變數為 `$env:LODY_SESSION_ID` 與 `$env:LODY_WORKTREE_PATH`（先用 `Select-String -NotMatch` 濾掉原本的 `PORT`/`DATABASE_URL` 行，再用 `Add-Content .env` 附加各 worktree 的設定）。
+
+分支準備好合併時，桌面版與手機版的 **Pull Requests** 面板都能直接開 PR/MR、把 Lody 的行內 diff 留言推上 GitHub（**Sync to GitHub**）、盯 CI 與 Merge Queue 狀態，合併時還能順手刪除遠端分支（[GitHub 整合](/zh-hant/docs/github/)）。
+
+自訂清理步驟——像是刪掉依分支建立的 Postgres schema 或停掉容器——放進 **Worktree cleanup**。封存工作階段時，Lody 會帶著 `commit.gpgsign=false` 提交未忽略的待提交變更（避免卡在 GPG 密碼提示），接著刪除 worktree 資料夾但保留分支。這筆備份提交不會帶 `--no-verify`，所以儲存庫裡的 `pre-commit` 掛鉤照常運作。
+
+塞滿 `node_modules` 或 Rust `target/` 的舊 worktree 吃 SSD 很快。[閒置工作樹回收](/zh-hant/docs/worktrees/)會在三天後清理乾淨的閒置檢出目錄，保留 `.env` 這類小型忽略檔案，等你下次再對該工作階段發訊息時自動還原 worktree。
+
+## 從 Conductor 遷移（以及會捨棄什麼）
+
+你原本的 Claude Code、Codex 與 Antigravity 登入狀態留在本機，零 Token 加價。`CLAUDE.md`、`AGENTS.md`、`.agents/skills` 與 `.claude/skills` 都能原樣續用（[快速開始](/zh-hant/docs/quickstart/)）。
+
+搬過來時沒辦法無縫銜接的地方：
+- Conductor 的 `conductor.json` 中 `run` 欄位負責託管每個 worktree 的開發伺服器生命週期。Lody 沒有託管的 `run` 按鈕，而是為每個工作階段提供內建終端機。
+- Lody 提供 `$LODY_WORKTREE_PATH`（對應 `$CONDUCTOR_WORKSPACE_PATH`），但沒有 `$CONDUCTOR_ROOT_PATH`，複製共用 `.env` 請寫絕對路徑。
+- Lody 桌面版是 Electron 而非原生 Swift，也不含 Conductor 內建的 Cursor 整合。
+
+把既有專案遷過來只要幾分鐘：
+- 把 `conductor.json` 的 `setup` 複製到 **設定 → 專案 → Worktree setup**，`archive` 複製到 **Worktree cleanup**，並將 `$CONDUCTOR_WORKSPACE_PATH` 換成 `$LODY_WORKTREE_PATH`。
+- 用 **Worktree setup** 裡的一行 `cp` 取代 `.worktreeinclude`，複製未追蹤的 `.env` 或金鑰檔案。
+- 還在進行中的 Conductor worktree，要嘛先在原本那邊做完提交，要嘛直接進 worktree 目錄跑 `lody app .`，再到 **對話 → 同步** 裡[匯入既有的 Claude Code 或 Codex 歷史](/zh-hant/docs/local-project/#同步既有-agent-歷史)。
+- 無介面 Linux 主機記得跑 `loginctl enable-linger "$USER"`，防止 SSH 登出後 `lody daemon` 被系統終止（[機器與連線](/zh-hant/docs/machines/)）。
+
+桌面版、行動端與 CLI 安裝檔都在[下載頁面](/zh-hant/download/)，原始碼在 [GitHub](https://github.com/LodyAI/Lody)。

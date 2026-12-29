@@ -49,6 +49,7 @@ export const makeLabActorProxy = Effect.fnUntraced(function* (input: {
     active.add(raw);
     void raw.then(() => active.delete(raw));
   });
+  server.keepAliveTimeout = 0;
   yield* Effect.acquireRelease(
     Effect.uninterruptible(
       Effect.promise(

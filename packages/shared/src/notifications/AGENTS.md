@@ -20,9 +20,11 @@
   en/zh catalog (registered with desktop i18next and used by native push).
   The title is always the conversation title (localized untitled fallback); body
   contains status, project, PR, distinct scheduled task name and an optional reply
-  excerpt on a new line. `notificationReplyPreview` selects only the last nonempty
-  top-level assistant text from the exact execution entry, bounded to 200 Unicode
-  code points (400 UTF-16 units on the wire); never thoughts, tools or child output.
+  excerpt on a new line. Pass the exact assistant entry to
+  `resolveNotificationPresentation`. Session metadata selects the last nonempty
+  `bot_message.body` for Bots or top-level assistant text for ordinary Sessions.
+  Limit it to 200 Unicode code points (400 UTF-16
+  units on the wire). Exclude private Bot text, thoughts, tools and child output.
   Permission/question/attention copy ignores excerpts. Keep conversationTitle
   and scheduleName separate. Success omits status; absent body context gets an
   open-conversation hint so push content remains nonempty. Display never affects eligibility, destination or provider identity.
@@ -38,7 +40,15 @@
   or speculative schedule source variants. Add contracts when real callers need them.
 - Desktop and mobile are independent, best effort, no retry/replay/handoff. Runtime
   authentication/settings/source visibility and native target resolution stay in
-  their existing host adapters. No notification activity heartbeat or OS arbitration.
+  their existing host adapters. Desktop terminal consumption (`@lody/components`
+  `lib/terminal-notification-consumer.ts` and `components/electron-session-completion-notifier.tsx`)
+  follows `DocMeta.notificationId` and session control docs independently of cloud
+  presence sync state, keeps its lifecycle bound only to window ownership/runtime/user
+  (pausing observation during `isLoading`), holds `store.acquireSync()` while waiting
+  boundedly on `store.subscribe` for cross-doc sync, tolerates small negative clock
+  skew between independent `/api/time` calibrations, and lazily imports
+  `@lody/shared/notifications` via `showDesktopSessionNotification` to keep the boot
+  chunk free of `loro-mirror`. No notification activity heartbeat or OS arbitration.
 - Behavioral coverage: `../../tests/notifications.test.ts`, CLI terminal/provenance
   and schedule preparation suites, desktop consumer and legacy observer suites.
-- Broader design remains [proposed](../../../../.agents/notes/proposed/architecture/2026-10-13-agent-native-attention.md).
+- Broader design: [implemented note](../../../../.agents/notes/implemented/architecture/2026-10-13-agent-native-attention.md).

@@ -1,4 +1,4 @@
-import { focus, radius as sharedRadius, space } from '@lody/ui/tokens/scales.stylex';
+import { focus, radius as sharedRadius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
@@ -36,7 +36,7 @@ const styles = stylex.create({
     gap: `${GAP}px`,
     minWidth: 0,
   },
-  /** A bar of its own under a page's title: a hairline carries the travelling line. */
+  /** A bar of its own under a page's title: a hairline carries the current line. */
   ruled: {
     boxShadow: `inset 0 -1px 0 color-mix(in oklab, transparent, ${colors.label} 8%)`,
   },
@@ -51,10 +51,14 @@ const styles = stylex.create({
     borderWidth: 0,
     backgroundColor: 'transparent',
     fontFamily: 'inherit',
-    fontSize: '13.5px',
+    fontSize: text.subheadlineSize,
     fontWeight: 500,
     whiteSpace: 'nowrap',
-    color: { default: colors.secondaryLabel, ':hover': colors.label },
+    color: {
+      default: colors.secondaryLabel,
+      ':hover': colors.label,
+      ':is([aria-expanded="true"])': colors.label,
+    },
     cursor: 'pointer',
     outlineStyle: 'none',
     boxShadow: { default: 'none', ':focus-visible': `0 0 0 ${focus.ringWidth} ${colors.accent}` },
@@ -63,7 +67,7 @@ const styles = stylex.create({
     transitionDuration: '150ms',
   },
   current: { color: { default: colors.label, ':hover': colors.label } },
-  /** The current tab's line: it travels to the next rather than blinking. */
+  /** The current tab's line. */
   line: {
     position: 'absolute',
     left: 0,
@@ -71,13 +75,10 @@ const styles = stylex.create({
     height: '2px',
     borderRadius: sharedRadius.full,
     backgroundColor: colors.label,
-    transitionProperty: 'transform, width',
-    transitionDuration: '240ms',
-    transitionTimingFunction: 'cubic-bezier(0.2, 0.8, 0.2, 1)',
   },
   count: {
     marginInlineStart: '2px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: 500,
     color: colors.tertiaryLabel,
     fontVariantNumeric: 'tabular-nums',
@@ -102,7 +103,7 @@ const styles = stylex.create({
     margin: 0,
     paddingInline: space[2],
     paddingBlock: space[1.5],
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: colors.tertiaryLabel,
   },
 });
@@ -120,8 +121,8 @@ function TabFace<Id extends string>({ tab }: { tab: SettingsLineTab<Id> }) {
 }
 
 /**
- * Settings' tab bar: labels in a row and one 2px line under the current one,
- * sliding to the next. Arrow keys move between tabs. The project window's
+ * Settings' tab bar: labels in a row and one 2px line under the current
+ * one. Arrow keys move between tabs. The project window's
  * pages and the Agents page's machines both use it. With `overflow`, tabs that
  * do not fit are held by one last tab that opens them as a menu, and the
  * current tab always stays in the row.

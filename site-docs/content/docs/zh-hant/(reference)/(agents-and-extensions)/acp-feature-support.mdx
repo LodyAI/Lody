@@ -1,0 +1,83 @@
+---
+title: ACP 能力支援矩陣
+description: 互動式對比 Lody 內建 Provider 支援的標準 ACP 能力與 Lody 擴充能力，並附轉接器作者使用的 _meta.lody 協議說明。
+---
+
+# ACP 能力支援矩陣
+
+Lody 是一個 [Agent Client Protocol（ACP）](https://agentclientprotocol.com/)用戶端。每次啟動工作階段時，Lody 會拉起對應 Provider 的 ACP 轉接器，在 `initialize` 階段完成能力協商，並據此在介面中呈現相應的功能。
+
+所有內建 Provider 都共享同一套 **ACP 基礎能力**：文字對話、串流輸出、工具呼叫、互動式權限核准、中斷取消，以及 Lody 提供的檔案系統與終端機回呼。下面列出各 Provider 存在差異的可選 ACP 能力與 Lody 擴充能力。
+
+## 互動式能力對比
+
+勾選任意多個 Provider 並排對比，可依 **ACP 標準能力** 與 **Lody 擴充（`_meta.lody`）** 篩選：
+
+<AcpSupportMatrixPreview locale="zh-hant" />
+
+### 全部 11 個內建 Provider 與轉接器儲存庫
+
+- **矩陣中的 10 個 Provider：**
+  - Lody 維護的轉接器與相容代理：[Claude Code](https://github.com/LodyAI/acp-extension-claude)、[Codex](https://github.com/LodyAI/acp-extension-codex)、[Grok](https://github.com/LodyAI/acp-extension-grok)、[Kimi Code](https://github.com/LodyAI/acp-extension-kimi)、[Devin](https://github.com/LodyAI/acp-extension-devin)、[Pi](https://github.com/LodyAI/acp-extension-pi)、[DeepSeek Harness](https://github.com/LodyAI/acp-extension-dsh) 與 [MiniMax Code](https://github.com/LodyAI/acp-extension-minimax-code)（封裝本機 `mcode` CLI）。
+  - Lody 直接拉起的外部 ACP 服務：[Bub](https://github.com/bubbuild/bub) 與 [Dimcode](https://github.com/arcships/dimcode)。
+- **另 1 個內建 Provider：**
+  - **Antigravity**：由 Lody 自動託管更新，具體能力（含影像輸入、上下文與訂閱額度）以工作階段 `initialize` 協商結果為準。
+
+如需檢視社群各 ACP 實作的獨立版本化對比，可參考 [ACP Wall](https://github.com/wibus-wee/acp-wall)。
+
+## 能力細節說明
+
+- **背景任務 vs. 排程任務：** **Claude Code、Codex、Kimi Code 與 DeepSeek Harness** 宣告 **背景任務（background tasks）**；**Grok** 宣告 **排程任務（scheduled tasks）**。內建 Provider 均只宣告其中一種。詳見 [進階工作階段能力](/zh-hant/docs/claude-codex-capabilities#背景任務與後續建議)。
+- **子 Agent 控制（`◐`）：** **Claude Code** 與 **Codex** 僅回報子 Agent 生命週期事件，不提供清單、取消或輸出查詢；**Kimi Code、Pi、DeepSeek Harness、Dimcode 與 MiniMax Code** 宣告了完整的子 Agent 控制能力。
+- **Kimi Code 工作階段標題：** 僅在已安裝的 Kimi 引擎支援標題能力時由其宣告產生，否則由 Lody 自行產生標題。
+- **DeepSeek Harness 影像輸入（`◐`）：** 取決於所選模型——僅當目前模型宣告支援影像輸入時啟用。
+- **MCP 傳輸協議：** `stdio` MCP 屬於 ACP 通用基線，唯一例外是 **Dimcode**——它宣告支援 Streamable HTTP 與 SSE，但宣告不支援 `stdio` MCP。在 Lody 中設定自訂 MCP 的傳輸規則詳見 [MCP 伺服器](/zh-hant/docs/mcp)。
+- **相容代理與外部服務：** **Devin、Grok、MiniMax Code** 的標準 ACP 欄反映上游官方執行環境，Lody 擴充欄反映 Lody 相容代理補齊的能力；**Bub** 與 **Dimcode** 則直接實作其宣告的 Lody 擴充。
+
+由於 Lody 每次啟動工作階段都會讀取即時協商結果，升級某個 Provider 執行環境後，新能力可能先於文件更新立即生效。
+
+## 轉接器作者協議參考（`_meta.lody`）
+
+<Accordions>
+  <Accordion title="_meta.lody 擴充協商機制（acp-extension-core）">
+
+Lody 在 ACP v1 之上定義了與具體廠商無關的擴充契約 [`acp-extension-core`](https://github.com/LodyAI/acp-extension-core)。每項擴充獨立版本化並掛載在 `_meta.lody` 下：
+
+- **Agent 側**在 `InitializeResponse.agentCapabilities._meta.lody` 中宣告已實作的擴充。
+- **用戶端側**在 `InitializeRequest.clientCapabilities._meta.lody` 中宣告支援的用戶端能力。
+- 缺失某個鍵即表示不支援，不同擴充之間互不隱含。
+
+任何自訂 ACP 或 Registry Agent 實作同樣的鍵即可獲得一致的 Lody 原生介面體驗。完整 JSON-RPC 結構見 [`acp-extension-core` 能力目錄](https://github.com/LodyAI/acp-extension-core#capability-catalog)。
+
+  </Accordion>
+  <Accordion title="Lody 擴充方法與通知鍵對照">
+
+| 擴充能力 | 協議方法 / 中繼資料鍵 |
+| --- | --- |
+| **子 Agent 事件** | 透過 `_lody/subagents/event` 串流推送子 Agent 快照、進度與輸出 |
+| **工作階段標題** | 標準 `session_info_update` 附加 `_meta.lody.titleSource` |
+| **Token 用量** | 標準 `usage_update` 攜帶上下文佔比與依模型累計 Token |
+| **訂閱額度** | 透過 `_lody/rate_limits/update` 推送快照，可選支援 `_lody/rate_limits/get` 主動查詢 |
+| **從歷史輪次 Fork** | `session/fork` 指定要分叉的歷史已完成輪次 |
+| **執行中引導（Steer）** | 透過 `_lody/session/steer` 或 `_meta.lody.steer` 向進行中的輪次注入引導 |
+| **背景 / 排程任務** | 在標準工具呼叫生命週期上附加 `_meta.lody.task` |
+| **子 Agent 控制** | 子 Agent 生命週期以及可選的清單、取消與輸出查詢 RPC |
+| **持久目標（Goal）** | 跨輪次目標狀態及設定、暫停、繼續、清除動作 |
+| **上下文壓縮 UI** | 在工具生命週期上透過 `_meta.lody.activity` 回報壓縮與重試進度 |
+
+  </Accordion>
+</Accordions>
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/ai-providers" title="AI Providers">
+    管理 11 個內建 Provider、託管執行環境、相容預設與自訂 ACP。
+  </Card>
+  <Card href="/zh-hant/docs/claude-codex-capabilities" title="進階工作階段能力">
+    檢視 Steer、AskUserQuestion、Fast / Ultrafast、Goal 與任務面板的實際用法。
+  </Card>
+  <Card href="/zh-hant/docs/from-codex-claude-code" title="從 Codex 或 Claude Code 轉來">
+    保留既有 Claude Code / Codex 訂閱與歷史紀錄，平滑切入 Lody。
+  </Card>
+</Cards>

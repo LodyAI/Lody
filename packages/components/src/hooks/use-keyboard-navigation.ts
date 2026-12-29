@@ -14,6 +14,7 @@ import { toggleNavigationSidebarAtom } from '@/atoms/layout-state';
 import {
   commands,
   getCommandKeybindings,
+  isPreviewFocusCaptured,
   useCommand,
   type ShortcutCommandId,
 } from '@/lib/commands';
@@ -207,6 +208,7 @@ export function useKeyboardNavigation(): void {
           title: t(`commands.session.switchToVisible${slot}`, `Switch to Session ${slot}`),
           category: 'Navigation',
           keybindings: getCommandKeybindings(id),
+          paletteVisibility: 'searchOnly',
           when: () => canNavigateToVisibleSlotRef.current(slot),
           run: () => navigateToVisibleSlotRef.current(slot),
         })
@@ -253,6 +255,7 @@ export function useKeyboardNavigation(): void {
     const onKeyDown = (event: KeyboardEvent) => {
       if (
         event.defaultPrevented ||
+        isPreviewFocusCaptured() ||
         event.key !== 'c' ||
         event.altKey ||
         event.ctrlKey ||

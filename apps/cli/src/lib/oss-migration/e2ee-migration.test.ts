@@ -1,3 +1,4 @@
+import { deviceByTransportKey, transportKeyHex } from '@lody/e2ee-core/protocol';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
@@ -22,13 +23,8 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import type { CloudE2eePort, LoroStreamsTokenProviderLegacy } from '@lody/platform';
-import {
-  Bytes,
-  extendLedger,
-  hashRecordBytes,
-  prepareLedgerCommand,
-  signLedgerRecord,
-} from '@lody/e2ee-core/protocol';
+import { Bytes, extendLedger, hashRecordBytes } from '@lody/e2ee-core/protocol';
+import { prepareLedgerCommand, signLedgerRecord } from '../../../tests/e2ee-ledger-v2';
 import {
   cliE2eeIdentityDirectory,
   openCliE2eeWorkspaceLegacy,
@@ -215,9 +211,9 @@ async function pairedMachine(
       );
       const signingKey = guest
         ? hex(required(fixture.guestMachine).device.publicKey.toBytes())
-        : [...fixture.current.inspectState().devices].find(
-            ([, device]) => device.kind === 'machine'
-          )?.[0];
+        : [...fixture.current.inspectState().devices.values()]
+            .map((device) => [transportKeyHex(device), device] as const)
+            .find(([, device]) => device.kind === 'machine')?.[0];
       if (!signingKey) throw new Error('missing fixture device');
       if (kind === 'revoked' || kind === 'removed') {
         let view = fixture.current;
@@ -239,7 +235,7 @@ async function pairedMachine(
             })
           );
         }
-        const membershipId = view.inspectState().devices.get(signingKey)?.membershipId;
+        const membershipId = deviceByTransportKey(view.inspectState(), signingKey)?.membershipId;
         const record = yield* signLedgerRecord(
           Result.getOrThrow(
             prepareLedgerCommand(
@@ -270,9 +266,9 @@ async function pairedMachine(
   }
   const signingKey = guest
     ? hex(required(fixture.guestMachine).device.publicKey.toBytes())
-    : [...fixture.current.inspectState().devices].find(
-        ([, device]) => device.kind === 'machine'
-      )?.[0];
+    : [...fixture.current.inspectState().devices.values()]
+        .map((device) => [transportKeyHex(device), device] as const)
+        .find(([, device]) => device.kind === 'machine')?.[0];
   if (!signingKey) throw new Error('missing fixture device');
   await retainCliE2eeWorkspaceBinding(accountId, {
     workspaceId: 'cloud',
@@ -301,7 +297,7 @@ async function pairedMachine(
           items:
             kind === 'missing-key'
               ? []
-              : [{ sender: fixture.sender, frameHex: hex(fixture.frame) }],
+              : [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }],
           next: null,
         };
       return null;

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { Blob as NodeBlob } from 'node:buffer';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { copyShareImage, exportShareImage } from '../src/lib/share-image-export';
 
@@ -93,6 +94,33 @@ afterEach(() => {
 });
 
 describe('share image export', () => {
+  it.each([
+    { width: 400, height: 600, scale: 2 },
+    { width: 400, height: 16_384, scale: 1 },
+    { width: 1000, height: 10_240, scale: 1.25 },
+  ])(
+    'preserves the layout and fits the decoded $width × $height card within PNG limits',
+    async ({ width, height, scale }) => {
+      const element = document.createElement('div');
+      const image = document.createElement('img');
+      element.append(image);
+      Object.defineProperties(element, {
+        offsetWidth: { value: width },
+        offsetHeight: { get: () => image.height },
+      });
+      image.decode = async () => {
+        image.height = height;
+      };
+      mocks.toBlob.mockResolvedValue(new NodeBlob(['png'], { type: 'image/png' }));
+      mocks.bridge.mockReturnValue({ saveAs: async () => ({ saved: true }) });
+      await exportShareImage(element, undefined, 'test');
+      const options = mocks.toBlob.mock.calls[0]![1];
+      expect(options.scale).toBe(scale);
+      expect(options.width).toBeUndefined();
+      expect(options.height).toBeUndefined();
+    }
+  );
+
   it.each(['download', 'native', 'desktop-save', 'desktop-copy', 'web-copy'] as const)(
     'rechecks scope synchronously at the final %s handoff',
     async (destination) => {

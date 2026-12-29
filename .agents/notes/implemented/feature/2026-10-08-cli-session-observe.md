@@ -53,8 +53,9 @@ Sequence orders one process only; consumers own durable observation buffers.
   creation; ordinary execution defaults remain unchanged. Cleanup preserves status.
 - [session-observe-workspace.ts](../../../../apps/cli/src/commands/session-observe-workspace.ts)
   watches one metadata catalog, reconciles changes during enumeration and opens
-  candidates with concurrency four. Retain active rooms through fresh durable
-  settlement, then release command-owned scopes. A metadata-only snapshot means
+  up to two unarchived histories at once. A failed room stays queued for
+  confirmation even if metadata becomes idle. A rate limit delays new opens
+  while attached rooms keep reporting. A metadata-only snapshot means
   unknown execution state, not idle; catalog ready does not imply room readiness.
 
 The manager cache has no refcounts. Sharing daemon wrappers and disposing them
@@ -66,8 +67,8 @@ read-only opening and release, with a normal-open positive counterpart.
 
 Watching every historical room would cost one subscription and initial download
 per Session. Instead metadata is the activation index; unopened idle body changes
-and reopening without metadata activation are outside workspace scope. Four bounds
-concurrent acquisition, not total active rooms. Single attachment remains available
+and reopening without metadata activation are outside workspace scope. The limit applies
+only to concurrent acquisition. Single attachment remains available
 when full ongoing observation of one idle Session is required.
 
 ## Validation and limits

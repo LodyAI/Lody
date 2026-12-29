@@ -12,7 +12,7 @@ export class McpCatalogPage {
 
   async configureCustomAgent(): Promise<void> {
     const settings = await this.openSettings();
-    await settings.getByRole('button', { name: /^(Agents|Agent)$/u }).click();
+    await settings.locator('[data-settings-tab-id="agents"]').click();
     const addProvider = settings.getByRole('button', {
       name: /^(Add provider|添加 Provider)$/u,
     });
@@ -66,7 +66,7 @@ export class McpCatalogPage {
   async selectServerForNextTurn(): Promise<void> {
     await this.page.getByRole('button', { name: /^(Add attachment|添加附件)$/u }).click();
     const mcpMenu = this.page.getByRole('menuitem', {
-      name: /^(No MCP servers loaded|未加载 MCP)$/u,
+      name: /^(No MCP servers selected|未选择 MCP)$/u,
     });
     await mcpMenu.hover();
     const server = this.page.getByRole('menuitemcheckbox', {

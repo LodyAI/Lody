@@ -1,136 +1,169 @@
 ---
 title: Worktrees
-description: Learn how Lody uses Git worktrees to isolate concurrent coding-agent tasks, sync changes, and avoid collisions.
+description: Understand how Lody uses isolated Git worktrees across GitHub, GitLab, and local Git projects — including directory layout, setup/cleanup scripts, and automatic archive cleanup rules.
 ---
 
 # Worktrees
 
-Worktrees are the foundation of how Lody isolates and manages concurrent tasks.
+**Git worktrees** are how Lody lets you run multiple coding agents on the same repository in parallel without overwriting each other's files. Lody manages isolated worktrees consistently across **[GitHub](/docs/github)**, **[GitLab](/docs/gitlab)**, and **[local Git projects](/docs/local-project)**.
 
-## What is a Worktree?
+## What is a worktree?
 
-A Git worktree is a linked working copy of your repository. Each worktree has its own working directory with a separate checked-out branch, but shares the same Git history with your main repository.
+A Git worktree is a linked working directory attached to one shared Git repository. Each worktree checks out its own branch in its own folder while sharing the same underlying Git object store — giving every session fast creation, clean diffs, and zero cross-task file collisions.
 
-## How Lody Uses Worktrees
+## How Lody creates & lays out worktrees
 
-When you create a task in Lody, it automatically:
+When you start a Git-backed session with Worktree enabled, Lody automatically:
 
-1. **Creates a new branch** - Default name is `session/<shortSessionId>` (first 8 chars of `sessionId`; you can rename it)
-2. **Sets up a worktree** - An isolated directory where the agent works (one per session)
-3. **Runs the setup script** - Optional project-level commands such as installing dependencies or copying env templates
-4. **Syncs changes** - Real-time updates visible in the web UI
+1. **Creates an isolated branch** — named `session/<shortSessionId>` by default (the first 8 characters of the session ID; rename anytime).
+2. **Checks out a dedicated worktree** — one isolated directory per root session.
+3. **Runs your setup script** — optional project-level commands such as copying `.env.example` or installing dependencies.
+4. **Streams real-time diffs** — changes sync live to desktop, web, and mobile without touching your main checkout.
 
-```
-~/.lody/repos/<repoId>/
-├── bare.git/                # Bare Git repository (shared history)
-├── cache/                   # Build cache, etc.
-└── worktrees/
-    ├── <sessionId-1>/       # Worktree for session 1
-    └── <sessionId-2>/       # Worktree for session 2
-```
+<Files>
+  <Folder name="~/.lody/repos/<repoId>" defaultOpen>
+    <Folder name="bare.git" />
+    <Folder name="cache" />
+    <Folder name="worktrees" defaultOpen>
+      <Folder name="<sessionId-1>" defaultOpen>
+        <File name="… (isolated checkout for session 1)" />
+      </Folder>
+      <Folder name="<sessionId-2>" defaultOpen>
+        <File name="… (isolated checkout for session 2)" />
+      </Folder>
+    </Folder>
+  </Folder>
+</Files>
 
-## Benefits
+## Automatic Cleanup
 
-### Parallel Execution
+Archiving a root session makes its Lody-managed worktree eligible for automatic disk cleanup on the owning machine. The conversation stays in your Archive list until permanently deleted, while the working directory can be reclaimed earlier.
 
-Each task gets its own worktree, so agents never step on each other's changes.
-
-### Clean Isolation
-
-- No uncommitted changes mixing between tasks
-- Easy to review, approve, or discard individual tasks
-- Simple PR creation per task
-
-### Automatic Cleanup
-
-Archiving makes a root
-session's Lody-managed worktree eligible for cleanup. The conversation stays in the archive list
-until permanent deletion; the working directory can be removed earlier.
-
-| Resource | After archive and cleanup | After permanent session deletion |
+| Resource | After archive & cleanup | After permanent session deletion |
 | --- | --- | --- |
-| Conversation history | Kept; the session can be restored | Deleted; session deletion cannot be undone |
-| Lody-managed worktree directory | Removed by its owning machine | Eligible for cleanup if still present |
-| Local Git branch and commits | Kept, including the backup commit | Kept; deletion does not reclaim the branch |
-| Pending non-ignored changes | Staged and committed locally before removal | The same backup rule applies to remaining worktrees |
-| Ignored files, such as `.env`, dependencies, and build output | Can be discarded with the directory | No recovery guarantee |
-| Original local project directory | Outside managed-worktree cleanup | Outside managed-worktree cleanup |
+| **Conversation history** | Kept; session can be restored | Permanently deleted (cannot be undone) |
+| **Lody-managed worktree directory** | Removed by its owning machine | Eligible for cleanup if still present |
+| **Local Git branch & commits** | Kept, including the local backup commit | Kept; deletion does not delete the branch |
+| **Pending non-ignored changes** | Staged and committed locally before removal | Same backup rule applies to remaining worktrees |
+| **Git-ignored files (`.env`, `node_modules`, build output)** | **Not backed up** — discarded with the directory | No recovery guarantee |
+| **Original local project directory** | Never touched by managed-worktree cleanup | Never touched by managed-worktree cleanup |
 
-The owning daemon cleans only worktrees under its Lody data directory after workspace metadata
-is complete and the session runtime has been released. Cleanup may be delayed while that machine
-is offline or a removal fails. Active and unknown owners are left alone; archiving a child tab
-alone does not remove its root session's shared worktree. If the repository cannot be resolved
-or a backup commit fails, the directory is retained for retry.
+<Callout type="warn" title="Read before archiving: ignored files & cleanup scripts">
+  The automatic backup is a **local Git commit**, not a remote push or full-directory archive:
 
-The backup is a local Git commit, not a remote push or a full-directory backup. A configured
-cleanup script runs before the backup, so files it deletes or changes are outside that protection;
-script failure does not prevent removal. Save needed ignored files and any files affected by the
-script outside the worktree before archiving.
+  - **Cleanup scripts run before the backup commit:** any files deleted or modified by your cleanup script are outside backup protection, and script failure does not stop removal.
+  - **`.env` and Git-ignored files are not backed up:** secrets, untracked ignored artifacts, dependencies, and build caches will be lost when the worktree is reclaimed. Save anything important outside the worktree before archiving.
+</Callout>
 
-When you restore and continue a session whose worktree was removed, Lody recreates it from the
-preserved local branch and runs the setup script again. Ignored files must be recreated separately.
-Recovery requires that the owning repository and branch still exist; a removed local project must
-be added again. Manually deleting the Lody repository data also deletes those local branches and
-backups, so it is not equivalent to archiving or deleting a session.
+### Ownership & restoration behavior
 
-## Worktree Setup and Cleanup Scripts
+- **Safe ownership boundaries:** The owning daemon only cleans directories inside its Lody data directory after workspace metadata sync completes and the session runtime is released. Active sessions are never touched, and archiving a child chat tab alone does not delete the root session's shared worktree. If a backup commit fails, cleanup retries later instead of deleting uncommitted work.
+- **Restoring a cleaned-up session:** When you unarchive and continue a session whose worktree was reclaimed, Lody recreates the worktree from the preserved local branch and re-runs your setup script. Git-ignored files must be recreated separately. Manually deleting `~/.lody/repos` wipes those local branches and backups too, so always archive through Lody rather than deleting files by hand.
 
-Project-level scripts let you prepare every new session consistently.
+## Idle worktree reclaim
 
-Use a **setup script** for commands that should run after Lody creates the worktree and before the
-agent receives the first prompt, for example:
+A session that has been settled for three days (or idle long enough to show as idle, plus three days) gives its worktree back to the disk, as long as nothing in it exists only on this machine. The conversation itself is untouched. When you send it a message, Lody recreates the worktree from the same local branch, puts the saved files back, and re-runs your setup script.
 
-```bash
+- **Only clean worktrees:** no uncommitted or untracked changes, no merge or rebase in progress, a branch checked out, and submodule commits already pushed. Unpushed commits on the session's own branch are safe because the branch is kept.
+- **Ignored files are kept:** files such as `.env` come back with the worktree, and your versions win over defaults written by the setup script. Ignored build output such as `node_modules` and `dist` is discarded. If the kept files exceed 20 MB, the worktree stays in place.
+- **Never reclaimed:** pinned sessions, running sessions, project groups, and worktrees with an open terminal.
+- **Waits for a quiet machine:** nothing is reclaimed while a session is running, the CPU is busy, or memory is low. Only a few worktrees are reclaimed at a time, oldest first, so a large backlog drains over several hours.
+
+Until the next message, the file list and terminal report that the workspace was reclaimed. Archiving or deleting the session discards the saved files.
+
+## Worktree setup & cleanup scripts
+
+Project-level scripts prepare every new worktree consistently before the agent receives its first prompt, and optionally clean up heavy artifacts when a session is archived.
+
+<Steps>
+<Step>
+
+### 1. Open project settings
+
+Open **Settings → Projects** and select a local Git project or GitHub repository.
+
+</Step>
+<Step>
+
+### 2. Add Setup and Cleanup commands
+
+Open **Worktree setup** (runs right after worktree creation, before turn 1) and **Worktree cleanup** (runs on archive, before backup commit and directory removal, and before an idle worktree is reclaimed). Leaving the editor saves automatically.
+
+<Tabs items={['Bash (macOS / Linux)', 'PowerShell (Windows)']}>
+<Tab value="Bash (macOS / Linux)">
+
+```bash title="Worktree setup (Bash)"
 cp .env.example .env
-pnpm install
+pnpm install --frozen-lockfile
 ```
 
-Use a **cleanup script** for commands that should run when a conversation is archived, before Lody
-removes the worktree from disk, for example:
-
-```bash
-rm -rf node_modules
+```bash title="Worktree cleanup (Bash)"
+rm -rf node_modules .next
 ```
 
-### Configure Scripts
+</Tab>
+<Tab value="PowerShell (Windows)">
 
-1. Open **Settings** -> **Projects**.
-2. Select a local project or GitHub repository.
-3. Open **Worktree setup** and **Worktree cleanup**.
-4. Add the commands for the shell your project needs, then leave the editor to save.
-
-For local projects, Lody shows the shell used by that project's machine. Windows uses PowerShell;
-macOS, Linux, and WSL use Bash. For GitHub repositories, you can fill both Bash and PowerShell so
-sessions work across different machines.
-
-Scripts run in the worktree directory. Environment variables exported inside the script only live
-for that script process; if the agent itself needs an environment variable, set it in
-[Agent Config](/docs/quickstart).
-
-### Available Environment Variables
-
-Lody sets these environment variables for both setup and cleanup scripts:
-
-| Variable                     | Description                                           |
-| ---------------------------- | ----------------------------------------------------- |
-| `LODY_WORKSPACE_ID`          | Current workspace ID                                  |
-| `LODY_SESSION_ID`            | Current conversation/session ID                       |
-| `LODY_WORKTREE_PATH`         | Absolute path to the session worktree                 |
-| `LODY_WORKTREE_BRANCH`       | Branch checked out in the worktree                    |
-| `LODY_WORKTREE_SCRIPT_PHASE` | `setup` or `cleanup`                                  |
-| `LODY_GITHUB_REPO`           | GitHub repository full name, for GitHub projects only |
-| `LODY_LOCAL_PROJECT_ID`      | Local project ID, for local projects only             |
-
-The script process also starts with its current working directory set to `LODY_WORKTREE_PATH`, so
-commands can use either `pwd` or the explicit environment variable:
-
-```bash
-echo "$LODY_SESSION_ID"
-echo "$LODY_WORKTREE_PATH"
-pnpm install
+```powershell title="Worktree setup (PowerShell)"
+Copy-Item .env.example .env
+pnpm install --frozen-lockfile
 ```
 
-## Next Steps
+```powershell title="Worktree cleanup (PowerShell)"
+Remove-Item -Recurse -Force node_modules, .next -ErrorAction SilentlyContinue
+```
 
-- [Configure Agents](/docs/quickstart) - Set up your preferred AI coding agent
-- [Parallel Coding Agents](/docs/parallel-agents) - Several sessions, isolated worktrees, team visibility
+</Tab>
+</Tabs>
+
+For local projects, Lody displays the shell native to that project's machine (PowerShell on Windows; Bash on macOS, Linux, and WSL). For multi-platform GitHub repositories, you can configure both Bash and PowerShell scripts.
+
+</Step>
+</Steps>
+
+<Callout type="info" title="Script vs Agent environment variables">
+  Environment variables exported inside a worktree script only exist for that script process. If the coding agent itself needs runtime environment variables, configure them in [AI Providers](/docs/ai-providers).
+</Callout>
+
+<Accordions>
+  <Accordion title="Available environment variables in worktree scripts">
+    Scripts start with their working directory set to `LODY_WORKTREE_PATH` and receive these variables automatically:
+
+    | Variable | Description |
+    | --- | --- |
+    | `LODY_WORKSPACE_ID` | Current workspace ID |
+    | `LODY_SESSION_ID` | Current session ID |
+    | `LODY_WORKTREE_PATH` | Absolute path to the session worktree |
+    | `LODY_WORKTREE_BRANCH` | Git branch checked out in the worktree |
+    | `LODY_WORKTREE_SCRIPT_PHASE` | Either `setup` or `cleanup` |
+    | `LODY_GITHUB_REPO` | Full `owner/repo` name (GitHub projects only) |
+    | `LODY_LOCAL_PROJECT_ID` | Local project ID (local projects only) |
+  </Accordion>
+</Accordions>
+
+## FAQ
+
+### Does using worktrees modify my existing local repository checkout?
+
+No. Lody keeps managed worktrees under `~/.lody/repos/<repoId>/worktrees/` on dedicated session branches. Your existing folder and checked-out branch stay untouched.
+
+### Why didn't archiving immediately free disk space?
+
+Cleanup runs on the owning machine once the session runtime is released and metadata sync finishes. If that machine is offline, reclamation waits until it comes back online.
+
+## Next
+
+<Cards>
+  <Card href="/docs/ai-providers" title="AI Providers">
+    Configure agent runtimes and runtime environment variables per machine.
+  </Card>
+  <Card href="/docs/workflow" title="Recommended Workflow">
+    Put parallel isolated worktrees to work across multiple tasks at once.
+  </Card>
+  <Card href="/docs/session" title="Sessions & Tabs">
+    Learn when to fork into a new worktree versus sharing the current workspace.
+  </Card>
+  <Card href="/docs/local-project" title="Local Projects">
+    See how local Git projects resolve local vs remote branches when creating worktrees.
+  </Card>
+</Cards>

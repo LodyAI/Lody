@@ -1,35 +1,30 @@
 /*
- * The bridge between the drawn harness and the real Sorbet agent. Sorbet owns
- * credentials and custom providers on its machine; Lody reads them over
- * Machine RPC (`sorbet/credentials-*`, `sorbet/providers-*`) and mirrors the
- * descriptors into the harness store so every panel can render them. Secrets
- * never cross the wire — a credential here is `{ providerId, type }`, and a
- * key the user types goes through the protected authentication interaction
- * into `control.authentication.login()` on the target machine.
+ * Declarative Sorbet control layer for the harness surface.
  *
- * What the bridge resolves, in order: which machine the page is scoped to,
- * which agent config on it is Sorbet (`cliType === 'builtin'`,
- * `agentType === 'sorbet'`, lowest id like the old Lody Agent page), whether
- * the machine speaks the control protocols, then credentials, Providers, and
- * the available model catalog from the shared Sorbet data directory.
+ * Remote reads and writes go through TanStack Query (`queries/sorbet.ts`) keyed
+ * by `(workspaceId, machineId, configId)` instead of `useEffect` + module-global
+ * singletons. When a machine cannot be reached over RPC, read-only Machine Flock
+ * `sorbetStore` mirrors are derived directly in render without ever entering the
+ * RPC query cache.
  */
-import { useAtomValue } from 'jotai';
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useAtomValue, useSetAtom } from 'jotai';
+import { createContext, useCallback, useContext, useMemo, useRef, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import {
   getMachineFlockSorbetStore,
   MACHINE_PROTOCOL_CAPABILITIES,
   machineSupportsProtocolCapability,
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
+  SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION,
+  SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
+  SORBET_PLUGINS_PROTOCOL_VERSION,
+  SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION,
+  SORBET_PROVIDERS_AUTH_MODE_PROTOCOL_VERSION,
   SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
   SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
@@ -39,17 +34,50 @@ import {
   type MachineId,
   type MachineViewMeta,
 } from '@lody/shared';
-import type { SorbetHostSettingsUpdate } from '@lody/shared/local-machine-rpc';
+import type { SorbetHostSettings, SorbetHostSettingsUpdate } from '@lody/shared/local-machine-rpc';
 
-import { getAgentConfigsByMachineAtomFamily } from '@/atoms/agents';
-import { localMachineIdAtom } from '@/atoms/local-probe';
+import {
+  cmdPatchAgentConfigAtom,
+  getAgentConfigsByMachineAtomFamily,
+  getAllProviderSetupsAtom,
+} from '@/atoms/agents';
+import { localMachineIdAtom, localProbeAttemptedAtom } from '@/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
 import { useMachineFlockRows } from '@/hooks/use-machine-flock-rows';
 import { useRefreshMachineAcpCapabilities } from '@/hooks/use-refresh-machine-acp-capabilities';
+import { isElectronRenderer } from '@/lib/electron';
+import { EnsureQueryClientProvider } from '@/lib/query-client';
+import {
+  credentialRows,
+  sorbetAuthCatalogQueryOptions,
+  sorbetCredentialsQueryOptions,
+  sorbetLocalProbeQueryOptions,
+  sorbetModelsQueryOptions,
+  sorbetProviderEndpointsQueryOptions,
+  sorbetProvidersQueryOptions,
+  sorbetQueryKeys,
+  useSorbetHostSettingsQuery,
+  useSorbetPluginsQuery,
+  type SorbetAuthCatalogStatus,
+  type SorbetPluginsStatus,
+  type SorbetStoreStatus,
+} from '@/queries/sorbet';
 
+import type { AuthenticationMethod } from './catalog';
 import { useHarnessDevices } from './machines';
-import { harness, type EndpointProtocol, type HarnessState } from './store';
+import {
+  modelSelectorUsesProvider,
+  type ConfigurableEndpoint,
+  type Credential,
+  type CustomProvider,
+  type EndpointAuthMode,
+  type EndpointKind,
+  type EndpointProtocol,
+  type HostSettingsStatus,
+  type LocalGatewayProbeResult,
+  type SorbetModel,
+} from './store';
 
 /** Where the page's reads and writes land, once resolved. */
 export interface SorbetTarget {
@@ -58,34 +86,164 @@ export interface SorbetTarget {
   config: AgentConfigMeta;
 }
 
-const TargetContext = createContext<SorbetTarget | null>(null);
-
-/** The resolved machine + Sorbet config this page manages; null when unknown. */
-export const useSorbetTarget = () => useContext(TargetContext);
-
-const isSorbetConfig = (config: Pick<AgentConfigMeta, 'cliType' | 'agentType'>) =>
-  config.cliType === 'builtin' && config.agentType === 'sorbet';
-
 /**
  * What the providers page can say about the machine's store:
  *   loading      — the first read has not answered yet
  *   ready        — credentials and endpoints are what the machine reported
- *   error        — a read failed; the drawn lists are empty, not stale
+ *   error        — a read failed; cold reads stay empty, refreshes keep cached rows
  *   unsupported  — the machine speaks neither store protocol (older daemon)
  *   unreachable  — the machine speaks the store only to a client on that
- *                  machine, and this workspace has no encrypted plane; an
- *                  unaskable store is not an empty one
+ *                  machine, and this workspace has no encrypted plane
+ *   mirrored     — read-only snapshot from the machine's Flock `sorbetStore` rows
  *   no-agent     — no Sorbet config exists on this machine yet
  *   no-runtime   — the workspace runtime is gone, so nothing can be asked
  */
-export type SorbetStatus =
-  | 'loading'
-  | 'ready'
-  | 'error'
-  | 'unsupported'
-  | 'unreachable'
-  | 'no-agent'
-  | 'no-runtime';
+export type SorbetStatus = SorbetStoreStatus;
+
+export interface SorbetState {
+  status: SorbetStoreStatus;
+  mirroredAt: number | null;
+  credentials: Record<string, Credential>;
+  customs: CustomProvider[];
+  models: SorbetModel[];
+  authenticationMethods: AuthenticationMethod[];
+  authenticationStatus: SorbetAuthCatalogStatus;
+  configurableEndpoints: ConfigurableEndpoint[];
+  localProbeResults: LocalGatewayProbeResult[];
+  localProbeScanning: boolean;
+  credentialsFetching: boolean;
+  modelsFetching: boolean;
+}
+
+export interface SorbetHostSettingsState {
+  settings: SorbetHostSettings | null;
+  supported: boolean;
+  status: HostSettingsStatus;
+  feedbackSupported: boolean;
+  clearSupported: boolean;
+  localeSupported: boolean;
+  saving: boolean;
+  update: (patch: SorbetHostSettingsUpdate) => Promise<void>;
+  retry: () => void;
+}
+
+export interface SorbetActions {
+  /** Logout and delete are writes on the machine; targeted invalidation settles them. */
+  disconnect: (providerId: string) => Promise<void>;
+  createEndpoint: (endpoint: {
+    name: string;
+    protocol: EndpointProtocol;
+    baseUrl: string;
+    authMode?: EndpointAuthMode;
+    kind?: EndpointKind;
+    presetId?: string;
+    models?: { id: string; name?: string }[];
+  }) => Promise<string>;
+  /** Name, protocol, base URL and optional authMode/kind/presetId; Sorbet keeps the endpoint's models. */
+  updateEndpoint: (
+    providerId: string,
+    endpoint: {
+      name: string;
+      protocol: EndpointProtocol;
+      baseUrl: string;
+      authMode?: EndpointAuthMode;
+      kind?: EndpointKind;
+      presetId?: string;
+    }
+  ) => Promise<void>;
+  checkEndpoint: (endpoint: {
+    name: string;
+    protocol: EndpointProtocol;
+    baseUrl: string;
+  }) => Promise<string | undefined>;
+  reloadMethods: (providerId: string) => Promise<void>;
+  deleteEndpoint: (providerId: string) => Promise<void>;
+  /** Overrides an official provider's endpoint URL on the selected machine. */
+  setProviderEndpoint: (providerId: string, apiType: string, baseUrl: string) => Promise<void>;
+  /** Resets an official provider's endpoint back to its native default URL. */
+  resetProviderEndpoint: (providerId: string) => Promise<void>;
+  /** Triggers an on-demand loopback probe of local runtimes & gateways on the selected machine. */
+  scanLocalProviders: () => Promise<void>;
+  /** Rediscovers models — every dynamic Provider, or just `providerId` — then re-reads. */
+  refresh: (providerId?: string) => Promise<void>;
+  /** Re-reads local store and auth catalog queries without running network discovery or a second capability probe. */
+  syncStore: () => Promise<void>;
+  /**
+   * Merges a Host-settings patch on the machine (`sorbet/host-settings-update`)
+   * with serialized optimistic updates. No `configId`: machine-wide.
+   */
+  updateHostSettings: (patch: SorbetHostSettingsUpdate) => Promise<void>;
+}
+
+const unavailable = () => Promise.reject(new Error('Lody Agent is unavailable'));
+const noopUpdateHostSettings = () =>
+  Promise.reject(new Error('This machine does not support Host settings'));
+
+const defaultSorbetState: SorbetState = {
+  status: 'loading',
+  mirroredAt: null,
+  credentials: {},
+  customs: [],
+  models: [],
+  authenticationMethods: [],
+  authenticationStatus: 'loading',
+  configurableEndpoints: [],
+  localProbeResults: [],
+  localProbeScanning: false,
+  credentialsFetching: false,
+  modelsFetching: false,
+};
+
+const defaultHostSettingsState: SorbetHostSettingsState = {
+  settings: null,
+  supported: false,
+  status: 'unsupported',
+  feedbackSupported: false,
+  clearSupported: false,
+  localeSupported: false,
+  saving: false,
+  update: noopUpdateHostSettings,
+  retry: () => {},
+};
+
+const noopActions: SorbetActions = {
+  disconnect: unavailable,
+  createEndpoint: unavailable,
+  updateEndpoint: unavailable,
+  checkEndpoint: unavailable,
+  reloadMethods: unavailable,
+  deleteEndpoint: unavailable,
+  setProviderEndpoint: unavailable,
+  resetProviderEndpoint: unavailable,
+  scanLocalProviders: async () => {},
+  refresh: async () => {},
+  syncStore: async () => {},
+  updateHostSettings: unavailable,
+};
+
+const TargetContext = createContext<SorbetTarget | null>(null);
+const ManagementTargetContext = createContext<SorbetTarget | null>(null);
+const SorbetStateContext = createContext<SorbetState>(defaultSorbetState);
+const SorbetHostSettingsContext = createContext<SorbetHostSettingsState>(defaultHostSettingsState);
+const SorbetActionsContext = createContext<SorbetActions>(noopActions);
+
+/** Pending configs may manage endpoints while awaiting authentication or repairing failed verification. */
+export const useSorbetManagementTarget = () => useContext(ManagementTargetContext);
+
+/** The resolved machine + Sorbet config this page manages; null when unknown. */
+export const useSorbetTarget = () => useContext(TargetContext);
+
+/** Resolved Sorbet store and auth catalog state for the active machine. */
+export const useSorbetState = () => useContext(SorbetStateContext);
+
+/** Resolved machine-wide Host settings and optimistic serialized mutation handle. */
+export const useSorbetHostSettings = () => useContext(SorbetHostSettingsContext);
+
+/** Target-bound RPC mutations for the active machine/config. */
+export const useSorbetActions = () => useContext(SorbetActionsContext);
+
+const isSorbetConfig = (config: Pick<AgentConfigMeta, 'cliType' | 'agentType'>) =>
+  config.cliType === 'builtin' && config.agentType === 'sorbet';
 
 /**
  * The machine this page manages is the harness's own device selection
@@ -109,9 +267,7 @@ export type SorbetStoreAccess = 'store' | 'outdated' | 'needs-encryption';
 
 /** The wire version this store operation needs, on either channel. */
 const storeProtocolVersion = (capability: 'sorbetCredentials' | 'sorbetProviders') =>
-  capability === 'sorbetProviders'
-    ? SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION
-    : SORBET_CREDENTIALS_PROTOCOL_VERSION;
+  capability === 'sorbetProviders' ? SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION : 1;
 
 /** Whether the machine serves both store protocols over one channel. */
 function servesStore(machine: MachineViewMeta, local: boolean): boolean {
@@ -147,17 +303,128 @@ export function supportsSorbetEndpointEdit(
   machine: MachineViewMeta,
   localMachineId: MachineId | null
 ) {
-  return machineSupportsProtocolCapability(
-    machine,
-    machine.id === localMachineId ? 'sorbetProviders' : MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
-    machine.id !== localMachineId &&
+  return (
+    machineSupportsProtocolCapability(
+      machine,
+      machine.id === localMachineId ? 'sorbetProviders' : 'sorbetProvidersRemote',
+      SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
+    ) ||
+    (machine.id !== localMachineId &&
       machineSupportsProtocolCapability(
         machine,
         MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
         SORBET_REMOTE_RPC_PROTOCOL_VERSION
-      )
-      ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
-      : SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
+      ) &&
+      machineSupportsProtocolCapability(
+        machine,
+        'sorbetProviders',
+        SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
+      ))
+  );
+}
+
+/** Whether the machine accepts `authMode`/`kind`/`presetId` on `sorbet/providers-{create,update}`. */
+export function supportsSorbetProviderAuthMode(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null
+) {
+  return (
+    machineSupportsProtocolCapability(
+      machine,
+      machine.id === localMachineId ? 'sorbetProviders' : 'sorbetProvidersRemote',
+      SORBET_PROVIDERS_AUTH_MODE_PROTOCOL_VERSION
+    ) ||
+    (machine.id !== localMachineId &&
+      machineSupportsProtocolCapability(
+        machine,
+        MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+        SORBET_REMOTE_RPC_PROTOCOL_VERSION
+      ) &&
+      machineSupportsProtocolCapability(
+        machine,
+        'sorbetProviders',
+        SORBET_PROVIDERS_AUTH_MODE_PROTOCOL_VERSION
+      ))
+  );
+}
+
+/** Whether the machine exposes `sorbet/provider-endpoints-{list,set,reset}`. */
+export function supportsSorbetProviderEndpoints(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null
+) {
+  return (
+    machineSupportsProtocolCapability(
+      machine,
+      machine.id === localMachineId
+        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetProviderEndpoints
+        : MACHINE_PROTOCOL_CAPABILITIES.sorbetProviderEndpointsRemote,
+      SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION
+    ) ||
+    (machine.id !== localMachineId &&
+      machineSupportsProtocolCapability(
+        machine,
+        MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+        SORBET_REMOTE_RPC_PROTOCOL_VERSION
+      ) &&
+      machineSupportsProtocolCapability(
+        machine,
+        MACHINE_PROTOCOL_CAPABILITIES.sorbetProviderEndpoints,
+        SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION
+      ))
+  );
+}
+
+/** Whether the machine exposes `sorbet/local-providers-probe`. */
+export function supportsSorbetLocalProviders(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null
+) {
+  return (
+    machineSupportsProtocolCapability(
+      machine,
+      machine.id === localMachineId
+        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetLocalProviders
+        : MACHINE_PROTOCOL_CAPABILITIES.sorbetLocalProvidersRemote,
+      SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION
+    ) ||
+    (machine.id !== localMachineId &&
+      machineSupportsProtocolCapability(
+        machine,
+        MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+        SORBET_REMOTE_RPC_PROTOCOL_VERSION
+      ) &&
+      machineSupportsProtocolCapability(
+        machine,
+        MACHINE_PROTOCOL_CAPABILITIES.sorbetLocalProviders,
+        SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION
+      ))
+  );
+}
+
+/** Whether the machine serves credential-free authentication catalog discovery. */
+export function supportsSorbetCredentialsCatalog(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null
+) {
+  const local = machine.id === localMachineId;
+  return (
+    machineSupportsProtocolCapability(
+      machine,
+      local ? 'sorbetCredentials' : 'sorbetCredentialsRemote',
+      SORBET_CREDENTIALS_PROTOCOL_VERSION
+    ) ||
+    (!local &&
+      machineSupportsProtocolCapability(
+        machine,
+        MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+        SORBET_REMOTE_RPC_PROTOCOL_VERSION
+      ) &&
+      machineSupportsProtocolCapability(
+        machine,
+        'sorbetCredentials',
+        SORBET_CREDENTIALS_PROTOCOL_VERSION
+      ))
   );
 }
 
@@ -168,49 +435,125 @@ export function supportsSorbetEndpointEdit(
  */
 export function supportsSorbetHostSettings(
   machine: MachineViewMeta,
-  localMachineId: MachineId | null
+  localMachineId: MachineId | null,
+  minimumVersion = SORBET_HOST_SETTINGS_PROTOCOL_VERSION
 ) {
-  return machineSupportsProtocolCapability(
-    machine,
-    machine.id === localMachineId ? 'sorbetHostSettings' : MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
-    machine.id !== localMachineId &&
+  return (
+    machineSupportsProtocolCapability(
+      machine,
+      machine.id === localMachineId ? 'sorbetHostSettings' : 'sorbetHostSettingsRemote',
+      minimumVersion
+    ) ||
+    (machine.id !== localMachineId &&
       machineSupportsProtocolCapability(
         machine,
         MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
         SORBET_REMOTE_RPC_PROTOCOL_VERSION
-      )
-      ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
-      : SORBET_HOST_SETTINGS_PROTOCOL_VERSION
+      ) &&
+      machineSupportsProtocolCapability(machine, 'sorbetHostSettings', minimumVersion))
   );
 }
 
-/** The wire name for a stored key; the harness calls the same thing `key`. */
-const wireMethod = (type: string): HarnessState['credentials'][string]['method'] =>
-  type === 'oauth' ? 'oauth' : type === 'local' ? 'local' : 'key';
+/** Whether the machine's Host settings include `harnessFeedback` (protocol v2+). */
+export function supportsSorbetHarnessFeedback(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null
+) {
+  return supportsSorbetHostSettings(
+    machine,
+    localMachineId,
+    SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the machine's Host-settings updates may null a field to clear it (protocol v3+). */
+export function supportsSorbetHostSettingsClear(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null
+) {
+  return supportsSorbetHostSettings(
+    machine,
+    localMachineId,
+    SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the machine's Host settings support `locale` (protocol v4+). */
+export function supportsSorbetHostSettingsLocale(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null
+) {
+  return supportsSorbetHostSettings(
+    machine,
+    localMachineId,
+    SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the machine serves `sorbet/plugins-{scan,config-*,entry-configure}` over local, sealed, or E2EE RPC. */
+export function supportsSorbetPlugins(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null,
+  minimumVersion = SORBET_PLUGINS_PROTOCOL_VERSION
+) {
+  return (
+    machineSupportsProtocolCapability(
+      machine,
+      machine.id === localMachineId ? 'sorbetPlugins' : 'sorbetPluginsRemote',
+      minimumVersion
+    ) ||
+    (machine.id !== localMachineId &&
+      machineSupportsProtocolCapability(
+        machine,
+        MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+        SORBET_REMOTE_RPC_PROTOCOL_VERSION
+      ) &&
+      machineSupportsProtocolCapability(machine, 'sorbetPlugins', minimumVersion))
+  );
+}
+
+/** Whether the machine's `sorbet/plugins-scan` supports v2 compatibility reports (`'degraded'` status & surfaces). */
+export function supportsSorbetPluginCompatibility(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null
+) {
+  return supportsSorbetPlugins(
+    machine,
+    localMachineId,
+    SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION
+  );
+}
+
+export type { SorbetPluginsStatus };
 
 /**
- * One stored credential as a drawn row. Shared by the RPC read and the mirror
- * read so a plaintext workspace and the desktop cannot describe the same stored
- * key differently.
+ * Lazily scans external Lody Agent & Pi plugins on the currently selected harness
+ * machine. Mounted only inside `PluginsPanel` so other harness tabs never run
+ * filesystem / AST preflight scans unnecessarily.
  */
-function credentialRows(
-  credentials: readonly { providerId: string; type: string }[]
-): HarnessState['credentials'] {
-  const rows: HarnessState['credentials'] = {};
-  for (const credential of credentials) {
-    rows[credential.providerId] = {
-      provider: credential.providerId,
-      method: wireMethod(credential.type),
-      account:
-        credential.type === 'oauth'
-          ? 'Signed in'
-          : credential.type === 'local'
-            ? 'Local'
-            : 'API key',
-      addedAt: Date.now(),
-    };
-  }
-  return rows;
+export function useSorbetPlugins() {
+  const { i18n } = useTranslation();
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const localMachineId = useAtomValue(localMachineIdAtom);
+  const localProbeAttempted = useAtomValue(localProbeAttemptedAtom);
+  const { machine, machineId, isLoading } = useHarnessMachine();
+  const effectiveLoading =
+    (!machine && isLoading) || (isElectronRenderer() && !localProbeAttempted);
+  const workspaceScope = runtime?.workspaceId ?? '';
+  const pluginsCapable = Boolean(machine && supportsSorbetPlugins(machine, localMachineId));
+  const includeCompatibility = Boolean(
+    machine && supportsSorbetPluginCompatibility(machine, localMachineId)
+  );
+
+  return useSorbetPluginsQuery({
+    runtime,
+    workspaceId: workspaceScope,
+    machineId,
+    effectiveLoading,
+    pluginsCapable,
+    includeCompatibility,
+    locale: i18n.resolvedLanguage || i18n.language,
+  });
 }
 
 /**
@@ -222,12 +565,15 @@ function credentialRows(
  */
 function mirroredStore(
   mirror: MachineFlockSorbetStore
-): (Pick<HarnessState, 'credentials' | 'customs' | 'models'> & { mirroredAt: number }) | null {
+):
+  | (Pick<SorbetState, 'credentials' | 'customs' | 'models'> & { mirroredAt: number | null })
+  | null {
   if (!mirror.credentials) return null;
   const credentials = mirror.credentials;
   const stamps = [credentials, mirror.providers, mirror.models]
     .filter((row) => row !== undefined)
-    .map((row) => row.mirroredAt);
+    .map((row) => row.mirroredAt)
+    .filter((stamp): stamp is number => typeof stamp === 'number' && Number.isFinite(stamp));
   return {
     credentials: credentialRows(credentials.credentials),
     customs: (mirror.providers?.providers ?? []).map((provider) => ({
@@ -235,6 +581,9 @@ function mirroredStore(
       name: provider.name,
       protocol: provider.protocol as EndpointProtocol,
       baseUrl: provider.baseUrl,
+      ...(provider.authMode !== undefined ? { authMode: provider.authMode } : {}),
+      ...(provider.kind !== undefined ? { kind: provider.kind } : {}),
+      ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
       models: provider.models.map((model) => ({ id: model.id, name: model.name })),
     })),
     models: (mirror.models?.models ?? []).map((model) => ({
@@ -243,12 +592,13 @@ function mirroredStore(
       modelId: model.modelId,
       displayName: model.displayName,
     })),
-    mirroredAt: Math.min(...stamps),
+    mirroredAt: stamps.length > 0 ? Math.min(...stamps) : null,
   };
 }
 
 /** How old a machine's mirrored read is, in the page's own words. */
 export function formatMirrorAge(mirroredAt: number, nowMs = Date.now()): string {
+  if (!Number.isFinite(mirroredAt)) return '';
   const elapsedMs = Math.max(0, nowMs - mirroredAt);
   if (elapsedMs < 60_000) return 'just now';
   const minutes = Math.floor(elapsedMs / 60_000);
@@ -258,353 +608,737 @@ export function formatMirrorAge(mirroredAt: number, nowMs = Date.now()): string 
   return `${Math.floor(hours / 24)} d ago`;
 }
 
-export interface SorbetActions {
-  /** Logout and delete are writes on the machine; a re-read settles them. */
-  disconnect: (providerId: string) => Promise<void>;
-  createEndpoint: (endpoint: {
-    name: string;
-    protocol: EndpointProtocol;
-    baseUrl: string;
-  }) => Promise<string>;
-  /** Name, protocol and base URL; Sorbet keeps the endpoint's models. */
-  updateEndpoint: (
-    providerId: string,
-    endpoint: { name: string; protocol: EndpointProtocol; baseUrl: string }
-  ) => Promise<void>;
-  deleteEndpoint: (providerId: string) => Promise<void>;
-  /** A Provider write changes the agent's advertised methods, not just the list. */
-  reprobe: () => Promise<void>;
-  /** Rediscovers models — every dynamic Provider, or just `providerId` — then re-reads. */
-  refresh: (providerId?: string) => Promise<void>;
-  /**
-   * Merges a Host-settings patch on the machine (`sorbet/host-settings-update`)
-   * and re-reads so the drawn control reflects what Sorbet kept. No `configId`:
-   * Host settings are machine-wide, not per Provider.
-   */
-  updateHostSettings: (patch: SorbetHostSettingsUpdate) => Promise<void>;
-}
-
-const unavailable = () => Promise.reject(new Error('Lody Agent is unavailable'));
-const noopUpdateHostSettings = () =>
-  Promise.reject(new Error('This machine does not support Host settings'));
-const noopActions: SorbetActions = {
-  disconnect: unavailable,
-  createEndpoint: unavailable,
-  updateEndpoint: unavailable,
-  deleteEndpoint: unavailable,
-  reprobe: unavailable,
-  refresh: async () => {},
-  updateHostSettings: unavailable,
-};
+const EMPTY_CREDENTIALS: Record<string, Credential> = {};
+const EMPTY_CUSTOMS: CustomProvider[] = [];
+const EMPTY_MODELS: SorbetModel[] = [];
+const EMPTY_AUTH_METHODS: AuthenticationMethod[] = [];
+const EMPTY_ENDPOINTS: ConfigurableEndpoint[] = [];
+const EMPTY_LOCAL_PROBES: LocalGatewayProbeResult[] = [];
 
 /**
- * Keeps `state.credentials` and `state.customs` in the harness store in step
- * with what Sorbet reports, and exposes the mutations the rows call. Mounted
- * once at the top of the surface; everything below reads the store.
+ * Provides the declarative Sorbet query/mutation contexts for the harness
+ * surface. Wraps children in `EnsureQueryClientProvider` so standalone mounts
+ * (tests, stories) work identically to mounts under `RootApp`.
  */
 export function SorbetBridge({ children }: { children: ReactNode }) {
+  return (
+    <EnsureQueryClientProvider>
+      <SorbetBridgeInner>{children}</SorbetBridgeInner>
+    </EnsureQueryClientProvider>
+  );
+}
+
+function SorbetBridgeInner({ children }: { children: ReactNode }) {
+  const queryClient = useQueryClient();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
+  const localProbeAttempted = useAtomValue(localProbeAttemptedAtom);
   const { machines, machine, machineId, isLoading } = useHarnessMachine();
+  const effectiveLoading =
+    (!machine && isLoading) || (isElectronRenderer() && !localProbeAttempted);
   const machineIds = useMemo(() => [...machines.keys()], [machines]);
   useMachineFlockAgentConfigsForMachineIds(machineIds);
   const configs = useAtomValue(getAgentConfigsByMachineAtomFamily(machineId ?? undefined));
+  const setups = useAtomValue(getAllProviderSetupsAtom);
+  const patchAgentConfig = useSetAtom(cmdPatchAgentConfigAtom);
   const mirrorRows = useMachineFlockRows(machineId, { families: ['sorbetStore'] });
   const mirror = useMemo(() => getMachineFlockSorbetStore(mirrorRows), [mirrorRows]);
+  const mirrored = useMemo(() => mirroredStore(mirror), [mirror]);
   const refreshCapabilities = useRefreshMachineAcpCapabilities();
-  // Bumping this after a sign-in or a mutation re-reads both lists.
-  const [version, setVersion] = useState(0);
-  const generation = useRef(0);
-  const hostSettingsGeneration = useRef(0);
 
   const config = useMemo(
     () => configs.filter(isSorbetConfig).sort((a, b) => a.id.localeCompare(b.id))[0],
     [configs]
   );
-  const target: SorbetTarget | null =
-    machineId && config ? { machineId, configId: config.id, config } : null;
-  const access = machine ? sorbetStoreAccess(machine, localMachineId) : null;
+  const publishedTarget = useMemo<SorbetTarget | null>(
+    () => (machineId && config ? { machineId, configId: config.id, config } : null),
+    [config, machineId]
+  );
+  const pendingSetup = setups.find(
+    (setup) => setup.machineId === machineId && isSorbetConfig(setup.config)
+  );
+  const pendingConfig =
+    pendingSetup?.status === 'awaiting-auth' || pendingSetup?.status === 'failed'
+      ? pendingSetup.config
+      : undefined;
+  const target = useMemo<SorbetTarget | null>(
+    () =>
+      publishedTarget ??
+      (machineId && pendingConfig
+        ? { machineId, configId: pendingConfig.id, config: pendingConfig }
+        : null),
+    [machineId, pendingConfig, publishedTarget]
+  );
 
-  useEffect(() => {
-    const current = ++generation.current;
-    // First decide what the rows can even be told, then read — in that order,
-    // so a machine switch never leaves a stale list painted as current.
-    const empty = {
-      credentials: {} as HarnessState['credentials'],
-      customs: [] as HarnessState['customs'],
-      models: [] as HarnessState['models'],
-    };
-    if (isLoading) {
-      harness.applyRemote({ ...empty, mirroredAt: null, status: 'loading' });
-      return;
+  const hasMachine = Boolean(machine);
+  const access = machine ? sorbetStoreAccess(machine, localMachineId) : null;
+  const supportsCatalog = Boolean(
+    machine && supportsSorbetCredentialsCatalog(machine, localMachineId)
+  );
+  const workspaceScope = runtime?.workspaceId ?? '';
+
+  const catalogEnabled = !effectiveLoading && Boolean(runtime && machineId && supportsCatalog);
+  const authCatalogQuery = useQuery(
+    sorbetAuthCatalogQueryOptions({
+      runtime,
+      workspaceId: workspaceScope,
+      machineId,
+      enabled: catalogEnabled,
+    })
+  );
+
+  const storeRpcEnabled =
+    !effectiveLoading && hasMachine && access === 'store' && Boolean(target) && Boolean(runtime);
+
+  const credentialsQuery = useQuery(
+    sorbetCredentialsQueryOptions({
+      runtime,
+      workspaceId: workspaceScope,
+      machineId: target?.machineId ?? null,
+      configId: target?.configId ?? null,
+      enabled: storeRpcEnabled,
+    })
+  );
+  const providersQuery = useQuery(
+    sorbetProvidersQueryOptions({
+      runtime,
+      workspaceId: workspaceScope,
+      machineId: target?.machineId ?? null,
+      configId: target?.configId ?? null,
+      enabled: storeRpcEnabled,
+    })
+  );
+  const modelsQuery = useQuery(
+    sorbetModelsQueryOptions({
+      runtime,
+      workspaceId: workspaceScope,
+      machineId: target?.machineId ?? null,
+      configId: target?.configId ?? null,
+      enabled: storeRpcEnabled,
+    })
+  );
+
+  const endpointsCapable = Boolean(
+    machine && supportsSorbetProviderEndpoints(machine, localMachineId)
+  );
+  const localProvidersCapable = Boolean(
+    machine && supportsSorbetLocalProviders(machine, localMachineId)
+  );
+  const authModeCapable = Boolean(
+    machine && supportsSorbetProviderAuthMode(machine, localMachineId)
+  );
+
+  const providerEndpointsQuery = useQuery(
+    sorbetProviderEndpointsQueryOptions({
+      runtime,
+      workspaceId: workspaceScope,
+      machineId,
+      configId: target?.configId ?? null,
+      enabled: !effectiveLoading && Boolean(runtime && machineId && endpointsCapable),
+    })
+  );
+  const localProbeQuery = useQuery(
+    sorbetLocalProbeQueryOptions({
+      runtime,
+      workspaceId: workspaceScope,
+      machineId,
+      enabled: !effectiveLoading && Boolean(runtime && machineId && localProvidersCapable),
+    })
+  );
+
+  const hostSettingsCapable = Boolean(
+    machine && supportsSorbetHostSettings(machine, localMachineId)
+  );
+  const hostFeedbackCapable = Boolean(
+    machine && supportsSorbetHarnessFeedback(machine, localMachineId)
+  );
+  const hostClearCapable = Boolean(
+    machine && supportsSorbetHostSettingsClear(machine, localMachineId)
+  );
+  const hostLocaleCapable = Boolean(
+    machine && supportsSorbetHostSettingsLocale(machine, localMachineId)
+  );
+
+  const hostSettings = useSorbetHostSettingsQuery({
+    runtime,
+    workspaceId: workspaceScope,
+    machineId,
+    effectiveLoading,
+    hostSettingsCapable,
+    hostFeedbackCapable,
+    hostClearCapable,
+    hostLocaleCapable,
+  });
+
+  const sorbetState = useMemo<SorbetState>(() => {
+    let authenticationMethods = EMPTY_AUTH_METHODS;
+    let authenticationStatus: SorbetAuthCatalogStatus = 'unsupported';
+    if (effectiveLoading) {
+      authenticationStatus = 'loading';
+    } else if (catalogEnabled) {
+      if (authCatalogQuery.data) {
+        authenticationMethods = authCatalogQuery.data.methods;
+        authenticationStatus = authCatalogQuery.isError
+          ? 'error'
+          : authCatalogQuery.data.supported
+            ? 'ready'
+            : 'unsupported';
+      } else if (authCatalogQuery.isError) {
+        authenticationStatus = 'error';
+      } else {
+        authenticationStatus = 'loading';
+      }
     }
-    if (!machine) {
-      harness.applyRemote({ ...empty, mirroredAt: null, status: 'unsupported' });
-      return;
+
+    const configurableEndpoints = providerEndpointsQuery.data ?? EMPTY_ENDPOINTS;
+    const localProbeResults = localProbeQuery.data ?? EMPTY_LOCAL_PROBES;
+    const localProbeScanning = Boolean(localProvidersCapable && localProbeQuery.isFetching);
+
+    if (effectiveLoading) {
+      return {
+        status: 'loading',
+        mirroredAt: null,
+        credentials: EMPTY_CREDENTIALS,
+        customs: EMPTY_CUSTOMS,
+        models: EMPTY_MODELS,
+        authenticationMethods,
+        authenticationStatus,
+        configurableEndpoints: EMPTY_ENDPOINTS,
+        localProbeResults: EMPTY_LOCAL_PROBES,
+        localProbeScanning: false,
+        credentialsFetching: false,
+        modelsFetching: false,
+      };
+    }
+    if (!hasMachine) {
+      return {
+        status: 'unsupported',
+        mirroredAt: null,
+        credentials: EMPTY_CREDENTIALS,
+        customs: EMPTY_CUSTOMS,
+        models: EMPTY_MODELS,
+        authenticationMethods,
+        authenticationStatus,
+        configurableEndpoints: EMPTY_ENDPOINTS,
+        localProbeResults: EMPTY_LOCAL_PROBES,
+        localProbeScanning: false,
+        credentialsFetching: false,
+        modelsFetching: false,
+      };
     }
     if (access !== 'store') {
-      // The machine's own read, for a client that cannot ask it.
-      const mirrored = mirroredStore(mirror);
-      harness.applyRemote(
-        mirrored
-          ? { ...mirrored, status: 'mirrored' }
-          : {
-              ...empty,
-              mirroredAt: null,
-              status: access === 'needs-encryption' ? 'unreachable' : 'unsupported',
-            }
-      );
-      return;
+      // Read-only Machine Flock mirror; never merged with or cached as RPC data.
+      if (mirrored) {
+        return {
+          status: 'mirrored',
+          mirroredAt: mirrored.mirroredAt,
+          credentials: mirrored.credentials,
+          customs: mirrored.customs,
+          models: mirrored.models,
+          authenticationMethods,
+          authenticationStatus,
+          configurableEndpoints: EMPTY_ENDPOINTS,
+          localProbeResults: EMPTY_LOCAL_PROBES,
+          localProbeScanning: false,
+          credentialsFetching: false,
+          modelsFetching: false,
+        };
+      }
+      return {
+        status: access === 'needs-encryption' ? 'unreachable' : 'unsupported',
+        mirroredAt: null,
+        credentials: EMPTY_CREDENTIALS,
+        customs: EMPTY_CUSTOMS,
+        models: EMPTY_MODELS,
+        authenticationMethods,
+        authenticationStatus,
+        configurableEndpoints: EMPTY_ENDPOINTS,
+        localProbeResults: EMPTY_LOCAL_PROBES,
+        localProbeScanning: false,
+        credentialsFetching: false,
+        modelsFetching: false,
+      };
     }
     if (!target) {
-      harness.applyRemote({ ...empty, mirroredAt: null, status: 'no-agent' });
-      return;
+      return {
+        status: 'no-agent',
+        mirroredAt: null,
+        credentials: EMPTY_CREDENTIALS,
+        customs: EMPTY_CUSTOMS,
+        models: EMPTY_MODELS,
+        authenticationMethods,
+        authenticationStatus,
+        configurableEndpoints,
+        localProbeResults,
+        localProbeScanning,
+        credentialsFetching: false,
+        modelsFetching: false,
+      };
     }
     if (!runtime) {
-      harness.applyRemote({ ...empty, mirroredAt: null, status: 'no-runtime' });
-      return;
-    }
-    harness.applyRemote({ ...empty, mirroredAt: null, status: 'loading' });
-    void (async () => {
-      // Keep the related control reads ordered so the surface commits one
-      // coherent generation after a machine switch.
-      let credentials: HarnessState['credentials'] | null = null;
-      try {
-        const result = await runtime.requestLocalSorbetCredentials(target.machineId, {
-          method: 'sorbet/credentials-list',
-          params: { configId: target.configId },
-        });
-        if (result.type === 'sorbet/credentials-list') {
-          credentials = credentialRows(result.credentials);
-        }
-      } catch {
-        // The read failed; the status below reports it.
-      }
-      if (generation.current !== current) return;
-      let customs: HarnessState['customs'] | null = null;
-      try {
-        const result = await runtime.requestLocalSorbetProviders(target.machineId, {
-          method: 'sorbet/providers-list',
-          params: { configId: target.configId },
-        });
-        if (result.type === 'sorbet/providers-list') {
-          customs = result.providers.map((provider) => ({
-            id: provider.id,
-            name: provider.name,
-            protocol: provider.protocol as EndpointProtocol,
-            baseUrl: provider.baseUrl,
-            models: provider.models.map((model) => ({ id: model.id, name: model.name })),
-          }));
-        }
-      } catch {
-        // Same: reported through status, not by blanking the page.
-      }
-      if (generation.current !== current) return;
-      let models: HarnessState['models'] | null = null;
-      try {
-        const result = await runtime.requestLocalSorbetProviders(target.machineId, {
-          method: 'sorbet/models-list',
-          params: { configId: target.configId },
-        });
-        if (result.type === 'sorbet/models-list') models = result.models;
-      } catch {
-        // Model catalog failures are surfaced with the rest of the control read.
-      }
-      if (generation.current !== current) return;
-      harness.applyRemote({
-        // A list that failed to read shows nothing rather than stale
-        // connections: rows would offer actions on records that may be gone.
-        credentials: credentials ?? {},
-        customs: customs ?? [],
-        models: models ?? [],
+      return {
+        status: 'no-runtime',
         mirroredAt: null,
-        status: credentials && customs && models ? 'ready' : 'error',
-      });
-    })();
-    return () => {
-      generation.current++;
-    };
-  }, [runtime, target?.machineId, target?.configId, access, isLoading, version, mirror]);
-
-  const reread = useCallback(() => setVersion((value) => value + 1), []);
-
-  // Host settings are machine-scoped: the read depends on the host-settings
-  // capability, not the Sorbet Provider config, so a machine without a Sorbet
-  // config still reports them.
-  const hostSettingsCapable = !!machine && supportsSorbetHostSettings(machine, localMachineId);
-  useEffect(() => {
-    const current = ++hostSettingsGeneration.current;
-    if (!runtime || !machineId || !hostSettingsCapable) {
-      harness.applyHostSettings(null, false);
-      return;
+        credentials: EMPTY_CREDENTIALS,
+        customs: EMPTY_CUSTOMS,
+        models: EMPTY_MODELS,
+        authenticationMethods,
+        authenticationStatus,
+        configurableEndpoints: EMPTY_ENDPOINTS,
+        localProbeResults: EMPTY_LOCAL_PROBES,
+        localProbeScanning: false,
+        credentialsFetching: false,
+        modelsFetching: false,
+      };
     }
-    void (async () => {
-      try {
-        const result = await runtime.requestLocalSorbetHostSettings(machineId, {
-          method: 'sorbet/host-settings-get',
-          params: {},
-        });
-        if (hostSettingsGeneration.current !== current) return;
-        if (result.type === 'sorbet/host-settings-get') {
-          harness.applyHostSettings(result.settings, true);
-        }
-      } catch {
-        if (hostSettingsGeneration.current !== current) return;
-        harness.applyHostSettings(null, true);
-      }
-    })();
-    return () => {
-      hostSettingsGeneration.current++;
-    };
-    // `version` re-reads host settings alongside the store lists after a write.
-  }, [runtime, machineId, hostSettingsCapable, version]);
 
-  const machineIdRef = target?.machineId;
-  const configIdRef = target?.configId;
-  const hostSettingsReread = reread;
+    const hasCredentials = credentialsQuery.data !== undefined;
+    const hasProviders = providersQuery.data !== undefined;
+    const coreError = credentialsQuery.isError || providersQuery.isError;
+    const coreLoading =
+      (!hasCredentials && credentialsQuery.isPending) ||
+      (!hasProviders && providersQuery.isPending);
 
-  // Host-settings writes need only the machine, not a Sorbet Provider config,
-  // so this lives outside `actions` (which is gated on `configIdRef`).
-  const updateHostSettings = useCallback(
-    async (patch: SorbetHostSettingsUpdate) => {
-      if (!runtime || !machineId || !hostSettingsCapable) {
-        throw new Error('This machine does not support Host settings');
-      }
-      try {
-        await runtime.requestLocalSorbetHostSettings(machineId, {
-          method: 'sorbet/host-settings-update',
-          params: { patch },
-        });
-      } finally {
-        // Re-reads both the Host settings and the store lists; an interrupted
-        // update may still have landed on the machine.
-        hostSettingsReread();
-      }
-    },
-    [runtime, machineId, hostSettingsCapable, hostSettingsReread]
-  );
-  useEffect(() => {
-    currentHostSettingsUpdate.current = updateHostSettings;
-    return () => {
-      if (currentHostSettingsUpdate.current === updateHostSettings) {
-        currentHostSettingsUpdate.current = noopUpdateHostSettings;
-      }
+    // A models-list failure alone keeps the store ready so broken custom
+    // endpoints remain editable and removable.
+    const status: SorbetStoreStatus = coreError ? 'error' : coreLoading ? 'loading' : 'ready';
+
+    return {
+      status,
+      mirroredAt: null,
+      credentials: credentialsQuery.data ?? EMPTY_CREDENTIALS,
+      customs: providersQuery.data ?? EMPTY_CUSTOMS,
+      models: modelsQuery.data ?? EMPTY_MODELS,
+      authenticationMethods,
+      authenticationStatus,
+      configurableEndpoints,
+      localProbeResults,
+      localProbeScanning,
+      credentialsFetching: Boolean(storeRpcEnabled && credentialsQuery.isFetching),
+      modelsFetching: Boolean(storeRpcEnabled && modelsQuery.isFetching),
     };
-  }, [updateHostSettings]);
+  }, [
+    access,
+    authCatalogQuery.data,
+    authCatalogQuery.isError,
+    catalogEnabled,
+    credentialsQuery.data,
+    credentialsQuery.isError,
+    credentialsQuery.isFetching,
+    credentialsQuery.isPending,
+    effectiveLoading,
+    hasMachine,
+    localProbeQuery.data,
+    localProbeQuery.isFetching,
+    localProvidersCapable,
+    mirrored,
+    modelsQuery.data,
+    modelsQuery.isFetching,
+    providerEndpointsQuery.data,
+    providersQuery.data,
+    providersQuery.isError,
+    providersQuery.isPending,
+    runtime,
+    storeRpcEnabled,
+    target,
+  ]);
+
+  const refreshCapabilitiesRef = useRef(refreshCapabilities);
+  refreshCapabilitiesRef.current = refreshCapabilities;
+  const publishedTargetRef = useRef(publishedTarget);
+  publishedTargetRef.current = publishedTarget;
+  const hostClearRef = useRef({
+    machineId,
+    workspaceScope,
+    hostSettingsCapable,
+    hostClearCapable,
+    updateHostSettings: hostSettings.update,
+  });
+  hostClearRef.current = {
+    machineId,
+    workspaceScope,
+    hostSettingsCapable,
+    hostClearCapable,
+    updateHostSettings: hostSettings.update,
+  };
 
   const reprobe = useCallback(async () => {
-    if (!runtime || !machineIdRef || !configIdRef) return;
-    const response = await refreshCapabilities({ machineId: machineIdRef, configId: configIdRef });
+    const published = publishedTargetRef.current;
+    if (!runtime || !published) return;
+    const response = await refreshCapabilitiesRef.current({
+      machineId: published.machineId,
+      configId: published.configId,
+      runtimeOverrides: published.config.runtimeOverrides,
+    });
     // A Provider without credentials makes the agent ask for sign-in: that
     // is the expected next step after adding an endpoint, not a failure.
     if (!response.success && !response.authRequired) {
       throw new Error(response.error ?? 'Capability refresh failed');
     }
-  }, [runtime, machineIdRef, configIdRef, refreshCapabilities]);
+  }, [runtime]);
+
+  const clearOrphanedProviderModels = useCallback(
+    async (providerId: string) => {
+      const matchesProvider = (selector: unknown): selector is string =>
+        modelSelectorUsesProvider(selector, providerId);
+      const published = publishedTargetRef.current;
+      if (published) {
+        const currentDefaults = published.config.sessionDefaults;
+        const currentValues = currentDefaults?.configOptionValues ?? {};
+        const hasOrphanModel =
+          matchesProvider(currentDefaults?.modelId) ||
+          Object.entries(currentValues).some(([k, v]) => k === 'model' && matchesProvider(v)) ||
+          Object.keys(currentDefaults?.modelConfigOptionValues ?? {}).some((k) =>
+            matchesProvider(k)
+          );
+        if (hasOrphanModel) {
+          await patchAgentConfig({
+            config: published.config,
+            patch: (latest) => {
+              const defaults = latest.sessionDefaults;
+              if (!defaults) return {};
+              const nextConfigValues = { ...defaults.configOptionValues };
+              if (matchesProvider(nextConfigValues.model)) {
+                delete nextConfigValues.model;
+              }
+              const nextModelConfigValues = defaults.modelConfigOptionValues
+                ? Object.fromEntries(
+                    Object.entries(defaults.modelConfigOptionValues).filter(
+                      ([k]) => !matchesProvider(k)
+                    )
+                  )
+                : undefined;
+              const nextDefaults = { ...defaults };
+              if (matchesProvider(nextDefaults.modelId)) delete nextDefaults.modelId;
+              nextDefaults.configOptionValues = nextConfigValues;
+              if (nextModelConfigValues && Object.keys(nextModelConfigValues).length > 0) {
+                nextDefaults.modelConfigOptionValues = nextModelConfigValues;
+              } else {
+                delete nextDefaults.modelConfigOptionValues;
+              }
+              return { sessionDefaults: nextDefaults };
+            },
+          }).catch(() => {});
+        }
+      }
+      const {
+        machineId: activeMachineId,
+        workspaceScope: activeWorkspace,
+        hostSettingsCapable: canHost,
+        hostClearCapable: canClear,
+        updateHostSettings: writeHost,
+      } = hostClearRef.current;
+      if (canHost && canClear && activeMachineId) {
+        const currentHost = queryClient.getQueryData<SorbetHostSettings>(
+          sorbetQueryKeys.hostSettings(activeWorkspace, activeMachineId)
+        );
+        const clearChild = currentHost?.defaultChildModel?.providerId === providerId;
+        const clearReviewer = currentHost?.approvalReviewer?.providerId === providerId;
+        if (clearChild || clearReviewer) {
+          await writeHost({
+            ...(clearChild ? { defaultChildModel: null } : {}),
+            ...(clearReviewer ? { approvalReviewer: null } : {}),
+          }).catch(() => {});
+        }
+      }
+    },
+    [patchAgentConfig, queryClient]
+  );
+
+  const targetMachineId = target?.machineId ?? null;
+  const targetConfigId = target?.configId ?? null;
+
   const actions = useMemo<SorbetActions>(() => {
-    if (!runtime || !machineIdRef || !configIdRef) return noopActions;
-    const machineId = machineIdRef;
-    const configId = configIdRef;
+    if (!runtime) return noopActions;
+    if (!targetMachineId || !targetConfigId) {
+      // Catalog discovery and local probing are machine-wide and remain retryable before setup.
+      return {
+        ...noopActions,
+        scanLocalProviders: async () => {
+          if (machineId && localProvidersCapable) {
+            await queryClient.invalidateQueries({
+              queryKey: sorbetQueryKeys.localProbe(workspaceScope, machineId),
+            });
+          }
+        },
+        setProviderEndpoint: async (providerId, apiType, baseUrl) => {
+          if (!machineId || !endpointsCapable) throw new Error('Provider endpoints unavailable');
+          await runtime.requestLocalSorbetProviders(machineId, {
+            method: 'sorbet/provider-endpoints-set',
+            params: { providerId, apiType, baseUrl },
+          });
+          await queryClient.invalidateQueries({
+            queryKey: sorbetQueryKeys.providerEndpoints(workspaceScope, machineId),
+          });
+        },
+        resetProviderEndpoint: async (providerId) => {
+          if (!machineId || !endpointsCapable) throw new Error('Provider endpoints unavailable');
+          await runtime.requestLocalSorbetProviders(machineId, {
+            method: 'sorbet/provider-endpoints-reset',
+            params: { providerId },
+          });
+          await queryClient.invalidateQueries({
+            queryKey: sorbetQueryKeys.providerEndpoints(workspaceScope, machineId),
+          });
+        },
+        refresh: async () => {
+          if (machineId) {
+            await queryClient.invalidateQueries({
+              queryKey: sorbetQueryKeys.authCatalog(workspaceScope, machineId),
+            });
+          }
+        },
+        syncStore: async () => {
+          if (machineId) {
+            await queryClient.invalidateQueries({
+              queryKey: sorbetQueryKeys.authCatalog(workspaceScope, machineId),
+            });
+          }
+        },
+        updateHostSettings: (patch) => hostClearRef.current.updateHostSettings(patch),
+      };
+    }
+
+    const activeMachineId = targetMachineId;
+    const activeConfigId = targetConfigId;
+    const storePrefix = sorbetQueryKeys.store(workspaceScope, activeMachineId, activeConfigId);
+    const catalogKey = sorbetQueryKeys.authCatalog(workspaceScope, activeMachineId);
+
+    const invalidateStore = () => queryClient.invalidateQueries({ queryKey: storePrefix });
+    const invalidateStoreAndCatalog = () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: storePrefix }),
+        queryClient.invalidateQueries({ queryKey: catalogKey }),
+      ]);
+
     return {
       disconnect: async (providerId) => {
+        let disconnected = false;
+        let refreshPromise: Promise<void>;
         try {
-          await runtime.requestLocalSorbetCredentials(machineId, {
+          await runtime.requestLocalSorbetCredentials(activeMachineId, {
             method: 'sorbet/credentials-logout',
-            params: { configId, providerId },
+            params: { configId: activeConfigId, providerId },
           });
+          disconnected = true;
         } finally {
           // An interrupted logout may still have happened on the machine; a
-          // re-read settles the row either way.
-          reread();
+          // targeted store/catalog re-read settles the row either way without
+          // re-fetching unrelated host settings.
+          refreshPromise = invalidateStoreAndCatalog()
+            .then(() => undefined)
+            .catch(() => undefined);
+          if (!disconnected) {
+            await refreshPromise;
+          }
         }
+        await Promise.all([
+          refreshPromise,
+          clearOrphanedProviderModels(providerId).then(() => reprobe().catch(() => {})),
+        ]);
       },
       createEndpoint: async (endpoint) => {
-        const result = await runtime.requestLocalSorbetProviders(machineId, {
+        const { models = [], authMode, kind, presetId, ...rest } = endpoint;
+        const provider = {
+          ...rest,
+          ...(authModeCapable && authMode !== undefined ? { authMode } : {}),
+          ...(authModeCapable && kind !== undefined ? { kind } : {}),
+          ...(authModeCapable && presetId !== undefined ? { presetId } : {}),
+          models,
+        };
+        const result = await runtime.requestLocalSorbetProviders(activeMachineId, {
           method: 'sorbet/providers-create',
-          params: { configId, provider: { ...endpoint, models: [] } },
+          params: { configId: activeConfigId, provider },
         });
         if (result.type !== 'sorbet/providers-create') throw new Error('Unexpected response');
-        reread();
+        void invalidateStore();
         return result.provider.id;
       },
+      checkEndpoint: async (endpoint) => {
+        const result = await runtime.requestLocalSorbetProviders(activeMachineId, {
+          method: 'sorbet/providers-list',
+          params: { configId: activeConfigId },
+        });
+        if (result.type !== 'sorbet/providers-list') throw new Error('Unexpected response');
+        const mapped: CustomProvider[] = result.providers.map((provider) => ({
+          id: provider.id,
+          name: provider.name,
+          protocol: provider.protocol as EndpointProtocol,
+          baseUrl: provider.baseUrl,
+          ...(provider.authMode !== undefined
+            ? { authMode: provider.authMode as EndpointAuthMode }
+            : {}),
+          ...(provider.kind !== undefined ? { kind: provider.kind as EndpointKind } : {}),
+          ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
+          models: provider.models.map((model) => ({ id: model.id, name: model.name })),
+        }));
+        queryClient.setQueryData(
+          sorbetQueryKeys.providers(workspaceScope, activeMachineId, activeConfigId),
+          mapped
+        );
+        void queryClient.invalidateQueries({
+          queryKey: sorbetQueryKeys.models(workspaceScope, activeMachineId, activeConfigId),
+        });
+        return result.providers.find(
+          (p) =>
+            p.name === endpoint.name &&
+            p.protocol === endpoint.protocol &&
+            p.baseUrl === endpoint.baseUrl
+        )?.id;
+      },
+      reloadMethods: async (providerId) => {
+        const catalog = await queryClient.fetchQuery({
+          ...sorbetAuthCatalogQueryOptions({
+            runtime,
+            workspaceId: workspaceScope,
+            machineId: activeMachineId,
+            enabled: true,
+          }),
+          staleTime: 0,
+        });
+        if (
+          !catalog.supported ||
+          !catalog.methods.some((method) => method.providerId === providerId)
+        )
+          throw new Error('Endpoint sign-in method unavailable');
+      },
       updateEndpoint: async (providerId, endpoint) => {
+        const { authMode, kind, presetId, ...rest } = endpoint;
+        const provider = {
+          ...rest,
+          ...(authModeCapable && authMode !== undefined ? { authMode } : {}),
+          ...(authModeCapable && kind !== undefined ? { kind } : {}),
+          ...(authModeCapable && presetId !== undefined ? { presetId } : {}),
+        };
+        let updated = false;
         try {
-          const result = await runtime.requestLocalSorbetProviders(machineId, {
+          const result = await runtime.requestLocalSorbetProviders(activeMachineId, {
             method: 'sorbet/providers-update',
-            params: { configId, providerId, provider: endpoint },
+            params: { configId: activeConfigId, providerId, provider },
           });
           if (result.type !== 'sorbet/providers-update') throw new Error('Unexpected response');
+          updated = true;
         } finally {
-          reread();
+          void invalidateStore();
         }
+        if (updated) {
+          await reprobe().catch(() => {});
+        }
+      },
+      setProviderEndpoint: async (providerId, apiType, baseUrl) => {
+        let updated = false;
+        try {
+          await runtime.requestLocalSorbetProviders(activeMachineId, {
+            method: 'sorbet/provider-endpoints-set',
+            params: { configId: activeConfigId, providerId, apiType, baseUrl },
+          });
+          updated = true;
+        } finally {
+          void Promise.all([
+            queryClient.invalidateQueries({
+              queryKey: sorbetQueryKeys.providerEndpoints(workspaceScope, activeMachineId),
+            }),
+            invalidateStoreAndCatalog(),
+          ]);
+        }
+        if (updated) {
+          await reprobe().catch(() => {});
+        }
+      },
+      resetProviderEndpoint: async (providerId) => {
+        let reset = false;
+        try {
+          await runtime.requestLocalSorbetProviders(activeMachineId, {
+            method: 'sorbet/provider-endpoints-reset',
+            params: { configId: activeConfigId, providerId },
+          });
+          reset = true;
+        } finally {
+          void Promise.all([
+            queryClient.invalidateQueries({
+              queryKey: sorbetQueryKeys.providerEndpoints(workspaceScope, activeMachineId),
+            }),
+            invalidateStoreAndCatalog(),
+          ]);
+        }
+        if (reset) {
+          await reprobe().catch(() => {});
+        }
+      },
+      scanLocalProviders: async () => {
+        if (!localProvidersCapable) return;
+        await queryClient.invalidateQueries({
+          queryKey: sorbetQueryKeys.localProbe(workspaceScope, activeMachineId),
+        });
       },
       deleteEndpoint: async (providerId) => {
         let deleted = false;
         try {
-          await runtime.requestLocalSorbetProviders(machineId, {
+          await runtime.requestLocalSorbetProviders(activeMachineId, {
             method: 'sorbet/providers-delete',
-            params: { configId, providerId },
+            params: { configId: activeConfigId, providerId },
           });
           deleted = true;
         } finally {
           // Same uncertainty as logout: the delete may have landed.
-          reread();
+          void invalidateStoreAndCatalog();
         }
         // Removing a Provider removes its advertised sign-in method too, so the
         // capability probe runs again — a stale method would offer sign-in to
         // an endpoint that no longer exists.
         if (deleted) {
-          try {
-            await reprobe();
-          } catch {
-            // The list is right; the method simply lands on the next probe.
-          }
+          await clearOrphanedProviderModels(providerId);
+          await reprobe().catch(() => {});
         }
       },
-      reprobe,
       refresh: async (providerId) => {
+        let refreshed = false;
         try {
-          await runtime.requestLocalSorbetProviders(machineId, {
+          await runtime.requestLocalSorbetProviders(activeMachineId, {
             method: 'sorbet/providers-refresh',
-            params: providerId ? { configId, providerId } : { configId },
+            params: providerId
+              ? { configId: activeConfigId, providerId }
+              : { configId: activeConfigId },
           });
+          refreshed = true;
         } finally {
-          reread();
+          if (providerId) void invalidateStore();
+          else void invalidateStoreAndCatalog();
+        }
+        if (refreshed && publishedTargetRef.current) {
+          await reprobe().catch(() => {});
         }
       },
-      // Kept on the interface for shape; `sorbet.updateHostSettings` calls
-      // `currentHostSettingsUpdate` directly so it works without a config.
-      updateHostSettings: (patch) => currentHostSettingsUpdate.current(patch),
+      syncStore: async () => {
+        await invalidateStoreAndCatalog();
+      },
+      updateHostSettings: (patch) => hostClearRef.current.updateHostSettings(patch),
     };
-  }, [runtime, machineIdRef, configIdRef, reread, reprobe]);
+  }, [
+    authModeCapable,
+    clearOrphanedProviderModels,
+    endpointsCapable,
+    localProvidersCapable,
+    machineId,
+    queryClient,
+    reprobe,
+    runtime,
+    targetConfigId,
+    targetMachineId,
+    workspaceScope,
+  ]);
 
-  // Rows call the actions through this ref so an in-flight click never holds a
-  // stale machineId after a machine switch.
-  useEffect(() => {
-    currentActions.current = actions;
-    return () => {
-      if (currentActions.current === actions) currentActions.current = noopActions;
-    };
-  }, [actions]);
-
-  return <TargetContext.Provider value={target}>{children}</TargetContext.Provider>;
+  return (
+    <TargetContext.Provider value={publishedTarget}>
+      <ManagementTargetContext.Provider value={target}>
+        <SorbetStateContext.Provider value={sorbetState}>
+          <SorbetHostSettingsContext.Provider value={hostSettings}>
+            <SorbetActionsContext.Provider value={actions}>
+              {children}
+            </SorbetActionsContext.Provider>
+          </SorbetHostSettingsContext.Provider>
+        </SorbetStateContext.Provider>
+      </ManagementTargetContext.Provider>
+    </TargetContext.Provider>
+  );
 }
-
-const currentActions: { current: SorbetActions } = { current: noopActions };
-const currentHostSettingsUpdate: { current: (patch: SorbetHostSettingsUpdate) => Promise<void> } = {
-  current: noopUpdateHostSettings,
-};
-
-/** The resolved RPC actions; safe to call from any row's event handler. */
-export const sorbet: SorbetActions = {
-  disconnect: (providerId) => currentActions.current.disconnect(providerId),
-  createEndpoint: (endpoint) => currentActions.current.createEndpoint(endpoint),
-  updateEndpoint: (providerId, endpoint) =>
-    currentActions.current.updateEndpoint(providerId, endpoint),
-  deleteEndpoint: (providerId) => currentActions.current.deleteEndpoint(providerId),
-  reprobe: () => currentActions.current.reprobe(),
-  refresh: (providerId) => currentActions.current.refresh(providerId),
-  // Host settings are machine-scoped; go straight to the update callback so
-  // a machine with the capability but no Sorbet config can still be written.
-  updateHostSettings: (patch) => currentHostSettingsUpdate.current(patch),
-};

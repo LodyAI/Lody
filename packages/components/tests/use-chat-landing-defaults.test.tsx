@@ -374,6 +374,93 @@ describe('selected machine survives presence changes', () => {
     render({ online: [], presenceSynced: true, machineIds: [local] });
     expect(selected).toEqual(localSelection);
   });
+
+  it('keeps an explicitly selected reachable cloud machine with no agent configs yet', () => {
+    const cloud = 'machine-cloud' as MachineId;
+    const allMachines = machinesFor([local, cloud]);
+    const selectableOnly = machinesFor([local]);
+    const configs = configsFor([local]);
+    let agentState: AgentSelection | null = null;
+    let switchToCloud!: () => void;
+    function CloudProbe() {
+      const [selectedAgent, setSelectedAgent] = useState<AgentSelection | null>(localSelection);
+      const [machineId, setMachineId] = useState<MachineId | null>(local);
+      agentState = selectedAgent;
+      switchToCloud = () => {
+        setMachineId(cloud);
+        setSelectedAgent(null);
+      };
+      useChatLandingDefaults({
+        workspaceId,
+        shouldRestoreContextType: false,
+        contextType: 'chat',
+        setContextType: noop,
+        executorConfigs: configs,
+        machines: allMachines,
+        reachableMachines: allMachines,
+        selectableMachines: selectableOnly,
+        presenceSynced: true,
+        visibleMachinesLoading: false,
+        docMetaCacheReady: true,
+        repositories: [],
+        selectedAgent,
+        setSelectedAgent,
+        selectedMachineId: machineId,
+        selectedRepo: undefined,
+        setSelectedRepo: noop,
+        selectedBranch: null,
+        setSelectedBranch: noop,
+        selectedLocalProject: null,
+        setSelectedLocalProject: noop,
+        selectedLocalBranch: null,
+        setSelectedLocalBranch: noop,
+      });
+      return null;
+    }
+    act(() => root.render(<CloudProbe />));
+    expect(agentState).toEqual(localSelection);
+
+    act(() => switchToCloud());
+    expect(agentState).toBeNull();
+  });
+
+  it('keeps agent selection pinned to pinnedMachineId instead of falling back to another machine', () => {
+    let latestAgent: AgentSelection | null = null;
+    function PinnedGitLabProbe() {
+      const [selectedAgent, setSelectedAgent] = useState<AgentSelection | null>(localSelection);
+      latestAgent = selectedAgent;
+      useChatLandingDefaults({
+        workspaceId,
+        shouldRestoreContextType: false,
+        contextType: 'chat',
+        setContextType: noop,
+        executorConfigs: configsFor([local, remote]),
+        machines: machinesFor([local, remote]),
+        reachableMachines: machinesFor([remote]),
+        selectableMachines: machinesFor([remote]),
+        presenceSynced: true,
+        visibleMachinesLoading: false,
+        docMetaCacheReady: true,
+        repositories: [],
+        selectedAgent,
+        setSelectedAgent,
+        selectedMachineId: local,
+        pinnedMachineId: local,
+        selectedRepo: undefined,
+        setSelectedRepo: noop,
+        selectedBranch: null,
+        setSelectedBranch: noop,
+        selectedLocalProject: null,
+        setSelectedLocalProject: noop,
+        selectedLocalBranch: null,
+        setSelectedLocalBranch: noop,
+      });
+      return null;
+    }
+
+    act(() => root.render(<PinnedGitLabProbe />));
+    expect(latestAgent).toEqual(localSelection);
+  });
 });
 
 describe('learning start defaults from a manually sent turn', () => {

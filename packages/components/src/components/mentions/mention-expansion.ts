@@ -4,6 +4,8 @@ import { currentWorkspaceIdAtom } from '@/atoms';
 import {
   applyTextRewrites,
   MESSAGE_TEXT_SPAN_KINDS,
+  type BotId,
+  type BotMentionScope,
   type MessageTextSpan,
   type MessageTextSpanKind,
   type TextRewrite,
@@ -23,6 +25,15 @@ import {
   useAgentRoleMentionItems,
   type AgentRoleMentionItem,
 } from '@/components/mentions/mention-agent-role-source';
+import {
+  buildBotMentionRewrites,
+  useBotMentionItems,
+  type BotMentionItem,
+} from '@/components/mentions/mention-bot-source';
+import {
+  buildAttachmentMentionRewrites,
+  type ComposerAttachmentMentionItem,
+} from '@/components/mentions/mention-attachment-source';
 import { buildPastedTextRewrites, type PastedTextDraft } from '@/lib/pasted-text-draft';
 import type { Mention as MentionRange } from '@/ui/mention/index';
 
@@ -61,6 +72,7 @@ export type MentionPromptExpansionArgs = {
   /** Every committed range, from `CombinedMentionTextarea.onMentionRangesChange`. */
   mentions?: readonly MentionRange[];
   pastedTextDrafts?: readonly PastedTextDraft[];
+  attachmentItems?: readonly ComposerAttachmentMentionItem[];
 };
 
 export type ExpandedMentionPrompt = {
@@ -84,16 +96,22 @@ const REWRITTEN_SPAN_KINDS = [
   'skill',
   'session',
   'agent_role',
+  'bot',
   'pasted_text',
   'message_quote',
+  'attachment',
 ] satisfies MessageTextSpanKind[];
 
 /** Kinds whose composer text is already what the agent should read. */
-const VERBATIM_SPAN_KINDS: ReadonlySet<string> = new Set(
-  MESSAGE_TEXT_SPAN_KINDS.filter(
-    (kind) => !(REWRITTEN_SPAN_KINDS as readonly MessageTextSpanKind[]).includes(kind)
-  )
-);
+let verbatimSpanKinds: ReadonlySet<string> | undefined;
+const getVerbatimSpanKinds = (): ReadonlySet<string> => {
+  verbatimSpanKinds ??= new Set(
+    MESSAGE_TEXT_SPAN_KINDS.filter(
+      (kind) => !(REWRITTEN_SPAN_KINDS as readonly MessageTextSpanKind[]).includes(kind)
+    )
+  );
+  return verbatimSpanKinds;
+};
 
 /**
  * Identity rewrites for the mentions that need no text change. They contribute
@@ -107,7 +125,7 @@ export function buildVerbatimMentionRewrites(
   const rewrites: TextRewrite[] = [];
   for (const mention of mentions) {
     const kind = mention.kind;
-    if (!kind || !VERBATIM_SPAN_KINDS.has(kind)) continue;
+    if (!kind || !getVerbatimSpanKinds().has(kind)) continue;
     const label = text.slice(mention.start, mention.end);
     if (!label) continue;
     rewrites.push({
@@ -130,21 +148,26 @@ export function buildMentionPromptRewrites({
   text,
   mentions = [],
   pastedTextDrafts = [],
+  attachmentItems = [],
   skillRewrites,
   sessionItems,
   agentRoleItems,
+  botItems = [],
   workspaceId,
 }: MentionPromptExpansionArgs & {
   workspaceId?: string;
   skillRewrites: (text: string) => TextRewrite[];
   sessionItems: readonly Pick<SessionMentionItem, 'sessionId' | 'title'>[];
   agentRoleItems: readonly AgentRoleMentionItem[];
+  botItems?: readonly BotMentionItem[];
 }): TextRewrite[] {
   return [
     ...buildPastedTextRewrites(pastedTextDrafts, text),
+    ...buildAttachmentMentionRewrites(text, mentions, attachmentItems),
     ...skillRewrites(text),
     ...buildSessionMentionRewrites(text, mentions, { items: sessionItems, workspaceId }),
     ...buildAgentRoleMentionRewrites(text, mentions, agentRoleItems),
+    ...buildBotMentionRewrites(text, mentions, botItems),
     ...buildVerbatimMentionRewrites(text, mentions),
   ];
 }
@@ -162,28 +185,40 @@ export function useMentionPromptExpansion({
   promptValue,
   /** Dropped from session-mention title lookup so a session cannot cite itself. */
   currentSessionId,
+  botMentionScope = 'none',
+  excludeBotId = null,
 }: MentionPromptExpansionInput & {
   currentSessionId?: string | null;
+  botMentionScope?: BotMentionScope;
+  excludeBotId?: BotId | null;
 }): MentionPromptExpansion {
   const workspaceId = useAtomValue(currentWorkspaceIdAtom) ?? undefined;
   const skillRewrites = useSkillMentionRewrites(source, skillAgent, promptValue);
   // Same owner as the composer menu, by module: both read the shared catalog
   // room, so the list the user picked from is the list this authorizes against.
   const agentRoleItems = useAgentRoleMentionItems();
+  const botItems = useBotMentionItems({ scope: botMentionScope, excludeBotId });
   const sessionItems = useSessionMentionItems(currentSessionId);
 
   const getRewrites = React.useCallback(
-    ({ text, mentions = [], pastedTextDrafts = [] }: MentionPromptExpansionArgs) =>
+    ({
+      text,
+      mentions = [],
+      pastedTextDrafts = [],
+      attachmentItems = [],
+    }: MentionPromptExpansionArgs) =>
       buildMentionPromptRewrites({
         text,
         mentions,
         pastedTextDrafts,
+        attachmentItems,
         skillRewrites,
         sessionItems,
         agentRoleItems,
+        botItems,
         workspaceId,
       }),
-    [agentRoleItems, sessionItems, skillRewrites, workspaceId]
+    [agentRoleItems, botItems, sessionItems, skillRewrites, workspaceId]
   );
 
   const expand = React.useCallback(

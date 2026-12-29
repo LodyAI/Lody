@@ -1,8 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
-import type { SessionFilePayload, SessionId, WorkspaceId } from '@lody/shared';
+import {
+  getSessionRoomId,
+  type SessionFilePayload,
+  type SessionId,
+  type WorkspaceId,
+} from '@lody/shared';
 import { currentWorkspaceIdAtom } from '@/atoms';
+import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
+import { eventRefs } from '../../plugins/session-events';
+import { usePluginFileEditor } from '../../plugins/shell-surfaces';
 import { authTokenAtom, runtimeAtom } from '@/atoms/runtime';
 import {
   downloadSessionFile,
@@ -169,6 +177,15 @@ export function useSessionFilePreviewStatus(
   return status;
 }
 
+function useAttachmentEditor(sessionId: SessionId, fileName: string) {
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const meta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
+  return usePluginFileEditor(
+    workspaceId && meta ? eventRefs(workspaceId, meta).session : undefined,
+    fileName
+  );
+}
+
 /** A desktop side-panel tab showing one attachment. */
 export function SessionFileAttachmentPane({
   file,
@@ -183,9 +200,11 @@ export function SessionFileAttachmentPane({
   className?: string;
 }) {
   const status = useSessionFilePreviewStatus(file, sessionId);
+  const editor = useAttachmentEditor(sessionId, file.fileName);
   const { download, downloadingId } = useSessionFileDownload(sessionId);
   return (
     <SessionFilePreviewPanel
+      editor={editor}
       variant="pane"
       file={file}
       status={status}
@@ -212,8 +231,10 @@ export function SessionFileAttachmentPreviewDialog({
   isDownloading: boolean;
 }) {
   const status = useSessionFilePreviewStatus(file, sessionId);
+  const editor = useAttachmentEditor(sessionId, file.fileName);
   return (
     <SessionFilePreviewDialog
+      editor={editor}
       open
       onOpenChange={(open) => {
         if (!open) onClose();

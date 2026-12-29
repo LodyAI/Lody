@@ -5,6 +5,23 @@ import type {
   E2eeContentToken,
   E2eeMailboxRequests,
   E2eeMailboxReplies,
+  MemoryStorageBatchWriteItem,
+  MemoryStorageCommit,
+  MemoryStorageDeleteOptions,
+  MemoryStorageEntry,
+  MemoryStorageHistoryOptions,
+  MemoryStorageMoveOptions,
+  MemoryStorageMoveScopeInput,
+  MemoryStorageReadResult,
+  MemoryStorageRepoRef,
+  MemoryStorageRevertOptions,
+  MemoryStorageRevertResult,
+  MemoryStorageSearchHit,
+  MemoryStorageSearchOptions,
+  MemoryStorageStat,
+  MemoryStorageStatus,
+  MemoryStorageWriteOptions,
+  MemoryStorageWriteResult,
 } from '@lody/cloud-api';
 import type { NotificationPresentation } from '@lody/shared/notifications';
 import type { Effect, Scope } from 'effect';
@@ -22,9 +39,6 @@ import type {
   MachineId,
   SessionId,
   WorkspaceId,
-  RoostCloudHistoryBinding,
-  RoostCloudHistoryGrant,
-  RoostCloudHistoryTarget,
   createLoroStreamsTokenProviderLegacy,
   LoroStreamsTokenProvider,
 } from '@lody/shared';
@@ -39,7 +53,7 @@ export interface CloudSessionSharingPort {
   getResult(
     input: Pick<
       SessionShareRequestInput,
-      'workspaceId' | 'sourceSessionId' | 'requesterUserId' | 'deliveryPublicKey'
+      'workspaceId' | 'sourceSessionId' | 'requesterUserId' | 'deliveryXWingPublicKey'
     > & { shareRequestId: string }
   ): Promise<SessionShareRequestResult>;
 }
@@ -70,6 +84,11 @@ export interface CloudE2eePort {
   readonly machineSharing?: import('./e2ee-machine-sharing').E2eeMachineSharingTransport;
   /** Absent: no iroh route; the host keeps Streams RPC and durable dispatch. */
   readonly irohRelays?: E2eeIrohRelays;
+  readonly snapshotRoutes?: {
+    readonly origin: string;
+    readonly cliToken?: string;
+    readonly fetch?: typeof fetch;
+  };
 
   /** Raw retained update messages, never a snapshot or an attribution verdict. */
   readExecutionOriginPage?(
@@ -110,6 +129,18 @@ export interface CloudE2eePort {
     signal?: AbortSignal
   ): Promise<E2eeContentToken>;
   /** Untrusted current publication originals; the native host verifies ledger binding and HPKE. */
+  readPrivateDirectory?(
+    input: { workspaceId: string; credential: string; after: string },
+    signal?: AbortSignal
+  ): Promise<import('@lody/cloud-api').PrivateDirectoryPage>;
+  readPrivatePolicy?(
+    input: { workspaceId: string; credential: string; session: string },
+    signal?: AbortSignal
+  ): Promise<import('@lody/cloud-api').PrivateSharingState | null>;
+  readPrivateBranch?(
+    input: { workspaceId: string; credential: string; membershipId: string; version: string },
+    signal?: AbortSignal
+  ): Promise<{ version: string; delivery: { sender: string; frameHex: string } | null } | null>;
   readEpochGroup?(
     input: Omit<import('@lody/cloud-api').ReadEpochGroupRequest, 'cliToken'>,
     signal?: AbortSignal
@@ -121,6 +152,13 @@ export interface CloudE2eePort {
   ): Promise<E2eeMailboxReplies[K]>;
 }
 export interface CloudPort {
+  ensureCloudMachineAwake?: (request: {
+    workspaceId: WorkspaceId;
+    machineId: MachineId;
+    requesterUserId?: string;
+    localProjectId?: string;
+    callerObservedOffline?: boolean;
+  }) => Promise<unknown>;
   /** Absent until the cloud can issue and verify scoped remote Automation proofs. */
   remoteAutomation?: {
     verifyControl(input: {
@@ -159,6 +197,8 @@ export interface CloudPort {
   attachmentUpload: CloudAttachmentUploadPort | null;
   /** `null` ⇒ remote preview tunnels do not exist; only the local proxy is available. */
   remotePreview: CloudRemotePreviewPort | null;
+  /** `null` ⇒ Lody Memory stays strictly local; cloud storage requests reject. */
+  readonly memoryStorage: CloudMemoryStoragePort | null;
   runtimeArtifacts: RuntimeArtifactsPort;
   /** Releases process-wide clients/timers owned by the platform assembly. */
   dispose(): Promise<void>;
@@ -178,6 +218,7 @@ export interface MachineAccessRequest {
 }
 
 export interface MachineAccessRegistration {
+  codeCollabV3StreamsContext?: import('@lody/shared/code-collab-v3').CodeCollabV3TrustedRemoteContext;
   workspaceId: WorkspaceId;
   machineId: MachineId;
 }
@@ -213,22 +254,21 @@ export type CloudAccessSnapshot =
  * local catalog, the owner is always allowed, and no network I/O happens.
  */
 export interface CloudAccessPort {
-  /** Owner-only, exact-stream upload authority. */
-  roostHistory?: {
-    uploadGrant(
-      request: RoostCloudHistoryTarget & {
-        binding: RoostCloudHistoryBinding;
-      },
-      signal: AbortSignal
-    ): Promise<RoostCloudHistoryGrant>;
-    publish(
-      request: RoostCloudHistoryTarget & {
-        binding: RoostCloudHistoryBinding;
-      },
-      signal: AbortSignal
-    ): Promise<void>;
-    unpublish(request: RoostCloudHistoryTarget, signal: AbortSignal): Promise<void>;
-  };
+  /** Authenticated HTTPS only. Neither the CLI credential nor reply key may reach Streams. */
+  authorizeCollabRead?: (
+    request: {
+      workspaceId: string;
+      machineId: string;
+      sessionId: string;
+      ownerSessionId: string;
+      sessionOwnerUserId?: string;
+      localProjectId?: string;
+      callerDeviceId: string;
+      authGeneration: string;
+      grantToken: string;
+    },
+    signal: AbortSignal
+  ) => Promise<unknown>;
   /** Online verification of a short-lived, purpose-bound ordinary history proof. */
   verifySessionHistoryRead?: (request: {
     workspaceId: string;
@@ -340,6 +380,7 @@ export interface CloudUsageUpdateInput {
 export interface CloudUsagePort {
   recordSessionUsageUpdate(input: CloudUsageUpdateInput): void;
   flushSessionUsage(sessionId: string): Promise<void>;
+  flushWorkspaceUsage(workspaceId: WorkspaceId): Promise<void>;
 }
 
 export interface CloudPrAssociationInput {
@@ -385,6 +426,67 @@ export interface CloudRemotePreviewPort {
   verifyControl(
     input: import('@lody/shared').VerifyPreviewControlInput
   ): Promise<{ requesterUserId: string; expiresAt: number }>;
+}
+
+export interface CloudMemoryRepoBackend {
+  stat(path: string, signal?: AbortSignal): Promise<MemoryStorageStat | null>;
+  list(prefix?: string, signal?: AbortSignal): Promise<readonly MemoryStorageEntry[]>;
+  read(path: string, signal?: AbortSignal): Promise<MemoryStorageReadResult>;
+  write(
+    path: string,
+    content: string,
+    options?: MemoryStorageWriteOptions,
+    signal?: AbortSignal
+  ): Promise<MemoryStorageWriteResult>;
+  /**
+   * Optional batched replace-write that uploads multiple files concurrently and records a single
+   * consolidated snapshot (used by repository initialization and Local <-> Cloud migration).
+   */
+  writeBatch?(
+    files: readonly MemoryStorageBatchWriteItem[],
+    options?: { readonly snapshotMessage?: string },
+    signal?: AbortSignal
+  ): Promise<readonly MemoryStorageWriteResult[]>;
+  move(
+    fromPath: string,
+    toPath: string,
+    options?: MemoryStorageMoveOptions,
+    signal?: AbortSignal
+  ): Promise<MemoryStorageWriteResult>;
+  delete(
+    path: string,
+    options?: MemoryStorageDeleteOptions,
+    signal?: AbortSignal
+  ): Promise<{ readonly deleted: boolean }>;
+  search(
+    options: MemoryStorageSearchOptions,
+    signal?: AbortSignal
+  ): Promise<readonly MemoryStorageSearchHit[]>;
+  listHistory(
+    options?: MemoryStorageHistoryOptions,
+    signal?: AbortSignal
+  ): Promise<readonly MemoryStorageCommit[]>;
+  revertCommit(
+    sha: string,
+    options?: MemoryStorageRevertOptions,
+    signal?: AbortSignal
+  ): Promise<MemoryStorageRevertResult>;
+}
+
+export interface CloudMemoryStoragePort {
+  getStatus(workspaceId: WorkspaceId, signal?: AbortSignal): Promise<MemoryStorageStatus>;
+  ensureProvisioned(workspaceId: WorkspaceId, signal?: AbortSignal): Promise<MemoryStorageStatus>;
+  deleteRepo(
+    input: MemoryStorageRepoRef & { readonly workspaceId: WorkspaceId },
+    signal?: AbortSignal
+  ): Promise<void>;
+  moveRepoScope(
+    input: MemoryStorageMoveScopeInput & { readonly workspaceId: WorkspaceId },
+    signal?: AbortSignal
+  ): Promise<void>;
+  openRepo(
+    input: MemoryStorageRepoRef & { readonly workspaceId: WorkspaceId }
+  ): CloudMemoryRepoBackend;
 }
 
 export interface RuntimeArtifactsPort {

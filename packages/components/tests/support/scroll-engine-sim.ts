@@ -4,7 +4,11 @@ import {
   type RenderPlan,
   type ScrollHost,
 } from '../../src/lib/conversation-scroll/controller';
-import type { EngineRow, FixedRowKind } from '../../src/lib/conversation-scroll/types';
+import type {
+  EngineRow,
+  EntryAnchorRequest,
+  FixedRowKind,
+} from '../../src/lib/conversation-scroll/types';
 
 /**
  * A browser-semantics simulator for the scroll engine's model tests.
@@ -54,6 +58,7 @@ export class ScrollSim implements ScrollHost {
   elasticOffset = 0;
   extent = 0;
   replyRoom = 0;
+  disclosureSpace = false;
   mounted = new Map<string, number>();
   delivered = new Map<string, number>();
   commits = 0;
@@ -64,6 +69,7 @@ export class ScrollSim implements ScrollHost {
   suppressed = false;
   reducedMotion = true;
   hidden = false;
+  entryAnchor: EntryAnchorRequest | null = null;
   /** Applied to every `scrollBy`: models a scrollbar drag overriding it. */
   dragOverride: number | null = null;
   private queued = false;
@@ -76,6 +82,7 @@ export class ScrollSim implements ScrollHost {
   constructor(rows: SimRow[], viewport: number, options: Omit<ControllerOptions, 'host'> = {}) {
     this.rows = rows;
     this.viewport = viewport;
+    this.entryAnchor = options.entryAnchor ?? null;
     this.controller = new ScrollController({
       ...options,
       host: this,
@@ -114,8 +121,9 @@ export class ScrollSim implements ScrollHost {
     this.extent = px;
     this.clampNow();
   }
-  setReplyRoom(px: number) {
+  setReplyRoom(px: number, disclosureSpace = false) {
     this.replyRoom = px;
+    this.disclosureSpace = disclosureSpace && px > 0;
     this.clampNow();
   }
   writeScrollTop(value: number) {
@@ -287,6 +295,7 @@ export class ScrollSim implements ScrollHost {
     if (this.commitsThisTask > 50) throw new Error('commit loop');
     this.controller.setHidden(this.hidden);
     this.controller.syncRows(this.engineRows(), this.sourceGeneration);
+    this.controller.syncEntryAnchor(this.entryAnchor);
     const plan: RenderPlan = this.controller.plan();
     this.mounted = new Map(plan.keys.map((key, position) => [key, plan.offsets[position]!]));
     this.controller.afterCommit();

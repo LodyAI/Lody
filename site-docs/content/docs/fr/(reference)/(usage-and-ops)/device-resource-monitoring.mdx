@@ -1,0 +1,124 @@
+---
+title: Surveillance des ressources des appareils
+description: Arrêtez en toute sécurité les processus de session ACP résidents emballés ou inactifs sans perdre l'historique de discussion, et inspectez en direct le CPU et la mémoire de la CLI, des sessions ACP et de la machine.
+---
+
+# Surveillance des ressources des appareils
+
+Le ventilateur de votre ordinateur s'emballe, la mémoire devient juste ou un processus d'agent reste bloqué ? Utilisez la Surveillance des ressources des appareils pour inspecter chaque processus de session ACP résident sur une machine en ligne et libérer son CPU et sa mémoire **sans supprimer votre conversation, votre branche ni vos fichiers**.
+
+## Guide d'arrêt sécurisé en 3 étapes
+
+<Steps>
+<Step>
+
+### Ouvrir Paramètres → Machines
+
+Accédez à **Paramètres → Machines** et sélectionnez la machine en ligne que vous souhaitez inspecter. L'échantillonnage en direct démarre automatiquement — aucun bouton d'actualisation manuelle n'est nécessaire.
+
+</Step>
+<Step>
+
+### Repérer la session ACP résidente
+
+Triez ou parcourez le tableau **Sessions ACP** pour repérer une forte charge CPU, une mémoire élevée ou un statut bloqué. Cliquez sur n'importe quel titre de session pour ouvrir directement la conversation si vous souhaitez la vérifier au préalable.
+
+</Step>
+<Step>
+
+### Cliquer sur Terminer pour libérer le processus
+
+Cliquez sur **Terminer le processus ACP** en bout de ligne de la session :
+- Les sessions **inactives (`idle`)** s'arrêtent immédiatement.
+- Les sessions actives (`running`, `initializing`, `waiting_permission`, `finalizing`) demandent confirmation, car l'arrêt interrompt le tour en cours.
+
+Votre **historique de chat, vos métadonnées de session, votre branche, votre worktree et vos fichiers restent intacts**. Dès que vous envoyez un nouveau message dans cette session, Lody redémarre automatiquement le processus ACP et reprend à partir du contexte enregistré.
+
+</Step>
+</Steps>
+
+<Callout type="warn" title="Les écritures interrompues ne sont pas annulées">
+Arrêter un agent en cours d'exécution termine immédiatement son arborescence de processus et n'annule **pas** automatiquement les modifications de fichiers partielles. Relisez le diff de la session si vous interrompez un tour en pleine édition. Sur une machine partagée, arrêter une session affecte toutes les personnes qui la consultent.
+</Callout>
+
+## Aperçu interactif
+
+Essayez d'arrêter une session inactive (immédiat) par opposition à une session en cours d'exécution (confirmation en deux temps) :
+
+<DeviceResourceMonitorPreview locale="fr" />
+
+## Les 3 périmètres de ressources
+
+Les cartes de synthèse séparent trois périmètres afin qu'aucune mesure ne soit comptée en double :
+
+| Périmètre | Ce qu'il mesure |
+| --- | --- |
+| **CLI** | CPU et mémoire utilisés par le processus de contrôle du daemon Lody CLI lui-même |
+| **Sessions ACP** | CPU et mémoire cumulés des arborescences de processus des sessions ACP résidentes (le tableau affiche jusqu'à **100 sessions résidentes**) |
+| **Infos machine** | CPU global de la machine et mémoire `utilisée / total effectif` incluant Lody, les agents, le système d'exploitation et toutes les autres applications |
+
+**Infos machine n'est pas la somme de CLI et Sessions ACP** — il inclut tout ce qui s'exécute par ailleurs sur la machine.
+
+## Référence des statuts de session
+
+| Statut | Signification |
+| --- | --- |
+| `initializing` | Démarrage ou connexion au processus ACP |
+| `running` | Traitement actif d'un tour d'agent |
+| `waiting_permission` | En pause en attente de réponse à une demande de permission |
+| `finalizing` | Tour principal de l'agent terminé ; Lody finalise la clôture |
+| `idle` | Le processus reste résident en mémoire pour des tours suivants rapides, sans activité en cours |
+| `stopping` | Arrêt demandé ; attente de la sortie de l'arborescence de processus |
+| `failed` | La session résidente ou le processus ACP a rencontré une erreur |
+
+## Détails techniques et comptabilité système
+
+<Accordions>
+<Accordion title="Comment fonctionne le % CPU sur les machines multi-cœurs">
+
+Les trois périmètres utilisent la convention multi-cœurs standard où **un cœur logique pleinement utilisé = `100%`** :
+
+- Deux cœurs saturés affichent `200%` ; 1,5 cœur affiche `150%`.
+- Sur une machine à 8 cœurs, le maximum global de la machine est d'environ `800%`.
+- De légers écarts entre le total machine, la CLI, l'agrégat ACP et les lignes par session sont normaux, car les échantillons sont prélevés sur des fenêtres courtes et l'attribution des arbres de processus varie selon l'OS.
+
+</Accordion>
+<Accordion title="Comment la mémoire, l'empreinte physique et les limites cgroup sont mesurées">
+
+La mémoire reflète l'**empreinte résidente actuelle**, pas l'allocation cumulée :
+
+- Lody utilise la comptabilité cgroup lorsqu'elle est disponible et se rabat sinon sur la mesure de l'arborescence de processus suivie pour chaque session.
+- Sur macOS, le relevé de l'**empreinte physique (physical footprint)** peut différer des outils qui additionnent uniquement le RSS brut.
+- La mémoire machine apparaît sous la forme `utilisée / total effectif` — dans un conteneur ou sur un hôte contraint par cgroup, `total effectif` reflète la limite du conteneur plutôt que la RAM physique de l'hôte. Les pages partagées et caches OS expliquent que la somme des lignes individuelles ne corresponde pas exactement au total machine.
+
+</Accordion>
+<Accordion title="Pourquoi une métrique peut afficher '-'">
+
+Le pourcentage CPU est calculé à partir de l'écart entre deux échantillons consécutifs : le tout premier échantillon après l'ouverture de la page ou un redémarrage de la CLI affiche donc `-`. Une session peut aussi afficher `-` pour le CPU, la mémoire ou le nombre de processus lorsque l'OS ne parvient pas à attribuer son arbre de processus de façon fiable. Patientez un cycle d'actualisation ; si `-` persiste, vérifiez que la machine est en ligne et exécute une CLI Lody à jour.
+
+</Accordion>
+<Accordion title="Échantillonnage à la demande et instantanés éphémères">
+
+La surveillance des ressources est volontairement éphémère :
+
+- Une machine en ligne n'émet des instantanés que tant qu'une personne garde sa page machine ouverte, et cesse automatiquement l'échantillonnage dès que personne ne la consulte.
+- Les instantanés expirent et ne sont **pas** stockés dans une base historique de métriques.
+- Les machines hors ligne ne peuvent ni envoyer de nouveaux échantillons ni accepter de demandes d'arrêt tant qu'elles ne reviennent pas en ligne.
+- Arrêter un processus ACP résident libère uniquement le CPU et la mémoire — cela n'archive ni ne supprime la session et ne libère pas l'espace disque du worktree. Consultez [Sessions](/fr/docs/session) pour l'archivage et la suppression.
+
+</Accordion>
+</Accordions>
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/machines" title="Machines et connexions">
+    Gérez les daemons locaux de bureau, les serveurs distants et les machines partagées de l'espace de travail.
+  </Card>
+  <Card href="/fr/docs/session" title="Sessions et onglets">
+    Découvrez comment l'archivage, la restauration et la suppression gèrent la visibilité et l'espace disque des worktrees.
+  </Card>
+  <Card href="/fr/docs/usage-and-quota" title="Contexte, consommation de tokens et quotas">
+    Suivez la consommation de tokens, les coûts estimés et les fenêtres de quota d'abonnement.
+  </Card>
+</Cards>

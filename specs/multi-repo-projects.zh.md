@@ -14,7 +14,7 @@ Alice 的产品由本地文件夹 `web`（远端 `acme/web`）、`api`（远端 
 `api` 里的子模块 `proto`（`acme/proto`）组成。她要做“导出报表”功能，需要在同一个
 对话里修改这三个仓库，最后得到三个互相关联的 PR，并在这个对话里看到它们的状态和 CI。
 
-今天一个对话只绑定一个本地项目或一个 GitHub 仓库（`ProjectRef`），只有一个执行
+不使用多仓库项目时，一个对话只绑定一个本地项目或一个 GitHub 仓库（`ProjectRef`），只有一个执行
 目录、一个分支，PR 发现也只看这个分支。
 
 ## 概念
@@ -126,19 +126,19 @@ Member 或待添加的仓库进行匹配。能自动探测到的关系会直接�
 “`proto` 是 `api` 的子模块 `proto/`”；用户可以取消，也可以为探测不到的情况手动指定。
 设定后，这个 Member 就是**子模块 Member**：
 
-- 不单独拉取，也不平铺到主目录。父 Member 的 worktree 创建后执行
-  `git submodule update --init --recursive`，子模块 Member 出现在父 Member 的子模块
-  路径下，例如 `api/proto/`。
+- 不单独拉取，也不平铺到主目录。父 Member 的 worktree 创建后，Lody 仅非递归地初始化
+  该已配置的子模块 Member（`git submodule update --init -- <path>`），子模块 Member
+  出现在父 Member 的子模块路径下，例如 `api/proto/`。
 - 子模块检出时是游离 HEAD。Lody 随后在这个路径上，从父仓库记录的提交新建任务分支；
   基准是 gitlink 提交，不是子仓库的默认分支。
 - 它仍然是一个完整的 Member：单独观测分支和状态，单独发现 PR。Lody 保留这层关系，
   主要是为了正确关联 PR：Create PR 先为子模块创建 PR，再为父仓库创建更新指针的 PR，
   并在父 PR 中链接子 PR；合并顺序提示子模块先合。
-- 始终和父 Member 一起物化；父 Member 的 worktree 无论如何都会检出它声明的所有子模块。
+- 始终和父 Member 一起物化；物化阶段只检出已配置为 Member 的子模块。
 - 创建对话时会校验：父仓库的基准提交中，该路径仍是指向同一仓库的子模块。不一致时
   报告给用户，不静默改为平铺。
-- 没有被设为 Member 的子模块也会被 `--recursive` 初始化，可以修改，但不会被观测，
-  也不会产生 PR。
+- 没有被设为 Member 的子模块在物化阶段保持未初始化，由 Agent 后续按需动态拉取；
+  若后续被初始化，可以修改，但不会被观测、不会产生 PR，且其中未保存的提交仍会阻止归档。
 
 ## Project 说明
 
@@ -224,7 +224,7 @@ Member 无法解析或备份失败，都保留整个主目录并稍后重试。�
 - PR 与 Member 的对应关系由 PR URL 中的仓库推导，不另存。因为一个仓库在 Project 里
   至多是一个 Member，这个推导是唯一的。
 
-格式草案见[提案 Note](../.agents/notes/proposed/architecture/2026-10-16-multi-repo-projects.zh.md#数据格式)。
+格式草案见[提案 Note](../.agents/notes/implemented/architecture/2026-10-16-multi-repo-projects.zh.md#数据格式)。
 
 ## ACP 项目归属
 
@@ -251,7 +251,7 @@ Project 的对话都归到同一个原生项目，`cwd` 仍是各自的主目录
   扫描和监听。非 Git 根目录沿用现有的非 Git 扫描与快照方式。
 - 每轮 diff、Agent 输出的文件和附件来源路径都按根目录记录，额外目录中的修改不会被
   丢弃。
-- 远程客户端请求文件时传 `rootId` 和相对路径，不传主机绝对路径。调研见[提案 Note](../.agents/notes/proposed/architecture/2026-10-16-multi-repo-projects.zh.md#路径依赖调研为将来支持本地目录做准备)。
+- 远程客户端请求文件时传 `rootId` 和相对路径，不传主机绝对路径。调研见[提案 Note](../.agents/notes/implemented/architecture/2026-10-16-multi-repo-projects.zh.md#路径依赖调研为将来支持本地目录做准备)。
 
 ## 证据
 
@@ -260,16 +260,16 @@ Project 的对话都归到同一个原生项目，`cwd` 仍是各自的主目录
 [研究与取舍](../.agents/notes/implemented/architecture/2026-10-26-project-direct-folder-selection.zh.md)
 记录了行为、验证和边界；本 Spec 的其他部分仍保持草案状态。
 
-以下是对现状的检查，不是本 Spec 的实现：
+已检查的实现：
 
-- 单一绑定：[`ProjectRef`](../packages/shared/src/project.ts)、
-  [`SessionMeta`](../packages/shared/src/schema.ts)。
-- 单分支 PR 发现，以及“当前 PR 是最后一项”：[PR 调和器](../apps/cli/src/lib/pr-poller/AGENTS.md)。
+- 绑定：[`ProjectRef`](../packages/shared/src/project.ts)、
+  [`SessionMeta`](../packages/shared/src/schema.ts) 中的 `projectRun`。
+- PR 发现，以及“当前 PR 是每个仓库的最后一项”：[PR 调和器](../apps/cli/src/lib/pr-poller/AGENTS.md)。
 - [分支观测](workspace-branch-state.md)、[本地 PR 观测](local-github-pr-observation.md)。
-- 目前只认单一根目录的位置：[预览路径策略](../packages/shared/src/node/file-preview-path-policy.ts)、
+- 根目录处理：[预览路径策略](../packages/shared/src/node/file-preview-path-policy.ts)、
   [Code Collab 路径解析](../apps/cli/src/lib/code-collab/code-collab-v2-service.ts)、
   [每轮 diff 路径归一化](../apps/cli/src/lib/code-collab/code-collab-v2-diff-evidence.ts)。
-- 决策与备选方案：[提案 Note](../.agents/notes/proposed/architecture/2026-10-16-multi-repo-projects.zh.md)。
+- 决策与备选方案：[提案 Note](../.agents/notes/implemented/architecture/2026-10-16-multi-repo-projects.zh.md)。
 
 创建快照对未指定的 root base 使用 `HEAD`，对子模块 base 使用 `gitlink`；owner daemon
 在物化时将 root 占位值解析为基线引用、子模块占位值解析为提交。取消父成员同时取消全部后代。本地子模块探测只读，不返回主机

@@ -34,6 +34,8 @@ export const binding = {
   workspaceId: vector.binding.workspaceId,
   genesis: Result.getOrThrow(Bytes.genesisHash(raw(vector.binding.genesisHex))),
   device: Result.getOrThrow(Bytes.signingPublicKey(raw(vector.binding.deviceHex))),
+  // The shared vector's 32-byte AAD device field is the deviceId (formats-v1 §10.1).
+  deviceId: Result.getOrThrow(Bytes.deviceId(raw(vector.binding.deviceHex))),
   installationId: vector.binding.installationId,
 };
 export const args: NativeBinding = {
@@ -52,6 +54,7 @@ export class NativeFixture implements NativeKekBridge {
   version = 1;
   fail = '';
   failAfterWrap = false;
+  failDelete = false;
   async status(a: NativeBinding) {
     if (this.fail) throw { code: this.fail };
     return {
@@ -96,6 +99,7 @@ export class NativeFixture implements NativeKekBridge {
     };
   }
   async delete(a: NativeBinding) {
+    if (this.failDelete) throw { code: 'PROTECTION_UNAVAILABLE' };
     this.keys.delete(record(a));
     return { state: 'deleted' };
   }

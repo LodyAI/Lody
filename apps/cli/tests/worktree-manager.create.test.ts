@@ -61,7 +61,9 @@ describe('WorktreeManager', () => {
         projectMember: { root: 'project-acme-test', dir: 'api' },
         logger: createLogger({ level: 'error', transports: 'console' }),
       });
-      const created = await projectManager.createWorktree(sessionId, 'main');
+      const created = await projectManager.createWorktree(sessionId, {
+        target: { kind: 'fresh', baseBranch: 'main' },
+      });
       expect(created.hostPath).toBe(
         path.join(testDir, 'data', 'repos', 'project-acme-test', 'worktrees', sessionId, 'api')
       );
@@ -76,7 +78,9 @@ describe('WorktreeManager', () => {
       expect(await projectManager.inspectWorktree(sessionId)).toMatchObject({ state: 'dirty' });
       await projectManager.archiveWorktree(sessionId);
       expect(fs.existsSync(created.hostPath)).toBe(false);
-      const restored = await projectManager.createWorktree(sessionId, 'main', created.branch);
+      const restored = await projectManager.createWorktree(sessionId, {
+        target: { kind: 'restore', branchName: created.branch, fallbackBaseBranch: 'main' },
+      });
       expect(restored.branch).toBe(created.branch);
       expect(fs.readFileSync(path.join(restored.hostPath, 'saved.txt'), 'utf8')).toBe(
         'Project work survives archive'
@@ -101,7 +105,9 @@ describe('WorktreeManager', () => {
         source: { kind: 'local-shared', originalRootPath: sourceDir },
         logger: createLogger({ level: 'error', transports: 'console' }),
       });
-      const created = await local.createWorktree(sessionId, 'refs/heads/main');
+      const created = await local.createWorktree(sessionId, {
+        target: { kind: 'fresh', baseBranch: 'refs/heads/main' },
+      });
       expect(runGit(created.hostPath, ['rev-parse', 'HEAD'])).toBe(pushed);
       expect(created.localBase).toMatchObject({
         baseRef: 'refs/remotes/origin/main',
@@ -112,7 +118,9 @@ describe('WorktreeManager', () => {
       fs.writeFileSync(path.join(teammateDir, 'teammate-2.txt'), 'two\n');
       gitCommit(teammateDir, 'teammate two');
       runGit(teammateDir, ['push', 'origin', 'main']);
-      const retried = await local.createWorktree(sessionId, 'refs/heads/main');
+      const retried = await local.createWorktree(sessionId, {
+        target: { kind: 'fresh', baseBranch: 'refs/heads/main' },
+      });
       expect(retried.localBase).toBeUndefined();
       expect(runGit(retried.hostPath, ['rev-parse', 'HEAD'])).toBe(pushed);
       expect(runGit(sourceDir, ['rev-parse', 'refs/remotes/origin/main'])).toBe(pushed);
@@ -446,7 +454,9 @@ describe('WorktreeManager', () => {
         await manager.ensureRepo();
         runGit(remoteBareDir, ['symbolic-ref', 'HEAD', 'refs/heads/develop']);
         const sessionId = 'rbranch01-remote-develop-1' as SessionId;
-        const info = await manager.createWorktree(sessionId, base);
+        const info = await manager.createWorktree(sessionId, {
+          target: { kind: 'fresh', baseBranch: base },
+        });
         expect(info.baseRef).toBe(base === 'HEAD' ? 'origin/develop' : undefined);
         expect(info.headSha).toBe(developHead);
         expect(info.branch).toBe(`session/${sessionId.slice(0, 8)}`);
@@ -464,7 +474,9 @@ describe('WorktreeManager', () => {
       runGit(sourceDir, ['checkout', 'main']);
 
       const sessionId = 'rbranch02-remote-feature-1' as SessionId;
-      const info = await manager.createWorktree(sessionId, 'feature/reuse-existing-branch');
+      const info = await manager.createWorktree(sessionId, {
+        target: { kind: 'fresh', baseBranch: 'feature/reuse-existing-branch' },
+      });
       expect(info.headSha).toBe(featureHead);
       expect(info.branch).toBe(`session/${sessionId.slice(0, 8)}`);
       expect(info.branch).not.toBe('feature/reuse-existing-branch');
@@ -529,12 +541,9 @@ describe('WorktreeManager', () => {
       const laterHead = gitCommit(sourceDir, 'later source commit');
       manager.updateSource({ kind: 'local-shared', originalRootPath: sourceDir });
 
-      const info = await manager.createWorktree(
-        'forkhead-session-worktree' as SessionId,
-        undefined,
-        undefined,
-        capturedHead
-      );
+      const info = await manager.createWorktree('forkhead-session-worktree' as SessionId, {
+        target: { kind: 'fork', exactStartPoint: capturedHead },
+      });
 
       expect(info.headSha).toBe(capturedHead);
       expect(info.headSha).not.toBe(laterHead);
@@ -547,10 +556,14 @@ describe('WorktreeManager', () => {
       const laterHead = gitCommit(sourceDir, 'later source commit');
       manager.updateSource({ kind: 'local-shared', originalRootPath: sourceDir });
       const sessionId = 'forkmismatch-session' as SessionId;
-      await manager.createWorktree(sessionId, undefined, undefined, laterHead);
+      await manager.createWorktree(sessionId, {
+        target: { kind: 'fork', exactStartPoint: laterHead },
+      });
 
       await expect(
-        manager.createWorktree(sessionId, undefined, undefined, capturedHead)
+        manager.createWorktree(sessionId, {
+          target: { kind: 'fork', exactStartPoint: capturedHead },
+        })
       ).rejects.toThrow(/does not match captured fork HEAD/);
     });
 
@@ -567,10 +580,9 @@ describe('WorktreeManager', () => {
         originalRootPath: sourceDir,
       });
 
-      const info = await manager.createWorktree(
-        'local002-remote-ref' as SessionId,
-        'refs/remotes/origin/feature/remote-only'
-      );
+      const info = await manager.createWorktree('local002-remote-ref' as SessionId, {
+        target: { kind: 'fresh', baseBranch: 'refs/remotes/origin/feature/remote-only' },
+      });
 
       expect(info.headSha).toBe(featureHead);
     });
@@ -588,10 +600,9 @@ describe('WorktreeManager', () => {
         originalRootPath: sourceDir,
       });
 
-      const info = await manager.createWorktree(
-        'local004-remote-short' as SessionId,
-        'feature/remote-only'
-      );
+      const info = await manager.createWorktree('local004-remote-short' as SessionId, {
+        target: { kind: 'fresh', baseBranch: 'feature/remote-only' },
+      });
 
       expect(info.headSha).toBe(featureHead);
     });
@@ -604,7 +615,9 @@ describe('WorktreeManager', () => {
       });
 
       await expect(
-        manager.createWorktree('local003-missing-base' as SessionId, 'refs/heads/missing')
+        manager.createWorktree('local003-missing-base' as SessionId, {
+          target: { kind: 'fresh', baseBranch: 'refs/heads/missing' },
+        })
       ).rejects.toThrow('Local project branch not found: refs/heads/missing');
     });
 
@@ -616,7 +629,9 @@ describe('WorktreeManager', () => {
       runGit(sourceDir, ['tag', 'main', oldHead]);
       manager.updateSource({ kind: 'local-shared', originalRootPath: sourceDir });
 
-      const info = await manager.createWorktree('local005-tag-collision' as SessionId, 'main');
+      const info = await manager.createWorktree('local005-tag-collision' as SessionId, {
+        target: { kind: 'fresh', baseBranch: 'main' },
+      });
 
       expect(info.headSha).toBe(branchHead);
     });
@@ -628,11 +643,13 @@ describe('WorktreeManager', () => {
       runGit(sourceDir, ['branch', restoreBranch]);
       manager.updateSource({ kind: 'local-shared', originalRootPath: sourceDir });
 
-      const info = await manager.createWorktree(
-        'local006-restore-base' as SessionId,
-        'feature/deleted-base',
-        restoreBranch
-      );
+      const info = await manager.createWorktree('local006-restore-base' as SessionId, {
+        target: {
+          kind: 'restore',
+          branchName: restoreBranch,
+          fallbackBaseBranch: 'feature/deleted-base',
+        },
+      });
 
       expect(info.branch).toBe(restoreBranch);
       expect(info.headSha).toBe(restoredHead);
@@ -665,7 +682,9 @@ describe('WorktreeManager', () => {
       runGit(manager.bareGitDir, ['worktree', 'remove', '--force', created.hostPath]);
       fs.rmSync(remoteBareDir, { recursive: true, force: true });
 
-      const restored = await manager.createWorktree(sessionId, undefined, created.branch);
+      const restored = await manager.createWorktree(sessionId, {
+        target: { kind: 'restore', branchName: created.branch },
+      });
       expect(restored.branch).toBe(created.branch);
       expect(restored.headSha).toBe(created.headSha);
       expect(fs.existsSync(restored.hostPath)).toBe(true);
@@ -693,15 +712,21 @@ describe('WorktreeManager', () => {
           return realRun(command, options);
         });
       try {
-        const restored = await manager.createWorktree(id, undefined, created.branch);
+        const restored = await manager.createWorktree(id, {
+          target: { kind: 'restore', branchName: created.branch },
+        });
         expect(restored.headSha).toBe(created.headSha);
       } finally {
         fetch.mockRestore();
       }
       remove();
-      expect((await manager.createWorktree(id, undefined, created.branch)).headSha).toBe(
-        created.headSha
-      );
+      expect(
+        (
+          await manager.createWorktree(id, {
+            target: { kind: 'restore', branchName: created.branch },
+          })
+        ).headSha
+      ).toBe(created.headSha);
     });
 
     it('should still require a reachable origin when cutting a fresh worktree', async () => {
@@ -720,12 +745,53 @@ describe('WorktreeManager', () => {
       await manager.ensureRepo();
 
       await expect(
-        manager.createWorktree(
-          'restore-missing-branch' as SessionId,
-          undefined,
-          'feat/missing-restore'
-        )
+        manager.createWorktree('restore-missing-branch' as SessionId, {
+          target: { kind: 'restore', branchName: 'feat/missing-restore' },
+        })
       ).rejects.toThrow('Session restore branch not found: feat/missing-restore');
+    });
+
+    it('should fail closed with BRANCH_NOT_FOUND when an explicit remote GitHub base branch is missing', async () => {
+      await manager.ensureRepo();
+
+      await expect(
+        manager.createWorktree('missing-remote-base' as SessionId, {
+          target: { kind: 'fresh', baseBranch: 'feat/unpushed-branch' },
+        })
+      ).rejects.toThrow(/BRANCH_NOT_FOUND: GitHub branch "feat\/unpushed-branch" was not found[\s\S]*--new-branch/);
+    });
+
+    it('should create an explicitly named branch with newBranchName, reject collisions, and preserve restore', async () => {
+      const { sourceDir, remoteBareDir } = createRemoteRepo(testDir, 'main');
+      runGit(sourceDir, ['checkout', '-b', 'remote/only-branch']);
+      fs.writeFileSync(path.join(sourceDir, 'remote-only.txt'), 'remote\n', 'utf8');
+      gitCommit(sourceDir, 'remote only branch');
+      runGit(sourceDir, ['push', '-u', 'origin', 'remote/only-branch']);
+      runGit(sourceDir, ['checkout', 'main']);
+      manager.updateRepoUrl(toFileUrl(remoteBareDir));
+
+      const created = await manager.createWorktree('custom-branch-1' as SessionId, {
+        target: { kind: 'fresh', baseBranch: 'main', newBranchName: 'fix/custom-task' },
+      });
+      expect(created.branch).toBe('fix/custom-task');
+
+      // Exact duplicate, ref-namespace prefix collision, and remote-only origin collision
+      // must all fail closed with BRANCH_ALREADY_EXISTS instead of auto-suffixing.
+      for (const colliding of ['fix/custom-task', 'fix/custom-task/sub', 'remote/only-branch']) {
+        await expect(
+          manager.createWorktree('custom-branch-2' as SessionId, {
+            target: { kind: 'fresh', baseBranch: 'main', newBranchName: colliding },
+          })
+        ).rejects.toThrow(/BRANCH_ALREADY_EXISTS:/);
+      }
+
+      // Removing the worktree and restoring by branch name reattaches without failing.
+      // @ts-expect-error - accessing private property for testing
+      runGit(manager.bareGitDir, ['worktree', 'remove', '--force', created.hostPath]);
+      const restored = await manager.createWorktree('custom-branch-1' as SessionId, {
+        target: { kind: 'restore', branchName: 'fix/custom-task', fallbackBaseBranch: 'main' },
+      });
+      expect(restored.branch).toBe('fix/custom-task');
     });
   });
 });

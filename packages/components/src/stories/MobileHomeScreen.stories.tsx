@@ -8,6 +8,7 @@ import { ForceMobileLayoutProvider } from '@/hooks/use-mobile';
 
 import type { FilterPill } from '@/components/mobile/mobile-filter-pill-bar';
 import { StuckConnectionBanner } from '@/components/stuck-connection-banner';
+import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
 import {
   MobileHomeScreen,
   type MobileConversationItem,
@@ -259,6 +260,7 @@ function MobileHomeScreenStory({
     <div {...stylex.props(storyViewport.canvas)}>
       <div {...stylex.props(phoneFrame.frame)}>
         <MobileHomeScreen
+          onTodayOpen={crowdedHeader ? fn() : undefined}
           theme={theme}
           workspace={{ id: 'lody', name: workspaceName }}
           workspaceOptions={[
@@ -315,10 +317,10 @@ function MobileHomeScreenStory({
             onboarding: {
               title: 'Connect a machine to start',
               description: 'Agents run on a computer you own — this app is mission control.',
-              commandHeading: 'One command — on any machine',
-              command: 'npx lody daemon start',
+              commandHeading: 'One command — macOS / Linux',
+              command: buildDaemonInstallCommands().command,
               commandHint:
-                'Run it on a server, VM, or your own computer (Node.js 22.23.4+ (22.x), 24.22.1+ (24.x), or 26.12.1+ (26.x)). It signs the machine into your account — a machine without a browser prints a link you can open on this phone.',
+                'Run the installer on a macOS/Linux server, VM, or computer. Node.js is included. It prints a sign-in link you can open on this phone.',
               copyCommandLabel: 'Copy command',
               shareCommandLabel: 'Send to computer',
               desktopHeading: 'Or on your computer',
@@ -618,10 +620,10 @@ export const Offline: Story = {
   render: () => <MobileHomeScreenStory theme="ios" connectionUiState="offline" />,
 };
 
-/* Regression guard for the densest home chrome: filter after search,
-   archive + settings in the header, and a wide reconnecting label on
-   the true-center status pill (pointer-events-none so it can't steal
-   taps from the trailing discs). */
+/* Regression guard for the densest home chrome: Today + Settings in the
+   header, filter/archive toggle on the first group heading, and a wide
+   reconnecting label bounded inside the middle slot between leading and
+   trailing controls so it cannot overlap them. */
 export const CrowdedHeaderStatus: Story = {
   args: {
     workspace: { id: 'lody', name: 'Lody' },

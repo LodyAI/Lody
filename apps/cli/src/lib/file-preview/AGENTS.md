@@ -30,7 +30,7 @@ save path's text reads.
   entitlement on every request, the 100 MiB ceiling and 512 KiB response chunks.
   Billing failures do not grant this larger transfer. Pin file identity/metadata
   across ranges; reject mutation instead of returning a mixed file. No watchers,
-  history writes, preview-budget increases or plaintext cloud fallback.
+  history writes, larger single responses or plaintext cloud fallback.
 
 - `markdownFileLinks` resolution returns identities only and every realpath-distinct
   match; never pick one or widen authorization. Canonical previews never discover.
@@ -84,14 +84,18 @@ save path's text reads.
   (`file-preview-path-policy.test.ts`), not only against the real filesystem.
 - Remote oversize is refused, never truncated. The read takes one byte past the limit so a
   file that grew between `stat` and `read` is caught.
-- Binary detection is content-first (NUL sniff, then a failed UTF-8 decode), but a
-  known RASTER image extension forces the binary path: an image whose header happens
+- Binary detection is content-first (NUL sniff, then a failed UTF-8 decode), but known
+  audio and raster image extensions force the binary path. An image whose header happens
   to avoid NUL bytes would otherwise ship as mojibake text. Use `isBinaryImagePath`,
   NOT `getImageMimeTypeForPath` — the latter also matches SVG, which is XML text and
   must stay on the text path to keep its source view and its editability.
-- **Remote previews remain one bounded complete response. Local content never rides
-  that response.** `file/resolve-local` returns the canonical absolute path after
-  owner/path resolution; Electron owns bounded content reads and resource lifetime.
+- Remote `file/preview` returns one complete response. Binary responses above
+  2 MiB require positive paid entitlement, even on digest revalidation. Close
+  file handles before querying billing. Text budgets stay independent.
+  Active viewers may use the separately authorized download ranges on `too_large`.
+  Local content never rides that remote response. `file/resolve-local` returns the
+  canonical absolute path after owner/path resolution. Electron owns bounded
+  content reads and resource lifetime.
   Legacy clients negotiate `localFileResources`. Current Electron resolves and reads
   directly, using its own disk machine identity rather than daemon ownership checks.
 - `maxBinaryBytes` stays pinned to `SESSION_IMAGE_MAX_SIZE_BYTES`. Do not raise these

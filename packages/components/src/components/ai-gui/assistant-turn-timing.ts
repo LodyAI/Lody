@@ -1,10 +1,31 @@
 import type { SessionHistoryParsed } from '@lody/shared';
-import type { DurationUnitLabels } from '@/lib/format-duration';
+import type { SessionTurnTokenUsage } from '@lody/shared/session-data';
+import { formatDurationCompact, type DurationUnitLabels } from '@/lib/format-duration';
 import { isSyncingRoomSyncState, type RoomSyncState } from '@/lib/room-sync-state';
 import {
   resolveLiveSessionHistoryDurationMs,
   resolveSessionHistoryDurationMs,
 } from '@/lib/session-history-duration';
+
+/**
+ * Elapsed durations shorter than one second would print as `0s` ("Worked for
+ * 0s"), which reads as a timing glitch on newly started or instantaneous turns.
+ */
+export const MIN_WORKED_DURATION_MS = 1_000;
+
+/**
+ * Formats an assistant turn's "Worked for …" duration, suppressing sub-second
+ * spans (`< 1s`) so live and finished labels never render `Worked for 0s`.
+ */
+export const formatWorkedDuration = (
+  durationMs: number | null,
+  units: DurationUnitLabels
+): string => {
+  if (durationMs === null || !Number.isFinite(durationMs) || durationMs < MIN_WORKED_DURATION_MS) {
+    return '';
+  }
+  return formatDurationCompact(durationMs, units);
+};
 
 /**
  * Silence on a live turn after which its "Last update" reads as a weak
@@ -56,9 +77,9 @@ export const resolveHistoryLiveSync = (
 
 /**
  * What the popover can honestly say about a running turn's last update.
- * Only `updated` carries a time: it is reported only for a change this client
- * received while continuously in live sync, so a catch-up import after
- * opening, switching back or reconnecting never reads as fresh output.
+ * Only `updated` carries a time: it is reported from a live change received
+ * inside a live-sync window or from the daemon's compact output age (`o`)
+ * carried on session presence.
  */
 export type TurnLiveness =
   | { kind: 'offline' }
@@ -72,6 +93,7 @@ export const resolveTurnLiveness = ({
   sync,
   liveSince,
   lastUpdateAt,
+  presenceLastOutputAt,
   nowMs,
 }: {
   activity: LiveTurnActivity;
@@ -80,16 +102,41 @@ export const resolveTurnLiveness = ({
   liveSince: number | null;
   /** `ConversationView.lastUpdateAt`. */
   lastUpdateAt: number | null;
+  /**
+   * Last output instant reported by the owning daemon via session presence,
+   * converted to the local clock (`Date.now()` basis).
+   */
+  presenceLastOutputAt?: number | null;
   nowMs: number;
 }): TurnLiveness => {
   if (sync === 'offline') return { kind: 'offline' };
   if (activity === 'awaitingUser') return { kind: 'awaitingUser' };
-  if (sync === 'syncing' || liveSince === null) return { kind: 'syncing' };
-  if (lastUpdateAt === null || lastUpdateAt < liveSince + LIVE_SYNC_SETTLE_MS) {
-    return { kind: 'noUpdateYet' };
+
+  const liveUpdateAt =
+    sync === 'live' &&
+    liveSince !== null &&
+    lastUpdateAt !== null &&
+    lastUpdateAt >= liveSince + LIVE_SYNC_SETTLE_MS
+      ? lastUpdateAt
+      : null;
+
+  const presenceAt =
+    typeof presenceLastOutputAt === 'number' && Number.isFinite(presenceLastOutputAt)
+      ? presenceLastOutputAt
+      : null;
+
+  const newest =
+    liveUpdateAt !== null && presenceAt !== null
+      ? Math.max(liveUpdateAt, presenceAt)
+      : (liveUpdateAt ?? presenceAt);
+
+  if (newest !== null) {
+    const sinceMs = Math.max(0, nowMs - newest);
+    return { kind: 'updated', sinceMs, stale: sinceMs >= TURN_LAST_UPDATE_STALE_MS };
   }
-  const sinceMs = Math.max(0, nowMs - lastUpdateAt);
-  return { kind: 'updated', sinceMs, stale: sinceMs >= TURN_LAST_UPDATE_STALE_MS };
+
+  if (sync === 'syncing' || liveSince === null) return { kind: 'syncing' };
+  return { kind: 'noUpdateYet' };
 };
 
 export type AssistantTurnTimingMessage = Pick<
@@ -244,4 +291,94 @@ export const formatTurnClockTime = (
     short: clockFormatter(locale, sameYear ? 'monthDayTime' : 'fullDateTime', timeZone).format(ms),
     full,
   };
+};
+
+/** Shorter samples after deducting waits are too sensitive to clock jitter. */
+export const MIN_TURN_TPS_DURATION_MS = 1_000;
+
+const MIN_DISPLAY_TURN_TPS = 0.1;
+
+/**
+ * Estimate the time available for output. History has no per-step first-token
+ * timestamps, so the estimate still includes that latency.
+ */
+export const resolveAssistantTurnOutputDurationMs = (
+  turn: Pick<SessionHistoryParsed, 'timestamp' | 'endedAt' | 'permissionWaitMs' | 'items'>
+): number | null => {
+  const turnStart = Date.parse(turn.timestamp);
+  const turnEnd = finiteNumber(turn.endedAt);
+  if (!Number.isFinite(turnStart) || turnEnd === null || turnEnd < turnStart) return null;
+
+  const spans: [number, number][] = [];
+  for (const item of turn.items) {
+    if (item.type !== 'tool_call' || (item.status !== 'completed' && item.status !== 'failed')) {
+      continue;
+    }
+    // Thinking and compaction can be model work. An explicit retry is a wait.
+    if (
+      item.activityKind === 'context_compaction' ||
+      (item.kind === 'think' && item.activityKind !== 'codex_retry')
+    ) {
+      continue;
+    }
+    const start = finiteNumber(item.startedAtMs);
+    const end = finiteNumber(item.endedAtMs);
+    if (start === null || end === null) continue;
+    const from = Math.max(turnStart, start);
+    const to = Math.min(turnEnd, end);
+    if (to > from) spans.push([from, to]);
+  }
+
+  // Count wall time once across parallel, nested and out-of-order calls.
+  spans.sort(([a], [b]) => a - b);
+  let coveredUntil = turnStart;
+  let toolMs = 0;
+  for (const [from, to] of spans) {
+    if (to <= coveredUntil) continue;
+    toolMs += to - Math.max(from, coveredUntil);
+    coveredUntil = to;
+  }
+
+  // An adapter can request approval after starting a tool. The approval total
+  // has no timestamps, so adding it to tool time risks deducting the same wait twice.
+  const waitMs = Math.max(toolMs, finiteNumber(turn.permissionWaitMs) ?? 0);
+  return Math.max(0, turnEnd - turnStart - waitMs);
+};
+
+/** The output and reasoning buckets are disjoint. Both count toward the rate. */
+export const resolveAssistantTurnOutputTps = (
+  usage: Pick<SessionTurnTokenUsage, 'outputTokens' | 'reasoningOutputTokens'>,
+  durationMs: number | null | undefined
+): number | null => {
+  if (
+    typeof durationMs !== 'number' ||
+    !Number.isFinite(durationMs) ||
+    durationMs < MIN_TURN_TPS_DURATION_MS
+  ) {
+    return null;
+  }
+  const outputTokens = usage.outputTokens + usage.reasoningOutputTokens;
+  if (!Number.isFinite(outputTokens) || outputTokens <= 0) return null;
+  return outputTokens / (durationMs / 1_000);
+};
+
+/**
+ * Format an output rate in the product locale: `<0.1` for positive sub-0.1
+ * rates so slow multi-tool turns never read as `0 tok/s`, one decimal below
+ * 1,000, and whole numbers from 1,000 upward.
+ */
+export const formatAssistantTurnOutputTpsNumber = (
+  tps: number,
+  locale: string | undefined
+): string => {
+  if (!Number.isFinite(tps) || tps <= 0) return '';
+  if (tps < MIN_DISPLAY_TURN_TPS) {
+    const floor = new Intl.NumberFormat(locale ?? 'en', {
+      maximumFractionDigits: 1,
+    }).format(MIN_DISPLAY_TURN_TPS);
+    return `<${floor}`;
+  }
+  return new Intl.NumberFormat(locale ?? 'en', {
+    maximumFractionDigits: tps >= 1_000 ? 0 : 1,
+  }).format(tps);
 };

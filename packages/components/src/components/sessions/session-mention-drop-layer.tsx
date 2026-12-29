@@ -1,4 +1,4 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { type ReactNode } from 'react';
 
 import { useSessionMentionDropZone } from '@/hooks/use-session-mention-drag';

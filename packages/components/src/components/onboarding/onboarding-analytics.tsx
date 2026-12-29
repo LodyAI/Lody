@@ -62,7 +62,7 @@ export interface DesktopOnboardingTraceProperties {
   cloud_account?: boolean;
   destination?: 'root' | 'session' | 'workspace_chat';
   duration_ms?: number | null;
-  entry_point?: 'first_task' | 'first_task_skip' | 'summary' | 'unknown';
+  entry_point?: 'first_task' | 'first_task_skip' | 'lody_agent_setup' | 'summary' | 'unknown';
   failure_code?: string;
   has_session?: boolean;
   has_workspace?: boolean;

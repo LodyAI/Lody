@@ -56,7 +56,7 @@ automatic safe repair attempt. A matching name alone never releases that gate.
 Hook tests cover repair/retry, name reuse and blocked writes; the review notice has
 dedicated Storybook states. Live deployment and platform smoke checks remain open.
 
-See [the draft specification](../../../../specs/github-command-credentials.md).
+See [the draft specification](../../../../specs/github-identity-fallback.md).
 Implementation is present, with deterministic policy, generated-command and native
 Git advertisement tests. Adversarial review of supported standard URLs found no
 remaining blocker after corrections. No live service

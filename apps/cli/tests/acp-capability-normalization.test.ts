@@ -182,6 +182,121 @@ describe('ACP capability normalization', () => {
 
     expect(capabilities.acknowledgedSteer).toBe(true);
   });
+
+  it('backfills legacy modes and modelReasoningEfforts for ACP v2 responses without top-level modes/models', () => {
+    const codexV2 = normalizeAcpSessionCapabilities(
+      {
+        configOptions: [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'gpt-6.2-sol',
+            options: [
+              { value: 'gpt-6.2-sol', name: '6.2 Sol' },
+              { value: 'gpt-6.2-astra', name: '6.2 Astra' },
+            ],
+          },
+          {
+            id: 'mode',
+            name: 'Mode',
+            category: 'mode',
+            type: 'select',
+            currentValue: 'agent',
+            options: [
+              { value: 'read-only', name: 'Read-only', description: 'Ask first' },
+              { value: 'agent-full-access', name: 'Full access' },
+            ],
+          },
+        ],
+        _meta: {
+          'ai.lody/model_capabilities': {
+            version: 1,
+            models: {
+              'gpt-6.2-sol': { effortValues: ['low', 'medium'], fastMode: false },
+              'gpt-6.2-astra': { effortValues: ['medium', 'high', 'xhigh'], fastMode: true },
+            },
+          },
+        },
+      },
+      { agent: { cliType: 'builtin', agentType: 'codex' } }
+    );
+
+    expect(codexV2.modes).toEqual([
+      { id: 'read-only', name: 'Read-only', description: 'Ask first' },
+      { id: 'agent-full-access', name: 'Full access', description: undefined },
+    ]);
+    expect(codexV2.modelCapabilities).toEqual({
+      'gpt-6.2-sol': { effortValues: ['low', 'medium'], fastMode: false },
+      'gpt-6.2-astra': { effortValues: ['medium', 'high', 'xhigh'], fastMode: true },
+    });
+    expect(codexV2.modelReasoningEfforts).toEqual({
+      'gpt-6.2-sol': ['low', 'medium'],
+      'gpt-6.2-astra': ['medium', 'high', 'xhigh'],
+    });
+
+    const claudeV2 = normalizeAcpSessionCapabilities(
+      {
+        configOptions: [
+          {
+            id: 'mode',
+            name: 'Mode',
+            category: 'mode',
+            type: 'select',
+            currentValue: 'auto',
+            options: [
+              { value: 'default', name: 'Manual' },
+              { value: 'auto', name: 'Auto' },
+              { value: 'bypassPermissions', name: 'Bypass permissions' },
+            ],
+          },
+        ],
+        _meta: {
+          lody: {
+            modelCapabilities: {
+              version: 1,
+              models: {
+                opus: { effortValues: ['low', 'high'], fastMode: true },
+                haiku: { fastMode: false },
+              },
+            },
+          },
+        },
+      },
+      { agent: { cliType: 'builtin', agentType: 'claude' } }
+    );
+
+    expect(claudeV2.modes.map((m) => m.id)).toEqual(['default', 'auto', 'bypassPermissions']);
+    expect(claudeV2.modelReasoningEfforts).toEqual({
+      opus: ['default', 'low', 'high'],
+      haiku: [],
+    });
+
+    // Agents with an explicit `_permission` selector + `interaction_mode` must not
+    // backfill `interaction_mode` into legacy permission `modes`.
+    const grokLike = normalizeAcpSessionCapabilities({
+      configOptions: [
+        {
+          id: 'interaction_mode',
+          name: 'Interaction',
+          category: 'mode',
+          type: 'select',
+          currentValue: 'agent',
+          options: [{ value: 'agent', name: 'Agent' }],
+        },
+        {
+          id: 'permission_mode',
+          name: 'Permission',
+          category: '_permission',
+          type: 'select',
+          currentValue: 'ask',
+          options: [{ value: 'ask', name: 'Ask' }],
+        },
+      ],
+    });
+    expect(grokLike.modes).toEqual([]);
+  });
 });
 
 it('preserves the runtime quota declaration including push-only support', () => {

@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { LedgerFeedInvalidation } from '@lody/e2ee-core/services';
 import { Effect, Result, Fiber, Exit, Scope } from 'effect';
 import { makeLedgerStreamReader } from '@lody/e2ee-core/adapters/loro-streams';
@@ -7,7 +8,6 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { makeSqliteLedgerFeed } from './feed-fixture';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { setEd25519WasmEnabled } from '../../src/internal/foundation/ed25519-wasm';
 import { verifyLedger, hashRecordBytes } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from '../keys/fixture';
 import { prepareLedgerPage, frameLedgerRecord } from '@lody/e2ee-core/protocol';
@@ -116,7 +116,7 @@ describe('verified ledger increments without known-record skipping', () => {
     const f = envelopeFixture(),
       view = f.view(),
       state = { view, offset: 'opaque/current', bootstrap: false };
-    f.append([5, f.phone.raw]);
+    f.append([5, f.phone.deviceId.toBytes()]);
     const records = f.records().slice(-1),
       after = f.view();
     expect(
@@ -135,9 +135,7 @@ describe('verified ledger increments without known-record skipping', () => {
         { head: after.head, length: after.length }
       )
     );
-    expect(next.view.inspectState().devices.has(Buffer.from(f.phone.raw).toString('hex'))).toBe(
-      false
-    );
+    expect(!!deviceByTransportKey(next.view.inspectState(), f.phone.raw)).toBe(false);
     expect(
       Result.isFailure(
         prepareLedgerPage(
@@ -231,8 +229,6 @@ describe('durable full-history feed boundary', () => {
   });
 
   // These cover the Web Crypto fallback used when WebAssembly is unavailable.
-  beforeAll(() => setEd25519WasmEnabled(false));
-  afterAll(() => setEd25519WasmEnabled(true));
   it('rejects an external point change during native verification without publishing and retries on the same handle', async () => {
     const f = envelopeFixture(0, 219),
       dir = mkdtempSync(path.join(tmpdir(), 'ledger-native-conflict-')),
@@ -330,7 +326,7 @@ describe('durable full-history feed boundary', () => {
             const saved = new Database(file);
             try {
               expect(saved.prepare('SELECT count,offset FROM feed_meta').get()).toEqual({
-                count: 2,
+                count: 3,
                 offset: 'opaque/2',
               });
               expect(
@@ -524,7 +520,7 @@ describe('durable full-history feed boundary', () => {
               expected
             );
             expect(state.offset).toBe('opaque/2');
-            expect(state.view.length).toBe(2);
+            expect(state.view.length).toBe(3);
           })
         )
       );
@@ -553,10 +549,10 @@ describe('durable full-history feed boundary', () => {
               try {
                 expect(disk.prepare('SELECT offset,count FROM feed_meta').get()).toEqual({
                   offset: 'opaque/2',
-                  count: 2,
+                  count: 3,
                 });
                 expect(disk.prepare('SELECT COUNT(*) AS n FROM feed_records').get()).toEqual({
-                  n: 1,
+                  n: 2,
                 });
               } finally {
                 disk.close();
@@ -595,7 +591,7 @@ describe('durable full-history feed boundary', () => {
       genesis: f.context.genesis,
       genesisRecord: f.genesisRecord,
       expected,
-      budget: { maxRecords: 1, maxBytes: 100000 },
+      budget: { maxRecords: 2, maxBytes: 100000 },
     };
     const page = {
       requestOffset: '-1',
@@ -613,7 +609,7 @@ describe('durable full-history feed boundary', () => {
             expect(Result.isFailure(yield* Effect.result(competing.accept(page, endpoint)))).toBe(
               true
             );
-            f.append([5, f.phone.raw]);
+            f.append([5, f.phone.deviceId.toBytes()]);
             const after = f.view();
             expect(
               Result.isFailure(
@@ -632,11 +628,11 @@ describe('durable full-history feed boundary', () => {
             ).toBe(true);
             const retained = yield* first.current();
             expect(retained.offset).toBe('opaque/2');
-            expect(retained.view.length).toBe(2);
+            expect(retained.view.length).toBe(3);
             const disk = new Database(file);
             try {
               expect(disk.prepare('SELECT COUNT(*) AS n FROM feed_records').get()).toEqual({
-                n: 1,
+                n: 2,
               });
             } finally {
               disk.close();
@@ -744,12 +740,12 @@ describe('durable full-history feed boundary', () => {
               firstCheckpoint
             );
             borrowed[1]!.fill(0);
-            f.append([5, f.phone.raw]);
+            f.append([5, f.phone.deviceId.toBytes()]);
             const all = f.records(),
               page = {
                 requestOffset: 'opaque/2',
                 nextOffset: 'opaque/3',
-                records: [all[2]!],
+                records: [all[3]!],
                 upToDate: true,
               },
               expected = { head: f.view().head, length: f.view().length };
@@ -793,7 +789,7 @@ describe('durable full-history feed boundary', () => {
       const f = envelopeFixture(),
         dir = mkdtempSync(path.join(tmpdir(), 'ledger-final-')),
         file = path.join(dir, 'feed.sqlite');
-      f.append([5, f.phone.raw]);
+      f.append([5, f.phone.deviceId.toBytes()]);
       const endpoint = { head: f.view().head, length: f.view().length };
       try {
         await Effect.runPromise(

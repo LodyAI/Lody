@@ -1,24 +1,26 @@
 # Where invitation trust comes from: server-delivered versus self-delivered
 
-Status: draft · Deferred Post-GA ([2026-11-24 decision](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#ga-control-plane-outage-and-explicit-email-approval))
+Status: approved · Deferred Post-GA ([2026-11-24 decision](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#ga-control-plane-outage-and-explicit-email-approval)) · aligned with checkpoint joins and control-signed invitation offers ([proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Translation: current
 
 > **GA scope note (2026-11-24):** Unattended automatic email admission is disabled for GA (both email and link invitations enter the pending approval list and require explicit Owner/Admin approval). Persistent "unverified" email badges and 128-bit fragment-secret self-delivered link auto-admission are deferred Post-GA and do not change ledger v1 format.
+
+> **Current state:** Part of section 2 is implemented. A generated link carries the fragment secret, the invitee's request carries the authentication code, and the pending-request list of the device that generated the link shows whether the code verifies. On that device, the TypeScript interface and the Rust client refuse a request whose code is missing or wrong. An approval names the exact key package that was reviewed, and the host refuses any other. Every request still needs explicit approval. The persistent "unverified" marks in sections 1–3, automatic admission of single-recipient links and the recording of comparisons are not implemented.
 
 [中文](invitation-trust.zh.md)
 
 ## Scenario
 
-An administrator invites a colleague to an encrypted workspace. The invitee needs to know which workspace they are joining: the workspace ID, its genesis, and the public key of an endorsing device. The administrator needs to know that the device being admitted is the invitee's. [Snapshot-first workspace invitations](snapshot-join.md) requires this information to arrive over an independent channel.
+An administrator invites a colleague to an encrypted workspace. The invitee needs to know which workspace they are joining and which state to start from: the workspace ID, its genesis hash, and the position and hash of the latest checkpoint the inviting device verified, which anchors the invitee's [checkpoint join](snapshot-join.md#where-checkpoint-trust-comes-from). The administrator needs to know that the device being admitted is the invitee's. A checkpoint join trusts its anchor only when the anchor arrives over a channel outside the server.
 
-Email invitations do not meet that requirement. The server sends the email, assembles the genesis and endorser key in the link, and knows the invitation token. A dishonest server can do two things at once:
+Email invitations do not meet that requirement. The server sends the email, assembles the genesis hash in the link, and knows the invitation token. A dishonest server can do two things at once:
 
 - Send the invitee an email pointing at a workspace the server forged. The invitee believes they joined the team; what they write is encrypted to the server.
 - Use the real invitation's token to submit its own key first, have an administrator device admit it automatically, and read the real workspace.
 
-Together, the server can relay content in the middle unnoticed. The invitation signature checked before automatic admission does not prevent this: at that point the invitee has no trusted key with which to verify a signature.
+Together, the server can relay content in the middle unnoticed. The control signature on the invitation offer, checked before automatic admission, does not prevent this: at that point the invitee has no trusted key with which to verify a signature.
 
-A link the administrator copies and sends does not have the first problem: it is generated on the administrator's device, and the genesis and endorser key never pass through the server. But the server still knows the token and can pose as the invitee, so these links currently require manual approval for every request, and the applicant's email and name that the administrator sees also come from the server.
+A link the administrator copies and sends does not have the first problem: it is generated on the administrator's device, and its genesis hash and checkpoint pin never pass through the server. But the server still knows the token and can pose as the invitee, so these links currently require manual approval for every request, and the applicant's email and name that the administrator sees also come from the server.
 
 ## Decision
 
@@ -34,10 +36,10 @@ Under this deferred proposal, email invitations stay alongside optional automati
 
 ### 2. Self-delivered links: carry a secret the server does not know
 
-When an administrator device generates a link it adds, besides the genesis, endorser key and token, a random 128-bit secret that lives only in the link fragment and is never uploaded.
+When an administrator device generates a link it adds, besides the genesis hash, checkpoint pin and token, a random 128-bit secret that lives only in the link fragment and is never uploaded.
 
 - The invitee's client computes an authentication code over its own join request with that secret and submits it with the request.
-- The administrator device that holds the secret verifies the code before signing the admission. A valid code shows that the request came from someone who received this link and that the device public key in it was not replaced by the server.
+- The administrator device that holds the secret verifies the code before signing the admission. A valid code shows that the request came from someone who received this link and that the key bundle in it was not replaced by the server.
 - A request that verifies counts as verified; neither side shows the unverified mark.
 - A single-recipient link (admitting once) may be admitted automatically after verification, with no further click from the administrator. A shareable multi-recipient link still needs manual approval per person, because more than one person holds it.
 - The secret is stored only on the device that generated the link. Other administrator devices cannot verify the code and handle the request as an unverified one with manual approval.
@@ -46,7 +48,7 @@ This path's guarantee depends on the administrator sending the link over a chann
 
 ### 3. Verifying afterwards
 
-A member who joined by email, or who was approved by a device without the link secret, can verify once afterwards: the invitee and any already verified member compare the [security code](whitepaper.md). The code binds the genesis, ledger position and permission state digest, so one comparison detects both attacks: a replaced workspace (different genesis) or a replaced invitee device (a different device public key in the state).
+A member who joined by email, or who was approved by a device without the link secret, can verify once afterwards: the invitee and any already verified member compare the [security code](whitepaper.md). The code binds the genesis, the ledger position and head, and the authorization-state digest at that position, so one comparison detects both attacks: a replaced workspace (different genesis) or a replaced invitee device (different keys, and so a different deviceId, in the state).
 
 - On success, each side's client records locally that it verified at that position and clears the corresponding unverified mark. The record is local state; it is not written to the ledger or uploaded.
 - A mismatch must raise an explicit warning, must not pick a side automatically, and tells the user to contact an administrator.
@@ -55,7 +57,7 @@ A member who joined by email, or who was approved by a device without the link s
 
 - When joining through a self-delivered single-recipient link, a dishonest server can neither steer the invitee to another workspace nor have its own device admitted as the invitee, provided it cannot see the link.
 - Email invitations and unverified requests always carry a visible unverified state until the user completes one security code comparison.
-- Ledger record formats do not change; the link secret and authentication code exist only in the invitation link and in the request's transport data.
+- This mechanism adds nothing to ledger records; the link secret and authentication code exist only in the invitation link and in the request's transport data.
 
 ## Not guaranteed
 
@@ -66,7 +68,7 @@ A member who joined by email, or who was approved by a device without the link s
 
 ## Trade-offs considered
 
-The owner agreed to the following directions in the review conversation on 2026-11-11; this Spec remains a draft until this revision's PR is approved.
+The owner agreed to the following directions in the review conversation on 2026-11-11.
 
 1. **Unverified members are not restricted.** Barring them from remote machines, or making them read-only, until verified would turn an email invitation into "join, then do one more step before you can work". Only the state is shown.
 2. **The default in the invitation interface is unchanged.** Email and the copied link sit side by side, and the copied link is labelled "no need to trust the server".
@@ -76,9 +78,12 @@ The owner agreed to the following directions in the review conversation on 2026-
 ## Evidence
 
 - The server sends the email and assembles the genesis: the private backend's invitation email logic (not citable from this repository); on the public side `packages/components/src/lib/e2ee-member-offer.ts` reads those fields from the link fragment.
-- Links are generated on the administrator device: `memberInvitationUrl(offer)` in `packages/components/src/components/settings/e2ee-team-settings.tsx`.
-- Invitation signature check before automatic admission: `verifyAutomaticMemberAdmission` in `packages/e2ee-client/src/member.ts` ([#2549](https://github.com/LodyAI/Lody/pull/2549), not yet merged).
+- Links are generated on the administrator device: `memberInvitationUrl(offer, linkSecret)` in `packages/components/src/components/settings/e2ee-team-settings.tsx`.
+- Links carry the genesis hash and the checkpoint pin that anchors the join, not the genesis record (`publicMemberOffer` in `packages/components/src/lib/e2ee-member-offer.ts`; [proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#8-checkpoints-joins-and-catch-up)).
+- Invitation signature check before automatic admission: `verifyAutomaticMemberAdmission` in `packages/e2ee-client/src/member.ts` ([#2549](https://github.com/LodyAI/Lody/pull/2549)); it checks the endorsing device's control signature. No product code calls it now, because automatic admission is off.
 - Account-wide pairing already uses the same "secret never sent to the server" approach: [whitepaper §3](whitepaper.md).
 - The security code interface exists; recording verification by position is not yet wired in: [whitepaper §5.2](whitepaper.md).
 
-These are conclusions from reading code and documents; no tests were run. The exact construction of the authentication code is settled in format review before implementation.
+- Link secret and authentication code: `generateMemberLinkSecret`, `computeMemberJoinRequestMac` and `verifyMemberJoinRequestMac` in `packages/e2ee-client/src/member.ts`. The code is HMAC-SHA256 over the workspace, the genesis hash, the token digest and the digest of the key package.
+
+These are conclusions from reading code and documents; no tests were run.

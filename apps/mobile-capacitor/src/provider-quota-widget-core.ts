@@ -67,6 +67,21 @@ const displayText = (value: string, limit: number) =>
     .join('');
 
 /** Project display fields only. Keep each provider/profile separate, including equal-duration windows. */
+/**
+ * What an unnamed machine is called on the widget. The widget renders natively
+ * from this projection, outside i18next, so the word travels in `locale`'s language.
+ */
+const UNNAMED_MACHINE: Record<string, string> = {
+  en: 'Computer',
+  zh_CN: '电脑',
+  zh_Hant: '電腦',
+  ja: 'コンピュータ',
+  ko: '컴퓨터',
+  es: 'Equipo',
+  fr: 'Ordinateur',
+  ru: 'Компьютер',
+};
+
 export function buildProviderQuotaWidgetSummary({
   scope,
   sources,
@@ -104,7 +119,9 @@ export function buildProviderQuotaWidgetSummary({
     providers: selected.map((source) => ({
       id: source.id.slice(0, 256),
       name: displayText(source.name, 48) || displayText(source.agentType, 48) || 'Agent',
-      machineName: displayText(source.machineName, 48) || 'Computer',
+      machineName:
+        displayText(source.machineName, 48) ||
+        (Object.hasOwn(UNNAMED_MACHINE, locale) ? UNNAMED_MACHINE[locale]! : UNNAMED_MACHINE.en),
       logoKind: brands.includes(source.agentType) ? source.agentType : 'agent',
       logoText: source.agentType.slice(0, 2).toUpperCase(),
       online: source.online,

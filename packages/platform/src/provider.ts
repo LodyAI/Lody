@@ -23,7 +23,13 @@ export interface PlatformUser {
 }
 
 export type PlatformSessionState =
-  | { status: 'loading' }
+  | {
+      status: 'loading';
+      /** The account this device's retained login last belonged to, while the server has
+       * neither confirmed nor refused it. Selects local encrypted data only; it never
+       * authenticates a network call. */
+      localAccountId?: string;
+    }
   | {
       status: 'unauthenticated';
       /** A transport failure is not confirmed logout. Ordinary cloud access
@@ -52,6 +58,7 @@ export interface WorkspaceSummary {
   contentModeVersion?: number;
   cryptoOrgId?: string;
   genesisHash?: string;
+  membershipId?: string;
 }
 
 export type WorkspacesState =
@@ -61,6 +68,8 @@ export type WorkspacesState =
       status: 'ready';
       workspaces: readonly WorkspaceSummary[];
       activeWorkspaceId: string | null;
+      /** A directory that can add workspaces, such as encrypted ones, has not answered yet. */
+      incomplete?: true;
     };
 
 export interface WorkspaceCreateInput {
@@ -113,6 +122,8 @@ export interface PlatformProvider {
   e2eeWorkspaces?: PlatformE2eeWorkspaces;
   /** Optional team-only read grants. Absent in the local OSS composition. */
   sessionAccess?: import('./session-access').SessionAccessPort;
+  /** Optional hosted Cloud Memory data-plane client; `null`/absent in local OSS and E2EE compositions. */
+  cloudMemory?: import('./cloud-port').CloudMemoryStoragePort | null;
   capabilities: PlatformCapabilities;
   /**
    * Present only on a cloud implementation. A capability claiming availability

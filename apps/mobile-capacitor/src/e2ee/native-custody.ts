@@ -7,6 +7,7 @@ import {
   ClientInstallationStore,
   ClientPairingOriginalStore,
   ClientCustodyError,
+  CLIENT_IDENTITY_PURPOSES,
   CLIENT_KEY_PURPOSES,
   type ClientCustodyBinding,
   type ClientKeyPurpose,
@@ -40,7 +41,7 @@ const nativeBinding = (b: ClientCustodyBinding): NativeBinding => ({
   accountId: b.accountId,
   workspaceId: b.workspaceId,
   genesisHash: hex(b.genesis.toBytes()),
-  deviceId: hex(b.device.toBytes()),
+  deviceId: hex(b.deviceId.toBytes()),
   installationId: b.installationId,
 });
 const identity = (a: NativeBinding) =>
@@ -387,11 +388,7 @@ export const nativeCustody = (input: NativeCustodyOptions) =>
               if ((yield* journal.marker())?.phase !== 'available')
                 return yield* fail('indeterminate');
               const result = [];
-              for (const purpose of [
-                'signing-private-key',
-                'encryption-private-key',
-                'device-credential',
-              ] as const) {
+              for (const purpose of CLIENT_IDENTITY_PURPOSES) {
                 const row = yield* journal.identity(purpose);
                 if (row && !row.blob) return yield* fail('indeterminate');
                 if (row?.blob)

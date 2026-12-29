@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   launchCommandPathWithFallback,
+  normalizeLocalAbsoluteActionPath,
   selectSafePathLauncherInput,
   probePathLauncher
 } from './local-path-launcher-core.ts'
@@ -65,7 +66,7 @@ void test('does not open the deeplink when a command launches', async () => {
   assert.deepEqual(result, { launched: true, method: 'command', command: 'code' })
 })
 
-void test('default application opening admits only document types and refuses executable symlink targets', async (t) => {
+void test('default application opening refuses runnable types and executable symlink targets', async (t) => {
   const { mkdtemp, writeFile, mkdir, symlink, rm, chmod } = await import('node:fs/promises')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
@@ -135,11 +136,86 @@ void test('default application opening admits only document types and refuses ex
   await chmod(unknown, 0o644)
   assert.equal(
     await canOpenLocalPath(unknown),
-    false,
-    'unknown types need refusal even without execute bits'
+    true,
+    'a type without an executable meaning opens once its execute bits are gone'
   )
   await symlink(join(root, 'unsafe.command'), join(root, 'disguised.md'))
   assert.equal(await canOpenLocalPath(join(root, 'disguised.md')), false)
+})
+
+void test('default opening accepts ordinary project files and refuses types their handlers run', async (t) => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { resolveOpenableLocalPath } = await import('./local-file-open-policy.ts')
+  const canOpenLocalPath = async (...args) => (await resolveOpenableLocalPath(...args)) !== null
+  const root = await mkdtemp(join(tmpdir(), 'lody-open-types-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  for (const name of [
+    'index.html',
+    'page.htm',
+    'main.ts',
+    'view.tsx',
+    'styles.css',
+    'server.go',
+    'lib.rs',
+    'notebook.ipynb',
+    'design.psd',
+    'data.sqlite',
+    'archive.zip',
+    'image.iso',
+    'README',
+    'Makefile',
+    '.env',
+    'script.js'
+  ]) {
+    const target = join(root, name)
+    await writeFile(target, 'synthetic', { mode: 0o644 })
+    for (const platform of ['darwin', 'linux', 'win32'])
+      assert.equal(
+        await canOpenLocalPath(target, platform),
+        name !== 'script.js' || platform !== 'win32',
+        `${name} on ${platform}`
+      )
+  }
+  for (const suffix of [
+    'py',
+    'pyz',
+    'pl',
+    'rb',
+    'jar',
+    'zsh',
+    'bash',
+    'fish',
+    'dmg',
+    'mobileconfig',
+    'url',
+    'vbs',
+    'vbe',
+    'jse',
+    'wsf',
+    'scr',
+    'com',
+    'cmd',
+    'cpl',
+    'msi',
+    'msp',
+    'application',
+    'settingcontent-ms',
+    'run',
+    'deb',
+    'rpm',
+    'snap',
+    'flatpakref'
+  ]) {
+    const target = join(root, `unsafe.${suffix}`)
+    await writeFile(target, 'synthetic', { mode: 0o644 })
+    for (const platform of ['darwin', 'linux', 'win32'])
+      assert.equal(await canOpenLocalPath(target, platform), false, `${suffix} on ${platform}`)
+  }
+  const upper = join(root, 'SETUP.EXE')
+  await writeFile(upper, 'synthetic', { mode: 0o644 })
+  assert.equal(await canOpenLocalPath(upper, 'win32'), false)
 })
 
 void test('default opening allows documents under bundle-like repository directories but refuses real macOS bundles', async (t) => {
@@ -212,6 +288,7 @@ void test('default-open IPC opens the checked real document when the original sy
       }
     },
     '../../services/local-file-action-error': { localFileActionError },
+    '../../services/local-path-launcher-core': { normalizeLocalAbsoluteActionPath },
     '../../services/local-file-open-policy': {
       resolveOpenableLocalPath: async (path) => {
         const checked = await resolveOpenableLocalPath(path)
@@ -393,6 +470,13 @@ void test('launcher commands come from main configuration and custom changes req
   assert.equal(started[0].command.endsWith('Code.exe'), true)
   assert.equal(started[0].options.shell, false)
   assert.deepEqual(started[0].args, ['-n', windowsRequest.targetPath])
+  const leadingSlashWindowsInput = exports.resolvePathLauncher({
+    ...request,
+    targetPath: '/D:/work/models/scene.blend',
+    targetKind: 'file'
+  })
+  assert.notEqual(leadingSlashWindowsInput, null)
+  assert.equal(leadingSlashWindowsInput.targetPath, 'D:\\work\\models\\scene.blend')
   const refused = await exports.launchLocalPath({
     kind: 'command',
     command: { command: 'only.cmd' },
@@ -458,4 +542,24 @@ void test('Windows metacharacter paths preserve native executables and URLs whil
       null
     )
   }
+})
+
+void test('normalizeLocalAbsoluteActionPath normalizes Windows drive paths without altering UNC or POSIX paths', () => {
+  assert.equal(
+    normalizeLocalAbsoluteActionPath('/D:/work/models/scene.blend', 'win32'),
+    'D:\\work\\models\\scene.blend'
+  )
+  assert.equal(
+    normalizeLocalAbsoluteActionPath('D:/work/models/scene.blend', 'win32'),
+    'D:\\work\\models\\scene.blend'
+  )
+  assert.equal(
+    normalizeLocalAbsoluteActionPath('//D:/work/models/scene.blend', 'win32'),
+    '\\\\D:\\work\\models\\scene.blend'
+  )
+  assert.equal(normalizeLocalAbsoluteActionPath('relative\\scene.blend', 'win32'), null)
+  assert.equal(
+    normalizeLocalAbsoluteActionPath('/D:/work/models/scene.blend', 'linux'),
+    '/D:/work/models/scene.blend'
+  )
 })

@@ -1,5 +1,6 @@
 import { WorkspaceOwnershipTransfer } from '@/components/settings/workspace-ownership-transfer';
 import { E2eeSecurityPanel } from '@/components/settings/e2ee/security-panel';
+import { SettingsStoryProviders } from './settings-story-shell';
 import type { Meta, StoryObj } from '@storybook/react';
 import { Button } from '@lody/ui/button';
 import { CompactRow } from '@/components/settings/compact-layout';
@@ -133,6 +134,13 @@ const defaultProps: AccountSettingsPureProps = {
 const meta = {
   title: 'Settings/AccountSettings',
   component: AccountSettingsPure,
+  decorators: [
+    (Story) => (
+      <SettingsStoryProviders capabilities={['cloudAccount', 'teamSharing']}>
+        <Story />
+      </SettingsStoryProviders>
+    ),
+  ],
   parameters: {
     layout: 'fullscreen',
   },
@@ -174,6 +182,7 @@ export const WithPendingInvitations: Story = {
 
 export const FreeMemberLimitReached: Story = {
   args: {
+    surface: 'members',
     memberLimit: 3,
     memberLimitReached: true,
     onOpenBilling: () => {},
@@ -288,7 +297,7 @@ export const OwnershipTransfer: Story = {
   },
 };
 
-/** An encrypted workspace owner: transfer opens the encryption console; delete states
+/** An encrypted workspace owner: transfer opens the member settings; delete states
  * that encrypted content cannot be recovered. Open "删除工作区" for the confirmation. */
 export const EncryptedWorkspaceDangerZone: Story = {
   args: {
@@ -297,7 +306,7 @@ export const EncryptedWorkspaceDangerZone: Story = {
     workspaceOwnershipSlot: (
       <CompactRow
         label="转移所有权"
-        helper="在加密控制台的成员页选择新所有者。转出后你会变成管理员，这次变更会记入变更记录。"
+        helper="在「成员」页选择新所有者。转出后你会变成管理员，这次变更会记入变更记录。"
       >
         <Button variant="secondary" size="small" tone="destructive">
           转移…
@@ -447,13 +456,13 @@ export const DesktopPaneEncryptedWorkspace: Story = {
         }}
         onUpdate={() => {}}
         onRetry={() => {}}
-        onOpenConsole={() => {}}
+        onOpen={() => {}}
       />
     ),
     workspaceOwnershipSlot: (
       <CompactRow
         label="转移所有权"
-        helper="在加密控制台的成员页选择新所有者。转出后你会变成管理员，这次变更会记入变更记录。"
+        helper="在「成员」页选择新所有者。转出后你会变成管理员，这次变更会记入变更记录。"
       >
         <Button variant="secondary" size="small" tone="destructive">
           转移…

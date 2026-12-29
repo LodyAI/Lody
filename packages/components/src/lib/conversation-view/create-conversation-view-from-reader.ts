@@ -1,3 +1,4 @@
+import { assistantItemIndex, attachTaskHistories } from '../assistant-item-index';
 import { readSessionHistoryMetadata } from '@lody/shared/session-data';
 import {
   SESSION_HISTORY_READ_MAX_PAGE,
@@ -270,9 +271,15 @@ export function createConversationViewFromReader(
     displayReader ? displayReader.readTurn(id) : reader.readTurn(id);
   const displayBody = (read: Extract<SessionTurnRead, { state: 'ready' }>): SessionHistory => {
     const turn = read.turn as unknown as SessionHistory;
-    if (!displayReader) return turn;
-    if (!(turn.items ?? []).some((item) => item?.type === 'subagent_task' && item.run)) return turn;
-    const items = (turn.items ?? []).map((item) => {
+    if (!displayReader || !turn.items) return turn;
+    const indices = assistantItemIndex(turn.items)?.taskIndices;
+    if (
+      indices
+        ? !indices.some((i) => turn.items?.[i]?.type === 'subagent_task' && turn.items[i]?.run)
+        : !turn.items.some((item) => item?.type === 'subagent_task' && item.run)
+    )
+      return turn;
+    const attach = (item: NonNullable<SessionHistory['items']>[number]) => {
       if (!item || typeof item !== 'object' || !('type' in item) || item.type !== 'subagent_task')
         return item;
       const task = item as Extract<MessageContent, { type: 'subagent_task' }>;
@@ -281,7 +288,10 @@ export function createConversationViewFromReader(
       return Object.defineProperty({ ...task }, 'history', {
         value: runHistorySource(new WeakRef(displayReader), turn.id, rootSessionId, task.taskId),
       });
-    });
+    };
+    const items = indices
+      ? attachTaskHistories(turn.items, indices, attach)
+      : turn.items.map(attach);
     return { ...turn, items };
   };
   /**
@@ -472,6 +482,7 @@ export function createConversationViewFromReader(
       old.acpTurnId !== next.acpTurnId ||
       old.startedAt !== next.startedAt ||
       old.permissionWaitMs !== next.permissionWaitMs ||
+      old.threadRoots !== next.threadRoots ||
       old.itemCount !== next.itemCount ||
       old.planCount !== next.planCount
     );
@@ -508,20 +519,27 @@ export function createConversationViewFromReader(
         if (disposed || cancelled?.()) return;
         const chunk = pending.slice(start, start + hydrateChunkSize);
         const tokens = chunk.map((id) => turnToken(id));
-        const pendingReads: Promise<SessionTurnRead>[] = [];
-        let sliceStarted = workNow();
-        for (const id of chunk) {
-          if (pendingReads.length > 0 && workNow() - sliceStarted >= workBudgetMs) {
-            await yieldToEventLoop();
-            if (disposed || cancelled?.()) return;
-            sliceStarted = workNow();
+        let reads: readonly SessionTurnRead[];
+        if (!displayReader && reader.readTurns) {
+          // Batch Roost/remote turn body reads into one IndexedDB/RPC transaction
+          // per chunk instead of N individual `readTurn` calls.
+          reads = await reader.readTurns(chunk);
+        } else {
+          const pendingReads: Promise<SessionTurnRead>[] = [];
+          let sliceStarted = workNow();
+          for (const id of chunk) {
+            if (pendingReads.length > 0 && workNow() - sliceStarted >= workBudgetMs) {
+              await yieldToEventLoop();
+              if (disposed || cancelled?.()) return;
+              sliceStarted = workNow();
+            }
+            const read = Promise.resolve(readBody(id));
+            // Observe rejections during yields; Promise.all still propagates them.
+            void read.catch(() => {});
+            pendingReads.push(read);
           }
-          const read = Promise.resolve(readBody(id));
-          // Observe rejections during yields; Promise.all still propagates them.
-          void read.catch(() => {});
-          pendingReads.push(read);
+          reads = await Promise.all(pendingReads);
         }
-        const reads = await Promise.all(pendingReads);
         if (disposed || cancelled?.()) return;
         let lo = Infinity;
         let hi = -1;
@@ -1331,8 +1349,8 @@ export function createConversationViewFromReader(
         : {
             kind: 'changed',
             ids: touchedSurvivors,
-            indexIds: page.rows.map((row, index) =>
-              rowFromDirectory(row, page.startPosition + index).id
+            indexIds: page.rows.map(
+              (row, index) => rowFromDirectory(row, page.startPosition + index).id
             ),
           }
     );
@@ -1384,7 +1402,10 @@ export function createConversationViewFromReader(
             }
           }
           while (!rebasing && nextHasMore && nextCursor && collectedCount < desiredCount) {
-            const remaining = Math.min(SESSION_HISTORY_READ_MAX_PAGE, desiredCount - collectedCount);
+            const remaining = Math.min(
+              SESSION_HISTORY_READ_MAX_PAGE,
+              desiredCount - collectedCount
+            );
             const older = await pagedReader.readOlder(nextCursor, remaining);
             validatePage(older);
             if (disposed) return;
@@ -1401,8 +1422,7 @@ export function createConversationViewFromReader(
             nextCursor = nextHasMore ? older.cursor : null;
             if (!progressed) break;
           }
-          const mergedEntries =
-            pageStack.length === 1 ? latest.rows : pageStack.reverse().flat();
+          const mergedEntries = pageStack.length === 1 ? latest.rows : pageStack.reverse().flat();
           const applied = await applyCursorWindow(mergedEntries, nextHasMore, nextCursor, {
             refreshSurvivors: true,
             expectedStructureEpoch: structureBefore,
@@ -1620,7 +1640,10 @@ export function createConversationViewFromReader(
     void flushDirty();
   };
 
-  const buildInitial = (entries: readonly SessionDirectoryRow[]) => {
+  const buildInitial = (
+    entries: readonly SessionDirectoryRow[],
+    { emitStructure = true }: { emitStructure?: boolean } = {}
+  ) => {
     if (pagedReader && cursorAddressed) {
       rows = entries.map((entry, idx) => rowFromDirectory(entry, idx));
       ids = rows.map((row) => row.id);
@@ -1650,9 +1673,11 @@ export function createConversationViewFromReader(
     }
     rebuildLookups(0);
     bump();
-    // Everything appeared in one go: positional consumers must (re)acquire,
-    // and index consumers see the whole window.
-    emit({ kind: 'structure', from: 0, to: ids.length });
+    if (emitStructure) {
+      // Everything appeared in one go: positional consumers must (re)acquire,
+      // and index consumers see the whole window.
+      emit({ kind: 'structure', from: 0, to: ids.length });
+    }
   };
 
   // ---- observation (the only subscription) -------------------------------------
@@ -1686,12 +1711,28 @@ export function createConversationViewFromReader(
         olderCursor = initialPage.hasMoreOlder ? initialPage.cursor : null;
       }
       directoryInitialized = true;
-      buildInitial(entries);
+      const willHydrateInitialTail = entries.length > 0 && tailKeep > 0;
+      buildInitial(entries, { emitStructure: !willHydrateInitialTail });
       wakeDirectoryLeases();
       // Queue the background pass before the eager tail hydration, so a
       // scheduled-idle consumer can drain everything from one queue.
       scheduleIdlePass();
-      await ensureTailHydrated(hydrateItemBudget, true);
+      if (willHydrateInitialTail) {
+        try {
+          await ensureTailHydrated(hydrateItemBudget, true);
+        } catch (error) {
+          if (!disposed) {
+            // Expose the built directory even when the eager tail read fails;
+            // the outer catch schedules recovery for the missing bodies.
+            bump();
+            emit({ kind: 'structure', from: 0, to: ids.length });
+          }
+          throw error;
+        }
+        if (disposed) return;
+        bump();
+        emit({ kind: 'structure', from: 0, to: ids.length });
+      }
       if (disposed) return;
       initialApplied = true;
       const queued = pendingChanges.splice(0);
@@ -1826,25 +1867,33 @@ export function createConversationViewFromReader(
       if (held) heldEntries.push({ id, token, turn: held });
       else pending.push({ id, token });
     }
-    const started: {
-      id: string;
-      token: { structure: number; turn: number };
-      promise: Promise<SessionTurnRead>;
-    }[] = [];
-    let sliceStarted = workNow();
-    for (const entry of pending) {
-      if (started.length > 0 && workNow() - sliceStarted >= workBudgetMs) {
-        await yieldToEventLoop();
-        if (disposed || isCancelled?.())
-          return { bodies: new Map<string, SessionHistory>(), stale: false };
-        sliceStarted = workNow();
+    let reads: readonly SessionTurnRead[];
+    const startedIds: { id: string; token: { structure: number; turn: number } }[] = [];
+    if (pending.length > 0 && !(itemTypes && selectItems) && !displayReader && reader.readTurns) {
+      startedIds.push(...pending);
+      reads = await reader.readTurns(pending.map((entry) => entry.id));
+    } else {
+      const started: {
+        id: string;
+        token: { structure: number; turn: number };
+        promise: Promise<SessionTurnRead>;
+      }[] = [];
+      let sliceStarted = workNow();
+      for (const entry of pending) {
+        if (started.length > 0 && workNow() - sliceStarted >= workBudgetMs) {
+          await yieldToEventLoop();
+          if (disposed || isCancelled?.())
+            return { bodies: new Map<string, SessionHistory>(), stale: false };
+          sliceStarted = workNow();
+        }
+        const promise = Promise.resolve(read(entry.id));
+        // Observe rejections during yields; Promise.all still propagates them.
+        void promise.catch(() => {});
+        started.push({ ...entry, promise });
       }
-      const promise = Promise.resolve(read(entry.id));
-      // Observe rejections during yields; Promise.all still propagates them.
-      void promise.catch(() => {});
-      started.push({ ...entry, promise });
+      startedIds.push(...started);
+      reads = await Promise.all(started.map((entry) => entry.promise));
     }
-    const reads = await Promise.all(started.map((entry) => entry.promise));
     if (disposed || isCancelled?.())
       return { bodies: new Map<string, SessionHistory>(), stale: false };
     const bodies = new Map<string, SessionHistory>();
@@ -1854,7 +1903,7 @@ export function createConversationViewFromReader(
       else bodies.set(id, turn);
     }
     reads.forEach((result, index) => {
-      const { id, token } = started[index]!;
+      const { id, token } = startedIds[index]!;
       if (!acceptsToken(id, token)) stale = true;
       else if (result.state === 'ready')
         bodies.set(

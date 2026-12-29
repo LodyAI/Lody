@@ -9,9 +9,10 @@ import {
 } from 'react';
 import Anser from 'anser';
 import { Terminal } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { text as textScale } from '@lody/ui/tokens/scales.stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { conversationPanelStyles } from './conversation-panel';
 import {
   createVSCodeTerminalTheme,
@@ -205,6 +206,7 @@ export const TerminalComponent = memo(function TerminalComponent({
   headerExpanded,
   fontSize = DEFAULT_CONVERSATION_FONT_SIZE,
 }: TerminalComponentProps) {
+  const { t } = useTranslation();
   const outputRef = useRef<HTMLDivElement>(null);
   const [isFocused, setIsFocused] = useState(false);
   const activeVSCodeTheme = useActiveVSCodeTheme();
@@ -371,7 +373,7 @@ export const TerminalComponent = memo(function TerminalComponent({
                     type="button"
                     {...stylex.props(styles.focusOverlay)}
                     onClick={() => setIsFocused(true)}
-                    aria-label="Focus terminal output"
+                    aria-label={t('sessions.terminalOutput.focus', 'Focus terminal output')}
                   >
                     <div {...stylex.props(styles.outputFade)} style={collapsedOutputFadeStyle} />
                   </button>

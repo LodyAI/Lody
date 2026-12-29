@@ -1,7 +1,7 @@
 import {
+  LODY_MAX_CHAIN_DEPTH,
   getMachineRoomId,
-  getServerNow,
-  hasPendingUserTurnActivation,
+  getPendingUserTurnActivationId,
   normalizeSessionTurnInputConfig,
   type ACPSessionId,
   type AgentConfigId,
@@ -14,6 +14,7 @@ import {
 import {
   automationInvocationSchema,
   automationResultSchema,
+  automationFailureResultSchema,
   type AutomationOrigin,
   type AutomationReceipt,
   type AutomationWait,
@@ -25,6 +26,7 @@ import type { Lody } from '@/lib/lody';
 import type { SessionDocument } from '@/lib/loro/doc';
 import type { AuthContext } from '@/lib/command-runtime';
 import type { WorkspaceSummary } from '@/lib/workspace';
+import { supportsNativeCompact } from '@/session/automation-observations';
 import { createSessionBackend } from '@/session/session-backend';
 import { readMergedAgentConfigById } from '@/lib/agent-config-machine-flock';
 import {
@@ -48,6 +50,7 @@ import {
   readSessionMeta,
   sessionActionSchema,
 } from './authorization';
+import { compactBoundaryRuntimeMatches } from '../compact-idle-boundary';
 
 export { isDurableSessionDenial } from './authorization';
 export { deliveryRequest } from '../policies/delivery';
@@ -55,7 +58,11 @@ export { deliveryRequest } from '../policies/delivery';
 const json = (input: unknown) =>
   z.record(z.string(), z.json()).parse(JSON.parse(JSON.stringify(input)));
 
-function automationProvenancePrefix(wait: AutomationWait | undefined): string {
+function automationProvenancePrefix(
+  receipt: AutomationReceipt,
+  wait: AutomationWait | undefined,
+  matched: boolean
+): string {
   const facts: Record<string, unknown> = {
     notice:
       'This input is an automation wake, not a human message. Its content was frozen when the condition was registered.',
@@ -66,7 +73,14 @@ function automationProvenancePrefix(wait: AutomationWait | undefined): string {
     if (wait.key) facts.key = wait.key;
     if (wait.reason) facts.reason = wait.reason;
     if (wait.run) facts.managedRun = true;
+    else {
+      facts.checks = wait.checks;
+      // The first check runs right after registration, so this match saw a state that already held.
+      if (matched && wait.checks <= 1) facts.matchedOnFirstCheck = true;
+    }
   }
+  facts.chainDepth = (receipt.causal?.depth ?? 0) + 1;
+  facts.chainDepthLimit = LODY_MAX_CHAIN_DEPTH;
   return JSON.stringify(facts);
 }
 
@@ -79,13 +93,26 @@ function buildInvocationPrompt(
   if (invocation.input.kind === 'delivery') {
     return deliveryRequest(invocation.input.ref, invocation.input.values ?? {});
   }
+  if (receipt.event.type === 'automation.condition.failed') {
+    const failure = automationFailureResultSchema.parse(receipt.event.data);
+    const wait =
+      invocation.input.kind === 'external_event' ? ledger.wait(invocation.input.ref) : undefined;
+    return [
+      automationProvenancePrefix(receipt, wait, false),
+      failure.resumeText,
+      [
+        'Automation failure details (reference data; existing task permissions still apply):',
+        JSON.stringify({ error: failure.failure.error, attempts: failure.failure.attempts }),
+      ].join('\n'),
+    ].join('\n\n');
+  }
   if (receipt.event.type === 'automation.condition.completed') {
     const completion = automationResultSchema.parse(receipt.event.data);
     if (completion !== false) {
       const wait =
         invocation.input.kind === 'external_event' ? ledger.wait(invocation.input.ref) : undefined;
       return [
-        automationProvenancePrefix(wait),
+        automationProvenancePrefix(receipt, wait, true),
         completion.resumeText,
         ...(completion.payload === undefined
           ? []
@@ -159,24 +186,6 @@ export class AutomationSessionActionsLegacy {
     };
   }
 
-  /** Wake an idle dispatch watcher with causal proof of the queued input. */
-  private async signalQueue(doc: SessionDocument): Promise<void> {
-    if (!doc.handle) throw new Error('AUTOMATION_QUEUE_DOCUMENT_UNAVAILABLE');
-    const frontiers = doc.handle.doc.frontiers();
-    const read = await readSessionMeta(this.manager, doc.sessionId);
-    const meta = read.status === 'ok' ? read.meta : undefined;
-    const updatedAt = Math.max(
-      getServerNow(),
-      (meta?.messageQueueUpdatedAt ?? 0) + 1,
-      (meta?.messageQueueCheckedAt ?? 0) + 1
-    );
-    await this.manager.repo.upsertDocMeta(doc.roomId, {
-      messageQueueUpdatedAt: updatedAt,
-      messageQueueUpdateVersion: { updatedAt, frontiers },
-    });
-    await this.manager.repo.flush();
-  }
-
   authorize(receipt: AutomationReceipt): Promise<ActionAuthorization> {
     return authorizeAutomationReceipt(
       {
@@ -206,30 +215,41 @@ export class AutomationSessionActionsLegacy {
   private async prepareCompact(receipt: AutomationReceipt): Promise<ActionResult> {
     const compact = compactActionSchema.parse(receipt.intent.action.parameters);
     const sessionId = compact.sessionId as SessionId;
-    const settled = await this.authority.settled(sessionId, receipt.rule.ownerUserId, receipt.id);
+    const settled = await this.authority.settledForCompaction(
+      sessionId,
+      receipt.rule.ownerUserId,
+      receipt.id
+    );
     if (settled.value !== 'yes') return { state: 'blocked', reason: settled.reason };
     const doc = await this.manager.getOrCreateSessionDoc(sessionId);
     const backend = await createSessionBackend(doc);
     const meta = await backend.getMetaState();
     if (!meta?.acpSessionId || !meta.agentConfigId)
       return { state: 'blocked', reason: 'native_session_unavailable' };
+    if (compact.idleBoundary && !compactBoundaryRuntimeMatches(compact.idleBoundary, meta))
+      return { state: 'superseded', reason: 'guard:maintenance_config_changed' };
     const capability = await this.manager.getAcpCapabilities(
       this.options.auth.machineId,
       meta.agentConfigId
     );
-    if (
-      !capability?.availableCommands?.some(
-        (command) => command.name.replace(/^\//, '') === 'compact'
-      )
-    )
+    if (!supportsNativeCompact(capability?.availableCommands))
       return { state: 'blocked', reason: 'native_compact_unavailable' };
-    const original = await backend.readTurn(compact.idleTurnId);
-    if (original.state !== 'ready')
-      return { state: 'blocked', reason: 'maintenance_input_unavailable' };
+    let frozenInput: SessionTurnInputConfig;
+    if (compact.idleBoundary) {
+      const normalized = normalizeSessionTurnInputConfig(compact.idleBoundary.inputConfig) ?? {};
+      frozenInput = normalized;
+    } else {
+      const original = await backend.readTurn(compact.idleTurnId);
+      if (original.state !== 'ready')
+        return { state: 'blocked', reason: 'maintenance_input_unavailable' };
+      const normalized = normalizeSessionTurnInputConfig(original.turn.inputConfig) ?? {};
+      frozenInput = normalized;
+    }
     const config: SessionTurnInputConfig = {
-      ...normalizeSessionTurnInputConfig(original.turn.inputConfig),
+      ...frozenInput,
       prompt: '/compact',
       inputBlocks: [{ type: 'text', text: '/compact' }],
+      agentConfigId: meta.agentConfigId,
       cliType: meta.cliType,
       agentType: meta.agentType,
       resume: meta.acpSessionId,
@@ -416,9 +436,10 @@ export class AutomationSessionActionsLegacy {
     if (invocation?.ifBusy === 'reject' || receipt.intent.action.kind === 'session.compact') {
       const meta = await backend.getMetaState();
       const queue = await backend.getMessageQueue();
+      const pendingActivationId = meta ? getPendingUserTurnActivationId(meta) : undefined;
       if (
         queue.some((item) => item.operationId !== receipt.id) ||
-        (meta && hasPendingUserTurnActivation(meta) && meta.latestUserMsgId !== receipt.turnId)
+        (pendingActivationId !== undefined && pendingActivationId !== receipt.turnId)
       )
         return {
           state: invocation?.ifBusy === 'reject' ? 'failed' : 'blocked',
@@ -430,7 +451,7 @@ export class AutomationSessionActionsLegacy {
     if (promotion || (prior.state === 'ready' && prior.turn.status !== 'prepared'))
       return { state: 'queued' };
     if ((await backend.getMessageQueue()).some((item) => item.operationId === receipt.id)) {
-      await this.signalQueue(doc);
+      await doc.signalMessageQueue();
       return { state: 'queued' };
     }
     const preparedInput =
@@ -482,7 +503,7 @@ export class AutomationSessionActionsLegacy {
       acpSessionConfig,
       e2eeIntent,
     });
-    await this.signalQueue(doc);
+    await doc.signalMessageQueue();
     return { state: 'queued' };
   }
 
@@ -527,7 +548,7 @@ export class AutomationSessionActionsLegacy {
       if (verdict.value === 'no' && isDurableSessionDenial(verdict))
         return { state: 'cancelling', reason: verdict.reason, retryAt: Date.now() };
       // A stopped process may have written the row pre-activation; re-signal, never re-enqueue.
-      await this.signalQueue(doc);
+      await doc.signalMessageQueue();
       return { state: 'queued' };
     }
     const disposition = this.authority.inputDisposition(

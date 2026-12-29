@@ -2,7 +2,9 @@ import { resolveCodeCollabSymlinkTarget } from '@lody/shared';
 import type { FileWorkspaceProviderEntry } from './file-workspace-provider';
 
 /** A conversation-local projection; the workspace cache still owns the index. */
-export function createAgentFileLinkIndex(request: () => void = () => undefined) {
+export function createAgentFileLinkIndex(
+  request: (relativePath?: string) => void = () => undefined
+) {
   let paths = new Set<string>();
   const listeners = new Set<() => void>();
   const notify = () => {
@@ -18,6 +20,16 @@ export function createAgentFileLinkIndex(request: () => void = () => undefined) 
     request,
     has(path: string) {
       return paths.has(path);
+    },
+    addExistingPaths(existing: readonly string[]) {
+      let changed = false;
+      for (const filePath of existing) {
+        if (!paths.has(filePath)) {
+          paths.add(filePath);
+          changed = true;
+        }
+      }
+      if (changed) notify();
     },
     setFiles(files: readonly FileWorkspaceProviderEntry[]) {
       const entries = new Map(files.map((file) => [file.path, file]));

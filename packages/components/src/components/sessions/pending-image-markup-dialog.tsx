@@ -9,7 +9,7 @@ import { forcedThemeClassNames } from '@lody/ui/theme';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { selectionImageCanvas, type DocumentSelection } from '@/lib/document-selection';
 import {
-  resolveImagePreviewPortalContainer,
+  useImagePreviewPortalContainer,
   type ImagePreviewPortalAnchorRef,
 } from '../shared/zoomable-image-viewer';
 import { DocumentSelectionEditor } from './document-selection-editor';
@@ -22,6 +22,7 @@ const styles = stylex.create({
     backgroundColor: 'rgba(0, 0, 0, 0.86)',
     backdropFilter: 'blur(16px)',
     color: colors.label,
+    outlineStyle: 'none',
   },
   status: {
     position: 'absolute',
@@ -45,6 +46,7 @@ export function PendingImageMarkupDialog({
   readonly portalAnchorRef?: ImagePreviewPortalAnchorRef;
 }) {
   const { t } = useTranslation();
+  const portalTarget = useImagePreviewPortalContainer(portalAnchorRef);
   const [image, setImage] = useState<HTMLCanvasElement>();
   const [error, setError] = useState(false);
   const modalRef = useRef<HTMLDivElement>(null);
@@ -63,6 +65,7 @@ export function PendingImageMarkupDialog({
     );
     return () => controller.abort();
   }, [file]);
+  if (!portalTarget) return null;
   return createPortal(
     <FloatingFocusManager
       context={context}
@@ -123,6 +126,6 @@ export function PendingImageMarkupDialog({
         )}
       </div>
     </FloatingFocusManager>,
-    resolveImagePreviewPortalContainer(portalAnchorRef?.current) ?? document.body
+    portalTarget
   );
 }

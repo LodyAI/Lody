@@ -1,7 +1,12 @@
 import { getContextWindowUsageData } from '../../../packages/components/src/lib/session-usage';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { RequestError } from '@agentclientprotocol/sdk';
+import * as v1 from '@agentclientprotocol/sdk/unstable';
+import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import { LoroRepo } from 'loro-repo';
 import { getSessionRoomId, type ACPSessionId, type MachineId } from '@lody/shared';
 
@@ -15,12 +20,25 @@ import type {
   WorkspaceId,
 } from '@lody/shared';
 
-import type { SessionUsageUpdate } from 'acp-extension-core';
+import { ConvexHttpClient } from 'convex/browser';
+import type { CloudUsagePort } from '@lody/platform';
+import { LODY_EXTENSION_METHODS, type SessionUsageUpdate } from 'acp-extension-core';
 import type { TurnOutcomeFact } from '@lody/shared/notifications';
 import { MessageHandler } from '../src/lib/message-handler';
+import { captureCli } from '../src/lib/analytics/posthog';
+
+vi.mock('../src/lib/analytics/posthog', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/lib/analytics/posthog')>();
+  return {
+    ...actual,
+    captureCli: vi.fn(actual.captureCli),
+  };
+});
+import { UsageTrackingService } from '../src/lib/usage/usage-tracking-service';
 import { SessionDocument } from '../src/lib/loro/doc';
 import type { LoroDocumentManager } from '../src/lib/loro/doc';
 import { SessionManager } from '../src/session/session-manager';
+import { createSessionBackend } from '../src/session/session-backend';
 import { Session } from '../src/session/session';
 import { createNoopSessionSandbox } from '../src/session/session-sandbox';
 import type { SessionConfig } from '../src/session/types';
@@ -80,7 +98,8 @@ const jsonResponse = (body: unknown, status = 200): Response =>
 
 // Repo setup/teardown crosses native async work, so run it on real timers.
 // Restoring real timers cannot settle yields already queued on a fake clock:
-// persistence can await setTimeout(0). Tests without batch-window assertions
+// persistence awaits setTimeout(0) once a drain exceeds 5ms, so on a slow
+// machine a fake clock hangs it. Tests without batch-window assertions
 // should keep real timers for the whole repo lifetime.
 const destroyRepoOnRealTimers = async (repo: LoroRepo) => {
   if (vi.isFakeTimers()) {
@@ -91,7 +110,14 @@ const destroyRepoOnRealTimers = async (repo: LoroRepo) => {
 
 const createHandlerHarness = async (
   sessionIds: SessionId[],
-  createManager?: (logger: Logger, document: LoroDocumentManager) => SessionManager
+  createManager?: (logger: Logger, document: LoroDocumentManager) => SessionManager,
+  options?: {
+    workspaceId?: WorkspaceId;
+    usage?: CloudUsagePort | null;
+    isTransportConnected?: () => boolean;
+    /** A local-only workspace: no cloud attachment uploads. */
+    localOnly?: boolean;
+  }
 ) => {
   const logger = createSilentLogger();
   const fakeTimersActive = vi.isFakeTimers();
@@ -109,11 +135,19 @@ const createHandlerHarness = async (
     vi.useFakeTimers();
   }
 
+  const streamsOnlineListeners = new Set<(reason: string) => void | Promise<void>>();
   const workspaceDocument = {
     getRemoteStreamsGeneration: () => undefined,
-    isTransportConnected: vi.fn(() => true),
+    isTransportConnected: vi.fn(options?.isTransportConnected ?? (() => true)),
+    onStreamsOnline: vi.fn((listener: (reason: string) => void | Promise<void>) => {
+      streamsOnlineListeners.add(listener);
+      return () => {
+        streamsOnlineListeners.delete(listener);
+      };
+    }),
     markMachineFlockDocDirty: vi.fn(),
     registerMachine: vi.fn(),
+    openIdleSessionReader: async () => undefined,
     repo: {
       watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
       getDocMeta: vi.fn(async () => ({
@@ -148,13 +182,16 @@ const createHandlerHarness = async (
     logger,
     {
       token: 't',
-      workspaceId: 'ws-1' as WorkspaceId,
+      workspaceId: options?.workspaceId ?? ('ws-1' as WorkspaceId),
       userId: 'u-1',
       machineId: 'm-1',
       machineName: 'machine',
       cliVersion: '0.0.0',
       cloudPort: createTestCloudPort({
-        attachmentUpload: { serverBaseUrl: 'https://uploads.example.test' },
+        ...(options?.localOnly
+          ? {}
+          : { attachmentUpload: { serverBaseUrl: 'https://uploads.example.test' } }),
+        ...(options?.usage !== undefined ? { usage: options.usage } : {}),
       }),
     }
   );
@@ -163,6 +200,12 @@ const createHandlerHarness = async (
     repo,
     docs,
     workspaceDocument,
+    streamsOnlineListeners,
+    emitStreamsOnline: (reason = 'meta-room-joined') => {
+      for (const listener of [...streamsOnlineListeners]) {
+        void listener(reason);
+      }
+    },
     sessionManager,
     sessionManagerMock,
     handler,
@@ -423,6 +466,7 @@ const createRecoveryHarness = async (
     service,
     manager,
     originalSession,
+    applyConfig: deps.applyAcpModeAndModel,
     message,
     sessionId,
     turnId,
@@ -870,6 +914,475 @@ describe('MessageHandler ACP batching', () => {
     }
   });
 
+  const buildConfigOptions = (mode: string, thoughtLevel: string, model = 'model-a') => [
+    {
+      id: 'mode',
+      name: 'Mode',
+      type: 'select' as const,
+      category: 'mode',
+      currentValue: mode,
+      options: [
+        { value: 'default', name: 'Default' },
+        { value: 'auto', name: 'Auto' },
+      ],
+    },
+    {
+      id: 'model',
+      name: 'Model',
+      type: 'select' as const,
+      category: 'model',
+      currentValue: model,
+      options: [
+        { value: 'model-a', name: 'Model A' },
+        { value: 'model-b', name: 'Model B' },
+      ],
+    },
+    {
+      id: 'thought_level',
+      name: 'Thought level',
+      type: 'select' as const,
+      category: 'thought_level',
+      currentValue: thoughtLevel,
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+        { value: 'xhigh', name: 'Extra High' },
+      ],
+    },
+  ];
+
+  const restoredRunConfig = {
+    cliType: 'builtin',
+    agentType: 'antigravity',
+    modeId: 'auto',
+    modelId: 'model-b',
+    configOptionValues: { thought_level: 'xhigh' },
+  } as const;
+
+  const confirmedRuntimeConfig = {
+    acpSessionId: 'acp-old' as ACPSessionId,
+    modeId: 'auto',
+    modelId: 'model-b',
+    configOptionValues: { mode: 'auto', model: 'model-b', thought_level: 'xhigh' },
+  };
+
+  const wireIntermediateConfigSwitch = (h: Awaited<ReturnType<typeof createRecoveryHarness>>) => {
+    const observed = vi.fn(
+      async (_machine: string, _agent: string, _version: string, _options: unknown) => true
+    );
+    Object.assign(h.workspaceDocument, {
+      getAcpCapabilities: async () => ({ sourceVersion: 'v-test' }),
+      recordObservedAcpModelConfigOptions: observed,
+    });
+    Object.assign(h.originalSession, {
+      getAgentIdentity: () => ({ agentConfigId: 'agent-cfg-1' }),
+    });
+
+    let liveOptions = buildConfigOptions('default', 'high');
+    const notify = () =>
+      h.manager.emit('onACPUpdateMessage', h.sessionId, {
+        sessionId: 'acp-old',
+        update: { sessionUpdate: 'config_option_update', configOptions: liveOptions },
+      });
+    Object.assign(h.originalSession.agentClient as object, {
+      reportsSessionActivity: () => false,
+      getConfigOptions: () => liveOptions,
+      setSessionMode: async (_id: string, mode: string) => {
+        liveOptions = buildConfigOptions(mode, 'high');
+        h.manager.emit('onACPUpdateMessage', h.sessionId, {
+          sessionId: 'acp-old',
+          update: { sessionUpdate: 'current_mode_update', currentModeId: 'default' },
+        });
+        notify();
+      },
+      unstable_setSessionModel: async (_id: string, model: string) => {
+        liveOptions = buildConfigOptions('auto', 'high', model);
+        notify();
+      },
+      setSessionConfigOption: async (_id: string, configId: string, value: string) => {
+        if (configId === 'thought_level') {
+          liveOptions = buildConfigOptions('auto', value, 'model-b');
+        }
+        return liveOptions;
+      },
+    });
+    return (level: string) =>
+      expect(observed).toHaveBeenCalledWith(
+        'm-1',
+        'agent-cfg-1',
+        'v-test',
+        ['mode', 'model', 'thought_level'].map((id) =>
+          expect.objectContaining({
+            id,
+            ...(id === 'thought_level' ? { currentValue: level } : {}),
+          })
+        )
+      );
+  };
+
+  it('ignores out-of-turn config_option_update for acpRuntimeConfig while preserving passive option discovery', async () => {
+    const h = await createRecoveryHarness({ resume: true });
+    try {
+      const expectObserved = wireIntermediateConfigSwitch(h);
+      await h.doc.applyAcpRuntimeConfigPatch(h.message.userTurnId, confirmedRuntimeConfig);
+      expect(h.host.store.getCurrentACPUpdateTarget(h.sessionId)).toBeUndefined();
+
+      await h.applyConfig(h.originalSession, restoredRunConfig, { sessionDoc: h.doc });
+      h.manager.emit('onACPUpdateMessage', h.sessionId, {
+        sessionId: 'acp-old',
+        update: {
+          sessionUpdate: 'config_option_update',
+          configOptions: buildConfigOptions('auto', 'low', 'model-b'),
+        },
+      });
+      h.manager.emit('onACPUpdateMessage', h.sessionId, {
+        sessionId: 'acp-old',
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [{ name: 'goal', description: 'goal' }],
+        },
+      });
+
+      await vi.waitFor(async () => {
+        expectObserved('high');
+        expectObserved('low');
+        expect((await h.doc.getDocState())?.acpRuntimeConfig?.availableCommands).toEqual([
+          { name: 'goal', description: 'goal' },
+        ]);
+      });
+      expect((await h.doc.getDocState())?.acpRuntimeConfig).toMatchObject({
+        ...confirmedRuntimeConfig,
+        basedOnUserTurnId: h.message.userTurnId,
+        revision: 2,
+      });
+      expect(h.host.store.get(h.sessionId).acpUpdateBuffer).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('still updates acpRuntimeConfig when config_option_update arrives during a driving user turn', async () => {
+    const h = await createRecoveryHarness({
+      completeNormally: true,
+      updates: [
+        {
+          sessionUpdate: 'config_option_update',
+          configOptions: buildConfigOptions('auto', 'medium'),
+        },
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } },
+      ],
+    });
+    try {
+      await h.service.continueSession(h.message);
+      await h.service.drainInboxExecutions();
+
+      await vi.waitFor(async () =>
+        expect((await h.doc.getDocState())?.acpRuntimeConfig).toMatchObject({
+          basedOnUserTurnId: h.message.userTurnId,
+          modeId: 'auto',
+          modelId: 'model-a',
+          configOptionValues: {
+            mode: 'auto',
+            model: 'model-a',
+            thought_level: 'medium',
+          },
+        })
+      );
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('keeps confirmed acpRuntimeConfig across pre-apply buffered and intermediate setup updates on an active turn', async () => {
+    const h = await createRecoveryHarness();
+    try {
+      const expectObserved = wireIntermediateConfigSwitch(h);
+      h.host.store.beginTurn(h.sessionId, {
+        turnId: h.turnId,
+        assistantEntryId: h.turnId,
+        userTurnId: h.message.userTurnId,
+      });
+      h.manager.emit('onACPUpdateMessage', h.sessionId, {
+        sessionId: 'acp-old',
+        update: {
+          sessionUpdate: 'config_option_update',
+          configOptions: buildConfigOptions('auto', 'low', 'model-b'),
+        },
+      });
+      h.manager.emit('onACPUpdateMessage', h.sessionId, {
+        sessionId: 'acp-old',
+        update: { sessionUpdate: 'current_mode_update', currentModeId: 'default' },
+      });
+
+      await h.applyConfig(h.originalSession, restoredRunConfig, {
+        sessionDoc: h.doc,
+        basedOnUserTurnId: h.message.userTurnId,
+      });
+      await h.host.flushACPUpdatesNow(h.sessionId);
+
+      await vi.waitFor(async () => {
+        expectObserved('low');
+        expectObserved('high');
+        expect((await h.doc.getDocState())?.acpRuntimeConfig).toMatchObject({
+          ...confirmedRuntimeConfig,
+          basedOnUserTurnId: h.message.userTurnId,
+          revision: 1,
+        });
+      });
+      expect(h.host.store.get(h.sessionId).acpUpdateBuffer).toEqual([]);
+
+      h.manager.emit('onACPUpdateMessage', h.sessionId, {
+        sessionId: 'acp-old',
+        update: {
+          sessionUpdate: 'config_option_update',
+          configOptions: buildConfigOptions('auto', 'low', 'model-b'),
+        },
+      });
+      await h.host.flushACPUpdatesNow(h.sessionId);
+      expect((await h.doc.getDocState())?.acpRuntimeConfig).toMatchObject({
+        configOptionValues: { mode: 'auto', model: 'model-b', thought_level: 'low' },
+      });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it.each(['turn-2', undefined] as const)(
+    'does not route intermediate setup updates into the previous finalized turn snapshot (basedOnUserTurnId=%s)',
+    async (basedOnUserTurnId) => {
+      vi.useRealTimers();
+      const h = await createRecoveryHarness();
+      try {
+        wireIntermediateConfigSwitch(h);
+        await h.doc.applyAcpRuntimeConfigPatch(h.message.userTurnId, confirmedRuntimeConfig);
+        h.host.store.rememberFinalizedTurnForLateACPUpdates(h.sessionId, {
+          kind: 'assistant_entry',
+          assistantEntryId: h.turnId,
+          turnId: h.turnId,
+          turnEpoch: 1,
+          source: 'finalized_turn',
+          userTurnId: h.message.userTurnId,
+        });
+        h.host.store.beginTurn(h.sessionId, {
+          turnId: 'assistant:turn-2',
+          assistantEntryId: 'assistant:turn-2',
+          ...(basedOnUserTurnId ? { userTurnId: basedOnUserTurnId } : {}),
+          ownsACPUpdates: false,
+        });
+
+        await h.applyConfig(h.originalSession, restoredRunConfig, {
+          sessionDoc: h.doc,
+          ...(basedOnUserTurnId ? { basedOnUserTurnId } : {}),
+        });
+        await h.host.flushACPUpdatesNow(h.sessionId);
+
+        expect((await h.doc.getDocState())?.acpRuntimeConfig).toEqual({
+          ...confirmedRuntimeConfig,
+          basedOnUserTurnId: h.message.userTurnId,
+          revision: 1,
+        });
+      } finally {
+        await h.close();
+      }
+    }
+  );
+
+  it.each([
+    [1, 'intermediate'],
+    [2, 'intermediate'],
+    [1, 'restore'],
+    [2, 'restore'],
+  ] as const)(
+    'fences delayed ACP v%s %s notifications end-to-end across real wire streams without blocking',
+    async (version, scenario) => {
+      vi.useRealTimers();
+      const h = await createRecoveryHarness();
+      const sessionId = 'acp-old';
+      const wireOptions = (options: ReturnType<typeof buildConfigOptions>) =>
+        version === 1 ? options : options.map(({ id, ...rest }) => ({ ...rest, configId: id }));
+      const sendUpdate = async (
+        client: v1.AgentConnection['client'] | v2.AgentConnection['client'],
+        update: Record<string, unknown>
+      ) => {
+        if (version === 1) {
+          await (client as v1.AgentConnection['client']).notify(v1.methods.client.session.update, {
+            sessionId,
+            update: update as v1.SessionUpdate,
+          });
+        } else {
+          await (client as v2.AgentConnection['client']).notify(v2.methods.client.session.update, {
+            sessionId,
+            update: update as v2.SessionUpdate,
+          });
+        }
+      };
+      const emitQueuedStale = async (
+        client: v1.AgentConnection['client'] | v2.AgentConnection['client']
+      ) => {
+        await sendUpdate(client, {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [],
+        });
+        await sendUpdate(client, {
+          sessionUpdate: 'config_option_update',
+          configOptions: wireOptions(buildConfigOptions('auto', 'high', 'model-b')),
+        });
+      };
+
+      const clientToAgent = new TransformStream<v1.AnyMessage, v1.AnyMessage>();
+      const agentToClient = new TransformStream<v1.AnyMessage, v1.AnyMessage>();
+      const clientStream = { readable: agentToClient.readable, writable: clientToAgent.writable };
+      const agentStream = { readable: clientToAgent.readable, writable: agentToClient.writable };
+
+      let liveOptions = buildConfigOptions(
+        scenario === 'restore' ? 'auto' : 'default',
+        scenario === 'restore' ? 'xhigh' : 'high',
+        'model-b'
+      );
+      const setConfigCalls: Array<{ configId: string; value: unknown }> = [];
+      let sentinelSeen = Promise.withResolvers<void>();
+
+      const handleSetConfig = async (
+        params: { configId: string; value: unknown },
+        client: v1.AgentConnection['client'] | v2.AgentConnection['client']
+      ) => {
+        setConfigCalls.push({ configId: params.configId, value: params.value });
+        if (params.configId === 'mode') {
+          liveOptions = buildConfigOptions(String(params.value), 'high', 'model-b');
+          if (scenario === 'intermediate') await emitQueuedStale(client);
+        } else if (params.configId === 'thought_level') {
+          liveOptions = buildConfigOptions('auto', String(params.value), 'model-b');
+        }
+        return { configOptions: wireOptions(liveOptions) };
+      };
+
+      const agent =
+        version === 1
+          ? v1
+              .agent({ name: 'test-v1' })
+              .onRequest(v1.methods.agent.initialize, async () => ({
+                protocolVersion: 1,
+                agentCapabilities: {},
+              }))
+              .onRequest(v1.methods.agent.session.new, async () => ({
+                sessionId,
+                configOptions: liveOptions,
+              }))
+              .onRequest(
+                v1.methods.agent.session.setConfigOption,
+                async ({ params, client }) =>
+                  (await handleSetConfig(params, client)) as v1.SetSessionConfigOptionResponse
+              )
+          : v2
+              .agent({ name: 'test-v2' })
+              .onRequest(v2.methods.agent.initialize, async () => ({
+                protocolVersion: 2,
+                info: { name: 'test-v2', version: '2' },
+                capabilities: { session: {} },
+              }))
+              .onRequest(v2.methods.agent.session.new, async () => ({
+                sessionId,
+                configOptions: wireOptions(liveOptions) as v2.SessionConfigOption[],
+              }))
+              .onRequest(
+                v2.methods.agent.session.setConfigOption,
+                async ({ params, client }) =>
+                  (await handleSetConfig(params, client)) as v2.SetSessionConfigOptionResponse
+              );
+
+      const agentConn = agent.connect(agentStream as never);
+      const client = new AgentClient({
+        sessionId: h.sessionId,
+        logger: createSilentLogger(),
+        terminalManager: {} as never,
+        agentConfig: { cliType: 'builtin', agentType: 'antigravity' },
+        onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+        onUpdateMessage: (update) => {
+          if (
+            update.update.sessionUpdate === 'available_commands_update' &&
+            update.update.availableCommands.some((cmd) => cmd.name === 'sentinel')
+          ) {
+            sentinelSeen.resolve();
+          }
+          h.manager.emit('onACPUpdateMessage', h.sessionId, update);
+        },
+      });
+
+      const sendSentinel = async () => {
+        sentinelSeen = Promise.withResolvers<void>();
+        await sendUpdate(agentConn.client, {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [
+            version === 1
+              ? { name: 'sentinel', description: 'sentinel' }
+              : { type: 'command', name: 'sentinel', description: 'sentinel' },
+          ],
+        });
+        await sentinelSeen.promise;
+      };
+
+      try {
+        await client.startSession(clientStream, '/tmp');
+        expect(client.getProtocolVersion()).toBe(version);
+        h.originalSession.agentClient = client;
+        h.host.store.beginTurn(h.sessionId, {
+          turnId: h.turnId,
+          assistantEntryId: h.turnId,
+          userTurnId: h.message.userTurnId,
+        });
+
+        const gate = Promise.withResolvers<void>();
+        vi.spyOn(client['sessionRuntime'], 'awaitSteerBarrier').mockImplementationOnce(
+          () => gate.promise
+        );
+
+        if (scenario === 'restore') {
+          await emitQueuedStale(agentConn.client);
+          await vi.waitFor(() => expect(client.hasPendingConfigUpdates()).toBe(true));
+        }
+
+        await h.applyConfig(
+          h.originalSession,
+          { modeId: 'auto', configOptionValues: { thought_level: 'xhigh' } },
+          { sessionDoc: h.doc, basedOnUserTurnId: h.message.userTurnId }
+        );
+        expect(setConfigCalls).toContainEqual({ configId: 'thought_level', value: 'xhigh' });
+
+        await vi.waitFor(async () =>
+          expect((await h.doc.getDocState())?.acpRuntimeConfig).toMatchObject({
+            configOptionValues: { mode: 'auto', model: 'model-b', thought_level: 'xhigh' },
+          })
+        );
+
+        gate.resolve();
+        await sendSentinel();
+        await h.host.flushACPUpdatesNow(h.sessionId);
+
+        expect((await h.doc.getDocState())?.acpRuntimeConfig).toMatchObject({
+          configOptionValues: { mode: 'auto', model: 'model-b', thought_level: 'xhigh' },
+        });
+        expect(
+          client.getConfigOptions().find((option) => option.id === 'thought_level')?.currentValue
+        ).toBe('xhigh');
+
+        await sendUpdate(agentConn.client, {
+          sessionUpdate: 'config_option_update',
+          configOptions: wireOptions(buildConfigOptions('auto', 'low', 'model-b')),
+        });
+        await sendSentinel();
+        await h.host.flushACPUpdatesNow(h.sessionId);
+        expect((await h.doc.getDocState())?.acpRuntimeConfig).toMatchObject({
+          configOptionValues: { mode: 'auto', model: 'model-b', thought_level: 'low' },
+        });
+      } finally {
+        await client.shutdownRuntime();
+        agentConn.close?.();
+        await h.close();
+      }
+    }
+  );
+
   it.each([false, true])(
     'silent-turn acceptance: metadata-only completion fails (flushed=%s)',
     async (flushBeforeReturn) => {
@@ -907,6 +1420,160 @@ describe('MessageHandler ACP batching', () => {
       }
     }
   );
+
+  it('keeps first ACP v2 turn open across _lody/session/activity_update idle before output and attributes final reply to turn 1', async () => {
+    vi.useRealTimers();
+    const h = await createRecoveryHarness();
+    const clientToAgent = new TransformStream<v2.AnyMessage, v2.AnyMessage>();
+    const agentToClient = new TransformStream<v2.AnyMessage, v2.AnyMessage>();
+    const clientStream = {
+      readable: agentToClient.readable,
+      writable: clientToAgent.writable,
+    };
+    const agentStream = {
+      readable: clientToAgent.readable,
+      writable: agentToClient.writable,
+    };
+    const promptAccepted = Promise.withResolvers<void>();
+    let extActivityProcessed = Promise.withResolvers<void>();
+
+    const fakeV2Agent = v2
+      .agent({ name: 'kao-v2-fake', version: '1.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'kao-v2-fake', version: '1.0.0' },
+        capabilities: {
+          session: {},
+          _meta: {
+            'ai.lody/session_activity': { version: 1 },
+            lody: { sessionActivity: { version: 1 } },
+          },
+        },
+      }))
+      .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'acp-v2-1' }))
+      .onRequest(v2.methods.agent.session.prompt, async () => {
+        promptAccepted.resolve();
+        return { messageId: 'u-v2-1' };
+      })
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    const agentConn = fakeV2Agent.connect(agentStream);
+    const realAgentClient = new AgentClient({
+      sessionId: h.sessionId,
+      logger: createSilentLogger(),
+      terminalManager: {} as never,
+      agentConfig: { cliType: 'builtin', agentType: 'codex' },
+      onUpdateMessage: (update) => {
+        h.manager.emit('onACPUpdateMessage', h.sessionId, update);
+      },
+      onNativeWorkChanged: (work) => {
+        h.manager.emit('onNativeWorkChanged', h.sessionId, work);
+      },
+      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+    });
+    const originalExtNotification = realAgentClient.extNotification?.bind(realAgentClient);
+    realAgentClient.extNotification = async (method, params) => {
+      await originalExtNotification?.(method, params);
+      if (method === LODY_EXTENSION_METHODS.sessionActivityUpdate) {
+        extActivityProcessed.resolve();
+      }
+    };
+
+    try {
+      await realAgentClient.startSession(
+        clientStream as unknown as Parameters<AgentClient['startSession']>[0],
+        '/tmp'
+      );
+      h.originalSession.agentClient = realAgentClient;
+      h.originalSession.acpSessionId = 'acp-v2-1' as ACPSessionId;
+      h.originalSession.hasLiveAgentProcess = () => true;
+
+      let turn1Settled = false;
+      const running = h.service.continueSession(h.message).finally(() => {
+        turn1Settled = true;
+      });
+      await promptAccepted.promise;
+
+      await (
+        agentConn.client.notify as (
+          method: string,
+          params: Record<string, unknown>
+        ) => Promise<void>
+      )(LODY_EXTENSION_METHODS.sessionActivityUpdate, {
+        version: 1,
+        sessionId: 'acp-v2-1',
+        state: 'idle',
+        backgroundTaskCount: 0,
+      });
+      await extActivityProcessed.promise;
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(realAgentClient.getSessionRuntime().getActivitySnapshotSync()).toEqual({
+        state: 'idle',
+        background: [],
+      });
+      expect(h.handler.getNativeWork(h.sessionId)).toBeNull();
+      expect(turn1Settled).toBe(false);
+      expect(h.service.getExecutionSnapshot(h.sessionId).hasActiveTurn).toBe(true);
+      expect(h.outcomes).toEqual([]);
+
+      extActivityProcessed = Promise.withResolvers<void>();
+      await (
+        agentConn.client.notify as (
+          method: string,
+          params: Record<string, unknown>
+        ) => Promise<void>
+      )(LODY_EXTENSION_METHODS.sessionActivityUpdate, {
+        version: 1,
+        sessionId: 'acp-v2-1',
+        state: 'idle',
+        backgroundTaskCount: 1,
+      });
+      await extActivityProcessed.promise;
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(h.handler.getNativeWork(h.sessionId)).toBe('background');
+      expect(turn1Settled).toBe(false);
+      expect(h.service.getExecutionSnapshot(h.sessionId).hasActiveTurn).toBe(true);
+
+      await agentConn.client.notify(v2.methods.client.session.update, {
+        sessionId: 'acp-v2-1',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'a-v2-1',
+          content: { type: 'text', text: 'First turn final report' },
+        },
+      });
+      await agentConn.client.notify(v2.methods.client.session.update, {
+        sessionId: 'acp-v2-1',
+        update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+      });
+
+      await running;
+      await h.service.drainInboxExecutions();
+
+      expect(h.handler.getNativeWork(h.sessionId)).toBeNull();
+
+      const history = await h.doc.sessionData.history.readAll();
+      expect(history.find((entry) => entry.id === h.message.userTurnId)?.status).toBe('handled');
+      expect(readItems(history.find((entry) => entry.id === h.turnId))).toContainEqual(
+        expect.objectContaining({ type: 'text', text: 'First turn final report' })
+      );
+      expect(
+        history
+          .flatMap(readItems)
+          .some((item) => item.type === 'system_notice' && item.meta?.reason === 'agent_no_output')
+      ).toBe(false);
+      expect(h.outcomes.map((fact) => fact.outcome)).toEqual([{ kind: 'succeeded' }]);
+      expect(h.service.getExecutionSnapshot(h.sessionId).hasActiveTurn).toBe(false);
+    } finally {
+      await realAgentClient.shutdownRuntime();
+      agentConn.close();
+      await h.close();
+    }
+  });
 
   it.each<{ name: string; updates: AcpSessionNotification['update'][]; visible: boolean }>([
     { name: 'no events', updates: [], visible: false },
@@ -1225,6 +1892,228 @@ describe('MessageHandler ACP batching', () => {
     }
   });
 
+  describe('images a tool returns', () => {
+    const screenshot =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+    const toolImage = () => ({
+      type: 'content' as const,
+      content: { type: 'image' as const, mimeType: 'image/png', data: screenshot },
+    });
+
+    const runToolWithImages = async (
+      options: { localOnly?: boolean; upload?: () => Promise<typeof syntheticGeneratedImage> } = {}
+    ) => {
+      const sessionId = 'tool-images' as SessionId;
+      const { repo, docs, handler } = await createHandlerHarness([sessionId], undefined, {
+        localOnly: options.localOnly,
+      });
+      const doc = docs.get(sessionId);
+      if (!doc) throw new Error('Missing synthetic doc');
+      const host = handler as unknown as {
+        beginConversationTurn(id: SessionId): string;
+        enqueueACPUpdate(id: SessionId, update: AcpSessionNotification): void;
+        flushACPUpdatesNow(id: SessionId): Promise<void>;
+        uploadSessionImageFile: () => Promise<typeof syntheticGeneratedImage>;
+      };
+      const upload = vi
+        .spyOn(host, 'uploadSessionImageFile')
+        .mockImplementation(options.upload ?? (async () => syntheticGeneratedImage));
+      try {
+        host.beginConversationTurn(sessionId);
+        host.enqueueACPUpdate(sessionId, {
+          sessionId,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'browser-screenshot',
+            title: 'Take screenshot',
+            kind: 'other',
+            status: 'in_progress',
+            content: [toolImage()],
+          },
+        });
+        // Agents resend the whole tool content on completion.
+        host.enqueueACPUpdate(sessionId, {
+          sessionId,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'browser-screenshot',
+            status: 'completed',
+            content: [
+              toolImage(),
+              { type: 'content', content: { type: 'text', text: 'Captured the page' } },
+              {
+                type: 'content',
+                content: { type: 'image', mimeType: 'image/svg+xml', data: 'PHN2Zy8+' },
+              },
+            ],
+          },
+        });
+        await host.flushACPUpdatesNow(sessionId);
+        const items = readItems((await doc.sessionData.history.readAll())[0]);
+        return {
+          items,
+          uploads: upload.mock.calls.length,
+          json: JSON.stringify(await doc.sessionData.history.readAll()),
+        };
+      } finally {
+        await destroyRepoOnRealTimers(repo);
+      }
+    };
+
+    it('uploads a tool image once in a cloud workspace and shows it in the conversation', async () => {
+      const { items, uploads, json } = await runToolWithImages();
+      const { downloadUrl: _downloadUrl, ...saved } = syntheticGeneratedImage;
+      expect(items).toMatchObject([
+        {
+          type: 'tool_call',
+          toolCallId: 'browser-screenshot',
+          status: 'completed',
+          content: [
+            {
+              type: 'content',
+              content: { type: 'image', data: '', _meta: { lody: { sessionImage: saved } } },
+            },
+            { type: 'content', content: { type: 'text', text: 'Captured the page' } },
+            // Session images do not accept SVG, so it is shown as not saved.
+            {
+              type: 'content',
+              content: { type: 'image', data: '', _meta: { lody: { imageOmitted: true } } },
+            },
+          ],
+        },
+      ]);
+      expect(uploads).toBe(1);
+      expect(json).not.toContain(screenshot);
+    });
+
+    it('saves images from a subagent tool the same way', async () => {
+      const sessionId = 'child-tool-images' as SessionId;
+      const { repo, docs, handler } = await createHandlerHarness([sessionId]);
+      const doc = docs.get(sessionId);
+      if (!doc) throw new Error('Missing synthetic doc');
+      const host = handler as unknown as {
+        beginConversationTurn(id: SessionId): string;
+        enqueueACPUpdate(id: SessionId, update: AcpSessionNotification): void;
+        flushACPUpdatesNow(id: SessionId): Promise<void>;
+        uploadSessionImageFile: () => Promise<typeof syntheticGeneratedImage>;
+      };
+      vi.spyOn(host, 'uploadSessionImageFile').mockResolvedValue(syntheticGeneratedImage);
+      try {
+        host.beginConversationTurn(sessionId);
+        host.enqueueACPUpdate(sessionId, {
+          sessionId,
+          update: {
+            sessionUpdate: 'subagent_event',
+            event: {
+              version: 1,
+              sessionId,
+              runId: 'child',
+              type: 'snapshot',
+              snapshot: {
+                state: 'running',
+                support: {
+                  stream: ['tool'],
+                  progress: false,
+                  outputRead: 'live_tail',
+                  cancel: false,
+                },
+              },
+            },
+          },
+        } as AcpSessionNotification);
+        host.enqueueACPUpdate(sessionId, {
+          sessionId,
+          update: {
+            sessionUpdate: 'subagent_event',
+            event: {
+              version: 1,
+              sessionId,
+              runId: 'child',
+              type: 'output',
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'child-screenshot',
+                title: 'Take screenshot',
+                kind: 'other',
+                status: 'completed',
+                content: [toolImage()],
+              },
+            },
+          },
+        } as AcpSessionNotification);
+        await host.flushACPUpdatesNow(sessionId);
+        const history = await doc.sessionData.history.readAll();
+        const task = history.flatMap(readItems).find((item) => item.type === 'subagent_task') as
+          | { run?: { items: unknown[] } }
+          | undefined;
+        expect(task?.run?.items).toMatchObject([
+          {
+            toolCallId: 'child-screenshot',
+            content: [
+              {
+                type: 'content',
+                content: {
+                  type: 'image',
+                  _meta: { lody: { sessionImage: { imageId: 'generated-image' } } },
+                },
+              },
+            ],
+          },
+        ]);
+        expect(JSON.stringify(history)).not.toContain(screenshot);
+      } finally {
+        await destroyRepoOnRealTimers(repo);
+      }
+    });
+
+    it('marks a tool image whose upload failed instead of dropping it', async () => {
+      const { items, json } = await runToolWithImages({
+        upload: async () => {
+          throw new Error('Synthetic upload refused');
+        },
+      });
+      const content = (items[0] as { content: unknown[] }).content;
+      expect(content[0]).toEqual({
+        type: 'content',
+        content: {
+          type: 'image',
+          data: '',
+          mimeType: 'image/png',
+          _meta: { lody: { imageOmitted: true } },
+        },
+      });
+      expect(json).not.toContain(screenshot);
+    });
+
+    it('keeps a tool image on this machine in a local-only workspace', async () => {
+      const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lody-tool-images-'));
+      const previous = process.env.LODY_DATA_DIR;
+      process.env.LODY_DATA_DIR = dataDir;
+      try {
+        const { items, uploads } = await runToolWithImages({ localOnly: true });
+        const image = (
+          items[0] as { content: { content: { _meta?: { lody?: { sessionImage?: unknown } } } }[] }
+        ).content[0].content._meta?.lody?.sessionImage as
+          | { localImageId: string; transport: string; machineId: string }
+          | undefined;
+        expect(image).toMatchObject({
+          transport: 'local',
+          machineId: 'm-1',
+          mimeType: 'image/png',
+        });
+        expect(uploads).toBe(0);
+        const stored = await fs.promises.readdir(dataDir, { recursive: true });
+        expect(stored.some((entry) => String(entry).includes(image?.localImageId ?? '?'))).toBe(
+          true
+        );
+      } finally {
+        if (previous === undefined) delete process.env.LODY_DATA_DIR;
+        else process.env.LODY_DATA_DIR = previous;
+        await fs.promises.rm(dataDir, { recursive: true, force: true });
+      }
+    });
+  });
+
   it('isolates a malformed tool notification and continues flushing valid output', async () => {
     const sessionId = 'poison-session' as SessionId;
     const { repo, docs, handler } = await createHandlerHarness([sessionId]);
@@ -1282,6 +2171,64 @@ describe('MessageHandler ACP batching', () => {
     }
   });
 
+  it('does not emit PostHog telemetry for out-of-turn, finalized-turn, or dropped invalid ACP updates', async () => {
+    const sessionId = 'acp-no-diagnostic-telemetry' as SessionId;
+    const { repo, docs, handler } = await createHandlerHarness([sessionId]);
+    const doc = docs.get(sessionId);
+    if (!doc) throw new Error('Missing synthetic doc');
+    const host = handler as unknown as {
+      store: SessionTransientStore;
+      enqueueACPUpdate(id: SessionId, update: AcpSessionNotification): void;
+      flushACPUpdatesNow(id: SessionId): Promise<void>;
+    };
+    const captureCliMock = vi.mocked(captureCli);
+    captureCliMock.mockClear();
+
+    const text = (value: string): AcpSessionNotification => ({
+      sessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: value } },
+    });
+
+    try {
+      // Out-of-turn update with no active or finalized target: dropped silently without PostHog.
+      host.enqueueACPUpdate(sessionId, text('orphan'));
+      expect(host.store.get(sessionId).acpUpdateBuffer).toEqual([]);
+      expect(captureCliMock).not.toHaveBeenCalled();
+
+      // Active turn receives content, flushes, and becomes a finalized_turn target.
+      host.store.beginTurn(sessionId, { turnId: 'turn-1' });
+      host.enqueueACPUpdate(sessionId, text('initial '));
+      await host.flushACPUpdatesNow(sessionId);
+      host.store.markPromptReturned(sessionId, 'turn-1');
+      const target = host.store.getCurrentACPUpdateTarget(sessionId);
+      if (!target) throw new Error('Missing synthetic target');
+      host.store.rememberFinalizedTurnForLateACPUpdates(sessionId, target);
+      host.store.clearTurnState(sessionId);
+
+      // Late update routed to finalized_turn + invalid notification dropped during history filtering.
+      host.enqueueACPUpdate(sessionId, text('late'));
+      host.enqueueACPUpdate(sessionId, {
+        sessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'bad-tool',
+          title: 'Synthetic',
+          kind: 'execute',
+          status: 'in_progress',
+          content: [{ type: 'content', content: { type: 'text', text: 42 } }],
+        },
+      } as unknown as AcpSessionNotification);
+      await host.flushACPUpdatesNow(sessionId);
+
+      expect(readItems((await doc.sessionData.history.readAll())[0])).toEqual([
+        { type: 'text', text: 'initial late' },
+      ]);
+      expect(captureCliMock).not.toHaveBeenCalled();
+    } finally {
+      await destroyRepoOnRealTimers(repo);
+    }
+  });
+
   beforeEach(() => {
     vi.useFakeTimers();
     process.env.LODY_SERVER_URL = 'https://server.example.test';
@@ -1300,10 +2247,15 @@ describe('MessageHandler ACP batching', () => {
     loadEnv();
   });
 
-  it.each([false, true])(
-    'keeps a stale ACP retry in its unfinished turn (resume=%s)',
-    async (resume) => {
-      const h = await createRecoveryHarness({ resume });
+  const stalePrompts = [
+    { resume: false },
+    { resume: true },
+    { resume: true, promptError: new RequestError(-32002, 'Session not found: acp-old') },
+  ];
+  it.each(stalePrompts)(
+    'keeps a stale ACP retry in its unfinished turn (resume=$resume, error=$promptError)',
+    async (options) => {
+      const h = await createRecoveryHarness(options);
       const running = h.service.continueSession(h.message);
       try {
         await Promise.race([
@@ -1313,6 +2265,7 @@ describe('MessageHandler ACP batching', () => {
           }),
         ]);
         expect(h.submissions).toEqual(['old', 'replacement']);
+        expect(h.originalSession.agentClient).toBeNull();
         expect(h.host.store.getCurrentACPUpdateTarget(h.sessionId)).toMatchObject({
           assistantEntryId: h.turnId,
           source: 'active_turn',
@@ -1341,7 +2294,9 @@ describe('MessageHandler ACP batching', () => {
         h.finishRetry.resolve();
         await running;
         const finished = await h.doc.sessionData.history.readAll();
-        expect(finished.find((entry) => entry.id === h.turnId)?.finished).toBe(true);
+        const finalEntry = finished.find((entry) => entry.id === h.turnId);
+        expect(finalEntry?.finished).toBe(true);
+        expect(readItems(finalEntry)).toEqual(readItems(assistant));
         expect(finished.find((entry) => entry.id === h.message.userTurnId)?.status).toBe('handled');
         expect(h.host.sessionActivePresence.has(h.sessionId)).toBe(false);
         // Confirm that a successful replacement remains reusable after this turn.
@@ -1406,6 +2361,7 @@ describe('MessageHandler ACP batching', () => {
       submitted: ['old', 'replacement'],
     },
   ])('does not replay after output or retry a second time ($submitted)', async (options) => {
+    vi.useRealTimers();
     const h = await createRecoveryHarness(options);
     try {
       await h.service.continueSession(h.message);
@@ -1422,6 +2378,44 @@ describe('MessageHandler ACP batching', () => {
       await h.close();
     }
   });
+
+  it.each([false, true])(
+    'terminates stale ACP router on non-retryable -32002 (bookkeepingRejects=%s)',
+    async (bookkeepingRejects) => {
+      vi.useRealTimers();
+      const h = await createRecoveryHarness({
+        resume: true,
+        priorOutput: 'partial before loss',
+        promptError: new RequestError(-32002, 'Session not found: acp-old'),
+      });
+      try {
+        if (bookkeepingRejects) {
+          vi.spyOn(
+            h.service as unknown as Record<'markTurnFailed', () => Promise<void>>,
+            'markTurnFailed'
+          ).mockRejectedValueOnce(new Error('synthetic bookkeeping failure'));
+        }
+        await h.service.continueSession(h.message).catch(() => {});
+        await h.service.drainInboxExecutions();
+        expect([
+          h.submissions,
+          h.originalSession.agentClient,
+          h.manager.getSession(h.sessionId),
+        ]).toEqual([['old'], null, null]);
+        if (!bookkeepingRejects) {
+          expect((await h.doc.sessionData.history.readAll()).flatMap(readItems)).toContainEqual(
+            expect.objectContaining({
+              type: 'system_notice',
+              name: 'chat_failed',
+              meta: expect.objectContaining({ reason: 'agent_disconnected' }),
+            })
+          );
+        }
+      } finally {
+        await h.close();
+      }
+    }
+  );
 
   it('cancels and drains the replacement prompt after stale recovery', async () => {
     const h = await createRecoveryHarness({ resume: true });
@@ -1598,54 +2592,60 @@ describe('MessageHandler ACP batching', () => {
     }
   });
 
-  it('flushes pending ACP updates during finalization without replaying them later', async () => {
-    const sessionId = 's-1' as SessionId;
-    const { repo, docs, workspaceDocument, handler } = await createHandlerHarness([sessionId]);
-    const doc = docs.get(sessionId);
-    if (!doc) {
-      throw new Error(`Missing session doc for ${sessionId}`);
+  it.each(['ordinary', 'watchdog', 'missing receipt'] as const)(
+    'flushes pending text once and attributes late text to the finalized turn (%s)',
+    async (source) => {
+      const sessionId = 'late-output' as SessionId;
+      const { repo, docs, handler } = await createHandlerHarness([sessionId]);
+      const doc = docs.get(sessionId)!;
+      const enqueue = (text: string) =>
+        handler['enqueueACPUpdate'](sessionId, {
+          sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+        });
+      const input = source === 'ordinary' ? undefined : 'watchdog:child:input:stalled';
+      try {
+        await repo.upsertDocMeta(getSessionRoomId(sessionId), {
+          bot: input ? { version: 1 } : undefined,
+          queuePromotionLedger:
+            input && source === 'watchdog'
+              ? {
+                  [input]: {
+                    userTurnId: input,
+                    state: 'queue_consumed',
+                    queueCid: 'wake',
+                    updatedAt: 1,
+                  },
+                }
+              : {},
+          unreadMessageAt: 10,
+        });
+        const id = handler['beginConversationTurn'](sessionId, input);
+        enqueue('pending');
+        expect(await doc.sessionData.history.readAll()).toEqual([]);
+        await handler['finalizeACPState'](sessionId, input ? id : undefined);
+        expect(await doc.sessionData.history.readAll()).toMatchObject([
+          {
+            id,
+            finished: true,
+            endedAt: expect.any(Number),
+            items: [{ type: 'text', text: 'pending' }],
+          },
+        ]);
+        await vi.advanceTimersByTimeAsync(250);
+        enqueue(' late');
+        await handler['flushACPUpdatesNow'](sessionId);
+        expect(await doc.sessionData.history.readAll()).toMatchObject([
+          { id, items: [{ type: 'text', text: 'pending late' }] },
+        ]);
+        const meta = await doc.getMetaState();
+        expect(meta?.lastMessageAt).toBeGreaterThan(10);
+        expect(meta?.unreadMessageAt).toBe(source === 'watchdog' ? 10 : meta?.lastMessageAt);
+      } finally {
+        await destroyRepoOnRealTimers(repo);
+      }
     }
-
-    try {
-      const host = handler as unknown as {
-        beginConversationTurn(sessionId: SessionId): string;
-        enqueueACPUpdate(sessionId: SessionId, update: AcpSessionNotification): void;
-        finalizeACPState(sessionId: SessionId): Promise<void>;
-      };
-
-      host.beginConversationTurn(sessionId);
-      host.enqueueACPUpdate(sessionId, {
-        sessionId,
-        update: {
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: 'pending' },
-        },
-      });
-
-      expect(workspaceDocument.getOrCreateSessionDoc).not.toHaveBeenCalled();
-
-      await host.finalizeACPState(sessionId);
-
-      const callCountAfterFinalize = workspaceDocument.getOrCreateSessionDoc.mock.calls.length;
-      const historyAfterFinalize = await doc.sessionData.history.readAll();
-      const entryAfterFinalize = historyAfterFinalize[0] as
-        | (SessionHistoryInput & { finished?: boolean; endedAt?: number })
-        | undefined;
-
-      expect(readItems(entryAfterFinalize)).toEqual([{ type: 'text', text: 'pending' }]);
-      expect(entryAfterFinalize?.finished).toBe(true);
-      expect(typeof entryAfterFinalize?.endedAt).toBe('number');
-
-      await vi.advanceTimersByTimeAsync(250);
-
-      expect(workspaceDocument.getOrCreateSessionDoc).toHaveBeenCalledTimes(callCountAfterFinalize);
-
-      const historyAfterTimerDrain = await doc.sessionData.history.readAll();
-      expect(readItems(historyAfterTimerDrain[0])).toEqual([{ type: 'text', text: 'pending' }]);
-    } finally {
-      await destroyRepoOnRealTimers(repo);
-    }
-  });
+  );
 
   it.each([
     {
@@ -2031,6 +3031,7 @@ describe('MessageHandler ACP batching', () => {
         usageTrackingService: {
           recordSessionUsageUpdate: (input: unknown) => recorded.push(input),
           flushSessionUsage: async () => {},
+          flushWorkspaceUsage: async () => {},
         },
       });
       const host = handler as unknown as {
@@ -2083,6 +3084,233 @@ describe('MessageHandler ACP batching', () => {
       }
     }
   );
+
+  it('flushes staged workspace usage when Streams comes online without touching other workspaces or running after cleanup', async () => {
+    vi.useRealTimers();
+    const persisted: Array<{ workspaceId: string; sessionId: string; inputTokens: number }> = [];
+    const usageService = new UsageTrackingService({
+      convexUrl: 'https://synthetic.convex.cloud',
+      cliToken: 'synthetic',
+      logger: createSilentLogger(),
+    });
+    const usagePort: CloudUsagePort = {
+      recordSessionUsageUpdate: (input) =>
+        usageService.recordSessionUsageUpdate({
+          ...input,
+          cliType: input.cliType as 'claude' | 'custom',
+          update: input.update as SessionUsageUpdate,
+        }),
+      flushSessionUsage: async (id) => await usageService.flushSessionUsage(id),
+      flushWorkspaceUsage: async (wsId) => await usageService.flushWorkspaceUsage(wsId),
+    };
+
+    let online = false;
+    const sessionId = 'offline-usage-session' as SessionId;
+    const { repo, handler, streamsOnlineListeners, emitStreamsOnline } = await createHandlerHarness(
+      [sessionId],
+      undefined,
+      {
+        workspaceId: 'ws-1' as WorkspaceId,
+        usage: usagePort,
+        isTransportConnected: () => online,
+      }
+    );
+
+    const makeUpdate = (tokens: number): SessionUsageUpdate => {
+      const counters = { inputTokens: tokens, outputTokens: 5, cacheReadInputTokens: 0 };
+      return { sessionId: 'acp-1', usage: counters, modelUsage: { synthetic: { ...counters } } };
+    };
+
+    const mutationSpy = vi
+      .spyOn(ConvexHttpClient.prototype, 'mutation')
+      .mockImplementation(async (_method, args) => {
+        const payload = args as {
+          workspaceId: string;
+          sessionId: string;
+          usage: { inputTokens: number };
+        };
+        persisted.push({
+          workspaceId: payload.workspaceId,
+          sessionId: payload.sessionId,
+          inputTokens: payload.usage.inputTokens,
+        });
+        return { success: true };
+      });
+
+    try {
+      usagePort.recordSessionUsageUpdate({
+        workspaceId: 'ws-1' as WorkspaceId,
+        sessionId,
+        acpSessionId: 'acp-1',
+        userId: 'u-1',
+        machineId: 'm-1' as MachineId,
+        cliType: 'claude',
+        update: makeUpdate(120),
+      });
+      usagePort.recordSessionUsageUpdate({
+        workspaceId: 'ws-2' as WorkspaceId,
+        sessionId: 'other-ws-session' as SessionId,
+        acpSessionId: 'acp-2',
+        userId: 'u-1',
+        machineId: 'm-1' as MachineId,
+        cliType: 'claude',
+        update: makeUpdate(999),
+      });
+
+      const host = handler as unknown as {
+        flushSessionUsage(id: SessionId): Promise<void>;
+      };
+      await host.flushSessionUsage(sessionId);
+      expect(persisted).toEqual([]);
+
+      emitStreamsOnline('meta-room-detached');
+      await Promise.resolve();
+      expect(persisted).toEqual([]);
+
+      online = true;
+      emitStreamsOnline('meta-room-joined');
+      await vi.waitFor(() => {
+        expect(persisted).toEqual([{ workspaceId: 'ws-1', sessionId, inputTokens: 120 }]);
+      });
+
+      await handler.cleanup();
+      expect(streamsOnlineListeners.size).toBe(0);
+
+      usagePort.recordSessionUsageUpdate({
+        workspaceId: 'ws-1' as WorkspaceId,
+        sessionId,
+        acpSessionId: 'acp-1',
+        userId: 'u-1',
+        machineId: 'm-1' as MachineId,
+        cliType: 'claude',
+        update: makeUpdate(240),
+      });
+      emitStreamsOnline('meta-room-joined');
+      await Promise.resolve();
+      expect(persisted).toHaveLength(1);
+    } finally {
+      mutationSpy.mockRestore();
+      await destroyRepoOnRealTimers(repo);
+    }
+  });
+
+  it('drains pending usage handlers and flushes workspace usage during online cleanup before closing stores', async () => {
+    vi.useRealTimers();
+    const events: string[] = [];
+    const pendingHandler = Promise.withResolvers<void>();
+    const sessionId = 'cleanup-active-session' as SessionId;
+    const usagePort: CloudUsagePort = {
+      recordSessionUsageUpdate: () => {},
+      flushSessionUsage: async () => {},
+      flushWorkspaceUsage: async (wsId) => {
+        events.push(`flushWorkspaceUsage:${wsId}`);
+      },
+    };
+    const { repo, handler, sessionManagerMock } = await createHandlerHarness(
+      [sessionId],
+      undefined,
+      {
+        workspaceId: 'ws-1' as WorkspaceId,
+        usage: usagePort,
+        isTransportConnected: () => true,
+      }
+    );
+    sessionManagerMock.cleanUp.mockImplementation(
+      async (opts?: { keepWorkspaceDocumentOpen?: boolean }) => {
+        events.push(
+          opts?.keepWorkspaceDocumentOpen
+            ? 'sessionManager.cleanUp:keepOpen'
+            : 'sessionManager.cleanUp:final'
+        );
+      }
+    );
+
+    const host = handler as unknown as { store: SessionTransientStore };
+    const stagedTask = pendingHandler.promise.then(() => {
+      events.push('pendingUsageHandler:settled');
+    });
+    host.store.get(sessionId).pendingUsageHandlers.add(stagedTask);
+    void stagedTask.finally(() => {
+      host.store.get(sessionId).pendingUsageHandlers.delete(stagedTask);
+    });
+
+    try {
+      const cleanupPromise = handler.cleanup();
+      await vi.waitFor(() => {
+        expect(events).toContain('sessionManager.cleanUp:keepOpen');
+      });
+      expect(events).not.toContain('flushWorkspaceUsage:ws-1');
+      pendingHandler.resolve();
+      await cleanupPromise;
+
+      expect(events).toEqual([
+        'sessionManager.cleanUp:keepOpen',
+        'pendingUsageHandler:settled',
+        'flushWorkspaceUsage:ws-1',
+        'sessionManager.cleanUp:final',
+      ]);
+    } finally {
+      await destroyRepoOnRealTimers(repo);
+    }
+  });
+
+  it('skips cleanup usage flush while offline and bounds a hung flush so shutdown finishes cleanly', async () => {
+    vi.useRealTimers();
+    const offlineFlushes: WorkspaceId[] = [];
+    const offlineHarness = await createHandlerHarness([], undefined, {
+      workspaceId: 'ws-offline' as WorkspaceId,
+      usage: {
+        recordSessionUsageUpdate: () => {},
+        flushSessionUsage: async () => {},
+        flushWorkspaceUsage: async (wsId) => {
+          offlineFlushes.push(wsId);
+        },
+      },
+      isTransportConnected: () => false,
+    });
+    try {
+      await offlineHarness.handler.cleanup();
+      expect(offlineFlushes).toEqual([]);
+    } finally {
+      await destroyRepoOnRealTimers(offlineHarness.repo);
+    }
+
+    const hungFlush = Promise.withResolvers<void>();
+    const flushStarted = Promise.withResolvers<void>();
+    const hungHarness = await createHandlerHarness([], undefined, {
+      workspaceId: 'ws-hung' as WorkspaceId,
+      usage: {
+        recordSessionUsageUpdate: () => {},
+        flushSessionUsage: async () => {},
+        flushWorkspaceUsage: async () => {
+          flushStarted.resolve();
+          await hungFlush.promise;
+        },
+      },
+      isTransportConnected: () => true,
+    });
+
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      let cleanupDone = false;
+      const cleanupPromise = hungHarness.handler.cleanup().then(() => {
+        cleanupDone = true;
+      });
+      await flushStarted.promise;
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(cleanupDone).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await cleanupPromise;
+      expect(cleanupDone).toBe(true);
+      expect(hungHarness.sessionManagerMock.cleanUp).toHaveBeenLastCalledWith();
+
+      hungFlush.reject(new Error('late rejection after cleanup timeout'));
+      await Promise.resolve();
+    } finally {
+      await destroyRepoOnRealTimers(hungHarness.repo);
+    }
+  });
 
   it('records each turn its own token usage deltas, including late reports', async () => {
     vi.useRealTimers();
@@ -2466,7 +3694,7 @@ describe('MessageHandler ACP batching', () => {
     }
   });
 
-  it('reuses materialized rich content when its history write is retried', async () => {
+  it('retries only unwritten ACP output in order across turns, reusing the uploaded file', async () => {
     vi.useRealTimers();
     const sessionId = 's-1' as SessionId;
     const text = 'hello from retried resource';
@@ -2493,36 +3721,29 @@ describe('MessageHandler ACP batching', () => {
         uploadedAt: 123,
         downloadUrl: 'https://server.example.test/api/files/file-retried',
       });
-    const originalUpdateHistory = doc.sessionData.commands.applyHistoryAction.bind(
-      doc.sessionData.commands
-    );
-    let historyWrites = 0;
-    doc.sessionData.commands.applyHistoryAction = (async (
-      mutator: Parameters<typeof originalUpdateHistory>[0]
-    ) => {
-      historyWrites += 1;
-      if (historyWrites === 2) {
+    const backend = await createSessionBackend(doc);
+    const apply = backend.applyAgentBatch.bind(backend);
+    const enqueueText = (text: string) =>
+      handler['enqueueACPUpdate'](sessionId, {
+        sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+      });
+    let interrupted = false;
+    vi.spyOn(backend, 'applyAgentBatch').mockImplementation(async (input) => {
+      if (!interrupted && input.contents?.some((item) => item.type === 'file')) {
+        interrupted = true;
+        enqueueText(' during flush');
         throw new Error('transient history write failure');
       }
-      return await originalUpdateHistory(mutator);
-    }) as typeof doc.sessionData.commands.applyHistoryAction;
+      await apply(input);
+    });
 
     try {
-      const host = handler as unknown as {
-        beginConversationTurn(sessionId: SessionId): string;
-        enqueueACPUpdate(sessionId: SessionId, update: AcpSessionNotification): void;
-        flushACPUpdatesNow(sessionId: SessionId): Promise<void>;
-      };
-
-      host.beginConversationTurn(sessionId);
-      host.enqueueACPUpdate(sessionId, {
-        sessionId,
-        update: {
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: 'before ' },
-        },
-      });
-      host.enqueueACPUpdate(sessionId, {
+      const first = handler['beginConversationTurn'](sessionId);
+      enqueueText('complete');
+      const middle = handler['beginConversationTurn'](sessionId);
+      enqueueText('before ');
+      handler['enqueueACPUpdate'](sessionId, {
         sessionId,
         update: {
           sessionUpdate: 'agent_message_chunk',
@@ -2532,26 +3753,25 @@ describe('MessageHandler ACP batching', () => {
           },
         },
       });
-      host.enqueueACPUpdate(sessionId, {
-        sessionId,
-        update: {
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: 'after' },
-        },
-      });
+      enqueueText('after');
+      const last = handler['beginConversationTurn'](sessionId);
+      enqueueText('queued');
 
-      await host.flushACPUpdatesNow(sessionId);
+      await handler['flushACPUpdatesNow'](sessionId);
 
       expect(uploadFileMock).toHaveBeenCalledTimes(1);
-      const items = readItems((await doc.sessionData.history.readAll())[0]);
-      expect(items.map((item) => item.type)).toEqual(['text', 'file', 'text']);
-      expect(items[0]).toEqual({ type: 'text', text: 'before ' });
-      expect(items[1]).toMatchObject({
-        type: 'file',
-        fileId: 'file-retried',
-        fileName: 'retry.txt',
-      });
-      expect(items[2]).toEqual({ type: 'text', text: 'after' });
+      expect(await backend.readHistory()).toMatchObject([
+        { id: first, items: [{ type: 'text', text: 'complete' }] },
+        {
+          id: middle,
+          items: [
+            { type: 'text', text: 'before ' },
+            { type: 'file', fileId: 'file-retried', fileName: 'retry.txt' },
+            { type: 'text', text: 'after' },
+          ],
+        },
+        { id: last, items: [{ type: 'text', text: 'queued during flush' }] },
+      ]);
     } finally {
       await destroyRepoOnRealTimers(repo);
     }
@@ -2807,8 +4027,7 @@ describe('MessageHandler ACP batching', () => {
     const editEvidence = {
       path: '/tmp/a.txt',
       changeType: 'update',
-      contentOldText: 'old',
-      contentNewText: 'new',
+      contentDiff: { oldText: 'old', newText: 'new' },
     };
     const internals = handler as unknown as {
       codeCollabV2TurnDiffs: Map<string, unknown[]>;
@@ -3230,9 +4449,9 @@ describe('MessageHandler ACP batching', () => {
       });
 
       reportsActivity = true;
-      nativeWork = 'background';
+      nativeWork = 'running';
       for (const listener of listeners.get('onNativeWorkChanged') ?? []) {
-        listener(sessionId, 'background');
+        listener(sessionId, 'running');
       }
       expect(woken).toEqual([]);
       expect(await authority.settled(sessionId, 'u-1')).toEqual({
@@ -3240,11 +4459,20 @@ describe('MessageHandler ACP batching', () => {
         reason: 'native_work_active',
       });
 
+      nativeWork = 'background';
+      for (const listener of listeners.get('onNativeWorkChanged') ?? []) {
+        listener(sessionId, 'background');
+      }
+      expect(woken).toEqual([sessionId]);
+      expect(await authority.settled(sessionId, 'u-1')).toEqual({
+        value: 'yes',
+        reason: 'group_settled',
+      });
+
       nativeWork = null;
       for (const listener of listeners.get('onNativeWorkChanged') ?? []) {
         listener(sessionId, null);
       }
-      expect(woken).toEqual([sessionId]);
       expect(await authority.settled(sessionId, 'u-1')).toEqual({
         value: 'yes',
         reason: 'group_settled',

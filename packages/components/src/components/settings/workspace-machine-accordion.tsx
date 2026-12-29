@@ -12,6 +12,15 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, focus, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { UserAvatar } from '@/components/user-avatar';
 import { withClassName } from '@/lib/stylex';
+import {
+  formatCloudMachineDisplayStateLabel,
+  formatCloudMachineProvisionStage,
+  type CloudMachineDisplayInfo,
+} from '@/lib/cloud-machines';
+import {
+  CloudMachineSpecBadge,
+  CloudMachineStatusIndicator,
+} from '@/components/shared/cloud-machine-status';
 import { settingsRecordsCard } from './compact-layout';
 import type { MachineTabOwner } from './machine-tab-list';
 
@@ -23,6 +32,7 @@ export type WorkspaceMachineAccordionMeta = {
   owner: MachineTabOwner | null;
   directoryCount: number;
   agentCount: number;
+  cloudDisplay?: CloudMachineDisplayInfo | null;
 };
 
 /** A small `@lody/ui` button's inline padding (`button.paddingXSmall`). */
@@ -41,7 +51,9 @@ const styles = stylex.create({
     justifyContent: 'flex-end',
     gap: space[1.5],
     minWidth: 0,
-    fontSize: '11px',
+    fontSize: uiText.captionSize,
+    lineHeight: uiText.captionLeading,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   /** In the row the summary shares one line with the name, and gives way first. */
@@ -102,7 +114,8 @@ const styles = stylex.create({
     backgroundColor: 'transparent',
     color: 'inherit',
     fontFamily: 'inherit',
-    fontSize: '1em',
+    fontSize: uiText.bodySize,
+    lineHeight: uiText.bodyLeading,
     textAlign: 'start',
     cursor: 'pointer',
     outlineStyle: 'none',
@@ -148,6 +161,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     fontWeight: 400,
     color: colors.label,
   },
@@ -170,7 +184,7 @@ const styles = stylex.create({
    */
   fleetGrid: {
     display: 'grid',
-    gridTemplateColumns: '10px minmax(0, 1fr) minmax(96px, 160px) 96px 14px',
+    gridTemplateColumns: '14px minmax(0, 1fr) clamp(76px, 24%, 160px) minmax(96px, auto) 14px',
     alignItems: 'center',
     columnGap: space[3],
     paddingInline: space[4],
@@ -205,41 +219,58 @@ const styles = stylex.create({
   },
   fleetMain: {
     minWidth: 0,
+    overflow: 'hidden',
     display: 'flex',
     flexDirection: 'column',
     gap: '2px',
   },
   fleetNameLine: {
     display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
-    gap: space[2],
+    columnGap: space[2],
+    rowGap: '2px',
     minWidth: 0,
   },
   fleetName: {
     minWidth: 0,
+    maxWidth: '100%',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
     fontWeight: 500,
     color: colors.label,
+  },
+  fleetBadge: {
+    maxWidth: '100%',
+    minWidth: 0,
   },
   fleetMeta: {
     minWidth: 0,
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
   },
   fleetMetaSep: { paddingInline: space[1], color: colors.tertiaryLabel },
-  fleetMono: { fontFamily: 'var(--font-mono, ui-monospace, monospace)', fontSize: '0.95em' },
+  fleetMetaError: { color: colors.destructive },
+  fleetMono: {
+    fontFamily: 'var(--font-mono, ui-monospace, monospace)',
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
+  },
   fleetOwner: {
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
     minWidth: 0,
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   fleetOwnerName: {
@@ -255,13 +286,17 @@ const styles = stylex.create({
     minWidth: 0,
   },
   fleetPingOk: {
-    color: colors.success,
+    color: {
+      default: `color-mix(in oklab, ${colors.success} 82%, ${colors.label})`,
+      ':hover': `color-mix(in oklab, ${colors.success} 82%, ${colors.label})`,
+    },
     fontVariantNumeric: 'tabular-nums',
   },
   /** Status text sits where a small button's label does, so the column has one edge. */
   fleetStatusText: {
     paddingInline: FLEET_STATUS_INSET,
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.tertiaryLabel,
     whiteSpace: 'nowrap',
   },
@@ -298,20 +333,29 @@ function Summary({
   inRow: boolean;
 }) {
   const { t } = useTranslation();
-  const { machine, isLocal, isPrivate, owner, directoryCount, agentCount } = meta;
+  const { machine, isLocal, isPrivate, owner, directoryCount, agentCount, cloudDisplay } = meta;
 
   return (
     <div {...withClassName(stylex.props(styles.summary, inRow && styles.summaryInRow), className)}>
+      {cloudDisplay ? <CloudMachineSpecBadge shape={cloudDisplay.shape} /> : null}
       {isLocal ? <Badge>{t('workspace.machines.thisDevice', 'This machine')}</Badge> : null}
       {isPrivate ? (
         <Badge icon={<LockKeyhole aria-hidden {...stylex.props(styles.glyph)} />}>
           {t('workspace.machines.private', 'Private')}
         </Badge>
       ) : null}
-      <Badge icon={<Laptop aria-hidden {...stylex.props(styles.glyph)} />}>
-        <span {...stylex.props(styles.os)}>{machine.os || '-'}</span>
-      </Badge>
-      <Badge>{machine.cliVersion ? `v${machine.cliVersion}` : t('machines.never', 'Never')}</Badge>
+      {cloudDisplay?.region ? (
+        <Badge>{cloudDisplay.region}</Badge>
+      ) : (
+        <>
+          <Badge icon={<Laptop aria-hidden {...stylex.props(styles.glyph)} />}>
+            <span {...stylex.props(styles.os)}>{machine.os || '-'}</span>
+          </Badge>
+          <Badge>
+            {machine.cliVersion ? `v${machine.cliVersion}` : t('machines.never', 'Never')}
+          </Badge>
+        </>
+      )}
       <span {...stylex.props(styles.count)}>
         <Folder aria-hidden {...stylex.props(styles.countIcon)} />
         {t('settings.machines.directoryCountSummary', {
@@ -379,9 +423,11 @@ export function WorkspaceMachineAccordionRow({
 }) {
   const { t } = useTranslation();
   const machineName = meta.machine.name || meta.machine.id;
-  const statusLabel = meta.isOnline
-    ? t('workspace.machines.online', 'Online')
-    : t('workspace.machines.offline', 'Offline');
+  const statusLabel = meta.cloudDisplay
+    ? formatCloudMachineDisplayStateLabel(meta.cloudDisplay.displayState, t)
+    : meta.isOnline
+      ? t('workspace.machines.online', 'Online')
+      : t('workspace.machines.offline', 'Offline');
 
   return (
     <div {...stylex.props(styles.row, expanded && styles.rowExpanded)}>
@@ -404,13 +450,22 @@ export function WorkspaceMachineAccordionRow({
         }
         onClick={onToggle}
       >
-        <span
-          role="img"
-          aria-label={statusLabel}
-          {...stylex.props(styles.dot, meta.isOnline && styles.dotOnline)}
-        >
-          {meta.isOnline ? <span aria-hidden {...stylex.props(styles.onlineHalo)} /> : null}
-        </span>
+        {meta.cloudDisplay ? (
+          <CloudMachineStatusIndicator
+            displayState={meta.cloudDisplay.displayState}
+            label={statusLabel}
+            size="md"
+            breathe
+          />
+        ) : (
+          <span
+            role="img"
+            aria-label={statusLabel}
+            {...stylex.props(styles.dot, meta.isOnline && styles.dotOnline)}
+          >
+            {meta.isOnline ? <span aria-hidden {...stylex.props(styles.onlineHalo)} /> : null}
+          </span>
+        )}
         <span {...stylex.props(styles.name)}>{machineName}</span>
         <Summary meta={meta} showOwner={false} inRow />
         <ChevronDown
@@ -503,9 +558,14 @@ export function WorkspaceMachineFleetRow({
 }) {
   const { t } = useTranslation();
   const machineName = meta.machine.name || meta.machine.id;
-  const statusLabel = meta.isOnline
-    ? t('workspace.machines.online', 'Online')
-    : t('workspace.machines.offline', 'Offline');
+  const cloudDisplay = meta.cloudDisplay;
+  const statusLabel = cloudDisplay
+    ? formatCloudMachineDisplayStateLabel(cloudDisplay.displayState, t)
+    : meta.isOnline
+      ? t('workspace.machines.online', 'Online')
+      : t('workspace.machines.offline', 'Offline');
+  const canInlinePing =
+    isOwn && meta.isOnline && onPing && (!cloudDisplay || cloudDisplay.displayState === 'awake');
   const sep = <span {...stylex.props(styles.fleetMetaSep)}>·</span>;
 
   return (
@@ -528,30 +588,79 @@ export function WorkspaceMachineFleetRow({
       }}
       {...stylex.props(styles.fleetGrid, styles.fleetRow)}
     >
-      <span
-        role="img"
-        aria-label={statusLabel}
-        {...stylex.props(styles.dot, meta.isOnline && styles.dotOnline)}
-      >
-        {meta.isOnline ? <span aria-hidden {...stylex.props(styles.onlineHalo)} /> : null}
-      </span>
+      {cloudDisplay ? (
+        <CloudMachineStatusIndicator
+          displayState={cloudDisplay.displayState}
+          label={statusLabel}
+          size="md"
+          breathe
+        />
+      ) : (
+        <span
+          role="img"
+          aria-label={statusLabel}
+          {...stylex.props(styles.dot, meta.isOnline && styles.dotOnline)}
+        >
+          {meta.isOnline ? <span aria-hidden {...stylex.props(styles.onlineHalo)} /> : null}
+        </span>
+      )}
 
       <div {...stylex.props(styles.fleetMain)}>
         <div {...stylex.props(styles.fleetNameLine)}>
           <span {...stylex.props(styles.fleetName)}>{machineName}</span>
+          {cloudDisplay ? <CloudMachineSpecBadge shape={cloudDisplay.shape} /> : null}
           {meta.isLocal ? (
-            <Badge>{t('workspace.machines.thisDevice', 'This machine')}</Badge>
+            <Badge className={stylex.props(styles.fleetBadge).className}>
+              {t('workspace.machines.thisDevice', 'This machine')}
+            </Badge>
           ) : null}
           {hasUpdate ? (
-            <Badge tone="warning">{t('settings.machines.updateBadge', 'Update')}</Badge>
+            <Badge tone="warning" className={stylex.props(styles.fleetBadge).className}>
+              {t('settings.machines.updateBadge', 'Update')}
+            </Badge>
           ) : null}
         </div>
         <div {...stylex.props(styles.fleetMeta)}>
-          {meta.machine.os || '-'}
-          {sep}
-          <span {...stylex.props(styles.fleetMono)}>
-            {meta.machine.cliVersion ? `v${meta.machine.cliVersion}` : t('machines.never', 'Never')}
-          </span>
+          {cloudDisplay ? (
+            <>
+              <span>{t('cloudMachines.badgeLabel', 'Cloud Machine')}</span>
+              {cloudDisplay.displayState === 'provisioning' ? (
+                <>
+                  {sep}
+                  <span>{formatCloudMachineProvisionStage(cloudDisplay.provisionStage, t)}</span>
+                </>
+              ) : cloudDisplay.displayState === 'error' ? (
+                <>
+                  {sep}
+                  <span {...stylex.props(styles.fleetMetaError)}>
+                    {formatCloudMachineDisplayStateLabel('error', t)}
+                  </span>
+                </>
+              ) : null}
+              {cloudDisplay.region ? (
+                <>
+                  {sep}
+                  <span>{cloudDisplay.region}</span>
+                </>
+              ) : null}
+              {meta.machine.cliVersion ? (
+                <>
+                  {sep}
+                  <span {...stylex.props(styles.fleetMono)}>v{meta.machine.cliVersion}</span>
+                </>
+              ) : null}
+            </>
+          ) : (
+            <>
+              {meta.machine.os || '-'}
+              {sep}
+              <span {...stylex.props(styles.fleetMono)}>
+                {meta.machine.cliVersion
+                  ? `v${meta.machine.cliVersion}`
+                  : t('machines.never', 'Never')}
+              </span>
+            </>
+          )}
           {sep}
           {t('settings.machines.directoryCountSummary', {
             count: meta.directoryCount,
@@ -575,7 +684,7 @@ export function WorkspaceMachineFleetRow({
       </div>
 
       <div {...stylex.props(styles.fleetPingCell)}>
-        {isOwn && meta.isOnline && onPing ? (
+        {canInlinePing ? (
           <Button
             type="button"
             variant="ghost"
@@ -602,7 +711,14 @@ export function WorkspaceMachineFleetRow({
             )}
           </Button>
         ) : (
-          <span {...stylex.props(styles.fleetStatusText)}>{statusLabel}</span>
+          <span
+            {...stylex.props(
+              styles.fleetStatusText,
+              cloudDisplay?.displayState === 'error' && styles.fleetMetaError
+            )}
+          >
+            {statusLabel}
+          </span>
         )}
       </div>
 

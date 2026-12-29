@@ -7,9 +7,84 @@ const SHELL_WRAPPER = /^(?:\/(?:usr\/)?(?:local\/)?bin\/)?(?:bash|sh|zsh|dash|fi
 /** `-c`, `-lc`, `-cl`: the flag after which the shell's one argument is the script. */
 const SHELL_SCRIPT_FLAG = /^-(?:l?c|cl)$/u;
 const SHELL_SAFE_WORD = /^[\w@%+=:,./~-]+$/u;
+const COMMAND_ACTION_PREFIX = /^(run|execute|bash|shell|command)(:|\s)\s*([\s\S]+)$/iu;
+/**
+ * Prose prefixes that wrap an inline Markdown code span (e.g. `Check \`...\``,
+ * `运行 \`...\``) rather than POSIX shell command substitution (`echo \`date\``).
+ */
+const MARKDOWN_PROSE_PREFIX = /^(?:[A-Z][a-z]+(?::|\s)|[^\x00-\x7F])/u;
 
 const quoteShellWord = (word: string) =>
   word === '' ? "''" : SHELL_SAFE_WORD.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`;
+
+const unwrapOuterBackticks = (value: string): string | null => {
+  const trimmed = value.trim();
+  const fenced = extractFencedToolText(trimmed);
+  if (fenced !== null) return fenced.trim();
+  const doubleTick = /^``([\s\S]*?)``$/u.exec(trimmed);
+  if (doubleTick && !doubleTick[1]!.includes('``')) return doubleTick[1]!.trim();
+  const singleTick = /^`([^`]+)`$/u.exec(trimmed);
+  if (singleTick) return singleTick[1]!.trim();
+  // Unclosed leading backtick left behind by history truncation (e.g. `` `git status…``).
+  if (trimmed.startsWith('`') && !trimmed.slice(1).includes('`')) {
+    return trimmed.slice(1).trim();
+  }
+  return null;
+};
+
+/**
+ * Unwraps Markdown inline-code backticks (`…` or ``…``) embedded inside prose
+ * or title text, plus any unmatched backtick left behind by truncation.
+ */
+export function stripInlineMarkdownBackticks(value: string): string {
+  if (!value.includes('`')) return value;
+  return value.replace(/``([\s\S]*?)``/gu, (_, inner: string) => inner.trim()).replace(/`/gu, '');
+}
+
+/**
+ * Strips raw Markdown code wrapping from a command string rendered inside a
+ * code box: fenced blocks, outer single/double backticks, leading verb+backtick
+ * wrappers (such as ``Run `pnpm --filter @relay/web test ...` ``, including
+ * truncated titles missing their closing backtick), and embedded Markdown
+ * inline-code spans in prose titles, while preserving genuine POSIX shell
+ * command substitution (such as ``echo `date` ``, ``bash -c 'echo `id`'``,
+ * ``command -v `basename $SHELL` ``) and quoted literal backticks (such as
+ * ``rg '```' README.md``).
+ */
+export function stripCommandBackticks(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed.includes('`')) return value;
+
+  const unwrappedWhole = unwrapOuterBackticks(trimmed);
+  if (unwrappedWhole !== null) return unwrappedWhole;
+
+  const prefixMatch = COMMAND_ACTION_PREFIX.exec(trimmed);
+  if (prefixMatch) {
+    const [, verb, separator, rawRest] = prefixMatch;
+    const rest = rawRest!.trim();
+    const unwrappedRest = unwrapOuterBackticks(rest);
+    if (unwrappedRest !== null) return unwrappedRest;
+    // Lowercase space-separated invocations (`bash -c 'echo `id`'`,
+    // `command -v `basename $SHELL``) are genuine shell commands, not prose titles.
+    const isTitleWrapper = rest.startsWith('`') || separator === ':' || /^[A-Z]/u.test(verb!);
+    if (isTitleWrapper) {
+      return stripInlineMarkdownBackticks(trimmed);
+    }
+    return value;
+  }
+
+  // Multiple backtick-wrapped spans starting with code (`a` && `b`, ``a`` && ``b``)
+  // or capitalized/non-ASCII prose titles (`Check `git status``, `运行 `pnpm test``).
+  if (
+    /^`[^`]+`/u.test(trimmed) ||
+    /^``[\s\S]+?``/u.test(trimmed) ||
+    MARKDOWN_PROSE_PREFIX.test(trimmed)
+  ) {
+    return stripInlineMarkdownBackticks(trimmed);
+  }
+
+  return value;
+}
 
 /**
  * The command a reader would have typed. Codex stores `["/bin/bash", "-lc",
@@ -24,26 +99,23 @@ export function formatToolCommand(block: TerminalCommandLike): string {
   const args = (block.args ?? []).map((arg) => normalizeWorktreePathsInText(String(arg)));
   if (SHELL_WRAPPER.test(command)) {
     const [first, second, third] = args;
-    if (args.length === 2 && first && SHELL_SCRIPT_FLAG.test(first)) return second ?? '';
-    if (args.length === 3 && first === '-l' && second === '-c') return third ?? '';
+    if (args.length === 2 && first && SHELL_SCRIPT_FLAG.test(first)) {
+      return stripCommandBackticks(second ?? '');
+    }
+    if (args.length === 3 && first === '-l' && second === '-c') {
+      return stripCommandBackticks(third ?? '');
+    }
   }
-  if (args.length === 0) return command;
+  if (args.length === 0) return stripCommandBackticks(command);
   return [command, ...args.map(quoteShellWord)].filter(Boolean).join(' ');
 }
 
 const collapseWhitespace = (value: string) => value.replace(/\s+/gu, ' ').trim();
 
-const stripFence = (value: string) => {
-  const fenced = extractFencedToolText(value);
-  if (fenced !== null) return fenced;
-  const inline = /^`([^`]+)`$/u.exec(value.trim());
-  return inline ? (inline[1] ?? '') : value;
-};
-
 const visibleCommandText = (value: string) =>
   // A provider can link a file path inside a textual command echo. The reader
   // sees the link label, so compare that visible text with the structured command.
-  stripFence(value).replace(/\[([^\]\n]+)\]\((?:<[^>\n]+>|[^)\n]+)\)/gu, '$1');
+  (unwrapOuterBackticks(value) ?? value).replace(/\[([^\]\n]+)\]\((?:<[^>\n]+>|[^)\n]+)\)/gu, '$1');
 
 /**
  * Whether a tool's text block only restates its command. Some agents send the

@@ -17,7 +17,7 @@ export type SearchableSelectGroup<TOption extends SearchableSelectOption> = {
 
 export type SearchableSelectProps<TOption extends SearchableSelectOption> = {
   value: string | null;
-  onChange: (value: string) => void;
+  onChange: (value: string | null) => void;
   /** Flat list, or `groups` when the rows are sectioned; give one of the two. */
   options?: readonly TOption[];
   groups?: readonly SearchableSelectGroup<TOption>[];
@@ -28,6 +28,13 @@ export type SearchableSelectProps<TOption extends SearchableSelectOption> = {
   disabled?: boolean;
   size?: 'small' | 'medium' | 'large';
   align?: 'start' | 'center' | 'end';
+  /**
+   * While a value is selected, an ungrouped first row offers the way back to
+   * the unselected state; picking it reports `null` to `onChange`.
+   */
+  clearLabel?: string;
+  /** Draws the clear row but keeps it inert — the machine cannot clear yet. */
+  clearDisabled?: boolean;
   /** Trigger content for the selected option; defaults to its label, or the placeholder. */
   renderValue?: (option: TOption) => ReactNode;
   renderOption?: (option: TOption) => ReactNode;
@@ -79,6 +86,9 @@ function renderSections<TOption extends SearchableSelectOption>(
   );
 }
 
+/** The clear row's synthetic value; model selectors never contain a NUL. */
+const CLEAR_VALUE = '\0clear';
+
 function PlainList<TOption extends SearchableSelectOption>({
   value,
   onChange,
@@ -86,6 +96,8 @@ function PlainList<TOption extends SearchableSelectOption>({
   byValue,
   ariaLabel,
   placeholder,
+  clearLabel,
+  clearDisabled,
   disabled,
   size,
   align,
@@ -104,7 +116,8 @@ function PlainList<TOption extends SearchableSelectOption>({
       value={value}
       disabled={disabled}
       onValueChange={(next) => {
-        if (next != null) onChange(String(next));
+        if (next === CLEAR_VALUE) onChange(null);
+        else if (next != null) onChange(String(next));
       }}
     >
       <Select.Trigger size={size} aria-label={ariaLabel}>
@@ -115,6 +128,11 @@ function PlainList<TOption extends SearchableSelectOption>({
         )}
       </Select.Trigger>
       <Select.Content align={align}>
+        {clearLabel != null && value != null ? (
+          <Select.Item value={CLEAR_VALUE} disabled={clearDisabled}>
+            {clearLabel}
+          </Select.Item>
+        ) : null}
         {renderSections(sections, Select, (option) => (
           <Select.Item
             key={option.value}
@@ -146,9 +164,15 @@ function SearchList<TOption extends SearchableSelectOption>({
   renderOption,
   optionEndContent,
   searchText,
+  clearLabel,
+  clearDisabled,
 }: ListProps<TOption>) {
   const [query, setQuery] = useState('');
-  const allValues = useMemo(() => [...byValue.keys()], [byValue]);
+  const clearOffered = clearLabel != null && value != null;
+  const allValues = useMemo(
+    () => (clearOffered ? [CLEAR_VALUE, ...byValue.keys()] : [...byValue.keys()]),
+    [byValue, clearOffered]
+  );
   const matches = useMemo(
     () =>
       new Set(
@@ -170,7 +194,10 @@ function SearchList<TOption extends SearchableSelectOption>({
   return (
     <Combobox.Root
       items={allValues}
-      filteredItems={visible.flatMap((section) => section.options.map((option) => option.value))}
+      filteredItems={[
+        ...(clearOffered ? [CLEAR_VALUE] : []),
+        ...visible.flatMap((section) => section.options.map((option) => option.value)),
+      ]}
       inputValue={query}
       onInputValueChange={setQuery}
       onOpenChange={(open) => {
@@ -179,9 +206,12 @@ function SearchList<TOption extends SearchableSelectOption>({
       autoHighlight
       value={value}
       disabled={disabled}
-      itemToStringLabel={(item: string) => byValue.get(item)?.label ?? item}
+      itemToStringLabel={(item: string) =>
+        item === CLEAR_VALUE ? (clearLabel ?? item) : (byValue.get(item)?.label ?? item)
+      }
       onValueChange={(next: string | null) => {
-        if (next != null) onChange(next);
+        if (next === CLEAR_VALUE) onChange(null);
+        else if (next != null) onChange(next);
       }}
     >
       <Combobox.Button size={size} aria-label={ariaLabel} placeholder={placeholder}>
@@ -192,6 +222,11 @@ function SearchList<TOption extends SearchableSelectOption>({
         search={<Combobox.Search aria-label={searchPlaceholder} placeholder={searchPlaceholder} />}
         empty={<Combobox.Empty>{emptyText}</Combobox.Empty>}
       >
+        {clearOffered ? (
+          <Combobox.Item value={CLEAR_VALUE} disabled={clearDisabled}>
+            {clearLabel}
+          </Combobox.Item>
+        ) : null}
         {renderSections(visible, Combobox, (option) => (
           <Combobox.Item
             key={option.value}

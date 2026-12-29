@@ -1,0 +1,32 @@
+---
+title: '20261225-0.125.0'
+version: 0.125.0
+date: 2026-12-25
+description: Adds cross-platform Pull Requests Overview with split detail view, parent-grouped sub-conversations and text forking, upgraded scheduled send and command palette, expanded GenUI and image compression, instant dialog responses, and stability fixes.
+---
+
+Version 0.125.0
+
+### ✨ Features
+
+- **Pull Requests Overview & split detail view (Desktop & Mobile)**:
+  - Added a Pull Requests overview with a resizable split detail view on desktop, linked conversations, machine-local PR/MR listing, GitLab MR environment URLs, customizable sidebar navigation, PR link open destination preference, and local `gh` CLI fallback.
+  - Shipped native Pull Requests Overview on both iOS and Android.
+- **Session organization & forking**: Grouped sub-conversations under their parent in the sidebar, added **Move to Section** to every session menu and **New chat** to sidebar repository rows, added text-based conversation forking, grouped sub-conversations by status in the right panel, and kept detached side-panel windows open across workspace route changes.
+- **Scheduled send, command palette & workflow upgrades**: Added a delay slider and repeating interval support to scheduled sends, overhauled command palette first-fold layout and focus restoration, prioritized frequently picked items in the Slash Hub, added an **Open in Lody Browser** chat link context menu and an actionable URL bar in the Browser Preview empty state, displayed average output TPS in turn details, and added a persistent **Restart to update** button in the sidebar footer.
+- **GenUI expressivity & image handling**: Expanded GenUI components and sandboxed interactive capabilities, added conservative automatic image upload compression, and added a canvas width slider when sharing chat images.
+
+### 🛠️ Improvements
+
+- **Instant dialog responses & undo toasts**: Closed confirmed dialogs and sheets immediately across desktop and mobile without waiting for remote replies, added a 5-second Undo toast for Settle and Archive actions, and made session tab switching instantaneous.
+- **Automatic worktree reclamation**: Automatically reclaimed clean Git worktrees from long-settled conversations to free local disk space.
+- **Editor, navigation & visual polish**: Unified composer undo/redo history and native Markdown selection copy/paste, added a unified Diff/File workflow without tab squishing in the right panel, refined dark-mode diff contrast, zero-flash theme switching, keyboard shortcut alignment, and embedded terminal tab labels, silenced mobile pushes while desktop is open, and reused visible conversation windows on desktop notification click.
+- **Cross-platform sync format upgrade**: Upgraded conversation sync format and mobile session isolation (updating desktop, CLI, and iOS/Android clients together is recommended for full conversation sync compatibility).
+
+### 🐛 Fixes
+
+- Fixed closing side chats from triggering deletion, tightened permanent deletion permissions, and kept conversations with sent messages when their tab is closed.
+- Fixed settled sessions still appearing on the Now board, pressing Enter sending while the Slash Hub is open, duplicate checkboxes on Today to-do rows, and misaligned drop handles on empty Today days.
+- Fixed tool-returned images not rendering, dragging conversations with long titles, opening ordinary files with their default app, and built-in browser / detached panel interactions.
+- Fixed lost GitLab worktree context, Codex command status splitting across rows, pending permission requests not cancelling when a turn stops, unready ACP sessions before prompting, and transient error flashes when accepting invitations or reconnecting.
+- Fixed misleading errors for invalid permission options in scheduled tasks.

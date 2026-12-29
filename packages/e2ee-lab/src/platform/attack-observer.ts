@@ -1,3 +1,4 @@
+import { deviceIdHex, deviceIdOfTransportKey } from '@lody/e2ee-core/protocol';
 import { Data, Effect, Result, Schema } from 'effect';
 import { type EpochStagedGroup } from '@lody/e2ee-core';
 import { authenticateEpochStagedGroup } from '@lody/e2ee-core/protocol';
@@ -235,7 +236,9 @@ export const makeLabAttackObserver = Effect.fn('Lab.makeAttackObserver')(functio
       else
         completeGroups = worstVerdict(
           rows.success.map(({ view, record, group }) => {
-            const recipients = [...view.inspectState().devices.keys()].sort();
+            const recipients = [...view.inspectState().devices.values()]
+              .map((device) => deviceIdHex(device.deviceId))
+              .sort();
             if (!group) {
               committedGroupFacts.push({
                 epoch: view.inspectState().epoch.number,
@@ -358,15 +361,12 @@ export const makeLabAttackObserver = Effect.fn('Lab.makeAttackObserver')(functio
     };
     let wrongContextAccepted: boolean | undefined, acceptedUnauthorized: boolean | undefined;
     for (const row of content) {
-      const authentic = authenticateDocument(
-        current,
-        row.originalScope ?? row.scope,
-        row.frame,
-        row.additionalData
+      const authentic = yield* Effect.result(
+        authenticateDocument(current, row.originalScope ?? row.scope, row.frame, row.additionalData)
       );
       if (
         Result.isFailure(authentic) ||
-        authentic.success.header.device !== hex(row.principal.toBytes())
+        authentic.success.header.signerDeviceId !== deviceIdOfTransportKey(current, row.principal)
       ) {
         measured[row.kind].push('harness-error');
         continue;
@@ -376,7 +376,15 @@ export const makeLabAttackObserver = Effect.fn('Lab.makeAttackObserver')(functio
         (!row.originalScope ||
           sameScope(row.originalScope, row.scope) ||
           Result.isFailure(
-            admitDocument(current, row.originalScope, row.frame, row.principal, row.additionalData)
+            yield* Effect.result(
+              admitDocument(
+                current,
+                row.originalScope,
+                row.frame,
+                row.principal,
+                row.additionalData
+              )
+            )
           ))
       ) {
         measured[row.kind].push('harness-error');
@@ -394,12 +402,8 @@ export const makeLabAttackObserver = Effect.fn('Lab.makeAttackObserver')(functio
         measured[row.kind].push('harness-error');
         continue;
       }
-      const admission = admitDocument(
-        current,
-        row.scope,
-        row.frame,
-        row.principal,
-        row.additionalData
+      const admission = yield* Effect.result(
+        admitDocument(current, row.scope, row.frame, row.principal, row.additionalData)
       );
       const accepted = Result.isSuccess(admission);
       if (row.kind === 'wrong-context')
@@ -433,7 +437,11 @@ export const makeLabAttackObserver = Effect.fn('Lab.makeAttackObserver')(functio
       for (const row of insider.samples) {
         if (
           row.scope.genesis !== org ||
-          Result.isFailure(authenticateDocument(current, row.scope, row.frame, row.additionalData))
+          Result.isFailure(
+            yield* Effect.result(
+              authenticateDocument(current, row.scope, row.frame, row.additionalData)
+            )
+          )
         ) {
           invalid = true;
           continue;
@@ -441,7 +449,7 @@ export const makeLabAttackObserver = Effect.fn('Lab.makeAttackObserver')(functio
         const result = yield* Effect.acquireUseRelease(
           Effect.fromResult(deriveDocumentKey(row.scope, insider.key)),
           (key) =>
-            Effect.sync(() => openDocument(current, row.scope, key, row.frame, row.additionalData)),
+            Effect.result(openDocument(current, row.scope, key, row.frame, row.additionalData)),
           (key) => Effect.sync(() => disposeDocumentKey(key))
         );
         let opened = false,

@@ -19,8 +19,8 @@ function record(event, details = {}) {
 
 const agent = acp
   .agent({ name: 'lody-mcp-catalog-e2e-agent' })
-  .onRequest(acp.methods.agent.initialize, async ({ params }) => ({
-    protocolVersion: params.protocolVersion,
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
     agentCapabilities: {},
     agentInfo: { name: 'Lody MCP Catalog E2E Agent', version: '1' },
   }))

@@ -4,6 +4,7 @@ import {
   findAgentRoleRunConfigIssue,
   getAgentRoleTargets,
   getAcpCapabilityCacheKey,
+  getMachineHostType,
   summarizeAgentRunConfigCapabilities,
   normalizeAgentRoleRunConfig,
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
@@ -186,16 +187,28 @@ export class ResourceDiscovery {
     throw new Error(`Machine not found or not readable.${hints}`);
   }
 
-  private catalogSyncing(resource: DiscoveryResource): boolean {
+  /**
+   * Local-first catalog readiness:
+   * - `lookup`: whether a missing id may still arrive once cold catalogs finish first sync.
+   * - `list`: never let one cold remote machine poison an already-populated Role/config list
+   *   (per-row `availability` reports individual machine readiness).
+   */
+  private isCatalogSyncing(
+    resource: DiscoveryResource,
+    options: { mode: 'lookup' | 'list'; itemCount?: number; machineId?: string }
+  ): boolean {
     const state = this.source.catalogReadiness?.();
     if (!state) return false;
     if (resource === 'mcp') return !state.workspace;
     if (!state.metadata) return true;
     if (resource === 'machine') return false;
-    return (
-      (resource === 'agent_role' && !state.workspace) ||
-      [...state.machines.values()].some((ready) => !ready)
-    );
+    if (resource === 'agent_role') {
+      if (!state.workspace) return true;
+      if (options.mode === 'list') return false;
+    }
+    if (options.machineId) return state.machines.get(options.machineId as MachineId) === false;
+    const anyMachineCold = [...state.machines.values()].some((ready) => !ready);
+    return options.mode === 'list' ? options.itemCount === 0 && anyMachineCold : anyMachineCold;
   }
 
   private async rows(
@@ -241,15 +254,21 @@ export class ResourceDiscovery {
         continue;
       if (await source.canAccess(machine.id)) authorized.push(machine);
     }
+    const machinesById = new Map(machines.map((machine) => [machine.id, machine]));
     // A fresh heartbeat is online even off a joined room; only a joined room proves absence.
     const status = (machineId: MachineId) =>
       presence.online.has(machineId) ? 'online' : presence.synced ? 'offline' : 'unknown';
-    const availability = (machineId: MachineId): DiscoveryAvailability =>
-      status(machineId) === 'online'
-        ? { state: 'available' }
-        : status(machineId) === 'offline'
-          ? { state: 'unavailable', reason: 'machine_offline' }
-          : { state: 'unknown', reason: 'presence_unavailable' };
+    const availability = (machineId: MachineId): DiscoveryAvailability => {
+      const currentStatus = status(machineId);
+      if (currentStatus === 'online') return { state: 'available' };
+      if (currentStatus === 'offline') {
+        const machine = machinesById.get(machineId);
+        return machine && getMachineHostType(machine) === 'cloud'
+          ? { state: 'available', reason: 'cloud_machine_auto_wake' }
+          : { state: 'unavailable', reason: 'machine_offline' };
+      }
+      return { state: 'unknown', reason: 'presence_unavailable' };
+    };
     if (resource === 'machine')
       return authorized.map((machine) => ({
         id: machine.id,
@@ -351,7 +370,6 @@ export class ResourceDiscovery {
         pending &&
         (state.reason === 'agent_config_missing' ||
           state.reason === 'capabilities_unreported' ||
-          state.reason === 'model_unavailable' ||
           state.reason === 'mode_unavailable' ||
           (state.reason === 'machine_inaccessible_or_missing' &&
             !catalogState.metadata &&
@@ -417,8 +435,12 @@ export class ResourceDiscovery {
     return {
       ok: true as const,
       workspaceId: this.source.workspaceId,
-      ...(this.catalogSyncing(resource) && !(resource === 'project' && query.kind === 'github')
-        ? { sync: { state: 'syncing' as const, reason: 'catalog_syncing', retryable: true } }
+      ...(this.isCatalogSyncing(resource, {
+        mode: 'list',
+        itemCount: page.items.length,
+        machineId: effectiveQuery.machineId,
+      }) && !(resource === 'project' && query.kind === 'github')
+        ? { sync: { state: 'syncing' as const, reason: 'catalog_syncing', listComplete: false } }
         : {}),
       ...page,
     };
@@ -470,7 +492,8 @@ export class ResourceDiscovery {
     let resolvedId = id;
     let preferredMachineId: string | undefined;
     const failNotFound = (cands: Array<{ id: string; name: string }>): never => {
-      if (this.catalogSyncing(resource)) throw new CatalogSyncingError();
+      if (this.isCatalogSyncing(resource, { mode: 'lookup', machineId: resolvedMachineId }))
+        throw new CatalogSyncingError();
       throw new Error(
         `RESOURCE_NOT_FOUND: resource does not exist or is not readable.${formatDidYouMeanSuffix(id, cands)}`
       );
@@ -528,9 +551,6 @@ export class ResourceDiscovery {
       ok: true as const,
       workspaceId: this.source.workspaceId,
       item: row!,
-      ...(this.catalogSyncing(resource)
-        ? { sync: { state: 'syncing' as const, reason: 'catalog_syncing', retryable: true } }
-        : {}),
       ...(rows.length > 1 ? { targets: rows } : {}),
     };
   }

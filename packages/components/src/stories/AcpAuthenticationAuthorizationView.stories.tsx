@@ -55,3 +55,29 @@ export const ClaudeBrowserFallback: Story = {
     },
   },
 };
+
+export const AntigravityBrowserReturn: Story = {
+  args: {
+    provider: 'Google',
+    manualAuthorizationResult: true,
+    authorization: {
+      authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?state=synthetic',
+      acceptsAuthorizationCode: true,
+    },
+  },
+};
+
+export const AntigravitySubmitting: Story = {
+  args: {
+    ...AntigravityBrowserReturn.args,
+    authorizationCode: 'synthetic-authorization-result',
+    submittingAuthorizationCode: true,
+  },
+};
+
+export const AntigravitySubmitted: Story = {
+  args: {
+    ...AntigravityBrowserReturn.args,
+    authorizationCodeSubmitted: true,
+  },
+};

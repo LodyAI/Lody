@@ -1,13 +1,6 @@
 import { protocol, session } from 'electron'
-import { LocalFileResources } from './local-file-resource'
-import {
-  HTML_PREVIEW_SCHEME,
-  isHtmlPreviewPermissionRequester,
-  LocalHtmlPreviewSites
-} from './local-html-preview'
-
-export const localFileResources = new LocalFileResources()
-export const localHtmlPreviewSites = new LocalHtmlPreviewSites()
+import { localFileResources, localHtmlPreviewSites } from './document-resource-owner'
+import { HTML_PREVIEW_SCHEME, isHtmlPreviewPermissionRequester } from './local-html-preview'
 
 export function registerLocalFileResourceScheme() {
   protocol.registerSchemesAsPrivileged([

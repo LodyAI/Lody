@@ -461,3 +461,110 @@ void test('an invalid migration pin fails before fetching release history', asyn
   await assert.rejects(f.run({ expectedLegacyAppcastSha256: 'not-a-digest' }), /SHA256 hex digest/u)
   assert.deepEqual(f.requests, [])
 })
+
+void test('downloads up to two delta base archives concurrently and preserves order', async (t) => {
+  const archiveDirectory = await mkdtemp(path.join(tmpdir(), 'sparkle-parallel-'))
+  t.after(() => rm(archiveDirectory, { recursive: true, force: true }))
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+  const archive1 = Buffer.from('signed archive 1')
+  const archive2 = Buffer.from('signed archive 2')
+  const sig1 = sign(null, archive1, privateKey).toString('base64')
+  const sig2 = sign(null, archive2, privateKey).toString('base64')
+  const url1 =
+    'https://updates.example.com/production/nightly/arm64/Lody-Nightly-0.89.4-nightly.7-arm64.zip'
+  const url2 =
+    'https://updates.example.com/production/nightly/arm64/Lody-Nightly-0.89.4-nightly.6-arm64.zip'
+  const multiFeed = `<?xml version="1.0" encoding="utf-8"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel>
+  <item><sparkle:version>1.0.7</sparkle:version><sparkle:shortVersionString>0.89.4-nightly.7</sparkle:shortVersionString><enclosure url="${url1}" sparkle:edSignature="${sig1}" length="${archive1.length}" /></item>
+  <item><sparkle:version>1.0.6</sparkle:version><sparkle:shortVersionString>0.89.4-nightly.6</sparkle:shortVersionString><enclosure url="${url2}" sparkle:edSignature="${sig2}" length="${archive2.length}" /></item>
+</channel></rss>`
+
+  const responseFor = (body, url) => {
+    const res = new Response(body, { status: 200 })
+    Object.defineProperty(res, 'url', { value: url })
+    return res
+  }
+  let markBothStarted
+  const bothStarted = new Promise((resolve) => {
+    markBothStarted = resolve
+  })
+  const archiveResolvers = new Map()
+  const startedArchives = []
+  const runPromise = fetchSparkleDeltaBases({
+    appcastUrl: nightlyFeedUrl,
+    archiveDirectory,
+    publicKey: rawPublicKeyString(publicKey),
+    currentVersion: '0.89.4-nightly.8',
+    currentBuildVersion: '1.0.8',
+    maxVersions: 2,
+    log: () => {},
+    request: async (url) => {
+      const targetUrl = String(url)
+      if (targetUrl === nightlyFeedUrl) return responseFor(multiFeed, nightlyFeedUrl)
+      startedArchives.push(targetUrl)
+      if (startedArchives.length === 2) markBothStarted()
+      return await new Promise((resolve) => archiveResolvers.set(targetUrl, resolve))
+    }
+  })
+
+  await bothStarted
+  assert.equal(startedArchives.length, 2)
+  assert.deepEqual(new Set(startedArchives), new Set([url1, url2]))
+  archiveResolvers.get(url2)(responseFor(archive2, url2))
+  archiveResolvers.get(url1)(responseFor(archive1, url1))
+  const urls = await runPromise
+  assert.deepEqual(urls, [url1, url2])
+  assert.deepEqual(await readFile(path.join(archiveDirectory, path.basename(url1))), archive1)
+  assert.deepEqual(await readFile(path.join(archiveDirectory, path.basename(url2))), archive2)
+})
+
+void test('concurrent delta base failure leaves clean directory without dangling .part files', async (t) => {
+  const archiveDirectory = await mkdtemp(path.join(tmpdir(), 'sparkle-parallel-fail-'))
+  t.after(() => rm(archiveDirectory, { recursive: true, force: true }))
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+  const archive1 = Buffer.from('signed archive 1')
+  const archive2 = Buffer.from('signed archive 2')
+  const sig1 = sign(null, archive1, privateKey).toString('base64')
+  const sig2 = sign(null, archive2, privateKey).toString('base64')
+  const url1 =
+    'https://updates.example.com/production/nightly/arm64/Lody-Nightly-0.89.4-nightly.7-arm64.zip'
+  const url2 =
+    'https://updates.example.com/production/nightly/arm64/Lody-Nightly-0.89.4-nightly.6-arm64.zip'
+  const multiFeed = `<?xml version="1.0" encoding="utf-8"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel>
+  <item><sparkle:version>1.0.7</sparkle:version><sparkle:shortVersionString>0.89.4-nightly.7</sparkle:shortVersionString><enclosure url="${url1}" sparkle:edSignature="${sig1}" length="${archive1.length}" /></item>
+  <item><sparkle:version>1.0.6</sparkle:version><sparkle:shortVersionString>0.89.4-nightly.6</sparkle:shortVersionString><enclosure url="${url2}" sparkle:edSignature="${sig2}" length="${archive2.length}" /></item>
+</channel></rss>`
+
+  const responseFor = (body, url, status = 200) => {
+    const res = new Response(body, { status })
+    Object.defineProperty(res, 'url', { value: url })
+    return res
+  }
+  await assert.rejects(
+    fetchSparkleDeltaBases({
+      appcastUrl: nightlyFeedUrl,
+      archiveDirectory,
+      publicKey: rawPublicKeyString(publicKey),
+      currentVersion: '0.89.4-nightly.8',
+      currentBuildVersion: '1.0.8',
+      maxVersions: 2,
+      wait: async () => {},
+      log: () => {},
+      request: async (url) => {
+        const targetUrl = String(url)
+        if (targetUrl === nightlyFeedUrl) return responseFor(multiFeed, nightlyFeedUrl)
+        if (targetUrl === url1) return responseFor('', url1, 403)
+        return responseFor(archive2, url2)
+      }
+    }),
+    /HTTP 403/u
+  )
+  const files = await readdir(archiveDirectory)
+  assert.ok(!files.some((name) => name.endsWith('.part')))
+})
+
+function rawPublicKeyString(publicKey) {
+  return publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64')
+}

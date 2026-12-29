@@ -1,13 +1,11 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import path from 'path';
-import { RepoId } from '@lody/shared';
-import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { githubCredentialRuntime } from './github-credential-runtime';
+import { cliNodeShellCommand, githubScriptPrelude, shellPath } from './github-script-launcher';
+import { writeIfChanged } from './shell-file-utils';
+import { getGhShimHostBinDir } from './gh-shim-script';
+import { mkdirSync } from 'fs';
 
-const HELPER_BASENAME = 'lody-git-credential-helper.cjs';
-
-const helperSource = String.raw`#!/usr/bin/env node
-'use strict';
+const helperSource = String.raw`${githubScriptPrelude}
 const fs = require('fs');
 const { spawnSync } = require('child_process');
 let context;
@@ -80,47 +78,14 @@ main().catch(error => {
 });
 `;
 
-export const getCredentialHelperHostPath = (repoId: RepoId): string =>
-  path.join(getLodyDataDir(), 'repos', repoId, HELPER_BASENAME);
-
-export const getCredentialHelperContainerPath = (repoId: RepoId): string =>
-  `/workspaces/${repoId}/${HELPER_BASENAME}`;
-
-const normalizeNewlines = (value: string): string => value.replace(/\r\n/g, '\n');
-
-export const ensureCredentialHelperScript = (repoId: RepoId): void => {
-  ensureCredentialHelperAtPath(getCredentialHelperHostPath(repoId));
-};
+export const getCredentialHelperPath = (stateFilePath: string): string =>
+  path.join(getGhShimHostBinDir(stateFilePath), 'git-credential-lody.cjs');
 
 export const ensureCredentialHelperAtPath = (filePath: string): void => {
-  const dir = path.dirname(filePath);
-  mkdirSync(dir, { recursive: true });
-
-  if (existsSync(filePath)) {
-    try {
-      const current = normalizeNewlines(readFileSync(filePath, 'utf8'));
-      if (current === normalizeNewlines(helperSource)) {
-        return;
-      }
-    } catch {
-      // fall through and rewrite
-    }
-  }
-
-  writeFileSync(filePath, helperSource, { encoding: 'utf8', mode: 0o755 });
+  mkdirSync(path.dirname(filePath), { recursive: true });
+  writeIfChanged(filePath, helperSource, 0o755);
 };
 
-const escapeForGitHelper = (value: string): string => value.replace(/"/g, '\\"');
-
-export const buildCredentialHelperValueForHost = (repoId: RepoId): string => {
-  const helperPath = escapeForGitHelper(getCredentialHelperHostPath(repoId));
-  return `!node "${helperPath}"`;
-};
-
-export const buildCredentialHelperValueForContainer = (repoId: RepoId): string => {
-  const helperPath = escapeForGitHelper(getCredentialHelperContainerPath(repoId));
-  return `!node "${helperPath}"`;
-};
-
+// Git appends the credential action and runs ! helpers through sh on all platforms.
 export const buildCredentialHelperValueForPath = (filePath: string): string =>
-  `!node "${escapeForGitHelper(filePath)}"`;
+  `!${cliNodeShellCommand()} ${shellPath(filePath)}`;

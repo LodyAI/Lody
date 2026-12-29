@@ -1,4 +1,4 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import {
   useCallback,
@@ -28,7 +28,7 @@ import type { MessageQueueItem, SessionId } from '@lody/shared';
 import { ChevronDown } from 'lucide-react';
 import { Collapsible } from '@lody/ui/collapsible';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { duration, ease, space, text } from '@lody/ui/tokens/scales.stylex';
+import { corner, duration, ease, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Tooltip } from '@lody/ui/tooltip';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import {
@@ -41,8 +41,10 @@ import { MessageQueueRow } from './message-queue-row';
 import { ScheduledQueueRow, type ScheduledQueueItem } from './scheduled-queue-row';
 import { PendingQueueRow } from './pending-queue-row';
 import type { QueuedRunConfigSummary } from './queued-message-details';
+import type { PendingSessionSend } from '@/lib/session-pending-sends';
 import { deriveSessionSendProgress } from '@/lib/session-send-status';
-import { queueSurface } from './surface';
+import { isNativeAppShell } from '@/lib/native-platform';
+import { queueSurface, useQueueDockMode } from './surface';
 import {
   usePendingQueueActions,
   usePendingQueueEdits,
@@ -62,11 +64,22 @@ export type MessageQueueDisplayProps = {
   onFocusEdit?: (item: MessageQueueItem) => void;
   /** A held edit was discarded before it saved; release the row. */
   onPendingEditDiscarded?: (item: MessageQueueItem) => void | Promise<void>;
-  onSteer: (item: MessageQueueItem) => void | Promise<void>;
+  /** Return a failed held queued-message edit back to the composer. */
+  onEditPendingEdit?: (
+    item: MessageQueueItem,
+    pendingEdit: PendingSessionSend
+  ) => void | Promise<void>;
+  /** Return a failed queue-bound pending send back to the composer. */
+  onEditPendingSend?: (record: PendingSessionSend) => void | Promise<boolean | void>;
+  onSteer: (item: MessageQueueItem, forceInterrupt?: boolean) => void | Promise<void>;
   showSteerAction?: boolean;
   /** Native acknowledged steer: lets every queued row steer, not just the first. */
   nativeSteerAvailable?: boolean;
   sendWhileIdle?: boolean;
+  /** Row currently handing off to the execution owner (interrupting / finalizing). */
+  pendingSendCid?: string | null;
+  /** Additional rows whose Send / Steer submission is currently in flight. */
+  pendingSendCids?: ReadonlySet<string>;
   renderItemFooter?: (item: MessageQueueItem) => ReactNode;
   /** A sender face per row; omitted when the queue has a single sender. */
   renderSenderAvatar?: (item: MessageQueueItem) => ReactNode;
@@ -94,6 +107,38 @@ const INLINE_ACTIONS_MIN_WIDTH = 520;
 const TOUCH = '@media (pointer: coarse), (max-width: 600px)';
 const COARSE = '@media (pointer: coarse)';
 
+function readCoarsePointer(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse)').matches
+  );
+}
+
+/**
+ * Native Capacitor shells (iOS/Android) and coarse-pointer touch devices keep
+ * touch queue interactions (40 × 36 More menu, no drag handle) even in wide
+ * landscape viewports where `useIsMobile()` or `(max-width: 600px)` is false.
+ */
+function useIsTouchQueue(): boolean {
+  const [coarsePointer, setCoarsePointer] = useState(readCoarsePointer);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return undefined;
+    }
+    const mql = window.matchMedia('(pointer: coarse)');
+    const update = () => setCoarsePointer(mql.matches);
+    mql.addEventListener?.('change', update);
+    update();
+    return () => {
+      mql.removeEventListener?.('change', update);
+    };
+  }, []);
+
+  return isNativeAppShell() || coarsePointer;
+}
+
 /** Move focus onto the disclosure without leaving the iOS focus ring up. */
 function focusQueueDisclosure(element: HTMLElement) {
   // `focusVisible` is not in this project's DOM lib yet. Passing it keeps
@@ -104,23 +149,43 @@ function focusQueueDisclosure(element: HTMLElement) {
 const styles = stylex.create({
   sheet: {
     overflow: 'hidden',
-    borderTopLeftRadius: 'var(--radius-lg)',
-    borderTopRightRadius: 'var(--radius-lg)',
+    borderTopLeftRadius: '0.75rem',
+    borderTopRightRadius: '0.75rem',
     borderBottomLeftRadius: 0,
     borderBottomRightRadius: 0,
-    borderWidth: '0.5px',
-    borderStyle: 'solid',
+    cornerShape: corner.round,
+    borderTopWidth: '0.5px',
+    borderRightWidth: '0.5px',
     borderBottomWidth: 0,
+    borderLeftWidth: '0.5px',
+    borderStyle: 'solid',
     borderColor: {
-      default: 'color-mix(in oklab, hsl(var(--foreground) / 1) 10%, transparent)',
-      [DARK_SCOPE]: 'color-mix(in oklab, hsl(var(--input-border) / 1) 45%, transparent)',
+      default: 'hsl(var(--foreground) / 0.085)',
+      [DARK_SCOPE]: 'hsl(0 0% 100% / 0.08)',
+    },
+    boxShadow: {
+      default: 'none',
+      [DARK_SCOPE]: 'inset 0 1px 0 hsl(0 0% 100% / 0.04)',
     },
     backgroundColor: {
-      default: 'hsl(var(--composer))',
-      [DARK_SCOPE]: 'color-mix(in oklab, hsl(var(--input) / 1) 70%, transparent)',
+      default: 'color-mix(in oklab, hsl(var(--background)) 55%, hsl(var(--card)))',
+      [DARK_SCOPE]: colors.elevatedBackground,
     },
   },
   joinedSheet: { paddingBottom: space[4], marginBottom: `calc(-1 * ${space[4]})` },
+  dockedSheet: {
+    borderTopLeftRadius: 0,
+    borderTopRightRadius: 0,
+    borderBottomLeftRadius: 0,
+    borderBottomRightRadius: 0,
+    borderTopWidth: 0,
+    borderRightWidth: 0,
+    borderBottomWidth: 0,
+    borderLeftWidth: 0,
+    borderStyle: 'none',
+    boxShadow: 'none',
+    backgroundColor: 'transparent',
+  },
   // The header's chevron sits in the rows' 16 px gutter, so the disclosure,
   // the indices and the Scheduled label share one left edge.
   // A tap focuses the header so folding does not blur-save a row draft. On
@@ -146,6 +211,7 @@ const styles = stylex.create({
       },
     },
   },
+  touchHeader: { minHeight: 32 },
   chevron: {
     display: 'flex',
     flexShrink: 0,
@@ -181,10 +247,14 @@ export function MessageQueueDisplay({
   editingCid = null,
   onFocusEdit,
   onPendingEditDiscarded,
+  onEditPendingEdit,
+  onEditPendingSend,
   onSteer,
   showSteerAction = false,
   nativeSteerAvailable = false,
   sendWhileIdle = false,
+  pendingSendCid = null,
+  pendingSendCids,
   renderItemFooter,
   renderSenderAvatar,
   describeRunConfig,
@@ -201,8 +271,12 @@ export function MessageQueueDisplay({
   const { t } = useTranslation();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState(true);
+  const [removing, setRemoving] = useState<ReadonlySet<string>>(() => new Set());
   const [overflow, setOverflow] = useState(NO_SCROLL_EDGE_OVERFLOW);
   const [compact, setCompact] = useState(false);
+  const touch = useIsTouchQueue();
+  const dockMode = useQueueDockMode();
+  const isDockedInInfoBar = dockMode === 'infobar';
 
   const items = sourceItems;
   const ordinaryItems = sourceItems;
@@ -216,6 +290,8 @@ export function MessageQueueDisplay({
   const rowCount = items.length + pending.length + dedicatedScheduled.length;
   const failedCount = pending.filter((record) => Boolean(record.error)).length;
   const onlyScheduled = items.length + pending.length === 0 && dedicatedScheduled.length > 0;
+  const allPaused =
+    items.length > 0 && pending.length === 0 && items.every((item) => item.paused === true);
   const scheduledFailedCount = dedicatedScheduled.filter((item) => item.state === 'failed').length;
   const preparingCount = pending.length - failedCount;
 
@@ -270,6 +346,8 @@ export function MessageQueueDisplay({
 
   const editBlocked = editingCid !== null;
   const renderRow = (item: MessageQueueItem, index: number) => {
+    // A pending enqueue gets a new container id while removal waits its turn.
+    const removalId = item.userTurnId || item.$cid;
     const pendingEdit = pendingEdits.get(item.$cid);
     const pendingProgress = pendingEdit ? deriveSessionSendProgress(pendingEdit) : null;
     return (
@@ -278,15 +356,17 @@ export function MessageQueueDisplay({
         sessionId={sessionId}
         item={item}
         footer={renderItemFooter?.(item)}
-        footerPosition={footerPosition}
+        footerPosition={touch ? 'inline' : footerPosition}
         roomy={roomy}
         compact={compact}
+        touch={touch}
         onMoveToTop={index > 0 ? () => onReorder(item.$cid, items[0]!.$cid) : undefined}
         index={index}
         isFirst={index === 0}
         showSteerAction={showSteerAction}
         nativeSteerAvailable={nativeSteerAvailable}
         sendWhileIdle={sendWhileIdle}
+        sending={pendingSendCid === item.$cid || Boolean(pendingSendCids?.has(item.$cid))}
         canReorder={canReorder}
         isEditing={editingCid === item.$cid}
         editBlocked={editBlocked}
@@ -297,10 +377,20 @@ export function MessageQueueDisplay({
                 error: pendingEdit.error,
                 busy: pendingActions.busyId === pendingEdit.id,
                 onRetry: () => void pendingActions.run(pendingEdit, 'retry'),
+                onEdit:
+                  onEditPendingEdit && !editBlocked
+                    ? () => {
+                        void pendingActions.run(pendingEdit, 'cancel').then((ok) => {
+                          if (ok) return onEditPendingEdit(item, pendingEdit);
+                          return undefined;
+                        });
+                      }
+                    : undefined,
                 onCancel: () => {
-                  void pendingActions
-                    .run(pendingEdit, 'cancel')
-                    .then(() => onPendingEditDiscarded?.(item));
+                  void pendingActions.run(pendingEdit, 'cancel').then((ok) => {
+                    if (ok) return onPendingEditDiscarded?.(item);
+                    return undefined;
+                  });
                 },
               }
             : undefined
@@ -309,7 +399,19 @@ export function MessageQueueDisplay({
           void onEditStart(nextItem);
         }}
         onFocusEdit={onFocusEdit}
-        onRemove={onRemove}
+        removing={removing.has(removalId)}
+        onRemove={async (cid) => {
+          setRemoving((current) => new Set(current).add(removalId));
+          try {
+            await onRemove(cid);
+          } finally {
+            setRemoving((current) => {
+              const next = new Set(current);
+              next.delete(removalId);
+              return next;
+            });
+          }
+        }}
         onSteer={onSteer}
         senderAvatar={renderSenderAvatar?.(item)}
         runConfig={describeRunConfig?.(item)}
@@ -318,23 +420,26 @@ export function MessageQueueDisplay({
   };
 
   const fadeMask = buildScrollEdgeFadeMask(overflow, FADE_PX);
+  const sheetProps = stylex.props(
+    styles.sheet,
+    isDockedInInfoBar ? styles.dockedSheet : roomy && styles.joinedSheet,
+    xstyle
+  );
 
-  // A sheet tucked onto the surface below it (the info bar, or the composer when
-  // there is no bar): rounded top, square open bottom, and the composer's own
-  // fill and hairline so the stack reads as one piece rather than a gray slab.
+  // When standalone, a sheet tucked onto the composer below (rounded top,
+  // square open bottom). When docked inside SessionInfoBar's unified tray,
+  // the tray owns the outer shell, fill, hairline, and radius.
   return (
     <Tooltip.Provider>
       <Collapsible.Root
         open={expanded}
         onOpenChange={setExpanded}
-        className={cn(
-          stylex.props(styles.sheet, roomy && styles.joinedSheet, xstyle).className,
-          className
-        )}
-        style={stylex.props(styles.sheet, roomy && styles.joinedSheet, xstyle).style}
+        data-queue-dock={dockMode}
+        className={cn(sheetProps.className, className)}
+        style={sheetProps.style}
       >
         <Collapsible.Trigger
-          {...stylex.props(styles.header)}
+          {...stylex.props(styles.header, touch && styles.touchHeader)}
           data-message-queue-toggle=""
           onPointerDown={(event) => {
             if (event.button === 0) focusQueueDisclosure(event.currentTarget);
@@ -348,16 +453,23 @@ export function MessageQueueDisplay({
             {title ??
               (onlyScheduled
                 ? t('sessions.messageQueue.scheduledTitle', 'Scheduled')
-                : t('sessions.messageQueue.upNext', 'Up next'))}
+                : allPaused
+                  ? t('sessions.messageQueue.pausedTitle', 'Paused drafts')
+                  : t('sessions.messageQueue.upNext', 'Up next'))}
           </span>
           {!title && !onlyScheduled && (
             <span {...stylex.props(styles.count)}>
               {[
                 items.length + pending.length > 0
-                  ? t('sessions.messageQueue.queuedCount', {
-                      count: items.length + pending.length,
-                      defaultValue: '{{count}} queued',
-                    })
+                  ? allPaused
+                    ? t('sessions.messageQueue.pausedCount', {
+                        count: items.length,
+                        defaultValue: '{{count}} paused',
+                      })
+                    : t('sessions.messageQueue.queuedCount', {
+                        count: items.length + pending.length,
+                        defaultValue: '{{count}} queued',
+                      })
                   : null,
                 dedicatedScheduled.length > 0
                   ? t('sessions.messageQueue.scheduledCount', {
@@ -425,8 +537,17 @@ export function MessageQueueDisplay({
                     key={record.id}
                     record={record}
                     index={ordinaryItems.length + index}
+                    touch={touch}
                     busy={pendingActions.busyId === record.id}
                     onRetry={() => void pendingActions.run(record, 'retry')}
+                    onEdit={
+                      onEditPendingSend
+                        ? () =>
+                            void pendingActions.runAction(record.id, () =>
+                              onEditPendingSend(record)
+                            )
+                        : undefined
+                    }
                     onCancel={() => void pendingActions.run(record, 'cancel')}
                   />
                 ))}
@@ -441,6 +562,7 @@ export function MessageQueueDisplay({
                     item={item}
                     roomy={roomy}
                     compact={compact}
+                    touch={touch}
                     onOpen={onOpenScheduled}
                     onEditTime={onEditScheduledTime}
                     onCancel={onCancelScheduled}

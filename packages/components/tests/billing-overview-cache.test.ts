@@ -78,6 +78,7 @@ describe('billing-overview-cache', () => {
       const rawOverview = { ...legacyOverview } as Record<string, unknown>;
       for (const field of [
         'giftStackingSupported',
+        'billingDetailsPortalSupported',
         'referralRewardsSupported',
         'giftStartsAt',
         'giftEndsAt',
@@ -101,6 +102,7 @@ describe('billing-overview-cache', () => {
 
       expect(readBillingOverviewCache('workspace-1', 'session-1')).toMatchObject({
         giftStackingSupported: false,
+        billingDetailsPortalSupported: false,
         referralRewardsSupported: false,
         giftStartsAt: null,
         giftEndsAt: null,
@@ -126,6 +128,16 @@ describe('billing-overview-cache', () => {
       expect(readBillingOverviewCache('workspace-1', 'session-1')?.referralRewardsSupported).toBe(
         true
       );
+    });
+
+    it('refreshes billing-details portal availability even when all other billing fields match', () => {
+      const current = overview({ billingDetailsPortalSupported: false });
+      const enabled = overview({ billingDetailsPortalSupported: true });
+      expect(reconcileBillingOverview(current, enabled)).toBe(enabled);
+      writeBillingOverviewCache('workspace-1', 'session-1', enabled);
+      expect(
+        readBillingOverviewCache('workspace-1', 'session-1')?.billingDetailsPortalSupported
+      ).toBe(true);
     });
 
     it('keeps first-visit billing actions disabled until permissions are confirmed', () => {
@@ -234,6 +246,43 @@ describe('billing-checkout-return', () => {
       ).toBe(true);
       expect(isBillingActivationSettled({ ...base, effectivePlanTier: 'enterprise' })).toBe(true);
       expect(isBillingActivationSettled(null)).toBe(false);
+    });
+
+    it('detects pendingUpdate add/replace/clear and hasOpenCheckout transitions instead of keeping stale cached overview', () => {
+      const paid = {
+        ...base,
+        effectivePlanTier: 'plus' as const,
+        entitlementSource: 'stripe' as const,
+        billingInterval: 'month' as const,
+        subscriptionStatus: 'active',
+        pendingUpdate: null,
+      };
+      const withPending = {
+        ...paid,
+        pendingUpdate: {
+          expiresAt: Date.UTC(2026, 11, 25),
+          targetInterval: 'year' as const,
+          invoiceId: 'in_switch_1',
+        },
+      };
+      const withReplacedPending = {
+        ...paid,
+        pendingUpdate: {
+          expiresAt: Date.UTC(2026, 11, 26),
+          targetInterval: 'year' as const,
+          invoiceId: 'in_switch_2',
+        },
+      };
+      expect(reconcileBillingOverview(paid, withPending)).toBe(withPending);
+      expect(reconcileBillingOverview(withPending, withReplacedPending)).toBe(withReplacedPending);
+      expect(reconcileBillingOverview(withReplacedPending, paid)).toBe(paid);
+
+      const freeOpenCheckout = { ...base, hasOpenCheckout: true };
+      const freeClosedCheckout = { ...base, hasOpenCheckout: false };
+      expect(reconcileBillingOverview(base, freeOpenCheckout)).toBe(freeOpenCheckout);
+      expect(reconcileBillingOverview(freeOpenCheckout, freeClosedCheckout)).toBe(
+        freeClosedCheckout
+      );
     });
   });
 });

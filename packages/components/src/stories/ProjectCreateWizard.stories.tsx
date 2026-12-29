@@ -229,9 +229,7 @@ function WizardInDialog({
         open={browsing}
         onOpenChange={setBrowsing}
         initialMachineId={here}
-        machines={[
-          { id: here, name: 'This Mac', online: true, canAddProjects: true, ownerName: 'Demo' },
-        ]}
+        machines={[{ id: here, name: 'This Mac', online: true, ownership: { kind: 'own' } }]}
         ops={ops}
         onAdded={() => undefined}
       />

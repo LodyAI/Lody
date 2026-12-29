@@ -1,12 +1,64 @@
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 
+const HARD_FAILURE_CONCLUSIONS = new Set([
+  'failure',
+  'cancelled',
+  'timed_out',
+  'action_required',
+  'stale',
+]);
+
+const DEFAULT_UPSTREAM_FAILURE_PREFIXES = {
+  'e2e-gate-passed': ['release', 'validate-app-redirects', 'e2e-gate / '],
+  'verify-daemon-installation': [
+    'release',
+    'candidate',
+    'prepare',
+    'validate-app-redirects',
+    'validate',
+    'e2e-gate / ',
+    'e2e-gate-passed',
+    'publish-daemon / ',
+  ],
+};
+
+function matchesUpstreamPrefix(jobName, prefix) {
+  if (prefix.endsWith(' / ')) {
+    return jobName.startsWith(prefix);
+  }
+  return jobName === prefix || jobName.startsWith(`${prefix} (`);
+}
+
+function findFailedUpstreamBlocker(jobs, expectedSha, gateJobName, upstreamFailurePrefixes) {
+  for (const job of jobs) {
+    if (job.name === gateJobName || job.head_sha !== expectedSha || job.status !== 'completed') {
+      continue;
+    }
+    if (
+      gateJobName === 'verify-daemon-installation' &&
+      job.name === 'e2e-gate-passed' &&
+      job.conclusion !== 'success'
+    ) {
+      return job;
+    }
+    if (
+      HARD_FAILURE_CONCLUSIONS.has(job.conclusion) &&
+      upstreamFailurePrefixes.some((prefix) => matchesUpstreamPrefix(job.name, prefix))
+    ) {
+      return job;
+    }
+  }
+  return null;
+}
+
 // iOS can archive in parallel with SEA. Only its externally visible upload waits.
 // Keep the existing iOS lock throughout so another build cannot reserve the same train/build.
 export async function waitForReleaseGate({
   getJobs,
   expectedSha,
   gateJobName = 'verify-daemon-installation',
+  upstreamFailurePrefixes = DEFAULT_UPSTREAM_FAILURE_PREFIXES[gateJobName] ?? [],
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now = Date.now,
   timeoutMs = 60 * 60 * 1000,
@@ -35,6 +87,17 @@ export async function waitForReleaseGate({
       assert.ok(
         ['queued', 'in_progress', 'waiting', 'pending'].includes(gate.status),
         `Unknown release gate state for ${gateJobName}: ${gate.status}`
+      );
+    }
+    const blocker = findFailedUpstreamBlocker(
+      jobs,
+      expectedSha,
+      gateJobName,
+      upstreamFailurePrefixes
+    );
+    if (blocker) {
+      assert.fail(
+        `Upstream gate job ${blocker.name} did not succeed (${blocker.conclusion}); refusing publication without waiting for ${gateJobName}`
       );
     }
     const remaining = deadline - now();

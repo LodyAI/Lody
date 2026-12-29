@@ -209,6 +209,8 @@ export function AcpFooterSelectorGroup({
   onConfigOptionChange,
   contentClassName,
 }: AcpFooterSelectorGroupProps) {
+  const { t } = useTranslation();
+  const modelControlLabel = t('chat.runConfig.modelLabel', 'Model');
   const {
     modelSelectors,
     thoughtLevelSelectors,
@@ -226,17 +228,17 @@ export function AcpFooterSelectorGroup({
           value={selectedModelId}
           onChange={(value) => onModelChange?.(value)}
           options={modelOptions}
-          placeholder="Model"
+          placeholder={modelControlLabel}
           disabled={!onModelChange || modelOptions.length === 0}
           align="start"
           showDescription
-          ariaLabel="Model"
+          ariaLabel={modelControlLabel}
           contentClassName={contentClassName}
-          triggerTitle="Model"
+          triggerTitle={modelControlLabel}
         />
       ) : modelSelectors[0]?.type === 'select' ? (
         renderConfigSelector(modelSelectors[0], {
-          placeholder: 'Model',
+          placeholder: modelControlLabel,
           tone,
           values: configOptionValues,
           onChange: onConfigOptionChange,
@@ -347,7 +349,7 @@ export function AcpBottomBarModeSelector({
           value={selectedModeId}
           onChange={(value) => onModeChange?.(value)}
           options={modeOptions}
-          placeholder="Mode"
+          placeholder={modeControlLabel}
           disabled={!onModeChange || modeOptions.length === 0}
           align="start"
           showDescription
@@ -367,7 +369,7 @@ export function AcpBottomBarModeSelector({
             ) as string) ?? null
           ),
           iconOnly: true,
-          placeholder: 'Mode',
+          placeholder: modeControlLabel,
           tone,
           contentClassName,
           values: configOptionValues,

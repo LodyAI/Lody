@@ -4,6 +4,11 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useReferralPolicyRefresh } from '../src/hooks/use-referral-policy-refresh';
 import {
+  normalizeCheckoutReferralOffer,
+  resolveCheckoutOffer,
+  type ReferralNonDiscountStatus,
+} from '../src/components/settings/checkout-offer';
+import {
   ReferralOfferNotice,
   ReferralSettingsView,
 } from '../src/components/settings/referral-settings-pure';
@@ -87,12 +92,15 @@ describe('campaign checkout display', () => {
         <ReferralOfferNotice
           interval="year"
           regularCents={9600}
-          policy={{
-            campaignId: 'autumn',
-            discountPercent: 20,
-            rewardPercent: 25,
-            startsAt: Date.UTC(2026, 9, 23, 16),
-            endsAt: Date.UTC(2026, 9, 28, 16),
+          offer={{
+            kind: 'bound',
+            policy: {
+              campaignId: 'autumn',
+              discountPercent: 20,
+              rewardPercent: 25,
+              startsAt: Date.UTC(2026, 9, 23, 16),
+              endsAt: Date.UTC(2026, 9, 28, 16),
+            },
           }}
         />
       )
@@ -112,9 +120,12 @@ describe('campaign checkout display', () => {
         <ReferralOfferNotice
           interval="year"
           regularCents={9600}
-          retained={{
-            policy: { campaignId: 'autumn', discountPercent: 20, rewardPercent: 25 },
-            expiresAt: 10000,
+          offer={{
+            kind: 'bound',
+            retained: {
+              policy: { campaignId: 'autumn', discountPercent: 20, rewardPercent: 25 },
+              expiresAt: 10000,
+            },
           }}
         />
       )
@@ -169,6 +180,7 @@ describe('campaign checkout display', () => {
             },
           }}
           referralOffer={{
+            kind: 'eligible',
             policy: { campaignId: 'standard', discountPercent: 10, rewardPercent: 20 },
             onRemove: () => {},
           }}
@@ -196,6 +208,7 @@ describe('campaign checkout display', () => {
             },
           }}
           referralOffer={{
+            kind: 'eligible',
             policy: { campaignId: 'ref-25', discountPercent: 25, rewardPercent: 25 },
             onRemove: () => {},
           }}
@@ -259,6 +272,7 @@ describe('campaign checkout display', () => {
             },
           }}
           referralOffer={{
+            kind: 'eligible',
             policy: { campaignId: 'ref-25', discountPercent: 25, rewardPercent: 25 },
             onRemove: () => {},
           }}
@@ -478,5 +492,261 @@ describe('sidebar promotional popup banner', () => {
       1000
     );
     expect(annualPaid).toBeNull();
+  });
+});
+
+describe('checkout offer normalization, precedence, and referrer boundaries', () => {
+  it('parses legacy and current getCheckoutOffer payloads without disturbing unreferred users', () => {
+    const onRemove = vi.fn();
+
+    // Legacy backend (omits status/referrer/ignoredDifferentCode)
+    expect(
+      normalizeCheckoutReferralOffer(
+        { discount: false, sendCode: false, bound: false },
+        { onRemove }
+      )
+    ).toBeNull();
+    expect(
+      normalizeCheckoutReferralOffer({ discount: true, sendCode: true, bound: false }, { onRemove })
+    ).toEqual({
+      kind: 'eligible',
+      referrer: undefined,
+      policy: undefined,
+      onRemove,
+    });
+    expect(
+      normalizeCheckoutReferralOffer({ discount: true, sendCode: false, bound: true }, { onRemove })
+    ).toEqual({
+      kind: 'bound',
+      referrer: undefined,
+      policy: undefined,
+      retained: undefined,
+      ignoredDifferentCode: undefined,
+    });
+
+    // Silent states & bound removal stripping
+    expect(
+      normalizeCheckoutReferralOffer(
+        { discount: false, sendCode: false, bound: false, status: 'none' },
+        { hasReferralHint: false, onRemove }
+      )
+    ).toBeNull();
+    expect(
+      normalizeCheckoutReferralOffer(
+        { discount: false, sendCode: false, bound: false, status: 'unavailable' },
+        { hasReferralHint: false, onRemove }
+      )
+    ).toBeNull();
+    expect(
+      normalizeCheckoutReferralOffer(
+        { discount: false, sendCode: false, bound: false, status: 'unavailable' },
+        { hasReferralHint: true, onRemove }
+      )
+    ).toEqual({
+      kind: 'status',
+      status: 'unavailable',
+      bound: false,
+      referrer: undefined,
+      onRemove,
+    });
+    expect(
+      normalizeCheckoutReferralOffer(
+        {
+          discount: false,
+          sendCode: false,
+          bound: true,
+          status: 'expired',
+          referrer: { avatarUrl: null, maskedEmail: 'r***@lody.ai' },
+        },
+        { onRemove }
+      )
+    ).toEqual({
+      kind: 'status',
+      status: 'expired',
+      bound: true,
+      referrer: { avatarUrl: null, maskedEmail: 'r***@lody.ai' },
+    });
+  });
+
+  it('enforces promo-vs-referral precedence and never discounts prices for non-discount statuses', () => {
+    const pricing = { monthlyAmountCents: 1000, yearlyAmountCents: 9600 };
+    const nonDiscountStatuses: ReferralNonDiscountStatus[] = [
+      'already_paid',
+      'ineligible',
+      'expired',
+      'self',
+      'invalid',
+      'unavailable',
+      'checkout_in_progress',
+    ];
+
+    for (const status of nonDiscountStatuses) {
+      const resolved = resolveCheckoutOffer({
+        interval: 'year',
+        pricing,
+        referralOffer: { kind: 'status', status, bound: false },
+      });
+      expect(resolved.discountPercent).toBe(0);
+      expect(resolved.discountedPerSeatMonthCents).toBeNull();
+      expect(resolved.notice).toEqual({
+        kind: 'referral',
+        interval: 'year',
+        regularCents: 9600,
+        offer: { kind: 'status', status, bound: false },
+      });
+    }
+
+    // While pricing is still loading, show status notices without fabricating discount math.
+    expect(
+      resolveCheckoutOffer({
+        interval: 'year',
+        pricing: null,
+        referralOffer: { kind: 'status', status: 'self', bound: false },
+      })
+    ).toEqual({
+      regularCents: 0,
+      regularPerSeatMonthCents: null,
+      discountedPerSeatMonthCents: null,
+      discountPercent: 0,
+      notice: {
+        kind: 'referral',
+        interval: 'year',
+        regularCents: 0,
+        offer: { kind: 'status', status: 'self', bound: false },
+      },
+    });
+    expect(
+      resolveCheckoutOffer({
+        interval: 'year',
+        pricing: null,
+        referralOffer: { kind: 'eligible' },
+      }).notice
+    ).toBeNull();
+
+    // Promo wins only when strictly larger; equal promo yields to referral discount.
+    const equalPromo = resolveCheckoutOffer({
+      interval: 'year',
+      pricing: { ...pricing, promo: { yearlyDiscountPercent: 10 } },
+      referralOffer: { kind: 'eligible' },
+    });
+    expect(equalPromo.notice?.kind).toBe('referral');
+    expect(equalPromo.discountedPerSeatMonthCents).toBe(720);
+
+    const largerPromo = resolveCheckoutOffer({
+      interval: 'year',
+      pricing: { ...pricing, promo: { yearlyDiscountPercent: 20 } },
+      referralOffer: { kind: 'eligible' },
+    });
+    expect(largerPromo.notice?.kind).toBe('promo');
+    expect(largerPromo.discountedPerSeatMonthCents).toBe(640);
+
+    // Non-discount status never blocks a valid promotional discount.
+    const promoWithStatus = resolveCheckoutOffer({
+      interval: 'year',
+      pricing: { ...pricing, promo: { yearlyDiscountPercent: 20 } },
+      referralOffer: { kind: 'status', status: 'expired', bound: true },
+    });
+    expect(promoWithStatus.notice?.kind).toBe('promo');
+    expect(promoWithStatus.discountPercent).toBe(20);
+  });
+
+  it('sanitizes avatar URLs, falls back cleanly, and distinguishes removable intention from locked claims', async () => {
+    const onRemove = vi.fn();
+    await act(async () =>
+      root.render(
+        <ReferralOfferNotice
+          interval="year"
+          regularCents={9600}
+          offer={{
+            kind: 'eligible',
+            referrer: { avatarUrl: null, maskedEmail: 'a***@lody.ai' },
+            onRemove,
+          }}
+        />
+      )
+    );
+    expect(container.textContent).toContain('a***@lody.ai');
+    expect(container.textContent).toContain('Binds at checkout');
+    expect(container.textContent).toContain('A');
+    const removeBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes("Don't use")
+    );
+    expect(removeBtn).toBeDefined();
+    await act(async () => removeBtn!.click());
+    expect(onRemove).toHaveBeenCalledOnce();
+
+    // Unsafe scheme is stripped; bound claim with ignoredDifferentCode hides removal.
+    await act(async () =>
+      root.render(
+        <ReferralOfferNotice
+          interval="month"
+          regularCents={1000}
+          offer={{
+            kind: 'bound',
+            ignoredDifferentCode: true,
+            referrer: { avatarUrl: 'javascript:alert(1)', maskedEmail: 'l***@example.com' },
+          }}
+        />
+      )
+    );
+    expect(container.textContent).toContain('Locked to original referrer');
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.querySelector('button')).toBeNull();
+
+    // Missing masked email falls back to generic icon and never promises a discount.
+    await act(async () =>
+      root.render(
+        <ReferralOfferNotice
+          interval="year"
+          regularCents={9600}
+          offer={{
+            kind: 'status',
+            bound: true,
+            status: 'expired',
+            referrer: { avatarUrl: null, maskedEmail: null },
+          }}
+        />
+      )
+    );
+    expect(container.textContent).toContain('Lody referrer');
+    expect(container.querySelector('svg')).not.toBeNull();
+    expect(container.textContent).not.toContain('% off');
+  });
+
+  it('keeps referral credit visible and avoids struck-through prices on BillingSettingsView for non-discount status', async () => {
+    await act(async () =>
+      root.render(
+        <BillingSettingsView
+          overview={{ ...OPTIMISTIC_BILLING_OVERVIEW, canManageBilling: true }}
+          sessionCount={5}
+          interval="year"
+          pendingAction={null}
+          redeemPending={false}
+          cancelPending={false}
+          invoices={[]}
+          invoicesError={false}
+          paymentProcessing={false}
+          onIntervalChange={() => {}}
+          onUpgrade={() => {}}
+          onSwitchInterval={() => {}}
+          switchIntervalPending={false}
+          onCancelSubscription={() => {}}
+          onResumeSubscription={() => {}}
+          onRedeemCode={() => {}}
+          onRetryInvoices={() => {}}
+          referralCreditCents={2000}
+          referralOffer={{
+            kind: 'status',
+            bound: true,
+            status: 'expired',
+            referrer: { avatarUrl: null, maskedEmail: 'r***@example.com' },
+          }}
+        />
+      )
+    );
+    expect(container.textContent).toContain('r***@example.com');
+    expect(container.textContent).toContain('Referral expired');
+    expect(container.textContent).toContain('Referral credit applied');
+    expect(container.querySelector('s')).toBeNull();
   });
 });

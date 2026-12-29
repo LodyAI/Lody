@@ -1,141 +1,49 @@
-import { simulatorViewerWebRtcScript } from './viewer-webrtc';
-import { simulatorViewerMediaScript } from './viewer-media';
+/** Fixed viewer RTC adapter preserving decoder and touch wire contracts without input replay. */
+export const simulatorViewerWebRtcScript = `
+let rtcDisabled=false,rtcFallbackReason;
+function createSimulatorSocket(url){
+  if(preferWebRtc&&typeof RTCPeerConnection==='undefined')rtcFallbackReason='unsupported';
+  if(!preferWebRtc||rtcDisabled||typeof RTCPeerConnection==='undefined')return new WebSocket(url);
+  let rtcStage='configuration',state=0,pc,media,control,fallback,stopped=false,opened=false,frame,offset=0,command;
+  const abort=new AbortController(),rejectCmd=()=>{if(!command)return;const c=command;command=undefined;c.signal.removeEventListener('abort',c.cancel);c.reject(Error('RTC closed'))};
+  const socket={get readyState(){return fallback?fallback.readyState:state},get bufferedAmount(){return fallback?fallback.bufferedAmount:(control?.bufferedAmount||0)},binaryType:'arraybuffer',onopen:null,onmessage:null,onclose:null,onerror:null,send(v){if(fallback)return fallback.send(v);if(state===1)control.send(v)},close(){if(stopped)return;stopped=true;state=3;abort.abort();clearTimeout(timer);rejectCmd();frame=undefined;pc?.close();fallback?.close()},requestControl(value,signal){if(fallback||state!==1)return Promise.reject(Error('RTC unavailable'));return new Promise((resolve,reject)=>{if(command||signal.aborted)return reject(Error('RTC unavailable'));const cancel=()=>{if(command?.requestId===value.requestId){command=undefined;reject(Error('RTC cancelled'))}};command={requestId:value.requestId,resolve,reject,signal,cancel};signal.addEventListener('abort',cancel,{once:true});try{control.send(JSON.stringify(value))}catch{rejectCmd()}})},get rtc(){return !fallback&&state===1},get transport(){return fallback?'websocket':opened?'webrtc':'connecting'}};
+  function failed(code=1000,reason='connection'){if(stopped||fallback||abort.signal.aborted)return;rtcFallbackReason=reason;rtcDisabled=true;frame=undefined;abort.abort();clearTimeout(timer);pc?.close();rejectCmd();if(opened){state=3;stopped=true;socket.onclose?.({code});return}fallback=new WebSocket(url);fallback.binaryType='arraybuffer';for(const k of ['onopen','onmessage','onclose','onerror'])fallback[k]=e=>socket[k]?.(e)}
+  const timer=setTimeout(()=>failed(1000,'timeout'),4500),ep=n=>{const t=new URL(n,location.href);t.search=new URL(location.href).search;return t},read=async r=>{if(!r.ok)throw Error('RTC signaling');const t=await r.text();if(t.length>70000)throw Error('RTC response');return JSON.parse(t)};
+  void (async()=>{const cfg=await read(await fetch(ep('rtc-config'),{signal:abort.signal,redirect:'error'}));if(abort.signal.aborted)return;rtcStage='negotiation';pc=new RTCPeerConnection({iceServers:cfg.iceServers,iceTransportPolicy:'all'});media=pc.createDataChannel('media',{ordered:true});control=pc.createDataChannel('control',{ordered:true});media.binaryType='arraybuffer';pc.onconnectionstatechange=()=>{if(['failed','disconnected'].includes(pc.connectionState))failed()};media.onclose=control.onclose=media.onerror=control.onerror=()=>failed();media.onmessage=e=>{if(stopped||state!==1)return;const b=e.data;if(!(b instanceof ArrayBuffer)||b.byteLength<=8||b.byteLength>16384)return failed();const v=new DataView(b),total=v.getUint32(0),at=v.getUint32(4),part=new Uint8Array(b,8);if(!total||total>16*1024*1024+8||at!==offset||at+part.length>total||(frame&&frame.length!==total))return failed();if(!frame)frame=new Uint8Array(total);frame.set(part,at);offset+=part.length;if(offset===total){const data=frame.buffer;frame=undefined;offset=0;socket.onmessage?.({data})}};control.onmessage=e=>{if(stopped||typeof e.data!=='string'||e.data.length>4096)return;let m;try{m=JSON.parse(e.data)}catch{return}if(m.type==='rtc-ready'&&!opened){opened=true;state=1;clearTimeout(timer);socket.onopen?.({});return}if(m.type==='rtc-close')return failed(m.code);if(m.type==='rtc-control-result'){if(command?.requestId!==m.requestId)return;const c=command;command=undefined;c.signal.removeEventListener('abort',c.cancel);c.resolve(m);return}if(state===1)socket.onmessage?.(e)};await pc.setLocalDescription(await pc.createOffer());if(pc.iceGatheringState!=='complete')await new Promise((resolve,reject)=>{let gt;const end=()=>{clearTimeout(gt);pc.removeEventListener('icegatheringstatechange',chg);pc.removeEventListener('icecandidate',chg);abort.signal.removeEventListener('abort',stop)},done=()=>{end();resolve()},chg=e=>{if(pc.iceGatheringState==='complete'||/ typ relay(?: |\\r?\\n|$)/.test(pc.localDescription?.sdp||''))return done();if(!gt&&(e?.candidate||/a=candidate:/.test(pc.localDescription?.sdp||'')))gt=setTimeout(done,700)},stop=()=>{end();reject(Error('RTC cancelled'))};pc.addEventListener('icegatheringstatechange',chg);pc.addEventListener('icecandidate',chg);abort.signal.addEventListener('abort',stop,{once:true});if(abort.signal.aborted)stop();else chg()});if(abort.signal.aborted)return;const w=+url.searchParams.get('w'),h=+url.searchParams.get('h'),dpr=+url.searchParams.get('dpr'),offer={sdp:pc.localDescription.sdp,codec:url.searchParams.get('codec')==='h264'?'h264':'mjpeg',...(w>0&&h>0&&dpr>0?{width:w,height:h,dpr}:{})};const ans=await read(await fetch(ep('rtc'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(offer),signal:abort.signal,redirect:'error'}));if(!abort.signal.aborted)await pc.setRemoteDescription({type:'answer',sdp:ans.sdp})})().catch(()=>failed(1000,rtcStage));
+  return socket;
+}`;
+
 /** Fixed Lody artifact, never project HTML. Media decoders own bounded queues and disposal. */
-export function simulatorViewerHtml(
+export const simulatorViewerHtml = (
   operationId: string,
   initialRotation = 0,
   preferWebRtc = false,
   supportsMjpeg = true,
   nativeRotation = false
-): string {
-  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body,canvas{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#111}body{display:flex;align-items:center;justify-content:center}canvas{max-width:100%;max-height:100%;object-fit:contain;touch-action:none;display:block}</style></head><body><canvas draggable="false"></canvas><script>
+): string => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body,canvas{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#111}body{display:flex;align-items:center;justify-content:center}canvas{max-width:100%;max-height:100%;object-fit:contain;touch-action:none;display:block}</style></head><body><canvas draggable="false"></canvas><script>
 'use strict';
-const operationId=${JSON.stringify(operationId)};
-const preferWebRtc=${JSON.stringify(preferWebRtc)};
-const supportsMjpeg=${JSON.stringify(supportsMjpeg)},nativeRotation=${JSON.stringify(nativeRotation)};
+const operationId=${JSON.stringify(operationId)},preferWebRtc=${JSON.stringify(preferWebRtc)},supportsMjpeg=${JSON.stringify(supportsMjpeg)},nativeRotation=${JSON.stringify(nativeRotation)};
 ${simulatorViewerWebRtcScript}
-let rotation=${JSON.stringify(initialRotation)},rotateWithDevice=true;
-function displayRotation(){return !nativeRotation&&rotateWithDevice?rotation:0}
-const canvas=document.querySelector('canvas'),ctx=canvas.getContext('2d');
-let lastTransport='connecting';
-let parentOrigin,parentPort,visible=false,ws,pending,decoding=false,generation=0,point,wheelEnd,heartbeat,firstFrame,lastReport,painted=false,commandAbort,capturing=false;
-function layout(){if(!painted)return;const angle=displayRotation(),swap=angle%180!==0;const scale=Math.min((swap?innerHeight:innerWidth)/canvas.width,(swap?innerWidth:innerHeight)/canvas.height);Object.assign(canvas.style,{width:canvas.width*scale+'px',height:canvas.height*scale+'px',maxWidth:'none',maxHeight:'none',flexShrink:'0',transform:'rotate('+angle+'deg)'})}
-function replyToParent(value,transfer=[]){if(parentPort)parentPort.postMessage(value,transfer);else if(parentOrigin)parent.postMessage(value,parentOrigin,transfer)}
-function report(state){const rotation=displayRotation(),swap=rotation%180!==0,width=swap?canvas.height:canvas.width,height=swap?canvas.width:canvas.height;const diagnostics={transport:ws?.transport||(ws?'websocket':state==='connecting'?'connecting':lastTransport),codec:usingH264?'h264':'mjpeg',fallbackReason:rtcFallbackReason};const key=state+':'+width+':'+height+':'+rotation+':'+JSON.stringify(diagnostics);if(parentOrigin&&key!==lastReport){lastReport=key;replyToParent({type:'lody:ios-simulator:state',operationId,state,width,height,rotation,diagnostics})}}
-function send(value){if(ws?.readyState===1){if(ws.bufferedAmount>65536){const old=ws;lastTransport=old.transport||'websocket';ws=undefined;old.close();close();report('error');return}ws.send(JSON.stringify(value))}}
-const pointers=new Map();
-function touchMessage(phase){return {...point,type:(point.x1===undefined?'touch1-':'touch2-')+phase}}
-function endTouch(){clearTimeout(wheelEnd);flushMove();if(point){const up=touchMessage('up');point=undefined;send(up)}}
-function lift(){endTouch();pointers.clear()}
-function close(){if(ws)lastTransport=ws.transport||'websocket';lift();generation++;painted=false;commandAbort?.abort();clearInterval(heartbeat);clearTimeout(firstFrame);pending=undefined;if(ws){const old=ws;ws=undefined;old.close()}closeMedia();report('disconnected')}
-${simulatorViewerMediaScript}
-let exteriorRequested=false;
-async function sendExterior(){
-  if(exteriorRequested||!parentOrigin)return;exteriorRequested=true;
-  try{
-    const read=async(name,limit)=>{const url=new URL(name,location.href);url.search=new URL(location.href).search;const response=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(12000)});if(!response.ok||!response.body)throw Error('exterior');const reader=response.body.getReader(),chunks=[];let size=0;try{for(;;){const value=await reader.read();if(value.done)break;size+=value.value.byteLength;if(size>limit)throw Error('exterior');chunks.push(value.value)}}finally{await reader.cancel()}const bytes=new Uint8Array(size);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length}return bytes.buffer};
-    const geometry=JSON.parse(new TextDecoder().decode(await read('exterior.json',65536)));
-    const png=await read('bezel.png',4*1024*1024);
-    replyToParent({type:'lody:ios-simulator:exterior',operationId,geometry,png},[png]);
-  }catch{/* Missing DeviceKit assets keep the simple fallback frame. */}
-}
-// Opaque desktop parents cannot be addressed by origin. Bind their transferred port
-// once, from the exact parent and operation; never send pixels to a wildcard origin.
-addEventListener('message',e=>{
-  if(e.source!==parent||e.data?.operationId!==operationId||parentPort)return;
-  const d=e.data;
-  if(!parentOrigin){
-    if(d.type!=='lody:ios-simulator:init'||typeof d.visible!=='boolean')return;
-    if(e.origin==='null'){
-      if(e.ports?.length!==1)return;
-      parentPort=e.ports[0];
-      parentPort.onmessage=event=>receiveParent(event.data);
-    }
-    parentOrigin=e.origin;
-  }
-  if(e.origin===parentOrigin)return receiveParent(d);
-});
-async function receiveParent(d){
-  if(!d||d.operationId!==operationId)return;
-  if(['lody:ios-simulator:init','lody:ios-simulator:visibility'].includes(d.type)){
-    if(typeof d.visible!=='boolean')return;
-    if(d.type==='lody:ios-simulator:init'&&typeof d.rotateWithDevice==='boolean'){lift();rotateWithDevice=d.rotateWithDevice;layout();lastReport=undefined;if(painted)report('ready')}
-    visible=d.visible;if(visible){connect();void sendExterior()}else close();
-    return;
-  }
-// These messages use the private preview plane. Never put text, URLs or pixels in RPC streams.
-  if(!['lody:ios-simulator:control','lody:ios-simulator:capture'].includes(d.type)||typeof d.requestId!=='string'||!d.requestId.length||d.requestId.length>200)return;
-  const reply=(value,transfer=[])=>replyToParent({type:d.type+'-result',operationId,requestId:d.requestId,...value},transfer);
-  const ready=()=>visible&&!document.hidden&&ws?.readyState===1&&painted;
-  if(!ready()){reply(d.type==='lody:ios-simulator:control'?{success:false,error:'unavailable'}:{error:'unavailable'});return}
-  if(d.type==='lody:ios-simulator:capture'){
-    if(capturing){reply({error:'failed'});return}
-    capturing=true;const g=generation;
-    try{
-      const output=document.createElement('canvas'),angle=displayRotation(),swap=angle%180!==0;
-      output.width=swap?canvas.height:canvas.width;output.height=swap?canvas.width:canvas.height;
-      const context=output.getContext('2d');context.translate(output.width/2,output.height/2);context.rotate(angle*Math.PI/180);context.drawImage(canvas,-canvas.width/2,-canvas.height/2);
-      const blob=await new Promise(resolve=>output.toBlob(resolve,'image/png'));
-      if(!blob)throw Error('capture');
-      if(blob.size>16*1024*1024){reply({error:'too-large'});return}
-      const data=await blob.arrayBuffer();
-      if(g!==generation||!ready()){reply({error:'unavailable'});return}
-      reply({mimeType:'image/png',data},[data]);
-    }catch{reply({error:'failed'})}finally{capturing=false}
-    return;
-  }
-  if(commandAbort){reply({success:false,error:'busy'});return}
-  lift();const abort=new AbortController();commandAbort=abort;
-  const timeout=setTimeout(()=>abort.abort(),12000);
-  try{
-    const url=new URL('control',location.href);url.search=new URL(location.href).search;
-    const body={operationId,requestId:d.requestId,control:d.control};
-    const response=ws?.rtc?{ok:true,json:()=>ws.requestControl(body,abort.signal)}:await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:abort.signal,redirect:'error'});
-    const result=await response.json();
-    if(response.ok&&result.success===true&&[0,90,180,270].includes(result.rotation)){rotation=result.rotation;layout();report('ready')}
-    const error=['unavailable','unsupported','failed','busy'].includes(result.error)?result.error:'failed';
-    reply(response.ok&&result.success===true?{success:true}:{success:false,error});
-  }catch{reply({success:false,error:ready()?'failed':'unavailable'})}
-  finally{clearTimeout(timeout);if(commandAbort===abort)commandAbort=undefined}
-}
-addEventListener('visibilitychange',()=>{if(document.hidden)close();else connect()});addEventListener('pagehide',close);addEventListener('blur',lift);
-
-function position(e){const r=canvas.getBoundingClientRect(),u=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),v=Math.max(0,Math.min(1,(e.clientY-r.top)/r.height));const rotation=displayRotation(),p=rotation===90?{x:v,y:1-u}:rotation===180?{x:1-u,y:1-v}:rotation===270?{x:1-v,y:u}:{x:u,y:v};return{x:p.x*canvas.width,y:p.y*canvas.height,width:canvas.width,height:canvas.height}}
-function updateTouch(){
-  const values=[...pointers.values()];
-  if(values.length===2){const [a,b]=values;point={x1:a.x,y1:a.y,x2:b.x,y2:b.y,width:a.width,height:a.height}}
-  else if(point)point={...point,...values[0]};
-}
-canvas.onpointerdown=e=>{
-  if(commandAbort||e.button!==0||pointers.size===2||pointers.has(e.pointerId)||(pointers.size&&!point)||!canvas.width||ws?.readyState!==1)return;
-  endTouch();pointers.set(e.pointerId,position(e));
-  if(pointers.size===1){point=position(e);if(point.y>=point.height*.93)point.edge='bottom'}else updateTouch();
-  canvas.setPointerCapture(e.pointerId);send(touchMessage('down'));e.preventDefault();
-};
-canvas.onpointermove=e=>{if(!pointers.has(e.pointerId)||!point)return;pointers.set(e.pointerId,position(e));updateTouch();queueMove()};
-canvas.onpointerup=e=>{
-  if(!pointers.has(e.pointerId))return;
-  if(point){pointers.set(e.pointerId,position(e));updateTouch();endTouch()}
-  pointers.delete(e.pointerId);
-};
-canvas.onpointercancel=canvas.onlostpointercapture=e=>{if(pointers.has(e.pointerId)){endTouch();pointers.delete(e.pointerId)}};
-// Wheel deltas describe content scrolling; a finger moves in the opposite direction.
-// Reuse the single-touch protocol, and lift before restarting at a screen boundary.
-canvas.addEventListener('wheel',e=>{
-  e.preventDefault();
-  if(commandAbort||e.ctrlKey||pointers.size!==0||ws?.readyState!==1||!canvas.width||!canvas.height)return;
-  const r=canvas.getBoundingClientRect();
-  if(!r.width||!r.height||!Number.isFinite(e.deltaX)||!Number.isFinite(e.deltaY))return;
-  const unit=e.deltaMode===1?16:1;
-  const start=position(e),end=position({clientX:e.clientX-e.deltaX*(e.deltaMode===2?r.width:unit),clientY:e.clientY-e.deltaY*(e.deltaMode===2?r.height:unit)});
-  const dx=Math.max(-canvas.width/4,Math.min(canvas.width/4,end.x-start.x));
-  const dy=Math.max(-canvas.height/4,Math.min(canvas.height/4,end.y-start.y));
-  if(!dx&&!dy)return;
-  const minX=canvas.width*.05,maxX=canvas.width*.95,minY=canvas.height*.05,maxY=canvas.height*.95;
-  if(point&&(point.x+dx<minX||point.x+dx>maxX||point.y+dy<minY||point.y+dy>maxY))lift();
-  if(!point){point=position(e);point.x=Math.max(canvas.width*.3,Math.min(canvas.width*.7,point.x));point.y=Math.max(canvas.height*.3,Math.min(canvas.height*.7,point.y));send({...point,type:'touch1-down'})}
-  point={...point,x:Math.max(minX,Math.min(maxX,point.x+dx)),y:Math.max(minY,Math.min(maxY,point.y+dy))};
-  queueMove();clearTimeout(wheelEnd);wheelEnd=setTimeout(lift,120);
-},{passive:false});
+let rotation=${JSON.stringify(initialRotation)},rotateWithDevice=true,lastTransport='connecting',parentOrigin,parentPort,visible=false,ws,pending,decoding=false,generation=0,point,wheelEnd,heartbeat,firstFrame,lastReport,painted=false,commandAbort,capturing=false,drawRequest,moveRequest,queuedMove,watchdogTimer,resizeTimer,retryTimer,transportRetries=0,lastMessageAt=0,exteriorRequested=false,h264Disabled=false,usingH264=false,videoDecoder,videoEpoch=0,videoQueue=[],videoBytes=0,videoReading=false,videoPending,videoDraw,videoPaintTimer,videoWaiting=true,videoRecovery=0,videoLastSequence=0,videoOutputs=new Map(),videoProgressTimer,videoHealthyFrames=0,videoHealthyLast=0;
+const displayRotation=()=>!nativeRotation&&rotateWithDevice?rotation:0,canvas=document.querySelector('canvas'),ctx=canvas.getContext('2d'),pointers=new Map(),replyToParent=(v,t=[])=>parentPort?parentPort.postMessage(v,t):parentOrigin&&parent.postMessage(v,parentOrigin,t),touchMessage=p=>({...point,type:(point.x1===undefined?'touch1-':'touch2-')+p}),lift=()=>{endTouch();pointers.clear()},fallbackVideo=()=>{if(!usingH264)return;h264Disabled=true;close();if(supportsMjpeg)connect();else report('error')},vpSize=()=>({width:Math.max(1,Math.min(8192,Math.round(innerWidth))),height:Math.max(1,Math.min(8192,Math.round(innerHeight))),dpr:Math.max(.5,Math.min(2,devicePixelRatio||1))}),streamConfig=()=>send({type:'stream-config',...vpSize()}),scheduleDraw=()=>{if(!decoding&&drawRequest===undefined)drawRequest=requestAnimationFrame(()=>{drawRequest=undefined;void draw()})};
+function layout(){if(!painted)return;const a=displayRotation(),swap=a%180!==0,s=Math.min((swap?innerHeight:innerWidth)/canvas.width,(swap?innerWidth:innerHeight)/canvas.height);Object.assign(canvas.style,{width:canvas.width*s+'px',height:canvas.height*s+'px',maxWidth:'none',maxHeight:'none',flexShrink:'0',transform:'rotate('+a+'deg)'})}
+function report(state){const rot=displayRotation(),swap=rot%180!==0,width=swap?canvas.height:canvas.width,height=swap?canvas.width:canvas.height,diagnostics={transport:ws?.transport||(ws?'websocket':state==='connecting'?'connecting':lastTransport),codec:usingH264?'h264':'mjpeg',fallbackReason:rtcFallbackReason},key=state+':'+width+':'+height+':'+rot+':'+JSON.stringify(diagnostics);if(parentOrigin&&key!==lastReport){lastReport=key;replyToParent({type:'lody:ios-simulator:state',operationId,state,width,height,rotation:rot,diagnostics})}}
+function send(v){if(ws?.readyState!==1)return;if(ws.bufferedAmount>65536){const old=ws;lastTransport=old.transport||'websocket';ws=undefined;old.close();close();report('error');return}ws.send(JSON.stringify(v))}
+function flushMove(){cancelAnimationFrame(moveRequest);moveRequest=undefined;if(queuedMove){send(queuedMove);queuedMove=undefined}} function queueMove(){queuedMove=touchMessage('move');if(moveRequest===undefined)moveRequest=requestAnimationFrame(flushMove)} function endTouch(){clearTimeout(wheelEnd);flushMove();if(point){const up=touchMessage('up');point=undefined;send(up)}}
+function disposeVideo(){clearTimeout(videoProgressTimer);videoProgressTimer=undefined;videoHealthyFrames=videoHealthyLast=0;videoEpoch++;videoQueue=[];videoBytes=0;videoReading=false;videoWaiting=true;videoOutputs.clear();cancelAnimationFrame(videoDraw);clearTimeout(videoPaintTimer);videoDraw=videoPaintTimer=undefined;videoPending?.close();videoPending=undefined;if(videoDecoder){try{videoDecoder.close()}catch{}videoDecoder=undefined}}
+function close(){if(ws)lastTransport=ws.transport||'websocket';lift();generation++;painted=false;commandAbort?.abort();clearInterval(heartbeat);clearTimeout(firstFrame);pending=undefined;if(ws){const old=ws;ws=undefined;old.close()}clearTimeout(retryTimer);retryTimer=undefined;disposeVideo();clearInterval(watchdogTimer);clearTimeout(resizeTimer);cancelAnimationFrame(drawRequest);drawRequest=undefined;report('disconnected')}
+function retryVideo(){close();if(!visible||document.hidden||transportRetries>=2)return;const d=++transportRetries===1?500:1500;report('connecting');retryTimer=setTimeout(()=>{retryTimer=undefined;connect()},d)} function watchVideoProgress(reset=false){if(reset){clearTimeout(videoProgressTimer);videoProgressTimer=undefined}if(videoProgressTimer!==undefined||(!videoWaiting&&!videoOutputs.size&&!videoQueue.length))return;const epoch=videoEpoch;videoProgressTimer=setTimeout(()=>{videoProgressTimer=undefined;if(epoch===videoEpoch)recoverVideo()},3000)}
+function recoverVideo(){if(!usingH264)return;const last=videoLastSequence;disposeVideo();if(last)send({type:'frame-ack',sequence:last});if(++videoRecovery>3)return fallbackVideo();send({type:'keyframe-request'});watchVideoProgress()} function decodedVideoProgress(){const now=performance.now();if(!videoHealthyFrames||now-videoHealthyLast>1000)videoHealthyFrames=0;videoHealthyLast=now;if(++videoHealthyFrames>=30)videoRecovery=0;watchVideoProgress(true)}
+function drawCanvas(img,w,h){const resized=canvas.width!==w||canvas.height!==h;if(resized){canvas.width=w;canvas.height=h}ctx.drawImage(img,0,0);const first=!painted;painted=true;if(resized||first)layout();clearTimeout(firstFrame);report('ready')} function paintVideo(){cancelAnimationFrame(videoDraw);clearTimeout(videoPaintTimer);videoDraw=videoPaintTimer=undefined;const img=videoPending;videoPending=undefined;if(!img)return;try{if(!visible||document.hidden||!usingH264)return;const w=img.displayWidth,h=img.displayHeight;if(!w||!h||w>16384||h>16384)return fallbackVideo();drawCanvas(img,w,h)}finally{img.close()}}
+async function readVideo(){if(videoReading)return;videoReading=true;const epoch=videoEpoch;try{while(videoQueue.length&&epoch===videoEpoch){if(videoDecoder&&(videoDecoder.decodeQueueSize>=16||videoOutputs.size>=32)){watchVideoProgress();return}const pkt=videoQueue.shift();videoBytes-=pkt.data.byteLength;if(pkt.key){if(videoDecoder){videoDecoder.close();videoDecoder=undefined}videoOutputs.clear();const desc=new Uint8Array(pkt.data,11,pkt.descriptionLength),cfg={codec:'avc1.'+[desc[1],desc[2],desc[3]].map(n=>n.toString(16).padStart(2,'0')).join(''),description:desc,optimizeForLatency:true};let t;const sup=await Promise.race([VideoDecoder.isConfigSupported(cfg),new Promise((_,rej)=>{t=setTimeout(()=>rej(Error('codec')),3000)})]).finally(()=>clearTimeout(t));if(epoch!==videoEpoch)return;if(!sup.supported)return fallbackVideo();const dec=new VideoDecoder({output:f=>{if(epoch!==videoEpoch||videoDecoder!==dec){f.close();return}const seq=videoOutputs.get(f.timestamp);videoOutputs.delete(f.timestamp);if(seq===undefined){f.close();return recoverVideo()}videoPending?.close();videoPending=f;send({type:'frame-ack',sequence:seq});decodedVideoProgress();if(videoDraw===undefined){videoDraw=requestAnimationFrame(paintVideo);videoPaintTimer=setTimeout(paintVideo,100)}void readVideo()},error:()=>{if(epoch===videoEpoch&&videoDecoder===dec)recoverVideo()}});dec.ondequeue=()=>{if(epoch===videoEpoch&&videoDecoder===dec)void readVideo()};videoDecoder=dec;dec.configure(cfg);videoWaiting=false}if(videoWaiting||!videoDecoder){send({type:'frame-ack',sequence:pkt.sequence});continue}const ts=pkt.sequence*16667;videoOutputs.set(ts,pkt.sequence);watchVideoProgress();videoDecoder.decode(new EncodedVideoChunk({type:pkt.key?'key':'delta',timestamp:ts,data:new Uint8Array(pkt.data,11+pkt.descriptionLength)}))}}catch{if(epoch===videoEpoch)fallbackVideo()}finally{if(epoch===videoEpoch)videoReading=false}}
+function receiveVideo(data){if(!usingH264||data.byteLength<12||data.byteLength>2*1024*1024+4107)return fallbackVideo();const h=new DataView(data),seq=h.getUint32(4),tag=h.getUint8(8),dl=h.getUint16(9),key=tag===2;if(!seq||seq<=videoLastSequence||![2,3].includes(tag)||dl>4096||(key?dl<7:dl!==0)||11+dl>=data.byteLength)return fallbackVideo();videoLastSequence=seq;if(videoWaiting&&!key&&!videoReading)return send({type:'frame-ack',sequence:seq});if(videoQueue.length>=32||videoBytes+data.byteLength>2*1024*1024)return recoverVideo();videoQueue.push({data,sequence:seq,key,descriptionLength:dl});videoBytes+=data.byteLength;void readVideo()}
+async function draw(){if(decoding||!pending)return;decoding=true;const frame=pending;pending=undefined;const g=generation;try{const img=await createImageBitmap(new Blob([frame.jpeg],{type:'image/jpeg'}));try{if(g!==generation||!visible)return;drawCanvas(img,img.width,img.height);send({type:'frame-ack',sequence:frame.sequence})}finally{img.close()}}catch{if(g===generation){close();report('error')}}finally{decoding=false;if(pending)scheduleDraw()}}
+function connect(){if(!visible||document.hidden||ws||retryTimer!==undefined)return;report('connecting');const url=new URL('stream',location.href);url.protocol=location.protocol==='https:'?'wss:':'ws:';const tok=new URL(location.href).searchParams.get('__lody_preview_token');if(tok)url.searchParams.set('__lody_preview_token',tok);usingH264=!h264Disabled&&typeof VideoDecoder!=='undefined'&&typeof EncodedVideoChunk!=='undefined';if(!usingH264&&!supportsMjpeg)return report('error');if(usingH264)url.searchParams.set('codec','h264');const vp=vpSize();url.searchParams.set('w',vp.width);url.searchParams.set('h',vp.height);url.searchParams.set('dpr',vp.dpr);videoLastSequence=videoRecovery=0;const socket=createSimulatorSocket(url);ws=socket;socket.binaryType='arraybuffer';socket.onopen=()=>{if(ws!==socket)return;streamConfig();send({type:'heartbeat'});heartbeat=setInterval(()=>{if(visible&&!document.hidden)send({type:'heartbeat'})},15000);lastMessageAt=performance.now();watchdogTimer=setInterval(()=>{if(usingH264&&ws===socket&&performance.now()-lastMessageAt>=8000)retryVideo()},2000)};firstFrame=setTimeout(()=>{if(ws===socket){if(usingH264)retryVideo();else{close();report('error')}}},20000);socket.onmessage=e=>{if(ws!==socket)return;lastMessageAt=performance.now();if(!(e.data instanceof ArrayBuffer))return;if(e.data.byteLength<9||e.data.byteLength>16*1024*1024+8){close();report('error');return}const h=new DataView(e.data);if(h.getUint32(0)===0x4c415643)return receiveVideo(e.data);if(usingH264)return fallbackVideo();if(h.getUint32(0)!==0x4c4f4459||h.getUint32(4)===0){close();report('error');return}pending={sequence:h.getUint32(4),jpeg:new Uint8Array(e.data,8)};scheduleDraw()};socket.onclose=e=>{if(ws===socket){if(usingH264){if(e?.code===4002)fallbackVideo();else retryVideo()}else{close();report('disconnected')}}};socket.onerror=()=>{if(ws===socket){if(usingH264)retryVideo();else{close();report('error')}}}}
+async function sendExterior(){if(exteriorRequested||!parentOrigin)return;exteriorRequested=true;try{const read=async(n,lim)=>{const u=new URL(n,location.href);u.search=new URL(location.href).search;const r=await fetch(u,{redirect:'error',signal:AbortSignal.timeout(12000)});if(!r.ok)throw Error('exterior');const b=await r.arrayBuffer();if(b.byteLength>lim)throw Error('exterior');return b};const [gBuf,png]=await Promise.all([read('exterior.json',65536),read('bezel.png',4*1024*1024)]),geometry=JSON.parse(new TextDecoder().decode(gBuf));replyToParent({type:'lody:ios-simulator:exterior',operationId,geometry,png},[png])}catch{}}
+addEventListener('message',e=>{if(e.source!==parent||e.data?.operationId!==operationId||parentPort)return;const d=e.data;if(!parentOrigin){if(d.type!=='lody:ios-simulator:init'||typeof d.visible!=='boolean')return;if(e.origin==='null'){if(e.ports?.length!==1)return;parentPort=e.ports[0];parentPort.onmessage=ev=>receiveParent(ev.data)}parentOrigin=e.origin}if(e.origin===parentOrigin)return receiveParent(d)});
+async function receiveParent(d){if(!d||d.operationId!==operationId)return;if(d.type==='lody:ios-simulator:init'||d.type==='lody:ios-simulator:visibility'){if(typeof d.visible!=='boolean')return;if(d.type==='lody:ios-simulator:init'&&typeof d.rotateWithDevice==='boolean'){lift();rotateWithDevice=d.rotateWithDevice;layout();lastReport=undefined;if(painted)report('ready')}visible=d.visible;if(visible){connect();void sendExterior()}else close();return}if((d.type!=='lody:ios-simulator:control'&&d.type!=='lody:ios-simulator:capture')||typeof d.requestId!=='string'||!d.requestId.length||d.requestId.length>200)return;const reply=(v,t=[])=>replyToParent({type:d.type+'-result',operationId,requestId:d.requestId,...v},t),ready=()=>visible&&!document.hidden&&ws?.readyState===1&&painted;if(!ready())return reply(d.type==='lody:ios-simulator:control'?{success:false,error:'unavailable'}:{error:'unavailable'});if(d.type==='lody:ios-simulator:capture'){if(capturing)return reply({error:'failed'});capturing=true;const g=generation;try{const out=document.createElement('canvas'),a=displayRotation(),swap=a%180!==0;out.width=swap?canvas.height:canvas.width;out.height=swap?canvas.width:canvas.height;const c=out.getContext('2d');c.translate(out.width/2,out.height/2);c.rotate(a*Math.PI/180);c.drawImage(canvas,-canvas.width/2,-canvas.height/2);const blob=await new Promise(r=>out.toBlob(r,'image/png'));if(!blob)throw Error('capture');if(blob.size>16*1024*1024)return reply({error:'too-large'});const data=await blob.arrayBuffer();if(g!==generation||!ready())return reply({error:'unavailable'});reply({mimeType:'image/png',data},[data])}catch{reply({error:'failed'})}finally{capturing=false}return}if(commandAbort)return reply({success:false,error:'busy'});lift();const abort=new AbortController();commandAbort=abort;const t=setTimeout(()=>abort.abort(),12000);try{const url=new URL('control',location.href);url.search=new URL(location.href).search;const body={operationId,requestId:d.requestId,control:d.control},res=ws?.rtc?{ok:true,json:()=>ws.requestControl(body,abort.signal)}:await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:abort.signal,redirect:'error'}),r=await res.json();if(res.ok&&r.success===true&&[0,90,180,270].includes(r.rotation)){rotation=r.rotation;layout();report('ready')}reply(res.ok&&r.success===true?{success:true}:{success:false,error:['unavailable','unsupported','failed','busy'].includes(r.error)?r.error:'failed'})}catch{reply({success:false,error:ready()?'failed':'unavailable'})}finally{clearTimeout(t);if(commandAbort===abort)commandAbort=undefined}}
+addEventListener('visibilitychange',()=>document.hidden?close():connect());addEventListener('pagehide',close);addEventListener('blur',lift);addEventListener('resize',()=>{layout();clearTimeout(resizeTimer);resizeTimer=setTimeout(streamConfig,250)});
+function position(e){const r=canvas.getBoundingClientRect(),u=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),v=Math.max(0,Math.min(1,(e.clientY-r.top)/r.height)),rot=displayRotation(),p=rot===90?{x:v,y:1-u}:rot===180?{x:1-u,y:1-v}:rot===270?{x:1-v,y:u}:{x:u,y:v};return{x:p.x*canvas.width,y:p.y*canvas.height,width:canvas.width,height:canvas.height}} function updateTouch(){const v=[...pointers.values()];if(v.length===2)point={x1:v[0].x,y1:v[0].y,x2:v[1].x,y2:v[1].y,width:v[0].width,height:v[0].height};else if(point)point={...point,...v[0]}}
+canvas.onpointerdown=e=>{if(commandAbort||e.button!==0||pointers.size===2||pointers.has(e.pointerId)||(pointers.size&&!point)||!canvas.width||ws?.readyState!==1)return;endTouch();pointers.set(e.pointerId,position(e));if(pointers.size===1){point=position(e);if(point.y>=point.height*.93)point.edge='bottom'}else updateTouch();canvas.setPointerCapture(e.pointerId);send(touchMessage('down'));e.preventDefault()}; canvas.onpointermove=e=>{if(!pointers.has(e.pointerId)||!point)return;pointers.set(e.pointerId,position(e));updateTouch();queueMove()}; canvas.onpointerup=e=>{if(!pointers.has(e.pointerId))return;if(point){pointers.set(e.pointerId,position(e));updateTouch();endTouch()}pointers.delete(e.pointerId)}; canvas.onpointercancel=canvas.onlostpointercapture=e=>{if(pointers.has(e.pointerId)){endTouch();pointers.delete(e.pointerId)}};
+canvas.addEventListener('wheel',e=>{e.preventDefault();if(commandAbort||e.ctrlKey||pointers.size!==0||ws?.readyState!==1||!canvas.width||!canvas.height)return;const r=canvas.getBoundingClientRect();if(!r.width||!r.height||!Number.isFinite(e.deltaX)||!Number.isFinite(e.deltaY))return;const u=e.deltaMode===1?16:1,s=position(e),en=position({clientX:e.clientX-e.deltaX*(e.deltaMode===2?r.width:u),clientY:e.clientY-e.deltaY*(e.deltaMode===2?r.height:u)}),dx=Math.max(-canvas.width/4,Math.min(canvas.width/4,en.x-s.x)),dy=Math.max(-canvas.height/4,Math.min(canvas.height/4,en.y-s.y));if(!dx&&!dy)return;const minX=canvas.width*.05,maxX=canvas.width*.95,minY=canvas.height*.05,maxY=canvas.height*.95;if(point&&(point.x+dx<minX||point.x+dx>maxX||point.y+dy<minY||point.y+dy>maxY))lift();if(!point){point=position(e);point.x=Math.max(canvas.width*.3,Math.min(canvas.width*.7,point.x));point.y=Math.max(canvas.height*.3,Math.min(canvas.height*.7,point.y));send({...point,type:'touch1-down'})}point={...point,x:Math.max(minX,Math.min(maxX,point.x+dx)),y:Math.max(minY,Math.min(maxY,point.y+dy))};queueMove();clearTimeout(wheelEnd);wheelEnd=setTimeout(lift,120)},{passive:false});
 </script></body></html>`;
-}

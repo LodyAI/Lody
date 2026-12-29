@@ -31,6 +31,7 @@ const EMPTY_SNAPSHOT: ChatLandingBranchSnapshot = {
 };
 
 export const GITHUB_BRANCH_SEARCH_DEBOUNCE_MS = 250;
+const GITHUB_BRANCHES_FRESH_TTL_MS = 60_000;
 
 export type UseGitHubRepoBranchesOptions = {
   /** False outside the GitHub context; the hook then leaves branch state alone. */
@@ -142,6 +143,14 @@ export function useGitHubRepoBranches({
 
   useEffect(() => {
     if (!cacheId || !workspaceId || !repoFullName) return undefined;
+    const cached = githubBranchesCache.get(cacheId);
+    if (
+      cached &&
+      typeof cached.updatedAt === 'number' &&
+      Date.now() - cached.updatedAt < GITHUB_BRANCHES_FRESH_TTL_MS
+    ) {
+      return undefined;
+    }
     let cancelled = false;
     void (async () => {
       try {

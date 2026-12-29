@@ -56,19 +56,6 @@ void test('nightly keeps production runtime settings and only aliases the icon p
           )
         );
         assert.ok(wasm?.endsWith('/loro-crdt/bundler/index.js'), wasm);
-        const accountPanel = await resolve(
-          '@/components/settings/account-setting',
-          fileURLToPath(
-            new URL(
-              '../../packages/components/src/components/settings/settings-code.ts',
-              import.meta.url
-            )
-          )
-        );
-        assert.equal(
-          accountPanel,
-          fileURLToPath(new URL('./src/recovery/recovery-account-setting.tsx', import.meta.url))
-        );
         const preview = await resolve('./assets/app-icon-default.png', importer);
         const expected = config === nightly ? 'app-icon-nightly.png' : 'app-icon-default.png';
         assert.equal(preview, fileURLToPath(new URL(`./src/assets/${expected}`, import.meta.url)));
@@ -103,6 +90,33 @@ void test('mobile serves and builds the bundled emoji picker dataset', async () 
       pluginNames.includes('lody-emojibase-assets'),
       `expected the mobile ${command} config to register lody-emojibase-assets`
     );
+  }
+});
+
+void test('mobile worker pipeline resolves shared @/ aliases from @lody/components', async () => {
+  delete process.env.VITE_LODY_PLATFORM;
+
+  const config = await loadMobileConfig('prod');
+  const workerPlugins = config.worker?.plugins?.() ?? [];
+  const server = await createServer({
+    configFile: false,
+    root: fileURLToPath(new URL('./src', import.meta.url)),
+    resolve: config.resolve,
+    plugins: workerPlugins,
+    server: { middlewareMode: true, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const importer = fileURLToPath(
+      new URL('../../packages/components/src/providers/eager-sync-worker-task.ts', import.meta.url)
+    );
+    const resolved = await server.pluginContainer.resolveId('@/lib/streams-host', importer);
+    assert.equal(
+      resolved?.id,
+      fileURLToPath(new URL('../../packages/components/src/lib/streams-host.ts', import.meta.url))
+    );
+  } finally {
+    await server.close();
   }
 });
 

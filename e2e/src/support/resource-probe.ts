@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { CDPSession, ElectronApplication, Page } from '@playwright/test';
 
@@ -10,6 +12,7 @@ export type ProcessKind =
   | 'gpu'
   | 'utility'
   | 'bundled-cli'
+  | 'native-repo-host'
   | 'agent-runtime'
   | 'child';
 
@@ -74,8 +77,15 @@ export function parseProcessTable(output: string): ProcessTableRow[] {
     }));
 }
 
-function classifyProcess(command: string, pid: number, rootPid: number): ProcessKind {
+function classifyProcess(
+  command: string,
+  pid: number,
+  rootPid: number,
+  extraRoots?: ReadonlyMap<number, ProcessKind>
+): ProcessKind {
   if (pid === rootPid) return 'electron-main';
+  const extraKind = extraRoots?.get(pid);
+  if (extraKind) return extraKind;
   if (/resources[/\\]cli[/\\]index\.js/u.test(command)) return 'bundled-cli';
   if (/(?:-acp\.js\b|scripted-acp\.mjs\b|\bapp-server\b|code-mode-host\b)/u.test(command)) {
     return 'agent-runtime';
@@ -86,11 +96,24 @@ function classifyProcess(command: string, pid: number, rootPid: number): Process
   return 'child';
 }
 
+export async function readNativeRepoHostPid(lodyDataDir: string): Promise<number | null> {
+  try {
+    const raw = await readFile(join(lodyDataDir, 'native-repo', 'v1', 'engine.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { pid?: unknown };
+    return typeof parsed.pid === 'number' && Number.isSafeInteger(parsed.pid) && parsed.pid > 0
+      ? parsed.pid
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export function selectProcessTree(
   rows: readonly ProcessTableRow[],
-  rootPid: number
+  rootPid: number,
+  extraRoots?: ReadonlyMap<number, ProcessKind>
 ): ProcessTreeMetric[] {
-  const selectedPids = new Set([rootPid]);
+  const selectedPids = new Set<number>([rootPid, ...(extraRoots?.keys() ?? [])]);
   let changed = true;
   while (changed) {
     changed = false;
@@ -105,15 +128,25 @@ export function selectProcessTree(
     .filter((row) => selectedPids.has(row.pid))
     .map(({ command, ...row }) => ({
       ...row,
-      kind: classifyProcess(command, row.pid, rootPid),
+      kind: classifyProcess(command, row.pid, rootPid, extraRoots),
     }))
     .sort((left, right) => left.pid - right.pid);
 }
 
-async function collectProcessTree(rootPid: number): Promise<ProcessTreeMetric[]> {
+async function collectProcessTree(
+  rootPid: number,
+  lodyDataDir?: string
+): Promise<ProcessTreeMetric[]> {
   if (process.platform === 'win32') return [];
-  const { stdout } = await execFileAsync('/bin/ps', ['-axo', 'pid=,ppid=,rss=,%cpu=,command=']);
-  return selectProcessTree(parseProcessTable(stdout), rootPid);
+  const [{ stdout }, nativeHostPid] = await Promise.all([
+    execFileAsync('/bin/ps', ['-axo', 'pid=,ppid=,rss=,%cpu=,command=']),
+    lodyDataDir ? readNativeRepoHostPid(lodyDataDir) : Promise.resolve(null),
+  ]);
+  const extraRoots =
+    nativeHostPid !== null && nativeHostPid !== rootPid
+      ? new Map<number, ProcessKind>([[nativeHostPid, 'native-repo-host']])
+      : undefined;
+  return selectProcessTree(parseProcessTable(stdout), rootPid, extraRoots);
 }
 
 export async function collectRuntimeSnapshot(
@@ -121,7 +154,8 @@ export async function collectRuntimeSnapshot(
   page: Page,
   kind: RuntimeSnapshot['kind'] = 'ambient',
   performanceSession?: CDPSession,
-  paintCount?: number
+  paintCount?: number,
+  lodyDataDir?: string
 ): Promise<RuntimeSnapshot> {
   const rootPid = electronApp.process().pid;
   if (rootPid === undefined) throw new Error('Electron main process has no pid');
@@ -153,7 +187,7 @@ export async function collectRuntimeSnapshot(
     }>,
     cdp.send('Performance.getMetrics') as Promise<{ metrics: CdpMetric[] }>,
     cdp.send('Runtime.getHeapUsage') as Promise<{ usedSize: number; totalSize: number }>,
-    collectProcessTree(rootPid),
+    collectProcessTree(rootPid, lodyDataDir),
     page.evaluate(() => ({
       longTaskCount: window.__LODY_E2E_PERFORMANCE__?.longTaskCount ?? 0,
       longTaskDurationMs: window.__LODY_E2E_PERFORMANCE__?.longTaskDurationMs ?? 0,
@@ -193,7 +227,8 @@ export async function collectPostGcRuntimeSnapshot(
   electronApp: ElectronApplication,
   page: Page,
   performanceSession?: CDPSession,
-  paintCount?: number
+  paintCount?: number,
+  lodyDataDir?: string
 ): Promise<RuntimeSnapshot> {
   await electronApp.evaluate(() => global.gc?.());
   const cdp = await page.context().newCDPSession(page);
@@ -208,7 +243,14 @@ export async function collectPostGcRuntimeSnapshot(
         requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
       })
   );
-  return await collectRuntimeSnapshot(electronApp, page, 'post-gc', performanceSession, paintCount);
+  return await collectRuntimeSnapshot(
+    electronApp,
+    page,
+    'post-gc',
+    performanceSession,
+    paintCount,
+    lodyDataDir
+  );
 }
 
 function median(values: readonly number[]): number {

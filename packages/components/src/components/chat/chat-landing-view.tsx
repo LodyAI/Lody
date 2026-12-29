@@ -1,7 +1,6 @@
 import { useCallback, useRef } from 'react';
 import { useAtomValue } from 'jotai';
-import { currentWorkspaceIdAtom } from '@/atoms';
-import { readPastedSessionLink } from '@/lib/session-deep-link';
+import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms';
 import type { ClipboardEvent, KeyboardEvent, ReactNode, Ref } from 'react';
 import { usePostHog } from '@/lib/posthog-context';
 import type { Mention as MentionRange } from '@/ui/mention/index';
@@ -20,13 +19,14 @@ import {
   type ChatComposerImageItem,
 } from '@/components/chat/chat-composer';
 import type { AttachmentAddMenuMcp } from '@/components/chat/attachment-add-menu';
+import type { SlashHubController } from '@/components/mentions/slash-hub-types';
 import { ErrorBoundary } from '@/components/error-boundary';
 import type { MentionProjectSource } from '@/components/mentions/mention-project-file-source';
 import { ArrowUp, CornerDownLeft, Settings } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import type { PastedTextDraft } from '@/lib/pasted-text-draft';
 import { getDroppedFileLocalPath, toPathMentionInsertion } from '@/lib/dropped-local-path';
-import { isPlainLinkPasteShortcut, parseAppSessionUrl } from '@/lib/session-app-url';
+import { isPlainLinkPasteShortcut, readPastedWorkspaceSessionLink } from '@/lib/session-app-url';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { MobileChatLandingScreen } from '@/components/mobile/mobile-chat-landing-screen';
 import { NoMachineHint, type NoMachineHintVariant } from './no-machine-hint';
@@ -91,6 +91,7 @@ const styles = stylex.create({
     color: colors.tertiaryLabel,
   },
   hintBody: { display: 'flex', flexGrow: 1, flexDirection: 'column', gap: themeSpace[2] },
+  hintActions: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: themeSpace[2] },
   hintText: { fontSize: themeFontSize.sm, lineHeight: themeLineHeight.sm },
 
   /* The composer glyphs. */
@@ -218,6 +219,8 @@ export interface ChatLandingViewProps {
   navRootRef?: Ref<HTMLDivElement>;
   /** Mention source for @ / # input enhancement */
   mentionSource?: MentionProjectSource;
+  /** Controls which Bots appear in `@` mentions on this landing composer. */
+  botMentionScope?: import('@lody/shared').BotMentionScope;
   /** Available slash commands for / mention */
   availableCommands?: AcpCommandSummary[];
   /** Selected ACP provider — filters the `$` skill mention to its skill dirs.
@@ -226,6 +229,8 @@ export interface ChatLandingViewProps {
   skillAgent?: SkillMentionAgent;
   /** Page title displayed above the composer */
   title: string;
+  /** Optional subtle notice rendered above the greeting on narrow or mobile screens. */
+  topNotice?: ReactNode;
   /** Current prompt value */
   promptValue: string;
   /** Callback when prompt changes */
@@ -248,7 +253,9 @@ export interface ChatLandingViewProps {
   /** Callback when pasted text draft ranges change */
   onPastedTextDraftsChange?: (drafts: PastedTextDraft[]) => void;
   onMentionRangesChange?: (ranges: MentionRange[]) => void;
+  mentionActionsRef?: Ref<CombinedMentionTextareaHandle>;
   persistedMentions?: readonly PersistedMentionRange[];
+  draftKey?: string;
   /** Pending image drafts shown above the textarea */
   imageItems?: ChatComposerImageItem[];
   /** Whether the unified attachment picker should be disabled */
@@ -267,6 +274,8 @@ export interface ChatLandingViewProps {
   onFileRetry?: (id: string) => void;
   /** Per-turn MCP selection, rendered inside the composer's "+" menu. */
   mcp?: AttachmentAddMenuMcp;
+  /** Desktop Composer Slash Command Hub controller. */
+  slashHub?: SlashHubController;
   /** Selector node displayed above the textarea (e.g., repo, branch) */
   topSelector?: ReactNode;
   /** Selector node displayed inside the input footer (e.g., model, mode) */
@@ -278,10 +287,12 @@ export interface ChatLandingViewProps {
   /** Inline composer status, used for validation and local context errors. */
   composerStatusMessage?: ReactNode;
   composerStatusTone?: 'error' | 'warning' | 'info';
-  /** Context switch (Local Projects / GitHub Worktrees) shown below the title */
+  /** Context switch (Local Projects / GitHub repositories) shown below the title */
   contextSwitch?: ReactNode;
   /** Shown under the desktop greeting; the mobile landing ignores it. */
   ambient?: ReactNode;
+  /** Quiet corner card on the desktop page landing; omitted on mobile and dialogs. */
+  cornerAccessory?: ReactNode;
   /** Whether the submit button is disabled */
   submitDisabled?: boolean;
   /** Draft is handed off for durable acceptance but remains restorable on failure. */
@@ -319,6 +330,8 @@ export interface ChatLandingViewProps {
   hintReportBugLabel?: string;
   /** Hint message for no agent config */
   hintNoAgentConfigMessage?: string;
+  /** Label for set up Lody Agent button */
+  hintSetupLodyAgentLabel?: string;
   /** Label for go to settings button */
   hintGoToSettingsLabel?: string;
   /** Discord help message shown in the no-machine hint */
@@ -329,6 +342,8 @@ export interface ChatLandingViewProps {
   onDownloadClient?: () => void;
   /** Callback when the report-bug button (daemon-starting hint) is clicked */
   onReportBug?: () => void;
+  /** Callback when set up Lody Agent button is clicked */
+  onSetupLodyAgent?: () => void;
   /** Callback when go to agent settings button is clicked */
   onGoToAgentSettings?: () => void;
   /** Callback when mobile drawer open button is clicked */
@@ -381,6 +396,7 @@ export function ChatLandingView({
   promptId: promptIdProp,
   navRootRef,
   mentionSource,
+  botMentionScope = 'none',
   availableCommands,
   skillAgent,
   title,
@@ -396,7 +412,9 @@ export function ChatLandingView({
   pastedTextDrafts = [],
   onPastedTextDraftsChange,
   onMentionRangesChange,
+  mentionActionsRef: forwardedMentionActionsRef,
   persistedMentions,
+  draftKey,
   imageItems = [],
   attachmentAddDisabled = false,
   onAttachmentAddClick,
@@ -406,6 +424,7 @@ export function ChatLandingView({
   onFileRemove,
   onFileRetry,
   mcp,
+  slashHub,
   topSelector,
   footerSelector,
   bottomBar,
@@ -413,7 +432,9 @@ export function ChatLandingView({
   composerStatusMessage,
   composerStatusTone = 'info',
   contextSwitch,
+  topNotice,
   ambient,
+  cornerAccessory,
   submitDisabled = false,
   submissionPending = false,
   onSubmit,
@@ -430,11 +451,13 @@ export function ChatLandingView({
   hintDaemonStartingMessage = "The local daemon doesn't seem to have finished starting yet. If you run into trouble, report a bug and we'll take a look.",
   hintReportBugLabel = 'Report a Bug',
   hintNoAgentConfigMessage = 'No agent configured. Go to settings to create one:',
+  hintSetupLodyAgentLabel = 'Set up Lody Agent',
   hintGoToSettingsLabel = 'Go to Settings',
   hintDiscordMessage = 'Have questions? Join our Discord community for help.',
   hintDiscordLabel = 'Discord',
   onDownloadClient,
   onReportBug,
+  onSetupLodyAgent,
   onGoToAgentSettings,
   onOpenMobileDrawer,
   leftSidebarExpandSlot,
@@ -447,6 +470,19 @@ export function ChatLandingView({
   // A dialog's backdrop covers the sidebar, so no session can be dragged in.
   const { mentionActionsRef, dropZone, pointerDropRef, overlayActive } = useSessionMentionDrop(
     !isMobile && !submissionPending && !isDialogLayout
+  );
+  const composedMentionActionsRef = useCallback(
+    (handle: CombinedMentionTextareaHandle | null) => {
+      mentionActionsRef.current = handle;
+      if (!forwardedMentionActionsRef) return;
+      if (typeof forwardedMentionActionsRef === 'function') {
+        forwardedMentionActionsRef(handle);
+      } else {
+        (forwardedMentionActionsRef as { current: CombinedMentionTextareaHandle | null }).current =
+          handle;
+      }
+    },
+    [forwardedMentionActionsRef, mentionActionsRef]
   );
   // A folder is not an attachment — it becomes a `@path` mention, through the
   // same handle the session drop uses, so it lands in this composer's draft.
@@ -461,12 +497,13 @@ export function ChatLandingView({
     [mentionActionsRef]
   );
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const handlePromptPasteWithSessionUrl = useCallback(
     (event: ClipboardEvent<ComposerInputElement>) => {
       const text = event.clipboardData.getData('text/plain');
       // Cmd/Ctrl+Shift+V keeps a conversation URL as a plain link.
       const sessionUrl = text
-        ? (readPastedSessionLink(text, workspaceId) ?? parseAppSessionUrl(text))
+        ? readPastedWorkspaceSessionLink(text, { workspaceId, workspaceSlug })
         : null;
       if (sessionUrl) {
         if (isPlainLinkPasteShortcut(event)) {
@@ -494,7 +531,7 @@ export function ChatLandingView({
       }
       onPromptPaste?.(event);
     },
-    [mentionActionsRef, onPromptPaste, postHog, workspaceId]
+    [mentionActionsRef, onPromptPaste, postHog, workspaceId, workspaceSlug]
   );
 
   const {
@@ -515,9 +552,16 @@ export function ChatLandingView({
         <Settings {...stylex.props(styles.hintGlyph)} />
         <div {...stylex.props(styles.hintBody)}>
           <p {...stylex.props(styles.hintText)}>{hintNoAgentConfigMessage}</p>
-          <button type="button" onClick={onGoToAgentSettings} className={hintButtonClassName}>
-            <span>{hintGoToSettingsLabel}</span>
-          </button>
+          <div {...stylex.props(styles.hintActions)}>
+            {onSetupLodyAgent ? (
+              <button type="button" onClick={onSetupLodyAgent} className={hintButtonClassName}>
+                <span>{hintSetupLodyAgentLabel}</span>
+              </button>
+            ) : null}
+            <button type="button" onClick={onGoToAgentSettings} className={hintButtonClassName}>
+              <span>{hintGoToSettingsLabel}</span>
+            </button>
+          </div>
         </div>
       </div>
     ) : null;
@@ -661,6 +705,7 @@ export function ChatLandingView({
         tone={tone}
         variant={isMobile ? 'landing' : isDialogLayout ? 'modal' : 'session'}
         mentionSource={mentionSource}
+        botMentionScope={botMentionScope}
         availableCommands={availableCommands}
         skillAgent={skillAgent}
         promptId={promptId}
@@ -679,9 +724,10 @@ export function ChatLandingView({
         promptEnterKeyHint={promptEnterKeyHint}
         pastedTextDrafts={submissionPending ? [] : pastedTextDrafts}
         onPastedTextDraftsChange={submissionPending ? undefined : onPastedTextDraftsChange}
-        onMentionRangesChange={onMentionRangesChange}
-        mentionActionsRef={mentionActionsRef}
+        onMentionRangesChange={submissionPending ? undefined : onMentionRangesChange}
+        mentionActionsRef={composedMentionActionsRef}
         persistedMentions={persistedMentions}
+        draftKey={draftKey}
         imageItems={submissionPending ? [] : imageItems}
         attachmentAddDisabled={submissionPending || attachmentAddDisabled}
         onAttachmentAddClick={onAttachmentAddClick}
@@ -691,6 +737,8 @@ export function ChatLandingView({
         onFileRemove={submissionPending ? undefined : onFileRemove}
         onFileRetry={submissionPending ? undefined : onFileRetry}
         mcp={mcp}
+        slashHub={isMobile ? undefined : slashHub}
+        commandsEnabled={!isDialogLayout}
         topSelector={topSelector}
         footerSelector={footerSelector}
         bottomBar={bottomBar}
@@ -707,6 +755,7 @@ export function ChatLandingView({
     return (
       <MobileChatLandingScreen
         title={title}
+        topNotice={topNotice}
         contextSwitch={contextSwitch}
         composer={composerNode}
         noMachineHint={noMachineHintNode}
@@ -730,6 +779,7 @@ export function ChatLandingView({
   return (
     <WebChatLandingScreen
       title={title}
+      topNotice={topNotice}
       dropActive={overlayActive}
       dropKind="session-mention"
       dropHandlers={dropZone.handlers}
@@ -741,6 +791,13 @@ export function ChatLandingView({
           // The boards are optional; a failure there must never take the composer with it.
           <ErrorBoundary name="ChatLandingAmbient" variant="inline">
             {ambient}
+          </ErrorBoundary>
+        )
+      }
+      cornerAccessory={
+        cornerAccessory == null ? null : (
+          <ErrorBoundary name="ChatLandingStarCard" variant="inline">
+            {cornerAccessory}
           </ErrorBoundary>
         )
       }

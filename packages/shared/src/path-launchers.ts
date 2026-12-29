@@ -8,7 +8,9 @@ export type BuiltinPathLauncherId =
   | 'windsurf'
   | 'zed'
   | 'sublime'
+  | 'see'
   | 'warp'
+  | 'ghostty'
   | 'delta'
   | 'xcode';
 export type CustomPathLauncher = { id: string; label: string; commandTemplate: string };
@@ -217,6 +219,37 @@ export function buildVSCodePathLauncherFallbackUrl(
   return `vscode://file${encodedPath}?windowId=_blank`;
 }
 
+/**
+ * See takes a file or a folder on its own command line, so a file opens inside
+ * its folder and a folder that is already open comes forward instead of opening
+ * a second window. Like Zed it gets no new-window flag.
+ *
+ * The shell command See installs (**Settings → General → Shell Command**) is a
+ * symlink to the app's main executable in the user's `~/.local/bin` (a
+ * `see.cmd` batch file on Windows). The executable picks CLI mode from its
+ * argv0 basename, so the shim must keep the name `see`; an alias, shell
+ * function or wrapper script invoking the binary directly bypasses CLI mode.
+ * That home-relative shim leaves no fixed bundle path to fall back to, so macOS
+ * falls back to LaunchServices: `open -a See <path>` hands the path to the
+ * installed app as a document open event.
+ */
+function buildSeePathLauncherInput(
+  targetPath: string,
+  platform: PathLauncherPlatform,
+  label: string
+): LaunchLocalPathInput {
+  const open = (command: string): LocalPathCommandSpec => ({ command, args: [targetPath] });
+  const base = { kind: 'command' as const, targetPath, label };
+  if (platform !== 'darwin') {
+    return { ...base, command: open('see') };
+  }
+  return {
+    ...base,
+    command: open('see'),
+    fallbackCommands: [{ command: '/usr/bin/open', args: ['-a', 'See', targetPath] }],
+  };
+}
+
 function buildEditorCliLauncherInput(
   id: keyof typeof EDITOR_CLI_LAUNCHERS,
   targetPath: string,
@@ -294,6 +327,10 @@ export function buildPathLauncherLaunchInput(
     return buildSublimePathLauncherInput(targetPath, normalizePlatform(platform), launcher.label);
   }
 
+  if (launcher.id === 'see') {
+    return buildSeePathLauncherInput(targetPath, normalizePlatform(platform), launcher.label);
+  }
+
   if (launcher.id === 'delta') {
     return {
       kind: 'command',
@@ -308,6 +345,21 @@ export function buildPathLauncherLaunchInput(
       kind: 'command',
       command: { command: '/usr/bin/xed', args: [targetPath] },
       fallbackCommands: [{ command: 'xed', args: [targetPath] }],
+      targetPath,
+      label: launcher.label,
+    };
+  }
+
+  if (launcher.id === 'ghostty') {
+    const directory =
+      targetKind === 'file' ? targetPath.slice(0, targetPath.lastIndexOf('/')) || '/' : targetPath;
+    const workingDirectory = `--working-directory=${directory}`;
+    return {
+      kind: 'command',
+      command:
+        platform === 'darwin'
+          ? { command: '/usr/bin/open', args: ['-a', 'Ghostty', '-n', '--args', workingDirectory] }
+          : { command: 'ghostty', args: [workingDirectory] },
       targetPath,
       label: launcher.label,
     };

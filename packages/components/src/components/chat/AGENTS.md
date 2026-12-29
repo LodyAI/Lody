@@ -9,13 +9,17 @@ Index and rationale: [README.md](README.md).
   selection (`ChatComposer mcp` → `AttachmentAddMenuMcp`) and Schedule send.
   MCP uses a desktop hover submenu or a touch panel on the same surface with a
   back row. Toggling keeps it open; an empty catalog hides the entry.
-- Desktop project pickers use DropdownMenu with local/GitHub projects by recency.
-  Pin no-project/add-local/connect-GitHub actions; mount at most 20 rows (most
+- Desktop project pickers use DropdownMenu with local/GitHub/GitLab projects by recency.
+  Pin no-project/add-local/connect-GitHub/add-GitLab actions; mount at most 20 rows (most
   recent if empty, first matches from all options if searching). Scope order:
   machine → project → worktree/branch. Direct local sessions neither render nor
-  pass a branch; local worktrees and GitHub sessions keep theirs. GitHub projects
-  are machine-independent. Machine changes filter local projects/configs and clear
-  incompatible local projects without replacement. Keep mobile pickers independent.
+  pass a branch; local worktrees and GitHub/GitLab sessions keep theirs. GitHub projects
+  are machine-independent. Machine changes filter local projects/configs and GitLab projects and clear
+  incompatible local or GitLab selections without replacement. Keep mobile pickers independent.
+- Selected GitLab projects pin machine and agent resolution (including startup
+  fallback) and mirror `context=gitlab` with `baseUrl` and `machine` when the URL
+  names a selection. Settings removal clears a selected GitLab repo only after it
+  was observed in that device cache scope, never wiping a URL/sidebar-selected repo.
 - Single-member workspaces pass no project-sharing state. Otherwise local project
   options and the selected desktop trigger show only effective `Private`; hide Team
   and unresolved states. Effective access is `machine.sharedWithTeam &&
@@ -30,7 +34,7 @@ project.sharedWithTeam`. The selected Private segment opens `ProjectShareDialog`
   composer notice concerns only the selected machine and projects the user owns;
   unrelated private resources remain in the workspace Inbox review.
 - Composer uses the DS card material without a border; its textarea is bare
-  inside that surface, which owns the accent focus/drop ring. Shared material
+  with no focus ring, and the surface owns the accent drop ring. Shared material
   lives in `chat/composer-surface.ts`; the info bar uses the region rung.
 - Desktop footer order: run config → permission → usage. Provider interaction mode
   belongs inside run config; the standalone button is explicit permission mode,
@@ -43,7 +47,7 @@ project.sharedWithTeam`. The selected Private segment opens `ProjectShareDialog`
   reads the selected agent's Machine Flock subscription limits; hide it for
   custom or environment-overridden providers.
 - Desktop "Recently used" (`lib/recent-run-configs.ts`) is device-local localStorage
-  history per workspace, recorded only on chat START, never on setting changes.
+  history per workspace, recorded on accepted manual sends, never on setting changes.
   Rows offer the entire agent/model/config combination, filter by selected machine,
   and exclude the current combination. Apply the agent first; wait for
   `appliedTargetKey` in `use-acp-session-config-selection.ts` to name it before
@@ -79,9 +83,9 @@ project.sharedWithTeam`. The selected Private segment opens `ProjectShareDialog`
 - Key the whole landing draft with `buildChatLandingDraftKey` using the workspace SLUG,
   not its initially unresolved id. Persist prompt/pasted text/mentions through
   localStorage; workspace windows are peers and MUST NOT select draft persistence by
-  window launch relationship. Keep the reserved session id and attachments
-  in module-level atoms. Route unmount neither revokes previews nor aborts uploads;
-  revoke/abort only on removal/full draft clear. App restart may lose attachments.
+  window launch relationship. Keep the reserved session id, attachments, and
+  unsent run-config edits in module-level atoms. Route unmount preserves them;
+  clear only on explicit removal, accepted submit, embedded unmount, or logout.
 - An embedded landing (`ChatLanding embedding`, Today's "Convert to task") keys its draft
   with `buildChatLandingSurfaceDraftKey`, never the page's key, and releases that whole
   draft when it unmounts. It hands the accepted session to its host instead of navigating.
@@ -115,7 +119,7 @@ project.sharedWithTeam`. The selected Private segment opens `ProjectShareDialog`
 - The ACP provider cycle command uses the same single-machine scope as the visible
   provider menu. Never cycle all workspace configs while retaining the old machine id.
 - Home starts folded; Now/Week is local. Stage-fit Now priorities; keep Week
-  tiles hand-placed, empty-safe. Honor reduced motion; load Now-only Codex forecast.
+  tiles hand-placed, empty-safe. Honor reduced motion.
   [Contract](../../../../../.agents/notes/implemented/feature/2026-10-16-home-week-tiles.md).
 - Mobile composer pickers rely on `MobileInlinePicker` plus
   `MobileInlinePickerRowSlot` so dropdown panels project to a full-row slot,

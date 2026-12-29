@@ -15,7 +15,7 @@ Its [content boundary](../../specs/workspace-streams-content.md) keeps ordinary 
 and persistence intact while exposing protection and snapshot handling to future callers.
 The protected seam is not a product E2EE entry point or a persisted-mode resolver.
 The owning transport suite also composes merged P07 signature/AEAD and P08 current
-ledger replay through the published Repo 0.22.0 interfaces, using a synthetic
+ledger replay through the published Repo interfaces, using a synthetic
 native test signer. It checks v0 batches, compressed snapshots, safe error reasons
 and durable state/cursor retention. This [P10 preparation](../notes/implemented/testing/2026-10-11-e2ee-sdk-preparation.md)
 does not supply historical-author authorization, a production signer, host snapshot
@@ -69,7 +69,7 @@ explain the restriction before users begin editing or transfer. Presence
 uses a neutral status-slot message; Code Collab reports unavailable rather than
 waiting for an intentionally disabled index. Schedules use the protected Repo, including
 the workspace Registry, and retain ordinary machine/readiness validation. Confirmed local desktop file preview
-and prepared local file receipts keep their IPC paths. Encrypted attachments use per-file keys inside protected conversation content and opaque relay parts; preparation failures preserve the draft. The Loro pending queue prepares new images and files through that protected path and verifies their manifests before history writes. Direct ordinary uploads require an account/workspace-bound mode proof before any source bytes leave the client; unknown-mode admission waits before consuming the composer draft. The [attachment decision](../notes/implemented/architecture/2026-10-28-encrypted-attachments.md) explains historical reads, local backfill receipts and cloud authorization. Local failure cannot enable an unprotected upload. See the
+and prepared local file receipts keep their IPC paths. Same-computer local-project directory control (browse, create and prepare-add) also keeps its Electron `localProjects.control` path; other machines stay on the encrypted write lane. [Decision](../notes/implemented/bug-fix/2026-12-10-e2ee-local-project-control-latency.md). Encrypted attachments use per-file keys inside protected conversation content and opaque relay parts; preparation failures preserve the draft. The Loro pending queue prepares new images and files through that protected path and verifies their manifests before history writes. Direct ordinary uploads require an account/workspace-bound mode proof before any source bytes leave the client; unknown-mode admission waits before consuming the composer draft. The [attachment decision](../notes/implemented/architecture/2026-10-28-encrypted-attachments.md) explains historical reads, local backfill receipts and cloud authorization. Local failure cannot enable an unprotected upload. See the
 [availability decision](../notes/implemented/bug-fix/2026-10-27-e2ee-feature-availability.md).
 
 Legacy cloud machine/project visibility, inbox and content-bearing usage queries require
@@ -146,12 +146,17 @@ the original signed-definition and actual-start checks remain in the CLI.
 
 The [startup intent](../../specs/app-startup-landing.md) keeps destination selection
 and workspace readiness separate. Static BootShell and real `WorkspaceCard` share
-`lib/workspace-frame.ts`'s document-safe `WORKSPACE_FRAME_CSS`: a 4px shell rim,
-14px concentric radius, 0.5px border and shadow, with the real card's values mapped to
-UI StyleX tokens. The rim keeps the page distinct without reading as a floating card.
-On macOS, frame-aware top rows compensate for that 4px origin so their controls retain
-the native traffic lights' y=23 centreline. The shadow is a single 1px-down, 2px-blur
-black layer at 3% opacity.
+`lib/workspace-frame.ts`'s document-safe `WORKSPACE_FRAME_CSS`: a 4px shell rim and
+14px concentric radius, with the real card's values mapped to UI StyleX tokens. The
+card has no border; page content reaches the frame edge, so separation comes from a
+tight two-layer drop shadow on the shell ground plus a rim light over the card's
+outermost pixels. The rim is an `::after` overlay — inset shadows on the card itself
+would paint under the content that fills it — and follows the same overhead light as
+the rest of the material: stronger on the top edge, weaker on the sides, all alphas so
+custom themes need no per-theme values. Plain and mobile boot layouts suppress both
+shadow and rim (`--lody-frame-rim: 0`) since the card fills the window there.
+On macOS, frame-aware top rows compensate for the 4px origin so their controls retain
+the native traffic lights' y=23 centreline.
 `DocumentStyle` renders mutable React style elements and retires the inline
 first-paint sheet in a layout effect after its replacement commits. A hoisted
 `style href` ignores later content changes, so it must not own these live styles.
@@ -172,6 +177,12 @@ owners remain and `pending` is false, it releases the frame and clears that memo
 later ordinary session navigation cannot revive the fullscreen boot overlay. `BootNavigate`
 hints destination geometry before navigation completes. Login's `BrowserRedirect`
 uses BootShell during asynchronous handoff; Electron completion uses the boot variant.
+
+The router's optional `StartupAssets` lets a host recover required imports
+during the first workspace open. The runtime provider reports only an import
+rejection when the module is consumed. Layout code reports from a committed
+consumer. Each owner cancels its request on retirement. The first ready layout
+closes recovery for that document. BootShell still owns only presentation.
 
 Presentation proceeds from static shell through React gates, redirect hints and
 `PreloadedMainLayout`'s lazy fallback to the actual card. Content readiness keeps
@@ -291,47 +302,36 @@ foreground and every 30s while the page is visible. [Decision](../notes/implemen
 
 ## Published Roost history
 
-A remote plaintext Roost session starts by requesting an exact-session Streams
-grant. Metadata publication fields wake the reader. The grant authorizes and
-identifies the replica, including when those fields have yet to arrive. The
-server distinguishes pending publication, access that requires the target
-machine, and refusal. Pending publication, required machine authorization,
-temporary transport failure, or local replica quota exhaustion lets the owning
-machine admit a fresh exact-session read. A backend without the read-grant route
-(HTTP 404) is treated as required machine authorization, so clients released
-before that route is deployed keep the machine read path. A Streams access
-refusal ends that read route.
+A remote Roost session (both plaintext and encrypted) reads and writes directly
+through the browser `RoostHistoryReplica` (`roost-history-replica.ts`) synced
+over workspace Loro Streams (`{workspaceId}:sh:{sessionId}`, using
+`@loro-dev/streams-crdt/effect` `makeDurableStream` in `explicit` mode with
+`tail-join` and `allowMissingStream: true`). Plaintext workspaces use bucket
+`lody`; encrypted workspaces use bucket `lody-ec` with `LSCE v2`
+(`roost-update`, update batches only — never snapshots) provided by
+`desktop-e2ee-content.ts` (`resolveRoost`), fail closed if the bucket is absent
+or `'lody'`, and store local state in an incarnation-isolated IndexedDB
+(`lody-roost-replica-v2:<instance>`) that `removeEncryptedWorkspaceLocalData`
+erases after `replica.close()` drains open connections. Guests and non-writable
+roles are enforced read-only before local commits (`canWrite`). Remote sessions
+never fall back to machine RPC reads, writes, or subscriptions. A Streams access
+refusal (HTTP 401/403/410) ends that read/write route. The plaintext replica
+purges the refused stream. The encrypted replica retains the stream and any
+pending local writes. Verified workspace access loss triggers encrypted local
+data erasure.
 
-During machine admission and while the machine serves history, Streams can
-prepare a window at a captured tail independently. The route switches when
-that window is readable. The replica renews its exact-session grant before
-serving an expired window. A new grant for a different generation retires the
-old replica and restarts the affected read on Streams. Changing sources wakes
-waiting reads and expires replies and paging cursors from the previous selection.
-The status shows the
-selected source, pending publication, retry or refusal, and whether a prior
-publication is still being served. Electron reads its own machine through
-local session control. A shared snapshot catches up to an observed Streams tail
-before detaching the history.
+Direct browser writes (`acceptUserTurn`, `respondPermission`, and `replaceTurn`
+via sealed `acceptState`) commit into the IndexedDB Roost replica and upload
+through the single Web Locks–elected leader tab, while follower tabs delegate
+older-page fetches, full backfills, and upload-ack waits over `BroadcastChannel`.
+On-demand backward paging and automatic same-turn sequence-gap backfill use
+`readBackwardMessages` without fetching unrelated older prefixes.
 
-The Streams replica drains persisted SDK receipts before exposing an applied
-position. Its initial live cursor comes from the observed history window. It
-persists the window hints after the frames and cursor are durable. Losing a hint
-can repeat a window, whose imports deduplicate. Where available, Web Locks
-serialize intake across tabs before each tab reloads shared hints. The Native
-Inbox and Replay transactions own durability. Unknown application envelopes are
-skipped. Storage and admission failures retain the previous event cursor.
-
-Directory metadata reads project scalar rows from the branch seen on the first
-page. The reader allows live intake between local pages and between bounded
-fetches of missing history. An appended message can advance the live view while
-the metadata read finishes. A branch replacement or a change to an unread row
-invalidates the observation.
-
-A cursor from a replaced branch resolves against the active branch. On the
-owner read path, a verified checkpoint interval repairs the retained window
-without rereading its tail. If the interval is no longer available, a bounded
-snapshot establishes the next patch baseline.
+Electron desktop composes `createRoostSessionDataFactoryForMachine` to switch
+between local IPC (`local`, backed by `roost-history-cache.ts` and live
+checkpoint subscriptions) and the browser Streams replica (`cloud`) as the
+machine plane changes, expiring cursors across plane switches. Encrypted
+workspaces always use the `cloud` plane through the same unified factory.
 
 ## Locally accepted messages
 
@@ -377,7 +377,7 @@ leases. Native text copy can still retain their mounted UI without fabricating a
 history body. Local ordinary input displays truthful sending activity while its
 outcome is unresolved and error-free; actual presence and formal pre-start take
 priority. Startup/Stop derivation still requires the existing formal evidence. The
-[current send comparison](../notes/proposed/architecture/2026-10-13-backend-independent-send-acceptance.md#current-lororoost-send-comparison-2026-10-15)
+[current send comparison](../notes/implemented/architecture/2026-10-13-backend-independent-send-acceptance.md#current-lororoost-send-comparison-2026-10-15)
 records the original integration gap, controlled ordering probes and repair limits.
 
 The metadata circle is separate from the loading spinner beside the bubble.
@@ -393,13 +393,15 @@ opening its history store on that path. Background delivery persists the trusted
 and control queues preserve the same provenance-before-activation ordering.
 Receipt lookup stays read-only.
 
-Encrypted Roost requires `e2eeRoostHistory` v1 on the owner. Desktop, browser and
-Capacitor use the protected feature client even when the owner is on the same
-computer. Attachment preparation completes before the device signs the input.
-The durable input record retains this signature across retries. An observed
-conversation refreshes from its owner while visible. Its IndexedDB projection
-belongs to the account, workspace, genesis and device. Authenticated access loss
-records cleanup before disposal and retries it on the next open.
+Encrypted Roost syncs directly through the protected `lody-ec` Streams replica
+rather than encrypted history RPC (`e2eeRoostHistory` and `session/history-read`
+/ `session/history-write` are removed), gated on `e2eeRoostStreams` v1 so clients
+never strand turns against pre-Streams daemons. Attachment preparation completes before
+the device signs the input (`entry.e2eeIntent`), and the durable input record
+retains this signature across retries. Both the Roost replica DB
+(`lody-roost-replica-v2:<instance>`) and local cache belong to the account,
+workspace, genesis, and device; authenticated access loss records cleanup before
+disposal, closes open replicas, deletes them, and retries on the next open.
 
 Ordinary Roost sends negotiate `sessionInputDispatch` v1 and use one
 `accept_input_and_dispatch` owner request. The native writer queue commits trusted
@@ -424,7 +426,7 @@ execution delivery follows only its owner receipt. The projection stays until
 the authoritative view contains the same ID. Control queues keep the Loro writer
 and wait behind earlier input under the same lease. Unprepared attachments remain
 in the existing memory queue. Cache recovery preserves saved input; full reset
-may delete it. See the [owning decision](../notes/proposed/architecture/2026-10-13-backend-independent-send-acceptance.md).
+may delete it. See the [owning decision](../notes/implemented/architecture/2026-10-13-backend-independent-send-acceptance.md).
 
 An unresolved input holds every later input of its conversation, in every window,
 because they share storage and the session lease. The client log records this
@@ -440,13 +442,10 @@ File routing, cache, and caller contracts live in
 [File identity background](components-file-paths.md) explains path provenance,
 cache aliases, and the existing inspection gaps.
 
-Opening a file to look at it is not a collaboration session. File Preview v3 answers with
-a plain read — no workspace watch, no All Changes recompute, no Flock publish — which is
-why the file index is only a hint there: a path the index has never seen (an
-agent-produced temporary file, say) is still worth sending to the machine, and "too large
-to preview" is mostly a remote verdict rather than a fact about a file on this machine,
-since the local IPC path reads to `FILE_PREVIEW_V3_LOCAL_LIMITS` derived from the 16 MiB
-local response cap.
+File Preview v3 uses a plain read without activating Code Collab. The machine
+can open an unindexed file. The [session viewer](sessions-file-surfaces.md)
+can request paid download ranges for a supported binary file that exceeds the
+single-response budget. Same-machine Electron uses local resources directly.
 
 Preview reads a wider path set than `save-text` writes, which stay inside the session
 workspace. Without forcing `external: true` results readonly the editor would show a Save
@@ -542,26 +541,9 @@ plugin ships an empty picker. Anchoring on `document.baseURI` fails for the same
 reason — the router uses browser history, so a deep route resolves the dataset path
 against the route and the dev server answers with the SPA fallback HTML.
 
-## Codex reset forecast
+## Provider quota overview
 
-`SessionUsagePopover` is mounted per open tab and side chat, hidden ones included, and
-`ProviderRow` per provider, so a mount-time fetch of the third-party forecast was a
-request storm. Loading only when a user opens a surface, coalescing concurrent callers
-onto one in-flight request, and clamping the served `Cache-Control: max-age` to 1m–5m
-(the endpoint's CDN-shaped 4h is wrong for someone who just opened the panel) keep it to
-roughly one 304 per interaction. Settings puts a stable read-only remaining-quota
-summary, a flat direct Reset forecast action, and a Provider action menu in the row.
-The action opens the existing forecast dialog in one step; there is no quota-details
-interstitial repeating visible data. Forecast probabilities appear only in that
-dialog, never beside the row's remaining-quota percentages. See the
-[provider quota overview draft](../../specs/provider-quota-overview.md).
-An always-visible composer band was rejected because it would have to load in the
-background to know whether to render at all.
-
-The parser also normalizes `scheduled_reset` independently of `active_watch`. Both entry
-points and the dialog prioritize an announced schedule over the forecast probability.
-The local scheduled time is optional; crossing it shows pending execution confirmation.
-See the [API compatibility decision](../notes/implemented/bug-fix/2026-10-02-codex-scheduled-reset.md).
+Settings puts a stable read-only remaining-quota summary and a persistent named Provider action menu in the row, without a quota-details interstitial repeating visible data. See the [provider quota overview draft](../../specs/provider-quota-overview.md).
 
 ## Direct folder project creation
 
@@ -586,13 +568,19 @@ remain available for earlier commands that explicitly requested cleanup. Behavio
 
 Foreground workspace runtimes default to HTTP. An explicit
 `streamsWebSocketEnabled` overrides `VITE_LORO_STREAMS_WS_ENABLED`; the environment
-opts in only with `true` or `1`. Durable, ephemeral, RPC, and shortcut transports
+opts in only with `true` or `1`. Durable, ephemeral, ordinary RPC, and shortcut transports
 then forward `webSocket: { enabled: true, url: streamsBaseUrl, authPoolKey }` where
 `authPoolKey` is `${workspaceId}:${accountId}` when authenticated (or `workspaceId`
 otherwise) so different accounts never share a pooled connection.
+Encrypted machine RPC (`ensureEncryptedRpc` in `create-workspace-runtime.ts`) uses an
+isolated `${authPoolKey}:e2ee-rpc:${signingPublicKey}` WebSocket pool so its narrowed
+`rpcOnly` token never collides with workspace content streams or a replaced device
+identity, detaches the channel abort signal from `/ds/ws` probes, and pre-warms its
+`autoCreate`-enabled response channel on cloud attach (retrying on token refresh or
+`online`) when WS and dispatch are enabled.
 Presence retains its sharded HTTP URL for fallback. Disposable eager-sync workers
-receive no WS option. The pinned `loro-repo` 0.29.2, `@loro-dev/streams-crdt` 0.26.2,
-and `@loro-dev/streams-client` 0.17.1 packages implement URL override, Repo
+receive no WS option. The pinned `loro-repo` 0.29.2, `@loro-dev/streams-crdt` 0.28.0,
+and `@loro-dev/streams-client` 0.19.0 packages implement URL override, Repo
 forwarding, per-lease WS pool auth failover, startup/outage WS recovery, wake
 liveness probing (`verifyLive`), and ephemeral error self-healing while keeping
 WS default off. Physical connection reuse is not proven by HTTP compatibility
@@ -610,3 +598,66 @@ session map. `readSessionOperationTargets` resolves session trees from one synch
 Flock snapshot instead of `repo.listDoc` N+1 scans. Rationale, rejected client-side
 preview/deferral trade-offs, and 10× measurements:
 [Flock session metadata paging](../notes/implemented/architecture/2026-12-02-flock-session-metadata-paging.md).
+
+## Sidebar render cost
+
+The `AGENTS.md` rules on layout subscriptions and memoized sidebar rows exist because
+re-rendering every row costs 130–150 ms on a full desktop sidebar: each row mounts its
+own context menu, ⋯ menu, tooltip and hover card. A December 2026 desktop trace (v0.121.0)
+spent 15 s of 71 s in such long tasks, triggered by clicks, pointer moves between
+scopes and background metadata updates. Three leaks caused them:
+
+- `activeFocusScopeAtom` changes on every press or focus move between scopes, and
+  `LoroAppSidebar` and `WebWorkspaceLayout` subscribed to it through the keyboard
+  navigation hooks. `ui/focus-scope.tsx` now reads it with `store.get` in key handlers.
+- `useConfirmedSessionAction` returned a new archive action whenever its caller passed
+  an inline `run`, and every row receives that action. It now holds `run` in a ref.
+- Row objects were rebuilt from every session, presence or sharing change. Sharing
+  states carry per-resolve closures, so content comparison never matched.
+  `lib/sidebar-row-identity.ts` strips those actions from what rows receive, reuses
+  unchanged row objects by id, and gives rows a `memo` comparator for per-render tree
+  slots. The Status view clock advances only on its tick or wake, not on every session
+  change.
+
+`tests/encrypted-chat-landing.test.tsx` observes row renders through React's devtools
+hook in Workspace, Updated and Status modes. Focus moves render no row, and renaming one
+session renders only that row. Per-row overlay mounting (`ui/armed-overlays.tsx`) is not
+applied to sidebar rows yet, so a change that does reach every row is still expensive.
+
+## Session image upload compression
+
+`packages/shared/src/session-image.ts` owns the conservative upload-compression policy
+shared across Web/Electron (and mirrored on iOS/Android), while
+`packages/components/src/lib/session-image-compression.ts` executes it at send time
+inside `session-attachment-preparation.ts`:
+
+- **Browser Canvas is never lossless**: `canvas.toBlob('image/webp', 1)` runs lossy VP8
+  and can inflate screenshots. `browserSessionImageCodec` omits `encodeLossless`, so
+  allowlisted PNG/WebP screenshots, transparent assets, long screenshots (`>= 3:1`),
+  and animated GIF/WebP/APNG stay untouched in Web/Electron without decoding.
+- **Draft intake vs send-time fallback**: `getSessionImageDraftMaxBytes` allows
+  compressible photos (`image/jpeg`) up to 50 MiB into image drafts while gating
+  PNG/WebP/GIF at 5 MiB (`SESSION_IMAGE_MAX_SIZE_BYTES`, kept unchanged for storage/wire
+  compatibility). Send-time compression and oversized screenshot fallback enforce the
+  5 MiB Base64 prompt ceiling (`SESSION_IMAGE_PROMPT_MAX_RAW_BYTES`, 3.75 MiB raw),
+  returning `kind: 'fallback-file'` for uncompressible screenshots or animations above
+  that bound so they upload intact through the file path rather than dropping frames,
+  alpha, or resolution.
+- **Magic-byte sniffing and reconciliation**: `@lody/shared` (`image-sniff.ts`) and Rust
+  `lody-ports` (`image_sniff.rs`) both override mismatched declared MIME types and
+  extensions whenever leading bytes match an allowed session raster (`PNG`, `JPEG`, `WebP`,
+  `GIF`), reject or degrade known non-image/active payloads (`PDF`, `ZIP`, `SVG`, `XML`,
+  `HTML`, `<script>`) and non-allowlisted rasters (`BMP`, `TIFF`, `AVIF`, `HEIC`, `HEIF`,
+  `ICO`), and fall back to normalized hints for unrecognized synthetic bytes. Client
+  send-time preparation (`compressSessionImage`) sniffs leading
+  bytes once and returns a branded `CanonicalSessionImageFile` required by
+  `uploadSessionImage` (preserving synchronous `authorizePlaintextAttachmentUpload`
+  initiation). Both TS and Rust CLIs enforce strict sniffing on upload/prepare ingestion
+  (including E2EE IPC and encrypted MCP uploads) and permissive self-healing on
+  read/download and ACP V1+V2 wire egress so legacy, E2EE, bot, and MCP history self-heal
+  before reaching model APIs. Legacy `local_attachment` images whose leading bytes are a
+  recognized unsupported raster or non-image omit the ACP `image` block and preserve their
+  resource-link MIME type instead of relabeling to `image/png`.
+- **Electron local handoff invariant**: `ElectronLocalAttachmentDraft` makes
+  `localSourcePath` mutually exclusive with compressed image bytes, so `prepareDraftAttachments`
+  cannot silently read the uncompressed disk file after compressing a dropped photo.

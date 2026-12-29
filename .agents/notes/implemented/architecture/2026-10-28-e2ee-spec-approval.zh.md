@@ -7,7 +7,7 @@ Translation: current
 
 ## 摘要
 
-Owner Zixuan Chen（zxch3n）于 2026-10-28 批准所列 E2EE Spec 修订，并于 2026-10-29 批准下述 client custody Spec 确切修订。权限账本仅批准已确认或已实现部分；账本 v1 冻结前，未定格式细节须单独审查。桌面保管在产品启用前须完成真机验收。Client custody 批准确立意图，不代表平台验收。2026-10-31 owner 批准了下述恢复保险库 Spec 修订，2026-11-01 批准了账号级个人设备配对增量，2026-11-02 批准了机器共享 Spec。
+Owner Zixuan Chen（zxch3n）于 2026-10-28 批准所列 E2EE Spec 修订，并于 2026-10-29 批准下述 client custody Spec 确切修订。权限账本仅批准已确认或已实现部分；账本 v1 冻结前，未定格式细节须单独审查。桌面保管在产品启用前须完成真机验收。Client custody 批准确立意图，不代表平台验收。2026-10-31 owner 批准了下述恢复保险库 Spec 修订，2026-11-01 批准了账号级个人设备配对增量，2026-11-02 批准了机器共享 Spec。[2026-12-03 提案](2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)拟改变下文若干已批准的决定：快照加入、保留 `possess/v2` 与恢复包格式、client custody 的纯 JavaScript 私钥、iroh EndpointId 规则和六位数自动配对；修订后的 Spec 获批前，这些批准仍然有效。
 
 ## 决定
 
@@ -229,3 +229,92 @@ Owner 批准了[原子移除](../../../../specs/e2ee/atomic-removal.zh.md)、[�
 3. **后端故障期间的执行新鲜度。** 按当前已实现范围批准[后端故障期间的执行新鲜度](../../../../specs/e2ee/execution-freshness-outage.zh.md)纳入 GA：CLI `lody daemon status` 展示断联窗口警告，桌面端与移动端 UI 断联提示条明确延后至 Post-GA。
 
 生产功能总锁（`developerMode`、`activation: 'control-only'`）与真机验收仍单独把关。
+
+## 后量子签名与带检查点账本（白皮书 0.21）
+
+2026-12-04，owner Zixuan Chen（zxch3n）在[来源会话](lody://session/d02d493a-0eb2-460e-847c-3505e6fed35e?workspace=jh72yg4msgbn3rzzfbtxxeb1rn84zhhm)批准了 [PR #3782](https://github.com/LodyAI/Lody/pull/3782) 中的白皮书 0.21 修订及其配套 Spec 修订。Lody 历史核实了人类消息 `9a2d485a-371b-43c7-b8da-0cf07f9f44c3`，时间 `2026-12-04T07:15:33.244Z`，开头为“都批准了”，回复的是请求批准白皮书 0.21 与配套 Spec 的问题。同一会话更早的消息接受了原生引擎只拿派生出的设备 P-384 私钥（`f405e021-a25d-4eed-83e4-7ac0776e16e2`，`2026-12-04T06:45:16.461Z`），并对“新工作区创建时声明能力 2”和“允许 Guest 登记自己的恢复设备 R”选择了推荐方案（`e67c91bd-64a3-4484-8b8e-c244098376b8`，`2026-12-04T07:01:55.319Z`，“都按推荐”）。
+
+批准范围包括：
+
+1. **白皮书 0.21**（[白皮书](../../../../specs/e2ee/whitepaper.zh.md)，接续 0.20 的 X-Wing 修订）及[后量子提案](2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)中的决定：ML-DSA-65 + ECDSA-P384 复合控制签名、独立的 ECDSA-P384 设备签名、deviceId 指纹、持有证据移出账本、位置为 129 倍数的检查点与按加入路径的锚点、自动配对只用配对码、执行意图携带分叉声明、私钥运算不再有 JavaScript 回退、原生引擎只拿派生出的设备 P-384 私钥，以及新工作区声明能力 2、在其下 Guest 可准入自己的恢复设备 R 但不能准入机器。
+2. **配套 Spec 修订**：[基础边界](../../../../specs/e2ee-foundations.zh.md)、[检查点加入](../../../../specs/e2ee/snapshot-join.zh.md)、[邀请信任](../../../../specs/e2ee/invitation-trust.zh.md)（仍延后至 Post-GA）、[恢复保险库](../../../../specs/e2ee/recovery-vault.zh.md)、[客户端保管](../../../../specs/e2ee/client-custody.zh.md)、[桌面密钥保管](../../../../specs/e2ee/desktop-custody.zh.md)、[机器共享](../../../../specs/e2ee/machine-sharing.zh.md)、[原子移除](../../../../specs/e2ee/atomic-removal.zh.md)、[控制面可用性](../../../../specs/e2ee/control-plane-availability.zh.md)、[权限账本](../../../../specs/e2ee/permission-ledger.zh.md)、[原生引擎](../../../../specs/native-engine-cloud-e2ee.zh.md)、[Roost 流格式](../../../../specs/roost-streams-format.zh.md)和[主机身份密钥](../../../../specs/host-identity-keys.zh.md)。
+
+同一条消息要求本计划后续步骤不再请求审批，除非出现新的、未决定的重大决策。第 1 阶段的精确字节布局另行起草。批准只记录意图，不代表已实现、已部署、已完成外部审计或真机验收。
+
+## 加密工作区不进系统备份（已于 2026-12-06 取代）
+
+> 已于 2026-12-06 由下方[加密工作区保留在系统备份中](#加密工作区保留在系统备份中)取代。
+
+2026-12-05，owner Zixuan Chen（zxch3n）在[协调会话](lody://session/b7a0d88b-afb5-4367-b00a-b44d020ef809?workspace=jh72yg4msgbn3rzzfbtxxeb1rn84zhhm)中批准了 [PR #3885](https://github.com/LodyAI/Lody/pull/3885) 对原生引擎 Spec 第 6 节的修订。Lody 历史核实：人类消息 `00d6f423-6c07-4882-9840-148538ac90dd`，时间 `2026-12-05T10:34:35.554Z`，内容为"都按推荐"。它回复的是助手消息 `assistant:47c16774-6336-4704-8e14-2787b7771f31`，其中第 3 项决策建议批准 #3885，并写明了相应代价。
+
+原批准范围：
+
+1. **[原生引擎 Spec](../../../../specs/native-engine-cloud-e2ee.zh.md) 第 6 节。**"本地明文"包括 SQLite 预写日志和系统备份。macOS 上，加密工作区的本地存储排除出系统备份。本地工作区一律不排除。
+2. **接受的代价。**加密工作区里尚未上传到服务器的编辑不再进入任何系统备份，上传前硬盘损坏会丢失这部分内容。
+
+普通云工作区按建议继续备份。PR #3885 原先记录的后续目录拆分项随 2026-12-06 的决定一并取消。
+
+## 原生引擎 Prompt Shortcuts、Code Collab 与 Today
+
+2026-12-06，owner Zixuan Chen（zxch3n）在[接手协调会话](lody://session/887b3ffa-0af5-4c5f-9c07-21a476caa773?workspace=jh72yg4msgbn3rzzfbtxxeb1rn84zhhm)中批准了[原生引擎 Spec](../../../../specs/native-engine-cloud-e2ee.zh.md) 第 9 节，对应修订 `b866c7b857607469164425d6def351a6e6860f25`（英文 blob `20daa87a419b493cf0ca6fac329371d9710230f2`，中文 blob `88d18a9831cc1d0925b4b61dc05dac4c3b470f3e`）。Lody 历史核实：人类消息 `adad1feb-c193-4085-83c0-d2be77f52234`，时间 `2026-12-06T05:10:09.661Z`，内容为“都批准”，回复的是助手消息 `assistant:inbox:completion:2855`。
+
+批准范围覆盖原生引擎 Spec 第 9 节：在同一默认关闭开关下接入 Prompt Shortcuts、Code Collab 文件索引和 Today 每日页；保持既有 stream ID 与线格式不变以维持 Web/移动端互通；在主进程执行既有读写权限校验；设备本地 Shortcut 房间不配置远端且关闭开关时通过 handoff 文件回写；文件索引房间设置 180 天本地过期；Today 每日页通过固定尾段路由规则映射。批准只记录意图；任何面向用户的启用入口与默认开启仍单独把关。
+
+## 加密工作区保留在系统备份中
+
+2026-12-06，owner Zixuan Chen（zxch3n）在[接手协调会话](lody://session/887b3ffa-0af5-4c5f-9c07-21a476caa773?workspace=jh72yg4msgbn3rzzfbtxxeb1rn84zhhm)中撤销了 2026-12-05 的系统备份排除要求。Lody 历史核实：人类消息 `7ef14b3f-c4f2-4544-b8af-6b949d1d7701`，时间 `2026-12-06T14:22:16.107Z`，明确说明 E2EE 的主要目标是抵御云端被入侵或中间人劫持，不包含用户自有设备被入侵后的防护；本地数据的可用性与备份可恢复性优先，加密工作区的本地存储应保留在系统备份中。
+
+决定范围：
+
+1. **[原生引擎 Spec](../../../../specs/native-engine-cloud-e2ee.zh.md) 第 6 节**与**[对话内容搜索 Spec](../../../../specs/conversation-search.zh.md)**：本地存储与搜索索引（含加密工作区）均保留在 Time Machine 等系统备份中，不做排除。
+2. **代码与路线图清理**：移除 PR #3885 中新增的 macOS Time Machine 排除机制（保留 PR #3885 中独立的 `session/file-send-local` 明文传递拦截），并取消为备份排除设立的目录拆分后续项（`loro-dev/loro-repo` 的 `M6.20` 及定时任务/自动化目录拆分）。
+
+## 2026-12-23 的已实现状态
+
+2026-12-23，owner（以 zxch3n 身份）在[来源会话](lody://session/25c32936-7ad5-4bf6-971e-1aadd8078b05)批准了当前已实现的 E2EE 设计。在被问及仍待确认的记录时，owner 答复：“就按照最新的吧，反正现在实现的就都是审批了”。对话分享是另外问的，owner 答复已经上线。
+
+批准范围是 `main` 在 `1fa79d4bd2679963dc2ec848bd9abde352534dfa` 已经实现、并由当时的 Spec 描述的内容：
+
+1. **[白皮书](../../../../specs/e2ee/whitepaper.zh.md)**：此前仍待确认的 2026-11-11、2026-12-03 和 2026-12-22 三次修订。
+2. **[格式规范](../../../../specs/e2ee/formats-v1.zh.md)**：字节布局，包括云机器（账本 tag 14–16，§4.8）。
+3. **[检查点加入](../../../../specs/e2ee/snapshot-join.zh.md)**、**[设备备注](../../../../specs/e2ee/device-notes.zh.md)**和**[对话分享](../../../../specs/session-sharing.zh.md)**。
+4. **[恢复保险库](../../../../specs/e2ee/recovery-vault.zh.md)**：密钥派生和换新流程按代码更正后，2026-10-31 的批准继续有效。
+5. **[一行安装机器](../../../../specs/e2ee/one-line-machine-install.zh.md)**和**[原生引擎 Spec](../../../../specs/native-engine-cloud-e2ee.zh.md)**：仅限已实现的部分。两篇还描述了未完成的工作，所以仍是草案。
+
+| Spec | 英文 blob | 中文 blob |
+| --- | --- | --- |
+| `specs/e2ee/formats-v1.md` | `2b4ddbae` | `c2939df0` |
+| `specs/e2ee/snapshot-join.md` | `852847e2` | `3478d76d` |
+| `specs/e2ee/device-notes.md` | `97439b2b` | `e45816e3` |
+| `specs/e2ee/recovery-vault.md` | `edd714ba` | `7bf9178b` |
+| `specs/e2ee/one-line-machine-install.md` | `03718458` | `d534f74a` |
+| `specs/native-engine-cloud-e2ee.md` | `4a672000` | `f49417ba` |
+| `specs/session-sharing.md` | `b253fb58` | `bf524455` |
+
+不包括：未实现的步骤、未决问题，以及 Spec 中标为已知缺口的内容。已知缺口仍是不符合 Spec 的缺陷，不会因此成为已批准的行为。[控制面可用性](../../../../specs/e2ee/control-plane-availability.zh.md)中“这项保证涵盖 Member 和 Guest，不涵盖 Admin”这句话也不包括在内：它是 2026-12-22 为描述代码加上的，是否限制 Admin 的记录仍未决定。本次批准不代表做过内部安全评审、外部审计或真机验收。
+
+## 取消内容明文大小上限
+
+2026-12-25，owner 在[来源会话](lody://session/1f509d43-e0be-4f73-ab67-058fc156d897)中要求直接取消 16 MiB 的内容明文上限，而不是提高它：“我觉得不用限制，限制反而容易出问题，直接放开就好了”。
+
+批准范围是[字节格式](../../../../specs/e2ee/formats-v1.zh.md) §11 中关于明文大小的那句话（英文 blob `715d328e`，中文 blob `0fec1a57`）及对应的检查。帧字节不变。此改动之前发布的客户端仍会拒绝超过 16 MiB 的内容。理由见[内容加密](2026-10-11-e2ee-content-crypto.zh.md)。
+
+## 取消加密 RPC 的大小上限
+
+2026-12-25，一次检查列出了只会让应用出错的大小限制，随后 owner 在[来源会话](lody://session/1f509d43-e0be-4f73-ab67-058fc156d897)中要求去掉：“都直接去掉吧，看起来似乎都是没用的乱加的限制”。
+
+这里记录的范围是[字节格式](../../../../specs/e2ee/formats-v1.zh.md) §19.2 的 `sealed` 长度规则（英文 blob `9a2d5d7c`，中文 blob `7bb277d0`）及对应的检查。默认上限按密码和令牌的大小设定，却也用于加密的 Agent 检查结果，因此超过约 12 KB 的结果无法返回。信封字节不变。此改动之前发布的版本仍会拒绝超过其自带上限的信封。
+
+## 取消设备累计、密码更换次数和共享名单上限
+
+2026-12-25，在[来源会话](lody://session/1f509d43-e0be-4f73-ab67-058fc156d897)中，owner 看到了写进 Spec 的三处上限，以及“保留设备累计上限”的建议，答复是：“都直接去掉吧，看起来似乎都是没用的乱加的限制”。因此没有采纳那条建议。
+
+| 取消的上限 | 为什么不需要 |
+| --- | --- |
+| 每个成员实例累计 128 次设备准入、每个工作区累计 512 次云机器准入（含已移除的） | 活跃上限（32、64 和 4,096）已限制成员能占用的名额，宿主按字节计的配额限制账本增长。经常更换机器密钥的成员会用完累计名额。 |
+| 每个保险库最多 8 个恢复密码 | 它只是固定了解锁设备要读取的槽位数，现在改由索引 revision 限定查找范围。 |
+| 每份机器共享策略最多 4,096 个项目、4,096 个会话和 256 KiB | 宿主会限制它保存的帧。 |
+
+批准范围是[字节格式](../../../../specs/e2ee/formats-v1.zh.md) §1.1、§4.5、§4.8、§7.1 和 §18.2、[控制面可用性](../../../../specs/e2ee/control-plane-availability.zh.md)、[恢复保险库](../../../../specs/e2ee/recovery-vault.zh.md)和[白皮书](../../../../specs/e2ee/whitepaper.zh.md)中的对应语句。活跃上限和记录字节不变。
+
+此改动之前发布的版本会拒绝超出旧上限的数据：出现第 129 次或第 513 次准入后的整个账本、设置第 9 个密码后的保险库，以及更长的共享策略。账本由托管后端把关：只要后端还用旧校验器构建，就会在提交前拒绝这类记录，因此要等受支持的客户端都更新后，后端才换用新校验器。保险库和共享名单没有这样的关口。

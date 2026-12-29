@@ -1,8 +1,12 @@
+import { createHash } from 'node:crypto';
+import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Effect, ManagedRuntime } from 'effect';
 import { describe, expect, it, vi } from 'vitest';
-import { McpAuthenticationLegacy } from './legacy';
+import { McpAuthenticationLegacy, systemMcpCredentialStore } from './legacy';
 import type { WorkspaceMcpServerMeta } from '@lody/shared';
 import {
   McpAuthentication,
@@ -34,7 +38,9 @@ const challenge = () =>
     },
   });
 
-function fixture() {
+function fixture(options?: {
+  respond?: (url: URL, init: RequestInit | undefined) => Response | undefined;
+}) {
   const records = new Map<string, string>();
   const saved = Promise.withResolvers<void>();
   const callback = Promise.withResolvers<McpCallback>();
@@ -94,6 +100,8 @@ function fixture() {
       });
     }
     remoteHeaders.push(new Headers(init?.headers));
+    const custom = options?.respond?.(url, init);
+    if (custom) return custom;
     return Response.json({ tools: ['synthetic_tool'] });
   };
   const store: McpCredentialStore = {
@@ -592,6 +600,107 @@ describe('local MCP authentication', () => {
     }
   });
 
+  it('relays a non-401 upstream failure status with MCP headers and a relay-generated body', async () => {
+    const f = fixture({
+      respond: (url, init) => {
+        if (url.pathname !== '/mcp') return undefined;
+        const body = init?.body;
+        const text =
+          typeof body === 'string'
+            ? body
+            : body
+              ? new TextDecoder().decode(body as ArrayBuffer)
+              : '';
+        if (!text.includes('server/discover')) return undefined;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                JSON.stringify({
+                  detail: [{ input: { 'x-api-key': 'credential-echo-secret' } }],
+                })
+              )
+            );
+          },
+          cancel() {
+            return Promise.reject(new Error('upstream reset during cancel'));
+          },
+        });
+        return new Response(stream, {
+          status: 422,
+          headers: {
+            'content-type': 'application/json',
+            'mcp-session-id': 'session-1',
+            'mcp-protocol-version': '2025-06-18',
+            'set-cookie': 'upstream=secret',
+          },
+        });
+      },
+    });
+    const remote = {
+      ...entry,
+      connection: { transport: 'http' as const, url: entry.connection!.url! },
+    };
+    const resolved = {
+      type: 'http' as const,
+      name: 'Synthetic',
+      url: 'https://resource.example/mcp',
+      headers: [] as { name: string; value: string }[],
+    };
+    const post = async (payload: unknown) => {
+      const chunks: Buffer[] = [];
+      const finished = Promise.withResolvers<void>();
+      const request = Object.assign(Readable.from([JSON.stringify(payload)]), {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer session-capability',
+          'content-type': 'application/json',
+        },
+      }) as unknown as IncomingMessage;
+      let status = 0;
+      let headers: Record<string, unknown> = {};
+      const response = Object.assign(new PassThrough(), {
+        headersSent: false,
+        writeHead: (code: number, outgoing?: Record<string, unknown>) => {
+          status = code;
+          headers = outgoing ?? {};
+          response.headersSent = true;
+          return response;
+        },
+      }) as unknown as ServerResponse;
+      response.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+      response.once('finish', () => finished.resolve());
+      expect(f.offer({ request, response })).toBe(true);
+      await finished.promise;
+      return { status, headers, body: Buffer.concat(chunks).toString() };
+    };
+    try {
+      expect(
+        await f.run((service) => service.prepare(remote, resolved, 'session-instance', 'owner'))
+      ).toMatchObject({ name: 'Synthetic' });
+      const probe = await post({ jsonrpc: '2.0', id: 1, method: 'server/discover' });
+      expect(probe.status).toBe(422);
+      expect(probe.headers).toEqual({
+        'cache-control': 'no-store',
+        'content-type': 'text/plain',
+        'mcp-protocol-version': '2025-06-18',
+        'mcp-session-id': 'session-1',
+      });
+      expect(probe.body).toBe('MCP upstream responded with HTTP 422.');
+      expect(probe.body).not.toContain('credential-echo-secret');
+      const initialize = await post({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'initialize',
+        params: { protocolVersion: '2025-06-18' },
+      });
+      expect(initialize.status).toBe(200);
+      expect(initialize.body).toContain('synthetic_tool');
+    } finally {
+      await f.runtime.dispose();
+    }
+  });
+
   it.each(['signout', 'configure'] as const)(
     "keeps another account's relay open when the owner runs %s",
     async (action) => {
@@ -801,5 +910,49 @@ describe('pasted MCP authorization callbacks', () => {
     for (const secret of ['private-access', 'private-refresh', 'synthetic-code', 'issuer.example'])
       expect(serialized).not.toContain(secret);
     await facade.close();
+  });
+
+  it('persists local MCP credentials under <dataDir>/mcp-auth/<sha256(key)>.secret with owner-only permissions', async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), 'lody-mcp-auth-store-'));
+    try {
+      const store = systemMcpCredentialStore(path.join(dataDir, 'mcp-auth'));
+      const namespace = JSON.stringify(['mcp-host', 'ws-1', 'user-1']);
+      const key = createHash('sha256')
+        .update(JSON.stringify([namespace, 'docs-mcp']))
+        .digest('hex');
+      const expectedFileName = `${createHash('sha256').update(key, 'utf8').digest('hex')}.secret`;
+      const expectedPath = path.join(dataDir, 'mcp-auth', expectedFileName);
+
+      expect(await Effect.runPromise(store.read(key))).toBeUndefined();
+      await Effect.runPromise(store.write(key, '{"mode":"manual","token":"first"}'));
+      expect(await readFile(expectedPath, 'utf8')).toBe('{"mode":"manual","token":"first"}');
+      expect(await Effect.runPromise(store.read(key))).toBe('{"mode":"manual","token":"first"}');
+
+      if (process.platform !== 'win32') {
+        expect((await stat(path.join(dataDir, 'mcp-auth'))).mode & 0o777).toBe(0o700);
+        expect((await stat(expectedPath)).mode & 0o777).toBe(0o600);
+
+        await chmod(expectedPath, 0o644);
+        await expect(Effect.runPromise(store.read(key))).rejects.toThrow('storage_unavailable');
+        await chmod(expectedPath, 0o600);
+      }
+
+      await Effect.runPromise(store.write(key, '{"mode":"manual","token":"second"}'));
+      expect(await Effect.runPromise(store.read(key))).toBe('{"mode":"manual","token":"second"}');
+
+      await rm(expectedPath);
+      const decoy = path.join(dataDir, 'decoy.txt');
+      await writeFile(decoy, 'decoy', { mode: 0o600 });
+      await symlink(decoy, expectedPath);
+      await expect(Effect.runPromise(store.read(key))).rejects.toThrow('storage_unavailable');
+      await rm(expectedPath);
+
+      await Effect.runPromise(store.write(key, '{"mode":"manual","token":"third"}'));
+      await Effect.runPromise(store.remove(key));
+      await Effect.runPromise(store.remove(key));
+      expect(await Effect.runPromise(store.read(key))).toBeUndefined();
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
   });
 });

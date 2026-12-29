@@ -16,6 +16,44 @@ export function aggregateProcessTreeUsage(
   entries: readonly ProcessTableEntry[],
   roots: readonly ProcessTreeRootSet[]
 ): Map<SessionId, ProcessTreeAggregate> {
+  const aggregates = new Map<SessionId, ProcessTreeAggregate>();
+  for (const rootSet of roots) {
+    aggregates.set(rootSet.sessionId, { memoryBytes: 0, cpuTimeMicros: 0, processCount: 0 });
+  }
+  visitOwnedProcesses(entries, roots, (owner, entry) => {
+    const aggregate = aggregates.get(owner);
+    if (!aggregate) return;
+    aggregate.memoryBytes += entry.memoryBytes;
+    aggregate.cpuTimeMicros += entry.cpuTimeMicros;
+    aggregate.processCount += 1;
+  });
+  return aggregates;
+}
+
+/**
+ * Collect per-PID CPU times for non-root descendant processes owned by each session.
+ * Root ACP processes themselves are excluded so idle agent housekeeping does not count as
+ * active background child work.
+ */
+export function collectDescendantProcessCpu(
+  entries: readonly ProcessTableEntry[],
+  roots: readonly ProcessTreeRootSet[]
+): Map<SessionId, Map<number, number>> {
+  const descendants = new Map<SessionId, Map<number, number>>();
+  for (const rootSet of roots) {
+    descendants.set(rootSet.sessionId, new Map());
+  }
+  visitOwnedProcesses(entries, roots, (owner, entry, isRoot) => {
+    if (!isRoot) descendants.get(owner)?.set(entry.pid, entry.cpuTimeMicros);
+  });
+  return descendants;
+}
+
+function visitOwnedProcesses(
+  entries: readonly ProcessTableEntry[],
+  roots: readonly ProcessTreeRootSet[],
+  visit: (owner: SessionId, entry: ProcessTableEntry, isRoot: boolean) => void
+): void {
   const entryByPid = new Map(entries.map((entry) => [entry.pid, entry]));
   const ownerByRootPid = new Map<number, SessionId>();
   for (const rootSet of roots) {
@@ -23,22 +61,10 @@ export function aggregateProcessTreeUsage(
       if (!ownerByRootPid.has(pid)) ownerByRootPid.set(pid, rootSet.sessionId);
     }
   }
-
-  const aggregates = new Map<SessionId, ProcessTreeAggregate>();
-  for (const rootSet of roots) {
-    aggregates.set(rootSet.sessionId, { memoryBytes: 0, cpuTimeMicros: 0, processCount: 0 });
-  }
-
   for (const entry of entries) {
     const owner = resolveOwner(entry, entryByPid, ownerByRootPid);
-    if (!owner) continue;
-    const aggregate = aggregates.get(owner);
-    if (!aggregate) continue;
-    aggregate.memoryBytes += entry.memoryBytes;
-    aggregate.cpuTimeMicros += entry.cpuTimeMicros;
-    aggregate.processCount += 1;
+    if (owner) visit(owner, entry, ownerByRootPid.has(entry.pid));
   }
-  return aggregates;
 }
 
 function resolveOwner(

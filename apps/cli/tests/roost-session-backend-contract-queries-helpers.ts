@@ -1,7 +1,46 @@
-import { buildReplayPromptFromHistory, type SessionHistoryInput } from '@lody/shared';
-import { expect } from 'vitest';
+import {
+  buildReplayPromptFromHistory,
+  type SessionHistoryInput,
+  type SessionId,
+} from '@lody/shared';
+import { RoostNativeClient } from '@loro-dev/roost-node';
+import { createRequire } from 'node:module';
+import { expect, vi } from 'vitest';
 import { toSessionTranscriptEntries } from '../src/commands/session';
 import { nativeFixture } from './roost-session-backend-test-helpers';
+
+function installRendererCache() {
+  // The renderer package owns its browser test dependency.
+  const require = createRequire(
+    new URL('../../../packages/components/package.json', import.meta.url)
+  );
+  const idb = require('fake-indexeddb') as {
+    IDBFactory: new () => IDBFactory;
+    IDBKeyRange: typeof IDBKeyRange;
+  };
+  vi.stubGlobal('indexedDB', new idb.IDBFactory());
+  vi.stubGlobal('IDBKeyRange', idb.IDBKeyRange);
+}
+
+function pauseFirstReceiptPage(sessionId: SessionId) {
+  const delivered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const open = RoostNativeClient.prototype.stream;
+  vi.spyOn(RoostNativeClient.prototype, 'stream').mockImplementation(function (id) {
+    const stream = open.call(this, id);
+    if (id === `lody-session:${sessionId}`) {
+      const readPage = stream.commitMetadataAfter.bind(stream);
+      vi.spyOn(stream, 'commitMetadataAfter').mockImplementationOnce(async (...args) => {
+        const page = await readPage(...args);
+        delivered.resolve();
+        await release.promise;
+        return page;
+      });
+    }
+    return stream;
+  });
+  return { delivered: delivered.promise, release: release.resolve };
+}
 
 async function assertOwnerInspection(fixture: Awaited<ReturnType<typeof nativeFixture>>) {
   const full = await fixture.backend.readHistory();
@@ -39,4 +78,4 @@ async function assertOwnerInspection(fixture: Awaited<ReturnType<typeof nativeFi
   const replay = await fixture.backend.readHistoryInspection!({ kind: 'readReplayPrompt' });
   expect(replay.result).toEqual(buildReplayPromptFromHistory({ history: full }));
 }
-export { assertOwnerInspection };
+export { assertOwnerInspection, installRendererCache, pauseFirstReceiptPage };

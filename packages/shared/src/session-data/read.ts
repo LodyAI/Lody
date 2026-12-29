@@ -74,7 +74,13 @@ export async function readSessionHistoryMetadata(
       ? [
           {
             ...row.scalars,
-            inputConfig: normalizeSessionTurnInputConfig(row.inputConfig),
+            inputConfig: (() => {
+              try {
+                return normalizeSessionTurnInputConfig(row.inputConfig);
+              } catch {
+                return undefined;
+              }
+            })(),
             ...(row.userId !== undefined ? { userId: row.userId } : {}),
             ...(row.scheduleRun !== undefined ? { scheduleRun: row.scheduleRun } : {}),
           },
@@ -95,7 +101,13 @@ export function readSessionHistory(reader: { readAll(): readonly unknown[] }): S
     )
     .map((entry) => ({
       ...entry,
-      inputConfig: normalizeSessionTurnInputConfig(entry.inputConfig),
+      inputConfig: (() => {
+        try {
+          return normalizeSessionTurnInputConfig(entry.inputConfig);
+        } catch {
+          return undefined;
+        }
+      })(),
     }));
 }
 

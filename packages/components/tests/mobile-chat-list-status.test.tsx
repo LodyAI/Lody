@@ -6,9 +6,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   planStatusViewCommand,
   type PinSection,
+  type SessionId,
+  type SessionMeta,
   type StatusViewCommand,
   type StatusViewState,
 } from '@lody/shared';
+import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
+import { toastManager } from '../src/lib/toast';
+import {
+  planStatusUndo,
+  runArchiveActionWithUndo,
+  runStatusActionWithUndo,
+  statusFieldsOf,
+} from '../src/lib/session-action-undo';
 import { MobileChatList } from '../src/components/mobile/mobile-chat-list';
 import type { MobileConversationItem } from '../src/components/mobile/mobile-project-screen';
 import type { MobileStatusCommands } from '../src/components/mobile/use-mobile-status-list';
@@ -17,7 +27,6 @@ import {
   presetTimeFormatter,
   resolveCustomLaterTime,
 } from '../src/components/mobile/mobile-later-sheet';
-import { planStatusUndo } from '../src/components/mobile/use-mobile-status-actions';
 import { toStatusViewSession } from '../src/components/mobile/mobile-status-view';
 import { initI18n } from '../src/i18n';
 import { createTestI18n, withTestI18n } from './test-i18n';
@@ -91,7 +100,7 @@ function apply(host: Host, state: StatusViewState, command: StatusViewCommand): 
 type HarnessOptions = {
   writable?: boolean;
   preferable?: boolean;
-  groupBy?: 'status' | 'project';
+  groupBy?: 'status' | 'project' | 'date' | 'none';
   scopeHiddenCounts?: Record<string, number>;
 };
 
@@ -166,6 +175,13 @@ function Harness({
             })
           ),
         onArchive: () => {},
+        onSetParentConversation: async (id, parentId) =>
+          update((current) => ({
+            ...current,
+            chats: current.chats.map((chat) =>
+              chat.id === id ? { ...chat, openedByRowSessionId: parentId } : chat
+            ),
+          })),
       }}
     />
   );
@@ -259,13 +275,40 @@ describe('phone Status grouping', () => {
 
   it('shows Pinned, then Focus, with Later and Settled collapsed until opened', () => {
     render({ chats: tiers(), sections: [] });
-    expect(rowTitles()).toEqual(['pinned', 'focus-a', 'focus-b']);
+    // Seven quiet days never settle a conversation: it stays in Focus, marked idle.
+    expect(rowTitles()).toEqual(['pinned', 'focus-a', 'focus-b', 'quiet']);
     expect(text()).toContain('Later');
     act(() => heading('Later').click());
-    expect(rowTitles()).toEqual(['pinned', 'focus-a', 'focus-b', 'later']);
+    expect(rowTitles()).toEqual(['pinned', 'focus-a', 'focus-b', 'quiet', 'later']);
     expect(rowElement('later').textContent).toContain('3h');
     act(() => heading('Settled').click());
-    expect(rowTitles().slice(-2).sort()).toEqual(['quiet', 'settled']);
+    expect(rowTitles().slice(-1)).toEqual(['settled']);
+  });
+
+  it('marks a Focus row quiet for seven days as idle, and nothing else', () => {
+    render({
+      chats: [
+        ...tiers(),
+        item({
+          id: 'quiet-working',
+          latestMessageAt: NOW - 9 * DAY,
+          lastMessageAt: NOW - 9 * DAY,
+          isWorking: true,
+        }),
+      ],
+      sections: [],
+    });
+    const idleRows = () =>
+      Array.from(container.querySelectorAll('[data-chat-row-id]'))
+        .filter((row) => row.querySelector('[data-idle-mark]'))
+        .map((row) => row.getAttribute('data-chat-row-id'));
+    expect(idleRows()).toEqual(['quiet']);
+    const mark = rowElement('quiet').querySelector('[data-idle-mark]')!;
+    expect(mark.getAttribute('aria-label')).toBe('Idle');
+    expect(mark.getAttribute('title')).toBe('Quiet for 7 days');
+
+    render({ chats: tiers(), sections: [] }, { groupBy: 'project' });
+    expect(idleRows()).toEqual(['quiet']);
   });
 
   it('folds Settled past 20 rows behind Show more', () => {
@@ -286,7 +329,12 @@ describe('phone Status grouping', () => {
         rowElement(id).querySelectorAll<HTMLButtonElement>('[data-status-swipe-row] > div button')
       ).map((button) => button.getAttribute('aria-label'));
     expect(actionsOf('focus-a')).toEqual(['Pin', 'Settle', 'Later']);
-    expect(actionsOf('settled')).toEqual(['Pin', 'Archive']);
+    expect(actionsOf('settled')).toEqual(['Pin', 'Archive', 'Focus']);
+    const focusButton = rowElement('settled').querySelector<HTMLButtonElement>(
+      '[data-status-swipe-action][aria-label="Focus"]'
+    )!;
+    act(() => focusButton.click());
+    expect(currentHost.chats.find((chat) => chat.id === 'settled')?.focusRestoredAt).toBe(NOW);
   });
 
   it('long press opens the action menu; Settle moves the row to Settled', () => {
@@ -307,11 +355,11 @@ describe('phone Status grouping', () => {
     render({ chats: tiers(), sections: [], holdWrites: true });
     longPress('focus-a');
     clickSheet('Move down');
-    expect(rowTitles()).toEqual(['pinned', 'focus-b', 'focus-a']);
+    expect(rowTitles()).toEqual(['pinned', 'focus-b', 'focus-a', 'quiet']);
     act(() => setHost((host) => ({ ...host, holdWrites: false })));
     longPress('focus-b');
     clickSheet('Move down');
-    expect(rowTitles()).toEqual(['pinned', 'focus-a', 'focus-b']);
+    expect(rowTitles()).toEqual(['pinned', 'focus-a', 'focus-b', 'quiet']);
   });
 
   it('drops the held order when the write is refused', async () => {
@@ -319,7 +367,7 @@ describe('phone Status grouping', () => {
     longPress('focus-a');
     clickSheet('Move down');
     await act(async () => {});
-    expect(rowTitles()).toEqual(['pinned', 'focus-a', 'focus-b']);
+    expect(rowTitles()).toEqual(['pinned', 'focus-a', 'focus-b', 'quiet']);
   });
 
   it('drags a Settled row into Focus', () => {
@@ -393,9 +441,9 @@ describe('phone Status grouping', () => {
       Array.from(
         rowElement('row').querySelectorAll<HTMLButtonElement>('[data-status-swipe-action]')
       ).map((button) => button.getAttribute('aria-label'));
-    expect(actionsOf()).toEqual(['Pin', 'Archive']);
+    expect(actionsOf()).toEqual(['Pin']);
     render({ chats: [item({ id: 'row' })], sections: [] }, { writable: false, preferable: false });
-    expect(actionsOf()).toEqual(['Archive']);
+    expect(actionsOf()).toEqual([]);
   });
 
   it('does not spin on a wake-up past the timer limit, which browsers fire at once', () => {
@@ -499,7 +547,8 @@ describe('phone Status grouping', () => {
       ],
       sections: [],
     });
-    expect(rowElement('woken').querySelector('[data-unread-dot]')).not.toBeNull();
+    expect(rowElement('woken').querySelector('[data-unread-dot]')).toBeNull();
+    expect(rowElement('woken').querySelector('[data-woken-mark]')).not.toBeNull();
     for (const [title, count, unreadRow] of [
       ['Later', 2, 'l2'],
       ['Settled', 1, 's1'],
@@ -566,6 +615,339 @@ describe('phone Status grouping', () => {
   });
 });
 
+describe('Settled in every grouping', () => {
+  const projectChats = (): MobileConversationItem[] => [
+    item({
+      id: 'alpha-open',
+      projectKey: 'p1',
+      projectLabel: 'Alpha',
+      latestMessageAt: NOW - HOUR,
+    }),
+    item({
+      id: 'alpha-done',
+      projectKey: 'p1',
+      projectLabel: 'Alpha',
+      settledAt: NOW - 2 * HOUR,
+      latestMessageAt: NOW - 3 * HOUR,
+      lastMessageAt: NOW - 3 * HOUR,
+    }),
+    item({
+      id: 'beta-done',
+      projectKey: 'p2',
+      projectLabel: 'Beta',
+      settledAt: NOW - HOUR,
+      latestMessageAt: NOW - 4 * HOUR,
+      lastMessageAt: NOW - 4 * HOUR,
+    }),
+    item({
+      id: 'beta-quiet',
+      projectKey: 'p2',
+      projectLabel: 'Beta',
+      latestMessageAt: NOW - 8 * DAY,
+      lastMessageAt: NOW - 8 * DAY,
+    }),
+    item({ id: 'pinned-done', isPinned: true, settledAt: NOW }),
+  ];
+  const listed = () =>
+    Array.from(container.querySelectorAll('[data-chat-row-id]')).map(
+      (row) => row.getAttribute('data-chat-row-id') ?? ''
+    );
+
+  for (const groupBy of ['project', 'date', 'none'] as const) {
+    it(`gathers settled conversations at the end of the ${groupBy} list, collapsed`, () => {
+      render({ chats: projectChats(), sections: [] }, { groupBy });
+      expect(listed()).toEqual(expect.arrayContaining(['alpha-open', 'beta-quiet']));
+      expect(listed()).not.toContain('alpha-done');
+      expect(listed()).not.toContain('beta-done');
+      const toggle = heading('Settled');
+      expect(toggle.getAttribute('aria-expanded')).toBe('false');
+      expect(toggle.textContent).toContain('Settled3');
+      act(() => toggle.click());
+      // Newest settle first, after every other section.
+      expect(listed().slice(-3)).toEqual(['pinned-done', 'beta-done', 'alpha-done']);
+      // The section mixes projects, so its rows name theirs (the in-project list has one).
+      if (groupBy !== 'none') expect(rowElement('beta-done').textContent).toContain('Beta');
+    });
+  }
+
+  it.each(['project', 'date', 'none', 'status'] as const)(
+    'keeps the active child visible and offers Settle in %s',
+    (groupBy) => {
+      render(
+        {
+          chats: [
+            item({ id: 'parent', settledAt: NOW }),
+            item({ id: 'child', openedBySessionId: 'parent', openedByRowSessionId: 'parent' }),
+          ],
+          sections: [],
+        },
+        { groupBy }
+      );
+      expect(listed()).toEqual(['child']);
+      const settle = container.querySelector<HTMLButtonElement>(
+        '[data-chat-row-id="child"] [aria-label="Settle"]'
+      )!;
+      act(() => settle.click());
+      expect(heading('Settled').textContent).toContain('Settled2');
+      act(() => heading('Settled').click());
+      const done = container.querySelectorAll('[data-status-area="settled"][data-status-row-id]');
+      expect(Array.from(done, (row) => row.getAttribute('data-status-row-id'))).toEqual([
+        'parent',
+        'child',
+      ]);
+      expect(done[1]?.querySelector('[aria-label="Archive"]')).not.toBeNull();
+    }
+  );
+
+  it('offers the Status grouping Settled actions there', () => {
+    render({ chats: projectChats(), sections: [] }, { groupBy: 'project' });
+    act(() => heading('Settled').click());
+    const actions = Array.from(
+      rowElement('alpha-done').querySelectorAll<HTMLButtonElement>('[data-status-swipe-action]')
+    ).map((button) => button.getAttribute('aria-label'));
+    expect(actions).toEqual(['Pin', 'Archive', 'Focus']);
+    longPress('alpha-done');
+    expect(sheetButtons()).toEqual(
+      expect.arrayContaining(['Move to Focus', 'Later', 'Pin Session', 'Archive Session'])
+    );
+    clickSheet('Move to Focus');
+    // Back in its project's section; Settled keeps only the other one.
+    expect(currentHost.chats.find((chat) => chat.id === 'alpha-done')?.focusRestoredAt).toBe(NOW);
+    expect(heading('Settled').textContent).toContain('Settled2');
+    expect(
+      container.querySelector('[data-chat-row-id="alpha-done"]:not([data-status-row-id])')
+    ).not.toBeNull();
+  });
+});
+
+describe('pinned rows, parents and nested drags', () => {
+  it('settles a pinned row from its menu, which unpins it', () => {
+    render({ chats: [item({ id: 'pin', isPinned: true }), item({ id: 'f' })], sections: [] });
+    longPress('pin');
+    clickSheet('Settle');
+    const pin = currentHost.chats.find((chat) => chat.id === 'pin')!;
+    expect(pin.isPinned).toBe(false);
+    expect(pin.settledAt).toBe(NOW);
+    act(() => heading('Settled').click());
+    expect(
+      container.querySelector('[data-status-area="settled"][data-status-row-id="pin"]')
+    ).not.toBeNull();
+  });
+
+  it('leaves the place of a nested conversation to its parent, but still settles and restores it', () => {
+    render({
+      chats: [
+        item({ id: 'parent', isPinned: true, pinSectionId: 'work' }),
+        // What an earlier version stored for it no longer places it.
+        item({
+          id: 'child',
+          isPinned: true,
+          openedByRowSessionId: 'parent',
+          snoozedUntil: NOW + HOUR,
+        }),
+      ],
+      sections: [{ id: 'work', name: 'Work', orderKey: '80' }],
+    });
+    expect(rowElement('child').getAttribute('data-status-section')).toBe('work');
+    expect(rowElement('child').querySelector('[aria-label="pinned"]')).toBeNull();
+    longPress('child');
+    const offered = sheetButtons();
+    expect(offered).toContain('Settle');
+    for (const label of [
+      'Later',
+      'Move to Focus',
+      'Pin Session',
+      'Unpin Session',
+      'Move to Section',
+    ])
+      expect(offered).not.toContain(label);
+    clickSheet('Settle');
+    act(() => heading('Settled').click());
+    expect(
+      container.querySelector('[data-status-area="settled"][data-status-row-id="child"]')
+    ).not.toBeNull();
+  });
+
+  it('offers a settled child Move to Focus, which returns it to its parent', () => {
+    render({
+      chats: [
+        item({ id: 'parent', isPinned: true, pinSectionId: 'work' }),
+        item({ id: 'child', openedByRowSessionId: 'parent', settledAt: NOW }),
+      ],
+      sections: [{ id: 'work', name: 'Work', orderKey: '80' }],
+    });
+    act(() => heading('Settled').click());
+    longPress('child');
+    expect(sheetButtons()).not.toContain('Later');
+    clickSheet('Move to Focus');
+    expect(
+      container.querySelector('[data-status-section="work"][data-status-row-id="child"]')
+    ).not.toBeNull();
+  });
+
+  it.each([
+    ['until the write reads back', true],
+    ['once written', false],
+  ])('moves a parent to a section with its nested children %s', (_, holdWrites) => {
+    render({
+      chats: [
+        item({ id: 'parent', orderKey: '80' }),
+        item({ id: 'child', openedByRowSessionId: 'parent' }),
+      ],
+      sections: [{ id: 'work', name: 'Work', orderKey: '80' }],
+      holdWrites,
+    });
+    longPress('parent');
+    clickSheet('Move to Section');
+    clickSheet('Work');
+    for (const id of ['parent', 'child'])
+      expect(rowElement(id).getAttribute('data-status-section')).toBe('work');
+    expect(rowElement('child').getAttribute('data-status-root-id')).toBe('parent');
+  });
+
+  it('swipes Settle in both named and default sections', () => {
+    render({
+      chats: [
+        item({ id: 'default-pin', isPinned: true }),
+        item({ id: 'named-pin', isPinned: true, pinSectionId: 'work', orderKey: '80' }),
+      ],
+      sections: [{ id: 'work', name: 'Work', orderKey: '80' }],
+    });
+    const actionsOf = (id: string) =>
+      Array.from(
+        rowElement(id).querySelectorAll<HTMLButtonElement>('[data-status-swipe-action]')
+      ).map((button) => button.getAttribute('aria-label'));
+    expect(actionsOf('default-pin')).toEqual(['Unpin', 'Settle']);
+    expect(actionsOf('named-pin')).toEqual(['Pin', 'Settle']);
+  });
+
+  it('sets, changes and detaches a parent from the row menu', () => {
+    render({
+      chats: [
+        item({ id: 'opener', orderKey: '80' }),
+        item({ id: 'child', openedBySessionId: 'opener', openedByRowSessionId: 'opener' }),
+      ],
+      sections: [],
+    });
+    longPress('opener');
+    expect(sheetButtons()).toContain('Set parent conversation…');
+    expect(sheetButtons()).not.toContain('Detach as standalone');
+    act(() => document.body.click());
+    render({
+      chats: [
+        item({ id: 'opener', orderKey: '80' }),
+        item({ id: 'child', openedBySessionId: 'opener', openedByRowSessionId: 'opener' }),
+      ],
+      sections: [],
+    });
+    longPress('child');
+    expect(sheetButtons()).toContain('Change parent conversation…');
+    clickSheet('Detach as standalone');
+    expect(rowElement('child').getAttribute('data-status-root-id')).toBe('child');
+  });
+
+  it('does not drag a nested conversation out from under its parent', () => {
+    render({
+      chats: [
+        item({ id: 'pin', isPinned: true }),
+        item({ id: 'opener', orderKey: '80' }),
+        item({ id: 'child', openedBySessionId: 'opener', openedByRowSessionId: 'opener' }),
+      ],
+      sections: [],
+    });
+    const target = rowElement('pin');
+    target.getBoundingClientRect = () => ({ top: 0, height: 40, bottom: 40 }) as DOMRect;
+    document.elementFromPoint = () => target;
+    const dragged = rowElement('child');
+    pointer('pointerdown', dragged, 10, 300);
+    act(() => vi.advanceTimersByTime(LIFT_DELAY_MS));
+    pointer('pointermove', dragged, 10, 100);
+    pointer('pointermove', dragged, 10, 30);
+    expect(container.querySelector('[data-status-drop-indicator]')).toBeNull();
+    pointer('pointerup', dragged, 10, 30);
+    expect(currentHost.chats.find((chat) => chat.id === 'child')?.isPinned).toBeUndefined();
+    expect(rowElement('child').getAttribute('data-status-area')).toBe('focus');
+  });
+
+  it('disables the active section in Move to Section, moves a Focus row, and creates a new section', async () => {
+    render({
+      chats: [
+        item({ id: 'default-pin', isPinned: true }),
+        item({ id: 'work-pin', isPinned: true, pinSectionId: 'work', orderKey: '80' }),
+        item({ id: 'focus-row', orderKey: '81' }),
+      ],
+      sections: [{ id: 'work', name: 'Work', orderKey: '80' }],
+    });
+
+    longPress('default-pin');
+    clickSheet('Move to Section');
+    expect(
+      Array.from(document.querySelectorAll<HTMLButtonElement>('[data-test-sheet] button')).find(
+        (button) => button.textContent?.trim() === 'Pinned'
+      )?.disabled
+    ).toBe(true);
+    expect(
+      Array.from(document.querySelectorAll<HTMLButtonElement>('[data-test-sheet] button')).find(
+        (button) => button.textContent?.trim() === 'Work'
+      )?.disabled
+    ).toBe(false);
+    act(() => document.body.click());
+
+    longPress('work-pin');
+    clickSheet('Move to Section');
+    expect(
+      Array.from(document.querySelectorAll<HTMLButtonElement>('[data-test-sheet] button')).find(
+        (button) => button.textContent?.trim() === 'Work'
+      )?.disabled
+    ).toBe(true);
+    expect(
+      Array.from(document.querySelectorAll<HTMLButtonElement>('[data-test-sheet] button')).find(
+        (button) => button.textContent?.trim() === 'Pinned'
+      )?.disabled
+    ).toBe(false);
+    act(() => document.body.click());
+
+    longPress('focus-row');
+    clickSheet('Move to Section');
+    expect(
+      Array.from(document.querySelectorAll<HTMLButtonElement>('[data-test-sheet] button')).find(
+        (button) => button.textContent?.trim() === 'Pinned'
+      )?.disabled
+    ).toBe(false);
+    expect(
+      Array.from(document.querySelectorAll<HTMLButtonElement>('[data-test-sheet] button')).find(
+        (button) => button.textContent?.trim() === 'Work'
+      )?.disabled
+    ).toBe(false);
+    clickSheet('Work');
+    expect(currentHost.chats.find((chat) => chat.id === 'focus-row')).toMatchObject({
+      isPinned: true,
+      pinSectionId: 'work',
+    });
+
+    longPress('focus-row');
+    clickSheet('Move to Section');
+    clickSheet('New Section…');
+    const input = document.querySelector<HTMLInputElement>('[data-test-sheet] input')!;
+    act(() => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setValue?.call(input, 'Triage');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const form = input.closest('form')!;
+    act(() => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await act(async () => {});
+    const created = currentHost.sections.find((section) => section.name === 'Triage');
+    expect(created).toBeDefined();
+    expect(currentHost.chats.find((chat) => chat.id === 'focus-row')).toMatchObject({
+      isPinned: true,
+      pinSectionId: created!.id,
+    });
+  });
+});
+
 describe('phone Later sheet and Undo', () => {
   it('mounts the list and picks a Later preset under zh_CN without Intl RangeError', () => {
     const zhI18n = createTestI18n({ language: 'zh_CN' });
@@ -615,5 +997,471 @@ describe('phone Later sheet and Undo', () => {
     expect(planStatusUndo(before, after)).toEqual([
       { sessionId: 'root', patch: before.get('root') },
     ]);
+  });
+
+  it('Undo of a settled pin pins it again in its section', () => {
+    const before = statusFieldsOf({ isPinned: true, pinSectionId: 'work', orderKey: '80' });
+    const after = statusFieldsOf({ settledAt: NOW, orderKey: '80' });
+    const [write] = planStatusUndo(new Map([['pin', before]]), new Map([['pin', after]]));
+    expect(write?.patch).toMatchObject({
+      isPinned: true,
+      pinSectionId: 'work',
+      settledAt: undefined,
+    });
+  });
+
+  it('Archive Undo emits a 5s toast, restores root + opened sessions idempotently, and guards workspace switches', async () => {
+    const docs = new Map<string, { meta: Partial<SessionMeta> }>([
+      ['session-root', { meta: { id: 'root' as SessionId, isArchived: false } }],
+      [
+        'session-tab',
+        {
+          meta: {
+            id: 'tab' as SessionId,
+            parentSessionId: 'root' as SessionId,
+            isArchived: false,
+          },
+        },
+      ],
+      ['session-opened', { meta: { id: 'opened' as SessionId, isArchived: false } }],
+    ]);
+    const runtime = {
+      repo: {
+        getDocMeta: async (roomId: string) => docs.get(roomId),
+      },
+      readSessionOperationTargets: async () =>
+        [
+          docs.get('session-root')!.meta,
+          docs.get('session-tab')!.meta,
+          docs.get('session-opened')!.meta,
+        ] as [SessionMeta, ...SessionMeta[]],
+    } as unknown as WorkspaceRuntime;
+
+    const runtimeStore = (() => {
+      let current: WorkspaceRuntime | null = runtime;
+      return {
+        get: ((target: unknown) =>
+          target === activeWorkspaceRuntimeAtom ? current : null) as ReturnType<
+          typeof createStore
+        >['get'],
+        setRuntime: (next: WorkspaceRuntime | null) => {
+          current = next;
+        },
+      };
+    })();
+
+    const added: Array<{ timeout?: number; actionProps?: { onClick?: () => void } }> = [];
+    const addSpy = vi.spyOn(toastManager, 'add').mockImplementation((opts) => {
+      added.push(opts as { timeout?: number; actionProps?: { onClick?: () => void } });
+      return String(opts.id ?? 'toast');
+    });
+    const closeSpy = vi.spyOn(toastManager, 'close').mockImplementation(() => undefined);
+
+    try {
+      const restored: string[] = [];
+      await runArchiveActionWithUndo({
+        store: runtimeStore,
+        sessionId: 'root' as SessionId,
+        options: { includeOpenedSessions: true },
+        archiveSession: async () => {
+          docs.get('session-root')!.meta.isArchived = true;
+          docs.get('session-tab')!.meta.isArchived = true;
+          docs.get('session-opened')!.meta.isArchived = true;
+        },
+        restoreSession: async (id) => {
+          restored.push(id);
+        },
+        notice: 'Session archived',
+        undoLabel: 'Undo',
+      });
+
+      expect(added).toHaveLength(1);
+      expect(added[0]?.timeout).toBe(5_000);
+
+      // Clicking Undo twice restores root first, then opened session, once only.
+      added[0]?.actionProps?.onClick?.();
+      added[0]?.actionProps?.onClick?.();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(restored).toEqual(['root', 'opened']);
+
+      // Uncommitted pending creation neither crashes nor emits an Undo toast.
+      const pendingRuntime = {
+        ...runtime,
+        pendingSends: { hasPendingCreation: (id: SessionId) => id === ('pending' as SessionId) },
+        readSessionOperationTargets: vi.fn(async () => {
+          throw new Error('Session metadata missing for pending');
+        }),
+      } as unknown as WorkspaceRuntime;
+      runtimeStore.setRuntime(pendingRuntime);
+      const cancelArchive = vi.fn(async () => undefined);
+      await runArchiveActionWithUndo({
+        store: runtimeStore,
+        sessionId: 'pending' as SessionId,
+        archiveSession: cancelArchive,
+        restoreSession: async () => undefined,
+        notice: 'Session archived',
+        undoLabel: 'Undo',
+      });
+      expect(cancelArchive).toHaveBeenCalledTimes(1);
+      expect(added).toHaveLength(1);
+
+      // Switching workspace before Undo click turns Undo into a safe no-op.
+      docs.get('session-root')!.meta.isArchived = false;
+      runtimeStore.setRuntime(runtime);
+      const staleRestore = vi.fn(async () => undefined);
+      await runArchiveActionWithUndo({
+        store: runtimeStore,
+        sessionId: 'root' as SessionId,
+        options: { includeOpenedSessions: false },
+        archiveSession: async () => {
+          docs.get('session-root')!.meta.isArchived = true;
+        },
+        restoreSession: staleRestore,
+        notice: 'Session archived',
+        undoLabel: 'Undo',
+      });
+      expect(added).toHaveLength(2);
+      runtimeStore.setRuntime(pendingRuntime);
+      added[1]?.actionProps?.onClick?.();
+      await Promise.resolve();
+      expect(staleRestore).not.toHaveBeenCalled();
+    } finally {
+      addSpy.mockRestore();
+      closeSpy.mockRestore();
+    }
+  });
+
+  it('Settle Undo isolates single-session scope and continues restoring after a partial failure', async () => {
+    const docs = new Map<string, { meta: Partial<SessionMeta> }>([
+      ['session-root', { meta: { id: 'root' as SessionId, isPinned: true, pinSectionId: 'work' } }],
+      ['session-opened', { meta: { id: 'opened' as SessionId } }],
+    ]);
+    const runtime = {
+      repo: {
+        getDocMeta: async (roomId: string) => docs.get(roomId),
+      },
+      readSessionOperationTargets: async () =>
+        [docs.get('session-root')!.meta, docs.get('session-opened')!.meta] as [
+          SessionMeta,
+          ...SessionMeta[],
+        ],
+    } as unknown as WorkspaceRuntime;
+
+    const runtimeStore = {
+      get: ((target: unknown) =>
+        target === activeWorkspaceRuntimeAtom ? runtime : null) as ReturnType<
+        typeof createStore
+      >['get'],
+    };
+
+    const added: Array<{ timeout?: number; actionProps?: { onClick?: () => void } }> = [];
+    const addSpy = vi.spyOn(toastManager, 'add').mockImplementation((opts) => {
+      added.push(opts as { timeout?: number; actionProps?: { onClick?: () => void } });
+      return String(opts.id ?? 'toast');
+    });
+    const closeSpy = vi.spyOn(toastManager, 'close').mockImplementation(() => undefined);
+
+    try {
+      const errors: unknown[] = [];
+      const applied: Array<{ id: string; patch: Record<string, unknown> }> = [];
+      await runStatusActionWithUndo({
+        store: runtimeStore,
+        sessionId: 'root' as SessionId,
+        includeOpenedSessions: true,
+        run: async () => {
+          docs.get('session-root')!.meta = { id: 'root' as SessionId, settledAt: NOW };
+          docs.get('session-opened')!.meta = { id: 'opened' as SessionId, settledAt: NOW };
+        },
+        updateSessionMetadata: async (id, patch) => {
+          applied.push({ id, patch });
+          if (id === ('root' as SessionId)) throw new Error('transient root failure');
+        },
+        notice: 'Session settled',
+        undoLabel: 'Undo',
+        onError: (err) => errors.push(err),
+      });
+
+      expect(added).toHaveLength(1);
+      expect(added[0]?.timeout).toBe(5_000);
+      added[0]?.actionProps?.onClick?.();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Even though root failed, opened was still attempted and the error surfaced.
+      expect(applied.map((entry) => entry.id)).toEqual(['root', 'opened']);
+      expect(applied[0]?.patch).toMatchObject({ isPinned: true, pinSectionId: 'work' });
+      expect(errors).toHaveLength(1);
+    } finally {
+      addSpy.mockRestore();
+      closeSpy.mockRestore();
+    }
+  });
+});
+
+describe('cross-platform parity invariants', () => {
+  const listed = () =>
+    Array.from(container.querySelectorAll('[data-chat-row-id]')).map(
+      (row) => row.getAttribute('data-chat-row-id') ?? ''
+    );
+
+  it.each(['project', 'date', 'none'] as const)(
+    'extracts Later before Settled with countdown icon in %s mode and hides empty named pins in none',
+    (groupBy) => {
+      render(
+        {
+          chats: [
+            item({
+              id: 'active',
+              projectKey: 'p1',
+              projectLabel: 'Alpha',
+              latestMessageAt: NOW - HOUR,
+            }),
+            item({
+              id: 'later-parent',
+              projectKey: 'p2',
+              projectLabel: 'Beta',
+              snoozedUntil: NOW + 3 * HOUR,
+            }),
+            item({
+              id: 'later-child',
+              projectKey: 'p2',
+              projectLabel: 'Beta',
+              openedBySessionId: 'later-parent',
+              openedByRowSessionId: 'later-parent',
+              snoozedUntil: NOW + 5 * HOUR,
+            }),
+            item({
+              id: 'later-waiting-child',
+              projectKey: 'p2',
+              projectLabel: 'Beta',
+              openedBySessionId: 'later-parent',
+              openedByRowSessionId: 'later-parent',
+              isWaitingPermission: true,
+            }),
+            item({
+              id: 'settled',
+              projectKey: 'p1',
+              projectLabel: 'Alpha',
+              settledAt: NOW,
+            }),
+          ],
+          sections: [{ id: 'empty-sec', name: 'Empty Section', orderKey: '80' }],
+        },
+        { groupBy }
+      );
+
+      if (groupBy === 'none') {
+        expect(text()).not.toContain('Empty Section');
+      } else {
+        expect(text()).toContain('Empty Section');
+      }
+
+      // Active row and permission-waiting child remain visible; snoozed rows leave for Later.
+      expect(listed()).toEqual(expect.arrayContaining(['active', 'later-waiting-child']));
+      expect(listed()).not.toContain('later-parent');
+      expect(listed()).not.toContain('later-child');
+
+      const laterHeading = heading('Later');
+      expect(laterHeading.getAttribute('aria-expanded')).toBe('false');
+      expect(laterHeading.textContent).toContain('Later2');
+      // Later appears immediately before Settled.
+      const headings = Array.from(container.querySelectorAll('button[aria-expanded]')).map(
+        (button) => button.textContent?.trim() ?? ''
+      );
+      expect(headings.slice(-2)[0]).toContain('Later');
+      expect(headings.slice(-1)[0]).toContain('Settled');
+
+      act(() => laterHeading.click());
+      const parentRow = rowElement('later-parent');
+      expect(parentRow.querySelector('[data-snooze-countdown] svg')).not.toBeNull();
+      expect(parentRow.textContent).toContain('3h');
+      if (groupBy === 'none') {
+        expect(parentRow.textContent).not.toContain('Beta');
+      } else {
+        expect(parentRow.textContent).toContain('Beta');
+      }
+      // Child following snoozed parent does not duplicate countdown.
+      expect(rowElement('later-child').querySelector('[data-snooze-countdown]')).toBeNull();
+
+      // Long-press menu works on Later row in non-status modes.
+      longPress('later-parent');
+      expect(sheetButtons()).toContain('Move to Focus');
+      clickSheet('Move to Focus');
+      expect(currentHost.chats.find((chat) => chat.id === 'later-parent')?.focusRestoredAt).toBe(
+        NOW
+      );
+    }
+  );
+
+  it('caps Pinned rows at five behind Show more / Show less and hides pinned/tiers/idle when archived', () => {
+    const pinned = Array.from({ length: 7 }, (_, index) =>
+      item({ id: `pin-${index}`, isPinned: true, orderKey: `8${index}` })
+    );
+    render({ chats: pinned, sections: [] }, { groupBy: 'project' });
+    expect(listed()).toHaveLength(5);
+    const showMore = container.querySelector<HTMLButtonElement>('[data-chat-list-preview-toggle]')!;
+    expect(showMore).not.toBeNull();
+    act(() => showMore.click());
+    expect(listed()).toHaveLength(7);
+    const showLess = container.querySelector<HTMLButtonElement>(
+      '[data-chat-list-preview-collapse]'
+    )!;
+    expect(showLess).not.toBeNull();
+    act(() => showLess.click());
+    expect(listed()).toHaveLength(5);
+
+    // Archived mode skips Pinned, Focus/Later/Settled, and idle marks even in status mode.
+    act(() => {
+      root.render(
+        withTestI18n(
+          <Provider store={createStore()}>
+            <MobileChatList
+              chats={[
+                item({
+                  id: 'arch-pin',
+                  isPinned: true,
+                  snoozedUntil: NOW + HOUR,
+                  latestMessageAt: NOW - 10 * DAY,
+                }),
+              ]}
+              groupBy="status"
+              archived
+              pinSections={[{ id: 'work', name: 'Work', orderKey: '80' }]}
+              pinSectionsLoaded
+            />
+          </Provider>
+        )
+      );
+    });
+    expect(listed()).toEqual(['arch-pin']);
+    expect(text()).not.toContain('Pinned');
+    expect(text()).not.toContain('Work');
+    expect(text()).not.toContain('Focus');
+    expect(text()).not.toContain('Later');
+    expect(text()).not.toContain('Settled');
+    expect(container.querySelector('[data-idle-mark]')).toBeNull();
+  });
+
+  it('renders a dimmed placeholder parent in Settled without counting it and opens the real parent', () => {
+    const onSelect = vi.fn();
+    const chats: MobileConversationItem[] = [
+      item({ id: 'parent', title: 'Live parent' }),
+      item({
+        id: 'done-1',
+        title: 'Settled child 1',
+        openedByRowSessionId: 'parent',
+        settledAt: NOW - 1000,
+      }),
+      item({
+        id: 'done-2',
+        title: 'Settled child 2',
+        openedByRowSessionId: 'parent',
+        settledAt: NOW - 2000,
+      }),
+    ];
+    act(() => {
+      root.render(
+        withTestI18n(
+          <Provider store={createStore()}>
+            <MobileChatList
+              chats={chats}
+              groupBy="status"
+              onSelect={onSelect}
+              pinSections={[]}
+              pinSectionsLoaded
+              statusCommands={{
+                run: async () => {},
+                snooze: () => {},
+                settle: () => {},
+                moveToFocus: () => {},
+                report: () => {},
+              }}
+            />
+          </Provider>
+        )
+      );
+    });
+    expect(heading('Settled').textContent).toContain('Settled2');
+    act(() => heading('Settled').click());
+    const placeholder = container.querySelector<HTMLButtonElement>(
+      '[data-placeholder-for="parent"]'
+    )!;
+    expect(placeholder).not.toBeNull();
+    expect(placeholder.getAttribute('aria-label')).toContain('not settled yet');
+    expect(placeholder.closest('[data-status-swipe-row]')).toBeNull();
+    act(() => placeholder.click());
+    expect(onSelect).toHaveBeenCalledWith('parent');
+    expect(listed()).toEqual(['parent', 'done-1', 'done-2']);
+  });
+
+  it('renders section header More menus across active sections with Mark all as read, New chat, and Settled archive confirmation', () => {
+    const onMarkSectionRead = vi.fn();
+    const onArchiveSettled = vi.fn();
+    const onNewChatInProject = vi.fn();
+    const chats: MobileConversationItem[] = [
+      item({
+        id: 'proj-unread',
+        kind: 'local',
+        projectKey: 'm1:p1',
+        projectLabel: 'Alpha',
+        hasUnreadMessages: true,
+      }),
+      item({
+        id: 'done-old',
+        settledAt: NOW - 40 * DAY,
+        latestMessageAt: NOW - 40 * DAY,
+      }),
+    ];
+    act(() => {
+      root.render(
+        withTestI18n(
+          <Provider store={createStore()}>
+            <MobileChatList
+              chats={chats}
+              groupBy="project"
+              onMarkSectionRead={onMarkSectionRead}
+              onArchiveSettled={onArchiveSettled}
+              onNewChatInProject={onNewChatInProject}
+              canCreateChat
+              pinSections={[]}
+              pinSectionsLoaded
+              statusCommands={{
+                run: async () => {},
+                snooze: () => {},
+                settle: () => {},
+                moveToFocus: () => {},
+                report: () => {},
+              }}
+            />
+          </Provider>
+        )
+      );
+    });
+    const projectMenuBtn = container.querySelector<HTMLButtonElement>(
+      '[data-section-menu="m1:p1"]'
+    )!;
+    expect(projectMenuBtn).not.toBeNull();
+    act(() => projectMenuBtn.click());
+    expect(sheetButtons()).toEqual(expect.arrayContaining(['New chat', 'Mark all as read']));
+    clickSheet('Mark all as read');
+    expect(onMarkSectionRead).toHaveBeenCalledWith(['proj-unread']);
+
+    act(() => projectMenuBtn.click());
+    clickSheet('New chat');
+    expect(onNewChatInProject).toHaveBeenCalledWith({ kind: 'local', projectKey: 'm1:p1' });
+
+    const settledMenuBtn = container.querySelector<HTMLButtonElement>(
+      '[data-section-menu="status:settled"]'
+    )!;
+    expect(settledMenuBtn).not.toBeNull();
+    act(() => settledMenuBtn.click());
+    clickSheet('Archive all conversations');
+    const confirmBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+      (button) => button.textContent?.trim() === 'Archive'
+    )!;
+    act(() => confirmBtn.click());
+    expect(onArchiveSettled).toHaveBeenCalledWith([{ id: 'done-old', settledAt: NOW - 40 * DAY }]);
   });
 });

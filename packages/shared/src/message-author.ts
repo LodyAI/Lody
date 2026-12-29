@@ -48,6 +48,18 @@ export const AgentMessageAuthorSchema = z.object({
   planMode: z.boolean().optional(),
 });
 
+const short = (value: string | undefined): string | undefined =>
+  value?.trim().slice(0, 256) || undefined;
+
+export const ExternalMessageAuthorSchema = z.object({
+  v: z.literal(1),
+  kind: z.literal('external'),
+  source: id,
+  label: label.optional(),
+  artifact: label.optional(),
+  eventType: label.optional(),
+});
+
 export const MessageAuthorSchema = z.discriminatedUnion('kind', [
   z.object({
     v: z.literal(1),
@@ -57,13 +69,45 @@ export const MessageAuthorSchema = z.discriminatedUnion('kind', [
     name: label.optional(),
   }),
   AgentMessageAuthorSchema,
+  ExternalMessageAuthorSchema,
   z.object({ v: z.literal(1), kind: z.literal('system') }),
 ]);
 export type MessageAuthor = z.infer<typeof MessageAuthorSchema>;
 export type AgentMessageAuthor = z.infer<typeof AgentMessageAuthorSchema>;
+export type ExternalMessageAuthor = z.infer<typeof ExternalMessageAuthorSchema>;
 
-const short = (value: string | undefined): string | undefined =>
-  value?.trim().slice(0, 256) || undefined;
+export function buildExternalMessageAuthor(input: {
+  source: string;
+  label?: string;
+  artifact?: string;
+  eventType?: string;
+}): ExternalMessageAuthor {
+  const source = short(input.source) ?? input.source;
+  const displayLabel = short(input.label);
+  const artifact = short(input.artifact);
+  const eventType = short(input.eventType);
+  return ExternalMessageAuthorSchema.parse({
+    v: 1,
+    kind: 'external',
+    source,
+    ...(displayLabel ? { label: displayLabel } : {}),
+    ...(artifact ? { artifact } : {}),
+    ...(eventType ? { eventType } : {}),
+  });
+}
+
+/** True for legacy unauthored user turns and explicit human turns; unknown future kinds return false. */
+export function isHumanOrLegacyMessageAuthor(value: unknown): boolean {
+  return value === undefined || readMessageAuthor(value)?.kind === 'human';
+}
+
+export const DEFAULT_EXTERNAL_MESSAGE_AUTHOR_NAME = 'External message';
+
+export function formatExternalMessageAuthorName(
+  author: Pick<ExternalMessageAuthor, 'source' | 'label'>
+): string {
+  return author.label?.trim() || DEFAULT_EXTERNAL_MESSAGE_AUTHOR_NAME;
+}
 
 const UUID_PREFIX_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\//i;
 
@@ -91,7 +135,11 @@ export function formatAgentAuthorModelDisplayName(
 ): string {
   const rawName = model.name?.trim();
   const candidate =
-    rawName && rawName !== model.id.trim() ? rawName : formatAgentModelIdFallback(model.id);
+    rawName && rawName !== model.id.trim()
+      ? UUID_PREFIX_RE.test(rawName) || rawName.includes('%2F')
+        ? formatAgentModelIdFallback(rawName)
+        : rawName
+      : formatAgentModelIdFallback(model.id);
   return candidate.replace(/\s*\(recommended\)/gi, '').trim() || model.id;
 }
 
@@ -236,7 +284,11 @@ export function readMessageAuthor(value: unknown): MessageAuthor | undefined {
  * the recorded author at execution time, never stored, so relayed text cannot
  * claim human authority. Human and system inputs get no header.
  */
-export function formatAgentSenderHeader(author: AgentMessageAuthor, sourceTitle?: string): string {
+export function formatAgentSenderHeader(
+  author: AgentMessageAuthor,
+  sourceTitle?: string,
+  options?: { crossMachine?: boolean }
+): string {
   const source = sourceTitle ? `"${sourceTitle}" (${author.sessionId})` : author.sessionId;
   const agent = [author.name, author.role ? `Agent Role "${author.role.name}"` : undefined]
     .filter(Boolean)
@@ -244,6 +296,47 @@ export function formatAgentSenderHeader(author: AgentMessageAuthor, sourceTitle?
   return [
     '[Lody] This message was sent by another agent, not by a human.',
     `Source Session: ${source}${agent ? `, ${agent}` : ''}`,
+    ...(options?.crossMachine
+      ? [
+          'Requester Machine: different machine (local file:// paths on this machine are not reachable by the requester).',
+        ]
+      : []),
+  ].join('\n');
+}
+
+/**
+ * The factual header a Bot receives in front of a non-human incoming message
+ * (another conversation, another Bot, or an external host). These turns are
+ * hidden from the user in the Bot chat stream and act as internal triggers.
+ */
+export function formatBotIncomingTriggerHeader(
+  author: AgentMessageAuthor | ExternalMessageAuthor,
+  options?: { sourceTitle?: string; sourceIsBot?: boolean; crossMachine?: boolean }
+): string {
+  if (author.kind === 'external') {
+    return [
+      '[Lody] Incoming trigger from an external source (hidden from the user in this chat).',
+      `Source: ${formatExternalMessageAuthorName(author)}`,
+      'The user does not see this raw message or reactions on it. Use `lody_bot_send_message` only for anything the user should see as a self-contained message.',
+    ].join('\n');
+  }
+  const source = options?.sourceTitle
+    ? `"${options.sourceTitle}" (${author.sessionId})`
+    : author.sessionId;
+  const agent = [author.name, author.role ? `Agent Role "${author.role.name}"` : undefined]
+    .filter(Boolean)
+    .join(' · ');
+  const originKind = options?.sourceIsBot ? 'another Bot' : 'another conversation';
+  const sourceField = options?.sourceIsBot ? 'Source Bot' : 'Source Session';
+  return [
+    `[Lody] Incoming trigger from ${originKind} (hidden from the user in this chat).`,
+    `${sourceField}: ${source}${agent ? `, ${agent}` : ''}`,
+    ...(options?.crossMachine
+      ? [
+          'Requester Machine: different machine (local file:// paths on this machine are not reachable by the requester).',
+        ]
+      : []),
+    'The user does not see this raw message or reactions on it. Use `lody_bot_send_message` only for anything the user should see as a self-contained message; plain text output stays hidden from the user and is returned only to the sending conversation.',
   ].join('\n');
 }
 

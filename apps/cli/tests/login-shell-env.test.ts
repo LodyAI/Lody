@@ -1,7 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Cause, Effect, Layer } from 'effect';
 import { makeApplicationRuntime } from '@lody/shared/node/application-runtime';
-import { LoginShellCacheLive, LoginShellEnvironment } from '@lody/shared/node/login-shell-env';
+import {
+  LoginShellCacheLive,
+  LoginShellEnvironment,
+  recoverLoginShellCacheShutdown,
+} from '@lody/shared/node/login-shell-env';
+import {
+  CommandTimedOut,
+  ProcessReleaseFailed,
+  TerminationFailed,
+  type ManagedProcess,
+} from '@lody/shared/node/process';
 import {
   bindLoginShellCacheLegacy,
   closeLoginShellApplicationLegacy,
@@ -9,7 +19,10 @@ import {
   getLoginShellEnvLegacy,
 } from '../src/agent/login-shell-env';
 
-const bind = (probe: Effect.Effect<NodeJS.ProcessEnv | null>) => {
+const bind = (
+  probe: Effect.Effect<NodeJS.ProcessEnv | null, CommandTimedOut>,
+  recover: (cause: Cause.Cause<unknown>) => Effect.Effect<void, unknown> = Effect.failCause
+) => {
   const owner = makeApplicationRuntime(
     LoginShellCacheLive.pipe(
       Layer.provide(
@@ -18,7 +31,7 @@ const bind = (probe: Effect.Effect<NodeJS.ProcessEnv | null>) => {
         })
       )
     ),
-    { recover: Effect.failCause, project: Cause.squash }
+    { recover, project: Cause.squash }
   );
   bindLoginShellCacheLegacy(owner);
   return owner;
@@ -80,6 +93,61 @@ describe('application-owned login shell launcher boundary', () => {
     const next = getLoginShellEnvLegacy();
     await vi.advanceTimersByTimeAsync(0);
     await expect(next).resolves.toEqual({ PATH: '/next-generation/bin' });
+  });
+
+  it('a clean probe timeout degrades to an empty overlay instead of blocking async or sync launchers', async () => {
+    bind(
+      Effect.fail(
+        new CommandTimedOut({
+          command: '/usr/bin/zsh',
+          message: '/usr/bin/zsh -ilc ... did not finish within 15s',
+        })
+      )
+    );
+    await expect(getLoginShellEnvLegacy()).resolves.toEqual({});
+    expect(getCachedLoginShellEnvSyncLegacy()).toEqual({});
+  });
+
+  it('a probe timeout paired with unconfirmed process release still fails launchers', async () => {
+    let alive = true;
+    const resource = {
+      tree: {
+        description: 'process group 4242',
+        isAlive: Effect.sync(() => alive),
+      },
+      terminate: () =>
+        Effect.suspend(() =>
+          alive
+            ? Effect.fail(
+                new TerminationFailed({
+                  target: 'process group 4242',
+                  message: 'process still alive',
+                })
+              )
+            : Effect.void
+        ),
+    } as unknown as ManagedProcess;
+    const releaseError = new ProcessReleaseFailed(
+      resource,
+      { graceMs: 0, killWaitMs: 1_000 },
+      new TerminationFailed({ target: 'process group 4242', message: 'process still alive' })
+    );
+    const owner = bind(
+      Effect.failCause(
+        Cause.combine(
+          Cause.fail(new CommandTimedOut({ command: '/usr/bin/zsh', message: 'timed out' })),
+          Cause.die(releaseError)
+        )
+      ),
+      recoverLoginShellCacheShutdown
+    );
+    await expect(getLoginShellEnvLegacy()).rejects.toThrow();
+    expect(() => getCachedLoginShellEnvSyncLegacy()).toThrow();
+    await expect(owner.closeLegacy()).rejects.toMatchObject({
+      _tag: 'LoginShellCacheShutdownFailed',
+    });
+    alive = false;
+    await expect(owner.closeLegacy()).resolves.toBeUndefined();
   });
 
   it('application close waits for pending producer cleanup and rejects new launchers', async () => {

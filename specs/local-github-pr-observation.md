@@ -37,7 +37,7 @@ observation/publication nor confirms a skipped association. Before exhaustion, a
 rechecks access; no timer replays an old request. Six consecutive failures exhaust
 the shared workspace/repository budget. Further association calls return unconfirmed
 without network I/O, and one actionable error is logged. Success before exhaustion
-resets the budget. After exhaustion, fix access in Settings > GitHub and restart
+resets the budget. After exhaustion, fix access in Settings > Projects > GitHub connection and restart
 the machine's Lody background agent to recreate the client and retry; re-login alone
 does not establish repository linkage. The PR identity error explains this path.
 Tracking is bounded to 256 outstanding repository gates, including in-flight calls.
@@ -99,8 +99,8 @@ A link becomes an association only after the provider returns that PR; the
 reconciler then appends it like a discovered PR. A PR the provider cannot read stays
 listed with a reason and never becomes an association. An unlinked URL is hidden by
 every reader and branch discovery never adds it back; a later link wins. PR identity
-is provider-neutral; only GitHub is supported, and other URLs are refused as not yet
-supported. Linking never changes the Session's working directory or branch state.
+is provider-neutral; GitHub pull requests and merge requests on known GitLab
+instances are supported, and other URLs are refused as not yet supported. Linking never changes the Session's working directory or branch state.
 
 ## Evidence
 

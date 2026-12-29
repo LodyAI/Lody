@@ -22,6 +22,7 @@ const execFileAsync = promisify(execFile);
 // has reached the scan core, so the test can check what happens next without timers.
 const gitCommandFailures = vi.hoisted(() => ({
   onCachedListingRejected: undefined as (() => void) | undefined,
+  recordedGitCommands: undefined as string[][] | undefined,
 }));
 
 vi.mock('@lody/shared/node/process', async (importOriginal) => {
@@ -29,6 +30,9 @@ vi.mock('@lody/shared/node/process', async (importOriginal) => {
   return {
     ...actual,
     runCommandTextLegacy: async (...args: Parameters<typeof actual.runCommandTextLegacy>) => {
+      if (args[0].command === 'git') {
+        gitCommandFailures.recordedGitCommands?.push([...args[0].args]);
+      }
       try {
         return await actual.runCommandTextLegacy(...args);
       } catch (error) {
@@ -43,6 +47,7 @@ vi.mock('@lody/shared/node/process', async (importOriginal) => {
 
 afterEach(() => {
   gitCommandFailures.onCachedListingRejected = undefined;
+  gitCommandFailures.recordedGitCommands = undefined;
   vi.unstubAllEnvs();
 });
 
@@ -185,7 +190,6 @@ describe('fileIndexScanWorker', () => {
         maxRawTextBytes: 1024 * 1024,
         entryBudget: 1000,
       });
-      expect(result.status).toBe('ok');
       if (result.kind !== 'full-state' || result.status !== 'ok')
         throw new Error('Missing group state');
       expect(result.allChanges).toMatchObject({
@@ -213,18 +217,18 @@ describe('fileIndexScanWorker', () => {
         fileIndexScanWorker({
           kind: 'full-state',
           workspaceRoot,
-          preferredBaseBranch: 'refs/heads/main',
+          allChanges: { scope: 'branch', baseBranch: 'refs/heads/main' },
           maxRawTextBytes: 1024 * 1024,
           entryBudget: 1000,
         });
       const before = await scan();
-      expect(before.status).toBe('ok');
-      if (before.status !== 'ok') throw new Error('Expected Git scan');
+      if (before.kind !== 'full-state' || before.status !== 'ok')
+        throw new Error('Expected Git scan');
       expect(before.allChanges).toEqual({ 'avatar.txt': { diff: [1, 0] } });
       await git(workspaceRoot, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
       const merged = await scan();
-      expect(merged.status).toBe('ok');
-      if (merged.status !== 'ok') throw new Error('Expected merged scan');
+      if (merged.kind !== 'full-state' || merged.status !== 'ok')
+        throw new Error('Expected merged scan');
       expect(merged.allChanges).toEqual({});
       expect(merged.fileIndex['avatar.txt']).toBe(true);
     });
@@ -282,6 +286,7 @@ describe('fileIndexScanWorker', () => {
         entryBudget: 1000,
         recursive: false,
       });
+      if (result.kind !== 'scan') throw new Error('Expected directory scan result');
       const rootPaths = result.entries.map(([file]) => file);
       expect(rootPaths).toEqual(expect.arrayContaining(['README.md', 'src', 'forced.log']));
       expect(rootPaths).not.toContain('coverage');
@@ -295,6 +300,7 @@ describe('fileIndexScanWorker', () => {
         entryBudget: 1000,
         recursive: false,
       });
+      if (nested.kind !== 'scan') throw new Error('Expected nested directory scan result');
       // Rules from the repository root apply to a subdirectory scan.
       expect(nested.entries.map(([file]) => file).sort()).toEqual(['src/app.ts', 'src/new.ts']);
     });
@@ -364,6 +370,7 @@ describe('fileIndexScanWorker', () => {
         entryBudget: 1000,
         recursive: true,
       });
+      if (result.kind !== 'scan') throw new Error('Expected recursive directory scan result');
       const paths = result.entries.map(([file]) => file);
       expect(paths).toEqual(expect.arrayContaining(['README.md', 'src', 'src/app.ts']));
       // Neither the ignored directory nor anything below it is read or counted.
@@ -430,14 +437,86 @@ describe('fileIndexScanWorker', () => {
         entryBudget: 1000,
         recursive: true,
       });
+      if (result.kind !== 'scan') throw new Error('Expected recursive directory scan result');
 
       expect(new Map(result.entries)).toEqual(
-        new Map([
+        new Map<string, unknown>([
           ['src', { kind: 'lazy' }],
           ['src/app.ts', true],
           ['src/new.ts', true],
         ])
       );
+    });
+  });
+
+  it('skips redundant Git commands on non-Git multi-project roots while pruning nested .gitignore directories', async () => {
+    await withPlainWorkspace(async (workspaceRoot) => {
+      const subA = path.join(workspaceRoot, 'project-a');
+      await mkdir(path.join(subA, 'src'), { recursive: true });
+      await mkdir(path.join(subA, 'cache-out'), { recursive: true });
+      await mkdir(path.join(subA, 'node_modules', 'dep'), { recursive: true });
+      await writeFile(path.join(subA, '.gitignore'), 'cache-out/\n');
+      await writeFile(path.join(subA, 'src', 'index.ts'), 'export const a = 1;\n');
+      await writeFile(path.join(subA, 'cache-out', 'blob.bin'), 'ignored\n');
+      await writeFile(path.join(subA, 'node_modules', 'dep', 'lib.js'), 'dep\n');
+
+      const step1Commands: string[][] = [];
+      gitCommandFailures.recordedGitCommands = step1Commands;
+      const step1 = await fileIndexScanWorker({
+        kind: 'full-state',
+        workspaceRoot,
+        maxRawTextBytes: 1024 * 1024,
+        entryBudget: 1000,
+      });
+      expect(step1).toEqual({
+        kind: 'full-state',
+        status: 'needs-provided-all-changes',
+        reason: 'not-git',
+      });
+      expect(step1Commands).toHaveLength(1);
+
+      const step2Commands: string[][] = [];
+      gitCommandFailures.recordedGitCommands = step2Commands;
+      const step2 = await fileIndexScanWorker({
+        kind: 'full-state',
+        workspaceRoot,
+        maxRawTextBytes: 1024 * 1024,
+        entryBudget: 1000,
+        providedAllChanges: {
+          source: 'diff-store',
+          state: {},
+          computeMs: 0,
+          knownNotGitWorktree: true,
+        },
+      });
+      if (step2.kind !== 'full-state' || step2.status !== 'ok') {
+        throw new Error('Expected non-Git full-state result');
+      }
+      // Step 2 must not re-spawn `git ls-files`, `git rev-parse`, or `git config`
+      // after step 1 already proved the workspace is not a Git worktree.
+      expect(step2Commands).toEqual([]);
+      const indexedPaths = Object.keys(step2.fileIndex);
+      expect(indexedPaths).toContain('project-a/src/index.ts');
+      expect(
+        indexedPaths.filter((p) => p.includes('cache-out') || p.includes('node_modules'))
+      ).toEqual([]);
+    });
+  });
+
+  it('distinguishes an unborn Git repository (no commits) from a non-Git directory', async () => {
+    await withPlainWorkspace(async (workspaceRoot) => {
+      await git(workspaceRoot, ['init', '-b', 'main']);
+      const step1 = await fileIndexScanWorker({
+        kind: 'full-state',
+        workspaceRoot,
+        maxRawTextBytes: 1024 * 1024,
+        entryBudget: 1000,
+      });
+      expect(step1).toEqual({
+        kind: 'full-state',
+        status: 'needs-provided-all-changes',
+        reason: 'no-commits',
+      });
     });
   });
 

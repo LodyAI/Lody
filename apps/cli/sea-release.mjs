@@ -5,9 +5,10 @@ import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import {
-  makeMacSigningKeychainSearchable,
-  requireAcceptedNotarization,
-  selectMacSigningIdentity,
+  notarizeMacExecutable,
+  signMacExecutable,
+  signMacNative,
+  startMacSigning,
 } from './sea-signing.mjs';
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const scripts = path.join(repo, 'apps/cli/scripts/sea');
@@ -44,86 +45,11 @@ if (phase === 'stage') {
   let cleanup = () => {};
   let keychain;
   let signingIdentity;
-  let removeSigningKeychainFromSearch = () => {};
   if (process.platform === 'darwin') {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-daemon-sign-'));
-    keychain = path.join(dir, 'sign.keychain-db');
-    const certificate = path.join(dir, 'certificate.p12');
-    const password = (await import('node:crypto')).randomUUID();
-    cleanup = () => {
-      try {
-        execFileSync('security', ['delete-keychain', keychain], { stdio: 'pipe' });
-      } finally {
-        try {
-          removeSigningKeychainFromSearch();
-        } finally {
-          fs.rmSync(dir, { recursive: true, force: true });
-        }
-      }
-    };
+    ({ keychain, identity: signingIdentity, cleanup } = startMacSigning());
     try {
-      for (const name of [
-        'MACOS_CERTIFICATE_P12_BASE64',
-        'MACOS_CERTIFICATE_PASSWORD',
-        'CSC_NAME',
-        'APPLE_API_KEY_P8',
-        'APPLE_API_KEY_ID',
-        'APPLE_API_ISSUER',
-      ])
-        if (!process.env[name]) throw new Error(`${name} is required`);
-      fs.writeFileSync(
-        certificate,
-        Buffer.from(process.env.MACOS_CERTIFICATE_P12_BASE64, 'base64'),
-        { mode: 0o600 }
-      );
-      execFileSync('security', ['create-keychain', '-p', password, keychain], { stdio: 'pipe' });
-      removeSigningKeychainFromSearch = makeMacSigningKeychainSearchable(keychain, (args) =>
-        execFileSync('security', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
-      );
-      execFileSync('security', ['unlock-keychain', '-p', password, keychain], { stdio: 'pipe' });
-      execFileSync(
-        'security',
-        [
-          'import',
-          certificate,
-          '-k',
-          keychain,
-          '-P',
-          process.env.MACOS_CERTIFICATE_PASSWORD,
-          '-T',
-          '/usr/bin/codesign',
-        ],
-        { stdio: 'pipe' }
-      );
-      execFileSync(
-        'security',
-        [
-          'set-key-partition-list',
-          '-S',
-          'apple-tool:,apple:,codesign:',
-          '-s',
-          '-k',
-          password,
-          keychain,
-        ],
-        { stdio: 'pipe' }
-      );
-      signingIdentity = selectMacSigningIdentity(
-        execFileSync('security', ['find-identity', '-v', '-p', 'codesigning', keychain], {
-          encoding: 'utf8',
-        }),
-        process.env.CSC_NAME
-      );
       const signNative = (file) =>
-        run('codesign', [
-          '--force',
-          '--timestamp',
-          '--sign',
-          signingIdentity,
-          '--keychain',
-          keychain,
-          file,
-        ]);
+        signMacNative({ file, identity: signingIdentity, keychain, run });
       function walk(dir) {
         for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
           const file = path.join(dir, entry.name);
@@ -190,48 +116,14 @@ try {
         entitlements,
         '<?xml version="1.0"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/><key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/></dict></plist>'
       );
-      run('codesign', [
-        '--force',
-        '--timestamp',
-        '--options',
-        'runtime',
-        '--entitlements',
-        entitlements,
-        '--sign',
-        signingIdentity,
-        '--keychain',
+      signMacExecutable({
+        file: config.output,
+        identity: signingIdentity,
         keychain,
-        config.output,
-      ]);
-      run('codesign', ['--verify', '--strict', '-R=anchor apple generic', config.output]);
-      const key = path.join(output, 'notary.p8'),
-        zip = path.join(output, 'notary.zip');
-      try {
-        fs.writeFileSync(key, process.env.APPLE_API_KEY_P8, { mode: 0o600 });
-        run('ditto', ['-c', '-k', '--keepParent', config.output, zip]);
-        const notarization = run(
-          'xcrun',
-          [
-            'notarytool',
-            'submit',
-            zip,
-            '--key',
-            key,
-            '--key-id',
-            process.env.APPLE_API_KEY_ID,
-            '--issuer',
-            process.env.APPLE_API_ISSUER,
-            '--wait',
-            '--output-format',
-            'json',
-          ],
-          { stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8' }
-        );
-        requireAcceptedNotarization(notarization);
-      } finally {
-        fs.rmSync(key, { force: true });
-        fs.rmSync(zip, { force: true });
-      }
+        entitlements,
+        run,
+      });
+      notarizeMacExecutable({ file: config.output, workDir: output, run });
     }
     const probeDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-daemon-artifact-'));
     try {

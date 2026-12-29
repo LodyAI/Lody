@@ -18,9 +18,9 @@ same inline picker as the language row, both fed by one shared label list.
 ## Decision
 
 This supersedes the interaction from the
-[slider note](../bug-fix/2026-09-15-conversation-font-size-slider.md) and
+slider note and
 narrows the scale from the
-[fixed-scale note](2026-09-14-conversation-font-size-scale.md): the eight pixel
+fixed-scale note: the eight pixel
 values become five named tiers in `CONVERSATION_FONT_SIZES`, and
 `conversation-font-size-options.ts` is the single label source so desktop and
 mobile cannot describe the same stored size differently.

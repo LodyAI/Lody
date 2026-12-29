@@ -32,7 +32,7 @@ installs the complete exact-version closure and invokes the existing short Node
 forwarder; DSH still calls `runCli()` under Lody's runtime. No credentials or
 user logs are written into generated files or fixtures.
 
-This complements the [bundled Node fix](2026-09-16-dsh-bundled-node-runtime.md),
+This complements the bundled Node fix,
 which addresses `import.meta.main` compatibility rather than command length.
 Moving dependency installation to a new manifest/cache protocol would require
 replacing existing recovery behavior; the spawn-only conversion avoids that

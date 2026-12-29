@@ -2,7 +2,6 @@
 
 Status: implemented
 Translation: current
-Supersedes: [明确 Note 触发条件](../../archived/process/2026-09-07-explicit-agent-note-triggers.zh.md)
 
 [English](2026-10-28-agent-note-memory-hygiene.md)
 
@@ -58,7 +57,7 @@ note 目录：
 
 - **写入条件。** note 至少记录以下之一：被否决的方案、测试和类型无法强制的约束、
   测量结果、格式变化、归属边界。仅仅"修好了"的修复写在 PR 描述和回归测试里。得出
-  实质结论的调研仍然需要 note，这保留了[原触发条件](../../archived/process/2026-09-07-explicit-agent-note-triggers.zh.md)
+  实质结论的调研仍然需要 note，这保留了原触发条件
   的初衷：没有代码改动的设计结论不能丢。
 - **写入时取代检查。** 每篇新 note 都在活跃 note 中搜索同一决策：有归属 note 就更新
   它而不重复新建；被完全替代的已实施 note 在同一个 PR 中归档，并列在新 note 的

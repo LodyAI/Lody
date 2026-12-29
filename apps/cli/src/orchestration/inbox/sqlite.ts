@@ -1,7 +1,13 @@
 import { getLogger } from '@/utils/logger';
-import { LODY_MAX_CHAIN_DEPTH, type StoredLodyOperation } from '@lody/shared';
+import {
+  LODY_MAX_CHAIN_DEPTH,
+  LodyOperationCompletionSchema,
+  LodyOperationIdSchema,
+  type LodyOperationCompletion,
+  type StoredLodyOperation,
+} from '@lody/shared';
 import type Database from 'better-sqlite3';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { OrchestrationConnection } from '../platform/database';
 import {
@@ -12,6 +18,7 @@ import {
   type InboxMember,
   type InboxRelease,
   type InboxScope,
+  type UnreadInboxSnapshot,
 } from './model';
 import { canFenceBatch, inputAcceptance, operationInboxCompletion } from './rules';
 
@@ -20,6 +27,7 @@ const StateRow = z.object({
   paused: z.number(),
   active_execution: z.string().nullable(),
   active_input: z.string().nullable(),
+  last_chain_depth: z.number(),
 });
 const BatchRow = z.object({
   batch_id: z.string(),
@@ -46,14 +54,34 @@ const MemberRow = z.object({
     'session_chat_many',
   ]),
   source_turn_id: z.string().nullable(),
+  frozen_config_json: z.string().nullable().optional(),
   created_at: z.string().nullable(),
   completed_at: z.string().nullable(),
   chain_depth: z.number(),
   completion_json: z.string(),
 });
 
+const hashDirectTurnSeed = (seed: string): string =>
+  `direct-turn-${createHash('sha256').update(seed).digest('hex').slice(0, 32)}`;
+
 /** Uses the Operation connection; completion is indexed in its existing transaction. */
+const normalizeDirectTurnOperationId = (raw: string): string => {
+  if (!raw.startsWith('direct-turn:')) return raw;
+  const rest = raw.slice('direct-turn:'.length);
+  const sep = rest.indexOf(':');
+  return sep > 0
+    ? buildDirectChildCompletionOperationId(rest.slice(0, sep), rest.slice(sep + 1))
+    : hashDirectTurnSeed(raw);
+};
+
+export const buildDirectChildCompletionOperationId = (
+  targetSessionId: string,
+  settledTurnId: string
+): string => hashDirectTurnSeed(`${targetSessionId}\0${settledTurnId}`);
+
 export class InboxSqlite {
+  private operationsTablePresent = false;
+
   constructor(
     private readonly db: Database.Database,
     private readonly now: () => string = () => new Date().toISOString(),
@@ -71,8 +99,12 @@ export class InboxSqlite {
       (db.prepare('PRAGMA table_info(inbox_sessions)').all() as { name: string }[]).some(
         (c) => c.name === 'active_input'
       ) &&
+      (db.prepare('PRAGMA table_info(inbox_sessions)').all() as { name: string }[]).some(
+        (c) => c.name === 'last_chain_depth'
+      ) &&
       db.prepare("SELECT 1 FROM sqlite_master WHERE name='inbox_stops'").get() &&
       db.prepare("SELECT 1 FROM sqlite_master WHERE name='inbox_recoveries'").get() &&
+      db.prepare("SELECT 1 FROM sqlite_master WHERE name='inbox_read_turns'").get() &&
       (db.prepare('PRAGMA table_info(inbox_resources)').all() as { name: string }[]).some(
         (c) => c.name === 'generation'
       ) &&
@@ -102,7 +134,8 @@ export class InboxSqlite {
         CREATE TABLE IF NOT EXISTS inbox_sessions(
           workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, user_id TEXT NOT NULL,
           revision INTEGER NOT NULL DEFAULT 0, paused INTEGER NOT NULL DEFAULT 0,
-          blocked INTEGER NOT NULL DEFAULT 0, active_execution TEXT, active_input TEXT, config_json TEXT,
+          blocked INTEGER NOT NULL DEFAULT 0, active_execution TEXT, active_input TEXT,
+          last_chain_depth INTEGER NOT NULL DEFAULT 0, config_json TEXT,
           PRIMARY KEY(workspace_id,session_id,user_id));
         CREATE TABLE IF NOT EXISTS inbox_results(
           sequence INTEGER PRIMARY KEY, workspace_id TEXT NOT NULL, session_id TEXT NOT NULL,
@@ -135,6 +168,10 @@ export class InboxSqlite {
         CREATE TABLE IF NOT EXISTS inbox_members(
           batch_id TEXT NOT NULL REFERENCES inbox_batches(batch_id), sequence INTEGER NOT NULL REFERENCES inbox_results(sequence),
           PRIMARY KEY(batch_id,sequence));
+        CREATE TABLE IF NOT EXISTS inbox_read_turns(
+          workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, user_id TEXT NOT NULL,
+          target_session_id TEXT NOT NULL, assistant_turn_id TEXT NOT NULL,
+          PRIMARY KEY(workspace_id,session_id,user_id,target_session_id,assistant_turn_id));
       `);
       if (
         !(db.prepare('PRAGMA table_info(inbox_resources)').all() as { name: string }[]).some(
@@ -173,19 +210,37 @@ export class InboxSqlite {
         )
       )
         db.exec('ALTER TABLE inbox_sessions ADD COLUMN active_input TEXT');
+      if (
+        !(db.prepare('PRAGMA table_info(inbox_sessions)').all() as { name: string }[]).some(
+          (c) => c.name === 'last_chain_depth'
+        )
+      )
+        db.exec(
+          'ALTER TABLE inbox_sessions ADD COLUMN last_chain_depth INTEGER NOT NULL DEFAULT 0'
+        );
     }).immediate();
   }
 
-  /** Persist the receipt and idle wake intent in the same Operation completion transaction. */
-  indexCompletion(operation: StoredLodyOperation): void {
-    if (!operation.completion || !operation.finishedAt) throw new Error('Missing completion');
+  private insertInboxCompletion(args: {
+    scope: InboxScope;
+    operationId: string;
+    operationKind: StoredLodyOperation['kind'];
+    sourceTurnId?: string;
+    createdAt: string;
+    completedAt: string;
+    chainDepth: number;
+    completion: LodyOperationCompletion;
+    inputConfig?: InboxInput['config'];
+    recordNonWakeable: boolean;
+  }): boolean {
     if (
       this.db
         .prepare('SELECT 1 FROM inbox_results WHERE session_id=? AND operation_id=?')
-        .get(operation.requesterSessionId, operation.operationId)
+        .get(args.scope.sessionId, args.operationId)
     )
-      return;
-    const receipt = operationInboxCompletion(operation.completion);
+      return false;
+    const receipt = operationInboxCompletion(args.completion);
+    if (!receipt && !args.recordNonWakeable) return false;
     const { value } = this.db
       .prepare(
         "UPDATE orchestration_meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT) WHERE key='inbox_sequence' RETURNING CAST(value AS INTEGER) AS value"
@@ -196,29 +251,69 @@ export class InboxSqlite {
       VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?)`)
       .run(
         value,
-        operation.workspaceId,
-        operation.requesterSessionId,
-        operation.requesterUserId,
-        operation.operationId,
-        operation.kind,
-        operation.frozenContinuationConfig.sourceTurnId ?? null,
-        operation.createdAt,
-        operation.finishedAt,
-        operation.initiatorChainDepth,
-        JSON.stringify(receipt ?? operation.completion),
+        args.scope.workspaceId,
+        args.scope.sessionId,
+        args.scope.userId,
+        args.operationId,
+        args.operationKind,
+        args.sourceTurnId ?? null,
+        args.createdAt,
+        args.completedAt,
+        args.chainDepth,
+        JSON.stringify(receipt ?? args.completion),
         receipt ? 0 : 1,
         receipt ? null : this.now()
       );
-    if (!receipt) return;
-    this.requestAutomatic(
-      {
+    if (receipt) {
+      this.requestAutomatic(args.scope, args.inputConfig ?? {}, `completion:${value}`);
+    }
+    return true;
+  }
+  /** Persist the receipt and idle wake intent in the same Operation completion transaction. */
+  indexCompletion(operation: StoredLodyOperation): void {
+    if (!operation.completion || !operation.finishedAt) throw new Error('Missing completion');
+    this.insertInboxCompletion({
+      scope: {
         workspaceId: operation.workspaceId,
         sessionId: operation.requesterSessionId,
         userId: operation.requesterUserId,
       },
-      operation.frozenContinuationConfig.inputConfig ?? {},
-      `completion:${value}`
-    );
+      operationId: operation.operationId,
+      operationKind: operation.kind,
+      sourceTurnId: operation.frozenContinuationConfig.sourceTurnId,
+      createdAt: operation.createdAt,
+      completedAt: operation.finishedAt,
+      chainDepth: operation.initiatorChainDepth,
+      completion: operation.completion,
+      inputConfig: operation.frozenContinuationConfig.inputConfig,
+      recordNonWakeable: true,
+    });
+  }
+  /** Persist a direct child turn completion receipt for a coordinator conversation. */
+  indexDirectCompletion(args: {
+    workspaceId: string;
+    sessionId: string;
+    userId: string;
+    operationId: string;
+    sourceTurnId?: string;
+    createdAt: string;
+    completedAt: string;
+    completion: StoredLodyOperation['completion'];
+    inputConfig?: InboxInput['config'];
+  }): boolean {
+    if (!args.completion) return false;
+    return this.insertInboxCompletion({
+      scope: { workspaceId: args.workspaceId, sessionId: args.sessionId, userId: args.userId },
+      operationId: LodyOperationIdSchema.parse(args.operationId),
+      operationKind: 'session_chat',
+      sourceTurnId: args.sourceTurnId,
+      createdAt: args.createdAt,
+      completedAt: args.completedAt,
+      chainDepth: 0,
+      completion: args.completion,
+      inputConfig: args.inputConfig,
+      recordNonWakeable: false,
+    });
   }
   private requestAutomatic(
     scope: InboxScope,
@@ -252,7 +347,11 @@ export class InboxSqlite {
       return;
     const watermark = this.watermark(scope);
     if (!this.available(scope, watermark, true).length) return;
-    const { _lodyAutomation: _origin, ...continuation } = config;
+    const {
+      _lodyAutomation: _origin,
+      _lodyStandaloneCreate: _standalone,
+      ...continuation
+    } = config;
     const input: InboxInput = {
       ...scope,
       config: continuation,
@@ -300,6 +399,10 @@ export class InboxSqlite {
     this.db.exec(`DELETE FROM inbox_results WHERE consumed=1
       AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.requester_session_id=inbox_results.session_id AND o.operation_id=inbox_results.operation_id)
       AND NOT EXISTS(SELECT 1 FROM inbox_members m WHERE m.sequence=inbox_results.sequence);
+      DELETE FROM inbox_read_turns WHERE NOT EXISTS(
+        SELECT 1 FROM inbox_results r WHERE r.workspace_id=inbox_read_turns.workspace_id
+          AND r.session_id=inbox_read_turns.session_id AND r.user_id=inbox_read_turns.user_id
+          AND r.consumed=0 AND r.claim IS NULL);
       UPDATE inbox_intents SET input_json='{}' WHERE state NOT IN ('pending','prepared');`);
   }
   /** Permanent session deletion removes all copied user data, including passive results. */
@@ -312,6 +415,7 @@ export class InboxSqlite {
     for (const table of [
       'inbox_batches',
       'inbox_results',
+      'inbox_read_turns',
       'inbox_intents',
       'inbox_releases',
       'inbox_inputs',
@@ -331,7 +435,7 @@ export class InboxSqlite {
   private ensure(s: InboxScope): void {
     this.db
       .prepare(
-        'INSERT OR IGNORE INTO inbox_sessions(workspace_id,session_id,user_id,paused) SELECT ?,?,?,COALESCE(MAX(paused),0) FROM inbox_sessions WHERE workspace_id=? AND session_id=?'
+        'INSERT OR IGNORE INTO inbox_sessions(workspace_id,session_id,user_id,paused,last_chain_depth) SELECT ?,?,?,COALESCE(MAX(paused),0),COALESCE(MAX(last_chain_depth),0) FROM inbox_sessions WHERE workspace_id=? AND session_id=?'
       )
       .run(s.workspaceId, s.sessionId, s.userId, s.workspaceId, s.sessionId);
   }
@@ -340,7 +444,7 @@ export class InboxSqlite {
     return StateRow.parse(
       this.db
         .prepare(
-          'SELECT revision,paused,active_execution,active_input FROM inbox_sessions WHERE workspace_id=? AND session_id=? AND user_id=?'
+          'SELECT revision,paused,active_execution,active_input,last_chain_depth FROM inbox_sessions WHERE workspace_id=? AND session_id=? AND user_id=?'
         )
         .get(s.workspaceId, s.sessionId, s.userId)
     );
@@ -362,6 +466,25 @@ export class InboxSqlite {
           'INSERT INTO inbox_modes VALUES(?,?,2) ON CONFLICT(workspace_id) DO UPDATE SET owner=excluded.owner'
         )
         .run(workspaceId, owner);
+      const legacyDirectRows = this.db
+        .prepare(
+          "SELECT sequence, session_id, operation_id FROM inbox_results WHERE workspace_id=? AND operation_id LIKE 'direct-turn:%'"
+        )
+        .all(workspaceId) as Array<{ sequence: number; session_id: string; operation_id: string }>;
+      for (const row of legacyDirectRows) {
+        const normalized = normalizeDirectTurnOperationId(row.operation_id);
+        const duplicate = this.db
+          .prepare('SELECT 1 FROM inbox_results WHERE session_id=? AND operation_id=?')
+          .get(row.session_id, normalized);
+        if (duplicate) {
+          this.db.prepare('DELETE FROM inbox_members WHERE sequence=?').run(row.sequence);
+          this.db.prepare('DELETE FROM inbox_results WHERE sequence=?').run(row.sequence);
+        } else {
+          this.db
+            .prepare('UPDATE inbox_results SET operation_id=? WHERE sequence=?')
+            .run(normalized, row.sequence);
+        }
+      }
       const uncertain = this.db
         .prepare(
           "SELECT * FROM inbox_batches WHERE workspace_id=? AND owner<>? AND state IN ('submitting','submitted')"
@@ -419,6 +542,33 @@ export class InboxSqlite {
           'UPDATE inbox_sessions SET blocked=0,active_execution=NULL,active_input=NULL,revision=revision+1 WHERE workspace_id=? AND (active_execution IS NOT NULL OR blocked=1)'
         )
         .run(workspaceId);
+      // Clear any legacy stranded `active_input` left behind when `active_execution` was withdrawn.
+      this.db
+        .prepare(
+          'UPDATE inbox_sessions SET active_input=NULL WHERE workspace_id=? AND active_execution IS NULL AND active_input IS NOT NULL'
+        )
+        .run(workspaceId);
+      // Release any orphan `prepared` batch claims whose associated input is already terminal or missing.
+      const orphanedPreparedInputs = this.db
+        .prepare(
+          `SELECT DISTINCT b.session_id, b.input_id
+           FROM inbox_batches b
+           WHERE b.workspace_id = ?
+             AND b.state = 'prepared'
+             AND b.kind <> 'automatic'
+             AND NOT EXISTS (
+               SELECT 1 FROM inbox_inputs i
+               WHERE i.workspace_id = b.workspace_id
+                 AND i.session_id = b.session_id
+                 AND i.input_id = b.input_id
+                 AND i.finished = 0
+                 AND i.canceled = 0
+             )`
+        )
+        .all(workspaceId) as Array<{ session_id: string; input_id: string }>;
+      for (const orphan of orphanedPreparedInputs) {
+        this.supersedeInput(workspaceId, orphan.session_id, orphan.input_id);
+      }
     });
   }
   deactivate(workspaceId: string, owner: string): void {
@@ -448,6 +598,20 @@ export class InboxSqlite {
           .prepare('UPDATE inbox_sessions SET paused=0 WHERE workspace_id=? AND session_id=?')
           .run(input.workspaceId, input.sessionId);
       }
+      const inputDepth = input.config?.chainDepth ?? 0;
+      if (input.kind === 'human') {
+        this.db
+          .prepare(
+            'UPDATE inbox_sessions SET last_chain_depth=? WHERE workspace_id=? AND session_id=?'
+          )
+          .run(inputDepth, input.workspaceId, input.sessionId);
+      } else {
+        this.db
+          .prepare(
+            'UPDATE inbox_sessions SET last_chain_depth=MAX(last_chain_depth,?) WHERE workspace_id=? AND session_id=?'
+          )
+          .run(inputDepth, input.workspaceId, input.sessionId);
+      }
       const revision = current.revision + 1;
       this.db
         .prepare(
@@ -465,6 +629,11 @@ export class InboxSqlite {
         )
         .get(input.workspaceId, input.sessionId);
       this.supersedePrepared(input, true);
+      this.db
+        .prepare(
+          "UPDATE inbox_intents SET state='superseded' WHERE workspace_id=? AND session_id=? AND user_id=? AND state='depth_limited'"
+        )
+        .run(input.workspaceId, input.sessionId, input.userId);
       if (replaceAutomatic) {
         const mode = this.db
           .prepare('SELECT owner FROM inbox_modes WHERE workspace_id=?')
@@ -694,28 +863,18 @@ export class InboxSqlite {
     this.transaction(() => {
       // Admission rejection did not acquire the old owner. Preserve all of its
       // input evidence if a restart reuses that active input's deterministic ID.
-      if (
-        unlessActive &&
-        this.db
-          .prepare(
-            'SELECT 1 FROM inbox_sessions WHERE workspace_id=? AND session_id=? AND active_input=?'
-          )
-          .get(workspaceId, sessionId, inputId)
-      )
-        return;
+      const isActive = !!this.db
+        .prepare(
+          'SELECT 1 FROM inbox_sessions WHERE workspace_id=? AND session_id=? AND active_input=? AND active_execution IS NOT NULL'
+        )
+        .get(workspaceId, sessionId, inputId);
+      if (unlessActive && isActive) return;
       this.db
         .prepare(
-          'UPDATE inbox_inputs SET finished=1,canceled=CASE WHEN EXISTS(SELECT 1 FROM inbox_sessions WHERE workspace_id=? AND session_id=? AND active_input=?) THEN canceled ELSE 1 END WHERE workspace_id=? AND session_id=? AND input_id=?'
+          'UPDATE inbox_inputs SET finished=1,canceled=CASE WHEN ? THEN canceled ELSE 1 END WHERE workspace_id=? AND session_id=? AND input_id=?'
         )
-        .run(workspaceId, sessionId, inputId, workspaceId, sessionId, inputId);
-      if (
-        !this.db
-          .prepare(
-            'SELECT 1 FROM inbox_sessions WHERE workspace_id=? AND session_id=? AND active_input=?'
-          )
-          .get(workspaceId, sessionId, inputId)
-      )
-        this.supersedeInput(workspaceId, sessionId, inputId);
+        .run(isActive ? 1 : 0, workspaceId, sessionId, inputId);
+      if (!isActive) this.supersedeInput(workspaceId, sessionId, inputId);
     });
   }
   private supersedeInput(workspaceId: string, sessionId: string, inputId: string): void {
@@ -798,7 +957,7 @@ export class InboxSqlite {
       return (
         this.db
           .prepare(
-            'UPDATE inbox_sessions SET active_execution=NULL WHERE workspace_id=? AND session_id=? AND active_execution=?'
+            'UPDATE inbox_sessions SET active_execution=NULL,active_input=NULL WHERE workspace_id=? AND session_id=? AND active_execution=?'
           )
           .run(s.workspaceId, s.sessionId, executionId).changes === 1
       );
@@ -883,6 +1042,20 @@ export class InboxSqlite {
         (accepted ?? prepared)?.revision !== current.revision
       )
         return;
+      const releaseDepth = event.config?.chainDepth ?? 0;
+      if (event.kind === 'human') {
+        this.db
+          .prepare(
+            'UPDATE inbox_sessions SET last_chain_depth=? WHERE workspace_id=? AND session_id=?'
+          )
+          .run(releaseDepth, event.workspaceId, event.sessionId);
+      } else if (!this.preferredHumanInput(event.workspaceId, event.sessionId)) {
+        this.db
+          .prepare(
+            'UPDATE inbox_sessions SET last_chain_depth=MAX(last_chain_depth,?) WHERE workspace_id=? AND session_id=?'
+          )
+          .run(releaseDepth, event.workspaceId, event.sessionId);
+      }
       this.requestAutomatic(event, event.config, event.executionId);
     });
   }
@@ -902,25 +1075,77 @@ export class InboxSqlite {
         .get(s.workspaceId, s.sessionId, s.userId) as { value: number }
     ).value;
   }
+  private hasOperationsTable(): boolean {
+    if (this.operationsTablePresent) return true;
+    const exists = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='operations'").get()
+    );
+    if (exists) this.operationsTablePresent = true;
+    return exists;
+  }
   private available(s: InboxScope, watermark: number, automatic: boolean): InboxMember[] {
+    const joinOps = this.hasOperationsTable();
     return this.db
       .prepare(
-        `SELECT sequence,operation_id,operation_kind,source_turn_id,created_at,completed_at,chain_depth,completion_json FROM inbox_results WHERE workspace_id=? AND session_id=? AND user_id=? AND sequence<=? AND consumed=0 AND claim IS NULL ${automatic ? 'AND automatic_eligible=1' : ''} ORDER BY sequence`
+        joinOps
+          ? `SELECT r.sequence,r.operation_id,r.operation_kind,r.source_turn_id,o.frozen_config_json,r.created_at,r.completed_at,r.chain_depth,r.completion_json FROM inbox_results r LEFT JOIN operations o ON o.requester_session_id=r.session_id AND o.operation_id=r.operation_id WHERE r.workspace_id=? AND r.session_id=? AND r.user_id=? AND r.sequence<=? AND r.consumed=0 AND r.claim IS NULL ${automatic ? 'AND r.automatic_eligible=1' : ''} ORDER BY r.sequence`
+          : `SELECT sequence,operation_id,operation_kind,source_turn_id,created_at,completed_at,chain_depth,completion_json FROM inbox_results WHERE workspace_id=? AND session_id=? AND user_id=? AND sequence<=? AND consumed=0 AND claim IS NULL ${automatic ? 'AND automatic_eligible=1' : ''} ORDER BY sequence`
       )
       .all(s.workspaceId, s.sessionId, s.userId, watermark)
       .map((row) => this.decodeMember(row));
   }
   private decodeMember(row: unknown): InboxMember {
     const r = MemberRow.parse(row);
+    const completion = LodyOperationCompletionSchema.parse(
+      JSON.parse(r.completion_json)
+    ) as LodyOperationCompletion;
+    const normalizedOperationId = normalizeDirectTurnOperationId(r.operation_id);
+    let originThreadId: string | undefined;
+    if (r.frozen_config_json) {
+      try {
+        const parsed = JSON.parse(r.frozen_config_json) as { originThreadId?: unknown };
+        if (typeof parsed.originThreadId === 'string' && parsed.originThreadId.trim().length > 0) {
+          originThreadId = parsed.originThreadId.trim();
+        }
+      } catch {}
+    } else if (normalizedOperationId.startsWith('direct-turn-') && this.hasOperationsTable()) {
+      const firstTargetId =
+        completion.type === 'result' ? completion.value.items[0]?.target?.sessionId : undefined;
+      const targetSessionId = typeof firstTargetId === 'string' ? firstTargetId : '';
+      if (targetSessionId) {
+        try {
+          const priorOp = this.db
+            .prepare(
+              `SELECT o.frozen_config_json FROM operations o
+               JOIN inbox_results ir ON ir.sequence = ?
+               WHERE o.requester_session_id = ir.session_id AND o.items_json LIKE ?
+               ORDER BY o.created_at DESC LIMIT 1`
+            )
+            .get(r.sequence, `%"sessionId":${JSON.stringify(targetSessionId)}%`) as
+            | { frozen_config_json: string }
+            | undefined;
+          if (priorOp?.frozen_config_json) {
+            const parsed = JSON.parse(priorOp.frozen_config_json) as { originThreadId?: unknown };
+            if (
+              typeof parsed.originThreadId === 'string' &&
+              parsed.originThreadId.trim().length > 0
+            ) {
+              originThreadId = parsed.originThreadId.trim();
+            }
+          }
+        } catch {}
+      }
+    }
     return {
       sequence: r.sequence,
-      operationId: r.operation_id,
+      operationId: normalizedOperationId,
       operationKind: r.operation_kind,
       ...(r.created_at ? { createdAt: r.created_at } : {}),
       ...(r.completed_at ? { completedAt: r.completed_at } : {}),
       ...(r.source_turn_id ? { sourceTurnId: r.source_turn_id } : {}),
+      ...(originThreadId ? { originThreadId } : {}),
       chainDepth: r.chain_depth,
-      completion: JSON.parse(r.completion_json),
+      completion,
     };
   }
   /** Automatic continuations refused by the chain cap whose Session has not been told yet. */
@@ -929,7 +1154,7 @@ export class InboxSqlite {
       .prepare(
         `SELECT i.intent_id AS intentId,i.session_id AS sessionId,
           (SELECT COUNT(*) FROM inbox_results r WHERE r.workspace_id=i.workspace_id AND r.session_id=i.session_id
-            AND r.consumed=0 AND r.claim IS NULL) AS pendingResults
+            AND r.user_id=i.user_id AND r.consumed=0 AND r.claim IS NULL) AS pendingResults
         FROM inbox_intents i WHERE i.workspace_id=? AND i.state='depth_limited' ORDER BY i.rowid`
       )
       .all(workspaceId) as DepthLimitedIntent[];
@@ -952,8 +1177,14 @@ export class InboxSqlite {
         return { intentId: r.intent_id, input: JSON.parse(r.input_json) as InboxInput };
       });
   }
-  prepare(input: InboxInput, owner: string, intentId?: string): InboxBatch | undefined {
-    return this.transaction(() => {
+  prepare(
+    input: InboxInput,
+    owner: string,
+    intentId?: string,
+    onDepthLimited?: () => void
+  ): InboxBatch | undefined {
+    let depthLimited = false;
+    const batch = this.transaction(() => {
       if (!this.currentOwner(input.workspaceId, owner)) return undefined;
       const current = this.state(input);
       if (current.paused) return undefined;
@@ -1009,12 +1240,14 @@ export class InboxSqlite {
       }
       const chainDepth = batchDepth(
         input,
-        members.map((m) => m.chainDepth)
+        members.map((m) => m.chainDepth),
+        current.last_chain_depth
       );
       if (input.kind === 'automatic' && chainDepth > LODY_MAX_CHAIN_DEPTH) {
         this.db
           .prepare("UPDATE inbox_intents SET state='depth_limited' WHERE intent_id=?")
           .run(intentId);
+        depthLimited = true;
         return undefined;
       }
       const batchId = randomUUID();
@@ -1055,6 +1288,8 @@ export class InboxSqlite {
           .run(batchId, watermark, intentId);
       return this.getBatch(batchId, input);
     });
+    if (depthLimited) onDepthLimited?.();
+    return batch;
   }
   fence(batch: InboxBatch, executionId: string): boolean {
     return this.transaction(() => {
@@ -1119,12 +1354,154 @@ export class InboxSqlite {
       .map((row) => this.decodeBatch(row));
   }
   members(batch: InboxBatch, after = 0, limit = 50): InboxMember[] {
+    const joinOps = this.hasOperationsTable();
     return this.db
       .prepare(
-        'SELECT r.sequence,r.operation_id,r.operation_kind,r.source_turn_id,r.created_at,r.completed_at,r.chain_depth,r.completion_json FROM inbox_results r JOIN inbox_members m USING(sequence) WHERE m.batch_id=? AND r.sequence>? ORDER BY r.sequence LIMIT ?'
+        joinOps
+          ? 'SELECT r.sequence,r.operation_id,r.operation_kind,r.source_turn_id,o.frozen_config_json,r.created_at,r.completed_at,r.chain_depth,r.completion_json FROM inbox_results r JOIN inbox_members m USING(sequence) LEFT JOIN operations o ON o.requester_session_id=r.session_id AND o.operation_id=r.operation_id WHERE m.batch_id=? AND r.sequence>? ORDER BY r.sequence LIMIT ?'
+          : 'SELECT r.sequence,r.operation_id,r.operation_kind,r.source_turn_id,r.created_at,r.completed_at,r.chain_depth,r.completion_json FROM inbox_results r JOIN inbox_members m USING(sequence) WHERE m.batch_id=? AND r.sequence>? ORDER BY r.sequence LIMIT ?'
       )
       .all(batch.batchId, after, limit)
       .map((row) => this.decodeMember(row));
+  }
+  /** Unclaimed, unconsumed completed results waiting in this Session's Inbox. */
+  unreadCompleted(scope: InboxScope, limit = 20): UnreadInboxSnapshot {
+    const members = this.db
+      .prepare(
+        'SELECT sequence,operation_id,operation_kind,source_turn_id,created_at,completed_at,chain_depth,completion_json FROM inbox_results WHERE workspace_id=? AND session_id=? AND user_id=? AND consumed=0 AND claim IS NULL ORDER BY sequence LIMIT ?'
+      )
+      .all(scope.workspaceId, scope.sessionId, scope.userId, limit)
+      .map((row) => this.decodeMember(row));
+    const total =
+      members.length < limit
+        ? members.length
+        : (
+            this.db
+              .prepare(
+                'SELECT COUNT(*) AS value FROM inbox_results WHERE workspace_id=? AND session_id=? AND user_id=? AND consumed=0 AND claim IS NULL'
+              )
+              .get(scope.workspaceId, scope.sessionId, scope.userId) as { value: number }
+          ).value;
+    return { members, total };
+  }
+  /**
+   * Acknowledge an unclaimed finished Operation after the requester explicitly
+   * read its terminal state, avoiding redundant automatic wake-up batches.
+   * Already-claimed batches are left intact so fencing invariants stay exact.
+   */
+  acknowledgeOperation(scope: InboxScope, operationId: string): boolean {
+    return this.transaction(() => {
+      const changes = this.db
+        .prepare(
+          'UPDATE inbox_results SET consumed=1,consumed_at=COALESCE(consumed_at,?) WHERE workspace_id=? AND session_id=? AND user_id=? AND operation_id=? AND consumed=0 AND claim IS NULL'
+        )
+        .run(this.now(), scope.workspaceId, scope.sessionId, scope.userId, operationId).changes;
+      return changes > 0;
+    });
+  }
+  /**
+   * Persist completely read target assistant turns for active unclaimed results
+   * and acknowledge every unclaimed result whose succeeded items have all been
+   * read in full. Operations with errors, failures, cancellations, or unread
+   * sibling items stay unconsumed.
+   */
+  acknowledgeReadAssistantTurns(
+    scope: InboxScope,
+    targetSessionId: string,
+    assistantTurnIds: readonly string[]
+  ): string[] {
+    if (assistantTurnIds.length === 0) return [];
+    return this.transaction(() => {
+      const unread = this.unreadCompleted(scope, 100).members;
+      if (unread.length === 0) {
+        this.db
+          .prepare(
+            'DELETE FROM inbox_read_turns WHERE workspace_id=? AND session_id=? AND user_id=?'
+          )
+          .run(scope.workspaceId, scope.sessionId, scope.userId);
+        return [];
+      }
+      const incoming = new Set(assistantTurnIds);
+      const relevantTargets = new Set<string>();
+      for (const member of unread) {
+        if (member.completion.type !== 'result') continue;
+        for (const item of member.completion.value.items) {
+          if (item.status === 'succeeded' && item.target?.sessionId && item.assistantTurnId) {
+            relevantTargets.add(`${item.target.sessionId}\0${item.assistantTurnId}`);
+          }
+        }
+      }
+      const matchedIncoming = [...incoming].filter((turnId) =>
+        relevantTargets.has(`${targetSessionId}\0${turnId}`)
+      );
+      if (matchedIncoming.length === 0) return [];
+      const insertRead = this.db.prepare(
+        'INSERT OR IGNORE INTO inbox_read_turns(workspace_id,session_id,user_id,target_session_id,assistant_turn_id) VALUES(?,?,?,?,?)'
+      );
+      for (const turnId of matchedIncoming) {
+        insertRead.run(scope.workspaceId, scope.sessionId, scope.userId, targetSessionId, turnId);
+      }
+      const readKeys = new Set(
+        (
+          this.db
+            .prepare(
+              'SELECT target_session_id,assistant_turn_id FROM inbox_read_turns WHERE workspace_id=? AND session_id=? AND user_id=?'
+            )
+            .all(scope.workspaceId, scope.sessionId, scope.userId) as Array<{
+            target_session_id: string;
+            assistant_turn_id: string;
+          }>
+        ).map((row) => `${row.target_session_id}\0${row.assistant_turn_id}`)
+      );
+      const acknowledged: string[] = [];
+      const remainingKeys = new Set<string>();
+      for (const member of unread) {
+        if (member.completion.type !== 'result' || member.completion.value.items.length === 0) {
+          continue;
+        }
+        const items = member.completion.value.items;
+        const allRead = items.every(
+          (item) =>
+            item.status === 'succeeded' &&
+            typeof item.target?.sessionId === 'string' &&
+            typeof item.assistantTurnId === 'string' &&
+            readKeys.has(`${item.target.sessionId}\0${item.assistantTurnId}`)
+        );
+        if (allRead) {
+          const changes = this.db
+            .prepare(
+              'UPDATE inbox_results SET consumed=1,consumed_at=COALESCE(consumed_at,?) WHERE sequence=? AND consumed=0 AND claim IS NULL'
+            )
+            .run(this.now(), member.sequence).changes;
+          if (changes > 0) {
+            acknowledged.push(member.operationId);
+            continue;
+          }
+        }
+        for (const item of items) {
+          if (item.status === 'succeeded' && item.target?.sessionId && item.assistantTurnId) {
+            remainingKeys.add(`${item.target.sessionId}\0${item.assistantTurnId}`);
+          }
+        }
+      }
+      if (acknowledged.length > 0) {
+        const prune = this.db.prepare(
+          'DELETE FROM inbox_read_turns WHERE workspace_id=? AND session_id=? AND user_id=? AND target_session_id=? AND assistant_turn_id=?'
+        );
+        for (const key of readKeys) {
+          if (remainingKeys.has(key)) continue;
+          const sep = key.indexOf('\0');
+          prune.run(
+            scope.workspaceId,
+            scope.sessionId,
+            scope.userId,
+            key.slice(0, sep),
+            key.slice(sep + 1)
+          );
+        }
+      }
+      return acknowledged;
+    });
   }
   memberSources(batch: InboxBatch): Array<{ sequence: number; sourceTurnId?: string }> {
     return (

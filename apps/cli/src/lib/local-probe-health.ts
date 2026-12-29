@@ -5,6 +5,7 @@ import {
 } from '@lody/shared/node/local-ipc';
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
+import { detectAppServerUpgradeWhenLegacyMissing } from './app-server-discovery';
 
 export type { LocalProbeHealthResponse };
 
@@ -28,7 +29,12 @@ export async function fetchLocalProbeHealth(
   try {
     return await Effect.runPromise(makeLocalProbeClientAuto().health({ timeoutMs }));
   } catch (error) {
-    options.logger?.debug(`Local probe health check failed: ${formatErrorMessage(error)}`);
+    const upgradeError = detectAppServerUpgradeWhenLegacyMissing();
+    if (upgradeError) {
+      options.logger?.debug(upgradeError.message);
+    } else {
+      options.logger?.debug(`Local probe health check failed: ${formatErrorMessage(error)}`);
+    }
     return null;
   }
 }

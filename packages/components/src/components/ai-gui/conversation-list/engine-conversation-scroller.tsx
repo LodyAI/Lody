@@ -15,6 +15,14 @@ import {
   type ScrollHost,
 } from '@/lib/conversation-scroll/controller';
 import {
+  IDLE_TOUCH_ADAPTER,
+  stepTouchAdapter,
+  type TouchAdapterEffect,
+  type TouchAdapterEvent,
+  type TouchAdapterState,
+  type TouchPoint,
+} from '@/lib/conversation-scroll/input-state';
+import {
   getSavedScrollState,
   recordScrollEngineDiagnostic,
   saveScrollState,
@@ -71,7 +79,7 @@ function inputScrollsNestedElement(
   return false;
 }
 
-const prefersReducedMotion = (): boolean => {
+export const prefersReducedMotion = (): boolean => {
   try {
     return globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
   } catch {
@@ -110,6 +118,11 @@ const EngineRowItem = memo(function EngineRowItem({
   );
 });
 
+/** The viewport's edges fade out over the messages. */
+const EDGE_FADE_PX = 64;
+/** Bounded idle fallback for wheel/trackpad scrolling on hosts without native `scrollend`. */
+const WHEEL_SCROLL_END_IDLE_MS = 180;
+
 /**
  * The conversation list: rendered and scrolled by the conversation scroll engine
  * (`lib/conversation-scroll`). The engine is the viewport's only
@@ -126,12 +139,13 @@ const EngineRowItem = memo(function EngineRowItem({
  */
 export function EngineConversationScroller({
   sessionId,
-  rows,
+  renderRow,
   rowMeta,
   item,
   keepMounted,
   initialWindowReady,
   hidden = false,
+  entryAnchor = null,
   suppressAutoScrollRef,
   onAtBottomChange,
   onScroll,
@@ -150,13 +164,23 @@ export function EngineConversationScroller({
   const spacerRef = useRef<HTMLDivElement | null>(null);
   const rowElements = useRef(new Map<string, HTMLElement>());
   const keyOfElement = useRef(new WeakMap<Element, string>());
+  const closestRow = useCallback((start: Element) => {
+    for (let element: Element | null = start; element; element = element.parentElement) {
+      const key = keyOfElement.current.get(element);
+      if (key !== undefined) return { element, key };
+    }
+    return null;
+  }, []);
   const pendingDisclosureReveal = useRef<{ button: HTMLElement; rowKey: string } | null>(null);
   const rowObserver = useRef<ResizeObserver | null>(null);
+  const cancelTouchRef = useRef<(() => void) | null>(null);
   const inLayoutEffect = useRef(false);
   const widthRef = useRef(0);
   const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
-  const [isSticky, setIsSticky] = useState(
-    () => getSavedScrollState(sessionId)?.intent.kind !== 'read'
+  const [isSticky, setIsSticky] = useState(() =>
+    entryAnchor && entryAnchor.token > 0
+      ? entryAnchor.mode === 'follow' || entryAnchor.rowKey === null
+      : getSavedScrollState(sessionId)?.intent.kind !== 'read'
   );
   const [revealed, setRevealed] = useState(false);
   const lastReportedScroll = useRef<number | null>(null);
@@ -203,8 +227,15 @@ export function EngineConversationScroller({
       setExtent: (px) => {
         if (containerRef.current) containerRef.current.style.height = `${Math.max(0, px)}px`;
       },
-      setReplyRoom: (px) => {
-        if (spacerRef.current) spacerRef.current.style.height = `${Math.max(0, Math.round(px))}px`;
+      setReplyRoom: (px, disclosureSpace = false) => {
+        const spacer = spacerRef.current;
+        if (!spacer) return;
+        spacer.style.height = `${Math.max(0, Math.round(px))}px`;
+        if (disclosureSpace && px > 0) {
+          spacer.setAttribute('data-conversation-disclosure-space', '');
+        } else {
+          spacer.removeAttribute('data-conversation-disclosure-space');
+        }
       },
       writeScrollTop: (value) => {
         const element = viewport();
@@ -233,10 +264,15 @@ export function EngineConversationScroller({
     controllerRef.current = new ScrollController({
       host: hostRef.current,
       savedState: saved,
+      entryAnchor,
       initialViewportHeight: typeof window === 'undefined' ? 800 : window.innerHeight,
       overscanPx: bufferSize,
     });
-    scrollDebug('engine-mount', { sessionId, restored: saved?.intent.kind ?? 'none' });
+    scrollDebug('engine-mount', {
+      sessionId,
+      restored:
+        entryAnchor && entryAnchor.token > 0 ? 'entry-anchor' : (saved?.intent.kind ?? 'none'),
+    });
   }
   const controller = controllerRef.current;
   const callbacks: ControllerCallbacks = {
@@ -284,6 +320,7 @@ export function EngineConversationScroller({
   controller.setCallbacks(callbacks);
   controller.setHidden(hidden);
   controller.syncRows(rowMeta, 1);
+  controller.syncEntryAnchor(entryAnchor);
   controller.setMustMount(keepMounted ?? []);
   const plan = controller.plan();
 
@@ -368,17 +405,49 @@ export function EngineConversationScroller({
       findItemIndex: (offset) => controller.findItemIndex(offset),
       getItemOffset: (index) => controller.getItemOffset(index),
       getItemSize: (index) => controller.getItemSize(index),
-      scrollRowToTop: (index, { smooth }) => controller.jumpToIndex(index, smooth),
-      scrollToBottom: () => controller.scrollToBottom(),
-      anchorToRow: (index) => controller.anchorToRow(index),
+      scrollRowToTop: (index, { smooth, offset = 0 }) => {
+        cancelTouchRef.current?.();
+        controller.jumpToIndex(index, smooth, Math.max(0, offset));
+      },
+      revealContent: (content, { smooth }) => {
+        const viewport = viewportRef.current;
+        const start = 'startContainer' in content ? content.startContainer.parentElement : content;
+        const row = start && closestRow(start);
+        const line =
+          content.getClientRects()[0] ??
+          (content instanceof Element ? content.getBoundingClientRect() : undefined);
+        if (!viewport || !row || !line) return;
+        const viewportRect = viewport.getBoundingClientRect();
+        const scale = viewportRect.height / viewport.clientHeight;
+        if (!(scale > 0)) return;
+        const top = (line.top - viewportRect.top) / scale;
+        const lineHeight = Math.min(line.height / scale, 48);
+        const height = controller.viewportSize;
+        const topSafe = Math.max(EDGE_FADE_PX, controller.contentOffset);
+        if (top >= topSafe && top + lineHeight <= height - EDGE_FADE_PX) return;
+        cancelTouchRef.current?.();
+        // Leave some of what precedes the line above it, clearing the top inset/fade.
+        const intoRow = (line.top - row.element.getBoundingClientRect().top) / scale;
+        controller.jumpToRow(row.key, intoRow - Math.max(height / 4, topSafe), smooth);
+      },
+      scrollToBottom: () => {
+        cancelTouchRef.current?.();
+        controller.scrollToBottom();
+      },
+      anchorToRow: (index) => {
+        cancelTouchRef.current?.();
+        controller.anchorToRow(index);
+      },
       retargetAnchor: (index) => controller.retargetAnchor(index),
-      preserveDisclosure: (rowKey, offsetPx, targetScreenY) =>
-        controller.preserveDisclosure(rowKey, offsetPx, undefined, targetScreenY),
+      preserveDisclosure: (rowKey, offsetPx, targetScreenY) => {
+        cancelTouchRef.current?.();
+        controller.preserveDisclosure(rowKey, offsetPx, undefined, targetScreenY);
+      },
     };
     return () => {
       handleRef.current = null;
     };
-  }, [controller, handleRef]);
+  }, [closestRow, controller, handleRef]);
 
   const registerRow = useCallback((element: HTMLElement | null, key: string) => {
     const previous = rowElements.current.get(key);
@@ -453,49 +522,111 @@ export function EngineConversationScroller({
     const element = scrollElement;
     if (!element) return undefined;
     const ownerDocument = element.ownerDocument;
-    const handleScrollEnd = () => {
+    const nativeScrollEnd = 'onscrollend' in element;
+    let touchState: TouchAdapterState = IDLE_TOUCH_ADAPTER;
+    let tailTimer: ReturnType<typeof setTimeout> | null = null;
+    let wheelEndTimer: ReturnType<typeof setTimeout> | null = null;
+    let nextTimerToken = 1;
+    const allocateToken = () => {
+      nextTimerToken += 1;
+      return nextTimerToken;
+    };
+    const clearTailTimer = () => {
+      if (tailTimer !== null) clearTimeout(tailTimer);
+      tailTimer = null;
+    };
+    const clearWheelEndTimer = () => {
+      if (wheelEndTimer !== null) clearTimeout(wheelEndTimer);
+      wheelEndTimer = null;
+    };
+    const armWheelEndTimer = () => {
+      if (nativeScrollEnd) return;
+      if (wheelEndTimer !== null) clearTimeout(wheelEndTimer);
+      wheelEndTimer = setTimeout(() => {
+        wheelEndTimer = null;
+        finishScrollEnd();
+      }, WHEEL_SCROLL_END_IDLE_MS);
+    };
+    const finishScrollEnd = () => {
       controller.onScrollEnd();
       saveScrollState(sessionId, controller.savedState());
     };
-    const nativeScrollEnd = 'onscrollend' in element;
-    let tail: { timer: ReturnType<typeof setTimeout>; top: number; awaitingFling: boolean } | null =
-      null;
-    let lateFlingUntil = 0;
-    const closeTail = () => {
-      if (tail) clearTimeout(tail.timer);
-      tail = null;
+    const singleTouch = (touches: TouchList): TouchPoint | null => {
+      if (touches.length !== 1) return null;
+      const touch = touches[0]!;
+      return { id: touch.identifier, x: touch.clientX, y: touch.clientY };
     };
-    const openTail = (awaitingFling: boolean) => {
-      closeTail();
-      const next = {
-        top: element.scrollTop,
-        awaitingFling,
-        timer: setTimeout(() => {
-          if (tail !== next) return;
-          if (Math.abs(element.scrollTop - next.top) >= 1) {
-            openTail(next.awaitingFling);
-            return;
-          }
-          tail = null;
-          lateFlingUntil = next.awaitingFling ? Date.now() + 1000 : 0;
-          handleScrollEnd();
-        }, 150),
-      };
-      tail = next;
+    const dispatchTouch = (event: TouchAdapterEvent) => {
+      const transition = stepTouchAdapter(touchState, event, allocateToken);
+      touchState = transition.state;
+      for (const effect of transition.effects) {
+        applyTouchEffect(effect);
+      }
     };
-    const onScrollEvent = () => {
-      if (!nativeScrollEnd) {
-        if (tail) {
-          openTail(false);
-        } else if (lateFlingUntil > 0) {
-          if (Date.now() <= lateFlingUntil) {
-            controller.setTouchActive(false, true);
-            openTail(false);
-          }
-          lateFlingUntil = 0;
+    const applyTouchEffect = (effect: TouchAdapterEffect) => {
+      switch (effect.type) {
+        case 'cancel-timer':
+          clearTailTimer();
+          break;
+        case 'arm-timer': {
+          clearTailTimer();
+          const { token, delayMs } = effect;
+          tailTimer = setTimeout(() => {
+            tailTimer = null;
+            dispatchTouch({
+              type: 'tail-timeout',
+              token,
+              scrollTop: element.scrollTop,
+              nowMs: Date.now(),
+              hasPendingShift: controller.hasPendingShift,
+            });
+          }, delayMs);
+          break;
         }
+        case 'controller-touch-start':
+          controller.setTouchActive(true);
+          break;
+        case 'controller-touch-release':
+          controller.setTouchActive(false, effect.continuesAfterRelease);
+          break;
+        case 'controller-release-up':
+          controller.release('touch-up');
+          break;
+        case 'controller-scroll-end':
+          finishScrollEnd();
+          break;
+      }
+    };
+    cancelTouchRef.current = () => {
+      clearWheelEndTimer();
+      dispatchTouch({ type: 'cancel-all' });
+    };
+
+    const onScrollEvent = () => {
+      const isOwnWrite = controller.isExpectedScrollEvent();
+      dispatchTouch({
+        type: 'scroll',
+        scrollTop: element.scrollTop,
+        isOwnWrite,
+        nowMs: Date.now(),
+        nativeScrollEnd,
+      });
+      if (wheelEndTimer !== null && !isOwnWrite) {
+        armWheelEndTimer();
       }
       controller.onScrollEvent();
+    };
+    const onNativeScrollEnd = () => {
+      clearWheelEndTimer();
+      dispatchTouch({ type: 'scroll-end' });
+    };
+    const canScroll = (upward: boolean) => {
+      // Passive wheel delivery can follow its native offset change. Accept
+      // either the last observed position or the live position as its origin.
+      const observed = controller.physicalScrollOffset;
+      return upward
+        ? Math.max(observed, element.scrollTop) > 0
+        : Math.min(observed, element.scrollTop) < element.scrollHeight - element.clientHeight;
     };
     const onWheel = (event: WheelEvent) => {
       if (event.defaultPrevented || event.deltaY === 0 || event.ctrlKey) return;
@@ -503,7 +634,9 @@ export function EngineConversationScroller({
       // A code block or terminal scrolling inside a row is not the conversation.
       if (inputScrollsNestedElement(event.target, element, event.deltaY < 0)) return;
       if (!canScroll(event.deltaY < 0)) return;
+      dispatchTouch({ type: 'cancel-all' });
       controller.onReaderInput(event.deltaY < 0);
+      armWheelEndTimer();
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || !isNavigationKey(event) || isEditableTarget(event.target))
@@ -523,105 +656,97 @@ export function EngineConversationScroller({
       const upward = isUpwardNavigationKey(event);
       if (inputScrollsNestedElement(target, element, upward)) return;
       if (!canScroll(upward)) return;
+      dispatchTouch({ type: 'cancel-all' });
       controller.onReaderInput(upward, { confirmOnly: target === ownerDocument.body });
     };
-    const canScroll = (upward: boolean) => {
-      // Passive wheel delivery can follow its native offset change. Accept
-      // either the last observed position or the live position as its origin.
-      const observed = controller.physicalScrollOffset;
-      return upward
-        ? Math.max(observed, element.scrollTop) > 0
-        : Math.min(observed, element.scrollTop) < element.scrollHeight - element.clientHeight;
-    };
     const onPointerDown = (event: PointerEvent) => {
-      if (event.button === 0 && event.pointerType !== 'touch') controller.setPointerHeld(true);
+      if (event.button === 0 && event.pointerType !== 'touch') {
+        clearWheelEndTimer();
+        dispatchTouch({ type: 'cancel-all' });
+        controller.setPointerHeld(true);
+      }
     };
     const onPointerUp = () => controller.setPointerHeld(false);
-    let touchOrigin: { id: number; x: number; y: number } | null = null;
-    let touchScrolled = false;
-    const cancelTouch = () => {
-      touchOrigin = null;
-      touchScrolled = false;
-      controller.setTouchActive(false, false);
+    const onPointerMove = (event: PointerEvent) => {
+      if (event.pointerType !== 'touch' && event.buttons === 0) {
+        controller.setPointerHeld(false);
+      }
     };
+    const onWindowBlur = () => controller.setPointerHeld(false);
     const onTouchStart = (event: TouchEvent) => {
-      closeTail();
-      lateFlingUntil = 0;
-      if (event.touches.length !== 1) {
-        cancelTouch();
-        return;
-      }
-      touchOrigin = null;
-      touchScrolled = false;
-      const touch = event.touches[0]!;
-      touchOrigin = { id: touch.identifier, x: touch.clientX, y: touch.clientY };
-      controller.setTouchActive(true);
+      clearWheelEndTimer();
+      dispatchTouch({ type: 'touch-start', touch: singleTouch(event.touches) });
     };
-    const observeTouch = (event: TouchEvent, touches: TouchList) => {
-      if (!touchOrigin || touches.length !== 1) {
-        cancelTouch();
-        return;
-      }
-      const touch = touches[0]!;
-      if (touch.identifier !== touchOrigin.id) {
-        cancelTouch();
-        return;
-      }
-      const dx = touch.clientX - touchOrigin.x;
-      const dy = touch.clientY - touchOrigin.y;
-      if (Math.abs(dy) <= Math.max(1, Math.abs(dx))) return;
-      if (element.scrollHeight <= element.clientHeight) return;
-      if (inputScrollsNestedElement(event.target, element, dy > 0)) return;
-      touchScrolled = true;
-      // Finger moving down scrolls the conversation up. Release on the input,
-      // before a streaming commit can overwrite the still-pending native offset.
-      if (dy > 0) controller.release('touch-up');
-    };
-    const onTouchMove = (event: TouchEvent) => observeTouch(event, event.touches);
-    const releaseTouch = () => {
-      controller.setTouchActive(false, touchScrolled);
-      if (touchScrolled && !nativeScrollEnd) openTail(true);
-      touchOrigin = null;
-      touchScrolled = false;
+    const onTouchMove = (event: TouchEvent) => {
+      dispatchTouch({
+        type: 'touch-move',
+        touch: singleTouch(event.touches),
+        scrollable: element.scrollHeight > element.clientHeight,
+        nestedScrollsUp: inputScrollsNestedElement(event.target, element, true),
+        nestedScrollsDown: inputScrollsNestedElement(event.target, element, false),
+      });
     };
     const onTouchEnd = (event: TouchEvent) => {
-      // A fast swipe may have no delivered touchmove before its final position.
-      observeTouch(event, event.changedTouches);
-      releaseTouch();
+      dispatchTouch({
+        type: 'touch-end',
+        touch: singleTouch(event.changedTouches),
+        scrollable: element.scrollHeight > element.clientHeight,
+        nestedScrollsUp: inputScrollsNestedElement(event.target, element, true),
+        nestedScrollsDown: inputScrollsNestedElement(event.target, element, false),
+        controllerSawScroll: controller.hasActiveTouchGesture,
+        scrollTop: element.scrollTop,
+        nativeScrollEnd,
+      });
+    };
+    const onTouchCancel = () => {
+      dispatchTouch({
+        type: 'touch-cancel',
+        controllerSawScroll: controller.hasActiveTouchGesture,
+        scrollTop: element.scrollTop,
+        nativeScrollEnd,
+      });
     };
     const onOutsideInput = (event: Event) => {
       if (event.target instanceof Node && !element.contains(event.target)) {
-        cancelTouch();
+        clearWheelEndTimer();
+        dispatchTouch({ type: 'cancel-all', notifyControllerCancel: true });
         controller.resetReaderInput();
       }
     };
     element.addEventListener('scroll', onScrollEvent, { passive: true });
-    element.addEventListener('scrollend', handleScrollEnd, { passive: true });
+    element.addEventListener('scrollend', onNativeScrollEnd, { passive: true });
     element.addEventListener('wheel', onWheel, { passive: true });
     element.addEventListener('pointerdown', onPointerDown, { passive: true });
     const touchOptions = { passive: true, capture: true };
     element.addEventListener('touchstart', onTouchStart, touchOptions);
     element.addEventListener('touchmove', onTouchMove, touchOptions);
     element.addEventListener('touchend', onTouchEnd, touchOptions);
-    element.addEventListener('touchcancel', releaseTouch, touchOptions);
+    element.addEventListener('touchcancel', onTouchCancel, touchOptions);
     ownerDocument.addEventListener('pointerup', onPointerUp, true);
     ownerDocument.addEventListener('pointercancel', onPointerUp, true);
+    ownerDocument.addEventListener('pointermove', onPointerMove, { passive: true, capture: true });
+    const ownerWindow = ownerDocument.defaultView;
+    ownerWindow?.addEventListener('blur', onWindowBlur);
     ownerDocument.addEventListener('keydown', onKeyDown);
     ownerDocument.addEventListener('focusin', onOutsideInput, true);
     ownerDocument.addEventListener('pointerdown', onOutsideInput, true);
     ownerDocument.addEventListener('beforeinput', onOutsideInput, true);
     return () => {
+      cancelTouchRef.current = null;
+      clearWheelEndTimer();
+      dispatchTouch({ type: 'cancel-all' });
       element.removeEventListener('scroll', onScrollEvent);
-      element.removeEventListener('scrollend', handleScrollEnd);
+      element.removeEventListener('scrollend', onNativeScrollEnd);
       element.removeEventListener('wheel', onWheel);
       element.removeEventListener('pointerdown', onPointerDown);
-      closeTail();
       element.removeEventListener('touchstart', onTouchStart, touchOptions);
       element.removeEventListener('touchmove', onTouchMove, touchOptions);
       element.removeEventListener('touchend', onTouchEnd, touchOptions);
-      element.removeEventListener('touchcancel', releaseTouch, touchOptions);
+      element.removeEventListener('touchcancel', onTouchCancel, touchOptions);
       ownerDocument.removeEventListener('pointerup', onPointerUp, true);
       ownerDocument.removeEventListener('pointercancel', onPointerUp, true);
+      ownerDocument.removeEventListener('pointermove', onPointerMove, true);
+      ownerWindow?.removeEventListener('blur', onWindowBlur);
       ownerDocument.removeEventListener('keydown', onKeyDown);
       ownerDocument.removeEventListener('focusin', onOutsideInput, true);
       ownerDocument.removeEventListener('pointerdown', onOutsideInput, true);
@@ -647,14 +772,13 @@ export function EngineConversationScroller({
       button
     )
       return;
-    let row: HTMLElement | null = button;
-    while (row && !keyOfElement.current.has(row)) row = row.parentElement;
+    const row = closestRow(button);
     if (!row) return;
-    const rowKey = keyOfElement.current.get(row)!;
+    const rowKey = row.key;
     const viewportRect = viewport.getBoundingClientRect();
     const scale = viewport.clientHeight > 0 ? viewportRect.height / viewport.clientHeight : 1;
     if (!(scale > 0)) return;
-    const rowRect = row.getBoundingClientRect();
+    const rowRect = row.element.getBoundingClientRect();
     const buttonRect = button.getBoundingClientRect();
     pendingDisclosureReveal.current =
       isMobile && button.getAttribute('aria-expanded') === 'false' ? { button, rowKey } : null;
@@ -679,7 +803,7 @@ export function EngineConversationScroller({
         style={{ position: 'relative', width: '100%', overflowY: 'clip', overflowAnchor: 'none' }}
       >
         {plan.indices.map((index, position) => {
-          const element = rows[index];
+          const element = renderRow(index);
           if (!element) return null;
           return (
             <EngineRowItem

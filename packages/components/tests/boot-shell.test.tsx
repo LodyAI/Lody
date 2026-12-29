@@ -7,7 +7,11 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootShell, BootShellProvider } from '../src/components/boot-shell';
 import { BOOT_SHELL_MARKUP } from '../src/lib/boot-shell';
-import { createBootShellScript, getNavigationSidebarMinWidth } from '../src/lib/boot-shell-script';
+import {
+  createBootShellScript,
+  getNavigationSidebarDefaultWidth,
+  getNavigationSidebarMinWidth,
+} from '../src/lib/boot-shell-script';
 import {
   BOOT_SHELL_HEAD_MARKER,
   BOOT_SHELL_ROOT_MARKER,
@@ -61,6 +65,8 @@ describe('boot-shell', () => {
     vi.restoreAllMocks();
     Reflect.deleteProperty(window.navigator, 'maxTouchPoints');
     Reflect.deleteProperty(window, '__LODY_ELECTRON__');
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1024 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 768 });
     localStorage.clear();
     sessionStorage.clear();
     vi.unstubAllGlobals();
@@ -145,6 +151,24 @@ describe('boot-shell', () => {
       Object.defineProperty(window, '__LODY_ELECTRON__', { configurable: true, value: true });
       expect(boot('/acme/chat', { 'lody-sidebar-last-width': '180' }).sidebarWidth).toBe('240px');
       expect(getNavigationSidebarMinWidth()).toBe(240);
+    });
+
+    it('boots an unfolded foldable into sidebar layout with 240px default width and keeps landscape phones mobile', () => {
+      vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue(
+        'Mozilla/5.0 (Linux; Android 15; PKH110) Mobile Safari/537.36'
+      );
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 700 });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 820 });
+      expect(boot('/acme/chat').sidebarWidth).toBe('240px');
+      expect(html.getAttribute('data-lody-boot-mobile')).toBe('false');
+      expect(getNavigationSidebarDefaultWidth()).toBe(240);
+
+      html.removeAttribute('data-lody-boot-sidebar');
+      html.removeAttribute('data-lody-boot-mobile');
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 844 });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 390 });
+      expect(boot('/acme/chat').sidebarWidth).toBeNull();
+      expect(html.getAttribute('data-lody-boot-mobile')).toBe('true');
     });
   });
 

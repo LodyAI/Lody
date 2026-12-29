@@ -1,21 +1,22 @@
 import * as stylex from '@stylexjs/stylex';
-import { themeColors } from '../../style/theme-colors.stylex';
-import {
-  themeFontSize,
-  themeFontWeight,
-  themeLineHeight,
-  themeRadius,
-  themeShadow,
-  themeSpace,
-} from '../../style/theme-scale.stylex';
 import { pageSurface as surface } from './surface';
-import type { PromoCheckoutOffer, ReferralPolicy } from '@lody/cloud-api';
-import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import type { PromoCheckoutOffer } from '@lody/cloud-api';
+import { colors, shadow, sheen } from '@lody/ui/tokens/colors.stylex';
+import {
+  control,
+  corner,
+  duration,
+  ease,
+  focus,
+  radius,
+  space,
+  text,
+} from '@lody/ui/tokens/scales.stylex';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, ArrowRight, Building2, CreditCard } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import type { ReactNode } from 'react';
+import lodyLogo from '@/assets/lody-icon.png';
 
 import { Button } from '@lody/ui/button';
 import { Card } from '@/ui/card';
@@ -24,7 +25,8 @@ import { Field as UiField } from '@lody/ui/field';
 import { PricingPageLink } from '../shared/pricing-page-link';
 import { SubscribeConsentNotice } from '../shared/subscribe-consent-notice';
 import { formatUsd } from '../settings/billing-setting-pure';
-import { PromoOfferNotice, ReferralOfferNotice } from '../settings/referral-settings-pure';
+import { resolveCheckoutOffer, type CheckoutReferralOffer } from '../settings/checkout-offer';
+import { CheckoutOfferNotice } from '../settings/referral-settings-pure';
 
 const layoutStyles = stylex.create({
   page: {
@@ -35,7 +37,7 @@ const layoutStyles = stylex.create({
     flexDirection: 'column',
     alignItems: 'center',
     backgroundColor: colors.background,
-    paddingBlock: space[3],
+    paddingBlock: space[4],
     paddingInline: space[4],
   },
   content: {
@@ -45,6 +47,10 @@ const layoutStyles = stylex.create({
     marginBlock: 'auto',
   },
 });
+
+const FOCUS_RING = `0 0 0 ${focus.ringWidth} ${colors.accent}`;
+const WORKSPACE_NAME_ERROR_ID = 'workspace-name-error';
+const WORKSPACE_SLUG_ERROR_ID = 'workspace-slug-error';
 
 export interface CreateWorkspacePricing {
   monthlyAmountCents: number;
@@ -61,17 +67,20 @@ export interface CreateWorkspacePageProps {
   creatingLabel?: string;
   submitDisabled?: boolean;
   creationOptions?: ReactNode;
+  savedRequests?: ReactNode;
   slugChecking?: boolean;
   slugAvailable?: boolean;
   slugErrorType?: string | null;
   canResetSlug?: boolean;
   hasExistingWorkspaces?: boolean;
+  /** The new workspace receives a local workspace's content. */
+  movingLocalWorkspace?: boolean;
   paidRequired?: boolean;
   billingInterval?: 'month' | 'year';
   /** Per-seat Plus pricing; `undefined`/`null` = not loaded, prices hidden. */
   pricing?: CreateWorkspacePricing | null;
-  /** The server confirmed this checkout would get the referral discount. */
-  referralOffer?: { onRemove: () => void; policy?: ReferralPolicy } | null;
+  /** Normalized referral state for this paid workspace checkout. */
+  referralOffer?: CheckoutReferralOffer | null;
   onWorkspaceNameChange: (value: string) => void;
   onWorkspaceSlugChange: (value: string) => void;
   onResetWorkspaceSlug: () => void;
@@ -88,11 +97,13 @@ export function CreateWorkspacePage({
   creatingLabel,
   submitDisabled = false,
   creationOptions,
+  savedRequests,
   slugChecking = false,
   slugAvailable = false,
   slugErrorType = null,
   canResetSlug = false,
   hasExistingWorkspaces = false,
+  movingLocalWorkspace = false,
   paidRequired = false,
   billingInterval = 'year',
   pricing = null,
@@ -105,6 +116,13 @@ export function CreateWorkspacePage({
   onSubmit,
 }: CreateWorkspacePageProps) {
   const { t } = useTranslation();
+  const canSubmit =
+    !creating &&
+    !submitDisabled &&
+    Boolean(workspaceName.trim()) &&
+    !slugChecking &&
+    !slugErrorType &&
+    slugAvailable;
 
   return (
     <div data-testid="create-workspace-page" {...stylex.props(layoutStyles.page)}>
@@ -116,60 +134,76 @@ export function CreateWorkspacePage({
             size="small"
             onClick={onBackToWorkspace}
             disabled={creating}
-            {...stylex.props(styles.back)}
+            xstyle={styles.back}
           >
             <ArrowLeft {...stylex.props(surface.smallIcon)} />
             {t('organization.backToPreviousWorkspace', 'Back to previous workspace')}
           </Button>
         ) : null}
 
-        <Card.Root>
+        <Card.Root xstyle={styles.card}>
           <Card.Header {...stylex.props(surface.center)}>
-            <div {...stylex.props(styles.hero)}>
-              <Building2 size={18} strokeWidth={1.75} aria-hidden="true" />
+            <div {...stylex.props(styles.hero)} aria-hidden="true">
+              <img src={lodyLogo} alt="" draggable={false} {...stylex.props(styles.heroMark)} />
             </div>
-            <Card.Title {...stylex.props(surface.authTitle)}>
-              {paidRequired
-                ? t('organization.createPlusWorkspaceTitle', 'Create a Plus workspace')
-                : hasExistingWorkspaces
-                  ? t('organization.createNewWorkspace', 'Create New Workspace')
-                  : t('organization.welcomeTitle', 'Welcome to Lody')}
+            <Card.Title as="h1" {...stylex.props(surface.authTitle, styles.title)}>
+              {movingLocalWorkspace
+                ? t('localWorkspace.move.title')
+                : paidRequired
+                  ? t('organization.createPlusWorkspaceTitle', 'Create a Plus workspace')
+                  : hasExistingWorkspaces
+                    ? t('organization.createNewWorkspace', 'Create new workspace')
+                    : t('organization.welcomeTitle', 'Welcome to Lody')}
             </Card.Title>
             <Card.Description {...stylex.props(styles.description)}>
-              {paidRequired
+              {movingLocalWorkspace
                 ? t(
-                    'organization.createPlusWorkspaceDescription',
-                    'Your free workspace limit is full. This workspace will activate after checkout.'
+                    paidRequired
+                      ? 'localWorkspace.move.descriptionPaid'
+                      : 'localWorkspace.move.description'
                   )
-                : hasExistingWorkspaces
-                  ? t('organization.createNewWorkspaceDescription')
-                  : t(
-                      'organization.welcomeDescription',
-                      "Let's create your first workspace to get started"
-                    )}
+                : paidRequired
+                  ? t(
+                      'organization.createPlusWorkspaceDescription',
+                      'Your free workspace limit is full. This workspace will activate after checkout.'
+                    )
+                  : hasExistingWorkspaces
+                    ? t('organization.createNewWorkspaceDescription')
+                    : t(
+                        'organization.welcomeDescription',
+                        "Let's create your first workspace to get started"
+                      )}
             </Card.Description>
           </Card.Header>
           <Card.Content>
-            <div {...stylex.props(styles.formStack)}>
+            <form
+              noValidate
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (canSubmit) onSubmit();
+              }}
+              {...stylex.props(styles.formStack)}
+            >
+              {savedRequests}
               <div {...stylex.props(styles.fieldStack)}>
                 <UiField.Label htmlFor="workspace-name">
-                  {t('organization.workspaceName')}
+                  {t('organization.workspaceName', 'Workspace name')}
                 </UiField.Label>
                 <Input
                   id="workspace-name"
                   type="text"
-                  placeholder={t('organization.workspaceNamePlaceholder', 'My Workspace')}
+                  placeholder={t('organization.workspaceNamePlaceholder', 'My workspace')}
                   value={workspaceName}
                   onChange={(event) => onWorkspaceNameChange(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter' && !creating) {
-                      onSubmit();
-                    }
-                  }}
                   disabled={creating}
-                  xstyle={error ? styles.fieldError : undefined}
+                  aria-invalid={Boolean(error) || undefined}
+                  aria-describedby={error ? WORKSPACE_NAME_ERROR_ID : undefined}
                 />
-                {error ? <p {...stylex.props(surface.error)}>{error}</p> : null}
+                {error ? (
+                  <p id={WORKSPACE_NAME_ERROR_ID} role="alert" {...stylex.props(surface.error)}>
+                    {error}
+                  </p>
+                ) : null}
                 <p {...stylex.props(surface.hint)}>
                   {t(
                     'organization.workspaceNameHint',
@@ -181,7 +215,7 @@ export function CreateWorkspacePage({
               <div {...stylex.props(styles.fieldStack)}>
                 <div {...stylex.props(styles.between)}>
                   <UiField.Label htmlFor="workspace-slug">
-                    {t('organization.workspaceSlug')}
+                    {t('organization.workspaceSlug', 'Workspace slug')}
                   </UiField.Label>
                   <div {...stylex.props(styles.row)}>
                     {canResetSlug ? (
@@ -194,13 +228,26 @@ export function CreateWorkspacePage({
                         {t('organization.workspaceSlugReset')}
                       </button>
                     ) : null}
-                    {workspaceSlug && !slugErrorType ? (
-                      <span {...stylex.props(surface.hint)}>
-                        {slugChecking
-                          ? t('organization.workspaceSlugChecking')
-                          : slugAvailable
-                            ? t('organization.workspaceSlugAvailable')
-                            : null}
+                    {workspaceSlug && !slugErrorType && (slugChecking || slugAvailable) ? (
+                      <span
+                        role="status"
+                        aria-live="polite"
+                        {...stylex.props(
+                          styles.slugStatus,
+                          slugAvailable && !slugChecking && styles.slugStatusAvailable
+                        )}
+                      >
+                        {slugChecking ? (
+                          <>
+                            <Spinner size="small" />
+                            {t('organization.workspaceSlugChecking', 'Checking availability…')}
+                          </>
+                        ) : (
+                          <>
+                            <Check size={13} strokeWidth={2} aria-hidden="true" />
+                            {t('organization.workspaceSlugAvailable', 'Slug available')}
+                          </>
+                        )}
                       </span>
                     ) : null}
                   </div>
@@ -213,10 +260,16 @@ export function CreateWorkspacePage({
                   value={workspaceSlug}
                   onChange={(event) => onWorkspaceSlugChange(event.target.value)}
                   disabled={creating}
-                  xstyle={slugErrorType ? styles.fieldError : undefined}
+                  aria-invalid={Boolean(slugErrorType) || undefined}
+                  aria-describedby={slugErrorType ? WORKSPACE_SLUG_ERROR_ID : undefined}
+                  xstyle={styles.slugInput}
                 />
                 {slugErrorType ? (
-                  <p {...stylex.props(surface.smallError)}>
+                  <p
+                    id={WORKSPACE_SLUG_ERROR_ID}
+                    role="alert"
+                    {...stylex.props(surface.smallError)}
+                  >
                     {t(`organization.workspaceSlugError.${slugErrorType}`)}
                   </p>
                 ) : null}
@@ -227,68 +280,49 @@ export function CreateWorkspacePage({
               {paidRequired ? (
                 <div {...stylex.props(styles.fieldStack, styles.billing)}>
                   <div {...stylex.props(styles.billingHeading)}>
-                    <CreditCard {...stylex.props(surface.smallIcon)} />
                     {t('organization.plusBillingInterval', 'Billing interval')}
                   </div>
-                  <div {...stylex.props(styles.intervals)}>
+                  <div
+                    role="radiogroup"
+                    aria-label={t('organization.plusBillingInterval', 'Billing interval')}
+                    {...stylex.props(styles.intervals)}
+                  >
                     {(['year', 'month'] as const).map((value) => {
-                      const regularOptionMonthCents = pricing
-                        ? value === 'year'
-                          ? Math.round(pricing.yearlyAmountCents / 12)
-                          : pricing.monthlyAmountCents
-                        : 0;
-                      const optionPromoPercent =
-                        pricing && !(value === 'year' && pricing.yearlyOfferKey)
-                          ? value === 'year'
-                            ? (pricing.promo?.yearlyDiscountPercent ?? 0)
-                            : (pricing.promo?.monthlyDiscountPercent ?? 0)
-                          : 0;
-                      const optionReferralPercent =
-                        referralOffer && !(value === 'year' && pricing?.yearlyOfferKey)
-                          ? (referralOffer.policy?.discountPercent ?? 10)
-                          : 0;
-                      const optionDiscountPercent = Math.max(
-                        optionPromoPercent,
-                        optionReferralPercent
-                      );
-                      const discountedOptionMonthCents =
-                        pricing && optionDiscountPercent > 0
-                          ? value === 'year'
-                            ? Math.round(
-                                Math.round(
-                                  (pricing.yearlyAmountCents * (100 - optionDiscountPercent)) / 100
-                                ) / 12
-                              )
-                            : Math.round(
-                                (pricing.monthlyAmountCents * (100 - optionDiscountPercent)) / 100
-                              )
-                          : null;
+                      const option = resolveCheckoutOffer({
+                        interval: value,
+                        pricing,
+                        referralOffer,
+                      });
+                      const selected = billingInterval === value;
                       return (
                         <button
                           key={value}
                           type="button"
+                          role="radio"
+                          aria-checked={selected}
                           onClick={() => onBillingIntervalChange?.(value)}
                           disabled={creating}
                           {...stylex.props(
                             styles.interval,
-                            billingInterval === value
-                              ? styles.intervalSelected
-                              : styles.intervalUnselected
+                            selected ? styles.intervalSelected : styles.intervalUnselected
                           )}
                         >
-                          {value === 'year'
-                            ? `${t('billing.yearly', 'Yearly')} (${t('billing.yearlySaveBadge', 'Save 20%')})`
-                            : t('billing.monthly', 'Monthly')}
-                          {pricing ? (
+                          <span {...stylex.props(styles.intervalLabel)}>
+                            {value === 'year'
+                              ? `${t('billing.yearly', 'Yearly')} (${t('billing.yearlySaveBadge', 'Save 20%')})`
+                              : t('billing.monthly', 'Monthly')}
+                          </span>
+                          {option.regularPerSeatMonthCents !== null ? (
                             <span {...stylex.props(styles.intervalPrice)}>
-                              {discountedOptionMonthCents !== null ? (
+                              {option.discountedPerSeatMonthCents !== null ? (
                                 <>
-                                  <s>{formatUsd(regularOptionMonthCents)}</s>{' '}
+                                  <s>{formatUsd(option.regularPerSeatMonthCents)}</s>{' '}
                                 </>
                               ) : null}
                               {t('organization.plusPricePerSeatMonth', {
                                 price: formatUsd(
-                                  discountedOptionMonthCents ?? regularOptionMonthCents
+                                  option.discountedPerSeatMonthCents ??
+                                    option.regularPerSeatMonthCents
                                 ),
                               })}
                               {value === 'year' ? (
@@ -303,44 +337,16 @@ export function CreateWorkspacePage({
                       );
                     })}
                   </div>
-                  {(() => {
-                    if (!pricing || (billingInterval === 'year' && pricing.yearlyOfferKey)) {
-                      return null;
+                  <CheckoutOfferNotice
+                    notice={
+                      resolveCheckoutOffer({
+                        interval: billingInterval,
+                        pricing,
+                        referralOffer,
+                      }).notice
                     }
-                    const regularCents =
-                      billingInterval === 'year'
-                        ? pricing.yearlyAmountCents
-                        : pricing.monthlyAmountCents;
-                    const promoPercent =
-                      billingInterval === 'year'
-                        ? (pricing.promo?.yearlyDiscountPercent ?? 0)
-                        : (pricing.promo?.monthlyDiscountPercent ?? 0);
-                    const referralPercent = referralOffer
-                      ? (referralOffer.policy?.discountPercent ?? 10)
-                      : 0;
-                    if (promoPercent > 0 && (!referralOffer || promoPercent > referralPercent)) {
-                      return (
-                        <PromoOfferNotice
-                          interval={billingInterval}
-                          regularCents={regularCents}
-                          discountPercent={promoPercent}
-                          policy={pricing.promo?.policy}
-                        />
-                      );
-                    }
-                    if (referralOffer) {
-                      return (
-                        <ReferralOfferNotice
-                          interval={billingInterval}
-                          regularCents={regularCents}
-                          disabled={creating}
-                          onRemove={referralOffer.onRemove}
-                          policy={referralOffer.policy}
-                        />
-                      );
-                    }
-                    return null;
-                  })()}
+                    disabled={creating}
+                  />
                   <p {...stylex.props(surface.hint)}>
                     {t(
                       'organization.plusBillingHelp',
@@ -352,17 +358,10 @@ export function CreateWorkspacePage({
               ) : null}
 
               <Button
+                type="submit"
                 size="large"
-                onClick={onSubmit}
-                disabled={
-                  creating ||
-                  submitDisabled ||
-                  !workspaceName.trim() ||
-                  slugChecking ||
-                  Boolean(slugErrorType) ||
-                  !slugAvailable
-                }
-                {...stylex.props(surface.fullWidth)}
+                disabled={!canSubmit}
+                xstyle={[surface.fullWidth, styles.submit]}
               >
                 {creating ? (
                   <span {...stylex.props(surface.row)}>
@@ -372,21 +371,21 @@ export function CreateWorkspacePage({
                     />
                     {creatingLabel ??
                       (paidRequired
-                        ? t('billing.startingCheckout', 'Starting checkout...')
-                        : t('common.creating'))}
+                        ? t('billing.startingCheckout', 'Starting checkout…')
+                        : t('common.creating', 'Creating…'))}
                   </span>
                 ) : (
                   <span {...stylex.props(surface.row)}>
                     {paidRequired
                       ? t('organization.continueToCheckout', 'Continue to checkout')
-                      : t('organization.createWorkspace', 'Create Workspace')}
+                      : t('organization.createWorkspace', 'Create workspace')}
                     <ArrowRight {...stylex.props(surface.smallIcon, styles.trailingIcon)} />
                   </span>
                 )}
               </Button>
 
               {paidRequired ? <SubscribeConsentNotice {...stylex.props(surface.center)} /> : null}
-            </div>
+            </form>
           </Card.Content>
         </Card.Root>
       </div>
@@ -395,95 +394,157 @@ export function CreateWorkspacePage({
 }
 
 const styles = stylex.create({
-  formStack: {
-    ':is(*) > :where(:not(:last-child))': {
-      'margin-block-start': 0,
-      'margin-block-end': 'calc(var(--spacing) * 3)',
-    },
+  card: {
+    padding: space[6],
+    gap: space[6],
   },
-  fieldStack: {
-    ':is(*) > :where(:not(:last-child))': {
-      'margin-block-start': 0,
-      'margin-block-end': 'calc(var(--spacing) * 1.5)',
-    },
-  },
-  fieldError: { borderColor: themeColors.destructive },
-  back: { marginBottom: themeSpace[2], marginLeft: 'calc(var(--spacing) * -2)' },
   hero: {
+    boxSizing: 'border-box',
     marginInline: 'auto',
-    marginBottom: themeSpace[2.5],
+    marginBottom: space[2],
     display: 'flex',
-    height: themeSpace[10],
-    width: themeSpace[10],
+    width: 48,
+    height: 48,
     alignItems: 'center',
     justifyContent: 'center',
-    borderRadius: themeRadius.lg,
-    backgroundColor: colors.secondaryBackground,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    color: colors.label,
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    backgroundColor: colors.raisedBackground,
+    backgroundImage: sheen.raised,
+    boxShadow: shadow.raised,
   },
-  description: { marginTop: themeSpace[1], whiteSpace: 'pre-line' },
-  between: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
-  row: { display: 'flex', alignItems: 'center', gap: themeSpace[2] },
+  heroMark: {
+    width: 34,
+    height: 34,
+    objectFit: 'contain',
+    userSelect: 'none',
+    pointerEvents: 'none',
+  },
+  title: {
+    textWrap: 'balance',
+  },
+  description: {
+    whiteSpace: 'pre-line',
+    textWrap: 'balance',
+  },
+  formStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[4],
+  },
+  fieldStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1.5],
+  },
+  submit: {
+    marginTop: space[1],
+  },
+  slugInput: {
+    fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
+  },
+  back: { marginBottom: space[2], marginLeft: `calc(${space[2]} * -1)` },
+  between: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+  },
+  row: { display: 'flex', alignItems: 'center', gap: space[2] },
+  slugStatus: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1],
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
+  slugStatusAvailable: {
+    color: colors.success,
+  },
   reset: {
-    fontSize: themeFontSize.xs,
-    lineHeight: themeLineHeight.xs,
-    color: { default: themeColors.mutedForeground, ':hover': themeColors.foreground },
+    padding: 0,
+    borderWidth: 0,
+    borderStyle: 'none',
+    backgroundColor: 'transparent',
+    borderRadius: radius.mini,
+    fontFamily: 'inherit',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: { default: colors.secondaryLabel, ':hover': colors.label },
+    cursor: { default: 'pointer', ':disabled': 'default' },
+    opacity: { default: 1, ':disabled': control.disabledOpacity },
+    pointerEvents: { default: 'auto', ':disabled': 'none' },
+    outlineStyle: 'none',
+    boxShadow: { default: 'none', ':focus-visible': FOCUS_RING },
   },
   billing: {
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
-    borderTopColor: 'hsl(var(--border) / 0.6)',
-    paddingTop: themeSpace[4],
+    borderTopColor: colors.separator,
+    paddingTop: space[4],
   },
   billingHeading: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: themeSpace[2],
-    fontSize: themeFontSize.sm,
-    lineHeight: themeLineHeight.sm,
-    fontWeight: themeFontWeight.medium,
-    color: themeColors.foreground,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    fontWeight: 500,
+    color: colors.label,
   },
   intervals: {
     display: 'grid',
     gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-    borderRadius: themeRadius.lg,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: themeColors.border,
-    backgroundColor: 'hsl(var(--muted) / 0.4)',
-    padding: themeSpace[0.5],
+    gap: space[1],
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    backgroundColor: colors.trayBackground,
+    padding: space[1],
   },
   interval: {
-    borderRadius: themeRadius.md,
-    paddingInline: themeSpace[3],
-    paddingBlock: themeSpace[2],
-    fontSize: themeFontSize.sm,
-    lineHeight: themeLineHeight.sm,
-    fontWeight: themeFontWeight.medium,
-    transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
-    transitionDuration: '150ms',
-    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+    borderWidth: 0,
+    borderStyle: 'none',
+    borderRadius: radius.small,
+    cornerShape: corner.shape,
+    paddingInline: space[2],
+    paddingBlock: space[2],
+    fontFamily: 'inherit',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    fontWeight: 500,
+    textAlign: 'center',
+    cursor: { default: 'pointer', ':disabled': 'default' },
+    opacity: { default: 1, ':disabled': control.disabledOpacity },
+    pointerEvents: { default: 'auto', ':disabled': 'none' },
+    outlineStyle: 'none',
+    transitionProperty: 'color, background-color, box-shadow',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
   },
   intervalSelected: {
-    backgroundColor: themeColors.background,
-    color: themeColors.foreground,
-    boxShadow: themeShadow.xs,
+    backgroundColor: colors.trayRaised,
+    color: colors.label,
+    boxShadow: {
+      default: shadow.card,
+      ':focus-visible': `${FOCUS_RING}, ${shadow.card}`,
+    },
   },
   intervalUnselected: {
-    color: { default: themeColors.mutedForeground, ':hover': themeColors.foreground },
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    color: { default: colors.secondaryLabel, ':hover': colors.label },
+    boxShadow: { default: 'none', ':focus-visible': FOCUS_RING },
+  },
+  intervalLabel: {
+    display: 'block',
+    fontVariantNumeric: 'tabular-nums',
   },
   intervalPrice: {
-    marginTop: themeSpace[0.5],
+    marginTop: space[1],
     display: 'block',
-    fontSize: themeFontSize.xs,
-    lineHeight: themeLineHeight.xs,
-    fontWeight: themeFontWeight.normal,
-    color: themeColors.mutedForeground,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    fontWeight: 400,
+    fontVariantNumeric: 'tabular-nums',
+    textWrap: 'balance',
+    color: colors.secondaryLabel,
   },
-  trailingIcon: { marginLeft: themeSpace[2] },
+  trailingIcon: { marginLeft: space[2] },
 });

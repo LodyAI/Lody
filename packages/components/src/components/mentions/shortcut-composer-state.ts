@@ -13,6 +13,7 @@ export function shortcutComposerScope(
         ? source.localProject
         : undefined;
   const repository = source?.kind === 'github' ? source.repoFullName : source?.githubRepoFullName;
+  const machineId = agent?.machineId ?? local?.machineId;
   return {
     ...(local
       ? {
@@ -21,7 +22,7 @@ export function shortcutComposerScope(
       : repository
         ? { project: { kind: 'github' as const, repository } }
         : {}),
-    ...(agent?.machineId ? { machineId: agent.machineId } : {}),
+    ...(machineId ? { machineId } : {}),
     ...(agent ? { providerKey: `${agent.cliType}:${agent.agentType}` } : {}),
   };
 }

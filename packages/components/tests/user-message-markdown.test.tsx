@@ -8,12 +8,8 @@ import type { MessageTextSpan } from '@lody/shared';
 import { USER_MARKDOWN_REMARK_PLUGINS } from '../src/components/ai-gui/markdown-renderer';
 import { prepareUserMessageMarkdown } from '../src/components/ai-gui/user-message-markdown';
 
-function renderUserMessage(
-  text: string,
-  spans?: Parameters<typeof prepareUserMessageMarkdown>[1],
-  truncated = false
-) {
-  const { source, rehypeChips } = prepareUserMessageMarkdown(text, spans, truncated);
+function renderUserMessage(text: string, spans?: MessageTextSpan[], truncated = false) {
+  const { source, rehypeChips } = prepareUserMessageMarkdown({ text, spans, truncated });
   const components: Components = {
     span: ({ node, ...props }) => (
       <span data-message-chip={node?.properties.dataUserMessageChip} {...props} />

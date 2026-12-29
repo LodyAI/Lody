@@ -5,7 +5,7 @@ import { createPostHogPrivacy } from '../src/lib/posthog-privacy';
 import { identifyPostHogUser } from '../src/lib/posthog-identity';
 import { writeDeviceUsageSharing } from '../src/lib/usage-sharing';
 
-it('projects persisted batches by default and blocks uploads after opt-out', () => {
+it('uploads application events as captured, keeps SDK events and fields closed, and blocks uploads after opt-out', () => {
   window.localStorage.clear();
   writeDeviceUsageSharing(false);
   const blocked: unknown[] = [];
@@ -89,6 +89,11 @@ it('projects persisted batches by default and blocks uploads after opt-out', () 
       });
       expect(sent).toEqual([
         [
+          { event: 'synthetic-private-name', properties: { platform: 'web' } },
+          {
+            event: 'session/open_in_ide_clicked',
+            properties: { $lib: 'web', platform: 'web' },
+          },
           {
             event: 'session/message_submit_requested',
             offset: 0,
@@ -97,6 +102,7 @@ it('projects persisted batches by default and blocks uploads after opt-out', () 
               token: 'project',
               distinct_id: 'synthetic_123',
               platform: 'web',
+              user_id: 'me@example.test',
               cli_type: 'builtin',
               agent_type: 'claude',
             },
@@ -108,9 +114,10 @@ it('projects persisted batches by default and blocks uploads after opt-out', () 
               distinct_id: 'synthetic_123',
               platform: 'web',
               cli_type: 'custom',
-              agent_type: 'other',
+              agent_type: 'PRIVATE_CUSTOM_AGENT',
               is_first_message: true,
               project_kind: 'local',
+              workspace_id: 'private_ws',
             },
           },
           {
@@ -132,6 +139,7 @@ it('projects persisted batches by default and blocks uploads after opt-out', () 
               platform: 'web',
               wall_kind: 'free_session_limit',
               upgrade_cta_visible: false,
+              workspace_id: 'private_ws',
             },
           },
         ],
@@ -210,6 +218,15 @@ it('toggles off and back on immediately across reopen even when cloud queries or
   const { initI18n } = await import('../src/i18n');
   await initI18n('en');
   vi.stubGlobal('__LODY_ELECTRON__', true);
+  const { rendererStreamsHost } = await import('../src/lib/streams-host');
+  const { createStreamsAttribution } = await import('@lody/shared/streams-attribution');
+  const target = 'https://streams.example.test/ds/lody/synthetic';
+  const { fetch: send } = createStreamsAttribution(rendererStreamsHost(), {
+    target,
+    action: 'machine_rpc',
+    fetch: async (_, init) => new Response(null, { headers: init?.headers }),
+  });
+  const context = async () => (await send(target)).headers.get('X-Loro-Context');
   const nativeCalls: boolean[] = [];
   vi.stubGlobal('ipc', {
     invoke: async (channel: string, enabled: boolean) => {
@@ -252,6 +269,7 @@ it('toggles off and back on immediately across reopen even when cloud queries or
   const toggle = () => host.querySelector<HTMLButtonElement>('[role="switch"]')!;
   try {
     await renderOpen(true);
+    expect(await context()).toBeNull();
     expect(toggle().disabled).toBe(false);
     expect(toggle().getAttribute('aria-checked')).toBe('true');
 
@@ -261,6 +279,7 @@ it('toggles off and back on immediately across reopen even when cloud queries or
     expect(host.querySelectorAll('button')).toHaveLength(1);
     expect(nativeCalls).toEqual([false]);
     expect(usageSharingAllowed()).toBe(false);
+    expect(await context()).toBeNull();
 
     // Close and reopen Settings while cloud query is still loading and save previously failed:
     await renderOpen(false);
@@ -274,6 +293,12 @@ it('toggles off and back on immediately across reopen even when cloud queries or
     expect(toggle().getAttribute('aria-checked')).toBe('true');
     expect(nativeCalls).toEqual([false, true]);
     expect(usageSharingAllowed()).toBe(true);
+    const initial = await context();
+    expect(initial).toContain('entry=ui;action=machine_rpc');
+    await act(async () => toggle().click());
+    expect(await context()).toBeNull();
+    await act(async () => toggle().click());
+    expect(await context()).not.toContain(initial!.match(/instance=[a-f0-9]+/u)![0]);
     expect(host.querySelectorAll('button')).toHaveLength(1);
 
     shouldRejectSave = false;

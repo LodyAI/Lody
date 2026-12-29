@@ -29,12 +29,53 @@ vi.mock('../src/lib/deferred-posthog', () => ({
 }));
 
 vi.mock('../src/components/preloaded-main-layout', () => ({
+  PreloadedMainLayout: ({ children }: { children: ReactNode }) => children,
   preloadMainLayout: () => Promise.resolve(),
 }));
 
+// Keep the cloud route and its workspace scope live; isolate unrelated subscriptions.
+vi.mock('../src/lib/app-platform', async (original) => ({
+  ...(await original<typeof import('../src/lib/app-platform')>()),
+  isLocalAppPlatform: () => false,
+}));
+vi.mock('../src/hooks/useStableSession', () => ({
+  useStableSession: () => ({ hasLocalToken: true }),
+}));
+vi.mock('../src/hooks/useOrganization', () => ({
+  useOrganization: () => ({ organizations: [{ slug: 'acme' }] }),
+}));
+vi.mock('../src/hooks/use-visible-machine-metas', () => ({
+  useVisibleMachineMetas: () => ({ machines: new Map() }),
+}));
+vi.mock('../src/hooks/use-machine-online-status', () => ({ useOnlineMachineIds: () => new Set() }));
+vi.mock('../src/hooks/use-lody-live-activity', () => ({ useLodyLiveActivity: () => {} }));
+vi.mock('../src/components/workspace-sync-stuck-reporter', () => ({
+  WorkspaceSyncStuckReporter: () => null,
+}));
+vi.mock('../src/hooks/use-billing-overview-preload', () => ({
+  BillingOverviewPreload: () => null,
+}));
+vi.mock('../src/hooks/use-workspace-notifications', () => ({
+  useWorkspaceNotificationMutation: () => () => {},
+}));
+vi.mock('../src/lib/push-notifications', () => ({ installPushPort: () => {} }));
+vi.mock('@lody/platform/react', async (original) => ({
+  ...(await original<typeof import('@lody/platform/react')>()),
+  useCloudMutation: () => () => {},
+  useCloudQuery: () => undefined,
+}));
+vi.mock('../src/components/authenticated-workspace-content', () => ({
+  AuthenticatedWorkspaceContent: () => <article>Session detail</article>,
+}));
+import { Route as AuthRoute } from '../src/routes/$workspaceName/_auth';
+import { userAtom } from '../src/atoms';
 import 'fake-indexeddb/auto';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
-import { docMetaCacheScopeAtom } from '../src/atoms/doc-meta';
+import {
+  docMetaCacheScopeAtom,
+  docMetaSubscriptionAtom,
+  triggerDocMetaRescanAtom,
+} from '../src/atoms/doc-meta';
 import {
   runtimeAtom,
   workspaceRuntimeInitFailureAtom,
@@ -373,6 +414,51 @@ function WorkspaceDataRoute({
 
 describe('WorkspaceDataWait', () => {
   const bootShell = () => container.querySelector('[data-lody-boot-shell]');
+
+  it('replaces the mounted detail pane during a metadata rescan of the same workspace', async () => {
+    const store = createWorkspaceStore({ scan: 'pending' });
+    store.set(userAtom, { id: 'user-1', name: 'Test User', email: 'test@example.com' });
+    vi.spyOn(AuthRoute, 'useParams').mockReturnValue({ workspaceName: 'acme' });
+    const Layout = AuthRoute.options.component!;
+    const scan = Promise.withResolvers<[]>();
+    const listDoc = vi.fn(async (): Promise<[]> => []);
+    store.set(runtimeAtom, {
+      ...runtime,
+      repo: { listDoc, watch: () => ({ unsubscribe() {} }) },
+    } as unknown as WorkspaceRuntime);
+    const unsubscribe = store.sub(docMetaSubscriptionAtom, () => {});
+    try {
+      await act(async () => {});
+      renderNode(
+        store,
+        <TestCloudPlatformProvider>
+          <Layout />
+        </TestCloudPlatformProvider>,
+        'acme'
+      );
+      const detail = container.querySelector('article');
+      expect(detail?.textContent).toBe('Session detail');
+      listDoc.mockReturnValueOnce(scan.promise);
+      await act(async () => store.set(triggerDocMetaRescanAtom));
+      expect(detail?.isConnected).toBe(false);
+      expect(
+        container.querySelector(
+          '[data-loading-placeholder-scope="content"] img.lody-boot-shell__mark'
+        )
+      ).not.toBeNull();
+      expect(container.querySelector('article')).toBeNull();
+      expect(
+        container.querySelector(
+          '[data-loading-placeholder-scope="content"] [data-testid="workspace-loading"]'
+        )?.textContent
+      ).toBe('Loading workspace');
+      await act(async () => scan.resolve([]));
+      expect(container.querySelector('article')?.textContent).toBe('Session detail');
+      expect(container.querySelector('[data-loading-placeholder-scope]')).toBeNull();
+    } finally {
+      unsubscribe();
+    }
+  });
 
   it('treats a workspace opened by another account as a cold start', () => {
     const store = createWorkspaceStore({ scan: 'pending' });

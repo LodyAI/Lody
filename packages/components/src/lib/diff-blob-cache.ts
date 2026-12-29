@@ -1,5 +1,6 @@
 export const DIFF_BLOB_CACHE_DB = 'lody:diff-blobs-v1';
 const MAX_BYTES = 64 * 1024 * 1024;
+const TOUCH_THROTTLE_MS = 60_000;
 
 type CachedBlob = { id: string; bytes: Uint8Array; size: number; touched: number };
 
@@ -8,37 +9,40 @@ export class DiffBlobCache {
   private readonly memory = new Map<string, Uint8Array>();
   private bytes = 0;
   private revision = 0;
+  private dbPromise: Promise<IDBDatabase> | null = null;
   get epoch(): number {
     return this.revision;
   }
 
-  async get(scope: string, key: string, persist: boolean): Promise<Uint8Array | undefined> {
-    const epoch = this.revision;
+  /** Fast synchronous lookup for already-verified in-memory blobs. */
+  getMemory(scope: string, key: string): Uint8Array | undefined {
     const id = `${scope}\0${key}`;
     const hit = this.memory.get(id);
-    if (hit) {
-      this.memory.delete(id);
-      this.memory.set(id, hit);
-      return hit;
-    }
+    if (!hit) return undefined;
+    this.memory.delete(id);
+    this.memory.set(id, hit);
+    return hit;
+  }
+
+  async get(scope: string, key: string, persist: boolean): Promise<Uint8Array | undefined> {
+    const epoch = this.revision;
+    const hit = this.getMemory(scope, key);
+    if (hit) return hit;
     if (!persist) return undefined;
+    const id = `${scope}\0${key}`;
     try {
-      const db = await openCache();
-      try {
-        const tx = db.transaction(['blobs', 'sizes'], 'readwrite');
-        const store = tx.objectStore('blobs');
-        const done = transactionDone(tx);
-        const row = await requestResult<CachedBlob | undefined>(store.get(id));
-        if (row) {
-          store.put({ ...row, touched: Date.now() });
-          tx.objectStore('sizes').put({ id, size: row.size, touched: Date.now() });
+      const db = await this.openDb();
+      const tx = this.beginTransaction(db, 'blobs', 'readonly');
+      const row = await requestResult<CachedBlob | undefined>(tx.objectStore('blobs').get(id));
+      await transactionDone(tx);
+      if (row) {
+        if (epoch === this.revision) this.remember(id, row.bytes);
+        const now = Date.now();
+        if (now - row.touched > TOUCH_THROTTLE_MS) {
+          void this.touchSizeMetadata(db, id, row.size, now);
         }
-        await done;
-        if (row && epoch === this.revision) this.remember(id, row.bytes);
-        return row?.bytes;
-      } finally {
-        db.close();
       }
+      return row?.bytes;
     } catch {
       return undefined;
     }
@@ -50,22 +54,23 @@ export class DiffBlobCache {
     this.remember(id, bytes);
     if (!persist) return;
     try {
-      const db = await openCache();
-      try {
-        const tx = db.transaction(['blobs', 'sizes'], 'readwrite');
-        const done = transactionDone(tx);
-        tx.objectStore('blobs').put({
-          id,
-          bytes,
-          size: bytes.length,
-          touched: Date.now(),
-        } satisfies CachedBlob);
-        tx.objectStore('sizes').put({ id, size: bytes.length, touched: Date.now() });
-        const sizes = await requestResult<{ id: string; size: number; touched: number }[]>(
-          tx.objectStore('sizes').getAll()
-        );
-        let total = sizes.reduce((sum, row) => sum + row.size, 0);
-        let count = sizes.length;
+      const db = await this.openDb();
+      const tx = this.beginTransaction(db, ['blobs', 'sizes'], 'readwrite');
+      const done = transactionDone(tx);
+      const now = Date.now();
+      tx.objectStore('blobs').put({
+        id,
+        bytes,
+        size: bytes.length,
+        touched: now,
+      } satisfies CachedBlob);
+      tx.objectStore('sizes').put({ id, size: bytes.length, touched: now });
+      const sizes = await requestResult<{ id: string; size: number; touched: number }[]>(
+        tx.objectStore('sizes').getAll()
+      );
+      let total = sizes.reduce((sum, row) => sum + row.size, 0);
+      let count = sizes.length;
+      if (total > MAX_BYTES || count > 2048) {
         for (const row of sizes.sort((a, b) => a.touched - b.touched)) {
           if (total <= MAX_BYTES && count <= 2048) break;
           tx.objectStore('blobs').delete(row.id);
@@ -73,10 +78,8 @@ export class DiffBlobCache {
           total -= row.size;
           count--;
         }
-        await done;
-      } finally {
-        db.close();
       }
+      await done;
     } catch {
       /* A cache quota failure never makes an authorized file unreadable. */
     }
@@ -89,16 +92,12 @@ export class DiffBlobCache {
     this.memory.delete(id);
     if (!persist) return;
     try {
-      const db = await openCache();
-      try {
-        const tx = db.transaction(['blobs', 'sizes'], 'readwrite');
-        const done = transactionDone(tx);
-        tx.objectStore('blobs').delete(id);
-        tx.objectStore('sizes').delete(id);
-        await done;
-      } finally {
-        db.close();
-      }
+      const db = await this.openDb();
+      const tx = this.beginTransaction(db, ['blobs', 'sizes'], 'readwrite');
+      const done = transactionDone(tx);
+      tx.objectStore('blobs').delete(id);
+      tx.objectStore('sizes').delete(id);
+      await done;
     } catch {
       /* A corrupt cache entry will be verified again before use. */
     }
@@ -108,6 +107,59 @@ export class DiffBlobCache {
     this.revision++;
     this.memory.clear();
     this.bytes = 0;
+  }
+
+  private openDb(): Promise<IDBDatabase> {
+    if (this.dbPromise) return this.dbPromise;
+    const promise = openCache().then(
+      (db) => {
+        db.onversionchange = () => {
+          db.close();
+          if (this.dbPromise === promise) this.dbPromise = null;
+        };
+        db.onclose = () => {
+          if (this.dbPromise === promise) this.dbPromise = null;
+        };
+        return db;
+      },
+      (error) => {
+        if (this.dbPromise === promise) this.dbPromise = null;
+        throw error;
+      }
+    );
+    this.dbPromise = promise;
+    return promise;
+  }
+
+  private beginTransaction(
+    db: IDBDatabase,
+    storeNames: string | readonly string[],
+    mode: IDBTransactionMode
+  ): IDBTransaction {
+    try {
+      return db.transaction(storeNames as string | string[], mode);
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'InvalidStateError') {
+        this.dbPromise = null;
+      }
+      throw error;
+    }
+  }
+
+  private async touchSizeMetadata(
+    db: IDBDatabase,
+    id: string,
+    size: number,
+    touched: number
+  ): Promise<void> {
+    try {
+      const tx = this.beginTransaction(db, 'sizes', 'readwrite');
+      const done = transactionDone(tx);
+      tx.objectStore('sizes').put({ id, size, touched });
+      await done;
+    } catch {
+      /* Metadata touch is best-effort LRU bookkeeping only. */
+    }
   }
   private remember(id: string, value: Uint8Array): void {
     const old = this.memory.get(id);

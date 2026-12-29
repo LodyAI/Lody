@@ -8,7 +8,7 @@ export const LODY_LOG_RETENTION_DAYS = 7;
 export const LODY_LOG_RETENTION_MS = LODY_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 export const LODY_LOG_RETENTION_MAX_FILES = `${LODY_LOG_RETENTION_DAYS}d`;
 
-const MANAGED_JSONL_FILE_PATTERN = /\.jsonl(?:\.gz)?$/i;
+const MANAGED_JSONL_FILE_PATTERN = /\.jsonl(?:\.(?:gz|zst))?$/i;
 
 // Daily-log naming lives in `log-files.ts` so retention and the log readers
 // cannot drift apart on what a rotated file is called.

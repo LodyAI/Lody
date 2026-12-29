@@ -22,6 +22,15 @@ export class E2eeClientUpgradeRequiredError extends Error {
   }
 }
 
+/** Encrypted workspaces require WebAssembly for private-key cryptography (no JS fallback). */
+export class E2eeWebAssemblyUnavailableError extends Error {
+  readonly code = 'e2ee_wasm_unavailable';
+  constructor() {
+    super('e2ee_wasm_unavailable');
+    this.name = 'E2eeWebAssemblyUnavailableError';
+  }
+}
+
 export const E2EE_WORKSPACE_ACTION_TIMEOUT_MS = 30_000;
 
 /** Bounded timeout for critical Convex E2EE actions so a half-open socket cannot lock forms. */

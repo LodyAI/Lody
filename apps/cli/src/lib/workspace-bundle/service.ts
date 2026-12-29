@@ -4,7 +4,7 @@ import type { JsonObject, LoroRepo } from 'loro-repo';
 import { localSessionFileBlobs, restoreSessionFileBlobs } from './blobs';
 import { createBundleWriter, openBundle } from './bundle-file';
 import { META_ROOM_ID } from './codecs';
-import { exportWorkspaceBundle } from './export';
+import { exportWorkspaceBundle, type BundleMeta } from './export';
 import {
   applyWorkspaceImport,
   IMPORT_ROLES,
@@ -19,6 +19,8 @@ import type { BundleGap } from './manifest';
 export type BundleWorkspace = {
   id: string;
   repo: LoroRepo<JsonObject>;
+  /** Workspace Meta, when it is not the repo's own Meta Flock (native Workspace Meta). */
+  meta?: BundleMeta;
   syncRoom?: (roomId: string, model: 'meta' | 'loro' | 'flock') => Promise<void>;
   releaseRoom?: (roomId: string, model: 'loro' | 'flock') => Promise<void>;
   /** Visible turns of a Roost conversation, read through the session backend. */
@@ -59,6 +61,7 @@ export async function runWorkspaceExport(input: {
   try {
     const manifest = await exportWorkspaceBundle({
       repo: workspace.repo,
+      ...(workspace.meta ? { meta: workspace.meta } : {}),
       workspaceId: workspace.id,
       writer,
       source: {
@@ -117,6 +120,7 @@ export async function runWorkspaceImport(input: {
     const plan = await planWorkspaceImport({
       bundle,
       repo: workspace.repo,
+      ...(workspace.meta ? { meta: workspace.meta } : {}),
       workspaceId: workspace.id,
       role: input.role,
       actorUserId: input.actor.userId,
@@ -126,6 +130,7 @@ export async function runWorkspaceImport(input: {
       plan,
       bundle,
       repo: workspace.repo,
+      ...(workspace.meta ? { meta: workspace.meta } : {}),
       journalPath: path.join(input.journalDir, `${workspace.id}-${plan.digest}.json`),
       actor: { userId: input.actor.userId },
       ...(workspace.releaseRoom ? { releaseRoom: workspace.releaseRoom } : {}),

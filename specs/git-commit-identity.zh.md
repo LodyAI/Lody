@@ -49,7 +49,7 @@ WorkspaceFlock 偏好读取和按需云端账户资料查询各自限时 3 秒�
 确需查询时配合 5 分钟 TTL 缓存与失败复用旧缓存（stale-while-error）。纯本地模式下会过滤占位邮箱
 `local@lody.local` 且不发起任何云端请求。
 
-用户可在 **设置 → 偏好设置 → Git 提交身份** 或通过 `lody git-identity show|set|reset` 配置。
+用户可在 **设置 → 偏好设置 → 高级 → Git 提交身份** 或通过 `lody git-identity show|set|reset` 配置。
 切换请求者或修改配置不会重启运行中的 ACP 进程或 sandbox；更改对新启动的会话或重启后的 Agent 生效。
 
 ## 证据

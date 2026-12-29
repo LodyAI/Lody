@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { KeyRound, Plus, Trash2 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
@@ -30,7 +30,13 @@ import { CollapsibleSection, Field, FormMessage, Section } from './form-primitiv
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
 
 const styles = stylex.create({
-  list: { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: space[1.5] },
+  list: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    gap: space[1.5],
+    width: '100%',
+  },
   listRow: { display: 'flex', alignItems: 'center', gap: space[1.5], width: '100%' },
   keyValueRow: {
     display: 'grid',
@@ -44,7 +50,7 @@ const styles = stylex.create({
 
 type KeyValueDraft = { key: string; value: string };
 
-type McpConnectionFormDraft = {
+export type McpConnectionFormDraft = {
   name: string;
   description: string;
   transport: McpTransport;
@@ -77,14 +83,17 @@ const emptyConnectionFields = (transport: McpTransport) => ({
   headers: [] as KeyValueDraft[],
 });
 
-const createMcpConnectionFormDraft = (entry?: WorkspaceMcpServerMeta): McpConnectionFormDraft => {
+const createMcpConnectionFormDraft = (
+  entry?: WorkspaceMcpServerMeta,
+  defaultEnabled?: boolean
+): McpConnectionFormDraft => {
   const transport = entry?.transport ?? 'stdio';
   const connection = entry ? publicMcpServer(entry).connection : undefined;
   return {
     name: entry?.name ?? '',
     description: entry?.description ?? '',
     transport,
-    enabledByDefault: entry?.enabledByDefault ?? false,
+    enabledByDefault: defaultEnabled ?? entry?.enabledByDefault ?? false,
     ...emptyConnectionFields(transport),
     ...(connection?.transport === 'stdio'
       ? {
@@ -196,6 +205,10 @@ export function mcpEditorAccess(
 
 export function McpConnectionForm({
   initialEntry,
+  initialDraft,
+  initialDefaultEnabled,
+  defaultMachineName,
+  defaultDisabled = false,
   submitting = false,
   error,
   onSubmit,
@@ -204,11 +217,20 @@ export function McpConnectionForm({
   xstyle,
   authentication,
   official,
+  machineFirst = false,
 }: {
   initialEntry?: WorkspaceMcpServerMeta;
+  /** What was typed before a failed save; `initialEntry` stays the saved baseline. */
+  initialDraft?: McpConnectionFormDraft;
+  /** Overrides `initialEntry.enabledByDefault` when editing defaults for a specific machine. */
+  initialDefaultEnabled?: boolean;
+  /** When set, labels the default switch as applying to this machine. */
+  defaultMachineName?: string;
+  /** Disables changing the default switch (e.g. viewing a shared machine owned by someone else). */
+  defaultDisabled?: boolean;
   submitting?: boolean;
   error?: string;
-  onSubmit: (value: McpConnectionFormValue) => void | Promise<void>;
+  onSubmit: (value: McpConnectionFormValue, draft: McpConnectionFormDraft) => void | Promise<void>;
   onCancel: () => void;
   className?: string;
   xstyle?: stylex.StyleXStyles;
@@ -219,9 +241,19 @@ export function McpConnectionForm({
    * optional.
    */
   official?: OfficialMcpTemplate;
+  /**
+   * An existing entry read from one machine: that machine's result and
+   * sign-in lead, and the configuration every machine shares folds below.
+   */
+  machineFirst?: boolean;
 }) {
   const { t } = useTranslation();
   const fieldId = useId();
+  const nameRef = useRef<HTMLInputElement>(null);
+  const pendingNameFocusRef = useRef(false);
+  const [submitted, setSubmitted] = useState(false);
+  const [nameTouched, setNameTouched] = useState(false);
+  const [sharedConfigOpen, setSharedConfigOpen] = useState(false);
   const [access] = useState(() => mcpEditorAccess(official, initialEntry));
   const hideDescription = Boolean(official);
   const advancedCredentials = Boolean(official);
@@ -232,7 +264,9 @@ export function McpConnectionForm({
           interpolation: { escapeValue: false },
         })
       : undefined;
-  const [draft, setDraft] = useState(() => createMcpConnectionFormDraft(initialEntry));
+  const [draft, setDraft] = useState(
+    () => initialDraft ?? createMcpConnectionFormDraft(initialEntry, initialDefaultEnabled)
+  );
   const setTransport = (transport: McpTransport) => {
     setDraft((current) => ({
       name: current.name,
@@ -242,16 +276,36 @@ export function McpConnectionForm({
       ...emptyConnectionFields(transport),
     }));
   };
+  const nameMissing = draft.name.trim().length === 0;
+  const showNameRequired = nameMissing && (submitted || nameTouched);
+  useEffect(() => {
+    if (!sharedConfigOpen || !pendingNameFocusRef.current) return;
+    pendingNameFocusRef.current = false;
+    nameRef.current?.focus();
+  }, [sharedConfigOpen]);
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    void onSubmit(buildMcpConnectionFormValue(draft, initialEntry));
+    if (nameMissing) {
+      setSubmitted(true);
+      if (machineFirst && !sharedConfigOpen) {
+        pendingNameFocusRef.current = true;
+        setSharedConfigOpen(true);
+      } else {
+        nameRef.current?.focus();
+      }
+      return;
+    }
+    void onSubmit(buildMcpConnectionFormValue(draft, initialEntry), draft);
   };
   const isStdio = draft.transport === 'stdio';
   const dirty =
     !initialEntry ||
     JSON.stringify(buildMcpConnectionFormValue(draft, initialEntry)) !==
       JSON.stringify(
-        buildMcpConnectionFormValue(createMcpConnectionFormDraft(initialEntry), initialEntry)
+        buildMcpConnectionFormValue(
+          createMcpConnectionFormDraft(initialEntry, initialDefaultEnabled),
+          initialEntry
+        )
       );
 
   const tokenFirst = access === 'token' && !isStdio;
@@ -276,147 +330,187 @@ export function McpConnectionForm({
     </Field>
   );
 
-  return (
-    <form {...withClassName(stylex.props(catalog.editorForm, xstyle), className)} onSubmit={submit}>
-      <div {...withClassName(stylex.props(catalog.editorBody), 'scrollbar-pro')}>
-        <Section title={t('settings.mcp.form.sectionIdentity')}>
-          <Field htmlFor={`${fieldId}-name`} label={t('settings.mcp.form.name')}>
-            <Input
-              id={`${fieldId}-name`}
-              required
-              autoComplete="off"
-              placeholder={t('settings.mcp.form.namePlaceholder')}
-              value={draft.name}
+  const identitySection = (
+    <>
+      <Section title={t('settings.mcp.form.sectionIdentity')}>
+        <Field
+          htmlFor={`${fieldId}-name`}
+          label={t('settings.mcp.form.name')}
+          errorId={`${fieldId}-name-error`}
+          error={
+            showNameRequired
+              ? t('settings.mcp.errors.nameRequired', 'Give this server a name.')
+              : undefined
+          }
+        >
+          <Input
+            ref={nameRef}
+            id={`${fieldId}-name`}
+            autoComplete="off"
+            placeholder={t('settings.mcp.form.namePlaceholder')}
+            aria-invalid={showNameRequired || undefined}
+            aria-describedby={showNameRequired ? `${fieldId}-name-error` : undefined}
+            value={draft.name}
+            onBlur={() => setNameTouched(true)}
+            onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))}
+          />
+        </Field>
+        <Field label={t('settings.mcp.form.transport')}>
+          <TransportToggle value={draft.transport} onChange={setTransport} />
+        </Field>
+        {hideDescription ? null : (
+          <Field
+            htmlFor={`${fieldId}-description`}
+            label={t('settings.mcp.form.description')}
+            hint={t('settings.mcp.form.descriptionHint')}
+          >
+            <Textarea
+              id={`${fieldId}-description`}
+              rows={2}
+              resize="none"
+              value={draft.description}
               onChange={(event) =>
-                setDraft((current) => ({ ...current, name: event.target.value }))
+                setDraft((current) => ({ ...current, description: event.target.value }))
               }
             />
           </Field>
-          <Field label={t('settings.mcp.form.transport')}>
-            <TransportToggle value={draft.transport} onChange={setTransport} />
+        )}
+      </Section>
+
+      {tokenFirst ? (
+        <Section title={t('settings.mcp.form.sectionAccessToken')}>{tokenField}</Section>
+      ) : null}
+    </>
+  );
+  const connectionSection = (
+    <Section title={t('settings.mcp.form.sectionConnection')} info={t('settings.mcp.form.envHint')}>
+      {isStdio ? (
+        <>
+          <Field
+            htmlFor={`${fieldId}-command`}
+            label={t('settings.mcp.form.command')}
+            icon={<McpTransportIcon transport="stdio" />}
+          >
+            <Input
+              id={`${fieldId}-command`}
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="/absolute/path/to/mcp-server"
+              value={draft.command}
+              onChange={(event) =>
+                setDraft((current) => ({ ...current, command: event.target.value }))
+              }
+            />
           </Field>
-          {hideDescription ? null : (
-            <Field
-              htmlFor={`${fieldId}-description`}
-              label={t('settings.mcp.form.description')}
-              hint={t('settings.mcp.form.descriptionHint')}
+          <StringListEditor
+            label={t('settings.mcp.form.arguments')}
+            addLabel={t('settings.mcp.form.addArgument')}
+            values={draft.args}
+            placeholder="--flag"
+            onChange={(args) => setDraft((current) => ({ ...current, args }))}
+          />
+          <KeyValueEditor
+            label={t('settings.mcp.form.environment')}
+            addLabel={t('settings.mcp.form.addEnvironment')}
+            rows={draft.env}
+            onChange={(env) => setDraft((current) => ({ ...current, env }))}
+          />
+          <StringListEditor
+            label={t('settings.mcp.form.envPassthrough')}
+            addLabel={t('settings.mcp.form.addPassthrough')}
+            hint={t('settings.mcp.form.envPassthroughHint')}
+            values={draft.envPassthrough}
+            placeholder="API_TOKEN"
+            onChange={(envPassthrough) => setDraft((current) => ({ ...current, envPassthrough }))}
+          />
+        </>
+      ) : (
+        <>
+          <Field
+            htmlFor={`${fieldId}-url`}
+            label={t('settings.mcp.form.url')}
+            icon={<McpTransportIcon transport="http" />}
+          >
+            <Input
+              id={`${fieldId}-url`}
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="https://mcp.example.com/mcp"
+              value={draft.url}
+              onChange={(event) => setDraft((current) => ({ ...current, url: event.target.value }))}
+            />
+          </Field>
+          <CollapsibleSection
+            title={
+              !advancedCredentials
+                ? t('settings.mcp.authentication.manual')
+                : tokenFirst
+                  ? t('settings.mcp.form.advancedHeaders')
+                  : t('settings.mcp.form.advancedCredentials')
+            }
+          >
+            {tokenFirst ? null : tokenField}
+            <KeyValueEditor
+              label={t('settings.mcp.form.headers')}
+              addLabel={t('settings.mcp.form.addHeader')}
+              rows={draft.headers}
+              keyPlaceholder="X-Header"
+              onChange={(headers) => setDraft((current) => ({ ...current, headers }))}
+            />
+          </CollapsibleSection>
+        </>
+      )}
+    </Section>
+  );
+
+  return (
+    <form
+      {...withClassName(stylex.props(catalog.editorForm, xstyle), className)}
+      noValidate
+      onSubmit={submit}
+    >
+      <div {...withClassName(stylex.props(catalog.editorBody), 'scrollbar-pro')}>
+        {machineFirst ? (
+          <>
+            {authentication?.(dirty, draft.transport)}
+            <CollapsibleSection
+              title={t('settings.mcp.form.sharedConfig')}
+              open={sharedConfigOpen}
+              onOpenChange={setSharedConfigOpen}
             >
-              <Textarea
-                id={`${fieldId}-description`}
-                rows={2}
-                resize="none"
-                value={draft.description}
-                onChange={(event) =>
-                  setDraft((current) => ({ ...current, description: event.target.value }))
-                }
-              />
-            </Field>
-          )}
-        </Section>
-
-        {tokenFirst ? (
-          <Section title={t('settings.mcp.form.sectionAccessToken')}>{tokenField}</Section>
-        ) : null}
-        {access ? authentication?.(dirty, draft.transport) : null}
-
-        <Section
-          title={t('settings.mcp.form.sectionConnection')}
-          info={t('settings.mcp.form.envHint')}
-        >
-          {isStdio ? (
-            <>
-              <Field
-                htmlFor={`${fieldId}-command`}
-                label={t('settings.mcp.form.command')}
-                icon={<McpTransportIcon transport="stdio" />}
-              >
-                <Input
-                  id={`${fieldId}-command`}
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder="/absolute/path/to/mcp-server"
-                  value={draft.command}
-                  onChange={(event) =>
-                    setDraft((current) => ({ ...current, command: event.target.value }))
-                  }
-                />
-              </Field>
-              <StringListEditor
-                label={t('settings.mcp.form.arguments')}
-                addLabel={t('settings.mcp.form.addArgument')}
-                values={draft.args}
-                placeholder="--flag"
-                onChange={(args) => setDraft((current) => ({ ...current, args }))}
-              />
-              <KeyValueEditor
-                label={t('settings.mcp.form.environment')}
-                addLabel={t('settings.mcp.form.addEnvironment')}
-                rows={draft.env}
-                onChange={(env) => setDraft((current) => ({ ...current, env }))}
-              />
-              <StringListEditor
-                label={t('settings.mcp.form.envPassthrough')}
-                addLabel={t('settings.mcp.form.addPassthrough')}
-                hint={t('settings.mcp.form.envPassthroughHint')}
-                values={draft.envPassthrough}
-                placeholder="API_TOKEN"
-                onChange={(envPassthrough) =>
-                  setDraft((current) => ({ ...current, envPassthrough }))
-                }
-              />
-            </>
-          ) : (
-            <>
-              <Field
-                htmlFor={`${fieldId}-url`}
-                label={t('settings.mcp.form.url')}
-                icon={<McpTransportIcon transport="http" />}
-              >
-                <Input
-                  id={`${fieldId}-url`}
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder="https://mcp.example.com/mcp"
-                  value={draft.url}
-                  onChange={(event) =>
-                    setDraft((current) => ({ ...current, url: event.target.value }))
-                  }
-                />
-              </Field>
-              <CollapsibleSection
-                title={
-                  !advancedCredentials
-                    ? t('settings.mcp.authentication.manual')
-                    : tokenFirst
-                      ? t('settings.mcp.form.advancedHeaders')
-                      : t('settings.mcp.form.advancedCredentials')
-                }
-              >
-                {tokenFirst ? null : tokenField}
-                <KeyValueEditor
-                  label={t('settings.mcp.form.headers')}
-                  addLabel={t('settings.mcp.form.addHeader')}
-                  rows={draft.headers}
-                  keyPlaceholder="X-Header"
-                  onChange={(headers) => setDraft((current) => ({ ...current, headers }))}
-                />
-              </CollapsibleSection>
-            </>
-          )}
-        </Section>
-
-        {access ? null : authentication?.(dirty, draft.transport)}
+              <p {...stylex.props(catalog.blockHint)}>{t('settings.mcp.sharedScope')}</p>
+              {identitySection}
+              {connectionSection}
+            </CollapsibleSection>
+          </>
+        ) : (
+          <>
+            {identitySection}
+            {access ? authentication?.(dirty, draft.transport) : null}
+            {connectionSection}
+            {access ? null : authentication?.(dirty, draft.transport)}
+          </>
+        )}
 
         <div {...stylex.props(surface.formBlock, catalog.blockRow)}>
           <div {...stylex.props(catalog.blockText)}>
             <UiField.Label htmlFor={`${fieldId}-default`}>
-              {t('settings.mcp.form.defaultEnabled')}
+              {defaultMachineName
+                ? t('settings.mcp.form.defaultEnabledForMachine', { machine: defaultMachineName })
+                : t('settings.mcp.form.defaultEnabled')}
             </UiField.Label>
-            <p {...stylex.props(catalog.blockHint)}>{t('settings.mcp.form.defaultEnabledHint')}</p>
+            <p {...stylex.props(catalog.blockHint)}>
+              {defaultMachineName
+                ? t('settings.mcp.form.defaultEnabledForMachineHint', {
+                    machine: defaultMachineName,
+                  })
+                : t('settings.mcp.form.defaultEnabledHint')}
+            </p>
           </div>
           <Switch
             id={`${fieldId}-default`}
             checked={draft.enabledByDefault}
+            disabled={defaultDisabled}
             onCheckedChange={(enabledByDefault) =>
               setDraft((current) => ({ ...current, enabledByDefault }))
             }
@@ -430,7 +524,7 @@ export function McpConnectionForm({
         <Button type="button" variant="secondary" disabled={submitting} onClick={onCancel}>
           {t('common.close')}
         </Button>
-        <Button type="submit" disabled={submitting || draft.name.trim().length === 0}>
+        <Button type="submit" disabled={submitting}>
           {submitting ? <Spinner size="small" aria-hidden="true" /> : null}
           {submitting
             ? t('settings.mcp.form.saving')
@@ -540,7 +634,7 @@ function StringListEditor({
             placeholder={placeholder}
             autoComplete="off"
             spellCheck={false}
-            className={stylex.props(styles.grow).className}
+            xstyle={styles.grow}
             onChange={(event) =>
               onChange(
                 values.map((item, itemIndex) => (itemIndex === index ? event.target.value : item))

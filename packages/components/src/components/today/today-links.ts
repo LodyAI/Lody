@@ -11,8 +11,8 @@ export type TodayEmbed =
 
 // An address starts after a non-address character and stops at whitespace, a mention
 // (U+FFFC), angle brackets, or CJK / full-width punctuation written right after it.
-const CANDIDATE =
-  /(?<![\w@.\/:-])(?:https?:\/\/|www\.)[^\s￼<>　-〿＀-￯‘-‟]+/giu;
+const CANDIDATE = /(?:https?:\/\/|www\.)[^\s￼<>　-〿＀-￯‘-‟]+/giu;
+const ADDRESS_PREFIX_CHAR = /[\w@.\/:-]/;
 const TRAILING_PUNCTUATION = /[.,;:!?'"*_~]$/;
 const CLOSERS: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
 
@@ -51,6 +51,7 @@ export function findTodayLinks(text: string): TodayLink[] {
   if (!text.includes('http') && !/www\./i.test(text)) return [];
   const links: TodayLink[] = [];
   for (const match of text.matchAll(CANDIDATE)) {
+    if (match.index > 0 && ADDRESS_PREFIX_CHAR.test(text[match.index - 1] ?? '')) continue;
     const value = trimEnd(match[0]);
     const href = toHref(value);
     if (!href || /^https?:\/\/$/i.test(value)) continue;
@@ -76,8 +77,7 @@ function parseStartSeconds(value: string | null): number | undefined {
   if (/^\d+s?$/.test(value)) return Number.parseInt(value, 10) || undefined;
   const parts = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/.exec(value);
   if (!parts || !value) return undefined;
-  const seconds =
-    Number(parts[1] ?? 0) * 3600 + Number(parts[2] ?? 0) * 60 + Number(parts[3] ?? 0);
+  const seconds = Number(parts[1] ?? 0) * 3600 + Number(parts[2] ?? 0) * 60 + Number(parts[3] ?? 0);
   return seconds || undefined;
 }
 
@@ -113,7 +113,9 @@ export function todayEmbedFor(text: string): TodayEmbed | null {
   const url = new URL(link.href);
   const videoId = youtubeVideoId(url);
   if (videoId) {
-    const startSeconds = parseStartSeconds(url.searchParams.get('t') ?? url.searchParams.get('start'));
+    const startSeconds = parseStartSeconds(
+      url.searchParams.get('t') ?? url.searchParams.get('start')
+    );
     return startSeconds
       ? { kind: 'youtube', videoId, startSeconds, url: link.href }
       : { kind: 'youtube', videoId, url: link.href };

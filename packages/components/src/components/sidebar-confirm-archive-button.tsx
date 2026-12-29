@@ -1,4 +1,5 @@
 import { Archive } from 'lucide-react';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import {
   forwardRef,
   useCallback,
@@ -10,7 +11,7 @@ import {
   type KeyboardEvent,
   type MouseEvent,
 } from 'react';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { themeColors } from '../style/theme-colors.stylex';
 import {
@@ -33,16 +34,13 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: themeRadius.sm,
-    // The button's focus ring was a Tailwind `focus-visible:ring-2`, which
-    // painted nothing and erased the app's global focus ring. It keeps no
-    // focus indicator, exactly as before.
-    boxShadow: { default: null, ':focus-visible': 'none' },
+    boxShadow: { default: null, ':focus-visible': 'inset 0 0 0 2px hsl(var(--sidebar-ring))' },
   },
   /** Armed: the label sits on a destructive pill. */
   confirming: {
     position: 'relative',
     zIndex: 10,
-    height: themeSpace[5],
+    minHeight: themeSpace[5],
     minWidth: themeSpace[14],
     overflow: 'hidden',
     whiteSpace: 'nowrap',
@@ -56,9 +54,9 @@ const styles = stylex.create({
     },
     backgroundColor: themeColors.sidebar,
     paddingInline: themeSpace[2],
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: themeFontWeight.medium,
-    lineHeight: 1,
+    lineHeight: 1.4,
     color: themeColors.destructive,
     boxShadow: themeShadow.xs,
     transitionProperty: 'none',

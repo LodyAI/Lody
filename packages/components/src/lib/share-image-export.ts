@@ -6,6 +6,12 @@
 import { getImagePreviewExportBridge } from './image-preview-export';
 import { isNativeAppShell } from './native-platform';
 
+// Keep the card layout intact. Reduce raster density for long conversations
+// to fit the per-side and 16 MP canvas limits.
+function shareImageScale(width: number, height: number): number {
+  return Math.min(2, 16_384 / width, 16_384 / height, Math.sqrt(16_000_000 / (width * height)));
+}
+
 function pinOrderedListValues(element: HTMLElement): () => void {
   const originals = new Map<HTMLLIElement, string | null>();
   for (const list of element.querySelectorAll('ol')) {
@@ -96,7 +102,7 @@ async function captureShareImage(element: HTMLElement, assertCurrent: () => void
     // Capture the natural-size card inside the scaled preview, without its scroll container.
     const options: import('@zumer/snapdom').SnapdomOptions = {
       type: 'png',
-      scale: 2,
+      scale: shareImageScale(element.offsetWidth, element.offsetHeight),
       dpr: 1,
       embedFonts: true,
       compress: false,
@@ -121,7 +127,7 @@ async function captureShareImage(element: HTMLElement, assertCurrent: () => void
       // scaling. Resize its SVG first so the intermediate raster has real detail.
       const snapshot = await snapdom(element, options);
       const { vbW, vbH } = snapshot.meta;
-      const scale = Math.min(2, 16384 / vbW, 16384 / vbH, Math.sqrt((16384 * 16384) / (vbW * vbH)));
+      const scale = shareImageScale(vbW, vbH);
       const width = Math.max(1, Math.floor(vbW * scale));
       const height = Math.max(1, Math.floor(vbH * scale));
       const processed = await snapshot.toSvg({ width, height });
@@ -149,15 +155,15 @@ async function captureShareImage(element: HTMLElement, assertCurrent: () => void
   return blob;
 }
 
-export async function copyShareImage(
-  element: HTMLElement,
+export async function copyPngBlob(
+  getBlob: () => Promise<Blob>,
   assertCurrent: () => void = () => {},
   admitOutput?: () => Promise<void>
 ): Promise<void> {
   assertCurrent();
   const bridge = getImagePreviewExportBridge();
   if (bridge) {
-    const blob = await captureShareImage(element, assertCurrent);
+    const blob = await getBlob();
     const pngBytes = await blob.arrayBuffer();
     await admitOutput?.();
     assertCurrent();
@@ -172,8 +178,8 @@ export async function copyShareImage(
   }
 
   // WebKit revokes transient user activation after an await. Start the clipboard
-  // write synchronously and let ClipboardItem await the PNG capture itself.
-  const png = captureShareImage(element, assertCurrent).then(async (blob) => {
+  // write synchronously and let ClipboardItem await the PNG itself.
+  const png = getBlob().then(async (blob) => {
     await admitOutput?.();
     assertCurrent();
     return blob;
@@ -182,8 +188,27 @@ export async function copyShareImage(
   assertCurrent();
 }
 
+export function copyShareImage(
+  element: HTMLElement,
+  assertCurrent: () => void = () => {},
+  admitOutput?: () => Promise<void>
+): Promise<void> {
+  return copyPngBlob(() => captureShareImage(element, assertCurrent), assertCurrent, admitOutput);
+}
+
+export async function exportShareImage(
+  element: HTMLElement,
+  title: string | undefined,
+  fallback: string,
+  assertCurrent: () => void = () => {},
+  admitOutput?: () => Promise<void>
+): Promise<{ saved: boolean }> {
+  const blob = await captureShareImage(element, assertCurrent);
+  return exportPngBlob(blob, title, fallback, assertCurrent, admitOutput);
+}
+
 /**
- * Saves the captured PNG. `title` is the user-facing name the card was built
+ * Saves a rendered picture or film. `title` is the user-facing name the card was built
  * from (a session title, a workspace name); `fallback` is the surface's own
  * stem, used when the title is empty or sanitizes away to nothing.
  *
@@ -195,21 +220,20 @@ export async function copyShareImage(
  * from the click onward, so that path always reports a save.
  * On native mobile, a save means completed OS handoff, not proof of an album write.
  */
-export async function exportShareImage(
-  element: HTMLElement,
+async function exportBlob(
+  blob: Blob,
+  extension: 'png' | 'mp4',
   title: string | undefined,
   fallback: string,
   assertCurrent: () => void = () => {},
   admitOutput?: () => Promise<void>
 ): Promise<{ saved: boolean }> {
-  const blob = await captureShareImage(element, assertCurrent);
-
   const name =
     (title?.trim() || fallback)
       .replace(/[<>:"/\\|?*\p{Cc}]/gu, '-')
       .replace(/[. ]+$/g, '')
       .slice(0, 120) || fallback;
-  const fileName = `${name}.png`;
+  const fileName = `${name}.${extension}`;
   const bridge = getImagePreviewExportBridge();
   if (bridge) {
     const bytes = await blob.arrayBuffer();
@@ -217,12 +241,12 @@ export async function exportShareImage(
     assertCurrent();
     const result = await bridge.saveAs({ fileName, bytes });
     assertCurrent();
-    if (!result.saved && !result.canceled) throw new Error(result.error || 'Image save failed');
+    if (!result.saved && !result.canceled) throw new Error(result.error || 'Save failed');
     return { saved: result.saved === true };
   }
 
   if (isNativeAppShell()) {
-    // WKWebView cannot save a blob download. Give the OS an actual PNG file so
+    // WKWebView cannot save a blob download. Give the OS an actual file so
     // its share sheet can offer image actions, including Save Image on iOS.
     const { shareFileBytesNatively } = await import('./session-file-native-save');
     const bytes = new Uint8Array(await blob.arrayBuffer());
@@ -249,3 +273,13 @@ export async function exportShareImage(
   }
   return { saved: true };
 }
+
+type ExportRest = [
+  title: string | undefined,
+  fallback: string,
+  assertCurrent?: () => void,
+  admitOutput?: () => Promise<void>,
+];
+export const exportPngBlob = (blob: Blob, ...rest: ExportRest) => exportBlob(blob, 'png', ...rest);
+export const exportVideoBlob = (blob: Blob, ...rest: ExportRest) =>
+  exportBlob(blob, 'mp4', ...rest);

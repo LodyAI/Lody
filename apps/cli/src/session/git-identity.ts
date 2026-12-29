@@ -1,4 +1,5 @@
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { toShared } from '@/platform/process-options';
@@ -15,7 +16,7 @@ import {
   type ResolvedLodyGitIdentityKind,
 } from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
-import { runCommandTextSyncLegacy } from '@lody/shared/node/process';
+import { runCommandTextLegacy, runCommandTextSyncLegacy } from '@lody/shared/node/process';
 
 export { buildGitHubNoreplyEmail, DEFAULT_AI_GIT_AUTHOR_EMAIL, DEFAULT_AI_GIT_AUTHOR_NAME };
 
@@ -304,6 +305,188 @@ const probeMachineForWorkdir = (workdir?: string): MachineGitIdentity => {
     untrustedRepositoryIdentity: false,
     repositoryIdentity: false,
     userLevel: () => hostDefault,
+  };
+};
+
+const parseScopedIdentityOutput = (stdout: string): { name?: ScopedValue; email?: ScopedValue } => {
+  const result: { name?: ScopedValue; email?: ScopedValue } = {};
+  for (const line of stdout.split(/\r?\n/)) {
+    const tab = line.indexOf('\t');
+    if (tab < 0) continue;
+    const scope = line.slice(0, tab);
+    const entry = line.slice(tab + 1);
+    const space = entry.indexOf(' ');
+    const key = (space < 0 ? entry : entry.slice(0, space)).toLowerCase();
+    const value = trimNonEmpty(space < 0 ? '' : entry.slice(space + 1));
+    const field = key === 'user.name' ? 'name' : key === 'user.email' ? 'email' : undefined;
+    if (!field) continue;
+    if (value === undefined) delete result[field];
+    else result[field] = { value, scope };
+  }
+  return result;
+};
+
+const parseRegexpIdentityOutput = (stdout: string): PartialGitIdentity => {
+  const result: { name?: string; email?: string } = {};
+  for (const line of stdout.split(/\r?\n/)) {
+    const space = line.indexOf(' ');
+    if (space < 0) continue;
+    const key = line.slice(0, space).toLowerCase();
+    const value = trimNonEmpty(line.slice(space + 1));
+    if (key === 'user.name') {
+      if (value === undefined) delete result.name;
+      else result.name = value;
+    } else if (key === 'user.email') {
+      if (value === undefined) delete result.email;
+      else result.email = value;
+    }
+  }
+  return result;
+};
+
+const readHostDefaultGitConfigAsync = async (cwd?: string): Promise<PartialGitIdentity> => {
+  let configDir: string | undefined;
+  try {
+    let source = ['--global'];
+    const home = process.env.HOME;
+    if (process.env.GIT_CONFIG_GLOBAL === undefined && home) {
+      const paths = [
+        path.resolve(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'git/config'),
+        path.resolve(home, '.gitconfig'),
+      ];
+      configDir = await mkdtemp(path.join(tmpdir(), 'lody-git-identity-'));
+      const configFile = path.join(configDir, 'config');
+      await writeFile(
+        configFile,
+        paths.map((file) => `[include]\npath = ${quoteConfigPath(file)}\n`).join('')
+      );
+      source = ['--file', configFile];
+    }
+    const { stdout } = await runCommandTextLegacy(
+      {
+        command: 'git',
+        args: ['config', ...source, '--includes', '--get-regexp', '^user\\.(name|email)$'],
+        cwd,
+        timeout: GIT_CONFIG_TIMEOUT_MS,
+        check: 'exit-0',
+      },
+      toShared()
+    );
+    return parseRegexpIdentityOutput(stdout);
+  } catch {
+    return {};
+  } finally {
+    if (configDir) await rm(configDir, { recursive: true, force: true }).catch(() => {});
+  }
+};
+
+const readHostDefaultGitIdentityAsync = async (cwd?: string): Promise<PartialGitIdentity> => {
+  const env = envIdentity();
+  if (env.name && env.email) return env;
+  const configured = await readHostDefaultGitConfigAsync(cwd);
+  return {
+    name: env.name ?? configured.name,
+    email: env.email ?? configured.email,
+  };
+};
+
+const readEffectiveGitConfigIdentityAsync = async (
+  workdir: string
+): Promise<{ name?: ScopedValue; email?: ScopedValue }> => {
+  try {
+    const { stdout } = await runCommandTextLegacy(
+      {
+        command: 'git',
+        args: ['config', '--includes', '--show-scope', '--get-regexp', '^user\\.(name|email)$'],
+        cwd: workdir,
+        timeout: GIT_CONFIG_TIMEOUT_MS,
+        check: 'exit-0',
+      },
+      toShared()
+    );
+    return parseScopedIdentityOutput(stdout);
+  } catch {
+    return {};
+  }
+};
+
+const realpathOrResolveAsync = async (target: string): Promise<string> => {
+  try {
+    return await realpath(target);
+  } catch {
+    return path.resolve(target);
+  }
+};
+
+const isLodyManagedSharedCloneAsync = async (workdir: string): Promise<boolean> => {
+  try {
+    const { stdout } = await runCommandTextLegacy(
+      {
+        command: 'git',
+        args: ['rev-parse', '--git-common-dir'],
+        cwd: workdir,
+        timeout: GIT_CONFIG_TIMEOUT_MS,
+        check: 'exit-0',
+      },
+      toShared()
+    );
+    const commonDir = trimNonEmpty(stdout);
+    if (!commonDir) return false;
+    const [resolved, reposRoot] = await Promise.all([
+      realpathOrResolveAsync(path.resolve(workdir, commonDir)),
+      realpathOrResolveAsync(path.join(getLodyDataDir(), 'repos')),
+    ]);
+    return (
+      path.basename(resolved) === 'bare.git' && path.dirname(path.dirname(resolved)) === reposRoot
+    );
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Non-blocking equivalent of `inspectMachineGitIdentity` so session creation
+ * does not freeze the CLI daemon event loop during `git config` / `rev-parse`.
+ */
+export const inspectMachineGitIdentityAsync = async (
+  workdir?: string
+): Promise<{ machine: MachineGitIdentity; usable: boolean }> => {
+  let machine: MachineGitIdentity;
+  if (workdir === undefined) {
+    const hostDefault = await readHostDefaultGitIdentityAsync();
+    machine = {
+      effective: hostDefault,
+      untrustedRepositoryIdentity: false,
+      repositoryIdentity: false,
+      userLevel: () => hostDefault,
+    };
+  } else {
+    const env = envIdentity();
+    const configured =
+      env.name && env.email ? undefined : await readEffectiveGitConfigIdentityAsync(workdir);
+    const name = env.name ? undefined : configured?.name;
+    const email = env.email ? undefined : configured?.email;
+    const repositoryScoped =
+      (name !== undefined && REPOSITORY_SCOPES.has(name.scope)) ||
+      (email !== undefined && REPOSITORY_SCOPES.has(email.scope));
+    const untrusted = repositoryScoped && (await isLodyManagedSharedCloneAsync(workdir));
+    const preloadedUserLevel = untrusted
+      ? await readHostDefaultGitIdentityAsync(workdir)
+      : undefined;
+    let cachedUserLevel = preloadedUserLevel;
+    machine = {
+      effective: { name: env.name ?? name?.value, email: env.email ?? email?.value },
+      untrustedRepositoryIdentity: untrusted,
+      repositoryIdentity: repositoryScoped && !untrusted,
+      userLevel: () => {
+        cachedUserLevel ??= readHostDefaultGitIdentity(workdir);
+        return cachedUserLevel;
+      },
+    };
+  }
+  return {
+    machine,
+    usable: resolveMachineIdentity(machine) !== undefined,
   };
 };
 

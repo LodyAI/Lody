@@ -30,13 +30,13 @@ describe('Lab HTTP mailbox transport consuming public SQLite mailbox', () => {
                 genesis: f.anchor,
                 ledger: () => Effect.succeed(f.view),
               });
-              const remote = ok(host.bind(f.owner.publicKey));
+              const remote = ok(host.bind(f.owner.deviceId));
               const url = yield* makeSyntheticMailboxHttp(remote);
               const client = yield* makeLabMailboxRemote({ url, fetch });
               const slot = {
                 genesis: Buffer.from(f.anchor.toBytes()).toString('hex'),
                 epoch: 1,
-                recipient: Buffer.from(f.owner.publicKey.toBytes()).toString('hex'),
+                recipient: Buffer.from(f.owner.deviceId.toBytes()).toString('hex'),
               };
               expect(yield* client.status(slot)).toEqual({
                 ...slot,
@@ -72,7 +72,7 @@ describe('Lab HTTP mailbox transport consuming public SQLite mailbox', () => {
     const slot = {
       genesis: Buffer.from(f.anchor.toBytes()).toString('hex'),
       epoch: 1,
-      recipient: Buffer.from(f.owner.publicKey.toBytes()).toString('hex'),
+      recipient: Buffer.from(f.owner.deviceId.toBytes()).toString('hex'),
     };
     const responses = [
       'gg',

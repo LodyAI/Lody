@@ -1,0 +1,329 @@
+---
+title: "DeepSeek Harness 桌面端、手機端與共享主機指南"
+date: 2026-12-28
+description: "下載 DeepSeek Harness 官方桌面應用程式，搭配 Tailscale 與 QR Code 配對從手機連線 dsh web，或比較 ds-harness-remote、Liveshare 與 Lody。"
+image: /_docs-assets/deepseek-harness-remote/cover.jpg
+imageAlt: "一台執行 DeepSeek Harness 的工作站連接到手機、第二台電腦與團隊成員的示意圖。"
+tag: '指南'
+---
+
+*利益揭露：Lody 是我們開發的產品。*
+
+如果只想在單一台電腦本機使用 DeepSeek Harness（`@deepseek-ai/dsh`），直接從 [DeepSeek 下載頁面](https://www.deepseek.com/en/download/)安裝**官方桌面應用程式**即可（提供 macOS、Windows 與 Linux x64 AppImage；該頁面的 iOS 與 Android 連結對應的是 DeepSeek 聊天 App，並非 Harness 遠端用戶端）。
+
+需要超出單機本機使用的情境，請參考以下章節：
+
+- **從筆電或手機連線自己的開發主機：** 見第 1 節「透過 SSH 或 Tailscale 連線 `dsh web`」（含官方 QR Code 配對）
+- **分享對話紀錄或試用社群遠端外掛：** 見第 2 節「社群工具、外掛與實驗性 Liveshare」
+- **加上手機核准推播、多主機工作區或團隊交接：** 見第 3 節「在 Lody 中執行 DeepSeek Harness」
+
+所有即時工作階段都在主機（筆電、工作站或雲端 Linux 主機）上執行 `dsh`，因此任務進行期間主機必須保持在線；匯出成靜態 PNG 或 ZIP 檔案則可離線檢視。
+
+## 1. 透過 SSH 或 Tailscale 連線 `dsh web`
+
+**前置需求與實測範圍：** 本節的 `dsh web` 指令皆於 **Node `v26.15.1`** 環境下以 **`@deepseek-ai/dsh@0.3.0-rc.4`** 直接實測通過（上游也已標記 `v0.4.0-rc.1`；我們採用 `0.3.0-rc.4` 是因為 Lody 的 `acp-extension-dsh` 轉接器目前鎖定此版本）。上游 `package.json` 宣告的 Node 版本需求為 **`^24.22.3 || >=26.13.1`**（使用 Node 22 會印出 `npm warn EBADENGINE`）。
+
+### 透過 SSH 轉發（單一主機，筆電瀏覽器）
+
+在遠端主機的 `tmux` 或 `systemd --user` 服務中啟動 `dsh web`：
+
+```bash
+npx -y @deepseek-ai/dsh@0.3.0-rc.4 web --no-open
+```
+
+`dsh` 會印出一組帶有工作階段權杖（token）的本機迴路網址：
+
+```text
+dsh web: http://127.0.0.1:3080/?token=<啟動時印出的token>
+```
+
+從筆電轉發連接埠 `3080`：
+
+```bash
+ssh -N -L 3080:127.0.0.1:3080 user@your-dev-box
+```
+
+在本機瀏覽器開啟**包含 `?token=...` 的完整網址**。在沒有工作階段 Cookie 的全新瀏覽器中，單純開啟 `http://127.0.0.1:3080/` 會回傳 `HTTP 401` 並顯示登入畫面。若轉發至其他本機連接埠（例如 `3081`），保留 `?token=...` 並只替換連接埠號碼即可。切勿將有效的權杖網址貼進截圖或公開紀錄。
+
+全新安裝時，先到 **Settings → Models** 新增模型、選取工作目錄，再送出一則唯讀提示確認通道正常。SSH 只加密瀏覽器與 `dsh web` 之間的區段；模型 API 請求仍從遠端主機直接向外發出。`0.3.0-rc.4` 原生強制檢查 Host / Origin 與權杖，並拒絕 `--host 0.0.0.0`。
+
+### 透過 Tailscale Serve + 官方 QR Code 配對（筆電或手機）
+
+先在 Tailscale 管理主控台啟用 HTTPS，再於**開發主機**上分開兩個終端機執行以下兩道指令（因為 `dsh web` 會持續在前景執行）：
+
+終端機 A（開發主機）——將你的 MagicDNS 主機名稱加入信任清單，避免 `/api` 回傳 `HTTP 403`：
+
+```bash
+npx -y @deepseek-ai/dsh@0.3.0-rc.4 web --no-open \
+  --trusted-host your-box.your-tailnet.ts.net \
+  --public-url https://your-box.your-tailnet.ts.net
+```
+
+終端機 B（開發主機）——將 tailnet 的 HTTPS 流量代理到本機 `3080`：
+
+```bash
+tailscale serve --bg http://127.0.0.1:3080
+```
+
+`--trusted-host` 為必填參數；`--public-url` 只設定對外宣告的位址，不會授予信任。請先在電腦上透過啟動時印出的 `?token=...` 網址登入 `dsh web`，再開啟 **Settings → Remote connection**（此面板僅在 `dsh web` 提供，官方桌面應用程式視窗中沒有；此外，若存取位址為 `127.0.0.1`，QR Code 登入也會被隱藏，這正是需要指定 `--public-url` 的原因）：
+
+- 點擊 **Create QR code** 產生有效期 120 秒的一次性登入 QR Code，在連上同一個 tailnet 的手機上掃描登入。
+- 或者在手機開啟該 Tailscale 網址送出**配對請求（pairing request）**，核對驗證碼後在電腦上核准。
+- 日後可隨時在 **Device management** 撤銷任何已登入的瀏覽器。
+
+QR Code 配對不會取代網路可達性——手機仍必須能連到該 Tailscale 或區域網路位址。每個完成配對的瀏覽器都會取得**完整的擁有者權限（full owner access）**，因此只應配對你自己的裝置。另請留意，DeepSeek 帳號登入與瀏覽器配對是分開的機制，且在非本機的反向代理後方會受到限制。
+
+<div className="guide-media-grid">
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/deepseek-harness-remote/dsh-web-remote-connection.webp"
+      width="824"
+      height="752"
+      alt="DeepSeek Harness dsh web 的 Settings → Remote connection 面板，顯示已遮蔽的存取位址、Create QR code 按鈕、Pairing requests 與 Device management。"
+    />
+    <figcaption>
+      搭配 <code>--public-url</code> 與 <code>--trusted-host</code> 啟動的官方 <code>dsh web</code>（<code>0.3.0-rc.4</code>）<strong>Settings → Remote connection</strong> 面板。
+    </figcaption>
+  </figure>
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/deepseek-harness-remote/dsh-web-mobile.webp"
+      width="390"
+      height="844"
+      alt="未經修改的官方 DeepSeek Harness dsh web 在 390px 手機瀏覽器中的畫面，顯示抽屜式側邊欄按鈕、工作區選擇器、Standard 模式選擇器與提示詞輸入欄。"
+    />
+    <figcaption>
+      未經修改的官方 <code>dsh web</code> 在 390px 手機瀏覽器中的呈現（響應式抽屜版面）。
+    </figcaption>
+  </figure>
+</div>
+
+用 `tailscale serve status` 檢查使用中的對應，結束後將其關閉：
+
+```bash
+tailscale serve --https=443 off
+```
+
+官方 `dsh web` 本身已透過抽屜式側邊欄適配窄螢幕手機。單靠 SSH 或 Tailscale Serve 無法取得的，是任務等待核准時的系統推播提醒、跨多台機器的單一側邊欄，以及按成員控管的團隊交接。
+
+## 2. 社群工具、外掛與實驗性 Liveshare
+
+與第 1 節不同，我們**並未**端對端安裝並實測這些第三方專案；下方說明出自 2026 年 12 月閱讀各儲存庫 README 與原始碼的整理。
+
+**分享的經驗法則：** 如果只是想讓別人閱讀執行過程，傳送靜態快照即可（`@zljr/dsh-share`、PNG / ZIP，或 Lody 的 **Public link…**）。只有在你放心給予對方 Shell 存取權時，才開啟即時共享（Liveshare 或 Lody 團隊共享）。
+
+### 在區域網路分享唯讀對話紀錄（`@zljr/dsh-share`）
+
+將 [`zljr/dsh-share`](https://github.com/zljr/dsh-share)（Cordis 外掛）安裝到 `web` profile 並重啟 `dsh web`：
+
+```bash
+# 若已全域安裝 dsh：
+dsh plugin --profile web add @zljr/dsh-share
+
+# 若未全域安裝：
+npx -y @deepseek-ai/dsh@0.3.0-rc.4 plugin --profile web add @zljr/dsh-share
+```
+
+在工作階段頂部點擊 **Share**、選擇有效期限、在另一台區域網路裝置開啟帶權杖驗證的連結，用完後撤銷即可（撤銷無法收回對方已儲存的副本）。`@zljr/dsh-share` 會在 `0.0.0.0:3081` 另起一個明文 HTTP 伺服器提供快照——雖然與 Harness 指令執行隔離，但在區域網路上為未加密傳輸，且包含對話紀錄中出現的所有程式碼、路徑與工具輸出。
+
+其他靜態匯出外掛：
+- [`omdsh-dev/dsh-conversation-share`](https://github.com/omdsh-dev/dsh-conversation-share)（`dsh plugin --profile web add github:omdsh-dev/dsh-conversation-share`）：將選取的對話輪次匯出為一張長圖 PNG。
+- [`quicksandznzn/dsh-session-share`](https://github.com/quicksandznzn/dsh-session-share)：將完整工作階段樹、子 Agent 歷史紀錄與附件匯出／匯入為離線 `.zip`。
+
+### 社群遠端外掛與行動端用戶端
+
+- [`liguobao/ds-harness-remote`](https://github.com/liguobao/ds-harness-remote)：適用於官方 DeepSeek Harness 桌面應用程式的社群外掛（亦可獨立安裝）。在官方桌面應用程式中可透過 **Extensions / Plugin management → Install from npm → `ds-harness-remote` → Restart** 安裝。依其 README 說明，它支援多用戶端同時連接單一主機、個人多主機切換、Android 原生 Git Diff 與遠端終端機（另提供 iOS TestFlight 測試版）、區域網路 / P2P / TURN / 加密 WebSocket 中繼並附帶輕量自架伺服器選項，同時支援 `dsh`、Claude Code、Codex、Cursor，以及實驗性支援 Kimi、Antigravity、Pi 與 OpenCode（宣稱採用 E2EE；我們未做安全稽核）。**如果你已經在使用官方桌面應用程式，而且只需要從手機進行個人多主機存取，建議在轉換平台前先試試 `ds-harness-remote`。**
+- [`ericleoo/dsh-mobile`](https://github.com/ericleoo/dsh-mobile)（Cordis 外掛）：為 `dsh web` 提供另一套手機版 CSS／抽屜版面（須透過本機 profile 連結安裝，請見該儲存庫說明）。
+- [`pavel-logachev/dsh-mobile`](https://github.com/pavel-logachev/dsh-mobile)（支援語音聽寫的獨立 Android 用戶端）與 [`SimonMedy/DSH-Mobile`](https://github.com/SimonMedy/DSH-Mobile)（獨立手機 WebView 封裝）。
+- [`lixun910/dsh-share`](https://github.com/lixun910/dsh-share)（獨立工具）：透過臨時 `trycloudflare` 通道公開本機 `dsh` 工作區（憑證會持久儲存在本機，直到你重新產生為止）。請用於個人遠端存取，**切勿**當作唯讀分享連結。
+
+### 官方實驗性 Liveshare（`@deepseek-ai/dsh-experimental-liveshare`）
+
+在 `~/.dsh/profiles/<name>/cordis.patch.yml` 掛載 DeepSeek 的選用外掛（[`dsh-v0.3.0-rc.4` Liveshare README](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/liveshare/README.md)）只會啟用主機端：
+
+```yaml
+- insert:
+    - id: experimental-liveshare
+      name: '@deepseek-ai/dsh-experimental-liveshare'
+```
+
+`0.3.0-rc.4` 版 README 中有兩項重要注意事項：
+1. **中繼伺服器是獨立元件。** 你需要另備相容的中繼服務與擁有者身分設定——光靠這三行設定無法完成分享。
+2. **`view` 並非安全的唯讀沙盒。** 即便是 `view` 參與者也能送出提示詞並中止進行中的輪次。一般檔案工具維持唯讀，**但共享的 PTC 程式會遵循擁有者的權限原則，且並未受沙盒限制在分享範圍內**——它們可以讀寫共享目錄以外的檔案。上游明確警告，只應與你信任的人分享。
+
+### 方案速查比較
+
+<table className="guide-stack-table">
+  <thead>
+    <tr>
+      <th>方案</th>
+      <th>用戶端</th>
+      <th>存取範圍與共享</th>
+      <th>網路與費用</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><a href="https://www.deepseek.com/en/download/">官方桌面應用程式</a></td>
+      <td data-label="用戶端">macOS、Windows、Linux x64 AppImage</td>
+      <td data-label="存取範圍與共享">僅限本機；無遠端存取或團隊交接</td>
+      <td data-label="網路與費用">僅本機；免費（API 費用自付）</td>
+    </tr>
+    <tr>
+      <td><code>dsh web</code> + SSH / Tailscale</td>
+      <td data-label="用戶端">桌面與手機瀏覽器 + 內建 QR Code 配對</td>
+      <td data-label="存取範圍與共享">每台主機僅限擁有者完整存取；每台機器獨立連接埠／分頁；無團隊交接</td>
+      <td data-label="網路與費用">SSH 或 Tailscale（直連 / DERP）；個人免費額度</td>
+    </tr>
+    <tr>
+      <td><code>@zljr/dsh-share</code> / <code>dsh-session-share</code></td>
+      <td data-label="用戶端">瀏覽器或離線 ZIP</td>
+      <td data-label="存取範圍與共享">唯讀快照或封存檔；無即時提示或檔案存取權</td>
+      <td data-label="網路與費用">區域網路明文 HTTP（<code>0.0.0.0:3081</code>）或本機檔案；免費</td>
+    </tr>
+    <tr>
+      <td><code>ds-harness-remote</code></td>
+      <td data-label="用戶端">Web、桌面端（社群外掛）、Android、iOS TestFlight</td>
+      <td data-label="存取範圍與共享">個人多主機 + 多用戶端連單一主機；文件未記載 Lody 式團隊交接</td>
+      <td data-label="網路與費用">LAN / P2P / TURN / WS 中繼 + 預設或輕量自架伺服器（宣稱 E2EE）；開源</td>
+    </tr>
+    <tr>
+      <td>實驗性 Liveshare</td>
+      <td data-label="用戶端">瀏覽器（經由獨立中繼）</td>
+      <td data-label="存取範圍與共享">單一主機；<code>view</code> 可送出提示／中止輪次，且 PTC 程式未受沙盒限制在分享範圍內</td>
+      <td data-label="網路與費用">須另備中繼伺服器與架設</td>
+    </tr>
+    <tr>
+      <td>Lody</td>
+      <td data-label="用戶端">桌面端、CLI、行動版 Web、<a href="/zh-hant/docs/mobile/">iOS / Android</a></td>
+      <td data-label="存取範圍與共享">多主機側邊欄與即時團隊交接（託管）；隊友可透過主機 OS 使用者身分執行</td>
+      <td data-label="網路與費用">純本機建置或託管 TLS 同步（標準工作區為伺服器可讀）；免費版或 <a href="/zh-hant/price/">Plus</a></td>
+    </tr>
+  </tbody>
+</table>
+
+## 3. 在 Lody 中執行 DeepSeek Harness
+
+Lody 透過 [`acp-extension-dsh`](https://github.com/LodyAI/acp-extension-dsh) 經由 [Agent Client Protocol（ACP）](/zh-hant/docs/acp-feature-support/) 連接 `dsh`，無需手動編輯 `cordis.patch.yml`。
+
+### 桌面端工作區與 Diff 檢視
+
+在機器上新增 DeepSeek Harness 後，於輸入框選取主機、專案目錄（或 Git worktree）與 **DeepSeek Harness** 即可開始。
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/deepseek-harness-remote/desktop-dsh-session.webp"
+    width="1440"
+    height="900"
+    alt="Lody 桌面端介面顯示 Alex Chen 在 dev-macbook 上針對範例專案 acme-api 執行 DeepSeek-V4.1-Flash 工作階段，左側為修改摘要，右側為 src/rate-limiter.mjs 的 Conversation Diff。"
+  />
+  <figcaption>
+    Lody 桌面端介面於 <code>dev-macbook</code> 執行 <code>DeepSeek-V4.1-Flash</code>（<code>@deepseek-ai/dsh@0.3.0-rc.4</code>），右側開啟 <code>src/rate-limiter.mjs</code> 的 <strong>Conversation Diff</strong>。
+  </figcaption>
+</figure>
+
+### 團隊交接與共享主機
+
+**開啟共享前請先閱讀：**
+1. **只把主機共享給你放心給予 SSH 存取權的隊友。** Lody 會在介面隱藏 `DEEPSEEK_API_KEY` 與環境變數，但 Shell 工具仍以主機 OS 使用者身分執行。由於共享工作階段中的隊友能自行核准提示，包含 **Read-only** 在內的任何權限預設都不是多使用者安全邊界。需要真正隔離時，請使用容器或專用 OS 帳號。
+2. **確認連帶開放的可見範圍。** 對原本私有的機器或專案開啟共享，可能會讓工作區成員看到**同一台機器或專案上的其他工作階段**（見[共享與交接工作階段](/zh-hant/docs/session-handoff/)）。若只需要單次唯讀對話紀錄，請改用工作階段 `⋯` 選單 → **Public link…** 或 **Copy as Markdown**。
+
+交接進行中的工作階段：
+1. 邀請隊友加入工作區。
+2. 開啟工作階段 `⋯` 選單 → **Share with team…**（或到 **設定 → 機器** 與 **設定 → 專案** 切換共享狀態）。
+3. 隊友在 **Chats** 將篩選切至 **All Tasks**（手機端為 **Team Tasks**）開啟該對話串，檢視 **Conversation Diff** 或 **All Changes**，並送出下一則提示詞。
+4. 隨時可在 **設定 → 機器** / **設定 → 專案** 收回存取權（公開快照請到 **設定 → Shared links** 撤銷）。
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/deepseek-harness-remote/team-shared-session.webp"
+    width="1440"
+    height="900"
+    alt="Maya Patel 的 Lody 工作區檢視 dev-macbook 上的共享 DeepSeek Harness 工作階段，顯示 Alex Chen 先前的輪次、Maya Patel 接續的輪次，以及右側的 Conversation Diff 面板。"
+  />
+  <figcaption>
+    共享工作區視角：Maya Patel 在 <code>dev-macbook</code> 上接續 Alex Chen 進行中的 DeepSeek Harness 對話串。
+  </figcaption>
+</figure>
+
+### 手機核准與 Diff 檢視
+
+手機存取透過託管工作區運作（目前尚無區域網路或 Tailscale 直接配對）。行動版網頁提供對話串、Diff 檢視器與輸入欄；[iOS](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) 與 [Android](https://play.google.com/store/apps/details?id=ai.lody.android) App 另加上核准推播提醒與鎖定畫面狀態（iOS 為 **iOS Live Activities**，Android 為 **Android 16 Live Updates**——見[行動端存取](/zh-hant/docs/mobile/)）。
+
+由於 `dsh` 在主機常駐程式上執行，手機斷訊不會中止正在進行的輪次。重新連線後會自動補播遺漏事件，只要常駐程式持續運行（且未逾時或由其他成員回覆），待核准項目便會維持開啟。若未收到核准推播，請檢查手機端 **設定 → 偏好設定**，並確認桌面端活躍時暫停通知的設定未將手機提醒靜音（見[通知](/zh-hant/docs/notification/)）。
+
+<div className="guide-media-grid">
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/deepseek-harness-remote/mobile-dsh-diff.webp"
+      width="780"
+      height="1688"
+      alt="Lody 行動版網頁顯示 src/rate-limiter.mjs 的 Conversation Diff，標示新增與刪除的行。"
+    />
+    <figcaption>行動版網頁檢視 <code>src/rate-limiter.mjs</code> 的 Diff。</figcaption>
+  </figure>
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/deepseek-harness-remote/mobile-dsh-chat.webp"
+      width="780"
+      height="1688"
+      alt="Lody 行動版網頁顯示共享 DeepSeek Harness 對話串，包含 Maya Patel 的輪次、已編輯檔案清單與行動端輸入欄。"
+    />
+    <figcaption>連線至 <code>dev-macbook</code> 的行動版網頁對話串檢視。</figcaption>
+  </figure>
+</div>
+
+## 4. 切換 Agent 與 ACP 差異
+
+由於 Lody 透過同一層 ACP 驅動 `dsh`、Claude Code、Codex、Kimi Code 與 Antigravity，你可以在同一個工作目錄中於**輪次之間**切換 Agent（見[在工作階段中途切換 Agent](/zh-hant/blog/guides/switch-claude-code-codex-antigravity/)）。**Agent preset**（**Standard**、**PTC**、**Minimal**、**Creator**）會在第一輪後鎖定，**Agent**、**Model** 與 **Reasoning** 則可持續切換。
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/deepseek-harness-remote/desktop-dsh-switcher.webp"
+    width="1440"
+    height="900"
+    alt="Lody 桌面端於執行中的 DeepSeek Harness 工作階段內展開執行設定彈窗，顯示 Agent preset（Standard mode，開始後鎖定）、Model（DeepSeek-V4.1-Flash）、Reasoning（Max）與 Agent 子選單。"
+  />
+  <figcaption>
+    <strong>Agent preset</strong>（<strong>Standard mode</strong>）會在第一輪後鎖定；<strong>Agent</strong>、<strong>Model</strong> 與 <strong>Reasoning</strong> 可於輪次之間切換。
+  </figcaption>
+</figure>
+
+透過 ACP 操作時與 Claude Code、Codex 的主要差異（完整對照表見 [ACP 能力支援矩陣](/zh-hant/docs/acp-feature-support/)）：
+- **子 Agent 控制：** `dsh` 提供完整控制（生命週期、清單、取消、輸出）；Claude Code 與 Codex 僅回報生命週期。
+- **AskUserQuestion 與影像輸入：** `dsh` 在 **Standard**、**PTC** 與 **Creator** 支援 AskUserQuestion（**Minimal** 不支援）；影像輸入僅於支援視覺的模型（如 `DeepSeek-V4.1-Flash`）啟用。
+- **MCP 傳輸協議：** `dsh` 與 Codex 支援 `stdio` + Streamable HTTP；Claude Code 另支援舊版 SSE。
+- **`dsh` 未透過 ACP 暴露的項目：** 5h / 7d 額度視窗（API 金鑰計費）、額外目錄與內嵌上下文。`acp-extension-dsh` 的美元費用估算僅針對已知的官方 DeepSeek 模型與端點計算。
+
+## 5. 快速設定、已知問題與定價
+
+### 設定步驟
+
+1. 確認主機已獨立安裝 Node.js（`24.22.3+` 或 `26.13.1+` 符合上游 `0.3.0-rc.4`；Lody 啟動器會檢查 Node-API 10+ 並直接執行主機的 `node` 執行檔）。無介面 Linux 主機可透過 **設定 → 機器 → 新增機器** 安裝 [Lody](/zh-hant/download/)，並執行 `loginctl enable-linger "$USER"` 確保登出後 `systemd --user` 持續運作。macOS 筆電若要跑過夜任務，請插電搭配外接螢幕使用闔蓋模式，或執行 `caffeinate -i`。
+2. 到 **設定 → AI 提供方 → 新增 → DeepSeek Harness** 新增供應商，於唯寫的 **Environment Variables** 面板輸入 `DEEPSEEK_API_KEY`（比互動式 Shell 的 `export` 更可靠，也能與 `$DSH_HOME/.credentials.yaml` 分離保存憑證），再點擊 **Test**。若改用 CLI，`agent-config create` 支援加上 `--machine <machineId>` 指定遠端機器，而 `refresh-capabilities` 必須**在目標機器上執行**（請傳入 `create` 回傳的 `<configId>`，避免多機器工作區發生重複名稱錯誤）：
+
+   ```bash
+   # 建立 Provider（若要指定其他機器，請加上 --machine <machineId>）
+   lody agent-config create \
+     --workspace my-team \
+     --agent-type deepseek \
+     --name "DeepSeek Harness" \
+     --env "DEEPSEEK_API_KEY=$DEEPSEEK_API_KEY"
+
+   # 使用上一步回傳的 <configId>，直接在目標機器上執行
+   lody agent-config refresh-capabilities <configId> --workspace my-team
+   ```
+
+3. 若需設定自訂閘道（`DEEPSEEK_BASE_URL` / `llm-pi-ai`）、`~/.dsh` profile 隔離，或透過 `lody dsh plugin add <package>` 安裝額外 Cordis 外掛，請參閱 [AI 提供方](/zh-hant/docs/ai-providers/) 與 [CLI 自動化](/zh-hant/docs/cli-automation/#lody-dsh)。
+
+### 與 `~/.dsh` 共存與已知問題
+
+- **隔離 profile、共用紀錄：** Lody 會為每個 Provider 建立獨立的 `lody-acp` profile 而不改寫 `~/.dsh/settings.yaml`，並於每個版本鎖定經測試的 `@deepseek-ai/dsh`。在 **設定 → 專案** 手動同步會讀取既有的 `$DSH_HOME/sessions` 歷史紀錄；一旦在 Lody 中送出新一輪訊息，請讓該活躍對話串維持在單一用戶端內，避免來回交替發送。
+- **首次探測逾時或手動設定 Provider：** 全新 `npm-cache` 若碰到 30 秒逾時（`Local CLI daemon did not answer in time`），請等 `npx` 下載完 Harness 後再點一次 **Test**。DeepSeek Harness 自動註冊（`#5488`）與冷啟動 `npx` 逾時／進度處理（`#5489`）已收錄於 GitHub Release [`lody-cli-v0.126.1`](https://github.com/LodyAI/Lody/releases/tag/lody-cli-v0.126.1)，但 `npm` 與穩定版安裝通道可能短暫落後於 GitHub 標籤——請執行 `lody --version` 確認目前版本。
+- **混合壓縮格式錯誤：** Harness 要求每個工作階段根目錄僅使用單一格式（`zstd` 或 `.jsonl`）；在 `~/.dsh/sessions` 混用兩者會報出 `DSH_MIXED_SESSION_COMPRESSION` 並失敗，須先分離或遷移目錄。
+
+### 本機與託管範圍及費用
+
+- **用戶端與純本機模式：** 桌面端、CLI、iOS 與 Android 用戶端採 Apache 2.0 授權。預建桌面安裝檔使用託管工作區；從 [LodyAI/Lody](https://github.com/LodyAI/Lody) 建置 `local` 目標即可純本機運作，免雲端帳號且無工作階段數上限。
+- **託管同步隱私：** 多主機配對、手機存取與即時團隊共享皆使用託管工作區。在**標準託管工作區**（本文採用）中，同步的對話紀錄與 Diff 經 TLS 傳輸，並以伺服器可讀形式存於 Lody 伺服器（見[隱私權政策](/zh-hant/privacy/)）。加密工作區為獨立項目，Plus 不會自動啟用（見[定價](/zh-hant/price/)）。同步後端目前尚未開放自架。
+- **費用：** 模型 API Token 由供應商直接計費（BYOK）。託管 **Free** 方案含 2 個工作區、每工作區 200 個工作階段、不限輪次、行動端存取與最多 3 位成員。**Plus** 為年繳 $8/席位/月（月繳 $10/席位/月），解除工作階段與成員數上限；Plus 上額外隊友按席位計費（見[定價](/zh-hant/price/)）。

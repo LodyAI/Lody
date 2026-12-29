@@ -1,68 +1,255 @@
-import { createSimulatorRtcPeer } from './webrtc';
+import { randomBytes } from 'node:crypto';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { Socket } from 'node:net';
+import { WebSocket, WebSocketServer, type RawData } from 'ws';
+import {
+  DevicePreviewControlRequestSchema,
+  type DevicePreviewControl,
+  type IosSimulatorDeviceControlResult as CtrlResult,
+  type IosSimulatorExterior,
+} from '@lody/shared';
+import { simulatorViewerHtml } from './viewer';
 import {
   SimulatorIceServersSchema,
   SimulatorOfferSchema,
+  createSimulatorRtcPeer,
+  rawDataToBuffer,
   type SimulatorIceServer,
-} from './webrtc-protocol';
-import { DeviceH264Flow } from './h264-flow';
-import type { DevicePreviewBackend, DeviceStream } from './backend';
-import { SimulatorIdleRefresh } from './idle-refresh';
-import { createHash, randomBytes } from 'node:crypto';
-import { createServer, type IncomingMessage } from 'node:http';
-import type { Socket } from 'node:net';
-import { WebSocket, WebSocketServer } from 'ws';
-import { z } from 'zod';
-import { simulatorViewerHtml } from './viewer';
-import {
-  DevicePreviewControlRequestSchema,
-  type IosSimulatorDeviceControlResult,
-} from '@lody/shared';
-import { SimulatorFrameFlow, jpegDimensions, simulatorScale } from './frame-flow';
+} from './webrtc';
 
-const SingleInput = z
-  .object({
-    type: z.enum(['touch1-down', 'touch1-move', 'touch1-up']),
-    x: z.number().finite().min(0).max(16384),
-    y: z.number().finite().min(0).max(16384),
-    width: z.number().int().min(1).max(16384),
-    height: z.number().int().min(1).max(16384),
-    edge: z.literal('bottom').optional(),
-  })
-  .strict()
-  .refine((v) => v.x <= v.width && v.y <= v.height);
-const DualInput = z
-  .object({
-    type: z.enum(['touch2-down', 'touch2-move', 'touch2-up']),
-    x1: z.number().finite().min(0).max(16384),
-    y1: z.number().finite().min(0).max(16384),
-    x2: z.number().finite().min(0).max(16384),
-    y2: z.number().finite().min(0).max(16384),
-    width: z.number().int().min(1).max(16384),
-    height: z.number().int().min(1).max(16384),
-  })
-  .strict()
-  .refine((v) => v.x1 <= v.width && v.x2 <= v.width && v.y1 <= v.height && v.y2 <= v.height);
-const Input = z.union([SingleInput, DualInput]);
-const Heartbeat = z.object({ type: z.literal('heartbeat') }).strict();
-const MediaMessage = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('keyframe-request') }).strict(),
-  z
-    .object({
-      type: z.literal('stream-config'),
-      width: z.number().int().min(1).max(8192),
-      height: z.number().int().min(1).max(8192),
-      dpr: z.number().finite().min(0.5).max(2),
-    })
-    .strict(),
-  z
-    .object({ type: z.literal('frame-ack'), sequence: z.number().int().min(1).max(0xffffffff) })
-    .strict(),
-  z
-    .object({ type: z.literal('pong'), id: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER) })
-    .strict(),
-]);
-/** Only a fixed viewer and one UDID stream. Never exposes the Baguette HTTP API. */
-export async function createDevicePreviewGateway(options: {
+export type H264Packet =
+  | { type: 'configuration'; data: Buffer }
+  | { type: 'frame'; key: boolean; data: Buffer }
+  | { type: 'discontinuity' };
+export type DeviceExterior = { geometry: IosSimulatorExterior; png: Buffer };
+export interface DeviceStream {
+  readonly readyState: number;
+  readonly bufferedAmount: number;
+  send(m: string): void;
+  close(): void;
+  terminate(): void;
+  on(e: 'open' | 'close', fn: () => void): unknown;
+  on(e: 'error', fn: (err: Error) => void): unknown;
+  on(e: 'message', fn: (d: RawData, bin: boolean) => void): unknown;
+  once(e: 'close', fn: () => void): unknown;
+}
+export type DevicePreviewBackend = {
+  supportsMjpeg: boolean;
+  nativeRotation: boolean;
+  initialize(): Promise<void>;
+  execute(c: DevicePreviewControl, s: AbortSignal): Promise<void>;
+  rotation(): 0 | 90 | 180 | 270;
+  openStream(h264: boolean): DeviceStream;
+  parseH264(): (m: Buffer) => H264Packet[];
+  exterior?: (s: AbortSignal) => Promise<DeviceExterior>;
+};
+
+export const SIMULATOR_FRAME_MAGIC = 0x4c4f4459;
+export const SIMULATOR_AVC_MAGIC = 0x4c415643;
+const TWO_MB = 2 * 1024 * 1024;
+
+class InFlight {
+  protected seq = 0;
+  protected acked = 0;
+  protected bytes = 0;
+  protected map = new Map<number, [number, number]>();
+  constructor(
+    protected readonly maxN: number,
+    protected readonly maxB: number
+  ) {}
+  protected ok(now: number, sz: number) {
+    const okB = !this.bytes || this.bytes + sz <= this.maxB;
+    return this.map.size < this.maxN && okB && this.oldestAge(now) <= 1000 && this.seq < 0xffffffff;
+  }
+  protected pkt(magic: number, now: number, sz: number, tracked = sz) {
+    const b = Buffer.allocUnsafe(sz);
+    this.map.set(++this.seq, [tracked, now]);
+    this.bytes += tracked;
+    b.writeUInt32BE(magic, 0);
+    b.writeUInt32BE(this.seq, 4);
+    return b;
+  }
+  acknowledge(seq: number) {
+    if (seq <= this.acked) return true;
+    if (!this.map.has(seq)) return false;
+    this.acked = seq;
+    for (const [id, [b]] of this.map) if (id <= seq) ((this.bytes -= b), this.map.delete(id));
+    return true;
+  }
+  oldestAge(now: number) {
+    const f = this.map.values().next().value;
+    return f ? Math.max(0, now - f[1]) : 0;
+  }
+}
+
+export class SimulatorFrameFlow extends InFlight {
+  readonly targetFps: number;
+  private pending?: Buffer;
+  private last = -Infinity;
+  constructor(remote: boolean) {
+    super(remote ? 4 : 8, remote ? 256 * 1024 : TWO_MB);
+    this.targetFps = remote ? 30 : 60;
+  }
+  offer = (f: Buffer) => void (this.pending = f);
+  take(now: number) {
+    const f = this.pending;
+    if (!f || now - this.last < 1000 / this.targetFps || !this.ok(now, f.length)) return;
+    const p = this.pkt(SIMULATOR_FRAME_MAGIC, now, 8 + f.length, f.length);
+    f.copy(p, 8);
+    ((this.pending = undefined), (this.last = now));
+    return p;
+  }
+}
+
+export class DeviceH264Flow extends InFlight {
+  readonly targetFps = 60;
+  readonly targetBitrate: number;
+  private desc?: Buffer;
+  private waiting = true;
+  private q: Array<[Buffer, boolean, number]> = [];
+  private qBytes = 0;
+  private lastRec = -Infinity;
+  constructor(
+    remote: boolean,
+    private readonly reqIdr: () => void
+  ) {
+    super(64, remote ? 256 * 1024 : TWO_MB);
+    this.targetBitrate = remote ? 600_000 : 4_000_000;
+  }
+  private reset = (w = true) => ((this.q = []), (this.qBytes = 0), (this.waiting = w));
+  recover(now: number) {
+    this.reset();
+    if (this.map.size >= 64 || this.bytes >= this.maxB || this.oldestAge(now) > 1000) return;
+    if (now - this.lastRec < 1000) return;
+    ((this.lastRec = now), this.reqIdr());
+  }
+  offer(pkt: H264Packet, now: number) {
+    if (pkt.type === 'configuration') {
+      if (!pkt.data.length || pkt.data.length > 4096) throw Error('AVC configuration');
+      return ((this.desc = pkt.data), void this.reset());
+    }
+    if (pkt.type === 'discontinuity') return this.recover(now);
+    const p = pkt.data;
+    if (!this.desc || p.length > TWO_MB) throw Error('AVC packet');
+    if (pkt.key) this.reset(false);
+    const full = this.q.length >= 64 || this.qBytes + p.length > TWO_MB;
+    if (this.waiting || full || (this.q[0] && now - this.q[0][2] > 1000)) return this.recover(now);
+    (this.q.push([p, pkt.key, now]), (this.qBytes += p.length));
+  }
+  take(now: number) {
+    const next = this.waiting ? undefined : this.q[0];
+    if (this.waiting || (next && now - next[2] > 1000)) return void this.recover(now);
+    if (!next) return;
+    const [p, key] = next;
+    const desc = key ? this.desc : undefined;
+    const dl = desc?.length ?? 0;
+    const sz = 11 + dl + p.length;
+    if ((key && !desc) || !this.ok(now, sz)) return;
+    const b = this.pkt(SIMULATOR_AVC_MAGIC, now, sz);
+    ((b[8] = key ? 2 : 3), b.writeUInt16BE(dl, 9), desc?.copy(b, 11), p.copy(b, 11 + dl));
+    (this.q.shift(), (this.qBytes -= p.length));
+    return b;
+  }
+}
+
+export function jpegDimensions(d: Buffer) {
+  if (d.length < 4 || d.readUInt16BE(0) !== 0xffd8) return;
+  for (let o = 2; o + 4 <= d.length;) {
+    if (d[o] !== 0xff) return;
+    const m = d[o + 1]!;
+    if (m === 0xff) {
+      o++;
+      continue;
+    }
+    if (m === 0xda || m === 0xd9) return;
+    const len = d.readUInt16BE(o + 2);
+    if (len < 2 || o + 2 + len > d.length) return;
+    if (m >= 0xc0 && m <= 0xc2 && len >= 8) {
+      const [h, w] = [d.readUInt16BE(o + 5), d.readUInt16BE(o + 7)];
+      return w > 0 && h > 0 && w <= 16384 && h <= 16384 ? { width: w, height: h } : undefined;
+    }
+    o += 2 + len;
+  }
+  return undefined;
+}
+export function simulatorScale(
+  n: { width: number; height: number },
+  v: { width: number; height: number; dpr: number },
+  remote: boolean
+) {
+  if (!remote) return 1;
+  const hi = Math.max(n.width, n.height) / (Math.max(v.width, v.height) * v.dpr);
+  const lo = Math.min(n.width, n.height) / (Math.min(v.width, v.height) * v.dpr);
+  return Math.min(4, Math.max(1, Math.round(Math.min(hi, lo))));
+}
+
+type TouchMsg = {
+  type: string;
+  width: number;
+  height: number;
+  x?: number;
+  y?: number;
+  edge?: 'bottom';
+};
+type ClientMsg =
+  | { type: 'heartbeat' | 'keyframe-request' }
+  | { type: 'stream-config'; width: number; height: number; dpr: number }
+  | { type: 'frame-ack'; sequence: number }
+  | TouchMsg;
+
+const N = (v: unknown, lo: number, hi: number, i = false): v is number =>
+  typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi && (!i || Number.isInteger(v));
+const inBox = (x: unknown, y: unknown, w: number, h: number) => N(x, 0, w) && N(y, 0, h);
+function parseMsg(raw: unknown): ClientMsg | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+  const m = raw as Record<string, unknown>;
+  const t = m.type;
+  const ks = Object.keys(m);
+  const only = (s: string) => ks.every((k) => s.split(' ').includes(k));
+  if ((t === 'heartbeat' || t === 'keyframe-request') && ks.length === 1) return m as ClientMsg;
+  if (t === 'stream-config' && only('type width height dpr'))
+    if (N(m.width, 1, 8192, true) && N(m.height, 1, 8192, true) && N(m.dpr, 0.5, 2))
+      return m as ClientMsg;
+  if (t === 'frame-ack' && only('type sequence') && N(m.sequence, 1, 0xffffffff, true))
+    return m as ClientMsg;
+  if (typeof t !== 'string' || !N(m.width, 1, 16384, true) || !N(m.height, 1, 16384, true)) return;
+  const [w, h] = [m.width, m.height];
+  if (/^touch1-(down|move|up)$/.test(t) && only('type x y width height edge'))
+    if (inBox(m.x, m.y, w, h) && (m.edge === undefined || m.edge === 'bottom'))
+      return m as TouchMsg;
+  if (/^touch2-(down|move|up)$/.test(t) && only('type x1 y1 x2 y2 width height'))
+    if (inBox(m.x1, m.y1, w, h) && inBox(m.x2, m.y2, w, h)) return m as TouchMsg;
+  return undefined;
+}
+
+const CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src blob:";
+const failCtrl = (error: CtrlResult['error']): CtrlResult => ({ success: false, error });
+
+async function readJson(req: IncomingMessage, maxBytes: number, signal: AbortSignal) {
+  if (req.headers['content-type'] !== 'application/json') throw 400;
+  const kill = () => req.destroy();
+  const t = setTimeout(kill, 10000);
+  req.setTimeout(10000, kill);
+  signal.addEventListener('abort', kill, { once: true });
+  try {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const c of req) {
+      if (!Buffer.isBuffer(c)) throw 400;
+      if ((size += c.length) > maxBytes) throw 413;
+      chunks.push(c);
+    }
+    return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+  } catch (e) {
+    throw typeof e === 'number' ? e : 400;
+  } finally {
+    (clearTimeout(t), signal.removeEventListener('abort', kill));
+  }
+}
+
+/** Only a fixed viewer and one bound stream. Never exposes native HTTP APIs. */
+export async function createDevicePreviewGateway(o: {
   operationId: string;
   backend: DevicePreviewBackend;
   remote?: boolean;
@@ -74,585 +261,280 @@ export async function createDevicePreviewGateway(options: {
   const path = `/simulator/${randomBytes(32).toString('hex')}/`;
   const remotePath = `${path}remote/`;
   let origin: string | undefined;
-  const validOrigin = (host: string | undefined, requestOrigin: string | undefined) =>
-    origin !== undefined &&
-    host === new URL(origin).host &&
-    (!requestOrigin || requestOrigin === origin);
-  const sockets = new Set<Socket>();
-  const invalidateStills = new Set<() => void>();
-  const upstreams = new Set<DeviceStream>();
-  const connections = new Set<() => Promise<void>>();
-  const controlAbort = new AbortController();
-  const controls = options.backend;
-  // A device survives Stop. Establish a native baseline once per operation, not per iframe load.
-  await controls.initialize();
-  let pendingControl: Promise<IosSimulatorDeviceControlResult> | undefined;
-  const completedControls = new Map<
-    string,
-    { hash: string; result: IosSimulatorDeviceControlResult }
-  >();
-  const executeControl = async (raw: unknown): Promise<IosSimulatorDeviceControlResult> => {
-    const parsed = DevicePreviewControlRequestSchema.safeParse(raw);
-    if (!parsed.success || parsed.data.operationId !== options.operationId)
-      return { success: false, error: 'failed' };
-    if (!options.active() || controlAbort.signal.aborted)
-      return { success: false, error: 'unavailable' };
-    const { requestId, control } = parsed.data;
-    const hash = createHash('sha256').update(JSON.stringify(control)).digest('hex');
-    const prior = completedControls.get(requestId);
-    if (prior)
-      return prior.hash === hash
-        ? { ...prior.result, rotation: controls.rotation() }
-        : { success: false, error: 'failed' };
-    if (pendingControl) return { success: false, error: 'busy' };
-    for (const invalidate of invalidateStills) invalidate();
-    const task = controls
-      .execute(control, controlAbort.signal)
-      .then((): IosSimulatorDeviceControlResult => {
-        if (!options.active() || controlAbort.signal.aborted)
-          return { success: false, error: 'unavailable' };
-        options.renew();
-        return { success: true, rotation: controls.rotation() };
-      })
-      .catch((): IosSimulatorDeviceControlResult => ({
-        success: false,
-        error: options.active() && !controlAbort.signal.aborted ? 'failed' : 'unavailable',
-      }));
-    pendingControl = task;
-    const result = await task;
-    pendingControl = undefined;
-    completedControls.set(requestId, { hash, result });
-    if (completedControls.size > 32) {
-      const oldest = completedControls.keys().next().value;
-      if (oldest !== undefined) completedControls.delete(oldest);
-    }
-    return result;
-  };
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 4096 });
-  let exterior: ReturnType<DevicePreviewBackend['exterior']> | undefined;
-  const peers = new Set<Awaited<ReturnType<typeof createSimulatorRtcPeer>>>();
-  const negotiations = new Set<Promise<void>>();
-  const signalingRequests = new Set<IncomingMessage>();
   let accepting = true;
-  const server = createServer((req, res) => {
-    if (!options.active()) {
-      res.writeHead(410).end();
-      return;
-    }
-    const requestPath = new URL(req.url ?? '/', 'http://localhost').pathname;
-    const requestedPath = requestPath.startsWith(remotePath)
-      ? path + requestPath.slice(remotePath.length)
-      : requestPath;
-    if (requestedPath === `${path}rtc` && req.method === 'POST') {
-      if (
-        !accepting ||
-        !validOrigin(req.headers.host, req.headers.origin) ||
-        req.headers.origin !== origin
-      ) {
-        res.writeHead(403).end();
-        return;
-      }
-      // Include in-flight offers in the bound; two viewers can attach concurrently.
-      if (peers.size + negotiations.size >= 4) {
-        res.writeHead(429).end();
-        return;
-      }
-      signalingRequests.add(req);
-      const bodyDeadline = setTimeout(() => req.destroy(), 10000);
-      const requestAbort = new AbortController();
-      res.once('close', () => {
-        if (!res.writableFinished) requestAbort.abort();
-      });
+  let pendingCtrl: Promise<CtrlResult> | undefined;
+  let exterior: Promise<DeviceExterior> | undefined;
+  const okOrigin = (host?: string, reqOrigin?: string) =>
+    origin !== undefined && host === new URL(origin).host && (!reqOrigin || reqOrigin === origin);
+  const sockets = new Set<Socket>();
+  const conns = new Set<() => Promise<void>>();
+  const peers = new Set<Awaited<ReturnType<typeof createSimulatorRtcPeer>>>();
+  const negs = new Set<Promise<void>>();
+  const ctrlAbort = new AbortController();
+  const b = o.backend;
+  await b.initialize();
+
+  const alive = () => o.active() && !ctrlAbort.signal.aborted;
+  const execCtrl = async (raw: unknown) => {
+    const p = DevicePreviewControlRequestSchema.safeParse(raw);
+    if (!p.success || p.data.operationId !== o.operationId)
+      return { result: failCtrl('failed'), bad: true };
+    if (!alive()) return { result: failCtrl('unavailable') };
+    if (pendingCtrl) return { result: failCtrl('busy') };
+    const onOk = (): CtrlResult =>
+      alive() ? (o.renew(), { success: true, rotation: b.rotation() }) : failCtrl('unavailable');
+    const task = b
+      .execute(p.data.control, ctrlAbort.signal)
+      .then(onOk, () => failCtrl(alive() ? 'failed' : 'unavailable'));
+    pendingCtrl = task;
+    const result = await task;
+    pendingCtrl = undefined;
+    return { result };
+  };
+
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 4096 });
+  const readIce = async () => SimulatorIceServersSchema.parse(await (o.iceServers?.() ?? []));
+  const send = (res: ServerResponse, status: number, body?: unknown, ct = 'application/json') => {
+    if (res.headersSent || res.destroyed) return;
+    if (body === undefined) return void res.writeHead(status).end();
+    const h: Record<string, string> = { 'Content-Type': ct, 'Cache-Control': 'no-store' };
+    if (ct[0] === 't')
+      ((h['Referrer-Policy'] = 'no-referrer'), (h['Content-Security-Policy'] = CSP));
+    else h['X-Content-Type-Options'] = 'nosniff';
+    const out = Buffer.isBuffer(body) || typeof body === 'string' ? body : JSON.stringify(body);
+    res.writeHead(status, h).end(out);
+  };
+
+  const handleHttp = async (req: IncomingMessage, res: ServerResponse) => {
+    if (!o.active()) return send(res, 410);
+    if (!okOrigin(req.headers.host, req.headers.origin)) return send(res, 403);
+    const reqPath = new URL(req.url ?? '/', 'http://localhost').pathname;
+    const isRemote = reqPath.startsWith(remotePath);
+    const rel = isRemote
+      ? reqPath.slice(remotePath.length)
+      : reqPath.startsWith(path)
+        ? reqPath.slice(path.length)
+        : null;
+    const postOk = req.method === 'POST' && req.headers.origin === origin;
+
+    if (rel === 'rtc' && req.method === 'POST') {
+      if (!accepting || !postOk) return send(res, 403);
+      if (peers.size + negs.size >= 4) return send(res, 429);
+      const reqAbort = new AbortController();
+      res.once('close', () => !res.writableFinished && reqAbort.abort());
+      const sig = AbortSignal.any([ctrlAbort.signal, reqAbort.signal]);
       const task = (async () => {
-        if (req.headers['content-type'] !== 'application/json') {
-          res.writeHead(400).end();
-          return;
-        }
-        req.setTimeout(10000, () => req.destroy());
-        const chunks: Buffer[] = [];
-        let size = 0;
-        for await (const chunk of req) {
-          if (!Buffer.isBuffer(chunk) || (size += chunk.length) > 70 * 1024) {
-            res.writeHead(413).end();
-            return;
-          }
-          chunks.push(chunk);
-        }
-        clearTimeout(bodyDeadline);
-        signalingRequests.delete(req);
-        const offer = SimulatorOfferSchema.parse(
-          JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        );
-        const iceServers = SimulatorIceServersSchema.parse(
-          await (options.iceServers?.() ?? Promise.resolve([]))
-        );
-        if (!accepting || !options.active() || controlAbort.signal.aborted) {
-          res.writeHead(410).end();
-          return;
-        }
+        const offer = SimulatorOfferSchema.parse(await readJson(req, 70 * 1024, sig));
+        const iceServers = await readIce();
+        if (!accepting || !alive()) return send(res, 410);
         const stream = new URL(`${remotePath}stream`, origin);
         stream.protocol = 'ws:';
         if (offer.codec === 'h264') stream.searchParams.set('codec', 'h264');
+        if (offer.width && offer.height && offer.dpr) {
+          stream.searchParams.set('w', String(offer.width));
+          stream.searchParams.set('h', String(offer.height));
+          stream.searchParams.set('dpr', String(offer.dpr));
+        }
         let peer: Awaited<ReturnType<typeof createSimulatorRtcPeer>> | undefined;
         peer = await createSimulatorRtcPeer({
           sdp: offer.sdp,
           iceServers,
           streamUrl: stream.href,
           origin: origin ?? '',
-          signal: AbortSignal.any([controlAbort.signal, requestAbort.signal]),
-          active: () => accepting && options.active(),
-          control: executeControl,
-          onClose: () => {
-            if (peer) peers.delete(peer);
-          },
+          signal: sig,
+          active: () => accepting && o.active(),
+          control: async (raw) => (await execCtrl(raw)).result,
+          onClose: () => peer && peers.delete(peer),
         });
-        if (!accepting || !options.active() || res.destroyed) {
-          await peer.close();
-          return;
-        }
-        peers.add(peer);
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify({ sdp: peer.sdp }));
-      })().catch(() => {
-        if (!res.headersSent && !res.destroyed) res.writeHead(400).end();
-      });
-      negotiations.add(task);
-      void task.finally(() => {
-        clearTimeout(bodyDeadline);
-        signalingRequests.delete(req);
-        negotiations.delete(task);
-      });
-      return;
+        if (!accepting || !o.active() || res.destroyed) return await peer.close();
+        (peers.add(peer), send(res, 200, { sdp: peer.sdp }));
+      })().catch((e) => send(res, typeof e === 'number' ? e : 400));
+      negs.add(task);
+      return void (await task.finally(() => negs.delete(task)));
     }
-    if (requestedPath === `${path}rtc-config` && req.method === 'GET') {
-      if (!accepting || !validOrigin(req.headers.host, req.headers.origin)) {
-        res.writeHead(403).end();
-        return;
-      }
-      void (async () => {
-        const iceServers = SimulatorIceServersSchema.parse(
-          await (options.iceServers?.() ?? Promise.resolve([]))
-        );
-        if (!accepting || !options.active()) {
-          res.writeHead(410).end();
-          return;
-        }
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify({ iceServers }));
-      })().catch(() => {
-        if (!res.headersSent) res.writeHead(503).end();
-      });
-      return;
-    }
-    if (
-      req.method === 'GET' &&
-      validOrigin(req.headers.host, req.headers.origin) &&
-      (requestedPath === `${path}exterior.json` || requestedPath === `${path}bezel.png`)
-    ) {
-      exterior ??= options.backend.exterior(
-        options.signal
-          ? AbortSignal.any([controlAbort.signal, options.signal])
-          : controlAbort.signal
+    if (rel === 'rtc-config' && req.method === 'GET') {
+      if (!accepting) return send(res, 403);
+      const ice = await readIce().catch(() => null);
+      if (!ice) return send(res, 503);
+      return send(
+        res,
+        accepting && o.active() ? 200 : 410,
+        accepting && o.active() ? { iceServers: ice } : undefined
       );
-      void exterior
-        .then((asset) => {
-          if (!options.active() || controlAbort.signal.aborted) {
-            res.writeHead(410).end();
-            return;
-          }
-          const png = requestedPath.endsWith('bezel.png');
-          res.writeHead(200, {
-            'Content-Type': png ? 'image/png' : 'application/json',
-            'Cache-Control': 'no-store',
-            'X-Content-Type-Options': 'nosniff',
-          });
-          res.end(png ? asset.png : JSON.stringify(asset.geometry));
-        })
-        .catch(() => {
-          res.writeHead(404).end();
-        });
-      return;
     }
-
-    if (
-      req.method === 'POST' &&
-      requestedPath === `${path}control` &&
-      validOrigin(req.headers.host, req.headers.origin) &&
-      req.headers.origin === origin
-    ) {
-      const reply = (result: IosSimulatorDeviceControlResult, status = 200) => {
-        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify(result));
-      };
-      void (async () => {
-        if (req.headers['content-type'] !== 'application/json')
-          return reply({ success: false, error: 'failed' }, 400);
-        req.setTimeout(10000, () => req.destroy());
-        const chunks: Buffer[] = [];
-        let size = 0;
-        for await (const chunk of req) {
-          if (!Buffer.isBuffer(chunk)) throw new Error('Invalid request body.');
-          const bytes = chunk;
-          size += bytes.length;
-          if (size > 128 * 1024) return reply({ success: false, error: 'failed' }, 413);
-          chunks.push(bytes);
-        }
-        const parsed = DevicePreviewControlRequestSchema.safeParse(
-          JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        );
-        if (!parsed.success || parsed.data.operationId !== options.operationId)
-          return reply({ success: false, error: 'failed' }, 400);
-        reply(await executeControl(parsed.data));
-      })().catch(() => {
-        if (!res.headersSent) reply({ success: false, error: 'failed' }, 400);
-      });
-      return;
+    if (req.method === 'GET' && b.exterior && (rel === 'exterior.json' || rel === 'bezel.png')) {
+      const sig = o.signal ? AbortSignal.any([ctrlAbort.signal, o.signal]) : ctrlAbort.signal;
+      const asset = await (exterior ??= b.exterior(sig)).catch(() => null);
+      if (!asset) return send(res, 404);
+      if (!alive()) return send(res, 410);
+      return rel === 'bezel.png'
+        ? send(res, 200, asset.png, 'image/png')
+        : send(res, 200, asset.geometry);
     }
-    if (
-      req.method !== 'GET' ||
-      !validOrigin(req.headers.host, req.headers.origin) ||
-      requestedPath !== path
-    ) {
-      res.writeHead(404).end();
-      return;
+    if (rel === 'control' && req.method === 'POST') {
+      if (!postOk) return send(res, 403);
+      try {
+        const { result, bad } = await execCtrl(await readJson(req, 128 * 1024, ctrlAbort.signal));
+        return send(res, bad ? 400 : 200, result);
+      } catch (e) {
+        return send(res, typeof e === 'number' ? e : 400, failCtrl('failed'));
+      }
     }
-    res.writeHead(200, {
-      'Content-Type': 'text/html; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'Referrer-Policy': 'no-referrer',
-      'Content-Security-Policy':
-        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src blob:",
-    });
-    res.end(
-      simulatorViewerHtml(
-        options.operationId,
-        controls.rotation(),
-        requestPath.startsWith(remotePath),
-        options.backend.supportsMjpeg,
-        options.backend.nativeRotation
-      )
+    if (req.method !== 'GET' || rel !== '') return send(res, 404);
+    const html = simulatorViewerHtml(
+      o.operationId,
+      b.rotation(),
+      isRemote,
+      b.supportsMjpeg,
+      b.nativeRotation
     );
-  });
-  server.on('connection', (socket) => {
-    sockets.add(socket);
-    socket.once('close', () => sockets.delete(socket));
-  });
+    send(res, 200, html, 'text/html; charset=utf-8');
+  };
+
+  const server = createServer((req, res) => void handleHttp(req, res));
+  server.on('connection', (s) => (sockets.add(s), s.once('close', () => sockets.delete(s))));
   server.on('upgrade', (req, socket, head) => {
-    const requestPath = new URL(req.url ?? '/', 'http://localhost').pathname;
-    const remote = requestPath === `${remotePath}stream` || (options.remote ?? false);
-    if (
-      !options.active() ||
-      !validOrigin(req.headers.host, req.headers.origin) ||
-      (requestPath !== `${path}stream` && requestPath !== `${remotePath}stream`)
-    ) {
-      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-      return;
-    }
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    const isStream = url.pathname === `${path}stream` || url.pathname === `${remotePath}stream`;
+    if (!o.active() || !okOrigin(req.headers.host, req.headers.origin) || !isStream)
+      return void socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    const remote = url.pathname === `${remotePath}stream` || (o.remote ?? false);
     wss.handleUpgrade(req, socket, head, (client) => {
-      const h264 = new URL(req.url ?? '/', 'http://localhost').searchParams.get('codec') === 'h264';
-      if (!h264 && !options.backend.supportsMjpeg) {
-        client.close(4002, 'codec');
-        return;
-      }
-      const upstream = options.backend.openStream(h264);
-      const parseH264 = options.backend.parseH264();
-      upstreams.add(upstream);
-      let touch: z.infer<typeof Input> | undefined;
-      let shuttingDown: Promise<void> | undefined;
+      const h264 = url.searchParams.get('codec') === 'h264';
+      if (!h264 && !b.supportsMjpeg) return void client.close(4002, 'codec');
+      const up = b.openStream(h264);
+      const parseH264 = b.parseH264();
       const now = () => performance.now();
-      const jpegFlow = new SimulatorFrameFlow(remote);
-      const videoFlow = h264
-        ? new DeviceH264Flow(remote, now(), () => {
-            if (upstream.readyState === WebSocket.OPEN && upstream.bufferedAmount < 65536)
-              upstream.send(JSON.stringify({ type: 'force_idr' }));
-          })
-        : undefined;
-      const flow = videoFlow ?? jpegFlow;
-      let configuredBitrate = 0;
-      upstream.on('open', () => {
-        if (videoFlow && !shuttingDown && options.active()) {
-          configuredBitrate = videoFlow.targetBitrate();
-          upstream.send(JSON.stringify({ type: 'set_bitrate', bps: configuredBitrate }));
-          upstream.send(JSON.stringify({ type: 'set_fps', fps: 30 }));
-        }
+      const sendUp = (v: unknown) => up.send(JSON.stringify(v));
+      const reqIdr = () =>
+        up.readyState === WebSocket.OPEN &&
+        up.bufferedAmount < 65536 &&
+        sendUp({ type: 'force_idr' });
+      const vFlow = h264 ? new DeviceH264Flow(remote, reqIdr) : undefined;
+      const jFlow = h264 ? undefined : new SimulatorFrameFlow(remote);
+      const flow = vFlow ?? jFlow!;
+      let touch: TouchMsg | undefined;
+      let closing: Promise<void> | undefined;
+      const [pw, ph, pd] = ['w', 'h', 'dpr'].map((k) => Number(url.searchParams.get(k)));
+      let vp: { width: number; height: number; dpr: number } | undefined =
+        N(pw, 1, 8192, true) && N(ph, 1, 8192, true) && N(pd, 0.5, 2)
+          ? { width: pw, height: ph, dpr: pd }
+          : undefined;
+      let native: { width: number; height: number } | undefined;
+      let scale = 1;
+      let lastScale = -Infinity;
+
+      up.on('open', () => {
+        if (!vFlow || closing || !o.active()) return;
+        (sendUp({ type: 'set_bitrate', bps: vFlow.targetBitrate }),
+          sendUp({ type: 'set_fps', fps: 30 }));
       });
-      let viewport: { width: number; height: number; dpr: number } | undefined;
-      let nativeSize: { width: number; height: number } | undefined;
-      let observedScale = 1;
-      let scale = 1,
-        pingId = 0;
-      let ping: { id: number; at: number } | undefined;
-      const idle = new SimulatorIdleRefresh(
-        (stillScale, signal) => options.backend.still(stillScale, signal),
-        (frame) => {
-          if (!shuttingDown && options.active()) {
-            jpegFlow.offer(frame, true);
-            pump();
-          }
-        },
-        () => jpegFlow.discardStill()
-      );
-      const invalidateStill = () => idle.activity(now());
-      invalidateStills.add(invalidateStill);
-      let lastScaleAt = -Infinity;
       const configure = () => {
-        if (
-          !viewport ||
-          !nativeSize ||
-          upstream.readyState !== WebSocket.OPEN ||
-          now() - lastScaleAt < 1000
-        )
-          return;
-        const viewportScale = simulatorScale(nativeSize, viewport, remote);
-        const next = videoFlow
-          ? Math.min(2, viewportScale)
-          : jpegFlow.recommendedScale(viewportScale, observedScale);
-        if (videoFlow && configuredBitrate !== videoFlow.targetBitrate()) {
-          configuredBitrate = videoFlow.targetBitrate();
-          upstream.send(JSON.stringify({ type: 'set_bitrate', bps: configuredBitrate }));
-        }
-        // Lower quality quickly; recover it slowly so content changes do not flap
-        // the native encoder. The first viewport adjustment is immediate.
-        if (next < scale && now() - lastScaleAt < 10000) return;
-        if (next !== scale) {
-          scale = next;
-          lastScaleAt = now();
-          upstream.send(JSON.stringify({ type: 'set_scale', scale }));
-        }
+        if (!vp || !native || up.readyState !== WebSocket.OPEN || now() - lastScale < 1000) return;
+        const vs = simulatorScale(native, vp, remote);
+        const next = vFlow ? Math.min(2, vs) : vs;
+        if (next !== scale)
+          ((scale = next), (lastScale = now()), sendUp({ type: 'set_scale', scale }));
       };
       const pump = () => {
-        if (shuttingDown) return;
-        if (!options.active()) {
-          close();
-          return;
-        }
-        if (flow.oldestAge(now()) > 10000) {
-          close();
-          return;
-        }
+        if (closing) return;
+        if (!o.active() || flow.oldestAge(now()) > 10000) return close();
         configure();
-        if (!viewport || client.readyState !== WebSocket.OPEN || client.bufferedAmount > 256 * 1024)
-          return;
-        const packet = flow.take(now());
-        if (packet) client.send(packet, { binary: true });
-        if (!videoFlow && remote && nativeSize && !pendingControl)
-          idle.tick(
-            now(),
-            simulatorScale(nativeSize, viewport, true),
-            jpegFlow.drained() && !touch
-          );
+        if (!vp || client.readyState !== WebSocket.OPEN || client.bufferedAmount > 262144) return;
+        const pkt = flow.take(now());
+        if (pkt) client.send(pkt, { binary: true });
       };
-      // A timer flushes the last pending frame even when the simulator becomes static.
-      const frameTimer = setInterval(pump, Math.ceil(1000 / flow.targetFps));
-      const probe = () => {
-        if (ping || client.readyState !== WebSocket.OPEN) return;
-        ping = { id: ++pingId, at: now() };
-        client.send(JSON.stringify({ type: 'ping', id: ping.id }));
-      };
-      // Establish a propagation baseline ahead of the first (native-sized) JPEG.
-      probe();
-      const probeTimer = setInterval(() => {
-        if (shuttingDown || !options.active()) {
-          close();
-          return;
-        }
-        probe();
-      }, 2000);
-      const shutdown = (): Promise<void> => {
-        if (shuttingDown) return shuttingDown;
-        clearInterval(frameTimer);
-        clearInterval(probeTimer);
-        invalidateStills.delete(invalidateStill);
-        const idleClosed = idle.close();
-        shuttingDown = new Promise<void>((resolve) => {
-          const finish = () => {
-            clearTimeout(timer);
-            upstream.terminate();
-            client.terminate();
-            upstreams.delete(upstream);
-            resolve();
-          };
-          const timer = setTimeout(finish, 1000);
-          upstream.once('close', finish);
-          client.terminate();
-          if (upstream.readyState === WebSocket.OPEN) {
-            if (touch)
-              upstream.send(
-                JSON.stringify({
-                  ...touch,
-                  type: touch.type.startsWith('touch2-') ? 'touch2-up' : 'touch1-up',
-                })
-              );
-            touch = undefined;
-            // close() drains the touch-up before its Close frame; terminate() would discard it.
-            upstream.close();
-          } else finish();
-        }).then(async () => {
-          await idleClosed;
-          connections.delete(shutdown);
-        });
-        return shuttingDown;
-      };
-      const close = () => {
-        void shutdown();
-      };
-      connections.add(shutdown);
-      client.on('error', close);
-      upstream.on('error', close);
-      client.on('close', close);
-      upstream.on('close', close);
+      const timer = setInterval(pump, Math.ceil(1000 / flow.targetFps));
+      const shutdown = (): Promise<void> =>
+        (closing ??= new Promise<void>((resolve) => {
+          clearInterval(timer);
+          const done = () => (clearTimeout(t), up.terminate(), client.terminate(), resolve());
+          const t = setTimeout(done, 1000);
+          (up.once('close', done), client.terminate());
+          if (up.readyState !== WebSocket.OPEN) return done();
+          if (touch)
+            sendUp({
+              ...touch,
+              type: touch.type.startsWith('touch2-') ? 'touch2-up' : 'touch1-up',
+            });
+          ((touch = undefined), up.close());
+        }).then(() => void conns.delete(shutdown)));
+      const close = () => void shutdown();
+      conns.add(shutdown);
+      for (const s of [client, up]) (s.on('error', close), s.on('close', close));
+
       client.on('message', (data, binary) => {
-        if (shuttingDown || !options.active()) {
-          close();
-          return;
-        }
-        if (binary) {
-          close();
-          return;
-        }
-        let raw: unknown;
+        if (closing || !o.active() || binary) return close();
+        let msg: ClientMsg | undefined;
         try {
-          raw = JSON.parse(data.toString());
-        } catch {
-          close();
-          return;
-        }
-        if (Heartbeat.safeParse(raw).success) {
-          options.renew();
-          return;
-        }
-        const media = MediaMessage.safeParse(raw);
-        if (media.success) {
-          const message = media.data;
-          if (message.type === 'stream-config') {
-            invalidateStill();
-            viewport = message;
-            configure();
-            pump();
-          } else if (message.type === 'frame-ack') {
-            if (!flow.acknowledge(message.sequence, now())) {
-              close();
-              return;
-            }
-            pump();
-          } else if (message.type === 'keyframe-request') {
-            videoFlow?.recover(now());
-          } else if (ping?.id === message.id) {
-            flow.recordRtt(now() - ping.at);
-            ping = undefined;
-          }
-          // Configuration, ACKs and probes do not renew the control lease.
-          return;
-        }
-        const parsed = Input.safeParse(raw);
-        if (!parsed.success || upstream.readyState !== WebSocket.OPEN) {
-          close();
-          return;
-        }
-        const input = parsed.data;
-        const down = input.type.endsWith('-down');
+          msg = parseMsg(JSON.parse(data.toString()));
+        } catch {}
+        if (!msg) return close();
+        if (msg.type === 'heartbeat') return o.renew();
+        if (msg.type === 'stream-config') return ((vp = msg as typeof vp), configure(), pump());
+        if (msg.type === 'frame-ack')
+          return flow.acknowledge((msg as { sequence: number }).sequence) ? pump() : close();
+        if (msg.type === 'keyframe-request') return vFlow?.recover(now());
+        if (up.readyState !== WebSocket.OPEN) return close();
+        const tm = msg as TouchMsg;
+        const down = tm.type.endsWith('-down');
         if ((down && touch) || (!down && !touch)) return;
-        if (touch && input.type.slice(0, 6) !== touch.type.slice(0, 6)) {
-          close();
-          return;
+        if (touch && tm.type.slice(0, 6) !== touch.type.slice(0, 6)) return close();
+        if (tm.x !== undefined) {
+          if (down && tm.edge && tm.y! < tm.height * 0.93) return close();
+          if (touch?.x !== undefined && tm.edge !== touch.edge) return close();
         }
-        // An edge belongs to a single-finger gesture's starting point.
-        if (
-          'x' in input &&
-          ((down && input.edge && input.y < input.height * 0.93) ||
-            (touch && 'x' in touch && input.edge !== touch.edge))
-        ) {
-          close();
-          return;
-        }
-        invalidateStill();
-        touch = input.type.endsWith('-up') ? undefined : input;
-        options.renew();
-        if (upstream.bufferedAmount > 64 * 1024) {
-          close();
-          return;
-        }
-        upstream.send(JSON.stringify(input));
-        if (!input.type.endsWith('-move')) videoFlow?.prioritizeInteraction(now());
+        ((touch = tm.type.endsWith('-up') ? undefined : tm), o.renew());
+        if (up.bufferedAmount > 65536) return close();
+        sendUp(tm);
       });
-      upstream.on('message', (data, binary) => {
-        if (shuttingDown || !options.active()) {
-          close();
-          return;
-        }
+
+      up.on('message', (data, binary) => {
+        if (closing || !o.active()) return close();
+        const frame = rawDataToBuffer(data);
         if (!binary) {
           try {
-            const size = z
-              .object({
-                type: z.literal('size'),
-                width: z.number().int().positive().max(8192),
-                height: z.number().int().positive().max(8192),
-              })
-              .parse(JSON.parse(data.toString()));
-            nativeSize = size;
+            const v = JSON.parse(frame.toString('utf8'));
+            if (v?.type === 'size' && N(v.width, 1, 8192, true) && N(v.height, 1, 8192, true))
+              native = v;
+          } catch {}
+          return;
+        }
+        if (vFlow) {
+          try {
+            if (frame[0] === 4) native ??= jpegDimensions(frame.subarray(1));
+            for (const p of parseH264(frame)) vFlow.offer(p, now());
+            pump();
           } catch {
-            /* Other platform metadata is not forwarded. */
+            if (client.readyState === WebSocket.OPEN) client.close(4002, 'codec');
           }
           return;
         }
-        if (binary) {
-          const frame = data;
-          if (videoFlow) {
-            try {
-              if (frame[0] === 4) nativeSize ??= jpegDimensions(frame.subarray(1));
-              for (const packet of parseH264(frame)) videoFlow.offer(packet, now());
-              pump();
-            } catch {
-              // The fixed viewer reconnects once in MJPEG mode. No native error
-              // text, bytes or route details cross this boundary.
-              if (client.readyState === WebSocket.OPEN) client.close(4002, 'codec');
-            }
-            return;
-          }
-          const size = jpegDimensions(frame);
-          nativeSize ??= size;
-          if (nativeSize && size)
-            observedScale = Math.max(
-              1,
-              Math.round(
-                Math.max(nativeSize.width, nativeSize.height) / Math.max(size.width, size.height)
-              )
-            );
-          invalidateStill();
-          jpegFlow.offer(frame);
-          pump();
-        }
+        ((native ??= jpegDimensions(frame)), jFlow!.offer(frame), pump());
       });
     });
   });
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
-  });
-  const address = server.address();
-  if (!address || typeof address === 'string') throw new Error('Simulator gateway did not bind.');
-  origin = `http://127.0.0.1:${address.port}`;
+
+  await new Promise<void>(
+    (res, rej) => (server.once('error', rej), server.listen(0, '127.0.0.1', res))
+  );
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') throw Error('Simulator gateway did not bind.');
+  origin = `http://127.0.0.1:${addr.port}`;
   return {
-    port: address.port,
+    port: addr.port,
     path,
     remotePath,
     close: async () => {
-      accepting = false;
-      controlAbort.abort();
-      for (const req of signalingRequests) req.destroy();
-      await Promise.allSettled(negotiations);
-      await Promise.all([...peers].map((peer) => peer.close()));
-      peers.clear();
-      await pendingControl;
-      completedControls.clear();
-      await Promise.all([...connections].map((shutdown) => shutdown()));
-      for (const ws of upstreams) ws.terminate();
+      ((accepting = false), ctrlAbort.abort());
+      await Promise.allSettled(negs);
+      await Promise.all([...peers].map((p) => p.close()));
+      (peers.clear(), await pendingCtrl);
+      await Promise.all([...conns].map((fn) => fn()));
       for (const ws of wss.clients) ws.terminate();
-      for (const socket of sockets) socket.destroy();
+      for (const s of sockets) s.destroy();
       wss.close();
-      await new Promise<void>((resolve, reject) =>
-        server.close((e) => (e ? reject(e) : resolve()))
-      );
+      await new Promise<void>((res, rej) => server.close((e) => (e ? rej(e) : res())));
     },
   };
 }

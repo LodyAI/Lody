@@ -1,11 +1,26 @@
-import { resolveSessionConversationConfig, type MemoryBinding } from '@lody/shared';
 import {
+  isBotSession,
+  readSessionBotContextKind,
+  resolveSessionConversationConfig,
+  type MemoryBinding,
+  type WorkspaceId,
+} from '@lody/shared';
+import {
+  assertBotSessionExecutionAccess,
+  resolveBotSessionBootstrap,
+  resolveEffectiveTurnMemoryBinding,
+  type BotConnectedChannelsReader,
+  type MemoryBootstrapReader,
+} from '@/bot/bot-catalog';
+import {
+  areConcreteAgentIdentitiesEqual,
   buildPendingUserHistoryEntry,
   getServerNow,
   getSessionRoomId,
   isSessionGoalActive,
   normalizeSessionInputBlocks,
   normalizeSessionTurnInputConfig,
+  resolvePendingAgentSwitchHandover,
   resolveSessionMcpSelection,
   sessionEditAndResendFailure,
   SessionStatusFactory,
@@ -22,6 +37,7 @@ import {
 import {
   readSessionHistoryMetadata,
   resolveEditableTail,
+  type EditableTailTurn,
   type SessionHistoryMetadata,
   type SessionTurn,
 } from '@lody/shared/session-data';
@@ -31,7 +47,25 @@ import { formatErrorMessage } from '@/utils/format-error';
 import type { SessionExecutionService } from './session-execution-service';
 import type { ISession, SessionManager } from './session-manager';
 import type { SessionUserResolver } from './session-user-resolver';
-import { createSessionBackend } from './session-backend';
+import { createSessionBackend, type SessionHistoryReadPort } from './session-backend';
+
+function isSameSessionProviderBinding(
+  a: Pick<SessionMeta, 'machineId' | 'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId'>,
+  b: Pick<SessionMeta, 'machineId' | 'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId'>
+): boolean {
+  return (
+    a.machineId === b.machineId &&
+    a.acpSessionId === b.acpSessionId &&
+    areConcreteAgentIdentitiesEqual(a, b)
+  );
+}
+
+const readEditableHistory = async (
+  backend: Pick<SessionHistoryReadPort, 'history' | 'readHistoryQuery'>
+) =>
+  typeof backend.readHistoryQuery === 'function'
+    ? await backend.readHistoryQuery()
+    : await readSessionHistoryMetadata(backend.history);
 
 export type SessionEditAndResendInput = Omit<SessionEditAndResendSpec, 'inputConfig'> & {
   inputConfig: SessionTurnInputConfig;
@@ -62,6 +96,8 @@ export class SessionEditAndResendService {
       workspaceId: string;
       machineId: string;
       enqueueDispatch(sessionId: SessionId): void;
+      readMemoryBootstrap?: MemoryBootstrapReader;
+      listBotConnectedChannels?: BotConnectedChannelsReader;
     }
   ) {}
 
@@ -103,6 +139,16 @@ export class SessionEditAndResendService {
         'Archived sessions cannot be edited.'
       );
     }
+    try {
+      await assertBotSessionExecutionAccess(
+        this.deps.workspaceDocument.repo,
+        this.deps.workspaceId as WorkspaceId,
+        meta,
+        spec.requestedByUserId
+      );
+    } catch (error) {
+      return sessionEditAndResendFailure(spec, 'MACHINE_ACCESS_DENIED', formatErrorMessage(error));
+    }
     if (meta.cliType !== 'builtin' || (meta.agentType !== 'codex' && meta.agentType !== 'claude')) {
       return sessionEditAndResendFailure(
         spec,
@@ -112,7 +158,10 @@ export class SessionEditAndResendService {
     }
 
     const backend = await createSessionBackend(sessionDoc, meta);
-    const history = await readSessionHistoryMetadata(backend.history);
+    const [history, editableTurns] = await Promise.all([
+      readSessionHistoryMetadata(backend.history),
+      typeof backend.readHistoryQuery === 'function' ? backend.readHistoryQuery() : null,
+    ]);
     const lastUser = lastUserIndex(history);
     if (history[lastUser]?.id === spec.replacementUserTurnId) {
       try {
@@ -135,7 +184,23 @@ export class SessionEditAndResendService {
         'The last user message changed before the edit was applied.'
       );
     }
-    const editable = resolveEditableTail(history, spec.expectedUserTurnId);
+    const pendingHandover = resolvePendingAgentSwitchHandover(meta);
+    if (pendingHandover) {
+      const pendingTriggerIndex = history.findIndex(
+        (entry) => entry.id === pendingHandover.triggerUserTurnId
+      );
+      if (pendingTriggerIndex < 0 || pendingTriggerIndex >= lastUser) {
+        return sessionEditAndResendFailure(
+          spec,
+          'USER_TURN_NOT_EDITABLE',
+          'The last user message has no safe provider turn boundary.'
+        );
+      }
+    }
+    const editable = resolveEditableTail<EditableTailTurn>(
+      editableTurns ?? history,
+      spec.expectedUserTurnId
+    );
     if (!editable) {
       return sessionEditAndResendFailure(
         spec,
@@ -195,7 +260,9 @@ export class SessionEditAndResendService {
       const acquired = await this.getOrRestoreRuntime(
         meta,
         spec.requestedByUserId,
-        resolveSessionMcpSelection(history),
+        readSessionBotContextKind(meta) === 'collab_request'
+          ? []
+          : resolveSessionMcpSelection(history),
         resolveSessionConversationConfig(history).memory,
         { requireResume: editable.forkTurnId !== undefined }
       );
@@ -237,9 +304,12 @@ export class SessionEditAndResendService {
 
         const [freshMeta, freshHistory] = await Promise.all([
           sessionDoc.getMetaState(),
-          readSessionHistoryMetadata(backend.history),
+          readEditableHistory(backend),
         ]);
-        const freshEditable = resolveEditableTail(freshHistory, spec.expectedUserTurnId);
+        const freshEditable = resolveEditableTail<EditableTailTurn>(
+          freshHistory,
+          spec.expectedUserTurnId
+        );
         if (!freshMeta || !freshEditable || freshEditable.forkTurnId !== editable.forkTurnId) {
           await discardPrepared();
           return sessionEditAndResendFailure(
@@ -248,12 +318,7 @@ export class SessionEditAndResendService {
             'The editable history boundary changed while the provider session was prepared.'
           );
         }
-        if (
-          freshMeta.machineId !== meta.machineId ||
-          freshMeta.cliType !== meta.cliType ||
-          freshMeta.agentType !== meta.agentType ||
-          freshMeta.acpSessionId !== meta.acpSessionId
-        ) {
+        if (!isSameSessionProviderBinding(freshMeta, meta)) {
           await discardPrepared();
           return sessionEditAndResendFailure(
             spec,
@@ -321,10 +386,7 @@ export class SessionEditAndResendService {
         if (
           !preCommitMeta ||
           preCommitMeta.isArchived ||
-          preCommitMeta.machineId !== commitMeta.machineId ||
-          preCommitMeta.cliType !== commitMeta.cliType ||
-          preCommitMeta.agentType !== commitMeta.agentType ||
-          preCommitMeta.acpSessionId !== commitMeta.acpSessionId
+          !isSameSessionProviderBinding(preCommitMeta, commitMeta)
         ) {
           await discardPrepared();
           return sessionEditAndResendFailure(
@@ -485,6 +547,18 @@ export class SessionEditAndResendService {
         }
         runtime.acpSessionId = preparedSessionId;
         committed = true;
+        try {
+          const { collectReplacedPluginResults } = await import('../plugins/tool-result-history');
+          await collectReplacedPluginResults(
+            this.deps.workspaceDocument.pluginResultRepository,
+            spec.sessionId,
+            backend
+          );
+        } catch (error) {
+          this.deps.logger.warn(
+            `[${spec.sessionId}] Plugin artifact cleanup failed: ${formatErrorMessage(error)}`
+          );
+        }
         await this.deps.executionService.acceptInboxHumanInput({
           sessionId: spec.sessionId,
           inputId: spec.replacementUserTurnId,
@@ -514,7 +588,13 @@ export class SessionEditAndResendService {
       }
       const message = formatErrorMessage(error);
       this.deps.logger.error(`[${spec.sessionId}] ACP runtime restore failed: ${message}`);
-      return sessionEditAndResendFailure(spec, 'ACP_SESSION_UNAVAILABLE', message);
+      return sessionEditAndResendFailure(
+        spec,
+        message.includes('BOT_ACCESS_REVOKED')
+          ? 'MACHINE_ACCESS_DENIED'
+          : 'ACP_SESSION_UNAVAILABLE',
+        message
+      );
     } finally {
       releaseBarrier();
       // A watcher may have reached its final ownership check while the barrier
@@ -545,6 +625,8 @@ export class SessionEditAndResendService {
     return {
       ...normalizeSessionTurnInputConfig(original.inputConfig),
       ...replacement,
+      ...(readSessionBotContextKind(meta) === 'collab_request' ? { mcpServerIds: [] } : {}),
+      ...(meta.agentConfigId ? { agentConfigId: meta.agentConfigId } : {}),
       cliType: meta.cliType,
       agentType: meta.agentType,
       resume: preparedSessionId,
@@ -566,9 +648,27 @@ export class SessionEditAndResendService {
     if (options.requireResume && !meta.acpSessionId) {
       throw new Error('The session has no resumable ACP runtime identity.');
     }
-    const [agentConfig, user] = await Promise.all([
+    await assertBotSessionExecutionAccess(
+      this.deps.workspaceDocument.repo,
+      this.deps.workspaceId as WorkspaceId,
+      meta,
+      requestedByUserId
+    );
+    const isCollabRequest = readSessionBotContextKind(meta) === 'collab_request';
+    const [agentConfig, user, botBootstrap] = await Promise.all([
       this.deps.workspaceDocument.getAgentConfigById(meta.agentConfigId, meta.machineId),
       this.deps.userResolver.resolve(requestedByUserId),
+      resolveBotSessionBootstrap(
+        this.deps.workspaceDocument.repo,
+        this.deps.workspaceId as WorkspaceId,
+        meta,
+        {
+          readMemoryBootstrap: this.deps.readMemoryBootstrap,
+          listConnectedChannels: this.deps.listBotConnectedChannels,
+          requesterUserId: requestedByUserId,
+          explicitMemory: memory,
+        }
+      ),
     ]);
     if (!agentConfig) {
       throw new Error('The session agent configuration is unavailable.');
@@ -577,6 +677,12 @@ export class SessionEditAndResendService {
     if (residentAfterResolve) {
       return { runtime: residentAfterResolve, ownsCreatedRuntime: false };
     }
+    const effectiveMemory = resolveEffectiveTurnMemoryBinding({
+      isBot: isBotSession(meta),
+      isCollabRequest,
+      explicitMemory: memory,
+      defaultMemory: botBootstrap.defaultMemory,
+    });
     const hadPendingCreate = Boolean(this.deps.sessionManager.getPendingSession?.(meta.id));
     const runtime = await this.deps.sessionManager.createSession(
       {
@@ -586,8 +692,10 @@ export class SessionEditAndResendService {
         agentConfigId: meta.agentConfigId,
         agentCliType: meta.cliType,
         agentType: meta.agentType,
-        memory,
-        mcpServerIds,
+        systemPrompt: botBootstrap.systemPrompt,
+        exposeBotTools: botBootstrap.exposeBotTools,
+        memory: effectiveMemory,
+        mcpServerIds: isCollabRequest ? [] : mcpServerIds,
         customAcp: agentConfig.customAcp,
         runtimeOverrides: agentConfig.runtimeOverrides,
         magpieGatewayUrl: agentConfig.magpieGatewayUrl,

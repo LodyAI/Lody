@@ -3,7 +3,7 @@ import { SessionStatusFactory } from '@lody/shared';
 
 import {
   resolveImageGenerationPresencePhase,
-  shouldRestoreRunningAfterPermission,
+  resolveStatusAfterPermission,
 } from './session-activity-status';
 
 describe('resolveImageGenerationPresencePhase', () => {
@@ -65,36 +65,52 @@ describe('resolveImageGenerationPresencePhase', () => {
   });
 });
 
-describe('shouldRestoreRunningAfterPermission', () => {
-  it('never restores running without active presence', () => {
-    // Permission resolution arrives via a mirror subscription and can fire
-    // after the turn ended (e.g. cancelled or crashed while waiting).
+describe('resolveStatusAfterPermission', () => {
+  it('clears durable requestPermission to idle without active presence and never writes running', () => {
     expect(
-      shouldRestoreRunningAfterPermission({
+      resolveStatusAfterPermission({
         hasActivePresence: false,
         status: SessionStatusFactory.requestPermission(),
       })
-    ).toBe(false);
+    ).toBe('idle');
     expect(
-      shouldRestoreRunningAfterPermission({
+      resolveStatusAfterPermission({
+        hasActivePresence: false,
+        status: SessionStatusFactory.running(),
+      })
+    ).toBeNull();
+    expect(
+      resolveStatusAfterPermission({
         hasActivePresence: false,
         status: 'unknown',
       })
-    ).toBe(false);
+    ).toBeNull();
   });
 
-  it('does not resurrect an idle session', () => {
+  it('restores running with active presence unless the session is already idle', () => {
     expect(
-      shouldRestoreRunningAfterPermission({
+      resolveStatusAfterPermission({
+        hasActivePresence: true,
+        status: SessionStatusFactory.requestPermission(),
+      })
+    ).toBe('running');
+    expect(
+      resolveStatusAfterPermission({
+        hasActivePresence: true,
+        status: 'unknown',
+      })
+    ).toBe('running');
+    expect(
+      resolveStatusAfterPermission({
         hasActivePresence: true,
         status: SessionStatusFactory.idle(),
       })
-    ).toBe(false);
+    ).toBeNull();
     expect(
-      shouldRestoreRunningAfterPermission({
+      resolveStatusAfterPermission({
         hasActivePresence: true,
         status: undefined,
       })
-    ).toBe(false);
+    ).toBeNull();
   });
 });

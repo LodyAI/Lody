@@ -66,6 +66,7 @@ export function MemoryInstallCard({
   reason,
   onInstalled,
   state,
+  embedded = false,
 }: {
   logo?: ReactNode;
   name: string;
@@ -77,6 +78,8 @@ export function MemoryInstallCard({
   /** Told once the fetch lands, so the next step can start without a click. */
   onInstalled?: () => void;
   state: ReturnType<typeof useMemoryProvider>;
+  /** Omits the standalone provider heading when hosted inside the provider dialog. */
+  embedded?: boolean;
 }) {
   const { t } = useTranslation();
   const [phase, setPhase] = useState<Phase>('idle');
@@ -139,14 +142,26 @@ export function MemoryInstallCard({
 
   return (
     <div {...stylex.props(styles.stack)}>
-      <MemoryProviderHeading
-        logo={logo}
-        name={name}
-        providerKey={providerKey}
-        {...(reason === 'unreadable'
-          ? { description: t(`settings.memory.setUp.about.unreadable.${providerKey}`) }
-          : {})}
-      />
+      {embedded ? (
+        reason === 'unreadable' ? (
+          <span {...stylex.props(catalog.meta)}>
+            {t(`settings.memory.setUp.about.unreadable.${providerKey}`)}
+          </span>
+        ) : (
+          <span {...stylex.props(catalog.meta)}>
+            {t('settings.memory.status.not_installed', { provider: name })}
+          </span>
+        )
+      ) : (
+        <MemoryProviderHeading
+          logo={logo}
+          name={name}
+          providerKey={providerKey}
+          {...(reason === 'unreadable'
+            ? { description: t(`settings.memory.setUp.about.unreadable.${providerKey}`) }
+            : {})}
+        />
+      )}
       <span {...stylex.props(memoryProviderActions)}>
         {reason ? (
           <Button type="button" variant="secondary" disabled={busy} onClick={() => void start()}>

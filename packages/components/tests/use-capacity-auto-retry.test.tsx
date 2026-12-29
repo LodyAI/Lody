@@ -3,8 +3,10 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ACPSessionId, AgentConfigId, AgentRoleId, McpServerId } from '@lody/shared';
 import {
   findLatestCapacityFailureNoticeId,
+  resolveCapacityRetryRunConfig,
   type CapacityRetryControl,
   useCapacityAutoRetry,
 } from '../src/components/sessions/use-capacity-auto-retry';
@@ -187,5 +189,120 @@ describe('capacity auto retry', () => {
 
     await act(async () => vi.advanceTimersByTimeAsync(30_000));
     expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('freezes committed-agent failed-turn run config while ignoring foreign turns and stopping at agent_switched', () => {
+    const agentAId = 'cfg-a' as AgentConfigId;
+    const agentBId = 'cfg-b' as AgentConfigId;
+    const roleA = 'role-a' as AgentRoleId;
+    const mcpA = ['mcp-a' as McpServerId];
+    const mcpB = ['mcp-b' as McpServerId];
+    const notice = capacityFailure('notice-cap-1');
+
+    expect(
+      resolveCapacityRetryRunConfig({
+        session: {
+          agentConfigId: agentAId,
+          cliType: 'builtin',
+          agentType: 'codex',
+          acpSessionId: 'acp-a-1' as ACPSessionId,
+        },
+        history: [
+          {
+            id: 'u-0',
+            role: 'user',
+            inputConfig: {
+              agentConfigId: agentAId,
+              cliType: 'builtin',
+              agentType: 'codex',
+              agentRoleId: roleA,
+              agentRoleRevision: 4,
+              modeId: 'plan',
+              modelId: 'model-a',
+              configOptionValues: { effort: 'high' },
+              mcpServerIds: mcpA,
+            },
+          },
+          {
+            id: 'u-foreign',
+            role: 'user',
+            inputConfig: {
+              agentConfigId: agentBId,
+              cliType: 'builtin',
+              agentType: 'claude',
+              modeId: 'auto',
+              modelId: 'model-b',
+              configOptionValues: { fast: true },
+              mcpServerIds: mcpB,
+            },
+          },
+          notice,
+        ],
+      })
+    ).toEqual({
+      agentConfigOverride: {
+        agentConfigId: agentAId,
+        cliType: 'builtin',
+        agentType: 'codex',
+        resume: 'acp-a-1',
+      },
+      modeIdOverride: 'plan',
+      modelIdOverride: 'model-a',
+      configOptionValuesOverride: { effort: 'high' },
+      agentRole: { agentRoleId: roleA, agentRoleRevision: 4 },
+      mcpServerIds: mcpA,
+    });
+
+    expect(
+      resolveCapacityRetryRunConfig({
+        session: {
+          agentConfigId: agentBId,
+          cliType: 'builtin',
+          agentType: 'claude',
+          acpSessionId: 'acp-b-1' as ACPSessionId,
+        },
+        history: [
+          {
+            id: 'u-a1',
+            role: 'user',
+            inputConfig: {
+              agentConfigId: agentAId,
+              cliType: 'builtin',
+              agentType: 'codex',
+              agentRoleId: roleA,
+              agentRoleRevision: 2,
+            },
+          },
+          {
+            id: 'agent-switched:u-b1',
+            role: 'system',
+            items: [{ type: 'system_notice', name: 'agent_switched' }],
+          },
+          {
+            id: 'u-b1',
+            role: 'user',
+            inputConfig: {
+              agentConfigId: agentBId,
+              cliType: 'builtin',
+              agentType: 'claude',
+              modelId: 'model-b-1',
+            },
+          },
+          notice,
+        ],
+      })
+    ).toEqual({
+      agentConfigOverride: {
+        agentConfigId: agentBId,
+        cliType: 'builtin',
+        agentType: 'claude',
+        resume: 'acp-b-1',
+      },
+      modeIdOverride: null,
+      modelIdOverride: 'model-b-1',
+      configOptionValuesOverride: {},
+      agentRole: null,
+      mcpServerIds: [],
+    });
   });
 });

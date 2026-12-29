@@ -16,7 +16,7 @@ Translation: current
 ## 职责与约束
 
 这是对[模拟器面板](../architecture/2026-09-27-ios-simulator-panel.zh.md)的细化。
-`h264-flow.ts` 管理额度、保持依赖安全的重置，以及既有的一秒 IDR 冷却时间。有序连接
+`DeviceH264Flow`（`apps/cli/src/device-preview/gateway.ts`） 管理额度、保持依赖安全的重置，以及既有的一秒 IDR 冷却时间。有序连接
 上可以在在途包之后发送 IDR；旧包仍占用额度，直到累计确认到达。实际发送继续受字节／
 帧数上限、发送节奏和最老在途帧年龄限制。原生损坏恢复必须始终废弃失效链，即使当时
 不能请求替代画面。

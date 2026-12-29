@@ -1,0 +1,107 @@
+---
+title: Claude Code 觸發 5 小時限額了？直接切換到 Codex 或 Antigravity
+date: 2026-12-24
+description: Claude Code 修到一半撞上限額，新開一個 Codex 對話又得把 Bug 從頭講一遍。在 Lody 中，Codex 可以在同一個對話裡直接接手。
+image: /_docs-assets/switch-agents/clawd-5h-limit.jpg
+imageAlt: Claude Code 的像素吉祥物眼睛呈 X 形，旁邊顯示「You hit your 5h limit」提示。
+tag: 指南
+---
+
+import { playGuideWhenVisible } from '@site/components/guide-video';
+
+<figure className="guide-media">
+  <video
+    ref={playGuideWhenVisible}
+    controls
+    muted
+    playsInline
+    preload="none"
+    width="1796"
+    height="1488"
+    poster="/_docs-assets/switch-agents/conversation.webp"
+    src="https://media.lody.ai/guides/c6a6a3e33b22/switch-agents.mp4"
+    aria-label="在同一個 Lody 對話中，從 Claude Code 切換到 Antigravity，再切換到 Codex 並選擇模型與推理等級"
+  />
+  <figcaption>
+    在 Lody Desktop 的同一個對話裡，從 Claude Code 依序切換到 Antigravity 和 Codex。影片使用預設回覆與範例用量（27 秒，無聲）。
+  </figcaption>
+</figure>
+
+Claude Code 找到了兩次建置只觸發一則通知的原因，但還沒來得及修復就用光了額度。
+
+## 撞上限額後，你有兩個選擇
+
+- **現在就要修好？** 把同一個對話交給 Codex 或 Antigravity 來處理下一則訊息。如果你原本是在終端機開始的，可以先[匯入這段對話](#如何匯入-claude-code-或-codex-對話)。
+- **可以等一下？** 如果 Claude 的限額提示上出現了 **啟用自動恢復**，點擊它並保持執行該工作階段的電腦上線。等 Claude 額度恢復後，Lody 會在同一個對話中自動重試。
+
+打開輸入框旁的[用量指示器](/zh-hant/docs/usage-and-quota/)，只要提供方有回傳資料，就能看到 **5h** 和 **每週** 的用量與重設時間。**上下文** 會顯示目前的上下文視窗使用量。如果 5 小時限額 20 分鐘後就會重設，而且每週額度還很充裕，等它恢復也許更省事。
+
+## Lody 如何協調多個 Agent
+
+Claude Code、Codex 和 Antigravity 各自為模型提供讀取檔案、執行指令與要求權限的工具。Lody 在同一個共用工作區和對話中協調它們。
+
+上面的影片裡，Claude Code 先找出原因，Antigravity 在 `inbox.test.mjs` 中撰寫測試，最後由 Codex 完成修復。
+
+你在[切換 Agent](/zh-hant/docs/session/#在工作階段中切換-agent) 後送出下一則訊息時，Lody 會透過 [Agent Client Protocol](/zh-hant/docs/acp-feature-support/) 為新 Agent 啟動一個全新的工作階段。新 Agent 開啟的是同一個資料夾，你尚未提交的變更依然保留。
+
+Lody 也會附帶一段簡短的對話摘要，優先保留你的原始需求、最近幾則訊息與相關檔案路徑，並省略內部推理過程和原始終端機輸出。
+
+較早的細節可能會被摘要略去。如果 Claude 在前面解釋過通知遺失的原因，在 Mac 上按 **Cmd+F**、在 Windows 和 Linux 上按 **Ctrl+F** [搜尋該則訊息](/zh-hant/docs/session/#在工作階段中搜尋)，選取說明文字後點擊 **引用**，即可把它放進下一則訊息裡。
+
+## 如何匯入 Claude Code 或 Codex 對話
+
+你可以從同一台電腦與同一個資料夾，把本機的 Claude Code 或 Codex 對話匯入 Lody。
+
+1. 在同一台機器上的 Lody Desktop 中，將該資料夾新增為[本機專案](/zh-hant/docs/local-project/)。
+2. 開啟 **設定 → 專案**，選取該專案並進入 **對話** 分頁。
+3. 如果同時出現 **Claude Code** 和 **Codex**，選擇你要匯入的那一個。
+4. 點擊 **同步**（之後則是 **再次同步**），以[列出該資料夾的本機對話](/zh-hant/docs/local-project/#同步既有-agent-歷史)。
+5. 勾選你想匯入的對話，然後點擊 **匯入**。按鈕上會顯示已選取的數量。
+6. 開啟匯入後的對話，從上次停下的地方繼續。
+
+## 切換到 Codex 或 Antigravity
+
+無論對話是匯入的，還是直接在 Lody 裡開始的，切換步驟完全相同。
+
+1. 點擊輸入框 **+** 旁邊的 Agent 圖示和模型名稱。
+2. 開啟 **Agent**，選擇 **Codex** 或 **Antigravity**。如果清單中沒有某個選項，請先在該電腦的[**設定 → AI 提供方**](/zh-hant/docs/ai-providers/)中完成設定。
+3. 如有需要，選擇 **模型** 和 **推理** 等級，並點擊盾牌圖示檢查權限設定。
+4. 送出下一則訊息即可完成切換。送出前點擊 **復原** 可以取消這次切換。
+
+針對漏發通知的問題，你可以先讓 Antigravity 把測試寫出來。
+
+> 在 `inbox.test.mjs` 中為兩則沒有 ID 的建置通知撰寫一個失敗測試。再加第二個測試，確保使用相同 ID 重試時仍然只顯示一次。
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/switch-agents/agent-menu.png"
+    alt="Lody 的 Agent 選單，目前選取 Claude Code，輸入框顯示 Opus 5.6 和 X-High，清單中可選 Antigravity 和 Codex。"
+  />
+  <figcaption>
+    透過 Agent 選單在 Claude Code、Antigravity 和 Codex 之間切換；透過模型選單更換目前 Agent 內使用的模型。
+  </figcaption>
+</figure>
+
+接著切換到 Codex 讓它修復 Bug，它可以直接執行 Antigravity 剛才寫入的這兩個測試。
+
+每個 Agent 都使用各自獨立的帳號、額度和權限。切換會重設提示詞快取，並將先前的訊息保留為唯讀狀態。等 Claude 的 [5 小時視窗](https://support.claude.com/en/articles/11647753-how-do-usage-and-length-limits-work)重設後，隨時可以再切回去。
+
+## 在目前任務上直接體驗新模型
+
+新模型推出時，你不用搬動儲存庫，也不用複製聊天紀錄，直接在眼前的 Bug 上就能試。
+
+- 留在目前對話裡繼續發訊息，把下一輪工作交給它。
+- 開啟一個使用其他 Agent 的[子對話分頁](/zh-hant/docs/session/#子對話分頁)，在不打擾主執行緒的情況下，針對同一批檔案取得第二意見。
+
+如果專案裡設有執行測試的 [Skill](/zh-hant/docs/skills/)，在輸入框輸入 `$` 即可直接重複使用。選單會顯示該電腦上與目前所選 Agent 相容的 Skills。
+
+如果覺得某套組合特別順手，可以在 **角色 → 從目前設定建立角色** 中儲存下來，之後在新對話裡重複使用這個[角色](/zh-hant/docs/agent-roles/)。
+
+## 在手機或另一台機器上繼續
+
+在 [iOS 或 Android](/zh-hant/docs/mobile/) 上，點按輸入框裡的 Agent 圖示，就能在同一台在線電腦上切換 Agent。
+
+如果想在[已連線的 Linux 伺服器](/zh-hant/docs/machines/)上驗證 Mac 上的修復，請先在 Mac 上提交並推送變更。接著開啟一個 Linux 工作階段，輸入 `@`，選擇 **工作階段**，並[提及剛才的 Mac 對話](/zh-hant/docs/mention/#工作階段)，讓它能拉取並簽出該提交。未提交的變更仍會留在 Mac 上。
+
+[用你現有的 Claude Code 專案體驗 Lody](/zh-hant/download/)
+

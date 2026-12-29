@@ -1,4 +1,7 @@
-import type { AsyncEntry } from '@napi-rs/keyring';
+import path from 'node:path';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { PrivateSecretStore, redactedStorageErrorDetails } from '@/lib/private-secret-store';
+import { getLogger } from '@/utils/logger';
 
 export interface CodexCredentialVault {
   get(id: string): Promise<string | undefined>;
@@ -6,34 +9,45 @@ export interface CodexCredentialVault {
   delete(id: string): Promise<void>;
 }
 
-/** The daemon owns the OS credential entry; Linux requires durable Secret Service. */
-export class SystemCodexCredentialVault implements CodexCredentialVault {
-  private async entry(id: string): Promise<AsyncEntry> {
-    const { AsyncEntry } = await import('@napi-rs/keyring');
-    return new AsyncEntry('Lody Codex Profiles', id, { linux: { store: 'secret-service' } });
+/** Private owner-only file-backed credential vault for Codex API keys. */
+export class FileCodexCredentialVault implements CodexCredentialVault {
+  private readonly store: PrivateSecretStore;
+
+  constructor(
+    directory: string | (() => string) = () =>
+      path.join(getLodyDataDir(), 'codex-profiles', 'credentials')
+  ) {
+    this.store = new PrivateSecretStore(directory);
   }
 
   async get(id: string): Promise<string | undefined> {
     try {
-      return await (await this.entry(id)).getPassword(AbortSignal.timeout(30_000));
-    } catch {
-      throw new Error('The system credential store is unavailable or locked');
+      return await this.store.read(id);
+    } catch (error) {
+      getLogger().error('Codex credential vault read failed', redactedStorageErrorDetails(error));
+      throw new Error('The local credential store is unavailable', { cause: error });
     }
   }
 
   async set(id: string, value: string): Promise<void> {
     try {
-      await (await this.entry(id)).setPassword(value, AbortSignal.timeout(30_000));
-    } catch {
-      throw new Error('Could not save the credential in the system credential store');
+      await this.store.write(id, value);
+    } catch (error) {
+      getLogger().error('Codex credential vault write failed', redactedStorageErrorDetails(error));
+      throw new Error('Could not save the credential in the local credential store', {
+        cause: error,
+      });
     }
   }
 
   async delete(id: string): Promise<void> {
     try {
-      await (await this.entry(id)).deleteCredential(AbortSignal.timeout(30_000));
-    } catch {
-      throw new Error('Could not remove the credential from the system credential store');
+      await this.store.remove(id);
+    } catch (error) {
+      getLogger().error('Codex credential vault delete failed', redactedStorageErrorDetails(error));
+      throw new Error('Could not remove the credential from the local credential store', {
+        cause: error,
+      });
     }
   }
 }

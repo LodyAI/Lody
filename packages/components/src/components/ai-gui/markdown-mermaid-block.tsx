@@ -1,10 +1,12 @@
-import { memo, useEffect, useRef, useState, type RefObject } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { Download } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
+import { LRUCache } from '@/lib/lru-cache';
 import { saveBytesAsFile } from '@/lib/download-file';
 import { Menu } from '@/ui/armed-overlays';
 import { CodeBlockCopyButton } from './markdown-code-block';
+import { MARKDOWN_DOM } from './markdown-selection-copy';
 import {
   renderMarkdownMermaidSvg,
   resolveMermaidColors,
@@ -18,33 +20,31 @@ const PNG_EXPORT_SCALE = 5;
 // static one, a virtualized row scrolling back in) paints the diagram in the
 // same frame instead of flashing the empty frame while it re-renders. Colors
 // come from the block's theme variables, so a theme switch reuses the entry.
-const svgCache = new Map<string, string>();
+const svgCache = new LRUCache<string, string>(SVG_CACHE_MAX_ENTRIES);
 
-const writeSvgCache = (key: string, svg: string) => {
-  svgCache.set(key, svg);
-  while (svgCache.size > SVG_CACHE_MAX_ENTRIES) {
-    const oldestKey = svgCache.keys().next().value;
-    if (oldestKey === undefined) break;
-    svgCache.delete(oldestKey);
-  }
+// Estimate a quiet placeholder height while Pele renders asynchronously so a
+// freshly closed mermaid fence does not collapse to ~48px and jump open twice.
+const estimateMermaidPlaceholderHeightPx = (code: string): number => {
+  const lineCount = Math.max(1, code.split('\n').length);
+  return Math.min(360, Math.max(120, lineCount * 22 + 48));
 };
 
 function useMermaidSvg(code: string): string | null {
-  const [rendered, setRendered] = useState<string | null>(null);
+  const [rendered, setRendered] = useState<{ code: string; svg: string } | null>(null);
 
   useEffect(() => {
     if (svgCache.has(code)) return undefined;
     let cancelled = false;
     void renderMarkdownMermaidSvg(code).then((svg) => {
-      writeSvgCache(code, svg);
-      if (!cancelled) setRendered(svg);
+      svgCache.set(code, svg);
+      if (!cancelled) setRendered({ code, svg });
     });
     return () => {
       cancelled = true;
     };
   }, [code]);
 
-  return svgCache.get(code) ?? rendered;
+  return svgCache.get(code) ?? (rendered?.code === code ? rendered.svg : null);
 }
 
 const encodeText = (text: string) => new TextEncoder().encode(text);
@@ -135,10 +135,19 @@ export const MarkdownMermaidBlock = memo(function MarkdownMermaidBlock({ code }:
   const { t } = useTranslation();
   const svg = useMermaidSvg(code);
   const svgHostRef = useRef<HTMLDivElement>(null);
+  const lastHeightRef = useRef(0);
+
+  useLayoutEffect(() => {
+    const height = svgHostRef.current?.offsetHeight ?? 0;
+    if (height > 0) lastHeightRef.current = height;
+  }, [svg]);
+
+  const pendingMinHeight =
+    lastHeightRef.current > 0 ? lastHeightRef.current : estimateMermaidPlaceholderHeightPx(code);
 
   return (
     <div data-streamdown="mermaid-block">
-      <div data-streamdown="mermaid-block-actions">
+      <div data-streamdown="mermaid-block-actions" {...{ [MARKDOWN_DOM.copyChromeAttr]: '' }}>
         <MermaidDownloadMenu code={code} svg={svg} hostRef={svgHostRef} />
         <CodeBlockCopyButton code={code} />
       </div>
@@ -152,7 +161,13 @@ export const MarkdownMermaidBlock = memo(function MarkdownMermaidBlock({ code }:
               aria-label={t('sessions.diagramViewer.title', 'Diagram')}
               dangerouslySetInnerHTML={{ __html: svg }}
             />
-          ) : null}
+          ) : (
+            <div
+              data-streamdown="mermaid-pending"
+              aria-busy="true"
+              style={{ minHeight: `${pendingMinHeight}px` }}
+            />
+          )}
         </div>
       </div>
     </div>

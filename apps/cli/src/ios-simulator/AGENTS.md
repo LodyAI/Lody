@@ -2,25 +2,25 @@
 
 `CLAUDE.md` is a symlink to this file. CLI ancestor rules apply.
 
-- `service.ts` owns ephemeral workspace/session preview operations; `control-leases.ts`
+- `../device-preview/service.ts` owns ephemeral workspace/session preview operations; its `deviceControlLeases`
   is the machine Worker singleton that excludes other sessions across workspaces.
   Acquire before boot/download, revoke inputs and join cleanup before release. A stale
   operation must never release a replacement lease. Do not persist devices, frames,
   credentials or heartbeats in Repo metadata. Only the UUID `iosSimulatorPreviewRequestId`
   may publish agent-start discovery, never live state/authority; publication is best-effort.
-- `devices.ts` owns simctl listing/boot; `host-controls.ts` owns fixed device controls.
+- `service.ts` owns simctl listing/boot; `runSimulatorHostControl` in `controls.ts` owns fixed device controls.
   Validate foreign JSON and UDIDs; invoke argv directly. Listing never downloads a runtime, starts devices or opens a tunnel.
-- `gateway.ts` exposes only the fixed viewer, bound device stream and typed private
+- `../device-preview/gateway.ts` exposes only the fixed viewer, bound device stream and typed private
   control endpoint. It is behind the authenticated preview proxy; never forward arbitrary Baguette requests. Validate every input and active lease. Frames/status probes do not renew
   idle expiry; only explicit viewer heartbeat or valid input does.
 - WS/RTC share validation and teardown; never replay input. Local viewers stay offline.
   Lift single before dual; release both together. Keep ICE credentials ephemeral.
-- `guest-buttons.ts` owns the preview-local Home/App Switcher/Lock helper. Compile only
+- `createGuestButtons` in `controls.ts` owns the preview-local Home/App Switcher/Lock helper. Compile only
   bundled source with the installed simulator SDK into a private temporary directory;
   bind one guest service to the device; acknowledge releases, never replay uncertain
   commands, join teardown. Never restart SpringBoard. Prewarm failure preserves video.
-- `device-controls.ts` maps the shared control union to fixed loopback routes. Text
-  uses `host-controls.ts` to write the device clipboard, then sends acknowledged Cmd-V.
+- `createSimulatorDeviceControls` in `controls.ts` maps the shared control union to fixed loopback routes. Text
+  uses `runSimulatorHostControl` to write the device clipboard, then sends acknowledged Cmd-V.
   The IPC worker owns fixed simctl/devicectl commands for text, appearance,
   shake and deep links; abort joins child close before release. Do not delegate these to
   Baguette's subprocess paths: they can outlive the native server. Control bodies/errors never enter logs or RPC.
@@ -28,49 +28,33 @@
   notifies keyboard preferences so the guest software keyboard remains available.
   Never rewrite host-global Simulator preferences or reboot to change keyboards.
   Controls v1 supports the original actions; v2 adds the iPhone/iPad software keyboard toggle.
-- `exterior.ts` reads only the bound device's fixed definition/bezel routes, strips all
+- `readSimulatorExterior` in `controls.ts` reads only the bound device's fixed definition/bezel routes, strips all
   upstream URLs, and validates geometry plus bounded PNG dimensions. The gateway serves
   these behind the same private capability; resource reads never renew the lease.
   The separately negotiated `exterior {udid}` read uses fixed `chrome layout/composite`
   CLI arguments without boot, lease or server. Its bounded static artwork (256 KiB PNG)
   may cross authenticated RPC; never include screen pixels, paths or capabilities.
   Serialize reads, bound the in-memory cache, and recheck authorization before replying.
-- `h264-codec.ts` validates the pinned progressive AVC layout and reference numbers;
-  reject unknown layouts to MJPEG. `h264-flow.ts` owns ordered video credit, bounded
-  queues and IDR recovery. Change bitrate from multi-sample ACK windows, never a
-  single delayed ACK; idle deltas do not prove spare bandwidth. Never latest-drop encoded deltas; native backlog gaps must
-  invalidate the reference chain too. Optional input-driven resets require immediate IDR
-  eligibility; never discard a valid replacement during cooldown/credit/pacing waits.
-  Decoder ACK/recovery/config never renew leases.
-  `viewer-h264.ts` probes the actual avcC configuration, bounds queues, closes all
-  VideoFrames and fences async probes. ACK decoded H.264 output independently of RAF;
-  retain only one unpainted picture with a bounded paint timer. Decoder pressure waits
-  for capacity; encoded overflow or missing decoded progress invalidates the chain.
-  Reset the recovery budget only after sustained decoded progress, never idle time or
-  one output. Fence dequeue callbacks and cancel progress timers on hide. Codec failures fall back
-  once to MJPEG; transport failures retry H.264 at most twice per iframe, then stop.
-  Hiding cancels retry/paint timers; reconnect never replays controls or touches.
-- `frame-flow.ts` owns sequenced JPEGs, cumulative receiver credit and the latest-only
-  pending frame. Keep both frame/byte windows bounded; a local socket's bufferedAmount
-  is not receiver backpressure. ACK/config/probe traffic never renews the lease.
-  `viewer-media.ts` owns RAF decoding, recovery watchdogs and move coalescing;
-  preserve touch-up/final coordinates and cancel scheduled work on disconnect.
-  Remote pacing/byte credit use conservative payload completion and minimum RTT;
-  congested RTT must not expand credit. Scale combines viewport/SOF with network
-  feedback, capped at 4; never forward arbitrary native reconfiguration. Recover
-  quality slowly. Keep ACK/RTT feedback for flow control; do not restore performance
-  sampling, histories or periodic media logs.
-  Native MJPEG FPS remains unfixed. `idle-refresh.ts` owns one bounded sharp JPEG
-  after a drained quiet period; input/source changes revoke pending stills, and
-  disconnect joins cancelled capture. Fixed loopback capture never renews a lease.
-- `viewer.ts` is fixed iframe HTML, without React/annotation injection. Parent commands
-  bind source, origin and operation. Opaque init requires the exact parent, operation,
-  boolean visibility and one port; bind once, reject later window commands, and reply
-  only through that port, never `*`. Capture PNGs are bounded and request-bound.
-  JPEG keeps one active and one replaceable pending frame. Release touches
-  on blur/cancel/disconnect. Wheel input uses the same touch protocol, releasing on
-  idle and before pointer takeover. Bottom-7% gestures retain `edge: bottom` through
-  release; the gateway validates start band and rejects mid-gesture edge changes.
+- The H.264 parser in `service.ts` validates the pinned progressive AVC layout and `frame_num` continuity;
+  reject unknown layouts to MJPEG. `DeviceH264Flow` in `../device-preview/gateway.ts` owns ordered video credit,
+  bounded queues, fixed byte budgets and rate-limited IDR recovery. Never latest-drop encoded
+  deltas; native backlog gaps invalidate the reference chain. Decoder ACK/recovery/config never
+  renew leases.
+- `SimulatorFrameFlow` in `../device-preview/gateway.ts` owns sequenced JPEGs, bounded sliding credit, cumulative
+  receiver ACK validation, latest-only pending replacement and bounded viewport scale. ACK/config
+  traffic never renews the lease.
+- `../device-preview/viewer.ts` is fixed iframe HTML (with WebCodecs H.264, JPEG RAF decoding,
+  and the WebRTC viewer script), without React/annotation injection. Probe actual avcC config, bound
+  queues, close all VideoFrames and fence async probes. ACK decoded H.264 output independently
+  of RAF; retain only one unpainted picture with a bounded paint timer. Reset recovery budget
+  only after sustained decoded progress (30+ frames), never one output. Codec failures fall back
+  once to MJPEG; transport failures retry H.264 at most twice per iframe, then stop. Parent
+  commands bind source, origin and operation. Opaque init requires the exact parent, operation,
+  boolean visibility and one port; bind once, reject later window commands, and reply only
+  through that port, never `*`. Capture PNGs are bounded and request-bound. Release touches on
+  blur/cancel/disconnect without replaying controls. Wheel input uses the touch protocol,
+  releasing on idle and before pointer takeover. Bottom-7% gestures retain `edge: bottom`
+  through release; the gateway validates start band and rejects mid-gesture edge changes.
   Authenticated init chooses mobile upright or desktop-following display rotation;
   layout/input/capture share that angle, independent of native rotation.
 - Use `@lody/shared/node/process`; keep EOF release and join bounded tree cleanup.

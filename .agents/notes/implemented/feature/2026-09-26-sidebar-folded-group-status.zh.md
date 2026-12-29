@@ -45,6 +45,7 @@ Translation: current
 - `tests/session-list-pr-badge.test.ts`：折叠的仓库分组显示运行网格和数量；运行停止后，网格在交接窗口内保持，然后清除。
 - `tests/sidebar-machine-card.test.tsx`：分区标题只在折叠时画标记，等待授权高于运行中，设备卡片列出数量。
 - Storybook：`Components/Sidebar/Folded Group Status`（Folded、Side by side）已在浅色和深色主题下检查过，两种悬停层都看过。
+- 折叠的父对话行（opened-by 折叠）现已将隐藏子对话的状态（含未查看的失败回合 `failedTurn`）聚合到父行右侧状态标记中；详见[编排层级与未读决策](2026-12-06-orchestration-hierarchy-and-unread.zh.md)。
 - 未完成：
-  - "Show all (N)" 行和折叠的开启者（opened-by 折叠）同样会隐藏行，它们还没有带上所隐藏内容的状态。
+  - "Show all (N)" 行同样会隐藏行，尚未带上所隐藏内容的状态。
   - 移动端首页仍使用自己的未读计数胶囊。

@@ -1,11 +1,15 @@
 import { SessionExecutionService } from '../session/session-execution-service';
 import { Cause, Effect, Exit, FiberMap, Semaphore } from 'effect';
 import { CoordinatorWorkflow } from './coordinator-workflow';
+import { progressIsSettled } from './coordinator-model';
+import { operationInboxCompletion } from './inbox/rules';
+import type { InboxBatch } from './inbox/model';
 import type { CoordinatorActivity } from './coordinator-activity';
-import type { CoordinatorPorts } from './coordinator-ports';
+import type { CoordinatorHistory, CoordinatorPorts } from './coordinator-ports';
 import { OperationRepository } from './operation-repository';
 import { operationRepositoryLayer } from './platform/operations';
 import Database from 'better-sqlite3';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,6 +23,7 @@ import {
   getSessionRoomId,
   LODY_MAX_CHAIN_DEPTH,
   machineFlockKeys,
+  OperationCompletionContentSchema,
   type AgentConfigMeta,
   type MachineId,
   type SessionHistoryInput,
@@ -28,6 +33,8 @@ import {
 } from '@lody/shared';
 
 import { projectTurnAttention, type TurnResultAudience } from '@lody/shared/notifications';
+import { batchHistoryMembers } from './inbox/model';
+import { buildDirectChildCompletionOperationId } from './inbox/sqlite';
 import { LodyOperationCoordinator } from './operation-coordinator';
 import { LodyOperationStore } from './operation-store';
 
@@ -41,7 +48,18 @@ const queuedResults = (store: LodyOperationStore, workspaceId: WorkspaceId) =>
 const roots = new Set<string>();
 const TEST_NOW_MS = Date.parse('2026-07-20T00:00:00Z');
 
+class StoreWatch extends EventEmitter {
+  closed = false;
+  constructor(readonly change: (filename: string | Buffer | null) => void) {
+    super();
+  }
+  close() {
+    this.closed = true;
+  }
+}
+
 const makeHarness = async (options?: {
+  beforeWatch?: () => void;
   beforeStoreOpen?: () => void;
   beforeActivate?: () => void;
   onAvailabilityChange?: (message: string | undefined) => void;
@@ -256,6 +274,9 @@ const makeHarness = async (options?: {
       if (batch && executionStore) {
         expect(executionStore.inbox.begin(batch, assistantTurnId)).toBe(true);
         expect(executionStore.inbox.fence(batch, assistantTurnId)).toBe(true);
+        for (const member of batchHistoryMembers(batch, executionStore.inbox.members(batch))) {
+          OperationCompletionContentSchema.parse(member);
+        }
       }
       histories.set(typedMessage.sessionId, [
         ...(histories.get(typedMessage.sessionId) ?? []),
@@ -315,7 +336,7 @@ const makeHarness = async (options?: {
     }
     return { id: userId, name: 'Ada Lovelace', email: 'ada@example.com' };
   });
-  let operationStoreWake: ((filename: string | Buffer | null) => void) | undefined;
+  const watchers: StoreWatch[] = [];
   let materializationAttempt = 0;
   const materializeTarget = vi.fn(async () => {
     if (options?.materializeTargetOverride) {
@@ -352,7 +373,7 @@ const makeHarness = async (options?: {
     }
     if (shouldFail) throw new Error('transient Streams failure');
   });
-  const coordinatorOptions = {
+  const coordinatorOptions: ConstructorParameters<typeof LodyOperationCoordinator>[0] = {
     workspaceId,
     machineId,
     userId: 'user-1',
@@ -384,12 +405,14 @@ const makeHarness = async (options?: {
     now: options?.now ?? (() => TEST_NOW_MS),
     ...(options?.workerBootId ? { workerBootId: options.workerBootId } : {}),
     operationStoreWatchFactory: (_directory, onChange) => {
-      operationStoreWake = onChange;
-      return { close: vi.fn() };
+      options?.beforeWatch?.();
+      const watcher = new StoreWatch(onChange);
+      watchers.push(watcher);
+      return watcher;
     },
     materializeTarget,
     confirmTargetReadable: options?.confirmTargetReadable,
-  } satisfies ConstructorParameters<typeof LodyOperationCoordinator>[0];
+  };
   const coordinator = new LodyOperationCoordinator(coordinatorOptions);
   const store = new LodyOperationStore(storePath, () => TEST_NOW_MS);
   store.accept({
@@ -450,7 +473,13 @@ const makeHarness = async (options?: {
     setProgressWriteFailures: (count: number) => {
       remainingProgressHistoryFailures = count;
     },
-    triggerOperationStoreWake: () => operationStoreWake?.(path.basename(storePath)),
+    watchers,
+    watcherAt: (index: number) => {
+      const watcher = watchers[index];
+      if (!watcher) throw new Error(`Missing watch at index ${index}`);
+      return watcher;
+    },
+    triggerOperationStoreWake: () => watchers.at(-1)?.change(path.basename(storePath)),
     setPendingUser: (value: boolean) => {
       pendingUser = value;
     },
@@ -468,7 +497,7 @@ afterEach(async () => {
 });
 
 describe('LodyOperationCoordinator', () => {
-  it.each(['open', 'activate', 'watch'])(
+  it.each(['open', 'activate'])(
     'degrades after %s failure and recovers without restarting',
     async (boundary) => {
       vi.useFakeTimers({
@@ -481,21 +510,9 @@ describe('LodyOperationCoordinator', () => {
       };
       const h = await makeHarness({
         targetInputDurable: false,
-        ...(boundary === 'open'
-          ? { beforeStoreOpen: fault }
-          : boundary === 'activate'
-            ? { beforeActivate: fault }
-            : {}),
+        ...(boundary === 'open' ? { beforeStoreOpen: fault } : { beforeActivate: fault }),
         onAvailabilityChange: (message) => warnings.push(message),
       });
-      if (boundary === 'watch') {
-        h.setBusy(true);
-        const watch = h.coordinatorOptions.operationStoreWatchFactory;
-        h.coordinatorOptions.operationStoreWatchFactory = (directory, onChange) => {
-          fault();
-          return watch(directory, onChange);
-        };
-      }
       try {
         expect(() => h.coordinator.start()).not.toThrow();
         expect(warnings.at(-1)).toContain('SQLITE_FULL');
@@ -508,7 +525,6 @@ describe('LodyOperationCoordinator', () => {
         expect(h.histories.get(h.targetSessionId)).toEqual([]);
         expect(h.storeLifecycle.closed).toBe(h.storeLifecycle.opened);
         expect(h.getAttachedInbox()).toBeUndefined();
-        if (boundary === 'watch') expect(h.isBusy()).toBe(true);
         for (const store of h.openedStores)
           expect(() => store.get(h.requesterSessionId, 'review-round-1')).toThrow();
         await vi.advanceTimersByTimeAsync(30_000);
@@ -527,6 +543,428 @@ describe('LodyOperationCoordinator', () => {
       expect(h.storeLifecycle.closed).toBe(h.storeLifecycle.opened);
     }
   );
+
+  it.each(['throw', 'error'])(
+    'keeps Inbox live across a watch %s and failed retry',
+    async (mode) => {
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      const fault = Object.assign(new Error('watch failed'), { code: 'EMFILE' });
+      let failing = mode === 'throw';
+      const h = await makeHarness({
+        busy: true,
+        beforeWatch: () => {
+          if (failing) throw fault;
+        },
+      });
+      const writer = new LodyOperationStore(h.storePath, () => TEST_NOW_MS);
+      try {
+        h.coordinator.start();
+        if (mode === 'error') {
+          failing = true;
+          h.watcherAt(0).emit('error', fault);
+        }
+        expect(h.isBusy()).toBe(true);
+        h.coordinator.assertInboxAvailable();
+        const inbox = h.getAttachedInbox();
+        expect(inbox).toBeDefined();
+        await h.coordinator.idle();
+        await vi.advanceTimersByTimeAsync(30_100);
+        await h.coordinator.idle();
+        expect(h.watchers.every((w) => w.closed)).toBe(true);
+        h.setBusy(false);
+        writer.finish(h.requesterSessionId, 'review-round-1', {
+          type: 'result',
+          value: { items: [] },
+        });
+        expect(queuedResults(writer, h.coordinatorOptions.workspaceId)).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(5_000);
+        await h.coordinator.idle();
+        expect(queuedResults(writer, h.coordinatorOptions.workspaceId)).toEqual([]);
+        expect(
+          h.histories.get(h.requesterSessionId)?.filter((t) => t.role === 'assistant')
+        ).toHaveLength(1);
+        expect(h.getAttachedInbox()).toBe(inbox);
+        expect(h.storeLifecycle).toEqual({ opened: 1, closed: 0 });
+        await h.coordinator.stop();
+        failing = false;
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(h.watchers.every((w) => w.closed)).toBe(true);
+        expect(h.storeLifecycle).toEqual({ opened: 1, closed: 1 });
+      } finally {
+        writer.close();
+        await h.coordinator.stop();
+      }
+    }
+  );
+
+  it('catches writes across watch replacement and ignores retired watches after restart', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const h = await makeHarness();
+    const writer = new LodyOperationStore(h.storePath, () => TEST_NOW_MS);
+    try {
+      h.coordinator.start();
+      await h.coordinator.idle();
+      const first = h.watcherAt(0);
+      first.emit('error', new Error('EMFILE'));
+      await vi.advanceTimersByTimeAsync(29_999);
+      await h.coordinator.idle();
+      writer.finish(h.requesterSessionId, 'review-round-1', {
+        type: 'result',
+        value: { items: [] },
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      await h.coordinator.idle();
+      expect(queuedResults(writer, h.coordinatorOptions.workspaceId)).toEqual([]);
+      const second = h.watcherAt(1);
+      first.emit('error', new Error('late'));
+      expect(first.closed).toBe(true);
+      expect(second.closed).toBe(false);
+      await h.coordinator.stop();
+      expect(second.closed).toBe(true);
+      h.coordinator.start();
+      await h.coordinator.idle();
+      second.emit('error', new Error('late'));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(h.watchers.map((w) => w.closed)).toEqual([true, true, false]);
+    } finally {
+      writer.close();
+      await h.coordinator.stop();
+    }
+  });
+
+  it('handles operation store watcher EMFILE errors without crashing and stays functional', async () => {
+    const completed = Promise.withResolvers<void>();
+    const h = await makeHarness({ afterTurnComplete: completed.resolve });
+    const watcher = Object.assign(new EventEmitter(), { close: vi.fn() });
+    h.coordinatorOptions.operationStoreWatchFactory = () => watcher;
+    const emfile = Object.assign(new Error('EMFILE: too many open files, watch'), {
+      code: 'EMFILE',
+      errno: -24,
+      syscall: 'watch',
+    });
+    try {
+      h.coordinator.start();
+      await h.coordinator.idle();
+
+      expect(() => watcher.emit('error', emfile)).not.toThrow();
+      expect(watcher.close).toHaveBeenCalledTimes(1);
+      expect(h.logger.warn).toHaveBeenCalledWith(expect.stringContaining('EMFILE'));
+
+      const warnCountAfterFirstError = h.logger.warn.mock.calls.length;
+      expect(() => watcher.emit('error', emfile)).not.toThrow();
+      expect(watcher.close).toHaveBeenCalledTimes(1);
+      expect(h.logger.warn).toHaveBeenCalledTimes(warnCountAfterFirstError);
+
+      expect(() => h.coordinator.assertInboxAvailable()).not.toThrow();
+      h.histories.set(h.targetSessionId, [
+        ...(h.histories.get(h.targetSessionId) ?? []),
+        {
+          id: 'assistant:turn-1',
+          role: 'assistant',
+          userTurnId: 'turn-1',
+          timestamp: '2026-07-20T00:00:01.000Z',
+          items: [{ type: 'text', text: 'done' }],
+          fileDiff: [],
+          finished: true,
+        },
+      ]);
+      h.notifyTargetHistory();
+      await completed.promise;
+      await h.coordinator.idle();
+
+      expect(h.continueSession).toHaveBeenCalledTimes(1);
+      const inspectStore = new LodyOperationStore(h.storePath, () => TEST_NOW_MS);
+      try {
+        expect(inspectStore.get(h.requesterSessionId, 'review-round-1').state).toBe('finished');
+      } finally {
+        inspectStore.close();
+      }
+    } finally {
+      await h.coordinator.stop();
+    }
+    expect(watcher.close).toHaveBeenCalledTimes(1);
+    expect(() => watcher.emit('error', emfile)).not.toThrow();
+  });
+
+  it('re-establishes store watch with capped backoff and reconciles operations written during the gap', async () => {
+    vi.useFakeTimers({
+      toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    });
+    const h = await makeHarness();
+    const watchers: Array<EventEmitter & { close: ReturnType<typeof vi.fn> }> = [];
+    const onChanges: Array<(filename: string | Buffer | null) => void> = [];
+    const materialized: string[] = [];
+    const gapTargetId = 'target-gap' as SessionId;
+    h.coordinatorOptions.operationStoreWatchFactory = (_directory, onChange) => {
+      const watcher = Object.assign(new EventEmitter(), { close: vi.fn() });
+      watchers.push(watcher);
+      onChanges.push(onChange);
+      return watcher;
+    };
+    h.coordinatorOptions.materializeTarget = async (operation, item) => {
+      materialized.push(operation.operationId);
+      h.metas.set(item.target.sessionId, {
+        id: item.target.sessionId,
+        workspaceId: h.coordinatorOptions.workspaceId,
+        machineId: h.coordinatorOptions.machineId,
+        userId: 'user-1',
+        cliType: 'builtin',
+        agentType: 'codex',
+        latestUserMsgId: item.target.userTurnId,
+      } as SessionMeta);
+      h.histories.set(item.target.sessionId, [
+        {
+          id: item.target.userTurnId,
+          role: 'user',
+          timestamp: '2026-07-20T00:00:00.000Z',
+          items: [{ type: 'text', text: 'work' }],
+          fileDiff: [],
+          status: 'pending',
+        },
+      ]);
+    };
+    const emfile = Object.assign(new Error('EMFILE: too many open files, watch'), {
+      code: 'EMFILE',
+      errno: -24,
+      syscall: 'watch',
+    });
+    try {
+      h.coordinator.start();
+      await h.coordinator.idle();
+      expect(watchers).toHaveLength(1);
+
+      watchers[0]?.emit('error', emfile);
+      expect(watchers[0]?.close).toHaveBeenCalledTimes(1);
+
+      // Write between the last fallback poll and resubscription. Only the replacement scan
+      // can pick up this operation, without a metadata or history notification.
+      await vi.advanceTimersByTimeAsync(29_999);
+      await h.coordinator.idle();
+      expect(watchers).toHaveLength(1);
+      const writerStore = new LodyOperationStore(h.storePath, () => TEST_NOW_MS);
+      writerStore.accept({
+        workspaceId: h.coordinatorOptions.workspaceId,
+        ownerMachineId: h.coordinatorOptions.machineId,
+        requesterSessionId: h.requesterSessionId,
+        requesterUserId: 'user-1',
+        operationId: 'gap-op-1',
+        kind: 'session_create',
+        canonicalCommand: { prompt: 'work' },
+        frozenContinuationConfig: {
+          inputConfig: { cliType: 'builtin', agentType: 'codex', chainDepth: 0 },
+        },
+        initiatorChainDepth: 0,
+        createdAt: '2026-07-20T00:00:00.000Z',
+        deadlineAt: '2026-07-21T00:00:00.000Z',
+        items: [
+          {
+            status: 'active',
+            target: { sessionId: gapTargetId, userTurnId: 'gap-turn-1' },
+            inputDurable: false,
+          },
+        ],
+      });
+      writerStore.close();
+
+      expect(materialized).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await h.coordinator.idle();
+      expect(watchers).toHaveLength(2);
+      expect(materialized).toEqual(['gap-op-1']);
+      expect(h.histories.get(gapTargetId)?.[0]?.id).toBe('gap-turn-1');
+
+      const inspectStore = new LodyOperationStore(h.storePath, () => TEST_NOW_MS);
+      try {
+        const stored = inspectStore.get(h.requesterSessionId, 'gap-op-1');
+        expect(stored.items[0]).toMatchObject({ status: 'active', inputDurable: true });
+      } finally {
+        inspectStore.close();
+      }
+
+      // Creating a watcher alone does not reset backoff; an immediate EMFILE doubles to 60s.
+      watchers[1]?.emit('error', emfile);
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(watchers).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      await h.coordinator.idle();
+      expect(watchers).toHaveLength(3);
+
+      // A real change event resets backoff back to 30s.
+      onChanges[2]?.(path.basename(h.storePath));
+      watchers[2]?.emit('error', emfile);
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(watchers).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(1);
+      await h.coordinator.idle();
+      expect(watchers).toHaveLength(4);
+    } finally {
+      await h.coordinator.stop();
+    }
+  });
+
+  it('keeps Inbox available when store watch retries throw, bounds retry backoff, and recovers on a later attempt', async () => {
+    vi.useFakeTimers({
+      toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    });
+    const warnings: (string | undefined)[] = [];
+    const h = await makeHarness({ onAvailabilityChange: (message) => warnings.push(message) });
+    const watcher1 = Object.assign(new EventEmitter(), { close: vi.fn() });
+    const watcher2 = Object.assign(new EventEmitter(), { close: vi.fn() });
+    let watcher2OnChange: ((filename: string | Buffer | null) => void) | undefined;
+    let attempts = 0;
+    const materialized: string[] = [];
+    const emfile = Object.assign(new Error('EMFILE: too many open files, watch'), {
+      code: 'EMFILE',
+      errno: -24,
+      syscall: 'watch',
+    });
+    const acceptPendingCreate = (
+      operationId: string,
+      targetSessionId: SessionId,
+      turnId: string
+    ) => {
+      const writerStore = new LodyOperationStore(h.storePath, () => TEST_NOW_MS);
+      writerStore.accept({
+        workspaceId: h.coordinatorOptions.workspaceId,
+        ownerMachineId: h.coordinatorOptions.machineId,
+        requesterSessionId: h.requesterSessionId,
+        requesterUserId: 'user-1',
+        operationId,
+        kind: 'session_create',
+        canonicalCommand: { prompt: 'work' },
+        frozenContinuationConfig: {
+          inputConfig: { cliType: 'builtin', agentType: 'codex', chainDepth: 0 },
+        },
+        initiatorChainDepth: 0,
+        createdAt: '2026-07-20T00:00:00.000Z',
+        deadlineAt: '2026-07-21T00:00:00.000Z',
+        items: [
+          {
+            status: 'active',
+            target: { sessionId: targetSessionId, userTurnId: turnId },
+            inputDurable: false,
+          },
+        ],
+      });
+      writerStore.close();
+    };
+    h.coordinatorOptions.operationStoreWatchFactory = (_directory, onChange) => {
+      attempts += 1;
+      if (attempts === 1) return watcher1;
+      if (attempts <= 8) throw emfile;
+      watcher2OnChange = onChange;
+      return watcher2;
+    };
+    h.coordinatorOptions.materializeTarget = async (operation, item) => {
+      materialized.push(operation.operationId);
+      h.metas.set(item.target.sessionId, {
+        id: item.target.sessionId,
+        workspaceId: h.coordinatorOptions.workspaceId,
+        machineId: h.coordinatorOptions.machineId,
+        userId: 'user-1',
+        cliType: 'builtin',
+        agentType: 'codex',
+        latestUserMsgId: item.target.userTurnId,
+      } as SessionMeta);
+      h.histories.set(item.target.sessionId, [
+        {
+          id: item.target.userTurnId,
+          role: 'user',
+          timestamp: '2026-07-20T00:00:00.000Z',
+          items: [{ type: 'text', text: 'work' }],
+          fileDiff: [],
+          status: 'pending',
+        },
+      ]);
+    };
+    try {
+      h.coordinator.start();
+      await h.coordinator.idle();
+      warnings.length = 0;
+
+      watcher1.emit('error', emfile);
+      acceptPendingCreate('retry-throw-op', 'target-retry-throw' as SessionId, 'retry-turn-1');
+
+      for (const [index, delay] of [
+        30_000, 60_000, 120_000, 240_000, 480_000, 600_000, 600_000,
+      ].entries()) {
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(attempts).toBe(index + 1);
+        await vi.advanceTimersByTimeAsync(1);
+        await h.coordinator.idle();
+        expect(attempts).toBe(index + 2);
+        expect(() => h.coordinator.assertInboxAvailable()).not.toThrow();
+        expect(warnings).toEqual([]);
+        expect(h.getAttachedInbox()).toBeDefined();
+        if (index === 0) {
+          expect(materialized).toEqual(['retry-throw-op']);
+        }
+      }
+
+      await vi.advanceTimersByTimeAsync(600_000);
+      await h.coordinator.idle();
+      expect(attempts).toBe(9);
+      expect(() => h.coordinator.assertInboxAvailable()).not.toThrow();
+      expect(warnings).toEqual([]);
+      expect(h.getAttachedInbox()).toBeDefined();
+
+      acceptPendingCreate('post-recovery-op', 'target-post-recovery' as SessionId, 'post-turn-1');
+      watcher2OnChange?.(path.basename(h.storePath));
+      // Flush ready.then(...) -> runtime.runPromise(activity.arm('store', 10, ...)) before advancing fake time.
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(10);
+      await h.coordinator.idle();
+      expect(materialized).toEqual(['retry-throw-op', 'post-recovery-op']);
+    } finally {
+      await h.coordinator.stop();
+    }
+  });
+
+  it('cancels pending store watch retry on stop and ignores old epoch callbacks after restart', async () => {
+    vi.useFakeTimers({
+      toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    });
+    const h = await makeHarness();
+    const watchers: Array<EventEmitter & { close: ReturnType<typeof vi.fn> }> = [];
+    const onChanges: Array<(filename: string | Buffer | null) => void> = [];
+    h.coordinatorOptions.operationStoreWatchFactory = (_directory, onChange) => {
+      const watcher = Object.assign(new EventEmitter(), { close: vi.fn() });
+      watchers.push(watcher);
+      onChanges.push(onChange);
+      return watcher;
+    };
+    const emfile = Object.assign(new Error('EMFILE: too many open files, watch'), {
+      code: 'EMFILE',
+      errno: -24,
+      syscall: 'watch',
+    });
+    try {
+      h.coordinator.start();
+      await h.coordinator.idle();
+      expect(watchers).toHaveLength(1);
+
+      watchers[0]?.emit('error', emfile);
+      await h.coordinator.stop();
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(watchers).toHaveLength(1);
+
+      h.coordinator.start();
+      await h.coordinator.idle();
+      expect(watchers).toHaveLength(2);
+
+      // Stale callbacks from the previous epoch must not close the active watcher or arm retries.
+      expect(() => watchers[0]?.emit('error', emfile)).not.toThrow();
+      onChanges[0]?.(path.basename(h.storePath));
+      expect(watchers[1]?.close).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(watchers).toHaveLength(2);
+    } finally {
+      await h.coordinator.stop();
+    }
+  });
 
   it('bounds startup backoff and cancels it on stop', async () => {
     vi.useFakeTimers({
@@ -698,7 +1136,11 @@ describe('LodyOperationCoordinator', () => {
       const [message] = harness.continueSession.mock.calls[0] ?? [];
       const { acpSessionConfig } = message as { acpSessionConfig: Record<string, unknown> };
       expect(acpSessionConfig).not.toHaveProperty('_lodyAutomation');
-      expect(acpSessionConfig).toMatchObject({ cliType: 'builtin', agentType: 'codex' });
+      expect(acpSessionConfig).toMatchObject({
+        cliType: 'builtin',
+        agentType: 'codex',
+        chainDepth: 0,
+      });
       expect(queuedResults(store, harness.coordinatorOptions.workspaceId)).toEqual([]);
     } finally {
       store.close();
@@ -711,7 +1153,7 @@ describe('LodyOperationCoordinator', () => {
       continuationInputConfig: {
         cliType: 'builtin',
         agentType: 'codex',
-        chainDepth: LODY_MAX_CHAIN_DEPTH,
+        chainDepth: LODY_MAX_CHAIN_DEPTH + 1,
       },
     });
     const store = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
@@ -726,8 +1168,9 @@ describe('LodyOperationCoordinator', () => {
       });
       harness.coordinator.start();
       await harness.coordinator.idle();
-      harness.triggerOperationStoreWake();
-      await harness.coordinator.idle();
+      await vi.waitFor(() => {
+        expect(notices()).toHaveLength(1);
+      });
       harness.triggerOperationStoreWake();
       await harness.coordinator.idle();
 
@@ -748,6 +1191,52 @@ describe('LodyOperationCoordinator', () => {
       expect(message).toContain(`${LODY_MAX_CHAIN_DEPTH} hops`);
       expect(message).toContain('1 delegated result');
       expect(queuedResults(store, harness.coordinatorOptions.workspaceId)).toHaveLength(1);
+    } finally {
+      store.close();
+      await harness.coordinator.stop();
+    }
+  });
+
+  it('retires a depth-limited intent without writing a zero-result notice after results are already acknowledged', async () => {
+    const harness = await makeHarness({
+      continuationInputConfig: {
+        cliType: 'builtin',
+        agentType: 'codex',
+        chainDepth: LODY_MAX_CHAIN_DEPTH + 1,
+      },
+    });
+    const store = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+    const notices = () =>
+      (harness.histories.get(harness.requesterSessionId) ?? []).filter((entry) =>
+        entry.items?.some((item) => item.type === 'system_notice' && item.name === 'agent_warning')
+      );
+    try {
+      store.inbox.activate(harness.coordinatorOptions.workspaceId, 'pre-start-owner');
+      store.finish(harness.requesterSessionId, 'review-round-1', {
+        type: 'result',
+        value: { items: [] },
+      });
+      const [intent] = store.inbox.pending(harness.coordinatorOptions.workspaceId);
+      expect(store.inbox.prepare(intent.input, 'pre-start-owner', intent.intentId)).toBeUndefined();
+      expect(
+        store.inbox.acknowledgeOperation(
+          {
+            workspaceId: harness.coordinatorOptions.workspaceId,
+            sessionId: harness.requesterSessionId,
+            userId: harness.coordinatorOptions.userId,
+          },
+          'review-round-1'
+        )
+      ).toBe(true);
+      expect(store.inbox.depthLimitedIntents(harness.coordinatorOptions.workspaceId)).toEqual([
+        { intentId: intent.intentId, sessionId: harness.requesterSessionId, pendingResults: 0 },
+      ]);
+
+      harness.coordinator.start();
+      await harness.coordinator.idle();
+
+      expect(notices()).toEqual([]);
+      expect(store.inbox.depthLimitedIntents(harness.coordinatorOptions.workspaceId)).toEqual([]);
     } finally {
       store.close();
       await harness.coordinator.stop();
@@ -2404,6 +2893,491 @@ describe('native coordinator failure boundaries', () => {
       }
     }
   );
+
+  it('isolates an undecodable receipt batch so healthy receipts, active Operations, and wakeInbox still progress, then recovers once readable', async () => {
+    const store = new LodyOperationStore(':memory:', () => TEST_NOW_MS);
+    const warnings: Array<{ message: string; cause: unknown }> = [];
+    const appliedActions: Array<{ sessionId: SessionId; batchId: string; status: string }> = [];
+    let wakeInboxCount = 0;
+    let badSessionBroken = true;
+
+    const badSessionId = 'session-corrupt' as SessionId;
+    const goodReceiptSessionId = 'session-healthy-receipt' as SessionId;
+    const requesterSessionId = 'requester-healthy' as SessionId;
+    const targetSessionId = 'target-healthy' as SessionId;
+    const decodeError = new Error(
+      'Decode error: (text diff retains 80 items but state only has 0)'
+    );
+
+    const batches: InboxBatch[] = [
+      {
+        workspaceId: 'workspace-1',
+        sessionId: badSessionId,
+        userId: 'user-1',
+        inputId: 'input-bad',
+        kind: 'automatic',
+        config: {},
+        batchId: 'batch-corrupt',
+        revision: 1,
+        owner: 'owner-1',
+        watermark: 1,
+        memberCount: 1,
+        chainDepth: 1,
+        state: 'settled',
+      },
+      {
+        workspaceId: 'workspace-1',
+        sessionId: goodReceiptSessionId,
+        userId: 'user-1',
+        inputId: 'input-good',
+        kind: 'automatic',
+        config: {},
+        batchId: 'batch-healthy',
+        revision: 1,
+        owner: 'owner-1',
+        watermark: 2,
+        memberCount: 1,
+        chainDepth: 1,
+        state: 'settled',
+      },
+    ];
+
+    const op = store.accept({
+      workspaceId: 'workspace-1' as WorkspaceId,
+      ownerMachineId: 'machine-1' as MachineId,
+      requesterSessionId,
+      requesterUserId: 'user-1',
+      operationId: 'healthy-op',
+      kind: 'session_chat',
+      canonicalCommand: { prompt: 'ping' },
+      frozenContinuationConfig: { inputConfig: {} },
+      initiatorChainDepth: 0,
+      createdAt: new Date(TEST_NOW_MS).toISOString(),
+      deadlineAt: new Date(TEST_NOW_MS + 60_000).toISOString(),
+      items: [
+        {
+          status: 'active',
+          target: { sessionId: targetSessionId, userTurnId: 'turn-1' },
+          inputDurable: true,
+        },
+      ],
+    }).operation;
+
+    const makeSessionHistory = (sessionId: SessionId): CoordinatorHistory => ({
+      meta: { id: sessionId } as SessionMeta,
+      readTurn: () => Effect.succeed({ state: 'missing' }),
+      readTurnOutput: () =>
+        Effect.succeed(
+          sessionId === targetSessionId
+            ? ([
+                {
+                  id: 'turn-1',
+                  role: 'user',
+                  status: 'completed',
+                  timestamp: new Date(TEST_NOW_MS).toISOString(),
+                  items: [{ type: 'text', text: 'ping' }],
+                  fileDiff: [],
+                },
+                {
+                  id: 'assistant-1',
+                  role: 'assistant',
+                  userTurnId: 'turn-1',
+                  status: 'completed',
+                  finished: true,
+                  timestamp: new Date(TEST_NOW_MS + 1000).toISOString(),
+                  items: [{ type: 'text', text: 'done' }],
+                  fileDiff: [],
+                },
+              ] as SessionHistoryInput[])
+            : []
+        ),
+      applyHistoryAction: (action) =>
+        Effect.sync(() => {
+          if (action.kind === 'operation-batch-status') {
+            appliedActions.push({
+              sessionId,
+              batchId: action.batchId,
+              status: action.status,
+            });
+          }
+        }),
+      flushLocalWrites: Effect.void,
+      observe: () => Effect.succeed(Effect.void),
+    });
+
+    const activity: CoordinatorActivity['Service'] = {
+      wake: () => Effect.void,
+      signal: () => Effect.void,
+      arm: () => Effect.void,
+      cancel: () => Effect.void,
+      cancelWhere: () => Effect.void,
+      has: () => false,
+      hasPending: () => false,
+      drain: Effect.void,
+    };
+    const ports: CoordinatorPorts['Service'] = {
+      active: () => true,
+      now: () => TEST_NOW_MS,
+      claimToken: 'claim',
+      metadata: (id) => Effect.succeed({ meta: { id } as SessionMeta }),
+      session: (id) =>
+        id === badSessionId && badSessionBroken
+          ? Effect.fail(decodeError)
+          : Effect.succeed(makeSessionHistory(id)),
+      execution: () => ({}),
+      receipts: Effect.succeed(batches),
+      depthLimited: Effect.succeed([]),
+      acknowledgeDepthLimited: () => Effect.void,
+      wakeInbox: Effect.sync(() => {
+        wakeInboxCount += 1;
+      }),
+      confirmReadable: () => Effect.void,
+      materialize: () => Effect.void,
+      warn: (message, cause) =>
+        Effect.sync(() => {
+          warnings.push({ message, cause });
+        }),
+    };
+
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const repository = yield* OperationRepository;
+            const scope = yield* Effect.scope;
+            const materializations = yield* FiberMap.make<string, void, never>();
+            const permits = yield* Semaphore.make(5);
+            const core = new CoordinatorWorkflow(
+              { workspaceId: op.workspaceId, machineId: op.ownerMachineId },
+              ports,
+              repository,
+              activity,
+              scope,
+              materializations,
+              permits
+            );
+
+            yield* core.reconcile('wake-1');
+            expect(appliedActions).toEqual([
+              { sessionId: goodReceiptSessionId, batchId: 'batch-healthy', status: 'settled' },
+            ]);
+            expect(yield* repository.get(requesterSessionId, op.operationId)).toMatchObject({
+              state: 'finished',
+            });
+            expect(wakeInboxCount).toBe(1);
+            expect(warnings).toHaveLength(1);
+            expect(warnings[0]?.message).toContain('batch-corrupt');
+            expect(warnings[0]?.message).toContain(badSessionId);
+
+            yield* core.reconcile('wake-2');
+            expect(warnings).toHaveLength(1);
+            expect(wakeInboxCount).toBe(2);
+
+            badSessionBroken = false;
+            yield* core.reconcile('wake-3');
+            expect(appliedActions).toEqual([
+              { sessionId: goodReceiptSessionId, batchId: 'batch-healthy', status: 'settled' },
+              { sessionId: badSessionId, batchId: 'batch-corrupt', status: 'settled' },
+            ]);
+          }).pipe(Effect.provide(operationRepositoryLayer(store)))
+        )
+      );
+    } finally {
+      store.close();
+    }
+  });
+
+  it('isolates an active Operation whose target cannot decode so sibling Operations still settle', async () => {
+    const store = new LodyOperationStore(':memory:', () => TEST_NOW_MS);
+    const warnings: Array<{ message: string; cause: unknown }> = [];
+    let wakeInboxCount = 0;
+    let badTargetBroken = true;
+
+    const badTargetId = 'target-corrupt' as SessionId;
+    const goodTargetId = 'target-healthy' as SessionId;
+    const badOp = store.accept({
+      workspaceId: 'workspace-1' as WorkspaceId,
+      ownerMachineId: 'machine-1' as MachineId,
+      requesterSessionId: 'requester-bad' as SessionId,
+      requesterUserId: 'user-1',
+      operationId: 'op-bad',
+      kind: 'session_chat',
+      canonicalCommand: { prompt: 'bad' },
+      frozenContinuationConfig: { inputConfig: {} },
+      initiatorChainDepth: 0,
+      createdAt: new Date(TEST_NOW_MS).toISOString(),
+      deadlineAt: new Date(TEST_NOW_MS + 60_000).toISOString(),
+      items: [
+        {
+          status: 'active',
+          target: { sessionId: badTargetId, userTurnId: 'turn-bad' },
+          inputDurable: true,
+        },
+      ],
+    }).operation;
+    const goodOp = store.accept({
+      workspaceId: 'workspace-1' as WorkspaceId,
+      ownerMachineId: 'machine-1' as MachineId,
+      requesterSessionId: 'requester-good' as SessionId,
+      requesterUserId: 'user-1',
+      operationId: 'op-good',
+      kind: 'session_chat',
+      canonicalCommand: { prompt: 'good' },
+      frozenContinuationConfig: { inputConfig: {} },
+      initiatorChainDepth: 0,
+      createdAt: new Date(TEST_NOW_MS).toISOString(),
+      deadlineAt: new Date(TEST_NOW_MS + 60_000).toISOString(),
+      items: [
+        {
+          status: 'active',
+          target: { sessionId: goodTargetId, userTurnId: 'turn-good' },
+          inputDurable: true,
+        },
+      ],
+    }).operation;
+
+    const makeSessionHistory = (sessionId: SessionId, userTurnId: string): CoordinatorHistory => ({
+      meta: { id: sessionId } as SessionMeta,
+      readTurn: () => Effect.succeed({ state: 'missing' }),
+      readTurnOutput: () =>
+        Effect.succeed([
+          {
+            id: userTurnId,
+            role: 'user',
+            status: 'completed',
+            timestamp: new Date(TEST_NOW_MS).toISOString(),
+            items: [{ type: 'text', text: 'hi' }],
+            fileDiff: [],
+          },
+          {
+            id: `assistant-${userTurnId}`,
+            role: 'assistant',
+            userTurnId,
+            status: 'completed',
+            finished: true,
+            timestamp: new Date(TEST_NOW_MS + 1000).toISOString(),
+            items: [{ type: 'text', text: 'ok' }],
+            fileDiff: [],
+          },
+        ] as SessionHistoryInput[]),
+      applyHistoryAction: () => Effect.void,
+      flushLocalWrites: Effect.void,
+      observe: () => Effect.succeed(Effect.void),
+    });
+
+    const activity: CoordinatorActivity['Service'] = {
+      wake: () => Effect.void,
+      signal: () => Effect.void,
+      arm: () => Effect.void,
+      cancel: () => Effect.void,
+      cancelWhere: () => Effect.void,
+      has: () => false,
+      hasPending: () => false,
+      drain: Effect.void,
+    };
+    const ports: CoordinatorPorts['Service'] = {
+      active: () => true,
+      now: () => TEST_NOW_MS,
+      claimToken: 'claim',
+      metadata: (id) => Effect.succeed({ meta: { id } as SessionMeta }),
+      session: (id) => {
+        if (id === badTargetId && badTargetBroken) {
+          return Effect.fail(new Error('Decode error: target state corrupt'));
+        }
+        return Effect.succeed(
+          makeSessionHistory(id, id === badTargetId ? 'turn-bad' : 'turn-good')
+        );
+      },
+      execution: () => ({}),
+      receipts: Effect.succeed([]),
+      depthLimited: Effect.succeed([]),
+      acknowledgeDepthLimited: () => Effect.void,
+      wakeInbox: Effect.sync(() => {
+        wakeInboxCount += 1;
+      }),
+      confirmReadable: () => Effect.void,
+      materialize: () => Effect.void,
+      warn: (message, cause) =>
+        Effect.sync(() => {
+          warnings.push({ message, cause });
+        }),
+    };
+
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const repository = yield* OperationRepository;
+            const scope = yield* Effect.scope;
+            const materializations = yield* FiberMap.make<string, void, never>();
+            const permits = yield* Semaphore.make(5);
+            const core = new CoordinatorWorkflow(
+              { workspaceId: badOp.workspaceId, machineId: badOp.ownerMachineId },
+              ports,
+              repository,
+              activity,
+              scope,
+              materializations,
+              permits
+            );
+
+            yield* core.reconcile('wake-1');
+            expect(
+              yield* repository.get(badOp.requesterSessionId, badOp.operationId)
+            ).toMatchObject({
+              state: 'active',
+            });
+            expect(
+              yield* repository.get(goodOp.requesterSessionId, goodOp.operationId)
+            ).toMatchObject({
+              state: 'finished',
+            });
+            expect(wakeInboxCount).toBe(1);
+            expect(warnings).toHaveLength(1);
+            expect(warnings[0]?.message).toContain('op-bad');
+            expect(warnings[0]?.message).toContain('requester-bad');
+
+            yield* core.reconcile('wake-2');
+            expect(warnings).toHaveLength(1);
+
+            badTargetBroken = false;
+            yield* core.reconcile('wake-3');
+            expect(
+              yield* repository.get(badOp.requesterSessionId, badOp.operationId)
+            ).toMatchObject({
+              state: 'finished',
+            });
+          }).pipe(Effect.provide(operationRepositoryLayer(store)))
+        )
+      );
+    } finally {
+      store.close();
+    }
+  });
+
+  it.each([
+    ['receipt', 'pure'],
+    ['receipt', 'mixed'],
+    ['operation', 'pure'],
+    ['operation', 'mixed'],
+  ] as const)(
+    'propagates %s %s interrupts out of reconcile without swallowing them',
+    async (boundary, kind) => {
+      const store = new LodyOperationStore(':memory:', () => TEST_NOW_MS);
+      const warnings: unknown[] = [];
+      const interruptCause =
+        kind === 'mixed'
+          ? Cause.combine(Cause.fail(new Error('decode failure')), Cause.interrupt(99))
+          : Cause.interrupt(99);
+
+      if (boundary === 'operation') {
+        store.accept({
+          workspaceId: 'workspace-1' as WorkspaceId,
+          ownerMachineId: 'machine-1' as MachineId,
+          requesterSessionId: 'requester-int' as SessionId,
+          requesterUserId: 'user-1',
+          operationId: 'op-int',
+          kind: 'session_chat',
+          canonicalCommand: { prompt: 'int' },
+          frozenContinuationConfig: { inputConfig: {} },
+          initiatorChainDepth: 0,
+          createdAt: new Date(TEST_NOW_MS).toISOString(),
+          deadlineAt: new Date(TEST_NOW_MS + 60_000).toISOString(),
+          items: [
+            {
+              status: 'active',
+              target: { sessionId: 'target-int' as SessionId, userTurnId: 'turn-int' },
+              inputDurable: true,
+            },
+          ],
+        });
+      }
+
+      const batches: InboxBatch[] =
+        boundary === 'receipt'
+          ? [
+              {
+                workspaceId: 'workspace-1',
+                sessionId: 'session-int',
+                userId: 'user-1',
+                inputId: 'input-int',
+                kind: 'automatic',
+                config: {},
+                batchId: 'batch-int',
+                revision: 1,
+                owner: 'owner-1',
+                watermark: 1,
+                memberCount: 1,
+                chainDepth: 1,
+                state: 'settled',
+              },
+            ]
+          : [];
+
+      const activity: CoordinatorActivity['Service'] = {
+        wake: () => Effect.void,
+        signal: () => Effect.void,
+        arm: () => Effect.void,
+        cancel: () => Effect.void,
+        cancelWhere: () => Effect.void,
+        has: () => false,
+        hasPending: () => false,
+        drain: Effect.void,
+      };
+      const ports: CoordinatorPorts['Service'] = {
+        active: () => true,
+        now: () => TEST_NOW_MS,
+        claimToken: 'claim',
+        metadata: () => Effect.failCause(interruptCause),
+        session: () => Effect.fail(new Error('unexpected session access')),
+        execution: () => ({}),
+        receipts: Effect.succeed(batches),
+        depthLimited: Effect.succeed([]),
+        acknowledgeDepthLimited: () => Effect.void,
+        wakeInbox: Effect.void,
+        confirmReadable: () => Effect.void,
+        materialize: () => Effect.void,
+        warn: (_message, cause) =>
+          Effect.sync(() => {
+            warnings.push(cause);
+          }),
+      };
+
+      try {
+        await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const repository = yield* OperationRepository;
+              const scope = yield* Effect.scope;
+              const materializations = yield* FiberMap.make<string, void, never>();
+              const permits = yield* Semaphore.make(5);
+              const core = new CoordinatorWorkflow(
+                {
+                  workspaceId: 'workspace-1' as WorkspaceId,
+                  machineId: 'machine-1' as MachineId,
+                },
+                ports,
+                repository,
+                activity,
+                scope,
+                materializations,
+                permits
+              );
+
+              const exit = yield* Effect.exit(core.reconcile('interrupt-check'));
+              expect(Exit.isFailure(exit)).toBe(true);
+              if (Exit.isFailure(exit)) {
+                expect(Cause.hasInterrupts(exit.cause)).toBe(true);
+              }
+              expect(warnings).toEqual([]);
+            }).pipe(Effect.provide(operationRepositoryLayer(store)))
+          )
+        );
+      } finally {
+        store.close();
+      }
+    }
+  );
 });
 
 it('closes Inbox and SQLite even when an execution drain has a release failure', async () => {
@@ -2411,9 +3385,9 @@ it('closes Inbox and SQLite even when an execution drain has a release failure',
   h.coordinatorOptions.executionService.drainInboxExecutions = () =>
     SessionExecutionService.prototype.drainInboxExecutions.call({
       ownedWork: new Set(),
-      turnRuntimeBySession: new Map([
-        ['failed', { releaseFailure: new Error('terminate failed') }],
-      ]),
+      turnControl: {
+        values: () => [{ data: { releaseFailure: new Error('terminate failed') } }],
+      },
       deps: { logger: h.logger },
     } as never);
   h.coordinator.start();
@@ -2426,4 +3400,308 @@ it('closes Inbox and SQLite even when an execution drain has a release failure',
   await expect(h.coordinator.stop()).resolves.toBeUndefined();
   expect(internal.store).toBeNull();
   await expect(inbox.wake()).rejects.toBeDefined();
+});
+
+it('wakes coordinator for delegated child completion while viewed, but stays silent on direct user turns in the child', async () => {
+  const h = await makeHarness();
+
+  h.metas.set(h.requesterSessionId, {
+    ...h.metas.get(h.requesterSessionId)!,
+    bot: { version: 1 },
+    latestUserMsgId: 'coord-root-turn',
+    lastHandledUserMsgId: 'coord-root-turn',
+  });
+  h.metas.set(h.targetSessionId, {
+    ...h.metas.get(h.targetSessionId)!,
+    title: 'Fix button alignment',
+    openedBySessionId: h.requesterSessionId,
+    processingUserMsgId: 'turn-1',
+  });
+
+  (
+    h.coordinatorOptions.workspaceDocument as unknown as {
+      getPresenceStates: () => Record<string, unknown>;
+    }
+  ).getPresenceStates = () => ({
+    viewer1: {
+      kind: 'session-viewing',
+      userId: 'user-1',
+      instanceId: 'inst-1',
+      sessionId: h.targetSessionId,
+      since: TEST_NOW_MS - 1_000,
+      updatedAt: TEST_NOW_MS,
+    },
+  });
+  h.coordinatorOptions.listSessionMetas = async () => [...h.metas.values()];
+  h.coordinatorOptions.readBotWorkItems = async () => ({});
+
+  h.coordinator.start();
+  await h.coordinator.idle();
+
+  h.histories.set(h.targetSessionId, [
+    {
+      id: 'turn-1',
+      role: 'user',
+      timestamp: '2026-07-20T00:00:00.000Z',
+      items: [{ type: 'text', text: 'work' }],
+      fileDiff: [],
+      status: 'handled',
+    },
+    {
+      id: 'assistant:turn-1',
+      role: 'assistant',
+      userTurnId: 'turn-1',
+      timestamp: '2026-07-20T00:00:02.000Z',
+      items: [{ type: 'text', text: 'Initial delegated implementation done.' }],
+      fileDiff: [],
+      finished: true,
+    },
+  ]);
+  h.metas.set(h.targetSessionId, {
+    ...h.metas.get(h.targetSessionId)!,
+    processingUserMsgId: undefined,
+    lastHandledUserMsgId: 'turn-1',
+  });
+
+  await h.coordinator.wake('target-finished-1');
+  await h.coordinator.idle();
+  await vi.waitFor(() => {
+    expect(h.continueSession).toHaveBeenCalledTimes(1);
+  });
+
+  h.histories.set(h.targetSessionId, [
+    ...(h.histories.get(h.targetSessionId) ?? []),
+    {
+      id: 'human-turn-2',
+      role: 'user',
+      userId: 'user-1',
+      author: { v: 1, kind: 'human', userId: 'user-1' },
+      timestamp: '2026-07-20T00:01:00.000Z',
+      items: [{ type: 'text', text: 'Also update the hover state and open a PR.' }],
+      fileDiff: [],
+      status: 'handled',
+    },
+    {
+      id: 'assistant:human-turn-2',
+      role: 'assistant',
+      userTurnId: 'human-turn-2',
+      timestamp: '2026-07-20T00:01:05.000Z',
+      items: [{ type: 'text', text: 'Updated hover state and opened PR #42.' }],
+      fileDiff: [],
+      finished: true,
+    },
+  ]);
+  h.metas.set(h.targetSessionId, {
+    ...h.metas.get(h.targetSessionId)!,
+    latestUserMsgId: 'human-turn-2',
+    lastHandledUserMsgId: 'human-turn-2',
+    processingUserMsgId: undefined,
+  });
+
+  await h.coordinator.wake('direct-human-turn-finished');
+  await h.coordinator.idle();
+
+  expect(h.continueSession).toHaveBeenCalledTimes(1);
+
+  const expectedOpId = buildDirectChildCompletionOperationId(h.targetSessionId, 'human-turn-2');
+  const inspectStore = new LodyOperationStore(h.storePath, () => TEST_NOW_MS, {
+    maintenance: false,
+  });
+  const directRow = (inspectStore as unknown as { db: Database.Database }).db
+    .prepare('SELECT operation_id FROM inbox_results WHERE session_id = ? AND operation_id = ?')
+    .get(h.requesterSessionId, expectedOpId);
+  inspectStore.close();
+  expect(directRow).toBeUndefined();
+
+  h.histories.set(h.targetSessionId, [
+    ...(h.histories.get(h.targetSessionId) ?? []),
+    {
+      id: 'human-turn-3-cancelled',
+      role: 'user',
+      userId: 'user-1',
+      author: { v: 1, kind: 'human', userId: 'user-1' },
+      timestamp: '2026-07-20T00:02:00.000Z',
+      items: [{ type: 'text', text: 'Never mind' }],
+      fileDiff: [],
+      status: 'canceled',
+      cancellationReason: 'user_stop',
+    },
+  ]);
+  h.metas.set(h.targetSessionId, {
+    ...h.metas.get(h.targetSessionId)!,
+    latestUserMsgId: 'human-turn-3-cancelled',
+    lastHandledUserMsgId: 'human-turn-3-cancelled',
+    processingUserMsgId: undefined,
+  });
+
+  await h.coordinator.wake('direct-human-turn-cancelled');
+  await h.coordinator.idle();
+  expect(h.continueSession).toHaveBeenCalledTimes(1);
+
+  await h.coordinator.stop();
+});
+
+it('finalizes standalone session_create items as fire-and-forget without waiting or enqueueing an inbox wake', async () => {
+  const harness = await makeHarness({ targetInputDurable: true });
+  const standaloneTargetId = 'standalone-target' as SessionId;
+  harness.metas.set(standaloneTargetId, {
+    id: standaloneTargetId,
+    workspaceId: 'workspace-1' as WorkspaceId,
+    machineId: 'machine-1' as MachineId,
+    userId: 'user-1',
+    cliType: 'builtin',
+    agentType: 'codex',
+    parentConversationId: null,
+    latestUserMsgId: 'standalone-turn-1',
+  });
+  // Only the user turn exists — the assistant has NOT finished yet.
+  harness.histories.set(standaloneTargetId, [
+    {
+      id: 'standalone-turn-1',
+      role: 'user',
+      timestamp: '2026-07-20T00:00:00.000Z',
+      items: [{ type: 'text', text: 'independent analysis' }],
+      fileDiff: [],
+      status: 'pending',
+    },
+  ]);
+
+  const seedStore = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+  seedStore.accept({
+    workspaceId: 'workspace-1' as WorkspaceId,
+    ownerMachineId: 'machine-1' as MachineId,
+    requesterSessionId: harness.requesterSessionId,
+    requesterUserId: 'user-1',
+    operationId: 'standalone-create-op',
+    kind: 'session_create',
+    canonicalCommand: { prompt: 'independent analysis', standalone: true },
+    frozenContinuationConfig: {
+      inputConfig: { cliType: 'builtin', agentType: 'codex', chainDepth: 0 },
+    },
+    initiatorChainDepth: 0,
+    createdAt: '2026-07-19T00:00:00.000Z',
+    deadlineAt: '2026-07-21T00:00:00.000Z',
+    items: [
+      {
+        status: 'active',
+        target: { sessionId: standaloneTargetId, userTurnId: 'standalone-turn-1' },
+        inputDurable: true,
+      },
+    ],
+  });
+  seedStore.close();
+
+  harness.coordinator.start();
+  try {
+    await harness.coordinator.wake('reconcile-standalone');
+    await harness.coordinator.idle();
+    const inspectStore = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+    try {
+      const finished = inspectStore.get(harness.requesterSessionId, 'standalone-create-op');
+      expect(finished).toMatchObject({
+        state: 'finished',
+        completion: {
+          type: 'result',
+          value: {
+            items: [
+              {
+                status: 'succeeded',
+                target: { sessionId: standaloneTargetId, userTurnId: 'standalone-turn-1' },
+                standalone: true,
+              },
+            ],
+          },
+        },
+      });
+      const unread = inspectStore.inbox.unreadCompleted(
+        {
+          workspaceId: 'workspace-1' as WorkspaceId,
+          sessionId: harness.requesterSessionId,
+          userId: 'user-1',
+        },
+        20
+      );
+      expect(unread.members.some((entry) => entry.operationId === 'standalone-create-op')).toBe(
+        false
+      );
+      // Operation progress publishes 'created' (not prematurely 'succeeded') and settles immediately,
+      // even if a target started running before finalization.
+      expect(inspectStore.listPendingProgress('machine-1' as MachineId)).toEqual([]);
+      const progressRow = harness.histories
+        .get(harness.requesterSessionId)
+        ?.find((row) => row.id === 'operation-progress:requester-1:standalone-create-op');
+      expect(progressRow?.items).toEqual([
+        {
+          type: 'operation_progress',
+          operationId: 'standalone-create-op',
+          operationKind: 'session_create',
+          items: [
+            {
+              target: { sessionId: standaloneTargetId, userTurnId: 'standalone-turn-1' },
+              status: 'created',
+            },
+          ],
+        },
+      ]);
+      // Standalone progress also settles when a pre-existing progress card had already reached 'running'.
+      expect(
+        progressIsSettled(
+          finished,
+          {
+            id: 'operation-progress:requester-1:standalone-create-op',
+            role: 'system',
+            timestamp: '2026-07-20T00:00:00.000Z',
+            items: [
+              {
+                type: 'operation_progress',
+                operationId: 'standalone-create-op',
+                operationKind: 'session_create',
+                items: [
+                  {
+                    target: { sessionId: standaloneTargetId, userTurnId: 'standalone-turn-1' },
+                    status: 'running',
+                  },
+                ],
+              },
+            ],
+            fileDiff: [],
+          },
+          new Map()
+        )
+      ).toBe(true);
+      // Mixed-batch cancellation strips standalone items from synced completion history.
+      expect(
+        operationInboxCompletion({
+          type: 'cancelled',
+          partial: {
+            items: [
+              {
+                status: 'succeeded',
+                target: { sessionId: standaloneTargetId, userTurnId: 'standalone-turn-1' },
+                standalone: true,
+              },
+              {
+                status: 'cancelled',
+                target: { sessionId: 'target-2' as SessionId, userTurnId: 'turn-2' },
+              },
+            ],
+          },
+        })
+      ).toEqual({
+        type: 'cancelled',
+        partial: {
+          items: [
+            {
+              status: 'cancelled',
+              target: { sessionId: 'target-2' as SessionId, userTurnId: 'turn-2' },
+            },
+          ],
+        },
+      });
+    } finally {
+      inspectStore.close();
+    }
+  } finally {
+    await harness.coordinator.stop();
+  }
 });

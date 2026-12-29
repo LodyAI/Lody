@@ -1,20 +1,34 @@
 import { StoreError } from '@loro-dev/roost';
-import { fromApplicationJson } from '@loro-dev/roost/lody-history';
+import { fromApplicationJson, toApplicationJson } from '@loro-dev/roost/lody-history';
 import {
   RoostCloudHistoryRequestError,
   RoostCloudHistoryTransportError,
   type PermissionOutcome,
 } from '@lody/shared';
-import type {
-  SessionEntry,
-  SessionInputAcceptanceResult,
-  SessionTurn,
+import {
+  decodeE2eeIntentRecord,
+  E2EE_INTENT_KIND,
+  hasUnsafePrototypeOrProtoKey,
+} from '@lody/shared/e2ee-execution-intent';
+import {
+  isValidEncryptedProposalOutcomeUpdate,
+  isValidRoostDispatchScalars,
+  preservesImmutableEncryptedUserFields,
+  sanitizeInheritedInvalidRoostFields,
+  type SessionEntry,
+  type SessionInputAcceptanceResult,
+  type SessionTurn,
 } from '@lody/shared/session-data';
 import type { RoostAcceptedUserTurn } from '../roost-history-replica';
 import { LEADER_RPC_TIMEOUT_MS, type SyncChannelMessage } from './channel-rpc';
 import { deserializeChannelError, isFatalUploadAckError } from './errors';
 import { nudgeLeaderWrites, type LeaderRuntime, type ReplicaCore } from './leader-runtime';
-import { findMatchingPrimarySegment, projectVisibleEntries } from './projection';
+import {
+  filterLatestVisibleEntries,
+  findMatchingPrimarySegment,
+  projectVisibleEntries,
+  selectAuthoritativeVisibleEntry,
+} from './projection';
 import {
   LOCAL_UPLOAD_PENDING_TABLE,
   PAGE_SIZE,
@@ -41,6 +55,9 @@ export function createDirectWriteOperations(
     const assertUploadAllowed = () => {
       if (resumeWriteBlocked) {
         core.assertNotRefused();
+        if (core.options.canWrite && !core.options.canWrite()) {
+          throw new RoostCloudHistoryRequestError(403);
+        }
         if (!core.isSyncAllowed()) throw new RoostCloudHistoryTransportError();
       } else {
         core.assertWritable();
@@ -84,11 +101,12 @@ export function createDirectWriteOperations(
       if (core.leaderReadyPromise) await raceAbort(core.leaderReadyPromise);
       assertUploadAllowed();
       if (controller.signal.aborted || !core.leaderRuntime) return false;
-      return (
+      const acked =
         (await raceAbort(
           awaitUploadedOnLeader(core.leaderRuntime, controller.signal, uploadOptions)
-        )) ?? false
-      );
+        )) ?? false;
+      assertUploadAllowed();
+      return acked;
     };
 
     try {
@@ -101,6 +119,7 @@ export function createDirectWriteOperations(
         if (core.isLeader) return await awaitOnLeader();
         return false;
       }
+      const writeSeqBeforeAck = core.pendingFollowerWriteSeq;
       const reply = await core.channel.sendFollowerRequest(
         (requestId) => ({
           kind: 'request-upload-ack',
@@ -120,10 +139,7 @@ export function createDirectWriteOperations(
         if (reply.writeBlocked) {
           const blocked = new RoostCloudHistoryRequestError(reply.httpStatus ?? 403);
           core.writeBlockedError = blocked;
-          core.report(
-            { ...core.status, writeBlocked: true, httpStatus: blocked.status },
-            core.status.phase === 'retrying' ? new RoostCloudHistoryTransportError() : undefined
-          );
+          core.report({ ...core.status, writeBlocked: true, httpStatus: blocked.status });
           throw blocked;
         }
         throw deserializeChannelError(
@@ -132,10 +148,13 @@ export function createDirectWriteOperations(
           core.onFollowerRefused
         );
       }
+      if (reply.acked && core.pendingFollowerWriteSeq === writeSeqBeforeAck) {
+        core.pendingFollowerWrite = false;
+      }
       if (reply.acked && resumeWriteBlocked && core.writeBlockedError) {
         core.writeBlockedError = undefined;
         if (core.status.phase !== 'retrying' && core.status.phase !== 'refused') {
-          core.report({ phase: 'ready' }, undefined);
+          core.report({ phase: 'ready' });
         }
       }
       return reply.acked;
@@ -261,7 +280,15 @@ export function createDirectWriteOperations(
       }
     }
     if (active) core.localWrittenIds.add(entry.id);
-    nudgeLeaderWrites(core.isLeader ? core.leaderRuntime : undefined, core.localWriteWakes);
+    core.ensureLeadershipStarted();
+    if (!core.isLeader) {
+      core.pendingFollowerWriteSeq += 1;
+      core.pendingFollowerWrite = true;
+    }
+    nudgeLeaderWrites(
+      core.isLeader ? (core.leaderRuntime ?? core.bootingLeader) : undefined,
+      core.localWriteWakes
+    );
     core.channel.post({ kind: 'local-write', fromTabId: core.channel.tabId, turnId: entry.id });
 
     return {
@@ -357,7 +384,8 @@ export function createDirectWriteOperations(
         latest: true,
         limit: PAGE_SIZE,
       });
-      const entries = await projectVisibleEntries(localForScan, page.entries);
+      const latestVisible = await filterLatestVisibleEntries(localForScan, page.entries);
+      const entries = await projectVisibleEntries(localForScan, latestVisible);
       for (let i = entries.length - 1; i >= 0; i -= 1) {
         const candidate = entries[i]!;
         if (candidate.role !== 'assistant') continue;
@@ -376,7 +404,30 @@ export function createDirectWriteOperations(
     core.assertWritable();
     const local = await core.ensureLocal();
     if (!targetEntry || !targetTurnId) return false;
-    const toolCall = targetEntry.items?.find(
+    let authoritativeEntry = targetEntry;
+    if (local.encrypted) {
+      if (
+        !outcome ||
+        typeof outcome !== 'object' ||
+        hasUnsafePrototypeOrProtoKey(outcome) ||
+        !Object.hasOwn(outcome, 'e2eeIntent')
+      ) {
+        throw new Error('Encrypted permission response requires a signed e2eeIntent');
+      }
+      const decodedIntent = decodeE2eeIntentRecord(
+        (outcome as { e2eeIntent?: unknown }).e2eeIntent
+      );
+      if (!decodedIntent || decodedIntent.kind !== E2EE_INTENT_KIND.permissionResponse) {
+        throw new Error('Encrypted permission response requires a signed e2eeIntent');
+      }
+      const visible = await local.history.readVisibleByBusinessId(targetTurnId);
+      const selected = selectAuthoritativeVisibleEntry(local, visible);
+      if (!selected) return false;
+      const [projected] = await projectVisibleEntries(local, [selected]);
+      if (!projected) return false;
+      authoritativeEntry = projected;
+    }
+    const toolCall = authoritativeEntry.items?.find(
       (item) => item.type === 'tool_call' && item.permissionRequest?.requestId === requestId
     );
     if (
@@ -395,10 +446,101 @@ export function createDirectWriteOperations(
       parents: [],
     });
     core.notifyLocalChange({ kind: 'changed', ids: [targetTurnId] });
-    nudgeLeaderWrites(core.isLeader ? core.leaderRuntime : undefined, core.localWriteWakes);
+    core.ensureLeadershipStarted();
+    if (!core.isLeader) {
+      core.pendingFollowerWriteSeq += 1;
+      core.pendingFollowerWrite = true;
+    }
+    nudgeLeaderWrites(
+      core.isLeader ? (core.leaderRuntime ?? core.bootingLeader) : undefined,
+      core.localWriteWakes
+    );
     core.channel.post({ kind: 'local-write', fromTabId: core.channel.tabId, turnId: targetTurnId });
     return true;
   };
 
-  return { acceptUserTurn, lookupUserTurn, respondPermission };
+  const replaceTurn = async (turnId: string, turn: SessionTurn): Promise<void> => {
+    if (turn.id !== turnId) throw new Error(`Cannot change Roost turn id ${turnId}`);
+    if (typeof turn.timestamp !== 'string') {
+      throw new Error(`Roost turn ${turnId} must include a timestamp`);
+    }
+    await probeWriteBlockedIfNeeded();
+    core.assertWritable();
+    core.ensureLeadershipStarted();
+    const read = await core.readTurnById(turnId);
+    core.assertWritable();
+    if (read.state !== 'ready') throw new Error(`Roost turn ${turnId} not found`);
+    if (read.turn.role !== turn.role) {
+      throw new Error(`Cannot change Roost turn role for ${turnId}`);
+    }
+    const local = await core.ensureLocal();
+    const visible = await local.history.readVisibleByBusinessId(turnId);
+    const latest = selectAuthoritativeVisibleEntry(local, visible);
+    if (!latest) throw new Error(`Roost turn ${turnId} not found`);
+    const isOwnPrimary = hex(latest.primary.owner) === local.localOwnerHex;
+    if (!latest.primary.sealed && !isOwnPrimary) {
+      throw new Error(`Cannot replace unsealed foreign Roost turn ${turnId}`);
+    }
+    const normalizedEntry = toStorageJson(turn);
+    if (local.encrypted) {
+      if (
+        normalizedEntry === null ||
+        typeof normalizedEntry !== 'object' ||
+        Array.isArray(normalizedEntry)
+      ) {
+        throw new Error(`Invalid Roost turn replacement for ${turnId}`);
+      }
+      const primaryContent = toApplicationJson(latest.primary.content);
+      const sanitized = sanitizeInheritedInvalidRoostFields(
+        primaryContent,
+        normalizedEntry as Record<string, unknown>
+      );
+      if (!isValidRoostDispatchScalars(sanitized)) {
+        throw new Error(`Invalid Roost turn scalar fields for ${turnId}`);
+      }
+      if (turn.role === 'assistant') {
+        if (!isOwnPrimary) {
+          throw new Error(`Cannot replace foreign encrypted assistant Roost turn ${turnId}`);
+        }
+      } else if (turn.role === 'user') {
+        if (!isOwnPrimary) {
+          throw new Error(`Cannot replace foreign encrypted user Roost turn ${turnId}`);
+        }
+        if (!preservesImmutableEncryptedUserFields(primaryContent, sanitized)) {
+          throw new Error(`Cannot modify immutable encrypted user fields for ${turnId}`);
+        }
+      } else if (turn.role === 'system') {
+        if (!isOwnPrimary && !isValidEncryptedProposalOutcomeUpdate(primaryContent, sanitized)) {
+          throw new Error(`Cannot modify immutable encrypted system fields for ${turnId}`);
+        }
+      } else if (!isOwnPrimary) {
+        throw new Error(`Cannot replace foreign encrypted Roost turn ${turnId}`);
+      }
+    }
+    const suffix =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    await local.history.acceptState({
+      businessId: turnId,
+      primaryTurnId: latest.primary.turnId,
+      suffix,
+      content: fromApplicationJson(normalizedEntry),
+      parents: [],
+      seal: true,
+    });
+    core.notifyLocalChange({ kind: 'changed', ids: [turnId] });
+    core.ensureLeadershipStarted();
+    if (!core.isLeader) {
+      core.pendingFollowerWriteSeq += 1;
+      core.pendingFollowerWrite = true;
+    }
+    nudgeLeaderWrites(
+      core.isLeader ? (core.leaderRuntime ?? core.bootingLeader) : undefined,
+      core.localWriteWakes
+    );
+    core.channel.post({ kind: 'local-write', fromTabId: core.channel.tabId, turnId });
+  };
+
+  return { acceptUserTurn, lookupUserTurn, respondPermission, replaceTurn };
 }

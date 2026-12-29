@@ -1,0 +1,262 @@
+use super::{CloudCoordinator, WorkspaceStreamMode};
+use lody_ports::WorkspaceId;
+use lody_telemetry::ResultObserveExt as _;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// TS `connection-recovery.ts` errored-room sweep interval (30 s).
+pub(super) const SLOW_RECOVERY_BASE_MS: u64 = 30_000;
+/// TS `WATCHDOG_ERRORED_ROOM_MAX_DELAY_MS` (5 min).
+pub(super) const SLOW_RECOVERY_MAX_MS: u64 = 5 * 60 * 1_000;
+
+/// TS `FLEET_REMOTE_BRIDGE_OFFLINE_GRACE_MS` (`apps/cli/src/lib/lody-fleet.ts`).
+pub(super) const CONTROL_PLANE_OUTAGE_GRACE_MS: u64 = 15_000;
+/// TS `FLEET_ENCRYPTED_AUTHORITY_LIMIT_MS` (`apps/cli/src/lib/lody-fleet.ts`).
+pub(super) const ENCRYPTED_AUTHORITY_LIMIT_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// Slow exponential backoff for rooms/streams that hit HTTP 403 or a non-transient
+/// bootstrap error. Matches TS's 30 s base sweep doubling up to a 5 min cap so rooms
+/// rejoin automatically when permissions or backend state recover without hammering.
+#[derive(Debug, Clone)]
+pub(super) struct SlowRecoveryBackoff {
+    attempt: u32,
+    base_ms: u64,
+    max_ms: u64,
+}
+
+impl SlowRecoveryBackoff {
+    pub(super) fn new() -> Self {
+        Self::with_bounds(SLOW_RECOVERY_BASE_MS, SLOW_RECOVERY_MAX_MS)
+    }
+
+    pub(super) fn with_bounds(base_ms: u64, max_ms: u64) -> Self {
+        Self {
+            attempt: 0,
+            base_ms: base_ms.max(1),
+            max_ms: max_ms.max(base_ms.max(1)),
+        }
+    }
+
+    pub(super) fn next_delay(&mut self) -> Duration {
+        let shift = self.attempt.min(10);
+        let scaled = self.base_ms.saturating_mul(1_u64 << shift);
+        let delay_ms = scaled.min(self.max_ms);
+        self.attempt = self.attempt.saturating_add(1);
+        Duration::from_millis(delay_ms)
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.attempt = 0;
+    }
+}
+
+/// Actions emitted by [`ControlPlaneOutageTracker`] during a prolonged control-plane outage.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct OutagePolicyActions {
+    /// Whether plaintext remote bridges should now be marked offline.
+    pub(super) mark_plaintext_offline: bool,
+    /// Encrypted workspace IDs whose 24h authority limit expired and should be suspended.
+    pub(super) suspend_encrypted: Vec<String>,
+    /// Previously suspended encrypted workspace IDs whose background ledger read re-confirmed access.
+    pub(super) resume_encrypted: Vec<String>,
+}
+
+/// Pure monotonic-clock tracker matching TS `scheduleRemoteBridgeOffline` /
+/// `handleRemoteBridgeOutage` / `enforceEncryptedAuthorityLimit` in `lody-fleet.ts`.
+#[derive(Debug, Clone)]
+pub(super) struct ControlPlaneOutageTracker {
+    grace_ms: u64,
+    encrypted_authority_limit_ms: u64,
+    last_catalog_ok_mono_ms: u64,
+    outage_started_mono_ms: Option<u64>,
+    plaintext_marked_offline: bool,
+    suspended_encrypted: BTreeSet<String>,
+}
+
+impl ControlPlaneOutageTracker {
+    pub(super) fn new(now_mono_ms: u64) -> Self {
+        Self::with_limits(
+            now_mono_ms,
+            CONTROL_PLANE_OUTAGE_GRACE_MS,
+            ENCRYPTED_AUTHORITY_LIMIT_MS,
+        )
+    }
+
+    pub(super) fn with_limits(
+        now_mono_ms: u64,
+        grace_ms: u64,
+        encrypted_authority_limit_ms: u64,
+    ) -> Self {
+        Self {
+            grace_ms,
+            encrypted_authority_limit_ms,
+            last_catalog_ok_mono_ms: now_mono_ms,
+            outage_started_mono_ms: None,
+            plaintext_marked_offline: false,
+            suspended_encrypted: BTreeSet::new(),
+        }
+    }
+
+    /// Records a healthy control-plane catalog refresh and clears any active outage state.
+    pub(super) fn on_catalog_ok(&mut self, now_mono_ms: u64) {
+        self.last_catalog_ok_mono_ms = now_mono_ms;
+        self.outage_started_mono_ms = None;
+        self.plaintext_marked_offline = false;
+        self.suspended_encrypted.clear();
+    }
+
+    /// Evaluates outage policy on a catalog retry.
+    ///
+    /// `encrypted_confirmed` maps each known encrypted workspace ID to its latest monotonic
+    /// ledger-sync confirmation timestamp (if any).
+    pub(super) fn on_catalog_retry(
+        &mut self,
+        now_mono_ms: u64,
+        encrypted_confirmed: &BTreeMap<String, Option<u64>>,
+    ) -> OutagePolicyActions {
+        let mut actions = OutagePolicyActions::default();
+        let started = *self.outage_started_mono_ms.get_or_insert(now_mono_ms);
+        if now_mono_ms.saturating_sub(started) < self.grace_ms {
+            return actions;
+        }
+        if !self.plaintext_marked_offline {
+            self.plaintext_marked_offline = true;
+            actions.mark_plaintext_offline = true;
+        }
+        for (workspace_id, provider_confirmed_opt) in encrypted_confirmed {
+            let confirmed_at = provider_confirmed_opt
+                .unwrap_or(0)
+                .max(self.last_catalog_ok_mono_ms);
+            let within_limit =
+                now_mono_ms.saturating_sub(confirmed_at) < self.encrypted_authority_limit_ms;
+            if within_limit {
+                if self.suspended_encrypted.remove(workspace_id) {
+                    actions.resume_encrypted.push(workspace_id.clone());
+                }
+            } else if self.suspended_encrypted.insert(workspace_id.clone()) {
+                actions.suspend_encrypted.push(workspace_id.clone());
+            }
+        }
+        actions
+    }
+}
+
+impl CloudCoordinator {
+    /// Ends the remote side of `workspace_id`. Edits not uploaded yet stay queued in the engine and
+    /// go out when the workspace attaches again.
+    pub(super) fn remove_workspace(&self, workspace_id: &str) {
+        let removed_link = self.workspace_links.lock().remove(workspace_id);
+        self.roost.remove_workspace(workspace_id);
+        if let Some(link) = removed_link {
+            link.shutdown();
+        }
+        self.room_sync_generations
+            .lock()
+            .retain(|(ws, _), _| ws != workspace_id);
+        self.ctx
+            .sync_port
+            .clear_remote_workspace_bootstrap(&WorkspaceId(workspace_id.to_string()))
+            .log_debug_if_err("cloud_bridge.clear_remote_workspace_bootstrap");
+        self.sync_machines.lock().remove(workspace_id);
+        self.synced_schedules
+            .lock()
+            .retain(|(ws, _)| ws != workspace_id);
+        self.synced_remote_flocks
+            .lock()
+            .retain(|(ws, _)| ws != workspace_id);
+        self.session_watchers.lock().retain(|(ws, _), watcher| {
+            if ws != workspace_id {
+                return true;
+            }
+            watcher.cancel.cancel();
+            watcher.transient_wake.notify_one();
+            false
+        });
+        self.active_session_presence
+            .lock()
+            .retain(|(ws, _), _| ws != workspace_id);
+        self.presence_states.lock().remove(workspace_id);
+        self.registration.on_workspace_removed(workspace_id);
+        self.notify_link_state_changed();
+    }
+
+    /// Marks all currently attached plaintext workspace remote bridges offline without
+    /// touching local runtime state or encrypted workspace links.
+    pub(super) fn mark_plaintext_bridges_offline(&self) -> Vec<String> {
+        let plaintext_ws: Vec<String> = self
+            .workspace_links
+            .lock()
+            .keys()
+            .filter(|ws| self.workspace_stream_mode(ws) == WorkspaceStreamMode::Plaintext)
+            .cloned()
+            .collect();
+        for ws in &plaintext_ws {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %ws,
+                "control-plane outage grace window elapsed; marking plaintext remote bridge offline"
+            );
+            self.remove_workspace(ws);
+        }
+        plaintext_ws
+    }
+
+    /// Enforces control-plane outage policy during `refresh_catalog_loop` retries:
+    /// plaintext bridges detach after [`CONTROL_PLANE_OUTAGE_GRACE_MS`], while encrypted
+    /// bridges stay attached until [`ENCRYPTED_AUTHORITY_LIMIT_MS`] passes without a
+    /// catalog refresh or background ledger confirmation.
+    pub(super) fn enforce_control_plane_outage(
+        self: &Arc<Self>,
+        tracker: &mut ControlPlaneOutageTracker,
+    ) {
+        let now_mono = self.ctx.clock.now_monotonic_ms().as_u64();
+        let provider = self.e2ee_provider.read().clone();
+        let mut encrypted_confirmed: BTreeMap<String, Option<u64>> = BTreeMap::new();
+        {
+            let links = self.workspace_links.lock();
+            for ws in links.keys() {
+                if self.workspace_stream_mode(ws) == WorkspaceStreamMode::Encrypted {
+                    let confirmed = provider
+                        .as_ref()
+                        .and_then(|p| p.last_authority_confirmed_monotonic_ms(ws));
+                    encrypted_confirmed.insert(ws.clone(), confirmed);
+                }
+            }
+        }
+        for ws in &tracker.suspended_encrypted {
+            encrypted_confirmed.entry(ws.clone()).or_insert_with(|| {
+                provider
+                    .as_ref()
+                    .and_then(|p| p.last_authority_confirmed_monotonic_ms(ws))
+            });
+        }
+
+        let actions = tracker.on_catalog_retry(now_mono, &encrypted_confirmed);
+        if actions.mark_plaintext_offline {
+            drop(self.mark_plaintext_bridges_offline());
+        }
+        for ws in actions.suspend_encrypted {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %ws,
+                "suspending encrypted remote bridge: control-plane outage exceeded authority limit without ledger confirmation"
+            );
+            self.remove_workspace(&ws);
+        }
+        for ws in actions.resume_encrypted {
+            lody_telemetry::tracing::info!(
+                workspace_id = %ws,
+                "resuming encrypted remote bridge after background ledger confirmation"
+            );
+            if self.workspace_link_for(&ws).is_none() && self.reserve_workspace_bootstrap(&ws) {
+                let coord = Arc::clone(self);
+                tokio::spawn(async move {
+                    coord.bootstrap_workspace_reserved(ws).await;
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "recovery_tests.rs"]
+mod tests;

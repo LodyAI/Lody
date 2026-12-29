@@ -1,0 +1,144 @@
+---
+title: Lody Skills
+description: LodyAI/skills の公式 Agent Skills（lody と lody-cli）を導入し、Grok Bot・Muse・Claude Code・Codex などの外部エージェントやボットから Lody CLI でタスクを委譲・監視できるようにします。
+---
+
+# Lody Skills
+
+Lody はインストール可能な公式 Agent Skills を [`github.com/LodyAI/skills`](https://github.com/LodyAI/skills) で公開しています。**Grok Bot**、**Muse**、Claude Code、Codex、独自オーケストレーターなどの**外部エージェントやチャットボット**に導入することで、Lody のワークフローを正確に理解させ、`lody` CLI を通じてタスクの委譲・フォローアップ・進捗確認を安定して行えるようになります。
+
+<Callout type="info" title="Lody セッション内の組み込みスキル vs. 外部エージェントへの導入">
+
+- **Lody セッション内**：組み込みの `lody` MCP サーバーを通じて、組み込みスキル（`lody`、`lody-automations`、`genui`）が自動的に提供されます。Lody 内で「Lody で何ができる？」と尋ねるだけなら追加インストールは不要です。
+- **Lody の外部（外部ボット・エージェント）**：外部エージェントやマシンに `LodyAI/skills` をインストールすると、Lody に関する質問対応と正確な `lody` CLI 操作の両方が可能になります。
+- Lody が*あなた自身のリポジトリ*の `SKILL.md` を検出する仕組みについては、[スキル](/ja/docs/skills)を参照してください。
+
+</Callout>
+
+## 提供されている公式スキル
+
+| スキル | 適した用途 | エージェントに与える知識 |
+| --- | --- | --- |
+| **`lody`** | 製品ガイドとワークフロー提案 | ワークスペース、セッション、タブ、Worktree、AI Providers、Agent Roles、MCP サーバー、プレビュー、Today ノート、スケジュール、オートメーション、チーム共有、トラブルシューティング、公式ドキュメントおよびオープンソースコード参照。 |
+| **`lody-cli`** | 外部エージェント・ボットからの CLI タスク委譲と監視 | `lody`（またはインストール不要の `npx -y lody`）を一貫して操作：安全な認証確認、ワークスペース・マシン・プロジェクト・Provider・Role の検索、`session create` / `chat` / `status` / `observe` / `history` の実行、Today・スケジュール・オートメーション管理、破壊的操作前の確認。 |
+
+## インストール
+
+2 つの公式スキルをまとめてインストールするか、マシン上の任意の外部エージェントから読み込めるよう個別にグローバルインストールします：
+
+<Tabs items={['すべてインストール（推奨）', 'lody-cli をグローバル導入', 'lody をグローバル導入']}>
+<Tab value="すべてインストール（推奨）">
+
+```bash
+npx skills add LodyAI/skills
+```
+
+</Tab>
+<Tab value="lody-cli をグローバル導入">
+
+```bash
+npx skills add LodyAI/skills --skill lody-cli -g
+```
+
+</Tab>
+<Tab value="lody をグローバル導入">
+
+```bash
+npx skills add LodyAI/skills --skill lody -g
+```
+
+</Tab>
+</Tabs>
+
+`lody-cli` スキルは、公式インストーラーで導入した `lody`、npm 版（`npm install -g lody`）、オンデマンド実行の `npx -y lody …` のいずれにも対応しています。インストール方法と Node.js 要件は [CLI リファレンス](/ja/docs/cli#インストール)を参照してください。
+
+## `lody-cli` で外部エージェント（Grok Bot、Muse など）からタスクを委譲する
+
+パーソナルアシスタント、チャットボット、外部エージェント（**Grok Bot**、**Muse**、独立したターミナルエージェントなど）を窓口にし、実際の開発作業は Lody に接続されたマシンと独立した Worktree 上で実行させる運用がよく使われます。
+
+<Steps>
+<Step>
+
+### 外部エージェントが動くホストで一度サインインする
+
+外部エージェントを実行するマシンで認証を完了します：
+
+```bash
+# 対話的なブラウザ認証（自分のターミナルで実行）
+lody login
+
+# ヘッドレス認証（ボットホスト、SSH サーバー、コンテナ向け）
+lody login --auth <cli-token>
+```
+
+CLI Token は **設定 → アカウント → CLI Token** から発行できます。ローカルの Lody デーモンが必要なのは**同じマシン上**でタスクを実行する場合のみです。ワークスペース内の*別のオンラインマシン*に委譲する場合はサインインだけで十分です。
+
+</Step>
+<Step>
+
+### そのエージェント向けに `lody-cli` スキルを導入する
+
+`npx skills add LodyAI/skills --skill lody-cli -g`（または対象エージェントが読み込むスキルディレクトリ）を実行し、Lody へのタスク委譲時に公式 `lody-cli` ガイドが読み込まれるようにします。
+
+</Step>
+<Step>
+
+### 自然言語でタスク委譲を依頼する
+
+例えば Grok Bot、Muse、または別のエージェントに次のように指示します：
+
+> 「Lody CLI を使って、`acme/web-app` の PR #142 を `Reviewer` ロールに委譲してリグレッションを監査し、完了したら P0/P1 の問題点をまとめて。」
+
+外部エージェントは Lody の外で動くため（`LODY_SESSION_ID` や `LODY_WORKSPACE_ID` が未設定）、`lody-cli` スキルは次の「明示的な探索 → 委譲と待機 → フォローアップと確認」手順へ導きます：
+
+```bash
+# 1. ワークスペースと利用可能な Role（またはオンラインマシンと Provider）を検索
+lody workspace list --json
+lody agent-role list --json
+
+# 2. タスクを委譲して応答完了まで待機
+lody session create \
+  --workspace my-team \
+  --agent-role Reviewer \
+  --repo acme/web-app \
+  --wait --json \
+  "PR #142 のリグレッションリスクを監査し、P0/P1 の問題点をまとめてください。"
+
+# 3. 追加指示の送信や進捗・履歴の確認
+lody session chat <sessionId> --wait "見つかったエッジケースに対する回帰テストを追加してください。"
+lody session status <sessionId>
+lody session history <sessionId> --json
+```
+
+</Step>
+</Steps>
+
+<Callout type="idea" title="Agent Roles を使えば 1 フラグで委譲できる">
+再利用可能な [Agent Roles](/ja/docs/agent-roles)（例：`Reviewer`、`Frontend`、`Release`）を用意しておくと、外部エージェントは毎回 `--machine`、`--agent-config`、`--model`、`--mode` を組み立てる代わりに `--agent-role <名前>` だけで正確に委譲できます。
+</Callout>
+
+## 安全デフォルト
+
+公式 `lody-cli` スキルを導入することで、外部エージェントが CLI フラグを推測して失敗する代表的なトラブルを防げます：
+
+- **ブラウザ認証でハングしない**：非対話シェルで素の `lody login` を実行せず、`lody workspace list --json` で認証状態を確認し、必要に応じてターミナルログインや `--auth` を案内します。
+- **重複送信を防ぐ**：`session create` と `session chat` は自動重複排除されません。`--wait` がタイムアウトや切断された場合でも、セッション ID を保持し、`session status`、`session history`、`session observe --jsonl --follow` で状態を確認してから判断します。
+- **破壊的コマンドの事前確認**：`session delete`、`agent-config delete` / `update`、`mcp remove` / `set`、`schedule delete` / `edit`、`today rm`、`workspace export` / `import`、`logout`、`daemon stop` / `restart` の実行前に必ず確認を求めます。
+- **Lody 内外の文脈を正しく使い分け**：Lody セッション内ではバッチオーケストレーションや確認カードのために組み込み MCP ツールを優先し、Lody 外では明示的な `--workspace`、`--machine`、`--agent-config` / `--agent-role` と `--json` 出力を使用します。
+
+## 次のステップ
+
+<Cards>
+  <Card href="/ja/docs/skills" title="スキル">
+    Lody がプロジェクトおよびマシングローバルの `SKILL.md` を検出し、`@` や `$` で呼び出す仕組みを確認します。
+  </Card>
+  <Card href="/ja/docs/cli" title="CLI リファレンス">
+    `lody` CLI の導入、ヘッドレス `--auth` トークン、デーモン管理、全 28 コマンド一覧を確認します。
+  </Card>
+  <Card href="/ja/docs/cli-sessions" title="CLI：セッション・プロジェクト・Git">
+    `lody session create`、`chat`、`observe`、`history`、`project`、`machine` の詳細フラグを確認します。
+  </Card>
+  <Card href="/ja/docs/agent-roles" title="Agent Roles">
+    外部エージェントが `--agent-role` で指定できるマシン・Provider・モデルのプリセットを作成します。
+  </Card>
+</Cards>

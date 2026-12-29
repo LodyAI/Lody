@@ -1,4 +1,9 @@
-import type { LocalProjectId, MachineId, ProjectRef } from '@lody/shared';
+import {
+  DEFAULT_GITLAB_BASE_URL,
+  type LocalProjectId,
+  type MachineId,
+  type ProjectRef,
+} from '@lody/shared';
 import type {
   UnifiedLocalProjectOption,
   UnifiedProjectSelection,
@@ -20,16 +25,29 @@ export const DEFAULT_GITHUB_BRANCH = 'main';
 export const projectRefKey = (project: ProjectRef): string =>
   project.kind === 'local'
     ? `local${PROJECT_KEY_SEPARATOR}${project.localProjectId}`
-    : `github${PROJECT_KEY_SEPARATOR}${project.repoFullName}`;
+    : project.kind === 'gitlab'
+      ? `gitlab${PROJECT_KEY_SEPARATOR}${project.remoteRepo.baseUrl}${PROJECT_KEY_SEPARATOR}${project.remoteRepo.repoPath}`
+      : `github${PROJECT_KEY_SEPARATOR}${project.repoFullName}`;
 
 /** Inverse of `projectRefKey`. Unknown prefixes are treated as local. */
 export const parseProjectKey = (key: string): ProjectRef => {
   const separator = key.indexOf(PROJECT_KEY_SEPARATOR);
   const kind = key.slice(0, separator);
   const value = key.slice(separator + PROJECT_KEY_SEPARATOR.length);
-  return kind === 'github'
-    ? { kind: 'github', repoFullName: value, branch: DEFAULT_GITHUB_BRANCH }
-    : { kind: 'local', localProjectId: value as never };
+  if (kind === 'github') {
+    return { kind: 'github', repoFullName: value, branch: DEFAULT_GITHUB_BRANCH };
+  }
+  if (kind === 'gitlab') {
+    const innerSep = value.indexOf(PROJECT_KEY_SEPARATOR);
+    const baseUrl = innerSep >= 0 ? value.slice(0, innerSep) : DEFAULT_GITLAB_BASE_URL;
+    const repoPath = innerSep >= 0 ? value.slice(innerSep + PROJECT_KEY_SEPARATOR.length) : value;
+    return {
+      kind: 'gitlab',
+      remoteRepo: { provider: 'gitlab', baseUrl, repoPath },
+      branch: DEFAULT_GITHUB_BRANCH,
+    };
+  }
+  return { kind: 'local', localProjectId: value as never };
 };
 
 /**
@@ -48,6 +66,13 @@ export const projectRefToUnifiedSelection = (
   }
   if (project.kind === 'github') {
     return { kind: 'github', repoFullName: project.repoFullName };
+  }
+  if (project.kind === 'gitlab') {
+    return {
+      kind: 'gitlab',
+      machineId: '' as MachineId,
+      remoteRepo: project.remoteRepo,
+    };
   }
   const match = localProjects.find((entry) => entry.localProjectId === project.localProjectId);
   return {
@@ -70,6 +95,13 @@ export const unifiedSelectionToProjectRef = (
       kind: 'github',
       repoFullName: selection.repoFullName,
       branch: DEFAULT_GITHUB_BRANCH,
+    };
+  }
+  if (selection.kind === 'gitlab') {
+    return {
+      kind: 'gitlab',
+      remoteRepo: selection.remoteRepo,
+      branch: selection.defaultBranch ?? DEFAULT_GITHUB_BRANCH,
     };
   }
   return {

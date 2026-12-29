@@ -6,7 +6,7 @@ import { settingsFlat } from '@/components/settings/material.stylex';
 import { GitHubSettingsView } from '@/components/settings/github-settings-view';
 import type { SettingsWorkspaceRepoWithStatus } from '@/components/settings/settings-data-cache';
 
-/* Settings > GitHub, as the desktop overlay's right pane draws it: inside the
+/* Settings > Projects > GitHub connection, as the desktop overlay's right pane draws it: inside the
    `data-settings-surface` scope and the pane's flat material (`settingsFlat`).
    `boxed` drops the flat theme, to see the card the mobile screens keep. */
 

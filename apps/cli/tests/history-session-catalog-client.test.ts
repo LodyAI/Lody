@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import * as profileStore from '../src/agent/codex-profile-store';
+import { wrapCodexProfile } from '../src/agent/managed-profile';
 import * as loginShell from '../src/agent/login-shell-env';
 import type { Logger } from '../src/utils/logger';
 
@@ -91,7 +92,7 @@ describe('history session catalog client', () => {
           provider: {
             cliType: 'builtin',
             agentType: 'codex',
-            codexProfile: profile,
+            managedProfile: wrapCodexProfile(profile),
             runtimeOverrides: { codexPath: '/synthetic/codex' },
           },
           rootPath: root,

@@ -1,19 +1,28 @@
+import type { SettingsPath } from '@/components/settings/settings-tabs';
+
 export type SettingsBackDestination =
   | { kind: 'settings-list' }
+  | { kind: 'settings-page'; to: SettingsPath }
   | { kind: 'source'; to: string }
   | { kind: 'chat' };
 
 type GetSettingsBackDestinationOptions = {
   isMobile: boolean;
   settingsListPage: boolean;
+  /** The parent page of the open sub-page, where its back leads on mobile. */
+  parentPath?: SettingsPath;
   from?: string;
 };
 
 export function getSettingsBackDestination({
   isMobile,
   settingsListPage,
+  parentPath,
   from,
 }: GetSettingsBackDestinationOptions): SettingsBackDestination {
+  if (isMobile && !settingsListPage && parentPath) {
+    return { kind: 'settings-page', to: parentPath };
+  }
   if (isMobile && !settingsListPage) {
     return { kind: 'settings-list' };
   }

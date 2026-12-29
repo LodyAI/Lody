@@ -1,0 +1,184 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * Prunes provably unused non-target-platform binaries, TypeScript source trees,
+ * and JS sourcemaps from a Lody CLI install directory inside the Tonbo container.
+ */
+const fs = require('node:fs');
+const path = require('node:path');
+
+const targetOs = process.env.LODY_PRUNE_OS || process.platform;
+const targetCpu = process.env.LODY_PRUNE_CPU || process.arch;
+const targetLibc = process.env.LODY_PRUNE_LIBC || 'glibc';
+
+function matchesConstraint(list, current) {
+  if (!Array.isArray(list) || list.length === 0) return true;
+  const positives = list.filter((entry) => typeof entry === 'string' && !entry.startsWith('!'));
+  const negatives = list
+    .filter((entry) => typeof entry === 'string' && entry.startsWith('!'))
+    .map((entry) => entry.slice(1));
+  if (negatives.includes(current)) return false;
+  if (positives.length > 0 && !positives.includes(current)) return false;
+  return true;
+}
+
+function measureBytes(targetPath) {
+  let stat;
+  try {
+    stat = fs.lstatSync(targetPath);
+  } catch {
+    return 0;
+  }
+  if (!stat.isDirectory()) return stat.size;
+  let total = 0;
+  for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
+    total += measureBytes(path.join(targetPath, entry.name));
+  }
+  return total;
+}
+
+function removePath(targetPath, stats) {
+  const bytes = measureBytes(targetPath);
+  if (bytes === 0 && !fs.existsSync(targetPath)) return;
+  fs.rmSync(targetPath, { recursive: true, force: true });
+  stats.bytesRemoved += bytes;
+}
+
+function pruneNodeModulesDir(nmDir, opts, stats) {
+  if (!fs.existsSync(nmDir)) return;
+  for (const entry of fs.readdirSync(nmDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    if (entry.name === '.bin') continue;
+    const fullPath = path.join(nmDir, entry.name);
+    if (entry.name.startsWith('@')) {
+      for (const scoped of fs.readdirSync(fullPath, { withFileTypes: true })) {
+        if (!scoped.isDirectory()) continue;
+        prunePackageDir(path.join(fullPath, scoped.name), opts, stats);
+      }
+      try {
+        if (fs.readdirSync(fullPath).length === 0) {
+          fs.rmdirSync(fullPath);
+        }
+      } catch {
+        // ignore non-empty or already removed scope dir
+      }
+    } else {
+      prunePackageDir(fullPath, opts, stats);
+    }
+  }
+}
+
+function prunePackageDir(pkgDir, opts, stats) {
+  const pkgJsonPath = path.join(pkgDir, 'package.json');
+  let pkg = null;
+  if (fs.existsSync(pkgJsonPath)) {
+    try {
+      pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+    } catch {
+      pkg = null;
+    }
+  }
+
+  if (pkg) {
+    const okOs = matchesConstraint(pkg.os, opts.os);
+    const okCpu = matchesConstraint(pkg.cpu, opts.cpu);
+    const okLibc = matchesConstraint(pkg.libc, opts.libc);
+    if (!okOs || !okCpu || !okLibc) {
+      removePath(pkgDir, stats);
+      stats.packagesRemoved += 1;
+      return;
+    }
+  }
+
+  const pkgName = pkg && pkg.name;
+
+  // better-sqlite3 ships prebuilds for every OS/arch/libc in one package; keep only current platform.
+  if (pkgName === 'better-sqlite3') {
+    const prebuildsDir = path.join(pkgDir, 'prebuilds');
+    if (fs.existsSync(prebuildsDir)) {
+      const prebuildOs = opts.os === 'linux' && opts.libc === 'musl' ? 'linuxmusl' : opts.os;
+      const keepName = `${prebuildOs}-${opts.cpu}.node`;
+      for (const entry of fs.readdirSync(prebuildsDir, { withFileTypes: true })) {
+        if (entry.name !== keepName) {
+          removePath(path.join(prebuildsDir, entry.name), stats);
+          stats.entriesRemoved += 1;
+        }
+      }
+    }
+  }
+
+  // loro-crdt ships 5 WASM bundles; Node runtime only uses ./nodejs (and ./experimental).
+  if (pkgName === 'loro-crdt' && fs.existsSync(path.join(pkgDir, 'nodejs'))) {
+    for (const unused of ['web', 'browser', 'bundler', 'base64']) {
+      const candidate = path.join(pkgDir, unused);
+      if (fs.existsSync(candidate)) {
+        removePath(candidate, stats);
+        stats.entriesRemoved += 1;
+      }
+    }
+  }
+
+  // effect ships full TypeScript source trees under ./src while all runtime exports resolve ./dist.
+  if (pkgName === 'effect' && fs.existsSync(path.join(pkgDir, 'dist'))) {
+    const srcDir = path.join(pkgDir, 'src');
+    if (fs.existsSync(srcDir)) {
+      removePath(srcDir, stats);
+      stats.entriesRemoved += 1;
+    }
+  }
+
+  // Remove JS sourcemaps inside package files (without descending into nested node_modules yet).
+  pruneMapsInDir(pkgDir, stats);
+
+  // Recurse into nested node_modules.
+  const nestedNm = path.join(pkgDir, 'node_modules');
+  if (fs.existsSync(nestedNm)) {
+    pruneNodeModulesDir(nestedNm, opts, stats);
+  }
+}
+
+function pruneMapsInDir(dir, stats) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === 'node_modules') continue;
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      pruneMapsInDir(fullPath, stats);
+    } else if (
+      entry.isFile() &&
+      (entry.name.endsWith('.js.map') ||
+        entry.name.endsWith('.mjs.map') ||
+        entry.name.endsWith('.cjs.map'))
+    ) {
+      removePath(fullPath, stats);
+      stats.mapsRemoved += 1;
+    }
+  }
+}
+
+function pruneCliInstall(installDir, opts = {}) {
+  const resolved = {
+    os: opts.os || targetOs,
+    cpu: opts.cpu || targetCpu,
+    libc: opts.libc || targetLibc,
+  };
+  const stats = {
+    packagesRemoved: 0,
+    entriesRemoved: 0,
+    mapsRemoved: 0,
+    bytesRemoved: 0,
+  };
+  pruneNodeModulesDir(path.join(installDir, 'node_modules'), resolved, stats);
+  return stats;
+}
+
+module.exports = { matchesConstraint, pruneCliInstall };
+
+if (require.main === module) {
+  const installDir = process.argv[2] || process.env.LODY_CLI_DIR || '/opt/lody-cli';
+  const stats = pruneCliInstall(installDir);
+  const mb = (stats.bytesRemoved / (1024 * 1024)).toFixed(1);
+  console.log(
+    `[lody-cloud-prune-cli] pruned ${installDir}: ${stats.packagesRemoved} wrong-platform pkgs, ` +
+      `${stats.entriesRemoved} unused dirs/prebuilds, ${stats.mapsRemoved} sourcemaps (${mb} MiB freed)`
+  );
+}

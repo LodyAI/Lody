@@ -4,7 +4,7 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
-import { CodexResetForecastDialogHost } from '@/components/codex-reset/codex-reset-forecast-entry';
+import { CodexResetForecastDialogHost } from '@/components/codex-reset/codex-reset-forecast-dialog';
 import {
   formatAgentRateLimitWindowLabel,
   formatRateLimitWindowShortLabel,

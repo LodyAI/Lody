@@ -1,6 +1,14 @@
 import { compareUnifiedProjectOptions } from './chat-landing-derived';
 import { useDeferredValue, useMemo, useState, type ReactNode } from 'react';
-import type { LocalProjectId, MachineId } from '@lody/shared';
+import {
+  DEFAULT_GITLAB_BASE_URL,
+  remoteRepoKey,
+  type GitHostRepositorySummary,
+  type GitLabRepoRef,
+  type LocalProjectId,
+  type MachineId,
+} from '@lody/shared';
+import { GitLabIcon } from '@/lib/git-host-presentation';
 import {
   ArrowUpRight,
   Folders,
@@ -18,6 +26,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { tooltip } from '@lody/ui/tooltip/tooltip.tokens.stylex';
 import { popup } from '@lody/ui/popup/popup.tokens.stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { toast } from '@/lib/toast';
 
 import { useConvexErrorMessage } from '@/hooks/use-convex-error-message';
@@ -64,16 +73,6 @@ const styles = stylex.create({
     },
   },
   content: { width: 'min(20rem, calc(100vw - 2rem))' },
-  search: {
-    marginBottom: 'calc(var(--spacing) * 1)',
-    height: 'calc(var(--spacing) * 8)',
-    borderRadius: 'var(--radius-md)',
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: 'color-mix(in oklab, hsl(var(--border) / 1) 50%, transparent)',
-    backgroundColor: 'hsl(var(--input-field) / 1)',
-    paddingBlock: 'calc(var(--spacing) * 0)',
-  },
   option: { gap: 'calc(var(--spacing) * 2)', paddingBlock: 'calc(var(--spacing) * 1.5)' },
   optionStart: { alignItems: 'flex-start' },
   optionCenter: { alignItems: 'center' },
@@ -192,16 +191,8 @@ const styles = stylex.create({
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
-  /** The first property-row face: the pointer's fill, and the same while open. */
-  triggerPropertyRowHover: {
-    backgroundColor: {
-      default: 'transparent',
-      ':hover': themeColors.hover,
-      ':is([data-state="open"])': themeColors.hover,
-    },
-  },
   /**
-   * The second property-row face: a faint ink wash instead of the pointer's
+   * The property-row face: a faint ink wash instead of the pointer's
    * fill. In a dark scope it uses the existing faint white ink wash.
    */
   triggerPropertyRowInk: {
@@ -213,7 +204,7 @@ const styles = stylex.create({
           '@media (hover: hover)': 'color-mix(in oklab, var(--color-white) 8%, transparent)',
         },
       },
-      ':is([data-state="open"])': {
+      ':is([aria-expanded="true"])': {
         default: 'hsl(var(--foreground) / 0.05)',
         [DARK_SCOPE]: 'color-mix(in oklab, var(--color-white) 8%, transparent)',
       },
@@ -228,7 +219,11 @@ const styles = stylex.create({
     gap: themeSpace[1.5],
     borderRadius: themeRadius.md,
     paddingInline: themeSpace[2],
-    color: { default: 'hsl(var(--foreground) / 0.8)', ':hover': themeColors.foreground },
+    color: {
+      default: 'hsl(var(--foreground) / 0.8)',
+      ':hover': themeColors.foreground,
+      ':is([aria-expanded="true"])': themeColors.foreground,
+    },
     transitionProperty:
       'color, background-color, border-color, text-decoration-color, fill, stroke',
     transitionDuration: '150ms',
@@ -345,6 +340,7 @@ export type UnifiedProjectSelection =
   | { kind: 'none' }
   | ({ kind: 'local' } & LocalProjectSelection)
   | { kind: 'github'; repoFullName: string }
+  | { kind: 'gitlab'; machineId: MachineId; remoteRepo: GitLabRepoRef; defaultBranch?: string }
   | { kind: 'group'; projectId: string };
 
 /** A Project group offered beside single projects. */
@@ -514,6 +510,11 @@ export interface UnifiedProjectSelectorViewProps extends Omit<
   'selectedMachineId' | 'latestMessageAtByLocalProject' | 'projectSharing'
 > {
   localProjects: ReadonlyArray<UnifiedLocalProjectOption>;
+  /** Machine-local GitLab repositories fetched via `machine/git-host-control`. */
+  gitlabRepositories?: ReadonlyArray<GitHostRepositorySummary>;
+  gitlabMachineId?: MachineId | null;
+  latestMessageAtByGitLabRepo?: ReadonlyMap<string, number>;
+  onAddGitLabProject?: () => void;
   /** Project groups; omitted by surfaces that cannot start multi-repository work. */
   projectGroups?: ReadonlyArray<UnifiedProjectGroupOption>;
   onShareLocalProjectWithTeam?: (selection: LocalProjectSelection) => Promise<void>;
@@ -623,18 +624,70 @@ function ProjectAccessStatus({
   );
 }
 
-function getSelectionValue(selection: UnifiedProjectSelection): string | null {
+export function getUnifiedProjectSelectionValue(selection: UnifiedProjectSelection): string | null {
   switch (selection.kind) {
     case 'local':
       return `local:${selection.machineId}:${selection.localProjectId}`;
     case 'github':
       return `github:${selection.repoFullName}`;
+    case 'gitlab':
+      return `gitlab:${selection.machineId}:${remoteRepoKey(selection.remoteRepo)}`;
     case 'group':
       return `group:${selection.projectId}`;
     case 'none':
       return null;
   }
   return null;
+}
+
+export interface UnifiedGitLabProjectOptionBase {
+  value: string;
+  label: string;
+  description?: string;
+  searchText: string;
+  lastUsedAt?: number;
+  selection: Extract<UnifiedProjectSelection, { kind: 'gitlab' }>;
+}
+
+export function buildUnifiedGitLabProjectOptions(input: {
+  machineId?: MachineId | null;
+  repositories?: ReadonlyArray<GitHostRepositorySummary>;
+  latestMessageAtByGitLabRepo?: ReadonlyMap<string, number>;
+  query?: string;
+}): UnifiedGitLabProjectOptionBase[] {
+  if (!input.machineId || !input.repositories?.length) return [];
+  const term = input.query?.trim().toLocaleLowerCase() ?? '';
+  const options: UnifiedGitLabProjectOptionBase[] = [];
+  for (const repo of input.repositories) {
+    const searchText = `${repo.remoteRepo.repoPath} ${repo.remoteRepo.baseUrl} ${repo.name}`;
+    if (term && !searchText.toLocaleLowerCase().includes(term)) continue;
+    const selection: Extract<UnifiedProjectSelection, { kind: 'gitlab' }> = {
+      kind: 'gitlab',
+      machineId: input.machineId,
+      remoteRepo: repo.remoteRepo,
+      defaultBranch: repo.defaultBranch ?? undefined,
+    };
+    const repoKey = remoteRepoKey(repo.remoteRepo);
+    const sessionRecency = input.latestMessageAtByGitLabRepo?.get(repoKey);
+    const activityRecency = repo.lastActivityAt
+      ? Date.parse(repo.lastActivityAt) || undefined
+      : undefined;
+    options.push({
+      value: getUnifiedProjectSelectionValue(selection)!,
+      label: repo.remoteRepo.repoPath,
+      description:
+        repo.remoteRepo.baseUrl !== DEFAULT_GITLAB_BASE_URL
+          ? repo.remoteRepo.baseUrl.replace(/^https?:\/\//i, '')
+          : undefined,
+      searchText,
+      lastUsedAt:
+        sessionRecency !== undefined && activityRecency !== undefined
+          ? Math.max(sessionRecency, activityRecency)
+          : (sessionRecency ?? activityRecency),
+      selection,
+    });
+  }
+  return options;
 }
 
 export function UnifiedProjectSelector({
@@ -682,6 +735,10 @@ export function UnifiedProjectSelectorView({
   value,
   onChange,
   localProjects,
+  gitlabRepositories,
+  gitlabMachineId,
+  latestMessageAtByGitLabRepo,
+  onAddGitLabProject,
   projectGroups,
   repositories,
   className,
@@ -703,7 +760,6 @@ export function UnifiedProjectSelectorView({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [pendingProjectShare, setPendingProjectShare] = useState<UnifiedProjectOption | null>(null);
-  const [isSharingProject, setIsSharingProject] = useState(false);
   const deferredQuery = useDeferredValue(query);
 
   const options = useMemo<UnifiedProjectOption[]>(() => {
@@ -755,13 +811,41 @@ export function UnifiedProjectSelectorView({
         lastUsedAt: latestMessageAtByRepo?.get(repository.fullName),
       });
     }
+    for (const option of buildUnifiedGitLabProjectOptions({
+      machineId: gitlabMachineId,
+      repositories: gitlabRepositories,
+      latestMessageAtByGitLabRepo,
+    })) {
+      combined.push({
+        ...option,
+        icon: <GitLabIcon {...stylex.props(styles.ownerGlyph)} />,
+      });
+    }
     return combined.sort(compareUnifiedProjectOptions);
-  }, [folderIconXstyle, latestMessageAtByRepo, localProjects, projectGroups, repositories, t]);
+  }, [
+    folderIconXstyle,
+    gitlabMachineId,
+    gitlabRepositories,
+    latestMessageAtByGitLabRepo,
+    latestMessageAtByRepo,
+    localProjects,
+    projectGroups,
+    repositories,
+    t,
+  ]);
 
-  const selectedValue = getSelectionValue(value);
+  const selectedValue = getUnifiedProjectSelectionValue(value);
   const selectedOption = useMemo(
-    () => options.find((option) => option.value === selectedValue),
-    [options, selectedValue]
+    () =>
+      options.find((option) => option.value === selectedValue) ??
+      (value.kind === 'gitlab' && !value.machineId
+        ? options.find(
+            (option) =>
+              option.selection.kind === 'gitlab' &&
+              remoteRepoKey(option.selection.remoteRepo) === remoteRepoKey(value.remoteRepo)
+          )
+        : undefined),
+    [options, selectedValue, value]
   );
   const filteredOptions = useMemo(() => {
     return selectUnifiedProjectOptionsForRender(options, deferredQuery, renderLimit);
@@ -774,6 +858,8 @@ export function UnifiedProjectSelectorView({
   const triggerIcon =
     value.kind === 'github' ? (
       <GitHubOwnerAvatarIcon repoFullName={value.repoFullName} glyphStyle={triggerGlyphStyle} />
+    ) : value.kind === 'gitlab' ? (
+      <GitLabIcon {...stylex.props(styles.ownerGlyph, triggerGlyphStyle)} />
     ) : value.kind === 'group' ? (
       <Folders
         {...stylex.props(
@@ -795,11 +881,13 @@ export function UnifiedProjectSelectorView({
     selectedOption?.label ??
     (value.kind === 'github'
       ? value.repoFullName
-      : value.kind === 'local'
-        ? value.localProjectId
-        : value.kind === 'group'
-          ? t('chat.projectPicker.removedGroup', 'Removed project group')
-          : placeholder);
+      : value.kind === 'gitlab'
+        ? value.remoteRepo.repoPath
+        : value.kind === 'local'
+          ? value.localProjectId
+          : value.kind === 'group'
+            ? t('chat.projectPicker.removedGroup', 'Removed project group')
+            : placeholder);
   const selectedSharing =
     selectedOption?.selection.kind === 'local' ? selectedOption.sharing : undefined;
   const selectedPrivateSharing = shouldShowPrivateSharingStatus(selectedSharing)
@@ -850,7 +938,7 @@ export function UnifiedProjectSelectorView({
                   !isPropertyRow && contextPill.interactive,
                   !isPropertyRow && open && contextPill.open,
                   isPropertyRow && styles.triggerPropertyRow,
-                  isPropertyRow && styles.triggerPropertyRowHover,
+                  isPropertyRow && styles.triggerPropertyRowInk,
                   !isPropertyRow && styles.triggerChip,
                   !isPropertyRow && selectedPrivateSharing && styles.triggerChipShared,
                   value.kind === 'none' && styles.triggerEmpty
@@ -869,49 +957,19 @@ export function UnifiedProjectSelectorView({
                 {triggerIcon}
               </span>
               <span {...stylex.props(styles.triggerLabel)}>{triggerLabel}</span>
+              {isPropertyRow ? (
+                <ChevronDown {...stylex.props(styles.triggerChevron)} aria-hidden="true" />
+              ) : null}
             </button>
           }
-        >
-          <button
-            type="button"
-            className={[
-              stylex.props(
-                !isPropertyRow && contextPill.surface,
-                !isPropertyRow && composerSurface.contextLabel,
-                !isPropertyRow && contextPill.interactive,
-                !isPropertyRow && open && contextPill.open,
-                isPropertyRow && styles.triggerPropertyRow,
-                isPropertyRow && styles.triggerPropertyRowInk,
-                !isPropertyRow && styles.triggerChip,
-                !isPropertyRow && selectedPrivateSharing && styles.triggerChipShared,
-                value.kind === 'none' && styles.triggerEmpty
-              ).className,
-              className,
-            ]
-              .filter(Boolean)
-              .join(' ')}
-          >
-            <span
-              {...stylex.props(
-                styles.triggerGlyph,
-                !isPropertyRow && value.kind !== 'none' && styles.triggerGlyphFade
-              )}
-            >
-              {triggerIcon}
-            </span>
-            <span {...stylex.props(styles.triggerLabel)}>{triggerLabel}</span>
-            {isPropertyRow ? (
-              <ChevronDown {...stylex.props(styles.triggerChevron)} aria-hidden="true" />
-            ) : null}
-          </button>
-        </Menu.Trigger>
+        />
         <Menu.Content
           side={contentSide}
           align="start"
           collisionAvoidance={
             contentSide === 'bottom'
               ? undefined
-              : { side: 'none', align: 'none', fallbackAxisSide: 'none' }
+              : { side: 'none', align: 'shift', fallbackAxisSide: 'none' }
           }
           xstyle={styles.content}
           className={contentClassName}
@@ -921,7 +979,6 @@ export function UnifiedProjectSelectorView({
             value={query}
             onValueChange={setQuery}
             placeholder={t('chat.projectPicker.searchPlaceholder', 'Search projects')}
-            xstyle={styles.search}
           />
           <div
             className={['scrollbar-pro', stylex.props(styles.list).className]
@@ -942,7 +999,9 @@ export function UnifiedProjectSelectorView({
                   const localPath =
                     option.selection.kind === 'local' ? option.description : undefined;
                   const inlineDescription =
-                    option.selection.kind === 'group' ? option.description : undefined;
+                    option.selection.kind === 'group' || option.selection.kind === 'gitlab'
+                      ? option.description
+                      : undefined;
                   const editProjectId =
                     option.selection.kind === 'group' && onEditProjectGroup
                       ? option.selection.projectId
@@ -1041,6 +1100,11 @@ export function UnifiedProjectSelectorView({
           <Menu.Item icon={ArrowUpRight} onClick={onConnectGitRepo}>
             {t('repos.connectMore', 'Connect more GitHub projects')}
           </Menu.Item>
+          {onAddGitLabProject ? (
+            <Menu.Item icon={ArrowUpRight} onClick={onAddGitLabProject}>
+              {t('settings.gitHosts.addProject', 'Add a GitLab project')}
+            </Menu.Item>
+          ) : null}
         </Menu.Content>
       </Menu.Root>
       {selectedPrivateSharing ? (
@@ -1057,34 +1121,37 @@ export function UnifiedProjectSelectorView({
       <ProjectShareDialog
         open={pendingProjectShare !== null}
         state={pendingProjectShare?.sharing ?? null}
-        isSharing={isSharingProject}
         onOpenChange={(nextOpen) => {
-          if (!nextOpen && !isSharingProject) setPendingProjectShare(null);
+          if (!nextOpen) setPendingProjectShare(null);
         }}
         onConfirm={() => {
           const pending = pendingProjectShare;
           if (!pending || pending.selection.kind !== 'local' || !onShareLocalProjectWithTeam) {
             return;
           }
-          setIsSharingProject(true);
-          void onShareLocalProjectWithTeam(pending.selection)
-            .then(() => {
+          const { selection, label } = pending;
+          setPendingProjectShare(null);
+          void runConfirmedAction(
+            t,
+            async () => {
+              try {
+                await onShareLocalProjectWithTeam(selection);
+              } catch (error) {
+                const fallback = t('common.tryAgain', 'Please try again');
+                throw new Error(getShareErrorMessage?.(error, fallback) ?? fallback);
+              }
               toast.success(
                 t(
                   'workspace.projects.sharedWithTeamToast',
                   '“{{project}}” is now shared with the team',
-                  { project: pending.label }
+                  { project: label }
                 )
               );
-              setPendingProjectShare(null);
-            })
-            .catch((error: unknown) => {
-              const fallback = t('common.tryAgain', 'Please try again');
-              toast.error(t('workspace.projects.shareFailed', 'Failed to update project sharing'), {
-                description: getShareErrorMessage?.(error, fallback) ?? fallback,
-              });
-            })
-            .finally(() => setIsSharingProject(false));
+            },
+            {
+              failureTitle: t('workspace.projects.shareFailed', 'Failed to update project sharing'),
+            }
+          );
         }}
       />
     </div>

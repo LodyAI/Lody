@@ -38,7 +38,7 @@ explanation and the recovery share one card.
   reservation. A conflicting payload is rejected rather than overwriting an edited
   reservation. Existing reservations become the row's receipt and open the schedule detail,
   including sent/cancelled states; cancellation and offline catch-up follow the
-  [scheduled-message contract](../../proposed/feature/2026-10-27-scheduled-messages.md).
+  [scheduled-message contract](2026-10-27-scheduled-messages.md).
 - The automatic Session recovery setting suppresses a new manual shortcut while leaving existing reservations accessible. Unassociated legacy reservations follow the [discard decision](../bug-fix/2026-10-30-discard-unassociated-quota-reservations.md).
 - Protected workspaces do not run Automation; their authorized scheduled messages continue through the Schedule owner directly.
 - Preserve ownership, complete-message protocol and protected-workspace gates. The

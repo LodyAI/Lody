@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { ledgerSignerFor } from './ledger-signer';
 import { Effect, Exit, ManagedRuntime, Result, Scope } from 'effect';
 import { TestClock } from 'effect/testing';
 import { ConvexHttpClient } from 'convex/browser';
@@ -11,13 +12,28 @@ import {
   decodeRecord,
   hashRecordBytes,
   prepareDeviceAdmission,
-  signDeviceCredentialBinding,
 } from '@lody/e2ee-core/protocol';
 import { makeAccountPairing } from '@lody/e2ee-client/account-pairing';
 import { makeIndexedDbAccountPairingStore } from '@lody/e2ee-client/account-pairing/browser';
 import { makePersonalCloudAccountPairingRelay, personalEntryPins } from '@lody/client-e2ee';
 import { mobilePersonalHost } from '../../src/e2ee/mobile-host';
 import { NativeFixture, raw } from './native-fixture';
+
+/** The signer of the ordinary record with `hash` among the service's ledger records. */
+const signerIn = (records: () => readonly string[]) => (hash: Uint8Array) =>
+  Effect.suspend(() => {
+    const record = records()
+      .map(raw)
+      .find((bytes) =>
+        hashRecordBytes(bytes)
+          .toBytes()
+          .every((byte, i) => byte === hash[i])
+      );
+    const decoded = record ? decodeRecord(record) : undefined;
+    return decoded && Result.isSuccess(decoded) && decoded.success.body.type === 'ordinary'
+      ? Effect.succeed(decoded.success.body.signer.toBytes())
+      : Effect.fail(new Error('synthetic missing admission'));
+  });
 
 const session = createStore<PlatformSessionState>({
   status: 'authenticated',
@@ -130,7 +146,7 @@ function boot(run: Parameters<typeof mobilePersonalHost>[1] = Effect.runPromise)
         state.workspaces
           .get(String(body.args[0]?.workspaceId))!
           .records.push(String(body.args[0]?.recordHex));
-        value = { ok: true };
+        value = { status: 'committed', recordHash: String(body.args[0]?.requestId) };
       } else if (
         body.path === 'e2eeWorkspaces:history' &&
         state.workspaces.has(String(body.args[0]?.workspaceId))
@@ -152,14 +168,22 @@ function boot(run: Parameters<typeof mobilePersonalHost>[1] = Effect.runPromise)
         };
       } else if (body.path === 'e2eeWorkspaces:appendRecord') {
         const recordHex = String(body.args[0]?.recordHex);
+        if (recordHex && !state.records.length && state.genesis)
+          state.records.push(state.genesis.recordHex);
         if (recordHex) state.records.push(recordHex);
         const landed = state.appendLandsUnanswered;
-        if (landed) {
+        const decoded = recordHex ? decodeRecord(raw(recordHex)) : undefined;
+        const admission =
+          decoded !== undefined &&
+          Result.isSuccess(decoded) &&
+          decoded.success.body.type === 'ordinary' &&
+          decoded.success.body.operation.type === 'admitDevice';
+        if (landed && admission) {
           state.appendLandsUnanswered = undefined;
           landed();
           return new Promise<Response>(() => {});
         }
-        value = { ok: true };
+        value = { status: 'committed', recordHash: String(body.args[0]?.requestId) };
       } else if (body.path === 'e2eeWorkspaces:history' && state.genesis) {
         const all = state.records.length ? state.records : [state.genesis.recordHex];
         const start = body.args[0]?.after ? Number(String(body.args[0].after).split(':')[2]) : 0;
@@ -375,19 +399,18 @@ it('signs a real account-pairing admission from the created workspace', async ()
   );
   try {
     const proof = await Effect.runPromise(
-      prepareDeviceAdmission({
-        genesis: Result.getOrThrow(Bytes.genesisHash(raw(prepared.genesisHashHex))),
-        membershipId: Result.getOrThrow(Bytes.membershipId(raw(opened.membershipId!))),
-        encryptionPublicKey: fresh.enc,
-        kind: 'personal',
-        signer: fresh,
-      })
+      Effect.scoped(
+        Effect.flatMap(ledgerSignerFor(fresh), (signer) =>
+          prepareDeviceAdmission({
+            genesis: Result.getOrThrow(Bytes.genesisHash(raw(prepared.genesisHashHex))),
+            membershipId: Result.getOrThrow(Bytes.membershipId(raw(opened.membershipId!))),
+            kind: 'personal',
+            signer,
+          })
+        )
+      )
     );
-    const signed = await approval.sign({
-      signingPublicKey: fresh.publicKey.toBytes(),
-      encryptionPublicKey: fresh.enc.toBytes(),
-      possessionProof: proof.possessionSignature.toBytes(),
-    });
+    const signed = await approval.sign({ possessionEvidence: proof.evidence });
     const record = decodeRecord(signed.record);
     expect(Result.isFailure(record)).toBe(false);
     if (Result.isSuccess(record) && record.success.body.type === 'ordinary')
@@ -448,7 +471,7 @@ it.each([
     'partial',
     (value: unknown) => {
       const row = value as { phase?: string; wrapped?: unknown[]; epochBlob?: string | null };
-      return row.phase === 'preparing' && row.wrapped?.length === 3 && row.epochBlob === null;
+      return row.phase === 'preparing' && row.wrapped?.length === 4 && row.epochBlob === null;
     },
   ],
   [
@@ -456,7 +479,7 @@ it.each([
     (value: unknown) => {
       const row = value as { phase?: string; wrapped?: unknown[]; epochBlob?: string | null };
       return (
-        row.phase === 'preparing' && row.wrapped?.length === 3 && typeof row.epochBlob === 'string'
+        row.phase === 'preparing' && row.wrapped?.length === 4 && typeof row.epochBlob === 'string'
       );
     },
   ],
@@ -618,25 +641,18 @@ it('lets the phone approve a desktop account-pairing request for the workspace i
   );
   const genesis = Result.getOrThrow(Bytes.genesisHash(raw(prepared.genesisHashHex)));
   const proof = await Effect.runPromise(
-    prepareDeviceAdmission({
-      genesis,
-      membershipId: Result.getOrThrow(Bytes.membershipId(raw(opened.membershipId!))),
-      encryptionPublicKey: desktop.enc,
-      kind: 'personal',
-      signer: desktop,
-    })
+    Effect.scoped(
+      Effect.flatMap(ledgerSignerFor(desktop), (signer) =>
+        prepareDeviceAdmission({
+          genesis,
+          membershipId: Result.getOrThrow(Bytes.membershipId(raw(opened.membershipId!))),
+          kind: 'personal',
+          signer,
+        })
+      )
+    )
   );
   const credentialHash = new Uint8Array(32).fill(0x66);
-  const binding = await Effect.runPromise(
-    signDeviceCredentialBinding({
-      genesis,
-      pairingSessionId: new Uint8Array(16).fill(7),
-      signingPublicKey: desktop.publicKey,
-      credentialHash,
-      signer: desktop,
-    })
-  );
-  void binding;
   const desktopPairing = makeAccountPairing({
     store: makeIndexedDbAccountPairingStore({ accountId: 'desktop-pairing' }),
     account: agent.accountId,
@@ -654,13 +670,12 @@ it('lets the phone approve a desktop account-pairing request for the workspace i
           genesis: raw(prepared.genesisHashHex),
           identity: () =>
             Effect.succeed({
-              signingPublicKey: desktop.publicKey.toBytes(),
-              encryptionPublicKey: desktop.enc.toBytes(),
-              possessionProof: proof.possessionSignature.toBytes(),
+              possessionEvidence: proof.evidence,
               credentialHash,
             }),
           accept: () => Effect.void,
           acceptHistory: () => Effect.void,
+          admissionSigner: signerIn(() => app.state.records),
         },
       ]),
   });
@@ -679,13 +694,13 @@ it('lets the phone approve a desktop account-pairing request for the workspace i
       workspaceIds: ['workspace-H'],
     });
     expect(approved.workspaces).toEqual([{ workspaceId: 'workspace-H', outcome: 'admitted' }]);
-    expect(app.state.records).toHaveLength(2);
-    const admission = decodeRecord(raw(app.state.records[1]!));
+    expect(app.state.records).toHaveLength(3);
+    const admission = decodeRecord(raw(app.state.records[2]!));
     expect(Result.isSuccess(admission)).toBe(true);
     if (Result.isSuccess(admission) && admission.success.body.type === 'ordinary') {
       expect(admission.success.body.operation.type).toBe('admitDevice');
       if (admission.success.body.operation.type === 'admitDevice')
-        expect(admission.success.body.operation.signingPublicKey.toBytes()).toEqual(
+        expect(admission.success.body.operation.keyBundle.transportPublicKey).toEqual(
           desktop.publicKey.toBytes()
         );
     }
@@ -764,13 +779,16 @@ async function desktopRequest(
   const requested = await Promise.all(
     workspaces.map(async (workspace) => {
       const proof = await Effect.runPromise(
-        prepareDeviceAdmission({
-          genesis: Result.getOrThrow(Bytes.genesisHash(raw(workspace.genesisHashHex))),
-          membershipId: genesisBody(workspace.genesisRecordHex).membershipId,
-          encryptionPublicKey: desktop.enc,
-          kind: 'personal',
-          signer: desktop,
-        })
+        Effect.scoped(
+          Effect.flatMap(ledgerSignerFor(desktop), (signer) =>
+            prepareDeviceAdmission({
+              genesis: Result.getOrThrow(Bytes.genesisHash(raw(workspace.genesisHashHex))),
+              membershipId: genesisBody(workspace.genesisRecordHex).membershipId,
+              kind: 'personal',
+              signer,
+            })
+          )
+        )
       );
       return {
         workspaceId: workspace.workspaceId,
@@ -778,13 +796,15 @@ async function desktopRequest(
         genesis: raw(workspace.genesisHashHex),
         identity: () =>
           Effect.succeed({
-            signingPublicKey: desktop.publicKey.toBytes(),
-            encryptionPublicKey: desktop.enc.toBytes(),
-            possessionProof: proof.possessionSignature.toBytes(),
+            possessionEvidence: proof.evidence,
             credentialHash,
           }),
         accept: () => Effect.void,
         acceptHistory: () => Effect.void,
+        admissionSigner: signerIn(() => [
+          ...app.state.records,
+          ...[...app.state.workspaces.values()].flatMap((item) => item.records),
+        ]),
       };
     })
   );
@@ -830,7 +850,7 @@ it('a relaunched phone approves a desktop request for every workspace it is read
     { workspaceId: 'workspace-W2', outcome: 'admitted' },
   ]);
   for (const workspaceId of ['workspace-W1', 'workspace-W2'])
-    expect(app.state.workspaces.get(workspaceId)!.records).toHaveLength(2);
+    expect(app.state.workspaces.get(workspaceId)!.records).toHaveLength(3);
 });
 
 it('an unopened workspace that cannot open never stops the phone approving its healthy ones', async () => {
@@ -890,5 +910,5 @@ it('an append that lands but is never answered ends at its bound, and the approv
   await expect(approving).resolves.toEqual({
     workspaces: [{ workspaceId: 'workspace-H', outcome: 'admitted' }],
   });
-  expect(app.state.records).toHaveLength(2);
+  expect(app.state.records).toHaveLength(3);
 });

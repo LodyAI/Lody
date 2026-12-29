@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronLeft } from 'lucide-react';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { useLocation } from '@tanstack/react-router';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
@@ -48,7 +48,7 @@ const styles = stylex.create({
     top: 0,
     zIndex: 30,
     display: 'grid',
-    gridTemplateColumns: '2.25rem minmax(0,1fr) 2.25rem',
+    gridTemplateColumns: '2.5rem minmax(0,1fr) 2.5rem',
     alignItems: 'center',
     gap: themeSpace[2],
     paddingTop: 'calc(var(--k-safe-area-top) + var(--spacing) * 2)',
@@ -65,7 +65,6 @@ const styles = stylex.create({
     textAlign: 'center',
     fontSize: '0.98rem',
     fontWeight: themeFontWeight.normal,
-    letterSpacing: '-0.025em',
   },
   /** The scroll region's own box. */
   main: { minHeight: 0, minWidth: 0, flexGrow: 1, flexShrink: 1, flexBasis: '0%' },
@@ -81,13 +80,15 @@ const styles = stylex.create({
     flexDirection: 'column',
     height: '100%',
     minHeight: 0,
+    paddingInlineStart: 'var(--k-safe-area-left)',
+    paddingInlineEnd: 'var(--k-safe-area-right)',
     paddingBottom: 'calc(var(--k-safe-area-bottom) + var(--spacing) * 4)',
   },
   /** The header's back chip: the same shape as the home screen's chip. */
   backButton: {
     display: 'inline-flex',
-    height: themeSpace[9],
-    width: themeSpace[9],
+    height: themeSpace[10],
+    width: themeSpace[10],
     flexShrink: 0,
     alignItems: 'center',
     justifyContent: 'center',

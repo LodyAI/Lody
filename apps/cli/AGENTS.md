@@ -1,18 +1,19 @@
 # CLI Agent Guidelines
 
 `CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only.
-Root `AGENTS.md` applies; this file adds CLI context. Build, PR-poller, and adapter background:
+Root `AGENTS.md` applies. Build, PR-poller, and adapter background:
 [.agents/docs/cli-overview.md](../../.agents/docs/cli-overview.md). Scoped rules live under
-`src/{agent,commands,session,mcp,orchestration,preview,lib}`.
+`src/{agent,automations,commands,session,mcp,orchestration,preview,lib}`,
+[bot](src/bot/AGENTS.md), and [connectors](src/automations/connectors/AGENTS.md).
 
 ## Build and packaging
 
-- Node 22 native TLA only; fixed 2048 MiB. Build CLI/workers then ACP in separate
+- Node 22 native TLA only; fixed 4096 MiB. Build CLI/workers then ACP in separate
   Vite processes; ACP preserves dist. Keep maps, flat entries, transitive package
   and CJS chunks; no app in vendor chunks.
 - The production bundle inlines `@loro-dev/streams-crdt` into `chunks/`. Its zstd
-  runtime resolves `./zstd.wasm` from that module, so `copy:wasm` places the file
-  beside each emitted module that references it and refuses a CLI-root-only copy.
+  runtime resolves `./zstd.wasm` from that module, so `copy:wasm` places it beside each
+  referencing emitted module and refuses a CLI-root-only copy.
   Initialization failure rejects and is not cached. A waiter timeout does not
   restart an in-flight or already-started wasm runtime. A pending init retains
   the Loro document held by the snapshot upload.
@@ -34,9 +35,10 @@ Root `AGENTS.md` applies; this file adds CLI context. Build, PR-poller, and adap
   The `daemon-runner` watchdog composes no Workspace presence and must never open a workspace
   document. Daemon-owned Node children cap glibc arenas, and release the cap before launching
   anything ([decision](../../.agents/notes/implemented/architecture/2026-11-21-daemon-memory-footprint.md)).
-- The CLI defaults to local; explicit `LODY_PLATFORM=cloud` consumes caller deployment values without dotenv discovery. It must
+- The CLI defaults to local; explicit `LODY_PLATFORM=cloud` consumes caller deployment values
+  without dotenv discovery. Never initialize telemetry in local mode even if PostHog env vars
+  are set.
 
-  never initialize telemetry in local mode even if PostHog env vars are set.
 - INVARIANT: the dev output layout must match production's — `index.js` plus flat sibling
   `claude-acp.js` / `codex-acp.js` / `*-worker.js` — because worker owners resolve their child by
   FILENAME next to `import.meta.url`. Keep npm packages external by ABSOLUTE path, keep
@@ -63,21 +65,23 @@ Root `AGENTS.md` applies; this file adds CLI context. Build, PR-poller, and adap
   separator — shape decides, never `process.platform` — since `dotlodyPath` crosses machines and
   two spellings of one dir never match
   ([note](../../.agents/notes/implemented/bug-fix/2026-09-14-lody-data-dir-path-root.md)).
+- Launch local CLI tests with a disposable `HOME`. Fixtures that touch installation state
+  must inject a temporary directory and reject any resolved path outside it before disk I/O.
+  For default-path behavior, mock `os.homedir()` directly instead of stubbing only `HOME`.
 
 ## Coding rules
 
 - Prefer Effect v4 for new/refactored CLI code; follow the [Effect guide](../../.agents/docs/cli-effect-ts.md).
 - Processes use `@lody/shared/node/process` (wiring: `src/platform/process-options`);
   [rules](../../packages/shared/src/node/AGENTS.md), enforced by `check:cli-process-boundary`.
-- Strict tsconfig, no `any` or non-null assertions, Zod at every foreign boundary:
-  context/cli-type-safety.md.
+- Strict tsconfig, no `any` or non-null assertions, Zod at every foreign boundary.
 - Shared start/probe/load promises share only in-flight attempts or successes; a failure must not be
   cached until restart. An unprovable local fact degrades its own action instead of blocking unrelated
   work, and every user-path wait is bounded ([rules](../../.agents/docs/failure-containment.md#rules)).
 - After a remote prompt arrives, only correctness-critical setup may block before ACP
-  `agent.prompt`; never await notifications, analytics, or UI summaries
-  (context/cli-prompt-hot-path.md).
-- Startup order/timing traces: context/cli-startup.md.
+  `agent.prompt`; never await notifications, analytics, or UI summaries.
+- Startup order and timing traces live under `startup.*` spans in `src/commands/start.ts` and
+  `src/lib/lody-fleet.ts`.
 - The daemon file log always keeps `debug`, so a per-token or per-tick `logger.debug` evicts the 20 MB
   rotation window. Move it to `logger.trace` (`LODY_LOG_TRACE=1`) only if its subsystem's failures
   stay diagnosable without it; keep failing/slow branches at `debug`
@@ -85,17 +89,19 @@ Root `AGENTS.md` applies; this file adds CLI context. Build, PR-poller, and adap
 - File logs use `createFileTransport`; a raw `DailyRotateFile` makes a full disk crash the daemon.
 - A sync confirmation that fails on timeout waits ≥ `SYNC_CONFIRMATION_TIMEOUT_MS` (30s); waits
   that continue on timeout may be shorter.
-- Read context/local-agent-ownership.md before changing local ports/sockets, daemon PID state,
-  Electron/daemon startup, Supervisor retries, or Worker shutdown; health probes are observation
-  only and never authorize PID killing.
-- Read context/terminal-output-lifecycle.md before changing ACP terminal notification handling or
-  history compaction.
+- Read [commands lifecycle](src/commands/AGENTS.md#process-and-daemon-lifecycle) and
+  [failure containment](../../.agents/docs/failure-containment.md) before changing local
+  ports/sockets, daemon PID state, Electron/daemon startup, Supervisor retries, or Worker shutdown;
+  health probes are observation only and never authorize PID killing.
+- Read [ACP rules](src/lib/acp/AGENTS.md) and
+  [session-data rules](../../packages/shared/src/session-data/AGENTS.md) before changing ACP
+  terminal notification handling or history compaction.
 
 ## Cross-entry agent contracts
 
 Before changing MCP tools or their callers, read
 [src/mcp/AGENTS.md](src/mcp/AGENTS.md) for Session acceptance, reply bounds, and
-execution/consent rules. These rules also bind CLI callers outside that directory.
+execution/consent rules; those rules bind all CLI callers.
 
 - Child Sessions are one level deep. An independent Session created inside another persists exact
   provenance in `openedBySessionId`, plus `openedByRootSessionId` when the opener is a child Tab;
@@ -114,6 +120,8 @@ execution/consent rules. These rules also bind CLI callers outside that director
   a `createAgent` failure detaches the instance BEFORE its cleanup `terminate`; otherwise a
   recovery such as the resume-to-replay fallback loses every update of the replacement agent
   ([note](../../.agents/notes/implemented/bug-fix/2026-09-11-failed-session-create-lifecycle-events.md)).
+- Only Bot conversations send ACP `systemPrompt` on start; never fold it into user text
+  ([bot rules](src/bot/AGENTS.md), [details](src/agent/README.md#client-system-prompts-bot-conversations)).
 - `lody feedback` and MCP `lody_feedback` submit only caller-provided suggestion text and CLI
   version, platform, and architecture — never cwd, paths, hostname, environment, logs, prompts,
   history, or file contents. Keep obvious-secret rejection in the CLI and the hosted API boundary.
@@ -138,5 +146,6 @@ execution/consent rules. These rules also bind CLI callers outside that director
 - Pi extension scanning runs only the pinned runtime's read-only listing entry under a frozen
   default or saved-profile environment — never caller-supplied launch fields. Selections
   require the pinned extension-aware runtime (`piExtensionsProtocolVersion`), not a fallback.
-- `src/lib/pr-poller/` owns PR associations and lifecycle reconciliation. Spec:
-  `specs/pr-status-reconciler.md`; invariants: [pr-poller](src/lib/pr-poller/AGENTS.md).
+- `src/lib/pr-poller/` owns PR associations and lifecycle reconciliation.
+  Authorization: [local PR observation](../../specs/local-github-pr-observation.md);
+  invariants: [pr-poller](src/lib/pr-poller/AGENTS.md).

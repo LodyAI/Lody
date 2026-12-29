@@ -6,6 +6,7 @@ PR: [LodyAI/Lody#1456](https://github.com/LodyAI/Lody/pull/1456)
 Follow-up PR: [LodyAI/Lody#1473](https://github.com/LodyAI/Lody/pull/1473)
 Correction Issue: [LodyAI/Lody#1723](https://github.com/LodyAI/Lody/issues/1723)
 Correction PR: [LodyAI/Lody#1724](https://github.com/LodyAI/Lody/pull/1724)
+Revision PR: [LodyAI/Lody#5111](https://github.com/LodyAI/Lody/pull/5111)
 
 [中文](2026-10-11-drop-tool-images-from-history.zh.md)
 
@@ -20,7 +21,9 @@ approval plans and permission/scheduling metadata remain available. Existing sto
 content is preserved during permission enrichment; malformed new input still
 reaches writer validation. This is a targeted cleanup, not a general binary-size cap.
 A later correction applies the same image rule to the readable copy of child array
-output, which had let subagent image reads into history as text.
+output, which had let subagent image reads into history as text. A later revision
+keeps the bytes out of history but saves each displayed tool image as a session
+image and shows it, or shows that it was not saved.
 
 ## Initial image decision (#1456)
 
@@ -38,7 +41,8 @@ root terminal compaction. Omitted content retains the previous list; an image-on
 replacement becomes an empty list.
 
 Uploading every tool image was rejected because these execution artifacts need no
-durable conversation copy. Filtering only root notifications was insufficient:
+durable conversation copy. The revision below reverses this: dropping hid screenshots
+the user asked a tool to take, with no trace in the conversation. Filtering only root notifications was insufficient:
 external imports share the root reducer, but normalized child tools have a separate
 projection. This does not inspect arbitrary raw fields or rewrite legacy records;
 unchanged opaque data still follows the [single writer decision](../architecture/2026-09-07-single-history-writer.md).
@@ -101,3 +105,33 @@ existing histories are not migrated, so already-grown documents stay oversized.
 A real Loro HistoryWriter test sends mixed and image-only Claude-shaped arrays
 through child events: on the previous code both were stored verbatim; now neither
 image reaches the document and the text entry survives.
+
+## Revision: show saved tool images
+
+Dropping every tool image made browser and simulator screenshots vanish from the
+conversation without a trace. History still never stores tool image bytes, but the
+image is now kept as a reference:
+
+```text
+ACP tool notification → MessageHandler flush → save image → reference in _meta.lody.sessionImage
+                                             ↘ cannot save  → _meta.lody.imageOmitted marker
+```
+
+`apps/cli/src/lib/acp-tool-images.ts` rewrites root and child `tool_call` and
+`tool_call_update` image blocks before the history write. Cloud workspaces upload
+through the ordinary session image transfer (encrypted where the workspace is),
+deduplicated by content hash. Local-only workspaces store the image on the host
+machine under a content-addressed local image id. An unsupported type, an oversized
+image or a failed save becomes a marker. An update that names a read or edit tool
+saves nothing, because that content is not kept. The buffered notification keeps only the
+result, so a retried write never saves twice. The daemon replaces every incoming
+image, including any the agent labelled itself, so only the daemon issues
+references.
+
+The shared projection keeps a valid reference with empty `data` and turns every
+other image into the marker, so imports and replays show a marker rather than
+nothing. The Rust importer (`apps/cli-rs/crates/runtime/src/history_import/tools.rs`)
+emits the same marker, checked by the shared import goldens; it never honors a
+reference, because a native agent history never contains one. The tool card renders a reference with the conversation's image block
+and its own preview dialog, and a marker as "Image not saved". Existing histories
+are not migrated: images dropped earlier stay absent.

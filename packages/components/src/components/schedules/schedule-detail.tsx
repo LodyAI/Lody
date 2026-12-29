@@ -12,13 +12,14 @@ import {
   Play,
   X,
 } from 'lucide-react';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
 import { Menu } from '@lody/ui/menu';
 import { Spinner } from '@lody/ui/spinner';
 import { Switch } from '@lody/ui/switch';
 import { Tabs } from '@lody/ui/tabs';
 import { Tooltip } from '@lody/ui/tooltip';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { Dialog } from '@/ui/dialog';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
@@ -45,24 +46,37 @@ const styles = stylex.create({
     paddingRight: '8px',
   },
   heading: { minWidth: 0, flex: '1 1 0%', paddingTop: '2px' },
-  kind: { fontSize: '0.8em', color: 'hsl(var(--muted-foreground))' },
+  kind: {
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: 'hsl(var(--muted-foreground))',
+  },
   title: {
     margin: 0,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '1.1em',
+    fontSize: text.headlineSize,
+    lineHeight: text.headlineLeading,
+    letterSpacing: text.headingTracking,
     fontWeight: 600,
     color: 'hsl(var(--foreground))',
   },
-  status: { marginTop: '2px', fontSize: '0.9em' },
+  status: {
+    marginTop: '2px',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    fontVariantNumeric: 'tabular-nums',
+  },
   controls: { display: 'flex', flexShrink: 0, alignItems: 'center', columnGap: '4px' },
   switchLabel: {
     display: 'inline-flex',
     alignItems: 'center',
     columnGap: '8px',
     marginRight: '4px',
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    letterSpacing: text.controlTracking,
     color: 'hsl(var(--muted-foreground))',
   },
   icon14: { width: '14px', height: '14px', flexShrink: 0 },
@@ -71,7 +85,8 @@ const styles = stylex.create({
   caption: {
     margin: 0,
     paddingLeft: '4px',
-    fontSize: '0.85em',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: 'hsl(var(--muted-foreground))',
   },
   chatCard: {
@@ -82,7 +97,8 @@ const styles = stylex.create({
     paddingBottom: '10px',
     paddingLeft: '14px',
     paddingRight: '10px',
-    fontSize: '0.92em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
   },
   chatText: {
     minWidth: 0,
@@ -95,6 +111,9 @@ const styles = stylex.create({
   run: {
     display: 'grid',
     width: '100%',
+    borderWidth: 0,
+    cursor: 'pointer',
+    boxShadow: { ':focus-visible': 'inset 0 0 0 2px hsl(var(--ring))' },
     gridTemplateColumns: '16px minmax(0, 1fr) auto 14px',
     alignItems: 'center',
     columnGap: '10px',
@@ -102,22 +121,33 @@ const styles = stylex.create({
     paddingLeft: '14px',
     paddingRight: '12px',
     textAlign: 'left',
-    fontSize: '0.92em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     backgroundColor: { default: 'transparent', ':hover': 'hsl(var(--foreground) / 0.04)' },
   },
   runTitle: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   runMeta: {
     whiteSpace: 'nowrap',
-    fontSize: '0.9em',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--muted-foreground))',
   },
   muted: { color: 'hsl(var(--muted-foreground))' },
   ok: { color: 'hsl(var(--status-success))' },
   warn: { color: 'hsl(var(--status-warning))' },
-  empty: { margin: 0, padding: '14px', fontSize: '0.92em', color: 'hsl(var(--muted-foreground))' },
+  empty: {
+    margin: 0,
+    padding: '14px',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    color: 'hsl(var(--muted-foreground))',
+  },
   // The modal panel lays out its own header, tabs and scrolling body.
-  modal: { display: 'flex', flexDirection: 'column', padding: 0, rowGap: 0, overflow: 'hidden' },
+  modal: { overflow: 'hidden', maxHeight: '88dvh' },
+  // Keep both tabs at the same height. Messages and new schedules size to their content.
+  tabbedModal: { height: '700px', minHeight: 'min(540px, 76dvh)' },
+  tabList: { width: 'fit-content', maxWidth: '100%' },
   page: {
     display: 'flex',
     flexDirection: 'column',
@@ -207,7 +237,7 @@ export function ScheduleDetailFrame({
               if (next === 'settings' || next === 'history') onTabChange?.(next);
             }}
           >
-            <Tabs.List size="small">
+            <Tabs.List size="small" xstyle={styles.tabList}>
               <Tabs.Tab value="settings">{t('schedules.tab.settings', 'Settings')}</Tabs.Tab>
               <Tabs.Tab value="history">{t('schedules.history', 'Run history')}</Tabs.Tab>
             </Tabs.List>
@@ -227,11 +257,13 @@ export function ScheduleDetailFrame({
  *  button and the backdrop all return to the list. */
 export function ScheduleDetailModal({
   open,
+  tabbed = false,
   title,
   onClose,
   children,
 }: {
   open: boolean;
+  tabbed?: boolean;
   title: string;
   onClose: () => void;
   children: ReactNode;
@@ -246,10 +278,9 @@ export function ScheduleDetailModal({
       <Dialog.Content
         width={720}
         closeButton={false}
-        className={stylex.props(styles.modal).className}
-        // Inline, because the panel's own padding and gap come from the package's
-        // class and would otherwise win the cascade over this one.
-        style={{ padding: 0, rowGap: 0 }}
+        padding="none"
+        gap="none"
+        xstyle={[styles.modal, tabbed && styles.tabbedModal]}
       >
         <Dialog.Title {...stylex.props(styles.visuallyHidden)}>{title}</Dialog.Title>
         {children}

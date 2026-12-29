@@ -1,7 +1,7 @@
 # Web and mobile personal-device custody
 
-Status: approved · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#same-origin-web-recovery)
-Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#browser-self-unlock)
+Status: approved · pre-freeze X-Wing custody alignment ([decision note](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)) and whitepaper 0.21 post-quantum signature revision: `signature-seed` purpose, no JavaScript fallback for private-key operations ([proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
+Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#same-origin-web-recovery) · [earlier](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#browser-self-unlock)
 
 Previously approved baseline: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#client-custody-revision-approval)
 Translation: current
@@ -10,11 +10,16 @@ Translation: current
 
 An existing encrypted workspace can admit a browser profile or mobile installation
 as a personal device through the existing desktop approval flow. Login alone does
-not admit it. Each installation owns independent Ed25519/X25519 keys; tabs and
-workers in one profile share one controlled installation. This Spec extends the
-platform boundary without changing ledger v1, HPKE, signed bytes or content formats.
-It does not enable a product composition. The [owner approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#client-custody-revision-approval)
-identifies the exact approved revision and its scope. The recovery vault has
+not admit it. Each installation owns an independent device key set: a 32-byte
+signature seed, from which its control key (ML-DSA-65 plus ECDSA-P384) and its
+ECDSA-P384 device signing key are derived, an X-Wing (32-byte seed) encryption key
+and an Ed25519 transport key; its deviceId fingerprints the four public keys
+([proposal §2–§3](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#2-device-keys)).
+Tabs and workers in one profile share one controlled installation. This Spec extends
+the platform boundary using core's ledger, signature, X-Wing HPKE and content formats
+as that proposal revises them. It does not
+enable a product composition. The [owner approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#client-custody-revision-approval)
+identifies the earlier approved baseline and its scope. The recovery vault has
 its own approval and is outside this work.
 
 ## Trust and protection
@@ -26,22 +31,35 @@ against malicious delivery, XSS, extensions or a compromised browser, nor promis
 hardware resistance to profile copying or reliable JavaScript zeroization. CSP,
 reviewed dependencies and controlled releases mitigate that accepted boundary.
 
-Use pure-JS Ed25519/X25519 with core's fixed strict signature verifier, existing
-HPKE parameters and secure random source. Native curve support is optional;
-iOS/iPadOS 16.4 remains supported. No global WebCrypto replacement or injectable
+Use core's composite ML-DSA-65 + ECDSA-P384 control signatures, ECDSA-P384 device
+signatures and X-Wing (`0x647A`) HPKE with core's fixed strict verifiers, current HPKE
+parameters and secure random source. Private-key operations have no pure-JavaScript
+fallback: X-Wing, ML-DSA-65, P-384 key derivation and transport public-key derivation
+run only in core's WebAssembly modules, and P-384 signing only in WebCrypto. WebCrypto
+cannot import a bare P-384 scalar, so the WebAssembly module derives each P-384 scalar
+and its public point from the signature seed and emits PKCS#8 that includes the public
+key; the client imports it as a non-extractable WebCrypto signing key and zeroes the
+temporary buffers. This keeps arithmetic on secret scalars out of JavaScript; it does
+not hide unwrapped seeds from same-origin code. A client without WebAssembly, such as
+an iOS device in Lockdown Mode, fails closed with guidance and opens no encrypted
+workspace; a native iOS module covering X-Wing and the signature module is a planned
+follow-up ([proposal §13](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#13-runtime)).
+Verification with public data alone may use an established JavaScript library where
+WebAssembly is unavailable. iOS/iPadOS 16.4 remains supported; WebCrypto P-384 signing
+and import of these PKCS#8 keys there still need on-device confirmation. No global WebCrypto replacement or injectable
 verifier is permitted. Mathematical verification grants neither current device
 permission nor execution authority. Host checks remain bound to a genuine verified
 ledger, independently pinned genesis and the expected device.
 
 Local protection uses an AES-256-GCM KEK with a fresh secure 96-bit nonce and
 128-bit authentication tag per wrap. Authenticate the wrapping version, account,
-workspace, pinned genesis, device signing key, installation incarnation and closed
+workspace, pinned genesis, deviceId, installation incarnation and closed
 key purpose. Nonces must not repeat under one KEK across writers or recovery;
 retry retained wrappers instead of wrapping again. Epoch and candidate payloads retain core's complete inner bindings.
 AES-GCM is local wrapping only. Local wrapping version 1 encodes a blob as
 `0x01 || nonce[12] || ciphertext || tag[16]`. Its AAD is canonical DAG-CBOR of
 `["lody-e2ee/client-custody/v1\0", 1, accountId, workspaceId, genesis, device, installationId, purpose]`,
-where `\0` denotes one NUL, genesis/device are 32-byte byte strings, and
+where `\0` denotes one NUL, genesis and device (the deviceId) are 32-byte byte strings, and
 installationId is the lowercase hex of 32 securely generated random bytes.
 Reject unknown versions and malformed lengths. This is an opaque local wrapper,
 not a ledger envelope or permission to migrate identities across platforms;
@@ -50,13 +68,15 @@ wrapping contract without exposing KEK bytes.
 
 | Platform | Required policy | Refusal / evidence boundary |
 | --- | --- | --- |
-| Web | Persist a non-extractable AES-GCM CryptoKey and wrapped curve/private credential/epoch material in IndexedDB. Read the actual key back and unwrap/verify before reporting protection available. | Unsupported, read-only, lost, null or corrupt retained state blocks protected opening; memory-only protection is insufficient. |
+| Web | Persist a non-extractable AES-GCM CryptoKey and wrapped key seeds, device credential and epoch material in IndexedDB. Read the actual key back and unwrap/verify before reporting protection available. | Unsupported, read-only, lost, null or corrupt retained state blocks protected opening; memory-only protection is insufficient. |
 | iOS | A device-bound, nonmigrating Keychain KEK, with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`; no synchronizable item or per-use biometric requirement. App storage retains wrappers and an independent installation marker. | Before first unlock return locked; leftover Keychain without the matching app installation never resumes an old identity. Native attributes and actual reopen need separate acceptance. |
 | Android | Device-bound Android Keystore AES-GCM key; randomized encryption, no padding and no per-use user authentication. Keep installation data in credential-encrypted app storage and check `UserManager.isUserUnlocked()` before key use. Do not require the screen to remain unlocked. | API/version probes must establish first-unlock availability, nonexportability, nonce behavior and backup/data-extraction exclusions. Do not equate `setUnlockedDeviceRequired(true)` with after-first-unlock: it also restricts use after screen relock. If the supported target cannot satisfy the policy, refuse opening. |
 
 The native plugin exposes only bound status/create/wrap/unwrap/delete operations.
 It never returns the KEK or arbitrary file/Keychain access. Trusted JavaScript may
-receive unwrapped curve/epoch material for the existing algorithms. Neither this
+receive unwrapped epoch material for symmetric content encryption, which is unchanged,
+and unwrapped key seeds only to hand them to core's WebAssembly module; it never
+performs arithmetic on secret scalars. Neither this
 port nor the unused experimental host-key API grants arbitrary signing to IPC.
 
 ## Installation and originals
@@ -73,7 +93,7 @@ a conflict, never an empty slot. Store revisions are CAS preconditions, not trus
 | --- | --- |
 | No receipt and no residual protected state | Explicitly start pairing, allocate independent keys, persist a prepared receipt, then create protection. Absence alone never starts this automatically. |
 | prepared | Reconcile creation for this exact incarnation; protect the original keys once. Unknown native results remain unresolved. |
-| protected | Read back the KEK and exact wrappers, unwrap and verify the signing/encryption key pairs, then atomically mark ready. |
+| protected | Read back the KEK and exact wrappers, unwrap and verify that the seeds reproduce the device's public keys and deviceId, then atomically mark ready. |
 | ready | Local custody is usable; host must separately verify desktop admission, credential, current membership/device and permitted epochs before runtime access. |
 | retired | Refuse reopening this incarnation. After explicit new desktop approval, replace atomically archives this exact receipt and selects a protected independent identity in the same slot, preserving unresolved originals. |
 | Missing half, reinstall, corrupt or uncertain state | Preserve originals; reconcile only with the exact retained evidence. Otherwise require desktop reapproval; never reuse residual keys or generate an identity over them. |
@@ -108,7 +128,7 @@ before approved replacement; only the incoming identity is eligible for ready.
 | Original | Persistence and completion owner |
 | --- | --- |
 | Pairing request, approval/claim credential and signed submission | Personal-device host retains the first exact request/CBOR and stable IDs before network; existing submission receipt/acknowledgement rules govern completion. |
-| Verified ledger bytes, head/count and cursor | Existing feed/pin ports persist before advancing a checkpoint; replay validates the pinned continuation. A saved label is no authority. |
+| Verified ledger bytes, head/count and cursor | Existing feed/pin ports persist before advancing the pinned head and count; replay validates the pinned continuation. A saved label is no authority. |
 | Incoming envelope, installation report, distribution/repair/outbox/snapshot work | Existing core journals retain original ciphertext, signatures and task state before network or cursor advancement. Unknown results retry the same bytes, never re-sign or rebase. |
 | Wrapped identity and local installation receipt | ClientInstallationStore retains one current pointer and immutable retired receipts. Ordinary revision/CAS preserves an incarnation; post-approval atomic replace switches it while retaining old wrappers and journals. ClientKeyCustody owns protection and native settlement, never approval. |
 
@@ -126,10 +146,10 @@ storage loss revokes copies elsewhere.
 
 | Owner | Boundary |
 | --- | --- |
-| Core crypto/signer/HPKE | Existing signing interface and fixed verifier; browser compatibility must preserve frozen vectors and bidirectional desktop interoperability. No adapter chooses trust policy. |
+| Core crypto/signer/HPKE | Core's signing interface, fixed verifiers and WebAssembly modules; browser compatibility must pass the shared independent vectors and interoperate with desktop in both directions. No adapter chooses trust policy. |
 | Storage adapters | Implement existing ledger/submission/key ports plus the installation-only CAS store; atomic owned copies, no network/crypto in a transaction. |
 | Client custody adapter | Persist/probe the KEK and authenticate the complete local binding; keep installed/candidate capabilities distinct. No plaintext/file fallback. |
-| Portable personal-device host | Reuse pairing, claim, full ledger validation, key delivery, management and scoped RPC signing through ports; no Node dependency or copied Electron service tree. |
+| Portable personal-device host | Reuse pairing, claim, ledger validation from the entry path's anchor, key delivery, management and scoped RPC signing through ports; no Node dependency or copied Electron service tree. |
 | Shared runtime/platform bridge | Sole owner of host composition, account/workspace/genesis/device lifetime and retirement through the existing E2eeWorkspaceRuntime contract. Content egress and protected channels consume its explicit capabilities. |
 
 The portable host does not require workspace creation or recovery-vault support.
@@ -140,8 +160,12 @@ existing permissions and epoch/generation checks. Ordinary local workspaces reta
 their behavior; no unsupported channel may silently enter a plaintext path.
 
 The [shared fixed vectors](../../packages/e2ee-core/test/client-custody-vector.json)
-pin all five purpose strings, the NUL-terminated domain, canonical text/byte-string
+pin every purpose string, the NUL-terminated domain, canonical text/byte-string
 AAD and local version-1 wrapper bytes with public synthetic KEK/nonce/payloads.
+The closed set has six purposes: `signature-seed`, which wraps the device's signature
+seed, `transport-private-key` (the Ed25519 transport key), `encryption-private-key`,
+`device-credential`, `installed-epoch-key` and `rotation-candidate`. The current file
+pins all six, and both Capacitor keychain plugins accept exactly these six.
 The standalone generator uses a separate minimal CBOR encoder and OpenSSL; tests
 check the pinned DAG-CBOR codec, WebCrypto and noble AES-GCM, including binding and
 purpose substitution. Native adapters consume these same JSON bytes. Do not widen
@@ -149,11 +173,50 @@ the ledger's bounded CBOR subset, which intentionally omits text, to encode loca
 Exercise the public synthetic KEK inside native unit tests; these vectors authorize
 no production KEK import/export or additional plugin testing capability.
 
-This change defines ports, a pure replacement planner and fixed-vector checks.
-It does not implement a durable installation store. Browser cross-process
-KEK persistence, real IDB abort/quota/CAS, curve/HPKE byte equivalence, portable host
-and runtime composition, native first unlock/reinstall and minimum-OS device
-acceptance remain separate implementation evidence. No deployment is established.
+The original change defined ports, a pure replacement planner and fixed-vector checks.
+The code now also contains the IndexedDB installation store and browser custody
+([adapters](../../packages/e2ee-core/src/adapters)), the
+[portable host](../../packages/e2ee-client/README.md), the
+[Web/mobile composition](../../packages/client-e2ee/README.md) and the Capacitor
+[custody adapter](../../apps/mobile-capacitor/e2ee-native-adapter.md). WebCrypto
+P-384 signing and PKCS#8 import on iOS 16.4 WebKit, native first unlock/reinstall and
+minimum-OS device acceptance remain separate evidence. No deployment is established.
+
+The standalone native iOS and Android apps don't use this wrapper, its purposes or its
+installation store, so the AAD and vectors in this Spec don't describe them:
+
+- **iOS, default WebView runtime:** one AES-256-GCM key per account, kept in the Keychain,
+  seals each workspace's device state directly. The AAD is `lody-ios-custody-v2` with the
+  account, workspace and slot.
+- **Optional Rust runtime on iOS and Android:** it seals one custody container per
+  workspace under a random data key, seals that data key under a fresh wrapping key, and
+  has the app's Keychain or Keystore key wrap the wrapping key. That last step uses the
+  same `0x01 || nonce || ciphertext || tag` framing with a platform-specific AAD.
+- **Android, default WebView runtime:** it does not open encrypted workspaces.
+
+### After confirmed removal or revocation
+
+[Desktop](desktop-custody.md#confirmed-membership-removal), Web, the Capacitor app and
+the Node CLI delete this device's keys for a workspace once its member removal or
+device revocation is confirmed. The standalone iOS and Android apps are not covered here.
+
+Only two things confirm it: a signed removal in this device's own verified ledger, or the
+service's exact typed refusal of this device's own credential under the same account.
+Being offline, a timeout, an expired login, a refusal with any other code, an unknown
+error or a device merely missing from a ledger view never deletes a key.
+
+- **Web and Capacitor** delete the installation's KEK, which makes its wrapped identity,
+  credential and epoch keys unreadable. The transaction that stops routing the workspace
+  records the exact installation first. Deletion follows once its users drain, and a
+  failed or interrupted one resumes at the next start of the same account. Encrypted
+  wrappers, receipts and trust pins stay, so pairing again or recovery installs a new
+  identity. A replacement whose verified ledger holds the old identity's removal also
+  deletes that identity's KEK.
+- **Node CLI**, after member removal, erases the workspace's custody and runtime. After
+  device revocation it deletes that identity's epoch keys and runtime journals at once.
+  Its device key file and credential stay until a new pairing is active, then go too.
+
+Other accounts, workspaces and installations keep their keys.
 
 
 ## Pairing start and approver (owner approved 2026-11-01)
@@ -221,11 +284,17 @@ add passkeys. An unadmitted browser without a usable recovery package still need
 another personal device's approval. **Browser-first encrypted-workspace creation
 remains unsupported.**
 
+Current state (inspected 2026-12-22): the code goes beyond that last sentence. The shared
+creation engine has a `web` namespace, so a Web host can create an encrypted workspace
+with the browser as its first device. The approval above doesn't cover this, and this
+repository can't show whether a deployed Web build offers it.
+
 ### Recover within the existing device owner
 
 Authenticate the package before allocating identity, replay complete history from
-its genesis/checkpoint, and check account, membership, R and current key commitment.
-R admits this browser through existing recovery. A currently admitted identity with
+its genesis, check that the chain contains its pinned head at its pinned length, and
+check account, membership, active R and current key commitment. R admits this browser
+through existing recovery, with this browser's possession evidence. A currently admitted identity with
 missing keys retains its exact offer/identity and is not admitted twice; revoked
 identities cannot regain access. Preserve originals, pins, custody and installation
 readback. Admission is not key receipt; content opens only after independent verified
@@ -252,7 +321,8 @@ Copy says “Open with passkey or recovery file”, “Save recovery file”, �
 “Signing in alone cannot open encrypted content” and “This empty file has no workspace
 backup yet”. Say “security code” and “membership and authorization information”, never
 ledger/version/key generation. Independent content/approval stays available on partial
-failure. Default-off gates remain; deployed/native acceptance is separate evidence.
+failure. The approval kept the gates off by default; the recovery setting now defaults
+to on. Deployed/native acceptance is separate evidence.
 
 ### Verified comparison scope
 

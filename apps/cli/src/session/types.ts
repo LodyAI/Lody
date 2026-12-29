@@ -20,7 +20,9 @@ import type { SessionStartStage } from './session-start-stage';
  */
 export interface SessionConfig {
   codexAuth?: import('@lody/shared').CodexAuthProfile;
-  codexProfile?: import('../agent/codex-profile-store').ResolvedCodexProfile;
+  accountProfile?: import('@lody/shared').AgentAccountProfile;
+  profileSharedAssets?: boolean;
+  managedProfile?: import('../agent/managed-profile').ResolvedManagedProfile;
   workspaceId: WorkspaceId;
   requesterUserId: string;
   machineId: string;
@@ -40,6 +42,10 @@ export interface SessionConfig {
   magpieGatewayUrl?: string;
   project?: ProjectRef;
   projectRun?: import('@lody/shared').SessionProjectRun;
+  /** Optional client system prompt appended over ACP on every session establishment. */
+  systemPrompt?: string;
+  /** Controls Bot MCP tool exposure (`true` for full interactive chat, `'trigger'` for lean headless triggers). */
+  exposeBotTools?: import('@/mcp/lody-mcp-http-protocol').BotToolsExposure;
   /**
    * Encrypted turns: rejects execution inputs outside the authorized project scope.
    * Called on every Project group or parent project read from synced metadata,
@@ -60,6 +66,8 @@ export interface SessionConfig {
   githubRepo?: string;
   /** Selected base branch for worktree/session startup. */
   branch?: string;
+  /** Explicit new branch name to create from `branch` (or default base) on first startup. */
+  newBranch?: string;
   /** Existing session branch to reattach when restoring a cleaned-up archived worktree. */
   restoreBranchName?: string;
   /** Internally captured, verified commit used as the exact worktree start point. */
@@ -72,6 +80,11 @@ export interface SessionConfig {
   repoId?: RepoId;
   /** GitHub repository URL for cloning */
   githubRepoUrl?: string;
+  /** Per-call GitLab HTTPS clone URL and scoped `GIT_CONFIG_*` entries, kept ephemeral in memory. */
+  gitlabTransport?: {
+    cloneUrl: string;
+    configEntries: ReadonlyArray<readonly [string, string]>;
+  };
   /** GitHub worktree setup config passed from workspace-scoped repo settings. */
   worktreeSetup?: WorktreeSetupScriptConfig;
   /** GitHub worktree cleanup config passed from workspace-scoped repo settings. */

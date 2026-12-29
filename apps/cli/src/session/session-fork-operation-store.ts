@@ -2,7 +2,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { z } from 'zod';
-import { AgentConfigCliTypeSchema, ProjectRefSchema, type SessionId } from '@lody/shared';
+import {
+  AgentConfigCliTypeSchema,
+  ProjectRefSchema,
+  SessionPendingAcpForkSchema,
+  type SessionId,
+} from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 
 /**
@@ -28,7 +33,7 @@ import { getLodyDataDir } from '@lody/shared/node/installation-profile';
  *    not timestamps — clock skew or a NaN `createdAt` can never make a live
  *    operation look interrupted (or hide an interrupted one forever).
  * 3. Terminal state is judged from the target doc itself, with the same
- *    criteria the client's PendingWorktreeForkObserver uses (a failed receipt,
+ *    criteria the client's optimistic fork observer uses (a failed receipt,
  *    or a cleared flag plus the cloned history's origin notice) — never from
  *    the meta record, whose write is not flush-atomic with the doc's. The saga
  *    commits doc writes first and publishes meta last so a durable
@@ -87,6 +92,8 @@ const SessionForkOperationMarkerSchema = z
      * Absent on markers whose saga never reached the commit block.
      */
     branchName: z.string().min(1).optional(),
+    /** Deferred ACP fork origin when the worktree fork skips eager ACP spawn. */
+    pendingAcpFork: SessionPendingAcpForkSchema.optional(),
     cleanup: SessionForkOperationCleanupSchema,
   })
   .strict();

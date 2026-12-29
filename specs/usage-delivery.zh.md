@@ -48,7 +48,7 @@ Kimi activation 快照可提供 delta，而不改变累计范围。Kimi 源码�
 
 是否接收用量取决于 builtin agent catalog（包含 DeepSeek Harness），而非 managed
 下载列表。收到 provider 的 delta 不证明其累计值已符合生命周期契约；
-[builtin 审计](../.agents/notes/proposed/bug-fix/2026-09-12-grok-token-accounting.zh.md#builtin-审计更正2026-09-13)
+[builtin 审计](../.agents/notes/implemented/bug-fix/2026-09-12-grok-token-accounting.zh.md#builtin-审计更正2026-09-13)
 记录了尚未解决的 adapter 归一化和 resume/reset 问题。
 
 DSH 按请求完成事件时间，使用官方 UTC 工作日高峰/非高峰价逐请求估算美元，
@@ -73,7 +73,7 @@ assistant history 条目可带 `tokenUsage`（输入、输出、缓存读/写、
 - [Grok 测试](../packages/acp-extension-grok/test/proxy.test.js)
 - [投递测试](../apps/cli/src/lib/usage/usage-tracking-service.test.ts)
 - [范围决策](../.agents/notes/implemented/bug-fix/2026-09-25-usage-accounting-scopes.zh.md)
-- [调查更正](../.agents/notes/proposed/bug-fix/2026-09-12-grok-token-accounting.zh.md)
+- [调查更正](../.agents/notes/implemented/bug-fix/2026-09-12-grok-token-accounting.zh.md)
 
 先发布 Core 0.1.5，再构建/发布依赖累加器的 adapters，之后更新消费端 gitlink/
 产物。本地修改不发布包、不修复历史数据，也不证明线上托管行为。

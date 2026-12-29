@@ -10,9 +10,9 @@ Translation: current
 Workspace mode already limited GitHub worktree groups to five recent top-level
 Sessions, but an expanded local project rendered its complete history and could
 dominate the sidebar. Local projects now use the same five-root preview and
-Show all/Show less interaction, including the rule that Sessions opened by a
+Show more/Show less interaction, including the rule that Sessions opened by a
 visible root stay attached to it. The render and keyboard-navigation projections
-share the expansion state, while collapsing a project returns it to the compact
+share the reveal state, while collapsing a project returns it to the compact
 preview for its next expansion.
 
 ## Problem and decision
@@ -25,19 +25,19 @@ folder with a long history therefore pushed other projects below the fold even
 though the equivalent repository group stayed compact.
 
 `LocalProjectItem` now applies the existing top-level-root cap to its
-opened-by tree and renders the same localized Show all/Show less control. The
+opened-by tree and renders the same localized Show more/Show less control, one page per click. The
 cap is deliberately measured in roots, not rendered rows: an MCP-opened Session
 remains directly below its opener instead of being cut away at an arbitrary
-row boundary. The control's state reuses `sidebarShowFullListAtom`, with a
+row boundary. The control's state reuses `sidebarRevealedRowsAtom`, with a
 `local-project:<machine>:<project>` key so a local identity cannot collide with
 a repository full name.
 
-The keyboard-navigation model receives the same expansion bit and cap. This is
+The keyboard-navigation model receives the same revealed-row count and cap. This is
 required even though ordinary focus navigation follows DOM rows: global
 previous/next Session commands read the flattened navigation model and must not
-visit history hidden by the preview. Collapsing a local project clears its
-expanded bit, matching the existing repository-group behavior and preventing
-an old Show all choice from unexpectedly restoring a long list later.
+visit history hidden by the preview. Collapsing a local project resets its
+revealed rows, matching the existing repository-group behavior and preventing
+an old Show more choice from unexpectedly restoring a long list later.
 
 ## Alternatives and trade-offs
 

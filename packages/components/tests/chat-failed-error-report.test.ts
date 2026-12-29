@@ -103,6 +103,15 @@ describe('chat-failed-error-report', () => {
       }
     );
 
+    it('presents Antigravity account verification from its structured failure code', () => {
+      const diagnostic = getChatFailedDiagnosticCopy(
+        'antigravity_verification_required',
+        'Verify your account to continue using Antigravity.'
+      );
+      expect(diagnostic?.title).toContain('Verify your Antigravity account');
+      expect(diagnostic?.action).toContain('Google');
+    });
+
     it('keeps unrelated failures and Git diagnostics unchanged', () => {
       expect(getChatFailedDiagnosticCopy(undefined, 'ACP connection closed')).toBeNull();
       expect(getChatFailedDiagnosticCopy('git_executable_not_found')?.title).toContain(

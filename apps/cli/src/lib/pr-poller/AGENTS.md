@@ -27,6 +27,7 @@ floor)`, never a stored next-poll time), `(workspace, repo)` batching, lane
   `rateLimit`. No review decision/threads/check-run details.
 - `github-graphql-client.ts` — pure parsing/mapping exports (CI, merge state,
   error taxonomy) + a thin fetch transport class.
+- `pr-poll-provider.ts` — shared polling DTOs and `PrPollProvider` adapters for GitHub and GitLab.
 - `pr-poll-writeback.ts` — deterministic current-PR selection (branch match →
   open/draft → updatedAt → number → array position), association planning,
   minimal meta patch (null = no write).
@@ -57,7 +58,13 @@ Effect adapters: `pr-poller-workspace.ts` (Loro repo + presence + credentials
   revalidates `machineId` (migrated owners are not this daemon's to write)
   and, for discovery results, the repo/branch context — a mid-flight branch
   switch invalidates the old branch's candidates.
-- **Success stamps commit AFTER effects.** `lastSuccessAt` (and the discovery
+- **Merge-queue failure projection.** `timelineItems(last: 1)` must query
+  `PULL_REQUEST_COMMIT`, `HEAD_REF_FORCE_PUSHED_EVENT`, `ADDED_TO_MERGE_QUEUE_EVENT`,
+  and `REMOVED_FROM_MERGE_QUEUE_EVENT` together so newer pushes or re-enqueues
+  supersede earlier ejections. Merge-queue check failures (in-queue or ejected)
+  override `ciState` to `'f'`/`'e'` even when the PR head rollup passed; conflicts
+  (`mergeState === 'd'`) override `queuedForMerge` so Auto delivery resolves them.
+- **Success stamps commit AFTER effects.** `lastSuccessAtMs` (and the discovery
   fingerprint) are recorded only when the alias was actually queried, the
   provider result was valid (a malformed alias is never a confirmed empty),
   and the owner's association + write-back effects succeeded. Failed rounds
@@ -116,6 +123,10 @@ Effect adapters: `pr-poller-workspace.ts` (Loro repo + presence + credentials
 - **No turn-end hook.** `lastMessageAt` wakes terminal discovery. Persist the
   dispatched activity snapshot only after success; later activity remains due.
   Checkpoints outlive pruned targets. Never stamp fresh writeback activity.
+- **Provider-qualified scoping.** Targets carry required `remoteRepo`; match
+  with `remoteReposEqual` and `knownInstances` (never bare `repoFullName`), and
+  restrict `AssociatePullRequestArgs` to `GitHubRepoRef`. Serialize `wakeNow()`
+  through `this.enqueue`.
 - **Bounded initial sync.** Enumeration waits ≤60s for initial meta sync and
   retries outside the serialized scheduler chain; an unhealthy workspace must
   never stall healthy workspaces. After that one full projection, the metadata

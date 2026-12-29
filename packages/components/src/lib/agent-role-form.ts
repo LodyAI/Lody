@@ -4,8 +4,7 @@ import {
   getAgentRoleMentionSlug,
   isAcpThoughtLevelConfigOption,
   isAgentRoleContentEqual,
-  isModelScopedSessionDefaultConfigId,
-  isPerModelControlConfigId,
+  isBuiltinEffortConfigId,
   isSensitiveAgentRoleConfigOptionKey,
   normalizeAgentRoleEmoji,
   normalizeAgentRoleDescription,
@@ -26,19 +25,12 @@ import {
 import {
   coerceFastModeConfigOptionValue,
   isConfigOptionValueValid,
-  isFastModeSelector,
-  isSpeedTierSelector,
+  isModelConfigOptionSelector,
   isThoughtLevelSelector,
   type AcpConfigOptionSelector,
   type AcpSelectorOptions,
 } from '@/components/shared/acp-selector-options';
-
-const isModelDependentRoleSelector = (selector: AcpConfigOptionSelector): boolean =>
-  isThoughtLevelSelector(selector) ||
-  isFastModeSelector(selector) ||
-  isSpeedTierSelector(selector) ||
-  isPerModelControlConfigId(selector.configId) ||
-  isModelScopedSessionDefaultConfigId(selector.configId);
+import { isPerModelSelector } from '@/lib/acp-session-config-selection';
 
 /**
  * The authoring state of one Agent Role, and the pure rules around it.
@@ -387,20 +379,25 @@ const prepareAgentRoleTargetForSave = (
 ): AgentRoleTargetFormValue => {
   // Provisional static defaults cannot establish that a stored option was removed.
   if (selectorOptions?.capabilityAuthority !== 'authoritative') return value;
-  const borrowedModelOptions = selectorOptions.modelConfigOptionsSource === 'borrowed';
   const nextEntries: Array<[string, string | boolean]> = [];
   for (const selector of selectAuthorableAgentRoleConfigOptions(
     selectorOptions.configOptionSelectors
   )) {
     const current = value.configOptionValues[selector.configId];
-    if (borrowedModelOptions && current === undefined && isModelDependentRoleSelector(selector)) {
+    // Preserve unpinned options (e.g. a control added by an agent upgrade after
+    // this Role was saved) instead of silently pinning a default the user never
+    // chose. New targets already receive defaults via `applyAgentRoleRunConfigDefaults`.
+    if (current === undefined) {
       continue;
     }
     const coerced = coerceFastModeConfigOptionValue(selector, current);
-    nextEntries.push([
-      selector.configId,
-      isConfigOptionValueValid(selector, coerced) ? coerced : selector.currentValue,
-    ]);
+    // Keep unlisted generic model pins on explicit save, matching builtin modelId.
+    const nextValue = isConfigOptionValueValid(selector, coerced)
+      ? coerced
+      : isModelConfigOptionSelector(selector) && typeof current === 'string' && current.length > 0
+        ? current
+        : selector.currentValue;
+    nextEntries.push([selector.configId, nextValue]);
   }
   return {
     ...value,
@@ -446,7 +443,7 @@ export const applyAgentRoleRunConfigDefaults = (
     selectorOptions.configOptionSelectors
   )) {
     if (configOptionValues[selector.configId] !== undefined) continue;
-    if (borrowedModelOptions && isModelDependentRoleSelector(selector)) continue;
+    if (borrowedModelOptions && isPerModelSelector(selector)) continue;
     configOptionValues[selector.configId] = selector.currentValue;
   }
 
@@ -547,8 +544,8 @@ export const selectAuthorableAgentRoleConfigOptions = <T extends { configId: str
 ): T[] => selectors.filter((selector) => !isSensitiveAgentRoleConfigOptionKey(selector.configId));
 
 /**
- * What a Role's row says it will run, in reading order: model, reasoning, then
- * whatever else it pins.
+ * What a Role's row says it will run, in reading order: model, reasoning,
+ * permission/mode, then whatever else it pins.
  *
  * Values only, no `key=value`: the machine is in the group heading and the agent
  * is its icon, so this line is the part a user scans to tell two Roles on one
@@ -561,20 +558,47 @@ export const buildAgentRoleRunConfigSummary = (
   runConfig: AgentRoleRunConfig,
   selectors?: Pick<AcpSelectorOptions, 'modelOptions' | 'modeOptions' | 'configOptionSelectors'>
 ): string[] => {
-  // A Role stores option IDS only — the capability's `category` is not part of
-  // the row — so the id is tested as both, which also matches an agent whose
-  // reasoning option is literally named after the category.
-  const isReasoning = (configId: string) =>
-    isAcpThoughtLevelConfigOption({ id: configId, category: configId });
-  const options = Object.entries(runConfig.configOptionValues ?? {});
-  const reasoning = options.filter(([configId]) => isReasoning(configId));
-  const rest = options.filter(([configId]) => !isReasoning(configId));
+  const selectorById = new Map(
+    selectors?.configOptionSelectors.map((entry) => [entry.configId, entry]) ?? []
+  );
+  const isReasoning = (configId: string): boolean => {
+    const selector = selectorById.get(configId);
+    if (selector?.category !== undefined) return isThoughtLevelSelector(selector);
+    return (
+      isAcpThoughtLevelConfigOption({ id: configId, category: configId }) ||
+      isBuiltinEffortConfigId(configId)
+    );
+  };
+  const isModelOption = (configId: string): boolean => {
+    const selector = selectorById.get(configId);
+    return selector !== undefined && isModelConfigOptionSelector(selector);
+  };
+  const isModeOption = (configId: string): boolean => {
+    const selector = selectorById.get(configId);
+    if (selector && selector.type !== 'select') return false;
+    return (
+      configId === 'permission_mode' ||
+      selector?.category === '_permission' ||
+      (selector?.category === 'mode' && configId !== 'interaction_mode')
+    );
+  };
+
+  const modelOptions: [string, string | boolean][] = [];
+  const reasoning: [string, string | boolean][] = [];
+  const modeOptions: [string, string | boolean][] = [];
+  const rest: [string, string | boolean][] = [];
+
+  for (const entry of Object.entries(runConfig.configOptionValues ?? {})) {
+    const [configId] = entry;
+    if (isModelOption(configId)) modelOptions.push(entry);
+    else if (isReasoning(configId)) reasoning.push(entry);
+    else if (isModeOption(configId)) modeOptions.push(entry);
+    else rest.push(entry);
+  }
 
   const describe = (entries: [string, string | boolean][]): string[] =>
     entries.flatMap(([configId, value]) => {
-      const selector = selectors?.configOptionSelectors.find(
-        (entry) => entry.configId === configId
-      );
+      const selector = selectorById.get(configId);
       if (typeof value === 'boolean') return value ? [selector?.label ?? configId] : [];
       if (value === ACP_CONFIG_OPTION_OFF_VALUE) return [];
       return [selector?.options.find((option) => option.value === value)?.label ?? value];
@@ -587,6 +611,7 @@ export const buildAgentRoleRunConfigSummary = (
             runConfig.modelId,
         ]
       : []),
+    ...describe(modelOptions),
     ...describe(reasoning),
     ...(runConfig.modeId
       ? [
@@ -594,6 +619,7 @@ export const buildAgentRoleRunConfigSummary = (
             runConfig.modeId,
         ]
       : []),
+    ...describe(modeOptions),
     ...describe(rest),
   ];
 };

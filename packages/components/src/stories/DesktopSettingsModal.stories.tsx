@@ -14,6 +14,10 @@ import { runtimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import { developerModeEnabledAtom, lodyAgentBetaEnabledAtom } from '@/atoms/settings';
 import { installCloudHttpPort } from '@/lib/cloud-http-port';
 import {
+  AuthenticatedConvexContext,
+  type AuthenticatedConvexContextValue,
+} from '@/hooks/use-authenticated-convex';
+import {
   AGENT_ROLE_VERSION,
   workspaceFlockKeys,
   getMachineRoomId,
@@ -27,10 +31,13 @@ import {
   type MachineMonitorSnapshot,
   type LodyPresenceInstanceId,
 } from '@lody/shared';
-import { type CloudApi } from '@lody/platform';
+import { PLATFORM_CAPABILITIES, type CloudApi } from '@lody/platform';
 import { PlatformContext, usePlatform } from '@lody/platform/react';
 import { machineMetaCacheAtom } from '@/atoms/doc-meta';
-import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
+import {
+  workspaceContentModeAtom,
+  type WorkspaceContentMode,
+} from '@/atoms/workspace-content-mode';
 import {
   lodyPresenceStatesAtom,
   lodyPresenceSyncStateAtom,
@@ -53,11 +60,45 @@ import type {
  * Agent Roles uses a read-only catalog fixture; Machines uses an isolated runtime
  * fixture with the real page. Other runtime-heavy tabs need a live workspace.
  */
-function OpenModalAt({ tab, children }: { tab: SettingsTabId; children: ReactNode }) {
+function OpenModalAt({
+  tab,
+  encrypted = false,
+  children,
+}: {
+  tab: SettingsTabId;
+  encrypted?: boolean;
+  children: ReactNode;
+}) {
+  const descriptor: NonNullable<WorkspaceContentMode['descriptor']> = encrypted
+    ? {
+        workspaceId: 'settings-story-workspace',
+        contentMode: 'e2ee',
+        contentModeVersion: 1,
+        genesisHash: 'ab'.repeat(32),
+        cryptoOrgId: 'ab'.repeat(32),
+        activation: 'control-only',
+      }
+    : {
+        workspaceId: 'settings-story-workspace',
+        contentMode: 'plaintext',
+        contentModeVersion: 1,
+      };
   useHydrateAtoms([
     [settingsDialogOpenAtom, true],
     [settingsActiveTabAtom, tab],
-  ]);
+    [currentWorkspaceIdAtom, 'settings-story-workspace' as WorkspaceId],
+    [currentWorkspaceSlugAtom, 'lody'],
+    [userAtom, { id: 'settings-story-user', name: 'Zixuan Chen', email: 'zixuan@example.com' }],
+    [
+      workspaceContentModeAtom,
+      {
+        accountId: 'settings-story-user',
+        workspaceId: 'settings-story-workspace',
+        workspaceSlug: 'lody',
+        descriptor,
+      },
+    ],
+  ] as const);
   return <>{children}</>;
 }
 
@@ -128,14 +169,60 @@ const storyPrompt = (patch: Partial<PromptShortcut>): PromptShortcut => ({
 });
 
 const storyPrompts: PromptShortcut[] = [
-  storyPrompt({}),
+  storyPrompt({
+    name: 'any-ui',
+    slug: 'any-ui',
+    description: '枚举 UI 形态',
+  }),
+  storyPrompt({
+    name: 'create-intro-video',
+    slug: 'create-intro-video',
+    description: undefined,
+  }),
+  storyPrompt({
+    name: 'CTFer',
+    slug: 'ctfer',
+    description: undefined,
+  }),
+  storyPrompt({
+    name: 'Excalidraw 仙人',
+    slug: 'excalidraw',
+    description: '画成一张真正的 Excalidraw 示意图',
+  }),
+  storyPrompt({
+    name: 'Fact Check',
+    slug: 'fact-check',
+    description: undefined,
+  }),
+  storyPrompt({
+    name: '主动完成任务',
+    slug: 'gogogo',
+    description: '主动完成任务，而不是机械执行表面要求',
+  }),
   storyPrompt({
     name: 'Release notes',
     slug: 'release-notes',
     description: 'Draft release notes from merged PRs since the last tag.',
-    scope: { project: { kind: 'github', repository: 'lodyai/lody' } },
+    scope: { project: { kind: 'github', repository: 'lody-dev/lody' } },
   }),
-  storyPrompt({ name: 'Fix lint', slug: 'fix-lint', description: undefined }),
+  storyPrompt({}),
+  storyPrompt({
+    name: 'Check staging build',
+    slug: 'staging-build',
+    description: 'Inspect the latest deployment config before shipping.',
+    mentions: [
+      {
+        start: 0,
+        end: 13,
+        label: '@package.json',
+        target: {
+          kind: 'file',
+          project: { kind: 'github', repository: 'lody-dev/site' },
+          path: 'package.json',
+        },
+      },
+    ],
+  }),
   storyPrompt({
     name: 'Team standup summary',
     slug: 'standup',
@@ -165,10 +252,10 @@ function PromptsCatalogFixture({
   ]);
   const runtime = useMemo(() => {
     const entries: PromptShortcutIndexEntry[] = prompts.map(
-      ({ prompt: _prompt, mentions: _mentions, ...entry }) => ({
+      ({ prompt: _prompt, mentions, ...entry }) => ({
         ...entry,
         bodyDocId: entry.id,
-        dependencySummary: [],
+        dependencySummary: mentions.map((mention) => mention.target),
       })
     );
     const snapshot = { entries, pendingIds: [], errors: {}, loading: false };
@@ -246,11 +333,132 @@ const previewAccess = [
     updatedAt: 1,
   },
 ];
+const previewShare = (index: number, title: string, status: 'active' | 'revoked') => ({
+  shareId: `settings-story-share-${index}`,
+  rootSessionId: `settings-story-session-${index}`,
+  publisherUserId: index === 2 ? 'settings-story-teammate' : 'settings-story-user',
+  status,
+  revision: 3 - index,
+  credentialVersion: 1,
+  title,
+  createdAt: Date.parse('2026-11-2' + index + 'T09:00:00Z'),
+  updatedAt: Date.parse('2026-11-2' + (index + 3) + 'T15:30:00Z'),
+  totalBytes: 180_000 * (index + 1),
+  conversationCount: index + 1,
+  canManage: true,
+  canRevoke: true,
+});
+const previewRepos = [
+  {
+    id: 101,
+    repositoryId: 101,
+    fullName: 'lody-dev/lody',
+    repoFullName: 'lody-dev/lody',
+    name: 'lody',
+    private: true,
+    enabled: true,
+  },
+  {
+    id: 102,
+    repositoryId: 102,
+    fullName: 'lody-dev/site',
+    repoFullName: 'lody-dev/site',
+    name: 'site',
+    private: false,
+    enabled: true,
+  },
+];
 const previewQueries: Record<string, unknown> = {
+  'github:getWorkspaceRepositories': previewRepos.map(
+    ({ id, fullName, name, private: isPrivate }) => ({
+      id,
+      fullName,
+      name,
+      private: isPrivate,
+    })
+  ),
+  'github:listWorkspaceReposWithStatus': previewRepos.map(
+    ({ repoFullName, name, repositoryId, private: isPrivate, enabled }) => ({
+      repoFullName,
+      name,
+      repositoryId,
+      private: isPrivate,
+      enabled,
+    })
+  ),
+  'sessionSharing:list': {
+    page: [
+      previewShare(0, '修复侧边栏未读状态', 'active'),
+      previewShare(1, '设置页分组调研', 'active'),
+      previewShare(2, 'Release checklist review', 'active'),
+    ],
+    isDone: true,
+    continueCursor: '',
+  },
+  'workspaceJoinRequests:getOwnerState': {
+    activeLink: null,
+    pendingRequests: [],
+    hasMorePendingRequests: false,
+  },
   'machines:listVisibleMachines': previewAccess,
   'localProjects:listVisibleLocalProjects': [],
   'machineCredentials:getMachineCredentialState': { revocableCount: 1 },
   'machinePairing:listPendingMachinePairings': [],
+  'feedback:listMine': [
+    {
+      id: 'k579a8f2c1b0e4d3',
+      source: 'app',
+      description: 'Electron 窗口分屏调整宽度后，左侧会话列表偶尔卡住无法滚动。',
+      status: 'fixed',
+      publicPrUrl: 'https://github.com/LodyAI/Lody/pull/4128',
+      publicPrNumber: 4128,
+      fixedInVersion: '0.114.0',
+      note: null,
+      hasDiagnostics: true,
+      createdAt: Date.UTC(2026, 11, 18),
+      updatedAt: Date.UTC(2026, 11, 20),
+    },
+    {
+      id: 'k578c3d1a9f0e2b7',
+      source: 'mcp',
+      description:
+        'lody_session_status_many 在批量查询离线机器时返回报错信息不够直观，建议直接提示机器离线。',
+      status: 'in_progress',
+      publicPrUrl: 'https://github.com/LodyAI/Lody/pull/4185',
+      publicPrNumber: 4185,
+      fixedInVersion: null,
+      note: '正在完善离线状态错误码与文案。',
+      hasDiagnostics: false,
+      createdAt: Date.UTC(2026, 11, 19),
+      updatedAt: Date.UTC(2026, 11, 20),
+    },
+    {
+      id: 'k576e9a4b2c8d1f5',
+      source: 'app',
+      description: '开启端到端加密后希望支持服务端全局历史消息全文搜索。',
+      status: 'wontfix',
+      publicPrUrl: null,
+      publicPrNumber: null,
+      fixedInVersion: null,
+      note: '出于端到端加密的零知识设计，服务端无法读取加密工作区内容，暂不支持云端全文搜索；本地索引搜索已在规划中。',
+      hasDiagnostics: false,
+      createdAt: Date.UTC(2026, 11, 15),
+      updatedAt: Date.UTC(2026, 11, 16),
+    },
+    {
+      id: 'k57a1b7e4d3c9f02',
+      source: 'mcp',
+      description: '支持在设置页直接查看自己所有历史反馈与修复版本。',
+      status: 'open',
+      publicPrUrl: null,
+      publicPrNumber: null,
+      fixedInVersion: null,
+      note: null,
+      hasDiagnostics: false,
+      createdAt: Date.UTC(2026, 11, 21),
+      updatedAt: Date.UTC(2026, 11, 21),
+    },
+  ],
 };
 /** Nothing is shared: every machine is the owner's private machine. */
 const privatePreviewQueries: Record<string, unknown> = {
@@ -274,7 +482,10 @@ const privatePreviewCloudApi = createPreviewCloudApi(privatePreviewQueries);
 function MachinesCatalogFixture({
   allPrivate = false,
   initialSelectedMachineId = previewSourceId,
+  tab = 'machines',
 }: {
+  /** The page to open over the machine fixture (Machines, Projects or AI Providers). */
+  tab?: SettingsTabId;
   allPrivate?: boolean;
   initialSelectedMachineId?: MachineId | null;
 }) {
@@ -414,7 +625,7 @@ function MachinesCatalogFixture({
     });
     next.set(userAtom, { id: previewOwnerId, name: '示例用户', email: 'preview@example.com' });
     next.set(settingsDialogOpenAtom, true);
-    next.set(settingsActiveTabAtom, 'machines');
+    next.set(settingsActiveTabAtom, tab);
     next.set(settingsSelectedMachineIdAtom, initialSelectedMachineId);
     next.set(
       machineMetaCacheAtom,
@@ -447,9 +658,11 @@ function MachinesCatalogFixture({
   });
   return (
     <PlatformContext.Provider value={platform}>
-      <Provider store={store}>
-        <DesktopSettingsModal />
-      </Provider>
+      <AuthenticatedConvexContext.Provider value={signedInConvexAuth}>
+        <Provider store={store}>
+          <DesktopSettingsModal />
+        </Provider>
+      </AuthenticatedConvexContext.Provider>
     </PlatformContext.Provider>
   );
 }
@@ -463,6 +676,46 @@ function LodyAgentEnabled({ children }: { children: ReactNode }) {
   return <>{children}</>;
 }
 
+/** The hosted product's platform: cloud kind with a read-only preview CloudApi. */
+function CloudPreviewPlatform({
+  children,
+  queriesOverride,
+}: {
+  children: ReactNode;
+  queriesOverride?: Record<string, unknown>;
+}) {
+  const parent = usePlatform();
+  const cloudApi = useMemo(
+    () =>
+      queriesOverride
+        ? createPreviewCloudApi({ ...previewQueries, ...queriesOverride })
+        : previewCloudApi,
+    [queriesOverride]
+  );
+  const platform = useMemo(
+    () => ({ ...parent, kind: 'cloud' as const, cloudApi }),
+    [parent, cloudApi]
+  );
+  return (
+    <PlatformContext.Provider value={platform}>
+      <AuthenticatedConvexContext.Provider value={signedInConvexAuth}>
+        {children}
+      </AuthenticatedConvexContext.Provider>
+    </PlatformContext.Provider>
+  );
+}
+
+/** A signed-in session, as the hosted product has once settings can open. */
+const signedInConvexAuth: AuthenticatedConvexContextValue = {
+  authSessionId: 'settings-story-session',
+  isAuthenticated: true,
+  isLoading: false,
+  isRecovering: false,
+  confirmedUnauthenticated: false,
+  claimAutomaticCommand: () => false,
+  requestAuthRecovery: () => {},
+};
+
 function SettingsModalStory({
   tab,
   roles = [storyRole],
@@ -470,6 +723,8 @@ function SettingsModalStory({
   solo = false,
   noneShared = false,
   machinesListOnly = false,
+  encrypted = false,
+  queriesOverride,
 }: {
   tab: SettingsTabId;
   roles?: readonly AgentRole[];
@@ -480,40 +735,47 @@ function SettingsModalStory({
   noneShared?: boolean;
   /** Start on the Machines fleet list instead of opening a specific machine detail. */
   machinesListOnly?: boolean;
+  encrypted?: boolean;
+  queriesOverride?: Record<string, unknown>;
 }) {
   return (
     <SettingsStoryProviders
-      multiMember={tab === 'machines' && !solo}
-      capabilities={
-        tab === 'machines' ? ['cloudAccount', 'remoteMachines', 'teamSharing'] : ['cloudAccount']
+      multiMember={
+        (tab === 'machines' && !solo) || tab === 'agents' || tab === 'people' || tab === 'workspace'
       }
+      capabilities={PLATFORM_CAPABILITIES}
     >
       <RoutedStory>
-        {tab === 'machines' ? (
+        {tab === 'machines' || tab === 'agents' ? (
           <MachinesCatalogFixture
+            tab={tab}
             allPrivate={solo || noneShared}
-            initialSelectedMachineId={machinesListOnly ? null : previewSourceId}
+            initialSelectedMachineId={
+              machinesListOnly || tab !== 'machines' ? null : previewSourceId
+            }
           />
         ) : (
-          <Provider>
-            <OpenModalAt tab={tab}>
-              {tab === 'agent-roles' ? (
-                <RolesCatalogFixture roles={roles}>
+          <CloudPreviewPlatform queriesOverride={queriesOverride}>
+            <Provider>
+              <OpenModalAt tab={tab} encrypted={encrypted}>
+                {tab === 'agent-roles' ? (
+                  <RolesCatalogFixture roles={roles}>
+                    <DesktopSettingsModal />
+                  </RolesCatalogFixture>
+                ) : tab === 'prompt-shortcuts' ? (
+                  <PromptsCatalogFixture prompts={prompts}>
+                    <DesktopSettingsModal />
+                  </PromptsCatalogFixture>
+                ) : tab === 'lody-agent' ? (
+                  <LodyAgentEnabled>
+                    <DesktopSettingsModal />
+                  </LodyAgentEnabled>
+                ) : (
                   <DesktopSettingsModal />
-                </RolesCatalogFixture>
-              ) : tab === 'prompt-shortcuts' ? (
-                <PromptsCatalogFixture prompts={prompts}>
-                  <DesktopSettingsModal />
-                </PromptsCatalogFixture>
-              ) : tab === 'lody-agent' ? (
-                <LodyAgentEnabled>
-                  <DesktopSettingsModal />
-                </LodyAgentEnabled>
-              ) : (
-                <DesktopSettingsModal />
-              )}
-            </OpenModalAt>
-          </Provider>
+                )}
+              </OpenModalAt>
+            </Provider>
+          </CloudPreviewPlatform>
         )}
       </RoutedStory>
     </SettingsStoryProviders>
@@ -597,6 +859,66 @@ export const PromptsTab: Story = {
   render: () => <SettingsModalStory tab="prompt-shortcuts" />,
 };
 
+export const DarkModePromptsTab: Story = {
+  render: () => (
+    <div className="dark">
+      <SettingsModalStory tab="prompt-shortcuts" />
+    </div>
+  ),
+};
+
 export const PromptsEmptyTab: Story = {
   render: () => <SettingsModalStory tab="prompt-shortcuts" prompts={[]} />,
+};
+
+/** Workspace › General: name and icon, Sharing & export rows, danger zone. */
+export const WorkspaceGeneralTab: Story = {
+  render: () => <SettingsModalStory tab="workspace" />,
+};
+
+/** An encrypted workspace adds Encryption to the Workspace group. */
+export const EncryptedWorkspaceGeneralTab: Story = {
+  render: () => <SettingsModalStory tab="workspace" encrypted />,
+};
+
+/** Workspace › Members: the member list, invitations and the invite action. */
+export const MembersTab: Story = {
+  render: () => <SettingsModalStory tab="people" />,
+};
+
+/** Workspace › Projects, ending in the GitHub connection row. */
+export const ProjectsTab: Story = {
+  render: () => <SettingsModalStory tab="projects" />,
+};
+
+/** Agent › AI Providers (formerly Agents). */
+export const AiProvidersTab: Story = {
+  render: () => <SettingsModalStory tab="agents" />,
+};
+
+/** Projects › GitHub connection, a sub-page titled under its parent. */
+export const GitHubConnectionTab: Story = {
+  render: () => <SettingsModalStory tab="github" />,
+};
+
+/** General › Shared links, a sub-page titled under its parent. */
+export const SharedLinksTab: Story = {
+  render: () => <SettingsModalStory tab="shares" />,
+};
+
+/** Settings → Feedback: unified history of App and MCP feedback with fix status. */
+export const FeedbackTab: Story = {
+  render: () => <SettingsModalStory tab="feedback" />,
+};
+
+export const DarkModeFeedbackTab: Story = {
+  render: () => (
+    <div className="dark">
+      <SettingsModalStory tab="feedback" />
+    </div>
+  ),
+};
+
+export const FeedbackEmptyTab: Story = {
+  render: () => <SettingsModalStory tab="feedback" queriesOverride={{ 'feedback:listMine': [] }} />,
 };

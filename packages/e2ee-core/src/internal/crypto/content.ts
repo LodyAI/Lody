@@ -12,7 +12,6 @@ import {
   encodeContentHeader,
   CONTENT_NONCE_BYTES,
   CONTENT_TAG_BYTES,
-  MAX_CONTENT_BYTES,
   type ContentScope,
   type ContentHeader,
 } from '../foundation/content-format';
@@ -110,7 +109,6 @@ export function sealContentAead(
 ): Result.Result<SealedContentAead, ContentError> {
   return Result.gen(function* () {
     if (!(plaintext instanceof Uint8Array)) return yield* fail('invalid-content-plaintext');
-    if (plaintext.byteLength > MAX_CONTENT_BYTES) return yield* fail('content-too-large');
     const prefix = yield* encodeContentHeader(trustedHeader);
     const aad = yield* contentAad(trustedHeader, prefix, additionalData);
     const secret = yield* keyForScope(key, trustedHeader);
@@ -155,11 +153,7 @@ export function openContentAead(
   return Result.gen(function* () {
     if (!(nonce instanceof Uint8Array) || nonce.byteLength !== CONTENT_NONCE_BYTES)
       return yield* fail('invalid-content-nonce');
-    if (
-      !(ciphertext instanceof Uint8Array) ||
-      ciphertext.byteLength < CONTENT_TAG_BYTES ||
-      ciphertext.byteLength > MAX_CONTENT_BYTES + CONTENT_TAG_BYTES
-    )
+    if (!(ciphertext instanceof Uint8Array) || ciphertext.byteLength < CONTENT_TAG_BYTES)
       return yield* fail('invalid-content-ciphertext');
     const prefix = yield* encodeContentHeader(trustedHeader);
     const aad = yield* contentAad(trustedHeader, prefix, additionalData);

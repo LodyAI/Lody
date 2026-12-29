@@ -1,10 +1,17 @@
+import { useRequestedDeviceName } from '@/components/e2ee/e2ee-device-note';
+import { rememberE2eeDeviceApproval } from '@/lib/e2ee-device-notes';
 import { isRequestUnavailable, requestFailureCode } from '@/lib/e2ee-actionable-failure';
 import * as stylex from '@stylexjs/stylex';
 import { Result } from 'effect';
 import { Check, Copy, ScanLine } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { PAIRING_URL_PREFIX, parsePairingString } from '@lody/e2ee-core/protocol';
+import {
+  derivePairingKeys,
+  disposePairingKeys,
+  PAIRING_URL_PREFIX,
+  parsePairingString,
+} from '@lody/e2ee-core/protocol';
 import {
   accountPairingErrorCode,
   type E2eeAccountPairingApproval,
@@ -20,9 +27,12 @@ import { Spinner } from '@lody/ui/spinner';
 import { Textarea } from '@lody/ui/textarea';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text as type } from '@lody/ui/tokens/scales.stylex';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { classifyE2eeControlFailure, custodyFailureMessage } from '@/lib/e2ee-control-failure';
 import { useIsHandheldScanner } from '@/hooks/use-mobile';
+import { usePoll } from '@/hooks/use-poll';
 import { LedgerQrCode, useQrCamera } from './e2ee-ledger-verification';
+import { isWebE2eeShell } from './e2ee-pairing-shared';
 import { E2eeDevicePairArt } from '../e2ee/e2ee-illustrations';
 
 /** A card of its own, or a plain column inside the card that hosts it. */
@@ -91,6 +101,17 @@ export function localCodeError(input: string): string | null {
   }
   return `e2ee.accountPair.code.${parsed.failure.code}`;
 }
+/** The public request identity of a code, for cancelling exactly the request sent under it. */
+export function pairingLookupId(input: string): string | null {
+  const secret = parsePairingString(input);
+  if (Result.isFailure(secret)) return null;
+  const keys = derivePairingKeys(secret.success);
+  secret.success.fill(0);
+  if (Result.isFailure(keys)) return null;
+  const id = Array.from(keys.success.lookupId, (byte) => byte.toString(16).padStart(2, '0'));
+  disposePairingKeys(keys.success);
+  return id.join('');
+}
 /** Host refusals become specific messages; anything else keeps the custody wording. */
 export function failureKey(error: unknown) {
   const code =
@@ -102,82 +123,46 @@ export function failureKey(error: unknown) {
     ? 'e2ee.accountPair.error.unavailable'
     : 'e2ee.accountPair.error.failed';
 }
-/** Runs `tick` every `ms` while `active`, never overlapping; the latest `tick` is used.
- * An optional `subscribe` hint runs it at once on a change; the poll stays the fallback,
- * and the hint is released whenever the poll stops. */
-function usePoll(
-  active: boolean,
-  ms: number,
-  tick: () => Promise<void>,
-  subscribe?: (changed: () => void) => () => void,
-  immediate = false
-) {
-  const latest = useRef(tick);
-  latest.current = tick;
-  useEffect(() => {
-    if (!active) return undefined;
-    let running = false;
-    let again = false;
-    let stopped = false;
-    const run = () => {
-      if (running) {
-        again = true;
-        return;
-      }
-      running = true;
-      void latest.current().finally(() => {
-        running = false;
-        if (again && !stopped) {
-          again = false;
-          run();
-        }
-      });
-    };
-    let unsubscribe: (() => void) | undefined;
-    try {
-      unsubscribe = subscribe?.(run);
-    } catch {
-      /* Live hints are optional; the poll still reads the same verified state. */
-    }
-    const timer = setInterval(
-      () => {
-        if (!running) run();
-      },
-      unsubscribe === undefined ? ms : Math.max(ms, 8_000)
-    );
-    const onOnline = () => {
-      if (!running) run();
-    };
-    window.addEventListener('online', onOnline);
-    if (immediate) run();
-    return () => {
-      stopped = true;
-      clearInterval(timer);
-      window.removeEventListener('online', onOnline);
-      unsubscribe?.();
-    };
-  }, [active, ms, subscribe, immediate]);
-}
-function CopyCodeButton({ value }: { value: string }) {
+export function CopyCodeButton({ value }: { value: string }) {
   const { t } = useTranslation();
-  const [copied, setCopied] = useState(false);
+  const live = useLive();
+  const [status, setStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
   return (
-    <Button
-      variant="secondary"
-      size="small"
-      onClick={() => {
-        void navigator.clipboard?.writeText(value).then(() => {
-          setCopied(true);
+    <>
+      <Button
+        variant="secondary"
+        size="small"
+        onClick={() => {
           clearTimeout(timer.current);
-          timer.current = setTimeout(() => setCopied(false), 2000);
-        });
-      }}
-    >
-      {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-      {t(copied ? 'e2ee.accountPair.copied' : 'e2ee.accountPair.copyCode')}
-    </Button>
+          void copyTextToClipboard(value).then(
+            () => {
+              if (!live.current) return;
+              setStatus('copied');
+              timer.current = setTimeout(() => {
+                if (live.current) setStatus('idle');
+              }, 2000);
+            },
+            () => {
+              if (live.current) setStatus('failed');
+            }
+          );
+        }}
+      >
+        {status === 'copied' ? (
+          <Check size={14} aria-hidden="true" />
+        ) : (
+          <Copy size={14} aria-hidden="true" />
+        )}
+        {t(status === 'copied' ? 'e2ee.accountPair.copied' : 'e2ee.accountPair.copyCode')}
+      </Button>
+      {status === 'failed' && (
+        <p role="status" {...stylex.props(styles.muted)}>
+          {t('e2ee.accountPair.copyFailed')}
+        </p>
+      )}
+    </>
   );
 }
 function useLive() {
@@ -277,7 +262,12 @@ export function E2eeAccountPairingRequest(props: {
       try {
         const retained = (await runtime.accountPairingRequest?.()) ?? null;
         if (cancelled) return;
-        if (retained?.status === 'waiting' || !props.autoStart) accept(retained);
+        if (
+          retained?.status === 'waiting' ||
+          retained?.status === 'upgrade-required' ||
+          !props.autoStart
+        )
+          accept(retained);
         else await start();
       } catch (failure) {
         if (cancelled) return;
@@ -328,9 +318,7 @@ export function E2eeAccountPairingRequest(props: {
   const { video, state: cameraState } = useQrCamera(camera, (scanned) => {
     setCamera(false);
     const value = scanned.trim();
-    const wrong = /^lody:\/\/auto-pair\?/i.test(value)
-      ? 'e2ee.instantQr.wrongRole'
-      : localCodeError(value);
+    const wrong = localCodeError(value);
     if (wrong) return setError(wrong);
     setEntering(false);
     setInput('');
@@ -460,7 +448,24 @@ export function E2eeAccountPairingRequest(props: {
         </p>
       )}
 
-      {terminal && <p role="status">{t(`e2ee.accountPair.request.${state.status}`)}</p>}
+      {terminal && (
+        <>
+          <p role="status">
+            {state.status === 'upgrade-required'
+              ? t(
+                  isWebE2eeShell()
+                    ? 'e2ee.accountPair.upgrade.web'
+                    : 'e2ee.accountPair.upgrade.help'
+                )
+              : t(`e2ee.accountPair.request.${state.status}`)}
+          </p>
+          {state.status === 'upgrade-required' && isWebE2eeShell() && (
+            <div {...stylex.props(styles.actions)}>
+              <Button onClick={() => window.location.reload()}>{t('common.refresh')}</Button>
+            </div>
+          )}
+        </>
+      )}
       {entering && (
         <>
           {canScan &&
@@ -489,8 +494,8 @@ export function E2eeAccountPairingRequest(props: {
             <p {...stylex.props(styles.muted)}>
               {t(
                 cameraState === 'denied'
-                  ? 'e2ee.verify.cameraDenied'
-                  : 'e2ee.verify.cameraUnavailable'
+                  ? 'e2ee.pairing.cameraDenied'
+                  : 'e2ee.scanJoin.cameraUnavailable'
               )}
             </p>
           )}
@@ -589,6 +594,7 @@ export function E2eeAccountPairingApprove(props: {
 }) {
   const { runtime } = props;
   const { t } = useTranslation();
+  const requestedName = useRequestedDeviceName();
   const live = useLive();
   const [phase, setPhase] = useState<ApprovePhase>({ kind: 'enter' });
   const [busy, setBusy] = useState(false);
@@ -666,8 +672,8 @@ export function E2eeAccountPairingApprove(props: {
             <p {...stylex.props(styles.muted)}>
               {t(
                 cameraState === 'denied'
-                  ? 'e2ee.verify.cameraDenied'
-                  : 'e2ee.verify.cameraUnavailable'
+                  ? 'e2ee.pairing.cameraDenied'
+                  : 'e2ee.scanJoin.cameraUnavailable'
               )}
             </p>
           )}
@@ -697,8 +703,11 @@ export function E2eeAccountPairingApprove(props: {
           </Alert.Root>
           <dl {...stylex.props(styles.facts)}>
             <dt {...stylex.props(styles.term)}>{t('e2ee.accountPair.approve.device')}</dt>
-            <dd data-testid="e2ee-account-pairing-device" {...stylex.props(styles.detail)}>
-              {phase.preview.deviceName}
+            <dd {...stylex.props(styles.detail)}>
+              <span data-testid="e2ee-account-pairing-device">
+                {requestedName(phase.preview.deviceName)}
+              </span>
+              <p {...stylex.props(styles.muted)}>{t('e2ee.addPhone.confirm.device')}</p>
             </dd>
             <dt {...stylex.props(styles.term)}>{t('e2ee.accountPair.approve.location')}</dt>
             <dd {...stylex.props(styles.detail)}>
@@ -745,6 +754,10 @@ export function E2eeAccountPairingApprove(props: {
               disabled={busy || selected.size === 0}
               onClick={() =>
                 void run(async () => {
+                  rememberE2eeDeviceApproval(
+                    phase.preview.workspaces.filter((item) => selected.has(item.workspaceId)),
+                    phase.preview.deviceName
+                  );
                   const result = await runtime.approveAccountPairing!({
                     pairingString: phase.pairingString,
                     requestId: phase.preview.requestId,
@@ -757,7 +770,9 @@ export function E2eeAccountPairingApprove(props: {
                 })
               }
             >
-              {t('e2ee.accountPair.approve.approve', { device: phase.preview.deviceName })}
+              {t('e2ee.accountPair.approve.approve', {
+                device: requestedName(phase.preview.deviceName),
+              })}
             </Button>
             {runtime.declineAccountPairing && (
               <Button

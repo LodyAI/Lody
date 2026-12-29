@@ -4,7 +4,7 @@ import { nativeScrollbar } from '../scroll-area/surface';
 import { forwardRef, type ComponentProps, type ReactNode } from 'react';
 import { appendClassName } from '../internal/class-name';
 import { portalClassName, usePopupContainer, type PopupContainer } from '../popup/portal-container';
-import { hiddenSurfaceForSide, surface } from '../popup/surface';
+import { popupTransition, surface } from '../popup/surface';
 import { useForcedThemeClassNames } from '../theme/theme';
 
 /** The gap between a card and what it previews; the rules' rise distance. */
@@ -76,15 +76,14 @@ export const PreviewCardContent = forwardRef<HTMLDivElement, PreviewCardContentP
             onPointerEnter={onPointerEnter}
             onPointerLeave={onPointerLeave}
             className={(state) => {
-              const hidden =
-                !noAnimation &&
-                (state.transitionStatus === 'starting' || state.transitionStatus === 'ending');
+              const { ending, hidden } = popupTransition(state, noAnimation);
               return appendClassName(
                 stylex.props(
                   surface.popup,
                   nativeScrollbar,
                   surface.popupPanel,
-                  hidden && hiddenSurfaceForSide(state.side),
+                  ending,
+                  hidden,
                   noAnimation && surface.popupNoTransition
                 ).className,
                 className

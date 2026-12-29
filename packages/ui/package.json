@@ -24,6 +24,7 @@
     "./dialog": "./src/dialog/dialog.tsx",
     "./dialog/dialog.tokens.stylex": "./src/dialog/dialog.tokens.stylex.ts",
     "./disclosure/disclosure.tokens.stylex": "./src/disclosure/disclosure.tokens.stylex.ts",
+    "./dom-realm": "./src/dom/realm.ts",
     "./drawer": "./src/drawer/drawer.tsx",
     "./feedback/feedback.tokens.stylex": "./src/feedback/feedback.tokens.stylex.ts",
     "./field": "./src/field/field.tsx",
@@ -32,6 +33,7 @@
     "./gallery": "./src/gallery/gallery.tsx",
     "./input": "./src/field/input.tsx",
     "./kbd": "./src/kbd/kbd.tsx",
+    "./labels": "./src/labels/labels.tsx",
     "./menu": "./src/menu/menu.tsx",
     "./menubar": "./src/menu/menubar.tsx",
     "./number-field": "./src/field/number-field.tsx",
@@ -48,6 +50,7 @@
     "./select": "./src/field/select.tsx",
     "./separator": "./src/separator/separator.tsx",
     "./skeleton": "./src/feedback/skeleton.tsx",
+    "./slider": "./src/field/slider.tsx",
     "./spinner": "./src/feedback/spinner.tsx",
     "./pagination": "./src/table/pagination.tsx",
     "./switch": "./src/field/switch.tsx",
@@ -65,7 +68,7 @@
     "./tooltip/tooltip.tokens.stylex": "./src/tooltip/tooltip.tokens.stylex.ts"
   },
   "scripts": {
-    "typecheck": "tsgo --noEmit -p tsconfig.json",
+    "typecheck": "tsrs --noEmit --fast -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest"
   },

@@ -5,6 +5,7 @@ import type {
   LocalProjectMeta,
   MachineId,
   MachineMeta,
+  RemoteRepoRef,
   WorkspaceId,
 } from '@lody/shared';
 
@@ -24,6 +25,7 @@ export type LocalProjectObservedGitState =
       nextCursor?: string;
       totalCount: number;
       githubRepoFullName?: string | null;
+      remoteRepo?: RemoteRepoRef | null;
       summaryOnly?: boolean;
     };
 
@@ -71,6 +73,7 @@ export function deriveLocalProjectGitStateFromMeta(
     truncated: pinnedBranches.length > 0,
     totalCount: pinnedBranches.length,
     githubRepoFullName: meta.githubRepoFullName?.trim() || null,
+    remoteRepo: meta.remoteRepo ?? null,
     summaryOnly: true,
   };
 }
@@ -94,6 +97,7 @@ export function toObservedLocalProjectGitState(
     ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
     totalCount: result.totalCount,
     githubRepoFullName: meta?.githubRepoFullName?.trim() || null,
+    remoteRepo: meta?.remoteRepo ?? null,
     summaryOnly: false,
   };
 }

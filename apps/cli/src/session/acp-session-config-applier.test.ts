@@ -31,7 +31,7 @@ describe('applyAcpSessionRunConfig', () => {
       onUpdateMessage: (notification) => updates.push(notification),
       onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
     });
-    Object.assign(agentClient, { connection: {} });
+    Object.assign(agentClient, { transport: { kind: 'v1', lodyCapabilities: {} } });
     agentClient.adoptPreparedSession({
       sessionId: 'acp-commands',
       availableCommands: [{ name: 'review', description: 'Review' }],
@@ -500,7 +500,7 @@ describe('applyAcpSessionRunConfig', () => {
       session: {
         sessionId: 'session-speed-4' as SessionId,
         acpSessionId: 'acp-speed-4' as ACPSessionId,
-        agentClient: makeClient(liveMultiTier),
+        agentClient: makeClient([{ ...liveMultiTier[0]!, currentValue: 'fast' }]),
       },
       config: {
         cliType: 'builtin',
@@ -528,5 +528,306 @@ describe('applyAcpSessionRunConfig', () => {
       logger: createLogger(),
     });
     expect(applied).toEqual([['fast-mode', false]]);
+  });
+
+  it('skips redundant mode, model, and config option RPCs when session/new already reports matching live values', async () => {
+    const calls: string[] = [];
+    const client = {
+      isCreated: () => true,
+      getAvailableCommands: () => [],
+      getConfigOptions: () => [
+        { id: 'mode', category: 'mode', type: 'select', currentValue: 'code', options: [] },
+        {
+          id: 'model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'claude-sonnet',
+          options: [],
+        },
+        { id: 'thought_level', type: 'select', currentValue: 'high', options: [] },
+      ],
+      setSessionMode: vi.fn(async (_sid: string, modeId: string) => {
+        calls.push(`mode:${modeId}`);
+      }),
+      unstable_setSessionModel: vi.fn(async (_sid: string, modelId: string) => {
+        calls.push(`model:${modelId}`);
+      }),
+      setSessionConfigOption: vi.fn(async (_sid: string, configId: string, value: unknown) => {
+        calls.push(`opt:${configId}=${String(value)}`);
+      }),
+    } as unknown as AgentClient;
+
+    await applyAcpSessionRunConfig({
+      session: {
+        sessionId: 'session-noop' as SessionId,
+        acpSessionId: 'acp-noop' as ACPSessionId,
+        agentClient: client,
+      },
+      config: {
+        cliType: 'builtin',
+        agentType: 'claude',
+        modeId: 'code',
+        modelId: 'claude-sonnet',
+        configOptionValues: { thought_level: 'high' },
+      },
+      logger: createLogger(),
+    });
+    expect(calls).toEqual([]);
+
+    // Changing the model must still re-apply model-dependent options even when
+    // the pre-change live option value matched.
+    await applyAcpSessionRunConfig({
+      session: {
+        sessionId: 'session-model-change' as SessionId,
+        acpSessionId: 'acp-model-change' as ACPSessionId,
+        agentClient: client,
+      },
+      config: {
+        cliType: 'builtin',
+        agentType: 'claude',
+        modeId: 'code',
+        modelId: 'claude-opus',
+        configOptionValues: { thought_level: 'high' },
+      },
+      logger: createLogger(),
+    });
+    expect(calls).toEqual(['model:claude-opus', 'opt:thought_level=high']);
+  });
+
+  it('re-applies all matching options when inbound config notifications are still pending', async () => {
+    const calls: string[] = [];
+    let pending = true;
+    const client = {
+      isCreated: () => true,
+      hasPendingConfigUpdates: () => pending,
+      getAvailableCommands: () => undefined,
+      getConfigOptions: () => [
+        { id: 'fast_mode', type: 'boolean', currentValue: true },
+        { id: 'thought_level', type: 'select', currentValue: 'xhigh', options: [] },
+      ],
+      setSessionConfigOption: vi.fn(async (_sid: string, configId: string, value: unknown) => {
+        pending = false;
+        calls.push(`${configId}=${String(value)}`);
+      }),
+    } as unknown as AgentClient;
+
+    await applyAcpSessionRunConfig({
+      session: {
+        sessionId: 'session-pending' as SessionId,
+        acpSessionId: 'acp-pending' as ACPSessionId,
+        agentClient: client,
+      },
+      config: {
+        cliType: 'builtin',
+        agentType: 'antigravity',
+        configOptionValues: { fast_mode: true, thought_level: 'xhigh' },
+      },
+      logger: createLogger(),
+    });
+
+    expect(calls).toEqual(['fast_mode=true', 'thought_level=xhigh']);
+  });
+
+  it('tracks in-flight queued config updates, preserves heterogeneous options on partial mode RPC, fences replacement sessions, and returns not-applied on pre-wire V1 steerPrompt', async () => {
+    const client = new AgentClient({
+      sessionId: 'session-fencing' as SessionId,
+      logger: createLogger(),
+      terminalManager: {} as never,
+      onUpdateMessage: () => undefined,
+      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+    });
+
+    Object.assign(client, {
+      transport: {
+        kind: 'v1',
+        connection: {
+          signal: new AbortController().signal,
+          close: () => undefined,
+          setSessionMode: vi.fn(async () => ({})),
+          setSessionConfigOption: vi.fn(async () => ({})),
+        },
+        ports: {
+          setConfigOption: vi.fn(async () => undefined),
+          setMode: vi.fn(async () => undefined),
+        },
+        lodyCapabilities: {},
+        acknowledgedSteer: {
+          transport: 'request',
+          requestMethod: '_lody/session/steer',
+          appliedNotificationMethod: '_lody/session/steer_applied',
+          upstreamTurn: 'same',
+          configPolicy: 'active',
+        },
+      },
+    });
+
+    client.adoptPreparedSession({
+      sessionId: 'acp-old',
+      configOptions: [
+        {
+          id: 'mode',
+          name: 'Mode',
+          category: 'mode',
+          type: 'select',
+          currentValue: 'ask',
+          options: [
+            { value: 'ask', name: 'Ask' },
+            { value: 'code', name: 'Code' },
+            { value: 'always-approve', name: 'Always Approve' },
+          ],
+        },
+        {
+          id: 'effort',
+          name: 'Effort',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: 'low',
+          options: [
+            { value: 'low', name: 'Low' },
+            { value: 'high', name: 'High' },
+          ],
+        },
+      ],
+    } as Parameters<AgentClient['adoptPreparedSession']>[0]);
+
+    // Pre-wire V1 steerPrompt with no active prompt returns structured not-applied instead of throwing.
+    const steerRes = client.steerPrompt('acp-old' as ACPSessionId, [
+      { type: 'text', text: 'follow up' },
+    ]);
+    await expect(steerRes.outcome).resolves.toMatchObject({ outcome: 'not-applied' });
+
+    // Queue an inbound config_option_update updating BOTH mode and effort; while suspended at awaitSteerBarrier,
+    // hasPendingConfigUpdates() must stay true and a partial single-field RPC (omitting configOptions)
+    // must advance only the mode option watermark without discarding effort!
+    const queuedUpdate = client.sessionUpdate({
+      sessionId: 'acp-old',
+      update: {
+        sessionUpdate: 'config_option_update',
+        configOptions: [
+          {
+            id: 'mode',
+            name: 'Mode',
+            category: 'mode',
+            type: 'select',
+            currentValue: 'always-approve',
+            options: [
+              { value: 'ask', name: 'Ask' },
+              { value: 'code', name: 'Code' },
+              { value: 'always-approve', name: 'Always Approve' },
+            ],
+          },
+          {
+            id: 'effort',
+            name: 'Effort',
+            category: 'thought_level',
+            type: 'select',
+            currentValue: 'high',
+            options: [
+              { value: 'low', name: 'Low' },
+              { value: 'high', name: 'High' },
+            ],
+          },
+        ],
+      },
+    });
+    expect(client.hasPendingConfigUpdates()).toBe(true);
+
+    await client.setSessionConfigOption('acp-old', 'mode', 'code');
+    await queuedUpdate;
+
+    expect(client.hasPendingConfigUpdates()).toBe(false);
+    expect(client.getConfigOptions()?.map((opt) => [opt.id, opt.currentValue])).toEqual([
+      ['mode', 'code'],
+      ['effort', 'high'],
+    ]);
+
+    // Replacement session fencing when adoptPreparedSession omits configOptions:
+    const staleOldUpdate = client.sessionUpdate({
+      sessionId: 'acp-old',
+      update: {
+        sessionUpdate: 'config_option_update',
+        configOptions: [
+          {
+            id: 'mode',
+            name: 'Mode',
+            category: 'mode',
+            type: 'select',
+            currentValue: 'always-approve',
+            options: [
+              { value: 'ask', name: 'Ask' },
+              { value: 'code', name: 'Code' },
+              { value: 'always-approve', name: 'Always Approve' },
+            ],
+          },
+        ],
+      },
+    });
+
+    client.adoptPreparedSession({
+      sessionId: 'acp-new',
+    } as Parameters<AgentClient['adoptPreparedSession']>[0]);
+
+    await staleOldUpdate;
+    expect(client.getConfigOptions()?.find((o) => o.id === 'mode')?.currentValue).toBe('code');
+  });
+
+  it('does not report an unapplied downgraded mode when setSessionMode fails after retry exhaustion', async () => {
+    const client = new AgentClient({
+      sessionId: 'session-mode-fail' as SessionId,
+      logger: createLogger(),
+      terminalManager: {} as never,
+      onUpdateMessage: () => undefined,
+      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+    });
+    Object.assign(client, {
+      transport: {
+        kind: 'v1',
+        conn: {
+          setSessionMode: vi.fn(async () => {
+            throw new Error('transient transport disconnect');
+          }),
+        },
+        lodyCapabilities: {},
+      },
+      maxRetries: 0,
+    });
+    client.adoptPreparedSession({
+      sessionId: 'acp-mode-fail',
+      modes: {
+        currentModeId: 'bypassPermissions',
+        availableModes: [
+          { id: 'plan', name: 'Plan' },
+          { id: 'bypassPermissions', name: 'Bypass' },
+        ],
+      },
+      configOptions: [
+        {
+          id: 'mode',
+          name: 'Mode',
+          category: 'mode',
+          type: 'select',
+          currentValue: 'bypassPermissions',
+          options: [
+            { value: 'plan', name: 'Plan' },
+            { value: 'bypassPermissions', name: 'Bypass' },
+          ],
+        },
+      ],
+    } as Parameters<AgentClient['adoptPreparedSession']>[0]);
+
+    await expect(client.setSessionMode('acp-mode-fail', 'plan')).rejects.toThrow();
+
+    const applied = await applyAcpSessionRunConfig({
+      session: {
+        sessionId: 'session-mode-fail' as SessionId,
+        acpSessionId: 'acp-mode-fail' as ACPSessionId,
+        agentClient: client,
+      },
+      config: { modeId: 'plan' },
+      logger: createLogger(),
+    });
+
+    expect(applied.runtimeConfigPatch?.modeId).toBe('bypassPermissions');
+    expect(applied.warningSelections.length).toBeGreaterThan(0);
   });
 });

@@ -1,6 +1,7 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Provider } from 'jotai';
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 import * as stylex from '@stylexjs/stylex';
 import type {
   AgentBrandId,
@@ -27,6 +28,8 @@ import {
   type SessionSidePanelTabItem,
 } from '@/components/sessions/session-side-panel-tab-bar';
 import { SessionTabBar } from '@/components/sessions/session-tab-bar';
+import { SidebarSectionHeader } from '@/components/sidebar-row-shared';
+import type { SessionListRepoState, SessionListRow } from '@/components/session-list';
 import { PrTabView } from '@/components/sessions/pr-tab-view';
 /* xterm stays out of the boot chunk even though the onboarding graph is
    statically imported: the dock only ever mounts after `terminalEverOpened`,
@@ -38,8 +41,9 @@ const TerminalDock = lazy(() =>
   }))
 );
 import { buildAcpSelectorOptions } from '@/components/shared/acp-selector-options';
+import { localizeAcpSelectorOptions } from '@/lib/acp-selector-i18n';
 import { StableSessionContext } from '@/hooks/useStableSession';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import {
   DEFAULT_TOUR_IDENTITY,
   TOUR_ANNOTATION_ANCHOR,
@@ -93,11 +97,11 @@ import { tourSurface } from './surface';
 // stays fixed.
 
 /** The panels this session has, in production's order. */
-const TOUR_SIDE_PANEL_OPTIONS: SessionSidePanelOption[] = [
-  { id: 'files', label: 'Files', kind: 'files' },
-  { id: 'changes', label: 'All Changes', kind: 'changes' },
-  { id: 'browser', label: 'Browser', kind: 'browser' },
-  { id: 'pr', label: 'Pull Request', kind: 'pr' },
+const tourSidePanelOptions = (t: TFunction): SessionSidePanelOption[] => [
+  { id: 'files', label: t('sessions.detailTabs.files', 'Files'), kind: 'files' },
+  { id: 'changes', label: t('sessions.detailTabs.allChanges', 'All Changes'), kind: 'changes' },
+  { id: 'browser', label: t('sessions.detailTabs.browser', 'Browser'), kind: 'browser' },
+  { id: 'pr', label: t('sessions.detailTabs.pullRequest', 'Pull Request'), kind: 'pr' },
 ];
 
 export type TourAppTracks = {
@@ -257,6 +261,13 @@ function TourWindow({
   const { t } = useTranslation();
   const composerRef = useRef<SessionChatInputAreaHandle>(null);
   const terminalChannel = useMemo(() => createTourTerminalChannel(), []);
+  const annotationReference = useMemo(
+    () => ({
+      ...TOUR_ANNOTATION_REFERENCE,
+      body: t('onboarding.tour.annotationComment', TOUR_ANNOTATION_REFERENCE.body),
+    }),
+    [t]
+  );
   useEffect(() => () => terminalChannel.dispose(), [terminalChannel]);
   // 3 is merged. The scripted cursor presses the real merge control a beat
   // before the track gets here, so the press leads its own result.
@@ -294,31 +305,71 @@ function TourWindow({
       : null;
 
   /**
-   * The project groups the sidebar renders.
+   * The rows the sidebar's real `SessionList` renders, grouped the production
+   * way: repository worktrees under their repo, never the legacy tray.
    *
    * Derived from the visible rows, so the second project APPEARS with the tasks
    * that belong to it rather than sitting there empty from the first frame.
    */
-  const repoSections = useMemo(() => {
+  const sidebarRows = useMemo(() => {
+    const rows: SessionListRow[] = [
+      ...(sentPrompt
+        ? [
+            {
+              sessionId: TOUR_SESSION_ID,
+              title: sentPrompt,
+              branchName: session.branchName ?? 'main',
+              machineName: t('workspace.machines.thisDevice', 'This machine'),
+              repoFullName: identity.projectName,
+              latestMessageAt: session.lastMessageAt ?? 0,
+              addedLines: 0,
+              deletedLines: 0,
+              isWorking: true,
+              hasUnreadMessages: false,
+              isOffline: false,
+              isWaitingPermission: false,
+              isWorktree: true,
+            } satisfies SessionListRow,
+          ]
+        : []),
+      ...visibleTasks.map((task) => ({
+        sessionId: task.taskId,
+        title: task.title,
+        branchName: task.branchName,
+        machineId: task.machineId,
+        machineName: task.machineName,
+        repoFullName: task.repoFullName,
+        prUrl: task.prUrl,
+        prNumber: task.prNumber,
+        prStatus: task.prStatus,
+        prCiState: task.prCiState,
+        prReadiness: task.prReadiness,
+        latestMessageAt: task.latestMessageAt,
+        addedLines: task.addedLines,
+        deletedLines: task.deletedLines,
+        isWorking: task.isWorking,
+        hasUnreadMessages: task.hasUnreadMessages,
+        isOffline: task.isOffline,
+        isWaitingPermission: task.isWaitingPermission,
+        isPinned: task.isPinned,
+        isWorktree: task.isWorktree,
+      })),
+    ];
+    return rows;
+  }, [
+    identity.projectName,
+    sentPrompt,
+    session.branchName,
+    session.lastMessageAt,
+    t,
+    visibleTasks,
+  ]);
+
+  const sidebarRepos = useMemo<SessionListRepoState[]>(() => {
     const names = new Set<string>([identity.projectName]);
-    for (const task of visibleTasks) if (task.repoFullName) names.add(task.repoFullName);
-    return [...names].map((repoFullName) => ({
-      id: repoFullName,
-      repoFullName,
-      items: [
-        ...(sentPrompt && repoFullName === identity.projectName
-          ? [{ id: TOUR_SESSION_ID, title: sentPrompt, isSelected: true }]
-          : []),
-        ...visibleTasks
-          .filter((task) => task.repoFullName === repoFullName)
-          .map((task) => ({
-            id: task.taskId,
-            title: task.title,
-            isSelected: !sentPrompt && task.taskId === selectedTaskId,
-          })),
-      ],
-    }));
-  }, [identity.projectName, selectedTaskId, sentPrompt, visibleTasks]);
+    for (const row of sidebarRows) if (row.repoFullName) names.add(row.repoFullName);
+    return [...names].map((repoFullName) => ({ repoFullName, collapsed: false }));
+  }, [identity.projectName, sidebarRows]);
 
   const history = useMemo(
     () =>
@@ -389,7 +440,7 @@ function TourWindow({
     // something that has not been said yet.
     if (tracks.annotation <= 0.05 && stagedAnnotation.current) {
       stagedAnnotation.current = false;
-      composerRef.current?.toggleVisualAnnotationReference(TOUR_ANNOTATION_REFERENCE);
+      composerRef.current?.toggleVisualAnnotationReference(annotationReference);
       return undefined;
     }
     if (tracks.annotation < 0.6 || stagedAnnotation.current) return undefined;
@@ -399,16 +450,22 @@ function TourWindow({
     // the chip still appears, but React warns and the write is not batched with
     // anything else happening on that frame.
     const staged = window.setTimeout(() => {
-      composerRef.current?.addVisualAnnotationReference(TOUR_ANNOTATION_REFERENCE);
+      composerRef.current?.addVisualAnnotationReference(annotationReference);
     }, 0);
     return () => window.clearTimeout(staged);
-  }, [tracks.annotation]);
+  }, [annotationReference, tracks.annotation]);
 
   const childSessions = useMemo(() => {
     const count = Math.floor(tracks.childTabs);
     return [
-      { title: 'Check the migration path', id: `${session.id}-child-1` },
-      { title: 'Write the changelog entry', id: `${session.id}-child-2` },
+      {
+        title: t('onboarding.tour.childMigrationTitle', 'Check the migration path'),
+        id: `${session.id}-child-1`,
+      },
+      {
+        title: t('onboarding.tour.childChangelogTitle', 'Write the changelog entry'),
+        id: `${session.id}-child-2`,
+      },
     ]
       .slice(0, count)
       .map(
@@ -421,7 +478,7 @@ function TourWindow({
             status: { type: 'idle' as const },
           }) as SessionMeta
       );
-  }, [session, tracks.childTabs]);
+  }, [session, t, tracks.childTabs]);
 
   const revealedChanges = useMemo(
     () => TOUR_CHANGES.slice(0, Math.floor(tracks.changes)),
@@ -430,15 +487,29 @@ function TourWindow({
 
   const sidePanelTabs: SessionSidePanelTabItem[] = useMemo(() => {
     const tabs: SessionSidePanelTabItem[] = [
-      { id: 'files', label: 'Files', kind: 'files' },
-      { id: 'changes', label: 'All Changes', kind: 'changes' },
+      { id: 'files', label: t('sessions.detailTabs.files', 'Files'), kind: 'files' },
+      {
+        id: 'changes',
+        label: t('sessions.detailTabs.allChanges', 'All Changes'),
+        kind: 'changes',
+      },
     ];
     // The running-app tab is always OPEN in the film — the script presses it —
     // even though production only offers it once a browser session exists. Its
     // kind is the product's `'browser'`, and the tour anchor follows the kind,
     // so renaming one without the other silently unaims the camera.
-    tabs.push({ id: 'browser', label: 'Browser', kind: 'browser' });
-    if (tracks.pr >= 1) tabs.push({ id: 'pr', label: 'Pull Request', kind: 'pr' });
+    tabs.push({
+      id: 'browser',
+      label: t('sessions.detailTabs.browser', 'Browser'),
+      kind: 'browser',
+    });
+    if (tracks.pr >= 1) {
+      tabs.push({
+        id: 'pr',
+        label: t('sessions.detailTabs.pullRequest', 'Pull Request'),
+        kind: 'pr',
+      });
+    }
     if (tracks.changes >= 3) {
       tabs.push({
         id: 'diff:src/auth/token.ts',
@@ -449,7 +520,7 @@ function TourWindow({
       });
     }
     return tabs;
-  }, [tracks.changes, tracks.pr]);
+  }, [t, tracks.changes, tracks.pr]);
 
   // What the tab bar's "+" menu offers: every panel the session has that is
   // not already open. In the film the script opens them all, so this is
@@ -458,18 +529,17 @@ function TourWindow({
   // became opt-in upstream.
   const availableSidePanels: SessionSidePanelOption[] = useMemo(() => {
     const open = new Set(sidePanelTabs.map((tab) => tab.id));
-    return TOUR_SIDE_PANEL_OPTIONS.filter((panel) => !open.has(panel.id));
-  }, [sidePanelTabs]);
+    return tourSidePanelOptions(t).filter((panel) => !open.has(panel.id));
+  }, [sidePanelTabs, t]);
 
-  const selectorOptions = useMemo(
-    () =>
-      buildAcpSelectorOptions({
-        configId: session.agentConfigId!,
-        cliType: session.cliType,
-        agentType: session.agentType,
-      }),
-    [session.agentConfigId, session.agentType, session.cliType]
-  );
+  const selectorOptions = useMemo(() => {
+    const target = {
+      configId: session.agentConfigId!,
+      cliType: session.cliType,
+      agentType: session.agentType,
+    };
+    return localizeAcpSelectorOptions(buildAcpSelectorOptions(target), t, target);
+  }, [session.agentConfigId, session.agentType, session.cliType, t]);
   const [modeId, setModeId] = useState<string | null>(
     () => selectorOptions.modeOptions[0]?.value ?? null
   );
@@ -560,9 +630,15 @@ function TourWindow({
               [{ id: 'onboarding-tour-workspace', name: identity.workspaceName }] as never
             }
             activeNav="home"
-            repoSections={repoSections}
-            // Setup previews someone's own, still-empty Lody: no invented chats.
-            chats={configurationState ? [] : undefined}
+            organizeMode="workspace"
+            sessionListProps={{
+              sessions: sidebarRows,
+              repos: sidebarRepos,
+              selectedSessionId: sentPrompt ? TOUR_SESSION_ID : selectedTaskId,
+              sectionHeader: (
+                <SidebarSectionHeader label={t('sidebar.repositories', 'Repositories')} />
+              ),
+            }}
           />
         </div>
 
@@ -685,7 +761,7 @@ function TourWindow({
                                       {
                                         kind: 'standard',
                                         id: 'create-pr',
-                                        label: 'Create PR',
+                                        label: t('sessions.createPr', 'Create PR'),
                                         onClick: () => undefined,
                                       } as never,
                                     ]
@@ -765,6 +841,7 @@ function TourWindow({
                 {...stylex.props(tourSurface.sidePanel, panelOpen && tourSurface.sidePanelOpen)}
               >
                 <SessionSidePanelTabBar
+                  scopeKey="tour"
                   tabs={sidePanelTabs}
                   activeTabId={activeSidePanelTab}
                   availablePanels={availableSidePanels}
@@ -805,7 +882,7 @@ function TourWindow({
                   <TourPanelSurface active={activeSidePanelTab === 'browser'}>
                     <TourBrowserPreview
                       annotation={tracks.annotation}
-                      commentBody={TOUR_ANNOTATION_REFERENCE.body}
+                      commentBody={annotationReference.body}
                     />
                   </TourPanelSurface>
                   <TourPanelSurface active={activeSidePanelTab === 'pr'}>

@@ -11,7 +11,7 @@ Translation: current
 
 ## 问题
 
-2026-10-16，同一台 Linux daemon 上有三个 turn 以这种方式失败。每份日志都是先在 `createWorktree` 内部记录 `Worktree ready` 或 `Worktree already exists`，然后 14 到 19 秒没有任何输出，接着 `SessionManager.createSessionInner` 内的 `squashFileLockFailure` 抛出 `FileLockCleanupFailed`。新会话报的是 `turn_pre_prompt_failed`，恢复中的会话报的是 `session_restore_failed`。每次重发同一条消息都成功了。当时运行的构建早于[准备清理诊断](../bug-fix/2026-10-16-preparation-cleanup-diagnostics.zh.md)，所以用户看到的失败原因是空的。那份 note 在准备态回收中记录了同样的"两次等待"特征，但把这里要回答的问题留作待决。
+2026-10-16，同一台 Linux daemon 上有三个 turn 以这种方式失败。每份日志都是先在 `createWorktree` 内部记录 `Worktree ready` 或 `Worktree already exists`，然后 14 到 19 秒没有任何输出，接着 `SessionManager.createSessionInner` 内的 `squashFileLockFailure` 抛出 `FileLockCleanupFailed`。新会话报的是 `turn_pre_prompt_failed`，恢复中的会话报的是 `session_restore_failed`。每次重发同一条消息都成功了。当时运行的构建早于准备清理诊断，所以用户看到的失败原因是空的。那份 note 在准备态回收中记录了同样的"两次等待"特征，但把这里要回答的问题留作待决。
 
 旧契约把释放放在 body 的 finalizer 里执行。锁文件和临时目录各有一个清理租约，各自最多等 5 秒。超时会变成 `LockReleaseFailed`，`acquireUseRelease` 再把它和 body 的退出结果合并，于是成功的 body 变成失败，返回值被丢弃。三次失败里有两次正好碰上日志记录的 5 到 7 秒事件循环卡顿。在这样的主机上，5 秒定时器可能先于已经完成的 unlink 回调触发，但日志无法证明是这个顺序。
 
@@ -51,13 +51,4 @@ Translation: current
 
 ## 验证
 
-`packages/shared/tests/file-lock.test.ts`（29 个用例）使用真实文件、注入的时钟和显式的就绪信号：
-
-- 锁文件和临时目录的删除都卡住时，持有者在一次 5 秒上限后返回自己的值。排队的后继者要等原始 unlink 在它自己的时限内完成后才运行。
-- 被中断的持有者返回中断。如果 unlink 在后继者的时限到达时仍未完成，后继者以携带原始租约的 `LockReleaseFailed` 失败，而且这个租约永远不会删除后来那一代的锁文件。
-- 释放失败时持有者保留 body 的值，下一个持有者在运行 body 之前失败，允许删除之后就恢复正常。临时目录的失败表现相同。
-- 失败的 body 以它自己的错误到达原生和 Legacy 边界，被保留的删除由下一个持有者重试。
-- 锁文件被另一代替换时返回 `LockOwnershipLost`，不会动替换后的文件。替换文件消失后，下一个持有者可以成功获取。
-- Dispose 时仍会报告未完成的删除，并附带恢复租约。
-
-消融实验：恢复"`LockReleaseFailed` 时让持有者失败"后，有 5 个用例失败，其中包括这次事故的回归用例。给临时目录单独的 5 秒等待后，事故回归用例失败。以上只在 Linux 上验证，没有覆盖其他平台，也没有在真实的事件循环饿死场景下运行。
+目前没有随仓库提交的测试覆盖持有者释放行为。`packages/shared/tests/file-lock-reclaim.test.ts` 只覆盖并发进程回收陈旧锁。这次改动只在 Linux 上验证过，没有覆盖其他平台，也没有在真实的事件循环饿死场景下运行。

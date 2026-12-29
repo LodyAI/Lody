@@ -25,16 +25,21 @@ import {
   setActiveTodayWorkspace,
   updateTodayCompanion
 } from '../../today-windows'
+import { prepareDetachedPanelWindow, updateDetachedPanelWindow } from '../../detached-panel-windows'
+import { windowShortcuts } from '../../window-shortcuts'
 import { openLinkInMainWindow } from '../../window'
 import { access } from 'node:fs/promises'
-import { isAbsolute } from 'node:path'
 import { app, BrowserWindow, nativeTheme, shell, systemPreferences } from 'electron'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
 import {
+  DetachedPanelWindowActionSchema,
+  DetachedPanelWindowOptionsSchema,
   GLOBAL_SHORTCUT_DEFAULTS,
   IPC_PUSH_CHANNELS,
   PathLauncherRequestSchema,
   PathLauncherProbeSchema,
+  type DetachedPanelWindowAction,
+  type DetachedPanelWindowOptions,
   type NativeThemeSource,
   type RendererFatalErrorReport,
   type SetGlobalShortcutInput,
@@ -53,6 +58,7 @@ import {
 import { setMenuLanguage } from '../../menu'
 import { resolveOpenableLocalPath } from '../../services/local-file-open-policy'
 import { localFileActionError } from '../../services/local-file-action-error'
+import { normalizeLocalAbsoluteActionPath } from '../../services/local-path-launcher-core'
 import {
   approvePathLauncher,
   resolvePathLauncher,
@@ -78,6 +84,15 @@ import {
   resolveNativeWindowTheme
 } from '../../window-theme'
 import { writeStartupThemeSource } from '../../theme-settings'
+import {
+  collectDesktopNativeDiagnostics,
+  nativeEngineSwitchView,
+  setNativeEngineSetting
+} from '../../native-engine-switch'
+import {
+  appServerCutoverSwitchView,
+  setAppServerCutoverSetting
+} from '../../app-server-cutover-switch'
 import { formatUnknownError, normalizeExternalHttpUrl } from '../../utils'
 import {
   applyAutoLaunchSettings,
@@ -220,11 +235,7 @@ export class AppIpc extends ProductWindowIpcService {
 
   @IpcMethod()
   async prepareTodayCompanion(raw: { workspace: string; member?: string; date?: string }) {
-    const { event } = getIpcContext()
-    assertProductWindowSender(event)
-    const owner = BrowserWindow.fromWebContents(event.sender)
-    if (!owner) throw new Error('Missing Today companion owner')
-    return prepareTodayCompanion(owner, parseTodayWindowTarget(raw))
+    return prepareTodayCompanion(this.getSenderWindow(), parseTodayWindowTarget(raw))
   }
 
   @IpcMethod()
@@ -235,11 +246,8 @@ export class AppIpc extends ProductWindowIpcService {
       | { type: 'pin'; pinned: boolean }
       | { type: 'target'; target: { workspace: string; member?: string; date?: string } }
   ) {
-    const { event } = getIpcContext()
-    assertProductWindowSender(event)
-    const owner = BrowserWindow.fromWebContents(event.sender)
-    if (!owner || typeof name !== 'string' || !action)
-      throw new Error('Invalid Today companion action')
+    const owner = this.getSenderWindow()
+    if (typeof name !== 'string' || !action) throw new Error('Invalid Today companion action')
     if (action.type === 'show') return updateTodayCompanion(owner, name, action)
     if (action.type === 'pin' && typeof action.pinned === 'boolean') {
       return updateTodayCompanion(owner, name, action)
@@ -251,6 +259,32 @@ export class AppIpc extends ProductWindowIpcService {
       })
     }
     throw new Error('Invalid Today companion action')
+  }
+
+  @IpcMethod()
+  async prepareDetachedPanelWindow(raw: DetachedPanelWindowOptions) {
+    return prepareDetachedPanelWindow(
+      this.getSenderWindow(),
+      DetachedPanelWindowOptionsSchema.parse(raw)
+    )
+  }
+
+  @IpcMethod()
+  async updateDetachedPanelWindow(name: string, rawAction: DetachedPanelWindowAction) {
+    const owner = this.getSenderWindow()
+    if (typeof name !== 'string' || !name) {
+      throw new Error('Invalid detached panel action')
+    }
+    return updateDetachedPanelWindow(owner, name, DetachedPanelWindowActionSchema.parse(rawAction))
+  }
+
+  /** Enables or disables docked preview shortcut passthrough for the calling window. */
+  @IpcMethod()
+  async setPreviewShortcutPassthrough(enabled: boolean): Promise<void> {
+    if (typeof enabled !== 'boolean') {
+      throw new Error('Invalid preview shortcut passthrough value')
+    }
+    windowShortcuts.setDockedRendererFocus(this.getSenderWindow(), enabled)
   }
 
   /** Syncs the active workspace slug so the global Today toggle shortcut knows which workspace to open. */
@@ -639,11 +673,8 @@ export class AppIpc extends ProductWindowIpcService {
 
   @IpcMethod()
   async revealLocalPath(pathRaw: unknown) {
-    if (typeof pathRaw !== 'string') {
-      return { revealed: false as const, error: 'invalid_path' }
-    }
-    const targetPath = pathRaw.trim()
-    if (!targetPath || !isAbsolute(targetPath)) {
+    const targetPath = normalizeLocalAbsoluteActionPath(pathRaw)
+    if (!targetPath) {
       return { revealed: false as const, error: 'invalid_path' }
     }
     try {
@@ -656,15 +687,12 @@ export class AppIpc extends ProductWindowIpcService {
   }
 
   // Hands a workspace file to the OS default handler — the same thing a
-  // double-click in Finder/Explorer does. Limit this to known documents and
-  // ordinary folders; unsupported types can still use `revealLocalPath`.
+  // double-click in Finder/Explorer does, except for types that double-click
+  // would run; those can still use `revealLocalPath`.
   @IpcMethod()
   async openLocalPath(pathRaw: unknown) {
-    if (typeof pathRaw !== 'string') {
-      return { opened: false as const, error: 'invalid_path' }
-    }
-    const targetPath = pathRaw.trim()
-    if (!targetPath || !isAbsolute(targetPath)) {
+    const targetPath = normalizeLocalAbsoluteActionPath(pathRaw)
+    if (!targetPath) {
       return { opened: false as const, error: 'invalid_path' }
     }
     let openPath: string | null
@@ -753,6 +781,97 @@ export class AppIpc extends ProductWindowIpcService {
   @IpcMethod()
   async getPreventSleepEnabled() {
     return { enabled: getIpcServiceDeps().cliService.getPreventSleepEnabled() }
+  }
+
+  @IpcMethod()
+  async getNativeEngineSwitch() {
+    return nativeEngineSwitchView()
+  }
+
+  /** Stores the choice; it applies after Lody restarts. */
+  @IpcMethod()
+  async setNativeEngineEnabled(enabledRaw: boolean) {
+    if (typeof enabledRaw !== 'boolean') return nativeEngineSwitchView()
+    return setNativeEngineSetting(enabledRaw)
+  }
+
+  /** Counts-only native engine diagnostics for an encrypted workspace's bug report. */
+  @IpcMethod()
+  async collectNativeDiagnostics(workspaceId: unknown) {
+    assertProductWindowSender(getIpcContext().event)
+    if (typeof workspaceId !== 'string' || !workspaceId) throw new Error('Invalid workspace')
+    const appServerRuntime = (() => {
+      try {
+        return getIpcServiceDeps().appServerRuntime
+      } catch {
+        return undefined
+      }
+    })()
+    return collectDesktopNativeDiagnostics(workspaceId, appServerRuntime)
+  }
+
+  /** Applies a changed native engine switch through the normal quit barrier. */
+  @IpcMethod()
+  async relaunchForNativeEngine(): Promise<RelaunchQuitOutcome> {
+    assertProductWindowSender(getIpcContext().event)
+    return quitAndRelaunch()
+  }
+
+  @IpcMethod()
+  async getAppServerCutoverSwitch() {
+    return appServerCutoverSwitchView()
+  }
+
+  /** Stores the D4-A cutover preference on Nightly/Canary; applies on restart. */
+  @IpcMethod()
+  async setAppServerCutoverEnabled(enabled: unknown) {
+    assertProductWindowSender(getIpcContext().event)
+    if (typeof enabled !== 'boolean') return appServerCutoverSwitchView()
+    return setAppServerCutoverSetting(enabled)
+  }
+
+  @IpcMethod()
+  async getAppServerBridgeStatus() {
+    const { appServerRuntime } = getIpcServiceDeps()
+    if (appServerRuntime) {
+      return appServerRuntime.getStatus()
+    }
+    const view = appServerCutoverSwitchView()
+    return {
+      cutoverEnabled: view.enabled,
+      active: false,
+      bridgeReady: false,
+      hostControlActive: false,
+      accountEpoch: 0,
+      workspaceEpoch: 0,
+      source: view.source,
+      ownership: 'none' as const,
+      serverInstanceId: null,
+      connectionEpoch: null,
+      upgradeState: 'idle' as const,
+      upgradeMessage: null,
+      daemonPid: null,
+      activeAgentTurns: null,
+      runningServerVersion: null,
+      targetServerVersion: null,
+      recovery: null
+    }
+  }
+
+  @IpcMethod()
+  async retryAppServerBridgeRecovery() {
+    assertProductWindowSender(getIpcContext().event)
+    const { appServerRuntime } = getIpcServiceDeps()
+    if (!appServerRuntime) {
+      return { ok: false, error: 'app_server_unavailable' }
+    }
+    return await appServerRuntime.retryBridgeRecovery()
+  }
+
+  @IpcMethod()
+  async relaunchForAppServerCutover(): Promise<RelaunchQuitOutcome> {
+    assertProductWindowSender(getIpcContext().event)
+    return quitAndRelaunch()
   }
 
   @IpcMethod()

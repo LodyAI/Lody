@@ -36,10 +36,12 @@ import {
 } from '@/lib/home-now-layout';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { WorkingGrid } from '@/ui/working-grid';
-import { FocusMotion, canAnimateFocus } from './focus-motion';
+import { AttentionHand } from './attention-hand';
+import { FocusMotion } from './focus-motion';
 import {
   Tile,
   UsageTiles,
+  canAnimateElement,
   tileStyles,
   toIntlLocale,
   type AgentIconRenderer,
@@ -59,13 +61,6 @@ const styles = stylex.create({
   },
   columnsSingle: { gridTemplateColumns: 'minmax(0, 1fr)' },
   column: { display: 'flex', flexDirection: 'column', gap: space[1.5], minWidth: 0 },
-  /* The usage and the Codex reset side by side, inside one column. */
-  usagePair: {
-    display: 'grid',
-    gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-    gap: space[1.5],
-    minWidth: 0,
-  },
   count: {
     flexShrink: 0,
     minWidth: '1.5em',
@@ -107,6 +102,7 @@ const styles = stylex.create({
     fontFamily: 'inherit',
     fontSize: text.footnoteSize,
     lineHeight: 1,
+    fontVariantNumeric: 'tabular-nums',
     textAlign: 'start',
     color: { default: colors.secondaryLabel, ':hover': colors.label },
     cursor: 'pointer',
@@ -585,6 +581,7 @@ export function NowBoard({
   maxRows,
   column = HOME_NOW_COLUMN,
   onOpenSession,
+  animate = true,
   ...usage
 }: UsageProps & {
   model: HomeNowModel;
@@ -596,6 +593,8 @@ export function NowBoard({
   /** Which arrangement to speak with (`solveHomeNowColumn`); the level one when absent. */
   column?: HomeNowColumn;
   onOpenSession?: (sessionId: string) => void;
+  /** Animate meters on first show; off on repeat unfolds, tests, and still frames. */
+  animate?: boolean;
 }) {
   const { t } = useTranslation();
   const stageRef = useRef<HTMLDivElement>(null);
@@ -656,7 +655,7 @@ export function NowBoard({
     const board = boardRef.current;
     const rows = rowsRef.current;
     const tile = stage?.querySelector<HTMLElement>(`[data-testid="home-now-${focus.key}"]`);
-    if (!stage || !board || !frame || !rows || !tile || !canAnimateFocus(frame)) return;
+    if (!stage || !board || !frame || !rows || !tile || !canAnimateElement(frame)) return;
     tile.style.visibility = 'hidden';
     motion.current = {
       key: focus.key,
@@ -692,18 +691,13 @@ export function NowBoard({
     switch (item.kind) {
       case 'usage':
         return (
-          <div key="usage" {...stylex.props(styles.usagePair)}>
-            <UsageTiles
-              {...usage}
-              agentIcon={agentIcon}
-              nowMs={nowMs}
-              areas={{
-                usage: { column: '1', row: '1' },
-                side: { column: '2', row: '1' },
-                wide: { column: '1 / span 2', row: '1' },
-              }}
-            />
-          </div>
+          <UsageTiles
+            key="usage"
+            {...usage}
+            agentIcon={agentIcon}
+            nowMs={nowMs}
+            animate={animate}
+          />
         );
       case 'quiet':
         return (
@@ -788,13 +782,20 @@ export function NowBoard({
  * segment changes with the state — a phrase is shorter than three counters, and the line is
  * centred under the heading, so nothing else moves.
  */
-export function NowSummary({ model }: { model: HomeNowModel }) {
+export function NowSummary({
+  model,
+  animate = true,
+}: {
+  model: HomeNowModel;
+  /** Wave the attention hand once when something needs the person. Off for tests and still frames. */
+  animate?: boolean;
+}) {
   const { t } = useTranslation();
   const parts = [
     {
       key: 'attention',
       count: model.attention.total,
-      mark: <Hand aria-hidden="true" {...stylex.props(styles.glyph, styles.waiting)} />,
+      mark: <AttentionHand active={model.attention.total > 0} animate={animate} />,
       label: t('home.now.attention', 'Needs you'),
     },
     {

@@ -1,6 +1,15 @@
 import { createHash } from 'node:crypto';
 import type { RateLimitsSnapshot } from 'acp-extension-core';
-import type { SessionId, SessionTurnInputConfig, SessionContextWindowUsage } from '@lody/shared';
+import {
+  supportsNativeCompact,
+  type SessionId,
+  type SessionMeta,
+  type SessionTurnInputConfig,
+  type SessionContextWindowUsage,
+  type SessionPromptCacheObservation,
+} from '@lody/shared';
+
+export { supportsNativeCompact };
 
 export type ProviderBinding = { bindingId: string; fingerprint: string };
 
@@ -13,6 +22,8 @@ export function providerBindingFingerprint(config: {
   customAcp?: unknown;
   runtimeOverrides?: unknown;
   codexAuth?: unknown;
+  accountProfile?: unknown;
+  profileSharedAssets?: boolean;
   magpieGatewayUrl?: string;
 }): string {
   const ordered = (value: unknown): unknown =>
@@ -36,6 +47,8 @@ export function providerBindingFingerprint(config: {
           customAcp: config.customAcp,
           runtimeOverrides: config.runtimeOverrides,
           codexAuth: config.codexAuth,
+          accountProfile: config.accountProfile,
+          profileSharedAssets: config.profileSharedAssets === true ? true : undefined,
           magpieGatewayUrl: config.magpieGatewayUrl,
         })
       )
@@ -54,10 +67,21 @@ export type SessionAutomationObservation = {
   outcome: 'completed' | 'failed' | 'cancelled' | 'unknown';
   capacityFailure?: 'rate_limited' | 'quota_exhausted' | 'provider_overloaded';
   inputConfig: SessionTurnInputConfig;
+  /** Effective inherited selections for system turns; never changes the prompt's configuration. */
+  compactInputConfig?: SessionTurnInputConfig;
+  /** Frozen before Inbox release; omitted for staged observations written by older builds. */
+  compactRuntime?: Pick<SessionMeta, 'cliType' | 'agentType' | 'agentConfigId'>;
+  /** Frozen before Inbox wake so a successor cannot replace the source boundary. */
+  inputPointers?: {
+    latestUserMsgId: string | null;
+    lastHandledUserMsgId: string | null;
+  };
   released: boolean;
   finalized: boolean;
   capacity?: RateLimitsSnapshot;
   context?: SessionContextWindowUsage;
+  /** Agent-reported prompt-cache facts (Sorbet usage metadata); absent when the agent does not publish them. */
+  promptCache?: SessionPromptCacheObservation;
   observedAt: number;
 };
 export type AutomationObservationSink = {

@@ -15,7 +15,7 @@ const HOME_WEEK_USAGE_WINDOWS = 2;
 
 /** A Codex reset the forecast knows about, already worded and timed for display. */
 export type HomeWeekForecast = {
-  /** "Reset forecast" or "Reset scheduled". */
+  /** Localized tile heading (e.g. "Codex reset forecast" or "Codex reset scheduled"). */
   title: string;
   /** Whole percent; null for a scheduled reset, which has no probability. */
   chancePercent: number | null;

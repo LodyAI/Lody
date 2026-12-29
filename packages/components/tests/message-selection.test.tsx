@@ -27,6 +27,10 @@ function Harness({ scope = 'session-a' }: { scope?: string }) {
       <MessageSelectionContext.Provider value={selection.context}>
         <MessageSelectionRow id="user" first>
           <p>Question</p>
+          <button type="button" data-message-selection-pass="">
+            Screenshot
+          </button>
+          <button type="button">Copy code</button>
         </MessageSelectionRow>
         <MessageSelectionRow id="assistant" first>
           <p>Answer</p>
@@ -88,6 +92,16 @@ describe('chat message selection', () => {
     expect(container.querySelector('output')?.textContent).toBe('user,assistant');
     expect(container.querySelectorAll('[role="checkbox"][data-checked]')).toHaveLength(2);
     await click('Answer');
+    await click('Preview image');
+    expect(container.querySelector('output')?.textContent).toBe('user');
+  });
+
+  it('selects when clicking an image button marked with data-message-selection-pass but ignores ordinary buttons', async () => {
+    await click('Start');
+    await click('Copy code');
+    await click('Preview image');
+    expect(container.querySelector('output')?.textContent).toBe('');
+    await click('Screenshot');
     await click('Preview image');
     expect(container.querySelector('output')?.textContent).toBe('user');
   });

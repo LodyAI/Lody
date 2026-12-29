@@ -1,0 +1,98 @@
+---
+title: 브라우저 및 시뮬레이터 미리보기
+description: 로컬 웹 개발 서버를 미리 보고, UI 요소에 주석을 달아 채팅으로 바로 보내며, 브라우저 쿠키를 가져오고, Lody 안에서 대화형 iOS Simulator 및 Android Emulator 세션을 스트리밍하세요.
+---
+
+# 브라우저 및 시뮬레이터 미리보기
+
+대화 및 diff 바로 옆에서 웹 앱과 네이티브 모바일 빌드를 실시간으로 확인하세요. Lody는 웹 개발 서버용 통합 **브라우저 미리보기(Browser Preview)**와 **iOS Simulator**, **Android Emulator** 실시간 대화형 미리보기를 제공하며 나란히 분할 보기와 플로팅 창 분리도 지원합니다.
+
+## 브라우저 미리보기 (Browser Preview)
+
+<SessionActionSpotlightPreview locale="ko" target="browser" />
+
+작성기 바로 위의 **Browser** 버튼을 클릭해 미리보기 패널을 열거나, 에이전트에게 개발 서버를 시작하고 `lody_report_preview_candidate`로 보고하도록 요청하세요.
+
+```text
+Start the Vite dev server and report it for Browser Preview.
+```
+
+같은 데스크톱 머신에서는 Lody가 로컬 개발 서버에 직접 연결하며, 후보 주소를 보고하더라도 공개 링크가 생성되지 **않습니다**.
+
+<BrowserPreview locale="ko" />
+
+### 도구 모음 제어 항목
+
+브라우저 미리보기 도구 모음에서 탐색, 인증, 주석, 공유, 서버 수명 주기를 직접 제어할 수 있습니다.
+
+| 제어 항목 | 기능 설명 |
+| --- | --- |
+| **뒤로 / 앞으로 / 새로고침** | 내장 미리보기 내부의 기본 페이지 탐색입니다. |
+| **편집 가능한 URL 바 및 상태 배지** | 경로를 직접 입력·수정하고 실시간 연결 상태(로컬, 터널링, 연결 끊김)를 확인합니다. |
+| **`Preview active / Esc` 표시기** | 키보드 포커스가 미리보기 안에 잡혀 있음을 알립니다. `Esc`를 누르면 Lody 단축키로 포커스가 돌아옵니다. |
+| **기본 브라우저에서 열기** | 전체 DevTools나 브라우저 확장 프로그램이 필요할 때 현재 URL을 시스템 브라우저에서 엽니다. |
+| **브라우저 로그인 및 쿠키** | **Browser login & cookies → Reuse browser login**을 열어 인증이 필요한 앱을 위해 기존 로컬 브라우저 쿠키를 가져옵니다. 세션은 새로고침 후에도 유지되며, 데스크톱에서는 **Clear cookies & data**로 미리보기 저장소를 초기화할 수 있습니다. |
+| **페이지 주석 달기 (Annotate page)** | 로컬 및 비공개 페이지에서 사용할 수 있습니다. 원하는 UI 요소를 클릭해 코멘트를 작성하면 해당 요소 참조가 채팅 작성기로 바로 전송됩니다. |
+| **미리보기 공유 (Share preview)** | 팀원이나 모바일 기기에서 실행 중인 앱을 볼 수 있도록 Quick Tunnel을 통해 원격 미리보기를 엽니다(**1시간 유휴 시간 초과** 후 자동 종료). |
+| **미리보기만 닫기** / **미리보기 닫고 서버 중지** | 개발 서버는 살려 둔 채 미리보기 패널만 닫거나, 미리보기와 기반 개발 서버 프로세스를 함께 종료합니다. |
+
+<Callout type="warn" title="원격 및 공유 미리보기는 평문으로 전송됩니다">
+원격으로 미리보기를 열거나 **Share preview**를 클릭하면 트래픽이 Quick Tunnel을 통해 평문으로 전달됩니다. 민감한 로컬 전용 페이지는 동일 머신 로컬 미리보기로만 사용하세요.
+</Callout>
+
+## iOS Simulator 및 Android Emulator 미리보기
+
+내 머신에서 실행 중인 네이티브 모바일 앱을 Lody 안에서 직접 스트리밍하고 조작할 수 있습니다.
+
+<Tabs items={['iOS Simulator', 'Android Emulator']}>
+<Tab value="iOS Simulator">
+
+### 요구 사항
+
+- **macOS 15 이상**이 설치된 Apple Silicon Mac
+- **iOS Simulator** 런타임이 설치된 **Xcode**
+
+### 대화형 제어 기능
+
+- **직접 제스처:** 실시간 스트림 안에서 터치, 드래그, 핀치 조작을 바로 수행합니다.
+- **하드웨어 및 탐색 버튼:** Home, App Switcher, Lock, Rotate, Volume, Action 버튼, Shake를 지원합니다.
+- **텍스트 및 딥링크:** 시뮬레이터 내부에서 키보드 입력, **Type text**, **Open URL**을 바로 실행합니다.
+- **화면 모드 및 프레임:** **Light / Dark** 모드를 전환하고 **Device frame** 표시를 켜고 끌 수 있습니다.
+- **스크린샷:** 시뮬레이터 스크린샷을 채팅 초안에 바로 **Attach**하거나 디스크에 **Save**합니다.
+- **종료 옵션:** 시뮬레이터를 켠 채로 두는 **Stop preview only**와 미리보기를 닫을 때 시뮬레이터도 종료하는 옵션 중 선택할 수 있습니다.
+
+</Tab>
+<Tab value="Android Emulator">
+
+### 요구 사항
+
+- **AVD**가 구성된 **Android SDK**
+- 포트 `5037`에서 실행 중인 로컬 루프백 **ADB**
+
+### 스트리밍 및 대화형 제어 기능
+
+- **WebCodecs H.264 스트림:** **Data saver**, **Balanced**, **Clear** 세 가지 화질 단계를 선택할 수 있습니다.
+- **탐색 및 입력:** Back, Home, App Switcher, Rotate, **유니코드 텍스트** 입력, **Light / Dark** 화면 전환, 원클릭 **Screenshot**을 지원합니다.
+- **유휴 전력 관리:** CPU와 대역폭을 절약하기 위해 **30초** 동안 활동이 없으면 활성 화면 캡처를 자동으로 중지합니다.
+
+</Tab>
+</Tabs>
+
+### 나란히 분할, 플로팅 창 및 MCP 제어
+
+- **다중 기기 레이아웃:** 여러 미리보기 인스턴스를 나란히 열거나(예: iOS Simulator 옆에 Android Emulator나 브라우저 미리보기 배치), 원하는 미리보기를 독립 플로팅 창으로 분리할 수 있습니다.
+- **에이전트 MCP 제어:** 에이전트는 내장 `lody_simulator_preview` MCP 도구를 사용해 사용 가능한 시뮬레이터를 조회하고 미리보기를 시작·확인·중지할 수 있습니다. 앱 바이너리 빌드 및 설치는 일반 셸/빌드 단계로 유지되며 `platform: "ios"`는 macOS 호스트에서 제공됩니다.
+
+## 다음 단계
+
+<Cards>
+  <Card href="/ko/docs/diff-viewer" title="Diff 뷰어 및 줄 단위 코멘트">
+    실시간 미리보기 옆에서 코드 변경 사항을 리뷰하고 에이전트에게 줄 단위 피드백을 보냅니다.
+  </Card>
+  <Card href="/ko/docs/file-attachments" title="파일 및 이미지 첨부">
+    스크린샷을 첨부하거나 에이전트에게 렌더링된 캡처를 채팅으로 돌려받습니다.
+  </Card>
+  <Card href="/ko/docs/genui" title="GenUI 및 시각적 출력">
+    답변 안에 대화형 차트, 타임라인, 와이어프레임, Mermaid 다이어그램을 직접 렌더링합니다.
+  </Card>
+</Cards>

@@ -73,7 +73,6 @@ export async function detectPullRequestForBranch(options: {
 }): Promise<DetectedPullRequest | null> {
   const { session, workdir, repoFullName, logger } = options;
 
-  // Resolve current branch name (reuse if already provided)
   const branchName = options.branchName ?? (await resolveBranchName(session, workdir, logger));
 
   if (!branchName) {

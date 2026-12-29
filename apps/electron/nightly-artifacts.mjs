@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { cp, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parse as parseYaml } from 'yaml'
+import { mergeMacUpdaterYaml } from '../../.github/scripts/merge-mac-updater-metadata.mjs'
 import { nightlyCandidateEnvironment } from './nightly-candidate.mjs'
 import { resolveElectronReleaseProfile } from './release-profile.mjs'
 import { resolveCloudElectronUpdateConfig } from './sparkle-packaging.mjs'
@@ -26,19 +28,23 @@ function updateBase(url) {
   }).url
 }
 
+function macArchitectures(target) {
+  if (target === 'mac') return ['arm64', 'x64']
+  if (target === 'mac-arm64') return ['arm64']
+  if (target === 'mac-x64') return ['x64']
+  return []
+}
+
 function targetFiles(target, version) {
   const stem = `Lody-${version}`
-  if (target === 'mac')
+  const macArches = macArchitectures(target)
+  if (macArches.length > 0)
     return [
-      `${stem}-arm64-nightly.dmg`,
-      `${stem}-x64-nightly.dmg`,
-      `${stem}-arm64-nightly.zip`,
-      `${stem}-x64-nightly.zip`,
-      `arm64/${stem}-arm64-nightly.zip`,
-      `x64/${stem}-x64-nightly.zip`,
+      ...macArches.map((arch) => `${stem}-${arch}-nightly.dmg`),
+      ...macArches.map((arch) => `${stem}-${arch}-nightly.zip`),
+      ...macArches.map((arch) => `${arch}/${stem}-${arch}-nightly.zip`),
       'nightly-mac.yml',
-      'arm64/appcast.xml',
-      'x64/appcast.xml'
+      ...macArches.map((arch) => `${arch}/appcast.xml`)
     ]
   if (target === 'win') return [`${stem}-x64-setup-nightly.exe`, 'nightly.yml']
   if (target === 'linux')
@@ -114,21 +120,22 @@ export async function stageNightlyArtifacts({
   assert.deepEqual(built.releaseProfile, profile)
   assert.equal(built.url, baseUrl)
   assert.equal(built.channel, 'nightly')
-  const keys = new Set(targetFiles(target, profile.version))
+  const macArches = macArchitectures(target)
+  const requiredFiles = targetFiles(target, profile.version)
+  const requiredSet = new Set(requiredFiles)
+  const keys = new Set(requiredFiles)
   for (const entry of await readdir(dist, { withFileTypes: true })) {
-    if (entry.name.startsWith(`Lody-${profile.version}-`) && entry.name.endsWith('.blockmap'))
+    if (
+      entry.isFile() &&
+      entry.name.endsWith('.blockmap') &&
+      requiredSet.has(entry.name.slice(0, -'.blockmap'.length))
+    ) {
       keys.add(entry.name)
+    }
   }
-  if (target === 'mac') {
-    for (const architecture of ['arm64', 'x64']) {
-      for (const enclosure of await currentSparkleEnclosures(
-        dist,
-        architecture,
-        profile,
-        baseUrl
-      )) {
-        keys.add(enclosureKey(enclosure, baseUrl, architecture))
-      }
+  for (const architecture of macArches) {
+    for (const enclosure of await currentSparkleEnclosures(dist, architecture, profile, baseUrl)) {
+      keys.add(enclosureKey(enclosure, baseUrl, architecture))
     }
   }
   await mkdir(output, { recursive: true })
@@ -172,7 +179,9 @@ export async function verifyNightlyArtifacts({
   assert.equal(manifest.baseVersion, baseVersion)
   assert.equal(manifest.baseUrl, baseUrl)
   assert.deepEqual(manifest.profile, profile)
+  const macArches = macArchitectures(target)
   const requiredFiles = targetFiles(target, profile.version)
+  const requiredSet = new Set(requiredFiles)
   for (const key of requiredFiles) assert.ok(manifest.files[key], `Missing required ${key}`)
   for (const [key, expected] of Object.entries(manifest.files)) {
     assert.deepEqual(
@@ -180,16 +189,20 @@ export async function verifyNightlyArtifacts({
       expected,
       `Asset digest or size mismatch: ${key}`
     )
-    if (
-      !requiredFiles.includes(key) &&
-      !key.startsWith(`Lody-${profile.version}-`) &&
-      !/^(?:arm64|x64)\/[^/]+\.delta$/u.test(key)
-    ) {
+    const isExpectedBlockmap =
+      key.endsWith('.blockmap') && requiredSet.has(key.slice(0, -'.blockmap'.length))
+    const isExpectedDelta = macArches.some(
+      (arch) =>
+        key.startsWith(`${arch}/`) &&
+        !key.slice(arch.length + 1).includes('/') &&
+        key.endsWith('.delta')
+    )
+    if (!requiredSet.has(key) && !isExpectedBlockmap && !isExpectedDelta) {
       throw new Error('Unexpected release asset')
     }
   }
   const metadataName =
-    target === 'mac'
+    macArches.length > 0
       ? 'nightly-mac.yml'
       : target === 'win'
         ? 'nightly.yml'
@@ -220,42 +233,82 @@ export async function verifyNightlyArtifacts({
     metadata.sha512,
     await hashFile(path.join(directory, metadata.path), 'sha512', 'base64')
   )
-  if (target === 'mac') {
-    for (const architecture of ['arm64', 'x64']) {
-      const verified = new Set()
-      for (const enclosure of await currentSparkleEnclosures(
-        directory,
-        architecture,
-        profile,
-        baseUrl
-      )) {
-        const key = enclosureKey(enclosure, baseUrl, architecture)
-        assert.ok(manifest.files[key], `Unstaged Sparkle enclosure: ${key}`)
-        assert.equal(Number(enclosure['@_length']), manifest.files[key].size)
-        if (
-          !verifySparkleArchive(
-            await readFile(path.join(directory, key)),
-            enclosure['@_sparkle:edSignature'],
-            publicKey
-          )
-        ) {
-          throw new Error('Invalid Sparkle release signature')
-        }
-        verified.add(key)
+  for (const architecture of macArches) {
+    const verified = new Set()
+    for (const enclosure of await currentSparkleEnclosures(
+      directory,
+      architecture,
+      profile,
+      baseUrl
+    )) {
+      const key = enclosureKey(enclosure, baseUrl, architecture)
+      assert.ok(manifest.files[key], `Unstaged Sparkle enclosure: ${key}`)
+      assert.equal(Number(enclosure['@_length']), manifest.files[key].size)
+      if (
+        !verifySparkleArchive(
+          await readFile(path.join(directory, key)),
+          enclosure['@_sparkle:edSignature'],
+          publicKey
+        )
+      ) {
+        throw new Error('Invalid Sparkle release signature')
       }
-      for (const key of Object.keys(manifest.files).filter(
-        (name) => name.startsWith(`${architecture}/`) && name.endsWith('.delta')
-      )) {
-        assert.ok(verified.has(key), 'Unreferenced Sparkle delta')
-      }
-      assert.equal(
-        manifest.files[`${architecture}/Lody-${profile.version}-${architecture}-nightly.zip`]
-          .sha256,
-        manifest.files[`Lody-${profile.version}-${architecture}-nightly.zip`].sha256
-      )
+      verified.add(key)
     }
+    for (const key of Object.keys(manifest.files).filter(
+      (name) => name.startsWith(`${architecture}/`) && name.endsWith('.delta')
+    )) {
+      assert.ok(verified.has(key), 'Unreferenced Sparkle delta')
+    }
+    assert.equal(
+      manifest.files[`${architecture}/Lody-${profile.version}-${architecture}-nightly.zip`].sha256,
+      manifest.files[`Lody-${profile.version}-${architecture}-nightly.zip`].sha256
+    )
   }
   return manifest
+}
+
+/** Merge verified arm64/x64 updater manifests into one validated `nightly-mac.yml`. */
+export function mergeNightlyMacUpdaterMetadata({ arm64Yaml, x64Yaml, version, files }) {
+  const mergedText = mergeMacUpdaterYaml(arm64Yaml, x64Yaml)
+  const metadata = parseYaml(mergedText)
+  assert.equal(metadata?.version, version, 'Merged mac updater version mismatch')
+  if (!Array.isArray(metadata.files) || metadata.files.length === 0) {
+    throw new Error('Merged mac updater metadata has no files')
+  }
+  const referenced = new Set()
+  for (const file of metadata.files) {
+    safeNightlyKey(file.url)
+    if (file.url.includes('/') || !Object.hasOwn(files, file.url)) {
+      throw new Error(`Merged mac updater references an unverified file: ${file.url}`)
+    }
+    assert.equal(file.size, files[file.url].size, `Merged mac updater size mismatch: ${file.url}`)
+    assert.equal(
+      file.sha512,
+      files[file.url].sha512,
+      `Merged mac updater sha512 mismatch: ${file.url}`
+    )
+    if (referenced.has(file.url)) {
+      throw new Error(`Duplicate merged mac updater file: ${file.url}`)
+    }
+    referenced.add(file.url)
+  }
+  for (const architecture of ['arm64', 'x64']) {
+    const expectedZip = `Lody-${version}-${architecture}-nightly.zip`
+    assert.ok(referenced.has(expectedZip), `Merged mac updater is missing ${expectedZip}`)
+  }
+  assert.ok(referenced.has(metadata.path), 'Merged mac updater path is not a verified asset')
+  assert.equal(
+    metadata.sha512,
+    files[metadata.path].sha512,
+    'Merged mac updater legacy sha512 mismatch'
+  )
+  const bytes = Buffer.from(mergedText, 'utf8')
+  return {
+    bytes,
+    size: bytes.length,
+    sha256: createHash('sha256').update(bytes).digest('hex')
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

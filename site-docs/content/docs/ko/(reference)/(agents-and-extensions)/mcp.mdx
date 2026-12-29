@@ -1,0 +1,120 @@
+---
+title: MCP 서버
+description: 15개 공식 원클릭 MCP 연동 또는 커스텀 stdio 및 Streamable HTTP 서버를 연결하고, 로컬·원격으로 OAuth를 승인하며, 턴마다 MCP 도구를 켜고 끄세요.
+---
+
+# MCP 서버
+
+**Settings → MCP**에서 워크스페이스용 Model Context Protocol(MCP) 서버를 관리합니다. 서버를 한 번 추가하면 정의는 워크스페이스 전체에서 공유되며, 인증 토큰과 OAuth 세션은 각 머신에 로컬로 안전하게 격리됩니다.
+
+## 공식 원클릭 연동 (15종)
+
+<SettingsSpotlightPreview locale="ko" target="mcp" />
+
+**Settings → MCP → Add server → Integrations**(또는 `lody mcp catalog` 및 `lody mcp add --official <id>`)에서 엔드포인트와 설명이 미리 채워진 Lody 엄선 MCP 서버 15종을 바로 추가할 수 있습니다.
+
+| 연동 | CLI ID | 카테고리 | 전송 방식 | 인증 |
+| --- | --- | --- | --- | --- |
+| **Context7** | `context7` | 문서 | Streamable HTTP | 없음 |
+| **DeepWiki** | `deepwiki` | 문서 | Streamable HTTP | 없음 |
+| **Microsoft Learn** | `microsoft-learn` | 문서 | Streamable HTTP | 없음 |
+| **Cloudflare Docs** | `cloudflare-docs` | 문서 | Streamable HTTP | 없음 |
+| **Exa** | `exa` | 검색 | Streamable HTTP | 없음 |
+| **Linear** | `linear` | 생산성 | Streamable HTTP | 로컬 OAuth |
+| **Notion** | `notion` | 생산성 | Streamable HTTP | 로컬 OAuth |
+| **Sentry** | `sentry` | 개발 | Streamable HTTP | 로컬 OAuth |
+| **Supabase** | `supabase` | 개발 | Streamable HTTP | 로컬 OAuth |
+| **GitHub** | `github` | 개발 | Streamable HTTP | 토큰 (`GITHUB_PERSONAL_ACCESS_TOKEN`) |
+| **Stripe** | `stripe` | 개발 | Streamable HTTP | 로컬 OAuth |
+| **PostHog** | `posthog` | 개발 | Streamable HTTP | 로컬 OAuth |
+| **Playwright** | `playwright` | 브라우저 | `stdio` (`npx -y @playwright/mcp@latest`) | 없음 |
+| **Chrome DevTools** | `chrome-devtools` | 브라우저 | `stdio` (`npx -y chrome-devtools-mcp@latest`) | 없음 |
+| **Figma** | `figma-desktop` | 디자인 | Streamable HTTP (`http://127.0.0.1:3845/mcp`, 로컬 데스크톱 앱) | 없음 |
+
+공식 연동을 추가하면 일반 워크스페이스 MCP 항목으로 등록되므로 통합 **Settings → MCP** 목록에서 이름을 바꾸고, 새 세션의 기본 활성화 여부를 전환하고, 어느 머신이 준비되었는지 확인할 수 있습니다.
+
+## 커스텀 MCP 서버 (`stdio` 및 Streamable HTTP)
+
+직접 운영하는 MCP 서버를 연결하려면 **Settings → MCP → Add server → Custom**(또는 `lody mcp add`)으로 전환합니다.
+
+- **`stdio`:** 세션을 실행하는 머신에서 로컬 실행 파일과 인자 목록을 실행합니다(`--command`, 반복 가능한 `--arg`, `--env KEY=VALUE`, `--env-passthrough KEY`).
+- **Streamable HTTP (`http`):** 원격 또는 루프백 MCP 엔드포인트 URL에 연결합니다(`--url`, 선택적 `--bearer-token` 또는 반복 가능한 `--header Name:value`, 로컬 OAuth).
+
+<Callout type="warn" title="Streamable HTTP와 stdio만 지원 — 레거시 SSE 미지원">
+Lody의 커스텀 MCP 서버는 **`stdio`**와 **Streamable HTTP (`http`)**만 지원합니다. 레거시 HTTP+SSE 전송 방식은 의도적으로 제외되어 있습니다.
+</Callout>
+
+## 워크스페이스 정의 vs 머신 시크릿 경계
+
+Lody는 팀이 안전하게 MCP 서버 정의를 공유할 수 있도록 공통 설정과 개인 자격 증명을 분리합니다.
+
+- **워크스페이스에 공유됨:** 서버 이름, 설명, 전송 방식(`stdio` 또는 `http`), 엔드포인트 URL 또는 실행 명령·인자, 비시크릿 헤더 또는 `${VAR}` 자리 표시자.
+- **각 머신에 비공개 유지:** OAuth 토큰과 개인 액세스 토큰은 해당 머신에서 본인 사용자 계정만 읽을 수 있는 로컬 파일에 암호화 없이 저장됩니다(워크스페이스나 다른 기기로 동기화되지 않음).
+- **안전한 공유 참조:** HTTP Bearer 토큰에 `${VAR}`(예: `${GITHUB_PERSONAL_ACCESS_TOKEN}`)를 쓰거나 `stdio` 명령에 `envPassthrough`를 지정하면 각 팀원이 본인 머신의 자격 증명을 사용합니다.
+- **머신별 상태:** **Settings → MCP**의 각 행은 자격 증명을 노출하지 않으면서 선택한 머신의 준비 요약(탐색된 도구 수, 또는 로그인/토큰 필요)과 준비된 내 머신 목록을 보여 줍니다.
+
+## 로컬 OAuth 및 원격 서버 로그인
+
+OAuth 및 토큰 인증 서버는 이를 실행하는 각 머신에서 인증을 완료해야 합니다.
+
+<Tabs items={['데스크톱 앱', '원격 서버 / 다른 브라우저']}>
+<Tab value="데스크톱 앱">
+
+1. **Settings → MCP**를 열고 머신을 선택한 뒤 서버 행에서 **Sign in**(또는 **Add token**)을 클릭합니다.
+2. 브라우저에서 OAuth를 완료하면 Lody가 로컬 콜백을 자동으로 수신하고 탐색된 도구 수로 행을 업데이트합니다.
+
+</Tab>
+<Tab value="원격 서버 / 다른 브라우저">
+
+헤드리스 서버를 인증하거나 로그인에 사용할 브라우저가 다른 컴퓨터에 있을 때:
+
+- **앱에서:** 로그인 대화상자에서 **Browser on another computer?**를 클릭해 복사한 인증 링크를 브라우저에서 열고, 리디렉션된 `http://127.0.0.1/...` 페이지가 열리지 않을 때 브라우저 주소창의 전체 콜백 URL을 복사해 Lody에 붙여 넣습니다.
+- **SSH / CLI에서:** `lody mcp auth login <server>`를 실행해 출력된 URL을 아무 브라우저에서 열고 최종 `http://127.0.0.1/...` 콜백 URL을 터미널에 붙여 넣습니다. GitHub 같은 토큰 기반 서버는 `lody mcp auth token <server>`로 argv에 노출하지 않고 stdin에서 토큰을 저장합니다.
+
+</Tab>
+</Tabs>
+
+## 기본 선택 및 턴별 켜기/끄기
+
+### 기본값 우선순위: `project > machine > workspace`
+
+Lody는 세 계층의 기본값으로 새 세션에서 자동 활성화할 MCP 서버를 결정하며, 더 구체적인 계층이 우선합니다.
+
+1. **프로젝트 기본값(최우선):** 특정 저장소나 로컬 프로젝트에 대한 재정의.
+2. **머신 기본값:** 특정 머신 범위에 대한 재정의.
+3. **워크스페이스 기본값:** 각 워크스페이스 MCP 서버의 기준 `enabledByDefault` 토글.
+
+### 턴마다 MCP 서버 켜고 끄기
+
+워크스페이스 기본값을 바꾸지 않고 현재 대화에서만 MCP 서버를 켜거나 끌 수 있습니다.
+
+- **데스크톱:** 작성기에서 `/`를 입력해 **MCP**를 선택하고 원하는 서버를 토글한 뒤 **`⌘Enter`**(Windows/Linux에서는 `Ctrl+Enter`)를 누릅니다.
+- **모바일:** 작성기 옆 **`+`**를 탭하고 **MCP**를 선택합니다.
+
+## CLI에서 MCP 관리하기
+
+헤드리스 호스트에서 공식 카탈로그를 조회하고 서버를 추가·수정하며 자격 증명을 관리하려면 `lody mcp`를 사용하세요. 전체 명령어 레퍼런스는 [CLI: 에이전트, MCP, Today 및 자동화](/ko/docs/cli-automation#lody-mcp)를 참고하세요.
+
+```bash
+lody mcp catalog
+lody mcp add --official linear --default
+lody mcp auth login linear
+lody mcp auth status
+```
+
+## 다음 단계
+
+<Cards>
+  <Card href="/ko/docs/cli-automation" title="CLI: 에이전트, MCP, Today 및 자동화">
+    `lody mcp`, `lody mcp auth` 및 관련 자동화 명령어의 전체 플래그 레퍼런스입니다.
+  </Card>
+  <Card href="/ko/docs/slash-commands" title="슬래시 명령어 허브">
+    세션 중 `/`로 MCP 서버, 모델, 역할을 인라인 전환합니다.
+  </Card>
+  <Card href="/ko/docs/session-orchestration" title="에이전트 세션 제어">
+    Lody 내장 MCP 도구로 에이전트가 다른 세션을 조율하는 방법을 알아봅니다.
+  </Card>
+  <Card href="/ko/docs/ai-providers" title="AI 프로바이더">
+    프로바이더 런타임과 머신 단위 설정을 확인합니다.
+  </Card>
+</Cards>

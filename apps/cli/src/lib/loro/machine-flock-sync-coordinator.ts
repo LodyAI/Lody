@@ -125,6 +125,22 @@ export class MachineFlockSyncCoordinator {
     });
   }
 
+  /**
+   * Mark dirty with the caller's bounded timeout and await confirmation up to `timeoutMs`.
+   * Caps the wait even when an earlier sync with a longer timeout is already in flight.
+   */
+  async markDirtyAndWait(
+    machineId: MachineId,
+    options: { readonly reason: string; readonly timeoutMs: number }
+  ): Promise<boolean> {
+    this.markDirty(machineId, { reason: options.reason, timeoutMs: options.timeoutMs });
+    return await withTimeout(
+      this.syncNow(machineId, { reason: options.reason, timeoutMs: options.timeoutMs }),
+      options.timeoutMs,
+      `Timeout waiting for machine Flock doc sync (machine=${machineId} reason=${options.reason})`
+    ).catch(() => false);
+  }
+
   async syncNow(
     machineId: MachineId,
     options: MachineFlockSyncRequestOptions = {}

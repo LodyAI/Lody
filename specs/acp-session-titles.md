@@ -47,5 +47,5 @@ authentication. Other Providers retain their negotiated title ownership.
 
 ## Evidence
 
-- [Core](../packages/acp-extension-core/README.md#automatic-session-titles)
+- [Core](../packages/acp-extension-core/README.md#agent-capabilities-lodyextensioncapabilities)
 - [CLI implementation](../apps/cli/src/agent/README.md#session-titles)

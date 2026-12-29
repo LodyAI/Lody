@@ -1,37 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
+import { memoryLocks } from './memory-locks';
 
 type Fixture = typeof import('./recovery-workspaces-batch-fixture');
-type Grant = (lock: { name: string; mode: 'exclusive' } | null) => unknown;
-
-/** Exclusive Web Locks in memory, so the custody writer runs the same on every Node
- * version (Node 22 has no `navigator.locks`) without depending on scheduler timing. */
-function memoryLocks() {
-  const tails = new Map<string, Promise<unknown>>();
-  const held = new Set<string>();
-  return {
-    request: (name: string, options: { ifAvailable?: boolean } | Grant, maybe?: Grant) => {
-      const grant = (typeof options === 'function' ? options : maybe)!;
-      const ifAvailable = typeof options === 'object' && options.ifAvailable === true;
-      if (ifAvailable && held.has(name)) return Promise.resolve(grant(null));
-      const run = async () => {
-        held.add(name);
-        try {
-          return await grant({ name, mode: 'exclusive' });
-        } finally {
-          held.delete(name);
-        }
-      };
-      const result = (tails.get(name) ?? Promise.resolve()).then(run, run);
-      tails.set(
-        name,
-        result.catch(() => undefined)
-      );
-      return result;
-    },
-    query: async () => ({ held: [...held].map((name) => ({ name })), pending: [] }),
-  };
-}
 
 let open: Fixture | undefined;
 const load = async () => {
@@ -55,7 +26,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-it('advances a partial key restore pin to ready while reporting partialEpochKey and allowing later key completion', async () => {
+it('offers a partly restored workspace again until a later restore brings its newest key', async () => {
   const f = await load();
   await f.commitStagedEpoch({ publish: false });
   const first = await f.portRestore();
@@ -73,19 +44,20 @@ it('advances a partial key restore pin to ready while reporting partialEpochKey 
     expect.arrayContaining(first.restored.outcome === 'restored' ? [...first.restored.results] : [])
   );
   expect(await f.pinPhase('A')).toBe('ready');
-  expect((await f.portPlan()).uncovered).toEqual([]);
-  expect((await f.portPlan()).covered.map((row) => row.id)).toEqual(['A', 'B', 'C']);
-  expect(await f.openStatus('A')).toMatchObject({ hasCurrentKey: false });
+  expect((await f.portPlan()).uncovered.map((row) => row.id)).toEqual(['A', 'B', 'C']);
+  const partial = await f.openStatus('A');
+  expect(partial).toMatchObject({ hasCurrentKey: false });
 
   f.publishStagedEpoch();
-  const second = await f.execute()(
-    f.controller().restore({ file: new Uint8Array(f.fileBytes()) }, ['A', 'B', 'C'])
-  );
-  expect(second).toEqual(
-    ['A', 'B', 'C'].map((id) => ({ workspaceId: id, name: id, outcome: 'Committed' }))
-  );
+  const second = await f.portRestore();
+  expect(second.restored).toEqual({
+    outcome: 'restored',
+    results: ['A', 'B', 'C'].map((id) => ({ workspaceId: id, name: id, outcome: 'Committed' })),
+  });
   expect(await f.pinPhase('A')).toBe('ready');
   expect((await f.portPlan()).uncovered).toEqual([]);
+  expect((await f.portPlan()).covered.map((row) => row.id)).toEqual(['A', 'B', 'C']);
+  expect(signingKey(await f.openStatus('A'))).toBe(signingKey(partial));
   expect(await f.openStatus('A')).toMatchObject({ hasCurrentKey: true });
 }, 60_000);
 
@@ -115,6 +87,9 @@ it('restores a revoked device as a replacement identity instead of reusing its r
     .devices.map((row) => row.id);
   expect(devices).toContain((after as { signingPublicKey: string }).signingPublicKey);
   expect(devices).not.toContain(revoked[0]);
+  // Only the replacement's key is left here; the other workspaces keep theirs.
+  expect(await f.protectionKeys('A')).toBe(1);
+  expect(await f.protectionKeys('B')).toBe(1);
 }, 60_000);
 
 const signingKey = (status: Awaited<ReturnType<Fixture['openStatus']>>) =>
@@ -180,6 +155,8 @@ it('replaces a partially restored identity that is revoked before its restore fi
   expect(after).toMatchObject({ hasCurrentKey: true });
   expect(signingKey(after)).not.toBe(revoked);
   expect(await f.pinPhase('A')).toBe('ready');
+  // The restore itself found the signed revocation, so it also removed the old key.
+  expect(await f.protectionKeys('A')).toBe(1);
 }, 60_000);
 
 it('retires a revoked pending ordinary pin during recovery instead of failing with conflict', async () => {
@@ -214,7 +191,7 @@ it('ingests appendRecord historyPage to skip redundant history refresh, falls ba
   const recoveryDevicesA = s1.records
     .find((row) => row.id === 'A')!
     .devices.filter((d) => d.kind === 'recovery')
-    .map((d) => d.id);
+    .map((d) => d.deviceId);
   expect(s1.mailboxStatuses.length).toBeGreaterThan(0);
   expect(s1.mailboxStatuses.every((row) => recoveryDevicesA.includes(row.recipient))).toBe(true);
 
@@ -237,3 +214,102 @@ it('deduplicates history and vault entry reads during single-workspace disaster 
   expect(io.entryReads).toBeLessThanOrEqual(2);
   expect(await f.openStatus('A')).toMatchObject({ hasCurrentKey: true });
 }, 60_000);
+
+it('restores through R alone when its next record is the due checkpoint at position 129', async () => {
+  const f = await load();
+  await f.padLedger('A', 129);
+  const from = f.appendLog().length;
+  const rows = await f.execute()(
+    f.controller().restore({ file: new Uint8Array(f.fileBytes()) }, ['A'])
+  );
+  expect(rows).toEqual([{ workspaceId: 'A', name: 'A', outcome: 'Committed' }]);
+  expect(f.appendLog().slice(from)).toEqual([
+    { position: 129, type: 'checkpoint', credentialHash: false },
+    { position: 130, type: 'admitDevice', credentialHash: true },
+  ]);
+  expect(await f.openStatus('A')).toMatchObject({ hasCurrentKey: true });
+}, 60_000);
+
+it.each(['restore', 'setup'] as const)(
+  'finishes a %s whose record was never sent after another record took its position',
+  async (kind) => {
+    const f = await load();
+    if (kind === 'setup') await f.admitted();
+    const attempt = () =>
+      f.execute()(f.controller()[kind]({ file: new Uint8Array(f.fileBytes()) }, ['A']));
+    const from = f.appendLog().length;
+    f.dropNextAppend();
+    expect(await attempt()).toMatchObject([{ workspaceId: 'A', outcome: 'Failed' }]);
+    const length = f.state().records.find((row) => row.id === 'A')!.records.length;
+    await f.padLedger('A', length + 1);
+    expect(await attempt()).toEqual([
+      { workspaceId: 'A', name: 'A', outcome: kind === 'restore' ? 'Committed' : 'recoverable' },
+    ]);
+    // Never sent, refused for its position, then signed again for the new tail.
+    expect(f.appendLog().length - from).toBe(3);
+  },
+  60_000
+);
+
+it('stops showing a workspace as backed up once its recovery device is revoked', async () => {
+  const f = await load();
+  await f.admitted();
+  await f.setupWorkspace('A');
+  const status = async () => (await f.portPlan()).covered.find((row) => row.id === 'A')?.status;
+  expect(await status()).toEqual({ kind: 'verified', update: 0 });
+  f.resetIoCounters();
+  await status();
+  expect(f.state().historyReads).toBe(0);
+  expect(await f.revokeRecoveryDevices('A')).not.toEqual([]);
+  expect(await f.openStatus('A')).toMatchObject({ hasCurrentKey: true });
+  expect(await status()).toEqual({ kind: 'revoked' });
+}, 60_000);
+
+it('resumes the original an earlier attempt landed instead of resubmitting a fresh signature', async () => {
+  const { Effect, Result } = await import('effect');
+  const { importBrowserDevice } = await import('@lody/e2ee-core/adapters/browser-crypto');
+  const P = await import('@lody/e2ee-core/protocol');
+  const { landedOriginal } = await import('../src/recovery-workspaces');
+  const { ledgerSignerFor } = await import('./ledger-signer');
+  const toHex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+  const [first, second, genesisRecord] = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const device = yield* importBrowserDevice({
+          signingPrivate: new Uint8Array(32).fill(31),
+          encryptionPrivate: new Uint8Array(32).fill(32),
+        });
+        const signer = yield* ledgerSignerFor(device);
+        const genesis = yield* P.signGenesisRecord({
+          signer,
+          initialKey: Result.getOrThrow(P.Bytes.epochKey(new Uint8Array(32).fill(33))),
+          membershipId: Result.getOrThrow(P.Bytes.membershipId(new Uint8Array(16).fill(34))),
+          userId: Result.getOrThrow(P.Bytes.userId(new Uint8Array(32).fill(35))),
+        });
+        const view = Result.getOrThrow(
+          P.verifyLedger({
+            anchor: genesis.genesis,
+            records: [genesis.record],
+            checkpoint: { head: P.hashRecordBytes(genesis.record), length: 1 },
+          })
+        );
+        const proposal = Result.getOrThrow(
+          P.prepareLedgerCommand(view, Result.getOrThrow(P.Bytes.deviceId(signer.deviceId)), {
+            _tag: 'DeclareCapabilities',
+            capabilities: [1, 2],
+          })
+        );
+        return [
+          yield* P.signLedgerRecord(proposal, signer),
+          yield* P.signLedgerRecord(proposal, signer),
+          genesis.record,
+        ] as const;
+      })
+    )
+  );
+  expect(toHex(first)).not.toBe(toHex(second));
+  expect(P.hashRecordBytes(first).equals(P.hashRecordBytes(second))).toBe(true);
+  const pages = [{ recordsHex: [toHex(genesisRecord), toHex(first)] }];
+  expect(toHex(landedOriginal(pages, second)!)).toBe(toHex(first));
+  expect(landedOriginal([{ recordsHex: [toHex(genesisRecord)] }], second)).toBeUndefined();
+});

@@ -52,7 +52,7 @@ export function collectLocalScope({
     }
     for (const name of selected) visit(name);
     scope.adapterPackages = [...visited]
-      .filter((name) => /^acp-extension-(claude|codex|devin|grok|dsh)$/.test(name))
+      .filter((name) => /^acp-extension-(claude|codex|devin|grok|dsh|minimax-code)$/.test(name))
       .sort();
     return scope;
   } catch (error) {

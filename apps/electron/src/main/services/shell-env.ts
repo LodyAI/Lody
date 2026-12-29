@@ -1,5 +1,9 @@
 import { Effect, Exit } from 'effect'
-import { LoginShellCache, LoginShellCacheClosed } from '@lody/shared/node/login-shell-env'
+import {
+  LoginShellCache,
+  LoginShellCacheClosed,
+  isRecoverableLoginShellProbeTimeout
+} from '@lody/shared/node/login-shell-env'
 import type { ApplicationRuntime } from '@lody/shared/node/application-runtime'
 import { squashProcessFailure } from '@lody/shared/node/process'
 
@@ -14,6 +18,15 @@ export function bindUserShellEnvCacheLegacy(
   application = owner
 }
 
+/** @deprecated Starts the application-owned login-shell probe in the background. */
+export function warmupUserShellEnvCacheLegacy(): void {
+  if (process.platform === 'win32' || process.env.LODY_ELECTRON_DISABLE_SHELL_ENV === '1') return
+  if (!application || application.isClosing()) return
+  void application.runtime
+    .runPromise(Effect.flatMap(LoginShellCache, (cache) => cache.warmup))
+    .catch(() => {})
+}
+
 /** @deprecated Promise boundary over the application-owned native cache. */
 export async function getUserShellEnvCachedLegacy(): Promise<NodeJS.ProcessEnv | null> {
   if (process.platform === 'win32' || process.env.LODY_ELECTRON_DISABLE_SHELL_ENV === '1')
@@ -22,7 +35,10 @@ export async function getUserShellEnvCachedLegacy(): Promise<NodeJS.ProcessEnv |
   const exit = await application.runtime.runPromiseExit(
     Effect.flatMap(LoginShellCache, (cache) => cache.get())
   )
-  if (Exit.isFailure(exit)) throw squashProcessFailure(exit.cause)
+  if (Exit.isFailure(exit)) {
+    if (isRecoverableLoginShellProbeTimeout(exit.cause)) return null
+    throw squashProcessFailure(exit.cause)
+  }
   return exit.value
 }
 

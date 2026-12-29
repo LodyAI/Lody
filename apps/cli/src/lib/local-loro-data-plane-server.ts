@@ -10,6 +10,7 @@ import {
   LocalLoroDataPlaneClientMessageSchema,
   LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES,
   LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+  roomKey,
   type LocalLoroDataPlaneClientMessage,
 } from '@lody/shared';
 import type {
@@ -77,9 +78,80 @@ async function startInner(config: LocalLoroDataPlaneSocketServerConfig): Promise
 
     const connection = makeNodeLocalLoroWriterConnection(connectionId, socket);
 
-    // Room topology/import messages retain connection order because join awaits
-    // real I/O and leave/update must not overtake it.
-    let roomMessageChain: Promise<void> = Promise.resolve();
+    // Preserve strict message ordering per (workspace, peer, room) while
+    // allowing independent rooms/workspaces/peers to progress concurrently so
+    // one cold SQLite->WASM load does not head-of-line block sibling rooms.
+    // Peer-wide `detach` acts as a barrier across all rooms of that peer.
+    const peerRoomChains = new Map<string, Map<string, Promise<void>>>();
+    const peerBarriers = new Map<string, Promise<void>>();
+    const controlChains = new Map<string, Promise<void>>();
+
+    const enqueueMessage = (
+      message: Exclude<LocalLoroDataPlaneClientMessage, { type: 'ping' }>
+    ): void => {
+      const run = () =>
+        socket.destroyed ? undefined : handleMessage(config, connection, touchedEngines, message);
+
+      if (message.type === 'join' || message.type === 'update' || message.type === 'leave') {
+        const peerKey = `${message.workspaceId}\0${message.peerId}`;
+        const rk = roomKey(message.room);
+        let roomMap = peerRoomChains.get(peerKey);
+        if (!roomMap) {
+          roomMap = new Map();
+          peerRoomChains.set(peerKey, roomMap);
+        }
+        const prev = roomMap.get(rk) ?? peerBarriers.get(peerKey) ?? Promise.resolve();
+        const next = prev
+          .then(run)
+          .catch((error) => logMessageHandlingError(config.logger, error))
+          .finally(() => {
+            if (roomMap?.get(rk) === next) {
+              roomMap.delete(rk);
+              if (roomMap.size === 0 && peerRoomChains.get(peerKey) === roomMap) {
+                peerRoomChains.delete(peerKey);
+              }
+            }
+          });
+        roomMap.set(rk, next);
+        return;
+      }
+
+      if (message.type === 'detach') {
+        const peerKey = `${message.workspaceId}\0${message.peerId}`;
+        const pending: Promise<void>[] = [];
+        const existingRooms = peerRoomChains.get(peerKey);
+        if (existingRooms) {
+          for (const chain of existingRooms.values()) pending.push(chain);
+          peerRoomChains.delete(peerKey);
+        }
+        const existingBarrier = peerBarriers.get(peerKey);
+        if (existingBarrier) pending.push(existingBarrier);
+        const prev =
+          pending.length > 0 ? Promise.all(pending).then(() => undefined) : Promise.resolve();
+        const barrier = prev
+          .then(run)
+          .catch((error) => logMessageHandlingError(config.logger, error))
+          .finally(() => {
+            if (peerBarriers.get(peerKey) === barrier) {
+              peerBarriers.delete(peerKey);
+            }
+          });
+        peerBarriers.set(peerKey, barrier);
+        return;
+      }
+
+      const controlKey = message.workspaceId;
+      const prev = controlChains.get(controlKey) ?? Promise.resolve();
+      const next = prev
+        .then(run)
+        .catch((error) => logMessageHandlingError(config.logger, error))
+        .finally(() => {
+          if (controlChains.get(controlKey) === next) {
+            controlChains.delete(controlKey);
+          }
+        });
+      controlChains.set(controlKey, next);
+    };
 
     const splitLines = createJsonLineSplitter({
       onLine: (line) => {
@@ -112,13 +184,7 @@ async function startInner(config: LocalLoroDataPlaneSocketServerConfig): Promise
         if (!message) {
           return;
         }
-        roomMessageChain = roomMessageChain
-          .then(() =>
-            socket.destroyed
-              ? undefined
-              : handleMessage(config, connection, touchedEngines, message)
-          )
-          .catch((error) => logMessageHandlingError(config.logger, error));
+        enqueueMessage(message);
       },
       maxBufferBytes: config.maxFrameBytes ?? LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES,
       // Defense-in-depth only (compliant senders enforce the frame budget and

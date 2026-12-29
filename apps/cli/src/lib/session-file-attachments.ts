@@ -1,9 +1,12 @@
-import { resolveSessionFilePath } from '@lody/shared';
 import { toShared } from '@/platform/process-options';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 
+import {
+  FORKED_CONVERSATION_MAX_INLINE_BYTES,
+  formatForkedConversationForPrompt,
+} from '@lody/shared';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
 
 /**
@@ -225,54 +228,21 @@ export const buildUnavailableAttachmentPromptText = (args: {
 };
 
 /**
- * Resolve an agent-supplied upload path and enforce session-workspace
- * containment. Relative paths resolve against the workspace root; the
- * candidate's PARENT directory is canonicalized with realpath so symlinked
- * intermediate directories cannot escape the root (the final component is
- * separately protected by the caller's O_NOFOLLOW open).
- *
- * This is the security boundary for the agent-facing `lody_upload` (`kind: "files"`)
- * channel: the agent's own filesystem tools gate out-of-workspace reads behind
- * user approval, and an upload tool that accepted arbitrary host paths would
- * silently bypass that gate (e.g. exfiltrate `~/.ssh`). The desktop
- * local-handoff channel (`session/file-send-local`) intentionally does NOT use
- * this check — its caller is the user's own desktop app staging user-picked
- * files via tmpdir, with the same privileges as the user.
- *
- * Pure aside from filesystem reads; unit-testable.
+ * Prompt text of a conversation forked as text. The history is what the user
+ * sent, not a file they pointed at, so the agent receives it as text. Undefined
+ * when it is too large for a prompt or is not text; the caller then links it.
  */
-export const resolveContainedUploadPath = async (
-  filePath: string,
-  workspaceRoot: string
-): Promise<string> => {
-  const trimmed = filePath.trim();
-  if (!trimmed) {
-    throw new Error('File path is empty');
-  }
-  const candidate = path.isAbsolute(trimmed) ? trimmed : path.resolve(workspaceRoot, trimmed);
-
-  let realRoot: string;
+export const readForkedConversationPromptText = async (
+  filePath: string
+): Promise<string | undefined> => {
+  const { size } = await fs.promises.stat(filePath);
+  if (size > FORKED_CONVERSATION_MAX_INLINE_BYTES) return undefined;
+  const bytes = await fs.promises.readFile(filePath);
   try {
-    realRoot = await fs.promises.realpath(workspaceRoot);
-  } catch (error) {
-    throw new Error(`Session workspace root is not accessible: ${workspaceRoot}`, {
-      cause: error,
-    });
-  }
-  let realParent: string;
-  try {
-    realParent = await fs.promises.realpath(path.dirname(candidate));
-  } catch (error) {
-    throw new Error(`File not found: ${filePath}`, { cause: error });
-  }
-
-  const contained =
-    resolveSessionFilePath([{ id: 'main', absolutePath: realRoot }], realParent) !== undefined;
-  if (!contained) {
-    throw new Error(
-      `File is outside the session workspace: ${filePath}. ` +
-        'Copy it into the workspace first, then upload the workspace path.'
+    return formatForkedConversationForPrompt(
+      new TextDecoder('utf-8', { fatal: true }).decode(bytes)
     );
+  } catch {
+    return undefined;
   }
-  return path.join(realParent, path.basename(candidate));
 };

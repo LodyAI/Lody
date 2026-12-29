@@ -48,7 +48,7 @@ Streams 补丁只在启用 payload protection 时生效，解释不了 plaintext
 3. **读取其他 Machine 的会话改为临时读。** `readSessionDocTransiently` 对已缓存或正在初始化的
    doc 直接读取；否则在该 doc 的本地所有权链下，于 `sessions` 之外打开一个临时
    `SessionDocument`，读完以保留状态的方式销毁。云端 room 在该 wrapper 之外 join。
-   history 最多等待 8 s 完成首次同步，但如果之前读取保留的 room 仍在等待，就不再重复等待；list 和 status 不等待。随后 room 会保留到首次同步完成，
+   history 最多等待 8 s 完成首次同步；之前不等待的读取（如 status）保留的 room 也要等待，只有某次读取已在该 room 上等满上限后才跳过等待；list 和 status 不等待。随后 room 会保留到首次同步完成，
    或经过 `TRANSIENT_DOC_ROOM_RETAIN_MS`（150 s，长于 Streams 的 120 s 期限）为止。如果读完立即释放，
    每次较慢的首次同步都会被中止：大型对话记录永远到不了本地副本，已结束的 turn 也会一直显示忙碌。
    保留的 room 与 renderer bridge 共用登记表，因此正式的 `getOrCreateSessionDoc`、renderer 离开以及

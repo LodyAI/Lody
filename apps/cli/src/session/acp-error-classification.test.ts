@@ -4,11 +4,15 @@ import { RequestError } from '@agentclientprotocol/sdk';
 import {
   ACP_ERROR_CODES,
   classifyCapacityFailure,
+  extractCapacityResetAt,
+  getACPErrorFailureCode,
   getACPErrorUserMessage,
+  isAcpInitialSessionConfigRejection,
   isAcpSessionStorageIncompatibleError,
   isAuthenticationRequiredACPError,
   isAgentDisconnectedError,
   isAcpSessionNotFoundError,
+  isNonSessionResourceNotFoundACPError,
   isProviderOverloadedACPError,
   mapACPErrorToFailureReason,
   parseACPError,
@@ -29,6 +33,23 @@ describe('ACP error classification', () => {
       message: 'Internal error',
       data: { details: 'Connection is disposed.' },
     });
+  });
+
+  it('reads only schema-known failure codes from structured ACP error data', () => {
+    const base = { code: ACP_ERROR_CODES.AUTH_REQUIRED, message: 'Verify your account' };
+    expect(
+      getACPErrorFailureCode({
+        ...base,
+        data: { code: 'antigravity_verification_required' },
+      })
+    ).toBe('antigravity_verification_required');
+    expect(getACPErrorFailureCode({ ...base, data: { code: 'git_executable_not_found' } })).toBe(
+      'git_executable_not_found'
+    );
+    expect(
+      getACPErrorFailureCode({ ...base, data: { code: 'untrusted_provider_code' } })
+    ).toBeUndefined();
+    expect(getACPErrorFailureCode(base)).toBeUndefined();
   });
 
   it('keeps startup diagnostics out of generic disconnect classification', () => {
@@ -78,6 +99,53 @@ describe('ACP error classification', () => {
     expect(isAcpSessionNotFoundError(error)).toBe(true);
     expect(mapACPErrorToFailureReason(parsed)).toBe('agent_disconnected');
     expect(shouldTerminateOnACPError(parsed, 'agent_disconnected')).toBe(true);
+  });
+
+  const missing = 'Session not found';
+  const resource = (message: string) => new RequestError(-32002, message);
+  const auth = (details: string) => ({ code: -32002, message: missing, data: { details } });
+  const disconnected = 'agent_disconnected';
+  const notFound = 'acp_resource_not_found';
+  const signIn = 'acp_auth_required';
+  it.each([
+    [resource('Session not found: acp-old'), disconnected],
+    [resource('Session not found: oauth-refactor'), disconnected],
+    [
+      { code: -32002, message: 'Resource not found', data: { details: missing + ': old' } },
+      disconnected,
+    ],
+    [resource('Internal error: Session not found'), disconnected],
+    [resource('ACP session not found'), disconnected],
+    [resource('Resource not found: /missing/file'), notFound],
+    [resource('Resource not found: /missing/Session not found.txt'), notFound],
+    [resource('/missing/Session not found.txt'), notFound],
+    [resource('Session not found.txt'), notFound],
+    [auth('OAuth session expired'), signIn],
+    [auth('OAuth expired'), signIn],
+    [auth('Access token has expired'), signIn],
+    [auth('Please sign in'), signIn],
+    [auth('API key revoked'), signIn],
+    [auth('Session expired. Log in'), signIn],
+    [auth('Access token could not be refreshed'), signIn],
+    [{ code: -32603, message: 'Session not found: Authentication required' }, signIn],
+    [{ code: -32000, message: 'Authentication required. ACP connection closed' }, signIn],
+  ] as const)('classifies %j as %s', (error, reason) => {
+    const recover = (alreadyAttempted = false, hasPromptOutput = false) =>
+      shouldRecoverStaleACPConnectionPrompt({ error, alreadyAttempted, hasPromptOutput });
+    const parsed = parseACPError(error);
+    if (!parsed) throw new Error('expected ACP error');
+    expect(mapACPErrorToFailureReason(parsed)).toBe(reason);
+    expect(shouldTerminateOnACPError(parsed, reason)).toBe(reason !== notFound);
+    expect(isAuthenticationRequiredACPError(error)).toBe(reason === signIn);
+    expect(isAcpSessionNotFoundError(error)).toBe(reason === disconnected);
+    expect(recover()).toBe(reason === disconnected);
+    expect(recover(true)).toBe(false);
+    expect(recover(false, true)).toBe(false);
+    if (reason !== signIn) {
+      const wrapped = new Error('[ACP_RESUME_FAILED]', { cause: error });
+      expect(isNonSessionResourceNotFoundACPError(error)).toBe(reason === notFound);
+      expect(isNonSessionResourceNotFoundACPError(wrapped)).toBe(reason === notFound);
+    }
   });
 
   it('keeps upstream API failures retryable without terminating the session', () => {
@@ -351,5 +419,205 @@ describe('ACP error classification', () => {
         hasPromptOutput: true,
       })
     ).toBe(false);
+  });
+
+  it('gates stale ACP prompt recovery on handover and submission outcome boundaries', () => {
+    const disconnectError = {
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'Internal error',
+      data: { details: 'Connection is disposed.' },
+    };
+    expect(
+      shouldRecoverStaleACPConnectionPrompt({
+        error: disconnectError,
+        alreadyAttempted: false,
+        hasPromptOutput: false,
+        submissionOutcome: { status: 'transport_ambiguous', message: 'Connection is disposed.' },
+      })
+    ).toBe(false);
+    expect(
+      shouldRecoverStaleACPConnectionPrompt({
+        error: disconnectError,
+        alreadyAttempted: false,
+        hasPromptOutput: false,
+        isHandoverTurn: true,
+      })
+    ).toBe(false);
+    expect(
+      shouldRecoverStaleACPConnectionPrompt({
+        error: disconnectError,
+        alreadyAttempted: false,
+        hasPromptOutput: false,
+        isHandoverTurn: true,
+        submissionOutcome: {
+          status: 'rejected_before_insert',
+          code: 'not_inserted',
+          message: 'stale',
+        },
+      })
+    ).toBe(false);
+    expect(
+      shouldRecoverStaleACPConnectionPrompt({
+        error: disconnectError,
+        alreadyAttempted: false,
+        hasPromptOutput: false,
+        isHandoverTurn: false,
+        submissionOutcome: {
+          status: 'rejected_before_insert',
+          code: 'not_inserted',
+          message: 'stale',
+        },
+      })
+    ).toBe(true);
+  });
+
+  it('classifies provider billing exhaustion before auth copy and never terminates the process', () => {
+    // Sorbet forwards upstream billing failures as -32603 data:{code:'model_error'}
+    // with the provider text intact; DeepSeek wraps an empty balance in generic 401 copy.
+    const cases = [
+      {
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Internal error',
+        data: {
+          code: 'model_error',
+          message: 'Insufficient Balance: your available balance is insufficient',
+        },
+      },
+      {
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'API Error: 402 payment required: credit balance too low',
+      },
+      {
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'error code: 402 - insufficient balance',
+      },
+      {
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'You exceeded your current quota: billing hard limit reached',
+      },
+    ];
+    for (const error of cases) {
+      const parsed = parseACPError(error);
+      if (!parsed) throw new Error('expected ACP error to parse');
+      expect(mapACPErrorToFailureReason(parsed)).toBe('acp_billing_exhausted');
+      expect(shouldTerminateOnACPError(parsed, 'acp_billing_exhausted')).toBe(false);
+    }
+  });
+
+  it('prefers structured billing_exhausted and quota_exhausted codes over text', () => {
+    const billing = parseACPError({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'Internal error',
+      data: { code: 'billing_exhausted', message: 'anything' },
+    });
+    const quota = parseACPError({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'Internal error',
+      data: { code: 'quota_exhausted', message: 'anything' },
+    });
+    if (!billing || !quota) throw new Error('expected ACP errors to parse');
+    expect(mapACPErrorToFailureReason(billing)).toBe('acp_billing_exhausted');
+    expect(mapACPErrorToFailureReason(quota)).toBe('acp_quota_exhausted');
+    expect(shouldTerminateOnACPError(quota, 'acp_quota_exhausted')).toBe(false);
+  });
+
+  it('maps codex usage-limit evidence to quota exhaustion', () => {
+    const parsed = parseACPError({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'Internal error',
+      data: { codexErrorInfo: 'usageLimitExceeded' },
+    });
+    if (!parsed) throw new Error('expected ACP error to parse');
+    expect(mapACPErrorToFailureReason(parsed)).toBe('acp_quota_exhausted');
+  });
+
+  it('keeps overloaded capacity classified as overload rather than quota', () => {
+    const parsed = parseACPError({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'Internal error',
+      data: { codexErrorInfo: 'serverOverloaded' },
+    });
+    if (!parsed) throw new Error('expected ACP error to parse');
+    expect(mapACPErrorToFailureReason(parsed)).toBe('acp_provider_overloaded');
+  });
+
+  it('does not read ordinary 429 rate-limit copy as billing or quota exhaustion', () => {
+    const parsed = parseACPError({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'API Error: 429 rate limit reached, please slow down',
+    });
+    if (!parsed) throw new Error('expected ACP error to parse');
+    expect(mapACPErrorToFailureReason(parsed)).toBe('acp_internal_error');
+  });
+
+  it('extracts structured quota reset instants ahead of provider copy', () => {
+    const structured = extractCapacityResetAt({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'Internal error',
+      data: { code: 'quota_exhausted', resetAtEpochSeconds: 1_900_000_000 },
+    });
+    expect(structured).toBe(new Date(1_900_000_000 * 1000).toISOString());
+
+    const capacityWait = extractCapacityResetAt({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'Internal error',
+      data: { 'sorbet.dev/capacityWait': { resumeAtEpochMs: 1_900_000_000_000 } },
+    });
+    expect(capacityWait).toBe(new Date(1_900_000_000_000).toISOString());
+
+    const isoCopy = extractCapacityResetAt({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'usage limit exceeded, resets at 2033-02-03T04:05:00Z',
+    });
+    expect(isoCopy).toBe('2033-02-03T04:05:00.000Z');
+
+    const noReset = extractCapacityResetAt({
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'quota exhausted, try again later',
+    });
+    expect(noReset).toBeUndefined();
+  });
+
+  it('classifies only initial model/config rejections for default-model fallback', () => {
+    expect(
+      isAcpInitialSessionConfigRejection({
+        code: ACP_ERROR_CODES.INVALID_PARAMS,
+        message: 'Invalid params',
+      })
+    ).toBe(true);
+    expect(
+      isAcpInitialSessionConfigRejection({
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Internal error',
+        data: { details: 'Unsupported model: retired-model' },
+      })
+    ).toBe(true);
+    expect(
+      isAcpInitialSessionConfigRejection({
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Internal error',
+      })
+    ).toBe(false);
+    expect(
+      isAcpInitialSessionConfigRejection({
+        code: ACP_ERROR_CODES.AUTH_REQUIRED,
+        message: 'Authentication required',
+      })
+    ).toBe(false);
+    expect(
+      isAcpInitialSessionConfigRejection({
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Unsupported model',
+        data: { code: 'antigravity_verification_required' },
+      })
+    ).toBe(false);
+    expect(
+      isAcpInitialSessionConfigRejection({
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Model quota exhausted',
+        data: { code: 'quota_exhausted' },
+      })
+    ).toBe(false);
+    expect(isAcpInitialSessionConfigRejection(new Error('socket closed'))).toBe(false);
   });
 });

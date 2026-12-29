@@ -9,9 +9,9 @@ Translation: current
 
 在 Windows 上，所有 h-11 窗口顶行的控件中线在 y=22，而 OS 绘制的标题按钮
 位于 36px 的 `titleBarOverlay` 条带中、中线在 y=18，导致头部图标比
-— ▢ ✕ 按钮组低 4px。macOS 早已用 `useMacTrafficLightRowPadClass` 把各行
+— ▢ ✕ 按钮组低 4px。macOS 早已用 `useMacTrafficLightRowPadStyle` 把各行
 对齐到红绿灯中线；Windows 只有水平方向的 `pr-[144px]` 避让。新增的
-`useWindowsCaptionRowPadClass`（`pb-2`，带下边框时 `pb-[7px]`）把行的
+`useWindowsCaptionRowPadStyle`（8px 下内边距，带下边框时 7px）把行的
 内容盒压到 36px，使控件中线落在 y=18，并应用到所有 macOS pad 已有的
 调用点。Playwright 实测几何确认按钮中心从低于中线 4px 变为恰好落在
 标题按钮中线上。验收在 macOS 上模拟了覆盖层——真实按钮并未渲染——但
@@ -23,14 +23,14 @@ Windows 标题按钮不是网页内容：`window.ts` 设置 `titleBarStyle: 'hid
 加按主题着色的 `titleBarOverlay`，`window-theme.ts` 固定
 `MAIN_WINDOW_TITLE_BAR_OVERLAY_HEIGHT = 36`。Electron 用三个约 46px 的
 按钮填满该条带（因此有 `pr-[144px]`），字形中线在 y=18。此前的拖拽嵌入
-模型把 Windows 当作"只预留水平空间"：`useWindowsCaptionPadClass` 让控件
+模型把 Windows 当作"只预留水平空间"：`useWindowsCaptionPadStyle` 让控件
 避开按钮，却没有任何东西匹配其垂直中线——不像 macOS，
-`useMacTrafficLightRowPadClass`（`pt-[2px]`/`pt-[3px]`）把每个 h-11 行
+`useMacTrafficLightRowPadStyle`（2px/3px 上内边距）把每个 h-11 行
 对齐到 y=23 的红绿灯。
 
 `ui/window-drag-region.tsx` 现在导出对应的 Windows 版本：
-`useWindowsCaptionRowPadClass({ bottomBorder })` 返回 `pb-2`（border-box
-含 1px 下边框时返回 `pb-[7px]`），与其他嵌入一样以
+`useWindowsCaptionRowPadStyle({ bottomBorder })` 返回 8px 下内边距（border-box
+含 1px 下边框时为 7px），与其他嵌入一样以
 `isWindowsElectronRenderer() && !useElectronFullscreen()` 为门槛。它应用
 在每个已有的红绿灯行 pad 调用点：会话标签栏与右侧面板标签栏
 （`session-detail.tsx`）、侧栏头部（`loro-sidebar.tsx`）、归档页头部

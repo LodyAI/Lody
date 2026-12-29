@@ -1,16 +1,18 @@
-import { sanitizeMessageTextSpans, type MessageTextSpan } from '@lody/shared';
+import { sanitizeMessageTextSpans } from '@lody/shared';
 import type { ExtraProps } from 'react-markdown';
 import { MessageTextWithChips } from '@/components/mentions/message-text-chips';
 
 type HastElement = NonNullable<ExtraProps['node']>;
 type HastParent = Pick<HastElement, 'children'>;
+export type UserMessageMarkdown = ReturnType<typeof prepareUserMessageMarkdown>;
 
 /** Keep send-time rewrites opaque while parsing the surrounding Markdown. */
-export function prepareUserMessageMarkdown(
-  text: string,
-  spans: MessageTextSpan[] | undefined,
-  truncated: boolean
-) {
+export function prepareUserMessageMarkdown({
+  text,
+  spans,
+  truncated,
+  ...chipProps
+}: React.ComponentProps<typeof MessageTextWithChips> & { truncated: boolean }) {
   const resolved = sanitizeMessageTextSpans(text, spans) ?? [];
   let prefix = '\uE000';
   while (text.includes(prefix)) prefix += 'x';
@@ -96,11 +98,17 @@ export function prepareUserMessageMarkdown(
 
   function ChipSpan({ node, ...props }: React.ComponentPropsWithoutRef<'span'> & ExtraProps) {
     const index = node?.properties.dataUserMessageChip;
-    if (index === -1) return <MessageTextWithChips text={text} spans={resolved} />;
+    if (index === -1) return <MessageTextWithChips {...chipProps} text={text} spans={resolved} />;
     const span = typeof index === 'number' ? resolved[index] : undefined;
     if (!span) return <span {...props} />;
     const raw = text.slice(span.start, span.end);
-    return <MessageTextWithChips text={raw} spans={[{ ...span, start: 0, end: raw.length }]} />;
+    return (
+      <MessageTextWithChips
+        {...chipProps}
+        text={raw}
+        spans={[{ ...span, start: 0, end: raw.length }]}
+      />
+    );
   }
 
   return { source, rehypeChips, ChipSpan };

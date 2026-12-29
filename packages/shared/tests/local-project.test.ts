@@ -203,6 +203,25 @@ describe('local-project helpers', () => {
     });
   });
 
+  it('reports tracked branch divergence without inventing counts for an untracked branch', async () => {
+    tempDir = makeTempDir();
+    buildBaseGitProjectTemplate(tempDir);
+    const read = () => localProjectsLegacy.getLocalProjectWorkingTreeAtRootPath(tempDir!);
+    expect((await read()).upstream).toBeUndefined();
+    runGit(tempDir, ['branch', 'baseline']);
+    runGit(tempDir, ['branch', '--set-upstream-to=baseline']);
+    runGit(tempDir, [
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.com',
+      'commit',
+      '--allow-empty',
+      '-m',
+      'ahead',
+    ]);
+    expect(await read()).toMatchObject({ clean: true, upstream: { ahead: 1, behind: 0 } });
+  });
   it(
     'reports an initialized repository with no commits as git with no branches',
     async () => {
@@ -1060,6 +1079,12 @@ describe('local-project helpers', () => {
         currentBranch: 'fix/search-target',
         defaultBranch: 'lody:branch:local:main',
         githubRepoFullName: 'loro-dev/lody',
+        remoteRepo: {
+          provider: 'github',
+          baseUrl: 'https://github.com',
+          repoPath: 'loro-dev/lody',
+        },
+        unmatchedRemoteHost: null,
       });
 
       const page1 = await localProjectsLegacy.listLocalProjectBranchesAtRootPath(projectDir, {
@@ -1294,6 +1319,42 @@ describe('local-project helpers', () => {
         baseRef: 'refs/remotes/gone/main',
         refresh: { kind: 'no-upstream' },
       });
+    },
+    GIT_HELPER_TEST_TIMEOUT_MS
+  );
+
+  it(
+    'creates and checks out a new local branch while rejecting collisions, dirty trees, and non-git roots',
+    async () => {
+      tempDir = makeTempDir();
+      const nonGitDir = path.join(tempDir, 'plain');
+      fs.mkdirSync(nonGitDir, { recursive: true });
+      await expect(
+        localProjectsLegacy.createAndCheckoutLocalProjectBranchAtRootPath(nonGitDir, 'feat/x')
+      ).rejects.toThrow(/not a git repository/);
+
+      const { projectDir } = createProjectWithTeammate(tempDir);
+      const created = await localProjectsLegacy.createAndCheckoutLocalProjectBranchAtRootPath(
+        projectDir,
+        'feat/direct',
+        'main'
+      );
+      expect(created).toEqual({ currentBranch: 'feat/direct', baseRef: 'refs/heads/main' });
+      expect(runGit(projectDir, ['branch', '--show-current'])).toBe('feat/direct');
+
+      // Exact and ref-namespace prefix collisions fail closed with BRANCH_ALREADY_EXISTS.
+      for (const colliding of ['feat/direct', 'feat/direct/sub']) {
+        await expect(
+          localProjectsLegacy.createAndCheckoutLocalProjectBranchAtRootPath(projectDir, colliding)
+        ).rejects.toThrow(/BRANCH_ALREADY_EXISTS:/);
+      }
+
+      // Dirty working tree rejects creation without changing HEAD.
+      fs.writeFileSync(path.join(projectDir, 'dirty.txt'), 'uncommitted\n');
+      await expect(
+        localProjectsLegacy.createAndCheckoutLocalProjectBranchAtRootPath(projectDir, 'feat/clean')
+      ).rejects.toThrow(/Cannot switch branches with local changes/);
+      expect(runGit(projectDir, ['branch', '--show-current'])).toBe('feat/direct');
     },
     GIT_HELPER_TEST_TIMEOUT_MS
   );

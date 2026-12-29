@@ -7,6 +7,7 @@ import type { ProcessMetric } from 'electron'
 import { WindowWarmPool, type WarmWindowEntry } from './window-warm-pool'
 import { adoptPreparedMainWindow, bindMainWindowTarget, createWarmWindow } from './window'
 import { isAppQuitting, isWarmWindow, productWindows } from './window-state'
+import { resolveProcessMainWindowRuntimePolicy } from './window-runtime-policy'
 import {
   isWindowWarmupEnabled as isWindowWarmupSettingEnabled,
   isWindowWarmupEnvironmentAllowed,
@@ -240,7 +241,10 @@ export function claimWarmWindow(target: ElectronWindowTarget): BrowserWindow | n
     stopWatchingSource = null
     adoptPreparedMainWindow(window, target)
     warmClaimCount++
-    window.once('show', scheduleWindowWarmUp)
+    const shouldShow = resolveProcessMainWindowRuntimePolicy(app.isPackaged).showWhenReady
+    if (shouldShow) {
+      window.once('show', scheduleWindowWarmUp)
+    }
     candidate.claim(() => {
       warmWindows.delete(window.id)
       if (prepared === candidate) {
@@ -248,9 +252,13 @@ export function claimWarmWindow(target: ElectronWindowTarget): BrowserWindow | n
         requested = null
       }
       if (!window.isDestroyed()) {
-        window.show()
-        app.focus({ steal: true })
-        window.focus()
+        if (shouldShow) {
+          window.show()
+          app.focus({ steal: true })
+          window.focus()
+        } else {
+          scheduleWindowWarmUp()
+        }
         window.webContents.setBackgroundThrottling(candidate.originalThrottling)
       }
     })

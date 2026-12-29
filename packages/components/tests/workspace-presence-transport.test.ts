@@ -24,12 +24,12 @@ import {
 import { WorkspaceMachineMonitorTransport } from '../src/providers/workspace-machine-monitor-transport';
 import { mergePresenceSnapshots } from '../src/providers/presence-snapshot-merge';
 import type { ElectronPowerState } from '@lody/shared/electron-ipc';
-import {
-  DESKTOP_FOREGROUND_DEBOUNCE_MS,
-  DESKTOP_FOREGROUND_IDLE_MS,
-  startDesktopForegroundPublisher,
-} from '../src/lib/desktop-foreground-presence';
-import type { EphemeralRoomAuthCallback } from '../src/providers/ephemeral-room-transport';
+import { startDesktopForegroundPublisher } from '../src/lib/desktop-foreground-presence';
+import { createAppServerEphemeralAdapter } from '../src/providers/app-server-ephemeral-transport';
+import type {
+  EphemeralRoomAuthCallback,
+  EphemeralRoomStoreEvent,
+} from '../src/providers/ephemeral-room-transport';
 import {
   resolveSessionDetailPresenceState,
   type SessionDetailPresenceState,
@@ -54,14 +54,14 @@ describe('workspace-presence-transport', () => {
 
   class FakePresenceStore implements PresenceStoreLike {
     private states: Record<string, unknown> = {};
-    private readonly listeners = new Set<() => void>();
+    private readonly listeners = new Set<(event?: EphemeralRoomStoreEvent) => void>();
     readonly destroy = vi.fn();
 
     getAllStates(): Record<string, unknown> {
       return this.states;
     }
 
-    subscribe(listener: () => void): () => void {
+    subscribe(listener: (event?: EphemeralRoomStoreEvent) => void): () => void {
       this.listeners.add(listener);
       return () => {
         this.listeners.delete(listener);
@@ -69,9 +69,16 @@ describe('workspace-presence-transport', () => {
     }
 
     set(key: string, value: unknown): void {
+      const existed = key in this.states;
       this.states = { ...this.states, [key]: value };
+      const event: EphemeralRoomStoreEvent = {
+        by: 'local',
+        added: existed ? [] : [key],
+        updated: existed ? [key] : [],
+        removed: [],
+      };
       for (const listener of this.listeners) {
-        listener();
+        listener(event);
       }
     }
 
@@ -80,15 +87,38 @@ describe('workspace-presence-transport', () => {
       const next = { ...this.states };
       delete next[key];
       this.states = next;
+      const event: EphemeralRoomStoreEvent = {
+        by: 'local',
+        added: [],
+        updated: [],
+        removed: [key],
+      };
       for (const listener of this.listeners) {
-        listener();
+        listener(event);
       }
     }
 
     setStates(states: Record<string, unknown>): void {
+      const previous = this.states;
+      const added: string[] = [];
+      const updated: string[] = [];
+      const removed: string[] = [];
+      for (const key of Object.keys(states)) {
+        if (key in previous) updated.push(key);
+        else added.push(key);
+      }
+      for (const key of Object.keys(previous)) {
+        if (!(key in states)) removed.push(key);
+      }
       this.states = states;
+      const event: EphemeralRoomStoreEvent = {
+        by: 'import',
+        added,
+        updated,
+        removed,
+      };
       for (const listener of this.listeners) {
-        listener();
+        listener(event);
       }
     }
   }
@@ -631,6 +661,58 @@ describe('workspace-presence-transport', () => {
           vi.useRealTimers();
         }
       });
+
+      it('skips UI snapshot delivery on local viewing mutations while still delivering remote imports', async () => {
+        const store = new EphemeralStore(LODY_PRESENCE_TTL_MS);
+        const peer = new EphemeralStore(LODY_PRESENCE_TTL_MS);
+        const transport = new FakePresenceTransport();
+        const snapshots: LodyPresenceStateMap[] = [];
+        const presence = new WorkspacePresenceTransport({
+          workspaceId: 'workspace-1' as WorkspaceId,
+          createStore: () => store,
+          createTransport: () => transport,
+          onSnapshot: (states) => snapshots.push(states),
+        });
+        try {
+          presence.start({ baseUrl: 'https://streams.example.test', auth: async () => 'token' });
+          transport.resolve({ ok: true, value: { unsubscribe: vi.fn() } } as JoinResult);
+          await flush();
+          transport.emitStatus('joined');
+          const countAfterJoin = snapshots.length;
+
+          // Local viewing publish/switch/clear must update the store without
+          // triggering redundant UI snapshot cascades.
+          presence.publishSessionViewing({ sessionId: 'session-1' as SessionId, userId: 'user-1' });
+          presence.publishSessionViewing({ sessionId: 'session-2' as SessionId, userId: 'user-1' });
+          expect(
+            Object.values(parseLodyPresenceStates(store.getAllStates())).filter(
+              (state) => state.kind === 'session-viewing'
+            )
+          ).toMatchObject([{ sessionId: 'session-2', userId: 'user-1' }]);
+          expect(snapshots.length).toBe(countAfterJoin);
+
+          // Remote presence imports still deliver snapshots immediately.
+          const remoteKey = getLodySessionPresenceKey(
+            'session-remote' as SessionId,
+            'instance-remote' as LodyPresenceInstanceId
+          );
+          peer.set(remoteKey, {
+            kind: 'session',
+            sessionId: 'session-remote',
+            machineId: 'machine-remote',
+            instanceId: 'instance-remote',
+            status: SessionStatusFactory.initializing(),
+            updatedAt: Date.now(),
+          });
+          store.apply(peer.encode(remoteKey));
+          expect(snapshots.length).toBe(countAfterJoin + 1);
+          expect(snapshots.at(-1)?.[remoteKey]).toBeDefined();
+
+          await presence.stop();
+        } finally {
+          await presence.stop();
+        }
+      });
     });
 
     describe('publishDesktopForeground', () => {
@@ -639,7 +721,7 @@ describe('workspace-presence-transport', () => {
           (state) => state.kind === 'desktop-foreground'
         );
 
-      it('keeps a focused desktop fresh for remote Hosts and removes it on blur or teardown', async () => {
+      it('keeps an open desktop fresh for remote Hosts and removes it on withdrawal or teardown', async () => {
         vi.useFakeTimers();
         vi.setSystemTime(10_000);
         const stores: FakePresenceStore[] = [];
@@ -679,7 +761,7 @@ describe('workspace-presence-transport', () => {
             10_000 + LODY_PRESENCE_HEARTBEAT_MS
           );
 
-          // Blur deletes it actively instead of waiting for the TTL.
+          // Withdrawal deletes it actively instead of waiting for the TTL.
           presence.publishDesktopForeground(null);
           expect(desktopEntriesOf(stores[0]!)).toEqual([]);
 
@@ -687,6 +769,91 @@ describe('workspace-presence-transport', () => {
           await presence.stop();
           expect(desktopEntriesOf(stores[0]!)).toEqual([]);
         } finally {
+          vi.useRealTimers();
+        }
+      });
+    });
+
+    describe('shouldRestartOnExternalWake remote freshness', () => {
+      it('ignores local viewing/foreground heartbeats, self-echo imports, and TTL expiry while tracking real remote imports and restarts', async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(100_000);
+        const stores: EphemeralStore[] = [];
+        const transports: FakePresenceTransport[] = [];
+        const peer = new EphemeralStore(LODY_PRESENCE_TTL_MS);
+        let latestSnapshot: LodyPresenceStateMap = {};
+        const presence = new WorkspacePresenceTransport({
+          workspaceId: 'workspace-1' as WorkspaceId,
+          createStore: () => {
+            const store = new EphemeralStore(LODY_PRESENCE_TTL_MS);
+            stores.push(store);
+            return store;
+          },
+          createTransport: () => {
+            const transport = new FakePresenceTransport();
+            transports.push(transport);
+            return transport;
+          },
+          onSnapshot: (states) => {
+            latestSnapshot = states;
+          },
+        });
+        const remoteKey = getLodySessionPresenceKey(
+          'session-remote' as SessionId,
+          'instance-remote' as LodyPresenceInstanceId
+        );
+        const writeRemoteSession = (updatedAt: number) => {
+          peer.set(remoteKey, {
+            kind: 'session',
+            sessionId: 'session-remote',
+            machineId: 'machine-remote',
+            instanceId: 'instance-remote',
+            status: SessionStatusFactory.initializing(),
+            updatedAt,
+          });
+          stores.at(-1)!.apply(peer.encode(remoteKey));
+        };
+
+        try {
+          presence.start({ baseUrl: 'https://streams.example.test', auth: async () => 'token' });
+          await transports[0]!.joinStarted.promise;
+          writeRemoteSession(100_000);
+          transports[0]!.emitStatus('joined');
+          expect(presence.shouldRestartOnExternalWake()).toBe(false);
+          expect(latestSnapshot[remoteKey]).toBeDefined();
+
+          presence.publishSessionViewing({
+            sessionId: 'session-1' as SessionId,
+            userId: 'user-1',
+          });
+          presence.publishDesktopForeground('user-1');
+
+          vi.advanceTimersByTime(LODY_PRESENCE_HEARTBEAT_MS);
+          stores[0]!.apply(stores[0]!.encodeAll());
+          expect(presence.shouldRestartOnExternalWake()).toBe(false);
+
+          vi.advanceTimersByTime(LODY_PRESENCE_HEARTBEAT_MS);
+          stores[0]!.apply(stores[0]!.encodeAll());
+          expect(presence.getSyncState()).toBe('synced');
+          expect(presence.shouldRestartOnExternalWake()).toBe(true);
+
+          vi.advanceTimersByTime(LODY_PRESENCE_TTL_MS);
+          expect(latestSnapshot[remoteKey]).toBeUndefined();
+          expect(presence.shouldRestartOnExternalWake()).toBe(true);
+
+          writeRemoteSession(Date.now());
+          expect(latestSnapshot[remoteKey]).toBeDefined();
+          expect(presence.shouldRestartOnExternalWake()).toBe(false);
+
+          transports[0]!.emitStatus('reconnecting');
+          await vi.advanceTimersByTimeAsync(20_000);
+          expect(transports).toHaveLength(2);
+          expect(presence.shouldRestartOnExternalWake()).toBe(true);
+          transports[1]!.emitStatus('joined');
+          expect(presence.shouldRestartOnExternalWake()).toBe(false);
+        } finally {
+          await presence.stop();
+          peer.destroy();
           vi.useRealTimers();
         }
       });
@@ -1041,6 +1208,198 @@ describe('session-viewing-presence-bridge', () => {
         }
       }
     );
+
+    it.each([
+      {
+        name: 'keepalive-only SSE with local viewing and foreground heartbeats',
+        mode: 'keepalive',
+        localHeartbeats: true,
+      },
+      {
+        name: 'keepalive-only SSE without local heartbeats',
+        mode: 'keepalive',
+        localHeartbeats: false,
+      },
+      {
+        name: 'silent SSE with local heartbeats recovers via inactivity reconnect',
+        mode: 'silent',
+        localHeartbeats: true,
+      },
+      {
+        name: 'healthy remote heartbeats with local heartbeats stay fresh',
+        mode: 'healthy',
+        localHeartbeats: true,
+      },
+    ] as const)(
+      'handles external-wake freshness over production SSE: $name',
+      async ({ mode, localHeartbeats }) => {
+        vi.useFakeTimers({
+          toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+        });
+        vi.setSystemTime(1_000_000);
+        const serverStore = new EphemeralStore(LODY_PRESENCE_TTL_MS);
+        const encoder = new TextEncoder();
+        const remoteKey = getLodySessionPresenceKey(
+          '01020304-1111-4222-8333-010203040599' as SessionId,
+          '01020304-1111-4222-8333-010203040588' as LodyPresenceInstanceId
+        );
+        const publishRemote = () => {
+          serverStore.set(remoteKey, {
+            kind: 'session',
+            sessionId: '01020304-1111-4222-8333-010203040599',
+            machineId: '01020304-1111-4222-8333-010203040577',
+            instanceId: '01020304-1111-4222-8333-010203040588',
+            status: SessionStatusFactory.initializing(),
+            updatedAt: Date.now(),
+          });
+          return serverStore.encode(remoteKey);
+        };
+        const toBase64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
+
+        let getCount = 0;
+        let postCount = 0;
+        let activeController: ReadableStreamDefaultController<Uint8Array> | null = null;
+        let firstConnectionController: ReadableStreamDefaultController<Uint8Array> | null = null;
+        let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+        let remoteHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+        publishRemote();
+        vi.stubGlobal('fetch', async (_input: unknown, init?: RequestInit) => {
+          if (init?.method === 'POST') {
+            postCount += 1;
+            return new Response(null, { status: 204 });
+          }
+          getCount += 1;
+          const connectionNumber = getCount;
+          const initialPayload = toBase64(serverStore.encodeAll());
+          let detachAbort = () => {};
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                activeController = controller;
+                if (connectionNumber === 1) firstConnectionController = controller;
+                controller.enqueue(encoder.encode(`event: bootstrap\ndata: ${initialPayload}\n\n`));
+                const onAbort = () => {
+                  if (activeController === controller) activeController = null;
+                  if (firstConnectionController === controller) firstConnectionController = null;
+                  controller.close();
+                };
+                init?.signal?.addEventListener('abort', onAbort, { once: true });
+                detachAbort = () => init?.signal?.removeEventListener('abort', onAbort);
+              },
+              cancel() {
+                detachAbort();
+              },
+            }),
+            {
+              headers: {
+                'Content-Type': 'text/event-stream',
+                'Stream-SSE-Data-Encoding': 'base64',
+              },
+            }
+          );
+        });
+
+        let latestSnapshot: LodyPresenceStateMap = {};
+        const presence = new WorkspacePresenceTransport({
+          workspaceId: 'workspace-test' as WorkspaceId,
+          presenceShardId: 7,
+          onSnapshot: (states) => {
+            latestSnapshot = states;
+          },
+        });
+        const startArgs = {
+          baseUrl: 'https://streams.example.com',
+          auth: async () => 'test-token',
+        };
+        const waitForSynced = () => {
+          const done = Promise.withResolvers<void>();
+          const unsubscribe = presence.subscribeSyncState((state) => {
+            if (state === 'synced') done.resolve();
+          });
+          return done.promise.finally(() => unsubscribe());
+        };
+
+        try {
+          const joined = waitForSynced();
+          presence.start(startArgs);
+          await joined;
+          expect(latestSnapshot[remoteKey]).toBeDefined();
+          expect(presence.shouldRestartOnExternalWake()).toBe(false);
+
+          if (localHeartbeats) {
+            presence.publishSessionViewing({
+              sessionId: '01020304-1111-4222-8333-010203040501' as SessionId,
+              userId: 'user-1',
+            });
+            presence.publishDesktopForeground('user-1');
+          }
+
+          if (mode === 'keepalive') {
+            keepaliveTimer = setInterval(() => {
+              firstConnectionController?.enqueue(encoder.encode(': ping\n\n'));
+            }, 20_000);
+          }
+
+          remoteHeartbeatTimer = setInterval(() => {
+            const delta = publishRemote();
+            if (mode === 'healthy') {
+              activeController?.enqueue(
+                encoder.encode(`event: data\ndata: ${toBase64(delta)}\n\n`)
+              );
+            }
+          }, LODY_PRESENCE_HEARTBEAT_MS);
+
+          const flushMacrotasks = async () => {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          };
+          const advance = async (totalMs: number) => {
+            await flushMacrotasks();
+            const stepMs = 1_000;
+            for (let elapsed = 0; elapsed < totalMs; elapsed += stepMs) {
+              await vi.advanceTimersByTimeAsync(Math.min(stepMs, totalMs - elapsed));
+              await flushMacrotasks();
+            }
+          };
+
+          if (mode === 'silent') {
+            await advance(60_000);
+            expect(getCount).toBeGreaterThanOrEqual(2);
+            expect(postCount).toBeGreaterThan(0);
+            expect(latestSnapshot[remoteKey]).toBeDefined();
+          } else if (mode === 'healthy') {
+            await advance(LODY_PRESENCE_HEARTBEAT_MS * 5);
+            expect(getCount).toBe(1);
+            expect(postCount).toBeGreaterThanOrEqual(4);
+            expect(presence.getSyncState()).toBe('synced');
+            expect(presence.shouldRestartOnExternalWake()).toBe(false);
+            expect(latestSnapshot[remoteKey]).toBeDefined();
+          } else {
+            await advance(LODY_PRESENCE_HEARTBEAT_MS * 4);
+            expect(getCount).toBe(1);
+            if (localHeartbeats) expect(postCount).toBeGreaterThanOrEqual(4);
+            else expect(postCount).toBe(0);
+            expect(presence.getSyncState()).toBe('synced');
+            expect(presence.needsReconnect()).toBe(false);
+            expect(presence.shouldRestartOnExternalWake()).toBe(true);
+
+            await presence.stop({ retainSnapshot: true });
+            const rejoined = waitForSynced();
+            presence.start(startArgs);
+            await rejoined;
+            expect(getCount).toBe(2);
+            expect(presence.shouldRestartOnExternalWake()).toBe(false);
+            expect(latestSnapshot[remoteKey]).toBeDefined();
+          }
+        } finally {
+          if (keepaliveTimer) clearInterval(keepaliveTimer);
+          if (remoteHeartbeatTimer) clearInterval(remoteHeartbeatTimer);
+          await presence.stop();
+          serverStore.destroy();
+        }
+      }
+    );
   });
 });
 
@@ -1123,7 +1482,7 @@ describe('session-detail-presence', () => {
       );
     });
 
-    it('returns not-found when reconnecting (initial sync was completed before)', () => {
+    it('keeps loading when reconnecting so transient disconnects never flash not-found', () => {
       expectState(
         resolveSessionDetailPresenceState({
           hasActiveSession: false,
@@ -1133,51 +1492,48 @@ describe('session-detail-presence', () => {
           currentWorkspaceId: 'workspace-1' as WorkspaceId,
           controlConnectionState: 'reconnecting',
         }),
-        'not-found'
+        'loading'
       );
+    });
+
+    it('keeps loading when offline or errored rather than concluding not-found', () => {
+      for (const controlConnectionState of ['offline', 'error'] as const) {
+        expectState(
+          resolveSessionDetailPresenceState({
+            hasActiveSession: false,
+            docMetaCacheReady: true,
+            runtimeInitializing: false,
+            runtimeWorkspaceId: 'workspace-1' as WorkspaceId,
+            currentWorkspaceId: 'workspace-1' as WorkspaceId,
+            controlConnectionState,
+          }),
+          'loading'
+        );
+      }
     });
   });
 });
 
 describe('desktop-foreground-presence', () => {
-  const createEnv = (start: number) => {
-    let foreground = true;
-    let now = start;
-    const listeners: {
-      onFocusChange: () => void;
-      onInput: () => void;
-      onPowerState: (state: ElectronPowerState) => void;
-    } = { onFocusChange: () => {}, onInput: () => {}, onPowerState: () => {} };
+  const createEnv = () => {
+    let onPowerState: (state: ElectronPowerState) => void = () => {};
     return {
       env: {
-        isForeground: () => foreground,
-        now: () => now,
-        subscribe: (next: typeof listeners) => {
-          Object.assign(listeners, next);
+        subscribe: (next: { onPowerState: (state: ElectronPowerState) => void }) => {
+          onPowerState = next.onPowerState;
           return () => {};
         },
       },
-      setForeground(value: boolean) {
-        foreground = value;
-        listeners.onFocusChange();
-      },
-      input() {
-        listeners.onInput();
-      },
       power(state: ElectronPowerState) {
-        listeners.onPowerState(state);
-      },
-      advance(ms: number) {
-        now += ms;
-        vi.advanceTimersByTime(ms);
+        onPowerState(state);
       },
     };
   };
 
-  it('suppresses mobile pushes only while this desktop is focused, collapsing focus flapping', () => {
+  it('suppresses mobile pushes for as long as the desktop app is open, focused or not', () => {
     vi.useFakeTimers();
     try {
-      const harness = createEnv(0);
+      const harness = createEnv();
       const published: (string | null)[] = [];
       const stop = startDesktopForegroundPublisher({
         userId: 'user-1',
@@ -1186,70 +1542,603 @@ describe('desktop-foreground-presence', () => {
       });
       expect(published).toEqual(['user-1']);
 
-      // Rapid alt-tab produces no presence write until focus settles.
-      harness.setForeground(false);
-      harness.setForeground(true);
-      harness.setForeground(false);
-      harness.advance(DESKTOP_FOREGROUND_DEBOUNCE_MS);
-      expect(published).toEqual(['user-1', null]);
-
-      harness.setForeground(true);
-      harness.advance(DESKTOP_FOREGROUND_DEBOUNCE_MS);
-      expect(published).toEqual(['user-1', null, 'user-1']);
+      // A hidden, unfocused or idle window is still an open desktop app.
+      vi.advanceTimersByTime(60 * 60_000);
+      expect(published).toEqual(['user-1']);
 
       stop();
-      expect(published).toEqual(['user-1', null, 'user-1', null]);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('lets the phone ring again when a focused desktop has had no input (locked or abandoned)', () => {
-    vi.useFakeTimers();
-    try {
-      const harness = createEnv(0);
-      const published: (string | null)[] = [];
-      const stop = startDesktopForegroundPublisher({
-        userId: 'user-1',
-        publish: (value) => published.push(value),
-        env: harness.env,
-      });
-      harness.advance(DESKTOP_FOREGROUND_IDLE_MS + 15_000);
       expect(published).toEqual(['user-1', null]);
-
-      // Returning to the keyboard restores suppression.
-      harness.input();
-      harness.advance(DESKTOP_FOREGROUND_DEBOUNCE_MS);
-      expect(published).toEqual(['user-1', null, 'user-1']);
-      stop();
     } finally {
       vi.useRealTimers();
     }
   });
 
   it('lets the phone ring immediately when the computer sleeps or locks, and only after unlock resumes suppression', () => {
+    const harness = createEnv();
+    const published: (string | null)[] = [];
+    const stop = startDesktopForegroundPublisher({
+      userId: 'user-1',
+      publish: (value) => published.push(value),
+      env: harness.env,
+    });
+    // Withdrawn without waiting for the presence TTL.
+    harness.power('lock-screen');
+    expect(published).toEqual(['user-1', null]);
+    harness.power('suspend');
+    // Waking from sleep while the screen is still locked does not suppress again.
+    harness.power('resume');
+    expect(published).toEqual(['user-1', null]);
+    harness.power('unlock-screen');
+    expect(published).toEqual(['user-1', null, 'user-1']);
+    stop();
+    expect(published).toEqual(['user-1', null, 'user-1', null]);
+  });
+});
+
+describe('createAppServerEphemeralAdapter', () => {
+  it('routes presence snapshots, deltas, syncState, writes, and release through desktopWorkspace', async () => {
+    const invocations: Array<{ channel: string; payload: unknown }> = [];
+    const listeners = new Map<string, Set<(payload: unknown) => void>>();
+    const bridge = {
+      nativeWorkspaceMeta: true,
+      appServerStreams: true,
+      invoke: vi.fn(async (channel: string, payload?: unknown) => {
+        invocations.push({ channel, payload });
+        if (channel === 'nativeWorkspaceMeta.observeEphemeral') {
+          return {
+            entries: {
+              'desktop:peer:inst-peer': {
+                kind: 'desktop-foreground',
+                userId: 'peer',
+                instanceId: 'inst-peer',
+                updatedAt: 1,
+              },
+            },
+            syncState: 'synced',
+          };
+        }
+        return null;
+      }),
+      on: vi.fn((channel: string, listener: (payload: unknown) => void) => {
+        const set = listeners.get(channel) ?? new Set();
+        set.add(listener);
+        listeners.set(channel, set);
+        return () => set.delete(listener);
+      }),
+      send: vi.fn(),
+    };
+    const emit = (channel: string, payload: unknown) => {
+      for (const listener of listeners.get(channel) ?? []) listener(payload);
+    };
+    const adapter = createAppServerEphemeralAdapter({
+      bridge,
+      workspaceId: 'ws-eph-adapter',
+      channel: 'presence',
+      ttlMs: LODY_PRESENCE_TTL_MS,
+    });
+    const snapshots: LodyPresenceStateMap[] = [];
+    const presence = new WorkspacePresenceTransport({
+      workspaceId: 'ws-eph-adapter' as WorkspaceId,
+      mode: 'app-server',
+      createStore: adapter.createStore,
+      createTransport: adapter.createTransport,
+      onSnapshot: (states) => snapshots.push(states),
+    });
+
+    presence.start({ mode: 'app-server' });
+    await vi.waitFor(() => expect(presence.getSyncState()).toBe('synced'));
+    expect(snapshots.at(-1)).toHaveProperty('desktop:peer:inst-peer');
+
+    const observeCall = invocations.find(
+      (entry) => entry.channel === 'nativeWorkspaceMeta.observeEphemeral'
+    );
+    const observationId = (observeCall?.payload as { observationId: string }).observationId;
+
+    emit('nativeWorkspaceMeta.ephemeral', {
+      observationId,
+      event: {
+        kind: 'entries',
+        entries: {
+          'desktop:peer2:inst-2': {
+            kind: 'desktop-foreground',
+            userId: 'peer2',
+            instanceId: 'inst-2',
+            updatedAt: 2,
+          },
+        },
+        syncState: 'reconnecting',
+      },
+    });
+    expect(presence.getSyncState()).toBe('reconnecting');
+    expect(snapshots.at(-1)).toHaveProperty('desktop:peer2:inst-2');
+    expect(snapshots.at(-1)).not.toHaveProperty('desktop:peer:inst-peer');
+
+    presence.publishDesktopForeground('user-1');
+    await vi.waitFor(() =>
+      expect(
+        invocations.some(
+          (entry) =>
+            entry.channel === 'nativeWorkspaceMeta.setEphemeral' &&
+            (entry.payload as { key: string; value: unknown }).value !== null
+        )
+      ).toBe(true)
+    );
+    const writesAfterPublish = invocations.filter(
+      (entry) => entry.channel === 'nativeWorkspaceMeta.setEphemeral'
+    ).length;
+
+    // Transitioning back from `reconnecting` to `synced` re-emits `'joined'` once to
+    // re-assert local presence; subsequent `entries` updates with unchanged `syncState: 'synced'`
+    // must not re-emit `'joined'` (which would re-write local presence in an infinite RPC loop).
+    const flushMicrotasks = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    emit('nativeWorkspaceMeta.ephemeral', {
+      observationId,
+      event: {
+        kind: 'entries',
+        entries: {
+          'desktop:peer2:inst-2': {
+            kind: 'desktop-foreground',
+            userId: 'peer2',
+            instanceId: 'inst-2',
+            updatedAt: 3,
+          },
+        },
+        syncState: 'synced',
+      },
+    });
+    await vi.waitFor(() =>
+      expect(
+        invocations.filter((entry) => entry.channel === 'nativeWorkspaceMeta.setEphemeral').length
+      ).toBeGreaterThan(writesAfterPublish)
+    );
+    const writesAfterResync = invocations.filter(
+      (entry) => entry.channel === 'nativeWorkspaceMeta.setEphemeral'
+    ).length;
+
+    emit('nativeWorkspaceMeta.ephemeral', {
+      observationId,
+      event: {
+        kind: 'entries',
+        entries: {
+          'desktop:peer2:inst-2': {
+            kind: 'desktop-foreground',
+            userId: 'peer2',
+            instanceId: 'inst-2',
+            updatedAt: 4,
+          },
+        },
+        syncState: 'synced',
+      },
+    });
+    await flushMicrotasks();
+    expect(
+      invocations.filter((entry) => entry.channel === 'nativeWorkspaceMeta.setEphemeral').length
+    ).toBe(writesAfterResync);
+
+    await presence.stop();
+    expect(
+      invocations.some(
+        (entry) =>
+          entry.channel === 'nativeWorkspaceMeta.setEphemeral' &&
+          (entry.payload as { value: unknown }).value === null
+      )
+    ).toBe(true);
+    expect(
+      invocations.some(
+        (entry) =>
+          entry.channel === 'nativeWorkspaceMeta.release' &&
+          (entry.payload as { observationId: string }).observationId === observationId
+      )
+    ).toBe(true);
+  });
+
+  it('skips the join watchdog timer in app-server mode while staying connecting/reconnecting', async () => {
     vi.useFakeTimers();
     try {
-      const harness = createEnv(0);
-      const published: (string | null)[] = [];
-      const stop = startDesktopForegroundPublisher({
-        userId: 'user-1',
-        publish: (value) => published.push(value),
-        env: harness.env,
+      let observeCalls = 0;
+      const listeners = new Map<string, Set<(payload: unknown) => void>>();
+      const bridge = {
+        nativeWorkspaceMeta: true,
+        appServerStreams: true,
+        invoke: vi.fn(async (channel: string) => {
+          if (channel === 'nativeWorkspaceMeta.observeEphemeral') {
+            observeCalls += 1;
+            return { entries: {}, syncState: 'connecting' };
+          }
+          return null;
+        }),
+        on: vi.fn((channel: string, listener: (payload: unknown) => void) => {
+          const set = listeners.get(channel) ?? new Set();
+          set.add(listener);
+          listeners.set(channel, set);
+          return () => set.delete(listener);
+        }),
+        send: vi.fn(),
+      };
+      const adapter = createAppServerEphemeralAdapter({
+        bridge,
+        workspaceId: 'ws-eph-no-watchdog',
+        channel: 'presence',
+        ttlMs: LODY_PRESENCE_TTL_MS,
       });
-      // Withdrawn without waiting for the debounce or the presence TTL.
-      harness.power('lock-screen');
-      expect(published).toEqual(['user-1', null]);
-      harness.power('suspend');
-      // Waking from sleep while the screen is still locked does not suppress again.
-      harness.power('resume');
-      harness.advance(DESKTOP_FOREGROUND_DEBOUNCE_MS);
-      expect(published).toEqual(['user-1', null]);
-      harness.power('unlock-screen');
-      harness.input();
-      harness.advance(DESKTOP_FOREGROUND_DEBOUNCE_MS);
-      expect(published).toEqual(['user-1', null, 'user-1']);
-      stop();
+      const presence = new WorkspacePresenceTransport({
+        workspaceId: 'ws-eph-no-watchdog' as WorkspaceId,
+        mode: 'app-server',
+        createStore: adapter.createStore,
+        createTransport: adapter.createTransport,
+      });
+
+      presence.start({ mode: 'app-server' });
+      await vi.advanceTimersByTimeAsync(150_000);
+      expect(observeCalls).toBe(1);
+      expect(presence.getSyncState()).toBe('connecting');
+
+      await presence.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('avoids spurious snapshot updates when remote entry object keys arrive in a different order', async () => {
+    const listeners = new Map<string, Set<(payload: unknown) => void>>();
+    let observationId = '';
+    const bridge = {
+      nativeWorkspaceMeta: true,
+      appServerStreams: true,
+      invoke: vi.fn(async (channel: string, payload?: unknown) => {
+        if (channel === 'nativeWorkspaceMeta.observeEphemeral') {
+          observationId = (payload as { observationId: string }).observationId;
+          return {
+            entries: {
+              'desktop:peer:inst-1': {
+                kind: 'desktop-foreground',
+                userId: 'peer',
+                instanceId: 'inst-1',
+                updatedAt: 1,
+              },
+            },
+            syncState: 'synced',
+          };
+        }
+        return null;
+      }),
+      on: vi.fn((channel: string, listener: (payload: unknown) => void) => {
+        const set = listeners.get(channel) ?? new Set();
+        set.add(listener);
+        listeners.set(channel, set);
+        return () => set.delete(listener);
+      }),
+      send: vi.fn(),
+    };
+    const adapter = createAppServerEphemeralAdapter({
+      bridge,
+      workspaceId: 'ws-eph-eq',
+      channel: 'presence',
+      ttlMs: LODY_PRESENCE_TTL_MS,
+    });
+    const store = adapter.createStore();
+    const transport = adapter.createTransport({ store });
+    const events: unknown[] = [];
+    const detach = store.subscribe((event) => events.push(event));
+    const joined = await transport.join({ onStatusChange: () => {} });
+    expect(joined.ok).toBe(true);
+    expect(events).toHaveLength(1);
+
+    for (const listener of listeners.get('nativeWorkspaceMeta.ephemeral') ?? []) {
+      listener({
+        observationId,
+        event: {
+          kind: 'entries',
+          entries: {
+            'desktop:peer:inst-1': {
+              updatedAt: 1,
+              instanceId: 'inst-1',
+              userId: 'peer',
+              kind: 'desktop-foreground',
+            },
+          },
+          syncState: 'synced',
+        },
+      });
+    }
+    expect(events).toHaveLength(1);
+
+    detach();
+    await transport.close();
+    store.destroy();
+  });
+
+  it('throws on mismatched store passed to createTransport', () => {
+    const bridge = {
+      nativeWorkspaceMeta: true,
+      appServerStreams: true,
+      invoke: vi.fn(async () => null),
+      on: vi.fn(() => () => {}),
+      send: vi.fn(),
+    };
+    const adapter = createAppServerEphemeralAdapter({
+      bridge,
+      workspaceId: 'ws-eph-mismatch',
+      channel: 'presence',
+      ttlMs: LODY_PRESENCE_TTL_MS,
+    });
+    const foreignStore = {
+      getAllStates: () => ({}),
+      subscribe: () => () => {},
+      destroy: () => {},
+    };
+    expect(() => adapter.createTransport({ store: foreignStore })).toThrow(
+      'app_server_ephemeral_store_mismatch'
+    );
+  });
+
+  it('re-observes with bounded backoff after invalidated and delivers new entries/synced', async () => {
+    vi.useFakeTimers();
+    try {
+      const listeners = new Map<string, Set<(payload: unknown) => void>>();
+      const observationIds: string[] = [];
+      const bridge = {
+        nativeWorkspaceMeta: true,
+        appServerStreams: true,
+        invoke: vi.fn(async (channel: string, payload?: unknown) => {
+          if (channel === 'nativeWorkspaceMeta.observeEphemeral') {
+            const id = (payload as { observationId: string }).observationId;
+            observationIds.push(id);
+            if (observationIds.length === 1) {
+              return {
+                entries: {
+                  'desktop:peer:inst-1': {
+                    kind: 'desktop-foreground',
+                    userId: 'peer',
+                    instanceId: 'inst-1',
+                    updatedAt: 1,
+                  },
+                },
+                syncState: 'synced',
+              };
+            }
+            return {
+              entries: {
+                'desktop:peer:inst-2': {
+                  kind: 'desktop-foreground',
+                  userId: 'peer',
+                  instanceId: 'inst-2',
+                  updatedAt: 2,
+                },
+              },
+              syncState: 'synced',
+            };
+          }
+          return null;
+        }),
+        on: vi.fn((channel: string, listener: (payload: unknown) => void) => {
+          const set = listeners.get(channel) ?? new Set();
+          set.add(listener);
+          listeners.set(channel, set);
+          return () => set.delete(listener);
+        }),
+        send: vi.fn(),
+      };
+      const emit = (channel: string, payload: unknown) => {
+        for (const listener of listeners.get(channel) ?? []) listener(payload);
+      };
+      const adapter = createAppServerEphemeralAdapter({
+        bridge,
+        workspaceId: 'ws-eph-invalidated',
+        channel: 'presence',
+        ttlMs: LODY_PRESENCE_TTL_MS,
+      });
+      const snapshots: LodyPresenceStateMap[] = [];
+      const presence = new WorkspacePresenceTransport({
+        workspaceId: 'ws-eph-invalidated' as WorkspaceId,
+        mode: 'app-server',
+        createStore: adapter.createStore,
+        createTransport: adapter.createTransport,
+        onSnapshot: (states) => snapshots.push(states),
+      });
+
+      presence.start({ mode: 'app-server' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(observationIds).toHaveLength(1);
+      expect(presence.getSyncState()).toBe('synced');
+      expect(snapshots.at(-1)).toHaveProperty('desktop:peer:inst-1');
+
+      emit('nativeWorkspaceMeta.ephemeral', {
+        observationId: observationIds[0],
+        event: { kind: 'invalidated' },
+      });
+      expect(presence.getSyncState()).toBe('disconnected');
+
+      await vi.advanceTimersByTimeAsync(999);
+      expect(observationIds).toHaveLength(1);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(observationIds).toHaveLength(2);
+      expect(presence.getSyncState()).toBe('synced');
+      expect(snapshots.at(-1)).toHaveProperty('desktop:peer:inst-2');
+      expect(snapshots.at(-1)).not.toHaveProperty('desktop:peer:inst-1');
+
+      await presence.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retries failed initial observeEphemeral with backoff and recovers on success', async () => {
+    vi.useFakeTimers();
+    try {
+      let observeCalls = 0;
+      const bridge = {
+        nativeWorkspaceMeta: true,
+        appServerStreams: true,
+        invoke: vi.fn(async (channel: string) => {
+          if (channel === 'nativeWorkspaceMeta.observeEphemeral') {
+            observeCalls += 1;
+            if (observeCalls === 1) {
+              throw new Error('app_server_workspace_not_attached');
+            }
+            if (observeCalls === 2) {
+              throw new Error('open_namespace_failed');
+            }
+            return {
+              entries: {
+                'desktop:peer:inst-ok': {
+                  kind: 'desktop-foreground',
+                  userId: 'peer',
+                  instanceId: 'inst-ok',
+                  updatedAt: 5,
+                },
+              },
+              syncState: 'synced',
+            };
+          }
+          return null;
+        }),
+        on: vi.fn(() => () => {}),
+        send: vi.fn(),
+      };
+      const warnings: string[] = [];
+      const adapter = createAppServerEphemeralAdapter({
+        bridge,
+        workspaceId: 'ws-eph-retry-init',
+        channel: 'presence',
+        ttlMs: LODY_PRESENCE_TTL_MS,
+        onWarning: (message) => warnings.push(message),
+      });
+      const snapshots: LodyPresenceStateMap[] = [];
+      const presence = new WorkspacePresenceTransport({
+        workspaceId: 'ws-eph-retry-init' as WorkspaceId,
+        mode: 'app-server',
+        createStore: adapter.createStore,
+        createTransport: adapter.createTransport,
+        onSnapshot: (states) => snapshots.push(states),
+      });
+
+      presence.start({ mode: 'app-server' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(observeCalls).toBe(1);
+      expect(presence.getSyncState()).toBe('error');
+      expect(warnings).toHaveLength(1);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(observeCalls).toBe(2);
+      expect(presence.getSyncState()).toBe('error');
+      expect(warnings).toHaveLength(2);
+
+      // Exponential backoff: 2nd failure waits 2s before 3rd attempt.
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(observeCalls).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(observeCalls).toBe(3);
+      expect(presence.getSyncState()).toBe('synced');
+      expect(snapshots.at(-1)).toHaveProperty('desktop:peer:inst-ok');
+
+      await presence.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels pending retry backoff on stop and performs no further observeEphemeral', async () => {
+    vi.useFakeTimers();
+    try {
+      let observeCalls = 0;
+      const bridge = {
+        nativeWorkspaceMeta: true,
+        appServerStreams: true,
+        invoke: vi.fn(async (channel: string) => {
+          if (channel === 'nativeWorkspaceMeta.observeEphemeral') {
+            observeCalls += 1;
+            throw new Error('app_server_workspace_not_attached');
+          }
+          return null;
+        }),
+        on: vi.fn(() => () => {}),
+        send: vi.fn(),
+      };
+      const adapter = createAppServerEphemeralAdapter({
+        bridge,
+        workspaceId: 'ws-eph-stop-backoff',
+        channel: 'presence',
+        ttlMs: LODY_PRESENCE_TTL_MS,
+      });
+      const presence = new WorkspacePresenceTransport({
+        workspaceId: 'ws-eph-stop-backoff' as WorkspaceId,
+        mode: 'app-server',
+        createStore: adapter.createStore,
+        createTransport: adapter.createTransport,
+      });
+
+      presence.start({ mode: 'app-server' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(observeCalls).toBe(1);
+      expect(presence.getSyncState()).toBe('error');
+
+      await presence.stop();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(observeCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not re-observe on plain syncState disconnected from the engine', async () => {
+    vi.useFakeTimers();
+    try {
+      const listeners = new Map<string, Set<(payload: unknown) => void>>();
+      const observationIds: string[] = [];
+      const bridge = {
+        nativeWorkspaceMeta: true,
+        appServerStreams: true,
+        invoke: vi.fn(async (channel: string, payload?: unknown) => {
+          if (channel === 'nativeWorkspaceMeta.observeEphemeral') {
+            const id = (payload as { observationId: string }).observationId;
+            observationIds.push(id);
+            return { entries: {}, syncState: 'synced' };
+          }
+          return null;
+        }),
+        on: vi.fn((channel: string, listener: (payload: unknown) => void) => {
+          const set = listeners.get(channel) ?? new Set();
+          set.add(listener);
+          listeners.set(channel, set);
+          return () => set.delete(listener);
+        }),
+        send: vi.fn(),
+      };
+      const adapter = createAppServerEphemeralAdapter({
+        bridge,
+        workspaceId: 'ws-eph-remote-disc',
+        channel: 'presence',
+        ttlMs: LODY_PRESENCE_TTL_MS,
+      });
+      const presence = new WorkspacePresenceTransport({
+        workspaceId: 'ws-eph-remote-disc' as WorkspaceId,
+        mode: 'app-server',
+        createStore: adapter.createStore,
+        createTransport: adapter.createTransport,
+      });
+
+      presence.start({ mode: 'app-server' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(observationIds).toHaveLength(1);
+      expect(presence.getSyncState()).toBe('synced');
+
+      for (const listener of listeners.get('nativeWorkspaceMeta.ephemeral') ?? []) {
+        listener({
+          observationId: observationIds[0],
+          event: { kind: 'syncState', syncState: 'disconnected' },
+        });
+      }
+      expect(presence.getSyncState()).toBe('disconnected');
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(observationIds).toHaveLength(1);
+
+      await presence.stop();
     } finally {
       vi.useRealTimers();
     }

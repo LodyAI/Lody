@@ -12,6 +12,7 @@ import { assertPublicMcpServer } from '../src/mcp-authentication';
 import {
   getEffectiveDefaultMcpIds,
   getProjectMcpKey,
+  toggleMcpDefaultId,
   normalizeMcpServerIdSelection,
   resolveSessionMcpServers,
   type WorkspaceMcpServerMeta,
@@ -191,15 +192,46 @@ describe('project default selection', () => {
   it('inherits only absent preferences and filters deleted ids without re-enabling defaults', () => {
     const catalog = [stdioServer('a', { enabledByDefault: true }), stdioServer('b')];
     expect(getEffectiveDefaultMcpIds(catalog)).toEqual(['a']);
-    expect(getEffectiveDefaultMcpIds(catalog, { ids: [] })).toEqual([]);
+    expect(getEffectiveDefaultMcpIds(catalog, { project: { ids: [] } })).toEqual([]);
     expect(
-      getEffectiveDefaultMcpIds(catalog, { ids: [serverId('b'), serverId('gone'), serverId('b')] })
+      getEffectiveDefaultMcpIds(catalog, {
+        project: { ids: [serverId('b'), serverId('gone'), serverId('b')] },
+      })
     ).toEqual(['b']);
     expect(
       getEffectiveDefaultMcpIds([...catalog, stdioServer('new', { enabledByDefault: true })], {
-        ids: [serverId('b')],
+        project: { ids: [serverId('b')] },
       })
     ).toEqual(['b']);
+  });
+
+  it('prefers project defaults over machine defaults, and machine defaults over workspace defaults', () => {
+    const catalog = [
+      stdioServer('workspace', { enabledByDefault: true }),
+      stdioServer('mac'),
+      stdioServer('win'),
+      stdioServer('project'),
+    ];
+    expect(getEffectiveDefaultMcpIds(catalog, { machine: { ids: [serverId('mac')] } })).toEqual([
+      'mac',
+    ]);
+    expect(getEffectiveDefaultMcpIds(catalog, { machine: { ids: [] } })).toEqual([]);
+    expect(
+      getEffectiveDefaultMcpIds(catalog, {
+        project: { ids: [serverId('project')] },
+        machine: { ids: [serverId('mac')] },
+      })
+    ).toEqual(['project']);
+    expect(
+      getEffectiveDefaultMcpIds(catalog, {
+        project: { ids: [] },
+        machine: { ids: [serverId('mac')] },
+      })
+    ).toEqual([]);
+    expect(toggleMcpDefaultId([serverId('mac')], serverId('win'), true)).toEqual(['mac', 'win']);
+    expect(toggleMcpDefaultId([serverId('mac'), serverId('win')], serverId('mac'), false)).toEqual([
+      'win',
+    ]);
   });
 
   it('shares project defaults across branches but isolates project kinds and machines', () => {

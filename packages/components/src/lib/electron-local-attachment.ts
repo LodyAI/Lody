@@ -1,13 +1,49 @@
-import type { SessionInputBlock } from '@lody/shared';
+import type { AllowedSessionImageMimeType, SessionInputBlock } from '@lody/shared';
 import { getIpcServices } from './electron-ipc-client';
 import { throwIfSendAborted } from './session-send-resources';
-import type { SessionAttachmentDraft } from './session-attachment-draft';
+
+/**
+ * Discriminated local-attachment handoff payload: compressed/generated image
+ * bytes forbid `localSourcePath` at the type level so Electron can never bypass
+ * compression by reading the original uncompressed file from disk.
+ */
+export type ElectronLocalAttachmentDraft =
+  | {
+      kind: 'image';
+      localImageId: string;
+      name: string;
+      mimeType: AllowedSessionImageMimeType;
+      source: Blob;
+      localSourcePath?: undefined;
+    }
+  | {
+      kind: 'image';
+      localImageId: string;
+      name: string;
+      mimeType: AllowedSessionImageMimeType;
+      localSourcePath: string;
+      source?: Blob;
+    }
+  | {
+      kind: 'file';
+      name: string;
+      mimeType: string;
+      source: Blob;
+      localSourcePath?: undefined;
+    }
+  | {
+      kind: 'file';
+      name: string;
+      mimeType: string;
+      localSourcePath: string;
+      source: Blob;
+    };
 
 type PrepareLocalAttachmentArgs = {
   workspaceId: string;
   sessionId: string;
   machineId: string;
-  attachment: SessionAttachmentDraft;
+  attachment: ElectronLocalAttachmentDraft;
   signal: AbortSignal;
 };
 
@@ -25,7 +61,7 @@ export async function prepareElectronLocalAttachment(
       kind: 'file',
       fileName: attachment.name,
       mimeType: attachment.mimeType || 'application/octet-stream',
-      sizeBytes: attachment.source!.size,
+      sizeBytes: attachment.source.size,
     };
   }
   const ipc = getIpcServices();
@@ -38,20 +74,21 @@ export async function prepareElectronLocalAttachment(
     mimeType: attachment.mimeType || 'application/octet-stream',
   };
   if (attachment.kind === 'image') {
-    const source = attachment.localSourcePath
-      ? { path: attachment.localSourcePath }
-      : { bytes: await attachment.source!.arrayBuffer() };
+    const source =
+      attachment.localSourcePath !== undefined
+        ? { path: attachment.localSourcePath }
+        : { bytes: await attachment.source.arrayBuffer() };
     throwIfSendAborted(args.signal);
     const result = await ipc.localProjects.prepareLocalImage({
       ...payload,
       source,
-      imageId: attachment.localImageId!,
+      imageId: attachment.localImageId,
     });
     throwIfSendAborted(args.signal);
     if (!result.ok) throw new Error(result.error);
     return { type: 'image', ...result.image };
   }
-  const bytes = await attachment.source!.arrayBuffer();
+  const bytes = await attachment.source.arrayBuffer();
   throwIfSendAborted(args.signal);
   const result = await ipc.localProjects.prepareLocalAttachment({
     ...payload,

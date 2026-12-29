@@ -18,16 +18,20 @@ maintenance commands here.
   cloud query/mutation/action references. New endpoints in its protected protocol
   families inherit the rule. Keep non-React/control exceptions exact and reasoned;
   `--inventory` prints every current client entry and protection.
-- `check-comment-ratchet.mjs` bans comment growth: per-scope counted comment
-  lines may only shrink against `comment-ratchet-baseline.json`; tighten with
-  `--update`, never to permit new prose comments. JSDoc and tool directives are
-  exempt. The audit procedure lives in `.agents/skills/delete-comment`.
+- `scan-comments.mjs` lists (`--dump <dir>`) and counts (`--report`) prose
+  comments for the `.agents/skills/delete-comment` audit. Comment counts are not
+  enforced: the former per-scope ratchet blocked ordinary changes and merge-queue
+  entries without reducing the total.
 - `check-public-boundary.mjs` rejects closed product paths, private workspace
   dependencies/imports, unresolved `workspace:` dependencies, closed-path
   documentation, internal absolute paths in any publishable text, and captured
   transcript fixtures.
 - `check-local-loro-writer-boundary.mjs` protects native writer execution/platform
   boundaries and the single CLI repo unloader; behavior suites prove its effects.
+- `check-session-tab-transitions.mjs` prevents CSS surface transitions on session/side-panel
+  tab pills (`tabPillStyles.{active,inactive,solo}` must pin `transitionProperty: 'none'`)
+  and enforces dynamic `scopeKey` remount boundaries on `AdaptiveTabStrip`,
+  `SessionTabBar`, and `SessionSidePanelTabBar`.
 - Root `specs/` and the `.agents/` tree may contain public client and protocol
   documentation and may be linked from other documents. Root `docs/` stays a
   closed path. Their contents still undergo the same private-path, internal-path,

@@ -14,8 +14,8 @@ Translation: current
 
 ## 决策与证据
 
-本记录扩展了[实时分享](2026-09-09-session-sharing.md)，并保持
-[对话框布局](2026-09-09-session-share-dialog-and-reader-layout.md)不变。
+本记录扩展了[实时分享](../../archived/feature/2026-09-09-session-sharing.md)，并保持
+[对话框布局](../../archived/feature/2026-09-09-session-share-dialog-and-reader-layout.md)不变。
 [Spec 草案](../../../../specs/session-sharing.md)描述了这条仅限标题的例外。该提示同时具备
 中英文案，并与既有的告知文案并列；共享 DTO 与阅读端授权行为均无变化。
 

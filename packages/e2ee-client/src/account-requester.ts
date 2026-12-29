@@ -1,4 +1,5 @@
-import { Deferred, Effect, Exit, FiberMap, Result, Scope } from 'effect';
+import { Deferred, Effect, Exit, FiberMap, Layer, Result, Scope } from 'effect';
+import type { LedgerJoin } from '@lody/e2ee-core';
 import type {
   E2eeAppendRecordRequest,
   E2eeAppendRecordReply,
@@ -7,14 +8,24 @@ import type {
   E2eeWorkspaceBatchReply,
   E2eeAccountPairingMailboxPreview,
 } from '@lody/cloud-api';
-import { BackendError, type KeyMailbox } from '@lody/e2ee-core/services';
+import { BackendError, LedgerJoinSource, type KeyMailbox } from '@lody/e2ee-core/services';
 import type { E2eeAccountPairingRuntime, E2eeWorkspaceRuntime } from '@lody/platform';
 import {
+  Bytes,
   accountUserId,
   decodeRecord,
+  deviceIdHex,
+  deviceIdOf,
+  deviceTransportKey,
+  evidenceKeyBundle,
+  extendLedgerEffect,
   hashRecordBytes,
+  possessionDigestOf,
+  verifyDeviceEvidence,
+  type DecodedRecord,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
+import { admissionRecordHash as recordHashOf } from './account-pairing';
 import type {
   AccountPairingApproverFilter,
   AccountPairingApproverBatch,
@@ -23,8 +34,9 @@ import type {
   AccountPairingRequesterWorkspace,
 } from './account-pairing';
 import { verifyPersonalHistory } from './admission';
+import { joinWorkspaceFromAdmission, joinWorkspaceFromAnchor } from './checkpoint-join';
 import type { makePersonalDeviceHost } from './host';
-import { decodePersonalInvitation, decodePersonalRequest } from './pairing';
+import { decodePersonalRequest } from './pairing';
 import { fromHex, toHex } from './bytes';
 
 /** One-shot authenticated-receiver input. Scope and cryptographic checks remain
@@ -134,10 +146,11 @@ export function makeAccountPairingBatch(ports: {
     }),
     append: Effect.fnUntraced(function* (workspaces) {
       const reply = yield* ports.append(
-        workspaces.map(({ workspace, requestId, record, credentialHash }) => ({
+        workspaces.map(({ workspace, requestId, record, credentialHash, evidence }) => ({
           workspaceId: workspace.workspaceId,
           requestId,
           recordHex: toHex(record),
+          evidenceHex: toHex(evidence),
           credentialHash: toHex(credentialHash),
         }))
       );
@@ -177,13 +190,82 @@ export function makeAccountPairingBatch(ports: {
  */
 
 const fail = (code: string) => Object.assign(new Error(`e2ee_${code}`), { code });
+/** The snapshot endorser of an admission: its record signer's Ed25519 transport key, which
+ * endorsements still name until phase 5 retires them. */
+const endorserOf = (view: LedgerView, signer: Bytes.DeviceId): { endorser?: string } => {
+  const key = deviceTransportKey(view, signer);
+  return Result.isSuccess(key) ? { endorser: toHex(key.success.toBytes()) } : {};
+};
+
+/** The record in verified history pages whose hash is `hash`, if any. */
+const admissionIn = (
+  history: readonly E2eeWorkspaceHistoryPage[],
+  hash: Uint8Array
+): Uint8Array | undefined =>
+  history
+    .flatMap((page) => page.recordsHex)
+    .map(fromHex)
+    .find((bytes) => toHex(recordHashOf(bytes)) === toHex(hash));
+
+/**
+ * Whether a decoded record is an ordinary personal `admitDevice` (tag 4) that admits the
+ * device this request asked for: the requested row's key bundle (its deviceId hashes all
+ * four public keys), which must also be this device's retained key bundle, admitted as a
+ * current personal device of this account's membership. The row's own `possess/v3`
+ * evidence must verify for that membership; its digest may differ from the record's when
+ * an admission still in force is delivered again for a newer request.
+ */
+const isRequestedDeviceActive = (
+  view: LedgerView,
+  decoded: DecodedRecord,
+  membershipId: string,
+  requested: { readonly possessionEvidence: Uint8Array }
+): boolean => {
+  const body = decoded.body;
+  if (
+    body.type !== 'ordinary' ||
+    body.operation.type !== 'admitDevice' ||
+    body.operation.kind !== 'personal'
+  )
+    return false;
+  const asked = evidenceKeyBundle(requested.possessionEvidence);
+  if (Result.isFailure(asked)) return false;
+  const admittedId = toHex(deviceIdOf(body.operation.keyBundle));
+  if (admittedId !== toHex(deviceIdOf(asked.success))) return false;
+  const device = view.inspectState().devices.get(deviceIdHex(fromHex(admittedId)));
+  if (device?.kind !== 'personal' || toHex(device.membershipId.toBytes()) !== membershipId)
+    return false;
+  return Result.isSuccess(
+    verifyDeviceEvidence(requested.possessionEvidence, {
+      genesis: view.genesis,
+      targetMembershipId: device.membershipId,
+      kind: 'personal',
+      keyBundle: asked.success,
+      possessionDigest: possessionDigestOf(requested.possessionEvidence),
+    })
+  );
+};
+
+const admitsIdentity = (
+  view: LedgerView,
+  decoded: DecodedRecord,
+  membershipId: string,
+  requested: { readonly possessionEvidence: Uint8Array },
+  identity: AccountPairingIdentity
+): boolean => {
+  if (!isRequestedDeviceActive(view, decoded, membershipId, requested)) return false;
+  const body = decoded.body;
+  if (body.type !== 'ordinary' || body.operation.type !== 'admitDevice') return false;
+  const retained = evidenceKeyBundle(identity.possessionEvidence);
+  if (Result.isFailure(retained)) return false;
+  return toHex(deviceIdOf(body.operation.keyBundle)) === toHex(deviceIdOf(retained.success));
+};
 
 /** The account-pairing identity of one workspace on this device. */
 export interface AccountPairingIdentity {
-  readonly signingPublicKey: Uint8Array;
-  readonly encryptionPublicKey: Uint8Array;
-  /** Proves possession for `membershipId` (core `prepareDeviceAdmission`). */
-  readonly possessionProof: Uint8Array;
+  /** `possess/v3` evidence for `membershipId` (core `prepareDeviceAdmission`); it names
+   * the device's key bundle, so the request row carries no separate keys. */
+  readonly possessionEvidence: Uint8Array;
   readonly credentialHash: Uint8Array;
 }
 
@@ -204,31 +286,32 @@ export interface AccountPairingIdentityHost {
     readonly genesisRecordHex: string;
     readonly membershipId: string;
     readonly history?: readonly E2eeWorkspaceHistoryPage[];
+    readonly verifiedView?: LedgerView;
   }): Effect.Effect<AccountPairingIdentity, unknown>;
   /** An unfinished per-workspace pairing exchange already journaled on this device. */
   pendingPersonalJoin(): Effect.Effect<{ readonly pairingSessionId: string } | null, unknown>;
-  /** Verifies the snapshot invitation against `endorser` and this device's admission,
-   * then installs it. `pairingSessionId` keys the journal; it is request-independent. */
-  acceptAccountInvitation(input: {
-    readonly invitationHex: string;
-    readonly endorser: string;
-    readonly genesisRecordHex: string;
-    readonly membershipId: string;
-    readonly pairingSessionId: string;
-    readonly history?: readonly E2eeWorkspaceHistoryPage[];
-  }): Effect.Effect<void, unknown>;
-  /** Installs from the complete verified history, for an approval row without an
-   * invitation (a Member approver). `endorser` is the signer of the authenticated
-   * admission record when that record is an ordinary signed record. */
-  acceptAccountHistory?(input: {
+  /** Installs from the complete verified history once it holds this device's approved
+   * admission (formats-v1 §17.2). `pairingSessionId` keys the journal; `endorser` is the
+   * signer of the authenticated admission record when it is an ordinary signed record. */
+  acceptAccountHistory(input: {
     readonly genesisRecordHex: string;
     readonly membershipId: string;
     readonly pairingSessionId: string;
     readonly pages: readonly E2eeWorkspaceHistoryPage[];
+    readonly admissionRecordHash?: Uint8Array;
+    readonly endorser?: string;
+  }): Effect.Effect<void, unknown>;
+  /** Installs from a checkpoint-joined admission origin (specs/e2ee/snapshot-join.md). */
+  acceptAccountCheckpoint?(input: {
+    readonly genesisRecordHex: string;
+    readonly membershipId: string;
+    readonly pairingSessionId: string;
+    readonly joined: LedgerJoin;
     readonly endorser?: string;
   }): Effect.Effect<void, unknown>;
   /** Optional: open and receive keys from a preview before refreshing if needed. */
   activate?(preview?: E2eeAccountPairingMailboxPreview): Effect.Effect<void, unknown>;
+  deviceCredential?(): Effect.Effect<string | null, unknown>;
 }
 
 /** The portable personal device host of one workspace, as account pairing uses it.
@@ -236,8 +319,9 @@ export interface AccountPairingIdentityHost {
 export function personalHostAccountPairing(
   host: Pick<
     Effect.Success<ReturnType<typeof makePersonalDeviceHost>>,
-    'scope' | 'prepareAccount' | 'acceptAccount' | 'acceptAccountHistory'
-  >
+    'scope' | 'prepareAccount' | 'acceptAccountHistory' | 'acceptAccountCheckpoint'
+  > &
+    Partial<Pick<Effect.Success<ReturnType<typeof makePersonalDeviceHost>>, 'deviceCredential'>>
 ): AccountPairingIdentityHost {
   return {
     workspaceId: host.scope.workspaceId,
@@ -248,13 +332,12 @@ export function personalHostAccountPairing(
           genesisRecordHex: pin.genesisRecordHex,
           membershipId: pin.membershipId,
           ...(pin.history ? { history: pin.history } : {}),
+          ...(pin.verifiedView ? { verifiedView: pin.verifiedView } : {}),
         }),
         (prepared) => {
           const request = decodePersonalRequest(prepared.requestHex);
           return {
-            signingPublicKey: fromHex(request.signingPublicKey),
-            encryptionPublicKey: fromHex(request.encryptionPublicKey),
-            possessionProof: fromHex(request.possessionSignature),
+            possessionEvidence: fromHex(request.possessionEvidence),
             credentialHash: fromHex(request.credentialHash),
           };
         }
@@ -262,19 +345,19 @@ export function personalHostAccountPairing(
     // Not tracked on portable hosts yet: an unfinished per-workspace join there is
     // not reported as blocked (recorded limit).
     pendingPersonalJoin: () => Effect.succeed(null),
+    ...(host.deviceCredential ? { deviceCredential: host.deviceCredential } : {}),
     acceptAccountHistory: (input) =>
       host.acceptAccountHistory({
         genesisRecordHex: input.genesisRecordHex,
         membershipId: input.membershipId,
         pages: input.pages,
+        ...(input.admissionRecordHash ? { admissionRecordHash: input.admissionRecordHash } : {}),
       }),
-    acceptAccountInvitation: (input) =>
-      host.acceptAccount({
+    acceptAccountCheckpoint: (input) =>
+      host.acceptAccountCheckpoint({
         genesisRecordHex: input.genesisRecordHex,
         membershipId: input.membershipId,
-        invitationHex: input.invitationHex,
-        endorser: input.endorser,
-        ...(input.history ? { history: input.history } : {}),
+        joined: input.joined,
       }),
   };
 }
@@ -283,6 +366,7 @@ export interface AccountPairingWorkspaceHint {
   readonly workspaceId: string;
   readonly name: string;
   readonly genesisHash: string;
+  readonly membershipId?: string;
 }
 
 /**
@@ -297,15 +381,23 @@ export function makePortableAccountPairingRequester(input: {
    * personal identity there and needs no pairing. `hint` is the routing hint being listed. */
   host: (
     workspaceId: string,
-    hint: AccountPairingWorkspaceHint
+    hint: AccountPairingWorkspaceHint,
+    filter?: AccountPairingRequesterFilter
   ) => Effect.Effect<AccountPairingIdentityHost | null, unknown>;
   history: (
-    request: E2eeWorkspaceHistoryRequest
+    request: E2eeWorkspaceHistoryRequest,
+    options?: { readonly useDeviceCredential?: boolean }
   ) => Effect.Effect<E2eeWorkspaceHistoryPage, unknown>;
   /** Optional batch transport. Failed batches retain the single-history fallback. */
   historyBatch?: (
     items: E2eeWorkspaceHistoryRequest[]
   ) => Effect.Effect<E2eeWorkspaceBatchReply<E2eeWorkspaceHistoryPage>, unknown>;
+  /** Positional history and streamed checkpoint snapshot routes for checkpoint-based account pairing. */
+  joinSource?: (
+    workspaceId: string,
+    genesis: Bytes.GenesisHash,
+    options?: { readonly useDeviceCredential?: boolean }
+  ) => LedgerJoinSource['Service'];
   /** The signed-in account; its encoded user ID finds this account's ledger member. */
   accountId: string;
   diagnostics?: (tag: string, error: unknown) => void;
@@ -332,19 +424,165 @@ export function makePortableAccountPairingRequester(input: {
       position: string;
     }
   >();
-  const firstPages = new Map<string, E2eeWorkspaceHistoryPage>();
+  const checkpointWorkspaces = new Set<string>();
+  const markCheckpointWorkspace = (workspaceId: string, genesisHash: string) => {
+    const key = `${workspaceId}:${genesisHash}`;
+    if (!checkpointWorkspaces.has(key) && checkpointWorkspaces.size >= 256) {
+      const oldest = checkpointWorkspaces.values().next().value;
+      if (oldest !== undefined) checkpointWorkspaces.delete(oldest);
+    }
+    checkpointWorkspaces.add(key);
+  };
+  const canVerifyFromPrefetchedBatch = (
+    hint: AccountPairingWorkspaceHint,
+    prefetched: E2eeWorkspaceHistoryPage | undefined
+  ): boolean => {
+    if (!prefetched || prefetched.nextCursor !== null) return false;
+    if (
+      prefetched.startIndex === 0 &&
+      prefetched.recordsHex.length > 0 &&
+      prefetched.recordsHex.length === prefetched.checkpoint.length
+    )
+      return true;
+    const cached = cachedByWorkspace.get(hint.workspaceId);
+    return Boolean(
+      cached &&
+      cached.genesisHash === hint.genesisHash &&
+      cached.position &&
+      prefetched.startIndex === cached.length &&
+      cached.length + prefetched.recordsHex.length === prefetched.checkpoint.length &&
+      cached.history.length + (prefetched.recordsHex.length > 0 ? 1 : 0) <= 256
+    );
+  };
+  const cachedAdmissions = new Map<
+    string,
+    Effect.Success<ReturnType<typeof joinWorkspaceFromAdmission>>
+  >();
+  const verifiedAdmissions = new Map<
+    string,
+    {
+      history: E2eeWorkspaceHistoryPage[];
+      view: LedgerView;
+      genesisRecordHex: string;
+    }
+  >();
+  const catchUpAdmission = Effect.fnUntraced(function* (
+    hint: AccountPairingWorkspaceHint,
+    cached: Effect.Success<ReturnType<typeof joinWorkspaceFromAdmission>>
+  ) {
+    const genesis = Result.getOrThrow(Bytes.genesisHash(fromHex(hint.genesisHash)));
+    const source = input.joinSource!(hint.workspaceId, genesis);
+    let view = cached.view;
+    const appended: Uint8Array[] = [];
+    let lastOffset =
+      cached.origin.kind === 'checkpoint'
+        ? (cached.origin.checkpoint.suffix?.offset ?? cached.origin.checkpoint.offset)
+        : (cached.origin.suffix?.offset ?? '');
+    let lastTipLength = view.length;
+    let caughtUp = false;
+    for (let page = 0; page < 16_384; page++) {
+      const response = yield* source.readRecords(view.length, 128);
+      if (response.tip.length < view.length) return yield* Effect.fail(fail('invalid-ledger'));
+      lastTipLength = response.tip.length;
+      if (response.records.length === 0) {
+        if (response.tip.length !== view.length || !response.tip.head.equals(view.head))
+          return yield* Effect.fail(fail('invalid-ledger'));
+        caughtUp = true;
+        break;
+      }
+      const nextLength = view.length + response.records.length;
+      view = yield* extendLedgerEffect(view, response.records, {
+        head: hashRecordBytes(response.records.at(-1)!),
+        length: nextLength,
+      }).pipe(
+        Effect.mapError((error) => {
+          const code =
+            error && typeof error === 'object' && 'code' in error
+              ? (error as { code: unknown }).code
+              : null;
+          return code === 'upgrade-required' ? fail('upgrade-required') : fail('invalid-ledger');
+        })
+      );
+      appended.push(...response.records);
+      lastOffset = response.nextOffset;
+      if (view.length >= response.tip.length) {
+        if (response.tip.length === view.length && !response.tip.head.equals(view.head))
+          return yield* Effect.fail(fail('invalid-ledger'));
+        caughtUp = true;
+        break;
+      }
+    }
+    if (!caughtUp || view.length < lastTipLength) return yield* Effect.fail(fail('invalid-ledger'));
+    if (appended.length === 0) return cached;
+    const nextOrigin: LedgerJoin['origin'] =
+      cached.origin.kind === 'checkpoint'
+        ? {
+            kind: 'checkpoint',
+            checkpoint: {
+              ...cached.origin.checkpoint,
+              suffix: {
+                records: [...(cached.origin.checkpoint.suffix?.records ?? []), ...appended],
+                offset: lastOffset,
+              },
+            },
+          }
+        : {
+            ...cached.origin,
+            suffix: {
+              records: [...(cached.origin.suffix?.records ?? []), ...appended],
+              offset: lastOffset,
+            },
+          };
+    return {
+      ...cached,
+      view,
+      origin: nextOrigin,
+    };
+  });
+  const admissionJoin = Effect.fnUntraced(function* (
+    hint: AccountPairingWorkspaceHint,
+    admissionRecordHash: Uint8Array
+  ) {
+    const key = `${hint.workspaceId}:${hint.genesisHash}:${toHex(admissionRecordHash)}`;
+    const existing = cachedAdmissions.get(key);
+    if (existing) {
+      const fresh = yield* catchUpAdmission(hint, existing).pipe(
+        Effect.tapError(() => Effect.sync(() => cachedAdmissions.delete(key)))
+      );
+      cachedAdmissions.set(key, fresh);
+      return fresh;
+    }
+    const genesis = Result.getOrThrow(Bytes.genesisHash(fromHex(hint.genesisHash)));
+    const recordHash = Result.getOrThrow(Bytes.recordHash(admissionRecordHash));
+    const joined = yield* joinWorkspaceFromAdmission({
+      genesis,
+      admissionRecordHash: recordHash,
+    }).pipe(
+      Effect.provide(Layer.succeed(LedgerJoinSource, input.joinSource!(hint.workspaceId, genesis)))
+    );
+    if (cachedAdmissions.size >= 32) {
+      const oldest = cachedAdmissions.keys().next().value;
+      if (oldest !== undefined) cachedAdmissions.delete(oldest);
+    }
+    cachedAdmissions.set(key, joined);
+    return joined;
+  });
   const pagesFrom = Effect.fnUntraced(function* (
     workspaceId: string,
-    firstPage: E2eeWorkspaceHistoryPage
+    firstPage: E2eeWorkspaceHistoryPage,
+    useDeviceCredential = true
   ) {
     const all: E2eeWorkspaceHistoryPage[] = [firstPage];
     let cursor = firstPage.nextCursor ?? undefined;
     for (let index = 1; cursor && index < 256; index++) {
-      const page = yield* input.history({
-        workspaceId,
-        cursor,
-        checkpoint: firstPage.checkpoint,
-      });
+      const page = yield* input.history(
+        {
+          workspaceId,
+          cursor,
+          checkpoint: firstPage.checkpoint,
+        },
+        { useDeviceCredential }
+      );
       all.push(page);
       if (page.nextCursor === null) return all;
       cursor = page.nextCursor;
@@ -352,16 +590,25 @@ export function makePortableAccountPairingRequester(input: {
     if (cursor) return yield* Effect.fail(fail('ledger_budget_exceeded'));
     return all;
   });
-  const pages = Effect.fnUntraced(function* (workspaceId: string) {
+  const pages = Effect.fnUntraced(function* (
+    workspaceId: string,
+    firstPages: Map<string, E2eeWorkspaceHistoryPage>,
+    useDeviceCredential = true
+  ) {
     const prefetched = firstPages.get(workspaceId);
     firstPages.delete(workspaceId);
-    const firstPage = prefetched ?? (yield* input.history({ workspaceId }));
-    return yield* pagesFrom(workspaceId, firstPage);
+    const firstPage =
+      prefetched ?? (yield* input.history({ workspaceId }, { useDeviceCredential }));
+    return yield* pagesFrom(workspaceId, firstPage, useDeviceCredential);
   });
   /** The full signed history, verified from the genesis this device already trusts.
    * When `identity()` already verified a prefix, `accept()` asks only for records
    * after `position` and re-verifies or reuses the prefix without re-downloading. */
-  const verified = Effect.fnUntraced(function* (hint: AccountPairingWorkspaceHint) {
+  const verified = Effect.fnUntraced(function* (
+    hint: AccountPairingWorkspaceHint,
+    firstPages: Map<string, E2eeWorkspaceHistoryPage>,
+    useDeviceCredential = true
+  ) {
     const cached = cachedByWorkspace.get(hint.workspaceId);
     let history: E2eeWorkspaceHistoryPage[] | undefined;
     if (cached && cached.genesisHash === hint.genesisHash && cached.position) {
@@ -369,12 +616,15 @@ export function makePortableAccountPairingRequester(input: {
       firstPages.delete(hint.workspaceId);
       const deltaFirst =
         prefetched ??
-        (yield* input.history({
-          workspaceId: hint.workspaceId,
-          after: cached.position,
-        }));
+        (yield* input.history(
+          {
+            workspaceId: hint.workspaceId,
+            after: cached.position,
+          },
+          { useDeviceCredential }
+        ));
       if (deltaFirst.startIndex === cached.length) {
-        const deltaPages = yield* pagesFrom(hint.workspaceId, deltaFirst);
+        const deltaPages = yield* pagesFrom(hint.workspaceId, deltaFirst, useDeviceCredential);
         const appended = deltaPages.some((page) => page.recordsHex.length > 0);
         if (
           !appended &&
@@ -399,10 +649,10 @@ export function makePortableAccountPairingRequester(input: {
           }));
         }
       } else if (deltaFirst.startIndex === 0) {
-        history = yield* pagesFrom(hint.workspaceId, deltaFirst);
+        history = yield* pagesFrom(hint.workspaceId, deltaFirst, useDeviceCredential);
       }
     }
-    if (!history) history = yield* pages(hint.workspaceId);
+    if (!history) history = yield* pages(hint.workspaceId, firstPages, useDeviceCredential);
     const genesisRecordHex = history[0]?.recordsHex[0];
     if (!genesisRecordHex) return yield* Effect.fail(fail('invalid-ledger'));
     const view = yield* (input.verifyHistory ?? verifyPersonalHistory)(
@@ -440,6 +690,7 @@ export function makePortableAccountPairingRequester(input: {
     filter?: AccountPairingRequesterFilter
   ) {
     const result: AccountPairingRequesterWorkspace[] = [];
+    const firstPages = new Map<string, E2eeWorkspaceHistoryPage>();
     const byId = new Map<string, AccountPairingWorkspaceHint>();
     for (const hint of input.workspaces()) byId.set(hint.workspaceId, hint);
     for (const hint of hints ?? [])
@@ -454,17 +705,22 @@ export function makePortableAccountPairingRequester(input: {
     const hosts = yield* Effect.forEach(
       listed,
       (hint) =>
-        input.host(hint.workspaceId, hint).pipe(
+        input.host(hint.workspaceId, hint, filter).pipe(
           Effect.catch((error) => {
             remember('account-pairing-host', error);
+            if (filter?.workspaceId !== undefined) return Effect.fail(error);
             return Effect.succeed(null);
           })
         ),
       { concurrency: 4 }
     );
-    const missing = listed.filter(
-      (hint, index) => hosts[index] && !cachedByWorkspace.has(hint.workspaceId)
-    );
+    const missing = listed.filter((hint, index) => {
+      if (!hosts[index]) return false;
+      if (input.joinSource && checkpointWorkspaces.has(`${hint.workspaceId}:${hint.genesisHash}`))
+        return false;
+      const cached = cachedByWorkspace.get(hint.workspaceId);
+      return !(cached && cached.genesisHash === hint.genesisHash);
+    });
     if (input.historyBatch && missing.length) {
       const batch = yield* Effect.result(
         input.historyBatch(missing.map(({ workspaceId }) => ({ workspaceId })))
@@ -479,8 +735,11 @@ export function makePortableAccountPairingRequester(input: {
                 hint.genesisHash === item.result.genesisHash
             ) &&
             item.result.workspaceId === item.workspaceId
-          )
-            firstPages.set(item.workspaceId, item.result);
+          ) {
+            if (input.joinSource && item.result.nextCursor !== null)
+              markCheckpointWorkspace(item.workspaceId, item.result.genesisHash);
+            else firstPages.set(item.workspaceId, item.result);
+          }
         }
     }
     const prepareHistoryBatch = input.historyBatch
@@ -489,13 +748,22 @@ export function makePortableAccountPairingRequester(input: {
             (hint, index) =>
               hosts[index] &&
               workspaceIds.includes(hint.workspaceId) &&
-              !firstPages.has(hint.workspaceId)
+              !firstPages.has(hint.workspaceId) &&
+              !(
+                input.joinSource &&
+                checkpointWorkspaces.has(`${hint.workspaceId}:${hint.genesisHash}`)
+              )
           );
           if (!wanted.length) return;
           const batch = yield* input.historyBatch!(
-            wanted.map(({ workspaceId }) => {
+            wanted.map(({ workspaceId, genesisHash }) => {
               const cached = cachedByWorkspace.get(workspaceId);
-              return { workspaceId, ...(cached?.position ? { after: cached.position } : {}) };
+              return {
+                workspaceId,
+                ...(cached && cached.genesisHash === genesisHash && cached.position
+                  ? { after: cached.position }
+                  : {}),
+              };
             })
           );
           for (const item of batch.items)
@@ -507,8 +775,12 @@ export function makePortableAccountPairingRequester(input: {
                   hint.workspaceId === item.workspaceId &&
                   hint.genesisHash === item.result.genesisHash
               )
-            )
-              firstPages.set(item.workspaceId, item.result);
+            ) {
+              if (input.joinSource && item.result.nextCursor !== null) {
+                markCheckpointWorkspace(item.workspaceId, item.result.genesisHash);
+                cachedByWorkspace.delete(item.workspaceId);
+              } else firstPages.set(item.workspaceId, item.result);
+            }
         })
       : undefined;
     for (const [index, hint] of listed.entries()) {
@@ -521,7 +793,70 @@ export function makePortableAccountPairingRequester(input: {
         ...(prepareHistoryBatch ? { prepareHistoryBatch } : {}),
         identity: () =>
           Effect.gen(function* () {
-            const checked = yield* verified(hint);
+            if (
+              input.joinSource &&
+              !canVerifyFromPrefetchedBatch(hint, firstPages.get(hint.workspaceId))
+            ) {
+              firstPages.delete(hint.workspaceId);
+              const genesis = Result.getOrThrow(Bytes.genesisHash(fromHex(hint.genesisHash)));
+              const source = input.joinSource(hint.workspaceId, genesis, {
+                useDeviceCredential: false,
+              });
+              const first = yield* source.readRecords(0, 1);
+              const genesisRecord = first.records[0];
+              if (
+                !genesisRecord ||
+                toHex(hashRecordBytes(genesisRecord).toBytes()) !== hint.genesisHash
+              )
+                return yield* Effect.fail(fail('invalid-ledger'));
+              let membershipId: string | undefined =
+                typeof hint.membershipId === 'string' && /^[0-9a-f]{32}$/.test(hint.membershipId)
+                  ? hint.membershipId
+                  : undefined;
+              if (!membershipId) {
+                const decodedGenesis = decodeRecord(genesisRecord);
+                const userId = accountUserId(input.accountId);
+                if (
+                  Result.isSuccess(decodedGenesis) &&
+                  decodedGenesis.success.body.type === 'genesis' &&
+                  Result.isSuccess(userId) &&
+                  decodedGenesis.success.body.userId.equals(userId.success)
+                ) {
+                  membershipId = toHex(decodedGenesis.success.body.membershipId.toBytes());
+                }
+              }
+              const hasRetainedIdentity = host.deviceCredential
+                ? yield* host.deviceCredential().pipe(
+                    Effect.map((cred) => cred !== null),
+                    Effect.catch(() => Effect.succeed(true))
+                  )
+                : false;
+              let verifiedView: LedgerView | undefined;
+              if (hasRetainedIdentity || !membershipId) {
+                const joined = yield* joinWorkspaceFromAnchor({
+                  anchor: { kind: 'first-use', genesis },
+                }).pipe(Effect.provide(Layer.succeed(LedgerJoinSource, source)));
+                if (
+                  joined.view.length < first.tip.length ||
+                  (joined.view.length === first.tip.length &&
+                    !joined.view.head.equals(first.tip.head))
+                )
+                  return yield* Effect.fail(fail('invalid-ledger'));
+                verifiedView = joined.view;
+              }
+              if (!membershipId && verifiedView) membershipId = yield* membership(verifiedView);
+              if (!membershipId) return yield* Effect.fail(fail('missing-binding'));
+              const identity = yield* host.prepareAccountIdentity({
+                genesisRecordHex: toHex(genesisRecord),
+                membershipId,
+                ...(verifiedView ? { verifiedView } : {}),
+              });
+              return {
+                possessionEvidence: identity.possessionEvidence,
+                credentialHash: identity.credentialHash,
+              };
+            }
+            const checked = yield* verified(hint, firstPages, false);
             const membershipId = yield* membership(checked.view);
             const identity = yield* host.prepareAccountIdentity({
               genesisRecordHex: checked.genesisRecordHex,
@@ -529,145 +864,124 @@ export function makePortableAccountPairingRequester(input: {
               history: checked.history,
             });
             return {
-              signingPublicKey: identity.signingPublicKey,
-              encryptionPublicKey: identity.encryptionPublicKey,
-              possessionProof: identity.possessionProof,
+              possessionEvidence: identity.possessionEvidence,
               credentialHash: identity.credentialHash,
             };
           }),
-        acceptHistory: host.acceptAccountHistory
-          ? (admissionRecordHash, hints) =>
-              Effect.gen(function* () {
-                const checked = yield* verified(hint);
-                const record = checked.history
-                  .flatMap((page) => page.recordsHex)
-                  .map(fromHex)
-                  .find(
-                    (bytes) =>
-                      toHex(hashRecordBytes(bytes).toBytes()) === toHex(admissionRecordHash)
-                  );
-                if (!record) return yield* Effect.fail(fail('missing-binding'));
-                const decoded = decodeRecord(record);
+        admissionSigner: (admissionRecordHash) =>
+          Effect.gen(function* () {
+            if (
+              input.joinSource &&
+              !canVerifyFromPrefetchedBatch(hint, firstPages.get(hint.workspaceId))
+            ) {
+              firstPages.delete(hint.workspaceId);
+              const joined = yield* admissionJoin(hint, admissionRecordHash);
+              const decoded = decodeRecord(joined.admissionRecord);
+              if (Result.isFailure(decoded) || decoded.success.body.type !== 'ordinary')
+                return yield* Effect.fail(fail('invalid-ledger'));
+              return decoded.success.body.signer.toBytes();
+            }
+            const checked = yield* verified(hint, firstPages);
+            const record = admissionIn(checked.history, admissionRecordHash);
+            if (!record) return yield* Effect.fail(fail('missing-binding'));
+            const decoded = decodeRecord(record);
+            if (Result.isFailure(decoded) || decoded.success.body.type !== 'ordinary')
+              return yield* Effect.fail(fail('invalid-ledger'));
+            const cacheKey = `${hint.workspaceId}:${hint.genesisHash}:${toHex(admissionRecordHash)}`;
+            if (verifiedAdmissions.size >= 32) {
+              const oldest = verifiedAdmissions.keys().next().value;
+              if (oldest !== undefined) verifiedAdmissions.delete(oldest);
+            }
+            verifiedAdmissions.set(cacheKey, checked);
+            return decoded.success.body.signer.toBytes();
+          }),
+        acceptHistory: (admissionRecordHash, requested, hints) =>
+          Effect.gen(function* () {
+            const cacheKey = `${hint.workspaceId}:${hint.genesisHash}:${toHex(admissionRecordHash)}`;
+            if (
+              input.joinSource &&
+              !verifiedAdmissions.has(cacheKey) &&
+              !canVerifyFromPrefetchedBatch(hint, firstPages.get(hint.workspaceId))
+            ) {
+              firstPages.delete(hint.workspaceId);
+              const acceptAccountCheckpoint = host.acceptAccountCheckpoint;
+              if (!acceptAccountCheckpoint) return yield* Effect.fail(fail('unsupported'));
+              return yield* Effect.gen(function* () {
+                const joined = yield* admissionJoin(hint, admissionRecordHash);
+                const membershipId = yield* membership(joined.view);
+                const genesisRecordHex = toHex(joined.genesisRecord);
+                const identity = yield* host.prepareAccountIdentity({
+                  genesisRecordHex,
+                  membershipId,
+                  verifiedView: joined.view,
+                });
+                const decoded = decodeRecord(joined.admissionRecord);
+                if (
+                  Result.isFailure(decoded) ||
+                  !admitsIdentity(joined.view, decoded.success, membershipId, requested, identity)
+                )
+                  return yield* Effect.fail(fail('invalid-ledger'));
                 const pairingSessionId = toHex(admissionRecordHash).slice(0, 32);
                 const pending = yield* host.pendingPersonalJoin();
                 if (pending && pending.pairingSessionId !== pairingSessionId)
                   return yield* Effect.fail(fail('pairing-journal-busy'));
-                yield* host.acceptAccountHistory!({
-                  genesisRecordHex: checked.genesisRecordHex,
-                  membershipId: yield* membership(checked.view),
+                yield* acceptAccountCheckpoint({
+                  genesisRecordHex,
+                  membershipId,
                   pairingSessionId,
-                  pages: checked.history,
-                  ...(Result.isSuccess(decoded) && decoded.success.body.type === 'ordinary'
-                    ? { endorser: toHex(decoded.success.body.signer.toBytes()) }
-                    : {}),
+                  joined,
+                  ...endorserOf(joined.view, decoded.success.body.signer),
                 });
                 if (host.activate)
                   yield* host
                     .activate(hints?.mailboxPreview)
                     .pipe(
-                      Effect.catch((error) =>
+                      Effect.tapError((error) =>
                         Effect.sync(() => remember('account-pairing-activate', error))
                       )
                     );
                 return undefined;
-              })
-          : undefined,
-        accept: (invitation, admissionRecordHash, hints) =>
-          Effect.gen(function* () {
-            const cached = cachedByWorkspace.get(hint.workspaceId);
-            let inline: Uint8Array | undefined;
-            if (
-              cached?.genesisHash === hint.genesisHash &&
-              hints?.admissionRecordHex &&
-              hints.admissionRecordHex.length <= 16384 &&
-              /^(?:[0-9a-f]{2})+$/.test(hints.admissionRecordHex)
-            ) {
-              const bytes = fromHex(hints.admissionRecordHex);
-              if (toHex(hashRecordBytes(bytes).toBytes()) === toHex(admissionRecordHash))
-                inline = bytes;
+              }).pipe(Effect.ensuring(Effect.sync(() => cachedAdmissions.delete(cacheKey))));
             }
-            const checked =
-              inline && cached
-                ? {
-                    view: cached.view,
-                    genesisRecordHex: cached.genesisRecordHex,
-                    history: cached.history,
-                  }
-                : yield* verified(hint);
-            const record =
-              inline ??
-              checked.history
-                .flatMap((page) => page.recordsHex)
-                .map(fromHex)
-                .find(
-                  (bytes) => toHex(hashRecordBytes(bytes).toBytes()) === toHex(admissionRecordHash)
-                );
-            if (!record) return yield* Effect.fail(fail('missing-binding'));
-            const decoded = decodeRecord(record);
-            if (
-              Result.isFailure(decoded) ||
-              decoded.success.body.type !== 'ordinary' ||
-              (inline &&
-                (decoded.success.body.operation.type !== 'admitDevice' ||
-                  decoded.success.body.operation.kind !== 'personal'))
-            )
-              return yield* Effect.fail(fail('invalid-ledger'));
-            const pairingSessionId = toHex(admissionRecordHash).slice(0, 32);
-            // An unrelated unfinished per-workspace exchange keeps its journal:
-            // this workspace is reported blocked instead of overwritten.
-            const pending = yield* host.pendingPersonalJoin();
-            if (pending && pending.pairingSessionId !== pairingSessionId)
-              return yield* Effect.fail(fail('pairing-journal-busy'));
-            let qualifiedHistory: E2eeWorkspaceHistoryPage[] | undefined;
-            if (inline && cached && decoded.success.body.previousHash.equals(cached.view.head)) {
-              const receipt = Result.try({
-                try: () => decodePersonalInvitation(toHex(invitation)),
-                catch: (cause) => cause,
+            return yield* Effect.gen(function* () {
+              const checked =
+                verifiedAdmissions.get(cacheKey) ?? (yield* verified(hint, firstPages));
+              const record = admissionIn(checked.history, admissionRecordHash);
+              if (!record) return yield* Effect.fail(fail('missing-binding'));
+              const membershipId = yield* membership(checked.view);
+              const identity = yield* host.prepareAccountIdentity({
+                genesisRecordHex: checked.genesisRecordHex,
+                membershipId,
+                history: checked.history,
               });
+              const decoded = decodeRecord(record);
               if (
-                Result.isSuccess(receipt) &&
-                receipt.success.length === cached.length + 1 &&
-                toHex(receipt.success.head.toBytes()) === toHex(admissionRecordHash)
-              ) {
-                const checkpoint = {
-                  headHash: toHex(admissionRecordHash),
-                  length: cached.length + 1,
-                };
-                qualifiedHistory = [
-                  ...cached.history.map((page) => ({
-                    ...page,
-                    checkpoint,
-                    nextCursor: page.nextCursor ?? page.position,
-                  })),
-                  {
-                    workspaceId: hint.workspaceId,
-                    genesisHash: hint.genesisHash,
-                    checkpoint,
-                    startIndex: cached.length,
-                    recordsHex: [toHex(inline)],
-                    position: receipt.success.offset,
-                    nextCursor: null,
-                  },
-                ];
-              }
-            }
-            yield* host.acceptAccountInvitation({
-              invitationHex: toHex(invitation),
-              endorser: toHex(decoded.success.body.signer.toBytes()),
-              genesisRecordHex: checked.genesisRecordHex,
-              membershipId: yield* membership(checked.view),
-              pairingSessionId,
-              ...(qualifiedHistory ? { history: qualifiedHistory } : {}),
-            });
-            if (host.activate)
-              yield* host
-                .activate(hints?.mailboxPreview)
-                .pipe(
-                  Effect.catch((error) =>
-                    Effect.sync(() => remember('account-pairing-activate', error))
-                  )
-                );
-            return undefined;
+                Result.isFailure(decoded) ||
+                !admitsIdentity(checked.view, decoded.success, membershipId, requested, identity)
+              )
+                return yield* Effect.fail(fail('invalid-ledger'));
+              const pairingSessionId = toHex(admissionRecordHash).slice(0, 32);
+              const pending = yield* host.pendingPersonalJoin();
+              if (pending && pending.pairingSessionId !== pairingSessionId)
+                return yield* Effect.fail(fail('pairing-journal-busy'));
+              yield* host.acceptAccountHistory({
+                genesisRecordHex: checked.genesisRecordHex,
+                membershipId,
+                pairingSessionId,
+                pages: checked.history,
+                admissionRecordHash,
+                ...endorserOf(checked.view, decoded.success.body.signer),
+              });
+              if (host.activate)
+                yield* host
+                  .activate(hints?.mailboxPreview)
+                  .pipe(
+                    Effect.tapError((error) =>
+                      Effect.sync(() => remember('account-pairing-activate', error))
+                    )
+                  );
+              return undefined;
+            }).pipe(Effect.ensuring(Effect.sync(() => verifiedAdmissions.delete(cacheKey))));
           }),
       });
     }
@@ -689,13 +1003,16 @@ const ACCOUNT_METHODS: readonly (keyof AccountPairingMethods)[] = [
 /** One open workspace session of this device, as the account-pairing approver uses
  * it (`accountApproval` of the personal session). */
 export interface AccountPairingApproverSession {
-  readonly binding: { readonly device: { toBytes(): Uint8Array } };
+  readonly binding: {
+    readonly device: { toBytes(): Uint8Array };
+    readonly deviceId: { toBytes(): Uint8Array };
+  };
   readonly accountApproval: {
     sign(row: {
-      signingPublicKey: Uint8Array;
-      encryptionPublicKey: Uint8Array;
-      possessionProof: Uint8Array;
-    }): Effect.Effect<{ requestId: string; record: Uint8Array }, unknown>;
+      possessionEvidence: Uint8Array;
+    }): Effect.Effect<{ requestId: string; record: Uint8Array; evidence: Uint8Array }, unknown>;
+    /** The admission still in force for the row's device, delivered again instead of signed. */
+    original?(row: { possessionEvidence: Uint8Array }): Effect.Effect<Uint8Array | null, unknown>;
     settle(
       record: Uint8Array,
       refresh?: boolean
@@ -705,7 +1022,6 @@ export interface AccountPairingApproverSession {
     prepareDelivery?(
       recipient: string
     ): Effect.Effect<{ id: string; frameHex: string } | null, unknown>;
-    invitation(record: Uint8Array): Effect.Effect<Uint8Array | null, unknown>;
     access(): Effect.Effect<{ workspaceId: string; credential: string }, unknown>;
   };
   refresh(): Effect.Effect<unknown, unknown>;
@@ -864,7 +1180,7 @@ export function makePortableAccountPairingApprover(input: {
         workspaceId,
         name: hint.name,
         genesis: fromHex(hint.genesisHash),
-        signingPublicKey: session.binding.device.toBytes(),
+        deviceId: session.binding.deviceId.toBytes(),
         ...(boundary && Result.isSuccess(boundary) ? { checkpoint: boundary.success } : {}),
         ...(batch && approval.ingest ? { batch } : {}),
         ...(approval.ingest
@@ -895,13 +1211,17 @@ export function makePortableAccountPairingApprover(input: {
           ),
         refresh: () => Effect.asVoid(session.refresh()),
         sign: (row) => approval.sign(row),
-        append: (requestId, record, credentialHash) =>
+        ...(approval.original
+          ? { original: (row: { possessionEvidence: Uint8Array }) => approval.original!(row) }
+          : {}),
+        append: (requestId, record, credentialHash, evidence) =>
           Effect.gen(function* () {
             const appended = yield* Effect.result(
               input.appendRecord({
                 workspaceId,
                 requestId,
                 recordHex: toHex(record),
+                evidenceHex: toHex(evidence),
                 credentialHash: toHex(credentialHash),
               })
             );
@@ -916,7 +1236,6 @@ export function makePortableAccountPairingApprover(input: {
             if (Result.isFailure(appended)) return yield* Effect.fail(appended.failure);
             return yield* Effect.fail(fail('append_unconfirmed'));
           }),
-        invitation: (record) => approval.invitation(record),
         access: () => approval.access(),
         // Failures reach the workflow, which records them; a failed close stays retryable.
         release: () => session.release?.() ?? Effect.void,

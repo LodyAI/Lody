@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -7,12 +7,9 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { AgentConfigMeta } from '@lody/shared';
 import { CodexProfileStore } from './codex-profile-store';
-import { codexProfileConfig } from './codex-profile-runtime';
+import { codexProfileConfig } from './managed-profile';
 import type { CodexCredentialVault } from './codex-credential-vault';
-import {
-  registerCodexProfileProcess,
-  reconcileCodexProfileProcesses,
-} from './codex-profile-process-usage';
+import { reconcileProfileProcesses, registerProfileProcess } from './profile-process-usage';
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -168,20 +165,20 @@ describe('Codex profile ownership and generation publication', () => {
 
   it('reclaims exited children and pre-spawn failures; unknown uses do not block another start', async () => {
     const { resolved } = await fixture();
-    const first = await registerCodexProfileProcess(resolved, { directNative: true });
+    const first = await registerProfileProcess(resolved.profileDir, { directNative: true });
     const child = spawn(process.execPath, ['-e', 'process.exit(0)']);
     first.recordNativePid(child.pid);
     await once(child, 'exit');
-    expect(await reconcileCodexProfileProcesses(resolved)).toBe(true);
-    const next = await registerCodexProfileProcess(resolved, { directNative: true });
-    expect(await reconcileCodexProfileProcesses(resolved)).toBe(false);
-    const parallel = await registerCodexProfileProcess(resolved, { directNative: true });
+    expect(await reconcileProfileProcesses(resolved.profileDir)).toBe(true);
+    const next = await registerProfileProcess(resolved.profileDir, { directNative: true });
+    expect(await reconcileProfileProcesses(resolved.profileDir)).toBe(false);
+    const parallel = await registerProfileProcess(resolved.profileDir, { directNative: true });
     await parallel.abandonBeforeSpawn();
-    expect(await reconcileCodexProfileProcesses(resolved)).toBe(false);
+    expect(await reconcileProfileProcesses(resolved.profileDir)).toBe(false);
     await next.abandonBeforeSpawn();
-    const retry = await registerCodexProfileProcess(resolved, { directNative: true });
+    const retry = await registerProfileProcess(resolved.profileDir, { directNative: true });
     await retry();
-    expect(await reconcileCodexProfileProcesses(resolved)).toBe(true);
+    expect(await reconcileProfileProcesses(resolved.profileDir)).toBe(true);
   });
 
   it('defers deletion while a native writer lives, then reconciles its exit and cleans credentials once', async () => {
@@ -201,14 +198,14 @@ describe('Codex profile ownership and generation publication', () => {
     );
     if (!profile) throw new Error('Missing test profile');
     await store.markChatgptReady(profile);
-    const first = await registerCodexProfileProcess(profile);
-    const second = await registerCodexProfileProcess(profile);
+    const first = await registerProfileProcess(profile.profileDir);
+    const second = await registerProfileProcess(profile.profileDir);
     first.recordNativePid(process.pid);
     second.recordNativePid(process.pid);
     expect(await store.remove(profile)).toBe(false);
     expect(cleanups).toBe(0);
     await expect(store.markChatgptReady(profile)).rejects.toThrow('was removed');
-    await expect(registerCodexProfileProcess(profile)).rejects.toThrow('was removed');
+    await expect(registerProfileProcess(profile.profileDir)).rejects.toThrow('was removed');
     const proof = (token: string) =>
       path.join(profile.home, '..', 'processes', `${token}.native.json`);
     await writeFile(proof(first.token), JSON.stringify({ nativeExited: true }));
@@ -392,5 +389,62 @@ describe('Codex profile ownership and generation publication', () => {
     await expect(store.resolve('workspace-fixture', config, true)).rejects.toThrow('was removed');
     await expect(store.apiKey(resolved)).rejects.toThrow('was removed');
     expect((await store.list('workspace-fixture'))[0]?.home).toBe(resolved.home);
+  });
+
+  it('persists API keys in the default owner-only private file vault and rejects symlinks or broad permissions', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'lody-codex-file-vault-test-'));
+    directories.push(root);
+    const store = new CodexProfileStore(root);
+    const config = {
+      id: randomUUID(),
+      machineId: 'machine-fixture',
+      name: 'Custom API',
+      description: undefined,
+      cliType: 'builtin',
+      agentType: 'codex',
+      env: {},
+      codexAuth: {
+        mode: 'api-key',
+        profileId: randomUUID(),
+        baseUrl: 'https://relay.example.invalid/v1',
+      },
+    } as AgentConfigMeta;
+    const resolved = await store.resolve('workspace-fixture', config, true);
+    if (!resolved) throw new Error('Fixture profile missing');
+
+    await store.withApiKeyCandidate(resolved, 'synthetic-file-secret', async () => {});
+
+    const restarted = new CodexProfileStore(root);
+    expect(await restarted.apiKey(resolved)).toBe('synthetic-file-secret');
+
+    const credentialsDir = path.join(root, 'credentials');
+    const entries = await readdir(credentialsDir);
+    expect(entries).toHaveLength(1);
+    const secretFile = path.join(credentialsDir, entries[0]!);
+    if (process.platform !== 'win32') {
+      expect((await stat(credentialsDir)).mode & 0o777).toBe(0o700);
+      expect((await stat(secretFile)).mode & 0o777).toBe(0o600);
+
+      await chmod(secretFile, 0o644);
+      await expect(restarted.apiKey(resolved)).rejects.toThrow(
+        'The local credential store is unavailable'
+      );
+      await chmod(secretFile, 0o600);
+    }
+
+    await rm(secretFile);
+    const decoy = path.join(root, 'decoy.txt');
+    await writeFile(decoy, 'decoy-value', { mode: 0o600 });
+    await symlink(decoy, secretFile);
+    await expect(restarted.apiKey(resolved)).rejects.toThrow(
+      'The local credential store is unavailable'
+    );
+    await rm(secretFile);
+    await expect(restarted.apiKey(resolved)).rejects.toThrow('saved API key is unavailable');
+
+    await store.withApiKeyCandidate(resolved, 'synthetic-replacement', async () => {});
+    expect(await restarted.apiKey(resolved)).toBe('synthetic-replacement');
+    await restarted.remove(resolved);
+    expect(await readdir(credentialsDir)).toEqual([]);
   });
 });

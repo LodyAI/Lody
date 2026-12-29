@@ -1,7 +1,12 @@
 import { MessageHandler } from '../src/lib/message-handler';
+import { SessionDispatchWatcher } from '../src/session/session-dispatch-watcher';
+import { SessionDocument, subscribeSessionChanges } from '../src/lib/loro/doc';
 import * as quotaRunner from '../src/agent/acp-runner';
 import { ProviderQuotaRefreshCache } from '../src/session/provider-quota-refresh-cache';
+import { TurnHistoryGate } from '../src/session/turn-history-gate';
 import { createSessionBackend } from '@/session/session-backend';
+import { createLoroSessionData } from '@lody/shared/session-data';
+import { LoroDoc } from 'loro-crdt';
 import type { MachineAccessVerification } from '@/session/session-access-retry';
 import {
   projectTurnAttention,
@@ -10,7 +15,7 @@ import {
 } from '@lody/shared/notifications';
 import { RequestError, type ContentBlock } from '@agentclientprotocol/sdk';
 import { getSessionRoomId, type SessionId, type SessionMeta, type WorkspaceId } from '@lody/shared';
-import { pendingEventFromAgentEditEvidence } from '../src/lib/code-collab/code-collab-v2-diff-evidence';
+import { pendingEventsFromAgentEditEvidenceBatch } from '../src/lib/code-collab/code-collab-v2-diff-evidence';
 import { TurnPostProcessingService } from '../src/session/turn-post-processing-service';
 import { CodeCollabV2DiffStore } from '../src/lib/code-collab/code-collab-v2-diff-store';
 import { CodeCollabV2Service } from '../src/lib/code-collab/code-collab-v2-service';
@@ -31,6 +36,7 @@ import { InboxExecutionRejected } from '../src/orchestration/inbox/admission-fai
 import { LodyOperationStore } from '../src/orchestration/operation-store';
 import { findNextDispatchableUserTurn } from '../src/session/session-dispatch-logic';
 import { SessionExecutionService } from '../src/session/session-execution-service';
+import type { SessionAutomationObservation } from '../src/session/automation-observations';
 import {
   jitterSessionStartRetryDelay,
   takeSessionStartRetry,
@@ -52,6 +58,93 @@ vi.hoisted(() => {
   process.env.LODY_E2E = '1';
 });
 describe('Operation Inbox execution boundary', () => {
+  it('inherits mounted selections through a goal turn and freezes them for compact', async () => {
+    const inboxFinished = createDeferred<void>();
+    const f = inboxExecutionFixture(
+      async () => ({ stopReason: 'end_turn' }),
+      undefined,
+      () => inboxFinished.resolve(),
+      undefined,
+      undefined,
+      {}
+    );
+    const observations: SessionAutomationObservation[] = [];
+    const memory = { providerId: 'synthetic-memory', memoryId: 'memory-1' };
+    const selections = {
+      mcpServerIds: ['server-1'] as never,
+      memory,
+      agentRoleId: 'role-1' as never,
+      agentRoleRevision: 2,
+      agentRoleSnapshot: { id: 'role-1', revision: 2, name: 'Synthetic', emoji: '' },
+      modelId: 'configured-model',
+      modeId: 'configured-mode',
+      configOptionValues: { reasoning: 'high' },
+    };
+    Object.assign(f.message.acpSessionConfig, selections);
+    Object.assign(f.session, {
+      getMcpServerIds: () => ['server-1'],
+      getMemoryBinding: () => memory,
+    });
+    f.service.setAutomationObservations({
+      stage: () => {},
+      turn: async (fact) => {
+        observations.push(fact);
+      },
+      capacity: async () => {},
+    });
+    try {
+      await (await createSessionBackend(f.doc)).publishUserTurnActivation('human-input');
+      await f.accept();
+      await f.service.continueSession(f.message);
+      Object.assign(f.client, { currentModel: { modelId: 'actual-model' } });
+      await f.service.continueSession(
+        {
+          ...f.message,
+          userTurnId: 'goal:continue:synthetic',
+          acpSessionConfig: { prompt: 'Continue goal', cliType: 'builtin', agentType: 'codex' },
+        },
+        { dispatchSource: 'goal' }
+      );
+      const goal = observations.find((fact) => fact.turnId === 'goal:continue:synthetic');
+      expect(goal?.inputConfig.modelId).toBeUndefined();
+      expect(goal?.inputConfig.modeId).toBeUndefined();
+      expect(goal?.inputConfig.configOptionValues).toBeUndefined();
+      expect(goal?.compactInputConfig).toMatchObject({ ...selections, modelId: 'actual-model' });
+      expect(goal?.inputPointers).toEqual({
+        latestUserMsgId: 'human-input',
+        lastHandledUserMsgId: 'human-input',
+      });
+      expect(goal?.compactRuntime).toBeDefined();
+      expect(f.deps.sessionManager.getSession(f.message.sessionId)).toBe(f.session);
+      const backend = await createSessionBackend(f.doc);
+      expect((await backend.readTurn('goal:continue:synthetic')).state).not.toBe('ready');
+      f.add('goal-delegated-result');
+      await f.wake();
+      await inboxFinished.promise;
+      const inbox = observations.find((fact) => fact.turnId.startsWith('inbox:'));
+      expect(inbox?.compactInputConfig).toMatchObject({ ...selections, modelId: 'actual-model' });
+      expect(inbox?.inputConfig.modelId).toBeUndefined();
+      expect(inbox?.inputPointers).toEqual(goal?.inputPointers);
+      // A compact carrying the frozen selections reuses the same mounted ACP.
+      await f.service.continueSession({
+        ...f.message,
+        userTurnId: 'compact-after-goal',
+        acpSessionConfig: {
+          ...f.message.acpSessionConfig,
+          ...inbox?.compactInputConfig,
+          prompt: '/compact',
+        },
+      });
+      expect(f.deps.sessionManager.getSession(f.message.sessionId)).toBe(f.session);
+      expect(f.service.getActiveInvocationContext(f.message.sessionId)?.inputConfig).toMatchObject({
+        ...selections,
+        modelId: 'actual-model',
+      });
+    } finally {
+      await f.close();
+    }
+  });
+
   it('lets the Agent continuing after its turn act for that turn until Stop', async () => {
     const f = inboxExecutionFixture(async () => ({ stopReason: 'end_turn' }));
     const sessionId = f.message.sessionId;
@@ -77,6 +170,95 @@ describe('Operation Inbox execution boundary', () => {
       expect(f.service.getActiveInvocationContext(sessionId)).toBeUndefined();
     } finally {
       await f.close();
+    }
+  });
+
+  it('stops live out-of-turn agent work after pausing the Inbox on a finalized assistant turn', async () => {
+    const prompts: string[] = [];
+    const f = inboxExecutionFixture(
+      async (blocks) => {
+        prompts.push(JSON.stringify(blocks));
+        return { stopReason: 'end_turn' };
+      },
+      undefined,
+      () => {}
+    );
+    const sessionId = f.message.sessionId;
+    const cancelCalled = createDeferred<string>();
+    let nativeWork: 'running' | null = null;
+    let outOfTurnPresence: 'late-stream' | null = null;
+    Object.assign(f.client, {
+      getNativeWork: () => nativeWork,
+      cancel: async (acpSessionId: string) => {
+        cancelCalled.resolve(acpSessionId);
+      },
+    });
+    f.deps.outOfTurnPresence = {
+      getOutOfTurnActivity: (sid) => (sid === sessionId ? outOfTurnPresence : null),
+      clearOutOfTurnActivity: (sid) => {
+        if (sid === sessionId) outOfTurnPresence = null;
+      },
+    };
+    try {
+      await f.accept();
+      await f.service.continueSession(f.message);
+      expect(prompts).toHaveLength(1);
+      expect(f.service.getExecutionSnapshot(sessionId).hasActiveTurn).toBe(false);
+
+      // Agent keeps running out-of-turn after the assistant turn finalized while a
+      // queued Inbox continuation is also pending.
+      nativeWork = 'running';
+      outOfTurnPresence = 'late-stream';
+      f.add('completed-while-oot');
+
+      const result = await f.service.cancelSession({
+        type: 'session/cancel',
+        sessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        turnId: 'assistant:human-input',
+        cancelId: 'stop-oot-inbox-1',
+        pauseInbox: true,
+      });
+      expect(result).toEqual({ success: true });
+      await expect(cancelCalled.promise).resolves.toBe('acp-inbox');
+      expect(outOfTurnPresence).toBeNull();
+
+      // Inbox remains paused so queued continuations do not wake.
+      await f.wake();
+      expect(prompts).toHaveLength(1);
+    } finally {
+      f.service.forgetReleasedTurn(sessionId);
+      await f.close();
+    }
+
+    // Quiet idle finalized session: Stop pauses Inbox without cancelling the idle agent.
+    const quiet = inboxExecutionFixture(async () => ({ stopReason: 'end_turn' }));
+    const quietCancel = vi.fn(async () => {});
+    Object.assign(quiet.client, {
+      getNativeWork: () => null,
+      cancel: quietCancel,
+    });
+    quiet.deps.outOfTurnPresence = {
+      getOutOfTurnActivity: () => null,
+      clearOutOfTurnActivity: () => {},
+    };
+    try {
+      await quiet.accept();
+      await quiet.service.continueSession(quiet.message);
+      const result = await quiet.service.cancelSession({
+        type: 'session/cancel',
+        sessionId: quiet.message.sessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        turnId: 'assistant:human-input',
+        cancelId: 'stop-quiet-inbox-1',
+        pauseInbox: true,
+      });
+      expect(result).toEqual({ success: true });
+      expect(quietCancel).not.toHaveBeenCalled();
+    } finally {
+      await quiet.close();
     }
   });
 
@@ -206,6 +388,59 @@ describe('Operation Inbox execution boundary', () => {
       await f.close();
     }
   });
+
+  it.each(['normal', 'failed', 'wrong-user', 'other-turn'] as const)(
+    'handles a partial Rust history on rollback using only a matching successful release (%s)',
+    async (receipt) => {
+      const received: ContentBlock[][] = [];
+      const f = inboxExecutionFixture(async (blocks) => {
+        received.push(structuredClone(blocks));
+        return { stopReason: 'end_turn' };
+      });
+      const db = new Database(f.storePath);
+      try {
+        const { sessionId } = f.message;
+        await f.accept();
+        const backend = await createSessionBackend(f.doc);
+        await backend.applyHistoryAction({
+          kind: 'user-status',
+          turnId: 'human-input',
+          status: 'processing',
+        });
+        // The last handled pointer has moved on. The Rust reply has not synced yet.
+        await f.deps.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(sessionId), {
+          lastHandledUserMsgId: 'later-rust-turn',
+        });
+        db.prepare('UPDATE inbox_inputs SET finished=1 WHERE input_id=?').run('human-input');
+        db.prepare('INSERT INTO inbox_releases VALUES(?,?,?,?,?,0)').run(
+          'workspace-1',
+          sessionId,
+          receipt === 'wrong-user' ? 'another' : 'user-1',
+          receipt === 'other-turn' ? 'assistant-other' : 'assistant-human-input',
+          receipt === 'failed' ? 'failed' : 'normal'
+        );
+        await f.service.continueSession(f.message);
+        const history = await backend.readHistory();
+        expect(received).toEqual([]);
+        expect(history.find((t) => t.id === 'human-input')?.status).toBe(
+          receipt === 'normal' ? 'handled' : 'failed'
+        );
+        expect(history.filter((t) => t.role === 'system')).toHaveLength(
+          receipt === 'normal' ? 0 : 1
+        );
+        if (receipt === 'normal') {
+          expect(await f.doc.getMetaState()).toMatchObject({
+            lastHandledUserMsgId: 'later-rust-turn',
+          });
+          await f.accept();
+          expect(f.store.inbox.inputCanceled('workspace-1', sessionId, 'human-input')).toBe(false);
+        }
+      } finally {
+        db.close();
+        await f.close();
+      }
+    }
+  );
 
   it('retires a pending turn whose Inbox input already ended so later messages run', async () => {
     const received: ContentBlock[][] = [];
@@ -442,6 +677,55 @@ describe('Operation Inbox execution boundary', () => {
       await f.close();
     }
   });
+
+  it.each(['terminated', 'timed out', 'rejected'])(
+    'wakes a forced follow-up after detaching the old Agent even if its prompt never settles (termination %s)',
+    async (termination) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const started = createDeferred<void>();
+      const raw = createDeferred<void>();
+      const f = inboxExecutionFixture(async () => {
+        started.resolve();
+        await raw.promise;
+        return { stopReason: 'end_turn' };
+      });
+      f.session.terminate = async () => {
+        if (termination === 'timed out') await raw.promise;
+        if (termination === 'rejected') throw new Error('still running');
+      };
+      Object.defineProperty(f.client, 'pendingPromptCompletion', { get: () => raw.promise });
+      const wakes: boolean[] = [];
+      f.deps.processMessageQueue = async (id) => {
+        const snapshot = f.service.getExecutionSnapshot(id);
+        wakes.push(snapshot.hasActiveTurn || snapshot.hasReusableSession);
+      };
+      try {
+        await f.accept();
+        const running = f.service.continueSession(f.message);
+        await started.promise;
+        await f.service.cancelSession({
+          type: 'session/cancel',
+          sessionId: f.message.sessionId,
+          machineId: f.message.machineId,
+          workspaceId: f.message.workspaceId,
+          turnId: 'assistant:human-input',
+          pauseInbox: false,
+        });
+        await vi.advanceTimersByTimeAsync(4_999);
+        expect(wakes).toEqual([]);
+        await vi.advanceTimersByTimeAsync(termination === 'timed out' ? 5_001 : 1);
+        expect(wakes).toEqual([false]);
+        await running;
+        raw.resolve();
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(wakes).toEqual([false]);
+      } finally {
+        raw.resolve();
+        await f.close();
+        vi.useRealTimers();
+      }
+    }
+  );
 
   it('detaches a failed Agent, continues with a new ACP and reports cleanup without blocking drain', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -702,12 +986,20 @@ describe('Operation Inbox execution boundary', () => {
         if (turn === 'assistant:human-input') {
           entered.resolve();
           await finish.promise;
-          if (kind === 'edit evidence')
-            captured = await pendingEventFromAgentEditEvidence({
+          if (kind === 'edit evidence') {
+            const batch = await pendingEventsFromAgentEditEvidenceBatch({
               workspaceRoot: root,
-              edit: { path: file, changeType: 'update', contentOldText: 'BASE\n' },
-              latestText: { status: 'untracked' },
+              edits: [
+                {
+                  path: file,
+                  changeType: 'update',
+                  contentDiff: { oldText: 'BASE\n', newText: 'TURN_ONE\n' },
+                },
+              ],
+              getLatestText: async () => ({ status: 'untracked' }),
             });
+            captured = batch.ok ? (batch.events[0] ?? null) : null;
+          }
         }
         return kind === 'edit evidence';
       };
@@ -1158,9 +1450,11 @@ describe('Operation Inbox execution boundary', () => {
       // the prompt fails, so the turn body exits early and the release waits.
       const runtime = (
         service as unknown as {
-          turnRuntimeBySession: Map<SessionId, { yieldedFinalization: Promise<void> }>;
+          turnControl: {
+            get(id: SessionId): { data: { yieldedFinalization: Promise<void> } } | undefined;
+          };
         }
-      ).turnRuntimeBySession.get('inbox-session' as SessionId);
+      ).turnControl.get('inbox-session' as SessionId)?.data;
       if (runtime) runtime.yieldedFinalization = finalization.promise;
       registered.resolve();
       throw new Error('agent crashed');
@@ -1332,14 +1626,406 @@ describe('Operation Inbox execution boundary', () => {
         .flatMap((e) => e.items ?? [])
         .find((i) => i.type === 'operation_completion_batch')!;
       expect(item).toMatchObject({ memberCount: 8 });
-      const batch = f.store.inbox.getBatch(
-        (item as Extract<typeof item, { type: 'operation_completion_batch' }>).batchId,
-        { workspaceId: 'workspace-1', sessionId: f.message.sessionId, userId: 'user-1' }
-      )!;
+      const batchId = (item as Extract<typeof item, { type: 'operation_completion_batch' }>)
+        .batchId;
+      expect(history.map((e) => e.id)).toEqual([
+        'human-input',
+        `operation-batch:${batchId}`,
+        'assistant:human-input',
+      ]);
+      const batch = f.store.inbox.getBatch(batchId, {
+        workspaceId: 'workspace-1',
+        sessionId: f.message.sessionId,
+        userId: 'user-1',
+      })!;
       expect(batch.state).toBe('settled');
       expect(batch.chainDepth).toBe(0);
       expect(f.store.inbox.pending('workspace-1')).toEqual([]);
     } finally {
+      await f.close();
+    }
+  });
+
+  it.each(['sync-during-prompt', 'sync-after-prompt'] as const)(
+    'gates RPC fast-path human-plus-batch writes on TurnHistoryGate without blocking prompt (%s)',
+    async (timing) => {
+      const promptStarted = createDeferred<void>();
+      const allowPromptFinish = createDeferred<void>();
+      const f = inboxExecutionFixture(async () => {
+        promptStarted.resolve();
+        if (timing === 'sync-during-prompt') await allowPromptFinish.promise;
+        return { stopReason: 'end_turn' };
+      });
+      const sessionId = f.message.sessionId;
+      const daemonLoro = new LoroDoc();
+      daemonLoro.setPeerId('1');
+      composeTestSessionDoc(f.doc, {
+        doc: daemonLoro,
+        history: [
+          {
+            id: 'u1',
+            role: 'user',
+            userId: 'user-1',
+            timestamp: '2026-10-12T00:00:00Z',
+            status: 'handled',
+            read: true,
+            items: [{ type: 'text', text: 'first turn' }],
+            finished: true,
+            fileDiff: [],
+          },
+          {
+            id: 'assistant:u1',
+            role: 'assistant',
+            userTurnId: 'u1',
+            timestamp: '2026-10-12T00:00:01Z',
+            items: [{ type: 'text', text: 'first reply' }],
+            finished: true,
+            fileDiff: [],
+          },
+        ],
+      });
+      const daemonBackend = await createSessionBackend(f.doc);
+      const clientLoro = LoroDoc.fromSnapshot(daemonLoro.export({ mode: 'snapshot' }));
+      clientLoro.setPeerId('2');
+      const clientData = createLoroSessionData({ sessionId, doc: clientLoro });
+      let activeGate: TurnHistoryGate | null = null;
+      const writeAssistant = async (turnId: string, parentId?: string) => {
+        await f.doc.sessionData.commands.applyHistoryAction({
+          kind: 'upsert-turn',
+          turn: {
+            id: turnId,
+            role: 'assistant',
+            userTurnId: parentId,
+            timestamp: '2026-10-12T00:00:03Z',
+            items: [{ type: 'text', text: 'second reply' }],
+            fileDiff: [],
+            finished: false,
+          },
+        });
+      };
+      f.deps.beginConversationTurn = (_sid, id, gateContext) => {
+        const turnId = `assistant:${id}`;
+        activeGate?.dispose();
+        if (gateContext?.dispatchSource === 'rpc' && id) {
+          activeGate = TurnHistoryGate.waitForUserTurn({
+            logger: f.deps.logger,
+            sessionId,
+            userTurnId: id,
+            hasUserTurn: async (turnIdToFind) => {
+              const read = await daemonBackend.readTurn(turnIdToFind);
+              return read.state === 'ready' && read.turn.role === 'user';
+            },
+            subscribeHistory: (listener) => subscribeSessionChanges(f.doc, listener, daemonBackend),
+            onBeforeOpen: async (_reason, signal) => {
+              if (signal.aborted) return;
+              await writeAssistant(turnId, id);
+            },
+          });
+        } else {
+          activeGate = null;
+        }
+        return turnId;
+      };
+      f.deps.createAssistantEntryForTurn = async (_sid, _doc, turnId, _model, parentId) => {
+        if (activeGate && !activeGate.isOpen) return;
+        await writeAssistant(turnId, parentId);
+      };
+      f.deps.awaitTurnHistoryGate = async () => {
+        await activeGate?.waitUntilOpen();
+      };
+      const finalizeEntered = createDeferred<void>();
+      const originalFinalize = f.deps.turnFinalization.finalizeACPState;
+      f.deps.turnFinalization.finalizeACPState = async (sid, turnId) => {
+        finalizeEntered.resolve();
+        await activeGate?.waitUntilOpen();
+        activeGate?.dispose();
+        await (
+          await createSessionBackend(f.doc)
+        ).applyHistoryAction({
+          kind: 'finish-assistant',
+          turnId,
+          endedAt: Date.parse('2026-10-12T00:00:05Z'),
+        });
+        await originalFinalize(sid, turnId);
+      };
+      try {
+        f.add('rpc-result-1', 0);
+        await clientData.commands.appendTurn({
+          id: 'u2',
+          role: 'user',
+          userId: 'user-1',
+          timestamp: '2026-10-12T00:00:02Z',
+          status: 'pending',
+          read: false,
+          items: [{ type: 'text', text: 'CURRENT_REQUEST' }],
+          inputConfig: f.message.acpSessionConfig,
+          finished: true,
+          fileDiff: [],
+        });
+        await f.service.acceptInboxHumanInput({
+          sessionId,
+          inputId: 'u2',
+          userId: 'user-1',
+          config: f.message.acpSessionConfig,
+        });
+        const turnPromise = f.service.continueSession(
+          { ...f.message, userTurnId: 'u2' },
+          { dispatchSource: 'rpc' }
+        );
+        await promptStarted.promise;
+        expect(activeGate?.isOpen).toBe(false);
+        const historyWhileGateClosed = await (await createSessionBackend(f.doc)).readHistory();
+        expect(historyWhileGateClosed.map((entry) => entry.id)).toEqual(['u1', 'assistant:u1']);
+
+        if (timing === 'sync-after-prompt') {
+          await finalizeEntered.promise;
+          expect(activeGate?.isOpen).toBe(false);
+        }
+        daemonLoro.import(clientLoro.export({ mode: 'snapshot' }));
+        if (timing === 'sync-during-prompt') {
+          await activeGate?.waitUntilOpen();
+          allowPromptFinish.resolve();
+        }
+        await turnPromise;
+        await f.service.drainInboxExecutions();
+        clientLoro.import(daemonLoro.export({ mode: 'snapshot' }));
+
+        const daemonHistory = await (await createSessionBackend(f.doc)).readHistory();
+        const clientHistory = await clientData.history.readAll();
+        const batchItem = daemonHistory
+          .flatMap((entry) => entry.items ?? [])
+          .find((item) => item.type === 'operation_completion_batch')!;
+        expect(batchItem).toMatchObject({
+          type: 'operation_completion_batch',
+          memberCount: 1,
+          deliveryStatus: 'settled',
+        });
+        const batchId = (
+          batchItem as Extract<typeof batchItem, { type: 'operation_completion_batch' }>
+        ).batchId;
+        const expectedOrder = [
+          'u1',
+          'assistant:u1',
+          'u2',
+          `operation-batch:${batchId}`,
+          'assistant:u2',
+        ];
+        expect(daemonHistory.map((entry) => entry.id)).toEqual(expectedOrder);
+        expect(clientHistory.map((entry) => entry.id)).toEqual(expectedOrder);
+        const clientBatchItem = clientHistory
+          .flatMap((entry) => entry.items ?? [])
+          .find((item) => item.type === 'operation_completion_batch');
+        expect(clientBatchItem).toMatchObject({
+          type: 'operation_completion_batch',
+          batchId,
+          deliveryStatus: 'settled',
+        });
+      } finally {
+        allowPromptFinish.resolve();
+        activeGate?.dispose();
+        clientData.dispose();
+        await f.close();
+      }
+    }
+  );
+
+  it('still projects operation_completion_batch to history when optional operation-progress lookup throws on RPC fast-path', async () => {
+    const f = inboxExecutionFixture(async () => ({ stopReason: 'end_turn' }));
+    const sessionId = f.message.sessionId;
+    const originalReadTurn = f.doc.sessionData.history.readTurn.bind(f.doc.sessionData.history);
+    let failedOnce = false;
+    vi.spyOn(f.doc.sessionData.history, 'readTurn').mockImplementation(async (turnId) => {
+      if (!failedOnce && turnId.startsWith('operation-progress:')) {
+        failedOnce = true;
+        throw new Error('transient progress read failure');
+      }
+      return originalReadTurn(turnId);
+    });
+    try {
+      f.add('rpc-progress-read-fail', 0);
+      await f.accept();
+      await f.service.continueSession(f.message, { dispatchSource: 'rpc' });
+      await f.service.drainInboxExecutions();
+
+      expect(failedOnce).toBe(true);
+      const history = await (await createSessionBackend(f.doc)).readHistory();
+      const batchItem = history
+        .flatMap((entry) => entry.items ?? [])
+        .find((item) => item.type === 'operation_completion_batch');
+      expect(batchItem).toMatchObject({
+        type: 'operation_completion_batch',
+        memberCount: 1,
+        deliveryStatus: 'settled',
+      });
+      const batchId = (
+        batchItem as Extract<typeof batchItem, { type: 'operation_completion_batch' }>
+      ).batchId;
+      expect(history.map((entry) => entry.id)).toEqual([
+        'human-input',
+        `operation-batch:${batchId}`,
+        'assistant:human-input',
+      ]);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('cancels late RPC inbox batch projection after release timeout so a replaced tail never receives an orphan batch card', async () => {
+    const gateDeferred = createDeferred<void>();
+    const f = inboxExecutionFixture(async () => ({ stopReason: 'end_turn' }));
+    f.deps.awaitTurnHistoryGate = () => gateDeferred.promise;
+    vi.useFakeTimers();
+    try {
+      f.add('rpc-late-orphan', 0);
+      await f.accept();
+      const turnPromise = f.service.continueSession(f.message, { dispatchSource: 'rpc' });
+      await vi.advanceTimersByTimeAsync(30_000);
+      await turnPromise;
+      expect(f.service.getExecutionSnapshot(f.message.sessionId).hasActiveTurn).toBe(false);
+
+      const edited = await (
+        await createSessionBackend(f.doc)
+      ).replaceEditableTail({
+        expectedUserTurnId: 'human-input',
+        replacement: {
+          id: 'human-input-edited',
+          role: 'user',
+          userId: 'user-1',
+          timestamp: '2026-10-12T00:01:00Z',
+          status: 'pending',
+          read: false,
+          items: [{ type: 'text', text: 'EDITED_REQUEST' }],
+          finished: true,
+          fileDiff: [],
+        },
+      });
+      expect(edited.status).toBe('accepted');
+
+      gateDeferred.resolve();
+      await f.service.drainInboxExecutions();
+      const history = await (await createSessionBackend(f.doc)).readHistory();
+      expect(history.map((entry) => entry.id)).toEqual(['human-input-edited']);
+    } finally {
+      gateDeferred.resolve();
+      vi.useRealTimers();
+      await f.close();
+    }
+  });
+
+  it('skips RPC inbox batch projection when TurnHistoryGate is disposed before user turn syncs', async () => {
+    const promptStarted = createDeferred<void>();
+    const allowPromptFinish = createDeferred<void>();
+    const f = inboxExecutionFixture(async () => {
+      promptStarted.resolve();
+      await allowPromptFinish.promise;
+      return { stopReason: 'end_turn' };
+    });
+    const sessionId = f.message.sessionId;
+    const daemonLoro = new LoroDoc();
+    daemonLoro.setPeerId('1');
+    composeTestSessionDoc(f.doc, {
+      doc: daemonLoro,
+      history: [
+        {
+          id: 'u1',
+          role: 'user',
+          userId: 'user-1',
+          timestamp: '2026-10-12T00:00:00Z',
+          status: 'handled',
+          read: true,
+          items: [{ type: 'text', text: 'first turn' }],
+          finished: true,
+          fileDiff: [],
+        },
+        {
+          id: 'assistant:u1',
+          role: 'assistant',
+          userTurnId: 'u1',
+          timestamp: '2026-10-12T00:00:01Z',
+          items: [{ type: 'text', text: 'first reply' }],
+          finished: true,
+          fileDiff: [],
+        },
+      ],
+    });
+    const daemonBackend = await createSessionBackend(f.doc);
+    const clientLoro = LoroDoc.fromSnapshot(daemonLoro.export({ mode: 'snapshot' }));
+    clientLoro.setPeerId('2');
+    const clientData = createLoroSessionData({ sessionId, doc: clientLoro });
+    let activeGate: TurnHistoryGate | null = null;
+    f.deps.beginConversationTurn = (_sid, id, gateContext) => {
+      const turnId = `assistant:${id}`;
+      activeGate?.dispose();
+      if (gateContext?.dispatchSource === 'rpc' && id) {
+        activeGate = TurnHistoryGate.waitForUserTurn({
+          logger: f.deps.logger,
+          sessionId,
+          userTurnId: id,
+          hasUserTurn: async (turnIdToFind) => {
+            const read = await daemonBackend.readTurn(turnIdToFind);
+            return read.state === 'ready' && read.turn.role === 'user';
+          },
+          subscribeHistory: (listener) => subscribeSessionChanges(f.doc, listener, daemonBackend),
+        });
+      } else {
+        activeGate = null;
+      }
+      return turnId;
+    };
+    f.deps.createAssistantEntryForTurn = async () => {};
+    f.deps.awaitTurnHistoryGate = async () => {
+      await activeGate?.waitUntilOpen();
+    };
+    try {
+      f.add('rpc-disposed-gate', 0);
+      await clientData.commands.appendTurn({
+        id: 'u2',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-10-12T00:00:02Z',
+        status: 'pending',
+        read: false,
+        items: [{ type: 'text', text: 'CURRENT_REQUEST' }],
+        inputConfig: f.message.acpSessionConfig,
+        finished: true,
+        fileDiff: [],
+      });
+      await f.service.acceptInboxHumanInput({
+        sessionId,
+        inputId: 'u2',
+        userId: 'user-1',
+        config: f.message.acpSessionConfig,
+      });
+      const turnPromise = f.service.continueSession(
+        { ...f.message, userTurnId: 'u2' },
+        { dispatchSource: 'rpc' }
+      );
+      await promptStarted.promise;
+      expect(activeGate?.isOpen).toBe(false);
+
+      // Simulate session eviction/delete disposing the gate before u2 syncs.
+      activeGate?.dispose();
+      allowPromptFinish.resolve();
+      await turnPromise;
+      await f.service.drainInboxExecutions();
+
+      // Late sync of u2 must not find a stale operation-batch entry ordered before u2.
+      daemonLoro.import(clientLoro.export({ mode: 'snapshot' }));
+      clientLoro.import(daemonLoro.export({ mode: 'snapshot' }));
+      expect((await daemonBackend.readHistory()).map((entry) => entry.id)).toEqual([
+        'u1',
+        'assistant:u1',
+        'u2',
+      ]);
+      expect((await clientData.history.readAll()).map((entry) => entry.id)).toEqual([
+        'u1',
+        'assistant:u1',
+        'u2',
+      ]);
+    } finally {
+      allowPromptFinish.resolve();
+      activeGate?.dispose();
+      clientData.dispose();
       await f.close();
     }
   });
@@ -1402,6 +2088,19 @@ describe('Operation Inbox execution boundary', () => {
       expect(late).toContain('late-nine');
       expect(late).not.toContain('busy-0');
       expect(f.store.inbox.pending('workspace-1')).toEqual([]);
+      const finalHistory = await (await createSessionBackend(f.doc)).readHistory();
+      const autoBatchEntries = finalHistory.filter((entry) =>
+        entry.items?.some((item) => item.type === 'operation_completion_batch')
+      );
+      expect(autoBatchEntries).toHaveLength(2);
+      expect(finalHistory.map((entry) => entry.id)).toEqual([
+        'human-input',
+        'assistant:human-input',
+        autoBatchEntries[0]!.id,
+        `assistant:${autoBatchEntries[0]!.id}`,
+        autoBatchEntries[1]!.id,
+        `assistant:${autoBatchEntries[1]!.id}`,
+      ]);
     } finally {
       complete.resolve();
       await f.close();
@@ -1472,6 +2171,332 @@ describe('Operation Inbox execution boundary', () => {
       release.resolve();
       await f.close();
     }
+  });
+
+  describe('encrypted human queue withdrawal', () => {
+    const setup = async (waitForEvidence = false) => {
+      const entered = createDeferred();
+      const finish = createDeferred();
+      const received: string[] = [];
+      const f = inboxExecutionFixture(async (blocks) => {
+        received.push(blocks.map((b) => (b.type === 'text' ? b.text : '')).join(''));
+        if (received.length === 1) {
+          entered.resolve();
+          await finish.promise;
+        }
+        return { stopReason: 'end_turn' };
+      });
+      const { sessionId, workspaceId, machineId, userId } = f.message;
+      const workspaceDocument = f.deps.workspaceDocument;
+      const gate = makeEncryptedAgentExecution({
+        machineUserId: userId,
+        genesis: '11'.repeat(32),
+        workspaceId,
+        targetMachineId: machineId,
+        journal: lazyExecutionJournal(
+          path.join(path.dirname(f.storePath), 'execution.sqlite'),
+          f.now
+        ),
+        resolveVerifiedOriginal: () => Effect.succeed(undefined),
+      });
+      const makeWatcher = () =>
+        new SessionDispatchWatcher({
+          workspaceDocument,
+          logger: f.deps.logger,
+          machineId,
+          workspaceId,
+          executionService: f.service,
+          encryptedWorkspace: true,
+          resolveEncryptedRequester: async ({ userTurnId }) =>
+            waitForEvidence && userTurnId === 'drop' ? { state: 'pending' } : { userId },
+          retireEncryptedInput: (intent) => Effect.runPromise(gate.retire(intent)),
+          canUseMachine: async () => ({ outcome: 'allowed' }),
+          userResolver: {
+            resolve: async (id) => ({ id, name: 'User', email: 'user@example.com' }),
+            clear: () => {},
+          },
+        });
+      const watcher = makeWatcher();
+      let saved: Uint8Array | undefined;
+      workspaceDocument.repo.persistDocNow = async (_room, doc) => {
+        saved = doc.export({ mode: 'snapshot' });
+      };
+      workspaceDocument.syncDocOrThrow = async () => {};
+      const handler: MessageHandler = Object.create(MessageHandler.prototype);
+      Object.assign(handler, {
+        machineId,
+        workspaceId,
+        userId,
+        encryptedAttachments: true,
+        encryptedExecution: gate,
+        workspaceDocument,
+        executionService: f.service,
+        sessionDispatchWatcher: watcher,
+        logger: f.deps.logger,
+      });
+      await f.accept();
+      const running = f.service.continueSession(f.message);
+      await entered.promise;
+      const push = (doc: SessionDocument, id: string) =>
+        doc.pushMessageQueue({
+          operationId: `queue:${id}`,
+          isEditing: false,
+          editingStartedAt: undefined,
+          e2eeIntent: undefined,
+          task: id,
+          userTurnId: id,
+          userId,
+          author: id === 'late' ? undefined : { v: 1, kind: 'human', userId },
+          timestamp: '2026-11-20T00:00:00Z',
+          project: undefined,
+          acpSessionConfig: { ...f.message.acpSessionConfig, prompt: id },
+        });
+      await push(f.doc, 'drop');
+      await push(f.doc, 'keep');
+      const [drop, keep] = await f.doc.getMessageQueue();
+      if (!drop || !keep) throw Error('Missing queued drafts');
+      const offer = {
+        sessionId,
+        userId,
+        userTurnId: 'drop',
+        timestamp: drop.timestamp,
+        inputConfig: { ...f.message.acpSessionConfig, prompt: 'drop' },
+      };
+      const params = { sessionId, userId, userTurnId: 'drop', queueItemId: drop.$cid };
+      const withdraw = (patch: Partial<typeof params> = {}) =>
+        handler.handleEncryptedSessionWork(
+          {
+            method: 'session/withdraw-input',
+            workspaceId,
+            machineId,
+            params: { ...params, ...patch },
+          },
+          { accountId: userId, executionUserId: userId }
+        );
+      const close = async () => {
+        finish.resolve();
+        await running;
+        watcher.stop();
+        await f.close();
+      };
+      return {
+        ...f,
+        close,
+        withdraw,
+        gate,
+        offer: () => watcher.offerRpcTurn(offer),
+        retryWithFreshWatcher: async () => {
+          const fresh = makeWatcher();
+          Object.assign(handler, { sessionDispatchWatcher: fresh });
+          try {
+            return await handler.offerEncryptedRpcTurn(offer);
+          } finally {
+            fresh.stop();
+            Object.assign(handler, { sessionDispatchWatcher: watcher });
+          }
+        },
+        finish,
+        running,
+        received,
+        watcher,
+        drop,
+        keep,
+        push,
+        saved: () => {
+          if (!saved) throw Error('No durable withdrawal');
+          return saved;
+        },
+      };
+    };
+
+    it.each(['RPC first', 'withdraw first'])(
+      'suppresses the RPC copy and retries (%s)',
+      async (order) => {
+        const f = await setup();
+        const { sessionId } = f.message;
+        try {
+          if (order === 'RPC first') expect(await f.offer()).toBe('accepted');
+          expect(await f.withdraw()).toMatchObject({ result: { outcome: 'withdrawn' } });
+          expect(f.watcher.hasPendingDispatch(sessionId)).toBe(false);
+          expect(await f.offer()).toBe('already-terminal');
+          f.finish.resolve();
+          await f.running;
+          await f.watcher.enqueueSessionCheck(sessionId);
+          expect(await f.offer()).toBe('already-terminal');
+          await f.watcher.enqueueSessionCheck(sessionId);
+          expect(f.received).toEqual(['CURRENT_REQUEST', 'keep']);
+          expect(await f.retryWithFreshWatcher()).toMatchObject({
+            disposition: 'already-terminal',
+          });
+        } finally {
+          await f.close();
+        }
+      }
+    );
+
+    it.each(['retry', 'selected'])('withdraws a pending RPC during %s', async (phase) => {
+      const f = await setup(phase === 'retry');
+      const { sessionId, userId } = f.message;
+      const selected = createDeferred<void>();
+      const resume = createDeferred<void>();
+      try {
+        // Pause promotion so only the RPC copy is eligible during selection.
+        await f.doc.pauseMessageQueueItems([f.drop.$cid, f.keep.$cid]);
+        f.finish.resolve();
+        await f.running;
+        if (phase === 'selected') {
+          f.deps.encryptedExecution = {
+            ...f.gate,
+            resolveRequester: () =>
+              Effect.promise(async () => {
+                selected.resolve();
+                await resume.promise;
+                return { userId };
+              }),
+          };
+        }
+        expect(await f.offer()).toBe('accepted');
+        if (phase === 'selected') await selected.promise;
+        else await f.watcher.enqueueSessionCheck(sessionId);
+        await f.doc.updateMessageQueueItem(f.keep.$cid, { paused: false });
+        expect(await f.withdraw()).toMatchObject({ result: { outcome: 'withdrawn' } });
+        expect(f.watcher.hasPendingDispatch(sessionId)).toBe(false);
+        f.deps.encryptedExecution = undefined;
+        resume.resolve();
+        await f.watcher.enqueueSessionCheck(sessionId);
+        expect(f.received).toEqual(['CURRENT_REQUEST', 'keep']);
+      } finally {
+        resume.resolve();
+        await f.close();
+      }
+    });
+
+    it.each(['completion', 'Stop'])(
+      'removes only drop before %s and never replays it',
+      async (end) => {
+        const f = await setup();
+        const { sessionId, workspaceId, machineId } = f.message;
+        try {
+          expect(await f.withdraw()).toEqual({
+            ok: true,
+            result: {
+              type: 'session/withdraw-input_response',
+              sessionId,
+              userTurnId: 'drop',
+              outcome: 'withdrawn',
+            },
+          });
+          const reopened = new SessionDocument(
+            f.deps.workspaceDocument.repo,
+            sessionId,
+            async () => {},
+            f.deps.logger
+          );
+          const replica = new LoroDoc();
+          replica.import(f.saved());
+          composeTestSessionDoc(reopened, { doc: replica });
+          expect((await reopened.getMessageQueue()).map((row) => row.userTurnId)).toEqual(['keep']);
+          await reopened.destroy({ preserveStatus: true });
+          if (end === 'Stop') {
+            await f.service.cancelSession({
+              type: 'session/cancel',
+              sessionId,
+              workspaceId,
+              machineId,
+              turnId: 'assistant:human-input',
+              cancelId: 'stop-current',
+            });
+          }
+          f.finish.resolve();
+          await f.running;
+          await f.watcher.enqueueSessionCheck(sessionId);
+          expect(f.received).toEqual(
+            end === 'Stop' ? ['CURRENT_REQUEST'] : ['CURRENT_REQUEST', 'keep']
+          );
+          expect(await f.doc.sessionData.history.readTurn('drop')).toMatchObject({
+            state: 'missing',
+          });
+          expect(
+            (await f.doc.getMessageQueue()).map((row) => [row.userTurnId, row.paused])
+          ).toEqual(end === 'Stop' ? [['keep', true]] : []);
+        } finally {
+          await f.close();
+        }
+      }
+    );
+
+    it('catches up a late queue insert and never acknowledges a failed local save', async () => {
+      const f = await setup();
+      const peer = new SessionDocument(
+        f.deps.workspaceDocument.repo,
+        f.message.sessionId,
+        async () => {},
+        f.deps.logger
+      );
+      try {
+        const remote = composeTestSessionDoc(peer);
+        await f.push(peer, 'late');
+        const late = await peer.peekReadyMessageQueue();
+        if (!late) throw Error('Missing remote row');
+        f.deps.workspaceDocument.syncDocOrThrow = async () => {
+          f.doc.handle?.doc.import(remote.export({ mode: 'update' }));
+        };
+        const request = { userTurnId: 'late', queueItemId: late.$cid };
+        expect(await f.withdraw(request)).toMatchObject({ result: { outcome: 'withdrawn' } });
+        expect(await f.withdraw(request)).toMatchObject({ result: { outcome: 'not_found' } });
+        expect((await f.doc.getMessageQueue()).map((row) => row.userTurnId)).toEqual([
+          'drop',
+          'keep',
+        ]);
+        f.deps.workspaceDocument.repo.persistDocNow = async () => {
+          throw Error('save failed');
+        };
+        expect(await f.withdraw()).toMatchObject({ ok: false, error: 'save failed' });
+      } finally {
+        await peer.destroy({ preserveStatus: true });
+        await f.close();
+      }
+    });
+
+    it('refuses a mismatched sender, session, row, turn or already admitted input', async () => {
+      const f = await setup();
+      try {
+        await expect(f.withdraw({ userId: 'other' })).rejects.toThrow('e2ee_feature_requester');
+        expect(await f.withdraw({ sessionId: 'other' as SessionId })).toMatchObject({
+          result: { outcome: 'error' },
+        });
+        expect(await f.withdraw({ queueItemId: f.keep.$cid })).toMatchObject({
+          result: { outcome: 'not_found' },
+        });
+        expect(await f.withdraw({ userTurnId: 'human-input' })).toMatchObject({
+          result: { outcome: 'already_started' },
+        });
+        const release = f.service.tryAcquireSessionRewriteConflictLease(f.message.sessionId);
+        if (!release) throw Error('Queue promotion already locked');
+        try {
+          expect(await f.withdraw()).toMatchObject({ result: { outcome: 'error' } });
+        } finally {
+          release();
+        }
+        await f.doc.updateMessageQueueItem(f.drop.$cid, { userId: 'other' });
+        expect(await f.withdraw()).toMatchObject({ result: { outcome: 'not_owner' } });
+        await f.doc.updateMessageQueueItem(f.drop.$cid, {
+          userId: 'user-1',
+          author: { v: 1, kind: 'human', userId: 'other' },
+        });
+        expect(await f.withdraw()).toMatchObject({ result: { outcome: 'not_owner' } });
+        await f.doc.updateMessageQueueItem(f.drop.$cid, {
+          author: { v: 1, kind: 'agent', sessionId: 'caller', turnId: 'turn', name: 'Agent' },
+        });
+        expect(await f.withdraw()).toMatchObject({ result: { outcome: 'not_owner' } });
+        expect((await f.doc.getMessageQueue()).map((row) => row.userTurnId)).toEqual([
+          'drop',
+          'keep',
+        ]);
+      } finally {
+        await f.close();
+      }
+    });
   });
 
   it('Stop preserves all queued drafts and an explicit resend runs only its selected task', async () => {
@@ -1861,7 +2886,8 @@ describe('Operation Inbox execution boundary', () => {
       await f.accept();
       await f.service.continueSession(f.message);
       expect(received).toHaveLength(1);
-      const item = (await (await createSessionBackend(f.doc)).readHistory())
+      const history = await (await createSessionBackend(f.doc)).readHistory();
+      const item = history
         .flatMap((e) => e.items ?? [])
         .find((i) => i.type === 'operation_completion_batch')!;
       const scope = {
@@ -1870,6 +2896,12 @@ describe('Operation Inbox execution boundary', () => {
         userId: 'user-1',
       };
       const id = (item as Extract<typeof item, { type: 'operation_completion_batch' }>).batchId;
+      expect(history.map((e) => e.id)).toEqual([
+        'human-input',
+        `operation-batch:${id}`,
+        'assistant:human-input',
+        'failure:3',
+      ]);
       expect(f.store.inbox.getBatch(id, scope)?.state).toBe('unknown');
       const other = new LodyOperationStore(f.storePath, f.now);
       try {
@@ -2137,6 +3169,8 @@ describe('Provider quota refresh', () => {
       return true;
     });
     await ready.promise;
+    // Invalidating while a refresh is in flight never breaks coalescing.
+    cache.invalidate('a');
     const same = cache.run('a', 'old', async () => {
       throw new Error('duplicate owner');
     });
@@ -2150,8 +3184,19 @@ describe('Provider quota refresh', () => {
     await Promise.all([first, same, next]);
     expect(states).toEqual(['old-released', 'new']);
     await expect(cache.run('a', 'new', async () => false)).resolves.toBe(true);
+    cache.invalidate('a');
+    await expect(
+      cache.run('a', 'new', async () => {
+        states.push('after-invalidate');
+        return true;
+      })
+    ).resolves.toBe(true);
+    expect(states).toEqual(['old-released', 'new', 'after-invalidate']);
     now = 15_000;
     await expect(cache.run('a', 'new', async () => false)).resolves.toBe(false);
+    // Invalidation never bypasses the 5-second failure backoff.
+    cache.invalidate('a');
+    await expect(cache.run('a', 'new', async () => true)).resolves.toBe(false);
     now += 5_000;
     await expect(cache.run('a', 'new', async () => true)).resolves.toBe(true);
   });
@@ -2166,6 +3211,7 @@ describe('Provider quota refresh', () => {
         throw new Error('unreleased child');
       })
     ).resolves.toBe(false);
+    cache.invalidate('a');
     await expect(cache.run('a', 'new', async () => true)).resolves.toBe(false);
     await expect(cache.run('b', 'other', async () => true)).resolves.toBe(true);
   });

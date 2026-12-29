@@ -536,7 +536,10 @@ function toSession(chat: MobileConversationItem) {
     snoozedUntil: chat.snoozedUntil ?? null,
     settledAt: chat.settledAt ?? null,
     focusRestoredAt: chat.focusRestoredAt ?? null,
-    openedById: chat.openedByRowSessionId ?? chat.openedBySessionId ?? null,
+    openedById:
+      chat.openedByRowSessionId !== undefined
+        ? chat.openedByRowSessionId
+        : (chat.openedBySessionId ?? null),
     isWorking: chat.isWorking === true,
     isWaitingPermission: chat.isWaitingPermission === true,
     canManage: chat.readOnly !== true,
@@ -548,10 +551,12 @@ function StatusStoryShell({
   initialChats = statusChats,
   initialSections = statusSections,
   canManageSections = true,
+  groupBy = 'status',
 }: {
   initialChats?: MobileConversationItem[];
   initialSections?: PinSection[];
   canManageSections?: boolean;
+  groupBy?: 'status' | 'date';
 }) {
   const [host, setHost] = useState({ chats: initialChats, sections: initialSections });
   const apply = (command: StatusViewCommand, state?: StatusViewState) =>
@@ -594,7 +599,7 @@ function StatusStoryShell({
         <div {...stylex.props(storyLayout.canvas)}>Chat</div>
         <MobileChatList
           chats={host.chats}
-          groupBy="status"
+          groupBy={groupBy}
           capGroupPreviews
           pinSections={host.sections}
           statusWritable={canManageSections}
@@ -627,6 +632,12 @@ export const StatusReadOnlyRows: StoryObj<typeof StatusStoryShell> = {
       index % 2 ? { ...chat, readOnly: true } : chat
     ),
   },
+};
+
+/** Other groupings gather explicitly settled chats into one collapsed Settled section at the end. */
+export const SettledInDateGrouping: StoryObj<typeof StatusStoryShell> = {
+  render: (args) => <StatusStoryShell {...args} />,
+  args: { groupBy: 'date' },
 };
 
 /** Taller than a phone: a flick scrolls, a dragged row scrolls the list at the edges. */

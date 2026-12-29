@@ -2,8 +2,9 @@ import {
   getCurrentPullRequestsByRepository,
   getSessionRoomId,
   isLoroRepoDocDeleted,
+  knownGitHostInstancesFromSession,
   LODY_MAX_CHAIN_DEPTH,
-  parseGitHubPullRequestUrl,
+  parsePullRequestUrl,
   resolveSessionPullRequests,
   type AgentConfigId,
   type MachineId,
@@ -24,7 +25,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Lody } from '@/lib/lody';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import type { Logger } from '@/utils/logger';
-import { createSessionBackend } from '@/session/session-backend';
+import { openSessionReadPort } from '@/session/session-backend';
 import {
   providerBindingFingerprint,
   type ProviderBinding,
@@ -38,10 +39,19 @@ import { isQuotaRecoveryReceipt, quotaRecoveryRetryAt } from '../policies/sessio
 import { deliveryStepCurrent } from '../policies/delivery';
 import { pullRequestCheckpointId } from '../sources/pull-requests';
 import { checkWorkflowEvidence } from '../sources/workflows';
+import {
+  CompactIdleBoundarySchema,
+  compactBoundaryPointerState,
+  compactBoundaryRuntimeMatches,
+} from '../compact-idle-boundary';
 
 export const sessionActionSchema = z.object({ sessionId: z.string().min(1) });
 export const compactActionSchema = sessionActionSchema
-  .extend({ idleTurnId: z.string().min(1), expiresAt: z.number().int().positive() })
+  .extend({
+    idleTurnId: z.string().min(1),
+    expiresAt: z.number().int().positive(),
+    idleBoundary: CompactIdleBoundarySchema.optional(),
+  })
   .strict();
 
 const durableSessionDenials: ReadonlySet<string> = new Set([
@@ -239,6 +249,19 @@ export async function canAcceptPendingWork(
   );
 }
 
+/** PR linkage lives on the owner meta; a child Tab's events stay scoped to itself. */
+async function readPullRequestOwnerMeta(
+  manager: LoroDocumentManager,
+  sessionId: string
+): Promise<SessionMeta | undefined> {
+  const read = await readSessionMeta(manager, sessionId as SessionId);
+  if (read.status !== 'ok') return undefined;
+  if (resolveSessionPullRequests(read.meta).length > 0 || !read.meta.parentSessionId)
+    return read.meta;
+  const owner = await readSessionMeta(manager, read.meta.parentSessionId);
+  return owner.status === 'ok' ? owner.meta : read.meta;
+}
+
 export async function observeCurrentPr(
   deps: { manager: LoroDocumentManager; ledger: AutomationLedger },
   receipt: AutomationReceipt,
@@ -246,15 +269,17 @@ export async function observeCurrentPr(
 ): Promise<ConditionObservation> {
   const sessionId = receipt.event.scope.sessionId;
   if (!sessionId) return { value: 'unknown', reason: 'source_session_unlinked' };
-  const read = await readSessionMeta(deps.manager, sessionId as SessionId);
-  if (read.status !== 'ok') return { value: 'unknown', reason: 'source_session_unavailable' };
-  const linked = resolveSessionPullRequests(read.meta);
-  const repository = parseGitHubPullRequestUrl(prUrl)?.repoFullName.toLowerCase();
-  const pr = linked
-    .filter(
-      (item) => parseGitHubPullRequestUrl(item.url)?.repoFullName.toLowerCase() === repository
-    )
-    .at(-1);
+  const meta = await readPullRequestOwnerMeta(deps.manager, sessionId);
+  if (!meta) return { value: 'unknown', reason: 'source_session_unavailable' };
+  const linked = resolveSessionPullRequests(meta);
+  const knownInstances = knownGitHostInstancesFromSession(meta);
+  const prRepoIdentity = (url: string): string | null => {
+    const parsed = parsePullRequestUrl(url, knownInstances);
+    if (!parsed) return null;
+    return `${parsed.provider}|${parsed.baseUrl.toLowerCase()}|${parsed.repoFullName.toLowerCase()}`;
+  };
+  const repository = prRepoIdentity(prUrl);
+  const pr = linked.filter((item) => prRepoIdentity(item.url) === repository).at(-1);
   if (!repository || !pr) return { value: 'unknown', reason: 'pr_link_unconfirmed' };
   if (pr.url !== prUrl) return { value: 'no', reason: 'pr_superseded' };
   const observation = deps.ledger.checkpoint(pullRequestCheckpointId(sessionId, prUrl));
@@ -306,26 +331,25 @@ export async function evaluateAutomationCondition(
     case 'automation.wait.ready': {
       const wait =
         typeof parameters.waitId === 'string' ? ledger.wait(parameters.waitId) : undefined;
-      if (!wait || wait.state !== 'matched' || wait.invocationId !== receipt.id)
+      // A terminal check failure is an outcome too ('failed'): its continuation
+      // carries the frozen error and joins admission on the same receipt identity.
+      if (!wait || !['matched', 'failed'].includes(wait.state) || wait.invocationId !== receipt.id)
         return { value: 'no', reason: 'wait_revoked' };
       return { value: 'yes', reason: 'wait_matched' };
     }
     case 'session.group.settled': {
       if (typeof parameters.rootId !== 'string') throw new Error('AUTOMATION_CONDITION_INVALID');
-      const handler = receipt.rule.handler;
-      const autoDeliver = handler.kind === 'policy' && handler.policy === 'auto-deliver';
       return authority.settled(
         parameters.rootId as SessionId,
         receipt.rule.ownerUserId,
         receipt.id,
-        autoDeliver ? 'contained' : 'tree'
+        'contained'
       );
     }
     case 'session.turn.finalized': {
       if (typeof parameters.sessionId !== 'string' || typeof parameters.turnId !== 'string')
         throw new Error('AUTOMATION_CONDITION_INVALID');
-      const doc = await manager.getOrCreateSessionDoc(parameters.sessionId as SessionId);
-      const backend = await createSessionBackend(doc);
+      const backend = await openSessionReadPort(manager, parameters.sessionId as SessionId);
       const read = await backend.readTurn(parameters.turnId);
       if (read.state !== 'ready') return { value: 'unknown', reason: 'turn_unavailable' };
       const ended =
@@ -544,11 +568,49 @@ export async function authorizeAutomationReceipt(
     const compact = compactActionSchema.parse(action.parameters);
     if (compact.expiresAt <= Date.now())
       return { value: 'no', reason: 'guard:maintenance_deadline_expired' };
-    if (
+    if (compact.idleBoundary) {
+      if (!compactBoundaryRuntimeMatches(compact.idleBoundary, meta))
+        return {
+          value: 'no',
+          reason: 'guard:maintenance_config_changed',
+          terminalState: 'superseded',
+        };
+      if (compactBoundaryPointerState(compact.idleBoundary, meta, receipt.turnId) === 'changed')
+        return {
+          value: 'no',
+          reason: 'guard:maintenance_input_changed',
+          terminalState: 'superseded',
+        };
+      const assistant = await authority.latestAssistantBoundary(
+        sessionId as SessionId,
+        compact.idleBoundary.assistantTurnId
+      );
+      if (assistant === 'changed')
+        return {
+          value: 'no',
+          reason: 'guard:maintenance_input_changed',
+          terminalState: 'superseded',
+        };
+      if (assistant === 'unavailable')
+        return { value: 'unknown', reason: 'maintenance_assistant_unavailable' };
+    } else if (
       (meta.latestUserMsgId !== compact.idleTurnId && meta.latestUserMsgId !== receipt.turnId) ||
       meta.lastHandledUserMsgId !== compact.idleTurnId
-    )
+    ) {
       return { value: 'no', reason: 'guard:maintenance_input_changed' };
+    }
+    if (ledger.hasSessionCompactionBlocker(sessionId, receipt.id)) {
+      if (
+        compact.idleBoundary &&
+        compactBoundaryPointerState(compact.idleBoundary, meta, receipt.turnId) === 'self-queued'
+      )
+        return {
+          value: 'no',
+          reason: 'guard:maintenance_input_changed',
+          terminalState: 'superseded',
+        };
+      return { value: 'no', reason: 'automation_work_pending' };
+    }
   }
   if (meta.isArchived) {
     if (action.kind === 'session.archive' && (await authority.archived(sessionId as SessionId)))
@@ -599,6 +661,49 @@ export async function recheckReceipt(
   const admission = await recheckAdmission(deps, receipt);
   if (admission.value !== 'yes' || admission.reason === 'archive_already_committed')
     return admission;
+  if (receipt.intent.action.kind === 'session.compact') {
+    const compact = compactActionSchema.parse(receipt.intent.action.parameters);
+    if (compact.idleBoundary) {
+      const target = await readSessionMeta(deps.manager, compact.sessionId as SessionId);
+      if (target.status !== 'ok') return { value: 'unknown', reason: 'target_unavailable' };
+      const pointerState = compactBoundaryPointerState(
+        compact.idleBoundary,
+        target.meta,
+        receipt.turnId
+      );
+      if (pointerState === 'changed')
+        return {
+          value: 'no',
+          reason: 'guard:maintenance_input_changed',
+          terminalState: 'superseded',
+        };
+      const settled =
+        pointerState === 'self-queued'
+          ? await deps.authority.settledForQueuedCompaction(
+              compact.sessionId as SessionId,
+              receipt.rule.ownerUserId,
+              receipt.id,
+              receipt.turnId
+            )
+          : await deps.authority.settledForCompaction(
+              compact.sessionId as SessionId,
+              receipt.rule.ownerUserId,
+              receipt.id
+            );
+      if (settled.value !== 'yes') {
+        if (
+          settled.value === 'no' &&
+          (settled.reason === 'queue_pending' || settled.reason === 'input_pending')
+        )
+          return {
+            value: 'no',
+            reason: 'guard:maintenance_input_changed',
+            terminalState: 'superseded',
+          };
+        return settled;
+      }
+    }
+  }
   if (receipt.intent.condition && !['queued', 'running', 'unknown'].includes(receipt.state)) {
     const predicate = await evaluateAutomationCondition(deps, receipt.intent.condition, receipt);
     if (predicate.value !== 'yes') return predicate;

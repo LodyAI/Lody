@@ -10,6 +10,25 @@ import type {
 } from '@lody/shared';
 import { isValidSessionImagePathSegment, SessionIdSchema } from '@lody/shared';
 import { z } from 'zod';
+import {
+  filterPersistableSidePanelTabId,
+  getSideSessionPanelTabId,
+  isPersistablePanelInstanceKind,
+  isPersistableSidePanelSelection,
+  normalizeSidePanelInstance,
+  parseSidePanelTabId,
+  PERSISTABLE_PANEL_INSTANCE_KINDS,
+  type PersistablePanelInstanceKind,
+  type SidePanelInstance,
+  type WorkspacePersistentDetachedKind,
+} from '@/components/sessions/side-panel/registry';
+import {
+  getEffectiveSidePanelTabSplit,
+  getSidePanelTabStateAfterClose,
+  renameSidePanelTabIdInOrder,
+  type SidePanelTabSplit,
+  type ViewerTab,
+} from '@/components/sessions/side-panel/model';
 
 const DRAFT_TAB_PREFIX = 'draft:';
 const configOptionValueSchema = z.union([z.string(), z.boolean()]);
@@ -57,49 +76,81 @@ const persistedViewerTabSchema = z.discriminatedUnion('type', [
     label: z.string(),
   }),
 ]);
-const persistedSidePanelTabSchema = z.enum([
-  'files',
-  'changes',
-  'pr',
-  'browser',
-  'ios-simulator',
-  'android-emulator',
-]);
+const persistedSidePanelKindSchema = z.enum(
+  PERSISTABLE_PANEL_INSTANCE_KINDS as [
+    PersistablePanelInstanceKind,
+    ...PersistablePanelInstanceKind[],
+  ]
+);
+const persistedSidePanelInstanceSchema = z.object({
+  id: z.string().min(1),
+  kind: persistedSidePanelKindSchema,
+});
+const persistedSidePanelSplitSchema = z.tuple([z.string().min(1), z.string().min(1)]);
+
 const persistedSidePanelStateSchema = z
   .object({
     open: z.boolean(),
-    tab: persistedSidePanelTabSchema.nullable().default(null),
-    tabs: z.array(persistedSidePanelTabSchema).default([]),
-    sideSessionId: SessionIdSchema.nullable().default(null),
-    split: z
-      .tuple([persistedSidePanelTabSchema, persistedSidePanelTabSchema])
-      .nullable()
-      .default(null),
+    instances: z.array(persistedSidePanelInstanceSchema).optional(),
+    tabOrder: z.array(z.string().min(1)).optional(),
+    activeTabId: z.string().min(1).nullable().optional(),
+    tab: persistedSidePanelKindSchema.nullable().optional(),
+    tabs: z.array(persistedSidePanelKindSchema).optional(),
+    sideSessionId: SessionIdSchema.nullable().optional(),
+    split: persistedSidePanelSplitSchema.nullable().default(null),
   })
   .transform((state) => {
-    const tabs = [...new Set(state.tabs)];
-    const [splitStart, splitEnd] = state.split ?? [];
+    const rawInstances =
+      state.instances !== undefined
+        ? state.instances
+        : (state.tabs ?? []).map((kind) => ({ id: kind, kind }));
+    const instances: SidePanelInstance[] = [];
+    const seenIds = new Set<string>();
+    for (const item of rawInstances) {
+      const normalized = normalizeSidePanelInstance(item.kind, item.id);
+      if (seenIds.has(normalized.id)) continue;
+      seenIds.add(normalized.id);
+      instances.push(normalized);
+    }
+
+    const instanceIdList = instances.map((item) => item.id);
+    const instanceIds = new Set<string>(instanceIdList);
+    const split: SidePanelTabSplit | null = getEffectiveSidePanelTabSplit(
+      state.split,
+      instanceIdList
+    );
+
+    const tabOrder = Array.from(new Set(state.tabOrder ?? instanceIdList));
+
+    const legacyActiveTabId = state.sideSessionId
+      ? getSideSessionPanelTabId(state.sideSessionId)
+      : state.tab && instanceIds.has(state.tab)
+        ? state.tab
+        : null;
+    const rawActiveTabId = state.activeTabId !== undefined ? state.activeTabId : legacyActiveTabId;
+    const parsedActive = rawActiveTabId ? parseSidePanelTabId(rawActiveTabId) : null;
+    const activeTabId =
+      rawActiveTabId &&
+      parsedActive &&
+      isPersistableSidePanelSelection(parsedActive.kind) &&
+      (instanceIds.has(rawActiveTabId) ||
+        parsedActive.category === 'side-session' ||
+        parsedActive.category === 'viewer')
+        ? rawActiveTabId
+        : null;
+
     return {
-      ...state,
-      tabs,
-      // A split outlives neither of its tabs.
-      split:
-        splitStart &&
-        splitEnd &&
-        splitStart !== splitEnd &&
-        tabs.includes(splitStart) &&
-        tabs.includes(splitEnd)
-          ? ([splitStart, splitEnd] as const)
-          : null,
-      // States written before functional side-panel tabs became opt-in only
-      // stored the selected tab. Treat those sessions as unopened so the new
-      // empty state is the first thing users see.
-      tab: state.tab && tabs.includes(state.tab) ? state.tab : null,
+      open: state.open,
+      instances,
+      tabOrder,
+      activeTabId,
+      split,
     };
   });
 const persistedLastActiveTabStateSchema = z.object({
   sessionTabId: z.string(),
   viewerTab: persistedViewerTabSchema.nullable(),
+  viewerTabs: z.array(persistedViewerTabSchema).optional(),
   sidePanel: persistedSidePanelStateSchema.optional(),
 });
 
@@ -118,9 +169,12 @@ export type DraftSessionTab = {
   configOptionValues?: Record<string, AcpConfigOptionValue>;
 };
 export type PersistedViewerTab = z.infer<typeof persistedViewerTabSchema>;
-export type PersistedSidePanelTab = z.infer<typeof persistedSidePanelTabSchema>;
-export type PersistedSidePanelState = z.infer<typeof persistedSidePanelStateSchema>;
-export type PersistedLastActiveTabState = z.infer<typeof persistedLastActiveTabStateSchema>;
+export type PersistedSidePanelTab = PersistablePanelInstanceKind;
+export type PersistedSidePanelInstance = SidePanelInstance;
+export type PersistedSidePanelState = z.output<typeof persistedSidePanelStateSchema>;
+export type PersistedSidePanelStateInput = z.input<typeof persistedSidePanelStateSchema>;
+export type PersistedLastActiveTabState = z.output<typeof persistedLastActiveTabStateSchema>;
+export type PersistedLastActiveTabStateInput = z.input<typeof persistedLastActiveTabStateSchema>;
 type ParsedDraftSessionTab = z.infer<typeof draftSessionTabSchema>;
 
 const createRandomId = (): string => {
@@ -304,7 +358,7 @@ export const readStoredLastActiveTabState = (
 
 export const writeStoredLastActiveTabState = (
   parentSessionId: SessionId,
-  state: PersistedLastActiveTabState
+  state: PersistedLastActiveTabStateInput
 ): void => {
   if (typeof window === 'undefined') {
     return;
@@ -315,6 +369,213 @@ export const writeStoredLastActiveTabState = (
   } catch {
     // ignore
   }
+};
+
+export const toPersistedViewerTab = (tab: ViewerTab): PersistedViewerTab | null => {
+  if (tab.type === 'attachment') return null;
+  if (tab.type === 'file') {
+    return {
+      id: tab.id,
+      type: 'file',
+      filePath: tab.filePath,
+      ...(tab.fileId === undefined ? {} : { fileId: tab.fileId }),
+      label: tab.label,
+      ...(tab.startLine === undefined ? {} : { startLine: tab.startLine }),
+      ...(tab.endLine === undefined ? {} : { endLine: tab.endLine }),
+    };
+  }
+  return {
+    id: tab.id,
+    type: 'diff',
+    turnId: tab.turnId,
+    filePaths: tab.filePaths,
+    focusFilePath: tab.focusFilePath,
+    ...(tab.focusComment === undefined ? {} : { focusComment: tab.focusComment }),
+    focusRequestSeq: tab.focusRequestSeq,
+    ...(tab.mode === undefined ? {} : { mode: tab.mode }),
+    label: tab.label,
+  };
+};
+
+/**
+ * Updates `lody:last-active-tab:<rootSessionId>` when a detached panel is
+ * explicitly closed while its owning `SessionDetail` is unmounted, so returning
+ * to that session does not resurrect a tab the user already closed.
+ */
+export const persistOffSessionDetachedClose = (
+  rootSessionId: SessionId,
+  tabId: string,
+  _kind: WorkspacePersistentDetachedKind
+): void => {
+  const stored = readStoredLastActiveTabState(rootSessionId);
+  if (!stored) return;
+
+  const currentViewerTabs = stored.viewerTabs ?? (stored.viewerTab ? [stored.viewerTab] : []);
+  const nextViewerTabs = currentViewerTabs.filter((tab) => tab.id !== tabId);
+  const currentSidePanel = stored.sidePanel;
+  const nextInstances = currentSidePanel
+    ? currentSidePanel.instances.filter((instance) => instance.id !== tabId)
+    : [];
+  const nextVisibleIds = [
+    ...nextInstances.map((instance) => instance.id),
+    ...nextViewerTabs.map((tab) => tab.id),
+  ];
+  const nextTabOrder = currentSidePanel
+    ? currentSidePanel.tabOrder.filter((id) => id !== tabId)
+    : [];
+  const previousOrderedIds = currentSidePanel
+    ? [
+        ...currentSidePanel.tabOrder.filter(
+          (id) =>
+            currentSidePanel.instances.some((instance) => instance.id === id) ||
+            currentViewerTabs.some((tab) => tab.id === id)
+        ),
+      ]
+    : [];
+  for (const id of [
+    ...(currentSidePanel?.instances.map((i) => i.id) ?? []),
+    ...currentViewerTabs.map((t) => t.id),
+  ]) {
+    if (!previousOrderedIds.includes(id)) previousOrderedIds.push(id);
+  }
+  const afterClose =
+    currentSidePanel && currentSidePanel.activeTabId === tabId
+      ? getSidePanelTabStateAfterClose(previousOrderedIds, tabId)
+      : null;
+  const candidateActiveTabId = afterClose
+    ? afterClose.fallbackTabId
+    : currentSidePanel?.activeTabId && nextVisibleIds.includes(currentSidePanel.activeTabId)
+      ? currentSidePanel.activeTabId
+      : (nextVisibleIds[0] ?? null);
+  const nextActiveTabId = filterPersistableSidePanelTabId(candidateActiveTabId);
+  const nextSplit =
+    currentSidePanel?.split &&
+    currentSidePanel.split[0] !== tabId &&
+    currentSidePanel.split[1] !== tabId
+      ? ([currentSidePanel.split[0], currentSidePanel.split[1]] as [string, string])
+      : null;
+  const nextViewerTab =
+    nextActiveTabId && nextViewerTabs.some((tab) => tab.id === nextActiveTabId)
+      ? (nextViewerTabs.find((tab) => tab.id === nextActiveTabId) ?? null)
+      : (nextViewerTabs[nextViewerTabs.length - 1] ?? null);
+
+  writeStoredLastActiveTabState(rootSessionId, {
+    sessionTabId: stored.sessionTabId,
+    viewerTab: nextViewerTab,
+    viewerTabs: nextViewerTabs,
+    ...(currentSidePanel
+      ? {
+          sidePanel: {
+            open: currentSidePanel.open && nextVisibleIds.length > 0,
+            instances: nextInstances,
+            tabOrder: nextTabOrder,
+            activeTabId: nextActiveTabId,
+            split: nextSplit,
+          },
+        }
+      : {}),
+  });
+};
+
+/**
+ * Updates `lody:last-active-tab:<rootSessionId>` when a detached panel docks
+ * back or returns dirty edits while its owning `SessionDetail` is unmounted.
+ */
+export const persistOffSessionDetachedRedock = (
+  rootSessionId: SessionId,
+  params: {
+    readonly tabId: string;
+    readonly kind: WorkspacePersistentDetachedKind;
+    readonly selectTabId: string;
+    readonly viewerTabsToUpsert: readonly ViewerTab[];
+    readonly openSidebar: boolean;
+  }
+): void => {
+  const stored = readStoredLastActiveTabState(rootSessionId);
+  const currentViewerTabs = stored
+    ? (stored.viewerTabs ?? (stored.viewerTab ? [stored.viewerTab] : []))
+    : [];
+  const nextViewerTabs = [...currentViewerTabs];
+  for (const incoming of params.viewerTabsToUpsert) {
+    const persisted = toPersistedViewerTab(incoming);
+    if (!persisted) continue;
+    const existingIdx = nextViewerTabs.findIndex((tab) => tab.id === persisted.id);
+    if (existingIdx >= 0) nextViewerTabs[existingIdx] = persisted;
+    else nextViewerTabs.push(persisted);
+  }
+
+  const currentSidePanel = stored?.sidePanel;
+  const nextInstances: SidePanelInstance[] = [...(currentSidePanel?.instances ?? [])];
+  if (
+    isPersistablePanelInstanceKind(params.kind) &&
+    !nextInstances.some((instance) => instance.id === params.tabId)
+  ) {
+    nextInstances.push(normalizeSidePanelInstance(params.kind, params.tabId));
+  }
+
+  const nextTabOrder = [...(currentSidePanel?.tabOrder ?? [])];
+  const ensureOrderId = (id: string) => {
+    if (!nextTabOrder.includes(id)) nextTabOrder.push(id);
+  };
+  if (isPersistablePanelInstanceKind(params.kind)) {
+    ensureOrderId(params.tabId);
+  }
+  for (const tab of nextViewerTabs) {
+    ensureOrderId(tab.id);
+  }
+
+  const persistedActiveTabId = filterPersistableSidePanelTabId(params.selectTabId);
+  const nextViewerTab =
+    nextViewerTabs.find((tab) => tab.id === persistedActiveTabId) ??
+    nextViewerTabs[nextViewerTabs.length - 1] ??
+    null;
+
+  writeStoredLastActiveTabState(rootSessionId, {
+    sessionTabId: stored?.sessionTabId ?? rootSessionId,
+    viewerTab: nextViewerTab,
+    viewerTabs: nextViewerTabs,
+    sidePanel: {
+      open: params.openSidebar ? true : (currentSidePanel?.open ?? false),
+      instances: nextInstances,
+      tabOrder: nextTabOrder,
+      activeTabId: persistedActiveTabId ?? currentSidePanel?.activeTabId ?? null,
+      split: currentSidePanel?.split
+        ? ([currentSidePanel.split[0], currentSidePanel.split[1]] as [string, string])
+        : null,
+    },
+  });
+};
+
+export const persistOffSessionDetachedRename = (
+  rootSessionId: SessionId,
+  fromTabId: string,
+  toTabId: string
+): void => {
+  const stored = readStoredLastActiveTabState(rootSessionId);
+  if (!stored) return;
+  const nextViewerTabs = (stored.viewerTabs ?? (stored.viewerTab ? [stored.viewerTab] : [])).map(
+    (tab) => (tab.id === fromTabId ? { ...tab, id: toTabId } : tab)
+  );
+  const nextViewerTab =
+    stored.viewerTab?.id === fromTabId ? { ...stored.viewerTab, id: toTabId } : stored.viewerTab;
+  writeStoredLastActiveTabState(rootSessionId, {
+    sessionTabId: stored.sessionTabId,
+    viewerTab: nextViewerTab,
+    viewerTabs: nextViewerTabs,
+    ...(stored.sidePanel
+      ? {
+          sidePanel: {
+            ...stored.sidePanel,
+            split: stored.sidePanel.split
+              ? ([stored.sidePanel.split[0], stored.sidePanel.split[1]] as [string, string])
+              : null,
+            tabOrder: renameSidePanelTabIdInOrder(stored.sidePanel.tabOrder, fromTabId, toTabId),
+            activeTabId:
+              stored.sidePanel.activeTabId === fromTabId ? toTabId : stored.sidePanel.activeTabId,
+          },
+        }
+      : {}),
+  });
 };
 
 export const replaceTabOrderId = (

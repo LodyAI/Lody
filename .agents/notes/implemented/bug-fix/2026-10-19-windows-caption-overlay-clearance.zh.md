@@ -20,7 +20,7 @@ Mermaid 全屏查看器的缩放和关闭按钮正好落在它们下面。
 系统按钮占用的宽度是 `100vw - x - width`。
 在 Electron 44 上启用 `titleBarOverlay` 做了探测（在 Linux 上做的，与 Windows 共用同一套 Chromium 实现）：高度为 36，1000px 宽的窗口里标题栏可用区域为 887px。
 全屏时 `windowControlsOverlay.visible` 为 `false`，这些变量未定义，于是自动取回退值 0，不需要 JS 判断。
-顶栏仍通过 `useWindowsCaptionPadClass` 留白，在实测宽度上再加 0.5rem 间距。
+顶栏仍通过 `useWindowsCaptionPadStyle` 留白，在实测宽度上再加 0.5rem 间距。
 图片查看器保留原来"工具栏就在这条区域里"的做法，改为读取同一组变量。
 
 覆盖整个窗口的浮层在纵向上避开这条区域，取 `max(safe-area-top, 系统按钮高度)`，而不是和系统按钮共用一行，因为浮层没有可以容纳系统按钮的顶栏。

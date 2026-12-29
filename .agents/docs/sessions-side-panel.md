@@ -21,27 +21,79 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   All Changes UI lives here via
   `session-changes-sidebar.tsx` (story: `SessionChangesSidebar.stories.tsx`). Desktop file/diff
   viewers never split the conversation surface: opt-in Files, All Changes, Browser, conditional PR,
-  and file/attachment/conversation-diff/turn-diff tabs all live in the right panel under
-  `session-side-panel-tab-bar.tsx`, and every tab is closeable. Functional panels start from an empty
-  state, are added through its launcher or `+` menu, return to that menu when closed, and persist
-  their open order/current selection per parent session in frontend local storage. Closing the active
-  tab selects its previous sibling (or the next sibling when closing the first tab); only a truly
-  empty tab list renders the empty state. `sidePanelTabs` is the SINGLE statement of strip order
-  (fixed panels → side chats → viewers) and every close handler must take its fallback neighbour from
-  the derived `sidePanelTabIds`; hand-building a partial order per close path silently breaks
-  "previous sibling" as soon as a new tab kind lands between the existing ones.
+  Sub-conversations when available, and file/attachment/conversation-diff/turn-diff tabs all live in the right panel under
+  `session-side-panel-tab-bar.tsx`, and every tab is closeable. Panel kinds are declared in one
+  registry (`side-panel/registry.ts`) that owns cardinality (`singleton` for `files`, `changes`,
+  `pr`, `sub-conversations`; `keyed` for `file`, `diff`, `attachment`, `session`; `multi` for `browser`,
+  `ios-simulator`, `android-emulator`), split eligibility, detachability, and detached window sizing.
+  Singleton and keyed panels focus their existing tab (or detached floating window) when reopened;
+  multi-instance panels stay available in the `+` launcher so users can open multiple browsers or
+  simulators in parallel (backed by multi-origin `LocalPreviewProxyManager`, multi-device
+  `DevicePreviewService`, and per-instance `PublicBrowserService` views). Functional panels start
+  from an empty state, are added through its launcher or `+` menu, and persist their open instances,
+  unified custom `tabOrder`, split pair, and active selection per parent session in frontend local
+  storage. Any tab can be dragged horizontally across the strip to reorder freely across kinds;
+  `sidePanelTabs` is the SINGLE statement of strip order (ordered by `sidePanelTabOrder`) and every
+  close handler takes its fallback neighbour from the derived `sidePanelTabIds`.
   The strip shrinks tab labels before it scrolls; the selected tab retains a wider minimum and a
   visible close button. Truncated labels keep their full accessible name and hover title. At the
   minimum widths the strip scrolls, and selecting a tab brings it into view.
-  Device previews (iOS Simulator, Android Emulator) can be dragged onto each other to form a
-  split: the tab bar draws the pair as one tray-and-key group, and selecting either member shows
-  both side by side (`getFixedPanelPlacement`). A `SidePanelSplitHandle` between them resizes the
-  halves within 25–75% (arrows step, double-click resets, a swap keeps each screen's width); the
-  ratio is session-local, not persisted. Dragging a member clear of its group, or closing
-  either member, dissolves the split; it persists with the open tabs as `sidePanel.split` and is
-  dropped on restore unless both members are still open. Only device kinds pair, because a single
-  fixed-aspect screen wastes most of a wide panel and comparing platforms is the use case; the drop
-  rules are the pure `resolveSidePanelTabDropIntent`.
+  Any two splittable device previews (including two iOS Simulator instances, or iOS + Android) can
+  be dragged onto each other's center zone to form a split: the tab bar draws the pair as one
+  tray-and-key group, and selecting either member shows both side by side (`getFixedPanelPlacement`).
+  A `SidePanelSplitHandle` between them resizes the halves within 25–75% (arrows step, double-click
+  resets, a swap keeps each screen's width); the ratio is session-local, not persisted. Dragging a
+  member clear of its group, detaching it, or closing either member dissolves the split; it persists
+  with the open instances as `sidePanel.split` and is dropped on restore unless both members are
+  still open. The unified drop rules live in `resolveSidePanelDropIntent`.
+  Sub-conversations stays docked. It lists visible, active descendants of the current root
+  via `collectSessionTreeTargets`, folding contained Tabs and Side Chats into their owner.
+  Live work (including permission waits) takes precedence over a still-effective settle,
+  then unread output, then idle. Archiving the last row leaves the open panel closeable.
+  Long-pressing or dragging a detachable tab clear of the tab strip / outside the main window (or using its
+  context menu) detaches it into an independent floating window (`DetachedPanelWindowPortal`, backed
+  by Electron companion windows in `apps/electron/src/main/detached-panel-windows.ts` and live
+  `WebContentsView` reparenting in `public-browser-service.ts`). Workspace-persistent panels
+  (`detachedPersistence: 'workspace'` in `SIDE_PANEL_REGISTRY`: `file`, `diff`, `attachment`, `pr`,
+  `files`, `changes`, `browser`, `ios-simulator`, `android-emulator`) are owned by
+  `workspaceDetachedPanelsStore` (`side-panel/detached-panels.ts`, sharing popup lifecycle with
+  session-scoped Side Chats via `detached-popup-transport.ts`) and rendered at workspace scope by
+  `WorkspaceDetachedPanelHost` alongside `<Outlet />` under `/$workspaceName/_auth`, so navigating
+  to Daily Notes, another session, or New Chat within the same workspace keeps those floating windows
+  open and preserves scroll position (and epoch-gated `file-viewer-view-state-cache.ts` restores
+  scroll position and write-through unsaved drafts across Detach / Dock Back / off-session dirty
+  close without allowing unmount cleanups to resurrect discarded state). All closes funnel through
+  `closeRecord`/`closeMany` with an explicit `DetachedCloseReason`: switching workspaces, signing
+  out, losing root or distinct subject session / feature / device access, or host teardown closes
+  windows programmatically with fresh-snapshot `flushSync`, destroys detached `PublicBrowserService`
+  native views using `subjectSessionId`, evicts structured `device-preview-cache` scopes, and clears
+  view-state caches; Dock Back preserves browser views and device caches for reparenting while
+  explicit OS close while off-session destroys them and updates `lody:last-active-tab:<sessionId>`
+  via `lib/session-draft-tabs.ts` so clean tabs do not reappear on return. `SessionDetail` connects
+  through `useSessionDetachedPanels`, drains queued `pendingRedocks` in FIFO order, excludes
+  detached `toPublicBrowserId` entries across both current and background `cachedBrowserSessions`,
+  and keeps session-scoped panels (`SessionScopedDetachedKind`: Side Chat `session`) session-local.
+  `PopupWindowShell` (via
+  `attachPopupDocumentMirror`) mirrors stylesheets in cascade order across both `head` and `body`
+  (production `vite-boot-shell.ts` relocates entry `<link rel="stylesheet">` tags into `<body>`),
+  propagates dynamic `<style>.textContent` mutations, mirrors `adoptedStyleSheets` and non-boot
+  root `data-*` theme attributes, installs local `focus-modality`, `scrollbar-presence`, and
+  `ResizeObserver` loop-error suppression, cleans up mirrored nodes/sheets on dispose, and waits
+  for stylesheets to load before revealing Electron detached windows. `@pierre/diffs` is patched
+  (`patches/@pierre__diffs@1.6.1.patch`) so `<diffs-container>` auto-registers in foreign popup
+  windows and internal DOM checks / pointer listeners stay cross-realm safe; preserve those hunks
+  when upgrading `@pierre/diffs`. Detached windows support Pin (always on top), informative deduplicated OS/Dock
+  titles (`formatDetachedPanelWindowTitle`), in-window drill-down (`detachedDrillStacks` with Back
+  navigation when opening files or diffs from detached Files, All Changes, or Side Chat windows),
+  and Dock Back to the sidebar. Dock Back and detached window close promote any dirty drilled file
+  into `viewerTabs` before clearing the drill stack, and closing a detached window re-docks durable
+  Side Chats and dirty file editors instead of discarding them. Keep `desktopPanelShell` free of
+  trapping stacking contexts (`isolation: 'isolate'` at `z-index: auto`) so the `z-index: 20` tab
+  bar stays above Electron's `z-index: 10` `WindowDragStrip`.
+  Each `PopupWindowShell` binds clipboard operations to its own window. This keeps asynchronous
+  copies tied to the initiating document when multiple panels are open. The file tree and viewer
+  menu supply the local writer when running actions built in `SessionDetail`. Markdown tables and
+  spreadsheet selections also construct their HTML and plain-text clipboard items in that window.
   Opening a viewer dedupes by viewer id and expands that panel. Every desktop viewer activation
   path goes through `selectSidePanelTab`, so fixed panels, side chats, and viewers remain mutually
   exclusive even when content opens the viewer without a tab-strip click.
@@ -53,12 +105,13 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   (`buildChildSessionsByParent` in `session-list-rows.ts` groups by bare `parentSessionId`) — side
   chat activity and unread state are meant to surface on the parent conversation, so do not add a
   placement filter there.
-  Do NOT confuse that with `SessionMeta.openedBySessionId`, which records the Session that CREATED
-  another (the `lody_session_create` MCP tool, or `lody session create` run inside a session). That
-  one is presentation-only provenance: the opened Session stays INDEPENDENT — own workspace,
-  machine, project, lifecycle, sidebar row — and is only INDENTED under its opener by
-  `lib/session-opened-by-tree.ts`. It must never be turned into a `parentSessionId`, never roll
-  its activity into the opener's row, and never be filtered out of the session list. The durable
+  Do NOT confuse that with `SessionMeta.openedBySessionId` (immutable creation provenance) or
+  `SessionMeta.parentConversationId` (`SessionId | null | undefined`, mutable logical parent).
+  The opened or attached Session stays INDEPENDENT — own workspace, machine, project, lifecycle,
+  sidebar row — and is only INDENTED under its logical parent by `lib/session-opened-by-tree.ts`.
+  It must never be turned into a `parentSessionId`, never roll its own active-session activity
+  into an expanded opener's row (only manually collapsed opener rows aggregate hidden child
+  status into their trailing mark), and never be filtered out of the session list. The durable
   operation rules live in the [Session relation contract](../../specs/session-relations.md).
   While both endpoints exist, both directions of that link are navigable: the sidebar tree plus
   its "Go to Opener Session" row menu,
@@ -90,13 +143,20 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   Show the launcher only when the active conversation's provider has authoritative native-fork
   support; keep it visible but disabled when that conversation's machine is explicitly offline. That
   offline rule lives ONLY in `getSideChatLauncherState` — the shared fork entry point stays
-  offline-clickable per `docs/acp-session-fork.md` §3.2.
-  Right-panel selection, collapse, route changes, and component cleanup must never delete it. Only explicit
-  tab close (× or the native close action) terminates the ACP runtime and then permanently deletes the Session doc; if either
-  step fails, keep the tab so the user can retry. This doc cleanup supplies the exact side Session id
-  and does not wait for the global metadata cache. Parent-session permanent deletion instead
-  discovers direct `parentSessionId` children and requires the complete metadata cache before it
-  selects that destructive set.
+  offline-clickable.
+  Right-panel selection, collapse, route changes, and component cleanup must never delete it. Explicit
+  tab close (× or the native close action) closes immediately via `closeSideChatSession`
+  (optimistically removing the tab, persisting `isTabClosed: true`, and hiding it from the side panel
+  across devices while keeping its content and surfacing it in the Closed conversations list to reopen
+  into the right panel), then requests ACP termination without holding the UI if the Side Chat is still
+  closed. If persisting `isTabClosed` fails, roll back the tab and report the error; if only termination
+  fails or times out, keep the Side Chat closed and show a non-modal warning that its agent may still be
+  running. An unused Side Chat keeps a safe stop-before-delete order (falling back to `isTabClosed: true`
+  if stop fails, and deleting only if never used and the caller may permanently delete it). In an
+  archived workspace, `archivedSideSessionsAtomFamily` keeps open Side Chats visible in the right panel
+  and closed Side Chats reachable in the Closed conversations list, review-only. Parent-session
+  permanent deletion instead discovers direct `parentSessionId` children and requires the complete metadata
+  cache before it selects that destructive set.
   Native fork handoff keeps the source conversation active after RPC acknowledgement while the
   new child tab mounts and syncs in the background; activate it only after its real chat surface
   reports durable history ready, so the user never sees the target's transient empty state.
@@ -122,21 +182,33 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   `useGitHubPrDetails`, where it gates the same pause path as a hidden tab). Adding a poller to that
   subtree without such a prop silently keeps it running for collapsed sidebars.
   Panel mount is not preview ownership: never release a local endpoint or revoke a remote tunnel
-  from component cleanup. The CLI owns local endpoints by session until explicit release/session
-  cleanup, while active remote connections live in the session doc until revoke/expiry. The renderer
-  retains logical Browser address/history for up to 50 sessions and keeps at most five Managed
-  Preview iframes alive (`managed-preview-frame-cache.ts`: one LRU frame per session, destroyed
-  after 30min parked) so route/session switches preserve the page's browsing context. That cache
-  ONLY engages where an atomic `moveBefore` exists — a detach/attach pair rebuilds the browsing
-  context, so on other engines parking + re-hosting costs two reloads and the module deliberately
-  falls back to a fresh iframe per mount. Do not "fix" that with an appendChild path. A parked frame
-  keeps its viewer URL and capability token live in this renderer, so it must die once that
-  capability is no longer the session's current one; derive that from panel state (an open address
-  with no managed `viewerUrl`) plus explicit revoke, and do not scatter new imperative
-  `clearManagedPreviewFrame` calls at each release site — the local-endpoint one used to sit behind
-  an early return and missed remote tunnels entirely. On a cache miss, reacquire the idempotent
+  from component cleanup. The CLI owns local endpoints per `(sessionId, targetOrigin)` (LRU cap 8
+  per session, serialized per origin with session/global close generations) and device previews per
+  `(ownerSessionId, deviceKey)` (releasing local proxy endpoints by `(sessionId, endpointId)`),
+  while active remote connections live in the session doc until revoke/expiry. The renderer
+  retains logical Browser address/history for up to 80 `browserKey` entries and keeps at most five
+  Managed Preview iframes alive (`managed-preview-frame-cache.ts`: one LRU frame per `browserKey`,
+  destroyed after 10min parked) so route/session switches preserve the page's browsing context.
+  Shared `state-preserving-iframe-host.ts` drives `moveBefore` parking for both Managed Preview and
+  device previews — a detach/attach pair rebuilds the browsing context, so on other engines parking
+  and re-hosting costs two reloads and the module deliberately falls back to a fresh iframe per mount.
+  Foreign-document hosts (`host.ownerDocument !== document`, i.e. detached floating windows) bypass
+  the main-document parking lot (because `moveBefore` cannot cross `Document` boundaries), evict any
+  parked main-document frame for that key, and mount an owned iframe directly in the detached window.
+  A parked frame keeps its viewer URL and capability token live in this renderer, so it must die
+  once that capability is no longer the session's current one; derive that from panel state (an open
+  address with no managed `viewerUrl`) plus explicit revoke, and do not scatter new imperative
+  `clearManagedPreviewFrame` calls at each release site. On a cache miss, reacquire the idempotent
   local endpoint or reuse a still-usable session connection without creating a new tunnel.
-  `SessionBrowserPanel` keys its internal controller by session ID so state, effects, and
-  `useSessionDoc` never survive an in-place session switch.
+  `SessionBrowserPanel` keys its internal controller by `browserKey = toBrowserInstanceKey(session.id, instanceId)`
+  (`publicBrowserId = toPublicBrowserId(session.id, instanceId)`) so state, effects, and
+  `useSessionDoc` stay isolated per instance and never survive an in-place session switch.
   Electron public-browser restoration only reattaches the existing `WebContentsView`; it must not
   issue another navigation to the cached URL, which would silently reload and lose page state.
+  In Electron main, `companion-windows.ts` unifies Today and detached panel companion windows with
+  per-owner loss fanout, lazy fresh theme options, navigation/redirect/nested-popup lockdown, a
+  unified `app.companionFullscreen` push channel, quit-unload exclusion for owned companions, and
+  reload suppression. `PublicBrowserService` tracks one service across windows with explicit
+  `ownerWindow` vs `hostWindow`, rejects unknown `targetWindowName`s instead of falling back to
+  `ownerWindow`, re-homes views on companion `close` before native teardown, and preserves existing
+  healthy views if transient bounds normalization fails.

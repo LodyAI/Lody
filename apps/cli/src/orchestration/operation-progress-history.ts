@@ -1,6 +1,6 @@
 import { getServerNow, type StoredLodyOperation } from '@lody/shared';
 import type { OperationProgressStatusByTarget } from '@lody/shared/session-data';
-import type { SessionBackend } from '@/session/session-backend';
+import type { SessionHistoryWritePort } from '@/session/session-backend';
 export {
   getOperationProgressTurnId,
   getOperationProgressTargetKey,
@@ -9,7 +9,7 @@ export {
 } from '@lody/shared/session-data';
 export type { OperationProgressStatusByTarget } from '@lody/shared/session-data';
 export const upsertOperationProgressHistory = async (
-  backend: Pick<SessionBackend, 'applyHistoryAction'>,
+  backend: Pick<SessionHistoryWritePort, 'applyHistoryAction'>,
   operation: StoredLodyOperation,
   now: () => number = getServerNow,
   statusByTarget?: OperationProgressStatusByTarget

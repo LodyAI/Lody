@@ -503,7 +503,10 @@ async function checkRepositoryMarkdown(root) {
   const warnings = [];
   const ownerLinkedNotes = new Set();
   const absentSubmodules = await uninitializedSubmodules(root);
+  const inAbsentSubmodule = (relative) =>
+    absentSubmodules.some((name) => relative === name || relative.startsWith(`${name}/`));
   let skippedSubmoduleLinks = 0;
+  let skippedSubmoduleBudgets = 0;
   const files = [...new Set(listRepositoryFiles(root))];
   let budgets;
   try {
@@ -513,10 +516,15 @@ async function checkRepositoryMarkdown(root) {
     budgets = agentsBudgetFallback;
   }
   for (const relative of Object.keys(budgets.files))
-    if (!files.includes(relative))
+    if (!files.includes(relative)) {
+      if (inAbsentSubmodule(relative)) {
+        skippedSubmoduleBudgets += 1;
+        continue;
+      }
       errors.push(
         `${agentsBudgetFile}: ${relative} is budgeted but does not exist; update the manifest in the same change`
       );
+    }
   for (const file of files.filter((file) => /\.md$/i.test(file))) {
     // Native editor fixtures contain literal Markdown inputs/outputs, not documentation.
     if (file.startsWith('apps/mobile/ios/packages/lexical-swift/Fixtures/')) continue;
@@ -565,7 +573,7 @@ async function checkRepositoryMarkdown(root) {
       const inside = destination === root || destination.startsWith(root + path.sep);
       if (inside && !existsSync(destination)) {
         const linked = path.relative(root, destination).split(path.sep).join('/');
-        if (absentSubmodules.some((name) => linked === name || linked.startsWith(`${name}/`))) {
+        if (inAbsentSubmodule(linked)) {
           skippedSubmoduleLinks += 1;
           continue;
         }
@@ -577,6 +585,11 @@ async function checkRepositoryMarkdown(root) {
       }
     }
   }
+  if (skippedSubmoduleBudgets)
+    warnings.push(
+      `${skippedSubmoduleBudgets} AGENTS.md budgets inside uninitialized submodules were not checked; run ` +
+        '`git submodule update --init --recursive` to validate them'
+    );
   if (skippedSubmoduleLinks)
     warnings.push(
       `${skippedSubmoduleLinks} links into uninitialized submodules were not checked; run ` +

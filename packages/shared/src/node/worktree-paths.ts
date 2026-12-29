@@ -1,12 +1,18 @@
-// Node-only entrypoint: re-exports the shared (browser-safe) helpers and overrides
-// `deriveRepoIdFromLocalProjectPath` to use `node:crypto` instead of the pure-JS SHA-256
-// fallback. CLI/Node consumers should import from here so the digest path skips the
-// browser shim. Browser code imports directly from `@lody/shared`.
+// Node-only entrypoint: re-exports the shared (browser-safe) helpers and injects
+// `node:crypto` SHA-256 instead of the pure-JS browser fallback.
 import { createHash } from 'node:crypto';
 
-import type { RepoId } from '..';
+import type { ProjectRef, RepoId } from '..';
+import {
+  deriveWorktreeRepoId as deriveWorktreeRepoIdShared,
+  formatGitLabRepoId,
+  formatLocalRepoId,
+} from '../worktree-paths';
 
 export {
+  assertSafeRepoId,
+  GITLAB_REPO_ID_RE,
+  LOCAL_REPO_ID_RE,
   parseGitHubRepo,
   deriveRepoIdFromGitHubRepo,
   getDefaultSessionWorkdirFromDotlodyPath,
@@ -16,25 +22,28 @@ export {
   getWorktreeHostPath,
   getWorktreeHostPathFromDotlodyPath,
   getWorktreeRelativePath,
+  isGitLabRepoId,
   isLocalRepoId,
 } from '../worktree-paths';
 export type { RepoId, SessionId } from '..';
 
-const LOCAL_REPO_ID_PREFIX = 'local---';
+const nodeSha256Hex = (value: string): string => createHash('sha256').update(value).digest('hex');
 
-function normalizeLocalProjectPathForRepoId(p: string): string {
-  const normalized = p.trim().replace(/\\/g, '/');
-  if (normalized === '/' || /^[A-Za-z]:\/$/.test(normalized)) {
-    return normalized;
-  }
-  return normalized.replace(/\/+$/g, '');
+export function deriveRepoIdFromGitLabRepo(ref: {
+  baseUrl: string;
+  repoPath: string;
+}): RepoId {
+  return formatGitLabRepoId(ref, nodeSha256Hex);
 }
 
 export function deriveRepoIdFromLocalProjectPath(absolutePath: string): RepoId {
-  const normalized = normalizeLocalProjectPathForRepoId(absolutePath);
-  if (!normalized) {
-    throw new Error('Invalid local project path: empty value');
-  }
-  const hash = createHash('sha256').update(normalized).digest('hex').slice(0, 12);
-  return `${LOCAL_REPO_ID_PREFIX}${hash}` as RepoId;
+  return formatLocalRepoId(absolutePath, nodeSha256Hex);
+}
+
+export function deriveWorktreeRepoId(input: {
+  project?: ProjectRef | null;
+  localProjectRootPath?: string | null;
+  repoFullName?: string | null;
+}): RepoId | null {
+  return deriveWorktreeRepoIdShared(input, nodeSha256Hex);
 }

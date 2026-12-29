@@ -42,7 +42,31 @@ const promoCheckoutOfferSchema = z.object({
 const billingOverviewSchema: z.ZodType<BillingOverviewData> = z.object({
   billingAccountId: z.string().nullable(),
   giftStackingSupported: z.boolean().catch(false),
+  billingDetailsPortalSupported: z.boolean().catch(false),
   referralRewardsSupported: z.boolean().catch(false),
+  pendingUpdate: z
+    .object({
+      expiresAt: z.number(),
+      targetInterval: z.enum(['month', 'year']).optional(),
+      invoiceId: z.string().optional(),
+    })
+    .nullable()
+    .optional(),
+  monthlyDiscount: z
+    .object({
+      startsAt: z.number(),
+      pending: z.boolean(),
+      standardMonthly: z.number(),
+      exchangeOffer: z
+        .object({
+          id: z.string(),
+          monthly: z.number().optional(),
+          yearly: z.number().optional(),
+          endsAt: z.number(),
+        })
+        .optional(),
+    })
+    .optional(),
   effectivePlanTier: z.enum(['free', 'plus', 'enterprise']),
   entitlementSource: z.enum(['free', 'stripe', 'stripe_gift', 'enterprise']),
   offerKey: z.string().nullable(),
@@ -56,6 +80,7 @@ const billingOverviewSchema: z.ZodType<BillingOverviewData> = z.object({
   scheduleManaged: z.boolean().catch(false),
   subscriptionSetupPending: z.boolean().catch(false),
   checkoutPending: z.boolean(),
+  hasOpenCheckout: z.boolean().optional(),
   checkoutInterval: z.enum(['month', 'year']).nullable(),
   subscriptionStatus: z.string().nullable(),
   billingInterval: z.enum(['month', 'year']).nullable(),
@@ -88,6 +113,7 @@ const billingOverviewCache = createLocalStorageCache(
  * values as soon as it resolves.
  */
 export const OPTIMISTIC_BILLING_OVERVIEW: BillingOverviewData = {
+  billingDetailsPortalSupported: false,
   referralRewardsSupported: false,
   billingAccountId: null,
   giftStackingSupported: false,
@@ -150,7 +176,9 @@ export function areBillingOverviewsEqual(
   return (
     left.billingAccountId === right.billingAccountId &&
     left.giftStackingSupported === right.giftStackingSupported &&
+    Boolean(left.billingDetailsPortalSupported) === Boolean(right.billingDetailsPortalSupported) &&
     Boolean(left.referralRewardsSupported) === Boolean(right.referralRewardsSupported) &&
+    JSON.stringify(left.monthlyDiscount) === JSON.stringify(right.monthlyDiscount) &&
     JSON.stringify(left.seatBilling) === JSON.stringify(right.seatBilling) &&
     left.effectivePlanTier === right.effectivePlanTier &&
     left.entitlementSource === right.entitlementSource &&
@@ -165,7 +193,9 @@ export function areBillingOverviewsEqual(
     left.scheduleManaged === right.scheduleManaged &&
     left.subscriptionSetupPending === right.subscriptionSetupPending &&
     left.checkoutPending === right.checkoutPending &&
+    Boolean(left.hasOpenCheckout) === Boolean(right.hasOpenCheckout) &&
     left.checkoutInterval === right.checkoutInterval &&
+    JSON.stringify(left.pendingUpdate ?? null) === JSON.stringify(right.pendingUpdate ?? null) &&
     left.subscriptionStatus === right.subscriptionStatus &&
     left.billingInterval === right.billingInterval &&
     left.cancelAtPeriodEnd === right.cancelAtPeriodEnd &&

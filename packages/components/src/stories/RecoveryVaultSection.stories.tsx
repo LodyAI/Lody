@@ -29,6 +29,7 @@ function installIpc(plan: PlanAnswer): void {
         return undefined;
       if (channel === 'e2ee.recentAccountSecurityEvents') return [];
       if (channel === 'e2ee.recoveryPasskeyAvailable') return true;
+      if (channel === 'e2ee.recoveryPasskeyDefaultLabel') return 'MacBook Pro';
       throw new Error(`unexpected invoke ${channel}`);
     },
     on: () => () => {},
@@ -115,7 +116,7 @@ export const Ready: Story = {
   },
 };
 
-// Every workspace covered: no warning, checking the saved file is the one primary action.
+// One verified, one saved but not verified here: only the verified one reads as backed up.
 export const AllCovered: Story = {
   args: {
     plan: {
@@ -241,7 +242,6 @@ export const PasswordDialogOpen: Story = {
   },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByTestId('e2ee-recovery-other-methods-trigger'));
     await userEvent.click(
       await canvas.findByRole('button', {
         name: /Set password|设置恢复密码|Set recovery password|^Set$/i,
@@ -293,14 +293,25 @@ export const ReadySinglePassword: Story = {
   },
 };
 
-export const ReadySingleFileExpanded: Story = {
-  args: ReadySingleFile.args,
+export const ReadySinglePasskey: Story = {
+  args: {
+    plan: {
+      hasVault: true,
+      replaceable: true,
+      replacing: false,
+      methods: { hasFile: false, hasPassword: false, hasPasskey: true },
+      covered: [workspace('a', 'Design', { kind: 'verified', update: 3 })],
+      uncovered: [],
+    },
+  },
+};
+export const AddAnotherPasskey: Story = {
+  args: ReadySinglePasskey.args,
   play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByTestId('e2ee-recovery-other-methods-trigger'));
-    await expect(
-      await canvas.findByRole('button', { name: /^Set$|Set password|设置/i })
-    ).toBeVisible();
+    await userEvent.click(await within(canvasElement).findByTestId('e2ee-recovery-more-passkey'));
+    const body = within(document.body);
+    await userEvent.click(await body.findByRole('menuitem', { name: /^Add|^添加/ }));
+    await expect(await body.findByRole('alertdialog')).toBeVisible();
   },
 };
 
@@ -321,7 +332,6 @@ export const SwitchToPasswordAllCovered: Story = {
   args: ReadySingleFile.args,
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByTestId('e2ee-recovery-other-methods-trigger'));
     await userEvent.click(await canvas.findByRole('button', { name: /^Set$|设置/i }));
     const body = within(document.body);
     await expect(await body.findByTestId('e2ee-recovery-choice-replace')).toBeVisible();
@@ -341,7 +351,6 @@ export const SwitchToPasswordWithUncovered: Story = {
   },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByTestId('e2ee-recovery-other-methods-trigger'));
     await userEvent.click(await canvas.findByRole('button', { name: /^Set$|设置/i }));
     const body = within(document.body);
     await expect(await body.findByTestId('e2ee-recovery-replace-uncovered-warning')).toBeVisible();
@@ -352,7 +361,6 @@ export const AddMethodRequiresFileNotice: Story = {
   args: ReadySingleFile.args,
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByTestId('e2ee-recovery-other-methods-trigger'));
     await userEvent.click(await canvas.findByRole('button', { name: /^Set$|设置/i }));
     const body = within(document.body);
     await userEvent.click(await body.findByTestId('e2ee-recovery-choice-add'));

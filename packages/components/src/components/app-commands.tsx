@@ -1,11 +1,18 @@
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
-import { currentWorkspaceSlugAtom, settingsDialogOpenAtom, toggleZenLayoutModeAtom } from '@/atoms';
+import {
+  openAnnualReviewAtom,
+  currentWorkspaceSlugAtom,
+  settingsDialogOpenAtom,
+  toggleZenLayoutModeAtom,
+} from '@/atoms';
+import { isAnnualReviewSeason } from '@/lib/annual-review';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import { getAppCurrentPathWithSearch } from '@/lib/app-location';
 import { isSettingsPath, resolveSettingsCloseTo } from '@/lib/settings-navigation';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { useOpenSchedule } from '@/hooks/use-open-schedule';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { nextCycledTheme, useTheme } from '../theme-provider';
 
@@ -22,9 +29,11 @@ export function AppCommands() {
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const isMobile = useIsMobile();
   const settingsModalOpen = useAtomValue(settingsDialogOpenAtom);
+  const { openSchedule } = useOpenSchedule();
   const { openSettings, closeSettings } = useOpenSettings();
   const { theme, setTheme } = useTheme();
   const toggleZenLayoutMode = useSetAtom(toggleZenLayoutModeAtom);
+  const openAnnualReview = useSetAtom(openAnnualReviewAtom);
 
   // window.history.back()/forward() (not router.history — TanStack doesn't expose it);
   // both are safe no-ops at the history boundaries, so no `when` gating is needed.
@@ -84,13 +93,22 @@ export function AppCommands() {
     keybindings: [],
     when: () => !!workspaceSlug,
     run: () => {
-      if (workspaceSlug)
-        void router.navigate({
-          to: '/$workspaceName/schedules/$scheduleId',
-          params: { workspaceName: workspaceSlug, scheduleId: 'new' },
-        });
+      openSchedule('new');
     },
   });
+
+  useCommand(
+    {
+      id: 'annualReview.open',
+      title: t('commands.annualReview.open', 'Since You Came'),
+      titleKey: 'commands.annualReview.open',
+      category: 'View',
+      keybindings: [],
+      when: () => !!workspaceSlug && isAnnualReviewSeason(),
+      run: () => openAnnualReview(),
+    },
+    isAnnualReviewSeason()
+  );
 
   // ⌘, toggles settings: open from anywhere (remembering where we came from so the
   // close can return there), or — when already on a settings page — close back to it.

@@ -7,6 +7,7 @@ import {
 import { CodeCollabV2RpcContentEnvelopeSchema } from '@lody/shared';
 import { z } from 'zod';
 import {
+  isCodeCollabV3E2eeMethod,
   isE2eeReadQuery,
   isE2eeRemoteControlMethod,
   type E2eeQueryResult,
@@ -18,7 +19,8 @@ import {
 } from './rpc';
 
 export const isEncryptedMachineClientMethod = (method: string, params: unknown): boolean =>
-  isE2eeReadQuery(method, params) || isE2eeRemoteControlMethod(method);
+  !isCodeCollabV3E2eeMethod(method) &&
+  (isE2eeReadQuery(method, params) || isE2eeRemoteControlMethod(method));
 
 /** Adapt the ordinary method client's in-process owner envelope to the one
  * shared encrypted feature DTO. These envelopes are not a second wire format. */
@@ -37,9 +39,7 @@ export async function callEncryptedReadFeature(options: {
   if (isE2eeRemoteControlMethod(options.method) && !(await options.supportsRemoteControl())) {
     const steer =
       options.method === 'session/steer'
-        ? z
-            .object({ sessionId: z.string(), userTurnId: z.string() })
-            .safeParse(options.params)
+        ? z.object({ sessionId: z.string(), userTurnId: z.string() }).safeParse(options.params)
         : undefined;
     return steer?.success
       ? {

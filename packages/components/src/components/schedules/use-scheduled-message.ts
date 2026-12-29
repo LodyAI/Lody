@@ -6,7 +6,10 @@ import { useTranslation } from 'react-i18next';
 import {
   getDeviceTimeZone,
   getServerNow,
+  MACHINE_PROTOCOL_CAPABILITIES,
+  machineSupportsProtocolCapability,
   machineSupportsScheduledMessagesProtocol,
+  requiredSchedulesProtocolVersion,
   scheduledMessagePrompt,
   type MachineMeta,
   type SessionMeta,
@@ -16,33 +19,56 @@ import {
   type MachineId,
 } from '@lody/shared';
 import { userAtom } from '@/atoms';
+import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
 import { activeWorkspaceRuntimeAtom, authTokenAtom } from '@/atoms/runtime';
 import { localMachineIdAtom } from '@/atoms/local-probe';
+import {
+  canMachineRunScheduledMessages,
+  canUserRunScheduleOnMachine,
+  isHostedCloudMachineTarget,
+} from '@/lib/cloud-machines';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import { useWorkspaceFeatureReason } from '@/hooks/use-workspace-feature';
+import {
+  CloudMachineScheduleAlarmError,
+  useCloudMachineScheduleAlarms,
+} from '@/hooks/use-cloud-machine-schedule-alarms';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import { toast } from '@/lib/toast';
 import {
   SCHEDULED_MESSAGE_POLICY,
   prepareScheduledMessage,
+  repeatingMessageDraft,
   saveScheduledMessage,
   scheduledAttachmentProgress,
 } from './scheduled-message-write';
+import {
+  parseScheduledRepeat,
+  scheduledSendTrigger,
+  type ScheduledSendTime,
+} from './scheduled-message-repeat';
 
 const PREFIX = 'lody:scheduledMessageDraft:';
-type Draft = { at: string; scheduleId: string; activationId: string; activityId: string };
+type Draft = ScheduledSendTime & { scheduleId: string; activationId: string; activityId: string };
 function read(key: string): Draft | null {
   try {
     const raw: unknown = JSON.parse(localStorage.getItem(key) ?? 'null');
     if (!raw || typeof raw !== 'object') return null;
     const value = raw as Partial<Draft>;
-    return typeof value.at === 'string' &&
-      Number.isFinite(Date.parse(value.at)) &&
-      typeof value.scheduleId === 'string' &&
-      typeof value.activationId === 'string' &&
-      typeof value.activityId === 'string'
-      ? (value as Draft)
-      : null;
+    if (
+      typeof value.at !== 'string' ||
+      !Number.isFinite(Date.parse(value.at)) ||
+      typeof value.scheduleId !== 'string' ||
+      typeof value.activationId !== 'string' ||
+      typeof value.activityId !== 'string'
+    )
+      return null;
+    const { at, scheduleId, activationId, activityId } = value;
+    const base = { at, scheduleId, activationId, activityId };
+    if (value.repeat === undefined) return base;
+    // A repeating draft must never degrade into a single send.
+    const repeat = parseScheduledRepeat(value.repeat);
+    return repeat ? { ...base, repeat } : null;
   } catch {
     return null;
   }
@@ -95,6 +121,7 @@ export function useScheduledMessageDraft(
   const scope = useResolvedWorkspaceScope();
   const runtime = scope.enabled && scope.workspaceId === active?.workspaceId ? active : null;
   const user = useAtomValue(userAtom);
+  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
   const featureReason = useWorkspaceFeatureReason('schedules');
   const key = `${PREFIX}${runtime?.accountId ?? user?.id}:${runtime?.workspaceId}:${session.id}`;
   const [draft, updateDraft] = useAtom(draftAtoms(key));
@@ -103,10 +130,28 @@ export function useScheduledMessageDraft(
     featureReason ??
     (!runtime || !user
       ? t('scheduledMessage.workspaceNotReady')
-      : session.userId !== user.id || machine?.ownerUserId !== user.id
+      : session.userId !== user.id ||
+          !canUserRunScheduleOnMachine({
+            machine,
+            userId: user.id,
+            cloudMachinesById,
+            isE2eeWorkspace: runtime.contentMode === 'e2ee',
+          })
         ? t('scheduledMessage.ownMachine')
-        : !machineSupportsScheduledMessagesProtocol(machine)
-          ? t('scheduledMessage.upgrade')
+        : !canMachineRunScheduledMessages({
+              machine,
+              workspaceId: runtime.workspaceId,
+              cloudMachinesById,
+            })
+          ? machine &&
+            isHostedCloudMachineTarget({
+              machine,
+              workspaceId: runtime.workspaceId,
+              cloudMachinesById,
+            }) &&
+            machineSupportsScheduledMessagesProtocol(machine)
+            ? t('cloudMachines.schedules.upgrade', 'Update this Cloud Machine to use schedules.')
+            : t('scheduledMessage.upgrade')
           : session.isArchived
             ? t('scheduledMessage.archived')
             : undefined);
@@ -132,18 +177,20 @@ export function useScheduledMessageDraft(
     featureUnavailable: !!featureReason,
     disabledReason,
     at: draft?.at ?? null,
+    repeat: draft?.repeat,
+    targetIsCloudMachine: isHostedCloudMachineTarget({
+      machine,
+      workspaceId: runtime?.workspaceId,
+      cloudMachinesById,
+    }),
     timeZone: getDeviceTimeZone(machine?.timeZone),
-    apply: (at: string) =>
-      setDraft(
-        draft
-          ? { ...draft, at }
-          : {
-              at,
-              scheduleId: crypto.randomUUID(),
-              activationId: crypto.randomUUID(),
-              activityId: crypto.randomUUID(),
-            }
-      ),
+    apply: (time: ScheduledSendTime) =>
+      setDraft({
+        ...time,
+        scheduleId: draft?.scheduleId ?? crypto.randomUUID(),
+        activationId: draft?.activationId ?? crypto.randomUUID(),
+        activityId: draft?.activityId ?? crypto.randomUUID(),
+      }),
     cancel: () => setDraft(null),
   };
 }
@@ -154,6 +201,7 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
   const { key, runtime, user, draft, disabledReason } = shared;
   const token = useAtomValue(authTokenAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
+  const { syncUpsertScheduleAlarm, syncDeleteScheduleAlarm } = useCloudMachineScheduleAlarms();
   const [pickerKey, setPickerKey] = useState<string | null>(null);
   const owner = useRef<{ key: string; controller: AbortController } | null>(null);
   useEffect(() => {
@@ -171,8 +219,8 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
     pickerOpen: pickerKey === key,
     openPicker: () => setPickerKey(key),
     closePicker: () => setPickerKey(null),
-    apply: (at: string) => {
-      shared.apply(at);
+    apply: (time: ScheduledSendTime) => {
+      shared.apply(time);
       setPickerKey(null);
     },
     cancel: () => {
@@ -198,6 +246,25 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
         toast.error(disabledReason ?? t('scheduledMessage.saveError'));
         return false;
       }
+      const repeating = draft.repeat ? repeatingMessageDraft(args) : null;
+      if (draft.repeat && !repeating) {
+        toast.error(t('scheduledMessage.repeatTextOnly'));
+        return false;
+      }
+      if (
+        repeating &&
+        !machineSupportsProtocolCapability(
+          machine,
+          MACHINE_PROTOCOL_CAPABILITIES.schedules,
+          requiredSchedulesProtocolVersion({
+            hasMcpServers: repeating.mcpServerIds !== undefined,
+            hasAgentRole: repeating.agent.agentRole !== undefined,
+          })
+        )
+      ) {
+        toast.error(t('scheduledMessage.upgrade'));
+        return false;
+      }
       const owned = owner.current;
       shared.setSaving(true);
       try {
@@ -216,40 +283,81 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
             );
             return receipt?.ready ? { ...item, ready: receipt.ready } : item;
           });
-          const message = await prepareScheduledMessage({
-            scheduleId: draft.scheduleId,
-            runtime,
-            sessionId: session.id,
-            machineId: session.machineId as MachineId,
-            actorId: user.id,
-            ...args,
-            attachments,
-            token,
-            localMachineId,
-            signal,
-            onAttachments: (next) => {
-              prepared.current = { key, attachments: next };
-              if (owner.current === owned) setProgress(scheduledAttachmentProgress(next));
-            },
-          });
+          const message = repeating
+            ? undefined
+            : await prepareScheduledMessage({
+                scheduleId: draft.scheduleId,
+                runtime,
+                sessionId: session.id,
+                machineId: session.machineId as MachineId,
+                actorId: user.id,
+                ...args,
+                attachments,
+                token,
+                localMachineId,
+                signal,
+                onAttachments: (next) => {
+                  prepared.current = { key, attachments: next };
+                  if (owner.current === owned) setProgress(scheduledAttachmentProgress(next));
+                },
+              });
           signal.throwIfAborted();
-          const prompt = scheduledMessagePrompt(message);
-          await saveScheduledMessage({
-            runtime,
-            actorId: user.id,
-            ...draft,
-            create: true,
-            draft: {
-              title: prompt.trim().split('\n')[0]?.slice(0, 200) || t('scheduledMessage.title'),
-              prompt,
-              message,
-              trigger: { kind: 'once', at: draft.at },
-              destination: { kind: 'existing_session', sessionId: session.id },
-              machineId: session.machineId,
-              agent: args.agent,
-              ...SCHEDULED_MESSAGE_POLICY,
-            },
-          });
+          const content = repeating ?? {
+            prompt: scheduledMessagePrompt(message!),
+            message,
+            agent: args.agent,
+          };
+          const savedWorkspaceId = runtime.workspaceId;
+          const isEncrypted = runtime.contentMode === 'e2ee';
+          const trigger = scheduledSendTrigger(draft.at, draft.repeat);
+          const now = getServerNow();
+          // The repository's own activation floor: the slot itself for a single
+          // message, the moment of saving for a repeating one.
+          const activeFrom = repeating ? now : Date.parse(draft.at);
+          const didSyncAlarm = !isEncrypted
+            ? await syncUpsertScheduleAlarm({
+                workspaceId: savedWorkspaceId,
+                isEncryptedWorkspace: false,
+                lodyMachineId: session.machineId,
+                machineOwnerUserId: machine?.ownerUserId,
+                scheduleId: draft.scheduleId,
+                enabled: true,
+                trigger,
+                activeFrom,
+              })
+            : false;
+          try {
+            await saveScheduledMessage({
+              runtime,
+              actorId: user.id,
+              scheduleId: draft.scheduleId,
+              activationId: draft.activationId,
+              activityId: draft.activityId,
+              now,
+              create: true,
+              draft: {
+                ...content,
+                title:
+                  content.prompt.trim().split('\n')[0]?.slice(0, 200) ||
+                  t('scheduledMessage.title'),
+                trigger,
+                destination: { kind: 'existing_session', sessionId: session.id },
+                machineId: session.machineId,
+                ...SCHEDULED_MESSAGE_POLICY,
+              },
+            });
+          } catch (saveError) {
+            if (didSyncAlarm) {
+              void syncDeleteScheduleAlarm({
+                workspaceId: savedWorkspaceId,
+                isEncryptedWorkspace: false,
+                lodyMachineId: session.machineId,
+                machineOwnerUserId: machine?.ownerUserId,
+                scheduleId: draft.scheduleId,
+              }).catch(() => {});
+            }
+            throw saveError;
+          }
         }, owned.controller.signal);
         // The write may have completed after navigation; retire only this draft identity.
         shared.clearAccepted(draft.activityId);
@@ -257,7 +365,7 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
           setPickerKey(null);
           setProgress(null);
         }
-        toast.success(t('scheduledMessage.saved'));
+        toast.success(t(repeating ? 'scheduledMessage.repeatSaved' : 'scheduledMessage.saved'));
         return true;
       } catch (error) {
         if (owner.current === owned) {
@@ -265,7 +373,8 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
           toast.error(
             error instanceof Error && error.message === 'SCHEDULE_TIME_PASSED'
               ? t('scheduledMessage.futureTime')
-              : error instanceof WorkspaceFeatureUnavailableError
+              : error instanceof WorkspaceFeatureUnavailableError ||
+                  error instanceof CloudMachineScheduleAlarmError
                 ? error.message
                 : t('scheduledMessage.saveError')
           );

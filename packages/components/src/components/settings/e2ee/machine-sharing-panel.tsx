@@ -9,8 +9,9 @@ import { Alert } from '@lody/ui/alert';
 import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
-import { ChevronDown } from 'lucide-react';
+import { ChevronDown, Plus, Trash2 } from 'lucide-react';
 import { CompactSection, CompactRow } from '../compact-layout';
+import { settingsSurface as surface } from '../surface';
 
 export type SharingProject = { id: string; name: string; rootPath?: string };
 export type SharingIssue =
@@ -57,6 +58,19 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
   },
   quiet: { color: colors.secondaryLabel, margin: 0, fontSize: text.footnoteSize },
+  projectButton: {
+    flexGrow: 1,
+    minWidth: 0,
+    margin: 0,
+    padding: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    color: 'inherit',
+    fontFamily: 'inherit',
+    fontSize: 'inherit',
+    textAlign: 'start',
+    cursor: 'pointer',
+  },
 });
 
 /** Pure settings surface. All authority and originals remain with the native host. */
@@ -72,6 +86,9 @@ export function MachineSharingPanel({
   onResign,
   onRefresh,
   onRetry,
+  onOpenProject,
+  onAddFolder,
+  onRemoveProject,
 }: {
   view?: E2eeMachineSharingView;
   projects: readonly SharingProject[];
@@ -84,6 +101,9 @@ export function MachineSharingPanel({
   onResign: () => void;
   onRefresh: () => void;
   onRetry: () => void;
+  onOpenProject?: (localProjectId: string) => void;
+  onAddFolder?: () => void;
+  onRemoveProject?: (project: SharingProject) => void;
 }) {
   const { t } = useTranslation();
   const unavailable =
@@ -94,11 +114,14 @@ export function MachineSharingPanel({
     issue === 'retry' ||
     issue === 'notOwned' ||
     issue === 'notShared';
+  // A re-read with a view already on screen (focus, ledger change) is background work: it
+  // neither locks the switches nor shows progress, so the page does not flicker.
+  const firstLoad = !!loading && !view;
   const pending = !!view?.pendingRequest || (!!retryable && issue !== 'conflict');
   const effective = !pending && !unavailable && !view.removed && view.sharedWithTeam;
   const disabled =
     busy ||
-    loading ||
+    firstLoad ||
     unavailable ||
     !view?.canManage ||
     view?.removed ||
@@ -107,27 +130,49 @@ export function MachineSharingPanel({
     (!!issue && issue !== 'generation');
   const pendingChangeShown = pendingChange ?? view?.pendingRequest?.change;
   const shownIssue = issue ?? (view?.removed ? 'removed' : undefined);
+  const knownProjectIds = new Set(projects.map((project) => project.id));
   const rows = [...projects];
   for (const id of view?.projects ?? [])
     if (!rows.some((row) => row.id === id)) rows.push({ id, name: id });
-  const status =
-    loading && !view
-      ? 'loading'
-      : unavailable
-        ? 'unavailable'
-        : pending
-          ? 'pending'
-          : effective
-            ? 'shared'
-            : 'private';
+  const status = firstLoad
+    ? 'loading'
+    : unavailable
+      ? 'unavailable'
+      : pending
+        ? 'pending'
+        : effective
+          ? 'shared'
+          : 'private';
+  // A manual re-read is a diagnostic tool, kept in Technical details while the policy
+  // reads fine. When it cannot be read (an issue, or nothing loaded) it is the next step,
+  // so it stands next to the message that asks for it.
+  const refreshVisible = shownIssue === 'unavailable' || !view;
+  const refreshButton = (
+    <Button variant="secondary" size="small" onClick={onRefresh} disabled={busy || loading}>
+      {t('e2ee.machineSharing.refresh')}
+    </Button>
+  );
   return (
-    <div {...stylex.props(styles.root)} aria-busy={!!busy || !!loading}>
-      <CompactSection title={t('e2ee.machineSharing.title')}>
+    <div {...stylex.props(styles.root)} aria-busy={!!busy || firstLoad}>
+      <CompactSection
+        title={t('e2ee.machineSharing.title')}
+        headerRight={
+          onAddFolder ? (
+            <Button type="button" variant="secondary" size="small" onClick={onAddFolder}>
+              <Plus aria-hidden size={14} />
+              {t('settings.machines.addFolder', 'Add folder')}
+            </Button>
+          ) : undefined
+        }
+      >
         <CompactRow
           label={t('e2ee.machineSharing.team')}
           helper={t('e2ee.machineSharing.audience')}
         >
-          <Badge>{t(`e2ee.machineSharing.state.${status}`)}</Badge>
+          {/* The switch already says shared or private; the badge names the other states. */}
+          {!view?.canManage || (status !== 'shared' && status !== 'private') ? (
+            <Badge>{t(`e2ee.machineSharing.state.${status}`)}</Badge>
+          ) : null}
           {view?.canManage ? (
             <Switch
               checked={effective}
@@ -137,33 +182,67 @@ export function MachineSharingPanel({
               onCheckedChange={(checked) => onChange({ kind: 'machine', sharedWithTeam: checked })}
             />
           ) : null}
-          {busy || loading ? <Spinner size="small" /> : null}
+          {busy || firstLoad ? <Spinner size="small" /> : null}
         </CompactRow>
         {rows.map((project) => {
           const stored = view?.projects.includes(project.id) ?? false;
-          return (
-            <CompactRow key={project.id} label={project.name} helper={project.rootPath}>
-              {view?.canManage ? (
-                <Switch
-                  checked={stored}
-                  disabled={!!disabled}
-                  aria-label={t('e2ee.machineSharing.projectToggle', { name: project.name })}
-                  onCheckedChange={(checked) =>
-                    onChange({
-                      kind: 'project',
-                      localProjectId: project.id,
-                      sharedWithTeam: checked,
-                    })
-                  }
-                />
-              ) : (
-                <Badge>
-                  {t(
-                    `e2ee.machineSharing.state.${unavailable ? 'unavailable' : effective && stored ? 'shared' : 'private'}`
-                  )}
-                </Badge>
+          const control = view?.canManage ? (
+            <Switch
+              checked={stored}
+              disabled={!!disabled}
+              aria-label={t('e2ee.machineSharing.projectToggle', { name: project.name })}
+              onCheckedChange={(checked) =>
+                onChange({
+                  kind: 'project',
+                  localProjectId: project.id,
+                  sharedWithTeam: checked,
+                })
+              }
+            />
+          ) : (
+            <Badge>
+              {t(
+                `e2ee.machineSharing.state.${unavailable ? 'unavailable' : effective && stored ? 'shared' : 'private'}`
               )}
-            </CompactRow>
+            </Badge>
+          );
+          const text = (
+            <>
+              <p {...stylex.props(surface.rowLabel)}>{project.name}</p>
+              {project.rootPath ? (
+                <p {...stylex.props(surface.rowHelper)}>{project.rootPath}</p>
+              ) : null}
+            </>
+          );
+          return (
+            <div key={project.id} {...stylex.props(surface.row)}>
+              {knownProjectIds.has(project.id) && onOpenProject ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenProject(project.id)}
+                  {...stylex.props(styles.projectButton)}
+                >
+                  <span {...stylex.props(surface.rowText)}>{text}</span>
+                </button>
+              ) : (
+                <div {...stylex.props(surface.rowText)}>{text}</div>
+              )}
+              <div {...stylex.props(surface.rowControl)}>
+                {control}
+                {knownProjectIds.has(project.id) && onRemoveProject ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="small"
+                    icon
+                    aria-label={t('settings.machines.unlinkFolder', 'Remove folder')}
+                    onClick={() => onRemoveProject(project)}
+                  >
+                    <Trash2 aria-hidden size={14} />
+                  </Button>
+                ) : null}
+              </div>
+            </div>
           );
         })}
         <div {...stylex.props(styles.notice)}>
@@ -222,8 +301,9 @@ export function MachineSharingPanel({
               </Alert.Root>
             </div>
           ) : null}
-          {/* Version and signer help diagnose a sync problem; the switches are the page. */}
-          <Collapsible.Root>
+          {/* Version, signer and a manual re-read help diagnose a sync problem; the switches
+              are the page. */}
+          <Collapsible.Root data-testid="machine-sharing-details">
             <Collapsible.Trigger render={<Button variant="ghost" size="small" />}>
               {t('e2ee.machineSharing.details')}
               <ChevronDown size={14} aria-hidden="true" />
@@ -246,12 +326,11 @@ export function MachineSharingPanel({
                     : t('e2ee.machineSharing.noSigner')}
                 </dd>
               </dl>
+              {refreshVisible ? null : <div {...stylex.props(styles.actions)}>{refreshButton}</div>}
             </Collapsible.Panel>
           </Collapsible.Root>
           <div {...stylex.props(styles.actions)}>
-            <Button variant="secondary" size="small" onClick={onRefresh} disabled={busy || loading}>
-              {t('e2ee.machineSharing.refresh')}
-            </Button>
+            {refreshVisible ? refreshButton : null}
             {retryable && view?.canManage ? (
               <Button size="small" onClick={onRetry} disabled={busy || loading}>
                 {t('e2ee.machineSharing.retry')}

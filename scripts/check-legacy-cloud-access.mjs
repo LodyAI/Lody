@@ -70,6 +70,19 @@ const safeNames = new Map([
 // Exact non-React owners, not a blanket bypass for new APIs. See --inventory.
 const exceptions = new Map([
   [
+    'apps/electron/src/main/services/native-cloud-access.ts',
+    new Map(
+      [
+        'machines:listVisibleMachines',
+        'localProjects:listVisibleLocalProjects',
+        'machines:listSessionAccess',
+      ].map((name) => [
+        name,
+        'Electron main native plaintext-cloud session visibility check; only invoked after E2EE-identity refusal and authenticated plaintext /api/loro-streams/token classification.',
+      ])
+    ),
+  ],
+  [
     'apps/cli/src/lib/github-token-manager.ts',
     new Map([
       ...[
@@ -206,6 +219,9 @@ const notificationWrappers = new Set([
   'useWorkspaceNotificationMutation',
 ]);
 const isLegacy = (name) => legacyModules.has(name.split(':')[0]) || legacyNames.has(name);
+const legacyStringHint = new RegExp(
+  `(?:${[...new Set([...legacyModules, ...[...legacyNames, ...safeNames.keys()].map((n) => n.split(':')[0])])].join('|')}):`
+);
 
 function chain(node) {
   if (ts.isIdentifier(node)) return [node.text];
@@ -222,6 +238,14 @@ function chain(node) {
 
 /** Check real API references, including import aliases and computed property names. */
 export function auditLegacyCloudSource(file, source) {
+  if (
+    !source.includes('@lody/cloud-api') &&
+    !source.includes('cloud-api-operations') &&
+    !source.includes('convex/server') &&
+    !source.includes('makeFunctionReference') &&
+    !legacyStringHint.test(source)
+  )
+    return { rows: [], errors: [] };
   const ast = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const apiRoots = new Set();
   const guardedCalls = new Set();

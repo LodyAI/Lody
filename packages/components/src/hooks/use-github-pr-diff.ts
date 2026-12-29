@@ -1,33 +1,76 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback } from 'react';
+import { useAtomValue } from 'jotai';
 import {
   githubCompareCommits,
   githubFetchFileBytesAtCommit,
   githubFetchPullRequestCommits,
   GitHubFileNotFoundError,
   GitHubFileTooLargeError,
-  type GitHubPullRequestCommit,
+  GitHubRateLimitError,
   type GitHubPullRequestFile,
   type GitHubReadRequestOptions,
+  type MachineId,
 } from '@lody/shared';
-import { useGitHubPrIdentity } from './use-github-pr-identity';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { resolvePrCompareRange, type PrCommitSelection } from '@/lib/github-pr-diff';
+import { useGitHubPrIdentity } from './use-github-pr-identity';
+import {
+  usePrDiffController,
+  type PrDiffState,
+  type PrFileContent,
+  type UsePrDiffResult,
+} from './use-pr-diff-controller';
 
-export type GitHubPrDiffState = 'idle' | 'loading' | 'ready' | 'error';
-export type GitHubPrFileContent =
-  | { status: 'loading' }
-  | { status: 'ready'; oldText: string; newText: string }
-  | { status: 'unavailable'; reason: 'binary' | 'large' | 'missing' | 'error' };
+export type GitHubPrDiffState = PrDiffState;
+export type GitHubPrFileContent = PrFileContent;
+export type UseGitHubPrDiffResult = UsePrDiffResult;
 
-export interface UseGitHubPrDiffResult {
-  state: GitHubPrDiffState;
-  commits: GitHubPullRequestCommit[];
-  files: GitHubPullRequestFile[];
-  range: ReturnType<typeof resolvePrCompareRange> | null;
-  mergeBaseSha: string | null;
-  error: Error | null;
-  contentByPath: ReadonlyMap<string, GitHubPrFileContent>;
-  refresh: () => Promise<void>;
-  loadFile: (file: GitHubPullRequestFile) => Promise<void>;
+function decodeUtf8Text(bytes: Uint8Array): string {
+  if (bytes.includes(0)) throw new Error('binary');
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error('binary');
+  }
+}
+
+/**
+ * Reconstructs hunk-level old/new text pairs from a GitHub unified diff patch.
+ * Used in unauthenticated public-repo mode (saving 2 API calls per file) and as
+ * a fallback when the GitHub contents endpoint hits rate limits.
+ */
+export function reconstructTextPairFromUnifiedPatch(
+  patch: string | null | undefined
+): { oldText: string; newText: string } | null {
+  if (!patch || !patch.trim()) return null;
+  const oldLines: string[] = [];
+  const newLines: string[] = [];
+  for (const rawLine of patch.split('\n')) {
+    if (rawLine.startsWith('@@')) {
+      if (oldLines.length > 0 || newLines.length > 0) {
+        oldLines.push('');
+        newLines.push('');
+      }
+      continue;
+    }
+    if (rawLine.startsWith('\\ No newline at end of file')) {
+      continue;
+    }
+    if (rawLine.startsWith('-')) {
+      oldLines.push(rawLine.slice(1));
+    } else if (rawLine.startsWith('+')) {
+      newLines.push(rawLine.slice(1));
+    } else if (rawLine.startsWith(' ')) {
+      const content = rawLine.slice(1);
+      oldLines.push(content);
+      newLines.push(content);
+    }
+  }
+  if (oldLines.length === 0 && newLines.length === 0) return null;
+  return {
+    oldText: oldLines.join('\n'),
+    newText: newLines.join('\n'),
+  };
 }
 
 export function useGitHubPrDiff(input: {
@@ -40,174 +83,179 @@ export function useGitHubPrDiff(input: {
   headSha?: string;
   selection: PrCommitSelection;
   visible?: boolean;
+  /** When set, route diff reads through this machine's local `gh` RPC (v4) instead of Cloud/anonymous APIs. */
+  machineFallbackMachineId?: MachineId | null;
 }): UseGitHubPrDiffResult {
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const useMachineGh = Boolean(input.machineFallbackMachineId && runtime);
   const identity = useGitHubPrIdentity({
     workspaceId: input.workspaceId,
     sessionId: input.sessionId,
     repoFullName: input.repoFullName,
     prNumber: input.prNumber,
+    enabled: !useMachineGh,
     visible: input.visible,
   });
   const { runRead: withGitHubTokenRetry } = identity;
+  const effectiveRepoFullName = useMachineGh
+    ? input.repoFullName?.trim() || null
+    : identity.repoFullName;
   const enabled = Boolean(
-    identity.readReady && input.repoFullName && input.prNumber && input.baseRef && input.headSha
+    (useMachineGh || identity.readReady) &&
+    effectiveRepoFullName &&
+    input.prNumber &&
+    input.baseRef &&
+    input.headSha
   );
-  const [state, setState] = useState<GitHubPrDiffState>('idle');
-  const [commits, setCommits] = useState<GitHubPullRequestCommit[]>([]);
-  const [files, setFiles] = useState<GitHubPullRequestFile[]>([]);
-  const [mergeBaseSha, setMergeBaseSha] = useState<string | null>(null);
-  const [error, setError] = useState<Error | null>(null);
-  const [contentByPath, setContentByPath] = useState<Map<string, GitHubPrFileContent>>(new Map());
   const requestKey = JSON.stringify([
-    identity.publicRead,
+    useMachineGh ? `machine:${input.machineFallbackMachineId}` : identity.publicRead,
     identity.repositoryId,
-    identity.repoFullName,
+    effectiveRepoFullName,
     input.prNumber,
     input.baseRef,
     input.baseSha,
     input.headSha,
     input.selection,
   ]);
-  const requestKeyRef = useRef(requestKey);
-  const inFlightRef = useRef<Map<string, Promise<void>>>(new Map());
-  useLayoutEffect(() => {
-    requestKeyRef.current = requestKey;
-  }, [requestKey]);
 
-  const range = useMemo(() => {
-    if (!input.baseRef || !input.headSha) return null;
-    return resolvePrCompareRange({
-      baseRef: input.baseRef,
+  const loadChanges = useCallback(async () => {
+    if (useMachineGh && input.machineFallbackMachineId && runtime) {
+      const res = await runtime.requestMachineGitHostControl(input.machineFallbackMachineId, {
+        action: 'github-pr-get-changes',
+        repoFullName: effectiveRepoFullName!,
+        prNumber: input.prNumber!,
+        baseRef: input.baseRef!,
+        ...(input.baseSha ? { baseSha: input.baseSha } : {}),
+        headSha: input.headSha!,
+        selection: input.selection,
+      });
+      if (!res.ok) {
+        throw new Error(res.error);
+      }
+      if (!res.mrChanges) {
+        throw new Error('Machine returned an empty GitHub changes payload.');
+      }
+      return res.mrChanges;
+    }
+    const options: GitHubReadRequestOptions = { cache: 'reload' };
+    const commits = await withGitHubTokenRetry(
+      input.workspaceId!,
+      effectiveRepoFullName!,
+      (token) =>
+        githubFetchPullRequestCommits(token, effectiveRepoFullName!, input.prNumber!, options),
+      identity.repositoryId
+    );
+    const nextRange = resolvePrCompareRange({
+      baseRef: input.baseRef!,
       baseSha: input.baseSha,
-      headSha: input.headSha,
+      headSha: input.headSha!,
       commits,
       selection: input.selection,
     });
-  }, [commits, input.baseRef, input.baseSha, input.headSha, input.selection]);
-
-  const refresh = useCallback(async () => {
-    if (!enabled || !identity.repoFullName || !input.prNumber) return;
-    const targetKey = requestKey;
-    const existing = inFlightRef.current.get(targetKey);
-    if (existing) return existing;
-    const run = (async () => {
-      setState('loading');
-      setError(null);
-      setFiles([]);
-      setMergeBaseSha(null);
-      setContentByPath(new Map());
-      try {
-        const options: GitHubReadRequestOptions = { cache: 'reload' };
-        const nextCommits = await withGitHubTokenRetry(
-          input.workspaceId!,
-          identity.repoFullName!,
-          (token) =>
-            githubFetchPullRequestCommits(token, identity.repoFullName!, input.prNumber!, options),
-          identity.repositoryId
-        );
-        if (requestKeyRef.current !== targetKey) return;
-        setCommits(nextCommits);
-        const nextRange = resolvePrCompareRange({
-          baseRef: input.baseRef!,
-          baseSha: input.baseSha,
-          headSha: input.headSha!,
-          commits: nextCommits,
-          selection: input.selection,
-        });
-        const comparison = await withGitHubTokenRetry(
-          input.workspaceId!,
-          identity.repoFullName!,
-          (token) =>
-            githubCompareCommits(
-              token,
-              identity.repoFullName!,
-              nextRange.from,
-              nextRange.to,
-              options
-            ),
-          identity.repositoryId
-        );
-        if (requestKeyRef.current !== targetKey) return;
-        setMergeBaseSha(comparison.mergeBaseSha);
-        setFiles(comparison.files);
-        setContentByPath(new Map());
-        setState('ready');
-      } catch (caught) {
-        if (requestKeyRef.current !== targetKey) return;
-        setState('error');
-        setError(caught instanceof Error ? caught : new Error(String(caught)));
-      } finally {
-        inFlightRef.current.delete(targetKey);
-      }
-    })();
-    inFlightRef.current.set(targetKey, run);
-    return run;
+    const comparison = await withGitHubTokenRetry(
+      input.workspaceId!,
+      effectiveRepoFullName!,
+      (token) =>
+        githubCompareCommits(token, effectiveRepoFullName!, nextRange.from, nextRange.to, options),
+      identity.repositoryId
+    );
+    return {
+      commits,
+      files: comparison.files,
+      mergeBaseSha: comparison.mergeBaseSha,
+    };
   }, [
-    enabled,
-    withGitHubTokenRetry,
-    identity.repoFullName,
+    effectiveRepoFullName,
     identity.repositoryId,
     input.baseRef,
     input.baseSha,
     input.headSha,
+    input.machineFallbackMachineId,
     input.prNumber,
     input.selection,
     input.workspaceId,
-    requestKey,
+    runtime,
+    useMachineGh,
+    withGitHubTokenRetry,
   ]);
 
-  useEffect(() => {
-    if (!enabled || input.visible === false) return;
-    void refresh();
-  }, [enabled, input.visible, refresh]);
-
-  const loadFile = useCallback(
-    async (file: GitHubPullRequestFile) => {
-      if (!enabled || !range || !identity.repoFullName || !input.workspaceId) {
-        return;
+  const loadFileContent = useCallback(
+    async ({
+      file,
+      baseSha,
+      headSha,
+    }: {
+      file: GitHubPullRequestFile;
+      baseSha: string;
+      headSha: string;
+    }): Promise<PrFileContent> => {
+      if (!effectiveRepoFullName) {
+        return { status: 'unavailable', reason: 'error' };
       }
-      const path = file.path;
-      const targetKey = requestKey;
-      const previous = contentByPath.get(path);
-      if (
-        previous?.status === 'loading' ||
-        previous?.status === 'ready' ||
-        previous?.status === 'unavailable'
-      ) {
-        return;
+      if (useMachineGh && input.machineFallbackMachineId && runtime) {
+        const res = await runtime.requestMachineGitHostControl(input.machineFallbackMachineId, {
+          action: 'github-pr-get-file-content',
+          repoFullName: effectiveRepoFullName,
+          path: file.path,
+          previousPath: file.previousPath ?? null,
+          baseSha,
+          headSha,
+          status: file.status,
+        });
+        if (res.ok && res.mrFileContent) {
+          if (res.mrFileContent.status === 'ready') {
+            return {
+              status: 'ready',
+              oldText: res.mrFileContent.oldText,
+              newText: res.mrFileContent.newText,
+            };
+          }
+          if (res.mrFileContent.reason === 'error') {
+            const fromPatch = reconstructTextPairFromUnifiedPatch(file.patch);
+            if (fromPatch) return { status: 'ready', ...fromPatch };
+          }
+          return { status: 'unavailable', reason: res.mrFileContent.reason };
+        }
+        const fromPatch = reconstructTextPairFromUnifiedPatch(file.patch);
+        if (fromPatch) return { status: 'ready', ...fromPatch };
+        return { status: 'unavailable', reason: 'error' };
       }
-      setContentByPath((current) => new Map(current).set(path, { status: 'loading' }));
+      if (!input.workspaceId) {
+        return { status: 'unavailable', reason: 'error' };
+      }
+      if (identity.publicRead) {
+        const fromPatch = reconstructTextPairFromUnifiedPatch(file.patch);
+        if (fromPatch) {
+          return { status: 'ready', ...fromPatch };
+        }
+      }
       try {
         const read = (token: string, ref: string, readPath: string) =>
-          githubFetchFileBytesAtCommit(token, identity.repoFullName!, readPath, ref);
-        const decode = (bytes: Uint8Array): string => {
-          if (bytes.includes(0)) throw new Error('binary');
-          try {
-            return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-          } catch {
-            throw new Error('binary');
-          }
-        };
+          githubFetchFileBytesAtCommit(token, effectiveRepoFullName, readPath, ref);
         const result = await withGitHubTokenRetry(
           input.workspaceId,
-          identity.repoFullName,
+          effectiveRepoFullName,
           async (token) => {
             const [oldBytes, newBytes] = await Promise.all([
               file.status === 'added'
                 ? Promise.resolve(new Uint8Array())
-                : read(token, mergeBaseSha ?? range.from, file.previousPath ?? path),
+                : read(token, baseSha, file.previousPath ?? file.path),
               file.status === 'removed'
                 ? Promise.resolve(new Uint8Array())
-                : read(token, range.to, path),
+                : read(token, headSha, file.path),
             ]);
-            return { oldText: decode(oldBytes), newText: decode(newBytes) };
+            return { oldText: decodeUtf8Text(oldBytes), newText: decodeUtf8Text(newBytes) };
           },
           identity.repositoryId
         );
-        if (requestKeyRef.current !== targetKey) return;
-        setContentByPath((current) => new Map(current).set(path, { status: 'ready', ...result }));
+        return { status: 'ready', ...result };
       } catch (caught) {
-        if (requestKeyRef.current !== targetKey) return;
+        if (caught instanceof GitHubRateLimitError) {
+          const fromPatch = reconstructTextPairFromUnifiedPatch(file.patch);
+          if (fromPatch) {
+            return { status: 'ready', ...fromPatch };
+          }
+        }
         const reason =
           caught instanceof GitHubFileTooLargeError
             ? 'large'
@@ -216,33 +264,31 @@ export function useGitHubPrDiff(input: {
               : caught instanceof Error && caught.message === 'binary'
                 ? 'binary'
                 : 'error';
-        setContentByPath((current) =>
-          new Map(current).set(path, { status: 'unavailable', reason })
-        );
+        return { status: 'unavailable', reason };
       }
     },
     [
-      contentByPath,
-      enabled,
-      withGitHubTokenRetry,
-      identity.repoFullName,
+      effectiveRepoFullName,
+      identity.publicRead,
       identity.repositoryId,
+      input.machineFallbackMachineId,
       input.workspaceId,
-      mergeBaseSha,
-      requestKey,
-      range,
+      runtime,
+      useMachineGh,
+      withGitHubTokenRetry,
     ]
   );
 
-  return {
-    state: enabled ? state : 'idle',
-    commits,
-    files,
-    range,
-    mergeBaseSha,
-    error: identity.error ?? error,
-    contentByPath,
-    refresh,
-    loadFile,
-  };
+  return usePrDiffController({
+    enabled,
+    visible: input.visible,
+    requestKey,
+    baseRef: input.baseRef,
+    baseSha: input.baseSha,
+    headSha: input.headSha,
+    selection: input.selection,
+    externalError: useMachineGh ? null : identity.error,
+    loadChanges,
+    loadFileContent,
+  });
 }

@@ -113,3 +113,19 @@ test('plays, pauses, and seeks a video attachment in the right sidebar via custo
 
   await page.screenshot({ path: testInfo.outputPath('desktop-sidebar-video-player.png') });
 });
+
+test('plays large audio only on demand and seeks past the first 5 MiB', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/iframe.html?id=sessions-sessionfilebinarypreview--wav-audio&viewMode=story');
+  const audio = page.getByLabel('recording.wav');
+  await expect(audio).toBeVisible();
+  await expect.poll(() => audio.evaluate((el: HTMLAudioElement) => el.duration)).toBe(32);
+  expect(await audio.evaluate((el: HTMLAudioElement) => el.paused)).toBe(true);
+  await audio.evaluate(async (el: HTMLAudioElement) => {
+    el.currentTime = 30;
+    await el.play();
+  });
+  await expect
+    .poll(() => audio.evaluate((el: HTMLAudioElement) => el.currentTime))
+    .toBeGreaterThan(30);
+});

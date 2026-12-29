@@ -193,8 +193,6 @@ export class PrPollerStateStore {
     this.disabled = false;
   }
 
-  // ------------------------------------------------------------------ internal
-
   private run(sql: string, params: ReadonlyArray<string | number | null>): void {
     const db = this.ensureDb();
     if (!db) {

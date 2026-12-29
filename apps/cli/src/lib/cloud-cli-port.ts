@@ -1,8 +1,15 @@
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
+import { cliStreamsHost } from '@/utils/streams-attribution';
 import { hostname, type as osType, release as osRelease } from 'node:os';
 import { getLodyCLIVersion } from '@/utils';
 import { syncAccountUsageSharing } from '@lody/shared/node/usage-sharing';
+import { clearCliAnalyticsBuffer } from '@/lib/analytics/posthog';
 import { makeInlineVersionReadHead, sharingReplySchemas } from '@lody/e2ee-machine-sharing/schemas';
-import { StreamsClient } from '@loro-dev/streams-client';
+import {
+  StreamsClient,
+  configureLodyStreamsRoutes,
+  releaseLodyStreamsRoutes,
+} from '@loro-dev/streams-client';
 import {
   CloudE2eeMemberRemoved,
   CloudE2eeDeviceRevoked,
@@ -11,8 +18,10 @@ import {
 import { Effect } from 'effect';
 import { SessionAttachmentTransfer } from './session-attachment-transfer';
 import { getCliPlatformKind } from './cli-platform';
-import { LODY_AUTH_URL, LODY_SERVER_URL } from '@/utils/const';
-import { SimulatorIceServersSchema } from '@/ios-simulator/webrtc-protocol';
+import { LODY_AUTH_URL, LODY_SERVER_URL, SITE_URL } from '@/utils/const';
+import type { TodayAssetTransport } from '@lody/shared';
+import { createTodayAssetHttpTransport } from '@lody/cloud-api/today-assets';
+import { SimulatorIceServersSchema } from '@/device-preview/webrtc';
 import { ConvexClient, ConvexHttpClient } from 'convex/browser';
 import { z } from 'zod';
 import {
@@ -39,15 +48,15 @@ import {
   LoroStreamsTokenPorts,
   deriveConvexSiteUrl,
   normalizeBaseUrl,
-  RoostCloudHistoryRequestError,
-  roostCloudHistoryGrantSchema,
 } from '@lody/shared';
 import {
+  createCloudFsMemoryStoragePort,
   resolveRuntimeArtifactsBaseUrl,
   createLocalCloudPort,
   type CloudE2eePort,
   type CloudAccessSnapshot,
   type CloudBillingPort,
+  type CloudMemoryStoragePort,
   type CloudPort,
   type CloudSessionSharingPort,
   type CloudStreamsTokenPort,
@@ -60,6 +69,7 @@ import type { Logger } from '@/utils/logger';
 import { getCliHttpFetch } from '@/utils/http-transport';
 import {
   canUseMachineForCliToken,
+  ensureCloudMachineAwakeForCliToken,
   getWorkspaceBillingEntitlementForCliToken,
   parseMachineWorkspaceEntitlement,
   registerMachineAccessForCliToken,
@@ -83,6 +93,8 @@ export interface CloudCliPortOptions {
   serverBaseUrl: string;
   /** Optional operator mirror; the public artifact channel is the default. */
   runtimeArtifactsBaseUrl?: string;
+  /** Explicit override for the cloud memory adapter (`null` disables it). */
+  memoryStorage?: CloudMemoryStoragePort | null;
   logger: Logger;
 }
 
@@ -322,7 +334,7 @@ const consumeInlineMachineBootstrap = (key: string): E2eeMachineBootstrapReply |
 };
 
 export function createCloudE2eePort(
-  options: Pick<CloudCliPortOptions, 'authBaseUrl' | 'logger'> & { token?: string }
+  options: Pick<CloudCliPortOptions, 'authBaseUrl' | 'authSiteUrl' | 'logger'> & { token?: string }
 ): CloudE2eePort {
   const displayReports = new Map<string, string>();
   const reportDisplay = (input: { workspaceId: string; credential: string }) => {
@@ -353,6 +365,9 @@ export function createCloudE2eePort(
     return signal ? AbortSignal.any([signal, timeout]) : timeout;
   };
   const authBaseUrl = normalizeBaseUrl(options.authBaseUrl);
+  const authSiteUrl = normalizeBaseUrl(
+    options.authSiteUrl?.trim() || deriveConvexSiteUrl(authBaseUrl)
+  );
   const fetchImpl = getCliHttpFetch({ logger: options.logger });
   const transientGatewayStatuses = new Set([502, 503, 504]);
   const transientRetryDelaysMs = [60, 150] as const;
@@ -425,6 +440,7 @@ export function createCloudE2eePort(
     bucketId: z.string().min(1),
     gatewayBaseUrl: z.string().url(),
     shardHostSuffix: z.string().min(1).max(253).optional(),
+    routeCandidates: z.array(z.string().max(32)).max(8).optional(),
     expiresIn: z.number().int().positive().max(900),
     expiresAt: z.number().int().positive(),
   });
@@ -457,8 +473,8 @@ export function createCloudE2eePort(
   const inlineMailboxFetch = makeInlineMailboxFetch();
   const inlineMachineComplete = makeInlineMachineComplete();
   const batchMailboxStatus = makeBatchMailboxStatus();
-  const selfStatusCache = makeMailboxStatusCache({ ttlMs: 1000 });
-  const withinRoundCache = makeMailboxStatusCache({ ttlMs: 200 });
+  const selfStatusCache = makeMailboxStatusCache({ ttlMs: 5_000 });
+  const withinRoundCache = makeMailboxStatusCache({ ttlMs: 5_000 });
   const selfRecipients = new Map<string, string>();
   const inlineMailboxReads = new Map<string, string>();
   const inlineMailboxStatuses = new Map<
@@ -545,23 +561,37 @@ export function createCloudE2eePort(
         signal
       );
       const streamId = getLoroStreamIdForDocId(input.workspaceId as WorkspaceId, input.docId);
-      const streams = new StreamsClient({
-        url: `${getLoroStreamsBaseUrl(token.gatewayBaseUrl)}/ds/${encodeURIComponent(token.bucketId)}/${encodeURIComponent(streamId)}`,
-        fetch: fetchImpl,
-        auth: token.token,
-      });
-      const result = await streams.readBackwardMessages({
-        before: input.before,
-        pageBytes: 256 * 1024,
-        maxMessageBytes: 64 * 1024 * 1024,
-        signal,
-      });
-      if (!result.ok) throw result.result;
-      return {
-        messages: result.result.messages,
-        before: result.result.startOffset,
-        atStart: result.result.atRetainedStart,
-      };
+      // This read holds its own grant: the process-wide route selector must not
+      // route it beyond what this grant offers.
+      const routeOwner = {};
+      configureLodyStreamsRoutes(
+        { ...token, expiresAtMs: Date.now() + token.expiresIn * 1000 },
+        routeOwner
+      );
+      try {
+        const streams = new StreamsClient({
+          url: `${getLoroStreamsBaseUrl(token.gatewayBaseUrl)}/ds/${encodeURIComponent(token.bucketId)}/${encodeURIComponent(streamId)}`,
+          fetch: createStreamsAttribution(cliStreamsHost, {
+            target: token.gatewayBaseUrl,
+            fetch: fetchImpl,
+          }).fetch as typeof fetch,
+          auth: token.token,
+        });
+        const result = await streams.readBackwardMessages({
+          before: input.before,
+          pageBytes: 256 * 1024,
+          maxMessageBytes: 64 * 1024 * 1024,
+          signal,
+        });
+        if (!result.ok) throw result.result;
+        return {
+          messages: result.result.messages,
+          before: result.result.startOffset,
+          atStart: result.result.atRetainedStart,
+        };
+      } finally {
+        releaseLodyStreamsRoutes(routeOwner);
+      }
     },
     getHistory: async (input, signal) => {
       let status: number | undefined;
@@ -585,6 +615,21 @@ export function createCloudE2eePort(
       }
     },
     getContentToken: (input, signal) => getContentToken(input, withTimeoutSignal(30_000, signal)),
+    readPrivateDirectory: (input, signal) =>
+      client(withTimeoutSignal(30_000, signal)).query(api.e2eePrivateKeys.directory, {
+        ...input,
+        ...(options.token === undefined ? {} : { cliToken: options.token }),
+      }),
+    readPrivatePolicy: (input, signal) =>
+      client(withTimeoutSignal(30_000, signal)).query(api.e2eePrivateKeys.policy, {
+        ...input,
+        ...(options.token === undefined ? {} : { cliToken: options.token }),
+      }),
+    readPrivateBranch: (input, signal) =>
+      client(withTimeoutSignal(30_000, signal)).query(api.e2eePrivateKeys.read, {
+        ...input,
+        ...(options.token === undefined ? {} : { cliToken: options.token }),
+      }),
     readEpochGroup: (input, signal) =>
       client(withTimeoutSignal(30_000, signal)).query(api.e2eeEpochStaging.readGroup, {
         workspaceId: input.workspaceId,
@@ -627,15 +672,20 @@ export function createCloudE2eePort(
         case 'put': {
           const parsedPut = common.extend({ id: z.string(), frameHex: z.string() }).parse(input);
           const accessArgs = accessOf(parsedPut);
-          selfStatusCache.invalidateAccess(accessArgs);
-          withinRoundCache.invalidateAccess(accessArgs);
-          const rawReply = await inlineMailboxPut(
-            {
-              ...parsedPut,
-              ...(options.token === undefined ? {} : { cliToken: options.token }),
-            },
-            (args) => connection.mutation(api.e2eeMailbox.put, args)
-          );
+          let rawReply: unknown;
+          try {
+            rawReply = await inlineMailboxPut(
+              {
+                ...parsedPut,
+                ...(options.token === undefined ? {} : { cliToken: options.token }),
+              },
+              (args) => connection.mutation(api.e2eeMailbox.put, args)
+            );
+          } catch (error) {
+            selfStatusCache.invalidateAccess(accessArgs);
+            withinRoundCache.invalidateAccess(accessArgs);
+            throw error;
+          }
           const receipt = e2eeMailboxReplySchemas.put.parse(rawReply);
           if (receipt !== null) {
             cacheBounded(
@@ -745,44 +795,51 @@ export function createCloudE2eePort(
             if (cachedStatus !== undefined) {
               reply = cachedStatus;
             } else {
-              let usedSingle = false;
-              const statusReply = signal
-                ? await (async () => {
-                    usedSingle = true;
-                    return e2eeMailboxReplySchemas.status.parse(
+              if (signal?.aborted) {
+                throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+              }
+              const batchPromise = batchMailboxStatus(
+                { ...accessArgs, slot: parsedStatus.slot },
+                {
+                  single: async (args) =>
+                    e2eeMailboxReplySchemas.status.parse(
                       await client(withTimeoutSignal(30_000, signal)).query(
                         api.e2eeMailbox.status,
-                        { ...accessArgs, slot: parsedStatus.slot }
+                        args
                       )
-                    );
-                  })()
-                : await batchMailboxStatus(
-                    { ...accessArgs, slot: parsedStatus.slot },
-                    {
-                      single: async (args) => {
-                        usedSingle = true;
-                        return e2eeMailboxReplySchemas.status.parse(
-                          await client(AbortSignal.timeout(30_000)).query(
-                            api.e2eeMailbox.status,
-                            args
-                          )
-                        );
-                      },
-                      batch: async (args) =>
-                        e2eeMailboxReplySchemas.batchStatus.parse(
-                          await client(AbortSignal.timeout(30_000)).query(
-                            api.e2eeMailbox.batchStatus,
-                            args
-                          )
-                        ),
-                    }
-                  );
-              if (usedSingle) {
-                if (selfRecipients.get(accessKeyOf(parsedStatus)) === parsedStatus.slot.recipient) {
-                  selfStatusCache.set(accessArgs, statusReply);
-                } else {
-                  withinRoundCache.set(accessArgs, statusReply);
+                    ),
+                  batch: async (args) =>
+                    e2eeMailboxReplySchemas.batchStatus.parse(
+                      await client(AbortSignal.timeout(30_000)).query(
+                        api.e2eeMailbox.batchStatus,
+                        args
+                      )
+                    ),
                 }
+              );
+              const statusReply = signal
+                ? await new Promise<z.infer<typeof e2eeMailboxReplySchemas.status>>(
+                    (resolve, reject) => {
+                      const onAbort = () =>
+                        reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+                      signal.addEventListener('abort', onAbort, { once: true });
+                      batchPromise.then(
+                        (value) => {
+                          signal.removeEventListener('abort', onAbort);
+                          resolve(value);
+                        },
+                        (error) => {
+                          signal.removeEventListener('abort', onAbort);
+                          reject(error);
+                        }
+                      );
+                    }
+                  )
+                : await batchPromise;
+              if (selfRecipients.get(accessKeyOf(parsedStatus)) === parsedStatus.slot.recipient) {
+                selfStatusCache.set(accessArgs, statusReply);
+              } else {
+                withinRoundCache.set(accessArgs, statusReply);
               }
               reply = statusReply;
             }
@@ -833,6 +890,11 @@ export function createCloudE2eePort(
         }).pipe(Effect.provideService(LoroStreamsTokenPorts, ports));
         return { ...provider, getBucketId: () => bucketId };
       }),
+    snapshotRoutes: {
+      origin: authSiteUrl,
+      ...(options.token !== undefined ? { cliToken: options.token } : {}),
+      fetch: fetchImpl,
+    },
   };
 }
 
@@ -851,6 +913,7 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
       if (typeof enabled !== 'boolean') return;
       try {
         syncAccountUsageSharing(enabled);
+        if (!enabled) clearCliAnalyticsBuffer();
       } catch {
         // Keep current local state if disk write fails.
       }
@@ -885,19 +948,6 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
     logger: options.logger,
   });
   const billing = createCloudBillingPort({ token: options.token });
-  const requestRoostHistory = async (operation: string, request: object, signal: AbortSignal) => {
-    const response = await getCliHttpFetch({ logger: options.logger })(
-      new URL(`/api/session-history/roost-${operation}`, authSiteUrl),
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${options.token}` },
-        body: JSON.stringify(request),
-        signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-      }
-    );
-    if (!response.ok) throw new RoostCloudHistoryRequestError(response.status);
-    return response;
-  };
 
   return {
     kind: 'cloud',
@@ -905,18 +955,46 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
     sessionSharing: createCloudSessionSharingPort(options),
     identity: options.identity,
     access: {
-      roostHistory: {
-        async uploadGrant(request, signal) {
-          const response = await requestRoostHistory('write-grant', request, signal);
-          return roostCloudHistoryGrantSchema.parse(await response.json());
-        },
-        async publish(request, signal) {
-          await requestRoostHistory('publish', request, signal);
-        },
-        async unpublish(request, signal) {
-          await requestRoostHistory('unpublish', request, signal);
-        },
-      },
+      ...(authSiteUrl.startsWith('https://')
+        ? {
+            authorizeCollabRead: async (request, signal) => {
+              const endpoint = new URL('/api/rpc/authorize-session-read', authSiteUrl);
+              if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password)
+                return null;
+              const response = await getCliHttpFetch({ logger: options.logger })(endpoint, {
+                method: 'POST',
+                redirect: 'error',
+                credentials: 'omit',
+                cache: 'no-store',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: 'Bearer ' + options.token,
+                },
+                body: JSON.stringify(request),
+                signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+              });
+              if (response.status !== 200 || !response.body) {
+                await response.body?.cancel();
+                return null;
+              }
+              const reader = response.body.getReader();
+              const chunks: Uint8Array[] = [];
+              let size = 0;
+              try {
+                for (;;) {
+                  const { value, done } = await reader.read();
+                  if (done) break;
+                  size += value.length;
+                  if (size > 8192) return null;
+                  chunks.push(value);
+                }
+                return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+              } finally {
+                await reader.cancel();
+              }
+            },
+          }
+        : {}),
       verifySessionHistoryRead: async (request) => {
         const response = await getCliHttpFetch({ logger: options.logger })(
           new URL(
@@ -994,6 +1072,7 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
       },
       registerMachineAccess: async (request) => {
         await registerMachineAccessForCliToken({
+          codeCollabV3StreamsContext: request.codeCollabV3StreamsContext,
           token: options.token,
           workspaceId: request.workspaceId,
           machineId: request.machineId,
@@ -1037,6 +1116,8 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
           update: input.update as SessionUsageUpdate,
         }),
       flushSessionUsage: async (sessionId) => await usageService.flushSessionUsage(sessionId),
+      flushWorkspaceUsage: async (workspaceId) =>
+        await usageService.flushWorkspaceUsage(workspaceId),
     },
     billing,
     githubTokens: {
@@ -1064,6 +1145,14 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
       logger: options.logger,
     }),
     attachmentUpload: { serverBaseUrl },
+    memoryStorage:
+      options.memoryStorage !== undefined
+        ? options.memoryStorage
+        : createCloudFsMemoryStoragePort({
+            apiBaseUrl: authSiteUrl,
+            getBearerToken: () => options.token,
+            fetch: getCliHttpFetch({ logger: options.logger }),
+          }),
     remoteAutomation: {
       verifyControl: async (input) => {
         const response = await getCliHttpFetch({ logger: options.logger })(
@@ -1122,6 +1211,19 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
     runtimeArtifacts: {
       baseUrl: resolveRuntimeArtifactsBaseUrl(options.runtimeArtifactsBaseUrl),
     },
+    ensureCloudMachineAwake: async (request) =>
+      await ensureCloudMachineAwakeForCliToken({
+        cliToken: options.token,
+        workspaceId: request.workspaceId,
+        lodyMachineId: request.machineId,
+        ...(request.requesterUserId !== undefined
+          ? { requesterUserId: request.requesterUserId }
+          : {}),
+        ...(request.localProjectId !== undefined ? { localProjectId: request.localProjectId } : {}),
+        ...(request.callerObservedOffline !== undefined
+          ? { callerObservedOffline: request.callerObservedOffline }
+          : {}),
+      }),
     dispose: async () => {
       stopUsageSharingSync();
       await githubTokenManagers.shutdownAll();
@@ -1140,6 +1242,37 @@ export function createCommandAttachmentTransfer(
   if (localWorkspace || getCliPlatformKind() === 'local') return undefined;
   if (!LODY_SERVER_URL?.trim()) throw new Error('cloud_attachment_upload_unavailable');
   return new SessionAttachmentTransfer(token, LODY_SERVER_URL, encrypted);
+}
+
+/**
+ * Today's cloud half for one-shot commands and MCP: the Web app origin (node
+ * `webUrl`s and trusted https targets) and the image asset transport. Encrypted
+ * workspaces pass their attachment grant for the chunk routes. Undefined for
+ * local builds and local-only workspaces, which never construct a cloud client.
+ */
+export function createCommandTodayCloud(
+  token: string,
+  localWorkspace = false,
+  encryptedAttachmentToken?: () => Promise<string>
+): { webOrigin: string; assets?: TodayAssetTransport } | undefined {
+  if (localWorkspace || getCliPlatformKind() === 'local') return undefined;
+  const server = LODY_SERVER_URL?.trim();
+  return {
+    webOrigin: SITE_URL,
+    ...(server
+      ? {
+          assets: createTodayAssetHttpTransport({
+            apiBaseUrl: server,
+            token: async (kind) => {
+              if (kind === 'plaintext') return token;
+              if (!encryptedAttachmentToken) throw new Error('e2ee_attachment_unavailable');
+              return await encryptedAttachmentToken();
+            },
+            fetch: getCliHttpFetch(),
+          }),
+        }
+      : {}),
+  };
 }
 
 /** A cloud machine authenticated only to one admitted encrypted workspace. No account APIs. */
@@ -1188,6 +1321,9 @@ export function createCloudE2eeMachinePort(options: {
   ]);
   const e2ee = createCloudE2eePort({ authBaseUrl: options.authBaseUrl, logger: options.logger });
   const machineSharing = e2ee.machineSharing;
+  const readPrivateDirectory = e2ee.readPrivateDirectory;
+  const readPrivatePolicy = e2ee.readPrivatePolicy;
+  const readPrivateBranch = e2ee.readPrivateBranch;
   const readEpochGroup = e2ee.readEpochGroup;
   const readExecutionOriginPage = e2ee.readExecutionOriginPage;
   const completeMachinePairing = e2ee.completeMachinePairing;
@@ -1274,6 +1410,30 @@ export function createCloudE2eeMachinePort(options: {
         bound(input);
         return e2ee.getContentToken(input, signal);
       },
+      ...(readPrivateDirectory
+        ? {
+            readPrivateDirectory: (input, signal) => {
+              bound(input);
+              return readPrivateDirectory(input, signal);
+            },
+          }
+        : {}),
+      ...(readPrivatePolicy
+        ? {
+            readPrivatePolicy: (input, signal) => {
+              bound(input);
+              return readPrivatePolicy(input, signal);
+            },
+          }
+        : {}),
+      ...(readPrivateBranch
+        ? {
+            readPrivateBranch: (input, signal) => {
+              bound(input);
+              return readPrivateBranch(input, signal);
+            },
+          }
+        : {}),
       ...(readEpochGroup
         ? {
             readEpochGroup: (input, signal) => {
@@ -1368,6 +1528,46 @@ export function createCloudRemoteMachinePairingClaim(options: {
   };
 }
 
+/**
+ * Best-effort pre-claim lookup of workspace name and account email for terminal display.
+ * Returns `null` on any transport, HTTP, or schema failure so older relays never block pairing.
+ */
+export function createCloudRemoteMachinePairingDescribe(options: {
+  ingressUrl: string;
+  logger: Logger;
+}) {
+  if (getCliPlatformKind() !== 'cloud') throw new Error('e2ee_unavailable');
+  const endpoint = new URL('/api/e2ee/machine-pairing/describe', options.ingressUrl);
+  const transport = getCliHttpFetch({ logger: options.logger });
+  return async (
+    body: string,
+    signal: AbortSignal
+  ): Promise<{
+    pairingSessionId: string;
+    accountEmail: string | null;
+    workspaceName: string | null;
+  } | null> => {
+    try {
+      const response = await transport(endpoint, {
+        method: 'POST',
+        redirect: 'error',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
+      });
+      if (!response.ok) return null;
+      const parsed = await response.json().catch(() => null);
+      if (!parsed || typeof parsed !== 'object') return null;
+      const { RemoteMachineDescribeResponseSchema } =
+        await import('@lody/shared/e2ee-remote-pairing');
+      const checked = RemoteMachineDescribeResponseSchema.safeParse(parsed);
+      return checked.success ? checked.data : null;
+    } catch {
+      return null;
+    }
+  };
+}
+
 /** Ordinary source-daemon preflight; metadata is routing evidence under the UI trust model. */
 export async function canReadSessionForCliRequester(input: {
   token: string;
@@ -1420,4 +1620,34 @@ export async function resolveWorkspaceUserProfileForCli(input: {
     userId: input.userId,
   });
   return raw ?? null;
+}
+
+/**
+ * Remove this machine from its owner's account with the machine's own credential.
+ * Bounded: uninstall continues locally when Lody is unreachable or refuses.
+ */
+export async function deregisterMachineFromCliToken(input: {
+  token: string;
+  machineId: string;
+  timeoutMs?: number;
+}): Promise<{ revokedCredentialCount: number; removedWorkspaceCount: number }> {
+  const authUrl = LODY_AUTH_URL;
+  if (!authUrl) throw new Error('Lody is not configured in this build');
+  const signal = AbortSignal.timeout(input.timeoutMs ?? 15_000);
+  const client = new ConvexHttpClient(normalizeBaseUrl(authUrl), {
+    logger: false,
+    fetch: (resource, init) => fetch(resource, { ...init, signal }),
+  });
+  return z
+    .object({
+      revokedCredentialCount: z.number().int().nonnegative(),
+      removedWorkspaceCount: z.number().int().nonnegative(),
+    })
+    .strict()
+    .parse(
+      await client.mutation(api.machines.deregisterMachineFromCliToken, {
+        machineId: input.machineId,
+        cliToken: input.token,
+      })
+    );
 }

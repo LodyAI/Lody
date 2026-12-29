@@ -138,4 +138,50 @@ describe('scrubInheritedClaudeAuthEnv', () => {
     expect(out.CLAUDE_CONFIG_DIR).toBeUndefined();
     expect(out.ANTHROPIC_API_KEY).toBe('sk-from-config');
   });
+
+  it('strips inherited CLAUDE_CODE_OAUTH_TOKEN and descriptor vars when CLAUDE_CONFIG_DIR is configured', () => {
+    const out = scrubInheritedClaudeAuthEnv(
+      {
+        CLAUDE_CONFIG_DIR: '/Users/u/.claude-work',
+        CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-inherited',
+        CLAUDE_CODE_OAUTH_REFRESH_TOKEN: 'refresh-inherited',
+        CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: '3',
+        CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR: '4',
+        CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR: '5',
+        CLAUDE_CODE_CUSTOM_OAUTH_URL: 'https://custom.example',
+        CLAUDE_CODE_OAUTH_CLIENT_ID: 'client-id',
+        CLAUDE_CODE_SESSION_ACCESS_TOKEN: 'session-tok',
+        CLAUDE_CODE_HOST_AUTH_ENV_VAR: 'CUSTOM_VAR',
+        CLAUDE_CODE_HOST_CREDS_FILE: '/tmp/creds.json',
+        CLAUDE_SECURESTORAGE_CONFIG_DIR: '/Users/u/.claude-sec',
+      },
+      { CLAUDE_CONFIG_DIR: '/Users/u/.claude-work' }
+    );
+    expect(out.CLAUDE_CONFIG_DIR).toBe('/Users/u/.claude-work');
+    expect(out.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    expect(out.CLAUDE_CODE_OAUTH_REFRESH_TOKEN).toBeUndefined();
+    expect(out.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR).toBeUndefined();
+    expect(out.CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR).toBeUndefined();
+    expect(out.CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR).toBeUndefined();
+    expect(out.CLAUDE_CODE_CUSTOM_OAUTH_URL).toBeUndefined();
+    expect(out.CLAUDE_CODE_OAUTH_CLIENT_ID).toBeUndefined();
+    expect(out.CLAUDE_CODE_SESSION_ACCESS_TOKEN).toBeUndefined();
+    expect(out.CLAUDE_CODE_HOST_AUTH_ENV_VAR).toBeUndefined();
+    expect(out.CLAUDE_CODE_HOST_CREDS_FILE).toBeUndefined();
+    expect(out.CLAUDE_SECURESTORAGE_CONFIG_DIR).toBeUndefined();
+  });
+
+  it('CLAUDE_CODE_OAUTH_TOKEN in user config triggers scrub of inherited auth and routing vars', () => {
+    const out = scrubInheritedClaudeAuthEnv(
+      {
+        ANTHROPIC_API_KEY: 'sk-inherited',
+        CLAUDE_CONFIG_DIR: '/Users/u/.claude-from-shell',
+        CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-explicit',
+      },
+      { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-explicit' }
+    );
+    expect(out.CLAUDE_CODE_OAUTH_TOKEN).toBe('sk-ant-oat01-explicit');
+    expect(out.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(out.CLAUDE_CONFIG_DIR).toBeUndefined();
+  });
 });

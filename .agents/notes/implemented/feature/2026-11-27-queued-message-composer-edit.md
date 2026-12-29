@@ -2,7 +2,6 @@
 
 Status: implemented
 Translation: current
-Supersedes: [queued edit operation ownership](../../archived/bug-fix/2026-10-13-queued-edit-operation-ownership.md)
 
 [中文](2026-11-27-queued-message-composer-edit.zh.md)
 

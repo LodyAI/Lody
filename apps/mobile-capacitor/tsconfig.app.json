@@ -9,6 +9,7 @@
     "skipLibCheck": true,
     /* Bundler mode */
     "moduleResolution": "bundler",
+    "resolveJsonModule": true,
     "allowImportingTsExtensions": true,
     "moduleDetection": "force",
     "noEmit": true,
@@ -20,7 +21,6 @@
     "noFallthroughCasesInSwitch": true,
     "noUncheckedSideEffectImports": true,
     "paths": {
-      "@/components/settings/account-setting": ["./src/recovery/recovery-account-setting.tsx"],
       "*": ["./*"],
       "react": ["./node_modules/@types/react"],
       "react/jsx-runtime": ["./node_modules/@types/react/jsx-runtime"],
@@ -38,8 +38,11 @@
       "@/lib/*": ["../../packages/components/src/lib/*"],
       "@/hooks": ["../../packages/components/src/hooks"],
       "@/hooks/*": ["../../packages/components/src/hooks/*"],
+      "@/queries": ["../../packages/components/src/queries"],
+      "@/queries/*": ["../../packages/components/src/queries/*"],
       "@/atoms": ["../../packages/components/src/atoms"],
       "@/atoms/*": ["../../packages/components/src/atoms/*"],
+      "@/assets/*": ["../../packages/components/src/assets/*"],
       "@/i18n": ["../../packages/components/src/i18n"],
       "@/theme-provider": ["../../packages/components/src/theme-provider"]
     }
