@@ -159,7 +159,7 @@ import { useRouter } from '@tanstack/react-router';
 import { Spinner } from '@lody/ui/spinner';
 import { Switch } from '@lody/ui/switch';
 import { Button } from '@lody/ui/button';
-import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
 import { WINDOW_DRAG_EXEMPT_CLASS } from '@/ui/window-drag-region';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { matchesKeyboardEvent } from '@/lib/commands/key-matcher';
@@ -3013,7 +3013,7 @@ export const SessionChatInterface = memo(
     const isMobile = useIsMobile();
     const isNativeApp = isNativeAppShell();
     const hidesBillingUi = isMobile || isNativeApp;
-    const isElectronFullscreen = useElectronFullscreen();
+    const macWindowControlsOverPage = useMacWindowControlsOverPage();
     const resolvedTheme = useResolvedTheme();
     const isDark = resolvedTheme === 'dark';
     const postHog = usePostHog();
@@ -9155,10 +9155,7 @@ export const SessionChatInterface = memo(
                     endSlot={headerEndSlot}
                     nativeApp={isNativeApp}
                     reserveMacTrafficLightInset={
-                      !isNativeApp &&
-                      Boolean(headerStartSlot) &&
-                      isMacOSElectronRenderer() &&
-                      !isElectronFullscreen
+                      Boolean(headerStartSlot) && macWindowControlsOverPage
                     }
                   />
                 </ErrorBoundary>

@@ -1,5 +1,11 @@
 // @vitest-environment jsdom
-import React, { act, forwardRef, useImperativeHandle, type HTMLAttributes } from 'react';
+import React, {
+  act,
+  forwardRef,
+  useImperativeHandle,
+  useLayoutEffect,
+  type HTMLAttributes,
+} from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -13,8 +19,18 @@ vi.mock('../src/ui/resizable', () => ({
   ResizablePanelGroup: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
   ResizablePanel: forwardRef<
     unknown,
-    { children: React.ReactNode; id?: string; style?: React.CSSProperties }
-  >(function MockResizablePanel({ children, id, style }, ref) {
+    {
+      children: React.ReactNode;
+      id?: string;
+      style?: React.CSSProperties;
+      onCollapse?: () => void;
+    }
+  >(function MockResizablePanel({ children, id, style, onCollapse }, ref) {
+    // The library restores the remembered width on mount and reports a zero one.
+    useLayoutEffect(() => {
+      if (id === 'sidebar' && sidebarPanelMock.getSize() === 0) onCollapse?.();
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
     useImperativeHandle(ref, () =>
       id === 'sidebar'
         ? {
@@ -96,6 +112,8 @@ describe('DesktopSessionDetailLayout', () => {
     container?.remove();
     root = undefined;
     container = undefined;
+    sidebarPanelMock.getSize.mockReset().mockReturnValue(25);
+    sidebarPanelMock.resize.mockReset();
   });
 
   it('keeps the terminal dock inside the chat panel and outside the sidebar panel', () => {
@@ -128,5 +146,19 @@ describe('DesktopSessionDetailLayout', () => {
     expect(collapsedPanel).toBe(openPanel);
     expect(collapsedPanel?.closest('[aria-hidden="true"]')).not.toBeNull();
     expect(collapsedPanel?.closest('[inert]')).not.toBeNull();
+  });
+
+  it('opens at its default width when the last page left the panel collapsed', () => {
+    let size = 0;
+    sidebarPanelMock.getSize.mockImplementation(() => size);
+    sidebarPanelMock.resize.mockImplementation((next: number) => {
+      size = next;
+    });
+    const onSidebarCollapse = vi.fn();
+
+    renderLayout({ sidebarOpen: true, onSidebarCollapse });
+
+    expect(onSidebarCollapse).not.toHaveBeenCalled();
+    expect(size).toBe(30);
   });
 });

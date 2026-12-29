@@ -10988,5 +10988,17 @@
   "home.week.otherWindowResetsShort": "{{name}} en {{time}}",
   "home.week.forecastChance": "probabilidad",
   "home.week.forecastScheduled": "Reinicio de Codex programado",
-  "home.week.forecastSource": "Pronóstico de terceros de codex-resets.com, cargado al abrir esta página. No se envían datos de la cuenta. Solo como referencia."
+  "home.week.forecastSource": "Pronóstico de terceros de codex-resets.com, cargado al abrir esta página. No se envían datos de la cuenta. Solo como referencia.",
+  "sidebar.rail.label": "Navegación principal",
+  "sidebar.rail.sessions": "Sesiones",
+  "bot.navigation.backToBot": "Volver a {{name}}",
+  "bot.navigation.personal": "Tus Bots",
+  "bot.navigation.team": "Bots del equipo",
+  "bot.navigation.conversations": "Conversaciones de {{name}}",
+  "bot.navigation.needsYou": "{{count}} esperando tu respuesta",
+  "bot.navigation.working": "{{count}} en curso",
+  "bot.navigation.idle": "Nada en curso",
+  "bot.navigation.emptyTitle": "Crea tu Bot principal",
+  "bot.navigation.emptyBody": "Encárgale trabajo y hará avanzar cada conversación.",
+  "bot.navigation.emptyAction": "Crear Bot"
 }

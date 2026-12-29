@@ -10985,5 +10985,17 @@
   "home.week.otherWindowResetsShort": "{{name}} 於 {{time}} 後",
   "home.week.forecastChance": "機率",
   "home.week.forecastScheduled": "已排定 Codex 重設",
-  "home.week.forecastSource": "來自第三方網站 codex-resets.com 的預測，於開啟本頁面時載入，不會傳送任何帳號資料，僅供參考。"
+  "home.week.forecastSource": "來自第三方網站 codex-resets.com 的預測，於開啟本頁面時載入，不會傳送任何帳號資料，僅供參考。",
+  "sidebar.rail.label": "主導覽",
+  "sidebar.rail.sessions": "工作階段",
+  "bot.navigation.backToBot": "返回 {{name}}",
+  "bot.navigation.personal": "你的 Bot",
+  "bot.navigation.team": "團隊 Bot",
+  "bot.navigation.conversations": "{{name}} 的對話",
+  "bot.navigation.needsYou": "{{count}} 個等你處理",
+  "bot.navigation.working": "{{count}} 個進行中",
+  "bot.navigation.idle": "沒有進行中的任務",
+  "bot.navigation.emptyTitle": "建立你的主 Bot",
+  "bot.navigation.emptyBody": "把事情交給它，它會推進每個對話。",
+  "bot.navigation.emptyAction": "建立 Bot"
 }
