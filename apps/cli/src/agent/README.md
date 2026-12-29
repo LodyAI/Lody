@@ -659,6 +659,10 @@ owner-approved standing guidance (writable for `chat`/`trigger`/`channel`, read-
 for `collab_request`), and the bootstrapped `SOUL.md` / `MEMORY.md` snapshot stays
 frozen for the lifetime of the resident ACP session to preserve prompt caching.
 
+Interactive Bots finish turns that need no chat bubble with a brief private text
+status. This gives the provider a nonempty final response. Only explicit Bot
+messages can supply a [notification excerpt](../lib/notifications/AGENTS.md).
+
 Support is read from `initialize`: an object at
 `agentCapabilities.sessionCapabilities.systemPrompt` means the agent accepts append mode.
 Without it, startup fails with `[ACP_SYSTEM_PROMPT_UNSUPPORTED]` before any session

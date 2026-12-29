@@ -1938,6 +1938,8 @@ describe('SessionExecutionService', () => {
       [{ type: 'text', text: 'built prompt' }],
       { signal: expect.any(AbortSignal) }
     );
+    // The host owns notification delivery after the prompt slot is released.
+    await service.drainInboxExecutions();
     expect(deps.turnFinalization.onTurnOutcome).toHaveBeenCalledWith(
       expect.objectContaining({
         sessionId: 'session-2',
