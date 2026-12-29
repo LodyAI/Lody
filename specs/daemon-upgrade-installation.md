@@ -43,6 +43,13 @@ autostart remains visible without preventing the current daemon from running.
 Linux user-service persistence after logout may require lingering. Containers and
 externally packaged installations retain their explicit installation ownership.
 
+The desktop's opt-in "Keep agents running after quitting" setting installs and starts this
+same service through `lody daemon ensure`, then attaches to it, so quitting or updating the
+app does not stop agents. It registers no autostart and never replaces a running Host, a
+newer daemon or a paired-workspace service. If the daemon cannot start, the desktop runs its
+embedded CLI. A desktop newer than the running daemon queues an idle-only update. Restart,
+Terminate, sign-out and turning off the setting or the local agent stop the daemon.
+
 Install a fixed SEA service entry at a stable path registered with the selected OS
 service manager. It starts versioned daemon bundles and their Node executables by
 absolute path, independently of PATH, npm, nvm, login shells and npx caches. Use
@@ -123,7 +130,8 @@ flowchart TD
   turns to finish; offer explicit immediate interruption with its effect shown.
   Immediate update skips only idle waiting, never termination proof or writer exclusion. Waiting operations expire and
   are cancellable. At the switch boundary, atomically pause new turn admission
-  across workspaces and recheck activity. Idle-only updates must not force-stop
+  across workspaces and recheck activity. Agent work that outlives its turn, such as
+  background subagents, counts as activity. Idle-only updates must not force-stop
   a busy runtime. Revalidate current owner authority before interruption.
 - **R4 Ownership.** Persist candidate and previous identities before stopping old
   processes. Drain within a bounded budget under existing persistence guarantees;

@@ -1475,6 +1475,11 @@ export class LodyFleet {
     );
   }
 
+  /** Any workspace runs agent work outside a turn; an idle update must wait for it. */
+  hasNativeWork(): boolean {
+    return [...this.runtimes.values()].some(({ lody }) => lody.hasNativeWork());
+  }
+
   /** A start may proceed only for a desired workspace that is not waiting for a
    * fresh identity; re-checked after every await in startWorkspace. */
   private mayStart(workspaceId: string): boolean {

@@ -350,6 +350,31 @@ async function runInherited(command: string, args: readonly string[]): Promise<n
   return exit.code;
 }
 
+/** True when daemon starts on this machine run the managed fixed service entry. */
+export function managedServicePublished(): boolean {
+  return process.platform !== 'win32' && resolvePublishedManagedService(product()) !== null;
+}
+
+/** Downloads and verifies a release; an already verified download is reused. */
+export async function downloadManagedRelease(
+  targetVersion: string,
+  channel: ReleaseChannel
+): Promise<string> {
+  const { capsule } = await prepareManagedRelease(releaseTrust(channel), targetVersion, {
+    baseUrl: process.env.LODY_RUNTIME_BASE_URL,
+  });
+  return capsule;
+}
+
+export async function installManagedRelease(
+  targetVersion: string,
+  channel: ReleaseChannel
+): Promise<void> {
+  const capsule = await downloadManagedRelease(targetVersion, channel);
+  const code = await runInherited(capsule, ['daemon', 'install', '--no-modify-path']);
+  if (code !== 0) throw new InstallActionRequiredError(`Installing Lody v${targetVersion} failed.`);
+}
+
 const defaultPorts = (): UpgradePorts => ({
   platform: process.platform,
   cliVersion: version,
@@ -370,8 +395,7 @@ const defaultPorts = (): UpgradePorts => ({
       npmGlobalRoot: needsNpmRoot ? await npmGlobalRoot() : null,
     });
   },
-  managedServicePublished: () =>
-    process.platform !== 'win32' && resolvePublishedManagedService(product()) !== null,
+  managedServicePublished,
   inspectHost: async () => {
     const rustDaemon = await detectRunningRustDaemon();
     if (rustDaemon) {
@@ -421,14 +445,7 @@ const defaultPorts = (): UpgradePorts => ({
   },
   requestManagedUpgrade: (request) => requestManagedDaemonUpgrade(request),
   readOperation: (requestId) => readManagedOperation(requestId),
-  installManagedRelease: async (targetVersion, channel) => {
-    const { capsule } = await prepareManagedRelease(releaseTrust(channel), targetVersion, {
-      baseUrl: process.env.LODY_RUNTIME_BASE_URL,
-    });
-    const code = await runInherited(capsule, ['daemon', 'install', '--no-modify-path']);
-    if (code !== 0)
-      throw new InstallActionRequiredError(`Installing Lody v${targetVersion} failed.`);
-  },
+  installManagedRelease,
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now: () => Date.now(),
 });

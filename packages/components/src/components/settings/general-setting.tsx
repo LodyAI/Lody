@@ -31,6 +31,7 @@ import { settingsMaterial as material } from './material.stylex';
 import { settingContainerClass } from '.';
 import { DesktopAppearanceSettings } from './appearance-setting';
 import { ConversationSearchSettingRow } from './conversation-search-setting-row';
+import { KeepAgentsRunningSettingRow } from './keep-agents-running-setting-row';
 import { NativeEngineSettingRow } from './native-engine-setting-row';
 import { useNotificationSettings } from '@/components/settings/use-notification-settings';
 import { isNativeAppShell } from '@/lib/native-platform';
@@ -604,6 +605,7 @@ function DesktopGeneralSettings() {
                 )}
               </CompactRow>
             </div>
+            <KeepAgentsRunningSettingRow />
             <AutoLaunchSettingRows autoLaunch={autoLaunch} />
             <div id="path-launchers" {...stylex.props(styles.anchor)}>
               <PathLaunchersSettings isElectron={isElectron} platform={electronPlatform} inline />

@@ -992,7 +992,7 @@ async function startAgentService(
       if (
         action.action === 'upgrade' &&
         action.switchPolicy !== 'immediate' &&
-        !pauseMachineTurnsIfIdle()
+        !pauseMachineTurnsIfIdle(() => fleet.hasNativeWork())
       ) {
         setTimeout(() => void switchWhenIdle(), 1000);
         return;

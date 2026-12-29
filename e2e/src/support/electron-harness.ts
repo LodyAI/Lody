@@ -109,6 +109,8 @@ export type ElectronLaunchOptions = {
   allowPageErrors?: boolean;
   /** Extra environment overrides for this launch. */
   extraEnv?: Record<string, string>;
+  /** Host port of a daemon started by `runDaemonCommand`, which outlives this launch. */
+  daemonPort?: number;
 };
 
 const INHERITED_ENV_ALLOWLIST = [
@@ -271,8 +273,10 @@ export class ElectronHarness {
     if (process.platform === 'win32') {
       this.hostPipe = `\\\\.\\pipe\\lody-e2e-${randomUUID()}`;
     } else {
-      this.hostPort = await reserveTcpPort();
+      // Only a port this launch owns must be free again after it closes.
+      this.hostPort = options.daemonPort ? null : await reserveTcpPort();
     }
+    const hostPort = options.daemonPort ?? this.hostPort;
 
     const liveRendererUrl = process.env.LODY_E2E_RENDERER_URL?.trim();
     const forceOnboarding = options.forceOnboarding === true && !options.reuseRoot;
@@ -289,7 +293,7 @@ export class ElectronHarness {
         : {}),
       ...(liveRendererUrl ? { ELECTRON_RENDERER_URL: liveRendererUrl } : {}),
       ...(this.artifacts.stableId === 'LODY-FORK-001' ? { LODY_SESSION_GC_ENABLED: 'false' } : {}),
-      ...(this.hostPort !== null ? { LODY_E2E_LOCAL_CLI_HOST_PORT: String(this.hostPort) } : {}),
+      ...(hostPort !== null ? { LODY_E2E_LOCAL_CLI_HOST_PORT: String(hostPort) } : {}),
       ...(this.hostPipe ? { LODY_E2E_LOCAL_CLI_HOST_PIPE: this.hostPipe } : {}),
       LODY_ELECTRON_DISABLE_SHELL_ENV: '1',
       LODY_ELECTRON_DISABLE_SYSTEM_PROXY_ENV: '1',
@@ -614,6 +618,26 @@ export class ElectronHarness {
       }
     }
     return { main: mainPath, renderer: rendererPath };
+  }
+
+  /** Runs `lody daemon <args>` on a preserved root, outside the desktop's process tree. */
+  static runDaemonCommand(root: string, port: number, ...args: string[]): void {
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath,
+      [BUNDLED_CLI_ENTRY, 'daemon', ...args],
+      {
+        encoding: 'utf8',
+        timeout: 90_000,
+        env: createIsolatedEnvironment({
+          LODY_DATA_DIR: join(root, 'lody-data'),
+          LODY_E2E: '1',
+          LODY_E2E_LOCAL_CLI_HOST_PORT: String(port),
+          LODY_PLATFORM: 'local',
+          NODE_ENV: 'test',
+        }),
+      }
+    );
+    if (status !== 0) throw new Error(`lody daemon ${args[0]} failed: ${stdout}${stderr}`);
   }
 
   async killProcessTree(): Promise<void> {

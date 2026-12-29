@@ -31,6 +31,16 @@ it('an idle update cannot race initialization in another workspace or admit new 
   expect(next).not.toBeNull();
   next?.();
 });
+it('an idle update waits for agent work that outlives its turn, without blocking new turns', () => {
+  let backgroundWork = true;
+  expect(pauseMachineTurnsIfIdle(() => backgroundWork)).toBe(false);
+  const turn = reserveMachineTurn();
+  expect(turn).not.toBeNull();
+  turn?.();
+  backgroundWork = false;
+  expect(pauseMachineTurnsIfIdle(() => backgroundWork)).toBe(true);
+  expect(reserveMachineTurn()).toBeNull();
+});
 it('a forced update attributes the turns it interrupts to the update until it is abandoned', () => {
   expect(machineTurnInterruptionReason()).toBeUndefined();
   pauseMachineTurnsForUpdate();

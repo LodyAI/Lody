@@ -1,6 +1,6 @@
 # Desktop E2E specs
 
-The active suite contains 38 scenarios: 6 `@P0` smoke journeys and 32 `@P1` deeper journeys.
+The active suite contains 39 scenarios: 6 `@P0` smoke journeys and 33 `@P1` deeper journeys.
 
 Every spec runs against the real built OSS Electron desktop and bundled CLI via Playwright Test ([`playwright.config.ts`](../../playwright.config.ts)). Non-onboarding scenarios enter the workspace directly (`forceOnboarding: false`) and seed prerequisite agents/projects through the unpackaged `LODY_E2E=1` bridge (`window.__LODY_E2E_BRIDGE__`) backed by production atoms/commands, while simulating only external ACP wires through [`ScriptedAcpServer`](../harness/scripted-acp-server.ts).
 
@@ -32,4 +32,4 @@ Every spec runs against the real built OSS Electron desktop and bundled CLI via 
 | [`shortcuts.spec.ts`](./shortcuts.spec.ts)                                 | `LODY-SHORTCUT-001` (`@P0`), `LODY-SHORTCUT-002` rebinding, reload persistence, digit tabs  |
 | [`sidebar-search.spec.ts`](./sidebar-search.spec.ts)                       | `LODY-SEARCH-001` sidebar search across three Sessions, rename reindex, and archive         |
 | [`text-attachment.spec.ts`](./text-attachment.spec.ts)                     | `LODY-ATTACHMENT-001` local text attachment across turns, reopen, and Session isolation     |
-| [`turn-lifecycle.spec.ts`](./turn-lifecycle.spec.ts)                       | `LODY-TURN-001`..`LODY-TURN-005` permissions, agent crash, cold restart, and SIGKILL resume |
+| [`turn-lifecycle.spec.ts`](./turn-lifecycle.spec.ts)                       | `LODY-TURN-001`..`LODY-TURN-006` permissions, agent crash, restarts, SIGKILL, kept agents    |

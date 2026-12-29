@@ -1366,6 +1366,10 @@ export class CliService {
   // purely as a control UI for agents on other machines. Persisted so the choice
   // survives restarts. Defaults to true to preserve the "runs the CLI" behavior.
   private cliAutoStartEnabled = true
+  // When true, the managed standalone daemon hosts agents instead of the embedded
+  // CLI, so they outlive this process. The Supervisor only attaches to it.
+  private keepAgentsRunning = false
+  private daemonUpdateChecked = false
   private powerSaveBlockerId: number | null = null
   private supervisor: CliSupervisor | null = null
   private readonly supervisorInstanceId: string
@@ -1409,6 +1413,7 @@ export class CliService {
     if (typeof settings.cliAutoStartEnabled === 'boolean') {
       this.cliAutoStartEnabled = settings.cliAutoStartEnabled
     }
+    this.keepAgentsRunning = settings.keepAgentsRunning === true
     this.cliState.localAgentEnabled = this.cliAutoStartEnabled
     this.cliState.preventSleepEnabled = this.preventSleepEnabled
     this.updatePowerSaveBlocker()
@@ -1462,6 +1467,7 @@ export class CliService {
           : 'attach',
       ownership: this.executionHost?.ownership ?? {
         acquire: async (signal) => {
+          if (this.getKeepAgentsRunning()) await this.ensureBackgroundDaemon(signal)
           const result = await acquireLocalCliHostLease({
             instanceId: this.supervisorInstanceId,
             mode: 'electron',
@@ -1648,6 +1654,84 @@ export class CliService {
     }
   }
 
+  /** False where this desktop never attaches to a daemon or no daemon release exists. */
+  isKeepAgentsRunningSupported(): boolean {
+    return (
+      process.platform !== 'win32' &&
+      !this.executionHost &&
+      desktopInstallationProfile.releaseChannel !== 'nightly' &&
+      !isStrictRustCliRuntime(process.env) &&
+      (!isLocalPlatform() || Boolean(process.env.LODY_RUNTIME_BASE_URL?.trim()))
+    )
+  }
+
+  getKeepAgentsRunning(): boolean {
+    return this.keepAgentsRunning && this.isKeepAgentsRunningSupported()
+  }
+
+  /** Rejects, leaving the setting unchanged, when the daemon cannot be downloaded or stopped. */
+  async setKeepAgentsRunning(enabled: boolean): Promise<void> {
+    if (!this.isKeepAgentsRunningSupported() || enabled === this.keepAgentsRunning) return
+    // Agents keep running in the embedded CLI until the download has succeeded.
+    if (enabled) await this.runDaemonCommand(['ensure', '--download-only'])
+    const supervisor = this.ensureSupervisor()
+    try {
+      await supervisor.stop()
+      if (!enabled) await this.runDaemonCommand(['stop'])
+      const settings = readElectronSettings()
+      settings.keepAgentsRunning = enabled
+      writeElectronSettings(settings)
+      this.keepAgentsRunning = enabled
+    } finally {
+      if (this.cliAutoStartEnabled) await supervisor.start()
+    }
+  }
+
+  /**
+   * Starts the managed daemon when no Host runs, for the Supervisor to attach to.
+   * On failure the Supervisor goes on to run the embedded CLI, so agents still work.
+   */
+  private async ensureBackgroundDaemon(signal: AbortSignal): Promise<void> {
+    const report = (error: unknown): void =>
+      getDesktopLog().warn('cli-daemon', `daemon ensure failed: ${formatUnknownError(error)}`)
+    try {
+      if (!(await inspectLocalCliHost(LOCAL_CLI_HOST_ENDPOINT))) {
+        await this.runDaemonCommand(['ensure'], signal)
+      }
+    } catch (error) {
+      report(error)
+      return
+    }
+    // A daemon that outlived an app update still runs the old release. This queues
+    // its update, which waits for active work.
+    if (this.daemonUpdateChecked || signal.aborted) return
+    this.daemonUpdateChecked = true
+    void this.runDaemonCommand(['ensure']).catch(report)
+  }
+
+  private async runDaemonCommand(args: string[], signal?: AbortSignal): Promise<void> {
+    const envOverrides = buildCliRuntimeEnvOverrides(this.dataDir)
+    // The daemon outlives this app bundle, which an update replaces.
+    delete envOverrides.LODY_IROH_NATIVE_PATH
+    if (args[0] === 'ensure') {
+      const session = await this.resolveBootstrapSessionForAutoStart()
+      if (session?.token) envOverrides[CLI_ELECTRON_SESSION_TOKEN_ENV] = session.token
+      if (session?.userId) envOverrides[CLI_ELECTRON_SESSION_USER_ID_ENV] = session.userId
+    }
+    const result = await this.run(['daemon', ...args], {
+      envOverrides,
+      signal,
+      onSpawn: (child) => {
+        const stop = () =>
+          this.trackedCliChildren.get(child)?.terminate({ graceMs: 2_000, killWaitMs: 5_000 })
+        signal?.addEventListener('abort', () => void stop()?.catch(() => {}), { once: true })
+      }
+    })
+    if (result.code !== 0) {
+      throw new Error(result.stderr.trim() || `lody daemon ${args[0]} exited with ${result.code}`)
+    }
+  }
+
   setExternalCliStateProvider(
     provider:
       | ((options: {
@@ -1733,7 +1817,16 @@ export class CliService {
     this.bindingConflictWorkspaces?.clear()
     const supervisor = this.ensureSupervisor()
     try {
-      await supervisor.restart()
+      if (this.getKeepAgentsRunning()) {
+        try {
+          await supervisor.stop()
+          await this.runDaemonCommand(['stop'])
+        } finally {
+          await supervisor.start()
+        }
+      } else {
+        await supervisor.restart()
+      }
       return { ok: true }
     } catch (error) {
       return {
@@ -1758,14 +1851,18 @@ export class CliService {
     try {
       this.recordCliMeta('[electron] CLI terminate requested\n')
       await supervisor.stop()
-      // Manual termination keeps observing an external CLI only while local
-      // agents remain enabled. Disabling the setting is an explicit
-      // control-only mode and must not retain a background probe loop.
-      if (this.cliAutoStartEnabled) {
-        supervisor.startProbing()
+      try {
+        if (this.getKeepAgentsRunning()) await this.runDaemonCommand(['stop'])
+      } finally {
+        // Manual termination keeps observing an external CLI only while local
+        // agents remain enabled. Disabling the setting is an explicit
+        // control-only mode and must not retain a background probe loop.
+        if (this.cliAutoStartEnabled) {
+          supervisor.startProbing()
+        }
+        this.updatePowerSaveBlocker()
+        this.publishCliState()
       }
-      this.updatePowerSaveBlocker()
-      this.publishCliState()
       return { ok: true }
     } catch (error) {
       return {

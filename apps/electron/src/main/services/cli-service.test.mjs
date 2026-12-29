@@ -85,6 +85,7 @@ async function loadCliServiceModule({
   startProcessLegacy: customStartProcessLegacy,
   probeRuntimeState,
   localControlClient,
+  hostLease,
   logs,
   consoleErrors,
   appServerCutoverChildEnv = {}
@@ -135,7 +136,7 @@ async function loadCliServiceModule({
       ...installationProfile,
       getLodyDataDir: () => dataDir || join(tmpdir(), 'lody-unused-data')
     },
-    '@lody/shared/node/local-cli-host-lease': localCliHostLease,
+    '@lody/shared/node/local-cli-host-lease': { ...localCliHostLease, ...hostLease },
     '@lody/shared/node/local-cli-supervisor': localCliSupervisor,
     '@lody/shared/node/local-cli-worker-lease': {
       ...localCliWorkerLease,
@@ -1607,6 +1608,183 @@ void test('desktop control uses the authenticated account and local host without
   assert.deepEqual(sent, [
     { requesterUserId: 'owner', requesterMachineId: 'here', verifiedSessionControl: true, request }
   ])
+})
+
+/** A machine whose single Host is either this service's embedded CLI or a standalone daemon. */
+async function createDaemonFixture(t, { settings = {}, failing = [], hanging } = {}) {
+  const fixture = createCliFixtureWorkspace(t)
+  writeFixtureFile(fixture.nodeDistEntry, '// node cli\n')
+  const settingsPath = writeFixtureFile(
+    join(fixture.dataDir, 'electron-settings.json'),
+    JSON.stringify(settings)
+  )
+  const commands = []
+  const daemon = { version: 1, instanceId: 'daemon', pid: 500, mode: 'daemon', startedAtMs: 1 }
+  const machine = { daemonRunning: false, failing: new Set(failing), embedded: null }
+  const run = (args) => {
+    const command = args.slice(args.findIndex((arg) => arg.endsWith('index.js')) + 1).join(' ')
+    commands.push(command)
+    const child = new EventEmitter()
+    Object.assign(child, {
+      pid: 600,
+      exitCode: null,
+      signalCode: null,
+      connected: true,
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter()
+    })
+    const exit = (code) => {
+      if (child.exitCode !== null) return
+      child.exitCode = code
+      if (machine.embedded === child) machine.embedded = null
+      child.emit('exit', code, null)
+      child.emit('close', code, null)
+    }
+    child.kill = () => exit(0)
+    child.send = (_message, callback) => {
+      callback?.(null)
+      queueMicrotask(() => exit(0))
+    }
+    if (command === 'start') {
+      machine.embedded = child
+    } else if (command !== hanging) {
+      queueMicrotask(() => {
+        const failed = machine.failing.has(command)
+        if (failed) child.stderr.emit('data', `${command} failed`)
+        else if (command === 'daemon ensure') machine.daemonRunning = true
+        else if (command === 'daemon stop') machine.daemonRunning = false
+        exit(failed ? 1 : 0)
+      })
+    }
+    return { child, terminate: async () => exit(0) }
+  }
+  const { module } = await loadCliServiceModule({
+    env: { LODY_RUNTIME_BASE_URL: 'http://127.0.0.1:1' },
+    appPath: fixture.appPath,
+    dataDir: fixture.dataDir,
+    startProcessLegacy: (spec) => run(spec.args),
+    probeRuntimeState: async () => {
+      if (!machine.daemonRunning && !machine.embedded) throw new Error('no runtime')
+      return {
+        schemaVersion: 1,
+        phase: 'running',
+        startupStage: 'ready',
+        pid: machine.daemonRunning ? 501 : 600,
+        updatedAtMs: 1,
+        issues: [],
+        ...(machine.daemonRunning
+          ? { supervisor: { instanceId: 'daemon', pid: 500, launchMode: 'daemon' } }
+          : {})
+      }
+    },
+    hostLease: {
+      inspectLocalCliHost: async () => (machine.daemonRunning ? daemon : null),
+      acquireLocalCliHostLease: async () =>
+        machine.daemonRunning
+          ? { status: 'occupied', record: daemon }
+          : { status: 'acquired', lease: { record: daemon, close: async () => {} } }
+    }
+  })
+  const service = new module.CliService({ dataDir: fixture.dataDir })
+  t.after(() => service.shutdownForQuit(0))
+  const owns = (ownership) => () => service.getCliState().runtimeOwnership === ownership
+  return {
+    service,
+    machine,
+    commands,
+    savedSettings: () => JSON.parse(readFileSync(settingsPath, 'utf8')),
+    attached: () => waitUntil(owns('external'), 'attach to the daemon'),
+    embedded: () => waitUntil(() => machine.embedded !== null, 'embedded CLI')
+  }
+}
+
+void test('with the setting on, the desktop attaches to the daemon and quitting leaves it running', async (t) => {
+  const { service, machine, commands, attached } = await createDaemonFixture(t, {
+    settings: { keepAgentsRunning: true }
+  })
+  service.autoStart(undefined)
+  await attached()
+  // The second call queues an idle update when the daemon predates this desktop.
+  await waitUntil(() => commands.length === 2, 'update check')
+  assert.deepEqual(commands, ['daemon ensure', 'daemon ensure'])
+
+  await service.shutdownForQuit(0)
+  assert.equal(machine.daemonRunning, true)
+  assert.equal(commands.includes('daemon stop'), false)
+})
+
+void test('explicit restart, terminate and control-only mode stop the attached daemon', async (t) => {
+  const { service, machine, commands, attached } = await createDaemonFixture(t, {
+    settings: { keepAgentsRunning: true }
+  })
+  service.autoStart(undefined)
+  await attached()
+  await waitUntil(() => commands.length === 2, 'update check')
+
+  commands.length = 0
+  assert.deepEqual({ ...(await service.restartAutoStart()) }, { ok: true })
+  await attached()
+  assert.deepEqual(commands, ['daemon stop', 'daemon ensure'])
+
+  machine.failing.add('daemon stop')
+  assert.match((await service.terminateAutoStart()).error, /daemon stop failed/)
+  machine.failing.clear()
+  assert.deepEqual({ ...(await service.terminateAutoStart()) }, { ok: true })
+  assert.equal(machine.daemonRunning, false)
+
+  await service.restartAutoStart()
+  await attached()
+  service.setCliAutoStartEnabled(false)
+  await waitUntil(() => !machine.daemonRunning, 'control-only mode stops the daemon')
+})
+
+void test('switching to the daemon waits for its download and can be undone', async (t) => {
+  const { service, machine, commands, savedSettings, attached, embedded } =
+    await createDaemonFixture(t, { failing: ['daemon ensure --download-only'] })
+  service.autoStart(undefined)
+  await embedded()
+  assert.deepEqual(commands, ['start'], 'the daemon is untouched while the setting is off')
+  const original = machine.embedded
+
+  await assert.rejects(service.setKeepAgentsRunning(true), /download-only failed/)
+  assert.equal(machine.embedded, original, 'a failed download must not interrupt agents')
+  assert.equal(service.getKeepAgentsRunning(), false)
+  assert.equal(savedSettings().keepAgentsRunning, undefined)
+
+  machine.failing.clear()
+  commands.length = 0
+  await service.setKeepAgentsRunning(true)
+  await attached()
+  assert.equal(machine.embedded, null)
+  assert.equal(savedSettings().keepAgentsRunning, true)
+  assert.deepEqual(commands.slice(0, 2), ['daemon ensure --download-only', 'daemon ensure'])
+
+  await service.setKeepAgentsRunning(false)
+  await embedded()
+  assert.equal(machine.daemonRunning, false)
+  assert.equal(savedSettings().keepAgentsRunning, false)
+})
+
+void test('stopping while the daemon is still being prepared ends that command', async (t) => {
+  const { service, machine, commands } = await createDaemonFixture(t, {
+    settings: { keepAgentsRunning: true },
+    hanging: 'daemon ensure'
+  })
+  service.autoStart(undefined)
+  await waitUntil(() => commands.length === 1, 'daemon ensure started')
+  assert.deepEqual({ ...(await service.terminateAutoStart()) }, { ok: true })
+  assert.deepEqual(commands, ['daemon ensure', 'daemon stop'])
+  assert.equal(machine.embedded, null)
+})
+
+void test('agents still run in the embedded CLI when the daemon cannot start', async (t) => {
+  const { service, commands, embedded } = await createDaemonFixture(t, {
+    settings: { keepAgentsRunning: true },
+    failing: ['daemon ensure']
+  })
+  service.autoStart(undefined)
+  await embedded()
+  assert.deepEqual(commands, ['daemon ensure', 'start'])
 })
 
 void test('CliService contains renderer disposal races and preserves healthy cli.state listeners', async (t) => {

@@ -26,8 +26,12 @@ export function reserveMachineTurn(): (() => void) | null {
     }
   };
 }
-export function pauseMachineTurnsIfIdle(): boolean {
-  if (reservations !== 0) return false;
+/**
+ * `hasNativeWork` reports work an agent keeps running after its turn ended, such
+ * as background subagents, which holds no reservation.
+ */
+export function pauseMachineTurnsIfIdle(hasNativeWork: () => boolean = () => false): boolean {
+  if (reservations !== 0 || hasNativeWork()) return false;
   paused = true;
   return true;
 }

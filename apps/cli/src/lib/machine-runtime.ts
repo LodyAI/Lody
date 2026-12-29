@@ -319,6 +319,10 @@ export class MachineRuntime {
     return this.handler?.getActiveTurnCount() ?? 0;
   }
 
+  hasNativeWork(): boolean {
+    return this.handler?.hasNativeWork() ?? false;
+  }
+
   isMachineIdentityRestoreIdle(): boolean {
     return this.handler?.isIdentityRestoreExecutionIdle() ?? false;
   }

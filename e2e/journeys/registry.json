@@ -1891,6 +1891,49 @@
       "estimatedMinutes": 3
     },
     {
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "owner": "session-turn-lifecycle",
+      "feature": "src/specs/turn-lifecycle.spec.ts",
+      "fixture": "turn-lifecycle-scripted-acp",
+      "fingerprint": "d6bb88cdd2c6224252874d22bdf896d7630f8e232034d31c76e1fd64ad4c1078",
+      "blockedReason": null,
+      "freshness": 5,
+      "scoutJourneys": ["session"],
+      "id": "LODY-TURN-006",
+      "title": "Keep a Turn running in the daemon across a desktop restart",
+      "ownerPaths": ["apps/electron/src/main/services/cli-service.ts"],
+      "actions": [
+        { "id": "session.createAwaitingPermission" },
+        { "id": "desktop.orderlyRestartDuringTurn" },
+        { "id": "sidebar.openSession" },
+        { "id": "permission.allowOnce" },
+        { "id": "settings.turnOffKeepAgentsRunning" }
+      ],
+      "checkpoints": [
+        "the agent process outlives the desktop",
+        "the pending permission is answerable after relaunch",
+        "no prompt is re-sent and no continuation is dispatched",
+        "turning the setting off stops the daemon and its agents"
+      ],
+      "cleanup": ["the standalone daemon stops and owned ACP processes exit"],
+      "coverage": {
+        "renderer": "Sidebar reopen and pending permission after restart",
+        "electronIpc": "Real window attached to a daemon across a preserved-profile relaunch",
+        "bundledCli": "Standalone daemon keeps its Turn while no desktop runs",
+        "durableState": "Session history across restart",
+        "externalWire": "Scripted ACP"
+      },
+      "signals": {
+        "criticality": 5,
+        "boundaryRisk": 5,
+        "changeFrequency": 4,
+        "escapedDefect": true
+      },
+      "estimatedMinutes": 3
+    },
+    {
       "id": "LODY-SWITCH-001",
       "state": "active",
       "priority": "P1",

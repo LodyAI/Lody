@@ -16001,6 +16001,14 @@ export class MessageHandler {
     return this.sessionActivePresence.native.hasLateActivity(sessionId) ? 'running' : null;
   }
 
+  /** Any session runs agent work, such as background subagents, outside a Lody turn. */
+  hasNativeWork(): boolean {
+    for (const sessionId of this.store.sessionIds()) {
+      if (this.getNativeWork(sessionId) !== null) return true;
+    }
+    return false;
+  }
+
   /**
    * Get the last activity timestamp for a session.
    */

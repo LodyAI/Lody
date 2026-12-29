@@ -71,10 +71,15 @@ export class TurnLifecyclePage {
   }
 
   /** Starts a Session whose first Turn waits on a provider permission request. */
-  async startSessionAwaitingPermission(): Promise<void> {
+  async startSessionAwaitingPermission(): Promise<string> {
     await this.send(PERMISSION_PROMPT);
     await expect(this.page).toHaveURL(SESSION_URL, { timeout: 60_000 });
     await expect(this.allowOnce()).toBeVisible({ timeout: 60_000 });
+    return decodeURIComponent(SESSION_URL.exec(this.page.url())![1]!);
+  }
+
+  async openSession(sessionId: string): Promise<void> {
+    await this.page.locator(`[data-sidebar-session-id="${sessionId}"]`).click({ timeout: 60_000 });
   }
 
   async approvePermission(): Promise<void> {
