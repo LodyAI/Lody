@@ -1,0 +1,39 @@
+{
+  "name": "@lody/local-web",
+  "private": true,
+  "version": "0.113.1",
+  "description": "Local-first browser entrypoint for Lody OSS backed by `lody web`",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5173",
+    "build": "node --max-old-space-size=8192 ./node_modules/vite/bin/vite.js build",
+    "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "typecheck": "tsrs --noEmit --fast -p tsconfig.json",
+    "format": "oxfmt",
+    "format:check": "oxfmt --check",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@lody/components": "workspace:*",
+    "@lody/platform": "workspace:*",
+    "@lody/shared": "workspace:*",
+    "@lody/ui": "workspace:*",
+    "@lody/views": "workspace:*",
+    "@tanstack/react-router": "catalog:",
+    "jotai": "catalog:",
+    "react": "catalog:",
+    "react-dom": "catalog:"
+  },
+  "devDependencies": {
+    "@lody/configs": "workspace:*",
+    "@stylexjs/unplugin": "0.19.0",
+    "@types/node": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "@vitejs/plugin-react": "^5.2.0",
+    "oxfmt": "^0.65.0",
+    "typescript": "^5.9.3",
+    "vite": "^7.2.6",
+    "vite-plugin-wasm": "^3.6.0"
+  }
+}

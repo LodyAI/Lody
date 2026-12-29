@@ -293,7 +293,12 @@ lody today add --todo "验证 v2.4 OAuth 代理修复"
 lody schedule list                        # create | edit | pause | resume | run
 lody automation list                      # register | run | cancel 条件触发任务
 lody machine list && lody agent-role list
+
+# 无需 Electron，直接在浏览器打开本地工作区（需先构建 @lody/local-web）
+lody web                                  # 启动本地回环桥接服务（默认 http://127.0.0.1:3456）
 ```
+
+> 想直接用浏览器替代 Electron 运行开源本地工作区？在本仓库运行 `pnpm start:web`，详见 [`apps/local-web/README.zh-CN.md`](./apps/local-web/README.zh-CN.md)。
 
 **让 GrokBot、Muse、Dot 等 Personal Agent 操作 Lody：** 安装官方 [`lody-cli` skill](https://lody.ai/zh/docs/lody-skills/)，外部 Agent 即可发现你的工作区、机器与 `@Role` 预设，并稳定地编排任务：
 

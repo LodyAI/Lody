@@ -293,7 +293,12 @@ lody today add --todo "Verify v2.4 OAuth proxy fix"
 lody schedule list                        # create | edit | pause | resume | run
 lody automation list                      # register | run | cancel condition-driven waits
 lody machine list && lody agent-role list
+
+# Open the local-first browser UI without Electron (requires built @lody/local-web)
+lody web                                  # loopback bridge on http://127.0.0.1:3456
 ```
+
+> Prefer running the open-source workspace in your browser instead of Electron? Run `pnpm start:web` from this repo or see [`apps/local-web/README.md`](./apps/local-web/README.md).
 
 **Connect Personal Agents (GrokBot, Muse, Dot):** Install the official [`lody-cli` skill](https://lody.ai/docs/lody-skills/) so external agents can discover your workspaces, machines, and `@Role` presets and orchestrate Lody safely:
 

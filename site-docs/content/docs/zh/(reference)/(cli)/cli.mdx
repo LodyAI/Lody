@@ -1,6 +1,6 @@
 ---
 title: CLI 命令参考
-description: Lody CLI 总览中心：安装方式、登录与前台运行、Daemon 模式、升级卸载、工作区导出导入、桌面端缓存修复、诊断工具以及全部 28 个命令索引。
+description: Lody CLI 总览中心：安装方式、登录与前台运行、Daemon 模式、升级卸载、本地 Web 界面、工作区导出导入、桌面端缓存修复、诊断工具以及全部 29 个命令索引。
 ---
 
 # CLI 命令参考
@@ -63,7 +63,7 @@ npx lody --help
 
 macOS / Linux 独立安装支持通过 `lody upgrade` 平滑自升级守护进程；npm 安装需随包管理器更新，`npx` 临时运行不支持自升级。
 
-## 全部 28 个公开命令总览
+## 全部 29 个公开命令总览
 
 随时运行 `lody <命令> --help` 或 `lody <命令> <子命令> --help` 查看精确参数。
 
@@ -76,6 +76,7 @@ macOS / Linux 独立安装支持通过 `lody upgrade` 平滑自升级守护进�
 | `upgrade` | 原地升级 CLI 并将运行中的 Daemon 切至新版本 | [升级与卸载](#升级与卸载) |
 | `uninstall` | 从本机卸载 Lody（默认保留数据，除非 `--purge`） | [升级与卸载](#升级与卸载) |
 | `app` | 用桌面端打开指定目录，或修复卡死的本地缓存 | [桌面端命令](#桌面端命令) |
+| `web` | 启动本地 HTTP/WebSocket 桥接服务并打开浏览器 UI | [本地 Web 界面](#本地-web-界面lody-web) |
 | `workspace` | 列出工作区、切换默认项、查看成员、导出/导入打包文件 | [工作区命令](#工作区命令) |
 | `doctor` | 诊断本地运行健康度及分析/导出同步日志 | [诊断与数据工具](#诊断与数据工具) |
 | `sync` | 将工作区数据同步至本地缓存 | [诊断与数据工具](#诊断与数据工具) |
@@ -173,6 +174,28 @@ lody app reset-cache          # 桌面端卡死时清理缓存并保持登录
 lody app reset-cache --hard   # 深度清理并退出登录
 lody app reset-cache --cancel # 取消尚未生效的缓存重置预约
 ```
+
+## 本地 Web 界面（`lody web`）
+
+`lody web` 会启动一个本地回环 HTTP/WebSocket 桥接服务（默认 `127.0.0.1:3456`），默认自动拉起本机守护进程（除非传入 `--no-daemon`），并在无需 Electron 的情况下直接打开本地优先浏览器工作区。
+
+| 参数 | 默认值 | 用途 |
+| --- | --- | --- |
+| `--host <host>` | `127.0.0.1` | 监听地址（强烈建议保持回环地址） |
+| `-p, --port <port>` | `3456` | HTTP / WebSocket 监听端口（`0` 表示自动分配随机端口） |
+| `--ui-dir <dir>` | 自动探测 `apps/local-web/dist` | 已构建的浏览器前端产物目录（也可设置 `LODY_WEB_UI_DIR`） |
+| `--dev-proxy <url>` | 无 | 将前端与 Vite HMR 请求反向代理到开发服务器 |
+| `--token <token>` | 随机 32 字节十六进制 | 自定义会话令牌（也可设置 `LODY_WEB_TOKEN`） |
+| `--no-daemon` | 默认自动启动守护进程 | 仅连接已运行的守护进程，不自动拉起 |
+| `--no-open` | 默认自动打开浏览器 | 仅输出访问链接，不自动拉起系统浏览器 |
+
+```bash
+lody web                                      # 启动桥接服务与守护进程并打开浏览器
+lody web --port 3456 --no-open                # 无头环境 / SSH 端口转发模式
+lody web --dev-proxy http://127.0.0.1:5173    # 反向代理到本地 Vite 开发服务器
+```
+
+首次打开启动链接（`/?token=...`）会将一次性会话令牌换取为 `HttpOnly; SameSite=Strict` Cookie 并重定向至 `/`；所有 `/api/*` 接口与 `/ws/ipc` 均强制校验会话认证与同源 `Origin`。
 
 ## 工作区命令
 

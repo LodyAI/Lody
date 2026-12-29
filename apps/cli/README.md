@@ -456,3 +456,25 @@ and separate runtime/adapter build processes with a 4096 MiB heap.
 `prepare:publish` stages npm artifacts under `.publish/`; use pnpm to resolve
 catalog versions when packing. Release-script tests run with `test:release`.
 The [SEA publication guide](SEA.md) covers managed daemon artifacts and installers.
+
+## Local Web UI (`lody web`)
+
+`lody web` starts a local loopback HTTP + WebSocket bridge server (`127.0.0.1:3456` by
+default), auto-starts the local CLI daemon unless `--no-daemon` is passed, and opens
+the local-first browser UI (`apps/local-web/dist`) without Electron.
+
+Key options:
+
+- `--host <host>` — bind address (default `127.0.0.1`; loopback strongly recommended).
+- `-p, --port <port>` — listen port (default `3456`, `0` for ephemeral).
+- `--ui-dir <dir>` — path to a built `apps/local-web/dist` directory (also configurable via `LODY_WEB_UI_DIR`).
+- `--dev-proxy <url>` — proxy UI and Vite HMR WebSocket requests to a running dev server (for example `http://127.0.0.1:5173`).
+- `--token <token>` — override the generated 32-byte session token (also configurable via `LODY_WEB_TOKEN`).
+- `--no-daemon` — attach to an already running daemon without starting one.
+- `--no-open` — print the launch URL without opening the system browser.
+
+Opening the launch URL (`/?token=...`) exchanges the token for an `HttpOnly; SameSite=Strict`
+session cookie and redirects to `/`. All `/api/*` endpoints and `/ws/ipc` validate both
+the session cookie (or token) and the `Origin` header. See
+[`apps/local-web/README.md`](../local-web/README.md) ([简体中文](../local-web/README.zh-CN.md))
+for full build, hot-reload, and troubleshooting details.
