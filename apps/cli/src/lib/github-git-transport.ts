@@ -306,6 +306,23 @@ const main = async () => {
     if (result.status !== 0) {
       const stderr = result.stderr || '';
       const status = /(?:error:|HTTP)\s*(401|403|404|429|500|502|503|504)/i.exec(stderr)?.[1];
+      // A rejected personal token stays cached for minutes; evict it best-effort
+      // before falling through to another identity. Never mask this failure.
+      if (
+        candidate.source === 'personal' &&
+        (status === '401' ||
+          /\b401 Unauthorized\b|Bad credentials|Authentication failed|could not read (?:Username|Password)\b/i.test(
+            stderr
+          ))
+      ) {
+        try {
+          await requestBroker('/github-token/reject', {
+            repoFullName: repo,
+            contextToken: getContext().contextToken,
+            invalidatedToken: candidate.token,
+          }, 2000);
+        } catch {}
+      }
       const reasons = [
         [/Could not resolve|Name or service not known|nodename nor servname/i, 'dns_lookup_failed'],
         [/SSL certificate|certificate verify|unable to get local issuer/i, 'tls_verification_failed'],
