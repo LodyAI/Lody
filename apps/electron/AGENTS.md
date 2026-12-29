@@ -110,8 +110,9 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
   strict.
 - Electron Builder ignores nested staged `node_modules`. `eb-after-pack.mjs` must copy
   them into `app.asar.unpacked`, assert the DeepSeek adapter plus all four pinned
-  presets, then probe CLI `--help`, node-pty loading, and a real in-memory SQLite
-  database before signing.
+  presets, verify packaged CLI `package.json` and `--version` against Nightly
+  `lodyBuild.version`, then probe CLI `--help`, node-pty loading, and a real in-memory
+  SQLite database before signing.
 - Keep `better-sqlite3 >= 13.0.2`, Node-API 10, and the CLI first-import guard aligned.
   [Node security floors and Electron backport limits](../../.agents/notes/implemented/bug-fix/2026-10-22-node-security-runtime-floor.md)
   are separate. Linux armv7 is unsupported.
