@@ -10,7 +10,7 @@ use super::visibility::{
     is_session_editable_to_user, private_session_owner, resolve_session_visibility_state,
     target_session_doc_id,
 };
-use super::{DesktopChannel, DesktopEvent, DesktopEventSink, DesktopWindow};
+use super::{DesktopChannel, DesktopEvent, DesktopEventSink, DesktopWindow, elapsed_ms};
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::e2ee::{DesktopEncryptedMachineSharing, E2eeStateV2};
 use crate::e2ee_runtime::desktop_sharing_policy_epoch;
@@ -51,6 +51,15 @@ static PERSIST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 pub(super) enum SessionAccess {
     Read,
     Write,
+}
+
+impl SessionAccess {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -244,9 +253,15 @@ impl SharedDesktopAccessCache {
             });
             removed
         };
+        let inflight_cancelled = stale_senders.len();
         for tx in stale_senders {
             tx.send_replace(PendingVisibilityState::StaleInvalidated);
         }
+        lody_telemetry::tracing::debug!(
+            workspace_id = %workspace_id.0,
+            inflight_cancelled,
+            "desktop access cache invalidated"
+        );
         self.notify_change();
     }
 
@@ -263,9 +278,15 @@ impl SharedDesktopAccessCache {
                 .map(|(_, entry)| entry.tx)
                 .collect::<Vec<_>>()
         };
+        let inflight_cancelled = stale_senders.len();
         for tx in stale_senders {
             tx.send_replace(PendingVisibilityState::StaleInvalidated);
         }
+        lody_telemetry::tracing::debug!(
+            scope = "all",
+            inflight_cancelled,
+            "desktop access cache invalidated"
+        );
         self.notify_change();
     }
 }
@@ -901,12 +922,22 @@ impl DesktopWindow {
         let is_e2ee = self.runtime.is_workspace_e2ee(workspace_id);
         let is_plain = self.runtime.verified_plain_workspace(workspace_id);
         if !is_e2ee && !is_plain {
+            lody_telemetry::tracing::debug!(
+                workspace_id = %workspace_id.0,
+                reason = "unverified_workspace_mode",
+                "desktop workspace access denied"
+            );
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
                 "native_doc_read_denied",
             ));
         }
         let Some(account_id) = self.resolve_signed_in_account().await else {
+            lody_telemetry::tracing::debug!(
+                workspace_id = %workspace_id.0,
+                reason = "missing_signed_in_account",
+                "desktop workspace access denied"
+            );
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
                 "native_doc_read_denied",
@@ -918,7 +949,15 @@ impl DesktopWindow {
                 .e2ee_engine()
                 .desktop_encrypted_workspace_state(workspace_id)
                 .await
-                .map_err(|_| PortError::new(PortErrorKind::Forbidden, "native_doc_read_denied"))?;
+                .map_err(|err| {
+                    lody_telemetry::tracing::debug!(
+                        workspace_id = %workspace_id.0,
+                        reason = "encrypted_state_unavailable",
+                        error = %err.message,
+                        "desktop workspace access denied"
+                    );
+                    PortError::new(PortErrorKind::Forbidden, "native_doc_read_denied")
+                })?;
             let may_write = state.may_write && !self.runtime.workspace_read_only_for(workspace_id);
             return Ok(WorkspaceAccessMode::Encrypted {
                 account_id,
@@ -1042,8 +1081,11 @@ impl DesktopWindow {
                 guard.finish(PendingVisibilityState::PermanentErr);
                 return None;
             };
+            let fetch_start_ms = self.runtime.clock().now_epoch_ms().as_i64();
             match port.fetch_workspace_visibility(workspace_id).await {
                 Ok(facts) => {
+                    let fetch_ms =
+                        elapsed_ms(fetch_start_ms, self.runtime.clock().now_epoch_ms().as_i64());
                     let visibility =
                         ResolvedVisibility::from_cloud_facts(account_id, &workspace_id.0, &facts);
                     let (account_ok, fence_ok, changed) = {
@@ -1073,6 +1115,16 @@ impl DesktopWindow {
                             }
                         }
                     };
+                    lody_telemetry::tracing::debug!(
+                        workspace_id = %workspace_id.0,
+                        duration_ms = fetch_ms,
+                        account_ok,
+                        fence_ok,
+                        changed,
+                        visible_machines = visibility.visible_machine_ids.len(),
+                        owned_machines = visibility.owned_machine_ids.len(),
+                        "desktop cloud visibility fetched"
+                    );
                     if !account_ok {
                         guard.finish(PendingVisibilityState::PermanentErr);
                         return None;
@@ -1162,6 +1214,7 @@ impl DesktopWindow {
             return entry.view.clone();
         }
 
+        let fetch_start_ms = self.runtime.clock().now_epoch_ms().as_i64();
         match self
             .runtime
             .e2ee_engine()
@@ -1169,6 +1222,8 @@ impl DesktopWindow {
             .await
         {
             Ok(view) => {
+                let duration_ms =
+                    elapsed_ms(fetch_start_ms, self.runtime.clock().now_epoch_ms().as_i64());
                 let changed = {
                     let mut inner = self.access.shared.cache.lock();
                     if inner.account_id.as_deref() != Some(account_id) {
@@ -1186,12 +1241,32 @@ impl DesktopWindow {
                     );
                     prev.is_some_and(|old| old.view != view)
                 };
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %workspace_id.0,
+                    machine_id = %machine_id,
+                    duration_ms,
+                    unavailable = view.unavailable,
+                    shared_with_team = view.shared_with_team,
+                    changed,
+                    "desktop encrypted machine sharing loaded"
+                );
                 if changed {
                     self.access.shared.notify_change();
                 }
                 view
             }
             Err(err) if is_transient_offline_error(&err) => {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %workspace_id.0,
+                    machine_id = %machine_id,
+                    duration_ms = elapsed_ms(
+                        fetch_start_ms,
+                        self.runtime.clock().now_epoch_ms().as_i64(),
+                    ),
+                    has_cached_fallback = cached.is_some(),
+                    error = %err.message,
+                    "desktop encrypted machine sharing transient error"
+                );
                 if let Some(entry) = cached
                     && entry.account_id == account_id
                     && entry.ledger_head_hex.as_deref() == ledger_head_hex
@@ -1200,7 +1275,19 @@ impl DesktopWindow {
                 }
                 unavailable_sharing_view(machine_id)
             }
-            Err(_) => unavailable_sharing_view(machine_id),
+            Err(err) => {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %workspace_id.0,
+                    machine_id = %machine_id,
+                    duration_ms = elapsed_ms(
+                        fetch_start_ms,
+                        self.runtime.clock().now_epoch_ms().as_i64(),
+                    ),
+                    error = %err.message,
+                    "desktop encrypted machine sharing unavailable"
+                );
+                unavailable_sharing_view(machine_id)
+            }
         }
     }
 
@@ -1349,6 +1436,13 @@ impl DesktopWindow {
                 if access == SessionAccess::Write {
                     assert_native_write_allowed(false, *may_write, *upgrade_required, false)?;
                 } else if *upgrade_required {
+                    lody_telemetry::tracing::debug!(
+                        workspace_id = %workspace_id.0,
+                        session_id = %session_doc_id,
+                        access = access.as_str(),
+                        reason = "upgrade_required",
+                        "desktop session access denied"
+                    );
                     return Err(denied_error(access));
                 }
                 None
@@ -1359,6 +1453,13 @@ impl DesktopWindow {
         let Some(fields) =
             read_live_meta_doc_or_missing(repo, workspace_id, &session_doc_id).await?
         else {
+            lody_telemetry::tracing::debug!(
+                workspace_id = %workspace_id.0,
+                session_id = %session_doc_id,
+                access = access.as_str(),
+                reason = "missing_meta_doc",
+                "desktop session access denied"
+            );
             return Ok(SessionAuthDecision::SessionDenied);
         };
         let session_id = session_doc_id[SESSION_DOC_PREFIX.len()..].to_owned();
@@ -1368,7 +1469,16 @@ impl DesktopWindow {
                 .await
             {
                 Ok(()) => Ok(SessionAuthDecision::Allowed),
-                Err(_) => Ok(SessionAuthDecision::SessionDenied),
+                Err(_) => {
+                    lody_telemetry::tracing::debug!(
+                        workspace_id = %workspace_id.0,
+                        session_id = %session_id,
+                        access = access.as_str(),
+                        reason = "private_session_denied",
+                        "desktop session access denied"
+                    );
+                    Ok(SessionAuthDecision::SessionDenied)
+                }
             };
         }
         match self
@@ -1501,6 +1611,14 @@ impl DesktopWindow {
                     Some(&vis.owned_machine_ids),
                     Some(&vis.open_local_project_machine_ids),
                 ) {
+                    lody_telemetry::tracing::debug!(
+                        workspace_id = %workspace_id.0,
+                        session_id = %session_id,
+                        machine_id = session.machine_id.as_deref().unwrap_or(""),
+                        access = "write",
+                        reason = "not_editable",
+                        "desktop session access denied"
+                    );
                     return Err(denied_error(access));
                 }
                 Ok(())
@@ -1521,6 +1639,14 @@ impl DesktopWindow {
                     },
                 );
                 if state != SessionVisibilityState::Visible {
+                    lody_telemetry::tracing::debug!(
+                        workspace_id = %workspace_id.0,
+                        session_id = %session_id,
+                        machine_id = session.machine_id.as_deref().unwrap_or(""),
+                        access = "read",
+                        reason = ?state,
+                        "desktop session access denied"
+                    );
                     return Err(denied_error(access));
                 }
                 Ok(())

@@ -1,7 +1,9 @@
 //! Workspace Meta: availability, the catalog observation and metadata commands.
 
 use super::docs::is_native_session_doc_id;
-use super::{DesktopChannel, DesktopWindow, ObservationId, params, unsupported, validate_id};
+use super::{
+    DesktopChannel, DesktopWindow, ObservationId, elapsed_ms, params, unsupported, validate_id,
+};
 use crate::e2ee::VerifiedNamespaceEncryption;
 use crate::error::map_client_err;
 use crate::rooms::{json_from_wire_value, wire_value_from_json};
@@ -389,9 +391,13 @@ async fn open_inner(
     ws: WorkspaceId,
     obs_id: ObservationId,
 ) -> PortResult<Value> {
+    let clock = window.runtime().clock();
+    let start_ms = clock.now_epoch_ms().as_i64();
     let guard = window.register_observation(obs_id.clone())?;
     let cancel = guard.token().clone();
     let shared = acquire_shared_meta(window.runtime(), &ws).await?;
+    let acquire_ms = elapsed_ms(start_ms, clock.now_epoch_ms().as_i64());
+    let wait_start_ms = clock.now_epoch_ms().as_i64();
     tokio::select! {
         biased;
         () = cancel.cancelled() => {
@@ -409,7 +415,31 @@ async fn open_inner(
         ));
     }
 
+    let wait_ready_ms = elapsed_ms(wait_start_ms, clock.now_epoch_ms().as_i64());
     let (sub_id, snapshot, mut rx) = shared.subscribe();
+    let docs_count = snapshot
+        .get("docs")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let flocks_count = snapshot
+        .get("flockDocs")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let revision = snapshot
+        .get("revision")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    lody_telemetry::tracing::debug!(
+        workspace_id = %ws.0,
+        obs_id = %obs_id.as_str(),
+        acquire_ms,
+        wait_ready_ms,
+        duration_ms = elapsed_ms(start_ms, clock.now_epoch_ms().as_i64()),
+        docs_count,
+        flocks_count,
+        revision,
+        "desktop meta opened"
+    );
     let window_for_task = Arc::clone(window);
     let shared_for_task = Arc::clone(&shared);
 
@@ -516,7 +546,9 @@ async fn commit_inner(
         None
     };
 
-    for _ in 0..MAX_CONFLICT_RETRIES {
+    let clock = runtime.clock();
+    let start_ms = clock.now_epoch_ms().as_i64();
+    for attempt in 0..MAX_CONFLICT_RETRIES {
         let mut loop_selectors = selectors.clone();
         let mut parent_id_for_check: Option<String> = None;
         if let Some(ref doc_id) = gated_session_doc {
@@ -671,9 +703,22 @@ async fn commit_inner(
             drop(ns.doc(doc_id, None).delete().await);
         }
 
+        lody_telemetry::tracing::debug!(
+            workspace_id = %ws.0,
+            retries = attempt,
+            revision,
+            duration_ms = elapsed_ms(start_ms, clock.now_epoch_ms().as_i64()),
+            "desktop meta commit succeeded"
+        );
         return Ok(json!({ "outcome": "committed", "revision": revision }));
     }
 
+    lody_telemetry::tracing::warn!(
+        workspace_id = %ws.0,
+        retries = MAX_CONFLICT_RETRIES,
+        duration_ms = elapsed_ms(start_ms, clock.now_epoch_ms().as_i64()),
+        "desktop meta commit conflict limit exceeded"
+    );
     Ok(not_committed("native_meta_conflict"))
 }
 
@@ -792,7 +837,8 @@ impl SharedWorkspaceMeta {
     ) -> Arc<Self> {
         let cancel = CancellationToken::new();
         let (progress_tx, _) = watch::channel(0_u64);
-        let revision = first_revision(runtime.clock().as_ref());
+        let clock = Arc::clone(runtime.clock());
+        let revision = first_revision(clock.as_ref());
         let repo_client = Arc::clone(runtime.repo_client());
         let shared = Arc::new(Self {
             _runtime: runtime,
@@ -807,7 +853,7 @@ impl SharedWorkspaceMeta {
         let weak = Arc::downgrade(&shared);
         drop(tokio::spawn(async move {
             cancel
-                .run_until_cancelled(run_meta_observation(weak, repo_client, ws, ns))
+                .run_until_cancelled(run_meta_observation(weak, repo_client, clock, ws, ns))
                 .await;
         }));
         shared
@@ -959,17 +1005,30 @@ async fn scan_legacy_meta_objects(
 async fn run_meta_observation(
     weak: Weak<SharedWorkspaceMeta>,
     repo_client: Arc<RepoClient>,
+    clock: Arc<dyn ClockPort>,
     ws: WorkspaceId,
     ns: Namespace,
 ) {
+    let ready_start_ms = clock.now_epoch_ms().as_i64();
     let mut obs = ns.meta().observe();
     if let Err(err) = obs.ready().await {
+        lody_telemetry::tracing::warn!(
+            workspace_id = %ws.0,
+            duration_ms = elapsed_ms(ready_start_ms, clock.now_epoch_ms().as_i64()),
+            error = %err,
+            "desktop meta observation ready failed"
+        );
         if let Some(shared) = weak.upgrade() {
             shared.state.lock().failed = Some(err.to_string());
             shared.notify_progress();
         }
         return;
     }
+    lody_telemetry::tracing::debug!(
+        workspace_id = %ws.0,
+        duration_ms = elapsed_ms(ready_start_ms, clock.now_epoch_ms().as_i64()),
+        "desktop meta observation ready"
+    );
 
     while let Some(event) = obs.next().await {
         let Some(shared) = weak.upgrade() else {
@@ -977,14 +1036,28 @@ async fn run_meta_observation(
         };
         match event {
             Observed::Snapshot(snap) => {
+                let scan_start_ms = clock.now_epoch_ms().as_i64();
                 let legacy_docs = match scan_legacy_meta_objects(&repo_client, &ws).await {
                     Ok(docs) => docs,
                     Err(err) => {
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = %ws.0,
+                            duration_ms = elapsed_ms(scan_start_ms, clock.now_epoch_ms().as_i64()),
+                            error = %err.message,
+                            "desktop meta legacy scan failed"
+                        );
                         shared.state.lock().failed = Some(err.message);
                         shared.notify_progress();
                         return;
                     }
                 };
+                let legacy_scan_ms = elapsed_ms(scan_start_ms, clock.now_epoch_ms().as_i64());
+                let snap_docs = snap.docs.len();
+                let legacy_m2_docs = legacy_docs.len();
+                let legacy_m2_only_docs = legacy_docs
+                    .keys()
+                    .filter(|id| !snap.docs.contains_key(id.as_str()))
+                    .count();
                 let mut st = shared.state.lock();
                 st.projection.apply_snapshot(&snap, legacy_docs);
                 st.revision = st.revision.saturating_add(1);
@@ -992,6 +1065,10 @@ async fn run_meta_observation(
                 let was_initialized = st.initialized;
                 st.initialized = true;
                 st.failed = None;
+                let total_docs = st.projection.docs.len();
+                let total_flocks = st.projection.flocks.len();
+                let subscribers = st.subscribers.len();
+                let revision = st.revision;
                 if was_initialized && !st.subscribers.is_empty() {
                     let update = Arc::new(json!({
                         "kind": "snapshot",
@@ -1002,10 +1079,26 @@ async fn run_meta_observation(
                         .retain(|_, tx| tx.send(Arc::clone(&update)).is_ok());
                 }
                 drop(st);
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %ws.0,
+                    legacy_scan_ms,
+                    snap_docs,
+                    legacy_m2_docs,
+                    legacy_m2_only_docs,
+                    total_docs,
+                    total_flocks,
+                    subscribers,
+                    was_initialized,
+                    revision,
+                    "desktop meta snapshot applied"
+                );
                 shared.notify_progress();
             }
             Observed::Delta(delta) => {
+                let raw_entries = delta.entries.len();
+                let delta_tx_id = delta.tx_id.0;
                 let mut deleted_sessions = Vec::new();
+                let mut delta_summary: Option<(usize, usize, usize, u64)> = None;
                 {
                     let mut st = shared.state.lock();
                     if delta.tx_id > st.observed_tx_id {
@@ -1013,6 +1106,8 @@ async fn run_meta_observation(
                     }
                     let (doc_ids, flock_ids) = st.projection.apply_delta(&delta.entries);
                     if !doc_ids.is_empty() || !flock_ids.is_empty() {
+                        let changed_docs = doc_ids.len();
+                        let changed_flocks = flock_ids.len();
                         st.revision = st.revision.saturating_add(1);
                         let has_subscribers = !st.subscribers.is_empty();
                         if !has_subscribers {
@@ -1073,7 +1168,26 @@ async fn run_meta_observation(
                             st.subscribers
                                 .retain(|_, tx| tx.send(Arc::clone(&update)).is_ok());
                         }
+                        delta_summary = Some((
+                            changed_docs,
+                            changed_flocks,
+                            st.subscribers.len(),
+                            st.revision,
+                        ));
                     }
+                }
+                if let Some((changed_docs, changed_flocks, subscribers, revision)) = delta_summary {
+                    lody_telemetry::tracing::debug!(
+                        workspace_id = %ws.0,
+                        tx_id = delta_tx_id,
+                        raw_entries,
+                        changed_docs,
+                        changed_flocks,
+                        deleted_sessions = deleted_sessions.len(),
+                        subscribers,
+                        revision,
+                        "desktop meta delta applied"
+                    );
                 }
                 shared.notify_progress();
                 for doc_id in deleted_sessions {
@@ -1084,11 +1198,20 @@ async fn run_meta_observation(
                 }
             }
             Observed::Invalidated => {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %ws.0,
+                    "desktop meta observation invalidated; awaiting resync snapshot"
+                );
                 // `loro-repo-client` automatically resubscribes and delivers a fresh
                 // `Observed::Snapshot`, which emits `{ kind: "snapshot", by: "live" }`.
             }
         }
     }
+
+    lody_telemetry::tracing::debug!(
+        workspace_id = %ws.0,
+        "desktop meta observation loop ended"
+    );
 
     if let Some(shared) = weak.upgrade() {
         let mut st = shared.state.lock();

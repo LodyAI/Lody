@@ -103,12 +103,127 @@ pub(crate) fn extract_workspace_id(params: &Value) -> Option<String> {
         .get("workspaceId")
         .or_else(|| params.get("workspace_id"))
         .or_else(|| {
-            params
-                .get("command")
-                .and_then(|c| c.get("workspace_id").or_else(|| c.get("workspaceId")))
+            params.get("command").and_then(|c| {
+                c.get("workspace_id")
+                    .or_else(|| c.get("workspaceId"))
+                    .or_else(|| {
+                        c.get("payload")
+                            .and_then(|p| p.get("workspaceId").or_else(|| p.get("workspace_id")))
+                    })
+            })
         })
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn is_safe_trace_id(raw: &str) -> bool {
+    (1..=128).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
+}
+
+fn extract_payload_id(payload: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| payload.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| is_safe_trace_id(s))
+        .map(ToOwned::to_owned)
+}
+
+/// Extracts non-secret structural tracing metadata `(op, workspace_id, session_id)` for a
+/// `ClientCommand` executed over `client/execute`.
+pub(crate) fn extract_client_command_trace_meta(
+    cmd: &lody_client::ClientCommand,
+) -> (String, Option<String>, Option<String>) {
+    match cmd {
+        lody_client::ClientCommand::Auth { action, .. } => (format!("auth.{action}"), None, None),
+        lody_client::ClientCommand::Workspace {
+            action,
+            workspace_id,
+            ..
+        } => (
+            format!("workspace.{action}"),
+            workspace_id.as_ref().map(|ws| ws.0.clone()),
+            None,
+        ),
+        lody_client::ClientCommand::Session {
+            action,
+            workspace_id,
+            session_id,
+            ..
+        } => (
+            format!("session.{action}"),
+            Some(workspace_id.0.clone()),
+            session_id.as_ref().map(|sid| sid.0.clone()),
+        ),
+        lody_client::ClientCommand::History {
+            action,
+            workspace_id,
+            session_id,
+            ..
+        } => (
+            format!("history.{action}"),
+            Some(workspace_id.0.clone()),
+            Some(session_id.0.clone()),
+        ),
+        lody_client::ClientCommand::Project {
+            action,
+            workspace_id,
+            ..
+        } => (
+            format!("project.{action}"),
+            Some(workspace_id.0.clone()),
+            None,
+        ),
+        lody_client::ClientCommand::Schedule {
+            action,
+            workspace_id,
+            ..
+        } => (
+            format!("schedule.{action}"),
+            Some(workspace_id.0.clone()),
+            None,
+        ),
+        lody_client::ClientCommand::Automation {
+            action,
+            workspace_id,
+            ..
+        } => (
+            format!("automation.{action}"),
+            Some(workspace_id.0.clone()),
+            None,
+        ),
+        lody_client::ClientCommand::Machine {
+            action,
+            workspace_id,
+            ..
+        } => (
+            format!("machine.{action}"),
+            workspace_id.as_ref().map(|ws| ws.0.clone()),
+            None,
+        ),
+        lody_client::ClientCommand::E2ee {
+            workspace_id,
+            action,
+            payload,
+        } => {
+            let op = format!("e2ee.{action}");
+            let session_id = extract_payload_id(payload, &["sessionId", "session_id"]);
+            (op, Some(workspace_id.0.clone()), session_id)
+        }
+        lody_client::ClientCommand::Extended {
+            namespace,
+            action,
+            payload,
+            ..
+        } => {
+            let op = format!("{namespace}.{action}");
+            let ws = extract_payload_id(payload, &["workspaceId", "workspace_id"]);
+            let session_id = extract_payload_id(payload, &["sessionId", "session_id", "docId"]);
+            (op, ws, session_id)
+        }
+    }
 }

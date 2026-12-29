@@ -40,7 +40,7 @@ use self::projection::{
     validate_roost_session_id, validate_workspace_id,
 };
 use super::access::{AuthorizedSession, SessionAccess};
-use super::{DesktopChannel, DesktopWindow, ObservationId, params, unsupported};
+use super::{DesktopChannel, DesktopWindow, ObservationId, elapsed_ms, params, unsupported};
 use crate::error::{map_client_err, push_rooms};
 use crate::port::WorkspaceRolePolicy;
 use crate::rooms::{json_from_wire_value, session_doc_id, session_roost_id};
@@ -431,12 +431,21 @@ async fn handle_observe(
     session: &AuthorizedSession,
     input: ObserveParams,
 ) -> Result<Value, RoostReadError> {
+    let clock = window.runtime().clock();
+    let start_ms = clock.now_epoch_ms().as_i64();
     let obs_id = ObservationId::parse(&input.observation_id)?;
-    let OpenRoost { ns: _ns, roost, .. } = open_roost(window, session).await?;
+    let OpenRoost {
+        ns: _ns,
+        roost,
+        encrypted,
+        ..
+    } = open_roost(window, session).await?;
+    let open_ms = elapsed_ms(start_ms, clock.now_epoch_ms().as_i64());
 
     let guard = window.register_observation(obs_id.clone())?;
     let cancel = guard.token().clone();
 
+    let first_start_ms = clock.now_epoch_ms().as_i64();
     let mut obs = roost.observe(RoostQuery::Changes, true);
     let first = tokio::select! {
         biased;
@@ -449,6 +458,7 @@ async fn handle_observe(
         }
         ev = obs.next() => ev,
     };
+    let first_event_ms = elapsed_ms(first_start_ms, clock.now_epoch_ms().as_i64());
     let initial_cursor = match first {
         Some(Observed::Snapshot(val)) | Some(Observed::Delta(val)) => {
             json_from_wire_value(WireValue(val))
@@ -457,6 +467,14 @@ async fn handle_observe(
                 .and_then(parse_roost_obs_cursor_value)
         }
         Some(Observed::Invalidated) | None => {
+            lody_telemetry::tracing::debug!(
+                workspace_id = %session.workspace_id().0,
+                session_id = %session.session_id().0,
+                obs_id = %obs_id.as_str(),
+                open_ms,
+                first_event_ms,
+                "roost observation invalidated on initial attach"
+            );
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "native_roost_observation_invalidated",
@@ -469,8 +487,21 @@ async fn handle_observe(
         return Err(PortError::new(PortErrorKind::Unavailable, "desktop window closed").into());
     }
 
+    lody_telemetry::tracing::debug!(
+        workspace_id = %session.workspace_id().0,
+        session_id = %session.session_id().0,
+        obs_id = %obs_id.as_str(),
+        encrypted,
+        open_ms,
+        first_event_ms,
+        initial_cursor = initial_cursor.unwrap_or(0),
+        has_initial_cursor = initial_cursor.is_some(),
+        "roost observation attached"
+    );
+
     let win = Arc::clone(window);
     let ws = session.workspace_id().clone();
+    let sid_log = session.session_id().0.clone();
     let target = (ws.clone(), session_doc_id(session.session_id()));
     let allowed = move |window: Arc<DesktopWindow>| {
         let (ws, doc_id) = target.clone();
@@ -486,11 +517,30 @@ async fn handle_observe(
             if !win.runtime().is_workspace_connected(&ws)
                 || win.runtime().is_workspace_receive_halted(&ws)
             {
+                let reason = if win.runtime().is_workspace_receive_halted(&ws) {
+                    "receive_halted"
+                } else {
+                    "workspace_disconnected"
+                };
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %ws.0,
+                    session_id = %sid_log,
+                    obs_id = %obs_id.as_str(),
+                    reason,
+                    "roost observation invalidated"
+                );
                 push_invalidated(&win, obs_id.as_str());
                 return;
             }
             match ev {
                 Observed::Invalidated => {
+                    lody_telemetry::tracing::debug!(
+                        workspace_id = %ws.0,
+                        session_id = %sid_log,
+                        obs_id = %obs_id.as_str(),
+                        reason = "repo_invalidated",
+                        "roost observation invalidated"
+                    );
                     push_invalidated(&win, obs_id.as_str());
                     return;
                 }
@@ -520,6 +570,13 @@ async fn handle_observe(
                 }
             }
         }
+        lody_telemetry::tracing::debug!(
+            workspace_id = %ws.0,
+            session_id = %sid_log,
+            obs_id = %obs_id.as_str(),
+            reason = "stream_closed",
+            "roost observation invalidated"
+        );
         push_invalidated(&win, obs_id.as_str());
     });
 
@@ -691,11 +748,17 @@ async fn handle_read_page(
     if input.limit == 0 || input.limit > SESSION_HISTORY_READ_MAX_PAGE {
         return Err(invalid_input("Roost history page limit out of range").into());
     }
+    let clock = window.runtime().clock();
+    let start_ms = clock.now_epoch_ms().as_i64();
     let open = open_roost(window, session).await?;
+    let open_ms = elapsed_ms(start_ms, clock.now_epoch_ms().as_i64());
+    let catch_up_start_ms = clock.now_epoch_ms().as_i64();
     open.catch_up().await?;
+    let catch_up_ms = elapsed_ms(catch_up_start_ms, clock.now_epoch_ms().as_i64());
     let roost = &open.roost;
     let opts = open.projection_options().await?;
 
+    let scan_start_ms = clock.now_epoch_ms().as_i64();
     let cursor = input.cursor.as_deref();
     let (reverse, mut scan_cursor) = match input.direction {
         PageDirection::Latest => (true, None),
@@ -709,9 +772,13 @@ async fn handle_read_page(
         .saturating_mul(2)
         .clamp(SCAN_BATCH_MIN, SCAN_BATCH_MAX);
     let mut kept: Vec<RoostPrimary> = Vec::with_capacity(target + 1);
+    let mut scan_rounds: usize = 0;
+    let mut raw_rows: usize = 0;
     loop {
+        scan_rounds += 1;
         let (rows, used_limit) =
             scan_turn_entries(roost, reverse, scan_batch, scan_cursor.as_deref()).await?;
+        raw_rows += rows.len();
         let exhausted = rows.len() < used_limit;
         let next_cursor = rows.last().map(|(tid, _)| tid.clone());
         kept.extend(
@@ -725,6 +792,7 @@ async fn handle_read_page(
         }
         scan_cursor = next_cursor;
     }
+    let scan_ms = elapsed_ms(scan_start_ms, clock.now_epoch_ms().as_i64());
 
     let has_more = kept.len() > target;
     kept.truncate(target);
@@ -735,12 +803,31 @@ async fn handle_read_page(
     let oldest_turn_id = kept.first().map(|p| p.turn_id.clone());
     let newest_turn_id = kept.last().map(|p| p.turn_id.clone());
 
+    let project_start_ms = clock.now_epoch_ms().as_i64();
     let projected = read_entries(roost, kept, &opts).await?;
 
     let rows: Vec<Value> = projected
         .iter()
         .map(|item| build_directory_row(None, &item.entry, Some(&item.primary_turn_id)))
         .collect();
+    let project_ms = elapsed_ms(project_start_ms, clock.now_epoch_ms().as_i64());
+    lody_telemetry::tracing::debug!(
+        workspace_id = %session.workspace_id().0,
+        session_id = %session.session_id().0,
+        direction = ?input.direction,
+        limit = input.limit,
+        encrypted = open.encrypted,
+        open_ms,
+        catch_up_ms,
+        scan_ms,
+        project_ms,
+        duration_ms = elapsed_ms(start_ms, clock.now_epoch_ms().as_i64()),
+        scan_rounds,
+        raw_rows,
+        rows_returned = rows.len(),
+        has_more,
+        "roost read page completed"
+    );
 
     if matches!(
         input.direction,
@@ -985,13 +1072,18 @@ async fn handle_accept_user_turn(
     };
     require_own_user_turn(window, session.workspace_id(), entry).await?;
 
+    let clock = window.runtime().clock();
+    let start_ms = clock.now_epoch_ms().as_i64();
     let open = open_roost(window, session).await?;
+    let open_ms = elapsed_ms(start_ms, clock.now_epoch_ms().as_i64());
 
     if open.encrypted && !has_valid_e2ee_intent(entry, IntentKind::MemberMessage) {
         return Err(invalid_input("Encrypted user turn requires a signed e2eeIntent").into());
     }
 
+    let catch_up_start_ms = clock.now_epoch_ms().as_i64();
     open.catch_up().await?;
+    let catch_up_ms = elapsed_ms(catch_up_start_ms, clock.now_epoch_ms().as_i64());
     match find_matching_primary_segment(&open, turn_id, entry).await? {
         PrimaryMatch::Conflict => {
             return Err(PortError::new(
@@ -1001,11 +1093,24 @@ async fn handle_accept_user_turn(
             .into());
         }
         PrimaryMatch::Matched { active } => {
+            lody_telemetry::tracing::debug!(
+                workspace_id = %session.workspace_id().0,
+                session_id = %session.session_id().0,
+                turn_id = %turn_id,
+                encrypted = open.encrypted,
+                open_ms,
+                catch_up_ms,
+                duration_ms = elapsed_ms(start_ms, clock.now_epoch_ms().as_i64()),
+                outcome = "dedup_matched",
+                active,
+                "roost accept user turn"
+            );
             return Ok(json!({ "turnId": turn_id, "active": active }));
         }
         PrimaryMatch::NotFound => {}
     }
 
+    let write_start_ms = clock.now_epoch_ms().as_i64();
     let (owner_b64, _owner_hex) = load_roost_writer_identity(window.runtime()).await?;
     let envelope = build_lody_message_envelope(turn_id, "primary", entry);
     let key_b64 = roost_binding_key_b64("message", turn_id, "primary");
@@ -1022,6 +1127,18 @@ async fn handle_accept_user_turn(
     {
         Ok(_) => {
             open.edited();
+            lody_telemetry::tracing::debug!(
+                workspace_id = %session.workspace_id().0,
+                session_id = %session.session_id().0,
+                turn_id = %turn_id,
+                encrypted = open.encrypted,
+                open_ms,
+                catch_up_ms,
+                write_ms = elapsed_ms(write_start_ms, clock.now_epoch_ms().as_i64()),
+                duration_ms = elapsed_ms(start_ms, clock.now_epoch_ms().as_i64()),
+                outcome = "written",
+                "roost accept user turn"
+            );
             Ok(json!({ "turnId": turn_id, "active": true }))
         }
         Err(err) if err.kind == PortErrorKind::Conflict => {
@@ -1501,7 +1618,9 @@ async fn sync_roost_room_bounded(
         session_roost_id(ws, session.session_id()),
     );
     let remote_id = runtime.effective_remote_id_for(ws);
-    let dur = Duration::from_millis(timeout_ms.clamp(1, MAX_SYNC_TIMEOUT_MS));
+    let clamped_timeout_ms = timeout_ms.clamp(1, MAX_SYNC_TIMEOUT_MS);
+    let dur = Duration::from_millis(clamped_timeout_ms);
+    let start_ms = runtime.clock().now_epoch_ms().as_i64();
     let sync = async {
         if pull_only {
             ns.sync_rooms(vec![room], remote_id.as_deref(), true).await
@@ -1510,8 +1629,56 @@ async fn sync_roost_room_bounded(
         }
     };
     match tokio::time::timeout(dur, sync).await {
-        Ok(Ok(report)) => report.blocked_rooms == 0 && !runtime.is_workspace_receive_halted(ws),
-        _ => false,
+        Ok(Ok(report)) => {
+            let halted = runtime.is_workspace_receive_halted(ws);
+            let ok = report.blocked_rooms == 0 && !halted;
+            let duration_ms = elapsed_ms(start_ms, runtime.clock().now_epoch_ms().as_i64());
+            if ok {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %ws.0,
+                    session_id = %session.session_id().0,
+                    pull_only,
+                    timeout_ms = clamped_timeout_ms,
+                    duration_ms,
+                    "roost room sync completed"
+                );
+            } else {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %ws.0,
+                    session_id = %session.session_id().0,
+                    pull_only,
+                    timeout_ms = clamped_timeout_ms,
+                    duration_ms,
+                    blocked_rooms = report.blocked_rooms,
+                    receive_halted = halted,
+                    "roost room sync incomplete"
+                );
+            }
+            ok
+        }
+        Ok(Err(err)) => {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %ws.0,
+                session_id = %session.session_id().0,
+                pull_only,
+                timeout_ms = clamped_timeout_ms,
+                duration_ms = elapsed_ms(start_ms, runtime.clock().now_epoch_ms().as_i64()),
+                error = %err,
+                "roost room sync failed"
+            );
+            false
+        }
+        Err(_) => {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %ws.0,
+                session_id = %session.session_id().0,
+                pull_only,
+                timeout_ms = clamped_timeout_ms,
+                duration_ms = elapsed_ms(start_ms, runtime.clock().now_epoch_ms().as_i64()),
+                "roost room sync timed out"
+            );
+            false
+        }
     }
 }
 
