@@ -1158,9 +1158,27 @@ Host corp-gl
     });
     expect(failedTrain).toMatchObject({
       ciState: 'f',
+      headCiState: 'p',
       mergeQueueFailure: { commitSha: 'train-sha' },
     });
     expect(failedTrain?.queuedForMerge).toBeUndefined();
+
+    // Explicitly disabled autoMerge overrides a lingering merge_train strategy.
+    const disabledTrain = parseGraphQlMrNode({
+      iid: '27b',
+      webUrl: 'https://gitlab.com/org/app/-/merge_requests/27',
+      state: 'opened',
+      draft: false,
+      sourceBranch: 'feat/train-off',
+      updatedAt: '2026-01-01T00:00:00Z',
+      diffHeadSha: 'bbb2',
+      conflicts: false,
+      autoMergeEnabled: false,
+      autoMergeStrategy: 'merge_train',
+      detailedMergeStatus: 'mergeable',
+      headPipeline: { status: 'SUCCESS', sha: 'bbb2', ref: 'feat/train-off' },
+    });
+    expect(disabledTrain?.queuedForMerge).toBeUndefined();
 
     // Non-conflict `mergeError` maps to `mergeQueueFailure`; conflict `mergeError` maps to dirty.
     const mergeErr = parseGraphQlMrNode({

@@ -538,6 +538,7 @@ fn parse_rest_pull_request_item(
         head_repository,
         updated_at_ms,
         ci_state: None,
+        ci_state_unknown: true,
         head_ci_state: None,
         merge_state,
         merge_queue_enabled: false,
@@ -800,6 +801,7 @@ pub(crate) fn parse_graphql_pull_request_node(
         head_repository,
         updated_at_ms,
         ci_state,
+        ci_state_unknown: false,
         head_ci_state,
         merge_state,
         merge_queue_enabled,
@@ -1121,7 +1123,34 @@ mod tests {
         });
         let snap_b = parse_graphql_pull_request_node("owner/repo", 42, &blocked).expect("parse");
         assert_eq!(snap_b.ci_state.as_deref(), Some("s"));
+        assert!(!snap_b.ci_state_unknown);
         assert_eq!(snap_b.merge_state.as_deref(), Some("b"));
         assert!(snap_b.merge_queue_failure.is_none());
+
+        let rest_snap = parse_rest_pull_request_item(
+            "owner/repo",
+            42,
+            &json!({
+                "html_url": "https://github.com/owner/repo/pull/42",
+                "state": "open",
+                "draft": false,
+                "merged": false,
+                "updated_at": "2026-12-19T17:10:22Z",
+                "head": { "sha": "abc", "ref": "feat/x", "repo": { "full_name": "owner/repo" } },
+                "mergeable_state": "clean"
+            }),
+        );
+        assert!(rest_snap.ci_state_unknown);
+        assert!(rest_snap.ci_state.is_none());
+        let rest_cp = crate::pr_poller_runner::build_github_pr_checkpoint(&rest_snap, 1_000);
+        assert_eq!(rest_cp["data"]["checks"], "pending");
+
+        let mut no_ci_node = base_pr_node();
+        no_ci_node["commits"] = json!({ "nodes": [{ "commit": { "statusCheckRollup": null } }] });
+        let no_ci_snap =
+            parse_graphql_pull_request_node("owner/repo", 42, &no_ci_node).expect("parse");
+        assert!(!no_ci_snap.ci_state_unknown);
+        let no_ci_cp = crate::pr_poller_runner::build_github_pr_checkpoint(&no_ci_snap, 1_000);
+        assert_eq!(no_ci_cp["data"]["checks"], "none");
     }
 }

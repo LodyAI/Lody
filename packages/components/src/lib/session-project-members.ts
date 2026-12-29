@@ -3,6 +3,7 @@ import {
   type SessionPullRequestLifecycleFields,
   type PrDisplayStatus,
   type ProjectMemberId,
+  type RemoteRepoRef,
   type SessionMeta,
   type SessionProjectMember,
   type SessionPullRequestCiState,
@@ -28,8 +29,9 @@ export type SessionProjectMemberRow = {
    * directories used in place: no branch, no backup, no PR.
    */
   access?: 'worktree' | 'additional' | 'link';
-  /** GitHub repository, when known; local members learn it from their remote. */
+  /** Remote repository (GitHub or GitLab), when known; local members learn it from their remote. */
   repoFullName?: string;
+  remoteRepo?: RemoteRepoRef;
   branch?: string;
   /** Observed line changes for this Member, when the daemon has them. */
   diff?: LineChange;
@@ -47,7 +49,8 @@ export type SessionProjectMemberRow = {
  * which the daemon publishes beside the other runtime fields.
  */
 function getSessionProjectMemberRepository(member: SessionProjectMember): string | undefined {
-  return member.src.kind === 'github' ? member.src.repoFullName : member.repoFullName;
+  if (member.src.kind === 'github') return member.src.repoFullName;
+  return member.remoteRepo?.repoPath ?? member.repoFullName;
 }
 
 /**
@@ -94,6 +97,13 @@ export function buildSessionProjectMemberRows(
     visited.add(id);
     const memberId = id as ProjectMemberId;
     const repoFullName = getSessionProjectMemberRepository(member);
+    const remoteRepo: RemoteRepoRef | undefined =
+      member.remoteRepo ??
+      (member.src.kind === 'github'
+        ? { provider: 'github', baseUrl: 'https://github.com', repoPath: member.src.repoFullName }
+        : member.repoFullName
+          ? { provider: 'github', baseUrl: 'https://github.com', repoPath: member.repoFullName }
+          : undefined);
     const pr = repoFullName ? currentByRepo.get(repoFullName.toLowerCase()) : undefined;
     const localRootPath =
       (member.access === 'additional' || member.access === 'link') &&
@@ -110,6 +120,7 @@ export function buildSessionProjectMemberRows(
       depth,
       ...(member.access ? { access: member.access } : {}),
       ...(repoFullName ? { repoFullName } : {}),
+      ...(remoteRepo ? { remoteRepo } : {}),
       ...(member.branch ? { branch: member.branch } : {}),
       ...(member.diff ? { diff: member.diff } : {}),
       ...(pr ? { pr } : {}),

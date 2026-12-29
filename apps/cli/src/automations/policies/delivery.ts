@@ -461,21 +461,7 @@ export function decideDelivery(input: {
   if (!pr.headSha) return emit(activeUrl, { state: 'ci' });
   const prWithHead: PullRequestWithHead = { ...pr, headSha: pr.headSha };
   const head = prWithHead.headSha;
-  const staleMqCommit = (() => {
-    const mqSha = prWithHead.mergeQueueFailure?.commitSha;
-    if (!mqSha) return false;
-    const currentKey = fixAttemptKey(head, prWithHead.mergeQueueFailure);
-    return attempts.fixHeads.some(
-      (entry) => entry.startsWith('mq:') && entry !== currentKey && entry.endsWith(`:${mqSha}`)
-    );
-  })();
-  const effectivePr: PullRequestWithHead = staleMqCommit
-    ? {
-        ...prWithHead,
-        checks: prWithHead.headChecks ?? 'pending',
-        mergeQueueFailure: undefined,
-      }
-    : prWithHead;
+  const effectivePr = resolveEffectivePullRequest(prWithHead, attempts) as PullRequestWithHead;
 
   const requestRepair = (
     repair:
@@ -731,6 +717,42 @@ export function reconcileDeliveryProgressOnConfigure(
     writeDeliveryProgress(ledger, meta.id, progress, now);
   }
   return cancelledEventId;
+}
+
+function resolveEffectivePullRequest(
+  pr: PullRequestSnapshot,
+  attempts: DeliveryPrAttempts
+): PullRequestSnapshot {
+  const head = pr.headSha;
+  const mqSha = pr.mergeQueueFailure?.commitSha;
+  if (!head || !mqSha) return pr;
+  const currentKey = fixAttemptKey(head, pr.mergeQueueFailure);
+  const stale = attempts.fixHeads.some(
+    (entry) => entry.startsWith('mq:') && entry !== currentKey && entry.endsWith(`:${mqSha}`)
+  );
+  if (!stale) return pr;
+  return {
+    ...pr,
+    checks: pr.headChecks ?? 'pending',
+    mergeQueueFailure: undefined,
+  };
+}
+
+function resolveSessionProjectProvider(meta: SessionMeta): PrPromptProvider | undefined {
+  if (meta.projectRun?.members) {
+    const providers = new Set<PrPromptProvider>();
+    for (const member of Object.values(meta.projectRun.members)) {
+      if (member.access === 'additional' || member.access === 'link') continue;
+      if (member.remoteRepo?.provider === 'github' || member.remoteRepo?.provider === 'gitlab') {
+        providers.add(member.remoteRepo.provider);
+      } else if (member.src.kind === 'github' || Boolean(member.repoFullName)) {
+        providers.add('github');
+      }
+    }
+    if (providers.size === 1) return [...providers][0];
+    if (providers.size > 1) return 'other';
+  }
+  return resolveProjectRemoteRepo(meta.project)?.provider;
 }
 
 const isCheckStatus = (value: unknown): value is PullRequestCheckStatus =>
@@ -1036,7 +1058,7 @@ function buildDeliveryStepEvent({
       break;
   }
 
-  const provider = pr?.provider ?? resolveProjectRemoteRepo(meta.project)?.provider;
+  const provider = pr?.provider ?? resolveSessionProjectProvider(meta);
   const event: AutomationEvent = {
     id: eventId,
     source: DELIVERY_EVENT_SOURCE,
@@ -1109,29 +1131,30 @@ export function deliveryStepCurrent(
       }
       return { value: 'yes', reason: 'delivery_current' };
     case 'merge': {
+      const attempts = readPrAttempts(progress, step.prUrl);
+      const effectivePr = resolveEffectivePullRequest(pr, attempts);
       if (
-        pr.status !== 'open' ||
-        pr.headSha !== step.headSha ||
-        pr.mergeability === 'queued' ||
-        pr.mergeability === 'conflicts' ||
-        pr.mergeability === 'blocked' ||
-        pr.mergeability === 'behind' ||
-        pr.checks === 'failed'
+        effectivePr.status !== 'open' ||
+        effectivePr.headSha !== step.headSha ||
+        effectivePr.mergeability === 'queued' ||
+        effectivePr.mergeability === 'conflicts' ||
+        effectivePr.mergeability === 'blocked' ||
+        effectivePr.mergeability === 'behind' ||
+        effectivePr.checks === 'failed'
       ) {
         return { value: 'no', reason: 'delivery_pr_changed' };
       }
       const workspaceBlockedAt = persistLegacyWorkspaceBlockedAt(ledger, sessionId, progress, step);
-      if (workspaceBlockedAt !== undefined && pr.observedAt <= workspaceBlockedAt) {
+      if (workspaceBlockedAt !== undefined && effectivePr.observedAt <= workspaceBlockedAt) {
         return { value: 'unknown', reason: 'delivery_ci_pending' };
       }
-      if (pr.mergeability !== 'clean' || pr.checks === 'pending') {
+      if (effectivePr.mergeability !== 'clean' || effectivePr.checks === 'pending') {
         return { value: 'unknown', reason: 'delivery_ci_pending' };
       }
-      if (pr.checks === 'none') {
-        const attempts = readPrAttempts(progress, step.prUrl);
+      if (effectivePr.checks === 'none') {
         const graced =
           attempts.unreportedCi?.head === step.headSha &&
-          pr.observedAt - attempts.unreportedCi.since >= DELIVERY_CI_REPORT_GRACE_MS;
+          effectivePr.observedAt - attempts.unreportedCi.since >= DELIVERY_CI_REPORT_GRACE_MS;
         if (!graced) return { value: 'unknown', reason: 'delivery_ci_pending' };
       }
       return { value: 'yes', reason: 'delivery_current' };

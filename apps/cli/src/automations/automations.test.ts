@@ -39,13 +39,15 @@ import {
   readPullRequestSnapshot,
   startDeliveryEpoch,
   DELIVERY_CI_REPORT_GRACE_MS,
+  DELIVERY_EVENT_SOURCE,
   DELIVERY_PR_CREATION_GRACE_MS,
 } from './policies/delivery';
+import { parseGraphQlMrNode } from '@/lib/git-hosts/gitlab-protocol';
 import { evaluateCapacity } from './runtime/capacity';
 import { Automations, AutomationHost } from './runtime/engine';
 import { evaluateAutomationProgram as evaluateProgram } from './programs/codemode';
 import { observeNormalizedPullRequest, observePullRequests } from './sources/pull-requests';
-import type { SessionId, SessionMeta } from '@lody/shared';
+import type { LocalProjectId, SessionId, SessionMeta } from '@lody/shared';
 
 function required<A>(value: A | undefined): A {
   if (value === undefined) throw new Error('Missing fixture value');
@@ -3290,6 +3292,35 @@ describe('Auto delivery', () => {
       const pending = advanceDelivery({ ledger, meta: linked, options: opts, now: 131 });
       expect(pending.step).toBeUndefined();
       expect(pending.status.state).toBe('ci');
+
+      // Once head2 passes CI while the stale mqCommit is still reported, merge is emitted and admitted without looping.
+      observePullRequests(
+        ledger,
+        linked,
+        'owner/project',
+        [
+          {
+            ...pr(head2, 'f', 'c'),
+            headCiState: 's',
+            mergeQueueFailure: { commitSha: mqCommit },
+          },
+        ],
+        140
+      );
+      const mergeDecision = advanceDelivery({ ledger, meta: linked, options: opts, now: 141 });
+      expect(mergeDecision.step?.step).toBe('merge');
+      const mergeEventId = required(mergeDecision.progress.lastStep?.eventId);
+      expect(deliveryStepCurrent(ledger, linked.id, mergeEventId)).toEqual({
+        value: 'yes',
+        reason: 'delivery_current',
+      });
+      const retuneBefore = mergeDecision.progress.retuneSeq ?? 0;
+      deliver(ledger, 142);
+      const mergeReceipt = required(ledger.eventReceipts(DELIVERY_EVENT_SOURCE, mergeEventId)[0]);
+      expect(mergeReceipt.state).not.toBe('superseded');
+      expect(
+        advanceDelivery({ ledger, meta: linked, options: opts, now: 143 }).progress.retuneSeq ?? 0
+      ).toBe(retuneBefore);
     } finally {
       ledger.close();
     }
@@ -3427,6 +3458,171 @@ describe('Auto delivery', () => {
       const mergePrompt = deliveryRequest('merge', mergeDelivery.event.data);
       expect(mergePrompt).toContain(`No CI checks were reported on head commit ${head2}.`);
       expect(mergePrompt).not.toContain('`gh`');
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('resolves project group create_pr provider from projectRun.members before compatibility project', () => {
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const glGroupMeta: SessionMeta = {
+      id: 'session' as SessionId,
+      createdAt: 0,
+      updatedAt: 0,
+      project: { kind: 'local', localProjectId: 'svc' as LocalProjectId, useWorktree: true },
+      projectRun: {
+        id: 'grp-gl',
+        name: 'GL Group',
+        root: 'grp-gl',
+        members: {
+          svc: {
+            o: 0,
+            access: 'worktree',
+            src: { kind: 'local', machineId: 'm1', localProjectId: 'svc' },
+            placement: { kind: 'root', dir: 'svc' },
+            path: 'svc',
+            base: 'main',
+            remoteRepo: {
+              provider: 'gitlab',
+              baseUrl: 'https://git.internal.example',
+              repoPath: 'team/svc',
+            },
+          },
+        },
+      } as unknown as NonNullable<SessionMeta['projectRun']>,
+      pullRequests: [],
+    };
+    const glLedger = enabled(opts);
+    try {
+      const dec = advanceDelivery({ ledger: glLedger, meta: glGroupMeta, options: opts, now: 100 });
+      expect(dec.step?.step).toBe('create_pr');
+      const d = required(glLedger.deliveries()[0]);
+      expect(d.event.data.provider).toBe('gitlab');
+      const prompt = deliveryRequest('create_pr', d.event.data);
+      expect(prompt).toContain('for this merge request.');
+      expect(prompt).not.toContain('`gh`');
+    } finally {
+      glLedger.close();
+    }
+
+    const mixedMeta: SessionMeta = {
+      ...glGroupMeta,
+      project: { kind: 'github', repoFullName: 'acme/web', branch: 'main' },
+      projectRun: {
+        id: 'grp-mix',
+        name: 'Mixed Group',
+        root: 'grp-mix',
+        members: {
+          web: {
+            o: 0,
+            access: 'worktree',
+            src: { kind: 'github', repoFullName: 'acme/web' },
+            placement: { kind: 'root', dir: 'web' },
+            path: 'web',
+            base: 'main',
+          },
+          svc: {
+            o: 1,
+            access: 'worktree',
+            src: { kind: 'local', machineId: 'm1', localProjectId: 'svc' },
+            placement: { kind: 'root', dir: 'svc' },
+            path: 'svc',
+            base: 'main',
+            remoteRepo: {
+              provider: 'gitlab',
+              baseUrl: 'https://git.internal.example',
+              repoPath: 'team/svc',
+            },
+          },
+        },
+      } as unknown as NonNullable<SessionMeta['projectRun']>,
+    };
+    const mixLedger = enabled(opts);
+    try {
+      const dec = advanceDelivery({ ledger: mixLedger, meta: mixedMeta, options: opts, now: 100 });
+      expect(dec.step?.step).toBe('create_pr');
+      const d = required(mixLedger.deliveries()[0]);
+      expect(d.event.data.provider).toBe('other');
+      const prompt = deliveryRequest('create_pr', d.event.data);
+      expect(prompt).toContain('Create a pull request (not a draft)');
+      expect(prompt).not.toContain('`gh`');
+    } finally {
+      mixLedger.close();
+    }
+  });
+
+  it('waits in ci when GitLab transiently returns a repaired merge train pipeline commit on a new head', () => {
+    const mrUrl = 'https://gitlab.com/team/service/-/merge_requests/31';
+    const glMeta: SessionMeta = {
+      id: 'session' as SessionId,
+      createdAt: 0,
+      updatedAt: 0,
+      project: {
+        kind: 'gitlab',
+        remoteRepo: { provider: 'gitlab', baseUrl: 'https://gitlab.com', repoPath: 'team/service' },
+        branch: 'main',
+      },
+      pullRequests: [{ url: mrUrl, status: 'open' }],
+    };
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const ledger = enabled(opts);
+    try {
+      const head1 = 'a'.repeat(40);
+      const head2 = 'b'.repeat(40);
+      const obs1 = parseGraphQlMrNode({
+        iid: '31',
+        webUrl: mrUrl,
+        state: 'opened',
+        draft: false,
+        sourceBranch: 'feat/train',
+        updatedAt: '2026-12-01T00:00:00Z',
+        diffHeadSha: head1,
+        conflicts: false,
+        autoMergeEnabled: true,
+        autoMergeStrategy: 'merge_train',
+        detailedMergeStatus: 'mergeable',
+        headPipeline: {
+          status: 'FAILED',
+          sha: 'train-q',
+          ref: 'refs/merge-requests/31/train',
+          mergeRequestEventType: 'merge_train',
+        },
+      });
+      observeNormalizedPullRequest(ledger, glMeta, {
+        provider: 'gitlab',
+        url: mrUrl,
+        repoFullName: 'team/service',
+        number: 31,
+        status: 'open',
+        headSha: head1,
+        checks: 'failed',
+        headChecks: obs1?.headCiState === 'p' ? 'pending' : 'failed',
+        mergeability: 'clean',
+        mergeQueueFailure: obs1?.mergeQueueFailure,
+        observedAt: 100,
+      });
+      expect(advanceDelivery({ ledger, meta: glMeta, options: opts, now: 101 }).step?.step).toBe(
+        'fix_ci'
+      );
+      deliver(ledger, 102);
+      settleAll(ledger, 105);
+
+      observeNormalizedPullRequest(ledger, glMeta, {
+        provider: 'gitlab',
+        url: mrUrl,
+        repoFullName: 'team/service',
+        number: 31,
+        status: 'open',
+        headSha: head2,
+        checks: 'failed',
+        headChecks: obs1?.headCiState === 'p' ? 'pending' : 'failed',
+        mergeability: 'clean',
+        mergeQueueFailure: obs1?.mergeQueueFailure,
+        observedAt: 200,
+      });
+      const afterPush = advanceDelivery({ ledger, meta: glMeta, options: opts, now: 201 });
+      expect(afterPush.step).toBeUndefined();
+      expect(afterPush.status.state).toBe('ci');
     } finally {
       ledger.close();
     }

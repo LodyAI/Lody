@@ -644,6 +644,37 @@ fn fix_attempt_key(
 }
 
 /// Rolls back the recorded attempt for an unsent withdrawn delivery step during retune.
+fn resolve_effective_pull_request(
+    pr: &PullRequestSnapshot,
+    attempts: &DeliveryPrAttempts,
+) -> PullRequestSnapshot {
+    let stale_mq_commit = pr
+        .head_sha
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .zip(
+            pr.merge_queue_failure
+                .as_ref()
+                .and_then(|mq| mq.commit_sha.as_deref())
+                .filter(|s| !s.is_empty()),
+        )
+        .is_some_and(|(head, mq_sha)| {
+            let current_key = fix_attempt_key(head, pr.merge_queue_failure.as_ref());
+            let suffix = format!(":{mq_sha}");
+            attempts.fix_heads.iter().any(|entry| {
+                entry.starts_with("mq:") && entry != &current_key && entry.ends_with(&suffix)
+            })
+        });
+    if stale_mq_commit {
+        let mut adjusted = pr.clone();
+        adjusted.checks = adjusted.head_checks.unwrap_or(PrCheckStatus::Pending);
+        adjusted.merge_queue_failure = None;
+        adjusted
+    } else {
+        pr.clone()
+    }
+}
+
 pub fn rollback_delivery_step_attempts(progress: &mut DeliveryProgress, step: &DeliveryLastStep) {
     let Some(pr_url) = step.pr_url.as_deref() else {
         return;
@@ -1086,26 +1117,7 @@ pub fn decide_delivery(input: DecideDeliveryInput<'_>) -> DeliveryDecision {
     };
     let head = head.clone();
 
-    let stale_mq_commit = pr
-        .merge_queue_failure
-        .as_ref()
-        .and_then(|mq| mq.commit_sha.as_deref())
-        .filter(|s| !s.is_empty())
-        .is_some_and(|mq_sha| {
-            let current_key = fix_attempt_key(&head, pr.merge_queue_failure.as_ref());
-            let suffix = format!(":{mq_sha}");
-            attempts.fix_heads.iter().any(|entry| {
-                entry.starts_with("mq:") && entry != &current_key && entry.ends_with(&suffix)
-            })
-        });
-    let effective_pr = if stale_mq_commit {
-        let mut adjusted = pr.clone();
-        adjusted.checks = adjusted.head_checks.unwrap_or(PrCheckStatus::Pending);
-        adjusted.merge_queue_failure = None;
-        adjusted
-    } else {
-        pr.clone()
-    };
+    let effective_pr = resolve_effective_pull_request(pr, &attempts);
 
     if effective_pr.mergeability == PrMergeability::Conflicts {
         if !options.resolve_conflicts {
@@ -1260,31 +1272,34 @@ pub fn delivery_step_current(
             DeliveryGuardOutcome::Current
         }
         DeliveryStepKind::Merge => {
-            if pr.status != PrStatus::Open
-                || pr.head_sha != step.head_sha
+            let attempts = read_pr_attempts(progress, pr_url);
+            let effective_pr = resolve_effective_pull_request(pr, &attempts);
+            if effective_pr.status != PrStatus::Open
+                || effective_pr.head_sha != step.head_sha
                 || matches!(
-                    pr.mergeability,
+                    effective_pr.mergeability,
                     PrMergeability::Queued
                         | PrMergeability::Conflicts
                         | PrMergeability::Blocked
                         | PrMergeability::Behind
                 )
-                || pr.has_failed_checks()
+                || effective_pr.has_failed_checks()
             {
                 return DeliveryGuardOutcome::Superseded(DeliveryGuardNoReason::PrChanged);
             }
             let blocked_at = step.workspace_pending_at.or(legacy_blocked_at);
-            if blocked_at.is_some_and(|at| pr.observed_at <= at) {
+            if blocked_at.is_some_and(|at| effective_pr.observed_at <= at) {
                 return DeliveryGuardOutcome::Retry(DeliveryGuardUnknownReason::CiPending);
             }
-            if pr.mergeability != PrMergeability::Clean || pr.checks == PrCheckStatus::Pending {
+            if effective_pr.mergeability != PrMergeability::Clean
+                || effective_pr.checks == PrCheckStatus::Pending
+            {
                 return DeliveryGuardOutcome::Retry(DeliveryGuardUnknownReason::CiPending);
             }
-            if pr.checks == PrCheckStatus::None {
-                let attempts = read_pr_attempts(progress, pr_url);
+            if effective_pr.checks == PrCheckStatus::None {
                 let graced = attempts.unreported_ci.as_ref().is_some_and(|u| {
                     Some(u.head.as_str()) == step.head_sha.as_deref()
-                        && pr.observed_at - u.since >= DELIVERY_CI_REPORT_GRACE_MS
+                        && effective_pr.observed_at - u.since >= DELIVERY_CI_REPORT_GRACE_MS
                 });
                 if !graced {
                     return DeliveryGuardOutcome::Retry(DeliveryGuardUnknownReason::CiPending);
@@ -1845,13 +1860,13 @@ mod tests {
         let mut stale_mq = sample_pr(&head2, PrCheckStatus::Failed, PrMergeability::Clean, 120);
         stale_mq.head_checks = Some(PrCheckStatus::Pending);
         stale_mq.merge_queue_failure = Some(PullRequestMergeQueueFailure {
-            commit_sha: Some(mq_sha),
+            commit_sha: Some(mq_sha.clone()),
             reason: None,
         });
         prs.insert(pr_url.clone(), stale_mq);
         let d3 = decide_delivery(DecideDeliveryInput {
             options: &opts,
-            progress: d2.progress,
+            progress: d2.progress.clone(),
             candidates: std::slice::from_ref(&pr_url),
             prs: &prs,
             last_step: Some(StepOutcome::Settled { at: 115 }),
@@ -1859,6 +1874,46 @@ mod tests {
         });
         assert!(d3.step.is_none());
         assert_eq!(d3.status.state, DeliveryState::Ci);
+
+        // Once head2 passes CI while the stale MQ commit is still reported, admission stays Current.
+        let mut stale_mq_green =
+            sample_pr(&head2, PrCheckStatus::Failed, PrMergeability::Clean, 130);
+        stale_mq_green.head_checks = Some(PrCheckStatus::Passed);
+        stale_mq_green.merge_queue_failure = Some(PullRequestMergeQueueFailure {
+            commit_sha: Some(mq_sha.clone()),
+            reason: None,
+        });
+        prs.insert(pr_url.clone(), stale_mq_green.clone());
+        let mut d4 = decide_delivery(DecideDeliveryInput {
+            options: &opts,
+            progress: d3.progress,
+            candidates: std::slice::from_ref(&pr_url),
+            prs: &prs,
+            last_step: Some(StepOutcome::Settled { at: 115 }),
+            now_ms: 131,
+        });
+        assert!(matches!(d4.step, Some(DeliveryStepDecision::Merge { .. })));
+        d4.progress.last_step = Some(DeliveryLastStep {
+            event_id: "ev-merge-stale-mq".to_string(),
+            step: DeliveryStepKind::Merge,
+            pr_url: Some(pr_url.clone()),
+            head_sha: Some(head2.clone()),
+            attempt: None,
+            attempt_key: None,
+            merge_method: Some("auto".to_string()),
+            blocked_since: None,
+            workspace_pending_at: None,
+        });
+        assert_eq!(
+            delivery_step_current(
+                Some(&d4.progress),
+                Some(&opts),
+                "ev-merge-stale-mq",
+                Some(&stale_mq_green),
+                None,
+            ),
+            DeliveryGuardOutcome::Current
+        );
 
         // No-CI grace is 60s and emits an honest no-CI merge prompt.
         assert_eq!(DELIVERY_CI_REPORT_GRACE_MS, 60_000);

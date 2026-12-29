@@ -658,13 +658,25 @@ function autoDeliveryStallReasonLabel(
   });
 }
 
+function resolveAutoDeliveryProvider(
+  prUrl: string | undefined,
+  fallbackProvider: GitHostKind | undefined,
+  knownInstances?: readonly GitHostInstanceDescriptor[]
+): GitHostKind | undefined {
+  if (prUrl) {
+    const parsed = parsePullRequestUrl(prUrl, knownInstances)?.provider;
+    if (parsed === 'github' || parsed === 'gitlab') return parsed;
+  }
+  return fallbackProvider;
+}
+
 export function autoDeliveryStatusLabel(
   status: SessionAutoDelivery,
   t: TFunction,
-  provider?: GitHostKind
+  provider?: GitHostKind,
+  knownInstances?: readonly GitHostInstanceDescriptor[]
 ): string {
-  const effectiveProvider =
-    provider ?? (status.prUrl ? parsePullRequestUrl(status.prUrl)?.provider : undefined);
+  const effectiveProvider = resolveAutoDeliveryProvider(status.prUrl, provider, knownInstances);
   const isGitLab = effectiveProvider === 'gitlab';
   switch (status.state) {
     case 'pr':
@@ -751,8 +763,7 @@ export function SessionAutoDeliveryNote({
   starting?: boolean;
 }) {
   const { t } = useTranslation();
-  const effectiveProvider =
-    provider ?? (status.prUrl ? parsePullRequestUrl(status.prUrl, knownInstances)?.provider : undefined);
+  const effectiveProvider = resolveAutoDeliveryProvider(status.prUrl, provider, knownInstances);
   const isGitLab = effectiveProvider === 'gitlab';
   const baseTitle = t('sessions.autoDelivery.title', 'Auto delivery');
   const title =
@@ -761,7 +772,7 @@ export function SessionAutoDeliveryNote({
       : baseTitle;
   const detail = starting
     ? t('sessions.autoDelivery.starting', 'Starting…')
-    : autoDeliveryStatusLabel(status, t, effectiveProvider);
+    : autoDeliveryStatusLabel(status, t, effectiveProvider, knownInstances);
   const merged = status.state === 'merged';
 
   if (status.state === 'stalled' && status.reason === 'stopped' && onResume) {

@@ -164,6 +164,7 @@ async fn inherited_child_poll_writes_member_checkpoints_but_only_owner_lifecycle
                 head_repository: Some(repository.to_string()),
                 updated_at_ms: 1_500,
                 ci_state: Some("s".to_string()),
+                ci_state_unknown: false,
                 head_ci_state: None,
                 merge_state: Some("c".to_string()),
                 merge_queue_enabled: false,
@@ -934,5 +935,404 @@ async fn gitlab_create_pr_resolves_provider_and_retune_cancels_disallowed_unsent
         .expect("progress");
     assert!(progress["data"].get("lastStep").is_none());
     assert_eq!(progress["data"]["fixHeads"], json!([]));
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_group_create_pr_uses_members_and_queued_retune_waits_for_confirmed_cancel() {
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_kernel::{delivery_checkpoint_id, pull_request_checkpoint_id};
+    use lody_ports::{
+        AutomationReceiptPatch, AutomationReceiptState, AutomationStorePort, SessionPullRequestLink,
+    };
+    use lody_sqlite::{SqliteAutomationStore, SqliteDataLayout};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mid = MachineId("m_pg_retune".to_string());
+    let ws = WorkspaceId("ws_pg_retune".to_string());
+    let uid = lody_ports::UserId("u_pg_retune".to_string());
+    let hub = LoroEngineHub::in_memory(mid.clone());
+    let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+    let store = Arc::new(SqliteAutomationStore::new(
+        SqliteDataLayout::with_machine_id(temp.path(), mid.0.clone()),
+    ));
+    let scope = lody_ports::AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws.clone(),
+    };
+    let make_meta = |sid: &SessionId, links: Vec<SessionPullRequestLink>| SessionMetaSnapshot {
+        workspace_id: ws.clone(),
+        session_id: sid.clone(),
+        root_session_id: sid.clone(),
+        owner_user_id: uid.clone(),
+        owner_machine_id: mid.clone(),
+        deleted: false,
+        local_project_id: None,
+        base_branch: None,
+        title: None,
+        status: lody_ports::SessionRunStatus::Idle,
+        queue_paused: false,
+        queued_count: 0,
+        agent_config_id: None,
+        agent_config_fingerprint: None,
+        latest_user_msg_id: None,
+        last_handled_user_msg_id: None,
+        linked_pull_requests: links,
+    };
+    let runtime = crate::DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            default_cwd: temp.path().to_path_buf(),
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            automation_store: Arc::clone(&store) as Arc<dyn AutomationStorePort>,
+            ..crate::test_support::noop_deps(mid.clone())
+        },
+        Duration::from_millis(50),
+    )
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+
+    // 1. All-GitLab project group with compatibility `project.kind = "local"`.
+    let sid_gl = SessionId("pg-gl".to_string());
+    engine
+        .upsert_session_meta(&make_meta(&sid_gl, Vec::new()))
+        .unwrap();
+    DataPlaneSyncPort::update_loro_session_meta_fields(
+        &*hub,
+        &ws,
+        &sid_gl.0,
+        &BTreeMap::from([
+            ("project".to_string(), json!({ "kind": "local", "localProjectId": "svc" })),
+            (
+                "projectRun".to_string(),
+                json!({
+                    "members": {
+                        "svc": {
+                            "o": 0,
+                            "access": "worktree",
+                            "src": { "kind": "local", "localProjectId": "svc" },
+                            "remoteRepo": { "provider": "gitlab", "baseUrl": "https://gitlab.example.com", "repoPath": "team/svc" }
+                        }
+                    }
+                }),
+            ),
+        ]),
+    )
+    .unwrap();
+    store
+        .configure_session_settings(
+            &scope,
+            &sid_gl,
+            &uid,
+            &json!({ "autoDeliver": { "fixCi": true, "resolveConflicts": true, "merge": true } }),
+            1_000,
+        )
+        .unwrap();
+
+    // 2. Mixed GitHub + GitLab project group resolves to "other" (no `gh`).
+    let sid_mix = SessionId("pg-mix".to_string());
+    engine
+        .upsert_session_meta(&make_meta(&sid_mix, Vec::new()))
+        .unwrap();
+    DataPlaneSyncPort::update_loro_session_meta_fields(
+        &*hub,
+        &ws,
+        &sid_mix.0,
+        &BTreeMap::from([
+            ("project".to_string(), json!({ "kind": "github", "repoFullName": "acme/web" })),
+            (
+                "projectRun".to_string(),
+                json!({
+                    "members": {
+                        "web": { "o": 0, "access": "worktree", "src": { "kind": "github", "repoFullName": "acme/web" } },
+                        "svc": {
+                            "o": 1,
+                            "access": "worktree",
+                            "src": { "kind": "local", "localProjectId": "svc" },
+                            "remoteRepo": { "provider": "gitlab", "baseUrl": "https://gitlab.example.com", "repoPath": "team/svc" }
+                        }
+                    }
+                }),
+            ),
+        ]),
+    )
+    .unwrap();
+    store
+        .configure_session_settings(
+            &scope,
+            &sid_mix,
+            &uid,
+            &json!({ "autoDeliver": { "fixCi": true, "resolveConflicts": true, "merge": true } }),
+            1_000,
+        )
+        .unwrap();
+
+    // 3. Retuning a Queued merge step waits for confirmed withdrawal before rolling back mergeHeads.
+    let sid_q = SessionId("q-retune".to_string());
+    let pr_url = "https://github.com/acme/web/pull/55".to_string();
+    let head = "c".repeat(40);
+    engine
+        .upsert_session_meta(&make_meta(
+            &sid_q,
+            vec![SessionPullRequestLink {
+                url: pr_url.clone(),
+                status: "open".to_string(),
+            }],
+        ))
+        .unwrap();
+    store
+        .configure_session_settings(
+            &scope,
+            &sid_q,
+            &uid,
+            &json!({ "autoDeliver": { "fixCi": true, "resolveConflicts": true, "merge": true, "mergeMethod": "squash" } }),
+            1_000,
+        )
+        .unwrap();
+    store
+        .write_source_checkpoint(
+            &scope,
+            &pull_request_checkpoint_id(&sid_q.0, &pr_url),
+            &json!({
+                "revision": "rev1",
+                "observedAt": 1_500,
+                "data": {
+                    "provider": "github",
+                    "prUrl": pr_url,
+                    "repoFullName": "acme/web",
+                    "prNumber": 55,
+                    "status": "open",
+                    "headSha": head,
+                    "checks": "passed",
+                    "mergeability": "clean"
+                }
+            }),
+        )
+        .unwrap();
+
+    crate::delivery_runner::advance_workspace_delivery(&runtime, &ws, 2_000)
+        .await
+        .unwrap();
+    let receipts = store.actionable_receipts(&scope, i64::MAX, 16).unwrap();
+    let gl_r = receipts
+        .iter()
+        .find(|r| r.session_id.as_ref() == Some(&sid_gl))
+        .expect("gl receipt");
+    assert_eq!(gl_r.event["data"]["provider"], "gitlab");
+    assert!(
+        gl_r.intent["action"]["parameters"]["input"]["resumeText"]
+            .as_str()
+            .unwrap_or("")
+            .contains("for this merge request.")
+    );
+    let mix_r = receipts
+        .iter()
+        .find(|r| r.session_id.as_ref() == Some(&sid_mix))
+        .expect("mix receipt");
+    assert_eq!(mix_r.event["data"]["provider"], "other");
+    assert!(
+        !mix_r.intent["action"]["parameters"]["input"]["resumeText"]
+            .as_str()
+            .unwrap_or("")
+            .contains("`gh`")
+    );
+
+    let q_r = receipts
+        .iter()
+        .find(|r| r.session_id.as_ref() == Some(&sid_q))
+        .expect("queued merge receipt");
+    store
+        .update_receipt_if_state(
+            &scope,
+            &q_r.id,
+            q_r.state,
+            &AutomationReceiptPatch {
+                state: AutomationReceiptState::Queued,
+                reason: None,
+                turn_id: None,
+                attempts: q_r.attempts,
+                retry_at: None,
+                now_ms: 2_050,
+            },
+        )
+        .unwrap();
+    crate::delivery_runner::configure_session_settings_with_delivery(
+        &runtime,
+        scope.clone(),
+        sid_q.clone(),
+        uid.clone(),
+        json!({ "autoDeliver": { "fixCi": true, "resolveConflicts": true, "merge": true, "mergeMethod": "rebase" } }),
+        2_100,
+    )
+    .await
+    .unwrap();
+    let cancelling = store.get_receipt(&scope, &q_r.id).unwrap().unwrap();
+    assert_eq!(cancelling.state, AutomationReceiptState::Cancelling);
+    let progress_waiting = store
+        .read_source_checkpoint(&scope, &delivery_checkpoint_id(&sid_q.0))
+        .unwrap()
+        .expect("progress waiting");
+    assert!(progress_waiting["data"].get("lastStep").is_some());
+    assert_eq!(
+        progress_waiting["data"]["prAttempts"][&pr_url]["mergeHeads"],
+        json!([head])
+    );
+
+    // Once withdrawal is confirmed, advance_workspace_delivery rolls back and emits replacement.
+    store
+        .update_receipt_if_state(
+            &scope,
+            &q_r.id,
+            AutomationReceiptState::Cancelling,
+            &AutomationReceiptPatch {
+                state: AutomationReceiptState::Cancelled,
+                reason: Some("delivery_option_disabled".to_string()),
+                turn_id: None,
+                attempts: cancelling.attempts,
+                retry_at: None,
+                now_ms: 2_150,
+            },
+        )
+        .unwrap();
+    crate::delivery_runner::advance_workspace_delivery(&runtime, &ws, 2_200)
+        .await
+        .unwrap();
+    let progress_after = store
+        .read_source_checkpoint(&scope, &delivery_checkpoint_id(&sid_q.0))
+        .unwrap()
+        .expect("progress after");
+    assert_eq!(progress_after["data"]["retuneSeq"], json!(1));
+    assert_eq!(
+        progress_after["data"]["lastStep"]["mergeMethod"],
+        json!("rebase")
+    );
+    assert_eq!(
+        progress_after["data"]["prAttempts"][&pr_url]["mergeHeads"],
+        json!([head])
+    );
+
+    // 4. If a Queued merge step already executed and settled during retune, no duplicate is issued.
+    let sid_qs = SessionId("q-retune-settled".to_string());
+    let pr_url_s = "https://github.com/acme/web/pull/56".to_string();
+    engine
+        .upsert_session_meta(&make_meta(
+            &sid_qs,
+            vec![SessionPullRequestLink {
+                url: pr_url_s.clone(),
+                status: "open".to_string(),
+            }],
+        ))
+        .unwrap();
+    store
+        .configure_session_settings(
+            &scope,
+            &sid_qs,
+            &uid,
+            &json!({ "autoDeliver": { "fixCi": true, "resolveConflicts": true, "merge": true, "mergeMethod": "squash" } }),
+            1_000,
+        )
+        .unwrap();
+    store
+        .write_source_checkpoint(
+            &scope,
+            &pull_request_checkpoint_id(&sid_qs.0, &pr_url_s),
+            &json!({
+                "revision": "rev1",
+                "observedAt": 1_500,
+                "data": {
+                    "provider": "github",
+                    "prUrl": pr_url_s,
+                    "repoFullName": "acme/web",
+                    "prNumber": 56,
+                    "status": "open",
+                    "headSha": head,
+                    "checks": "passed",
+                    "mergeability": "clean"
+                }
+            }),
+        )
+        .unwrap();
+    crate::delivery_runner::advance_workspace_delivery(&runtime, &ws, 2_300)
+        .await
+        .unwrap();
+    let qs_r = store
+        .actionable_receipts(&scope, i64::MAX, 16)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.session_id.as_ref() == Some(&sid_qs))
+        .expect("qs receipt");
+    store
+        .update_receipt_if_state(
+            &scope,
+            &qs_r.id,
+            qs_r.state,
+            &AutomationReceiptPatch {
+                state: AutomationReceiptState::Queued,
+                reason: None,
+                turn_id: None,
+                attempts: qs_r.attempts,
+                retry_at: None,
+                now_ms: 2_350,
+            },
+        )
+        .unwrap();
+    crate::delivery_runner::configure_session_settings_with_delivery(
+        &runtime,
+        scope.clone(),
+        sid_qs.clone(),
+        uid,
+        json!({ "autoDeliver": { "fixCi": true, "resolveConflicts": true, "merge": true, "mergeMethod": "rebase" } }),
+        2_400,
+    )
+    .await
+    .unwrap();
+    store
+        .update_receipt_if_state(
+            &scope,
+            &qs_r.id,
+            AutomationReceiptState::Cancelling,
+            &AutomationReceiptPatch {
+                state: AutomationReceiptState::Settled,
+                reason: None,
+                turn_id: None,
+                attempts: qs_r.attempts,
+                retry_at: None,
+                now_ms: 2_450,
+            },
+        )
+        .unwrap();
+    store
+        .write_source_checkpoint(
+            &scope,
+            &pull_request_checkpoint_id(&sid_qs.0, &pr_url_s),
+            &json!({
+                "revision": "rev2",
+                "observedAt": 2_500,
+                "data": {
+                    "provider": "github",
+                    "prUrl": pr_url_s,
+                    "repoFullName": "acme/web",
+                    "prNumber": 56,
+                    "status": "open",
+                    "headSha": head,
+                    "checks": "passed",
+                    "mergeability": "clean"
+                }
+            }),
+        )
+        .unwrap();
+    crate::delivery_runner::advance_workspace_delivery(&runtime, &ws, 2_550)
+        .await
+        .unwrap();
+    let qs_progress = store
+        .read_source_checkpoint(&scope, &delivery_checkpoint_id(&sid_qs.0))
+        .unwrap()
+        .expect("qs progress");
+    assert_eq!(
+        qs_progress["data"]["lastStep"]["eventId"],
+        json!(qs_r.event["id"])
+    );
+    assert_eq!(
+        qs_progress["data"]["prAttempts"][&pr_url_s]["mergeHeads"],
+        json!([head])
+    );
     runtime.shutdown().await;
 }

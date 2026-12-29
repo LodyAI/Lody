@@ -577,6 +577,7 @@ mod tests {
                             head_repository: Some(repo.to_owned()),
                             updated_at_ms: 1_700_000_000_000,
                             ci_state: None,
+                            ci_state_unknown: false,
                             head_ci_state: None,
                             merge_state: None,
                             merge_queue_enabled: false,

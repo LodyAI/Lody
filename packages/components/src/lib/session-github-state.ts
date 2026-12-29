@@ -80,7 +80,8 @@ export const resolveWorkspaceOwnerSession = (
 export const getSessionGitHubState = (
   session: SessionMeta | null | undefined,
   workspaceSession?: SessionMeta | null,
-  activeRepository?: string | null
+  activeRepository?: string | null,
+  activeRemoteRepo?: RemoteRepoRef | null
 ): SessionGitHubState => {
   const sourceSession = resolveWorkspaceOwnerSession(session, workspaceSession);
   const projectRemoteRepo = resolveProjectRemoteRepo(sourceSession?.project) ?? null;
@@ -115,10 +116,12 @@ export const getSessionGitHubState = (
   const remoteRepo =
     activeRepository === null
       ? null
-      : activeRepository === undefined ||
-          projectRemoteRepo?.repoPath.toLowerCase() === repoFullName.toLowerCase()
-        ? (projectRemoteRepo ?? memberRemoteRepo)
-        : memberRemoteRepo;
+      : activeRemoteRepo !== undefined
+        ? (activeRemoteRepo ?? memberRemoteRepo)
+        : activeRepository === undefined ||
+            projectRemoteRepo?.repoPath.toLowerCase() === repoFullName.toLowerCase()
+          ? (projectRemoteRepo ?? memberRemoteRepo)
+          : memberRemoteRepo;
   const describedRepository =
     activeRepository === undefined && !sourceSession?.projectRun ? undefined : repoFullName || null;
   const latestPrView = resolveSessionPrimaryPullRequest(sourceSession, describedRepository);

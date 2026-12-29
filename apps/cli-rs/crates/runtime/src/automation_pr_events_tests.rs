@@ -64,6 +64,7 @@ fn pr_snapshot(
         head_repository: Some("org/repo".to_string()),
         updated_at_ms,
         ci_state: Some("s".to_string()),
+        ci_state_unknown: false,
         head_ci_state: None,
         merge_state: Some("c".to_string()),
         merge_queue_enabled: false,

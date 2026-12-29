@@ -1439,6 +1439,8 @@ pub(crate) fn build_github_pr_checkpoint(snap: &GithubPullRequestSnapshot, now_m
     let effective_status = effective_pr_status(snap);
     let checks = if snap.merge_queue_failure.is_some() {
         PrCheckStatus::Failed
+    } else if snap.ci_state_unknown && snap.ci_state.is_none() {
+        PrCheckStatus::Pending
     } else {
         PrCheckStatus::from_compact_ci_state(snap.ci_state.as_deref())
     }

@@ -426,6 +426,26 @@ describe('SessionContinuationNote', () => {
         'gitlab'
       )
     ).toBe('停住了，等你：GitLab 要求审查或批准');
+    expect(
+      autoDeliveryStatusLabel(
+        {
+          state: 'stalled',
+          reason: 'merge_blocked',
+          prUrl: 'https://git.corp.internal/team/app/-/merge_requests/9',
+          updatedAt: NOW,
+        },
+        t,
+        'github',
+        [
+          {
+            id: 'gitlab:git.corp.internal',
+            kind: 'gitlab',
+            baseUrl: 'https://git.corp.internal',
+            authMode: 'auto',
+          },
+        ]
+      )
+    ).toBe('停住了，等你：GitLab 要求审查或批准');
     expect(autoDeliveryStatusLabel({ state: 'ready', updatedAt: NOW }, t)).toBe('已就绪，等你合入');
   });
 });

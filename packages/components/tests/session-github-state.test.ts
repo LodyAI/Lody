@@ -8,6 +8,10 @@ import {
   getSessionGitHubState,
 } from '../src/lib/session-github-state';
 import { prViewToSelectedTab } from '../src/components/sessions/pr-tab-target';
+import {
+  buildSessionProjectMemberRows,
+  resolveSessionProjectMemberRow,
+} from '../src/lib/session-project-members';
 import { mapSessionMetaToSessionListRow } from '../src/components/sessions/session-list-rows';
 
 const createPullRequest = (
@@ -286,7 +290,7 @@ it('preserves subpath self-hosted GitLab MR tab targets and groups managed GitLa
   expect(row.repoFullName).toBe('org/team/app');
 });
 
-it('resolves gitlab provider for a project group member before any MR exists', () => {
+it('resolves gitlab provider for a project group member via row projection before any MR exists', () => {
   const gitlabRun = {
     members: {
       svc: {
@@ -305,12 +309,74 @@ it('resolves gitlab provider for a project group member before any MR exists', (
     },
   } as unknown as NonNullable<SessionMeta['projectRun']>;
   const session = createSession({
-    project: { kind: 'project', projectId: 'grp' } as unknown as SessionMeta['project'],
-    repoFullName: 'team/svc',
+    project: { kind: 'local', localProjectId: 'svc', useWorktree: true } as unknown as SessionMeta['project'],
     projectRun: gitlabRun,
     pullRequests: [],
   });
-  const state = getSessionGitHubState(session, undefined, 'team/svc');
+  const rows = buildSessionProjectMemberRows(session);
+  const selected = resolveSessionProjectMemberRow(rows, null);
+  expect(selected?.repoFullName).toBe('team/svc');
+  expect(selected?.remoteRepo?.provider).toBe('gitlab');
+  const state = getSessionGitHubState(
+    session,
+    undefined,
+    selected?.repoFullName ?? null,
+    selected?.remoteRepo ?? null
+  );
   expect(state.provider).toBe('gitlab');
   expect(state.canShowGitHubActions).toBe(true);
+});
+
+it('disambiguates mixed github and gitlab project group members sharing a repo path via activeRemoteRepo', () => {
+  const mixedRun = {
+    members: {
+      gl: {
+        o: 0,
+        access: 'worktree',
+        src: { kind: 'local', machineId: 'm1', localProjectId: 'svc-gl' },
+        placement: { kind: 'root', dir: 'gl' },
+        path: 'gl',
+        base: 'main',
+        remoteRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://git.corp.internal/gitlab',
+          repoPath: 'team/svc',
+        },
+      },
+      gh: {
+        o: 1,
+        access: 'worktree',
+        src: { kind: 'github', repoFullName: 'team/svc' },
+        placement: { kind: 'root', dir: 'gh' },
+        path: 'gh',
+        base: 'main',
+      },
+    },
+  } as unknown as NonNullable<SessionMeta['projectRun']>;
+  const session = createSession({
+    project: { kind: 'github', repoFullName: 'team/svc', branch: 'main' },
+    repoFullName: 'team/svc',
+    projectRun: mixedRun,
+    pullRequests: [],
+  });
+  const rows = buildSessionProjectMemberRows(session);
+  const glRow = resolveSessionProjectMemberRow(rows, 'gl' as never);
+  const glState = getSessionGitHubState(
+    session,
+    undefined,
+    glRow?.repoFullName ?? null,
+    glRow?.remoteRepo ?? null
+  );
+  expect(glState.provider).toBe('gitlab');
+  expect(glState.remoteRepo?.baseUrl).toBe('https://git.corp.internal/gitlab');
+
+  const ghRow = resolveSessionProjectMemberRow(rows, 'gh' as never);
+  const ghState = getSessionGitHubState(
+    session,
+    undefined,
+    ghRow?.repoFullName ?? null,
+    ghRow?.remoteRepo ?? null
+  );
+  expect(ghState.provider).toBe('github');
+  expect(ghState.remoteRepo?.baseUrl).toBe('https://github.com');
 });

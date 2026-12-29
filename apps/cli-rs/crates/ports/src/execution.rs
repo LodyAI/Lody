@@ -1965,6 +1965,8 @@ pub struct GithubPullRequestSnapshot {
     pub updated_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci_state: Option<String>,
+    #[serde(default)]
+    pub ci_state_unknown: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_ci_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -564,10 +564,10 @@ function buildMrObservation(fields: NormalizedMrFields): PrObservation | null {
   }
 
   const baseCiState = ciState;
+  const trainPipeline = isMergeTrainPipeline(fields.pipelineEventType, fields.pipelineRef);
   const mergeError = normalizeMergeError(fields.mergeError);
   let mergeQueueFailure: PrMergeQueueFailure | undefined;
   if (!isTerminal) {
-    const trainPipeline = isMergeTrainPipeline(fields.pipelineEventType, fields.pipelineRef);
     if (mergeError && /conflict/i.test(mergeError)) {
       mergeState = 'd';
     } else if (
@@ -613,7 +613,9 @@ function buildMrObservation(fields: NormalizedMrFields): PrObservation | null {
     ...(headRepository ? { headRepository } : {}),
     updatedAt,
     ciState,
-    ...(mergeQueueFailure ? { mergeQueueFailure, headCiState: baseCiState } : {}),
+    ...(mergeQueueFailure
+      ? { mergeQueueFailure, headCiState: trainPipeline ? ('p' as const) : baseCiState }
+      : {}),
     ...(queuedForMerge ? { queuedForMerge: true as const } : {}),
     mergeState,
   };

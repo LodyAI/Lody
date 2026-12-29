@@ -1536,7 +1536,7 @@ fn build_mr_observation(
     updated_at: &str,
     head_sha: Option<&str>,
     has_conflicts: Option<bool>,
-    auto_merge_enabled: bool,
+    auto_merge_enabled: Option<bool>,
     auto_merge_strategy: Option<&str>,
     merge_ongoing: bool,
     merge_error: Option<&str>,
@@ -1602,10 +1602,10 @@ fn build_mr_observation(
         merge_state = Some("b");
     }
     let base_ci_state = ci_state;
+    let train_pipeline = is_merge_train_pipeline(pipeline_event_type, pipeline_ref);
     let normalized_merge_error = normalize_merge_error(merge_error);
     let mut merge_queue_failure = None;
     if !is_terminal {
-        let train_pipeline = is_merge_train_pipeline(pipeline_event_type, pipeline_ref);
         if normalized_merge_error
             .as_deref()
             .is_some_and(|msg| msg.to_ascii_lowercase().contains("conflict"))
@@ -1634,7 +1634,8 @@ fn build_mr_observation(
     let queued_for_merge = status == "open"
         && (is_locked
             || merge_ongoing
-            || ((auto_merge_enabled || is_merge_train_strategy)
+            || ((auto_merge_enabled == Some(true)
+                || (is_merge_train_strategy && auto_merge_enabled != Some(false)))
                 && ci_state != Some("f")
                 && !matches!(merge_state, Some("d" | "b" | "h"))
                 && normalized_merge_error.is_none()));
@@ -1645,7 +1646,13 @@ fn build_mr_observation(
     };
     let head_ci_state = merge_queue_failure
         .is_some()
-        .then_some(base_ci_state.map(str::to_owned))
+        .then(|| {
+            if train_pipeline {
+                Some("p".to_owned())
+            } else {
+                base_ci_state.map(str::to_owned)
+            }
+        })
         .flatten();
     Some(GitLabMrObservation {
         iid,
@@ -1688,9 +1695,7 @@ pub fn parse_graphql_mr_node(node: &Value) -> Option<GitLabMrObservation> {
         node.get("updatedAt").and_then(Value::as_str)?,
         node.get("diffHeadSha").and_then(Value::as_str),
         node.get("conflicts").and_then(Value::as_bool),
-        node.get("autoMergeEnabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        node.get("autoMergeEnabled").and_then(Value::as_bool),
         node.get("autoMergeStrategy").and_then(Value::as_str),
         node.get("mergeOngoing")
             .and_then(Value::as_bool)
@@ -1711,14 +1716,15 @@ pub fn parse_graphql_mr_node(node: &Value) -> Option<GitLabMrObservation> {
 
 pub fn parse_rest_mr_item(item: &Value) -> Option<GitLabMrObservation> {
     let pipeline = item.get("head_pipeline");
-    let auto_merge = item
-        .get("auto_merge_enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || item
-            .get("merge_when_pipeline_succeeds")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    let auto_merge = match (
+        item.get("auto_merge_enabled").and_then(Value::as_bool),
+        item.get("merge_when_pipeline_succeeds")
+            .and_then(Value::as_bool),
+    ) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
+    };
     build_mr_observation(
         value_to_iid(item.get("iid"))?,
         item.get("web_url").and_then(Value::as_str)?,
@@ -2011,10 +2017,23 @@ pub async fn poll_gitlab_targets(
         return Ok(PrPollPassSummary::default());
     };
     let store = Arc::new(GitHostStore::new(data_dir, Arc::clone(&runtime.deps.clock)));
-    let instances: HashMap<String, GitLabInstanceConfig> = store
+    poll_gitlab_targets_with_store(runtime, store, targets, now_ms).await
+}
+
+async fn poll_gitlab_targets_with_store(
+    runtime: &DaemonRuntime,
+    store: Arc<GitHostStore>,
+    targets: &[GitLabMrTargetSpec],
+    now_ms: i64,
+) -> PortResult<PrPollPassSummary> {
+    let stored_instances: Vec<GitLabInstanceConfig> = store
         .list_entries(false)
         .into_iter()
-        .map(|e| (e.config.id.clone(), e.config))
+        .map(|e| e.config)
+        .collect();
+    let instances: HashMap<String, GitLabInstanceConfig> = stored_instances
+        .iter()
+        .map(|c| (c.id.clone(), c.clone()))
         .collect();
 
     let mut by_host: BTreeMap<String, Vec<GitLabMrTargetSpec>> = BTreeMap::new();
@@ -2029,7 +2048,12 @@ pub async fn poll_gitlab_targets(
         .map(|(instance_id, host_targets)| {
             let rt = runtime.clone();
             let store = Arc::clone(&store);
-            let instance = instances.get(&instance_id).cloned();
+            let instance = instances.get(&instance_id).cloned().or_else(|| {
+                host_targets
+                    .first()
+                    .and_then(|spec| resolve_gitlab_instance(&spec.base_url, &stored_instances))
+                    .filter(|inst| inst.id == instance_id)
+            });
             async move {
                 let Some(instance) = instance else {
                     return PrPollPassSummary::default();
