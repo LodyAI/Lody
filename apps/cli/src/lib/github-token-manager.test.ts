@@ -490,10 +490,10 @@ describe('GitHubTokenManager', () => {
       // The fresh token clears the remembered rejection and is reused from cache.
       await expectCandidate('org/repo', context, 'personal-fresh');
       expect(actionMock).toHaveBeenCalledTimes(7);
-      for (const index of [5, 6])
-        expect(actionMock.mock.calls[index]?.[1]).toMatchObject({
-          invalidatedPersonalToken: 'personal-old',
-        });
+      expect(actionMock.mock.calls[5]?.[1]).toMatchObject({
+        invalidatedPersonalToken: 'personal-old',
+      });
+      expect(actionMock.mock.calls[6]?.[1]?.invalidatedPersonalToken).toBeUndefined();
     });
 
     it('evicts a matching personal write token across repos for one requester', async () => {
@@ -545,6 +545,45 @@ describe('GitHubTokenManager', () => {
         'Backend returned an invalidated personal GitHub token'
       );
       expect(actionMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('never forwards an uncached local PAT or App token to cloud as invalidatedPersonalToken', async () => {
+      const { clock, manager } = createManager();
+      actionMock.mockResolvedValue({
+        success: false,
+        errorCode: 'personal_unavailable',
+        errorMessage: 'personal_auth_missing',
+      });
+      await manager.getCredentialCandidate('org/repo', context, 'personal');
+      await expect(manager.getWriteTokenForRepo('org/repo', context)).rejects.toThrow(
+        'personal_auth_missing'
+      );
+      manager.invalidate('org/repo', {
+        requesterUserId: 'owner',
+        invalidatedToken: 'synth_local_pat_secret',
+      });
+
+      actionMock.mockImplementation(async (_rpc, args) => ({
+        success: true,
+        token: args.credentialSource === 'app' ? 'synth_app_tok' : 'synth_personal_ok',
+        tokenSource: args.credentialSource ?? 'personal',
+        expiresAt: hourFromNow(clock.nowMs),
+      }));
+      await manager.getCredentialCandidate('org/repo', context, 'app');
+      manager.invalidate('org/repo', {
+        requesterUserId: 'owner',
+        invalidatedToken: 'synth_app_tok',
+      });
+      clock.nowMs += GITHUB_CANDIDATE_FAILURE_REUSE_MAX_MS + 1;
+      await expect(
+        manager.getCredentialCandidate('org/repo', context, 'personal')
+      ).resolves.toEqual({ token: 'synth_personal_ok', tokenSource: 'personal' });
+      await expect(manager.getWriteTokenForRepo('org/repo', context)).resolves.toBe(
+        'synth_personal_ok'
+      );
+      for (const [, args] of actionMock.mock.calls) {
+        expect(args?.invalidatedPersonalToken).toBeUndefined();
+      }
     });
 
     it('does not publish a candidate fetched before invalidation', async () => {

@@ -154,8 +154,8 @@ enum CachedCandidate {
 struct TokenCacheInner {
     generation: u64,
     entries: BTreeMap<(String, String, String, String), CachedCandidate>,
-    /// Rejected personal tokens remembered per repo/requester until a newer one is minted.
-    invalidated_personal: BTreeMap<(String, String), String>,
+    /// Rejected personal token remembered per requester until a newer one is minted.
+    invalidated_personal: BTreeMap<String, String>,
 }
 
 /// Generation-fenced per-command GitHub credential cache matching TS `GitHubTokenManager`.
@@ -196,6 +196,7 @@ impl GitHubTokenCache {
         requester_user_id: Option<&str>,
         invalidated_token: Option<&str>,
     ) {
+        let invalidated_token = invalidated_token.filter(|token| !token.is_empty());
         let repo_lower = repo_full_name.to_ascii_lowercase();
         let mut guard = self.inner.lock();
         let mut changed = false;
@@ -214,49 +215,26 @@ impl GitHubTokenCache {
             })
             .cloned()
             .collect();
-        let mut remembered: BTreeMap<(String, String), String> = BTreeMap::new();
         for key in keys {
             let Some(entry) = guard.entries.get(&key) else {
                 continue;
             };
-            let (repo, req, _, source) = &key;
-            match entry {
+            let matched_personal = match entry {
                 CachedCandidate::Available { token, .. } => {
                     if invalidated_token.is_some_and(|rejected| token != rejected) {
                         continue;
                     }
-                    if source == "personal" {
-                        let token = invalidated_token.unwrap_or(token.as_str());
-                        remembered.insert((repo.clone(), req.clone()), token.to_string());
-                    }
+                    (key.3 == "personal").then(|| token.clone())
                 }
                 _ if invalidated_token.is_some() => continue,
-                _ => {}
-            }
+                _ => None,
+            };
             guard.entries.remove(&key);
             changed = true;
-        }
-        for (key, token) in remembered {
-            if guard.invalidated_personal.get(&key) != Some(&token) {
-                guard.invalidated_personal.insert(key, token);
-                changed = true;
-            }
-        }
-        // A rejection may arrive after the candidate expired or from another process.
-        // Remember it unless a newer personal candidate already replaced that token.
-        if let (Some(rejected), Some(requester)) = (invalidated_token, requester_user_id) {
-            let key = (repo_lower.clone(), requester.to_string());
-            let newer_personal = guard.entries.iter().any(|((repo, req, _, source), entry)| {
-                repo == &repo_lower
-                    && req == requester
-                    && source == "personal"
-                    && matches!(entry, CachedCandidate::Available { token, .. } if token != rejected)
-            });
-            if !newer_personal
-                && guard.invalidated_personal.get(&key).map(String::as_str) != Some(rejected)
-            {
-                guard.invalidated_personal.insert(key, rejected.to_string());
-                changed = true;
+            // Only tokens evicted from a cached `personal` entry are remembered, so
+            // local machine PATs or App tokens from `git credential erase` are never sent to cloud.
+            if let Some(token) = matched_personal {
+                guard.invalidated_personal.insert(key.1, token);
             }
         }
         if changed {
@@ -280,16 +258,17 @@ impl GitHubTokenCache {
             source,
         );
         let now_ms = self.clock.now_epoch_ms().as_u64();
-        let invalidation_key = (
-            repo_full_name.to_ascii_lowercase(),
-            ctx.requester_user_id.clone(),
-        );
         let (generation, previous_failures, rejected) = {
             let mut guard = self.inner.lock();
             let rejected: Option<String> = if source == "personal" {
                 invalidated_personal_token
                     .map(ToOwned::to_owned)
-                    .or_else(|| guard.invalidated_personal.get(&invalidation_key).cloned())
+                    .or_else(|| {
+                        guard
+                            .invalidated_personal
+                            .get(&ctx.requester_user_id)
+                            .cloned()
+                    })
             } else {
                 invalidated_personal_token.map(ToOwned::to_owned)
             };
@@ -370,9 +349,10 @@ impl GitHubTokenCache {
                     );
                     if source == "personal"
                         && rejected.is_some()
-                        && guard.invalidated_personal.get(&invalidation_key) == rejected.as_ref()
+                        && guard.invalidated_personal.get(&ctx.requester_user_id)
+                            == rejected.as_ref()
                     {
-                        guard.invalidated_personal.remove(&invalidation_key);
+                        guard.invalidated_personal.remove(&ctx.requester_user_id);
                     }
                 }
                 Ok(Some((token, token_source)))
@@ -944,7 +924,12 @@ async fn handle_connection(
         let invalidated_token = obj
             .get("invalidatedToken")
             .and_then(Value::as_str)
-            .or_else(|| obj.get("invalidatedPersonalToken").and_then(Value::as_str));
+            .filter(|token| !token.is_empty())
+            .or_else(|| {
+                obj.get("invalidatedPersonalToken")
+                    .and_then(Value::as_str)
+                    .filter(|token| !token.is_empty())
+            });
         state.cache.invalidate(
             repo_full_name,
             Some(&ctx.requester_user_id),
@@ -1393,9 +1378,15 @@ mod tests {
                 None,
                 None,
                 Some("personal_old".to_string()),
-                Some("personal_old".to_string())
+                None,
             ]
         );
+        // Rejecting an uncached local PAT, App token, or empty string must never forward to cloud.
+        cache.invalidate("org/repo", Some("u1"), Some("app_token"));
+        cache.invalidate("org/unseen", Some("u1"), Some("synth_local_pat_secret"));
+        cache.invalidate("org/unseen", Some("u1"), Some(""));
+        check!("org/unseen", ctx, "personal", "personal_fresh");
+        assert_eq!(provider.invalidated.lock().last(), Some(&None));
     }
 
     #[tokio::test]
@@ -1461,9 +1452,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(second.json::<Value>().await.unwrap()["token"], "synth_new");
+        // An uncached local PAT rejected via /git-credential/reject must never reach cloud.
+        let local_reject = client
+            .post(url("/git-credential/reject"))
+            .bearer_auth(&broker.token)
+            .json(&json!({
+                "repoFullName": "org/other",
+                "contextToken": lease.context_token,
+                "invalidatedToken": "synth_local_pat_secret"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(local_reject.status().as_u16(), 200);
+        let other = client
+            .post(url("/github-token"))
+            .bearer_auth(&broker.token)
+            .json(&json!({
+                "repoFullName": "org/other",
+                "contextToken": lease.context_token,
+                "source": "personal"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(other.json::<Value>().await.unwrap()["token"], "synth_new");
         assert_eq!(
             provider.invalidated.lock().as_slice(),
-            &[None, Some("synth_old".to_string())]
+            &[None, Some("synth_old".to_string()), None]
         );
         lease.revoke();
         broker.shutdown();

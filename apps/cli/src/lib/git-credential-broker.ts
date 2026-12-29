@@ -187,9 +187,11 @@ export const createGitCredentialBrokerHandler = (options: {
       };
       if (req.url === '/git-credential/reject' || req.url === '/github-token/reject') {
         const invalidatedToken =
-          obj && typeof obj.invalidatedToken === 'string'
+          obj && typeof obj.invalidatedToken === 'string' && obj.invalidatedToken.length > 0
             ? obj.invalidatedToken
-            : obj && typeof obj.invalidatedPersonalToken === 'string'
+            : obj &&
+                typeof obj.invalidatedPersonalToken === 'string' &&
+                obj.invalidatedPersonalToken.length > 0
               ? obj.invalidatedPersonalToken
               : undefined;
         options.tokenManager.invalidate(repoFullName, {

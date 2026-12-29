@@ -10,7 +10,7 @@ import {
   GitCredentialBroker,
   type GitCredentialBrokerSessionContext,
 } from './git-credential-broker';
-import type { GitHubTokenManager } from './github-token-manager';
+import { GitHubTokenManager, GITHUB_CANDIDATE_FAILURE_REUSE_MAX_MS } from './github-token-manager';
 import {
   createSessionPullRequestLinks,
   type SessionPullRequestLinkStore,
@@ -247,6 +247,60 @@ describe('GitCredentialBroker', () => {
       });
     }
   );
+
+  it('never forwards a rejected local PAT from /git-credential/reject to cloud', async () => {
+    const cloudArgs: Array<Record<string, unknown>> = [];
+    let nowMs = Date.parse('2026-10-20T00:00:00Z');
+    const unavailable = JSON.stringify({
+      status: 'success',
+      value: {
+        success: false,
+        errorCode: 'personal_unavailable',
+        errorMessage: 'personal_auth_missing',
+      },
+    });
+    const cloudServer = http.createServer(async (req, res) => {
+      const body = await new Response(req as unknown as BodyInit).json();
+      cloudArgs.push((body as { args: [Record<string, unknown>] }).args[0] ?? {});
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(unavailable);
+    });
+    await new Promise<void>((resolve) => cloudServer.listen(0, '127.0.0.1', () => resolve()));
+    const tokenManager = new GitHubTokenManager({
+      serverUrl: `http://127.0.0.1:${(cloudServer.address() as { port: number }).port}`,
+      cliToken: 'synth_cli_token',
+      workspaceId: 'ws_local_pat',
+      logger: { debug: vi.fn() } as unknown as Logger,
+      now: () => nowMs,
+    });
+    const handler = createGitCredentialBrokerHandler({
+      authToken: 'auth-token',
+      tokenManager,
+      logger: { debug: vi.fn() } as unknown as Logger,
+      resolveContext: () => ({ sessionId: 's1', requesterUserId: 'owner', machineId: 'm1' }),
+    });
+    const post = async (url: string, body: Record<string, unknown>) => {
+      const res = makeRes();
+      handler(makeReq({ url, auth: 'Bearer auth-token', body }), res);
+      await res.finished;
+    };
+    try {
+      const base = { repoFullName: 'org/repo', contextToken: 'ctx' };
+      await post('/github-token', { ...base, source: 'personal' });
+      await post('/git-credential/reject', {
+        ...base,
+        invalidatedToken: 'synth_local_pat_secret',
+      });
+      nowMs += GITHUB_CANDIDATE_FAILURE_REUSE_MAX_MS + 1;
+      await post('/github-token', { ...base, source: 'personal' });
+      expect(cloudArgs).toHaveLength(2);
+      expect(cloudArgs.some((a) => a.invalidatedPersonalToken === 'synth_local_pat_secret')).toBe(
+        false
+      );
+    } finally {
+      await tokenManager.shutdown();
+      await new Promise<void>((resolve) => cloudServer.close(() => resolve()));
+    }
+  });
 
   effectIt.effect(
     'owns distinct generations and rejects released authority without revoking its replacement',
