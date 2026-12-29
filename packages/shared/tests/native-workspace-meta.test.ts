@@ -2301,4 +2301,82 @@ describe('natively owned Today pages', () => {
     expect(calls).toHaveLength(2);
     expect(calls[1]!.options).toEqual({ pullOnly: true });
   });
+
+  it('projects legacy 2-element whole-row metadata beneath 3-element overrides in snapshots, deltas, and fresh reads', async () => {
+    const { connection } = await setup();
+    const legacyNs = 'ws-meta-legacy-row';
+    await connection.client.createRoom(legacyNs, META_ROOM, 'plaintext');
+    await connection.client.flockBatch(legacyNs, META_ROOM, [
+      { op: 'put', key: ['e', 'session-legacy-parent'], value: true },
+      {
+        op: 'put',
+        key: ['m', 'session-legacy-parent'],
+        value: {
+          machineId: 'machine-legacy',
+          userId: 'user-legacy',
+          isArchived: false,
+          title: 'Legacy Title',
+        },
+      },
+      { op: 'put', key: ['m', 'session-legacy-parent', 'title'], value: 'Updated Title' },
+    ]);
+
+    const meta = createNativeWorkspaceMeta(connection.client, legacyNs, notCommitted);
+    cleanups.push(() => meta.close());
+
+    type MetaUpdate = Parameters<Parameters<typeof meta.open>[0]>[0];
+    const updates: MetaUpdate[] = [];
+    const { snapshot, unsubscribe } = await meta.open((update) => {
+      updates.push(update);
+    });
+    cleanups.push(async () => unsubscribe());
+
+    const parent = snapshot.docs.find((doc) => doc.docId === 'session-legacy-parent');
+    expect(parent?.meta).toEqual({
+      machineId: 'machine-legacy',
+      userId: 'user-legacy',
+      isArchived: false,
+      title: 'Updated Title',
+    });
+
+    const fresh = await meta.readDocFresh('session-legacy-parent');
+    expect(fresh?.meta).toEqual(parent?.meta);
+
+    // Per-field archive followed by a late legacy 2-element delta must keep isArchived: true.
+    await meta.commit({
+      kind: 'upsert-doc',
+      docId: 'session-legacy-parent',
+      patch: { isArchived: true },
+    });
+    await connection.client.flockBatch(legacyNs, META_ROOM, [
+      {
+        op: 'put',
+        key: ['m', 'session-legacy-parent'],
+        value: {
+          machineId: 'machine-legacy',
+          userId: 'user-legacy',
+          isArchived: false,
+          createdAt: '2026-01-01T00:00:00Z',
+        },
+      },
+    ]);
+    await vi.waitFor(() => {
+      const latest = [...updates]
+        .reverse()
+        .find(
+          (u) =>
+            u.kind === 'changes' &&
+            u.changes.docs.some(
+              (d) =>
+                d.docId === 'session-legacy-parent' && d.meta.createdAt === '2026-01-01T00:00:00Z'
+            )
+        );
+      expect(latest).toBeDefined();
+      if (latest?.kind === 'changes') {
+        const doc = latest.changes.docs.find((d) => d.docId === 'session-legacy-parent');
+        expect(doc?.meta.isArchived).toBe(true);
+        expect(doc?.meta.machineId).toBe('machine-legacy');
+      }
+    });
+  });
 });

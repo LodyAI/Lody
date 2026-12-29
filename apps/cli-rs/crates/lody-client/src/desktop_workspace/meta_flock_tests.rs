@@ -1631,3 +1631,188 @@ async fn the_machine_identity_acts_in_a_local_workspace_whoever_is_signed_in() {
     );
     assert_ne!(account.as_deref(), Some("local:me"));
 }
+
+#[tokio::test]
+async fn meta_projects_legacy_whole_row_fields_under_per_field_overrides() {
+    let h = TestHarness::start("ws-meta-legacy").await;
+    let (win, mut rx) = h.window();
+
+    // Seed a legacy parent session whose creation fields (`machineId`, `userId`, `isArchived`,
+    // `title`) live in the 2-element `["m", docId]` whole-object entry, plus a 3-element
+    // `["m", docId, "title"]` override and a child session pointing to it via `openedBySessionId`.
+    {
+        let mut st = h.engine.lock();
+        let _ = st.apply_ops(
+            "ws-meta-legacy",
+            &RoomKey::meta(),
+            &[
+                FlockOp::Put {
+                    key: vec![
+                        wire_value_from_json(&json!("e")).unwrap(),
+                        wire_value_from_json(&json!("session-parent")).unwrap(),
+                    ],
+                    value: wire_value_from_json(&json!(true)).unwrap(),
+                },
+                FlockOp::Put {
+                    key: vec![
+                        wire_value_from_json(&json!("m")).unwrap(),
+                        wire_value_from_json(&json!("session-parent")).unwrap(),
+                    ],
+                    value: wire_value_from_json(&json!({
+                        "machineId": "machine-1",
+                        "userId": "user-1",
+                        "isArchived": false,
+                        "title": "Legacy Title",
+                        "project": { "kind": "github", "repoFullName": "org/repo" }
+                    }))
+                    .unwrap(),
+                },
+                FlockOp::Put {
+                    key: vec![
+                        wire_value_from_json(&json!("m")).unwrap(),
+                        wire_value_from_json(&json!("session-parent")).unwrap(),
+                        wire_value_from_json(&json!("title")).unwrap(),
+                    ],
+                    value: wire_value_from_json(&json!("Updated Title")).unwrap(),
+                },
+                FlockOp::Put {
+                    key: vec![
+                        wire_value_from_json(&json!("e")).unwrap(),
+                        wire_value_from_json(&json!("session-child")).unwrap(),
+                    ],
+                    value: wire_value_from_json(&json!(true)).unwrap(),
+                },
+                FlockOp::Put {
+                    key: vec![
+                        wire_value_from_json(&json!("m")).unwrap(),
+                        wire_value_from_json(&json!("session-child")).unwrap(),
+                        wire_value_from_json(&json!("openedBySessionId")).unwrap(),
+                    ],
+                    value: wire_value_from_json(&json!("parent")).unwrap(),
+                },
+            ],
+            UpdateOrigin::Remote,
+        );
+    }
+
+    let snap = win
+        .execute(
+            "open",
+            json!({ "workspaceId": "ws-meta-legacy", "observationId": OBS_1 }),
+        )
+        .await
+        .unwrap();
+    let docs = snap["docs"].as_array().expect("docs array");
+    let parent = docs
+        .iter()
+        .find(|d| d["docId"] == "session-parent")
+        .expect("legacy parent doc present");
+    assert_eq!(parent["deleted"], json!(false));
+    assert_eq!(parent["meta"]["machineId"], json!("machine-1"));
+    assert_eq!(parent["meta"]["userId"], json!("user-1"));
+    assert_eq!(parent["meta"]["isArchived"], json!(false));
+    assert_eq!(
+        parent["meta"]["title"],
+        json!("Updated Title"),
+        "3-element per-field entry must override legacy 2-element field"
+    );
+    assert_eq!(parent["meta"]["project"]["kind"], json!("github"));
+
+    // Now archive via a 3-element field write, then deliver a late-arriving legacy 2-element
+    // sync delta carrying stale `isArchived: false` plus a new legacy field `createdAt`.
+    let pushes = {
+        let mut st = h.engine.lock();
+        let (_, _, mut p1) = st.apply_ops(
+            "ws-meta-legacy",
+            &RoomKey::meta(),
+            &[FlockOp::Put {
+                key: vec![
+                    wire_value_from_json(&json!("m")).unwrap(),
+                    wire_value_from_json(&json!("session-parent")).unwrap(),
+                    wire_value_from_json(&json!("isArchived")).unwrap(),
+                ],
+                value: wire_value_from_json(&json!(true)).unwrap(),
+            }],
+            UpdateOrigin::Remote,
+        );
+        let (_, _, p2) = st.apply_ops(
+            "ws-meta-legacy",
+            &RoomKey::meta(),
+            &[FlockOp::Put {
+                key: vec![
+                    wire_value_from_json(&json!("m")).unwrap(),
+                    wire_value_from_json(&json!("session-parent")).unwrap(),
+                ],
+                value: wire_value_from_json(&json!({
+                    "machineId": "machine-1",
+                    "userId": "user-1",
+                    "isArchived": false,
+                    "createdAt": "2026-01-01T00:00:00Z"
+                }))
+                .unwrap(),
+            }],
+            UpdateOrigin::Remote,
+        );
+        p1.extend(p2);
+        p1
+    };
+    for msg in pushes {
+        drop(h.push_tx.send(msg));
+    }
+
+    let mut latest_parent = None;
+    for _ in 0..2 {
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("delta event")
+            .expect("event channel open");
+        assert_eq!(ev.channel, DesktopChannel::Update);
+        if let Some(docs) = ev.payload["update"]["changes"]["docs"].as_array()
+            && let Some(row) = docs.iter().find(|d| d["docId"] == "session-parent")
+        {
+            latest_parent = Some(row.clone());
+        }
+    }
+    let updated = latest_parent.expect("parent delta delivered");
+    assert_eq!(
+        updated["meta"]["isArchived"],
+        json!(true),
+        "late legacy 2-element delta must not clobber 3-element isArchived"
+    );
+    assert_eq!(
+        updated["meta"]["createdAt"],
+        json!("2026-01-01T00:00:00Z"),
+        "missing fields from legacy 2-element delta must still project"
+    );
+
+    // Deleting the legacy 2-element key clears legacy-only fields while preserving 3-element ones.
+    let del_pushes = {
+        let mut st = h.engine.lock();
+        let (_, _, p) = st.apply_ops(
+            "ws-meta-legacy",
+            &RoomKey::meta(),
+            &[FlockOp::Delete {
+                key: vec![
+                    wire_value_from_json(&json!("m")).unwrap(),
+                    wire_value_from_json(&json!("session-parent")).unwrap(),
+                ],
+            }],
+            UpdateOrigin::Remote,
+        );
+        p
+    };
+    for msg in del_pushes {
+        drop(h.push_tx.send(msg));
+    }
+    let del_ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("delete delta event")
+        .expect("event channel open");
+    let after_del = del_ev.payload["update"]["changes"]["docs"]
+        .as_array()
+        .and_then(|docs| docs.iter().find(|d| d["docId"] == "session-parent"))
+        .expect("parent delete delta");
+    assert!(after_del["meta"].get("machineId").is_none());
+    assert_eq!(after_del["meta"]["title"], json!("Updated Title"));
+    assert_eq!(after_del["meta"]["isArchived"], json!(true));
+}

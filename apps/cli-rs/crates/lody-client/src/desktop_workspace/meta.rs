@@ -9,10 +9,10 @@ use crate::runtime::LodyClientRuntime;
 use lody_ports::{ClockPort, DataPlaneRoom, PortError, PortErrorKind, PortResult, WorkspaceId};
 use loro_repo_client::loro_repo_types::repo_meta::RepoMetaSnapshot;
 use loro_repo_client::loro_repo_types::{
-    ClientRequest, FlockKey, FlockOp, FlockReadBudget, FlockReadSelector, FlockStateEntry,
-    RepoError, RoomKey, RpcResult, TxId, UpdateOrigin, WireValue,
+    ClientRequest, FlockKey, FlockOp, FlockPageCursor, FlockReadBudget, FlockReadSelector,
+    FlockScanQuery, FlockStateEntry, RepoError, RoomKey, RpcResult, TxId, UpdateOrigin, WireValue,
 };
-use loro_repo_client::{ClientError, Namespace, Observed, ReadMode};
+use loro_repo_client::{ClientError, Namespace, Observed, ReadMode, RepoClient};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Map, Number, Value, json};
@@ -26,6 +26,7 @@ const READ_BUDGET: FlockReadBudget = FlockReadBudget {
     max_bytes: 1024 * 1024,
 };
 const MAX_CONFLICT_RETRIES: usize = 4;
+const MAX_LEGACY_META_SCAN_ATTEMPTS: usize = 16;
 const DOC_BODY_PREFIXES: [&str; 3] = ["m", "f", "ld"];
 const MAX_PATCH_FIELDS: usize = 256;
 const MAX_PATCH_KEY_LEN: usize = 256;
@@ -522,22 +523,29 @@ async fn commit_inner(
             let (probe_parent, _) = crate::rpc::session_delete::read_meta_selectors(
                 runtime,
                 ws,
-                vec![FlockReadSelector::Key {
-                    key: flock_key(&["m", doc_id, "parentSessionId"])?,
-                }],
+                vec![
+                    FlockReadSelector::Key {
+                        key: flock_key(&["m", doc_id, "parentSessionId"])?,
+                    },
+                    FlockReadSelector::Key {
+                        key: flock_key(&["m", doc_id])?,
+                    },
+                ],
             )
             .await?;
-            parent_id_for_check = probe_parent
-                .first()
-                .and_then(|s| crate::rpc::session_delete::live_slot_json(s))
-                .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
-                .filter(|s| !s.is_empty());
+            parent_id_for_check =
+                slot_or_legacy_field(&probe_parent[0], &probe_parent[1], "parentSessionId")
+                    .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
+                    .filter(|s| !s.is_empty());
 
             for field in ["userId", "parentSessionId", "machineId", "project"] {
                 loop_selectors.push(FlockReadSelector::Key {
                     key: flock_key(&["m", doc_id, field])?,
                 });
             }
+            loop_selectors.push(FlockReadSelector::Key {
+                key: flock_key(&["m", doc_id])?,
+            });
             if let Some(ref pid) = parent_id_for_check {
                 let pdoc = format!("session-{pid}");
                 loop_selectors.push(FlockReadSelector::Key {
@@ -545,6 +553,9 @@ async fn commit_inner(
                 });
                 loop_selectors.push(FlockReadSelector::Key {
                     key: flock_key(&["m", &pdoc, "userId"])?,
+                });
+                loop_selectors.push(FlockReadSelector::Key {
+                    key: flock_key(&["m", &pdoc])?,
                 });
             }
         }
@@ -577,23 +588,31 @@ async fn commit_inner(
                 .strip_prefix("session-")
                 .unwrap_or(doc_id.as_str())
                 .to_owned();
-            let actual_parent =
-                crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 1])
-                    .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
-                    .filter(|s| !s.is_empty());
+            let legacy_slot = &results[base_selector_len + 4];
+            let actual_parent = slot_or_legacy_field(
+                &results[base_selector_len + 1],
+                legacy_slot,
+                "parentSessionId",
+            )
+            .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
+            .filter(|s| !s.is_empty());
             if actual_parent != parent_id_for_check {
                 continue;
             }
             let record = crate::rpc::session_delete::session_record_from_slots(
                 session_id,
-                crate::rpc::session_delete::live_slot_json(&results[base_selector_len]),
-                crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 1]),
-                crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 2]),
-                crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 3]),
+                slot_or_legacy_field(&results[base_selector_len], legacy_slot, "userId"),
+                slot_or_legacy_field(
+                    &results[base_selector_len + 1],
+                    legacy_slot,
+                    "parentSessionId",
+                ),
+                slot_or_legacy_field(&results[base_selector_len + 2], legacy_slot, "machineId"),
+                slot_or_legacy_field(&results[base_selector_len + 3], legacy_slot, "project"),
             );
             let mut parents_by_id = HashMap::new();
             if let Some(ref pid) = parent_id_for_check
-                && crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 4])
+                && crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 5])
                     .and_then(|v| v.as_bool())
                     == Some(true)
             {
@@ -601,7 +620,11 @@ async fn commit_inner(
                     pid.clone(),
                     crate::rpc::session_delete::session_record_from_slots(
                         pid.clone(),
-                        crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 5]),
+                        slot_or_legacy_field(
+                            &results[base_selector_len + 6],
+                            &results[base_selector_len + 7],
+                            "userId",
+                        ),
                         None,
                         None,
                         None,
@@ -705,7 +728,7 @@ async fn acquire_shared_meta(
         return Ok(existing);
     }
 
-    let shared = SharedWorkspaceMeta::spawn(Arc::clone(runtime), key.clone(), ns);
+    let shared = SharedWorkspaceMeta::spawn(Arc::clone(runtime), key.clone(), ws.clone(), ns);
     reg.insert(key, Arc::downgrade(&shared));
     Ok(shared)
 }
@@ -761,10 +784,16 @@ fn first_revision(clock: &dyn ClockPort) -> u64 {
 }
 
 impl SharedWorkspaceMeta {
-    fn spawn(runtime: Arc<LodyClientRuntime>, key: MetaRegistryKey, ns: Namespace) -> Arc<Self> {
+    fn spawn(
+        runtime: Arc<LodyClientRuntime>,
+        key: MetaRegistryKey,
+        ws: WorkspaceId,
+        ns: Namespace,
+    ) -> Arc<Self> {
         let cancel = CancellationToken::new();
         let (progress_tx, _) = watch::channel(0_u64);
         let revision = first_revision(runtime.clock().as_ref());
+        let repo_client = Arc::clone(runtime.repo_client());
         let shared = Arc::new(Self {
             _runtime: runtime,
             key,
@@ -778,7 +807,7 @@ impl SharedWorkspaceMeta {
         let weak = Arc::downgrade(&shared);
         drop(tokio::spawn(async move {
             cancel
-                .run_until_cancelled(run_meta_observation(weak, ns))
+                .run_until_cancelled(run_meta_observation(weak, repo_client, ws, ns))
                 .await;
         }));
         shared
@@ -852,7 +881,87 @@ impl SharedWorkspaceMeta {
     }
 }
 
-async fn run_meta_observation(weak: Weak<SharedWorkspaceMeta>, ns: Namespace) {
+/// Scans legacy 2-element `["m", docId] -> { ... }` whole-object metadata rows
+/// that `loro-repo-types::RepoMetaSnapshot::from_entries` omits.
+async fn scan_legacy_meta_objects(
+    repo_client: &RepoClient,
+    ws: &WorkspaceId,
+) -> PortResult<BTreeMap<String, Map<String, Value>>> {
+    let query = FlockScanQuery {
+        prefix: Some(flock_key(&["m"])?),
+        ..Default::default()
+    };
+    for attempt in 0..MAX_LEGACY_META_SCAN_ATTEMPTS {
+        let mut cursor: Option<FlockPageCursor> = None;
+        let mut legacy = BTreeMap::new();
+
+        loop {
+            let res = repo_client
+                .raw_call(ClientRequest::FlockScanPage {
+                    namespace: ws.0.clone(),
+                    room: RoomKey::meta(),
+                    query: query.clone(),
+                    budget: READ_BUDGET,
+                    cursor: cursor.take(),
+                })
+                .await;
+            match res {
+                Ok(RpcResult::FlockPage { page, .. }) => {
+                    for entry in page.entries {
+                        if entry.deleted || entry.key.len() != 2 {
+                            continue;
+                        }
+                        if entry.key.first().and_then(wire_as_str) != Some("m") {
+                            continue;
+                        }
+                        let Some(doc_id) = entry.key.get(1).and_then(wire_as_str) else {
+                            continue;
+                        };
+                        if let Ok(Value::Object(obj)) = json_from_wire_value(entry.value) {
+                            legacy.insert(doc_id.to_owned(), obj);
+                        }
+                    }
+                    if page.eof {
+                        return Ok(legacy);
+                    }
+                    cursor = page.cursor;
+                    if cursor.is_none() {
+                        return Ok(legacy);
+                    }
+                }
+                Ok(other) => {
+                    return Err(PortError::new(
+                        PortErrorKind::Internal,
+                        format!("expected flock_page for legacy meta scan, got {other:?}"),
+                    ));
+                }
+                Err(ClientError::Rpc(RepoError::PreconditionFailed { .. }))
+                    if attempt + 1 < MAX_LEGACY_META_SCAN_ATTEMPTS =>
+                {
+                    break;
+                }
+                Err(err) => {
+                    let mapped = map_client_err(err);
+                    if mapped.kind == PortErrorKind::NotFound {
+                        return Ok(BTreeMap::new());
+                    }
+                    return Err(mapped);
+                }
+            }
+        }
+    }
+    Err(PortError::new(
+        PortErrorKind::Unavailable,
+        "legacy meta scan exceeded retry limit",
+    ))
+}
+
+async fn run_meta_observation(
+    weak: Weak<SharedWorkspaceMeta>,
+    repo_client: Arc<RepoClient>,
+    ws: WorkspaceId,
+    ns: Namespace,
+) {
     let mut obs = ns.meta().observe();
     if let Err(err) = obs.ready().await {
         if let Some(shared) = weak.upgrade() {
@@ -868,8 +977,16 @@ async fn run_meta_observation(weak: Weak<SharedWorkspaceMeta>, ns: Namespace) {
         };
         match event {
             Observed::Snapshot(snap) => {
+                let legacy_docs = match scan_legacy_meta_objects(&repo_client, &ws).await {
+                    Ok(docs) => docs,
+                    Err(err) => {
+                        shared.state.lock().failed = Some(err.message);
+                        shared.notify_progress();
+                        return;
+                    }
+                };
                 let mut st = shared.state.lock();
-                st.projection.apply_snapshot(&snap);
+                st.projection.apply_snapshot(&snap, legacy_docs);
                 st.revision = st.revision.saturating_add(1);
                 st.snapshot_gen = st.snapshot_gen.saturating_add(1);
                 let was_initialized = st.initialized;
@@ -990,7 +1107,10 @@ async fn run_meta_observation(weak: Weak<SharedWorkspaceMeta>, ns: Namespace) {
 #[derive(Default)]
 struct DocState {
     exists: Option<bool>,
-    meta: Map<String, Value>,
+    /// Base fields from legacy 2-element `["m", docId]` whole-object rows.
+    legacy_meta: Map<String, Value>,
+    /// Authoritative per-field entries from 3-element `["m", docId, field]` rows.
+    field_meta: Map<String, Value>,
 }
 
 #[derive(Default)]
@@ -1006,23 +1126,31 @@ struct MetaProjection {
 }
 
 impl MetaProjection {
-    fn apply_snapshot(&mut self, snap: &RepoMetaSnapshot) {
+    fn apply_snapshot(
+        &mut self,
+        snap: &RepoMetaSnapshot,
+        legacy_docs: BTreeMap<String, Map<String, Value>>,
+    ) {
         self.docs.clear();
         self.flocks.clear();
         for (id, rec) in &snap.docs {
-            let mut meta = Map::new();
+            let mut field_meta = Map::new();
             for (k, v) in &rec.meta {
                 if let Ok(val) = json_from_wire_value(WireValue(v.clone())) {
-                    meta.insert(k.clone(), val);
+                    field_meta.insert(k.clone(), val);
                 }
             }
             self.docs.insert(
                 id.clone(),
                 DocState {
                     exists: rec.exists,
-                    meta,
+                    legacy_meta: Map::new(),
+                    field_meta,
                 },
             );
+        }
+        for (id, legacy_meta) in legacy_docs {
+            self.docs.entry(id).or_default().legacy_meta = legacy_meta;
         }
         for (id, rec) in &snap.flocks {
             self.flocks.insert(
@@ -1051,15 +1179,27 @@ impl MetaProjection {
                     doc.exists = (!entry.deleted).then(|| entry.value.0.as_bool()).flatten();
                     doc_ids.insert(id.to_owned());
                 }
+                ("m", 2) => {
+                    let doc = self.docs.entry(id.to_owned()).or_default();
+                    if entry.deleted {
+                        doc.legacy_meta.clear();
+                    } else if let Ok(Value::Object(obj)) = json_from_wire_value(entry.value.clone())
+                    {
+                        doc.legacy_meta = obj;
+                    } else {
+                        doc.legacy_meta.clear();
+                    }
+                    doc_ids.insert(id.to_owned());
+                }
                 ("m", 3) => {
                     let Some(field) = entry.key.get(2).and_then(wire_as_str) else {
                         continue;
                     };
                     let doc = self.docs.entry(id.to_owned()).or_default();
                     if entry.deleted {
-                        doc.meta.remove(field);
+                        doc.field_meta.remove(field);
                     } else if let Ok(val) = json_from_wire_value(entry.value.clone()) {
-                        doc.meta.insert(field.to_owned(), val);
+                        doc.field_meta.insert(field.to_owned(), val);
                     }
                     doc_ids.insert(id.to_owned());
                 }
@@ -1084,10 +1224,19 @@ impl MetaProjection {
     fn doc_row(&self, id: &str) -> Option<Value> {
         let doc = self.docs.get(id)?;
         let exists = doc.exists?;
+        let meta = if doc.legacy_meta.is_empty() {
+            Value::Object(doc.field_meta.clone())
+        } else {
+            let mut merged = doc.legacy_meta.clone();
+            for (k, v) in &doc.field_meta {
+                merged.insert(k.clone(), v.clone());
+            }
+            Value::Object(merged)
+        };
         Some(json!({
             "docId": id,
             "deleted": !exists,
-            "meta": doc.meta,
+            "meta": meta,
         }))
     }
 
@@ -1122,6 +1271,17 @@ impl MetaProjection {
 
 fn live_row(rows: &[FlockStateEntry]) -> Option<&FlockStateEntry> {
     rows.iter().find(|row| !row.deleted)
+}
+
+fn slot_or_legacy_field(
+    field_slot: &[FlockStateEntry],
+    legacy_slot: &[FlockStateEntry],
+    field: &str,
+) -> Option<Value> {
+    crate::rpc::session_delete::live_slot_json(field_slot).or_else(|| {
+        crate::rpc::session_delete::live_slot_json(legacy_slot)
+            .and_then(|v| v.as_object().and_then(|obj| obj.get(field)).cloned())
+    })
 }
 
 fn flock_key(parts: &[&str]) -> PortResult<FlockKey> {
