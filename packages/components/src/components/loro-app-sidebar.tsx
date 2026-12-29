@@ -4667,11 +4667,6 @@ export function LoroAppSidebar({
   const handleSectionClicked = (section: NavigationSection) => {
     if (!workspaceSlug) return;
     if (!store.get(navigationSidebarVisibleAtom)) showNavigationSidebar();
-    // Today, pull requests and schedules stay open: only the list beside them changes.
-    if (!pageSection) {
-      setNavigationSection(section);
-      return;
-    }
     if (section === pageSection) return;
     const place = store.get(navigationPlacesAtom)[workspaceSlug]?.[section];
     if (place) {
