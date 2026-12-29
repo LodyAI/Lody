@@ -57,6 +57,8 @@ export class MachineRuntime {
     request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest,
     context?: EncryptedFeatureContext
   ) {
+    if (request.method === 'session/live-status' && request.params.includeSwarm)
+      throw new Error('e2ee_feature_unavailable');
     // Sorbet's credential/Provider stores and machine Git host stores are the
     // owner's: every method, read or write, needs the verified signer context.
     if (

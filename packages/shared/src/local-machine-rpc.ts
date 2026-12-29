@@ -1077,6 +1077,7 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
       .object({
         sessionId: z.string().trim().min(1),
         includeActivity: z.literal(true).optional(),
+        includeSwarm: z.literal(true).optional(),
       })
       .strict(),
   }).strict(),
@@ -1583,6 +1584,32 @@ export const SessionWithdrawInputResponseSchema = z
   .strict();
 export type SessionWithdrawInputResponse = z.infer<typeof SessionWithdrawInputResponseSchema>;
 
+// A read-only projection for the owning desktop. Never include provider paths,
+// raw tool payloads, transcript text or provider conversation IDs in the reply.
+const swarmMember = z.strictObject({
+  name: z.string().max(128),
+  role: z.string().max(64),
+  model: z.string().max(128),
+  state: z.enum(['working', 'waiting', 'killed', 'unknown']),
+  steps: z.number().int().nonnegative(),
+  tool: z.string().max(128),
+  lastRead: z.number().int().nonnegative(),
+  failed: z.boolean(),
+});
+export const swarmPost = z.object({
+  seq: z.number().int().positive(),
+  agent: z.string().max(128),
+  text: z.string().max(16384),
+  time: z.string().max(64),
+});
+export const SwarmBoardSchema = z.strictObject({
+  title: z.string().max(256),
+  truncated: z.boolean(),
+  members: z.array(swarmMember).max(128),
+  posts: z.array(swarmPost).max(250),
+});
+export type SwarmBoard = z.infer<typeof SwarmBoardSchema>;
+
 export const SessionLiveStatusResponseSchema = z.discriminatedUnion('success', [
   z
     .object({
@@ -1594,6 +1621,7 @@ export const SessionLiveStatusResponseSchema = z.discriminatedUnion('success', [
       observedAtMs: z.number().finite().nonnegative(),
       reason: z.string().trim().min(1).optional(),
       activity: SessionLiveActivitySchema.optional(),
+      swarm: SwarmBoardSchema.nullable().optional(),
     })
     .strict(),
   z

@@ -210,6 +210,7 @@ import {
 } from '@/atoms/doc-meta';
 import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
 import { sessionProjectMemberSelectionAtomFamily } from '@/atoms/session-project-member-selection';
+import { SwarmPanel } from './swarm-board';
 import { SessionTabBar, type ViewerTabItem } from './session-tab-bar';
 import {
   getSideChatLauncherState,
@@ -1302,6 +1303,7 @@ function SessionChatSurface({
     (handle: SessionChatInterfaceHandle | null) => registerChatRef(id, handle),
     [id, registerChatRef]
   );
+  const openSwarm = useStableCallback(() => props.onOpenSwarm?.());
   const openBrowser = useStableCallback(() => props.onOpenBrowser?.());
   const openExistingBrowser = useStableCallback(() => props.onOpenExistingBrowser?.());
   const openBrowserUrl = useStableCallback((url: string) => props.onOpenBrowserUrl?.(url));
@@ -1335,6 +1337,7 @@ function SessionChatSurface({
     <SessionChatInterface
       {...props}
       ref={setChatRef}
+      onOpenSwarm={props.onOpenSwarm ? openSwarm : undefined}
       onOpenBrowser={props.onOpenBrowser ? openBrowser : undefined}
       onOpenExistingBrowser={props.onOpenExistingBrowser ? openExistingBrowser : undefined}
       onOpenBrowserUrl={props.onOpenBrowserUrl ? openBrowserUrl : undefined}
@@ -1426,9 +1429,11 @@ const SessionDetail = ({
     return initialTabStateRef.current;
   };
   const [isSidebarOpen, setIsSidebarOpen] = useState(() => getInitialTabState().sidePanel.open);
+  const [swarmKey, setSwarmKey] = useState<string | null>(null);
   const isSidebarVisible = isSidebarOpen && !isZenLayoutMode;
   const revealRightSidebar = useCallback(() => {
     setZenLayoutMode(false);
+    setSwarmKey(null);
     setIsSidebarOpen(true);
   }, [setZenLayoutMode]);
   /* Bumped whenever `isSidebarOpen` changes because side-panel state was
@@ -6023,6 +6028,7 @@ const SessionDetail = ({
   );
 
   const handleToggleSidebar = useCallback(() => {
+    setSwarmKey(null);
     const next = getZenAwarePanelToggleState({
       zenMode: isZenLayoutMode,
       panelOpen: isSidebarOpen,
@@ -9178,6 +9184,30 @@ const SessionDetail = ({
     <SidebarHistoryControls onToggleSidebar={() => showNavigationSidebar()} />
   ) : null;
 
+  const boardKey = JSON.stringify([currentWorkspaceId, activeTabSessionId]);
+  const canOpenSwarm =
+    isActiveSessionLocalMachine &&
+    activeTabSession?.id === activeTabSessionId &&
+    activeTabSession.machineId === localMachineId &&
+    activeTabSession.cliType === 'builtin' &&
+    activeTabSession.agentType === 'antigravity' &&
+    activeTabSession.userId === user?.id &&
+    !pluginPanel;
+  const closeSwarm = () => setSwarmKey(null);
+  const swarmPanel = canOpenSwarm &&
+    swarmKey === boardKey &&
+    !isZenLayoutMode &&
+    runtime?.requestSessionLiveStatus && (
+      <SwarmPanel
+        key={boardKey}
+        source={{
+          sessionId: activeTabSession.id,
+          machineId: activeTabSession.machineId,
+          load: runtime.requestSessionLiveStatus,
+        }}
+        onClose={closeSwarm}
+      />
+    );
   const desktopHeaderToolbar = (
     <>
       <div ref={setDesktopToolbarContainer} />
@@ -9315,6 +9345,14 @@ const SessionDetail = ({
             >
               <SessionChatSurface
                 {...getSharedChatSurfaceProps(tabSession, isActive)}
+                onOpenSwarm={
+                  isActive && canOpenSwarm && runtime?.requestSessionLiveStatus
+                    ? () => {
+                        setZenLayoutMode(false);
+                        setSwarmKey(boardKey);
+                      }
+                    : undefined
+                }
                 paintSessionMentionOverlay={false}
                 isChildTab={tabSession.id !== sessionId}
                 isExternalHistoryRefreshing={externalHistoryRefresh !== undefined}
@@ -9731,17 +9769,18 @@ const SessionDetail = ({
           chatSurfaces={desktopChatSurfaces}
           terminalDock={<TerminalDockHost />}
           secondaryPanel={
-            pluginPanel ? (
+            swarmPanel ||
+            (pluginPanel ? (
               <>
                 <button onClick={closePanel}>{t('common.close')}</button>
                 {pluginPanel}
               </>
             ) : (
               desktopSecondaryPanel
-            )
+            ))
           }
-          sidebarOpen={!!pluginPanel || isSidebarVisible}
-          onSidebarCollapse={handleToggleSidebar}
+          sidebarOpen={!!swarmPanel || !!pluginPanel || isSidebarVisible}
+          onSidebarCollapse={swarmPanel ? closeSwarm : handleToggleSidebar}
           deleteConfirmDialog={deleteConfirmDialog}
           sidebarMinWidthRequest={sidebarWidthRequest}
           sidebarRestoreSeq={sidebarRestoreSeq}

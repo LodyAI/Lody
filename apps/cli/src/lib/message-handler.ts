@@ -213,6 +213,7 @@ import {
   getMachineRoomId,
   getSessionIdFromRoomId,
   getSessionRoomId,
+  resolveResumableAcpSessionId,
   type IssuePRMention,
   type SessionImageGroupContent,
   type SessionInputBlock,
@@ -575,6 +576,7 @@ import {
   type LocalWorkspaceCatalogService,
 } from '@/lib/local-workspace-catalog';
 import { resolveSessionLiveStatus } from './session-live-status';
+import { readAntigravitySwarm } from './antigravity-swarm';
 import type { SessionLiveActivity } from '@lody/shared/local-machine-rpc';
 import {
   parseInlineAttachmentSpanIndex,
@@ -10369,11 +10371,47 @@ export class MessageHandler {
           workspaceId: this.workspaceId,
           ...request.params,
         });
-      case 'session/live-status':
-        return await this.readSessionLiveStatus(
-          request.params.sessionId as SessionId,
+      case 'session/live-status': {
+        const id = request.params.sessionId as SessionId;
+        const status = await this.readSessionLiveStatus(
+          id,
           request.params.includeActivity === true
         );
+        if (!request.params.includeSwarm || !status.success) return status;
+        if (
+          request.workspaceId !== this.workspaceId ||
+          request.machineId !== this.machineId ||
+          request.ownerSessionId ||
+          this.cleanedUp
+        )
+          throw new Error('permission_denied');
+        // Only this workstation's own concrete provider thread may name the board.
+        // In particular a deferred fork does not own its parent’s transcript.
+        const resolveThread = async () => {
+          const record = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(id));
+          const meta = record?.meta as SessionMeta | undefined;
+          if (
+            !record ||
+            !meta ||
+            isLoroRepoDocDeleted(record) ||
+            meta.id !== id ||
+            meta.userId !== this.userId ||
+            meta.machineId !== this.machineId ||
+            meta.cliType !== 'builtin' ||
+            meta.agentType !== 'antigravity'
+          )
+            return;
+          const active = this.sessionManager.getSession(id);
+          if (active && active.getAgentIdentity?.()?.agentType !== 'antigravity') return;
+          return active?.acpSessionId ?? resolveResumableAcpSessionId(meta);
+        };
+        const thread = await resolveThread();
+        if (!thread) return { ...status, swarm: null };
+        const swarm = await readAntigravitySwarm(thread);
+        if (this.cleanedUp || signal?.aborted || (await resolveThread()) !== thread)
+          throw new Error('permission_denied');
+        return { ...status, swarm };
+      }
       case 'file/download-chunk':
         await assertOwner(request.params.sessionId as SessionId);
         return request.params.attachment
