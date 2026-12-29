@@ -1,14 +1,14 @@
 {
   "name": "kimi-code",
-  "version": "2.7.3-lody.4dda58d4c508",
+  "version": "2.7.3-lody.4154880133c2",
   "sourceVersion": "2.7.3",
-  "sourceCommit": "4dda58d4c5088e1967928fe9ffe086456f1d9fa1",
+  "sourceCommit": "4154880133c2a9bbfd4c8d45dcd547f5add9a6ce",
   "kind": "node-package",
   "minNodeVersion": "22.19.0",
   "artifact": {
-    "fileName": "lody-kimi-code-2.7.3-lody.4dda58d4c508-86b2b5ace83fe816.tar.zst",
-    "sha256": "86b2b5ace83fe8167f2d1304d0658a878e18f84ff8bfde9a74144026de3502c9",
-    "size": 3593023,
+    "fileName": "lody-kimi-code-2.7.3-lody.4154880133c2-1f71b68be9b323dd.tar.zst",
+    "sha256": "1f71b68be9b323dd0a399197ef880be55e7659559e90a6007409d9322ca3314f",
+    "size": 3592613,
     "compression": "zstd",
     "cmd": "package/dist/main.mjs"
   }
