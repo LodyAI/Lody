@@ -93,6 +93,7 @@ import { Kbd } from '@/components/commands/kbd';
 import { Kbd as KbdPrimitive } from '@lody/ui/kbd';
 import { commands, formatKeyBinding } from '@/lib/commands';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
+import { isAndroidRuntimeEnvironment, isIOSRuntimeEnvironment } from '@/lib/native-platform';
 import * as stylex from '@stylexjs/stylex';
 import {
   text as textScale,
@@ -769,8 +770,8 @@ export interface ChatComposerProps {
   onPromptKeyDown?: (event: KeyboardEvent<ComposerInputElement>) => void;
   onPromptPaste?: (event: ClipboardEvent<ComposerInputElement>) => void;
   /**
-   * Advisory next-prompt text for an empty composer. Desktop accepts it with
-   * Tab; mobile only through the inline Apply control. Accepting writes the
+   * Advisory next-prompt text for an empty composer. Desktop layouts accept
+   * Tab. Mobile layouts, iOS and Android show Apply. Accepting writes the
    * text as an ordinary editable draft and never sends or consumes the source
    * suggestion, so clearing the draft reveals it again.
    */
@@ -2212,7 +2213,7 @@ export function ChatComposer({
                     data-prompt-suggestion=""
                     ref={promptSuggestionRef}
                   >
-                    {isMobile ? (
+                    {isMobile || isIOSRuntimeEnvironment() || isAndroidRuntimeEnvironment() ? (
                       <span
                         {...stylex.props(
                           promptSuggestionStyles.accept,
