@@ -6505,9 +6505,17 @@ export const SessionChatInterface = memo(
       }
     }, [jotaiStore, latestPr?.status, latestPrView?.displayStatus, prSessionId]);
 
+    const activePrQueuedForMerge = Boolean(activePrData?.pullRequest.mergeQueue?.inQueue);
+    const activePrAutoMergeEnabled = Boolean(activePrData?.pullRequest.autoMerge?.enabled);
+    const isOpenPrMergeStateKnown =
+      effectivePrStatus !== 'open' ||
+      latestPrState?.m != null ||
+      activePrQueuedForMerge ||
+      activePrAutoMergeEnabled;
     const { awaiting: awaitedPrStatus, awaitStatus: awaitPrStatus } = useAwaitedPrStatus(
       latestPr?.url ?? null,
-      effectivePrStatus
+      effectivePrStatus,
+      isOpenPrMergeStateKnown
     );
     const isMergeSettling =
       isActivePrMerging ||
@@ -7157,8 +7165,6 @@ export const SessionChatInterface = memo(
     });
 
     const activePrMergeQueueEnabled = Boolean(activePrData?.pullRequest.mergeQueue?.enabled);
-    const activePrQueuedForMerge = Boolean(activePrData?.pullRequest.mergeQueue?.inQueue);
-    const activePrAutoMergeEnabled = Boolean(activePrData?.pullRequest.autoMerge?.enabled);
     const activePrCanEnableAutoMerge = Boolean(
       activePrData?.pullRequest.autoMerge?.viewerCanEnable && !activePrData?.pullRequest.stack
     );
@@ -7184,6 +7190,7 @@ export const SessionChatInterface = memo(
           effectivePrDisplayStatus === 'queued',
         prAutoMergeEnabled: activePrAutoMergeEnabled,
         canEnableAutoMerge: activePrCanEnableAutoMerge,
+        isReadySettling,
       }).map((actionId) => {
         const disabledForHydration = shouldDisableSessionInfoBarGitHubActionForHydration(
           actionId,
@@ -7232,11 +7239,10 @@ export const SessionChatInterface = memo(
           case 'ready-for-review':
             return {
               id: actionId,
-              label: isReadySettling
-                ? t('sessions.prTab.markingReadyForReview', 'Marking ready…')
-                : t('sessions.prTab.readyForReview', 'Ready for review'),
+              label: t('sessions.prTab.readyForReview', 'Ready for review'),
               onClick: () => void handleMarkReadyForReview(),
               disabled: activePrState !== 'ready' || isReadySettling,
+              isPending: isReadySettling,
             };
           case 'merge':
             return {

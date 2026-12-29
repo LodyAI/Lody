@@ -36,6 +36,7 @@ import {
   ScheduleChip,
   StatusChip,
   ScheduleSourceChip,
+  prefersReducedMotion,
   useScheduledTaskSignature,
   type GoalChipCommandHandler,
   type ContextChipAction,
@@ -188,14 +189,6 @@ const DOCK_RADIUS_PX = 12;
 const REDUCED_MOTION = '@media (prefers-reduced-motion: reduce)';
 
 type QueueSlotPhase = 'closed' | 'entering' | 'open' | 'exiting';
-
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  );
-}
 
 const styles = stylex.create({
   simulatorChoices: { display: 'flex', flexDirection: 'column', gap: space[1], padding: space[2] },

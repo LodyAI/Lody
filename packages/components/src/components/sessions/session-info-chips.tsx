@@ -1,6 +1,15 @@
 import { colors, shadow as uiShadow } from '@lody/ui/tokens/colors.stylex';
 import { control, space, text } from '@lody/ui/tokens/scales.stylex';
-import { useCallback, useMemo, useState, type ReactElement, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Spinner } from '@lody/ui/spinner';
 import { formatAutoDeliveryDisabledReason } from '@/components/sessions/session-auto-delivery';
@@ -58,7 +67,7 @@ import {
 } from '@lody/shared';
 import { cn } from '@lody/views/lib/cn';
 import { Badge } from '@lody/ui/badge';
-import { Button, ButtonGroup } from '@lody/ui/button';
+import { Button } from '@lody/ui/button';
 import { useWindowClipboard } from '@/lib/popup-window-context';
 import { getGoalStatusPresentation } from '@/lib/session-goal-status';
 import { formatDurationCompact, getDurationUnitLabels } from '@/lib/format-duration';
@@ -81,7 +90,6 @@ import type { PullRequestBadgeMeta } from './pull-request-badge';
 import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 import { useSessionStatusPresentation, type SessionStatusStripState } from './session-status-strip';
 import {
-  PrMergeMainButton,
   PrMergeMethodLabel,
   PrMergeMethodRadioGroup,
   type PrMergeButtonMode,
@@ -96,6 +104,19 @@ import {
   themeSpace,
   themeShadow,
 } from '../../style/theme-scale.stylex';
+
+const REDUCED_MOTION = '@media (prefers-reduced-motion: reduce)';
+
+const ACTION_WIDTH_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+const ACTION_WIDTH_DURATION_MS = 180;
+
+export function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
 
 const styles = stylex.create({
   textMuted: { color: 'hsl(var(--muted-foreground) / 1)' },
@@ -256,6 +277,7 @@ const styles = stylex.create({
   /* ── Context chip actions ─────────────────────────────────────────── */
   actionsShell: {
     display: 'flex',
+    height: themeSpace[5],
     minWidth: themeSpace[12],
     flexShrink: 8,
     alignItems: 'center',
@@ -268,14 +290,19 @@ const styles = stylex.create({
     },
   },
   actionButton: {
-    display: 'flex',
+    display: 'inline-grid',
+    gridTemplateColumns: 'minmax(0, 1fr)',
+    alignItems: 'center',
+    justifyItems: 'center',
+    height: themeSpace[5],
     minWidth: 0,
     flexShrink: 1,
+    overflow: 'hidden',
     userSelect: 'none',
-    alignItems: 'center',
     paddingInline: themeSpace[1.5],
-    paddingBlock: themeSpace[0.5],
+    paddingBlock: 0,
     fontWeight: themeFontWeight.medium,
+    cursor: { default: 'pointer', ':disabled': 'default' },
     color: {
       default: themeColors.mutedForeground,
       ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
@@ -303,12 +330,69 @@ const styles = stylex.create({
     // Keep it that way.
     boxShadow: { default: null, ':focus-visible': 'none' },
     transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
-    transitionDuration: themeDuration[150],
-    transitionTimingFunction: themeEasing['in-out'],
-    ':disabled': { opacity: control.disabledOpacity },
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, width',
+    transitionDuration: {
+      default: `${ACTION_WIDTH_DURATION_MS}ms`,
+      [REDUCED_MOTION]: '0ms',
+    },
+    transitionTimingFunction: ACTION_WIDTH_EASE,
+  },
+  actionButtonDisabled: {
+    opacity: control.disabledOpacity,
+  },
+  actionLabelSlot: {
+    gridRowStart: 1,
+    gridColumnStart: 1,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    minWidth: 0,
+    maxWidth: '100%',
+    opacity: 1,
+    transitionProperty: 'opacity',
+    transitionDuration: {
+      default: '160ms',
+      [REDUCED_MOTION]: '0ms',
+    },
+    transitionTimingFunction: ACTION_WIDTH_EASE,
+  },
+  actionLabelHidden: {
+    opacity: 0,
+    pointerEvents: 'none',
+    transitionDuration: {
+      default: '110ms',
+      [REDUCED_MOTION]: '0ms',
+    },
+  },
+  actionSpinnerSlot: {
+    gridRowStart: 1,
+    gridColumnStart: 1,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    pointerEvents: 'none',
+    opacity: 0,
+    transitionProperty: 'opacity',
+    transitionDuration: {
+      default: '110ms',
+      [REDUCED_MOTION]: '0ms',
+    },
+    transitionTimingFunction: 'ease-out',
+  },
+  actionSpinnerVisible: {
+    opacity: 1,
+    transitionDuration: {
+      default: '150ms',
+      [REDUCED_MOTION]: '0ms',
+    },
+    transitionDelay: {
+      default: '40ms',
+      [REDUCED_MOTION]: '0ms',
+    },
+    transitionTimingFunction: ACTION_WIDTH_EASE,
   },
   actionLabel: {
+    minWidth: 0,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
@@ -317,10 +401,11 @@ const styles = stylex.create({
     position: 'relative',
     display: 'flex',
     width: themeSpace[5],
+    height: themeSpace[5],
     flexShrink: 0,
-    alignSelf: 'stretch',
     alignItems: 'center',
     justifyContent: 'center',
+    cursor: { default: 'pointer', ':disabled': 'default' },
     color: 'hsl(var(--muted-foreground) / 0.75)',
     backgroundColor: {
       default: 'transparent',
@@ -328,8 +413,8 @@ const styles = stylex.create({
       ':focus-visible:where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
         'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 8%, transparent)',
       '@media (hover: hover)': {
-        ':hover': 'hsl(var(--foreground) / 0.05)',
-        ':hover:where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
+        ':enabled:hover': 'hsl(var(--foreground) / 0.05)',
+        ':enabled:hover:where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
           'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 8%, transparent)',
       },
     },
@@ -354,19 +439,16 @@ const styles = stylex.create({
       },
     },
     '@media (hover: hover)': {
-      ':hover': {
+      ':enabled:hover': {
         color: themeColors.foreground,
       },
     },
     ':focus-visible': { color: themeColors.foreground },
+    ':disabled': { opacity: control.disabledOpacity },
   },
   overflowGlyph: {
     width: themeSpace[3.5],
     height: themeSpace[3.5],
-  },
-  mergeTrigger: {
-    position: 'relative',
-    paddingInline: 0,
   },
   standaloneMoreButton: {
     position: 'relative',
@@ -1266,6 +1348,8 @@ export type ContextChipStandardAction = {
   label: string;
   onClick: () => void;
   disabled?: boolean;
+  /** Renders an in-place centered spinner while locking the button's width to `label`. */
+  isPending?: boolean;
 };
 
 export type ContextChipMergeAction = {
@@ -1349,6 +1433,112 @@ function ContextChipActions({
   const [primaryAction, ...overflowActions] = actions;
   const moreActionsLabel = t('sessions.moreActions', 'More actions');
 
+  const isPrimaryPending = primaryAction
+    ? primaryAction.kind === 'merge'
+      ? Boolean(primaryAction.isMerging)
+      : Boolean(primaryAction.isPending)
+    : false;
+  const primaryTransitionKey = primaryAction
+    ? primaryAction.kind === 'merge'
+      ? `merge:${primaryAction.mode ?? 'merge'}:${primaryAction.method}`
+      : `action:${primaryAction.id}:${primaryAction.label}`
+    : null;
+
+  const mainButtonRef = useRef<HTMLButtonElement>(null);
+  const prevWidthRef = useRef<number | null>(null);
+  const prevKeyRef = useRef<string | null>(null);
+
+  const hasPrimaryAction = primaryTransitionKey !== null;
+  useEffect(() => {
+    const el = mainButtonRef.current;
+    if (!el || !hasPrimaryAction || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      // Only refresh the idle baseline; mid-glide inline widths are owned by the transition.
+      if (el.style.width !== '') return;
+      const entry = entries[entries.length - 1];
+      const width = entry?.borderBoxSize?.[0]?.inlineSize ?? el.getBoundingClientRect().width;
+      if (width > 0) prevWidthRef.current = width;
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasPrimaryAction]);
+
+  useLayoutEffect(() => {
+    const el = mainButtonRef.current;
+    if (!el || primaryTransitionKey === null) {
+      prevKeyRef.current = null;
+      prevWidthRef.current = null;
+      return;
+    }
+
+    const prevKey = prevKeyRef.current;
+    const prevWidth = prevWidthRef.current;
+    prevKeyRef.current = primaryTransitionKey;
+
+    if (
+      prevKey === null ||
+      prevKey === primaryTransitionKey ||
+      prevWidth === null ||
+      prevWidth <= 0 ||
+      prefersReducedMotion()
+    ) {
+      el.style.width = '';
+      if (typeof ResizeObserver === 'undefined') {
+        prevWidthRef.current = el.getBoundingClientRect().width;
+      }
+      return;
+    }
+
+    // Measure natural target width without transition, then glide smoothly from
+    // the previous label's width so the trailing slot never snaps in one frame.
+    el.style.transition = 'none';
+    el.style.width = '';
+    const targetWidth = el.getBoundingClientRect().width;
+
+    if (targetWidth <= 0 || Math.abs(targetWidth - prevWidth) < 1) {
+      el.style.transition = '';
+      prevWidthRef.current = targetWidth;
+      return;
+    }
+
+    el.style.width = `${prevWidth}px`;
+    void el.offsetWidth;
+    el.style.transition = '';
+    el.style.width = `${targetWidth}px`;
+
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      el.style.width = '';
+      prevWidthRef.current = targetWidth;
+    };
+    const onTransitionEnd = (event: TransitionEvent) => {
+      if (event.target !== el || event.propertyName !== 'width') return;
+      finish();
+      el.removeEventListener('transitionend', onTransitionEnd);
+      window.clearTimeout(fallbackTimer);
+    };
+    const fallbackTimer = window.setTimeout(() => {
+      finish();
+      el.removeEventListener('transitionend', onTransitionEnd);
+    }, ACTION_WIDTH_DURATION_MS + 40);
+    el.addEventListener('transitionend', onTransitionEnd);
+
+    return () => {
+      window.clearTimeout(fallbackTimer);
+      el.removeEventListener('transitionend', onTransitionEnd);
+      if (!settled) {
+        // Record the in-flight rendered width before clearing so a rapid
+        // follow-up transition continues from the current visual edge.
+        const currentWidth = el.getBoundingClientRect().width;
+        if (currentWidth > 0) prevWidthRef.current = currentWidth;
+      }
+      el.style.width = '';
+      el.style.transition = '';
+    };
+  }, [primaryTransitionKey]);
+
   const autoDeliveryReason =
     formatAutoDeliveryDisabledReason(autoDelivery?.disabledReason, t) ?? null;
   const autoDeliveryUnavailable = Boolean(autoDelivery?.disabledReason);
@@ -1422,8 +1612,14 @@ function ContextChipActions({
           ) : (
             <Menu.Item
               key={action.id}
-              icon={standardActionIcon(action.id)}
-              disabled={action.disabled}
+              icon={
+                action.isPending ? (
+                  <Spinner diameter="calc(var(--spacing) * 3.5)" label={null} />
+                ) : (
+                  standardActionIcon(action.id)
+                )
+              }
+              disabled={action.disabled || action.isPending}
               onClick={action.onClick}
             >
               {action.label}
@@ -1454,96 +1650,98 @@ function ContextChipActions({
     );
   }
 
-  if (primaryAction.kind === 'merge') {
-    const showMethodPicker = primaryAction.mode !== 'merge-queue';
-    const hasPrimaryMenuContent = showMethodPicker || Boolean(overflowItems);
-    const hasMenu = hasPrimaryMenuContent || Boolean(autoDeliveryMenuItem);
-    const mainButton = (
-      <PrMergeMainButton
-        compact
-        method={primaryAction.method}
-        mode={primaryAction.mode}
-        isMerging={primaryAction.isMerging}
-        disabled={primaryAction.disabled}
-        standalone={!hasMenu}
-        onMerge={primaryAction.onMerge}
-      />
-    );
-    if (!hasMenu) return mainButton;
-    const triggerLabel = showMethodPicker
-      ? t('sessions.prTab.chooseMergeMethod', 'Choose merge method')
-      : moreActionsLabel;
-    const primaryMenuContent = hasPrimaryMenuContent ? (
-      <>
-        {showMethodPicker ? (
-          <PrMergeMethodRadioGroup
-            method={primaryAction.method}
-            onSelectMethod={primaryAction.onSelectMethod}
-            labeled={Boolean(autoDeliveryMenuItem || overflowItems)}
-          />
-        ) : null}
-        {showMethodPicker && overflowItems ? <Menu.Separator /> : null}
-        {overflowItems}
-      </>
-    ) : null;
-    return (
-      <ButtonGroup data-pr-merge-control="">
-        {mainButton}
-        <ContextOverflowMenu
-          trigger={
-            <Button
-              type="button"
-              size="mini"
-              height={themeSpace[5]}
-              width={themeSpace[5]}
-              variant="secondary"
-              disabled={
-                !autoDeliveryMenuItem &&
-                !overflowItems &&
-                (primaryAction.isMerging || !primaryAction.onSelectMethod)
-              }
-              aria-label={triggerLabel}
-              title={triggerLabel}
-              xstyle={styles.mergeTrigger}
-            >
-              {activeDot}
-              <ChevronDown {...stylex.props(styles.overflowGlyph)} aria-hidden="true" />
-            </Button>
-          }
-          primaryContent={primaryMenuContent}
-          autoDeliveryItem={autoDeliveryMenuItem}
+  const showMethodPicker = primaryAction.kind === 'merge' && primaryAction.mode !== 'merge-queue';
+  const hasPrimaryMenuContent = showMethodPicker || Boolean(overflowItems);
+  const hasOverflowMenu = hasPrimaryMenuContent || Boolean(autoDeliveryMenuItem);
+  const triggerLabel = showMethodPicker
+    ? t('sessions.prTab.chooseMergeMethod', 'Choose merge method')
+    : moreActionsLabel;
+  const primaryMenuContent = hasPrimaryMenuContent ? (
+    <>
+      {primaryAction.kind === 'merge' && showMethodPicker ? (
+        <PrMergeMethodRadioGroup
+          method={primaryAction.method}
+          onSelectMethod={primaryAction.onSelectMethod}
+          labeled={Boolean(autoDeliveryMenuItem || overflowItems)}
         />
-      </ButtonGroup>
-    );
-  }
+      ) : null}
+      {showMethodPicker && overflowItems ? <Menu.Separator /> : null}
+      {overflowItems}
+    </>
+  ) : null;
 
-  const hasOverflowMenu = Boolean(overflowItems || autoDeliveryMenuItem);
+  const isPrimaryDisabled =
+    primaryAction.kind === 'merge'
+      ? Boolean(primaryAction.disabled || primaryAction.isMerging || !primaryAction.onMerge)
+      : Boolean(primaryAction.disabled || primaryAction.isPending);
+  const isOverflowDisabled = Boolean(
+    primaryAction.kind === 'merge' &&
+    !autoDeliveryMenuItem &&
+    !overflowItems &&
+    (primaryAction.isMerging || !primaryAction.onSelectMethod)
+  );
+
+  const primaryLabel =
+    primaryAction.kind === 'merge' ? (
+      <PrMergeMethodLabel method={primaryAction.method} mode={primaryAction.mode} />
+    ) : (
+      primaryAction.label
+    );
 
   return (
-    <div {...stylex.props(styles.actionsShell)}>
+    <div
+      data-pr-merge-control={primaryAction.kind === 'merge' ? '' : undefined}
+      {...stylex.props(styles.actionsShell)}
+    >
       <button
+        ref={mainButtonRef}
         type="button"
-        onClick={primaryAction.onClick}
-        disabled={primaryAction.disabled}
-        title={primaryAction.label}
-        className={cn(stylex.props(styles.actionButton).className, INFO_BAR_TEXT_CLASS)}
+        onClick={
+          primaryAction.kind === 'merge'
+            ? () => void primaryAction.onMerge(primaryAction.method)
+            : primaryAction.onClick
+        }
+        disabled={isPrimaryDisabled}
+        aria-busy={isPrimaryPending || undefined}
+        title={primaryAction.kind === 'merge' ? undefined : primaryAction.label}
+        className={cn(
+          stylex.props(
+            styles.actionButton,
+            isPrimaryDisabled && !isPrimaryPending && styles.actionButtonDisabled
+          ).className,
+          INFO_BAR_TEXT_CLASS
+        )}
       >
-        <span {...stylex.props(styles.actionLabel)}>{primaryAction.label}</span>
+        <span
+          {...stylex.props(styles.actionLabelSlot, isPrimaryPending && styles.actionLabelHidden)}
+        >
+          <span {...stylex.props(styles.actionLabel)}>{primaryLabel}</span>
+        </span>
+        <span
+          aria-hidden="true"
+          {...stylex.props(
+            styles.actionSpinnerSlot,
+            isPrimaryPending && styles.actionSpinnerVisible
+          )}
+        >
+          {isPrimaryPending ? <Spinner diameter="calc(var(--spacing) * 3)" label={null} /> : null}
+        </span>
       </button>
       {hasOverflowMenu ? (
         <ContextOverflowMenu
           trigger={
             <button
               type="button"
-              aria-label={moreActionsLabel}
-              title={moreActionsLabel}
+              disabled={isOverflowDisabled}
+              aria-label={triggerLabel}
+              title={triggerLabel}
               {...stylex.props(styles.overflowButton)}
             >
               {activeDot}
               <ChevronDown {...stylex.props(styles.overflowGlyph)} aria-hidden="true" />
             </button>
           }
-          primaryContent={overflowItems}
+          primaryContent={primaryMenuContent}
           autoDeliveryItem={autoDeliveryMenuItem}
         />
       ) : null}
