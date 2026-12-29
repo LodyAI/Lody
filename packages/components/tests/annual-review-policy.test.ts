@@ -52,7 +52,10 @@ describe('annual-review policy', () => {
     ).toBe(true);
 
     expect(
-      shouldShowAnnualReviewInvitation({ now: inSeason, workspaceKey: 'ws-1', dayCount: 6 })
+      shouldShowAnnualReviewInvitation({ now: inSeason, workspaceKey: 'ws-1', dayCount: 1 })
+    ).toBe(true);
+    expect(
+      shouldShowAnnualReviewInvitation({ now: inSeason, workspaceKey: 'ws-1', dayCount: 0 })
     ).toBe(false);
 
     expect(
