@@ -298,6 +298,8 @@ const LazyContextMenuTrigger = React.forwardRef<
     (event: React.MouseEvent<HTMLElement>) => {
       onContextMenu?.(event);
       if (event.defaultPrevented || !ctx || ctx.disabled) return;
+      // Ignore synthetic events bubbling out of portalled descendants (e.g. an open dropdown menu).
+      if (event.target instanceof Node && !event.currentTarget.contains(event.target)) return;
       event.preventDefault();
       ctx.openAt(event.clientX, event.clientY);
     },
