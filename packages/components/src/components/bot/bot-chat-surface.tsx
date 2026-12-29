@@ -27,9 +27,7 @@ import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { useAtomValue } from 'jotai';
 import {
   forwardRef,
-  lazy,
   memo,
-  Suspense,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -51,7 +49,6 @@ import { localMachineIdAtom } from '@/atoms/local-probe';
 import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
 import { sessionLivePresenceAtomFamily } from '@/atoms/presence';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
-import { developerModeEnabledAtom } from '@/atoms/settings';
 import {
   ConversationLoadFailed,
   ConversationSkeleton,
@@ -151,10 +148,6 @@ import { ConnectorSetupDialog, type ConnectorSetupCompletedEvent } from './conne
 
 const NOOP_CAPTURE_RUN_CONFIG = () => undefined;
 
-const LazyBotObservabilityHeaderButton = lazy(() =>
-  import('./bot-observability-panel').then((m) => ({ default: m.BotObservabilityHeaderButton }))
-);
-
 const DISPATCHING_TIMEOUT_MS = 3000;
 const TITLE_SYNCING_INDICATOR_DELAY_MS = 400;
 
@@ -183,7 +176,7 @@ interface BotChatSurfaceProps {
   onNavigateSession?: (target: SessionNavigationTarget) => void;
   onRestoreSession?: () => void | Promise<void>;
   onThreadHostStateChange?: (state: BotThreadHostState) => void;
-  /** Optional portal container in the top bar for the observability button. */
+  /** Optional portal container in the top bar for `toolbarEndSlot`. */
   toolbarContainer?: HTMLElement | null;
   /** Optional slot rendered at the end of the top bar toolbar (e.g. sidebar toggle). */
   toolbarEndSlot?: React.ReactNode;
@@ -294,7 +287,6 @@ export const BotChatSurface = memo(
     const conversationFontSize = useAtomValue(conversationFontSizeAtom);
     const queuedMessageBehavior = useAtomValue(queuedMessageBehaviorAtom);
     const steerForceInterrupt = useAtomValue(steerForceInterruptAtom);
-    const developerModeEnabled = useAtomValue(developerModeEnabledAtom);
 
     const { members: workspaceMembers, isMultiMember } = useWorkspaceMembers();
     const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
@@ -963,17 +955,6 @@ export const BotChatSurface = memo(
         ? t('bot.runConfig.ownerOnly', 'Only the Bot owner can change model settings')
         : undefined;
 
-    const observabilityNode = developerModeEnabled ? (
-      <Suspense fallback={null}>
-        <LazyBotObservabilityHeaderButton
-          coordinatorSessionId={session.id}
-          machineId={session.machineId}
-          history={sessionHistory}
-          conversationView={conversationView ?? null}
-        />
-      </Suspense>
-    ) : null;
-
     const leadingColleagueItem =
       isOwnPrimaryBot && leadingColleagueBotId
         ? (botMentionItems.find(
@@ -1090,10 +1071,7 @@ export const BotChatSurface = memo(
       <SessionLinkProvider enabled={Boolean(onNavigateSession)}>
         {toolbarContainer
           ? createPortal(
-              <div {...stylex.props(styles.toolbarRow)}>
-                {observabilityNode}
-                {toolbarEndSlot}
-              </div>,
+              <div {...stylex.props(styles.toolbarRow)}>{toolbarEndSlot}</div>,
               toolbarContainer
             )
           : null}
