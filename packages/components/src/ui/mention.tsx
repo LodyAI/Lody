@@ -135,6 +135,7 @@ const MentionInput = React.forwardRef<
       <MentionPrimitive.Input
         ref={ref}
         data-slot="mention-input"
+        focusRing={focusRing}
         className={className}
         containerXstyle={[
           styles.inputShell,

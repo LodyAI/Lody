@@ -9,6 +9,7 @@ import {
   type UnifiedLocalProjectOption,
   type UnifiedProjectSelection,
 } from '../src/components/chat/unified-project-selector';
+import { AcpSessionSelect } from '../src/components/shared/acp-session-select';
 import { Tooltip } from '@lody/ui/tooltip';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
@@ -327,5 +328,67 @@ describe('UnifiedProjectSelectorView options', () => {
 
     expect(onEditProjectGroup).toHaveBeenCalledWith('shop');
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('renders a single non-nested button trigger in chip and property-row variants', async () => {
+    for (const triggerVariant of ['chip', 'property-row'] as const) {
+      await act(async () => {
+        root.render(
+          withTestI18n(
+            <Tooltip.Provider>
+              <UnifiedProjectSelectorView
+                value={{ kind: 'none' }}
+                onChange={vi.fn()}
+                localProjects={localProjects.slice(0, 2)}
+                onAddLocalProject={vi.fn()}
+                onConnectGitRepo={vi.fn()}
+                triggerVariant={triggerVariant}
+              />
+            </Tooltip.Provider>,
+            testI18n
+          )
+        );
+      });
+
+      const buttons = container.querySelectorAll('button');
+      expect(buttons).toHaveLength(1);
+      expect(container.querySelector('button button')).toBeNull();
+    }
+  });
+
+  it('renders a single non-nested button trigger for AcpSessionSelect', async () => {
+    const onChange = vi.fn();
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <AcpSessionSelect
+            value="plan"
+            onChange={onChange}
+            options={[
+              { value: 'plan', label: 'Plan' },
+              { value: 'agent', label: 'Agent' },
+            ]}
+            ariaLabel="Mode"
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    expect(container.querySelectorAll('button')).toHaveLength(1);
+    expect(container.querySelector('button button')).toBeNull();
+
+    const trigger = container.querySelector<HTMLButtonElement>('button')!;
+    await act(async () => {
+      trigger.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'ArrowDown' }));
+    });
+    const agentItem = Array.from(
+      document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')
+    ).find((item) => item.textContent === 'Agent');
+    expect(agentItem).toBeDefined();
+    await act(async () => {
+      agentItem!.click();
+    });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange.mock.calls[0]?.[0]).toBe('agent');
   });
 });

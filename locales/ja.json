@@ -10953,5 +10953,15 @@
   "bot.navigation.emptyAction": "Bot を作成",
   "bot.board.createdByYou": "自分で作成",
   "bot.navigation.following": "{{name}} がフォロー中",
-  "bot.triggers.channel.conversations": "会話"
+  "bot.triggers.channel.conversations": "会話",
+  "sessions.stopping": "停止中…",
+  "sessions.composer.queueMessage": "キューに追加",
+  "sessions.composer.queueWithSteerShortcut": "キューに追加（{{shortcut}} でガイド）",
+  "sessions.composer.steerMessage": "応答をガイド",
+  "sessions.composer.steerWithQueueShortcut": "応答をガイド（{{shortcut}} でキューに追加）",
+  "sessions.composer.interruptAndSend": "中断して送信",
+  "sessions.messageQueue.pausedTitle": "一時停止中の下書き",
+  "sessions.messageQueue.pausedCount": "{{count}} 件一時停止中",
+  "sessions.messageQueue.pausedTag": "一時停止",
+  "sessions.editPendingSendSavedToDraft": "入力欄の下書きに復元しました。現在のプロンプトを閉じると編集できます。"
 }

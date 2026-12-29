@@ -2038,6 +2038,34 @@ describe('unread entry anchor', () => {
     expect(sim.readScrollTop()).toBe(sim.maxTop());
     expectHealthy(sim);
   });
+
+  it('places jumpToIndex at the requested screenY clearance and rearms follow within 20px of bottom', () => {
+    const rows = turnRows(
+      30,
+      () => 100,
+      () => 100
+    );
+    const sim = new ScrollSim(rows, V);
+    sim.contentTop = 80;
+    sim.render();
+    sim.settle();
+
+    sim.task(() => sim.controller.jumpToIndex(10, false, 80));
+    sim.settle();
+    expect(sim.controller.mode).toBe('read');
+    expect(sim.screenTop('t10')).toBe(80);
+    expect(sim.readScrollTop()).toBe(1000);
+
+    // Scrolling back down within the relaxed 20px rearm window re-arms follow on scrollend.
+    sim.controller.onReaderInput(false);
+    sim.nativeScroll(sim.maxTop() - 16);
+    sim.frame();
+    sim.task(() => sim.controller.onScrollEnd());
+    sim.settle();
+    expect(sim.controller.mode).toBe('follow');
+    expect(sim.controller.isSticky).toBe(true);
+    expectHealthy(sim);
+  });
 });
 
 describe('mobile upward-scroll stall prevention & formal state-machine verification', () => {

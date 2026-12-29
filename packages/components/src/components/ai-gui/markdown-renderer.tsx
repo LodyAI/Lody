@@ -1,4 +1,7 @@
-import { useSelectionStableValue } from '@/hooks/use-conversation-text-selection';
+import {
+  NativeTextSelectionHoldContext,
+  useSelectionStableValue,
+} from '@/hooks/use-conversation-text-selection';
 import { text as textScale } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space } from '@lody/ui/tokens/scales.stylex';
@@ -2567,20 +2570,51 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   const streamingRehypePlugins =
     STREAMING_REHYPE_PLUGINS_BY_BASE.get(rehypePlugins) ?? rehypePlugins;
   const normalizedSize = normalizeMarkdownRendererSize(size);
+  const isSelectionHeld = useContext(NativeTextSelectionHoldContext);
   // The engine keeps revealing its buffered tail after the stream ends. Staying
   // mounted briefly lets that reveal finish instead of jumping to the full text.
+  // Never unmount the streaming tree while the reader holds a native selection
+  // inside this block (e.g. selecting/quoting during the 1s post-stream handoff).
   const [streamingRendererActive, setStreamingRendererActive] = useState(isStreaming);
   if (isStreaming && !streamingRendererActive) {
     setStreamingRendererActive(true);
   }
   useEffect(() => {
-    if (isStreaming || !streamingRendererActive) return undefined;
-    const timeout = window.setTimeout(
-      () => setStreamingRendererActive(false),
-      STREAMING_HANDOFF_DELAY_MS
-    );
-    return () => window.clearTimeout(timeout);
-  }, [isStreaming, streamingRendererActive]);
+    if (isStreaming || !streamingRendererActive || isSelectionHeld) return undefined;
+    const hasSelectionInContainer = () => {
+      const container = containerRef.current;
+      const selection = container?.ownerDocument.getSelection();
+      return Boolean(
+        container &&
+        selection &&
+        !selection.isCollapsed &&
+        selection.rangeCount > 0 &&
+        selection.getRangeAt(0).intersectsNode(container)
+      );
+    };
+    let waitingForSelectionClear = false;
+    const doc = containerRef.current?.ownerDocument ?? ownerDocument;
+    const onSelectionChange = () => {
+      if (!waitingForSelectionClear || hasSelectionInContainer()) return;
+      waitingForSelectionClear = false;
+      doc?.removeEventListener('selectionchange', onSelectionChange);
+      setStreamingRendererActive(false);
+    };
+    const timeout = window.setTimeout(() => {
+      if (hasSelectionInContainer() && doc) {
+        waitingForSelectionClear = true;
+        doc.addEventListener('selectionchange', onSelectionChange);
+        return;
+      }
+      setStreamingRendererActive(false);
+    }, STREAMING_HANDOFF_DELAY_MS);
+    return () => {
+      window.clearTimeout(timeout);
+      if (waitingForSelectionClear) {
+        doc?.removeEventListener('selectionchange', onSelectionChange);
+      }
+    };
+  }, [isSelectionHeld, isStreaming, ownerDocument, streamingRendererActive]);
 
   // Search needs the complete current text in the same commit as its index.
   // The stream engine reveals buffered text asynchronously and can replace marks.

@@ -1140,7 +1140,15 @@ pre {
     outline: none;
   }
 
-  :where(a, button, input, textarea, select, [tabindex], [data-composer-editor]):focus-visible {
+  :where(
+    a,
+    button,
+    input,
+    textarea,
+    select,
+    [tabindex],
+    [data-composer-editor]:not([data-no-focus-ring])
+  ):focus-visible {
     outline: none;
     box-shadow: inset 0 0 0 1px hsl(var(--primary) / 0.5);
   }

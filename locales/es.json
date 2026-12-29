@@ -10955,5 +10955,15 @@
   "bot.navigation.emptyAction": "Crear Bot",
   "bot.board.createdByYou": "Creada por ti",
   "bot.navigation.following": "{{name}} le da seguimiento",
-  "bot.triggers.channel.conversations": "Conversaciones"
+  "bot.triggers.channel.conversations": "Conversaciones",
+  "sessions.stopping": "Deteniendo…",
+  "sessions.composer.queueMessage": "Poner mensaje en cola",
+  "sessions.composer.queueWithSteerShortcut": "Poner en cola ({{shortcut}} para guiar)",
+  "sessions.composer.steerMessage": "Guiar respuesta",
+  "sessions.composer.steerWithQueueShortcut": "Guiar respuesta ({{shortcut}} para poner en cola)",
+  "sessions.composer.interruptAndSend": "Interrumpir y enviar",
+  "sessions.messageQueue.pausedTitle": "Borradores en pausa",
+  "sessions.messageQueue.pausedCount": "{{count}} en pausa",
+  "sessions.messageQueue.pausedTag": "En pausa",
+  "sessions.editPendingSendSavedToDraft": "Restaurado al borrador del editor. Aparecerá al cerrar el aviso."
 }

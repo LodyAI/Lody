@@ -4,6 +4,12 @@ import { act, useRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useChatLandingKeyboardNav } from '../src/hooks/use-chat-landing-keyboard-nav';
+import {
+  clearImeCompositionEnd,
+  isImeComposingKeyboardEvent,
+  POST_COMPOSITION_ENTER_GUARD_MS,
+  recordImeCompositionEnd,
+} from '../src/lib/ime';
 import { BugReportDialog } from '../src/components/bug-report/bug-report-dialog';
 import { initI18n } from '../src/i18n';
 
@@ -130,6 +136,70 @@ describe('chat-landing-keyboard-nav-ime', () => {
 
       expect(event.defaultPrevented).toBe(false);
       expect(document.activeElement).toBe(button);
+    });
+
+    it('yields Escape to an open Slash Command Hub without stealing composer focus', async () => {
+      const textarea = container.querySelector('textarea')!;
+      textarea.setAttribute('data-slash-hub-open', 'true');
+      textarea.focus();
+      let reachedTarget = false;
+      textarea.addEventListener('keydown', () => {
+        reachedTarget = true;
+      });
+      const event = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      });
+
+      await act(async () => textarea.dispatchEvent(event));
+
+      expect(reachedTarget).toBe(true);
+      expect(event.defaultPrevented).toBe(false);
+      expect(document.activeElement).toBe(textarea);
+
+      textarea.removeAttribute('data-slash-hub-open');
+      await act(async () => {
+        textarea.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+        );
+      });
+      expect(document.activeElement).not.toBe(textarea);
+    });
+
+    it('guards a single WebKit confirming Enter right after compositionend across handlers', () => {
+      const target = document.createElement('div');
+      const nowSpy = vi.spyOn(performance, 'now');
+      nowSpy.mockReturnValue(1000);
+      recordImeCompositionEnd(target);
+
+      const firstNative = { key: 'Enter', isComposing: false, keyCode: 13 };
+      const firstReactEvent = {
+        key: 'Enter',
+        currentTarget: target,
+        target,
+        nativeEvent: firstNative,
+      };
+      nowSpy.mockReturnValue(1000 + POST_COMPOSITION_ENTER_GUARD_MS - 10);
+      // Multiple handlers inspecting the same native event all see it as composing.
+      expect(isImeComposingKeyboardEvent(firstReactEvent)).toBe(true);
+      expect(isImeComposingKeyboardEvent(firstReactEvent)).toBe(true);
+
+      // A second distinct Enter event immediately after is treated as an intentional send.
+      const secondReactEvent = {
+        key: 'Enter',
+        currentTarget: target,
+        target,
+        nativeEvent: { key: 'Enter', isComposing: false, keyCode: 13 },
+      };
+      expect(isImeComposingKeyboardEvent(secondReactEvent)).toBe(false);
+
+      // Clearing drops the guard immediately.
+      recordImeCompositionEnd(target, 2000);
+      clearImeCompositionEnd(target);
+      nowSpy.mockReturnValue(2005);
+      expect(isImeComposingKeyboardEvent(secondReactEvent)).toBe(false);
+      nowSpy.mockRestore();
     });
   });
 });
