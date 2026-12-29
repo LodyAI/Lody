@@ -555,6 +555,7 @@ const styles = stylex.create({
         default: null,
         '@media (hover: hover)': 'hsl(var(--hover-foreground))',
       },
+      ':is([aria-expanded="true"])': 'hsl(var(--hover-foreground))',
     },
     transitionProperty:
       'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
@@ -566,6 +567,7 @@ const styles = stylex.create({
         default: null,
         '@media (hover: hover)': 'hsl(var(--hover))',
       },
+      ':is([aria-expanded="true"])': 'hsl(var(--hover))',
       ':disabled:hover': {
         default: null,
         '@media (hover: hover)': 'transparent',

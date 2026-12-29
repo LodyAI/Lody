@@ -30,9 +30,8 @@ export const separatorStyles = stylex.create({
   base: {
     flexShrink: 0,
     backgroundColor: colors.separator,
-    // No margin. Where a line sits in a stack is the surface's layout, and the
-    // popup's divider carries its own only because it has to bleed through an
-    // inset the caller cannot see.
+    // No margin. Where a line sits in a stack is the surface's layout; popup
+    // separators carry their own inset and vertical rhythm in `popup/surface.ts`.
     margin: 0,
     borderWidth: 0,
     borderStyle: 'none',
