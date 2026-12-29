@@ -5,48 +5,36 @@ Translation: current
 
 [中文](workspace-plugins.zh.md)
 
-## Start with a build that has no Today registration
+## 1. Requirements and scope
 
 Install a package. A user opens Today from the sidebar, closes it, adds a conversation from a phone and searches folded content through an Agent. Another device follows an old link to an image that moved. Uninstall preserves documents. Reinstall resumes access. Now add LaTeX under an identity Lody has never seen. Keep Lody, Rust, mobile binaries and cloud routing unchanged throughout.
 
+| Need | Required property | Definition |
+| --- | --- | --- |
+| Independent distribution | After the host exists, new packages install, upgrade, roll back and uninstall independently within supported capabilities | [§4](#4-distribution-installation-and-compatibility) |
+| Version skew | User devices and execution machines check runtime, display, data and tools independently. Preserve offline writes from older clients | [§4.2](#42-four-compatibility-decisions) |
+| Live collaboration | Documents, comments, indexes and binaries use Rust authorization, sync, cryptography and limits | [§5](#5-data-authorization-and-sync) |
+| Local computation | Read pinned versions of a whole project on demand. Other capabilities survive without compute | [§6](#6-optional-local-compute) |
+| Existing behavior | Desktop, native iOS, Android, CLI and Agent Tools share semantics and respect platform capabilities | [§7](#7-today-migration-and-behavior) |
+
 This proposes a separate change to the [static extension model](plugin-system.md). Existing workflow sharing, Beta switches and built-ins retain their rules. Independent installation requires the one-time platform work below and explicit enablement for each distribution channel. Sharing, synchronization, import, links and Agent suggestions never install executable code.
 
-**Existing extensions.** Bind catalogs, queries, changes and controls to the original machine, installation digest, declared project or session scope and permitted channel. Never redirect local-only extensions remotely. Encrypted workflows require separate machine-owner grants by device, project, Role and operation. Check the original grant on revocation. Preview folder recipes, select machine and configuration, resolve conflicts individually and use installation receipts to resume, export or remove. Retain reused resources and never enable schedules automatically.
+This document uses [Protocol §4 Common call rules](rust-app-server-protocol.md#4-common-call-rules), [Protocol §6 Authorization, cryptography and security boundaries](rust-app-server-protocol.md#6-authorization-cryptography-and-security-boundaries) and [Views §5 Memory budget per renderer](rust-app-server-views.md#5-memory-budget-per-renderer). The common contract is exercised by [§7 Today migration and behavior](#7-today-migration-and-behavior) for migration and [§8 LaTeX project example](#8-latex-project-example) for a new plugin.
 
-Plugin and generated controls require both declaration and current authority to fill drafts, send, copy, download, open targets or control sessions. Connectors may request authorized host settings without receiving credentials. InstaBox can use existing grants for nonempty draft and submission signals to wake the selected machine without reading draft text. Check template lookup, takeover, creation, sleep, installation and destruction separately. Reattach to the original installation after interruption.
+**Guide** · [§2 Participants and deployment](#2-participants-and-deployment) · [§3 Interface overview](#3-interface-overview) · [§4.2 Four compatibility decisions](#42-four-compatibility-decisions) · [§9 Conformance scenarios](#9-conformance-scenarios) · [§A Implementation gaps and references](#a-implementation-gaps-and-references)
 
-## One package, two installation sites
+## 2. Participants and deployment
+
+### 2.1 Two installation sites
+
+A package may provide a business Service, UI declarations, tool declarations and static resources. A Service can use TypeScript and runs in an isolated service-side environment without a DOM. The client host renders the UI.
 
 | Site | Installed parts | Authority |
 | --- | --- | --- |
 | User's app-server | Declarations, headless Service, optional tools and static resources. Install on the local service for desktop or mobile when colocated. The renderer loads plugin views on demand and counts their UI and data copies against its 32 MB budget | Intersection of user, workspace, display and current action grants. Authorized commands work without open pages |
 | Execution machine | Install and enable independently under machine policy only when its Agent tools or background actions are needed | Intersection of machine, session, turn, actual user, plugin and specific tool grants. No borrowing personal device keys or directories |
 
-The package Service contains business logic. It can be written in TypeScript and runs in an isolated service environment without a DOM. Each host independently verifies publisher, stable package identity, signature and content, version and requested authority. Reject impersonation, declaration conflicts, implicit privilege expansion and unapproved downgrade. Validate before atomic activation. Failure leaves the old version active. Deactivation or uninstall removes contributions, stops admission and releases the old scope. The user retains content, confirmed work and pending receipts. Follow [service cleanup rules](rust-app-server-protocol.md) on identity change and revocation.
-
-**Check four version questions independently.** Can the host run the package, can this UI display it, can this version read and write existing data without loss, and can this turn invoke an action? Declare required host and control versions, data read and write ranges and schema versions for queries, actions and tools. Intersect capabilities. Missing optional capabilities disable their actions only. Preserve unknown data and go read-only if lossless editing is impossible. Do not overwrite unknown fields.
-
-**Account for every writer during upgrades.** Include desktop, mobile, offline replicas, executors, CLI, tools and imports for the same data. A handshake covers one connection. Before switching format prove that older writes have stopped and arrived, or that mixed writes preserve competing branches and dependencies before merge or compaction hides them. Otherwise keep a compatible format and disable lossy actions. A separate version remains under the same business key. Rust persists lineage and progress, incrementally resuming late writes at the previous address on demand. Advance only with lossless incorporation or recoverable conflicts. Until older writes are proven complete, uninstall, rollback or a successful catch-up cannot end ingestion, discard the old address or complete migration.
-
-Deduplicate initial conversion and late arrivals by the same provenance. Identify contributions by source document, generation and original operation or stable object identity. Each contributes once to the target generation across devices, retries and overlapping batches. Preserve separate operations with identical text. Commit provenance with its output on the target. Automate conversion only if concurrent results converge to one contribution or a provably exclusive writer commits them. Two writers checking a marker locally before inserting can still duplicate content. Otherwise retain originals as pending by origin.
-
-Bind each activation to package content version and fresh instance. Stop admission and transfer recoverable work before switching versions. Invalidate old views, cursors and control actions. Pin tool definition and implementation for an active turn or report failure if unavailable. Never deliver an old request to a new same-name handler. Resuming unfinished steps needs separate evidence. For recoverable multi-step actions only, record the original operation, parameter identity and recovery format before the first effect. Save evidence per step. Require the same verified package identity, explicit recovery format support and fresh authorization to take over an unfinished step. Leave incompatible work pending without redispatch. Emergency revocation stops access immediately. Reconcile committed writes by original identity. Check data compatibility on rollback too.
-
-## Host capabilities
-
-Names below describe logical contracts. Reads, watches, cancellation, ranges, selection and flow control follow [the view protocol](rust-app-server-views.md). Package declarations fix parameters, results, caller roles, dependencies, maximum cost and allowed filters and orders. Bound calls reject self-asserted package or caller identity and arbitrary method strings.
-
-| Capability | Minimum contract |
-| --- | --- |
-| Entry points and events | Register navigation slots, screens, commands, shortcuts, system links, context menus, drag and drop, inbox sources, settings, catalog fields, import, export, CLI and tools. Each references a validated query or action. External aliases and legacy names need separate authority. Aliases can bind package-supplied argument parsing and navigation with subsequent target authorization. Retain an address for a missing package without starting code |
-| UI and editing | The Service uses existing list, tree, text, inline reference, grid, media region, calendar, menu and input controls to describe paged views. Native layout, accessibility, focus, composition, gestures, windows and navigation belong to the host. Controls send bound intents only. They cannot construct arbitrary IPC |
-| Queries and mutations | `view/read` and `view/watch` may target registered plugin projections. `plugin/invoke` takes a bound action, version, validated arguments and operation identity within its scope. Rust owns transactions, limits, deduplication, audit and receipt lookup. The Service defines semantics, read dependencies and changes. It cannot declare durability |
-| Documents and indexes | `docs.root` locates a unique entry. `docs.resolve(key)` yields a stable reference from a canonical business key. `docs.newRef()` allocates separate offline references. Holding one creates no stream. Read authorized ranges of trees, text, lists and maps, subscribe to changes, locate stable text positions, manage selections and per-origin undo groups and apply conditional batches within one document. Plugins can incrementally maintain rebuildable indexes under the same page and coverage rules |
-| Objects and local input | `blobs.put(writeId, source, destination)`, `blobs.read(ref, range)`, `pickFolder()` and gesture-bound file, clipboard and system delivery. Release directory handles, enumerate pages and read relative paths by version. File, connection and grant identities stay distinct |
-| System resources | Combine bounded people, session, picker, status, draft, creation, submission and location capabilities. Shared documents hold permitted references only. Hosts resolve private titles and status per viewer. Authorize cross-resource actions independently. Settings retain their owners |
-| Local computation (optional) | The personal service's `compute` v1 runs only signed package entries. Start or cancel through `plugin/invoke`. Use `view/read` and `view/watch` for progress and results |
-
-### Data through Rust
+### 2.2 Call path
 
 ```text
 Native viewport, CLI, Agent → bound query or command → isolated Service
@@ -56,24 +44,160 @@ Native viewport, CLI, Agent → bound query or command → isolated Service
                          bounded projection or invalidation ← receipts, sync evidence, indexes
 ```
 
-- Stable references belong to workspace, verified package identity and data type. Installation and instance generations never enter the address. Concurrent offline first opens of the same key and data generation reach one document. New packages discover content through root or sharded directories with stable IDs and necessary sort fields only. Resolve physical addresses and sync routes inside the protected workspace namespace. No package-supplied stream names, storage paths, credentials or addresses in other namespaces. Sync is independent of local package inventory.
-- Packages can use only authorized own data and declared host actions. Isolate instances and caches by identity, workspace, package and purpose. Never reuse plaintext across users and turns. Bound time, memory, outstanding requests and output per invocation. Contain failures. No direct network, process, general filesystem, database, key or arbitrary signing access. Writers of shared projections cannot receive private session bodies or restricted titles. The host checks origin, target, purpose and consent for embeds, URLs, shares, copying and model handoff. A plugin-rendered confirmation grants no authority. Asynchronous I/O occurs outside transactions with version rechecks on return. Resume multi-document work from saved steps. No waiting for network or people under write locks.
-- Give the package bounded changes or reads by data version. Record covered version, projection version and origin for indexes and isolate by authority. Gaps, migrations and algorithm changes invalidate the corresponding portions for incremental rebuild. Index deletion cannot lose content. Never build a shared index from cached foreign titles. Rust can register, sync, retain and recover admitted work even with no running plugin. Leave domain writeback pending under original identity for compatible recovery.
-- Object writes distinguish invocation-private staging and workspace storage. Isolate private staging by account, instance and action on the user's service. Allow streamed writes, verification and sealing, paged preview and cancellation. Private results cannot be shared references or upload automatically. Reclaim after use. Explicit publication writes to the workspace under a fresh identity and rechecks source availability and permissions.
-- Local objects stay on the original machine. New cloud plugins require a verified E2EE workspace. Encrypt on the service before writing to Lody-hosted R2 with backend per-item and aggregate quotas. Deduplicate by principal, workspace, package, purpose and write ID. Changed content needs a new identity. Reconcile uncertain uploads first. Return a shared reference only after storage. New documents and histories hold logical references only. Rust stores and syncs key-bearing manifests separately under protection. References are immutable and reusable after reinstall but grant no access. Offline, quota, cancellation or late manifests preserve the previous reference and unrelated text sync. Reclaim unpublished temporary input. Account for and collect published objects under their retention policies. Retain legacy Today images permanently. Where collection is allowed, prove that all references have ended, including offline edits, history, undo and recovery dependencies. Otherwise retain objects against quota. Uninstall, eviction and timeouts cannot establish this. Missing object service disables affected capabilities only.
-- Configuration or indexes cannot enforce access. Initial plugin data follows shared workspace rights. Comment-only or private projects require an enforcing owner before advertisement. No separate `resource/*`, `asset/*`, general SQL or direct plugin control of synchronization.
+The personal service serves the user’s workspace. The execution machine runs installed tools only within its authorized context. Each side uses its own identity and capabilities. Displaying a page, installing a tool and granting access to data are three separate decisions.
 
-### Pinning inputs for local computation
+## 3. Interface overview
+
+Names below describe logical contracts. Reads, watches, cancellation, ranges, selection and flow control follow [the view protocol](rust-app-server-views.md). Package declarations fix parameters, results, caller roles, dependencies, maximum cost and allowed filters and orders. Bound calls reject self-asserted package or caller identity and arbitrary method strings.
+
+| Direction | Entry | Contract | Definition |
+| --- | --- | --- | --- |
+| Package → host | Entry, event and UI declarations | Bind OS entries and controls to verified queries or actions | [§3.1](#31-registration-and-native-ui) |
+| UI, CLI or tool → service | `view/read`, `view/watch` | Read projections with the usual watch and cancellation rules | [§3.2](#32-queries-actions-and-system-resources) |
+| Authorized caller → service | `plugin/invoke` | Invoke a bound, versioned action and verify by original ID | [§3.2](#32-queries-actions-and-system-resources) |
+| Service → Rust | `docs.root`, `docs.resolve(key)`, `docs.newRef()` | Locate a catalog, a business key or a new object. Read by range and edit by version | [§5](#5-data-authorization-and-sync) |
+| Service → Rust | `blobs.put(writeId, source, destination)`, `blobs.read(ref, range)` | Separate private staging from workspace objects and reconcile by write identity | [§5.3](#53-objects-directories-and-quotas) |
+| Service → host | `pickFolder()`, files, clipboard and system delivery | User-selected scope with paged listing, versioned reads and handle release | [§5.3](#53-objects-directories-and-quotas) |
+| Service → host | Scoped domain calls | Reuse member, session, draft, submission and navigation capabilities under separate checks | [§3.2](#32-queries-actions-and-system-resources) |
+| Service → personal service | Optional `compute` v1 | Isolated local computation over a manifest, with paged results | [§6](#6-optional-local-compute) |
+| Execution machine → package | Declared Agent Tools | Bind tool version and requester to the machine, session and turn | [§7.7](#77-agent-tools-cli-and-migration) |
+
+### 3.1 Registration and native UI
+
+**Entry points and events**
+
+Register navigation slots, screens, commands, shortcuts, system links, context menus, drag and drop, inbox sources, settings, catalog fields, import, export, CLI and tools. Each references a validated query or action. External aliases and legacy names need separate authority. Aliases can bind package-supplied argument parsing and navigation with subsequent target authorization. Retain an address for a missing package without starting code.
+
+**UI and editing**
+
+The Service uses existing list, tree, text, inline reference, grid, media region, calendar, menu and input controls to describe paged views. Native layout, accessibility, focus, composition, gestures, windows and navigation belong to the host. Controls send bound intents only. They cannot construct arbitrary IPC.
+
+### 3.2 Queries, actions and system resources
+
+**Queries and mutations**
+
+`view/read` and `view/watch` may target registered plugin projections. `plugin/invoke` takes a bound action, version, validated arguments and operation identity within its scope. Rust owns transactions, limits, deduplication, audit and receipt lookup. The Service defines semantics, read dependencies and changes. It cannot declare durability.
+
+**System resources**
+
+Combine bounded people, session, picker, status, draft, creation, submission and location capabilities. Shared documents hold permitted references only. Hosts resolve private titles and status per viewer. Authorize cross-resource actions independently. Settings retain their owners.
+
+The package declares tool-callable operations. The machine derives names, arguments, validation and help for the turn from its verified local declarations. It dispatches authorized calls to that Service version. Read-only calls receive read projections only. Writes keep identity, version and reconciliation rules. Without a matching machine implementation, omit the affected tool. Supported personal-service UI remains available.
+
+## 4. Distribution, installation and compatibility
+
+### 4.1 Verification and activation
+
+1. Each host independently checks the publisher, stable package ID, signature and content, version and required permissions. Reject impersonation, conflicting declarations, implicit privilege increases and unapproved downgrades.
+2. Activate atomically after verification and retain the old version on failure. Disable or uninstall removes contributions, stops new calls and releases old scopes. The user retains data, confirmed work and pending receipts. Account changes and revocation follow [Protocol §6.5 Offline use, revocation and cleanup](rust-app-server-protocol.md#65-offline-use-revocation-and-cleanup).
+
+### 4.2 Four compatibility decisions
+
+| Check | Evidence | On mismatch |
+| --- | --- | --- |
+| Can the host run it | Required host interfaces, entries and platform policy | Do not activate without required capabilities. Disable only dependent actions for missing optional capabilities |
+| Can the UI render it | Host control versions and required interactions | Expose only lossless operations |
+| Can this endpoint read or write | Data format and declared read/write ranges | Preserve unknown data and fields. Allow read-only access when safe writes are unavailable |
+| Can this turn invoke it | Compatible query, action and tool schema versions and current authority | Advertise only compatible operations and preserve active turns |
+
+For example, a phone has the new package while an older machine offers only query tools. The phone can edit and the agent can only query. A thin display uses the personal service’s package and the display’s supported controls. Installation on one endpoint cannot upgrade or authorize another.
+
+### 4.3 Instance changes and pending work
+
+Each activation binds a package content version and a fresh instance. Stop admission, hand over recoverable work and then switch. Invalidate previous views, cursors and control actions. Pin the original tool definitions and implementations for an active turn or fail explicitly if they cannot be retained. Never dispatch an old request to a new handler with the same name.
+
+Only recoverable multi-step operations need the original operation, parameter identity and recovery format recorded before the first effect. Retain evidence by step. Handoff requires the same verified package identity, explicit format support and renewed authorization. Otherwise retain the pending item without dispatching it again. Urgent revocation cuts access immediately. For completed effects look up only the original result. Rollback also requires data compatibility.
+
+### 4.4 Data migration and offline writers
+
+**Account for every writer during upgrades.** Include desktop, mobile, offline replicas, executors, CLI, tools and imports for the same data. A handshake covers one connection. Before switching format prove that older writes have stopped and arrived, or that mixed writes preserve competing branches and dependencies before merge or compaction hides them. Otherwise keep a compatible format and disable lossy actions. A separate version remains under the same business key. Rust persists lineage and progress, incrementally resuming late writes at the previous address on demand. Advance only with lossless incorporation or recoverable conflicts. Until older writes are proven complete, uninstall, rollback or a successful catch-up cannot end ingestion, discard the old address or complete migration.
+
+Deduplicate initial conversion and late arrivals by the same provenance. Identify contributions by source document, generation and original operation or stable object identity. Each contributes once to the target generation across devices, retries and overlapping batches. Preserve separate operations with identical text. Commit provenance with its output on the target. Automate conversion only if concurrent results converge to one contribution or a provably exclusive writer commits them. Two writers checking a marker locally before inserting can still duplicate content. Otherwise retain originals as pending by origin.
+
+### 4.5 Existing static extensions
+
+**Existing extensions.** Bind catalogs, queries, changes and controls to the original machine, installation digest, declared project or session scope and permitted channel. Never redirect local-only extensions remotely. Encrypted workflows require separate machine-owner grants by device, project, Role and operation. Check the original grant on revocation. Preview folder recipes, select machine and configuration, resolve conflicts individually and use installation receipts to resume, export or remove. Retain reused resources and never enable schedules automatically.
+
+Plugin and generated controls require both declaration and current authority to fill drafts, send, copy, download, open targets or control sessions. Connectors may request authorized host settings without receiving credentials. InstaBox can use existing grants for nonempty draft and submission signals to wake the selected machine without reading draft text. Check template lookup, takeover, creation, sleep, installation and destruction separately. Reattach to the original installation after interruption.
+
+## 5. Data, authorization and sync
+
+### 5.1 Documents, references and indexes
+
+**Documents and indexes**
+
+`docs.root` locates a unique entry. `docs.resolve(key)` yields a stable reference from a canonical business key. `docs.newRef()` allocates separate offline references. Holding one creates no stream. Read authorized ranges of trees, text, lists and maps, subscribe to changes, locate stable text positions, manage selections and per-origin undo groups and apply conditional batches within one document. Plugins can incrementally maintain rebuildable indexes under the same page and coverage rules.
+
+**Addressing and discovery**
+
+Stable references belong to workspace, verified package identity and data type. Installation and instance generations never enter the address. Concurrent offline first opens of the same key and data generation reach one document. New packages discover content through root or sharded directories with stable IDs and necessary sort fields only. Resolve physical addresses and sync routes inside the protected workspace namespace. No package-supplied stream names, storage paths, credentials or addresses in other namespaces. Sync is independent of local package inventory.
+
+**Indexing and offline retention**
+
+Give the package bounded changes or reads by data version. Record covered version, projection version and origin for indexes and isolate by authority. Gaps, migrations and algorithm changes invalidate the corresponding portions for incremental rebuild. Index deletion cannot lose content. Never build a shared index from cached foreign titles. Rust can register, sync, retain and recover admitted work even with no running plugin. Leave domain writeback pending under original identity for compatible recovery.
+
+### 5.2 Data and invocation authority
+
+- Packages can use only authorized own data and declared host actions. Isolate instances and caches by identity, workspace, package and purpose. Never reuse plaintext across users and turns.
+- Bound time, memory, outstanding requests and output per invocation. Isolate failures. No direct network, process, general filesystem, database, key or arbitrary signing access.
+- Writers of shared projections cannot receive private session bodies or restricted titles. The host checks origin, target, purpose and consent for embeds, URLs, sharing, copying and model handoff. Plugin-rendered confirmation grants no authority.
+- Perform asynchronous I/O outside transactions and recheck revisions on return. Resume multi-document work from saved steps. Never wait for the network or a person under a write lock.
+
+**Sharing boundary**
+
+Configuration or indexes cannot enforce access. Initial plugin data follows shared workspace rights. Comment-only or private projects require an enforcing owner before advertisement. No separate `resource/*`, `asset/*`, general SQL or direct plugin control of synchronization.
+
+### 5.3 Objects, directories and quotas
+
+**Objects and local input**
+
+`blobs.put(writeId, source, destination)`, `blobs.read(ref, range)`, `pickFolder()` and gesture-bound file, clipboard and system delivery. Release directory handles, enumerate pages and read relative paths by version. File, connection and grant identities stay distinct.
+
+**Private staging and explicit publication**
+
+Object writes distinguish invocation-private staging and workspace storage. Isolate private staging by account, instance and action on the user's service. Allow streamed writes, verification and sealing, paged preview and cancellation. Private results cannot be shared references or upload automatically. Reclaim after use. Explicit publication writes to the workspace under a fresh identity and rechecks source availability and permissions.
+
+**Workspace storage**
+
+Local workspace objects stay on the original machine. Cloud collaboration for new plugins uses a verified E2EE workspace. The service encrypts objects before upload to Lody-hosted R2. The backend enforces per-object and cumulative quotas. Deduplicate by principal, workspace, package, purpose and write identity. Content changes require a new identity. Reconcile uncertain uploads first. Return a shared reference only after durable storage.
+
+New documents and histories hold immutable logical references only. Rust retains key-bearing manifests separately and syncs them under protection. References resolve after reinstall. Copying them grants no rights. Disconnect, quota failure, cancellation or late manifests preserve the reference and leave unrelated text editable. An object-service outage disables only dependent operations.
+
+**Reclamation**
+
+The service reclaims unpublished temporary input. Published objects follow their retention and billing rules. Legacy Today images are retained permanently. Even reclaimable objects require proof that all references are gone, including offline edits, history, undo and recovery dependencies. Otherwise retain and count them toward quota. Uninstall, cache eviction and timeouts cannot establish absence of references.
+
+## 6. Optional local compute
+
+`compute` v1 is a capability of the personal service. Packages use `plugin/invoke` to start or cancel a bound computation. `view/read` and `view/watch` provide progress, diagnostics and results. The renderer retains only what it needs to display.
+
+### 6.1 Execution environment
 
 **Execution boundary.** Version 1 runs a `wasi:cli/command@0.2.0` component. The Service can still use TypeScript. The package declares the entry, resources and limits. The host checks signed contents, platform policy and enforceable budgets. Read-only virtual directories `/in` and `/pkg` hold pinned inputs and declared package resources respectively. Only `/out` is writable, in this operation's private staging. Pass validated options only. Charge stdout and stderr to the diagnostic budget. Inherit no environment, terminal or other handles. Deny network access, subprocesses and escapes. If isolation or forced termination is unavailable, withhold the capability and disable only dependent actions.
 
-**Preparation.** Before the first effect Rust records caller, scope, package and entry versions and parameter identity under the original `operationId`. Return preparing once durable. Repeats resolve the original receipt. The Service selects an authorized directory or document tree and dependencies. Rust pins one directory version, pages through stable IDs and relative paths and retains each document projection or immutable object when obtaining its version. If pinning is unavailable, verify and stage same-version chunks in protected private storage. Reject collisions, escapes and quota overflow. Mark only rereadable versions available. After sealing the manifest, serve the original bytes on demand until execution ends. Identify missing required entries and stop. Never substitute newer bytes. No cross-document atomic snapshot is required.
+### 6.2 Input manifest
 
-**Execution and completion.** Rediscover work by original identity in the paged plugin operation list. Read or watch preparation, running, completion, cancellation, failure or interruption by original ID. Progress may be phase only. Read the manifest, diagnostics and artifacts by page or range. Closing a page, cancelling a read or losing the display connection leaves execution alone. A bound cancellation action targets the original ID. Rust serializes cancellation and sealing. Seal the output and durably record success together. If sealing wins, retain success. If cancellation wins, bar sealing and confirm termination before reporting cancellation. Bound execution and waits, memory, processing time, concurrency, inputs and outputs. Exceeding a limit terminates only this job.
+1. Before the first effect Rust records caller, scope, package and entry versions and parameter identity under the original `operationId`. Return preparing once durable. Repeats resolve the original receipt.
+2. The Service selects an authorized directory or document tree and its dependencies. Rust pins a directory version, pages through stable IDs and relative paths and retains each projection or immutable object when obtaining its version. If pinning is unavailable, verify and stage same-version chunks in protected private storage.
+3. Reject path collisions, escapes and quota overflow. Mark only rereadable versions available. After sealing the manifest, supply original bytes on demand until work ends. Identify missing required entries and stop. Never substitute newer bytes. A manifest makes no cross-document atomic snapshot guarantee.
 
-After service restart reconcile sealing by original receipt, fence the old execution and mark unfinished computation interrupted. Explicit recomputation uses a new ID. Never restart automatically. Finish or interrupt old work before updating or disabling its package. Recheck source and destination permissions at input delivery, sealing and result delivery. On loss, immediately stop input and delivery and terminate execution. Release pins and unsealed output at termination. Sealed results follow private staging retention and cleanup. After expiry report the original outcome and current unavailability.
+### 6.3 Cancellation, sealing and recovery
 
-### Existing Today data
+Rediscover work under the original identity in the paged plugin operation list. Read or watch preparation, running, completion, cancellation, failure or interruption by original ID. Progress may be phase only. Read manifests, diagnostics and artifacts by page or range.
+
+| Event | Result |
+| --- | --- |
+| Page closure, abandoned read or display disconnect | Computation continues |
+| Explicit cancellation concurrent with sealing | Target the original ID with a bound cancel action. Rust serializes cancellation and sealing. Seal output and durably record success together. If sealing wins, retain success. Otherwise prevent sealing and confirm termination before reporting cancellation |
+| Wait or execution limit | Bound deadlines, memory, processing time, concurrency, input and output. Terminate only this job |
+| Restart, upgrade or disable | After restart reconcile sealing by original receipt, fence old execution and mark unfinished computation interrupted. Explicit recomputation uses a new ID. Never rerun automatically. Finish or interrupt prior work before updating or disabling the package |
+| Permission change | Recheck source and destination permissions at input delivery, sealing and result delivery. On loss immediately stop input and delivery and terminate execution |
+
+Release pins and unsealed output at termination. Sealed results follow private staging retention and cleanup. After expiry report the original outcome and its current unavailability.
+
+## 7. Today migration and behavior
+
+### 7.1 One-time compatibility work
 
 Consolidate old entry points, formats, routing and permissions once. Keep existing user data formats. **Legacy addresses require a named owner.**
 
@@ -86,9 +210,7 @@ Consolidate old entry points, formats, routing and permissions once. Keep existi
 
 Compatibility bindings belong to trusted platform data adapters with separate authority from packages. Where a verified binding cannot express an old route or sensitive field, first provide an adapter or verified migration while retaining originals. This legacy cost remains. New packages use the standard namespace and object features. Core dispatch, authorization and networking have no Today or LaTeX branches.
 
-## Walking through Today
-
-### 1. Entry points after installation
+### 7.2 Client entries
 
 | Entry | Package | Host |
 | --- | --- | --- |
@@ -99,14 +221,22 @@ Compatibility bindings belong to trusted platform data adapters with separate au
 
 Phones can read images, code and tables. Migration alone does not enable unsupported insertion or structural editing. iOS can use encrypted pages after unlock. Android currently requires a confirmed ordinary workspace. Enable only after verifying unlock, image access, save and revocation throughout that path. Presence of Rust does not prove capability. No background WebView dependency. Web uses the trusted display channel in the main protocol. Neither page nor package has independent custody, pairing or recovery.
 
-### 2. Append from chat and reopen on another device
+### 7.3 Append from chat and open elsewhere
+
+Appending a session illustrates a call with no Today page open.
+
+```text
+Chat menu → plugin/invoke → Service resolves member and date → docs.resolve(key)
+→ Rust saves content and pending registration → register date and sync
+Other device → view/watch dates → view/read node window → focus linked node
+```
 
 1. Capture actual user, local date and zone, session and operation ID at invocation. Even while viewing someone else, append a top-level reference to the caller's own page. Check workspace and session rights. Resolve by member and date, reuse existing copies and merge pending edits. First offline writes for the same day add independently by one key. Until catch-up do not claim complete tree position. Resolve strict tail placement after merge. Retries across midnight and the receipt's Open action retain the original target.
 2. Viewing an empty day or clicking a placeholder creates no registration or remote stream. The first meaningful write makes pending registration recoverable together with the body. Preserve standalone image nodes, tables, references, to-dos and content under folded parents even with empty text. Register Meta after persistence, then join sync. Retry unfinished steps only with bounded backoff. Find unregistered local pages after reopen. Keep them across uninstall. If the other endpoint registers first, join even an already-open blank page.
 3. Merge authorized local and registered dates. Page descending by member and date range. Calendars query markers only. Start the stream at the viewer's today, support past and future jumps and preserve scroll anchor at midnight. Hide blank prior days only after completing a local-only read or cloud initial catch-up. Offline, limited and failed reads cannot establish emptiness. Keep documents and redirects. Current position, focus and drag pin only required service references and active interaction slices.
 4. Resolve `lody://today` and trusted HTTPS links by workspace, member, date and `focus=day` or node ID. Validate origin, parameters, encoding and target. Stable workspace ID takes precedence over mutable names. Edit focused nodes as headings and confine pages and edits to the subtree. Restore the former top row on return. Page breadcrumbs. Check access, cycles and hop limits at every redirect. An uncaught-up destination cannot prove deletion. Tools, chat references and ordinary navigation follow the same rule.
 
-### 3. Edit with visible slices
+### 7.4 Editor windows, structure and concurrency
 
 - **Input.** Page visible rows, slice long text, window grid rows and columns. Submit node, stable row and column IDs, edit generation, base version, UTF-16 range and replacement. Never split surrogate pairs or atomic references. Transform remote changes, carets and selections by stable positions. During composition keep pre-edit local while the service retains concurrent changes. Commit once. Hand off input before switching cells, scrolling away, backgrounding or exiting. Late blur cannot edit the new cell. Existing views keep fold state. New ones read shared folds.
 - **Structure.** The package handles Enter, leading Backspace, indent, outdent, folding, paste, to-do cycling, block selection, drag and move-to-today against the actual tree. Outdent takes all following siblings including later pages. Identify drops by parent, neighbor IDs and intended depth. Remove duplicate selected descendants across pages. Disable drops where filters make placement ambiguous. Return focus and affected ranges. Preserve code, math blocks, table and Markdown representations.
@@ -114,7 +244,7 @@ Phones can read images, code and tables. Migration alone does not enable unsuppo
 - **Concurrent creation.** Stable row and column IDs alone cannot ensure a shared cell. When two peers independently add a row and column, merge and concurrently edit the intersection for the first time, merge into one text container or preserve both inputs as an explicit conflict. The host supports stable child identity by document-local key even during concurrent creation. Independent containers must never silently overwrite each other at one map entry. Apply the same rule to mixed writers and concurrent initial conversion of Markdown tables. Reading the visible cell after merge is insufficient. Rust preserves competing containers at the same key and unapplied changes. Page differences by origin and retain them until reconciled. If unsupported, disable that new write on the original table and keep the table and input.
 - **Undo.** Group by page and editor origin. Group typing, undo structural changes in one step and restore caret and block selection. Exclude system and other writers. Inbox actions belong to the initiator. Separate main and auxiliary windows, devices and Agents. Report undo and redo availability. Finish active edits before closing or eviction. A page cache is never authoritative storage.
 
-### 4. Four actions on a folded subtree
+### 7.5 Copy, cut, move and convert to task
 
 | Action | Processing and interruption |
 | --- | --- |
@@ -123,23 +253,27 @@ Phones can read images, code and tables. Migration alone does not enable unsuppo
 | Move to another day | Freeze source version and neighbors. Persist move ID, entire subtree and ID map on the destination. After satisfying the recovery condition and rechecking pages and images, commit the recoverable original, same move ID, visible subtree removal and redirects for all descendants together on the source. Reconcile both pages by original identity after disconnect. Never paste twice. If either changed or outcome is unknown retain duplicates without automatic deletion. Either unchanged page can perform joint undo or redo, restoring the receiving side first. Ordinary edits then undo independently. Move steps still require recovery proof |
 | Convert to task | Extract text, code, tables, to-dos and image node links, including ancestors by default. Lock the ancestor choice once the draft is edited. Use an independent draft with ordinary project, machine, attachment, Role and delivery choices. Show thumbnails and gaps. Offer another machine for inaccessible images without automatic copying. Dismiss immediately on confirmation and reconcile as below |
 
+#### 7.5.1 Recovery for a move across days
+
 **Before removal or replacement, the substitute must be recoverable to the same extent as the source.** A local-only workspace needs machine durability. Cloud workspaces also require evidence that the target body, registration and required objects for this version are recoverable from the cloud. Connectivity, drained queues and initial catch-up are insufficient. Without evidence retain the source and show a pending copy or reference. This protects multi-document handoffs. Intentional deletion and system cut follow their own rules. Undo or redo of a move must prove complete restoration on the other side before deleting either copy. Stop at that step if necessary. Independent undo cannot remove the last copy.
 
 **A peer may already have deleted the destination.** The streams sync independently. Rechecks cover only locally known state. Every removal, including undo and redo, retains a restorable original on that side or pins equivalent history and dependencies. Include structure, unknown blocks, stable identities, position, references and originals of images. Keep source permissions and recovery coverage. Removal cannot take effect or sync ahead of its recovery evidence. A version or redirect alone is insufficient. Completion or a currently clean view cannot establish that all offline edits arrived. While concurrent deletion or late edits remain possible, compaction, cache clearing, uninstall and object collection must preserve a recoverable original and changes on both sides. Otherwise offer copy only and retain the source.
 
 Show pending checks until destination catch-up. Reconcile both sides by move ID. Honor ordinary post-move deletion only with evidence that the deleting writer observed source completion. Seeing the copy, a later timestamp or upload alone cannot prove this. Concurrent or ambiguous deletion, competing moves and missed edits produce a separate pending entry on the source date, discoverable and pageable even on empty pages or broken redirects. Show original and changes within both original and current rights. The user can restore a copy or confirm deletion against a version, deduplicated by operation ID. Resolving a version preserves later arrivals. Never auto-restore. Follow redirects only for absent nodes, within a workspace, at most eight hops.
 
+#### 7.5.2 Writeback after task creation
+
 Keep source page, node, original text and references, writeback identity, session ID and initial input ID with the original submission on the service. Preserve text on creation or first-input save failure. Commit writeback once the session and first input reach the recovery scope above, without waiting for execution. Until then show only a pending preview without consuming the writeback identity. Writeback leaves session grants unchanged. Viewers without read access see only a redacted placeholder.
 
 Replace an ordinary text root only if unchanged and its original text and references remain recoverable under the original rights and scope. Keep folded children. The same source-page mutation can retain a recoverable original. Users may edit the submitted prompt. Neither the saved prompt, compactable history nor one device's writeback record establishes recovery of the original. Prefix the reference while retaining the text if edited or recovery cannot be proven. Keep code, math, table and other non-reference roots intact. Place an adjacent reference with the same writeback identity. Never write again after deletion, prior association, undo or loss of permission. Look up uncertainty first. Repair only the same reference without recreating the session. A pinned view can open the new conversation on the right. Otherwise retain the current location and a way to open it.
 
-### 5. Images across clients and tools
+### 7.6 Images
 
 Desktop paste, drag, menus and tool imports use trusted input. Keep existing source, format, compression and dimension rules and 10 MB per uploaded image. Preview target size locally with preparation, transfer, retry and cancel. After storage attach conditionally on the original node, version and previous image. Late results cannot reverse replacement or deletion. Keep node and alt text on replacement. Check pending uploads throughout a selection. Never move or submit an incomplete subtree as complete.
 
 Mobile, desktop and tools request permitted thumbnails, originals or tiles by node and version. Handle viewing, expanding tall images, zoom, save-as, copy and shared width separately. The service handles ciphertext chunks, digests, thumbnail generation and decoding. A moved image must remain accessible from the new node without a deleted source. Old versions must keep unknown references and disable lossy reconstruction.
 
-### 6. Headless Agents, CLI and migration
+### 7.7 Agent Tools, CLI and migration
 
 Bind tools to the actual execution machine, session, working directory, turn and requesting user. `member` selects a page only. Default to the actual user of this turn. Workspace writers can edit other members' pages. Read-only collaboration exposes only read tools. Resolve relative dates at the entry point before transport using an explicit zone. Require a date or zone if no reliable one exists. Never reinterpret “today” because execution moved to a different machine.
 
@@ -153,20 +287,39 @@ Bind tools to the actual execution machine, session, working directory, turn and
 
 Use the common `plugin/v1` format under [workspace backup](workspace-export-import.md). Rust can preserve verified raw documents, dependencies and objects without installing the package. Omit the entire raw item if Lody keys, managed credentials or key-bearing manifests cannot be excluded from history. Separately offer a lossy copy of current content and readable images. Restore as new independent objects without merging into the original. Structured clipboard, HTML, readable JSON and tool history carry only authorized content and reauthorizable references. Rewrap for the target identity across workspaces. Do not reuse old key manifests.
 
-## Trying an unknown LaTeX package
+## 8. LaTeX project example
+
+The package treats a directory as a project. It defines the tree, dependencies, comments and compilation action using the host capabilities already listed.
+
+| Phase | Call path | What reaches the UI |
+| --- | --- | --- |
+| Open or import | `view/read` → `docs.root`. The host uses `pickFolder()` on import | One page of projects or entries |
+| Share and edit | `plugin/invoke` → `docs.newRef()`, document transactions and `blobs.put(writeId, source, destination)` | Edited slices, registration and upload progress |
+| Collaborate | `view/watch` → `view/changed` → `view/read` | Visible text, comment positions and required object ranges |
+| Compile | `plugin/invoke` → `compute` → pin directory, file and object versions | Original operation identity and stage |
+| Preview and publish | `view/read` → `blobs.read(ref, range)`. Publishing requires separate confirmation | Visible page, diagnostics and output freshness |
 
 1. Install, then open one page of the root directory. Access existing projects by reference without directory permission, an executor or an Agent. To import `paper/` the user selects the full directory. Read host files in place. Confirm any transfer from a display device to the personal host first. Reject escapes, escaping links and normalization conflicts. Local previews do not publish to the workspace.
 2. On explicit sharing allocate a project reference and register it as preparing. Record stable file IDs, relative paths, entry, text references, binary references and comment locations in the tree. Open files on demand and use CRDT for text and comments. Allow resuming the import and recheck source changes. Page versioned input status, including stored, pending, over quota, failed and missing, with recovery actions. Mark incomplete while requirements are missing. Keep other content usable. Publish readiness for a version only once all required inputs are recoverable. Check local availability by dependency at the receiver. An early directory or completion marker cannot justify overwriting with an empty project.
 3. Another device discovers the project from a cold cache. Preserve comments on rename through file ID and text-relative anchors. Keep orphaned discussion on deletion. Image quota failure affects only dependent inputs. The plugin declares compilation as an action requiring `compute`. Pin the tree, entry `main.tex`, chapters, `refs.bib`, `style.sty`, `figures/plot.pdf`, options and compiler version. Read dependencies on demand. Identify missing required files and stop that compilation. Recheck changes without claiming a multi-document atomic snapshot.
 4. Run the bundled compiler in isolation on the personal service machine, reading frozen project inputs only. No arbitrary process execution or external directories. Make computation location clear for a remote display. Write to private staging. Page the sealed preview and diagnostics by file and position. Recheck the manifest at preview and sharing. Mark the result stale if inputs changed and freshness unknown if unverifiable. Upload only on explicit sharing. An older executor exposing queries only contributes read tools for this turn. It cannot take over compilation.
 
-## Acceptance
+## 9. Conformance scenarios
 
-Freeze all Lody binaries, native bindings, app-server and hosted service versions. Cold install, update, roll back, deactivate and reinstall Today and a package under a new identity. Keep core registries, code, sync routes, native bridge, cloud APIs and builds unchanged. Exercise empty cache, blank days, legacy data and limited permissions. Include simultaneous first offline writes, headless append, old image redirects, inserting columns during composition, mixed-version concurrent cell creation and table migration, two upgraded devices performing initial conversion and importing the same late write concurrently, interruption at both move steps, destination deletion by another peer before and after completion followed by compaction and reopen, editing the task draft, uninstall after task creation with newer writeback recovery, old missing tools, interrupted migration, quota and revocation. Have the unknown package exercise cross-page tree actions and comment anchor recovery on both native clients. Export and import while uninstalled, reinstall and check original files, history and missing objects. For a removed image with keys still in history, verify raw exclusion and successful lossy recovery without changing the target page for that date. Compare paged UI, CLI, tools, export and reinstall against the same data. Neither a fresh empty store nor a built-in alone establishes this.
+Freeze Lody applications, native bindings, app-server and hosted service versions. Exercise cold install, upgrade, rollback, disable and reinstall for Today and a package with a previously unknown identity. Keep the core registry, code, sync routes, native bridges, cloud interfaces and builds unchanged. Start each client from empty cache, blank day, existing data and restricted access.
 
-Cold-install LaTeX on a frozen, compute-capable personal host. During compilation have another client keep editing `main.tex` and remove a pinned figure. Disconnect and reconnect the display. Find one execution and a stale result matching the original manifest. Race cancellation with completion and exercise restart, resource exhaustion and revocation. No mixed bytes, duplicate execution, delivery after revocation or blocking other workspaces. On a phone host without computation, editing remains available and compilation is visibly unavailable before invocation.
+| Scenario | Exercise and pass condition | Definition |
+| --- | --- | --- |
+| Format change | Convert concurrently on two new devices and deliver overlapping legacy updates twice. Preserve each source through restart and rollback. Merge each contribution once | [§4.4](#44-data-migration-and-offline-writers) |
+| Day page | Make the first writes offline on two devices, append with the page closed and forward a legacy image. Recover the original date, content and references | [§7.3](#73-append-from-chat-and-open-elsewhere) |
+| Tables and input | Insert columns during composition, edit a new intersection from different versions and upgrade a legacy table concurrently. Preserve input and edits | [§7.4](#74-editor-windows-structure-and-concurrency) |
+| Multi-step actions | Interrupt each move step. Delete the target before and after completion on another device, compact and reopen. Edit the task draft and reinstall a newer package after creation to resume writeback. Preserve originals without duplicate creation | [§7.5](#75-copy-cut-move-and-convert-to-task) |
+| Tools and migration | Exercise missing tools, interrupted migration, quota and revocation. Compare the same data in paged UI, CLI, tools, exports and a fresh installation | [§7.7](#77-agent-tools-cli-and-migration) |
+| Backup and recovery | Export and import while uninstalled, then reinstall. Check history, files and missing objects. Reject raw backup of a legacy page retaining keys after image deletion. Recover a lossy copy without changing the target day | [§7.7](#77-agent-tools-cli-and-migration) |
+| New plugin | Operate on a tree across pages from two devices and restore comment anchors using the new package. Cover existing data and an independently installed package | [§8](#8-latex-project-example) |
+| Compilation and interruption | Cold-install LaTeX on a frozen, compute-capable personal host. During compilation have another client keep editing `main.tex` and remove a pinned figure. Disconnect and reconnect the display. Find one execution and a stale result matching the original manifest. Race cancellation with completion and exercise restart, resource exhaustion and revocation. No mixed bytes, duplicate execution, delivery after revocation or blocking other workspaces. On a phone host without computation, editing remains available and compilation is visibly unavailable before invocation. | [§6](#6-optional-local-compute) |
 
-## Evidence and gaps
+## A. Implementation gaps and references
 
 - The [Today product contract](today-outline.md) covers the three clients. Desktop has [date observation](../packages/components/src/providers/today-page-store-cache.ts#L144-L168), [registration and retries](../packages/components/src/lib/today/today-page-store.ts#L93-L152), [engine selection](../apps/cli-rs/crates/lody-client/src/desktop_workspace/meta.rs#L348-L359), [image storage](../.agents/docs/today-rich-nodes.md#L129-L151) and [headless tools](../apps/cli-rs/crates/entry/src/mcp_today.rs#L32-L76). [Electron](../apps/electron/src/renderer/src/app-server-workspace.ts#L295-L310) currently forwards calls to the [Rust dispatcher](../apps/cli-rs/crates/lody-client/src/desktop_workspace/mod.rs#L240-L257).
 - [Desktop commits](../apps/cli-rs/crates/lody-client/src/desktop_workspace/docs.rs#L670-L689) import updates individually and return null. [Cross-day moves](../packages/shared/src/today-outline.ts#L1704-L1733) insert and then delete in memory. [Mobile queue processing](../apps/cli-rs/crates/lody-client/src/today/manager.rs#L1957-L1998) may only mark the page offline on failure. Version-specific persistence, link redirects and task reference repair still differ across clients.

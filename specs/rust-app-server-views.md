@@ -1,19 +1,41 @@
-# Demand-driven data for Rust app-server
+# Rust app-server demand-driven views
 
 Status: draft
 Translation: current
 
 [中文](rust-app-server-views.zh.md)
 
-## Opening a workspace with 100,000 messages
+## 1. Requirements and scope
 
-The first screen needs a sidebar slice, the selected session's state and messages near the reading position. A user follows an old quote, opens a large Diff on the right and edits Today in a small window. All three positions are directly addressable. Evicted indexed positions can be read again. A temporary scan reports its available history. Opening, searching, restoring, exporting and observing all work without retaining a complete dataset in UI.
+A workspace has 100,000 messages. A user follows an old quote from the sidebar, opens a large diff and edits Today in another window. The initial screen needs only a sidebar slice, selected session state and messages near the reading position. Each surface needs independent loading, positioning, updates and release.
 
-**The user's Rust service owns queryable state.** It manages documents, replicas, indexes, drafts, selection, authorization, remote adapters and flow control. Views keep visible slices and active interaction state. Domain modules own queries, order and edits. Desktop uses the [app-server protocol](rust-app-server-protocol.md), native apps the same Rust service in process. [Plugins](workspace-plugins.md) have the same restrictions. Web requires trusted display access to a personal service for workspace use and has no independent recovery path. The proposal covers every frontend path including startup, diagnostics, hidden windows, reverse calls and errors.
+| Need | Required property | Definition |
+| --- | --- | --- |
+| Position and traverse | Filter and order authorized data before paging. Indexed positions remain addressable after eviction. Transient scans declare their lookback | [§3](#3-lookup-filtering-and-pagination) |
+| Live changes | No gap between baseline and subscription. A slow window accumulates bounded invalidation state | [§4](#4-watch-lifecycle) |
+| Small memory footprint | At most 32 MB peak per renderer, shared by pages, in-flight data, input, media and hidden views | [§5](#5-memory-budget-per-renderer) |
+| Every frontend entry | Startup, search, recovery, export, diagnostics, plugins, reverse host calls and errors all support bounded reads | [§6](#6-query-catalog-and-definitions) |
+| Files and comparisons | Address roots, files, diff segments and versions. Verify complete saves even for a small edit | [§7](#7-code-collab-v3) |
 
-## One read contract
+This document specifies the [read interfaces in the main protocol](rust-app-server-protocol.md#3-interface-overview). Rust owns documents, replicas, indexes, drafts, selections, remote adapters and flow control. Domain modules define queries, ordering and mutations. UIs keep visible slices and bounded interaction state. Desktop, embedded native clients, authorized displays and [plugins](workspace-plugins.md#1-requirements-and-scope) share these rules. Web connects through the personal service and cannot independently open or recover a workspace.
 
-`view/read` returns one result. `view/watch` also observes that page using its request number as `watchId`. `view/changed` invalidates only observed data. `watch/close` releases the observation. `call/cancel` abandons an outstanding read by request ID on its connection. One watch covers the page. Mutations use domain commands.
+**Guide** · [§2 Interfaces and data model](#2-interfaces-and-data-model) · [§6 Query catalog and definitions](#6-query-catalog-and-definitions) · [§8 Example of moving a watch between history anchors](#8-example-of-moving-a-watch-between-history-anchors) · [§9 Conformance scenarios](#9-conformance-scenarios) · [§A Implementation gaps and references](#a-implementation-gaps-and-references)
+
+## 2. Interfaces and data model
+
+### 2.1 Methods and notification
+
+| Interface and direction | Input | Output or effect |
+| --- | --- | --- |
+| `view/read` → Rust | Query and window, or watch and observed sequence | One bounded result. Does not create a watch |
+| `view/watch` → Rust | Query and window, optionally an existing watch to replace | Initial page and watch. The request number is the `watchId` |
+| `view/changed` → client | Invalidation for an existing watch | One-way notice identifying what to reread. No per-row subscription needed |
+| `watch/close` → Rust | Watch ID | Releases the given watch only |
+| `call/cancel` → Rust | Outstanding read ID on the same connection | Abandons the read. Reconcile writes under [Protocol §4.4 Outcomes, errors and retries](rust-app-server-protocol.md#44-outcomes-errors-and-retries) |
+
+### 2.2 Query, window and result
+
+`Query` selects the data. `Window` identifies a portion. The client specifies where to display and how much it can afford. Rust locates and bounds the result within the caller’s grant.
 
 | Contract | Required meaning |
 | --- | --- |
@@ -23,41 +45,81 @@ The first screen needs a sidebar slice, the selected session's state and message
 | `Range` | Bind resource, field and version. Return a contiguous prefix of a half-open raw byte interval, its actual start, content and next unread position or `null`. Short reads must advance when nonterminal. Decode at text boundaries and expose base positions. Dedicated binary channels retain these semantics |
 | `changed` | `{watchId, seq, revision, affected}`. Bounded invalidated IDs, ranges, ordering or status. On overflow invalidate the slice. Never include a full row set, version vector, dictionary or body |
 
-For example, `history(session, messages)` reads 24 rows around user message `m7`. A row carries tool name, state and an output reference. Expanding requests the first range of output version `v4`. Continue an append at the confirmed offset only with proof of unchanged prefix. Re-read edits from the earliest affected position. Never splice different content versions. Collapse cancels pending reads.
+## 3. Lookup, filtering and pagination
+
+### 3.1 Evaluation order
 
 ```text
-w1 → view/watch {query: history(s1, messages), window: around(m7), rows: 24, bytes: 32768}
-  → {page: {revision: r3, items: […], before: a, after: b, consistency: snapshot, coverage: partial, sync: local}}
-view/changed {watchId: w1, seq: 1, revision: r4, affected: [m7]}
-q1 → view/read {watchId: w1, seenSeq: 1, ifRevision: r3}
-  → {base: r3, revision: r4, replaced: [m7], before: c, after: d, coverage: partial, sync: local}
-w2 → view/watch {replace: w1, window: around(m9)}
-  → {page: …}
+Identity and visible fields → filter and deduplicate → relations, groups and aggregates → total order → seek and page
 ```
 
-Request numbers appear on the left. The example omits connection identity and row fields. Partial replacement requires the same watch and range with unchanged membership and ordering. On `base` mismatch or overflow re-read a bounded page at the anchor. Do not apply a delta to another version.
+**Visibility**
 
-### Ordering, paging and location
+Restrict visible rows and fields before predicates, deduplication, relationship placement, grouping and aggregation, then order and page. Continue group catalogs and rows independently. A placeholder has a display key for navigation only. Exclude it from counts and batch work. Apply identical visibility to counts, suggestions, snippets and highlights. Old indexes, ordering and counts cannot reveal restricted data.
 
-1. Restrict visible rows and fields before predicates, deduplication, relationship placement, grouping and aggregation, then order and page. Continue group catalogs and rows independently. A placeholder has a display key for navigation only. Exclude it from counts and batch work. Apply identical visibility to counts, suggestions, snippets and highlights. Old indexes, ordering and counts cannot reveal restricted data.
-2. Each query declares allowed filters and the full sort tuple. Use union within a set field and intersection between fields. Omission imposes no restriction. An empty set matches nothing. Use half-open time intervals. Bind time zone and evaluation time for calendars and relative time. Numbers compare numerically. Missing values are last in either direction. Default text order uses case-sensitive ascending NFC UTF-8 bytes. Paths and IDs use original bytes. Bind comparator version for localized, natural or relevance order. Break ties by ascending unique stable key in scope. Respect domain order for trees and messages. A locally sorted slice cannot establish global order.
-3. `snapshot` fixes the query version, membership, order, evaluation time and selected projection. Resume exclusively after the full key. Read the nearest preceding slice for reverse paging, returning display order. Seek head, tail and anchors via index. Identify missing anchors explicitly. Offer neighbors only if the former sort position is verifiable. Continue that version or return `stale`. Preserve stable append-only prefixes when possible. Observe changing status separately by row.
-4. `live` covers sources that cannot freeze. Merge visible results by source and stable ID. Declare scan order and provisional ranks. Forward-only sources expose supported directions and retained lookback. Rust must build a bounded seekable index for arbitrary backwards navigation, otherwise restrict it to retained ranges. Never rescan from the beginning per page. Inserts and moves can cross a cursor. Exhaustion cannot establish deletion. Exact order, complete export or select-all requires a fixed result or explicit unavailability. Build cold indexes incrementally. No claims of global order before readiness or repeated traversal resets for unrelated changes.
-5. Bind cursors to connection, grant generation, resource, normalized query, projection, direction, baseline, version and page budget. Replay returns the same logical page and continuation or explicit expiry. Eviction, engine switches or loss of original capacity yield `stale`. Changed conditions start a fresh query. With current access reopen once by stable anchor. Avoid looping from the beginning. Clear on lost access.
-6. `coverage` is independent of direction. `partial` means more to scan, `complete` requires proof of no gaps for that scope, `limited` carries a reason retained throughout this traversal. An empty page can continue. It must pass candidates or return explicit waiting, limitation or error. Combined bidirectional results require full coverage before claiming completeness. Mark totals exact, lower bound or unknown and name their scope. `sync` distinguishes local, catching up, pending upload and failure. Locally complete results do not establish cloud completeness.
-7. Batch ID reads obey the same limits, preserve input indices and leave unanswered items unknown. Where necessary conflate hidden and deleted as unavailable. Freeze the actual action-specific selection before display placeholders. If coverage is incomplete allow explicit items only. The owner retains exact scope and exceptions for a large selection with a version and paged inspection. Changing filters cannot change the selected set. Recheck permissions, relationships and versions before writing. On changes require reselection or domain-specific per-target results. Include unloaded targets and exclude later arrivals.
+Each query must declare its allowed filters and full sort key.
 
-### Observation and reconnect
+| Input | Comparison and filter rules |
+| --- | --- |
+| Set filters | Union within a field, intersection across fields. Omission imposes no restriction. An empty set matches nothing |
+| Time | Use half-open intervals. Bind time zone and evaluation time for calendars and relative time |
+| Numbers and missing values | Compare numerically. Missing values sort last in either direction |
+| Text, paths and IDs | Default text order uses case-sensitive ascending NFC UTF-8 bytes. Paths and IDs use original bytes. Bind a comparator version for localized, natural or relevance order |
+| Ties | Append an ascending unique stable key in scope. Respect tree and message order. Reordering one page cannot establish global order |
+
+### 3.2 Consistency and cursors
+
+**Fixed snapshot**
+
+`snapshot` fixes the query version, membership, order, evaluation time and selected projection. Resume exclusively after the full key. Read the nearest preceding slice for reverse paging, returning display order. Seek head, tail and anchors via index. Identify missing anchors explicitly. Offer neighbors only if the former sort position is verifiable. Continue that version or return `stale`. Preserve stable append-only prefixes when possible. Observe changing status separately by row.
+
+**Live source**
+
+`live` covers sources that cannot freeze. Merge visible results by source and stable ID. Declare scan order and provisional ranks. Forward-only sources expose direction and retained lookback. Arbitrary backward navigation requires a bounded index in Rust. Otherwise restrict it to retained ranges. Never rescan from the beginning per page.
+
+Inserts and moves may cross a cursor. Exhaustion cannot establish deletion. Exact ordering, full export and select-all require a fixed result or explicit unavailability. Build cold indexes incrementally. Do not claim global order before readiness or repeatedly reset traversal on unrelated updates.
+
+**Cursor reuse and expiry**
+
+Bind cursors to connection, grant generation, resource, normalized query, projection, direction, baseline, version and page budget. Replay returns the same logical page and continuation or explicit expiry. Eviction, engine switches or loss of original capacity yield `stale`. Changed conditions start a fresh query. With current access reopen once by stable anchor. Avoid looping from the beginning. Clear on lost access.
+
+### 3.3 Coverage and sync
+
+Three independent dimensions determine what a list can establish.
+
+| Field | Meaning | Boundary case |
+| --- | --- | --- |
+| `before` / `after` | Availability of a page in that direction | Even an empty page may have a successor. Advance over candidates or explicitly report waiting, a limit or an error |
+| `coverage` | `partial` leaves unscanned candidates, `complete` proves no omissions within scope, `limited` retains its reason for this traversal | A bidirectional result needs full interval coverage to claim completeness. Scope totals and mark them exact, a lower bound or unknown |
+| `sync` | Local, catching up, pending upload or failed | Local completeness cannot establish cloud completeness |
+
+### 3.4 Batched lookup and select all
+
+Batched reads obey the same item and byte limits. Match results by request position. Missing responses remain unknown. Treat hidden and deleted items alike when the caller cannot distinguish them.
+
+1. Compute the actual selectable set for the action and freeze it before adding visual placeholders. Incomplete coverage allows only explicit item selection.
+2. The owner retains the exact scope, exceptions and observed versions of large selections and supports paged inspection. Filter changes preserve the set. Keep unloaded members and exclude later additions.
+3. Recheck rights, membership and versions before writing. On change, request a new selection or return per-item outcomes as the action requires.
+
+## 4. Watch lifecycle
+
+### 4.1 Create, replace and close
 
 `view/watch` registers and reads at one cut. The response precedes notices for this watch. A concurrent write must appear in the result or cause a pending notice. Independent snapshot pages retain their version. To adopt a page as the observed window, supply `replace` naming the previous watch and a stable anchor. Inherit its query and budget, read the current version at the new cut and replace both cursors. Never attach a stale page to a fresh subscription. Report non-seekable live sources explicitly.
 
-Serialize replacement and refresh per watch. Success atomically replaces `w1` with `w2`. Discard any late results for the old ID. Definite failure under a valid grant preserves the original watch and outstanding changes. On an uncertain cancellation or timeout, close both known IDs and reopen at the current position. Open and close share one ordered channel. The service processes them in arrival order so it can close a pending open before the read completes. Disconnect releases all watches.
+Serialize replacement and refresh per watch. Success atomically replaces `w1` with `w2`. Discard any late results for the old ID. Definite failure under a valid grant preserves the original watch and outstanding changes. On an uncertain cancellation or timeout, use `watch/close` on both known IDs and reopen at the current position. Open and close share one ordered channel. The service processes them in arrival order so it can close a pending open before the read completes. Disconnect releases all watches.
 
-Increase `seq` within each watch. Send one outstanding notice and coalesce later writes into a dirty flag. Refresh with `view/read(seenSeq)` even if the screen is up to date. Only a successful result covering that notice or proven `unchanged` completes the acknowledgement. A repeated sequence cannot acknowledge a newer notice. Notify again if dirty after the cut.
+### 4.2 Invalidation and acknowledgement
+
+For `view/changed`, increase `seq` within each watch. Send one outstanding notice and coalesce later writes into a dirty flag. Refresh with `view/read(seenSeq)` even if the screen is up to date. Only a successful result covering that notice or proven `unchanged` completes the acknowledgement. A repeated sequence cannot acknowledge a newer notice. Notify again if dirty after the cut.
 
 Report unchanged only if projection, range, continuations and status still hold. Do not reread the entire page for one row. Reorder around the current anchor. Time boundaries, index readiness, target capabilities and permissions also invalidate. Release watches while suspended. Repeated closure, cancellation before open and late results cannot revive a watch. Invalidate explicitly under pressure or close the affected connection if delivery fails. Revocation uses independent control capacity without waiting for scroll or acknowledgement.
 
-## Peak memory per renderer is capped at 32 MB
+Partial replacement requires the same watch, range, membership and order. The `base` must match the current revision. When the replacement cannot fit or preconditions fail, fetch a bounded page at the anchor.
+
+## 5. Memory budget per renderer
+
+### 5.1 Accounting boundary
 
 From cold start through shutdown, each renderer must stay within **32,000,000 bytes** at peak. Measure the renderer process on desktop and Web and the equivalent UI layer on native iOS and Android. All windows, views, plugin UI, dedicated workers and connections of one renderer share this budget, including memory retained while hidden. Evaluate separate renderers individually and also report their combined footprint.
 
@@ -72,33 +134,86 @@ Account separately for the OS, desktop main process, system compositor and Rust 
 | Media | 4,000,000 | Thumbnails, tiles, animation frames, conversion scratch and texture copies |
 | Control and headroom | 2,000,000 | Cancel, invalidate, revoke, stop, respond, close, finalize input, fragmentation and peak headroom |
 
-- In either direction a complete application message including wrappers is at most 65,536 bytes. Control messages are at most 4,096. Pages default to 32 rows with a maximum of 128. Stop on the earlier of row and byte caps. Respect tighter limits on each channel. Long fields, searches, parameters, settings, individual errors and filenames need bounded previews and references. If a minimal row and cursor do not fit, return `budgetTooSmall`. Never spin or silently truncate success. Commands reference sealed inputs validated before commit.
-- Each renderer allocates capacity across its connections. Each announces its own limit. The service applies independent ceilings regardless of client claims. A read authorizes one bounded result. Reserve worst-case simultaneous occupancy before issuing it. Abort decoding if the estimate fails. Release only when all copies are gone. Cancellation retains the charge for packets still arriving. Drain before reclaiming. Meter streams by actual bytes. Never charge only a window for an oversized message. Reserve space for invalidations and limit watches. Prioritize active input over prefetch. Under pressure stop prefetch, evict distant pages, shrink slices or pause views while preserving input and restorable positions. Reserve bounded edit and composition-finalization space before accepting input. Pause new input at capacity. `accepted` still consumes space. Release it only when `saved` covers the fragments or the user explicitly discards them. Stream large pastes. During composition the service coalesces concurrent changes. UI retains version and dirty state only. A short display lease bounds retention during disconnect. Display lock, suspension, expiry or revocation requires cleanup first. Handle host screen lock and same-device reconnect separately under the main protocol.
-- Count the buffers the renderer holds. A single 3840 × 2160 copy at four bytes per pixel takes 33,177,600 bytes. Tile it or reduce preview resolution. A frame held solely by the system compositor is outside this budget. Request images at target size or as tiles. Include stride, scaling and double buffering. The trusted service streams conversion, paginates layout, exports and writes authorized destinations. The same applies to paste, long input, parse trees, logs, charts, PDF, Office and full-page captures. If an OS requires a whole payload beyond budget, offer a file or report the limit. Never delete a cut source here. Activate external embeds only when visible. Keep an external link where costs cannot be bounded.
-- Limit per-principal and global resources throughout. Rust separately limits memory, storage, counts and idle time for documents, snapshots, indexes, temporary files, queues, jobs and plugin instances. Hot reads seek and visit just the rows and dependencies needed. Bound candidates, bytes, CPU and concurrency per cold step, returning progress and a continuation. Increment shared indexes and rebuild after eviction. No repeated full scans per page, exact-total barrier to first screen or automatic traversal to the end. Explicit jobs such as backup can scan incrementally to a service-owned destination.
-- Measure total simultaneous usage on each platform during startup, steady state and concurrent operations. Take the peak over the full run. Include the JS heap, native allocations and attributable shared buffers, including old pages still live while loading new ones. Count a shared allocation once and independent copies separately. In a native process shared with Rust, subtract only memory demonstrably exclusive to the service at that instant. Charge unattributed memory to the renderer. Report the measurement method and breakdown. JS heap alone, growth above baseline or simulated quotas cannot establish compliance. Existing clients have yet to demonstrate this target.
+### 5.2 Message limits and flow control
 
-## What must be directly queryable
+| Unit | Limit | At the limit |
+| --- | --- | --- |
+| Application message in either direction | 65,536 bytes including envelope | Use the lower per-hop limit. Provide bounded previews and references for long fields, queries, arguments, settings, errors and filenames |
+| Control message | 4,096 bytes including envelope | Reserve capacity for invalidations, cancellation and control |
+| Ordinary page | 32 rows by default, 128 maximum | Stop at either limit. If even a minimum valid row and cursors cannot fit, return `budgetTooSmall`. Never spin or report truncated data as success |
 
-The first query families follow. All subsets, buckets and details use the same page or range contract. Keep existing product ordering and matching rules. Each new resource must define authorization, anchors, filters, order, invalidation sources, coverage and large-field reads. There is no unbounded fallback.
+1. **Allocate.** A renderer divides capacity across connections and declares each limit. Rust enforces independent ceilings. Authorize one bounded result, reserve for worst-case overlapping allocations before sending and stop decoding on an overrun.
+2. **Return.** Return credit after releasing every copy. Cancellation cannot release in-flight capacity early. Clean up before reclaiming after disconnect. Meter streams in actual bytes. Never account an oversized message as a single small window.
+3. **Reduce load.** Reserve notification slots and bound active watches. Input takes priority over prefetch. Stop prefetch, evict distant pages, shrink segments or pause views in that order, retaining live input and resumable positions.
+
+### 5.3 Input and media
+
+Reserve space to finish editing and composition before accepting input. Pause new input when capacity runs out. Input remains charged after `accepted` until `saved` covers it or the user explicitly discards it. Stream large pastes with bounds. Commands use sealed input references and require complete validation before commit. During composition the service merges remote changes. The UI tracks only a revision and refresh flag.
+
+A short display lease bounds retention after disconnection. Display lock, suspension, expiry and revocation take precedence and require cleanup. [Protocol §6.6.2 Screen lock, application lock and revocation](rust-app-server-protocol.md#662-screen-lock-application-lock-and-revocation) governs host screen lock and original-device reconnection.
+
+**Media and whole-object delivery**
+
+Count the buffers the renderer holds. A single 3840 × 2160 copy at four bytes per pixel takes 33,177,600 bytes. Tile it or reduce preview resolution. A frame held solely by the system compositor is outside this budget. Request images at target size or as tiles. Include stride, scaling and double buffering. The trusted service streams conversion, paginates layout, exports and writes authorized destinations. The same applies to paste, long input, parse trees, logs, charts, PDF, Office and full-page captures. If an OS requires a whole payload beyond budget, offer a file or report the limit. Never delete a cut source here. Activate external embeds only when visible. Keep an external link where costs cannot be bounded.
+
+### 5.4 Service-side resource limits
+
+**Warm and cold reads**
+
+Limit per-principal and global resources throughout. Rust separately limits memory, storage, counts and idle time for documents, snapshots, indexes, temporary files, queues, jobs and plugin instances. Hot reads seek and visit just the rows and dependencies needed. Bound candidates, bytes, CPU and concurrency per cold step, returning progress and a continuation. Increment shared indexes and rebuild after eviction. No repeated full scans per page, exact-total barrier to first screen or automatic traversal to the end. Explicit jobs such as backup can scan incrementally to a service-owned destination.
+
+### 5.5 Measurement
+
+**Measure simultaneous peak usage**
+
+Measure total simultaneous usage on each platform during startup, steady state and concurrent operations. Take the peak over the full run. Include the JS heap, native allocations and attributable shared buffers, including old pages still live while loading new ones. Count a shared allocation once and independent copies separately. In a native process shared with Rust, subtract only memory demonstrably exclusive to the service at that instant. Charge unattributed memory to the renderer. Report the measurement method and breakdown. JS heap alone, growth above baseline or simulated quotas cannot establish compliance. Existing clients have yet to demonstrate this target.
+
+## 6. Query catalog and definitions
+
+[§2.2 Query, window and result](#22-query-window-and-result) and [§3 Lookup, filtering and pagination](#3-lookup-filtering-and-pagination) apply to subsets, groups and details in every row. Existing product matching and ordering rules take precedence. A new query must specify permissions, lookup keys, filters, order, invalidation sources, completeness and large-field access. No unbounded fallback is available.
+
+[§6.1 Entry, workspaces and notifications](#61-entry-workspaces-and-notifications) · [§6.2 Projects, machines and external sources](#62-projects-machines-and-external-sources) · [§6.3 Sessions, navigation and search](#63-sessions-navigation-and-search) · [§6.4 Collaboration, configuration and governance](#64-collaboration-configuration-and-governance) · [§6.5 Documents, files and media](#65-documents-files-and-media)
+
+### 6.1 Entry, workspaces and notifications
 
 | Entry | Selection and ordering | Available without expansion |
 | --- | --- | --- |
 | Host and account | Read `startup` per window or native entry and `runtimeState` per local instance. One item each with separate detail pages by source and time | Startup is available before sign-in. Invalidate on changes to sign-in, selection, restrictions, host ownership, storage or engine. Restricted callers see only their own connection information |
 | Resumable work | Filter each owning list by caller, target and pending phase. Order by update time and original ID. Preserve original send order within a session’s outbox and look up sessions by reserved ID even before creation | Return target, phase, last confirmed step, allowed actions and original receipt locator only. Respect declared retention bounds. Identity changes invalidate results immediately. A missing record cannot prove non-execution |
 | Startup, workspaces, catalogs | Local or account, visibility, state and name, pinned and recent order. Query members, machines, projects, repositories, branches, worktrees and directories by parent, availability, role, prefix or name | Direct lookup by ID or slug. Resolve current rights, pending items, selection and available actions even if the caller is off page. Meta or Flock changes and resets invalidate affected queries only |
-| [Connection and admission](rust-app-server-protocol.md) | `workspaceState(workspaceId)` reads one item. Filter the workspace list by connection or admission state in the existing list order | Each list page includes summaries at the same revision without per-row requests or watches. Changes to connectivity, retry, admission, keys, lock or available actions invalidate affected items and filtered pages |
+| [Connection and admission](rust-app-server-protocol.md#56-workspace-connectivity-access-and-actions) | `workspaceState(workspaceId)` reads one item. Filter the workspace list by connection or admission state in the existing list order | Each list page includes summaries at the same revision without per-row requests or watches. Changes to connectivity, retry, admission, keys, lock or available actions invalidate affected items and filtered pages |
 | Notifications, badges and widgets | `attention` aggregates all eligible sessions by authorized account, workspace and system purpose. Return only counts and bounded summaries. Deduplicate events by ID and invalidate even for offscreen changes | Desktop folds children into in-scope roots with approvals before unread. Android counts questions, approvals, running and unread across the user's unarchived, open entries, returning up to four in that priority order. Within a tier keep existing order then use recent activity and ID. iOS reports verification and expiry separately for catalog, machine and usage sources |
+
+**Catalog and prefetch.** A gap rebuilds only the affected baseline. Old heartbeats, pending creations and local caches cannot confirm a remote refresh. Rust selects at most 20 prefetch candidates using foreground watches and the activity index. Process one at a time under existing rules, checking synced progress first. Cancel relevant warming when hidden or opened in the foreground. Preserve pending local edits. The frontend never enumerates every visible ID.
+
+Ordinary workspace system summaries may be cached for display only while account, selected workspace and purpose still match. Withdraw on unknown mode, lost eligibility, disabling or expiry. Stale catalogs cannot overwrite a newer push. Reading widgets, warming windows and seeing notifications never advance read position.
+
+### 6.2 Projects, machines and external sources
+
+| Entry | Selection and ordering | Available without expansion |
+| --- | --- | --- |
 | Git providers | By provider, authorization origin, machine or account, repository and revision query branches, tree, paths, PR or MR, commits, review and CI. Branch file search works before session creation. Page commits in source order. Select one or a continuous cross-page range | Service resolves and fixes both SHAs. Fetch changed paths, renames and sides on demand without a session root or substituting the current worktree. A local summary grants no provider details. Preflight new and existing branches separately. Save automatic delivery by initiating session, selected PRs or MRs, repair options and merge method. Observe progress per target. An absence of reported checks does not establish success. Recheck target, rights and conditions before merge |
 | Hosted summaries and mentions | Check workspace mode, instance and repository first. Ordinary workspaces allow supplemental lookup within existing authorization. Encrypted workspaces use authorized machine summaries only without falling back to public lookup | Group PRs and MRs by project or session, identifying source failures. Keep source boundaries. For iOS GitHub mentions classify after fetching up to 200 recently updated open issues and PRs. Indicate limited coverage when there may be more |
 | Machines and resources | `machineState` by machine. Page sessions by status, user, resource use or recent activity. Check terminal state by stable instance | Ownership, permission, capabilities, configuration progress, power, live reachability, latency, sample time and coverage. Machine, daemon and session CPU and memory may be unknown. Stop optional sampling when unobserved. Declare truncation on older sources |
 | External ACP history | Isolate by machine, project, Agent type, Provider configuration and native session ID. Take the existing latest 100 by descending update time with ascending title ties, check import status, count and filter by title and status before paging. Report upstream scope | Separate available, imported and conflict. Select-all only includes filtered importable items. Keep selections separate per Provider. Preserve existing bindings and older capability rules. Refresh, continuation and fork retain real origin and supported boundary |
+
+### 6.3 Sessions, navigation and search
+
+| Entry | Selection and ordering | Available without expansion |
+| --- | --- | --- |
 | Sidebar, tabs, archive | Mine or team, multiple assignees and machines. Group by project, recent or status. Manual order for pinned, custom and focus. Later by ascending wake time, settled by descending completion. Archive by project or flat. Search title, repo, branch, member, local name and path. Sort by activity either way or title | Parent, children, direct tabs, folded badges, hidden counts and approval exceptions across pages. Placeholders never count. Refresh by clock without synthetic messages. Move by parent and neighbors. Plan archive, restore and deletion by their own relationship rules |
 | Home and cross-page navigation | `navigation` binds filters, grouping, expansion and time zone. Group by recent project activity or local time buckets. Locate a group by ordinal in the same snapshot then read by group key. Sort machines local first, then other owned machines, then teammates. Preserve hidden entries in manual project order by workspace and machine | Group counts, neighbors, first nine distinct targets, direct lookup and eligible parents. Skip placeholders. Use the root project, merge direct tab alerts into the row and count collapsed logical children separately. Offscreen approvals also invalidate parent and group |
 | Sessions, history and live output | Session, turn, message, block, subagent, type and interval. Page in both directions in owner-defined logical order. Find quotes by identity or original evidence and preserve permitted fallback snapshots | Title, current model, execution, goal, plan, timeline outline, queue, unread, offscreen interactions and pending input. Follow tail, restore a row or locate the last nonqueued user message. Expand tools, reasoning, attachments, diffs and output individually |
 | Session actions | Watch `sessionState` by ID independently of history invalidations. Read details by input, queue row, proposal card, interaction or target session ID | Separate history, control and send readiness and sync progress. Execution and failure IDs, actions, suggestions, drafts and quota. Allow preview, reservation and release without taking foreground. Fetch edit sources, proposal differences, answers and target choices on demand |
 | Search, command palette and mentions | Fuzzy title, project and branch. Group local user text, replies and plans by session with recent-match or relevance order. Within-session search may include collapsed reasoning. Exclude internal Bot content. Mentions filter by category and current project or all, include child tabs and exclude self and archived | Progress, unsynced scope, counts and latest two snippets, message and block positions, previous and next hits across groups. Load roughly 30 messages on either side on demand. Cancel superseded searches. Disambiguate over all visible candidates |
 | Input candidates | `candidates` binds new or existing session, project, machine, agent, trigger and preceding text. Distinguish commands, shortcuts, skills, files and plugin sources. Filter by context before ranking with declared relevance and stable keys | Return source, target ID, revision, disabled reason and insertion or action. Never offer start-only agent commands inside prose. Invalidate on target change. Same names do not substitute. Version project and global skills separately and pin remote sources to a commit |
+
+**Navigation scope.** Native Mine retains visible conversation groups with matching members. Explicit assignee filters override it and matching children can stand alone when parents are filtered. Follow the status contract for global Later and Settled groups in time and project views. Home search has its own archive option independent of list filters. The desktop palette includes four recent non-tab sessions for empty input and at most eight sessions mixed with commands for a query. Rank slash items across sources before taking the first thirty. All such limits permit smaller pages.
+
+### 6.4 Collaboration, configuration and governance
+
+| Entry | Selection and ordering | Available without expansion |
+| --- | --- | --- |
 | Inbox, Bots and delegation | Merge sources by identity and dedupe key. Actions and current context first, then time descending. Group cross-repo sessions by work item, status and latest message descending. Query by thread root, source operation and hierarchy | Category counts, exact reply relations, unread and PR, individual target states, time-located observability events and failed sources |
 | Scheduled work, timed messages and automation | Type, owner, project and status. Search name, content and role. Sort by next run ascending, recent or creation descending or name ascending. Find schedules by destination session. List runs by schedule and locate a reused session by run marker | Zone, next occurrence, latest result, wait conditions, source and activity continuations. Retain distinct trigger sequence and time plus ID order |
 | Settings, configuration, plugins and Agents | Filter by scope, owner, binding, capability, section, state and text. Use section, manual or name order. Separately query models, accounts, permissions, Roles, MCP, memory, tools and menus | Effective value, source, restriction, unpublished status and revision. Locate selection by ID independently of candidates. Read long rules, prompts and help on demand |
@@ -107,56 +222,123 @@ The first query families follow. All subsets, buckets and details use the same p
 | Admission and control | Before attach, query creation, invitations, pairing, backup, recovery and repairs by account, workspace, attempt, device or approval state. Order pending items by expiry and creation and locate outcomes by stable target | Read available actions and progress separately from failures, gaps and continuation requirements by target. Verification codes appear only in permitted trusted interactions. Approval and recovery events invalidate the affected admission state and directory |
 | Ledger, shares and activity | By principal, device, target, state and time range. Proof order for ledger. Recent first for activity and shares. Filter static copies by publisher and status. List Agent publication requests separately | Admission, pending actions, revocation and coverage. Calendar, quotas and year summaries computed by owner. Post-filtered upstream pages may be empty and still continue. Never infer exact totals |
 | Usage and billing | Query hourly and daily aggregates, timelines and authorized model, member and day detail separately. Isolate day caches by login session, workspace and UTC day. Payers look up subscriptions, billing periods and invoices by original workspace and transaction ID. Order rewards by time and ID | Show plan and entitlements separately. Sources report interval, timestamp, failures and pricing coverage separately. Unpriced usage cannot count as zero. Separate `sendEligibility`, remaining context and provider limits |
+
+Approval choices, batch errors, share management, export results and capabilities can all span pages. Loading a page cannot mark as read, start execution, backfill external history or expand all dependents. Mark boundaries for streams and point commands without navigable history. Live frames do not need synthetic pages.
+
+### 6.5 Documents, files and media
+
+| Entry | Selection and ordering | Available without expansion |
+| --- | --- | --- |
 | Editors and workspace documents | Parent, tree anchor, date, range, fold state, row and column, status or search. Define separate tree and hit order | Breadcrumb, selection summary, sync and undo status. Slice long nodes, wide tables and comments. Owner handles full subtree actions |
 | Attachments, shares, export and import | Manifests and failures by message, order, type, stage and status. Message captures follow session order | Separate metadata, thumbnail, preview and original. Even a 100 MiB attachment avoids UI reassembly. Confirm scope, freeze visible relationships, produce in pieces and publish only after sealing. Preserve independent limits and gap reporting |
 | Terminal, preview and runtime | List by session, machine, instance, endpoint, time and severity. Ordered events and interval-based scrollback | Connection, owner, dimensions, state and progress. Flow-controlled terminal, tunnels and simulator media. Repaint the original terminal at current size. No key replay. Discard stale frames only for replaceable visuals. No silent ordered byte loss |
 | File and preview origins | Address by authorized session and actual project root, worktree, individually selected local file or attachment reference. Filter annotations by session, logical URL, state, turn and position | Copyable working directory or reason unavailable. Copying a path grants no read access. Device operations, endpoints and processes have separate identities, states and lifetimes. Keep public web access separate from private control credentials |
-- Jump to group 200 with one loaded group. A 101st process falling outside the sample cannot prove exit. A new approval in a collapsed child invalidates parent and badge. Check the distinct sets for mark-all-read and expanded-item deletion under account, time zone and filter changes.
-
-Approval choices, batch errors, share management, export results and capabilities can all span pages. Loading a page cannot mark as read, start execution, backfill external history or expand all dependents. Mark boundaries for streams and point commands without navigable history. Live frames do not need synthetic pages.
-
-**Navigation scope.** Native Mine retains visible conversation groups with matching members. Explicit assignee filters override it and matching children can stand alone when parents are filtered. Follow the status contract for global Later and Settled groups in time and project views. Home search has its own archive option independent of list filters. The desktop palette includes four recent non-tab sessions for empty input and at most eight sessions mixed with commands for a query. Rank slash items across sources before taking the first thirty. All such limits permit smaller pages.
-
-**Catalog and prefetch.** A gap rebuilds only the affected baseline. Old heartbeats, pending creations and local caches cannot confirm a remote refresh. Rust selects at most 20 prefetch candidates using foreground watches and the activity index. Process one at a time under existing rules, checking synced progress first. Cancel relevant warming when hidden or opened in the foreground. Preserve pending local edits. The frontend never enumerates every visible ID.
-
-Ordinary workspace system summaries may be cached for display only while account, selected workspace and purpose still match. Withdraw on unknown mode, lost eligibility, disabling or expiry. Stale catalogs cannot overwrite a newer push. Reading widgets, warming windows and seeing notifications never advance read position.
 
 The displayed session can differ from the attachment's storage session. Rust resolves the authorized original reference and checks the relationship, scope and current read rights. A window-supplied storage ID is insufficient. Isolate HTML and Markdown preview origins. Only authorized project documents may resolve relative resources within their root, with count, total byte and concurrency caps. Standalone attachments cannot use relative links to read machine files. Release those reads when the preview closes.
 
-## Code Collab V3 through the same contract
+## 7. Code Collab V3
 
 File listing, file content, change listing and change content are four projections. Saving is a command. Rust owns upstream cursors, handles, comparisons, decoding, indexes and drafts. UI gets authorized service references only. Keep the remote [V3](code-collab-v3.md) semantics. A local page can expose part of a remote response if Rust retains the unsent portion or explicitly invalidates it.
 
-### Routing and access
+| Client need | Capability in Rust | Position or continuation | Definition |
+| --- | --- | --- | --- |
+| Directories and search | `Browse` | Root, directory, path or search cursor | [§7.2](#72-directories-search-and-file-reads) |
+| Open file or go to line | `Files` | File version, line or byte offset | [§7.2](#72-directories-search-and-file-reads) |
+| List changes | `DiffList` | Registered root, comparison, filters and order | [§7.3](#73-comparison-and-diff-reads) |
+| Inspect change | `Diff` | Path, side and range within one comparison | [§7.3](#73-comparison-and-diff-reads) |
+| Save | `Save` | Original digest, target identity, draft revision and save identity | [§7.4](#74-save-and-reconciliation) |
+
+### 7.1 Routing, authorization and read-only behavior
 
 Authorize the child session before resolving the owner. Establish context per registered root. Intersect end-to-end `Local`, `Streams` and `E2ee` support for `Browse`, `Files`, `DiffList`, `Diff` and `Save` independently. Listing grants no body access. Save requires Files on the same plane. Bind principal, workspace, machine, session and owner, root, instance, capability and grant generations, source and methods at every hop. Handles, digests, caches and supplied paths grant no access.
 
-Show synchronized history separately from historical Turn Diff served by a machine in ordinary workspaces. A session reader needs a route that can verify scope to receive the latter. File queries, reads and live Diff additionally require an owner-confirmed registered root or independently applicable machine rights, including for Guests. The current Rust client selects ordinary Streams V3 only for the owner. For other readers check issuer and Host support under [V3 section 3](code-collab-v3.md). Disable only the affected reads when unsupported. Encrypted file browsing and reading require owner machine-read authority. Historical Diff needs session read. Live Diff also needs machine read for roots without proven exclusivity. Every save stage requires machine write, request proof and applicable execution admission. Guests cannot write. Recheck every page, block, inline body, cache hit, replay and delivery. Validate root and target identity by path and restrict sensitive paths.
+Ordinary workspaces distinguish synced history from historical Turn Diff served by the machine. The current Rust client selects ordinary Streams V3 only for machine owners. For other users check issuer and Host support under [V3 section 3](code-collab-v3.md). Missing support disables only the affected reads.
+
+| Action | Ordinary workspace | Encrypted workspace |
+| --- | --- | --- |
+| Historical Turn Diff | Session read rights and a route that verifies scope | Session read rights |
+| File browsing and reading | Owner-confirmed registered root scope or independent machine rights, including for Guests | Machine-owner read authority |
+| Live Diff | Same as file reading | Also requires machine read rights on nonexclusive roots or when exclusivity is unknown |
+| Every save step | Machine write authority, call proof and corresponding execution registration. No Guest writes | Same requirements with encrypted workspace proof rules |
+
+Revalidate each page, chunk, inline result, cache hit, replay and delivery. Check root and target identity for each path and protect sensitive paths.
 
 Only positive initial evidence of inapplicable capability plus existing policy permits a separately authorized compatibility path. Never downgrade after V3 selection, failure, denial, overflow, unknown evidence or mismatch. Renegotiate a read at most once on context mismatch and discard stale references. Reconcile writes by original identity only. Mobile can remain read-only. Shared Rust alone cannot advertise new writing capabilities.
 
 Pure V3 reads cannot activate filesystem watches, publish shared indexes, create directories or migrate evidence stores. The host owns watches. Any explicit index write on an older path requires separate authority and cannot run as part of read-only viewing or continuation. Clients querying only the main root can report only that root’s coverage.
 
-### Locating files from trees, search and history
+### 7.2 Directories, search and file reads
 
-- **Tree, Quick Open, mentions and session links.** Page `query(dir)` per directory. Use `search` per root and `check` for at most 128 paths in request order. V3 defaults to 64 rows, maximum 128 subject to actual envelope limits. Main root first then member roots by ID. Root and path identify each entry. Continue directories and roots independently. Expose actual root coverage. Cold order is discovery. Folder-first and name order require a matching index. Merge hot results by descending integer score, root and path bytes only if rank versions match and every root has a candidate or has ended. Present provisional results by root when missing or incomparable. Avoid any dependence on full file inventories, `query(index)` or re-sorting accumulated pages.
-- **Preview, line seek and refresh.** Open known paths via `query(file)`. Verify metadata and optional inline in one context. Resume `read` via `nextOffset`. Use one-based `locateLine` and incrementally build a sparse index via `seekCursor`. Handle UTF-8, CRLF, BOM, mixed endings, long lines and EOF across blocks. Keep `knownDigest` refresh separate from seek. An unchanged result cannot advance a draft baseline. Absolute paths, home paths and standalone files require separate grants.
-- **Changes.** `diff` distinguishes branch, uncommitted, default root policy and selected Turn. Freeze `comparisonId`, baseline, membership and both versions per root. Default to path byte order. Filter by status or path prefix. Group flat, by directory or status. Rust indexes fixed comparisons for filters or sorts unavailable upstream and reports interim coverage. List metadata, proven statistics and selection only. Distinguish gaps, root failures, caps, binaries, mode changes, renames, additions, deletions and missing sides. Only a complete successful branch set can replace sidebar state. Retain comment positions. Never substitute current bytes for historical evidence.
-- **Detail.** A known Turn and path support direct lookup. Use the original comparison to expand prior rows. Fetch one or up to 16 path descriptors, then page hunks per file. `diff-read` allows up to 16 ranges within one comparison. Resume via `nextIndex` and `nextOffset`. On a short final item request only its suffix and preserve subsequent original endpoints. Reject the entire batch on cross-scope references, stale comparison or revocation. Verify source, side, range and content key. Validate the entire side or independently verifiable patch segment before decoding. Inline saves a read with identical checks. Defer over-budget work. Never present a slice as complete content, line counts or full copy. Refresh baseline and location on invalidation. Isolate individual file failures. Cache only in the authorized domain under existing retention rules. No unapproved encrypted-workspace plaintext on disk.
-- **Transfer.** V3 has a 262,144-byte envelope limit per direction per hop. At most 65,536 raw bytes per block and 16 blocks with 262,144 raw bytes combined per response. Bound decompression and check length, version, continuity and digest per block. Remeasure outer frames. Text, saves and each side of Diff have a 10 MiB limit. Standard binary preview is 5 MiB. Separate large-file capability and entitlements can allow up to 100 MiB, with 25 MiB for Office preview and any tighter client limits. Stream verified bytes to destination. Do not bypass authorization or reassemble in UI.
+**Directories and search**
 
-### Editing and saving one change
+Page `query(dir)` per directory. Use `search` per root and `check` for at most 128 paths in request order. V3 defaults to 64 rows, maximum 128 subject to actual envelope limits. Main root first then member roots by ID. Root and path identify each entry. Continue directories and roots independently. Expose actual root coverage. Cold order is discovery. Folder-first and name order require a matching index. Merge hot results by descending integer score, root and path bytes only if rank versions match and every root has a candidate or has ended. Present provisional results by root when missing or incomparable. Avoid any dependence on full file inventories, `query(index)` or re-sorting accumulated pages.
 
-Rust uses `requireDigest` to verify all bytes and preserve original version, formatting and digest. UI edits addressed slices only. Freeze the draft version and verify the full result for save. Use `single` when it fits, otherwise `begin → put → commit`, at most 640 blocks. Bind `saveId`, target identity, base version, base digest and new digest. After reconnect request `status` with a fresh request number, verify upload generation and bitmap, and fill gaps only. Serialize `abort` with commit. Unknown commit forbids a new identity, protocol switch or automatic overwrite. `content_matches` proves equality only. Retain drafts on conflict and fetch authorized disk content via `diskRef`. Require merge or overwrite confirmation and a new baseline for a new save. Acknowledge the frozen version only. Later input remains.
+**Files, line lookup and refresh**
 
-## Falsification tests
+Open known paths via `query(file)`. Verify metadata and optional inline in one context. Resume `read` via `nextOffset`. Use one-based `locateLine` and incrementally build a sparse index via `seekCursor`. Handle UTF-8, CRLF, BOM, mixed endings, long lines and EOF across blocks. Keep `knownDigest` refresh separate from seek. An unchanged result cannot advance a draft baseline. Absolute paths, home paths and standalone files require separate grants.
 
-- Hold viewport fixed and multiply rows by ten, testing cold and warm opens separately. Warm first-screen transfer, row objects and reads cannot grow linearly with total size. A cold screen waits only for its dependencies. Search and totals report progress. Record latency percentiles for first usable page, echo, navigation, Stop and clearing on revocation. Separate service cost and round trips.
-- Compare tied and missing keys, cross-page children, direction changes, empty intermediate pages, oversized rows, concurrent changes and time boundaries against the full authorized snapshot. A complete traversal at every supported page budget must match item for item. Reject late results after navigation, expiry, filter change, revocation and closure.
-- In one renderer simultaneously scroll history, compose Chinese, page a 30,000-node outline, view a 16-megapixel image and read a large Diff. Exercise double buffering, frequent changes, slow channels, window churn, reconnect and prolonged reverse scrolling. Peak renderer memory must stay within 32 MB. Memory cannot grow with pages visited or allocate the full image, tree or both file bodies. Exhaust ordinary capacity and still stop, close and revoke.
-- Cross desktop and both native clients with local, ordinary remote and encrypted V3. Include old capabilities, missing roots, expired Turns, changed baselines, short reads, read-only operation and lost save replies. Check the server avoids reconstructing the entire comparison on every page.
+### 7.3 Comparison and diff reads
 
-## Evidence and gaps
+**Change list**
+
+`diff` distinguishes branch, uncommitted, default root policy and selected Turn. Freeze `comparisonId`, baseline, membership and both versions per root. Default to path byte order. Filter by status or path prefix. Group flat, by directory or status. Rust indexes fixed comparisons for filters or sorts unavailable upstream and reports interim coverage. List metadata, proven statistics and selection only. Distinguish gaps, root failures, caps, binaries, mode changes, renames, additions, deletions and missing sides. Only a complete successful branch set can replace sidebar state. Retain comment positions. Never substitute current bytes for historical evidence.
+
+**Change details**
+
+1. Look up a known Turn and path directly. Expand old rows with the original comparison. Fetch one or up to 16 path descriptors and page hunks by file.
+2. `diff-read` allows up to 16 ranges within a comparison. Resume via `nextIndex` and `nextOffset`. On a short last item request only its suffix and preserve subsequent original endpoints. Reject the entire batch on cross-scope references, stale comparison or revocation.
+3. Verify source, side, range and content key. Validate the entire side or an independently verifiable patch segment before decoding. Inline saves a read with identical checks. Defer over-budget work. Never present a slice as complete content, line counts or full copy.
+4. Refresh baseline and location on invalidation. Isolate individual file failures. Cache only in the authorized domain under existing retention rules. No unapproved encrypted-workspace plaintext on disk.
+
+### 7.4 Save and reconciliation
+
+1. Rust verifies all bytes under `requireDigest` and retains the source version, format and digest. The UI edits addressed slices. Freeze the draft revision and validate the complete result.
+2. Use `single` if it fits, otherwise `begin → put → commit` with at most 640 chunks. Pin `saveId`, target identity, original version and both digests.
+3. Reconnect with a new request number for `status`. Check the upload generation and bitmap. Send only missing chunks. Serialize `abort` with commit. An unknown outcome forbids changing IDs, switching protocols or automatic overwrite. `content_matches` proves content equality only.
+4. On conflict keep the draft and read authorized disk content through `diskRef`. Save under a new baseline only after user merge or overwrite confirmation. A reply acknowledges the frozen version and preserves intervening edits.
+
+### 7.5 Transport limits
+
+| V3 unit | Limit |
+| --- | --- |
+| Complete message per direction per hop | 262,144 bytes including envelope |
+| Each block | 65,536 raw bytes |
+| Each response | Up to 16 blocks totaling at most 262,144 raw bytes |
+| Text, saves and each side of a Diff | 10 MiB |
+| Standard binary preview | 5 MiB |
+| Large reads with independent capability and entitlement | Up to 100 MiB, with 25 MiB for Office preview. Tighter client limits still apply |
+
+Bound decompression and check length, version, continuity and digest per block. Remeasure outer frames. Stream verified bytes to the destination. Do not bypass authorization or reassemble in the UI.
+
+These limits apply between Rust and its V3 peer. The personal service still pages or chunks results for the renderer under [§5.2 Message limits and flow control](#52-message-limits-and-flow-control). A valid V3 response need not fit one UI page.
+
+## 8. Example of moving a watch between history anchors
+
+For example, `history(session, messages)` reads 24 rows around user message `m7`. A row carries tool name, state and an output reference. Expanding requests the first range of output version `v4`. Continue an append at the confirmed offset only with proof of unchanged prefix. Re-read edits from the earliest affected position. Never splice different content versions. Collapse cancels pending reads.
+
+```text
+w1 → view/watch {query: history(s1, messages), window: around(m7), rows: 24, bytes: 32768}
+  → {page: {revision: r3, items: […], before: a, after: b, consistency: snapshot, coverage: partial, sync: local}}
+view/changed {watchId: w1, seq: 1, revision: r4, affected: [m7]}
+q1 → view/read {watchId: w1, seenSeq: 1, ifRevision: r3}
+  → {base: r3, revision: r4, replaced: [m7], before: c, after: d, coverage: partial, sync: local}
+w2 → view/watch {replace: w1, window: around(m9)}
+  → {page: …}
+```
+
+Request numbers appear on the left. Connection identity, row fields and replacement page details are omitted. The first read returns a snapshot. A notification invalidates one row. The reread carries the observed sequence and prior revision. Only [§4.2](#42-invalidation-and-acknowledgement) permits a partial replacement. The final request moves the watch and obtains new page boundaries.
+
+## 9. Conformance scenarios
+
+| Scenario | Exercise and pass condition | Definition |
+| --- | --- | --- |
+| Cold and warm paths | Hold viewport fixed and multiply rows by ten, testing cold and warm opens separately. Warm first-screen transfer, row objects and reads cannot grow linearly with total size. A cold screen waits only for its dependencies. Search and totals report progress. Record latency percentiles for first usable page, echo, navigation, Stop and clearing on revocation. Separate service cost and round trips. | [§5.4](#54-service-side-resource-limits) |
+| Ordered traversal | Compare tied and missing keys, cross-page children, direction changes, empty intermediate pages, oversized rows, concurrent changes and time boundaries against the full authorized snapshot. A complete traversal at every supported page budget must match item for item. Reject late results after navigation, expiry, filter change, revocation and closure. | [§3](#3-lookup-filtering-and-pagination) |
+| Cross-page operations | Jump to group 200 with one loaded group. A 101st process falling outside the sample cannot prove exit. A new approval in a collapsed child invalidates parent and badge. Check the distinct sets for mark-all-read and expanded-item deletion under account, time zone and filter changes. | [§6](#6-query-catalog-and-definitions) |
+| Renderer peak | In one renderer simultaneously scroll history, compose Chinese, page a 30,000-node outline, view a 16-megapixel image and read a large Diff. Exercise double buffering, frequent changes, slow channels, window churn, reconnect and prolonged reverse scrolling. Peak renderer memory must stay within 32 MB. Memory cannot grow with pages visited or allocate the full image, tree or both file bodies. Exhaust ordinary capacity and still stop, close and revoke. | [§5](#5-memory-budget-per-renderer) |
+| V3 reads and saves | Cross desktop and both native clients with local, ordinary remote and encrypted V3. Include old capabilities, missing roots, expired Turns, changed baselines, short reads, read-only operation and lost save replies. Check the server avoids reconstructing the entire comparison on every page. | [§7](#7-code-collab-v3) |
+
+## A. Implementation gaps and references
 
 - Follow [group permissions](pinned-session-sections.md), [status](sidebar-status-view.md), [command candidates](command-mention-triggers.md), [prefetch](session-background-prefetch.zh.md) and [usage caching](usage-detail-cache.md). [Desktop](../packages/components/src/components/sidebar-updated-session-list.tsx#L436-L452) separates Later and Settled. Time or project groups on [iOS](https://github.com/LodyAI/lody-ios/blob/8ea53b43e0e70cf88bf3aaab903416e295f479f4/packages/LodyKit/Sources/LodyKit/Sessions/InboxSections.swift#L624-L644) and [Android](https://github.com/LodyAI/lody-android/blob/e3c89b0c368693655cb3af7e8486fc787bd8b403/app/src/main/kotlin/app/lody/android/home/ChatListModel.kt#L270-L288) currently extract only Settled. Test the shared rule during migration.
 - Compare [GitHub mentions](https://github.com/LodyAI/lody-ios/blob/8ea53b43e0e70cf88bf3aaab903416e295f479f4/packages/LodyKit/Sources/LodyKit/Cloud/GitHubMentions.swift#L23-L39), [mark-all-read](https://github.com/LodyAI/lody-android/blob/e3c89b0c368693655cb3af7e8486fc787bd8b403/app/src/main/kotlin/app/lody/android/home/ChatListModel.kt#L436-L565), [project index](https://github.com/LodyAI/lody-android/blob/e3c89b0c368693655cb3af7e8486fc787bd8b403/app/src/main/kotlin/app/lody/android/home/ProjectIndex.kt#L128-L185), [feedback source](../packages/components/src/components/settings/feedback-setting.tsx#L320-L336) and [reminder scope](../packages/components/src/hooks/use-session-actions.ts#L997-L1104).
