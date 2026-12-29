@@ -58,7 +58,11 @@ import { Toggle } from '@lody/ui/toggle';
 import { Tooltip } from '@lody/ui/tooltip';
 import { userAtom } from '@/atoms';
 import { navigationSidebarVisibleAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
-import { isElectronRenderer, isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import {
+  useMacWindowControls,
+  useMacWindowControlsOverPage,
+} from '@/hooks/use-mac-window-controls';
+import { isElectronRenderer } from '@/lib/electron';
 import { openTodayWindow } from '@/lib/desktop-window';
 import { currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { isNativeAppShell } from '@/lib/native-platform';
@@ -898,7 +902,8 @@ export function TodayToolbar(props: {
 }) {
   const sidebarVisible = useAtomValue(navigationSidebarVisibleAtom);
   const showSidebar = useSetAtom(showNavigationSidebarAtom);
-  const fullscreen = useElectronFullscreen();
+  const macWindowControls = useMacWindowControls();
+  const macWindowControlsOverPage = useMacWindowControlsOverPage();
   const dragStyle = useWindowDragRegionStyle();
   const captionPadStyle = useWindowsCaptionPadStyle();
   const captionRowPadStyle = useWindowsCaptionRowPadStyle();
@@ -909,11 +914,9 @@ export function TodayToolbar(props: {
   const surface = props.surface ?? 'page';
   const standalone = surface === 'standalone';
   const exemptClassName = dragStyle ? WINDOW_DRAG_EXEMPT_CLASS : undefined;
-  const besideTrafficLights =
-    (standalone || !sidebarVisible) &&
-    !isNativeAppShell() &&
-    isMacOSElectronRenderer() &&
-    !fullscreen;
+  const besideTrafficLights = standalone
+    ? macWindowControls
+    : !sidebarVisible && macWindowControlsOverPage;
   return (
     <div
       {...stylex.props(

@@ -8,7 +8,13 @@ import { WINDOW_DRAG_REGION_CLASS } from '@/ui/window-drag-region';
 import { cn } from '@lody/views/lib/cn';
 import { sidebar } from './sidebar.tokens.stylex';
 
-export const NAVIGATION_RAIL_WIDTH = 56;
+const RAIL_WIDTH = 56;
+/** The macOS window buttons end at x=76; the rail holds all three. */
+const RAIL_WIDTH_WITH_WINDOW_CONTROLS = 84;
+
+export function getNavigationRailWidth(windowControls: boolean): number {
+  return windowControls ? RAIL_WIDTH_WITH_WINDOW_CONTROLS : RAIL_WIDTH;
+}
 
 export type NavigationRailItem = {
   readonly id: string;
@@ -36,7 +42,7 @@ export function NavigationRail({
   sections: readonly NavigationRailItem[];
   pages: readonly NavigationRailItem[];
   footer: ReactNode;
-  /** Leaves the first row to the macOS window buttons. */
+  /** Holds the macOS window buttons: a wider rail that leaves them the first row. */
   windowControlsInset?: boolean;
   wrapPage?: (id: string, button: ReactNode) => ReactNode;
 }) {
@@ -45,7 +51,7 @@ export function NavigationRail({
     <nav
       aria-label={t('sidebar.rail.label', 'Main navigation')}
       data-navigation-rail=""
-      {...stylex.props(styles.rail)}
+      {...stylex.props(styles.rail, windowControlsInset && styles.railWithWindowControls)}
     >
       <div
         aria-hidden="true"
@@ -119,11 +125,17 @@ const styles = stylex.create({
     flexDirection: 'column',
     alignItems: 'center',
     flexShrink: 0,
-    width: NAVIGATION_RAIL_WIDTH,
+    width: RAIL_WIDTH,
     height: '100%',
     userSelect: 'none',
     backgroundColor: themeColors.sidebar,
     color: themeColors.sidebarForeground,
+  },
+  /** Centers the column under the middle window button (x=46). */
+  railWithWindowControls: {
+    boxSizing: 'border-box',
+    width: RAIL_WIDTH_WITH_WINDOW_CONTROLS,
+    paddingLeft: 8,
   },
   top: { width: '100%', height: 8, flexShrink: 0 },
   topInset: { height: 44 },
