@@ -2792,6 +2792,7 @@ export interface SessionChatInterfaceProps {
   onOpenPrTab?: (args: SelectedPrTab) => void;
   /** Session associated with the header Browser button. Defaults to `session`. */
   browserActionSession?: SessionMeta | null;
+  onOpenSwarm?: () => void;
   /** Called when the user wants to open the Browser panel. */
   onOpenBrowser?: () => void;
   onOpenIosSimulator?: () => void;
@@ -2974,6 +2975,7 @@ export const SessionChatInterface = memo(
       onShareAsImage,
       onOpenPrTab,
       browserActionSession,
+      onOpenSwarm,
       onOpenBrowser,
       onOpenIosSimulator,
       onOpenAndroidEmulator,
@@ -9790,6 +9792,7 @@ export const SessionChatInterface = memo(
                                 ? handleQueuedEditConfigOptionChange
                                 : handleConfigOptionChange
                             }
+                            onOpenSwarm={onOpenSwarm}
                             onSendMessage={handleSendMessage}
                             onRestoreSession={onRestoreSession ?? toolbarActions?.onRestoreSession}
                             onStop={() => {

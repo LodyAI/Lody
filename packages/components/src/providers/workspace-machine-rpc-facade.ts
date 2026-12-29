@@ -1469,7 +1469,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
   const requestSessionLiveStatus = async (
     machineId: MachineId,
     sessionId: SessionId,
-    options?: { timeoutMs?: number }
+    options?: { timeoutMs?: number; includeSwarm?: true }
   ): Promise<SessionLiveStatusResponse | null> => {
     const failure = (error: string): SessionLiveStatusResponse => ({
       type: 'session/live-status_response',
@@ -1486,12 +1486,13 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
           machineId,
           workspaceId,
           method: 'session/live-status',
-          params: { sessionId },
+          params: { sessionId, ...(options?.includeSwarm ? { includeSwarm: true as const } : {}) },
           timeoutMs,
         });
         if (response && !response.ok) return failure(response.error);
         if (response?.ok) return SessionLiveStatusResponseSchema.parse(response.result);
       }
+      if (options?.includeSwarm) return failure('Local session required');
       if (deps.protectedContent) {
         if (!deps.requestEncryptedFeature) {
           return failure('Encrypted session live status is unavailable.');

@@ -963,6 +963,27 @@ describe('SessionChatInputArea submission feedback', () => {
     });
   }
 
+  it('opens /swarm board locally while keeping longer tasks on the normal path', async () => {
+    const onSendMessage = vi.fn<SessionChatInputAreaProps['onSendMessage']>(async () => true);
+    const onOpenSwarm = vi.fn();
+    const input = await renderComposer({
+      onSendMessage,
+      overrides: {
+        initialInputText: '/swarm board',
+        onOpenSwarm,
+        session: { id: 'swarm', cliType: 'builtin', agentType: 'antigravity' } as SessionMeta,
+      },
+    });
+    await submit('button');
+    expect(input.value).toBe('');
+    expect(onOpenSwarm).toHaveBeenCalledOnce();
+    expect(onSendMessage).not.toHaveBeenCalled();
+    const task = '/swarm board games';
+    await act(async () => input.edit(task, task.length));
+    await submit('button');
+    expect(onSendMessage.mock.calls[0]?.[0]).toMatchObject([{ type: 'text', text: task }]);
+  });
+
   it.each([true, false])(
     'retires command hydration only after /compact acceptance=%s',
     async (accepted) => {

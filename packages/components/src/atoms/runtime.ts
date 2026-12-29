@@ -498,7 +498,7 @@ export type WorkspaceRuntime = {
   requestSessionLiveStatus?: (
     machineId: MachineId,
     sessionId: SessionId,
-    options?: { timeoutMs?: number }
+    options?: { timeoutMs?: number; includeSwarm?: true }
   ) => Promise<SessionLiveStatusResponse | null>;
   requestSessionSteer: (
     machineId: MachineId,

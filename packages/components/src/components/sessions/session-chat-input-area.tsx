@@ -894,6 +894,7 @@ export interface SessionChatInputAreaProps {
     value: AcpConfigOptionValue,
     options?: { preserveUnlisted?: boolean }
   ) => void;
+  onOpenSwarm?: () => void;
   onSendMessage: (
     inputBlocks: SessionInputBlock[],
     agentRole: SessionTurnAgentRoleSelection,
@@ -1064,6 +1065,7 @@ export const SessionChatInputArea = memo(
       onModeChange = NOOP_MODE_CHANGE,
       onModelChange,
       onConfigOptionChange,
+      onOpenSwarm,
       onSendMessage,
       onStop,
       onRestoreSession,
@@ -2605,6 +2607,27 @@ export const SessionChatInputArea = memo(
         // An edit saves through the host; scheduling and busy routing do not apply.
         const editing = queueEditRef.current !== null;
         const scheduledAt = editing ? null : scheduled.at;
+        const currentValue = textareaRef.current ? getComposerText(textareaRef.current) : userInput;
+        // The exact interactive command is local even while a turn is running.
+        // Leave mixed input, queued edits, schedules and ordinary swarm tasks alone.
+        if (
+          onOpenSwarm &&
+          activeAgentType === 'antigravity' &&
+          activeCliType === 'builtin' &&
+          currentValue.trim() === '/swarm board' &&
+          !editing &&
+          !scheduledAt &&
+          !pendingImages.length &&
+          !pendingFiles.length &&
+          !replyToRef.current &&
+          !commentReferencesRef.current.length &&
+          !visualAnnotationReferencesRef.current.length &&
+          !getSessionPastedTextDrafts(session.id).length
+        ) {
+          clearInput();
+          onOpenSwarm();
+          return;
+        }
         if (isArchived) {
           capturePostHogEvent(postHog, 'session/input_blocked', {
             reason: 'session_archived',
@@ -2670,7 +2693,6 @@ export const SessionChatInputArea = memo(
           );
           return;
         }
-        const currentValue = textareaRef.current ? getComposerText(textareaRef.current) : userInput;
         const inlinePolicy = getComposerInlineAttachmentsPolicy(workspaceId);
         const keptAttachmentBlocks = editing
           ? (queueEditRef.current?.keptBlocks ?? []).filter(
@@ -3007,6 +3029,9 @@ export const SessionChatInputArea = memo(
       },
       [
         beginSubmission,
+        activeAgentType,
+        activeCliType,
+        onOpenSwarm,
         onSendMessage,
         clearInput,
         clearPendingImages,

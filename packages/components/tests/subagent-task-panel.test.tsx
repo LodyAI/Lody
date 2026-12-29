@@ -9,6 +9,9 @@ import {
 } from '../src/components/ai-gui/subagent-task-panel';
 import { SubagentRunMessageList } from '../src/components/ai-gui/subagent-run-history';
 import { SubagentRunHistory } from '../src/components/ai-gui/view';
+import { SwarmPanel, indexBoard } from '../src/components/sessions/swarm-board';
+import type { SwarmBoard } from '@lody/shared/local-machine-rpc';
+import type { SessionId, MachineId } from '@lody/shared';
 import { initI18n } from '../src/i18n';
 
 (
@@ -77,6 +80,77 @@ describe('SubagentTaskPanel', () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+  });
+
+  it('shows a live swarm, revalidates after disconnect, and fences late results across tabs', async () => {
+    const board: SwarmBoard = {
+      title: 'Board A',
+      truncated: false,
+      members: ['lead', 'calc', 'calc-2'].map((name) => ({
+        name,
+        role: 'worker',
+        steps: 3,
+        tool: 'read_board',
+        state: 'working',
+        failed: false,
+        lastRead: 0,
+        model: 'model',
+      })),
+      posts: ['@calc @CALC @lead', '@all', 'abc@calc-2.com'].map((text, i) => ({
+        text,
+        seq: i + 1,
+        agent: 'lead',
+        time: '09:10',
+      })),
+    };
+    expect(indexBoard(board).edges).toEqual([
+      { from: 'lead', to: 'calc', count: 2 },
+      { from: 'lead', to: 'calc-2', count: 1 },
+    ]);
+    vi.useFakeTimers();
+    try {
+      const refresh = () =>
+        act(async () => {
+          await vi.advanceTimersByTimeAsync(1500);
+        });
+      const machineId = 'test' as MachineId;
+      const sessionId = 'alpha' as SessionId;
+      const response = {
+        success: true as const,
+        type: 'session/live-status_response' as const,
+        machineId,
+        sessionId,
+        state: 'running' as const,
+        observedAtMs: 1,
+        swarm: board,
+      };
+      const late = Promise.withResolvers<typeof response>();
+      const load = vi
+        .fn()
+        .mockResolvedValueOnce(response)
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockResolvedValueOnce({ ...response, swarm: { ...board, title: 'Resumed' } })
+        .mockReturnValueOnce(late.promise)
+        .mockResolvedValueOnce({ ...response, sessionId: 'beta', swarm: null });
+      const mount = (id: SessionId) =>
+        root.render(
+          <SwarmPanel key={id} source={{ load, sessionId: id, machineId }} onClose={() => {}} />
+        );
+      await act(async () => mount(sessionId));
+      expect(container.querySelectorAll('[data-testid="swarm-member"]')).toHaveLength(3);
+      await refresh();
+      expect(container.textContent).toContain('Board A');
+      expect(container.querySelector('[role="status"]')).toBeTruthy();
+      await refresh();
+      expect(container.textContent).toContain('Resumed');
+      await refresh();
+      await act(async () => mount('beta' as SessionId));
+      await act(async () => late.resolve(response));
+      expect(container.textContent).not.toContain('Board A');
+      expect(container.textContent).toContain('/swarm');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   const render = (
