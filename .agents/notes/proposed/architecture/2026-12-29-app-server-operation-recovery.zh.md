@@ -8,11 +8,12 @@ PR: [#5539](https://github.com/LodyAI/Lody/pull/5539)
 
 ## 摘要
 
-同一条连接既承载可重读的视图，也承载可能已经生效的命令。重放所有请求会重复执行，把所有状态交给窗口重建又会耗尽内存。建议由业务持有方查证提交结果，个人 Rust 服务按视口提供数据，独立包在受限环境中实现业务。需要评审三项能分别取舍的决定。
+同一条连接既承载可重读的视图，也承载可能已经生效的命令。重放所有请求会重复执行，把所有状态交给窗口重建又会耗尽内存。建议由业务持有方查证提交结果，个人 Rust 服务按视口提供数据，独立包在受限环境中实现业务。以下决定可以分别评审。
 
 - [操作恢复](../../../../specs/rust-app-server-protocol.zh.md)改变桌面成功与重试的含义，部分结果只能保留未知。
 - [按需读取](../../../../specs/rust-app-server-views.zh.md)改变文档、索引、草稿和内存的归属，涉及三端的编辑响应与资源成本。
 - [独立工作区插件](../../../../specs/workspace-plugins.zh.md)允许经过验证的外部版本承担 Today，改变静态分发的信任边界，需要单独决定是否允许安装和迁移。
+- [Web 部署](../../../../specs/rust-app-server-protocol.zh.md#68-独立-web-的切换条件)可以先复用无特权 SDK。允许独立服务接手真实工作区还要决定浏览器能否保管身份、如何保障恢复和内存上限。
 
 ## 为什么要单独评审桌面协议
 
@@ -27,6 +28,28 @@ PR: [#5539](https://github.com/LodyAI/Lody/pull/5539)
 - [撤回与切换引擎](https://github.com/LodyAI/Lody/pull/5334)暴露了本地修改和执行机观察时间不同的问题。执行机可能在前一轮自然结束时提取下一条，期间没有停止请求。窗口删除一行、同步成功或收到传输确认，都不足以证明执行机在取走之前已经撤回了该行。
 - [桥接层流控](https://github.com/LodyAI/Lody/pull/5437)与[断线恢复](https://github.com/LodyAI/Lody/pull/5431)各有作用。移除整条连接的重放时仍需保留逐窗口流控、独立的控制容量和失效信号。文档可从已合入版本追赶，终端字节不能合并。给所有视图都加逐帧日志，或让每个文本片段都触发重新读页，都会拖慢常用路径。
 - 按旧桥的方法名统一决定重试和退出等待，看似能少写一张动作表，却丢失了决定动作性质的信息。[iOS 的读集合](https://github.com/LodyAI/lody-ios/blob/8ea53b43e0e70cf88bf3aaab903416e295f479f4/packages/LodyKit/Sources/LodyKit/Cloud/RustRuntimeBackend+Calls.swift#L5-L64)包含能[改名或移除机器](https://github.com/LodyAI/lody-ios/blob/8ea53b43e0e70cf88bf3aaab903416e295f479f4/packages/LodyKit/Sources/LodyKit/Cloud/MachineSettingsCloud.swift#L19-L65)的入口。[Android 共享策略](https://github.com/LodyAI/lody-android/blob/e3c89b0c368693655cb3af7e8486fc787bd8b403/app/src/main/kotlin/app/lody/android/runtime/rust/RustCloudRuntime.kt#L1556-L1573)可以回传新值却只改了缓存。因而按实际子动作声明副作用，在真实持有方划分完成条件。相同的边界也适用于读取。只有覆盖范围足够的证据才能决定默认账号、全部已读或结束进程，首屏和采样的缺行没有这种证明力。
+
+## SDK 与服务各自复用什么
+
+[桌面成员关系监听](../../../../packages/components/src/hooks/use-desktop-workspace-membership-sync.ts#L13-L45)会通知账号存储刷新，[云端适配](../../../../packages/components/src/providers/cloud-platform-api.ts#L285-L351)另管监听与登录状态。仅把 Convex 客户端搬进公共 SDK，会让每种显示环境继续接触账号凭据，并把同一账号的上游监听和页面绑在一起。建议由个人服务统一核验来源，SDK 只复用调用方的窗口、重连与确认逻辑。代价是服务要接管登录续期、跨窗口的上游订阅和后台任务的资源释放。
+
+一次变化接一次补读会多一次往返。即使直接推数据，若等上一条确认后才推下一条，连续刷新仍受往返时间限制。[按窗口累计确认](../../../../specs/rust-app-server-views.zh.md#43-确认与恢复)让多个小变化可以同时在途。代价是 SDK 必须预留它们同时占用的内存，还要核对前一版的正文和游标。限制到已有行替换和末尾追加，让跨页重排仍由持有索引的服务完成。
+
+## WebAssembly 的复用边界
+
+在 `9e656287da` 的 `apps/cli-rs` 下保留锁定依赖，用 `rustc 1.94.0-nightly (4fa80a5e7)` 以 `wasm32-unknown-unknown` 为目标逐包检查。浏览器验证使用 macOS、Playwright 1.58.2 和合成数据。
+
+| 验证范围 | 结果 |
+| --- | --- |
+| Rust 库 | `lody-app-protocol`、`lody-mobile-projection`、`lody-kernel`、`lody-ports` 和 `lody-wire` 构建通过。`lody-app` 在 `uuid` 的随机源选择处失败。`lody-core` 经 `lody-telemetry` 引入的 `tracing-appender` 依赖系统符号链接，同样失败 |
+| 个人服务 | `lody-client` 以及默认配置和 `connected` 的 `lody-app-server` 都未通过目标检查。除 `getrandom` 外，继续收集错误可见 `mio`、`fd-lock` 和 `libsqlite3-sys` 等阻塞 |
+| 浏览器运行 | 临时 Wasm 入口在 Chromium 145 和 WebKit 26 的专用 Worker 中调用现有握手状态机、20 行历史的页起点计算与轮次目标匹配。线性内存从 1,114,112 字节增至 1,179,648 字节，再重复 1,024 轮后大小不变。这只测了样例模块的线性内存 |
+| 持久配置 | 两种浏览器重启后都能读回[浏览器私有文件](https://developer.mozilla.org/en-US/docs/Web/API/FileSystemSyncAccessHandle)中的一个字节。各测 8 轮双标签竞争。第一个 Worker 刷盘后仍持有文件和[互斥锁](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API)，第二个标签均无法立即取得同名锁。终止第一个 Worker 后，第二个标签均能取得锁并读回该字节 |
+| 验证限制 | WebKit 临时上下文的存储探测失败。Firefox 启动超时，未取得结果。样例未运行拟议 SDK、完整服务、真实工作区接管或同步。单字节读回不能证明事务恢复或长期保留 |
+
+[Rust 目标说明](https://doc.rust-lang.org/rustc/platform-support/wasm32-unknown-unknown.html)和 [Tokio 运行时限制](https://docs.rs/tokio/1.54.1/tokio/#wasm-support)解释了为什么要拆开宿主依赖。锁定的[文档引擎](https://github.com/loro-dev/loro-repo/blob/6d397d237cf6383a42e46e953d5c03c14a646c96/rust/crates/loro-repo-engine/Cargo.toml#L20-L35)本身也依赖原生网络和存储，换掉命令行入口仍不够。
+
+[Worker 随时可能终止](https://developer.mozilla.org/en-US/docs/Web/API/Worker/terminate)。[网页信任边界](https://www.w3.org/TR/webcrypto/#security-considerations)也不会因编译语言改变。现有[个人保管](../../../../specs/e2ee/client-custody.zh.md)已说明同源代码的影响。因而将无特权 SDK 与独立宿主分开评审，不以一份能运行的 Wasm 文件推断密钥隔离或 32 MB 达标。
 
 ## 为什么让服务持有文档
 
@@ -77,6 +100,6 @@ PR: [#5539](https://github.com/LodyAI/Lody/pull/5539)
 
 ## 有限验证和剩余成本
 
-临时决策模型用固定身份、有限步骤和抽象字节额度检验双向分页、变更提示、显示授权、配置继承、跨日交接、更新接手和 Diff 短读。模拟同一快照下的过滤、并列键、空页及长字段。另用合成例子检查切号后的目录刷新、旧代可读但不能再写、不同动作的选集、迟到的认证步骤、写入后只补卡片以及预演后换包。它不执行存储、网络或密码操作。已有[发送测试](../../../../packages/components/tests/session-accepted-inputs.test.ts)和[反向请求测试](../../../../apps/cli-rs/bins/lody-app-server/tests/app_server_e2e/reverse_rpc_dispatch.rs)也只覆盖各自的当前路径。
+临时决策模型用固定身份、有限步骤和抽象字节额度检验双向分页、变更提示、显示授权、配置继承、跨日交接、更新接手和 Diff 短读。模拟同一快照下的过滤、并列键、空页及长字段。另用合成例子检查切号后的目录刷新、旧代可读但不能再写、不同动作的选集、迟到的认证步骤、写入后只补卡片以及预演后换包。另一个临时模型检查至多 10 步的推送、确认、补读与重开，覆盖不推送和 1、2、4 条在途额度。另测授权失效早于初值、切号后迟到的确认和 UTF-8 片段边界。模拟同一账号用相同参数重开时，仅凭查询标识会让旧结果覆盖新值，按每次监听区分回调后通过。模型不执行存储、网络或密码操作。已有[发送测试](../../../../packages/components/tests/session-accepted-inputs.test.ts)和[反向请求测试](../../../../apps/cli-rs/bins/lody-app-server/tests/app_server_e2e/reverse_rpc_dispatch.rs)也只覆盖各自的当前路径。
 
 这次没有验证实现延迟、Renderer 的 32 MB 峰值目标、真机系统密钥保管、平台安装许可或托管额度。实际成本包括服务侧的索引、持续同步、受保护的临时数据、文档峰值和编译隔离。若省去这些成本只能依赖客户端整包解密、在每页重扫全库或让插件处理原始密钥，就没有达到目标。

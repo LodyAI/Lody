@@ -17,7 +17,7 @@ A user sends a message with an image. The window reloads while a second device w
 | R2 | Identity and data protection across clients | Rust performs all Lody cryptography. The current identity and grants constrain every read, write and delivery. Connectivity, membership, device approval and content access are separately observable. |
 | R3 | Recovery after a disconnect | Recover durable operations after losing the request number. Report acceptance, persistence, sync, handoff and final outcome separately. Report unknown when evidence runs out. |
 | R4 | Offline edits and collaboration | Open documents on demand and retain unsent changes and conflicting input. Releasing a window leaves other windows and background work intact. |
-| R5 | Consistent actions across platforms | Desktop, native iOS, Android and trusted thin clients share action semantics where supported. Settings distinguish where a change was saved, sync and activation. |
+| R5 | Consistent actions across platforms | Desktop, native iOS, Android and trusted thin clients use a common Rust Client SDK. Supported actions, watch results and recovery rules mean the same thing across bindings. Settings distinguish where a change was saved, sync and activation. |
 | R6 | Independent extensions | Today and future plugins use the same restricted host capabilities. A host with the required capabilities needs no new core RPC for a new package. Mixed versions expose only compatible operations. |
 
 ### 1.2 Scope and conventions
@@ -46,11 +46,13 @@ The personal service interprets intent and checks authority. The components resp
 
 ```mermaid
 flowchart LR
-D[Desktop or native UI] -->|Local adapter| R[Personal Rust app-server]
-T[Thin client or trusted Web] -->|Secure system channel| R
+D[Desktop or native UI] -->|Platform binding| C[Rust Client SDK]
+T[Thin client or trusted Web] -->|Restricted binding| C
+C -->|In process, local IPC or trusted display channel| R[Personal Rust app-server]
+R -->|Deployment-specific access| B[Convex or self-hosted control service]
 R -->|System interaction| H[Trusted host]
 R -->|Scoped views and transactions| P[Isolated plugin Service]
-R -->|Sync and object storage| S[Workspace services]
+R -->|Document sync and object storage| S[Streams and object service]
 R -->|Separate authorization| A[Execution machine]
 ```
 
@@ -59,7 +61,7 @@ R -->|Separate authorization| A[Execution machine]
 | Desktop, native iOS and Android | Desktop runs a local service. A native app can embed that Rust service and use UniFFI. The same boundary applies within a process | If cloud connectivity fails, authorized local replicas can remain editable. The service retains pending sync work |
 | Remote thin client or Web with trusted display support | Connect to the user's personal service. Its admitted host is the encrypted workspace endpoint. The thin client handles display, input and protected system transport | Disconnect prevents fresh reads, save guarantees and independent merge. Temporarily retain only bounded unconfirmed input for the original identity to reconcile. Independent offline use requires a local service |
 
-All windows in a renderer share its 32 MB budget, including runtime, views, caches, dedicated workers and in-flight copies. The OS and personal service have separate costs. An embedded deployment must also account for this boundary under [Views §5 Memory budget per renderer](rust-app-server-views.md#5-memory-budget-per-renderer).
+All windows in a renderer share its 32 MB budget, including runtime, views, caches, dedicated workers and in-flight copies. The OS and native personal service count separately. The renderer budget still covers service code in a dedicated worker. An embedded deployment must also account for this boundary under [Views §5 Memory budget per renderer](rust-app-server-views.md#5-memory-budget-per-renderer).
 
 ### 2.2 Lifecycle of an operation
 
@@ -73,13 +75,49 @@ All windows in a renderer share its 32 MB budget, including runtime, views, cach
 
 A connected window can have an offline workspace. An authorized workspace can still be waiting for a key. A synced message can still await handoff. Each state must be independently observable.
 
+### 2.3 Shared Rust Client SDK
+
+When opening a session, the UI picks the message to show and when to scroll back. The SDK maintains that window and watches for changes. The personal service determines which messages are visible, where to read them and which inputs are durable. **SDK** below means the caller's Rust library. The existing `lody-client` and document engine remain on the service side.
+
+| Layer | Responsibilities | Boundary |
+| --- | --- | --- |
+| UI and platform binding | Controls, scroll anchor, input method, optimistic echo, lifecycle signals and OS interaction. Forward cancellation and release to the SDK | Supply the observed target, version, user intent and available memory. Components need no wire sequence numbers |
+| Rust Client SDK | Handshake, request correlation, connection generations, reconnection, watches, paging, delta application, acknowledgement, refresh, budgets and release | Expose bounded current values, coverage, loading, available actions, typed errors and receipts. Merge only established evidence about outcomes |
+| Personal Rust app-server | Authorization on each operation, domain rules, queues, recovery evidence, cloud access, cryptography, sync, queries and projections | Deliver permitted data and verifiable outcomes. Never trust SDK claims about permissions or cache state |
+
+**The UI uses three kinds of domain operations.** Names illustrate bindings. See the [interface overview](#3-interface-overview) for connection state, reconnection and host callbacks.
+
+| UI need | SDK contract |
+| --- | --- |
+| Read once | `read(query, window)` returns a bounded result. Cancellation ends this wait only |
+| Keep visible | `observe(query, window)` returns a disposable handle. Listeners receive current state first, then the latest available window. `move(anchor)` changes position within that query. Changing filters or order starts a new query. `close()` is idempotent and ends callbacks |
+| Submit intent | Use a role-specific operation such as `session.send(input)`. Merge echo, notifications, responses and reconciliation by business ID. For unknown outcomes the SDK checks the receipt. The service decides whether an operation can resume under [§4.4](#44-outcomes-errors-and-retries) |
+
+**Watch lifetime.** Components may share a watch only with identical connection, grant generation, purpose, query, projection, window and budget. Give each its own reference and split before scrolling independently. Cancel pending reads and close the watch on last release. On reconnection the SDK revalidates identity and restores visible windows at stable anchors. Old callbacks, pages and cursors cannot cross generations.
+
+**Cross-language delivery.** Return a bounded window initially and on structural changes. For one changed row deliver only that row or the required fragment, optionally by stable SDK reference. Never copy the page across the bridge for every fragment or reimplement delta validation per binding. Keep only the latest pending display state for a slow UI. Deliver command results separately and prioritize mandatory clears over view callbacks.
+
+Desktop delivers Rust SDK results to TS through a restricted bridge. Swift and Kotlin use UniFFI. A thin client may embed the same library and trusted Web may use its unprivileged Wasm build. [§6.6](#66-cross-device-display) still governs remote display. In-process calls may skip serialization but enforce the same validation, cancellation and limits. Charge UI-side SDK buffers, language conversions and pending results to the renderer. The SDK holds no cloud credentials, Lody keys, complete documents or second durable outbox.
+
+### 2.4 Sharing Rust with Web
+
+Build the calling SDK, service domain core and host adapters separately. The **SDK** connects to different personal services. The **service core** shares command decisions, authorization, query projections, delta production and recovery rules. The **host** provides storage, custody, network, clocks, system randomness, log output, scheduling and system interaction. Expose differences through the capability intersection in [§4.3](#43-types-and-capability-negotiation).
+
+| Deployment | UI to service | Service and upstream owner |
+| --- | --- | --- |
+| Desktop, iOS, Android | Platform binding → Rust SDK → local IPC or in-process call | Native host runs the Rust core with deployment-specific cloud adapters |
+| Web display | Page → unprivileged Wasm SDK → trusted display channel | A separate personal service. Closing the page releases display resources only. The page has no workspace connection to Convex, Streams or object storage |
+| Standalone Web host, pending review | Page → same SDK → bounded message channel → Rust service in a worker | Browser adapters host the portable service core and connect to permitted upstreams subject to [§6.8](#68-standalone-web-cutover) |
+
+Separate the two Wasm builds by purpose. The page uses only the unprivileged SDK. Portable code cannot require processes, native sockets, file locks or a specific async runtime. Build the SDK and portable core separately for the browser target. Check transitive dependencies for native features. Do not advertise local agents, system terminals, arbitrary directories or persistent background jobs where browsers cannot provide them. A selected and authorized remote executor can still offer its own capabilities.
+
 ## 3. Interface overview
 
-This index covers 67 named requests, one notification and three local adapter methods across the three documents, along with the remaining domain actions, selectors and extension interfaces. Choose a direction first, then follow the definition for preconditions, results and recovery. [§4 Common call rules](#4-common-call-rules) applies to every method.
+This index covers 67 named requests, three one-way notifications and three local adapter methods across the three documents, along with the remaining domain actions, selectors and extension interfaces. [SDK bindings](#23-shared-rust-client-sdk) use these interfaces. [Convex integration](#59-convex-and-cloud-responsibilities) stays inside the service. [§4 Common call rules](#4-common-call-rules) applies to every method.
 
 | Entry | Direction | Purpose |
 | --- | --- | --- |
-| [§3.1 Reads, watches and query selectors](#31-reads-watches-and-query-selectors) | Client ↔ personal service | Read, watch, invalidate and cancel. A selector identifies the data |
+| [§3.1 Reads, watches and query selectors](#31-reads-watches-and-query-selectors) | SDK ↔ personal service | Read, watch, push, acknowledge, invalidate and cancel. A selector identifies the data |
 | [§3.2 Connection, identity and workspace](#32-connection-identity-and-workspace) | Local adapter or client → personal service | Connection, account, workspace, pairing and governance |
 | [§3.3 Input, execution and sessions](#33-input-execution-and-sessions) | Authorized client → personal service | Input, queue, execution and sessions |
 | [§3.4 Configuration, machines, jobs and host](#34-configuration-machines-jobs-and-host) | Authorized client or trusted host → personal service | Configuration, machines, jobs, host lifecycle and OS integration |
@@ -92,11 +130,13 @@ Named requests go from the caller to the personal service. Host callbacks are li
 
 | Interface | Input or direction | Immediate outcome | Definition |
 | --- | --- | --- | --- |
-| `view/read` | Query and window | Item, page, range, loading state or version check | [Views §2.1](rust-app-server-views.md#21-methods-and-notification) |
-| `view/watch` | Query and window | Initial result and `watchId` at the same boundary | [Views §4.1](rust-app-server-views.md#41-create-replace-and-close) |
-| `view/changed` | Service → observer, no request ID | Affected range and sequence for rereading | [Views §4.2](rust-app-server-views.md#42-invalidation-and-acknowledgement) |
+| `view/read` | Query and window, or watch and observed sequence | Item, page, range, loading state or refresh result | [Views §2.1](rust-app-server-views.md#21-methods-and-notifications) |
+| `view/watch` | Query, window and optional push limits | Initial result, `watchId` and effective limits at one cut | [Views §4.1](rust-app-server-views.md#41-create-replace-and-close) |
+| `view/changed` | Service → SDK, one-way | Applicable delta, range to reread or termination | [Views §4.2](rust-app-server-views.md#42-deltas-and-invalidations) |
+| `view/ack` | SDK → service, one-way | Cumulative acknowledgement of applied deltas permits more pushes | [Views §4.3](rust-app-server-views.md#43-acknowledgement-and-recovery) |
+| `scope/invalidated` | Service → SDK, one-way control | Stop delivery and clear display data under the old grant | [§6.5](#65-offline-use-revocation-and-cleanup) |
 | `watch/close` | Watch identity | Releases this watch only | [Views §4.1](rust-app-server-views.md#41-create-replace-and-close) |
-| `call/cancel` | Request on this connection | Stops waiting. Check committed effects separately | [Views §2.1](rust-app-server-views.md#21-methods-and-notification) |
+| `call/cancel` | Request on this connection | Stops waiting. Check committed effects separately | [Views §2.1](rust-app-server-views.md#21-methods-and-notifications) |
 
 The following selectors are inputs to read or watch. [Views §6 Query catalog and definitions](rust-app-server-views.md#6-query-catalog-and-definitions) defines filters, order and lookup keys for each family.
 
@@ -235,13 +275,14 @@ The following selectors are inputs to read or watch. [Views §6 Query catalog an
 | --- | --- | --- |
 | Request in either direction | `id + method + params` | ID is unique per connection and initiating direction |
 | Response | Original `id` and exactly one of `result` or `error` | Matches that request only. Errors carry a stable code and identifiers needed for reconciliation |
-| Notification | Typed event without `id` | Belongs to a watch and version. May precede the command response |
+| Notification in either direction | Typed event without `id` | Scoped to the corresponding grant, watch and version. May precede the command response |
 
 ### 4.2 Identifiers and scope
 
 | Identifier | Scope | Use |
 | --- | --- | --- |
 | Request `id` | Connection and initiating direction | Match one response. Allocate new requests after reconnect |
+| Grant scope `scopeId` | Service-assigned for one grant generation on this connection | The SDK invalidates all derived results with this scope. The ID conveys no authority |
 | Watch `watchId` | Current connection and watch request | Associate changes, refresh, replace or close. Disconnect releases it |
 | Business identity | Verified caller, original scope, stable target and object ID | Verify work across connections. Input uses the message ID, execution the turn ID, approvals and delegations their own IDs |
 | Observed revision | Original object or query result | Check a write precondition or a read baseline. Grants no access |
@@ -376,6 +417,28 @@ Bound automatic retry count and apply backoff. Keep manual retry available after
 
 Rust isolates short-lived sync grants by environment, login generation and workspace. Stop using a cached grant on expiry, rejection or endpoint change. Where recovery is permitted, renew under the original identity and verify the current endpoint. Isolate failures to that scope. One sync rejection cannot prove account logout. Never reuse prior grants after confirmed revocation.
 
+### 5.9 Convex and cloud responsibilities
+
+When a user joins a workspace on a phone, it should appear even on a desktop with an empty directory. The **personal service** watches the account, reconciles ordinary and encrypted membership sources, checks admission and updates the affected directory pages. The SDK watches a directory view. One upstream change may affect several views and one view may combine several sources.
+
+| Data or action | Authority and personal service responsibilities | UI and host responsibilities |
+| --- | --- | --- |
+| Login, membership, invitations, workspaces and visible machines | Manage login sessions, credential refresh, cloud queries and writes. Verify machine, project and session visibility against ordinary cloud grants. For encrypted workspaces directory and ledger head changes prompt verification under [§6](#6-authorization-cryptography-and-security-boundaries) | Open the sign-in page and return callbacks to the original attempt. Observe `startup`, the directory, `workspaceState` and paged details |
+| Seats, entitlements, usage, push registration and cloud settings | Read authoritative values and verify each action's outcome. Keep the owners in [§10.2](#102-settings-owners-and-activation). Device preferences and machine settings stay with their owners | Request OS permissions, obtain the push identifier and open payment pages. Check outcomes on return |
+| Sessions, documents, attachments and execution | Obtain scoped short-lived credentials. Use the selected history store, Streams for sync and object storage for binary data. The authorized executor calls the model and reports execution results | Submit intent and watch `sessionState` and the history window. Convex does not relay each model fragment |
+
+**Shared service ports.** The personal service accesses hosted Convex or a self-hosted service through typed domain ports on `LodyControlBackend`. Keep public operation names and data structures in `packages/cloud-api`. Share request and result conversion, subscription management, credential renewal and error handling in Rust. Hosts adapt only transport, system custody and login interaction. Declare one-shot reads, continuous observation and side effects separately. Updating a cache cannot confirm a remote commit. Reconcile uncertain results under [§4.4](#44-outcomes-errors-and-retries).
+
+**Access boundary.** The UI, SDK and plugins have no direct workspace cloud connection, personal credentials or generic proxy for calling cloud functions by name. Executors keep their own machine identity. Local-only deployments never initialize or probe product cloud services. Local workspaces in a cloud build also work independently of cloud access.
+
+**Upstream watch lifetime**
+
+1. Share equivalent upstream reads by deployment endpoint, account and login generation, workspace, grant generation and visible fields, operation and normalized arguments. The foreground account owns its directory. Other watches follow visible views or background work and close on last release. Pending writes and authorization checks hold their own references.
+2. Leave no gap between initial results and notifications. For hints, subscribe before reconciling and coalesce changes during that read into another check. After reconnection, foreground return or missed events, catch up from verified state. Bind callbacks to the individual subscription. Discard old callbacks and superseded replies even if the same account immediately reopens with identical parameters. A one-shot source exposes verification time and refresh options without claiming live coverage. Apply [§6.5](#65-offline-use-revocation-and-cleanup) when continuity is lost.
+3. Request upstream pages or ranges. Only small bounded results may be read once and sliced. Unbounded sources require upstream paging or an explicit limitation. Never subscribe to an unbounded collection and trim it afterwards. Window closure, watch acknowledgements and successful upstream writes are independent facts.
+
+**Migration.** Switch one capability at a time. Compare old reads within their original authorization. Before taking over writes, retire the old entry, transfer pending operations and verify a single writer. If the new path fails, keep original business IDs and unresolved outcomes. Never fall back to the old writer for a second attempt. [§6.8](#68-standalone-web-cutover) covers standalone Web.
+
 ## 6. Authorization, cryptography and security boundaries
 
 ### 6.1 Roles and reverse requests
@@ -449,6 +512,10 @@ The service filters history and references per viewer. Existing workspaces share
 
 ### 6.5 Offline use, revocation and cleanup
 
+**Display scope invalidation.** The service assigns each delivery scope a connection-unique `scopeId`. Mark protected results with this scope. Later notices can refer to it via a bound `watchId`. A projection combining sources needs its own scope. Revalidate it when any source narrows access. When permissions narrow, the service locks or delivery must pause, stop delivery under the old scope, discard queued data and send `scope/invalidated {scopeId}` using independent control capacity. Disconnect the affected connection if delivery fails.
+
+The SDK and binding immediately hide and clear affected pages, one-shot results, content references and pending deltas. Cancel old watches. Control can precede the initial result. Exclude old callbacks until all in-flight deliveries drain. Close that connection if tracking would exceed its limit. Only revalidation can open a new scope. Clearing a display never authorizes deletion of durable local data. Disconnection and offline retention follow deployment rules.
+
 **Offline and cleanup.** Local folders belong to the local machine identity across sign-in changes. Preserve verified local admission for ordinary and encrypted workspaces separately. Only the specified latest-ledger outage permits existing remote machine windows of 24 hours for same-member reads, four hours for same-member execution and 15 minutes for other members, still subject to sharing policy. Failures never renew these windows. Stop on explicit denial or untrusted evidence. Restart requires online revalidation. This exception grants no display access.
 
 | Event | Required behavior |
@@ -486,9 +553,25 @@ A custody change on the same machine also requires per-workspace verification. W
 
 ### 6.8 Standalone Web cutover
 
-**Web workspace cutover.** Under this protocol a browser can only access workspaces as an authorized `Display`. Pages, workers and in-page Wasm cannot hold workspace identities or perform Lody cryptography. Without a personal service or trusted display channel the workspace entry offers only guidance to install or open a trusted host. Block in-page opening, recovery and delegation of decryption to cloud or execution machines.
+The new protocol enables only authorized `Display` access by default. In this mode pages, workers and Wasm cannot hold workspace identities or perform Lody cryptography. Without a personal service or trusted channel, offer only guidance to install or open a trusted host. Never switch automatically to standalone hosting, open a workspace in the page or delegate decryption to the cloud or an execution machine.
 
-**Prerequisites**
+#### 6.8.1 Admission criteria for a standalone Wasm service
+
+The goal is to open a Web workspace without a desktop or phone online. The service runs in a dedicated worker. The UI uses the same operations from [§2.3](#23-shared-rust-client-sdk). **This deployment has no approval to take over live workspaces.** A same-origin worker cannot establish isolation from the page or guarantee a separate renderer process. While cryptography must stay outside the renderer process, ordinary workers cannot perform it, including protected requests for ordinary workspaces. Browser custody needs a separate trust decision, revised custody and recovery contracts and the following verification.
+
+| Capability | Evidence required from the host and service |
+| --- | --- |
+| Identity and custody | Pages and plugins can only read projections and submit intent through authorized operations. The service alone holds identity and upstream credentials, with dedicated adapters for protected storage and user confirmation. Verify same-origin authority boundaries, device admission, recovery, revocation and custody failures. A worker, a non-exportable key or successful login cannot prove isolation |
+| Storage and tabs | Use browser storage with transactional recovery for documents, indexes, pending inputs and receipts. Isolate deployment, installation and storage partition, account and workspace. Allow one writer per replica. Other tabs connect to that owner or explicitly wait. Verify retirement before takeover. Never interpret quota, read-only access, eviction or loss as a successful save, empty store or plaintext workspace |
+| Network and execution | Use browser-supported HTTP and WebSocket adapters for the services in [§5.9](#59-convex-and-cloud-responsibilities). Verify login renewal, cross-origin rules, Streams catch-up, chunked objects and remote dispatch. Deliver only to authorized machines. Limit capabilities on failure and never hand credentials to the page to forward requests |
+| Interruption and recovery | Suspension or termination can occur at any step. Saving must not depend on unload handlers. Report `saved` only after a committed transaction provides recovery evidence, with local retention limits made clear. On reopen verify identity and exclusive ownership before looking up original receipts and rebuilding watches. Handed-off execution may continue. Do not promise local delivery after closing the page |
+| Memory | The page and dedicated worker share the 32 MB peak limit, including Wasm linear memory, bridge copies and caches. Reduce capabilities or offer display mode only if it cannot fit. Running service code does not exempt a worker from this budget |
+
+For example, an admitted standalone host watches only `sessionState` and the history tail on opening a session. The worker service saves and dispatches input. Remote output syncs to the service and the SDK applies visible deltas. After closing the tab during submission, check `inputReceipt` on reopen to distinguish pending and established handoff. An unknown outcome forbids resubmission. Web needs no separate send, subscription or write interface.
+
+#### 6.8.2 Moving existing Web installations to display mode
+
+The handoff below applies only to `Display`. Its record confers no admission to a standalone Wasm host. That host cannot take over existing storage or replace the old entry before separate design and review of identity, pending work and exclusive writer handoff.
 
 This proposes replacing the approved standalone Web path in [personal custody](e2ee/client-custody.md) and [recovery vault](e2ee/recovery-vault.md). Cutover requires separate review and updates to both contracts. The old client retains its original contract until handover. Preserve its entry while the replacement or drain remains unverified. Do not retire the path globally without evidence covering all older installations. The new protocol never takes old keys, races the old client on the same local state or reverts to browser custody after cutover. Isolate new displays from legacy storage, workers and credentials. If isolation is unavailable, complete all handovers and cleanup sharing that browser storage before enabling display mode. Changing pages alone is insufficient.
 
@@ -500,7 +583,7 @@ First stop new writes in all old tabs and background workers for that scope. Und
 
 **Confirm transfer and cleanup separately.** For encrypted workspaces verify both the replacement device and final progress first. With user confirmation on the trusted host, an admitted personal device of the same user revokes the exact old browser device in that workspace under the [existing ledger rules](e2ee/permission-ledger.zh.md). Never revoke the only entry first or revoke other installations. The old client must independently establish the revocation evidence in [§6.5](#65-offline-use-revocation-and-cleanup). Drain borrowers, remove that installation's KEK and readable caches, and retain prescribed wrapped records, receipts and trust anchors under the existing custody rules. Track and resume revocation and cleanup independently. A timeout or a receipt on another device cannot trigger local removal. Until cleanup completes keep only the old completion path for that scope and withhold display-only mode and claims of erasure.
 
-**Pages outside the workspace**
+#### 6.8.3 Pages outside the workspace
 
 Separate login, invitation landing, billing and published static sharing pages remain available on the web without a personal device connection. They confer no workspace opening or device admission. Web pages handle interaction only. Use a purpose-limited Rust app-server for any Lody cryptographic work. Public sharing handles only the authorized published copy. The current [static sharing contract](session-sharing.md) has the browser verify compressed bytes. Service verification and paged delivery require prior revision of that contract too. Grant the hosted service no personal keys or source workspace access.
 
@@ -534,7 +617,7 @@ Edits carry original operation identity, document and stable target, base versio
 
 Update indexes incrementally. Report covered versions when lagging. Exact work waits for coverage or checks authorized originals. Reconcile by original business ID before reconnecting active windows. Canceling one waiter leaves others running. Release read copies on last close, retaining active transactions, pending durable uploads and deduplication evidence. Rooms may pause and resume by original address after authorization. Cursors, drafts and caches cannot substitute for durable sync.
 
-For read windows, coverage and memory bounds see [Views §2.1 Methods and notification](rust-app-server-views.md#21-methods-and-notification), [Views §3 Lookup, filtering and pagination](rust-app-server-views.md#3-lookup-filtering-and-pagination) and [Views §5 Memory budget per renderer](rust-app-server-views.md#5-memory-budget-per-renderer). Plugins also use [Plugins §5 Data, authorization and sync](workspace-plugins.md#5-data-authorization-and-sync).
+For read windows, coverage and memory bounds see [Views §2.1 Methods and notifications](rust-app-server-views.md#21-methods-and-notifications), [Views §3 Lookup, filtering and pagination](rust-app-server-views.md#3-lookup-filtering-and-pagination) and [Views §5 Memory budget per renderer](rust-app-server-views.md#5-memory-budget-per-renderer). Plugins also use [Plugins §5 Data, authorization and sync](workspace-plugins.md#5-data-authorization-and-sync).
 
 ## 8. Input and execution
 
@@ -885,6 +968,8 @@ Examples show relevant fields and actions only. They omit transport encoding.
 
 ### 13.1 Lost reply after submission
 
+On opening a session the SDK watches `sessionState(s1)` and the tail of `history(s1, messages)` independently. The window echoes input `i7` immediately. In this diagram the SDK handles wire messages on behalf of the window.
+
 ```mermaid
 sequenceDiagram
     participant W as Window
@@ -900,6 +985,8 @@ sequenceDiagram
 ```
 
 Three identities matter. The request number matches a single reply. `i7` associates input with its delivery receipt. `t4` identifies execution. If a new window lacks even the input ID, page through authorized pending work for the account and target first, then read the receipt by the recovered ID. After handoff, the window restores display only.
+
+On reconnect the SDK checks `i7` under the original identity and restores both watches if still visible. Once the reply row appears, [append text with cumulative acknowledgements](rust-app-server-views.md#8-example-of-moving-a-watch-between-history-anchors). Scrolling back moves only the history window. Execution status and pending approvals still update. Closing the session releases both watches and leaves handed-off execution running.
 
 ### 13.2 Pressing Reconnect
 
@@ -920,6 +1007,9 @@ Verify through real adapters and target environments. Cover permitted, read-only
 
 | Requirement and scenario | Exercise and pass condition | Definition |
 | --- | --- | --- |
+| R1 / R5 · SDK parity | Run the same fixtures through the desktop bridge, Swift, Kotlin and Wasm bindings. Compare visible pages, receipts and errors. Share a watch, navigate independently, release and reconnect. When an echo and update precede a command reply, show one copy and never resubmit automatically | [§2.3](#23-shared-rust-client-sdk) |
+| R2 / R5 · Cloud ownership | Join ordinary and encrypted workspaces from an empty directory. Open two windows and verify one active subscription per equivalent source. Close and reopen with identical parameters, interrupt upstream, switch accounts and back, delay old callbacks and revoke one grant. Other windows, pending work and background jobs stay isolated. Local-only deployments issue no product cloud requests | [§5.9](#59-convex-and-cloud-responsibilities) |
+| R1 / R2 / R3 · Web host | Build the unprivileged SDK and candidate service separately. Verify that display mode cannot open a local workspace. Exercise contending tabs, tab closure, restart, eviction, quota failure and revocation. Report browser, storage mode and combined page and worker peak. Leave unverified capabilities disabled | [§6.8.1](#681-admission-criteria-for-a-standalone-wasm-service) |
 | R1 / R6 · Memory and extensions | Use both companion contracts to measure peak renderer memory and verify all reads, independent Today delivery and a new plugin. Claim only verified capabilities. Local or simulated checks cannot establish cross-device outcomes. | [Views §5](rust-app-server-views.md#5-memory-budget-per-renderer) |
 | R2 · Independent disconnects | Disconnect a thin client from its host, then separately disconnect sync for workspace A while B stays online. Retry simultaneously from two windows. Restore only rooms still needed in A. Before attachment, check pending approval, enrollment without a key, offline cache, read-only access and explicit revocation, then deliver the old check after an account switch. Never report false write access, delete data in error or restore stale rights. | [§5.8](#58-workspace-reconnection) |
 | R2 · Access changes | Start with no workspaces. Add a membership only on the encrypted source. Interrupt refresh, switch accounts and wake a stale window. The membership can appear before attachment. Old replies cannot affect the next account. Exercise readable prior keys, expiry of write grace and delivery of the current key. Only corresponding capabilities change without repeating pairing or rotation. | [§5.6](#56-workspace-connectivity-access-and-actions) |
@@ -938,6 +1028,11 @@ Verify through real adapters and target environments. Cover permitted, read-only
 These sources document the baseline. Existing interfaces, platform limits and implementation gaps do not change the proposed requirements.
 
 ### A.1 Protocol and trust boundary
+
+- Apply the [public cloud contract](../packages/cloud-api/AGENTS.md#L1-L16). The [communication architecture](communication-architecture.zh.md#L42-L53) separates content sync from cloud control.
+- [Current protocol types](../apps/cli-rs/crates/lody-app-protocol/src/lib.rs#L1-L22), [mobile projections](../apps/cli-rs/crates/lody-mobile-projection/src/lib.rs#L1-L8) and the [conversation window](../packages/components/src/lib/conversation-view/create-conversation-view-from-reader.ts#L30-L46) are migration starting points. The [mobile bridge](../apps/cli-rs/crates/lody-mobile-uniffi/src/lib.rs#L242-L255) holds the service runtime directly. The shared SDK in §2.3 remains a proposal.
+- [Desktop subscriptions](../packages/components/src/providers/cloud-platform-api.ts#L285-L351), [visibility in Main](../apps/electron/src/main/services/native-cloud-access.ts#L566-L588) and membership watches on [iOS](https://github.com/LodyAI/lody-ios/blob/8ea53b43e0e70cf88bf3aaab903416e295f479f4/packages/LodyKit/Sources/LodyKit/Auth/WorkspaceMembershipWatch.swift#L76-L100) and [Android](https://github.com/LodyAI/lody-android/blob/e3c89b0c368693655cb3af7e8486fc787bd8b403/app/src/main/kotlin/app/lody/android/auth/WorkspaceMembershipWatch.kt#L12-L43) still live in separate clients. The [Rust control port](../apps/cli-rs/crates/lody-core/src/control_plane.rs#L316-L384) has [desktop](../apps/cli-rs/crates/backend/src/control_backend.rs#L1673-L1686) and [mobile](../apps/cli-rs/crates/lody-mobile-uniffi/src/prod_backend.rs#L320-L338) adapters. Its visibility port currently exposes a one-shot read. Upstream paging and continuous observation still need verification per operation.
+- [Native entry dependencies](../apps/cli-rs/bins/lody-app-server/Cargo.toml#L19-L51) and [runtime features](../apps/cli-rs/Cargo.toml#L104-L121) constrain browser builds. The [Wasm feasibility record](../.agents/notes/proposed/architecture/2026-12-29-app-server-operation-recovery.md) identifies the tested subset and remaining gaps.
 
 - This revises active JS document ownership in the [Rust architecture](unified-rust-engine-architecture.zh.md). The [current transport](../apps/cli-rs/bins/lody-app-server/src/transport.rs#L75-L115) is local. Remote display requires a new trust decision before activation. The secure channel follows [TLS 1.3 replay constraints](https://www.rfc-editor.org/rfc/rfc8446.html#section-8).
 - Except for the proposed Web transition, retain [personal custody](e2ee/client-custody.md), [desktop custody](e2ee/desktop-custody.md), [bootstrap](../.agents/docs/e2ee-workspace-bootstrap.md), [mobile admission](../apps/mobile/AGENTS.md#L31-L35), [derivation](e2ee-foundations.md), [machine sharing](e2ee/machine-sharing.md), [outage limits](e2ee/execution-freshness-outage.md) and the [platform boundary](../packages/platform/AGENTS.md#L66-L112). [System interactions](../apps/cli-rs/bins/lody-app-server/src/ports.rs#L397-L451) need a trusted host. [Current UI permissions](../apps/cli-rs/crates/lody-app-protocol/src/methods.rs#L1243-L1317), [attachments](../packages/components/src/lib/encrypted-session-attachment.ts#L85-L119), [ACP](../packages/components/src/providers/acp-interaction-crypto.ts#L8-L48) and [machine requests](../packages/components/src/providers/workspace-machine-rpc-facade.ts#L3343-L3385) do not yet meet the proposed boundary.

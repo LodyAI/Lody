@@ -12,24 +12,26 @@ A workspace has 100,000 messages. A user follows an old quote from the sidebar, 
 | Need | Required property | Definition |
 | --- | --- | --- |
 | Position and traverse | Filter and order authorized data before paging. Indexed positions remain addressable after eviction. Transient scans declare their lookback | [§3](#3-lookup-filtering-and-pagination) |
-| Live changes | No gap between baseline and subscription. A slow window accumulates bounded invalidation state | [§4](#4-watch-lifecycle) |
+| Live changes | No gap between baseline and subscription. Append directly to a visible reply. A slow window retains only bounded deltas and a dirty flag | [§4](#4-watch-lifecycle) |
 | Small memory footprint | At most 32 MB peak per renderer, shared by pages, in-flight data, input, media and hidden views | [§5](#5-memory-budget-per-renderer) |
 | Every frontend entry | Startup, search, recovery, export, diagnostics, plugins, reverse host calls and errors all support bounded reads | [§6](#6-query-catalog-and-definitions) |
 | Files and comparisons | Address roots, files, diff segments and versions. Verify complete saves even for a small edit | [§7](#7-code-collab-v3) |
 
-This document specifies the [read interfaces in the main protocol](rust-app-server-protocol.md#3-interface-overview). Rust owns documents, replicas, indexes, drafts, selections, remote adapters and flow control. Domain modules define queries, ordering and mutations. UIs keep visible slices and bounded interaction state. Desktop, embedded native clients, authorized displays and [plugins](workspace-plugins.md#1-requirements-and-scope) share these rules. Web connects through the personal service and cannot independently open or recover a workspace.
+This document specifies the [read interfaces in the main protocol](rust-app-server-protocol.md#3-interface-overview). Rust owns documents, replicas, indexes, drafts, selections, remote adapters and flow control. Domain modules define queries, ordering and mutations. UIs keep visible slices and bounded interaction state. Desktop, embedded native clients, authorized displays and [plugins](workspace-plugins.md#1-requirements-and-scope) share these rules. A Web display connects through the personal service and cannot independently open or recover a workspace. The candidate [Wasm host](rust-app-server-protocol.md#681-admission-criteria-for-a-standalone-wasm-service) has the same paging and memory limits.
 
 **Guide** · [§2 Interfaces and data model](#2-interfaces-and-data-model) · [§6 Query catalog and definitions](#6-query-catalog-and-definitions) · [§8 Example of moving a watch between history anchors](#8-example-of-moving-a-watch-between-history-anchors) · [§9 Conformance scenarios](#9-conformance-scenarios) · [§A Implementation gaps and references](#a-implementation-gaps-and-references)
 
 ## 2. Interfaces and data model
 
-### 2.1 Methods and notification
+### 2.1 Methods and notifications
 
 | Interface and direction | Input | Output or effect |
 | --- | --- | --- |
 | `view/read` → Rust | Query and window, or watch and observed sequence | One bounded result. Does not create a watch |
-| `view/watch` → Rust | Query and window, optionally an existing watch to replace | Initial page and watch. The request number is the `watchId` |
-| `view/changed` → client | Invalidation for an existing watch | One-way notice identifying what to reread. No per-row subscription needed |
+| `view/watch` → Rust | Query and window, optional `push` and watch to replace | Initial result, watch and accepted limits. The request number is the `watchId` |
+| `view/changed` → SDK | Delta, invalidation or termination for the watch | Apply directly, refresh the indicated range or release the watch |
+| `view/ack` → Rust | Contiguous applied sequence and revision for a watch | One-way cumulative acknowledgement without a reply |
+| `scope/invalidated` → SDK | Invalid grant scope | Prioritize clearing the display and stopping delivery under [Protocol §6.5](rust-app-server-protocol.md#65-offline-use-revocation-and-cleanup) |
 | `watch/close` → Rust | Watch ID | Releases the given watch only |
 | `call/cancel` → Rust | Outstanding read ID on the same connection | Abandons the read. Reconcile writes under [Protocol §4.4 Outcomes, errors and retries](rust-app-server-protocol.md#44-outcomes-errors-and-retries) |
 
@@ -43,7 +45,7 @@ This document specifies the [read interfaces in the main protocol](rust-app-serv
 | `Window` | Choose a supported head, tail, stable anchor, previous or next window. Anchors can identify an entity, tree node, content position, line or group ordinal in the same indexed snapshot. Bytes and time support intervals. Requests give positive row and byte caps that the service can tighten. A singleton has a row cap of one |
 | `Page` | `{revision, items, before, after, consistency, coverage, sync}`. Each row has a stable identity, version and bounded preview. Long fields provide versioned continuation. Both edges are mandatory. `null` denotes a proven boundary, `unavailable` an unsupported direction or unavailable lookback. Report anchor hit or unavailability separately. Page deep ancestry, groups and cells too |
 | `Range` | Bind resource, field and version. Return a contiguous prefix of a half-open raw byte interval, its actual start, content and next unread position or `null`. Short reads must advance when nonterminal. Decode at text boundaries and expose base positions. Dedicated binary channels retain these semantics |
-| `changed` | `{watchId, seq, revision, affected}`. Bounded invalidated IDs, ranges, ordering or status. On overflow invalidate the slice. Never include a full row set, version vector, dictionary or body |
+| `changed` | `{watchId, seq, revision}` and exactly one of `patch` or `affected`. `seq` orders delivery within the watch. `revision` is an opaque result version. Both scope and watch must match |
 
 ## 3. Lookup, filtering and pagination
 
@@ -105,17 +107,36 @@ Batched reads obey the same item and byte limits. Match results by request posit
 
 ### 4.1 Create, replace and close
 
+`view/watch` may request `push: {frames, bytes}`, the maximum outstanding delta count and maximum bytes per delta including the envelope. If the handshake confirms `viewDelta` version 1, the query permits it and the [SDK](rust-app-server-protocol.md#23-shared-rust-client-sdk) has reserved capacity, the initial response returns two positive limits no higher than requested. Without an accepted `push`, send invalidations only. Every service must support this baseline.
+
 `view/watch` registers and reads at one cut. The response precedes notices for this watch. A concurrent write must appear in the result or cause a pending notice. Independent snapshot pages retain their version. To adopt a page as the observed window, supply `replace` naming the previous watch and a stable anchor. Inherit its query and budget, read the current version at the new cut and replace both cursors. Never attach a stale page to a fresh subscription. Report non-seekable live sources explicitly.
 
 Serialize replacement and refresh per watch. Success atomically replaces `w1` with `w2`. Discard any late results for the old ID. Definite failure under a valid grant preserves the original watch and outstanding changes. On an uncertain cancellation or timeout, use `watch/close` on both known IDs and reopen at the current position. Open and close share one ordered channel. The service processes them in arrival order so it can close a pending open before the read completes. Disconnect releases all watches.
 
-### 4.2 Invalidation and acknowledgement
+### 4.2 Deltas and invalidations
 
-For `view/changed`, increase `seq` within each watch. Send one outstanding notice and coalesce later writes into a dirty flag. Refresh with `view/read(seenSeq)` even if the screen is up to date. Only a successful result covering that notice or proven `unchanged` completes the acknowledgement. A repeated sequence cannot acknowledge a newer notice. Notify again if dirty after the cut.
+The initial result has sequence 0. Increment once for each `view/changed` sent in order. Coalesced intermediate states consume no sequence. Project under current authority before sending. The SDK validates in order and applies the entire result atomically before notifying the UI. Command responses and optimistic edits cannot advance this baseline.
 
-Report unchanged only if projection, range, continuations and status still hold. Do not reread the entire page for one row. Reorder around the current anchor. Time boundaries, index readiness, target capabilities and permissions also invalidate. Release watches while suspended. Repeated closure, cancellation before open and late results cannot revive a watch. Invalidate explicitly under pressure or close the affected connection if delivery fails. Revocation uses independent control capacity without waiting for scroll or acknowledgement.
+| When to use | Payload and effect |
+| --- | --- |
+| Text grows at the visible end of a row | `patch` contains `base`, `appendText: {id, field, offset, text}` and `meta`. Append a nonempty fragment only if the owner proves an unchanged prefix. `offset` must equal the absolute UTF-8 byte position at the end of the SDK's retained slice, on a character boundary. Never concatenate across edits or an unseen tail |
+| An existing row or singleton changes | `patch` contains `base`, `replace: {id, item}` and `meta`. Replace the same ID with its complete bounded projection. This covers status, progress and body previews |
+| Direct application is unavailable | `affected` indicates only IDs, ranges, order or status. Invalidate the window if the hint would overflow. Use this path for insertions, removals, reordering, filter membership changes, unavailable push or oversized deltas. No body content |
+| Watch timeout | A terminal `affected: closed` supersedes any pending refresh hint. The service releases the watch. The SDK discards its late data without refreshing or acknowledging. Other watches continue |
 
-Partial replacement requires the same watch, range, membership and order. The `base` must match the current revision. When the replacement cannot fit or preconditions fail, fetch a bounded page at the anchor.
+Both deltas require the same watch, projection, window, members and order. `base` identifies the previous result sent and must match the applied revision at the receiver. `meta` supplies the new row and field versions, continuation and all non-body page metadata including both cursors, coverage and sync. The result must fit the original window and equal a full query at the same cut. Advance only the watched version. Never splice in continuations from an older snapshot. An append preserves everything except its target field and explicitly supplied metadata. Use visible ranges and versioned continuations for long bodies. Never fetch a whole prefix to match an offset.
+
+Push only permitted projections. Exclude raw CRDT operations, private model events and whole documents. The service still merges document edits. Raw terminal bytes, files, media and other lossless channels keep their own delivery rules. Time boundaries, index readiness and available action changes also update the view.
+
+### 4.3 Acknowledgement and recovery
+
+1. **Direct application.** The service may pipeline within the negotiated limits. Once the SDK has applied a contiguous prefix and can accept the corresponding capacity again, send `view/ack {watchId, seenSeq, revision}` without a reread. Coalesce to the latest contiguous sequence but promptly acknowledge the last delta too. Release capacity through that sequence only for a matching sequence and revision among outstanding deltas of this watch. Duplicate, stale, out-of-range or mismatched acknowledgements cannot advance it. An acknowledgement proves no user read, save, sync or execution.
+2. **Slow window.** At capacity keep only a dirty flag. On resumption coalesce from the last version sent to the latest available state or invalidate if unable to prove the merge. Control still flows when data capacity runs out. Release watches on suspension. If capacity cannot recover, reopen with a smaller window or report a limitation.
+3. **Refresh after invalidation.** At most one `affected` may await refresh per watch. Pause further data notices for that watch and coalesce concurrent changes. After applying earlier deltas and regaining capacity the SDK sends `view/read {watchId, seenSeq, ifRevision}`. Match `seenSeq` to the pending notice and use the actual baseline for `ifRevision`. Failed or stale reads cannot advance acknowledgement. `view/ack` cannot cross the notice. A successful refresh covers that notice and preceding deltas. Return the baseline revision for subsequent deltas before notifying about changes after the cut.
+4. **Missing baseline.** Ignore duplicates already handled. On a sequence gap, version or offset mismatch, unknown delta, budget violation or uncertain refresh, stop applying and acknowledging, close the watch and reopen at the original anchor only if still authorized. Repeated failure falls back to invalidations or reports a limitation without a reopen loop. Disconnect on loss of reliable ordered delivery.
+5. **Authority takes priority.** `scope/invalidated` never waits for data, paging, acknowledgement or text composition. Retire the old scope first. Late results, notices and acknowledgements cannot restore it. Reconnection requires a fresh watch.
+
+**Refresh result.** Return `unchanged` only if projection, range, continuations and status still hold. Replace one changed row on a matching baseline. Repage around the anchor after membership or order changes or loss of the baseline. Follow [§3.2](#32-consistency-and-cursors) if the anchor is stale. A timeout only terminates the watch. Apply the reopen rules if the window is still needed.
 
 ## 5. Memory budget per renderer
 
@@ -123,7 +144,7 @@ Partial replacement requires the same watch, range, membership and order. The `b
 
 From cold start through shutdown, each renderer must stay within **32,000,000 bytes** at peak. Measure the renderer process on desktop and Web and the equivalent UI layer on native iOS and Android. All windows, views, plugin UI, dedicated workers and connections of one renderer share this budget, including memory retained while hidden. Evaluate separate renderers individually and also report their combined footprint.
 
-Account separately for the OS, desktop main process, system compositor and Rust app-server. The personal service may run locally, in the same native process or on another authorized device. It owns Lody keys, encryption, decryption, signing and verification, document replicas, databases, plugin Services and decoding of original media. A remote Agent machine gains no decryption authority. The allocation below is illustrative. Reserve room for the measured renderer baseline, control and input completion before allocating the remainder to data and presentation. Report the mode as unsupported if minimum interaction cannot fit.
+Account separately for the OS, desktop main process, system compositor and Rust app-server. A dedicated Web worker running service code still counts toward the renderer under [Protocol §6.8.1](rust-app-server-protocol.md#681-admission-criteria-for-a-standalone-wasm-service). The personal service may run locally, in the same native process or on another authorized device. It owns Lody keys, encryption, decryption, signing and verification, document replicas, databases, plugin Services and decoding of original media. A remote Agent machine gains no decryption authority. The allocation below is illustrative. Reserve room for the measured renderer baseline, control and input completion before allocating the remainder to data and presentation. Report the mode as unsupported if minimum interaction cannot fit.
 
 | Use | Bytes | Costs to include |
 | --- | ---: | --- |
@@ -142,7 +163,7 @@ Account separately for the OS, desktop main process, system compositor and Rust 
 | Control message | 4,096 bytes including envelope | Reserve capacity for invalidations, cancellation and control |
 | Ordinary page | 32 rows by default, 128 maximum | Stop at either limit. If even a minimum valid row and cursors cannot fit, return `budgetTooSmall`. Never spin or report truncated data as success |
 
-1. **Allocate.** A renderer divides capacity across connections and declares each limit. Rust enforces independent ceilings. Authorize one bounded result, reserve for worst-case overlapping allocations before sending and stop decoding on an overrun.
+1. **Allocate.** A renderer divides capacity across connections and watches. The service enforces independent ceilings. Deltas use ordinary data capacity. Reserve `frames × bytes` plus worst-case decoding, copies, merge and overlapping windows. Stop decoding on an overrun. Invalidation, termination, acknowledgement, stop and revocation use control capacity.
 2. **Return.** Return credit after releasing every copy. Cancellation cannot release in-flight capacity early. Clean up before reclaiming after disconnect. Meter streams in actual bytes. Never account an oversized message as a single small window.
 3. **Reduce load.** Reserve notification slots and bound active watches. Input takes priority over prefetch. Stop prefetch, evict distant pages, shrink segments or pause views in that order, retaining live input and resumable positions.
 
@@ -317,22 +338,30 @@ These limits apply between Rust and its V3 peer. The personal service still page
 For example, `history(session, messages)` reads 24 rows around user message `m7`. A row carries tool name, state and an output reference. Expanding requests the first range of output version `v4`. Continue an append at the confirmed offset only with proof of unchanged prefix. Re-read edits from the earliest affected position. Never splice different content versions. Collapse cancels pending reads.
 
 ```text
-w1 → view/watch {query: history(s1, messages), window: around(m7), rows: 24, bytes: 32768}
-  → {page: {revision: r3, items: […], before: a, after: b, consistency: snapshot, coverage: partial, sync: local}}
-view/changed {watchId: w1, seq: 1, revision: r4, affected: [m7]}
-q1 → view/read {watchId: w1, seenSeq: 1, ifRevision: r3}
-  → {base: r3, revision: r4, replaced: [m7], before: c, after: d, coverage: partial, sync: local}
+w1 → view/watch {query: history(s1, messages), window: around(m7), rows: 24, bytes: 32768,
+                 push: {frames: 2, bytes: 1024}}
+  ← {scopeId: g2, push: {frames: 2, bytes: 1024}, page: {revision: r3, items: […, {id: a7, body: "好"}], …}}
+  ← view/changed {watchId: w1, seq: 1, revision: r4,
+                   patch: {base: r3, appendText: {id: a7, field: body, offset: 3, text: "的"}, meta: …}}
+  ← view/changed {watchId: w1, seq: 2, revision: r5,
+                   patch: {base: r4, appendText: {id: a7, field: body, offset: 6, text: "。"}, meta: …}}
+   → view/ack {watchId: w1, seenSeq: 2, revision: r5}
+  ← view/changed {watchId: w1, seq: 3, revision: r6, affected: order}
+q1 → view/read {watchId: w1, seenSeq: 3, ifRevision: r5}
+  ← {page: {revision: r7, items: […], before: c, after: d, consistency: snapshot, coverage: partial, sync: local}}
 w2 → view/watch {replace: w1, window: around(m9)}
-  → {page: …}
+  ← {page: …}
 ```
 
-Request numbers appear on the left. Connection identity, row fields and replacement page details are omitted. The first read returns a snapshot. A notification invalidates one row. The reread carries the observed sequence and prior revision. Only [§4.2](#42-invalidation-and-acknowledgement) permits a partial replacement. The final request moves the watch and obtains new page boundaries.
+Reply `a7` is already visible. Each of “好” and “的” takes three UTF-8 bytes. Two appends display “好的。” with one acknowledgement. Only an insertion changing the order requires a refresh. Another edit during that read makes `r7` cover `r6`. After moving to `m9` accept only `w2`. The example omits row versions, full page metadata and connection context.
 
 ## 9. Conformance scenarios
 
 | Scenario | Exercise and pass condition | Definition |
 | --- | --- | --- |
 | Cold and warm paths | Hold viewport fixed and multiply rows by ten, testing cold and warm opens separately. Warm first-screen transfer, row objects and reads cannot grow linearly with total size. A cold screen waits only for its dependencies. Search and totals report progress. Record latency percentiles for first usable page, echo, navigation, Stop and clearing on revocation. Separate service cost and round trips. | [§5.4](#54-service-side-resource-limits) |
+| Live output | Delay acknowledgement locally and remotely. Display two pipelined appends without a reread. Measure first output, successive refresh and catch-up latency, round trips and peak in-flight data. Exercise disabled push, duplicates, gaps, bad multibyte offsets, reorder, full windows and slow consumers. Compare every repaired result to the same-cut query | [§4.3](#43-acknowledgement-and-recovery) |
+| Concurrency and revocation | Watch the tail and an old page in separate windows. Write during refresh and navigation. Invalidate before the initial result, at capacity and after closure. Terminate a watch during refresh. No retired data may reappear. The other permitted view still progresses. Never infer read state or handoff from acknowledgement | [§4](#4-watch-lifecycle) |
 | Ordered traversal | Compare tied and missing keys, cross-page children, direction changes, empty intermediate pages, oversized rows, concurrent changes and time boundaries against the full authorized snapshot. A complete traversal at every supported page budget must match item for item. Reject late results after navigation, expiry, filter change, revocation and closure. | [§3](#3-lookup-filtering-and-pagination) |
 | Cross-page operations | Jump to group 200 with one loaded group. A 101st process falling outside the sample cannot prove exit. A new approval in a collapsed child invalidates parent and badge. Check the distinct sets for mark-all-read and expanded-item deletion under account, time zone and filter changes. | [§6](#6-query-catalog-and-definitions) |
 | Renderer peak | In one renderer simultaneously scroll history, compose Chinese, page a 30,000-node outline, view a 16-megapixel image and read a large Diff. Exercise double buffering, frequent changes, slow channels, window churn, reconnect and prolonged reverse scrolling. Peak renderer memory must stay within 32 MB. Memory cannot grow with pages visited or allocate the full image, tree or both file bodies. Exhaust ordinary capacity and still stop, close and revoke. | [§5](#5-memory-budget-per-renderer) |

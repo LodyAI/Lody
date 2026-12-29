@@ -78,6 +78,8 @@ The Service uses existing list, tree, text, inline reference, grid, media region
 
 `view/read` and `view/watch` may target registered plugin projections. `plugin/invoke` takes a bound action, version, validated arguments and operation identity within its scope. Rust owns transactions, limits, deduplication, audit and receipt lookup. The Service defines semantics, read dependencies and changes. It cannot declare durability.
 
+Plugin views use the [shared Rust Client SDK](rust-app-server-protocol.md#23-shared-rust-client-sdk). The package declares stable row IDs and visible fields. The personal service checks grants and generates [standard deltas](rust-app-server-views.md#42-deltas-and-invalidations). The SDK applies and acknowledges them. Packages cannot emit wire frames, take over watch IDs, access workspace Convex directly or require client-specific merge code. Stop old deliveries on upgrade, instance retirement or revocation. Requery under the new instance.
+
 **System resources**
 
 Combine bounded people, session, picker, status, draft, creation, submission and location capabilities. Shared documents hold permitted references only. Hosts resolve private titles and status per viewer. Authorize cross-resource actions independently. Settings retain their owners.
@@ -219,7 +221,7 @@ Compatibility bindings belong to trusted platform data adapters with separate au
 | Native Android | Same service provides entry, tabs, menus, calendar, references and editing actions | Keep platform tabs and narrow and wide layouts. Dispatch generic OS links. Restrict actions by engine, mode, authority and media capabilities |
 | Closed page | Inbox, append to the caller's current day, chat cards, GenUI `openToday` date, focus, link and object arguments, CLI, Agents and export | Activate on demand and return a stable open location. Read-only shares cannot navigate into a workspace. Under its existing flag the inbox shows the first 30 unfinished items in the user's day in outline order including folded descendants. Allow completion, undo and focus |
 
-Phones can read images, code and tables. Migration alone does not enable unsupported insertion or structural editing. iOS can use encrypted pages after unlock. Android currently requires a confirmed ordinary workspace. Enable only after verifying unlock, image access, save and revocation throughout that path. Presence of Rust does not prove capability. No background WebView dependency. Web uses the trusted display channel in the main protocol. Neither page nor package has independent custody, pairing or recovery.
+Phones can read images, code and tables. Migration alone does not enable unsupported insertion or structural editing. iOS can use encrypted pages after unlock. Android currently requires a confirmed ordinary workspace. Enable only after verifying unlock, image access, save and revocation throughout that path. Presence of Rust does not prove capability. No background WebView dependency. Web defaults to the trusted display channel. A candidate [Wasm host](rust-app-server-protocol.md#681-admission-criteria-for-a-standalone-wasm-service) must also demonstrate Service isolation and resource limits. Neither page nor package has independent custody, pairing or recovery.
 
 ### 7.3 Append from chat and open elsewhere
 
@@ -310,6 +312,7 @@ Freeze Lody applications, native bindings, app-server and hosted service version
 
 | Scenario | Exercise and pass condition | Definition |
 | --- | --- | --- |
+| View updates | Use the same SDK for a visible Today edit and LaTeX compile progress. Refresh without push must yield the same result. Delay an old package delta across an upgrade and verify it cannot change the same ID in the new instance | [§3.2](#32-queries-actions-and-system-resources) |
 | Format change | Convert concurrently on two new devices and deliver overlapping legacy updates twice. Preserve each source through restart and rollback. Merge each contribution once | [§4.4](#44-data-migration-and-offline-writers) |
 | Day page | Make the first writes offline on two devices, append with the page closed and forward a legacy image. Recover the original date, content and references | [§7.3](#73-append-from-chat-and-open-elsewhere) |
 | Tables and input | Insert columns during composition, edit a new intersection from different versions and upgrade a legacy table concurrently. Preserve input and edits | [§7.4](#74-editor-windows-structure-and-concurrency) |
