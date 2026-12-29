@@ -73,6 +73,10 @@ export const withProjectGroupPrScope = (prompt: string): string =>
     'The request applies to each member repository with changes or unpublished commits.',
   ].join(' ')}`;
 
+/** Adds the Project group directory facts to a request targeting one specific PR/MR. */
+export const withProjectGroupTargetPrScope = (prompt: string): string =>
+  `${prompt}\n\nThis conversation is a Project group: its directory is not a Git repository, and its member repositories are listed in this conversation. This request applies only to the repository for the named request above.`;
+
 export const COMMIT_AND_PUSH_PROMPT = 'Commit the uncommitted changes and push the current branch.';
 
 export type PrPromptProvider = 'github' | 'gitlab' | 'other';

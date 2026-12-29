@@ -34,6 +34,7 @@ const GH_AUTH_FACT: &str = "`gh` uses the GitHub login saved on this machine, wh
 const PR_BRANCH_UPKEEP_PROMPT: &str = "After the PR exists, commit and push your changes to the PR branch at the end of every turn in this conversation.";
 const MR_BRANCH_UPKEEP_PROMPT: &str = "After the MR exists, commit and push your changes to the MR branch at the end of every turn in this conversation.";
 const PROJECT_GROUP_PR_SCOPE_SUFFIX: &str = "This conversation is a Project group: its directory is not a Git repository, and its member repositories are listed in this conversation. The request applies to each member repository with changes or unpublished commits.";
+const PROJECT_GROUP_TARGET_PR_SCOPE_SUFFIX: &str = "This conversation is a Project group: its directory is not a Git repository, and its member repositories are listed in this conversation. This request applies only to the repository for the named request above.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1452,7 +1453,12 @@ pub fn build_delivery_request_prompt(
         }
     };
     let scoped = if project_group {
-        format!("{body}\n\n{PROJECT_GROUP_PR_SCOPE_SUFFIX}")
+        let suffix = if matches!(step, DeliveryStepDecision::CreatePr) {
+            PROJECT_GROUP_PR_SCOPE_SUFFIX
+        } else {
+            PROJECT_GROUP_TARGET_PR_SCOPE_SUFFIX
+        };
+        format!("{body}\n\n{suffix}")
     } else {
         body
     };
@@ -1990,5 +1996,36 @@ mod tests {
         assert!(gl_fix_prompt.contains(
             "Fix the failing merge train CI checks of team/service merge request !15: https://gitlab.com/team/service/-/merge_requests/15 (merge train commit train123; job failed)"
         ));
+
+        // Project group scope applies broadly only to CreatePr; targeted steps stay scoped to the named PR/MR.
+        let pg_create = build_delivery_request_prompt(
+            &DeliveryStepDecision::CreatePr,
+            &opts,
+            PrProvider::Github,
+            true,
+        );
+        assert!(pg_create.contains("each member repository with changes or unpublished commits"));
+        let pg_merge = build_delivery_request_prompt(&merge_step, &opts, PrProvider::Github, true);
+        assert!(
+            pg_merge.contains(
+                "This request applies only to the repository for the named request above."
+            )
+        );
+        assert!(!pg_merge.contains("each member repository with changes or unpublished commits"));
+        let pg_fix = build_delivery_request_prompt(
+            &DeliveryStepDecision::FixCi {
+                attempt: 1,
+                pr: sample_pr(&head1, PrCheckStatus::Failed, PrMergeability::Clean, 210),
+            },
+            &opts,
+            PrProvider::Github,
+            true,
+        );
+        assert!(
+            pg_fix.contains(
+                "This request applies only to the repository for the named request above."
+            )
+        );
+        assert!(!pg_fix.contains("each member repository with changes or unpublished commits"));
     }
 }

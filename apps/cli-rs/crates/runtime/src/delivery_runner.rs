@@ -474,12 +474,12 @@ pub(crate) async fn advance_workspace_delivery(
                     let receipts = store
                         .find_event_receipts(&scope, DELIVERY_EVENT_SOURCE, &last.event_id)
                         .unwrap_or_default();
-                    let confirmed_retune_cancel = !receipts.is_empty()
+                    let confirmed_retune_withdrawn = !receipts.is_empty()
                         && receipts.iter().all(|r| {
                             r.state == AutomationReceiptState::Cancelled
-                                && r.reason.as_deref() == Some("delivery_option_disabled")
+                                && r.reason.as_deref() == Some(DELIVERY_RETUNE_WITHDRAWN_REASON)
                         });
-                    if confirmed_retune_cancel {
+                    if confirmed_retune_withdrawn {
                         rollback_delivery_step_attempts(&mut progress, &last);
                         progress.last_step = None;
                         progress.retune_seq = Some(progress.retune_seq.unwrap_or(0) + 1);
@@ -651,12 +651,14 @@ pub(crate) async fn configure_session_settings_with_delivery(
         let ws_id = scope.workspace_id.clone();
         let event_id = req.event_id.clone();
         let reason = req.reason;
-        let (needs_wake, all_confirmed_cancelled) = tokio::task::spawn_blocking(move || {
+        let rollback_on_confirm = req.rollback_on_confirm;
+        let (needs_wake, all_confirmed_withdrawn) = tokio::task::spawn_blocking(move || {
             cancel_unsent_delivery_receipts(
                 store.as_ref(),
                 &scope_cancel,
                 &event_id,
                 reason,
+                rollback_on_confirm,
                 now_ms,
             )
         })
@@ -664,7 +666,7 @@ pub(crate) async fn configure_session_settings_with_delivery(
         .warn_on_err("delivery.cancel_receipts_join")
         .unwrap_or((false, false));
         let mut rolled_back = false;
-        if req.rollback_on_confirm && all_confirmed_cancelled {
+        if req.rollback_on_confirm && all_confirmed_withdrawn {
             let _status_guard = delivery_lock.lock().await;
             let store = std::sync::Arc::clone(&runtime.deps.automation_store);
             let scope_rb = scope.clone();
@@ -703,6 +705,9 @@ pub(crate) async fn configure_session_settings_with_delivery(
     }
     Ok(payload)
 }
+
+pub(crate) const DELIVERY_RETUNE_PENDING_CANCEL_REASON: &str = "delivery_option_disabled";
+pub(crate) const DELIVERY_RETUNE_WITHDRAWN_REASON: &str = "delivery_option_disabled_withdrawn";
 
 struct CancelDeliveryRequest {
     event_id: String,
@@ -941,7 +946,7 @@ fn reconcile_delivery_progress_on_configure(
     {
         cancel_req = Some(CancelDeliveryRequest {
             event_id: last.event_id,
-            reason: "delivery_option_disabled",
+            reason: DELIVERY_RETUNE_PENDING_CANCEL_REASON,
             rollback_on_confirm: true,
         });
     }
@@ -1018,6 +1023,7 @@ fn cancel_unsent_delivery_receipts(
     scope: &AutomationWorkspaceScope,
     event_id: &str,
     reason: &str,
+    rollback_on_confirm: bool,
     now_ms: i64,
 ) -> (bool, bool) {
     let mut needs_wake = false;
@@ -1025,13 +1031,21 @@ fn cancel_unsent_delivery_receipts(
         .find_event_receipts(scope, DELIVERY_EVENT_SOURCE, event_id)
         .unwrap_or_default()
     {
-        let (target_state, retry_at) = match receipt.state {
+        let (target_state, target_reason, retry_at) = match receipt.state {
             AutomationReceiptState::Accepted
             | AutomationReceiptState::Waiting
             | AutomationReceiptState::Resolved
-            | AutomationReceiptState::Blocked => (AutomationReceiptState::Cancelled, None),
+            | AutomationReceiptState::Blocked => (
+                AutomationReceiptState::Cancelled,
+                if rollback_on_confirm {
+                    DELIVERY_RETUNE_WITHDRAWN_REASON
+                } else {
+                    reason
+                },
+                None,
+            ),
             AutomationReceiptState::Submitting | AutomationReceiptState::Queued => {
-                (AutomationReceiptState::Cancelling, Some(now_ms))
+                (AutomationReceiptState::Cancelling, reason, Some(now_ms))
             }
             _ => continue,
         };
@@ -1042,7 +1056,7 @@ fn cancel_unsent_delivery_receipts(
                 receipt.state,
                 &AutomationReceiptPatch {
                     state: target_state,
-                    reason: Some(reason.to_string()),
+                    reason: Some(target_reason.to_string()),
                     turn_id: receipt.turn_id,
                     attempts: receipt.attempts,
                     retry_at,
@@ -1057,9 +1071,10 @@ fn cancel_unsent_delivery_receipts(
     let after = store
         .find_event_receipts(scope, DELIVERY_EVENT_SOURCE, event_id)
         .unwrap_or_default();
-    let all_confirmed_cancelled = !after.is_empty()
+    let all_confirmed_withdrawn = !after.is_empty()
         && after.iter().all(|r| {
-            r.state == AutomationReceiptState::Cancelled && r.reason.as_deref() == Some(reason)
+            r.state == AutomationReceiptState::Cancelled
+                && r.reason.as_deref() == Some(DELIVERY_RETUNE_WITHDRAWN_REASON)
         });
-    (needs_wake, all_confirmed_cancelled)
+    (needs_wake, all_confirmed_withdrawn)
 }

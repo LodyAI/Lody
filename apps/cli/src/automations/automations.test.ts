@@ -3546,6 +3546,29 @@ describe('Auto delivery', () => {
       const prompt = deliveryRequest('create_pr', d.event.data);
       expect(prompt).toContain('Create a pull request (not a draft)');
       expect(prompt).not.toContain('`gh`');
+      expect(prompt).toContain('each member repository with changes or unpublished commits');
+
+      const targetBase = {
+        provider: 'gitlab' as const,
+        repoFullName: 'team/svc',
+        prNumber: 7,
+        prUrl: 'https://git.internal.example/team/svc/-/merge_requests/7',
+        projectGroup: true,
+      };
+      for (const [step, extra] of [
+        ['mark_ready', {}],
+        ['fix_ci', {}],
+        ['resolve_conflicts', {}],
+        ['merge', { headSha: 'a'.repeat(40), checks: 'passed' as const }],
+      ] as const) {
+        const targeted = required(deliveryRequest(step, { ...targetBase, ...extra }));
+        expect(targeted).toContain(
+          'This request applies only to the repository for the named request above.'
+        );
+        expect(targeted).not.toContain(
+          'each member repository with changes or unpublished commits'
+        );
+      }
     } finally {
       mixLedger.close();
     }

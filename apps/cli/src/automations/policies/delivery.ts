@@ -13,6 +13,7 @@ import {
   resolveSessionPullRequests,
   withPrBranchUpkeep,
   withProjectGroupPrScope,
+  withProjectGroupTargetPrScope,
   withQuickActionOrigin,
   type MachineId,
   type PrPromptProvider,
@@ -1253,7 +1254,11 @@ export function deliveryRequest(step: string, values: unknown): string | undefin
 
   return withQuickActionOrigin(
     buildAutoDeliveryOriginPrompt(payload.provider),
-    payload.projectGroup ? withProjectGroupPrScope(request) : request
+    payload.projectGroup
+      ? payload.step === 'create_pr'
+        ? withProjectGroupPrScope(request)
+        : withProjectGroupTargetPrScope(request)
+      : request
   );
 }
 

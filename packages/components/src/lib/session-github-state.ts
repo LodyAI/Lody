@@ -10,6 +10,7 @@ import {
   hasWorkspaceChanges,
   resolveSessionPrimaryPullRequest,
   resolveSessionPullRequestHistory,
+  type DescribedRepositoryScope,
   type SessionPullRequestView,
   parsePullRequestUrl,
   resolveProjectGitHubRepo,
@@ -122,8 +123,14 @@ export const getSessionGitHubState = (
             projectRemoteRepo?.repoPath.toLowerCase() === repoFullName.toLowerCase()
           ? (projectRemoteRepo ?? memberRemoteRepo)
           : memberRemoteRepo;
-  const describedRepository =
-    activeRepository === undefined && !sourceSession?.projectRun ? undefined : repoFullName || null;
+  const describedRepository: string | DescribedRepositoryScope | null | undefined =
+    activeRepository === undefined && !sourceSession?.projectRun
+      ? undefined
+      : repoFullName
+        ? remoteRepo?.baseUrl
+          ? { repoPath: repoFullName, baseUrl: remoteRepo.baseUrl }
+          : repoFullName
+        : null;
   const latestPrView = resolveSessionPrimaryPullRequest(sourceSession, describedRepository);
   const pullRequestHistory = resolveSessionPullRequestHistory(sourceSession, describedRepository);
   const latestPr = latestPrView?.pr ?? null;

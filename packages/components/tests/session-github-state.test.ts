@@ -328,6 +328,8 @@ it('resolves gitlab provider for a project group member via row projection befor
 });
 
 it('disambiguates mixed github and gitlab project group members sharing a repo path via activeRemoteRepo', () => {
+  const ghUrl = 'https://github.com/team/svc/pull/10';
+  const glUrl = 'https://git.corp.internal/gitlab/team/svc/-/merge_requests/20';
   const mixedRun = {
     members: {
       gl: {
@@ -357,10 +359,14 @@ it('disambiguates mixed github and gitlab project group members sharing a repo p
     project: { kind: 'github', repoFullName: 'team/svc', branch: 'main' },
     repoFullName: 'team/svc',
     projectRun: mixedRun,
-    pullRequests: [],
+    pullRequests: [
+      { url: glUrl, status: 'open' },
+      { url: ghUrl, status: 'open' },
+    ],
   });
   const rows = buildSessionProjectMemberRows(session);
   const glRow = resolveSessionProjectMemberRow(rows, 'gl' as never);
+  expect(glRow?.pr?.url).toBe(glUrl);
   const glState = getSessionGitHubState(
     session,
     undefined,
@@ -369,8 +375,11 @@ it('disambiguates mixed github and gitlab project group members sharing a repo p
   );
   expect(glState.provider).toBe('gitlab');
   expect(glState.remoteRepo?.baseUrl).toBe('https://git.corp.internal/gitlab');
+  expect(glState.latestPr?.url).toBe(glUrl);
+  expect(glState.pullRequestHistory.map((v) => v.url)).toEqual([glUrl]);
 
   const ghRow = resolveSessionProjectMemberRow(rows, 'gh' as never);
+  expect(ghRow?.pr?.url).toBe(ghUrl);
   const ghState = getSessionGitHubState(
     session,
     undefined,
@@ -379,4 +388,6 @@ it('disambiguates mixed github and gitlab project group members sharing a repo p
   );
   expect(ghState.provider).toBe('github');
   expect(ghState.remoteRepo?.baseUrl).toBe('https://github.com');
+  expect(ghState.latestPr?.url).toBe(ghUrl);
+  expect(ghState.pullRequestHistory.map((v) => v.url)).toEqual([ghUrl]);
 });

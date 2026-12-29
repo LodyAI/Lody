@@ -70,15 +70,25 @@ export function buildSessionProjectMemberRows(
 ): SessionProjectMemberRow[] {
   const run = meta.projectRun;
   if (!run) return [];
+  const normalizeBase = (raw: string): string => raw.trim().replace(/\/+$/, '').toLowerCase();
+  const currentByRemote = new Map<string, NonNullable<SessionProjectMemberRow['pr']>>();
   const currentByRepo = new Map<string, NonNullable<SessionProjectMemberRow['pr']>>();
   for (const view of resolveSessionPullRequestViews(meta)) {
     if (!view.current || !view.repoFullName || view.number === null) continue;
-    currentByRepo.set(view.repoFullName.toLowerCase(), {
+    const entry = {
       url: view.url,
       status: view.displayStatus,
       number: view.number,
       ...(view.ci ? { ciState: view.ci } : {}),
-    });
+    };
+    if (view.baseUrl) {
+      currentByRemote.set(
+        `${normalizeBase(view.baseUrl)}|${view.repoFullName.toLowerCase()}`,
+        entry
+      );
+    } else {
+      currentByRepo.set(view.repoFullName.toLowerCase(), entry);
+    }
   }
 
   const entries = Object.entries(run.members).sort(([, left], [, right]) => left.o - right.o);
@@ -104,7 +114,13 @@ export function buildSessionProjectMemberRows(
         : member.repoFullName
           ? { provider: 'github', baseUrl: 'https://github.com', repoPath: member.repoFullName }
           : undefined);
-    const pr = repoFullName ? currentByRepo.get(repoFullName.toLowerCase()) : undefined;
+    const pr = remoteRepo
+      ? (currentByRemote.get(
+          `${normalizeBase(remoteRepo.baseUrl)}|${remoteRepo.repoPath.toLowerCase()}`
+        ) ?? currentByRepo.get(remoteRepo.repoPath.toLowerCase()))
+      : repoFullName
+        ? currentByRepo.get(repoFullName.toLowerCase())
+        : undefined;
     const localRootPath =
       (member.access === 'additional' || member.access === 'link') &&
       member.src.kind === 'local' &&

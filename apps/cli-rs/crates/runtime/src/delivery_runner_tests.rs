@@ -979,10 +979,50 @@ async fn project_group_create_pr_uses_members_and_queued_retune_waits_for_confir
         last_handled_user_msg_id: None,
         linked_pull_requests: links,
     };
+    let history_turns: Arc<
+        parking_lot::Mutex<BTreeMap<SessionId, Vec<lody_ports::HistoryTurnRecord>>>,
+    > = Arc::new(parking_lot::Mutex::new(BTreeMap::new()));
+    struct MapHistory(
+        Arc<parking_lot::Mutex<BTreeMap<SessionId, Vec<lody_ports::HistoryTurnRecord>>>>,
+    );
+    impl lody_ports::HistoryPort for MapHistory {
+        fn backend_name(&self) -> &'static str {
+            "map"
+        }
+        fn upsert_turn_record(
+            &self,
+            _: &WorkspaceId,
+            sid: &SessionId,
+            rec: &lody_ports::HistoryTurnRecord,
+        ) -> lody_app::PortResult<()> {
+            self.0
+                .lock()
+                .entry(sid.clone())
+                .or_default()
+                .push(rec.clone());
+            Ok(())
+        }
+        fn read_session_turns(
+            &self,
+            _: &WorkspaceId,
+            sid: &SessionId,
+        ) -> lody_app::PortResult<Vec<lody_ports::HistoryTurnRecord>> {
+            Ok(self.0.lock().get(sid).cloned().unwrap_or_default())
+        }
+        fn is_user_turn_durable(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &lody_ports::TurnId,
+        ) -> lody_app::PortResult<bool> {
+            Ok(true)
+        }
+    }
     let runtime = crate::DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
             default_cwd: temp.path().to_path_buf(),
             engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::new(MapHistory(Arc::clone(&history_turns))),
             automation_store: Arc::clone(&store) as Arc<dyn AutomationStorePort>,
             ..crate::test_support::noop_deps(mid.clone())
         },
@@ -1176,22 +1216,22 @@ async fn project_group_create_pr_uses_members_and_queued_retune_waits_for_confir
         json!([head])
     );
 
-    // Once withdrawal is confirmed, advance_workspace_delivery rolls back and emits replacement.
-    store
-        .update_receipt_if_state(
-            &scope,
-            &q_r.id,
-            AutomationReceiptState::Cancelling,
-            &AutomationReceiptPatch {
-                state: AutomationReceiptState::Cancelled,
-                reason: Some("delivery_option_disabled".to_string()),
-                turn_id: None,
-                attempts: cancelling.attempts,
-                retry_at: None,
-                now_ms: 2_150,
-            },
-        )
-        .unwrap();
+    // Drive the real cancellation driver for a Queued receipt with no turn_id (confirmed pre-execution withdrawal).
+    crate::automation_dispatch::drive_cancelling_receipt(
+        &runtime,
+        &scope,
+        &cancelling,
+        &sid_q,
+        2_150,
+    )
+    .await
+    .unwrap();
+    let withdrawn = store.get_receipt(&scope, &q_r.id).unwrap().unwrap();
+    assert_eq!(withdrawn.state, AutomationReceiptState::Cancelled);
+    assert_eq!(
+        withdrawn.reason.as_deref(),
+        Some(crate::delivery_runner::DELIVERY_RETUNE_WITHDRAWN_REASON)
+    );
     crate::delivery_runner::advance_workspace_delivery(&runtime, &ws, 2_200)
         .await
         .unwrap();
@@ -1278,7 +1318,7 @@ async fn project_group_create_pr_uses_members_and_queued_retune_waits_for_confir
         &runtime,
         scope.clone(),
         sid_qs.clone(),
-        uid,
+        uid.clone(),
         json!({ "autoDeliver": { "fixCi": true, "resolveConflicts": true, "merge": true, "mergeMethod": "rebase" } }),
         2_400,
     )
@@ -1332,6 +1372,127 @@ async fn project_group_create_pr_uses_members_and_queued_retune_waits_for_confir
     );
     assert_eq!(
         qs_progress["data"]["prAttempts"][&pr_url_s]["mergeHeads"],
+        json!([head])
+    );
+
+    // 5. If an executing turn started and was canceled mid-flight during retune, do NOT roll back mergeHeads.
+    let sid_qc = SessionId("q-retune-canceled".to_string());
+    let pr_url_c = "https://github.com/acme/web/pull/57".to_string();
+    let canceled_turn_id = lody_ports::TurnId("turn-canceled-1".to_string());
+    engine
+        .upsert_session_meta(&make_meta(
+            &sid_qc,
+            vec![SessionPullRequestLink {
+                url: pr_url_c.clone(),
+                status: "open".to_string(),
+            }],
+        ))
+        .unwrap();
+    store
+        .configure_session_settings(
+            &scope,
+            &sid_qc,
+            &uid,
+            &json!({ "autoDeliver": { "fixCi": true, "resolveConflicts": true, "merge": true, "mergeMethod": "squash" } }),
+            1_000,
+        )
+        .unwrap();
+    store
+        .write_source_checkpoint(
+            &scope,
+            &pull_request_checkpoint_id(&sid_qc.0, &pr_url_c),
+            &json!({
+                "revision": "rev1",
+                "observedAt": 1_500,
+                "data": {
+                    "provider": "github",
+                    "prUrl": pr_url_c,
+                    "repoFullName": "acme/web",
+                    "prNumber": 57,
+                    "status": "open",
+                    "headSha": head,
+                    "checks": "passed",
+                    "mergeability": "clean"
+                }
+            }),
+        )
+        .unwrap();
+    crate::delivery_runner::advance_workspace_delivery(&runtime, &ws, 2_600)
+        .await
+        .unwrap();
+    let qc_r = store
+        .actionable_receipts(&scope, i64::MAX, 16)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.session_id.as_ref() == Some(&sid_qc))
+        .expect("qc receipt");
+    history_turns.lock().insert(
+        sid_qc.clone(),
+        vec![lody_ports::HistoryTurnRecord {
+            turn_id: canceled_turn_id.clone(),
+            author_user_id: Some(uid.clone()),
+            user_prompt: "merge".to_string(),
+            assistant_blocks: Vec::new(),
+            outcome: Some(lody_ports::TurnTerminalOutcome::Canceled),
+        }],
+    );
+    store
+        .update_receipt_if_state(
+            &scope,
+            &qc_r.id,
+            qc_r.state,
+            &AutomationReceiptPatch {
+                state: AutomationReceiptState::Queued,
+                reason: None,
+                turn_id: Some(canceled_turn_id),
+                attempts: qc_r.attempts,
+                retry_at: None,
+                now_ms: 2_650,
+            },
+        )
+        .unwrap();
+    let uid_c = uid;
+    crate::delivery_runner::configure_session_settings_with_delivery(
+        &runtime,
+        scope.clone(),
+        sid_qc.clone(),
+        uid_c,
+        json!({ "autoDeliver": { "fixCi": true, "resolveConflicts": true, "merge": true, "mergeMethod": "rebase" } }),
+        2_700,
+    )
+    .await
+    .unwrap();
+    let qc_cancelling = store.get_receipt(&scope, &qc_r.id).unwrap().unwrap();
+    assert_eq!(qc_cancelling.state, AutomationReceiptState::Cancelling);
+    crate::automation_dispatch::drive_cancelling_receipt(
+        &runtime,
+        &scope,
+        &qc_cancelling,
+        &sid_qc,
+        2_750,
+    )
+    .await
+    .unwrap();
+    let qc_after = store.get_receipt(&scope, &qc_r.id).unwrap().unwrap();
+    assert_eq!(qc_after.state, AutomationReceiptState::Cancelled);
+    assert_eq!(
+        qc_after.reason.as_deref(),
+        Some(crate::delivery_runner::DELIVERY_RETUNE_PENDING_CANCEL_REASON)
+    );
+    crate::delivery_runner::advance_workspace_delivery(&runtime, &ws, 2_800)
+        .await
+        .unwrap();
+    let qc_progress = store
+        .read_source_checkpoint(&scope, &delivery_checkpoint_id(&sid_qc.0))
+        .unwrap()
+        .expect("qc progress");
+    assert_eq!(
+        qc_progress["data"]["lastStep"]["eventId"],
+        json!(qc_r.event["id"])
+    );
+    assert!(qc_progress["data"].get("retuneSeq").is_none());
+    assert_eq!(
+        qc_progress["data"]["prAttempts"][&pr_url_c]["mergeHeads"],
         json!([head])
     );
     runtime.shutdown().await;
