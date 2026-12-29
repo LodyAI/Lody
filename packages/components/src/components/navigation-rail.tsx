@@ -31,17 +31,13 @@ export type NavigationRailItem = {
  * stand on their own. It stays while the list beside it is collapsed.
  */
 export function NavigationRail({
-  workspaceControl,
   sections,
   pages,
-  footer,
   windowControlsInset = false,
   wrapPage = (_id, button) => button,
 }: {
-  workspaceControl: ReactNode;
   sections: readonly NavigationRailItem[];
   pages: readonly NavigationRailItem[];
-  footer: ReactNode;
   /** Holds the macOS window buttons: a wider rail that leaves them the first row. */
   windowControlsInset?: boolean;
   wrapPage?: (id: string, button: ReactNode) => ReactNode;
@@ -60,8 +56,7 @@ export function NavigationRail({
           WINDOW_DRAG_REGION_CLASS
         )}
       />
-      {workspaceControl}
-      <div {...stylex.props(styles.group, styles.sections)}>
+      <div {...stylex.props(styles.group)}>
         {sections.map((item) => (
           <RailButton key={item.id} item={item} />
         ))}
@@ -76,8 +71,6 @@ export function NavigationRail({
           </div>
         </>
       ) : null}
-      <div {...stylex.props(styles.spacer)} />
-      <div {...stylex.props(styles.group, styles.footer)}>{footer}</div>
     </nav>
   );
 }
@@ -140,9 +133,6 @@ const styles = stylex.create({
   top: { width: '100%', height: 8, flexShrink: 0 },
   topInset: { height: 44 },
   group: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: space[1] },
-  sections: { marginTop: space[3] },
-  spacer: { flexGrow: 1, minHeight: space[2] },
-  footer: { paddingBottom: space[2] },
   divider: {
     width: 24,
     height: 1,

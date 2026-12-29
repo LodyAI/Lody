@@ -2362,7 +2362,7 @@
         "A Bot child conversation is absent from the Session list",
         "A link to it opens the Bot page with its side panel tab selected",
         "Its full page keeps the Bot entry current and leads back to the Bot",
-        "Beside Today the Bot unfolds and its child conversation drops into the notes"
+        "Beside Today the Bot lists its child conversation, which drops into the notes"
       ],
       "cleanup": [
         "Bot and child sessions archived and deleted",

@@ -6117,7 +6117,7 @@ export function LoroAppSidebar({
                         ? (botHostedSessions.get(selectedSessionId) ?? null)
                         : null)
                     }
-                    expandable={activeNav === 'today'}
+                    showConversations={activeNav === 'today'}
                     onSelectBot={navigateToBot}
                     onEditBot={(botId) =>
                       setSpecialistBotDialog({ open: true, mode: 'edit', botId })

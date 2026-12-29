@@ -166,15 +166,6 @@ const shellStyles = stylex.create({
     alignItems: 'center',
     gap: 'calc(var(--spacing) * 1.5)',
   },
-  railAvatar: { fontSize: '12px', [avatarTokens.sizeMedium]: 'calc(var(--spacing) * 7)' },
-  railWorkspace: {
-    display: 'inline-flex',
-    padding: 2,
-    borderWidth: 0,
-    borderRadius: themeRadius.lg,
-    backgroundColor: 'transparent',
-    cursor: 'pointer',
-  },
   railHeading: {
     display: 'flex',
     alignItems: 'center',
@@ -182,8 +173,8 @@ const shellStyles = stylex.create({
     minWidth: 0,
     paddingInlineStart: '9px',
   },
-  /** Its own row, level with the rail's workspace button. */
-  railHeadingRow: { flexShrink: 0, height: 32, paddingInlineStart: '15px' },
+  /** Its own row, level with the rail's first entry. */
+  railHeadingRow: { flexShrink: 0, height: 36, paddingInlineStart: '15px' },
   railTitle: { margin: 0, fontSize: text.bodySize, fontWeight: themeFontWeight.semibold },
   switcherAvatar: { fontSize: '9px', [avatarTokens.sizeMedium]: 'calc(var(--spacing) * 4)' },
   switcherMenuAvatar: { fontSize: '10px', [avatarTokens.sizeMedium]: 'calc(var(--spacing) * 5)' },
@@ -444,7 +435,6 @@ const shellStyles = stylex.create({
     left: 'calc(16px + var(--safe-area-left))',
   },
   floatingDesktop: { bottom: '44px', left: themeSpace[3], right: themeSpace[3] },
-  floatingRail: { bottom: themeSpace[3] },
   floatingContent: { pointerEvents: 'auto' },
   /** The workspace identity row on mobile. */
   identityMobile: {
@@ -1976,20 +1966,6 @@ export const LoroSidebar = memo(function LoroSidebar({
       stylex.props(shellStyles.desktopIdentity).className,
       interactive && stylex.props(shellStyles.focusRing).className
     );
-  const railWorkspaceAvatar = (
-    <WorkspaceAvatar
-      workspace={{
-        name: workspaceName,
-        logo: workspaces.find((ws) => ws.id === currentWorkspaceId)?.logo,
-      }}
-      className={stylex.props(shellStyles.railAvatar).className}
-    />
-  );
-  const railWorkspaceClassName = stylex.props(
-    shellStyles.railWorkspace,
-    shellStyles.nativeControl,
-    shellStyles.focusRing
-  ).className;
   const windowDrag = isElectron && !isElectronFullscreen;
   const mobileWorkspaceIdentityClassName = cn(
     SIDEBAR_CONTROL_TEXT_CLASS,
@@ -2007,11 +1983,10 @@ export const LoroSidebar = memo(function LoroSidebar({
   const newWindowHint = t('workspace.openInNewWindowHint', {
     key: isMacOSElectronRenderer() ? '⌘' : 'Ctrl',
   });
-  const workspaceMenuSide = { mobile: 'bottom', footer: 'top', rail: 'right' } as const;
-  const renderWorkspaceControl = (placement: keyof typeof workspaceMenuSide) =>
+  const renderWorkspaceControl = (menuSide: 'top' | 'bottom') =>
     workspaceSwitcherEnabled ? (
       <Menu.Root modal={!isMobile}>
-        <div {...stylex.props(placement !== 'rail' && shellStyles.identityBox)}>
+        <div {...stylex.props(shellStyles.identityBox)}>
           <Menu.Trigger
             render={
               isMobile ? (
@@ -2031,12 +2006,8 @@ export const LoroSidebar = memo(function LoroSidebar({
               ) : (
                 <button
                   type="button"
-                  aria-label={placement === 'rail' ? workspaceName : undefined}
-                  title={placement === 'rail' ? workspaceName : undefined}
                   className={cn(
-                    placement === 'rail'
-                      ? railWorkspaceClassName
-                      : desktopWorkspaceRowClassName(true),
+                    desktopWorkspaceRowClassName(true),
                     windowDrag && WINDOW_DRAG_EXEMPT_CLASS
                   )}
                   data-testid={workspaceSyncing ? undefined : 'workspace-ready'}
@@ -2044,17 +2015,13 @@ export const LoroSidebar = memo(function LoroSidebar({
                   data-workspace-syncing={workspaceSyncing ? 'true' : 'false'}
                   aria-busy={workspaceSyncing || undefined}
                 >
-                  {placement === 'rail' ? railWorkspaceAvatar : desktopWorkspaceIdentity}
+                  {desktopWorkspaceIdentity}
                 </button>
               )
             }
           />
         </div>
-        <Menu.Content
-          align="start"
-          side={workspaceMenuSide[placement]}
-          {...stylex.props(shellStyles.switcherMenu)}
-        >
+        <Menu.Content align="start" side={menuSide} {...stylex.props(shellStyles.switcherMenu)}>
           <Menu.GroupLabel
             className={cn(
               SIDEBAR_HELPER_TEXT_CLASS,
@@ -2253,10 +2220,6 @@ export const LoroSidebar = memo(function LoroSidebar({
           ) : null}
         </Menu.Content>
       </Menu.Root>
-    ) : placement === 'rail' ? (
-      <span title={workspaceName} data-workspace-identity>
-        {railWorkspaceAvatar}
-      </span>
     ) : (
       <div {...stylex.props(shellStyles.identityBox)}>
         <div
@@ -2270,84 +2233,6 @@ export const LoroSidebar = memo(function LoroSidebar({
       </div>
     );
 
-  const shellActions = (
-    <>
-      {!isMobile && footerLeadingAction ? (
-        footerLeadingAction
-      ) : (
-        <Menu.Root>
-          <Menu.Trigger
-            render={
-              <IconButton ref={helpButtonRef} label={t('menu.help', 'Help')}>
-                <CircleHelp {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
-              </IconButton>
-            }
-          />
-          <Menu.Content side={isMobile ? 'top' : 'right'} align="end" minWidth={160}>
-            <Menu.Item icon={BookOpen} onClick={() => onDocsClicked?.()}>
-              {mergedLabels.docs}
-            </Menu.Item>
-            <Menu.Item icon={Github} onClick={() => onGithubClicked?.()}>
-              {t('sidebar.github', 'GitHub')}
-            </Menu.Item>
-            <Menu.Item icon={Users} onClick={() => onJoinCommunityClicked?.()}>
-              {mergedLabels.joinCommunity}
-            </Menu.Item>
-            <Menu.Item icon={MessageSquareMore} onClick={() => onFeedbackClicked?.()}>
-              {mergedLabels.feedback}
-            </Menu.Item>
-            <Menu.Item icon={Bug} onClick={() => onBugReportClicked?.()}>
-              {mergedLabels.bugReport}
-            </Menu.Item>
-            {onAnnualReviewClicked ? (
-              <Menu.Item
-                icon={Droplet}
-                onClick={() => onAnnualReviewClicked(helpButtonRef.current ?? undefined)}
-              >
-                {t('annualReview.entry', 'Since you came')}
-              </Menu.Item>
-            ) : null}
-          </Menu.Content>
-        </Menu.Root>
-      )}
-
-      {/* Keep the Archive icon steady while active; WebArchiveScreen's
-                header owns the explicit back affordance. Clicking the active
-                icon still returns cleanly to the previous page or Home. */}
-      <IconButton
-        label={
-          activeNav === 'archive'
-            ? t('archive.leave', 'Leave Archive')
-            : t('archive.title', 'Archive')
-        }
-        title={activeNav === 'archive' ? t('archive.leave', 'Leave Archive') : undefined}
-        active={activeNav === 'archive'}
-        onClick={
-          activeNav === 'archive'
-            ? () => {
-                if (canGoBack && commands.execute('nav.back')) return;
-                if (canGoBack) {
-                  window.history.back();
-                  return;
-                }
-                onHomeClicked?.();
-              }
-            : onArchiveClicked
-        }
-      >
-        <Archive {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
-      </IconButton>
-
-      <IconButton
-        label={t('settings.title', 'Settings')}
-        onClick={onSettingsClicked}
-        onPointerEnter={onSettingsIntent}
-        onFocus={onSettingsIntent}
-      >
-        {settingsIcon ?? <Settings {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />}
-      </IconButton>
-    </>
-  );
   const railPages: NavigationRailItem[] = [
     ...(onTodayClicked && !hiddenNavSet.has('today')
       ? [
@@ -2397,13 +2282,6 @@ export const LoroSidebar = memo(function LoroSidebar({
       )}
     >
       <h2 {...stylex.props(shellStyles.railTitle)}>{sectionLabels[section]}</h2>
-      {workspaceIdentityStatus ? (
-        <ConnectionPill
-          state={workspaceIdentityStatus}
-          labels={mergedLabels}
-          offlineDetail={offlineDetail}
-        />
-      ) : null}
     </div>
   );
 
@@ -2414,12 +2292,6 @@ export const LoroSidebar = memo(function LoroSidebar({
         ? createPortal(
             <NavigationRail
               windowControlsInset={_isElectronMacOS}
-              workspaceControl={
-                <>
-                  {renderWorkspaceControl('rail')}
-                  <AuthRecoveryEntrySlot />
-                </>
-              }
               sections={[
                 {
                   id: 'bot',
@@ -2439,7 +2311,6 @@ export const LoroSidebar = memo(function LoroSidebar({
               ]}
               pages={railPages}
               wrapPage={(id, button) => wrapNavItem(id as CustomizableSidebarNavItem, button)}
-              footer={shellActions}
             />,
             rail.container
           )
@@ -2513,7 +2384,7 @@ export const LoroSidebar = memo(function LoroSidebar({
           >
             {isMobile ? (
               <div {...stylex.props(footerStyles.workspace)}>
-                {renderWorkspaceControl('mobile')}
+                {renderWorkspaceControl('bottom')}
                 <AuthRecoveryEntrySlot />
               </div>
             ) : rail ? (
@@ -2938,8 +2809,7 @@ export const LoroSidebar = memo(function LoroSidebar({
               className={cn(
                 stylex.props(
                   shellStyles.floating,
-                  isMobile ? shellStyles.floatingMobile : shellStyles.floatingDesktop,
-                  Boolean(rail) && shellStyles.floatingRail
+                  isMobile ? shellStyles.floatingMobile : shellStyles.floatingDesktop
                 ).className
               )}
             >
@@ -2947,41 +2817,115 @@ export const LoroSidebar = memo(function LoroSidebar({
             </div>
           ) : null}
 
-          {rail ? null : (
-            <div
-              className={cn(
-                getLoroSidebarFooterClassName(isMobile),
-                !isMobile && stylex.props(footerStyles.desktop).className
+          <div
+            className={cn(
+              getLoroSidebarFooterClassName(isMobile),
+              !isMobile && stylex.props(footerStyles.desktop).className
+            )}
+            data-sidebar-footer
+          >
+            {!isMobile ? (
+              <div {...stylex.props(footerStyles.workspace)}>
+                {renderWorkspaceControl('top')}
+                <AuthRecoveryEntrySlot />
+              </div>
+            ) : null}
+            <div {...stylex.props(footerStyles.actions)}>
+              {' '}
+              {!isMobile && footerLeadingAction ? (
+                footerLeadingAction
+              ) : (
+                <Menu.Root>
+                  <Menu.Trigger
+                    render={
+                      <IconButton ref={helpButtonRef} label={t('menu.help', 'Help')}>
+                        <CircleHelp {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
+                      </IconButton>
+                    }
+                  />
+                  <Menu.Content side={isMobile ? 'top' : 'right'} align="end" minWidth={160}>
+                    <Menu.Item icon={BookOpen} onClick={() => onDocsClicked?.()}>
+                      {mergedLabels.docs}
+                    </Menu.Item>
+                    <Menu.Item icon={Github} onClick={() => onGithubClicked?.()}>
+                      {t('sidebar.github', 'GitHub')}
+                    </Menu.Item>
+                    <Menu.Item icon={Users} onClick={() => onJoinCommunityClicked?.()}>
+                      {mergedLabels.joinCommunity}
+                    </Menu.Item>
+                    <Menu.Item icon={MessageSquareMore} onClick={() => onFeedbackClicked?.()}>
+                      {mergedLabels.feedback}
+                    </Menu.Item>
+                    <Menu.Item icon={Bug} onClick={() => onBugReportClicked?.()}>
+                      {mergedLabels.bugReport}
+                    </Menu.Item>
+                    {onAnnualReviewClicked ? (
+                      <Menu.Item
+                        icon={Droplet}
+                        onClick={() => onAnnualReviewClicked(helpButtonRef.current ?? undefined)}
+                      >
+                        {t('annualReview.entry', 'Since you came')}
+                      </Menu.Item>
+                    ) : null}
+                  </Menu.Content>
+                </Menu.Root>
               )}
-              data-sidebar-footer
-            >
-              {!isMobile ? (
-                <div {...stylex.props(footerStyles.workspace)}>
-                  {renderWorkspaceControl('footer')}
-                  <AuthRecoveryEntrySlot />
-                </div>
-              ) : null}
-              <div {...stylex.props(footerStyles.actions)}>{shellActions}</div>
-
-              {isMobile ? (
-                <SidebarFilterMenu
-                  organize={organizeMode}
-                  scope={chatScope}
-                  onOrganizeChange={onOrganizeModeChange}
-                  onScopeChange={onChatScopeChange}
-                  showUpdatedProjectNames={showUpdatedProjectNames}
-                  onShowUpdatedProjectNamesChange={onShowUpdatedProjectNamesChange}
-                  showBranchNames={showBranchNames}
-                  onShowBranchNamesChange={onShowBranchNamesChange}
-                  hideEmptyProjects={hideEmptyProjects}
-                  onHideEmptyProjectsChange={onHideEmptyProjectsChange}
-                  onMarkAllRead={onMarkAllRead}
-                  hasUnreadItems={hasUnreadItems}
-                  labels={mergedLabels.filter}
-                />
-              ) : null}
+              {/* Keep the Archive icon steady while active; WebArchiveScreen's
+                header owns the explicit back affordance. Clicking the active
+                icon still returns cleanly to the previous page or Home. */}
+              <IconButton
+                label={
+                  activeNav === 'archive'
+                    ? t('archive.leave', 'Leave Archive')
+                    : t('archive.title', 'Archive')
+                }
+                title={activeNav === 'archive' ? t('archive.leave', 'Leave Archive') : undefined}
+                active={activeNav === 'archive'}
+                onClick={
+                  activeNav === 'archive'
+                    ? () => {
+                        if (canGoBack && commands.execute('nav.back')) return;
+                        if (canGoBack) {
+                          window.history.back();
+                          return;
+                        }
+                        onHomeClicked?.();
+                      }
+                    : onArchiveClicked
+                }
+              >
+                <Archive {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
+              </IconButton>
+              <IconButton
+                label={t('settings.title', 'Settings')}
+                onClick={onSettingsClicked}
+                onPointerEnter={onSettingsIntent}
+                onFocus={onSettingsIntent}
+              >
+                {settingsIcon ?? (
+                  <Settings {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
+                )}
+              </IconButton>
             </div>
-          )}
+
+            {isMobile ? (
+              <SidebarFilterMenu
+                organize={organizeMode}
+                scope={chatScope}
+                onOrganizeChange={onOrganizeModeChange}
+                onScopeChange={onChatScopeChange}
+                showUpdatedProjectNames={showUpdatedProjectNames}
+                onShowUpdatedProjectNamesChange={onShowUpdatedProjectNamesChange}
+                showBranchNames={showBranchNames}
+                onShowBranchNamesChange={onShowBranchNamesChange}
+                hideEmptyProjects={hideEmptyProjects}
+                onHideEmptyProjectsChange={onHideEmptyProjectsChange}
+                onMarkAllRead={onMarkAllRead}
+                hasUnreadItems={hasUnreadItems}
+                labels={mergedLabels.filter}
+              />
+            ) : null}
+          </div>
         </div>
         {pinSectionActions ? (
           <PinSectionNameDialog
