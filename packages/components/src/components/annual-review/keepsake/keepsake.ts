@@ -1,6 +1,6 @@
 import { SCENE_VERTEX } from '../paint/scene-shaders';
 import { mix } from '../film/timeline';
-import { createProgram, releaseContext, type Program } from '../paint/webgl';
+import { createProgram, releaseContext, type Program } from '@/lib/webgl-program';
 import {
   CARD_HEIGHT,
   Fog,
