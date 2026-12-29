@@ -21,8 +21,6 @@ An **Agent Config** binds a coding-agent runtime, credentials, environment varia
 - **Syncing existing local CLI history** — Under **Settings -> Projects -> \<local project\> -> Conversations** (`lody://settings/projects?machine=<id>&local=<projectId>&page=conversations`), run a manual sync to import existing Claude Code / Codex sessions from that machine and mirror new Lody conversations back to the underlying CLI.
 - **Capability refresh and per-model options** — Reasoning effort tiers, Fast mode, Plan mode (`plan_mode`), and slash commands are cached per Agent Config and validated per target model. After installing/upgrading an agent CLI or changing its environment variables, refresh capabilities in **Settings -> Agents** (`lody://settings/agents?config=<id>`) or run `lody agent-config refresh-capabilities <idOrName>` on that machine (machine must be online with local runtime).
 
-For the user's own local built-in Antigravity session, send `/swarm <task>` and enter `/swarm board` by itself in the same desktop chat for the live Members, Board and Graph views. The graph counts @mentions in recent posts. Waiting members can resume. The panel reads local activity and does not send prompts.
-
 ## Agent Roles and Memory (`Settings -> Agent Roles` & `Settings -> Memory`)
 
 - **What a Role pins** — One or more `machineId + agentConfigId` targets, model, reasoning effort, permission mode, optional default instruction (`promptPrefix`), and optional Role Memory bindings. Roles never store secrets or MCP server selections, and never silently fall back if their bound machine is offline or Agent Config is deleted.
