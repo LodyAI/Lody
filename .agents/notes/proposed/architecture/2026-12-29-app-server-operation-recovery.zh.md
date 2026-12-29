@@ -2,6 +2,7 @@
 
 Status: proposed
 Translation: current
+PR: [#5539](https://github.com/LodyAI/Lody/pull/5539)
 
 [English](2026-12-29-app-server-operation-recovery.md)
 
