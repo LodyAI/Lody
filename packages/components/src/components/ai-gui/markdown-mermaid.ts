@@ -1,5 +1,6 @@
 import type { RenderOptions } from 'pele';
 import DOMPurify from 'dompurify';
+import { contrastRatio } from '../../lib/vscode-theme/vscode-theme-color';
 
 const MERMAID_FONT_FAMILY =
   'Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
@@ -14,7 +15,7 @@ const RENDER_OPTIONS = {
   images: false,
 } satisfies RenderOptions;
 
-// Pele colors every diagram through these custom properties. The markdown
+// Pele's default colors use these custom properties. The markdown
 // stylesheet maps them to the app palette's tokens on the block, so an inline
 // diagram matches light or dark and switches without re-rendering. A copy that
 // leaves the block (download, the full-screen viewer) must carry resolved
@@ -36,20 +37,55 @@ export type MermaidColors = ReadonlyArray<readonly [property: string, value: str
 
 let colorProbe: CanvasRenderingContext2D | null | undefined;
 
+const getColorProbe = () => {
+  if (typeof CanvasRenderingContext2D === 'undefined') return null;
+  if (colorProbe === undefined) {
+    colorProbe = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+  }
+  return colorProbe;
+};
+
 // A theme token resolves to modern syntax (`hsl(220 16% 96%)`, `color-mix()`)
 // that other SVG consumers may not parse. Painting one pixel normalizes any
 // CSS color to plain rgb; without a canvas the value is kept as resolved.
 const toPlainColor = (value: string): string => {
-  if (colorProbe === undefined) {
-    colorProbe = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
-  }
-  if (!colorProbe) return value;
-  colorProbe.clearRect(0, 0, 1, 1);
-  colorProbe.fillStyle = '#000';
-  colorProbe.fillStyle = value;
-  colorProbe.fillRect(0, 0, 1, 1);
-  const [r, g, b, a] = colorProbe.getImageData(0, 0, 1, 1).data;
+  const probe = getColorProbe();
+  if (!probe) return value;
+  probe.clearRect(0, 0, 1, 1);
+  probe.fillStyle = '#000';
+  probe.fillStyle = value;
+  probe.fillRect(0, 0, 1, 1);
+  const [r, g, b, a] = probe.getImageData(0, 0, 1, 1).data;
   return a === 255 ? `rgb(${r}, ${g}, ${b})` : `rgba(${r}, ${g}, ${b}, ${(a! / 255).toFixed(3)})`;
+};
+
+// Canvas serializes opaque sRGB colors (including named colors) as hex.
+// Start transparent so an invalid paint cannot reuse the previous node's fill.
+const opaqueNodeFill = (style: CSSStyleDeclaration): string | undefined => {
+  const { fill, fillOpacity, opacity } = style;
+  if (!fill || Number(fillOpacity || 1) !== 1 || Number(opacity || 1) !== 1) return undefined;
+  if (/^#(?:[\da-f]{3}|[\da-f]{6})$/i.test(fill)) return fill;
+  if (/^(?:none|currentcolor)$/i.test(fill)) return undefined;
+  const probe = getColorProbe();
+  if (!probe) return undefined;
+  probe.fillStyle = 'transparent';
+  probe.fillStyle = fill;
+  return probe.fillStyle.startsWith('#') ? probe.fillStyle : undefined;
+};
+
+// Pele puts style/classDef fills on the shape, while its sibling label
+// inherits the prose color. Only a fixed fill can be paired before caching.
+const pairFlowchartLabels = (root: Element) => {
+  for (const node of root.querySelectorAll('.pele-nodes > .pele-node')) {
+    const shape = node.querySelector<SVGElement>(':scope > [fill][style]');
+    if (!shape) continue;
+    const bg = opaqueNodeFill(shape.style);
+    if (!bg) continue;
+    const label = node.querySelector<SVGTextElement>('text.pele-label');
+    if (!label || label.style.fill || label.hasAttribute('fill')) continue;
+    const ink = contrastRatio(bg, '#000') > contrastRatio(bg, '#fff') ? '#000' : '#fff';
+    label.setAttribute('fill', ink);
+  }
 };
 
 /** The diagram colors in effect at `element`, as plain values. */
@@ -146,10 +182,16 @@ export const renderMarkdownMermaidSvg = async (source: string): Promise<string> 
     return renderMermaidLoadFallback(source);
   }
   try {
-    return DOMPurify.sanitize(runtime.render(source, RENDER_OPTIONS).svg, {
+    const { svg, type } = runtime.render(source, RENDER_OPTIONS);
+    const fragment = DOMPurify.sanitize(svg, {
       USE_PROFILES: { svg: true, svgFilters: true },
       FORBID_TAGS: ['a', 'image', 'style', 'foreignObject'],
+      RETURN_DOM_FRAGMENT: true,
     });
+    const root = fragment.querySelector('svg');
+    if (!root) return renderMermaidLoadFallback(source);
+    if (type === 'flowchart') pairFlowchartLabels(root);
+    return root.outerHTML;
   } catch (error) {
     console.warn('[Lody] Mermaid render failed; using fallback.', error);
     return renderMermaidLoadFallback(source);
