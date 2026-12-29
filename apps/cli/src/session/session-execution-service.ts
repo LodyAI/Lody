@@ -253,6 +253,7 @@ import {
   isAcpResumeError,
   isAgentDisconnectedError,
   isAuthenticationRequiredACPError,
+  isNonSessionResourceNotFoundACPError,
   mapACPErrorToFailureReason,
   parseACPError,
   shouldRecoverStaleACPConnectionPrompt,
@@ -5581,31 +5582,32 @@ export class SessionExecutionService {
       }
     }
 
-    await options?.afterNoticeRecorded?.();
-
     try {
-      await this.deps.turnFinalization.finalizeACPState(sessionId, turnId, 'error');
-    } catch (finalizationError) {
-      // The normal path fails on unfinished history. Error settlement must still
-      // run independent status, failure attention and release bookkeeping.
-      this.deps.logger.warn(
-        `[${sessionId}] Failed to finalize error history: ${formatErrorMessage(finalizationError)}`
-      );
-    }
-    await this.runWorkspaceFinalization(sessionId, turnId ?? '', (signal) =>
-      this.persistTurnDiffsAndFlushUsage(sessionId, turnId, signal)
-    );
-
-    if (terminateAfterFinalize) {
-      this.deps.logger.debug(
-        `[${sessionId}] Terminating session due to ${terminateAfterFinalize.label} (force=${terminateAfterFinalize.force})`
-      );
+      await options?.afterNoticeRecorded?.();
       try {
-        await this.deps.sessionManager.terminateSession(sessionId, terminateAfterFinalize.force);
-      } catch (terminateError) {
-        this.deps.logger.debug(
-          `[${sessionId}] Failed to terminate session after ${terminateAfterFinalize.label}: ${formatErrorMessage(terminateError)}`
+        await this.deps.turnFinalization.finalizeACPState(sessionId, turnId, 'error');
+      } catch (finalizationError) {
+        // The normal path fails on unfinished history. Error settlement must still
+        // run independent status, failure attention and release bookkeeping.
+        this.deps.logger.warn(
+          `[${sessionId}] Failed to finalize error history: ${formatErrorMessage(finalizationError)}`
         );
+      }
+      await this.runWorkspaceFinalization(sessionId, turnId ?? '', (signal) =>
+        this.persistTurnDiffsAndFlushUsage(sessionId, turnId, signal)
+      );
+    } finally {
+      if (terminateAfterFinalize) {
+        this.deps.logger.debug(
+          `[${sessionId}] Terminating session due to ${terminateAfterFinalize.label} (force=${terminateAfterFinalize.force})`
+        );
+        try {
+          await this.deps.sessionManager.terminateSession(sessionId, terminateAfterFinalize.force);
+        } catch (terminateError) {
+          this.deps.logger.debug(
+            `[${sessionId}] Failed to terminate session after ${terminateAfterFinalize.label}: ${formatErrorMessage(terminateError)}`
+          );
+        }
       }
     }
 
@@ -8947,6 +8949,7 @@ export class SessionExecutionService {
               isAuthenticationRequiredACPError(error);
             const shouldFallbackToReplay =
               !needsAuthentication &&
+              !isNonSessionResourceNotFoundACPError(error) &&
               ((restorePlan.kind === 'resume' && isAcpResumeError(error)) ||
                 (restorePlan.kind === 'materialize-fork' && isAcpForkError(error)));
 

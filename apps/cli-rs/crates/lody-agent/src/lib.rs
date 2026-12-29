@@ -1549,11 +1549,17 @@ rl.on("line", (line) => {{
       }}
     }}) + "\n");
   }} else if (msg.method === "session/load") {{
-    const code = mode === "not_found" ? -32001 : -32603;
+    const cases = {{
+      not_found: {{ code: -32001, message: "session missing" }},
+      resource_not_found_session: {{ code: -32002, message: "Session not found: missing-sid" }},
+      resource_not_found_file: {{ code: -32002, message: "Resource not found: /missing/file" }},
+      internal: {{ code: -32603, message: "transient internal error" }}
+    }};
+    const err = cases[mode] || cases.internal;
     process.stdout.write(JSON.stringify({{
       jsonrpc: "2.0",
       id: msg.id,
-      error: {{ code, message: mode === "not_found" ? "session missing" : "transient internal error" }}
+      error: err
     }}) + "\n");
   }} else if (msg.method === "session/new") {{
     process.stdout.write(JSON.stringify({{
@@ -1655,6 +1661,45 @@ rl.on("line", (line) => {{
             !calls3.lines().any(|l| l == "session/new"),
             "strict resume must never call session/new on -32001: calls={calls3:?}"
         );
+
+        let mut s4 = AcpSpawnSpec {
+            adapter_id: "custom:a04".into(),
+            command: PathBuf::from("node"),
+            args: vec![script.to_string_lossy().into_owned()],
+            cwd: temp.path().to_path_buf(),
+            env: BTreeMap::from([("LOAD_ERR_MODE".into(), "resource_not_found_session".into())]),
+            mcp_mounts: Vec::new(),
+            resume_session_id: Some("missing-sid".into()),
+            session_config: None,
+        };
+        let has_new = || {
+            fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .contains("session/new")
+        };
+        fs::write(&log_path, "").unwrap();
+        let (tx4, _rx4) = std::sync::mpsc::channel();
+        let e4 = launcher
+            .launch_session_strict_resume(&s4, Arc::new(ChannelEventSink(tx4)))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(e4.acp_failure(), Some(AcpFailure::SessionNotFound { session_id, .. }) if session_id == "missing-sid")
+                && !has_new()
+        );
+
+        s4.env
+            .insert("LOAD_ERR_MODE".into(), "resource_not_found_file".into());
+        fs::write(&log_path, "").unwrap();
+        let (tx5, _rx5) = std::sync::mpsc::channel();
+        let e5 = StdioAcpSession::spawn(
+            &s4,
+            Arc::new(ChannelEventSink(tx5)),
+            Duration::from_secs(10),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(e5, AcpFailure::AgentRpc { code: -32002, .. }) && !has_new());
     }
 
     #[test]

@@ -25,7 +25,7 @@ use lody_kernel::{
     TurnSourceKind, TurnTerminalReason, WarmAgentHandle, step, turn_id_matches_target,
 };
 use lody_ports::{
-    AcpEventSink, AcpInboundEvent, AcpNativeActivity, AcpSessionPort, AcpSpawnSpec,
+    AcpEventSink, AcpFailure, AcpInboundEvent, AcpNativeActivity, AcpSessionPort, AcpSpawnSpec,
     AdmittedTurnInput, ClockPort, CustomCommandSpec, DataPlaneSyncPort, DiffCaptureScope,
     HistoryTurnRecord, InboxCategory, LocalProjectId, McpServerMount, PermissionDecision,
     PortError, PortErrorKind, PortResult, SessionId, SteerVerdict, SubmissionStage, TurnId,
@@ -574,10 +574,13 @@ impl AcpEventSink for ActorAcpSink {
             | AcpInboundEvent::SessionTitleUpdated { .. }
             | AcpInboundEvent::ContextWindowUsageUpdated { .. }
             | AcpInboundEvent::SessionUsageUpdated { .. }
+            | AcpInboundEvent::RateLimitsUpdated { .. } => None,
+            AcpInboundEvent::PromptAccepted
             | AcpInboundEvent::ImageGenerationBegin { .. }
             | AcpInboundEvent::ImageGenerationEnd { .. }
-            | AcpInboundEvent::InlineImageChunk { .. }
-            | AcpInboundEvent::RateLimitsUpdated { .. } => None,
+            | AcpInboundEvent::InlineImageChunk { .. } => {
+                Some(KernelEvent::AgentPromptAccepted { generation })
+            }
             AcpInboundEvent::SubagentEvent { event } => {
                 self.send_ordered(ActorEvent::SubagentEvent { event });
                 return;
@@ -1146,6 +1149,11 @@ impl SessionActor {
         }
     }
 
+    fn can_retry_prompt(&self, generation: Generation, failure: Option<&AcpFailure>) -> bool {
+        !matches!(failure, Some(AcpFailure::SessionNotFound { .. }))
+            && matches!(&self.state.phase, SessionPhase::Running(r) if r.generation == generation && r.can_retry_stale_acp_before_events(self.state.workspace_encrypted))
+    }
+
     async fn handle_actor_event(&mut self, actor_ev: ActorEvent) {
         match actor_ev {
             ActorEvent::WakeInbox => {
@@ -1161,12 +1169,7 @@ impl SessionActor {
                 failure,
             } => {
                 self.last_acp_failure = failure.clone();
-                let can_retry = matches!(
-                    &self.state.phase,
-                    SessionPhase::Running(r)
-                        if r.generation == generation
-                            && r.can_retry_stale_acp_before_events(self.state.workspace_encrypted)
-                );
+                let can_retry = self.can_retry_prompt(generation, failure.as_ref());
                 let (_, events) = prompt_failure_kernel_events(
                     failure.as_ref(),
                     &message,
@@ -2430,10 +2433,7 @@ impl SessionActor {
                     if let Err(err) = slot.port.send_prompt(&prompt_text) {
                         slot.prompt_in_flight.store(false, Ordering::SeqCst);
                         self.last_acp_failure = err.acp_failure().cloned();
-                        let can_retry = matches!(
-                            &self.state.phase,
-                            SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(self.state.workspace_encrypted)
-                        );
+                        let can_retry = self.can_retry_prompt(generation, err.acp_failure());
                         let (_, events) = prompt_failure_kernel_events(
                             err.acp_failure(),
                             &err.message,

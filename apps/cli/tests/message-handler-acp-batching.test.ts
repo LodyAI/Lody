@@ -2246,10 +2246,15 @@ describe('MessageHandler ACP batching', () => {
     loadEnv();
   });
 
-  it.each([false, true])(
-    'keeps a stale ACP retry in its unfinished turn (resume=%s)',
-    async (resume) => {
-      const h = await createRecoveryHarness({ resume });
+  const stalePrompts = [
+    { resume: false },
+    { resume: true },
+    { resume: true, promptError: new RequestError(-32002, 'Session not found: acp-old') },
+  ];
+  it.each(stalePrompts)(
+    'keeps a stale ACP retry in its unfinished turn (resume=$resume, error=$promptError)',
+    async (options) => {
+      const h = await createRecoveryHarness(options);
       const running = h.service.continueSession(h.message);
       try {
         await Promise.race([
@@ -2259,6 +2264,7 @@ describe('MessageHandler ACP batching', () => {
           }),
         ]);
         expect(h.submissions).toEqual(['old', 'replacement']);
+        expect(h.originalSession.agentClient).toBeNull();
         expect(h.host.store.getCurrentACPUpdateTarget(h.sessionId)).toMatchObject({
           assistantEntryId: h.turnId,
           source: 'active_turn',
@@ -2287,7 +2293,9 @@ describe('MessageHandler ACP batching', () => {
         h.finishRetry.resolve();
         await running;
         const finished = await h.doc.sessionData.history.readAll();
-        expect(finished.find((entry) => entry.id === h.turnId)?.finished).toBe(true);
+        const finalEntry = finished.find((entry) => entry.id === h.turnId);
+        expect(finalEntry?.finished).toBe(true);
+        expect(readItems(finalEntry)).toEqual(readItems(assistant));
         expect(finished.find((entry) => entry.id === h.message.userTurnId)?.status).toBe('handled');
         expect(h.host.sessionActivePresence.has(h.sessionId)).toBe(false);
         // Confirm that a successful replacement remains reusable after this turn.
@@ -2369,6 +2377,44 @@ describe('MessageHandler ACP batching', () => {
       await h.close();
     }
   });
+
+  it.each([false, true])(
+    'terminates stale ACP router on non-retryable -32002 (bookkeepingRejects=%s)',
+    async (bookkeepingRejects) => {
+      vi.useRealTimers();
+      const h = await createRecoveryHarness({
+        resume: true,
+        priorOutput: 'partial before loss',
+        promptError: new RequestError(-32002, 'Session not found: acp-old'),
+      });
+      try {
+        if (bookkeepingRejects) {
+          vi.spyOn(
+            h.service as unknown as Record<'markTurnFailed', () => Promise<void>>,
+            'markTurnFailed'
+          ).mockRejectedValueOnce(new Error('synthetic bookkeeping failure'));
+        }
+        await h.service.continueSession(h.message).catch(() => {});
+        await h.service.drainInboxExecutions();
+        expect([
+          h.submissions,
+          h.originalSession.agentClient,
+          h.manager.getSession(h.sessionId),
+        ]).toEqual([['old'], null, null]);
+        if (!bookkeepingRejects) {
+          expect((await h.doc.sessionData.history.readAll()).flatMap(readItems)).toContainEqual(
+            expect.objectContaining({
+              type: 'system_notice',
+              name: 'chat_failed',
+              meta: expect.objectContaining({ reason: 'agent_disconnected' }),
+            })
+          );
+        }
+      } finally {
+        await h.close();
+      }
+    }
+  );
 
   it('cancels and drains the replacement prompt after stale recovery', async () => {
     const h = await createRecoveryHarness({ resume: true });
