@@ -82,6 +82,8 @@ pub(super) fn clean_device_label(raw: &str) -> Option<String> {
     (!final_trimmed.is_empty()).then(|| final_trimmed.to_string())
 }
 
+const DEVICE_NOTES_PULL_COOLDOWN_MS: u64 = 30_000;
+
 async fn load_device_notes(
     engine: &LoroE2eeRuntimeEngine,
     workspace_id: &WorkspaceId,
@@ -92,28 +94,51 @@ async fn load_device_notes(
         return BTreeMap::new();
     }
     let start_ms = engine.clock.now_epoch_ms().as_i64();
+    let now_u64 = u64::try_from(start_ms.max(0)).unwrap_or(0);
     // Unlock and ledger verification precede registration of the new process's
     // grant. Never pull device notes with a stale persisted remote at startup.
     let online = engine.has_content_remote(workspace_id);
+    let should_pull = if !online {
+        false
+    } else if caller == "write_note" {
+        engine
+            .device_notes_last_pull_ms
+            .write()
+            .insert(workspace_id.clone(), now_u64);
+        true
+    } else {
+        let mut last_pulls = engine.device_notes_last_pull_ms.write();
+        let due = last_pulls
+            .get(workspace_id)
+            .is_none_or(|&prev| now_u64.saturating_sub(prev) >= DEVICE_NOTES_PULL_COOLDOWN_MS);
+        if due {
+            last_pulls.insert(workspace_id.clone(), now_u64);
+        }
+        due
+    };
     let Ok(ns) = open_guarded_namespace(
         &engine.repo_client,
         workspace_id,
         mode,
-        online.then(|| crate::rooms::DEFAULT_REMOTE_ID.to_string()),
+        should_pull.then(|| crate::rooms::DEFAULT_REMOTE_ID.to_string()),
     ) else {
         return BTreeMap::new();
     };
     let flock = ns.flock(device_notes_flock_id(workspace_id));
-    let read_mode = if online {
+    let read_mode = if should_pull {
         ReadMode::PullOnce
     } else {
         ReadMode::LocalOnly
     };
-    let read_mode_label = if online { "pull_once" } else { "local_only" };
+    let read_mode_label = if should_pull {
+        "pull_once"
+    } else {
+        "local_only"
+    };
     let mut fallback_local_only = false;
     let rows = match flock.scan(FlockScanQuery::default(), read_mode).await {
         Ok(rows) => rows,
-        Err(_) if online => {
+        Err(_) if should_pull => {
             fallback_local_only = true;
             match flock
                 .scan(FlockScanQuery::default(), ReadMode::LocalOnly)

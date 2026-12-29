@@ -560,6 +560,7 @@ export class AuthService {
           this.authGeneration += 1
           this.rememberSessionToken(session.session.token)
           this.lastResolvedSessionResponse = session
+          this.lastVerifiedBootstrapSession = null
           this.retainOfflineIdentity(session.session.token, session.user.id)
           this.notifyCachedSessionIdentity()
           return session
@@ -583,6 +584,7 @@ export class AuthService {
     if (isLocalPlatform()) throw new Error('Cloud authentication is unavailable in local mode')
     if (this.login.getState().phase === 'exchanging') return
     this.authGeneration += 1
+    this.lastVerifiedBootstrapSession = null
     await this.login.start()
   }
   // The desktop renderer holds the working Better Auth session token in its own
@@ -609,6 +611,14 @@ export class AuthService {
   // unauthenticated responses clear it; transport failures never sign the user
   // out by themselves.
   private lastResolvedSessionResponse: unknown = null
+  private lastVerifiedBootstrapSession: {
+    token: string
+    userId: string
+    generation: number
+    cookieToken: string | null
+    verifiedAtMs: number
+  } | null = null
+  private static readonly VERIFIED_BOOTSTRAP_CACHE_TTL_MS = 30_000
   private readonly inFlightSessionRequests = new Map<
     string,
     {
@@ -712,6 +722,62 @@ export class AuthService {
     }
   }
 
+  private readCurrentAuthCookieTokenSafe(): { ok: true; token: string | null } | { ok: false } {
+    try {
+      return { ok: true, token: readSessionTokenFromCookieHeader(getElectronAuthCookieHeader()) }
+    } catch {
+      return { ok: false }
+    }
+  }
+
+  private rememberVerifiedBootstrapSession(
+    token: string | null | undefined,
+    userId: string | null | undefined
+  ): void {
+    if (
+      typeof token === 'string' &&
+      token.length > 0 &&
+      typeof userId === 'string' &&
+      userId.length > 0
+    ) {
+      const cookie = this.readCurrentAuthCookieTokenSafe()
+      if (cookie.ok) {
+        this.lastVerifiedBootstrapSession = {
+          token,
+          userId,
+          generation: this.authGeneration,
+          cookieToken: cookie.token,
+          verifiedAtMs: Date.now()
+        }
+        return
+      }
+    }
+    this.lastVerifiedBootstrapSession = null
+  }
+
+  /**
+   * Returns a recently server-verified `{ token, userId }` pair bound to the
+   * current `authGeneration` and persisted auth cookie without issuing a fresh
+   * Better Auth `getSession` network round-trip. Fails closed (`null`) on any
+   * generation change, cookie change, unreadable cookie, or TTL expiry.
+   */
+  getCachedBootstrapSession(): BootstrapSession | null {
+    const cached = this.lastVerifiedBootstrapSession
+    if (!cached) return null
+    if (cached.generation !== this.authGeneration) {
+      this.lastVerifiedBootstrapSession = null
+      return null
+    }
+    if (Date.now() - cached.verifiedAtMs >= AuthService.VERIFIED_BOOTSTRAP_CACHE_TTL_MS) {
+      return null
+    }
+    const cookie = this.readCurrentAuthCookieTokenSafe()
+    if (!cookie.ok || cookie.token !== cached.cookieToken) {
+      return null
+    }
+    return { token: cached.token, userId: cached.userId }
+  }
+
   private async enqueueAuthOperation<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.authOperation.then(operation, operation)
     this.authOperation = result.then(
@@ -732,6 +798,7 @@ export class AuthService {
 
     const generation = ++this.authGeneration
     this.lastResolvedSessionResponse = null
+    this.lastVerifiedBootstrapSession = null
     this.clearInFlightSessionRequests()
     this.login.cancel()
     return await this.enqueueAuthOperation(async () => {
@@ -765,6 +832,7 @@ export class AuthService {
   async signOut(): Promise<void> {
     this.authGeneration += 1
     this.lastResolvedSessionResponse = null
+    this.lastVerifiedBootstrapSession = null
     this.clearInFlightSessionRequests()
     this.clearOfflineIdentity()
     this.notifyCachedSessionIdentity()
@@ -775,6 +843,7 @@ export class AuthService {
       } finally {
         this.lastKnownSessionToken = null
         this.lastResolvedSessionResponse = null
+        this.lastVerifiedBootstrapSession = null
       }
     })
   }
@@ -825,6 +894,7 @@ export class AuthService {
       if (token) {
         if (generation !== this.authGeneration) return null
         this.rememberSessionToken(token)
+        this.rememberVerifiedBootstrapSession(token, userId)
         return { token, userId }
       }
     } catch (error) {
@@ -857,7 +927,9 @@ export class AuthService {
           const { token, userId } = readSessionFromResponse(verified)
           // getSession may not echo the token back even for a valid session, so
           // fall back to the cached bearer — it IS the session token.
-          return { token: token ?? cachedToken, userId }
+          const resolvedToken = token ?? cachedToken
+          this.rememberVerifiedBootstrapSession(resolvedToken, userId)
+          return { token: resolvedToken, userId }
         }
       } catch (error) {
         if (signal?.aborted) throw error
@@ -878,11 +950,15 @@ export class AuthService {
     confirmedToken: string | null
   ): unknown {
     const resolved = withSessionTokenInResponse(response, sessionToken)
+    const resolvedUserId = readSessionFromResponse(resolved).userId
     this.sessionAnswerRevision += 1
-    if (!confirmedToken) this.clearOfflineIdentity()
+    if (!confirmedToken) {
+      this.clearOfflineIdentity()
+      this.lastVerifiedBootstrapSession = null
+    }
     this.rememberSessionToken(confirmedToken)
     this.lastResolvedSessionResponse = resolved
-    this.retainOfflineIdentity(confirmedToken, readSessionFromResponse(resolved).userId)
+    this.retainOfflineIdentity(confirmedToken, resolvedUserId)
     this.notifyCachedSessionIdentity()
     return resolved
   }
@@ -890,6 +966,7 @@ export class AuthService {
   private commitDefinitiveRejection(): void {
     this.sessionAnswerRevision += 1
     this.lastResolvedSessionResponse = null
+    this.lastVerifiedBootstrapSession = null
     this.clearOfflineIdentity()
     this.notifyCachedSessionIdentity()
   }

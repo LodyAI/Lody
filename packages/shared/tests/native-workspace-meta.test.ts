@@ -1709,6 +1709,53 @@ describe('remote Session writes', () => {
     });
   });
 
+  it('skips duplicate pre-ready reset reload in createRemoteControlState while honoring live resets', async () => {
+    const readPaths: string[] = [];
+    let emit: ((event: { kind: 'reset' } | { kind: 'changes'; changes: readonly { path: readonly (string | number)[] }[] }) => void) | null = null;
+    let resolveReady!: () => void;
+    const readyPromise = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
+    let valueVersion = 1;
+    const port = {
+      readPathAt: async (path: readonly (string | number)[]) => {
+        readPaths.push(String(path[0]));
+        return { value: { v: valueVersion }, roomTxId: valueVersion };
+      },
+      observePaths: (listener: typeof emit) => {
+        emit = listener;
+        // Mirror Rust `observe_doc_paths`: emit baseline `reset` before `ready` resolves.
+        listener?.({ kind: 'reset' });
+        return {
+          ready: readyPromise,
+          close: () => {},
+        };
+      },
+      applyPatch: async () => ({ roomTxId: 1 }),
+      readListFields: async () => ({ len: 0, start: 0, rows: [], roomTxId: 0 }),
+    };
+
+    const control = createRemoteControlState<{ session?: { v: number }; control?: { v: number } }>(
+      port as never,
+      ['session', 'control'],
+      {}
+    );
+    // Pre-ready reset must not have triggered an early reload before `ready` resolves.
+    expect(readPaths).toEqual([]);
+
+    resolveReady();
+    await control.ready;
+    expect(readPaths).toEqual(['session', 'control']);
+    expect(control.getState()).toEqual({ session: { v: 1 }, control: { v: 1 } });
+
+    // A live reconnect reset after `ready` must still trigger a fresh reload of all roots.
+    valueVersion = 2;
+    emit?.({ kind: 'reset' });
+    await until(() => control.getState().session?.v === 2);
+    expect(readPaths).toEqual(['session', 'control', 'session', 'control']);
+    control.close();
+  });
+
   it('writes the same history as the HistoryWriter for every renderer command', async () => {
     const { connection } = await setup();
     await createDocRoom(connection.client, ns, 'session-parity');

@@ -541,3 +541,54 @@ void test('DesktopHost handlers: host/recovery-file-dialog and host/passkey-asse
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('host/auth-token reuses getCachedBootstrapSession when available and bypasses on forceRefresh or cache miss', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-host-auth-cache-'))
+  try {
+    let liveBootstrapCalls = 0
+    let cachedSession = { token: 'cached-session-tok', userId: 'user-1' }
+    const handlers = createHostRequestHandlers({
+      dataDir: dir,
+      packaged: false,
+      devCustody: true,
+      authSiteOrigin: 'https://auth.lody.example',
+      controlApiOrigin: 'https://convex.lody.example',
+      authService: {
+        getCachedSessionIdentity: () => ({ userId: 'user-1', generation: 1 }),
+        getCachedBootstrapSession: () => cachedSession,
+        getBootstrapSession: async () => {
+          liveBootstrapCalls += 1
+          return { token: `live-session-tok-${liveBootstrapCalls}`, userId: 'user-1' }
+        }
+      }
+    })
+
+    // Normal call reuses the verified cached bootstrap session without hitting getBootstrapSession().
+    const cachedReply = await handlers['host/auth-token']({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://auth.lody.example'
+    })
+    assert.deepEqual(cachedReply, { token: 'cached-session-tok', userId: 'user-1' })
+    assert.equal(liveBootstrapCalls, 0)
+
+    // forceRefresh bypasses the cache and triggers a live bootstrap lookup.
+    const forcedReply = await handlers['host/auth-token']({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://auth.lody.example',
+      forceRefresh: true
+    })
+    assert.deepEqual(forcedReply, { token: 'live-session-tok-1', userId: 'user-1' })
+    assert.equal(liveBootstrapCalls, 1)
+
+    // Cache miss (null) falls through to getBootstrapSession().
+    cachedSession = null
+    const missReply = await handlers['host/auth-token']({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://auth.lody.example'
+    })
+    assert.deepEqual(missReply, { token: 'live-session-tok-2', userId: 'user-1' })
+    assert.equal(liveBootstrapCalls, 2)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
