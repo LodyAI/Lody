@@ -3,6 +3,9 @@ import { selectTranscriptHistoryPositions } from '@lody/shared/session-data';
 import {
   DEFAULT_GITLAB_BASE_URL,
   GIT_HOST_CONTROL_MR_PROTOCOL_VERSION,
+  MachineGitHostControlResultSchema,
+  MachineGitHostRequestSecretEnvelopeSchema,
+  MachineGitHostResultSecretEnvelopeSchema,
   isDefaultGitHubRemoteRepo,
   isManagedRemoteProject,
   machineSupportsGitHostControl,
@@ -12,7 +15,7 @@ import {
   type GitLabRepoRef,
   type RemoteRepoRef,
 } from '@lody/shared';
-import { getDefaultGitHostService } from '@/lib/git-hosts';
+import { GitHostService, getDefaultGitHostService } from '@/lib/git-hosts';
 import type {
   SessionBackend,
   SessionHistoryReadPort,
@@ -105,6 +108,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { v4 as uuidV4 } from 'uuid';
 import {
+  extractLocalProjectLocalBranchNames,
   localProjectsLegacy,
   selectLocalProjectBranchSelector,
 } from '@lody/shared/node/local-project';
@@ -151,6 +155,11 @@ import {
   isAcpFastModeConfigId,
   isAcpNormalSpeedAlias,
   isAcpThoughtLevelConfigOption,
+  formatBranchAlreadyExistsError,
+  formatBranchNotFoundError,
+  githubBranchExists,
+  hasGitBranchRefConflict,
+  isValidGitBranchName,
   reconcileAgentRoleRunConfig,
   resolveAgentRunConfigSelection,
   resolveBaseBranchPreference,
@@ -225,11 +234,13 @@ import {
   ensureCloudMachineAwakeForCliToken,
   type EnsureCloudMachineAwakeForCliResult,
   type WorkspaceBillingEntitlement,
+  type WorkspaceGitHubRepository,
   listWorkspaceGitHubRepositoriesForCliToken,
   listWorkspacesForToken,
   type MachineAccessCheckResult,
   type WorkspaceSummary,
 } from '@/lib/workspace';
+import { getWorkspaceGitHubAccessTokenForCliToken } from '@/lib/github-token-manager';
 import { LODY_AUTH_URL } from '@/utils/const';
 import { readMachineLocalProjects } from '@/lib/local-project-meta';
 import { getSessionCommandEnvironment } from '@/lib/session-command-environment';
@@ -365,6 +376,7 @@ export type CreateOptions = CommonOptions &
     localProject?: string;
     worktree?: boolean;
     branch?: string;
+    newBranch?: string;
     mode?: string;
     model?: string;
     configOption?: string[];
@@ -1763,7 +1775,7 @@ export async function resolveLocalProjectBranchForCreate(
 
   if (gitState.branches.length === 0) {
     if (requestedBranch?.trim()) {
-      throw new Error(`Local project branch not found: ${requestedBranch.trim()}`);
+      throw new Error(formatBranchNotFoundError('local', requestedBranch.trim()));
     }
     if (options.requireGit === true) {
       throw new Error('The local project does not have a branch to use as a worktree base.');
@@ -1779,9 +1791,16 @@ export async function resolveLocalProjectBranchForCreate(
   // `branch` is either a selector this project reported or a name a human typed
   // as `--branch`. A typed `main` may match both refs/heads/main and
   // refs/remotes/origin/main, so validate it the way git resolves it.
-  await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(project.rootPath, branch, {
-    preferLocalOnCollision: true,
-  });
+  try {
+    await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(project.rootPath, branch, {
+      preferLocalOnCollision: true,
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('Local project branch not found:')) {
+      throw new Error(formatBranchNotFoundError('local', branch), { cause: error });
+    }
+    throw error;
+  }
   return branch;
 }
 
@@ -4057,7 +4076,7 @@ async function assertGitHubRepoAccess(args: {
   workspaceId: WorkspaceId;
   repoFullName: string;
   requesterUserId: string;
-}): Promise<void> {
+}): Promise<WorkspaceGitHubRepository> {
   if (getSessionCommandEnvironment())
     throw new Error('Hosted repository contexts are unavailable; use a registered local project.');
   const repos = await listWorkspaceGitHubRepositoriesForCliToken({
@@ -4067,8 +4086,170 @@ async function assertGitHubRepoAccess(args: {
     enabledOnly: true,
   });
   const normalized = args.repoFullName.toLowerCase();
-  if (!repos.some((repo) => repo.fullName.toLowerCase() === normalized)) {
+  const matched = repos.find((repo) => repo.fullName.toLowerCase() === normalized);
+  if (!matched) {
     throw new Error(`GitHub repository is not available in this workspace: ${args.repoFullName}`);
+  }
+  return matched;
+}
+
+const MAX_GITLAB_PREFLIGHT_PAGES = 5;
+const REMOTE_BRANCH_PREFLIGHT_TIMEOUT_MS = 10_000;
+
+/**
+ * Shared fail-closed / fail-open remote branch preflight.
+ * Definitive verdicts (`false` for `--branch`, `true` for `--new-branch`) reject
+ * creation before any Session is written; inconclusive probes (`null` or thrown
+ * network/auth errors) fail open and defer enforcement to the target daemon.
+ */
+async function preflightRemoteSessionBranches(args: {
+  kind: 'github' | 'gitlab';
+  explicitBranch?: string;
+  newBranch?: string;
+  probe: (branch: string) => Promise<boolean | null>;
+}): Promise<void> {
+  const explicitBranch = normalizeCliValue(args.explicitBranch);
+  const newBranch = normalizeCliValue(args.newBranch);
+  if (!explicitBranch && !newBranch) return;
+
+  const safeProbe = async (branch: string): Promise<boolean | null> => {
+    try {
+      return await args.probe(branch);
+    } catch {
+      return null;
+    }
+  };
+  if (explicitBranch && (await safeProbe(explicitBranch)) === false) {
+    throw new Error(formatBranchNotFoundError(args.kind, explicitBranch));
+  }
+  if (newBranch && (await safeProbe(newBranch)) === true) {
+    throw new Error(formatBranchAlreadyExistsError(args.kind, newBranch));
+  }
+}
+
+async function probeGitLabBranchPages(
+  branch: string,
+  listPage: (
+    page: number
+  ) => Promise<{ readonly branches: readonly string[]; readonly nextPage?: number } | null>
+): Promise<boolean | null> {
+  for (let page = 1; page <= MAX_GITLAB_PREFLIGHT_PAGES; page += 1) {
+    const result = await listPage(page);
+    if (!result) return null;
+    if (result.branches.includes(branch)) return true;
+    if (!result.nextPage) return false;
+  }
+  return null;
+}
+
+async function probeGitLabBranchOnMachine(args: {
+  auth: AuthContext;
+  workspaceId: WorkspaceId;
+  targetMachineId: MachineId;
+  remoteRepo: GitLabRepoRef;
+  branch: string;
+}): Promise<boolean | null> {
+  if (args.targetMachineId === args.auth.machineId) {
+    const gitHostService = new GitHostService();
+    try {
+      return await probeGitLabBranchPages(args.branch, async (page) => {
+        const res = await gitHostService.executeControlOperation({
+          action: 'list-branches',
+          remoteRepo: args.remoteRepo,
+          query: args.branch,
+          page,
+          perPage: 100,
+        });
+        return res.ok && res.branches ? res.branches : null;
+      });
+    } catch {
+      return null;
+    } finally {
+      await gitHostService.dispose().catch(() => {});
+    }
+  }
+  if (!args.auth.token) {
+    return null;
+  }
+  try {
+    const { createRpcSecretRecipient, encryptRpcSecret } = await import('@lody/loro-streams-rpc');
+    return await withMachineRpcClient(
+      {
+        auth: args.auth,
+        workspaceId: args.workspaceId,
+        machineId: args.targetMachineId,
+      },
+      async (client) =>
+        await probeGitLabBranchPages(args.branch, async (page) => {
+          const requestId = crypto.randomUUID();
+          const prepared = await client.requestMachineGitHostControl(
+            { action: 'prepare', requestId, rpcSecretVersion: 2 as const },
+            15_000
+          );
+          if (
+            !prepared ||
+            !('action' in prepared) ||
+            prepared.action !== 'prepare' ||
+            prepared.machineId !== args.targetMachineId
+          ) {
+            return null;
+          }
+          const responseRecipient = await createRpcSecretRecipient();
+          try {
+            const context = JSON.stringify([
+              'machine/git-host-control',
+              args.workspaceId,
+              args.targetMachineId,
+              requestId,
+              prepared.runtimeNonce,
+            ]);
+            const operationEnvelope = await encryptRpcSecret(
+              prepared.operationPublicKey,
+              JSON.stringify({
+                action: 'list-branches',
+                remoteRepo: args.remoteRepo,
+                query: args.branch,
+                page,
+                perPage: 100,
+              }),
+              context,
+              MachineGitHostRequestSecretEnvelopeSchema
+            );
+            const executed = await client.requestMachineGitHostControl(
+              {
+                action: 'execute',
+                requestId,
+                runtimeNonce: prepared.runtimeNonce,
+                operationEnvelope,
+                responseKey: responseRecipient.publicKey,
+              },
+              15_000
+            );
+            if (
+              !executed ||
+              !('action' in executed) ||
+              executed.action !== 'execute' ||
+              executed.machineId !== args.targetMachineId ||
+              executed.requestId !== requestId
+            ) {
+              return null;
+            }
+            const decoded = JSON.parse(
+              await responseRecipient.decrypt(
+                executed.resultEnvelope,
+                context,
+                MachineGitHostResultSecretEnvelopeSchema
+              )
+            ) as { result?: unknown };
+            const parsed = MachineGitHostControlResultSchema.parse(decoded.result);
+            return parsed.ok && parsed.branches ? parsed.branches : null;
+          } finally {
+            responseRecipient.dispose();
+          }
+        })
+    );
+  } catch {
+    return null;
   }
 }
 
@@ -4123,6 +4304,7 @@ export async function readLocalProjectGitStateOnMachine(args: {
  */
 type LocalProjectCreateGitContext = {
   branch?: string;
+  newBranch?: string;
   githubRepoFullName?: string;
   remoteRepo?: RemoteRepoRef;
 };
@@ -4141,9 +4323,11 @@ type LocalProjectCreateGitContext = {
 export function resolveLocalProjectCreateGitContext(args: {
   gitState: LocalProjectGitState;
   requestedBranch?: string;
+  newBranch?: string;
   useWorktree?: boolean;
 }): LocalProjectCreateGitContext {
   const requestedBranch = normalizeCliValue(args.requestedBranch);
+  const newBranch = normalizeCliValue(args.newBranch);
   if (!args.gitState.git) {
     if (args.useWorktree === true) {
       throw new Error('Cannot use --worktree with a local project that is not a git repository.');
@@ -4151,7 +4335,19 @@ export function resolveLocalProjectCreateGitContext(args: {
     if (requestedBranch) {
       throw new Error('Cannot use --branch with a local project that is not a git repository.');
     }
+    if (newBranch) {
+      throw new Error('Cannot use --new-branch with a local project that is not a git repository.');
+    }
     return {};
+  }
+  if (newBranch) {
+    if (!isValidGitBranchName(newBranch)) {
+      throw new Error(`Invalid --new-branch name "${newBranch}": must be a valid git branch name.`);
+    }
+    const localBranches = extractLocalProjectLocalBranchNames(args.gitState.branches);
+    if (hasGitBranchRefConflict(newBranch, localBranches)) {
+      throw new Error(formatBranchAlreadyExistsError('local', newBranch));
+    }
   }
   const githubRepoFullName = normalizeCliValue(args.gitState.githubRepoFullName);
   const remoteRepo = args.gitState.remoteRepo;
@@ -4163,11 +4359,11 @@ export function resolveLocalProjectCreateGitContext(args: {
   // directory as it exists at dispatch time rather than switching back to a
   // branch observed by this remote preflight.
   if (!requestedBranch && args.useWorktree !== true) {
-    return identity;
+    return { ...(newBranch ? { newBranch } : {}), ...identity };
   }
   if (args.gitState.branches.length === 0) {
     if (requestedBranch) {
-      throw new Error(`Local project branch not found: ${requestedBranch}`);
+      throw new Error(formatBranchNotFoundError('local', requestedBranch));
     }
     throw new Error('The local project does not have a branch to use as a worktree base.');
   }
@@ -4180,9 +4376,9 @@ export function resolveLocalProjectCreateGitContext(args: {
   // onto one of the selectors it reported instead of demanding an exact match.
   const selected = selectLocalProjectBranchSelector(args.gitState.branches, branch);
   if (!selected) {
-    throw new Error(`Local project branch not found: ${branch}`);
+    throw new Error(formatBranchNotFoundError('local', branch));
   }
-  return { branch: selected, ...identity };
+  return { branch: selected, ...(newBranch ? { newBranch } : {}), ...identity };
 }
 
 async function resolveLocalProjectCreateGitContextOnMachine(args: {
@@ -4193,13 +4389,18 @@ async function resolveLocalProjectCreateGitContextOnMachine(args: {
   localRootPath: string;
   requesterUserId: string;
   requestedBranch?: string;
+  newBranch?: string;
   useWorktree?: boolean;
 }): Promise<LocalProjectCreateGitContext> {
   const response = await readLocalProjectGitStateOnMachine(args);
   if (!response.success) {
-    // Only an explicit branch or a worktree base depends on this read; a direct
-    // local session must still be creatable when the state cannot be read.
-    if (normalizeCliValue(args.requestedBranch) || args.useWorktree === true) {
+    // Only an explicit branch, new branch, or a worktree base depends on this read;
+    // a direct local session must still be creatable when the state cannot be read.
+    if (
+      normalizeCliValue(args.requestedBranch) ||
+      normalizeCliValue(args.newBranch) ||
+      args.useWorktree === true
+    ) {
       throw new Error(response.message ?? response.error);
     }
     return {};
@@ -4207,6 +4408,7 @@ async function resolveLocalProjectCreateGitContextOnMachine(args: {
   return resolveLocalProjectCreateGitContext({
     gitState: response.state,
     ...(args.requestedBranch ? { requestedBranch: args.requestedBranch } : {}),
+    ...(args.newBranch ? { newBranch: args.newBranch } : {}),
     ...(args.useWorktree !== undefined ? { useWorktree: args.useWorktree } : {}),
   });
 }
@@ -4219,7 +4421,8 @@ async function resolveLocalProjectRefOnMachineOrThrow(
   selector: string,
   requester: ResolvedSessionRequester,
   requestedBranch?: string,
-  useWorktree?: boolean
+  useWorktree?: boolean,
+  requestedNewBranch?: string
 ): Promise<ProjectRef> {
   const normalizedSelector = normalizeCliValue(selector);
   if (!normalizedSelector) {
@@ -4302,7 +4505,7 @@ async function resolveLocalProjectRefOnMachineOrThrow(
       `Local project not found on ${machineId}: ${normalizedSelector}. Candidates: ${authorizedLocalProjects.map((e) => `${e.name} (${e.id})`).join(', ')}${hints}`
     );
   }
-  const { branch, githubRepoFullName, remoteRepo } =
+  const { branch, newBranch, githubRepoFullName, remoteRepo } =
     await resolveLocalProjectCreateGitContextOnMachine({
       auth,
       workspaceId,
@@ -4311,6 +4514,7 @@ async function resolveLocalProjectRefOnMachineOrThrow(
       localRootPath: project.rootPath,
       requesterUserId: requester.userId,
       requestedBranch,
+      newBranch: requestedNewBranch,
       useWorktree,
     });
   const effectiveRemoteRepo = remoteRepo ?? project.remoteRepo;
@@ -4324,6 +4528,7 @@ async function resolveLocalProjectRefOnMachineOrThrow(
     kind: 'local',
     localProjectId: project.id,
     ...(branch ? { branch } : {}),
+    ...(newBranch ? { newBranch } : {}),
     ...(effectiveGitHubRepo ? { githubRepoFullName: effectiveGitHubRepo } : {}),
     ...(effectiveRemoteRepo ? { remoteRepo: effectiveRemoteRepo } : {}),
     ...(useWorktree === true ? { useWorktree: true } : {}),
@@ -4409,12 +4614,25 @@ function resolveSessionCreateHistoryBackend(args: {
 }
 
 export type CreateProjectSelection =
-  | { readonly kind: 'github'; readonly repoFullName: string; readonly branch: string }
-  | { readonly kind: 'gitlab'; readonly remoteRepo: GitLabRepoRef; readonly branch: string }
+  | {
+      readonly kind: 'github';
+      readonly repoFullName: string;
+      /** Explicitly requested base branch; omitted means use the repository default branch. */
+      readonly branch?: string;
+      readonly newBranch?: string;
+    }
+  | {
+      readonly kind: 'gitlab';
+      readonly remoteRepo: GitLabRepoRef;
+      /** Explicitly requested base branch; omitted means use the repository default branch. */
+      readonly branch?: string;
+      readonly newBranch?: string;
+    }
   | {
       readonly kind: 'local';
       readonly selector: string;
       readonly branch?: string;
+      readonly newBranch?: string;
       readonly worktree: boolean;
     };
 
@@ -4426,7 +4644,7 @@ export type CreateProjectSelection =
 export function parseCreateProjectSelection(
   options: Pick<
     CreateOptions,
-    'repo' | 'gitlabRepo' | 'gitlabBaseUrl' | 'localProject' | 'worktree' | 'branch'
+    'repo' | 'gitlabRepo' | 'gitlabBaseUrl' | 'localProject' | 'worktree' | 'branch' | 'newBranch'
   >,
   context: { readonly hasParent: boolean }
 ): CreateProjectSelection | undefined {
@@ -4435,6 +4653,7 @@ export function parseCreateProjectSelection(
   const normalizedGitLabBaseUrl = normalizeCliValue(options.gitlabBaseUrl);
   const normalizedLocalProject = normalizeCliValue(options.localProject);
   const requestedBranch = normalizeCliValue(options.branch);
+  const requestedNewBranch = normalizeCliValue(options.newBranch);
 
   if (
     context.hasParent &&
@@ -4443,10 +4662,11 @@ export function parseCreateProjectSelection(
       normalizedGitLabBaseUrl ||
       normalizedLocalProject ||
       options.worktree ||
-      requestedBranch)
+      requestedBranch ||
+      requestedNewBranch)
   ) {
     throw new Error(
-      '--parent cannot be used with --repo, --gitlab-repo, --gitlab-base-url, --local-project, --worktree, or --branch.'
+      '--parent cannot be used with --repo, --gitlab-repo, --gitlab-base-url, --local-project, --worktree, --branch, or --new-branch.'
     );
   }
 
@@ -4461,17 +4681,36 @@ export function parseCreateProjectSelection(
     throw new Error('Pass --gitlab-base-url together with --gitlab-repo.');
   }
   if (options.worktree === true && !normalizedLocalProject) {
-    throw new Error('Pass --worktree together with --local-project.');
+    throw new Error(
+      'Pass --worktree together with --local-project (--repo and --gitlab-repo always use an isolated worktree).'
+    );
   }
   if (requestedBranch && !normalizedRepo && !normalizedGitLabRepo && !normalizedLocalProject) {
     throw new Error('Pass --branch together with --repo, --gitlab-repo, or --local-project.');
   }
+  if (requestedNewBranch && !normalizedRepo && !normalizedGitLabRepo && !normalizedLocalProject) {
+    throw new Error('Pass --new-branch together with --repo, --gitlab-repo, or --local-project.');
+  }
+  if (requestedNewBranch && !isValidGitBranchName(requestedNewBranch)) {
+    throw new Error(
+      `Invalid --new-branch name "${requestedNewBranch}": must be a valid git branch name.`
+    );
+  }
 
   if (normalizedLocalProject) {
+    if (
+      requestedBranch &&
+      (requestedBranch.startsWith('-') || /[\x00-\x1f\x7f]/.test(requestedBranch))
+    ) {
+      throw new Error(
+        `Invalid --branch name "${requestedBranch}": must be a valid git branch name or selector.`
+      );
+    }
     return {
       kind: 'local',
       selector: normalizedLocalProject,
       ...(requestedBranch ? { branch: requestedBranch } : {}),
+      ...(requestedNewBranch ? { newBranch: requestedNewBranch } : {}),
       worktree: options.worktree === true,
     };
   }
@@ -4480,12 +4719,17 @@ export function parseCreateProjectSelection(
     return undefined;
   }
 
-  const branch = resolveBaseBranchPreference({
-    preferredBranch: requestedBranch,
-    fallbackBranch: 'main',
-  });
+  if (requestedBranch && !isValidGitBranchName(requestedBranch)) {
+    throw new Error(`Invalid --branch name "${requestedBranch}": must be a valid git branch name.`);
+  }
+
   if (normalizedRepo) {
-    return { kind: 'github', repoFullName: normalizedRepo, branch };
+    return {
+      kind: 'github',
+      repoFullName: normalizedRepo,
+      ...(requestedBranch ? { branch: requestedBranch } : {}),
+      ...(requestedNewBranch ? { newBranch: requestedNewBranch } : {}),
+    };
   }
 
   const remoteRepo = normalizeRemoteRepoRef({
@@ -4498,7 +4742,12 @@ export function parseCreateProjectSelection(
       'Invalid GitLab repository reference: expected a valid repo path (e.g. group/repo) and http(s) baseUrl.'
     );
   }
-  return { kind: 'gitlab', remoteRepo, branch };
+  return {
+    kind: 'gitlab',
+    remoteRepo,
+    ...(requestedBranch ? { branch: requestedBranch } : {}),
+    ...(requestedNewBranch ? { newBranch: requestedNewBranch } : {}),
+  };
 }
 
 async function resolveCreateContext(args: {
@@ -4581,6 +4830,14 @@ async function resolveCreateContext(args: {
     currentSession,
   });
 
+  const assertGitLabControlSupport = () => {
+    if (!machineSupportsGitHostControl(targetMachine, GIT_HOST_CONTROL_MR_PROTOCOL_VERSION)) {
+      throw new Error(
+        `Target machine ${targetMachine.id} does not support managed GitLab worktrees (update Lody on that machine).`
+      );
+    }
+  };
+
   let project: ProjectRef | undefined;
   if (parentSession) {
     project = resolveParentProjectRef(parentSession);
@@ -4595,24 +4852,68 @@ async function resolveCreateContext(args: {
     }
   } else if (projectSelection) {
     switch (projectSelection.kind) {
-      case 'github':
-        await assertGitHubRepoAccess({
+      case 'github': {
+        const matchedRepo = await assertGitHubRepoAccess({
           auth: args.auth,
           workspaceId,
           repoFullName: projectSelection.repoFullName,
           requesterUserId,
         });
+        if (projectSelection.branch || projectSelection.newBranch) {
+          let token: string | null = null;
+          try {
+            token = await getWorkspaceGitHubAccessTokenForCliToken({
+              token: args.auth.token,
+              workspaceId,
+              repoFullName: matchedRepo.fullName,
+            });
+          } catch {
+            token = null;
+          }
+          if (token || !matchedRepo.private) {
+            await preflightRemoteSessionBranches({
+              kind: 'github',
+              explicitBranch: projectSelection.branch,
+              newBranch: projectSelection.newBranch,
+              probe: (branch) =>
+                githubBranchExists(token ?? '', matchedRepo.fullName, branch, {
+                  signal: AbortSignal.timeout(REMOTE_BRANCH_PREFLIGHT_TIMEOUT_MS),
+                }),
+            });
+          }
+        }
+        const baseBranch =
+          projectSelection.branch ??
+          normalizeCliValue(matchedRepo.defaultBranch ?? undefined) ??
+          'main';
         project = {
           kind: 'github',
-          repoFullName: projectSelection.repoFullName,
-          branch: projectSelection.branch,
+          repoFullName: matchedRepo.fullName,
+          branch: baseBranch,
+          ...(projectSelection.newBranch ? { newBranch: projectSelection.newBranch } : {}),
         };
         break;
+      }
       case 'gitlab':
+        assertGitLabControlSupport();
+        await preflightRemoteSessionBranches({
+          kind: 'gitlab',
+          explicitBranch: projectSelection.branch,
+          newBranch: projectSelection.newBranch,
+          probe: (branch) =>
+            probeGitLabBranchOnMachine({
+              auth: args.auth,
+              workspaceId,
+              targetMachineId: targetMachine.id,
+              remoteRepo: projectSelection.remoteRepo,
+              branch,
+            }),
+        });
         project = {
           kind: 'gitlab',
           remoteRepo: projectSelection.remoteRepo,
-          branch: projectSelection.branch,
+          branch: projectSelection.branch ?? 'main',
+          ...(projectSelection.newBranch ? { newBranch: projectSelection.newBranch } : {}),
         };
         break;
       case 'local':
@@ -4624,7 +4925,8 @@ async function resolveCreateContext(args: {
           projectSelection.selector,
           args.requester,
           projectSelection.branch,
-          projectSelection.worktree
+          projectSelection.worktree,
+          projectSelection.newBranch
         );
         break;
       default: {
@@ -4634,13 +4936,8 @@ async function resolveCreateContext(args: {
     }
   }
 
-  if (
-    project?.kind === 'gitlab' &&
-    !machineSupportsGitHostControl(targetMachine, GIT_HOST_CONTROL_MR_PROTOCOL_VERSION)
-  ) {
-    throw new Error(
-      `Target machine ${targetMachine.id} does not support managed GitLab worktrees (update Lody on that machine).`
-    );
+  if (project?.kind === 'gitlab') {
+    assertGitLabControlSupport();
   }
 
   await assertMachineAccess({
@@ -6407,12 +6704,25 @@ const sessionCreateCommand = new Command('create')
     'Create a top-level conversation even when run inside a session, instead of a sub-conversation'
   )
   .option('--title <title>', 'Fixed session title (default: generated from the prompt)')
-  .option('--repo <owner/repo>', 'GitHub repository to attach')
-  .option('--gitlab-repo <group/repo>', 'GitLab repository path to attach')
+  .option('--repo <owner/repo>', 'GitHub repository to attach (always runs in a worktree)')
+  .option(
+    '--gitlab-repo <group/repo>',
+    'GitLab repository path to attach (always runs in a worktree)'
+  )
   .option('--gitlab-base-url <url>', 'GitLab host base URL (default: https://gitlab.com)')
   .option('--local-project <id|name|path>', 'Local project id, name, or root path')
-  .option('--worktree', 'Create an isolated git worktree for --local-project')
-  .option('--branch <name>', 'Git branch to use for GitHub/GitLab repos or local git projects')
+  .option(
+    '--worktree',
+    'Create an isolated git worktree (only for --local-project; --repo/--gitlab-repo always use a worktree)'
+  )
+  .option(
+    '--branch <name>',
+    'Existing base branch to start from (must exist on origin for --repo/--gitlab-repo, or in git for --local-project; omit to use the default/current branch and auto-create session/<id>)'
+  )
+  .option(
+    '--new-branch <name>',
+    'Create a new git branch with this exact name from --branch (or default/current branch)'
+  )
   .option('--mode <modeId>', 'ACP mode override')
   .option('--mcp-server-ids <json>', 'MCP ids as a JSON array; [] disables all')
   .option('--model <modelId>', 'ACP model override')
@@ -6465,6 +6775,11 @@ const sessionCreateCommand = new Command('create')
             ['--history-backend', Boolean(options.historyBackend)],
           ]);
           const prompt = await readPromptText(options, promptArg);
+          const localSelection = parseCreateProjectSelection(options, {
+            hasParent: Boolean(
+              normalizeCliValue(options.parent) || options.useCurrentSessionAsParent === true
+            ),
+          });
           const mcpServerIds =
             options.mcpServerIds !== undefined
               ? parseCliMcpServerIds(options.mcpServerIds)
@@ -6472,9 +6787,10 @@ const sessionCreateCommand = new Command('create')
           const response = await createLocalSessionViaRustIpc(rustTarget, prompt, {
             agent: normalizeCliValue(options.agent),
             agentConfig: normalizeCliValue(options.agentConfig),
-            localProject: normalizeCliValue(options.localProject),
-            worktree: options.worktree,
-            branch: normalizeCliValue(options.branch),
+            localProject: localSelection?.kind === 'local' ? localSelection.selector : undefined,
+            worktree: localSelection?.kind === 'local' ? localSelection.worktree : undefined,
+            branch: localSelection?.branch,
+            newBranch: localSelection?.newBranch,
             mode: normalizeCliValue(options.mode),
             model: normalizeCliValue(options.model),
             mcpServerIds,
@@ -6649,7 +6965,33 @@ const sessionCreateCommand = new Command('create')
         throw error;
       }
     });
-  });
+  })
+  .addHelpText(
+    'after',
+    `
+Examples:
+  GitHub / GitLab repo mode (always creates an isolated worktree; do not pass --worktree):
+    # Branch from the repo default branch and auto-create session/<id>
+    lody session create --repo owner/repo "Fix login redirect"
+
+    # Branch from an existing origin branch (--branch must already exist on origin)
+    lody session create --repo owner/repo --branch release/1.2 "Backport fix"
+
+    # Create a new branch with an explicit name (from default branch or --branch <base>)
+    lody session create --repo owner/repo --new-branch fix/login-redirect "Fix login redirect"
+    lody session create --repo owner/repo --branch release/1.2 --new-branch fix/backport "Backport fix"
+
+  Local project mode (--local-project <id|name|path>):
+    # Run directly in the local directory (omit --branch to keep current checkout)
+    lody session create --local-project . "Inspect build errors"
+
+    # Run in an isolated git worktree from current/default branch (auto-creates a new branch)
+    lody session create --local-project . --worktree "Refactor parser"
+
+    # Run in an isolated git worktree with an explicit new branch name from an existing base
+    lody session create --local-project . --worktree --branch main --new-branch feat/parser "Refactor parser"
+`
+  );
 
 const sessionChatCommand = new Command('chat')
   .description('Send a new user prompt to an existing session')

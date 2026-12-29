@@ -83,6 +83,7 @@ mod plugin_mcp;
 mod plugin_session_events;
 mod plugin_worker;
 mod plugin_workflow_provider;
+mod session_branch_preflight;
 mod session_inbox_deliver;
 #[cfg(test)]
 mod session_inbox_deliver_tests;
@@ -279,6 +280,8 @@ pub struct DaemonRuntime {
     attachments: Arc<attachments::LocalSessionAttachmentStore>,
     attachment_backfill: Arc<attachment_backfill::AttachmentBackfillCoordinator>,
     project_catalog_data_dir: Option<PathBuf>,
+    /// Sorbet's user-level data directory (`SORBET_DATA_DIR` or `~/.sorbet`), resolved by the host.
+    sorbet_data_dir: Option<PathBuf>,
     workspace_bundle: Arc<workspace_bundle::LocalWorkspaceBundleService>,
     local_workspaces: Option<Arc<dyn lody_ports::LocalWorkspacesPort>>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
@@ -426,6 +429,7 @@ impl DaemonRuntime {
             attachments,
             attachment_backfill: Arc::new(attachment_backfill::AttachmentBackfillCoordinator::new()),
             project_catalog_data_dir: None,
+            sorbet_data_dir: None,
             workspace_bundle,
             local_workspaces: None,
             data_plane: None,
@@ -557,11 +561,49 @@ impl DaemonRuntime {
     }
 
     pub async fn start_sorbet_store_mirror(&self) -> PortResult<()> {
+        self.migrate_legacy_sorbet_data_directory().await;
         let sorbet = self.e2ee_gateway.sorbet_control();
         let sink: Arc<dyn lody_agent::StoreMirrorSink> = Arc::clone(&self.store_mirror_sink) as _;
         let sub = sorbet.subscribe_store_mirror(Arc::clone(&sink)).await?;
         *self.store_mirror_sub.lock() = Some(sub);
         Ok(())
+    }
+
+    /// MIGRATION (remove in the next release): earlier Lody builds kept Sorbet state at
+    /// `<LodyDataDir>/sorbet`. Move an existing legacy store into Sorbet's own directory
+    /// once when the Sorbet directory has no content yet, after retiring its legacy service.
+    async fn migrate_legacy_sorbet_data_directory(&self) {
+        let (Some(data_dir), Some(target)) = (
+            self.project_catalog_data_dir.as_deref(),
+            self.sorbet_data_dir.as_deref(),
+        ) else {
+            return;
+        };
+        let legacy = data_dir.join("sorbet");
+        if legacy == target || !legacy.is_dir() {
+            return;
+        }
+        let retire_budget =
+            Duration::from_millis(1_500).min(crate::sorbet_retire::SORBET_SERVICE_RETIRE_BUDGET);
+        let retired = crate::sorbet_retire::retire_sorbet_acp_service(&legacy, retire_budget).await;
+        lody_telemetry::tracing::debug!(
+            retired,
+            "legacy sorbet ACP service retire completed before migration"
+        );
+        match lody_agent::sorbet_data_dir::migrate_legacy_sorbet_data_directory(&legacy, target) {
+            Ok(true) => {
+                lody_telemetry::tracing::debug!(
+                    "moved legacy Sorbet store into Sorbet data directory"
+                );
+            }
+            Ok(false) => {}
+            Err(error) => {
+                lody_telemetry::tracing::warn!(
+                    %error,
+                    "legacy Sorbet store migration failed"
+                );
+            }
+        }
     }
 
     pub fn with_mcp_stdio_mount_builder(mut self, builder: Arc<McpStdioMountBuilder>) -> Self {
@@ -1079,6 +1121,7 @@ impl DaemonRuntime {
             local_project_id,
             explicit_project_root,
             explicit_base_branch,
+            None,
             use_worktree,
             custom_acp,
             None,
@@ -1093,6 +1136,7 @@ impl DaemonRuntime {
         local_project_id: Option<LocalProjectId>,
         explicit_project_root: Option<PathBuf>,
         explicit_base_branch: Option<String>,
+        explicit_new_branch: Option<String>,
         use_worktree: bool,
         custom_acp: Option<CustomCommandSpec>,
         session_config: Option<lody_ports::AcpSessionStartupConfig>,
@@ -1205,6 +1249,7 @@ impl DaemonRuntime {
                 local_project_id,
                 project_root,
                 base_branch,
+                new_branch: explicit_new_branch,
                 use_worktree,
                 custom_acp,
                 session_config,
@@ -1241,6 +1286,7 @@ impl DaemonRuntime {
         local_project_id: Option<LocalProjectId>,
         explicit_project_root: Option<PathBuf>,
         explicit_base_branch: Option<String>,
+        explicit_new_branch: Option<String>,
         use_worktree: bool,
         adapter_id: String,
         custom_acp: Option<CustomCommandSpec>,
@@ -1250,6 +1296,15 @@ impl DaemonRuntime {
         mode_id: Option<String>,
         model_id: Option<String>,
     ) -> PortResult<AppResponse> {
+        session_branch_preflight::preflight_local_create_request(
+            self,
+            &workspace_id,
+            local_project_id.as_ref(),
+            explicit_project_root.as_deref(),
+            explicit_base_branch.as_deref(),
+            explicit_new_branch.as_deref(),
+            use_worktree,
+        )?;
         if self.is_session_archived(&workspace_id, &session_id) {
             return Err(PortError::session_archived(&session_id.0));
         }
@@ -1405,6 +1460,7 @@ impl DaemonRuntime {
             local_project_id,
             explicit_project_root,
             explicit_base_branch,
+            explicit_new_branch,
             use_worktree,
             custom_acp,
             session_config,
@@ -1532,6 +1588,7 @@ impl DaemonRuntime {
                 turn_id,
                 local_project_id,
                 base_branch,
+                new_branch,
                 use_worktree,
                 adapter_id,
                 custom_acp,
@@ -1541,7 +1598,7 @@ impl DaemonRuntime {
                 mode_id,
                 model_id,
             } => {
-                self.admit_turn_and_wake(
+                Box::pin(self.admit_turn_and_wake(
                     caller,
                     workspace_id,
                     session_id,
@@ -1549,6 +1606,7 @@ impl DaemonRuntime {
                     local_project_id,
                     None,
                     base_branch,
+                    new_branch,
                     use_worktree,
                     adapter_id,
                     custom_acp,
@@ -1557,7 +1615,7 @@ impl DaemonRuntime {
                     title,
                     mode_id,
                     model_id,
-                )
+                ))
                 .await
             }
             AppCommand::SendChat {
@@ -1596,11 +1654,12 @@ impl DaemonRuntime {
                     } else {
                         "default".to_string()
                     };
-                    self.admit_turn_and_wake(
+                    Box::pin(self.admit_turn_and_wake(
                         caller,
                         workspace_id,
                         session_id,
                         turn_id,
+                        None,
                         None,
                         None,
                         None,
@@ -1612,7 +1671,7 @@ impl DaemonRuntime {
                         None,
                         mode_id,
                         model_id,
-                    )
+                    ))
                     .await
                 }
             },
@@ -2405,15 +2464,11 @@ impl DaemonRuntime {
         if let Some(scope) = root_scope {
             scope.shutdown(budget).await;
         }
-        let sorbet_dir = self
-            .project_catalog_data_dir
-            .as_ref()
-            .map(|dir| dir.join("sorbet"))
-            .or_else(|| {
-                lody_env::HostEnv::from_process()
-                    .ok()
-                    .map(|host| host.data_dir.join("sorbet"))
-            });
+        let sorbet_dir = self.sorbet_data_dir.clone().or_else(|| {
+            lody_env::HostEnv::from_process()
+                .ok()
+                .map(|host| host.sorbet_data_dir())
+        });
         if let Some(sorbet_dir) = sorbet_dir {
             let retire_budget = budget.min(crate::sorbet_retire::SORBET_SERVICE_RETIRE_BUDGET);
             let retired =

@@ -1,8 +1,9 @@
 use crate::error::{ErrorCode, ErrorDisposition, PortError, PortErrorKind};
+use regex_automata::meta::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use thiserror::Error;
 
 #[non_exhaustive]
@@ -275,9 +276,59 @@ fn extract_method_hint(data: Option<&Value>) -> Option<String> {
     })
 }
 
+// Keep the credential context and word boundaries in sync with AUTHENTICATION_REQUIRED_PATTERNS.
+// ASCII word boundaries match JS; allow Unicode in the bounded gaps between phrases.
+static SESSION_DIAGNOSTICS: LazyLock<Option<(Regex, Regex)>> = LazyLock::new(|| {
+    let auth = Regex::new(concat!(
+        r"(?is-u)\b(?:not logged in|authentication required|please run\s+/login|please\s+(?:sign|log)\s+in",
+        r"|session expired\b(?u:.){0,160}\b(?:log|sign) in",
+        r"|refresh token\b(?u:.){0,160}\bexpired",
+        r"|(?:oauth|access|refresh|bearer|api)[ _-]?(?:token|key)\b(?u:.){0,160}",
+        r"\b(?:already used|revoked|cannot be refreshed|could not be refreshed)",
+        r"|oauth\b(?u:.){0,80}\bexpired",
+        r"|(?:oauth|access|refresh|bearer|api)[ _-]?(?:token|key)\b(?u:.){0,80}\b(?:has |is |was )?expired",
+        r"|expired\b(?u:.){0,80}\b(?:oauth|access|refresh|bearer)[ _-]?token)\b",
+    )).ok()?;
+    let missing = Regex::new(
+        r"(?i-u)^(?:(?:(?:rpc|acp|internal)\s+)?error:\s*|failed:\s*){0,2}(?:acp\s+)?session not found(?:\.(?:$|\s)|$|[:\-(,!\s])",
+    ).ok()?;
+    Some((auth, missing))
+});
+
 impl AcpFailure {
-    /// Classifies an ACP JSON-RPC error, promoting `-32000` authentication-required
-    /// responses and V2 `rejected_before_insert` auth flags to [`Self::AuthRequired`].
+    /// Classify untrusted session diagnostics before credential redaction erases them.
+    /// Keep provider text out of synthesized details; callers supply the trusted session ID.
+    pub fn session_rpc_failure(code: i64, message: &str, data: Option<&Value>) -> Option<Self> {
+        if matches!(code, -32002 | -32603) {
+            // Only infer a missing session when both diagnostic patterns are usable.
+            let (auth, missing) = SESSION_DIAGNOSTICS.as_ref()?;
+            let data = data.unwrap_or(&Value::Null);
+            let mut text = message.to_owned();
+            for field in [data, &data["details"], &data["message"]] {
+                if let Some(value) = field.as_str().filter(|s| !s.trim().is_empty()) {
+                    text.push('\n');
+                    text.push_str(value);
+                }
+            }
+            if auth.is_match(&text) {
+                return Some(Self::AuthRequired {
+                    method_hint: extract_method_hint(Some(data)),
+                    detail: "Authentication required".into(),
+                });
+            }
+            if !text.lines().any(|line| missing.is_match(line.trim())) {
+                return None;
+            }
+        } else if code != -32001 {
+            return None;
+        }
+        Some(Self::SessionNotFound {
+            session_id: String::new(),
+            detail: "Session not found".into(),
+        })
+    }
+
+    /// Promote auth flags and definitive session failures before forwarding other RPC errors.
     pub fn from_rpc_error(
         method: impl Into<String>,
         code: i64,
@@ -295,6 +346,13 @@ impl AcpFailure {
                 method_hint: extract_method_hint(data.as_ref()),
                 detail: message,
             };
+        }
+        if matches!(
+            method.as_str(),
+            "session/prompt" | "session/load" | "session/resume"
+        ) && let Some(failure) = Self::session_rpc_failure(code, &message, data.as_ref())
+        {
+            return failure;
         }
         Self::AgentRpc {
             method,
@@ -643,5 +701,46 @@ mod tests {
             }
             .is_initial_session_config_rejection()
         );
+    }
+
+    #[test]
+    fn definitive_session_not_found_rpc_requires_a_session_diagnostic_without_auth() {
+        let missing = |code, msg: &str, data: Value| {
+            matches!(
+                AcpFailure::session_rpc_failure(code, msg, Some(&data)),
+                Some(AcpFailure::SessionNotFound { .. })
+            )
+        };
+        assert!(missing(-32001, "session missing", Value::Null));
+        assert!(!missing(-32602, "Session not found", Value::Null));
+        let resource = "Resource not found";
+        let old = "Session not found: old";
+        assert!(missing(-32002, resource, json!(old)));
+        assert!(missing(-32002, resource, json!({"details": old})));
+        assert!(missing(
+            -32603,
+            "Internal error",
+            json!({"message": "Session not found"})
+        ));
+        for msg in [
+            "Session not found: acp-old",
+            "Session not found: oauth-refactor",
+            "Session not found: access token",
+            "Session not found: refresh token",
+            "Session not found: session expired",
+            "Internal error: Session not found",
+            "ACP session not found",
+        ] {
+            assert!(missing(-32002, msg, Value::Null), "{msg}");
+        }
+        for msg in [
+            "Resource not found: /missing/file",
+            "Resource not found: /missing/Session not found.txt",
+            "/missing/Session not found.txt",
+            "Session not found.txt",
+            "mysession not found_x",
+        ] {
+            assert_eq!(AcpFailure::session_rpc_failure(-32002, msg, None), None);
+        }
     }
 }

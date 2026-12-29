@@ -73,16 +73,6 @@ const styles = stylex.create({
     },
   },
   content: { width: 'min(20rem, calc(100vw - 2rem))' },
-  search: {
-    marginBottom: 'calc(var(--spacing) * 1)',
-    height: 'calc(var(--spacing) * 8)',
-    borderRadius: 'var(--radius-md)',
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: 'color-mix(in oklab, hsl(var(--border) / 1) 50%, transparent)',
-    backgroundColor: 'hsl(var(--input-field) / 1)',
-    paddingBlock: 'calc(var(--spacing) * 0)',
-  },
   option: { gap: 'calc(var(--spacing) * 2)', paddingBlock: 'calc(var(--spacing) * 1.5)' },
   optionStart: { alignItems: 'flex-start' },
   optionCenter: { alignItems: 'center' },
@@ -1023,7 +1013,6 @@ export function UnifiedProjectSelectorView({
             value={query}
             onValueChange={setQuery}
             placeholder={t('chat.projectPicker.searchPlaceholder', 'Search projects')}
-            xstyle={styles.search}
           />
           <div
             className={['scrollbar-pro', stylex.props(styles.list).className]

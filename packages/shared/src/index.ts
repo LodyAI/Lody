@@ -28,6 +28,7 @@ export type {
 } from './ids';
 export * from './message';
 export * from './ai';
+export * from './acp-commands';
 export { displayItemHints, displayRevision } from './session-data/display-item';
 export * from './git-ref';
 export * from './acp-model-capabilities';

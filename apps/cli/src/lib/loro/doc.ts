@@ -6757,19 +6757,25 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     });
   }
 
-  async setLastMessageAt(timestamp?: number, options?: ComputeActivityWatermarkPatchOptions) {
+  async setLastMessageAt(
+    timestamp?: number,
+    options?:
+      | ComputeActivityWatermarkPatchOptions
+      | ((meta: Readonly<SessionMeta> | undefined) => ComputeActivityWatermarkPatchOptions)
+  ) {
     if (!this.mirror) throw new Error('SessionDocument not initialized');
-    const alertUser = options?.alertUser !== false;
     const next =
       typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : getServerNow();
     const parentSessionId = await this.activityWrites.enqueue(this.roomId, async () => {
       const current = await this.repo.getDocMeta(this.roomId);
       if (isLoroRepoDocDeleted(current)) return undefined;
       const meta = current?.meta as SessionMeta | undefined;
-      const patch = computeActivityWatermarkPatch(meta, next, {
-        alertUser,
-        settleIfLatest: options?.settleIfLatest,
-      });
+      // A metadata-dependent policy must see the same snapshot as the serialized write.
+      const patch = computeActivityWatermarkPatch(
+        meta,
+        next,
+        typeof options === 'function' ? options(meta) : options
+      );
       if (Object.keys(patch).length > 0) {
         await this.repo.upsertDocMeta(this.roomId, patch);
       }

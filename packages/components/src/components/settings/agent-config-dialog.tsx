@@ -65,7 +65,6 @@ import {
   type AgentConfigId,
   type AgentConfigMeta,
   type AgentType,
-  type ManagedBuiltinAgentType,
   type BuiltinRuntimeOverrides,
   type CustomAcpLaunchSpec,
   type MachineAcpBinaryStatusResponse,
@@ -1391,8 +1390,6 @@ export type AgentConfigDialogProps = BinaryActions & {
     machineId: MachineId;
     configId?: AgentConfigId;
   }) => Promise<MachinePiExtensionsResponse>;
-  /** Raise the selected managed runtime above onboarding's background queue. */
-  onManagedRuntimeSelected?: (agentType: ManagedBuiltinAgentType) => void;
 };
 
 const DEFAULT_FORM: AgentConfigFormData = {
@@ -1768,7 +1765,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     onScanPiExtensions,
     onCheckBinaryStatus,
     onInstallBinary,
-    onManagedRuntimeSelected,
   } = props;
   const { t } = useTranslation();
   const platform = useContext(PlatformContext);
@@ -2271,11 +2267,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     }
   }, [buildSubmitPayload, formData, onSubmit, postHog]);
 
-  useEffect(() => {
-    if (open && mode.kind === 'create' && usesDefaultManagedRuntime) {
-      onManagedRuntimeSelected?.(managedRuntime.agentType);
-    }
-  }, [managedRuntime, mode.kind, onManagedRuntimeSelected, open, usesDefaultManagedRuntime]);
   const binaryReady = binaryStatus === 'installed' || binaryStatus === 'not-applicable';
   const showAuthenticationPanel =
     mode.kind === 'edit'

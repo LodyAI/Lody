@@ -27,7 +27,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,6 +43,7 @@ const MIRROR_INTERVAL: Duration = Duration::from_secs(5 * 60);
 #[derive(Debug, Clone)]
 pub struct SorbetControlHost {
     pub data_dir: PathBuf,
+    pub sorbet_data_dir: PathBuf,
     pub install_root: PathBuf,
     pub artifact_source: ManagedArtifactSource,
     pub proxy_url: Option<String>,
@@ -336,7 +337,7 @@ impl SorbetControlPort for NodeSorbetControl {
 
     async fn read_store_mirror(&self) -> PortResult<Option<SorbetStoreMirror>> {
         // Opening control would create the store on a machine that never used Sorbet.
-        if !Path::new(&self.host.data_dir).join("sorbet").exists() {
+        if !self.host.sorbet_data_dir.exists() {
             return Ok(None);
         }
         decode(self.run_helper("store-mirror", json!({})).await?).map(Some)
@@ -369,6 +370,7 @@ impl SorbetControlPort for NodeSorbetControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     /// Runs the port against `script` standing in for the bundled helper.
     #[allow(clippy::disallowed_methods)] // The test needs the real `node` from PATH.
@@ -377,6 +379,7 @@ mod tests {
         std::fs::write(dir.join(HELPER_FILE), script).expect("helper");
         NodeSorbetControl::new(SorbetControlHost {
             data_dir: dir.to_path_buf(),
+            sorbet_data_dir: dir.join(".sorbet"),
             install_root: dir.join("runtimes"),
             artifact_source: ManagedArtifactSource::Disabled,
             proxy_url: None,
@@ -443,6 +446,6 @@ console.log(JSON.stringify({ ok: true, result: { type: method, settings: { local
         assert_eq!(refused.kind, PortErrorKind::InvalidInput);
         // No Sorbet store yet: reading the mirror must not create one.
         assert!(port.read_store_mirror().await.expect("mirror").is_none());
-        assert!(!dir.path().join("sorbet").exists());
+        assert!(!dir.path().join(".sorbet").exists());
     }
 }

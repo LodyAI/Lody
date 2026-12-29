@@ -285,22 +285,25 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   wire-compatible with `lody-mobile-projection`'s 8-state whitelist (`catalog.rs`),
   `SessionMeta.autoDelivery` keeps `state: 'pr'` for both steps (no `prUrl` = creating
   a PR, `prUrl` present = marking a linked draft PR ready).
-  A GitHub merge queue entry keeps delivery waiting without requesting another
-  merge unless its merge queue checks fail (while still queued or after ejection),
-  which triggers `fix_ci` (or `resolve_conflicts` on merge-queue conflicts) instead
-  of waiting or stalling as `merge_failed`. Only a provider-reported merge completes
-  delivery.
+  A GitHub merge queue entry or GitLab merge train keeps delivery waiting without
+  requesting another merge unless its checks fail (while still queued or after ejection,
+  including timeout/merge errors), which triggers `fix_ci` (or `resolve_conflicts` on
+  conflicts) instead of waiting or stalling as `merge_failed`. Queue/train repair attempts
+  dedupe by queue failure commit so an earlier ordinary `fix_ci` on the same head still
+  repairs, and stale ejection commits fall back to the head's own CI rollup. Only a
+  provider-reported merge completes delivery.
   Opened Sessions have independent lifecycles. Progress is written to
   `SessionMeta.autoDelivery` at transitions only, under a `Semaphore` that `configure`
   also holds, so a pass never republishes a status the user cleared. Only an open or
-  draft current PR binds an enablement; a head with no reported check waits out
-  `DELIVERY_CI_REPORT_GRACE_MS` before it counts as having no CI, and local workspace
+  draft current PR/MR binds an enablement; a head with no reported check waits out
+  `DELIVERY_CI_REPORT_GRACE_MS` (60 s) before it counts as having no CI (and the merge
+  request states that no checks were reported), and local workspace
   dirty/unpushed flags never block delivery (they may reflect submodule updates or a
-  different checkout than the linked PR); legacy workspace-blocked merge requests still
-  wait for a post-block PR observation before dispatch. Turning it off cancels a request that
+  different checkout than the linked PR/MR); legacy workspace-blocked merge requests still
+  wait for a post-block PR/MR observation before dispatch. Turning it off cancels a request that
   has not reached the Session queue, since a disabled rule's receipt would stay
-  `blocked` and keep the group from settling. The daemon never mutates GitHub;
-  the agent merges with `gh`. The session UI does not offer it in encrypted workspaces yet,
+  `blocked` and keep the group from settling. The daemon never mutates GitHub or GitLab;
+  the agent merges with its own CLI/auth access (`gh` on GitHub, GitLab tooling on GitLab). The session UI does not offer it in encrypted workspaces yet,
   although the daemon accepts the setting there and its local PR poller supplies the observations.
 - **Idle compact:** context occupancy must reach the configured threshold. The same
   idle turn and its finished assistant boundary must still be current. The finalized
@@ -325,7 +328,12 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   estimate, not provider cache evidence or a guaranteed discount. Agents that
   publish cache facts take precedence: Sorbet reports the real expiry deadline in
   its usage metadata, and that deadline replaces the estimate for both the
-  schedule and the admission guard.
+  schedule and the admission guard. `settings` and `configure` also return a
+  read-only `compactWhenIdleDetection` snapshot (latest finalized turn's cache
+  facts with `observedAt`, Session context usage, and native `/compact`
+  capability). The shared default matcher derives a new setting from that snapshot:
+  threshold 80% of the detected window capped at 300k, and the reported cache TTL
+  when present. Stored explicit values stay authoritative.
   If later input arrives after compact has been promoted to history, admission
   supersedes and cancels that unstarted compact so the later input can advance.
   New builds read legacy receipts, including empty source configurations. Downgrading

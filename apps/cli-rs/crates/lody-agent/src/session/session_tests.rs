@@ -1234,3 +1234,48 @@ rl.on('line', (line) => {{
     );
     assert!(calls[1].pointer("/_meta/lody/sessionConfig").is_none());
 }
+
+#[test]
+fn classify_prompt_rpc_error_prioritizes_auth_over_missing_session() {
+    let missing = "Session not found";
+    let resource = "Resource not found";
+    let run = |code, message: &str, details: Option<&str>| {
+        let data = details.map(|s| json!({"details":s,"methodId":"oauth"}));
+        classify_prompt_rpc_error(Some("s"), code, message.into(), data)
+    };
+    let expected = AcpFailure::SessionNotFound {
+        session_id: "s".into(),
+        detail: missing.into(),
+    };
+    let secret = "Session not found: secret=x";
+    assert_eq!(run(-32002, "Session not found: s", None), expected);
+    assert_eq!(run(-32002, resource, Some(secret)), expected);
+    assert_eq!(run(-32603, "Internal error", Some(missing)), expected);
+    for (code, message) in [
+        (-32002, "Resource not found: /missing/file"),
+        (-32002, "Resource not found: /missing/Session not found.txt"),
+        (-32602, missing),
+    ] {
+        assert!(
+            matches!(run(code, message, None), AcpFailure::AgentRpc { code: c, .. } if c == code)
+        );
+    }
+    for details in [
+        "OAuth session expired",
+        "OAuth expired",
+        "Access token has expired",
+        "API key revoked",
+        "Session expired. Log in",
+        "Access token could not be refreshed",
+        "Please sign in",
+        "Authentication required",
+    ] {
+        for code in [-32002, -32603] {
+            assert!(
+                matches!(run(code, missing, Some(details)),
+                AcpFailure::AuthRequired { method_hint: Some(hint), .. } if hint == "oauth"),
+                "{details}"
+            );
+        }
+    }
+}

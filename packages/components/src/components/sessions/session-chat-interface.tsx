@@ -226,6 +226,7 @@ import {
   type ConversationMessage,
   evaluateSessionTurnQuota,
   getAcpCapabilityCacheKey,
+  supportsNativeCompact,
   getDeviceTimeZone,
   getMachineFlockLocalProjects,
   getProjectRefBranch,
@@ -254,6 +255,7 @@ import {
   resolveVisibleSessionGoal,
   resolveBaseBranchPreference,
   resolveProjectGitHubRepo,
+  resolveProjectRemoteRepo,
   resolveProjectRepoLabel,
   decodeProjectPreparationProgress,
   type McpServerId,
@@ -3410,6 +3412,7 @@ export const SessionChatInterface = memo(
       sessionProjectMemberSelectionAtomFamily(projectMemberOwnerSession.id)
     );
     const legacyRepoFullName =
+      resolveProjectRemoteRepo(projectMemberOwnerSession.project)?.repoPath ??
       resolveProjectGitHubRepo(projectMemberOwnerSession.project) ??
       projectMemberOwnerSession.repoFullName;
     const selectedProjectMemberRow = useMemo(
@@ -3422,10 +3425,13 @@ export const SessionChatInterface = memo(
       [legacyRepoFullName, projectMemberRows, selectedProjectMemberId]
     );
     // `undefined` keeps the single-repository projection; `null` says the
-    // selected Member has no GitHub remote, so it must not borrow the first
-    // Member's PR. An explicit repository describes that Member.
+    // selected Member has no remote, so it must not borrow the first
+    // Member's PR/MR. An explicit repository describes that Member.
     const activeProjectRepository = sessionProjectRun
       ? (selectedProjectMemberRow?.repoFullName ?? null)
+      : undefined;
+    const activeProjectRemoteRepo = sessionProjectRun
+      ? (selectedProjectMemberRow?.remoteRepo ?? null)
       : undefined;
 
     const {
@@ -3442,8 +3448,14 @@ export const SessionChatInterface = memo(
       workspaceUnpushed,
       hasChanges,
     } = useMemo(
-      () => getSessionGitHubState(session, workspaceSession, activeProjectRepository),
-      [activeProjectRepository, session, workspaceSession]
+      () =>
+        getSessionGitHubState(
+          session,
+          workspaceSession,
+          activeProjectRepository,
+          activeProjectRemoteRepo
+        ),
+      [activeProjectRemoteRepo, activeProjectRepository, session, workspaceSession]
     );
     const hasHostedGitHub = usePlatformCapability('githubIntegration');
     const prLinkOpenDestination = useAtomValue(prLinkOpenDestinationAtom);
@@ -8383,6 +8395,18 @@ export const SessionChatInterface = memo(
         ? toolbarActions.onCopyUrl('deeplink')
         : handleCopySessionLink('deeplink'));
     }, [handleCopySessionLink, toolbarActions]);
+    const compactNativeCommands =
+      sessionDoc?.acpRuntimeConfig?.availableCommands ??
+      (session.agentConfigId
+        ? sessionMachine?.acpCapabilities?.[getAcpCapabilityCacheKey(session.agentConfigId)]
+            ?.availableCommands
+        : undefined);
+    const compactNativeFallback =
+      compactNativeCommands === undefined
+        ? undefined
+        : supportsNativeCompact(compactNativeCommands)
+          ? ('supported' as const)
+          : ('unavailable' as const);
     const recoverCapacitySupported =
       Boolean(continuation.value?.recoverCapacity) ||
       session.agentType === 'codex' ||
@@ -8841,6 +8865,7 @@ export const SessionChatInterface = memo(
         continuationTweaks={
           continuation.value ? (
             <SessionContinuationTweaks
+              provider={gitHostProvider}
               value={continuation.value}
               onChange={(name, checked) => {
                 if (name === 'autoDeliver') {
@@ -8863,6 +8888,10 @@ export const SessionChatInterface = memo(
                   supported: true,
                 },
               }}
+              compactWhenIdleOptions={continuation.compactWhenIdleOptions}
+              compactDetection={continuation.compactDetection}
+              contextWindowUsage={session.contextWindowUsage}
+              nativeCompact={compactNativeFallback}
               autoDeliverOptions={continuation.autoDeliverOptions}
               onAutoDeliverOptionsChange={setAutoDeliver}
             />
@@ -9217,6 +9246,10 @@ export const SessionChatInterface = memo(
                                               {autoDeliveryDisplay.status ? (
                                                 <SessionAutoDeliveryNote
                                                   status={autoDeliveryDisplay.status}
+                                                  provider={gitHostProvider ?? undefined}
+                                                  knownInstances={knownGitHostInstancesFromSession(
+                                                    workspaceSession ?? session
+                                                  )}
                                                   starting={autoDeliveryDisplay.starting}
                                                   now={continuationNow}
                                                   compact={isMobile}

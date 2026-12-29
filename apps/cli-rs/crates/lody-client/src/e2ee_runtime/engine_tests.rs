@@ -38,6 +38,8 @@ fn content_grant_is_never_the_raw_credential_empty_or_expired() {
     let grant = |token: &str, expires_at_epoch_ms| lody_ports::StreamsSyncToken {
         token: token.to_string(),
         sync_url: "https://streams.invalid".to_string(),
+        shard_host_suffix: None,
+        route_candidates: Vec::new(),
         expires_at_epoch_ms,
     };
     assert!(is_usable_content_grant(

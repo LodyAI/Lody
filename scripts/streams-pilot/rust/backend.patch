@@ -112,3 +112,93 @@
                  .await
                  .map_err(|e| classify_transport_error("e2ee-rpc long-poll GET", e))?;
              let status = resp.status();
+--- a/crates/backend/src/rpc_streams_http.rs
++++ b/crates/backend/src/rpc_streams_http.rs
+@@ -1,5 +1,6 @@
+ //! Unified profile-configured `reqwest` transport for Durable Streams JSON RPCs.
+ 
++use crate::streams_pilot::SendStream;
+ use lody_ports::{
+     BackendNetworkPolicy, PortError, PortErrorKind, PortResult, RpcStreamHttpError, RpcStreamsHttp,
+     RpcStreamsHttpFuture, encode_uri_component,
+@@ -76,8 +77,8 @@
+     async fn perform(
+         request: reqwest::RequestBuilder,
+         creating: bool,
+     ) -> PortResult<reqwest::Response> {
+-        let response = request.send().await.map_err(http_failure)?;
++        let response = request.send_stream().await.map_err(http_failure)?;
+         let code = response.status().as_u16();
+         if response.status().is_success() || (creating && code == 409) {
+             return Ok(response);
+--- a/crates/backend/src/control_backend.rs
++++ b/crates/backend/src/control_backend.rs
+@@ -1788,7 +1788,23 @@
+         self.profile
+             .supports(PlatformCapability::CloudSync)
+             .then_some(self)
+     }
++
++    fn observe_streams_grant(&self, owner_id: &str, grant: &StreamsSyncToken) {
++        let now_ms = self.clock.now_epoch_ms().as_u64();
++        let ttl = Duration::from_millis(grant.expires_at_epoch_ms.saturating_sub(now_ms));
++        crate::streams_pilot::configure_grant(
++            owner_id,
++            &grant.sync_url,
++            grant.shard_host_suffix.as_deref(),
++            &grant.route_candidates,
++            ttl,
++        );
++    }
++
++    fn release_streams_grant(&self, owner_id: &str) {
++        crate::streams_pilot::release_grant(owner_id);
++    }
+ }
+ 
+ /// Adapts an async [`LodyControlBackend`] onto the synchronous [`BackendPort`] contract
+--- a/crates/backend/src/convex_client.rs
++++ b/crates/backend/src/convex_client.rs
+@@ -1225,7 +1225,14 @@
+             .as_deref()
+             .and_then(lody_ports::normalize_streams_shard_host_suffix);
+         let route_candidates =
+             lody_ports::sanitize_streams_route_candidates(parsed.route_candidates);
++        crate::streams_pilot::configure_grant(
++            &format!("ws:{workspace_id}"),
++            &gateway_base_url,
++            shard_host_suffix.as_deref(),
++            &route_candidates,
++            Duration::from_secs(parsed.expires_in),
++        );
+         Ok(LoroStreamsAuthToken {
+             token: parsed.token,
+             gateway_base_url,
+--- a/crates/backend/src/e2ee_machine_backend.rs
++++ b/crates/backend/src/e2ee_machine_backend.rs
+@@ -1344,7 +1344,7 @@
+                 e,
+             )
+         })?;
+-        Ok(E2eeContentTokenReply {
++        let reply = E2eeContentTokenReply {
+             token: SecretString::new(wire.token),
+             attachment_token: wire
+                 .attachment_token
+@@ -1363,7 +1363,15 @@
+             route_candidates: lody_ports::sanitize_streams_route_candidates(wire.route_candidates),
+             expires_in: wire.expires_in,
+             expires_at: wire.expires_at,
+-        })
++        };
++        crate::streams_pilot::configure_grant(
++            &format!("e2ee:{}", access.workspace_id),
++            &reply.gateway_base_url,
++            reply.shard_host_suffix.as_deref(),
++            &reply.route_candidates,
++            std::time::Duration::from_secs(reply.expires_in),
++        );
++        Ok(reply)
+     }
+ 
+     /// Builds the exact chunk upload URL:

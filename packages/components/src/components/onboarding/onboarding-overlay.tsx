@@ -1,5 +1,5 @@
 import { MotionConfig } from 'framer-motion';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import {
@@ -7,13 +7,7 @@ import {
   usePlatformSession,
   usePlatformWorkspaces,
 } from '@lody/platform/react';
-import type {
-  AgentConfigMeta,
-  MachineId,
-  ManagedBuiltinAgentType,
-  ProviderSetupTask,
-  WorkspaceId,
-} from '@lody/shared';
+import type { AgentConfigMeta, MachineId, ProviderSetupTask, WorkspaceId } from '@lody/shared';
 import {
   desktopOnboardingDraftAtom,
   desktopOnboardingPhaseAtom,
@@ -46,7 +40,6 @@ import { ProvidersScreen } from './screens/providers-screen';
 import { ProjectsScreen } from './screens/projects-screen';
 import { FirstTaskScreen } from './screens/first-task-screen';
 import { SummaryScreen } from './screens/summary-screen';
-import { useOnboardingBuiltinRuntimePrefetch } from './use-onboarding-builtin-runtime-prefetch';
 import {
   useOnboardingAnalytics,
   type DesktopOnboardingTraceProperties,
@@ -153,14 +146,11 @@ export function OnboardingOverlay({
   const setWorkspaceContext = useSetAtom(setWorkspaceContextAtom);
   const [persistedPhase, setPersistedPhase] = useAtom(desktopOnboardingPhaseAtom);
   const [draft, setDraft] = useAtom(desktopOnboardingDraftAtom);
-  const [preferredBuiltinRuntime, setPreferredBuiltinRuntime] =
-    useState<ManagedBuiltinAgentType | null>(null);
   const onboardingAudio = useOnboardingAudio();
   const analytics = useOnboardingAnalytics();
   const { stop: stopOnboardingAudio } = onboardingAudio;
   const audioHandoffStoppedRef = useRef(false);
   const providerSetupTraceRef = useRef<string | null>(null);
-  useOnboardingBuiltinRuntimePrefetch(preferredBuiltinRuntime);
 
   const steps = useMemo(
     () =>
@@ -450,7 +440,6 @@ export function OnboardingOverlay({
             openSettings: { tab: 'lody-agent', machineId },
           });
         }}
-        onManagedRuntimeSelected={setPreferredBuiltinRuntime}
       />
     ),
     projects: (

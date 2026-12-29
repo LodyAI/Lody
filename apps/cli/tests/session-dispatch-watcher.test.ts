@@ -17,6 +17,7 @@ import { SessionExecutionService } from '../src/session/session-execution-servic
 import { SessionDocument, type LoroDocumentManager } from '../src/lib/loro/doc';
 import { composeTestSessionDoc } from './session-doc-fixture';
 import { LoroDoc } from 'loro-crdt';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -31,13 +32,16 @@ import { RealtimeJournal } from '../src/lib/e2ee/realtime-journal';
 import { makeEncryptedAgentExecution } from '../src/lib/e2ee/agent-execution';
 import { createLoroSessionData, createRoostDirectoryRow } from '@lody/shared/session-data';
 import {
+  botWatchdogTurnId,
   buildMissingEmail,
+  formatBotWatchdogWakePrompt,
   getSessionRoomId,
   getSessionCancelRequestMarker,
   getPendingUserTurnActivationId,
   hasPendingUserTurnActivation,
   type MessageContent,
   type MessageQueueItem,
+  type MessageQueueItemInput,
   type SessionHistoryInput,
   type SessionId,
   type SessionMeta,
@@ -46,6 +50,7 @@ import {
   queuedInputEvidence,
   turnExecutionDigest,
 } from '@lody/shared';
+import type { TurnOutcomeFact } from '@lody/shared/notifications';
 
 const createSilentLogger = (): Logger => ({
   info: () => {},
@@ -149,19 +154,42 @@ const addPreparedDispatchShim = (
   return service;
 };
 
-const createWatcher = (deps: WatcherDeps): SessionDispatchWatcher =>
+const createWatcher = (deps: Omit<WatcherDeps, 'userResolver'>): SessionDispatchWatcher =>
   new SessionDispatchWatcher({
     userResolver: createTestUserResolver(),
     ...deps,
     executionService: addPreparedDispatchShim(deps.executionService),
   });
 
+const createInboxWatcher = (f: ReturnType<typeof inboxExecutionFixture>) =>
+  createWatcher({
+    logger: createSilentLogger(),
+    machineId: f.message.machineId,
+    workspaceId: f.message.workspaceId,
+    workspaceDocument: f.deps.workspaceDocument,
+    executionService: f.service,
+    canUseMachine: createAllowMachineAccess(),
+  });
+
+const queuedInput = (
+  userTurnId: string,
+  acpSessionConfig: NonNullable<MessageQueueItemInput['acpSessionConfig']>,
+  operationId = userTurnId
+): MessageQueueItemInput => ({
+  userTurnId,
+  operationId,
+  userId: 'user-1',
+  task: acpSessionConfig.prompt,
+  timestamp: '2026-12-21T00:00:00.000Z',
+  project: undefined,
+  e2eeIntent: undefined,
+  isEditing: false,
+  editingStartedAt: undefined,
+  acpSessionConfig,
+});
+
 const runMaybeHandleSession = (watcher: SessionDispatchWatcher, sessionId: SessionId) =>
-  (
-    watcher as unknown as {
-      maybeHandleSession: (sessionId: SessionId) => Promise<void>;
-    }
-  ).maybeHandleSession(sessionId);
+  watcher['maybeHandleSession'](sessionId);
 
 const flushMicrotasks = async (count = 8) => {
   for (let i = 0; i < count; i++) {
@@ -225,14 +253,7 @@ describe('SessionDispatchWatcher', () => {
       hasAutomationSessionWork: () => false,
     } as unknown as Lody;
     let host: Awaited<ReturnType<typeof createAutomationWorkspaceLegacy>> | undefined;
-    const watcher = createWatcher({
-      logger: createSilentLogger(),
-      machineId: 'machine-1',
-      workspaceId: 'workspace-1' as WorkspaceId,
-      workspaceDocument: manager,
-      executionService: f.service,
-      canUseMachine: createAllowMachineAccess(),
-    });
+    const watcher = createInboxWatcher(f);
     const select = (
       watcher as unknown as {
         checkHistoryAndQueue(
@@ -317,36 +338,18 @@ describe('SessionDispatchWatcher', () => {
         },
         now
       );
-      const enqueue = (
-        turnId: string,
-        operationId: string,
-        task: string,
-        acpSessionConfig = config
-      ) =>
-        f.doc.pushMessageQueue({
-          userTurnId: turnId,
-          operationId,
-          userId: 'user-1',
-          task,
-          timestamp: '2026-12-21T00:00:00.000Z',
-          isEditing: false,
-          editingStartedAt: undefined,
-          acpSessionConfig,
-        });
-      await enqueue(receipt.turnId, receipt.id, '/compact');
+      await f.doc.pushMessageQueue(queuedInput(receipt.turnId, config, receipt.id));
       const compactMeta = await backend.getMetaState();
       if (!compactMeta) throw new Error('Missing compact metadata');
       const compact = (await select(f.doc, compactMeta)).turn;
       expect(compact?.id).toBe(receipt.turnId);
       await f.doc.pushMessageQueue({
-        userTurnId: 'later-human',
-        operationId: 'later-human',
-        userId: 'user-1',
-        task: 'NEW_WORK',
+        ...queuedInput('later-human', {
+          prompt: 'NEW_WORK',
+          cliType: 'builtin',
+          agentType: 'codex',
+        }),
         timestamp: '2026-12-21T00:00:01.000Z',
-        isEditing: false,
-        editingStartedAt: undefined,
-        acpSessionConfig: { prompt: 'NEW_WORK', cliType: 'builtin', agentType: 'codex' },
       });
       expect(
         canSubmitAutomationInput(ledger, sessionId, receipt.turnId, config._lodyAutomation)
@@ -398,6 +401,93 @@ describe('SessionDispatchWatcher', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it.each([
+    ['quiet', undefined],
+    ['bubble', { kind: 'succeeded' }],
+    ['mixed', { kind: 'succeeded' }],
+    ['copied prompt', { kind: 'succeeded' }],
+    ['failed', { kind: 'failed', code: 'no_agent_output' }],
+    ['interrupted', { kind: 'unknown', code: 'native_work_interrupted' }],
+  ] as const)(
+    'publishes activity and attention for a queued Bot watchdog wake (%s)',
+    async (scenario, outcome) => {
+      const facts: TurnOutcomeFact[] = [];
+      const f = inboxExecutionFixture(async () => ({ stopReason: 'end_turn' }));
+      const { sessionId } = f.message;
+      const watcher = createInboxWatcher(f);
+      try {
+        const backend = await createSessionBackend(f.doc);
+        const payload = {
+          childSessionId: 'child' as SessionId,
+          userTurnId: 'child:input',
+          reason: 'stalled' as const,
+          silentMs: 300_000,
+        };
+        const id = scenario === 'copied prompt' ? 'copied-input' : botWatchdogTurnId(payload);
+        const prompt = formatBotWatchdogWakePrompt(payload);
+        await backend.applyHistoryAction({
+          kind: 'user-status',
+          turnId: f.message.userTurnId,
+          status: 'handled',
+        });
+        await f.deps.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(sessionId), {
+          bot: { version: 1 },
+          agentType: 'sorbet',
+          lastMessageAt: 20,
+          unreadMessageAt: 10,
+        });
+        await f.doc.pushMessageQueue(
+          queuedInput(id, { prompt, cliType: 'builtin', agentType: 'sorbet' })
+        );
+        if (scenario === 'mixed') f.add('other-result', 0, ['other-input']);
+        const events = new EventEmitter();
+        const published = Promise.withResolvers<void>();
+        if (scenario === 'interrupted') {
+          Object.assign(f.client, { getNativeWork: () => 'running' });
+          Object.assign(f.deps.sessionManager, {
+            on: events.on.bind(events),
+            off: events.off.bind(events),
+          });
+        }
+        f.deps.observePromptContentForTurn = () => scenario !== 'failed';
+        f.deps.turnFinalization.onTurnOutcome = async (fact) => {
+          facts.push(fact);
+          published.resolve();
+        };
+        f.deps.turnFinalization.finalizeACPState = async (_sid, turnId) => {
+          if (scenario === 'bubble') {
+            await backend.applyHistoryAction({
+              kind: 'bot-output',
+              turnId,
+              output: { kind: 'message', id: 'bubble', body: 'Needs your input', createdAt: 40 },
+            });
+          }
+          await backend.applyHistoryAction({ kind: 'finish-assistant', turnId, endedAt: 42 });
+        };
+        await runMaybeHandleSession(watcher, sessionId);
+        if (scenario === 'interrupted') {
+          expect(facts).toEqual([]);
+          expect(events.emit('exit', { sessionId })).toBe(true);
+          await published.promise;
+        }
+        await f.service.drainInboxExecutions();
+        expect(await backend.readTurn(id)).toMatchObject({
+          state: 'ready',
+          turn: { status: scenario === 'failed' ? 'failed' : 'handled' },
+        });
+        const meta = await backend.getMetaState();
+        expect(meta?.lastMessageAt).toBeGreaterThan(20);
+        expect(meta?.unreadMessageAt).toBe(outcome ? meta?.lastMessageAt : 10);
+        expect(facts).toMatchObject(outcome ? [{ turnId: id, outcome }] : []);
+        if (scenario === 'mixed') expect(facts[0]?.originTurnIds).toContain('other-input');
+      } finally {
+        watcher.stop();
+        await f.close();
+      }
+    }
+  );
+
   const createPendingUserTurn = (id: string, text: string): SessionHistoryInput => ({
     id,
     role: 'user',
@@ -1854,15 +1944,7 @@ describe('SessionDispatchWatcher', () => {
           kind: 'upsert-turn',
           turn: createPendingUserTurn('next', 'next'),
         });
-        const watcher = new SessionDispatchWatcher({
-          userResolver: createTestUserResolver(),
-          logger: createSilentLogger(),
-          machineId: 'machine-1',
-          workspaceId,
-          workspaceDocument: f.deps.workspaceDocument,
-          executionService: f.service,
-          canUseMachine: createAllowMachineAccess(),
-        });
+        const watcher = createInboxWatcher(f);
         const result = await (
           watcher as unknown as {
             checkHistoryAndQueue(

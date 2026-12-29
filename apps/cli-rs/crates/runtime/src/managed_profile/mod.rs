@@ -1586,6 +1586,29 @@ impl crate::DaemonRuntime {
             }),
         }
     }
+    pub(crate) fn is_agent_profile_ready(
+        &self,
+        profile: &ResolvedManagedProfile,
+    ) -> PortResult<bool> {
+        let data_dir = resolve_profile_data_dir(self.project_catalog_data_dir.as_deref())
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Managed account profile data directory unavailable",
+                )
+            })?;
+        match profile {
+            ResolvedManagedProfile::AgentOauth(p) => {
+                AgentProfileStore::from_data_dir(&data_dir).is_ready(p)
+            }
+            // An API-key profile has no sign-in step.
+            ResolvedManagedProfile::Codex(p) if !p.profile.is_chatgpt() => Ok(true),
+            ResolvedManagedProfile::Codex(p) => {
+                CodexProfileStore::from_data_dir(&data_dir).is_ready(p)
+            }
+        }
+    }
+
     pub(crate) fn mark_agent_profile_ready(
         &self,
         profile: &ResolvedManagedProfile,

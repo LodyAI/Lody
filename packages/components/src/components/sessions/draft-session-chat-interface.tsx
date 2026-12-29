@@ -556,9 +556,18 @@ export const DraftSessionChatInterface = memo(
       const activeProjectRepository = parentProjectRun
         ? (selectedProjectMemberRow?.repoFullName ?? null)
         : undefined;
+      const activeProjectRemoteRepo = parentProjectRun
+        ? (selectedProjectMemberRow?.remoteRepo ?? null)
+        : undefined;
       const draftGitHubState = useMemo(
-        () => getSessionGitHubState(parentSession, undefined, activeProjectRepository),
-        [activeProjectRepository, parentSession]
+        () =>
+          getSessionGitHubState(
+            parentSession,
+            undefined,
+            activeProjectRepository,
+            activeProjectRemoteRepo
+          ),
+        [activeProjectRemoteRepo, activeProjectRepository, parentSession]
       );
       const isLocalSession = Boolean(localMachineId && parentSession.machineId === localMachineId);
       const draftDotlodyPath = resolveMachineDotlodyPath(

@@ -370,6 +370,12 @@ impl DaemonRuntime {
         }
     }
 
+    /// Sets Sorbet's user-level data directory resolved by the host (`SORBET_DATA_DIR` or `~/.sorbet`).
+    pub fn with_sorbet_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.sorbet_data_dir = Some(data_dir);
+        self
+    }
+
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
         self.attachments.set_data_dir(data_dir.clone());
         self.workspace_bundle.set_data_dir(data_dir.clone());

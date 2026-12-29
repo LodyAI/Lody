@@ -1314,6 +1314,7 @@ impl CloudCoordinator {
                     token,
                     gateway_base_url,
                     expires_in_secs,
+                    ..
                 } = match token_result {
                     Ok(t) => t,
                     Err(err) => {

@@ -16,6 +16,7 @@
 
 ## Stream routing, presence, and shared primitives
 
+- Use shared `hasBotBubbleBody` for bubble rows, card spacing and status visibility. Cards render independently. CLI watchdog alerts use the same visibility rules, including attachments without captions.
 - Route cross-member `bot_collab_request` cards as `assistant`-role turns (`bot_collab_request:<requestId>`) containing `{ type: 'system_notice', name: 'bot_collab_request', meta }` (`bot-collab-request-send.ts`). Keep `bot-stream-model.ts` projecting them as `kind: 'bot_notice'` and `bot-message-stream.tsx` rendering `BotCollabRequestCard`.
 - Hide non-human incoming trigger turns (`author.kind` of `'agent'`, `'external'`, or `'system'`) and synthetic daemon wake prompts (watchdog and collaboration-result wakes) from Bot conversation streams, reactions, card superseding, and Bot search using `isHiddenBotUserTurn` (`bot-stream-model.ts`) / `isHumanOrLegacyMessageAuthor` rather than ad-hoc string matching.
 - Read live session execution state from `sessionLiveStatusesAtom` (`@/atoms/presence`) or fresh presence entries (`findFreshSessionPresenceState`); never fall back to persisted `session.status`.

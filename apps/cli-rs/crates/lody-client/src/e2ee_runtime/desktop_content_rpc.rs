@@ -676,6 +676,21 @@ impl LoroE2eeRuntimeEngine {
             .map(|secs| now_ms.saturating_add(secs.saturating_mul(1_000)))
             .or_else(|| reply.get("expiresAt").and_then(Value::as_u64))
             .unwrap_or(0);
+        let shard_host_suffix = reply
+            .get("shardHostSuffix")
+            .and_then(Value::as_str)
+            .and_then(lody_ports::normalize_streams_shard_host_suffix);
+        let route_candidates = lody_ports::sanitize_streams_route_candidates(
+            reply
+                .get("routeCandidates")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                }),
+        );
         let grant = lody_ports::StreamsSyncToken {
             token: reply
                 .get("token")
@@ -688,6 +703,8 @@ impl LoroE2eeRuntimeEngine {
                 .unwrap_or_default()
                 .to_owned(),
             expires_at_epoch_ms,
+            shard_host_suffix,
+            route_candidates,
         };
         if !super::is_usable_content_grant(&grant, credential_hex.as_str(), now_ms) {
             return Err(PortError::new(
@@ -695,6 +712,8 @@ impl LoroE2eeRuntimeEngine {
                 "invalid encrypted content grant",
             ));
         }
+        self.control_backend()
+            .observe_streams_grant(&format!("e2ee:{}", workspace_id.0), &grant);
         Ok(reply)
     }
 

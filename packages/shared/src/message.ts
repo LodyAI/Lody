@@ -423,6 +423,7 @@ export type MachineAcpAuthenticationFormField =
       type: 'text';
       label: string;
       description?: string;
+      placeholder?: string;
       required: boolean;
       defaultValue?: string;
     }
@@ -431,6 +432,7 @@ export type MachineAcpAuthenticationFormField =
       type: 'secret';
       label: string;
       description?: string;
+      placeholder?: string;
       required: boolean;
     }
   | {

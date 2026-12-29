@@ -874,6 +874,8 @@ pub struct LoroMetaSessionInfo {
     #[serde(default)]
     pub project_branch: Option<String>,
     #[serde(default)]
+    pub project_new_branch: Option<String>,
+    #[serde(default)]
     pub base_branch: Option<String>,
     #[serde(default)]
     pub branch_name: Option<String>,

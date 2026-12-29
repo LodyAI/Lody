@@ -428,7 +428,9 @@ describe('WorktreeGarbageCollector', () => {
       expect(files).not.toContain('build/output.txt');
 
       states[sessionId] = { kind: 'active' };
-      const restored = await manager.createWorktree(sessionId, undefined, worktree.branch);
+      const restored = await manager.createWorktree(sessionId, {
+        target: { kind: 'restore', branchName: worktree.branch },
+      });
       expect(restored.branch).toBe(worktree.branch);
       expect(fs.readFileSync(path.join(restored.hostPath, 'README.md'), 'utf8')).toBe('# edited\n');
       expect(fs.readFileSync(path.join(restored.hostPath, 'pending.txt'), 'utf8')).toBe(
@@ -1145,7 +1147,9 @@ describe('WorktreeGarbageCollector', () => {
       expect(isWorktreeReclaimed(root)).toBe(true);
       expect(fs.existsSync(path.join(bareGitDir, 'worktrees', sessionId))).toBe(false);
 
-      const recreated = await manager.createWorktree(sessionId, undefined, recorded[0]);
+      const recreated = await manager.createWorktree(sessionId, {
+        target: { kind: 'restore', branchName: recorded[0]! },
+      });
       expect(recreated.headSha).toBe(head);
       await rerunWorktreeSetup(root, async () => {
         // Setup may read the conversation's files, and cannot replace them.
@@ -1343,7 +1347,9 @@ describe('WorktreeGarbageCollector', () => {
       // Before: the directory was moved, but its local files are held nowhere else.
       fs.mkdirSync(path.dirname(moved), { recursive: true });
       fs.renameSync(root, moved);
-      await manager.createWorktree(sessionId, undefined, worktree.branch);
+      await manager.createWorktree(sessionId, {
+        target: { kind: 'restore', branchName: worktree.branch },
+      });
       expectLocalFiles(root);
 
       // After: deleting the directory failed half way.
@@ -1361,7 +1367,9 @@ describe('WorktreeGarbageCollector', () => {
       expect(reclaimedEntries(root)).toEqual([sessionId, `${sessionId}.moved`]);
       await gc.sweep();
       expect(reclaimedEntries(root)).toEqual([sessionId]);
-      const recreated = await manager.createWorktree(sessionId, undefined, worktree.branch);
+      const recreated = await manager.createWorktree(sessionId, {
+        target: { kind: 'restore', branchName: worktree.branch },
+      });
       expect(recreated.headSha).toBe(head);
       expect(runGit(root, ['status', '--porcelain'])).toBe('');
     });

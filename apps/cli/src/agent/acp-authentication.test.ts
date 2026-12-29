@@ -704,8 +704,13 @@ describe('AcpAuthenticationManager', () => {
                   enum: ['work', 'personal'],
                   default: 'work',
                 },
+                domain: {
+                  type: 'string',
+                  title: 'Domain',
+                  minLength: 0,
+                },
               },
-              required: ['token', 'account'],
+              required: ['token', 'account', 'domain'],
             },
           });
           elicitationReply.resolve(reply);
@@ -741,6 +746,7 @@ describe('AcpAuthenticationManager', () => {
                 ],
                 defaultValue: 'work',
               },
+              { id: 'domain', type: 'text', label: 'Domain', required: false },
             ]);
             formReceived.resolve({ interactionId: event.interactionId });
           }
@@ -761,13 +767,13 @@ describe('AcpAuthenticationManager', () => {
           interactionId,
           JSON.stringify({
             action: 'accept',
-            content: { token: 'secret-value', account: 'work' },
+            content: { token: 'secret-value', account: 'work', domain: '' },
           })
         )
       ).toEqual({ success: true, disposition: 'input-accepted' });
       await expect(elicitationReply.promise).resolves.toEqual({
         action: 'accept',
-        content: { token: 'secret-value', account: 'work' },
+        content: { token: 'secret-value', account: 'work', domain: '' },
       });
       await expect(authentication).resolves.toEqual({
         success: true,
@@ -1689,6 +1695,80 @@ describe('probeBuiltinAuthentication', () => {
     ).resolves.toEqual({ status: 'unknown' });
     expect(spawnProcess).not.toHaveBeenCalled();
   });
+});
+
+it('keeps Sorbet text prompts blank-allowed and forwards their placeholder', async () => {
+  type PromptInteraction = {
+    prompt: (request: { type: 'text'; message: string; placeholder?: string }) => Promise<string>;
+  };
+  const promptAnswered = createDeferred<string>();
+  const formReceived = createDeferred<{
+    interactionId: string;
+    message: string;
+    form: unknown;
+  }>();
+  sorbetControl.open.mockResolvedValue({
+    authentication: {
+      methods: async () => [
+        {
+          providerId: 'github-copilot',
+          providerName: 'GitHub Copilot',
+          type: 'oauth',
+          name: 'GitHub Copilot',
+        },
+      ],
+      login: async ({ interaction }: { interaction: PromptInteraction }) => {
+        promptAnswered.resolve(
+          await interaction.prompt({
+            type: 'text',
+            message: 'GitHub Enterprise URL/domain (blank for github.com)',
+            placeholder: 'company.ghe.com',
+          })
+        );
+      },
+    },
+    close: async () => {},
+  });
+  const manager = new AcpAuthenticationManager(createSilentLogger(), {
+    nodeProcess: fakeNodeProcess(vi.fn()),
+    resolveLoginShellEnv: async () => ({}),
+  });
+  const pending = manager.authenticate({
+    requestId: 'github-copilot-login',
+    cliType: 'builtin',
+    agentType: 'sorbet',
+    methodId: 'sorbet:github-copilot:oauth',
+    onProgress: (event) => {
+      if (event.status === 'input-required') {
+        formReceived.resolve(event);
+      }
+    },
+  });
+  const formEvent = await formReceived.promise;
+  expect(formEvent.message).toBe('GitHub Enterprise URL/domain (blank for github.com)');
+  expect(formEvent.form).toEqual({
+    fields: [
+      {
+        id: 'value',
+        type: 'text',
+        label: 'GitHub Enterprise URL/domain (blank for github.com)',
+        placeholder: 'company.ghe.com',
+        required: false,
+      },
+    ],
+  });
+  expect(
+    manager.submitAuthenticationInput(
+      'github-copilot-login',
+      formEvent.interactionId,
+      JSON.stringify({ action: 'accept', content: { value: '' } })
+    )
+  ).toEqual({ success: true, disposition: 'input-accepted' });
+  await expect(pending).resolves.toEqual({
+    success: true,
+    disposition: 'authenticated',
+  });
+  await expect(promptAnswered.promise).resolves.toBe('');
 });
 
 it('rejects an explicit stale Sorbet method instead of choosing another provider', async () => {

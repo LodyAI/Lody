@@ -66,6 +66,8 @@ pub struct RunningTurnState {
     pub prompt_started: bool,
     pub produced_visible_output: bool,
     pub any_events_observed: bool,
+    #[serde(default)]
+    pub single_submission_only: bool,
     pub cancelling: bool,
     pub stale_acp_retries_used: u8,
     pub pending_permissions: BTreeMap<String, PendingPermissionRequest>,
@@ -93,6 +95,7 @@ impl RunningTurnState {
             prompt_started: true,
             produced_visible_output: false,
             any_events_observed: false,
+            single_submission_only: false,
             cancelling: false,
             stale_acp_retries_used,
             pending_permissions: BTreeMap::new(),
@@ -102,6 +105,9 @@ impl RunningTurnState {
     }
 
     pub fn can_retry_stale_acp_before_events(&self, workspace_encrypted: bool) -> bool {
+        if self.single_submission_only {
+            return false;
+        }
         let events_observed = self.any_events_observed
             || self.produced_visible_output
             || !self.pending_permissions.is_empty()

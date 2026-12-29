@@ -2046,6 +2046,51 @@ describe('session command helpers', () => {
     ).toThrow('Local project branch not found: feature/missing');
   });
 
+  it('preflights local --branch existence and --new-branch collisions without blocking remote twins', () => {
+    expect(() =>
+      resolveLocalProjectCreateGitContext({
+        gitState: createLocalProjectGitState({ branches: ['lody:branch:local:main'] }),
+        requestedBranch: 'feat/unpushed',
+        useWorktree: true,
+      })
+    ).toThrow(/BRANCH_NOT_FOUND: Local project branch not found: feat\/unpushed/);
+
+    for (const colliding of ['main', 'main/sub']) {
+      expect(() =>
+        resolveLocalProjectCreateGitContext({
+          gitState: createLocalProjectGitState({ branches: ['lody:branch:local:main'] }),
+          newBranch: colliding,
+          useWorktree: true,
+        })
+      ).toThrow(/BRANCH_ALREADY_EXISTS:/);
+    }
+
+    // Remote twin `origin/main` paired with `lody:branch:local:main` must not falsely
+    // trigger a local ref-namespace prefix collision against `--new-branch origin`.
+    expect(
+      resolveLocalProjectCreateGitContext({
+        gitState: createLocalProjectGitState({
+          branches: ['lody:branch:local:main', 'origin/main'],
+          currentBranch: 'lody:branch:local:main',
+          defaultBranch: 'lody:branch:local:main',
+          githubRepoFullName: null,
+        }),
+        newBranch: 'origin',
+        useWorktree: true,
+      })
+    ).toEqual({
+      branch: 'lody:branch:local:main',
+      newBranch: 'origin',
+    });
+
+    expect(() =>
+      resolveLocalProjectCreateGitContext({
+        gitState: { git: false },
+        newBranch: 'feat/x',
+      })
+    ).toThrow(/Cannot use --new-branch with a local project that is not a git repository/);
+  });
+
   it('downgrades session activity timestamp write failures to warnings', async () => {
     const warn = vi.fn();
 
@@ -4383,6 +4428,24 @@ describe('GitLab worktree session creation', () => {
         { hasParent: false }
       )
     ).toThrow(/at most one/);
+    expect(
+      parseCreateProjectSelection(
+        { repo: 'LodyAI/Lody', newBranch: 'fix/blur-commit' },
+        { hasParent: false }
+      )
+    ).toEqual({
+      kind: 'github',
+      repoFullName: 'LodyAI/Lody',
+      newBranch: 'fix/blur-commit',
+    });
+    expect(() =>
+      parseCreateProjectSelection({ newBranch: 'feat/orphan' }, { hasParent: false })
+    ).toThrow(/--new-branch together with/);
+    for (const invalid of ['-bad', 'HEAD', 'feat..bar', 'bad branch', 'foo.lock']) {
+      expect(() =>
+        parseCreateProjectSelection({ repo: 'org/repo', newBranch: invalid }, { hasParent: false })
+      ).toThrow(/Invalid --new-branch name/);
+    }
     expect(() =>
       parseCreateProjectSelection({ gitlabRepo: 'group/repo' }, { hasParent: true })
     ).toThrow(/--parent cannot be used/);

@@ -22,22 +22,24 @@ pub use git_meta::{
     search_project_files,
 };
 use lody_ports::{
-    BranchListPage, BranchListQuery, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseRootsInfo,
-    CheckoutBranchOutcome, ClockPort, CodeCollabFileIndexSnapshot, CodeCollabFilesPort,
-    CodeCollabListDirOk, CodeCollabOpenTextOk, CodeCollabRpcResult, CodeCollabSearchFilesOk,
-    DiffStorePort, DirectoryListPage, FileSearchResult, LocalProjectGitSummary, LocalProjectId,
-    PortError, PortErrorKind, PortResult, ProjectFileReadResult, ProjectGroupCheckout,
-    ProjectGroupLocalRoot, ProjectGroupMemberState, ProjectGroupWorktree, ProjectLocalMemberProbe,
-    ProjectSkillsListing, ScannedFileIndex, SessionId, WorkspaceDiffGitResult,
-    WorkspaceDiffSummary, WorkspaceDiffSummaryScope, WorkspaceId, WorktreeLease, WorktreePort,
+    BranchListPage, BranchListQuery, BranchProvider, BrowseDirectoryPage, BrowseDirectoryQuery,
+    BrowseRootsInfo, CheckoutBranchOutcome, ClockPort, CodeCollabFileIndexSnapshot,
+    CodeCollabFilesPort, CodeCollabListDirOk, CodeCollabOpenTextOk, CodeCollabRpcResult,
+    CodeCollabSearchFilesOk, DiffStorePort, DirectCheckoutTarget, DirectoryListPage,
+    FileSearchResult, GitBranchName, LocalProjectGitSummary, LocalProjectId, PortError,
+    PortErrorKind, PortResult, ProjectFileReadResult, ProjectGroupCheckout, ProjectGroupLocalRoot,
+    ProjectGroupMemberState, ProjectGroupWorktree, ProjectLocalMemberProbe, ProjectSkillsListing,
+    ScannedFileIndex, SessionId, WorkspaceDiffGitResult, WorkspaceDiffSummary,
+    WorkspaceDiffSummaryScope, WorkspaceId, WorktreeBranchMode, WorktreeLease, WorktreePort,
 };
 pub use project_fs::{
     DEFAULT_BROWSE_DIR_LIMIT, DEFAULT_LIST_DIR_LIMIT, DEFAULT_PROJECT_MAX_FILES,
     DEFAULT_READ_FILE_MAX_BYTES, HARD_BROWSE_DIR_LIMIT, HARD_LIST_DIR_LIMIT,
     HARD_PROJECT_MAX_FILES, HARD_READ_FILE_MAX_BYTES, browse_directory, checkout_branch,
-    create_directory, list_browse_roots, list_global_skills, list_project_directory,
-    list_project_files, list_project_skills, prepare_project_root, read_project_file,
-    resolve_session_worktree_path, sanitize_worktree_session_id, validate_directory_name,
+    checkout_local_branch, create_directory, list_browse_roots, list_global_skills,
+    list_project_directory, list_project_files, list_project_skills, prepare_project_root,
+    read_project_file, resolve_session_worktree_path, sanitize_worktree_session_id,
+    validate_directory_name, validate_local_branch_request,
 };
 pub use scan::{
     CODE_COLLAB_IGNORED_DIRECTORY_NAMES, CODE_COLLAB_MAX_INDEX_BYTES,
@@ -307,8 +309,7 @@ impl GitWorktreeManager {
         project_id: &LocalProjectId,
         project_root: &Path,
         session_id: &SessionId,
-        base_branch: Option<&str>,
-        restore_branch_name: Option<&str>,
+        mode: WorktreeBranchMode<'_>,
     ) -> PortResult<WorktreeLease> {
         use lody_telemetry::ResultObserveExt as _;
         if !is_safe_project_id_segment(&project_id.0) {
@@ -326,11 +327,11 @@ impl GitWorktreeManager {
                 ),
             ));
         }
-        let parsed_base = normalize_worktree_base_branch(base_branch)?;
+        let parsed_base = normalize_worktree_base_branch(mode.base())?;
         let normalized_display_base = parsed_base.as_ref().map(|(_, display)| display.clone());
         let normalized_start_ref = parsed_base.map(|(git_ref, _)| git_ref);
         let sanitized_sid = sanitize_worktree_session_id(session_id)?;
-        let restore_branch = validate_restore_branch_name(restore_branch_name)?;
+        let restore_branch = validate_restore_branch_name(mode.restore_branch())?;
         let default_branch_name = format!("session/{sanitized_sid}");
         let worktree_path = self
             .repos_root
@@ -388,8 +389,23 @@ impl GitWorktreeManager {
                 };
                 let start_ref = normalized_start_ref.or_else(|| default_base.clone());
                 let lease_base = normalized_display_base.or(default_base);
-                let existing_branch = branch_exists(project_root, &default_branch_name)?;
-                (default_branch_name, existing_branch, start_ref, lease_base)
+                if let Some(requested_new) = mode.new_branch() {
+                    project_fs::ensure_branch_available(
+                        project_root,
+                        requested_new,
+                        BranchProvider::Local,
+                        false,
+                    )?;
+                    (
+                        requested_new.as_str().to_owned(),
+                        false,
+                        start_ref,
+                        lease_base,
+                    )
+                } else {
+                    let existing_branch = branch_exists(project_root, &default_branch_name)?;
+                    (default_branch_name, existing_branch, start_ref, lease_base)
+                }
             }
         };
 
@@ -458,20 +474,18 @@ impl WorktreePort for GitWorktreeManager {
         &self,
         checkout: lody_ports::execution::GithubCheckout,
         session: &SessionId,
-        base: Option<&str>,
-        restore: Option<&str>,
+        mode: WorktreeBranchMode<'_>,
     ) -> PortResult<WorktreeLease> {
-        self.prepare_private_github_worktree(checkout, session, base, restore)
+        self.prepare_private_github_worktree(checkout, session, mode)
     }
 
     fn checkout_gitlab(
         &self,
         checkout: lody_ports::execution::GitLabCheckout,
         session: &SessionId,
-        base: Option<&str>,
-        restore: Option<&str>,
+        mode: WorktreeBranchMode<'_>,
     ) -> PortResult<WorktreeLease> {
-        self.prepare_gitlab_worktree(checkout, session, base, restore)
+        self.prepare_gitlab_worktree(checkout, session, mode)
     }
 
     fn acquire_or_restore_worktree(
@@ -482,26 +496,52 @@ impl WorktreePort for GitWorktreeManager {
         base_branch: Option<&str>,
         restore_branch_name: Option<&str>,
     ) -> PortResult<WorktreeLease> {
+        self.acquire_worktree_with_mode(
+            project_id,
+            project_root,
+            session_id,
+            WorktreeBranchMode::from_parts(base_branch, restore_branch_name, None),
+        )
+    }
+
+    fn acquire_worktree_with_mode(
+        &self,
+        project_id: &LocalProjectId,
+        project_root: &Path,
+        session_id: &SessionId,
+        mode: WorktreeBranchMode<'_>,
+    ) -> PortResult<WorktreeLease> {
         // A managed GitHub cache is identified by both its TS key and exact
         // bare path. Ordinary local project roots never opt into cloning.
         if let Some(parts) = project_id.0.strip_prefix("github---")
             && let Some((owner, repo)) = parts.split_once("---")
             && project_root == self.repos_root.join(&project_id.0).join("bare.git")
         {
-            return self.prepare_or_restore_github_worktree(
+            return self.prepare_github_worktree_with_mode(
                 &format!("{owner}/{repo}"),
                 session_id,
-                base_branch,
-                restore_branch_name,
+                mode,
             );
         }
-        self.acquire_worktree_inner(
-            project_id,
-            project_root,
-            session_id,
-            base_branch,
-            restore_branch_name,
-        )
+        self.acquire_worktree_inner(project_id, project_root, session_id, mode)
+    }
+
+    fn checkout_local_branch(
+        &self,
+        root: &Path,
+        target: DirectCheckoutTarget<'_>,
+    ) -> CheckoutBranchOutcome {
+        checkout_local_branch(root, target)
+    }
+
+    fn validate_local_branch_request(
+        &self,
+        root: &Path,
+        base_branch: Option<&str>,
+        new_branch: Option<&GitBranchName>,
+        use_worktree: bool,
+    ) -> PortResult<()> {
+        validate_local_branch_request(root, base_branch, new_branch, use_worktree)
     }
 
     fn project_group_dir(

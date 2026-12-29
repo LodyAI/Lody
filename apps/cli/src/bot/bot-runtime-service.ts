@@ -1,4 +1,5 @@
 import {
+  botWatchdogTurnId,
   getServerNow,
   getSessionRoomId,
   isBotBackgroundContextSession,
@@ -133,7 +134,7 @@ export class BotRuntimeService {
           meta: coordinator,
           userId: coordinator.userId,
           prompt,
-          operationId: `watchdog:${payload.childSessionId}:${payload.userTurnId}:${payload.reason}`,
+          operationId: botWatchdogTurnId(payload),
           now: getServerNow(),
           enqueueSessionCheck: deps.enqueueSessionCheck,
         });

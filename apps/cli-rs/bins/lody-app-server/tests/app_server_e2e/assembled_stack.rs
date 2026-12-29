@@ -43,6 +43,8 @@ impl lody_core::StreamsTokenPort for SmokeStreamsPort {
         Ok(lody_ports::StreamsSyncToken {
             token: "desktop-streams-tok".to_string(),
             sync_url: "https://streams.invalid".to_string(),
+            shard_host_suffix: None,
+            route_candidates: Vec::new(),
             expires_at_epoch_ms: 1_760_000_060_000,
         })
     }
@@ -1234,6 +1236,8 @@ async fn ui_client_18b_pipe_drives_real_loro_e2ee_runtime_with_reverse_kek_rpc()
             Ok(StreamsSyncToken {
                 token: "streams-tok".to_string(),
                 sync_url: "https://streams.invalid".to_string(),
+                shard_host_suffix: None,
+                route_candidates: Vec::new(),
                 expires_at_epoch_ms: 1_760_000_060_000,
             })
         }
@@ -1252,6 +1256,8 @@ async fn ui_client_18b_pipe_drives_real_loro_e2ee_runtime_with_reverse_kek_rpc()
             Ok(StreamsSyncToken {
                 token: format!("enc-tok:{}:{credential}", workspace_id.0),
                 sync_url: "https://streams.invalid".to_string(),
+                shard_host_suffix: None,
+                route_candidates: Vec::new(),
                 expires_at_epoch_ms: 1_760_000_120_000,
             })
         }

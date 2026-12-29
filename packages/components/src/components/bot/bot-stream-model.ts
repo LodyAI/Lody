@@ -1,4 +1,5 @@
 import {
+  hasBotBubbleBody,
   isHumanOrLegacyMessageAuthor,
   parseBotCollabResultWakePrompt,
   parseBotTriggerWakePrompt,
@@ -465,12 +466,7 @@ export function buildBotVirtualRows({
       let hasRunStart = false;
       msg.items.forEach((entry, itemIndex) => {
         if (entry.type === 'bot_message') {
-          const hasBubbleBody =
-            entry.body.trim().length > 0 ||
-            (entry.images?.length ?? 0) > 0 ||
-            (entry.files?.length ?? 0) > 0;
-          const hasCardPayload = Boolean(entry.card);
-          if (hasBubbleBody) {
+          if (hasBotBubbleBody(entry)) {
             coordinatorEntries.push({
               key: `assistant:${msg.id}:bubble:${entry.id ?? itemIndex}`,
               content: {
@@ -482,7 +478,7 @@ export function buildBotVirtualRows({
             });
             hasRunStart = true;
           }
-          if (hasCardPayload) {
+          if (entry.card) {
             coordinatorEntries.push({
               key: `assistant:${msg.id}:card:${entry.id ?? itemIndex}`,
               content: {
@@ -612,10 +608,7 @@ export function resolveActiveBotStatus({
     if (
       !hasVisibleCoordinatorMessage &&
       entry.type === 'bot_message' &&
-      (entry.body.trim().length > 0 ||
-        (entry.images?.length ?? 0) > 0 ||
-        (entry.files?.length ?? 0) > 0 ||
-        Boolean(entry.card))
+      (entry.card || hasBotBubbleBody(entry))
     ) {
       hasVisibleCoordinatorMessage = true;
     }

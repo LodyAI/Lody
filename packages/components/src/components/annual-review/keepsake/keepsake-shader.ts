@@ -7,7 +7,7 @@
 export const KEEPSAKE_FRAGMENT = `#version 300 es
 precision highp float;in vec2 vv;out vec4 o;
 uniform sampler2D Painting,Days,Jelly,Boats,Words,Breath,Water;
-uniform mat3 R;uniform vec2 view,centre,nudge,lens,aside;uniform float T,eyeAt,focus,gleam,glare;
+uniform mat3 R;uniform vec2 view,centre,nudge,lens,aside;uniform vec4 puff;uniform float T,eyeAt,focus,gleam,glare;
 const vec2 H=vec2(.5,.71);const float ROUND=.052;
 float h(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
 float n(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y);}
@@ -76,9 +76,11 @@ void main(){
 
  /* Water first: it decides what the rest is seen through. */
  vec4 bead=texture(Water,u)*front;float wet=smoothstep(.35,.75,bead.a);vec2 lens=(bead.rg*2.-1.)*wet;
- float f=texture(Breath,u).r;vec2 st=vec2(1./128.,1./182.);
+ float raw=texture(Breath,u).r;vec2 st=vec2(1./128.,1./182.);
  vec2 slope=vec2(texture(Breath,u+vec2(st.x,0.)).r-texture(Breath,u-vec2(st.x,0.)).r,texture(Breath,u+vec2(0.,st.y)).r-texture(Breath,u-vec2(0.,st.y)).r);
- f*=(.80+.32*n(p*7.)-.10*n(p*46.))*front*(1.-wet);f=clamp(f,0.,1.);clouded=f;
+ float wisp=(n(p*8.5+1.3)*.65+n(p*21.+5.7)*.35)-.5;
+ float f=clamp(raw+wisp*.26*sin(raw*3.14159),0.,1.);
+ f*=(.84+.24*n(p*7.)-.09*n(p*46.))*front*(1.-wet);f=clamp(f,0.,1.);clouded=f;
  float b=f*4.8;vec2 k=-lens*.085+slope*.006*(1.-f);
 
  vec4 c=vec4(0.);
@@ -119,10 +121,20 @@ void main(){
  /* The front sheet: its print, the breath on it, the beads, and the clearest reflection. */
  {vec4 w=texture(Words,onCard(p+k*.12),b*.8);over(c,w*front);}
  {vec3 m=bent(p,.36,13.);vec3 seen=room(R*reflect(d,m),clouded);float day=dot(room(R*reflect(d,bent(p,.9,1.)),1.),vec3(.2));
-  float mist=f*(.54+.10*(n(p*330.)-.5)+.06*(n(p*150.)-.5)+.10*(n(p*3.+4.)-.5));vec3 pale=vec3(.84,.91,.96)*(.86+.24*day+.12*(.5-u.y));
-  over(c,vec4(pale*mist,mist));
+  float mist=f*(.54+.10*(n(p*330.)-.5)+.06*(n(p*150.)-.5)+.10*(n(p*3.+4.)-.5));
+  float edgeGlow=4.*f*(1.-f)*(.06+.04*n(p*95.));
+  vec3 pale=vec3(.84,.91,.96)*(.86+.24*day+.12*(.5-u.y));
+  over(c,vec4(pale*(mist+edgeGlow),clamp(mist+edgeGlow*.65,0.,1.)));
   float ridge=length(slope)*(1.-f)*front;light(c,vec3(.86,.95,1.)*ridge*.13*max(0.,dot(normalize(slope+1e-5),normalize(vec2(.5,.85)))));
   float away=length(lens);c.rgb*=1.-.42*smoothstep(.50,1.,away)*wet;
   vec3 dn=normalize(vec3(lens,.55));light(c,(vec3(1.,.98,.93)*pow(max(0.,dot(dn,normalize(vec3(-.52,-.62,.62)))),34.)*1.1+vec3(.7,.88,1.)*pow(max(0.,dot(dn,normalize(vec3(.50,.74,.50)))),9.)*.34)*wet);
   sheet(c,p,d,aa,0.,0.,0.);light(c,seen*fresnel(d,m)*(1.-.80*f)*(1.-wet)*1.15*front);}
+ if(puff.w>.001){
+  vec2 ap=AT(.032);float r=max(puff.z,.08);
+  float nearCard=smoothstep(.16,-.04,plate(ap,H,ROUND));
+  float sw1=n(ap*5.2-vec2(0.,T*1.05))*.62+n(ap*11.5+vec2(T*.45,-T*1.65))*.38;
+  float sw2=n(ap*6.8+vec2(3.1,-T*1.2));
+  vec2 dp=(ap-puff.xy)/r+(vec2(sw1,sw2)-.5)*.46;
+  float cloud=smoothstep(1.12,.06,length(dp))*(.52+.68*sw1)*puff.w*.19*nearCard;
+  over(c,vec4(vec3(.89,.95,1.)*cloud,cloud));}
  c.rgb+=(h(gl_FragCoord.xy)-.5)/255.*c.a;o=vec4(min(c.rgb,vec3(c.a)),c.a);}`;

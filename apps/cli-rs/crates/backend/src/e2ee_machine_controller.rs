@@ -2749,6 +2749,8 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
         Ok(LoroStreamsAuthToken {
             token: token.token.expose_secret().to_string(),
             gateway_base_url: token.gateway_base_url,
+            shard_host_suffix: token.shard_host_suffix,
+            route_candidates: token.route_candidates,
             expires_in_secs: token.expires_in,
         })
     }

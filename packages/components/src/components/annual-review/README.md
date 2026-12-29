@@ -3,7 +3,7 @@
 A sheet of paper that opens over the workspace. It tells one person's time there as a
 single scroll shot, and ends in a watercolor painted from their days.
 It covers the time since their first session, not a calendar year, so it also has to
-be warm for someone who arrived a week ago.
+be warm for someone who arrived today.
 
 ## How it opens
 
@@ -12,7 +12,7 @@ be warm for someone who arrived a week ago.
 - It is there in December and January only (`isAnnualReviewSeason`): every way in, its
   address included, is gone for the rest of the year. Dismissing the invitation leaves the
   others.
-  It never opens by itself.
+  The arrival invitation waits only for one session to look back on. It never opens by itself.
 - Whatever was on screen stays mounted behind it, and closing returns there. It has no
   page of its own: `/$workspaceName/annual-review` leads to the landing and opens it there in season.
 - On a phone the sheet covers the whole screen.
@@ -166,8 +166,9 @@ The card (`keepsake/`) is cast from clear sheets, to wipe, tilt and save.
 - The painting runs to the edge and dyes the sides of the block. There is no white rim.
 - The back sheet is always the night painting: light and breath do not show on pale paper.
 - `fog.ts` holds the breath and the beads and knows nothing about drawing. The card is
-  clear first, then clouds over, so the reader has seen what is under the fog. Once about
-  half is wiped the rest lifts and it stays clear, so a screenshot shows the card.
+  clear first, then clouds over in stepped exhales with an evaporating outer halo, so the
+  reader has seen what is under the fog. Once about half is wiped the rest lifts and it
+  stays clear, so a screenshot shows the card.
 - A mouse wipes without pressing. On a phone the card takes the touch and the paper
   around it scrolls.
 - Saved pictures keep breath only along the edges, whatever state the card is in.

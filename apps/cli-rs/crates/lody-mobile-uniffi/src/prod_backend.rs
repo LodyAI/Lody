@@ -505,6 +505,16 @@ fn parse_encrypted_content_token_reply(
                 refresh_after_ms: expires_at_epoch_ms.saturating_sub(lead_ms),
             }
         });
+    let route_candidates = response
+        .get("routeCandidates")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        });
     let sync_token = StreamsSyncToken {
         token: response["token"].as_str().ok_or_else(invalid)?.to_owned(),
         sync_url: response["gatewayBaseUrl"]
@@ -512,6 +522,11 @@ fn parse_encrypted_content_token_reply(
             .ok_or_else(invalid)?
             .trim_end_matches('/')
             .to_owned(),
+        shard_host_suffix: response
+            .get("shardHostSuffix")
+            .and_then(Value::as_str)
+            .and_then(lody_ports::normalize_streams_shard_host_suffix),
+        route_candidates: lody_ports::sanitize_streams_route_candidates(route_candidates),
         expires_at_epoch_ms,
     };
     Ok((sync_token, attachment_token))

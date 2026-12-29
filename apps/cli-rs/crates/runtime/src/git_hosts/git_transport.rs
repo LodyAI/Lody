@@ -617,8 +617,7 @@ server.serve_forever()
                         local_fork_source: None,
                     },
                     &SessionId("bad-sid".into()),
-                    None,
-                    None,
+                    lody_ports::WorktreeBranchMode::Auto { base: None },
                 )
                 .unwrap_err();
             assert_eq!(err.kind(), PortErrorKind::Forbidden);
@@ -641,8 +640,7 @@ server.serve_forever()
                         local_fork_source: None,
                     },
                     &parent_sid,
-                    None,
-                    None,
+                    lody_ports::WorktreeBranchMode::Auto { base: None },
                 )
                 .expect("create GitLab worktree over HTTPS with custom CA");
             assert_eq!(parent_lease.base_branch.as_deref(), Some("main"));
@@ -674,8 +672,7 @@ server.serve_forever()
                         local_fork_source: None,
                     },
                     &SessionId("fresh-gl-2".into()),
-                    Some("main"),
-                    None,
+                    lody_ports::WorktreeBranchMode::Auto { base: Some("main") },
                 )
                 .expect("create second GitLab worktree on main");
             assert_eq!(
@@ -758,8 +755,9 @@ server.serve_forever()
                         local_fork_source: Some(parent_lease.branch_name.clone()),
                     },
                     &SessionId("child-gl-1".into()),
-                    Some(&parent_lease.branch_name),
-                    None,
+                    lody_ports::WorktreeBranchMode::Auto {
+                        base: Some(&parent_lease.branch_name),
+                    },
                 )
                 .expect("fork child from local parent branch");
             assert_eq!(
@@ -779,8 +777,7 @@ server.serve_forever()
                         local_fork_source: None,
                     },
                     &parent_sid,
-                    None,
-                    None,
+                    lody_ports::WorktreeBranchMode::Auto { base: None },
                 )
                 .expect("resume offline");
             assert_eq!(resumed.branch_name, parent_lease.branch_name);
@@ -795,8 +792,10 @@ server.serve_forever()
                         local_fork_source: None,
                     },
                     &parent_sid,
-                    None,
-                    Some(&parent_lease.branch_name),
+                    lody_ports::WorktreeBranchMode::Restore {
+                        branch: &parent_lease.branch_name,
+                        base: None,
+                    },
                 )
                 .expect("restore offline");
             assert_eq!(
@@ -831,8 +830,7 @@ server.serve_forever()
                         local_fork_source: None,
                     },
                     &SessionId("insecure-sid".into()),
-                    None,
-                    None,
+                    lody_ports::WorktreeBranchMode::Auto { base: None },
                 )
                 .expect("clone over HTTPS with sslVerify=false");
             assert_eq!(

@@ -1697,6 +1697,57 @@ fn retire_after_turn_agent_waits_for_native_work_then_retires_and_is_never_reuse
 }
 
 #[test]
+fn stale_acp_retry_guards_and_non_detaching_turn_failure() {
+    use KernelEvent::*;
+    let generation = Generation(1);
+    let invocation = human_turn("t1", "hi");
+    let agent = agent_handle("a1");
+    let mut state = SessionState::new("s", false, 0);
+    step(&mut state, SubmitInput { invocation });
+    step(&mut state, AgentPrepared { generation, agent });
+    let running = |s: &SessionState| match &s.phase {
+        SessionPhase::Running(r) => (
+            r.can_retry_stale_acp_before_events(false),
+            r.produced_visible_output,
+        ),
+        _ => panic!("expected running turn"),
+    };
+    assert_eq!(running(&state), (true, false));
+    let mut single = state.clone();
+    if let SessionPhase::Running(r) = &mut single.phase {
+        r.single_submission_only = true;
+    }
+    assert!(!running(&single).0);
+
+    let accepted = step(state.clone(), AgentPromptAccepted { generation }).0;
+    assert_eq!(running(&accepted), (false, false));
+    let invocation = human_turn("t2", "steer");
+    let mut steered = step(state.clone(), RequestSteer { invocation }).0;
+    let applied = SteerVerdictReceived {
+        generation,
+        outcome: SteerOutcome::Applied,
+    };
+    step(&mut steered, applied);
+    assert!(!running(&steered).0);
+
+    let code = "missing".into();
+    let (_, actions) = step(&mut state, AgentTurnFailed { generation, code });
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::DetachAgentBackgroundCleanup { .. }))
+    );
+    step(&mut state, SettlingCompleted { generation });
+    assert!(matches!(
+        state.phase,
+        SessionPhase::Idle {
+            warm_agent: Some(_),
+            ..
+        }
+    ));
+}
+
+#[test]
 fn archive_settlement_preserves_visible_branches_and_reopens_stale_watermarks() {
     use lody_kernel::session::policy::{ArchiveDescendant as Row, ArchiveStep::*};
     let idle = Row {

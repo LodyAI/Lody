@@ -698,6 +698,7 @@ export const ProjectRefSchema = z.discriminatedUnion('kind', [
       kind: z.literal('github'),
       repoFullName: SharedStringSchema,
       branch: SharedTrimmedNonEmptyStringSchema,
+      newBranch: SharedTrimmedNonEmptyStringSchema.optional(),
     })
     .strict(),
   z
@@ -705,6 +706,7 @@ export const ProjectRefSchema = z.discriminatedUnion('kind', [
       kind: z.literal('gitlab'),
       remoteRepo: GitLabRepoRefSchema,
       branch: SharedTrimmedNonEmptyStringSchema,
+      newBranch: SharedTrimmedNonEmptyStringSchema.optional(),
     })
     .strict(),
   z
@@ -712,6 +714,7 @@ export const ProjectRefSchema = z.discriminatedUnion('kind', [
       kind: z.literal('local'),
       localProjectId: LocalProjectIdSchema,
       branch: z.string().trim().min(1).optional(),
+      newBranch: z.string().trim().min(1).optional(),
       githubRepoFullName: z.string().trim().min(1).optional(),
       remoteRepo: RemoteRepoRefSchema.optional(),
       useWorktree: z.boolean().optional(),
@@ -1444,6 +1447,7 @@ const MachineAcpAuthenticationFormFieldSchema = z.discriminatedUnion('type', [
       type: z.literal('text'),
       label: z.string().trim().min(1).max(ACP_AUTH_LABEL_MAX_LENGTH),
       description: z.string().max(ACP_AUTH_TEXT_MAX_LENGTH).optional(),
+      placeholder: z.string().max(ACP_AUTH_TEXT_MAX_LENGTH).optional(),
       required: z.boolean(),
       defaultValue: z.string().max(ACP_AUTH_TEXT_MAX_LENGTH).optional(),
     })
@@ -1454,6 +1458,7 @@ const MachineAcpAuthenticationFormFieldSchema = z.discriminatedUnion('type', [
       type: z.literal('secret'),
       label: z.string().trim().min(1).max(ACP_AUTH_LABEL_MAX_LENGTH),
       description: z.string().max(ACP_AUTH_TEXT_MAX_LENGTH).optional(),
+      placeholder: z.string().max(ACP_AUTH_TEXT_MAX_LENGTH).optional(),
       required: z.boolean(),
     })
     .strict(),
@@ -4080,6 +4085,7 @@ export const AgentWarningMetaSchema = z.object({
   message: SharedStringSchema,
   source: SharedOptionalStringSchema,
   branch: SharedOptionalStringSchema,
+  machineCondition: z.boolean().optional(),
 });
 
 export const MessageItemActorSchema = z.object({
