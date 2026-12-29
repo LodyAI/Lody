@@ -131,6 +131,19 @@ describe('project board', () => {
     ).toBe(1);
   });
 
+  it('marks a conversation the user started and handed over, not one the Bot started', () => {
+    const sessions = [
+      coordinator,
+      session('child', { ...openedByCoord(), openedByBotId: 'atlas' as BotId }),
+      session('mine', { workItemId: 'mine', openedByBotId: 'atlas' as BotId }),
+    ];
+    const rows = Object.values(
+      board(sessions, { botId: 'atlas' as BotId, hostedSessionIds: new Set(['child']) })
+    ).flat();
+    expect(rows.filter((row) => row.isHandedOver).map((row) => row.session?.id)).toEqual(['mine']);
+    expect(rows).toHaveLength(2);
+  });
+
   it('keeps accepted archived tasks out of active buckets and attaches PR state', () => {
     const result = board([
       coordinator,

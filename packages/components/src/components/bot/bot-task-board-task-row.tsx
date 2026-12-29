@@ -47,6 +47,7 @@ const styles = stylex.create({
     color: colors.tertiaryLabel,
   },
   glyph: { flexShrink: 0 },
+  handedOver: { flexShrink: 0, color: colors.tertiaryLabel },
   truncate: {
     minWidth: 0,
     overflow: 'hidden',
@@ -462,6 +463,13 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
           >
             <OriginIcon size={11} aria-hidden="true" {...stylex.props(styles.glyph)} />
             <span {...stylex.props(styles.truncate)}>{origin.label}</span>
+          </span>
+        ) : null
+      }
+      badge={
+        row.isHandedOver ? (
+          <span {...stylex.props(styles.handedOver)} data-bot-task-handed-over="">
+            {t('bot.board.createdByYou', 'Created by you')}
           </span>
         ) : null
       }
