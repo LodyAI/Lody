@@ -526,11 +526,19 @@ const shellStyles = stylex.create({
   },
   /** The mobile workspace row's hover. */
   identityMobileHover: {
-    backgroundColor: { default: 'transparent', ':hover': themeColors.sidebarHover },
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': themeColors.sidebarHover,
+      ':is([aria-expanded="true"])': themeColors.sidebarHover,
+    },
     color: {
       default: themeColors.sidebarForeground,
       [DARK_SCOPE]: 'color-mix(in oklab, hsl(var(--sidebar-foreground) / 1) 75%, transparent)',
       ':hover': {
+        default: themeColors.sidebarHoverForeground,
+        [DARK_SCOPE]: 'color-mix(in oklab, hsl(var(--sidebar-foreground) / 1) 75%, transparent)',
+      },
+      ':is([aria-expanded="true"])': {
         default: themeColors.sidebarHoverForeground,
         [DARK_SCOPE]: 'color-mix(in oklab, hsl(var(--sidebar-foreground) / 1) 75%, transparent)',
       },

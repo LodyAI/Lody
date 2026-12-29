@@ -1015,6 +1015,7 @@ const styles = stylex.create({
       '@media (hover: hover)': {
         ':hover': 'hsl(var(--foreground) / 0.28)',
       },
+      ':is([aria-expanded="true"])': 'hsl(var(--foreground) / 0.28)',
     },
     backgroundColor: 'transparent',
     paddingInline: 'calc(var(--spacing) * 2)',
@@ -1026,6 +1027,7 @@ const styles = stylex.create({
       '@media (hover: hover)': {
         ':hover': colors.label,
       },
+      ':is([aria-expanded="true"])': colors.label,
     },
     outlineStyle: 'none',
     transitionProperty:

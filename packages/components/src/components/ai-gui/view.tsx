@@ -1234,12 +1234,17 @@ const viewStyles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: themeRadius.sm,
-    color: themeColors.mutedForeground,
-    ...TRANSITION_COLORS,
-    ':hover': {
-      backgroundColor: 'hsl(var(--hover) / 0.5)',
-      color: themeColors.foreground,
+    backgroundColor: {
+      default: null,
+      ':hover': 'hsl(var(--hover) / 0.5)',
+      ':is([aria-expanded="true"])': 'hsl(var(--hover) / 0.5)',
     },
+    color: {
+      default: themeColors.mutedForeground,
+      ':hover': themeColors.foreground,
+      ':is([aria-expanded="true"])': themeColors.foreground,
+    },
+    ...TRANSITION_COLORS,
     /* The Tailwind `focus-visible:ring-1` this button used to carry declared a
        full box-shadow in the utilities layer, which erased the global inset
        focus ring. The button owned no ring of its own — it showed NO focus

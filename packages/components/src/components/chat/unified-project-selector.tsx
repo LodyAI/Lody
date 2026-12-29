@@ -196,7 +196,7 @@ const styles = stylex.create({
     backgroundColor: {
       default: 'transparent',
       ':hover': themeColors.hover,
-      ':is([data-state="open"])': themeColors.hover,
+      ':is([aria-expanded="true"])': themeColors.hover,
     },
   },
   /**
@@ -212,7 +212,7 @@ const styles = stylex.create({
           '@media (hover: hover)': 'color-mix(in oklab, var(--color-white) 8%, transparent)',
         },
       },
-      ':is([data-state="open"])': {
+      ':is([aria-expanded="true"])': {
         default: 'hsl(var(--foreground) / 0.05)',
         [DARK_SCOPE]: 'color-mix(in oklab, var(--color-white) 8%, transparent)',
       },
@@ -227,7 +227,11 @@ const styles = stylex.create({
     gap: themeSpace[1.5],
     borderRadius: themeRadius.md,
     paddingInline: themeSpace[2],
-    color: { default: 'hsl(var(--foreground) / 0.8)', ':hover': themeColors.foreground },
+    color: {
+      default: 'hsl(var(--foreground) / 0.8)',
+      ':hover': themeColors.foreground,
+      ':is([aria-expanded="true"])': themeColors.foreground,
+    },
     transitionProperty:
       'color, background-color, border-color, text-decoration-color, fill, stroke',
     transitionDuration: '150ms',

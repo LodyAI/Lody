@@ -63,11 +63,23 @@ export const sidebarSurface = stylex.create({
     borderWidth: 0,
     borderRadius: radius.small,
     cornerShape: corner.shape,
-    backgroundColor: { default: 'transparent', ':hover': sidebar.hoverFill },
-    color: { default: sidebar.mutedText, ':hover': sidebar.rowText },
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': sidebar.hoverFill,
+      ':is([aria-expanded="true"])': sidebar.hoverFill,
+    },
+    color: {
+      default: sidebar.mutedText,
+      ':hover': sidebar.rowText,
+      ':is([aria-expanded="true"])': sidebar.rowText,
+    },
   },
   hover: {
-    backgroundColor: { default: 'transparent', ':hover': sidebar.hoverFill },
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': sidebar.hoverFill,
+      ':is([aria-expanded="true"])': sidebar.hoverFill,
+    },
   },
   selected: {
     backgroundColor: sidebar.selectedFill,

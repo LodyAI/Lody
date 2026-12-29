@@ -4,6 +4,7 @@ import { afterEach, describe, expect, test } from 'vitest';
 import { Button, ButtonGroup, type ButtonVariant } from '../src/button/button';
 import { button as buttonTokens } from '../src/button/button.tokens.stylex';
 import { Menu } from '../src/menu/menu';
+import { colors } from '../src/tokens/colors.stylex';
 import { classesFor, classesOf, click, mount, one, until, type Mounted } from './dom';
 
 let mounted: Mounted | undefined;
@@ -195,6 +196,17 @@ const groupReference = stylex.create({
   },
   primaryEdgeShadow: { boxShadow: buttonTokens.primaryEdge },
   secondaryDisabledOpacity: { opacity: { default: 1, ':disabled': 1 } },
+  secondaryDestructiveRest: {
+    backgroundColor: {
+      default: buttonTokens.secondaryBackground,
+      ':disabled': buttonTokens.secondaryBackgroundDisabled,
+    },
+  },
+  destructiveOpenTint: {
+    backgroundColor: {
+      ':is([aria-expanded="true"])': `color-mix(in oklab, ${colors.destructive} 10%, transparent)`,
+    },
+  },
 });
 
 describe('ButtonGroup', () => {
@@ -302,5 +314,27 @@ describe('ButtonGroup', () => {
     await click(one('[role="menuitem"]'));
     await until(() => disabledAction.textContent === 'Merge (rebase)', 'selected method to update');
     expect(one('[data-merges]').textContent).toBe('0');
+  });
+
+  test('destructive-tone secondary popup trigger keeps its resting and disabled surface fills alongside the open tint', async () => {
+    mounted = await mount(
+      <Menu.Root>
+        <Menu.Trigger
+          render={<Button variant="secondary" tone="destructive" data-destructive-trigger="" />}
+        >
+          Danger
+        </Menu.Trigger>
+        <Menu.Content>
+          <Menu.Item tone="destructive">Delete</Menu.Item>
+        </Menu.Content>
+      </Menu.Root>
+    );
+    const trigger = one('[data-destructive-trigger]');
+    expect(classesOf(trigger)).toEqual(
+      expect.arrayContaining(classesFor(groupReference.secondaryDestructiveRest))
+    );
+    expect(classesOf(trigger)).toEqual(
+      expect.arrayContaining(classesFor(groupReference.destructiveOpenTint))
+    );
   });
 });

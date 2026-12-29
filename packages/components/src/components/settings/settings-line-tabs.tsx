@@ -54,7 +54,11 @@ const styles = stylex.create({
     fontSize: text.subheadlineSize,
     fontWeight: 500,
     whiteSpace: 'nowrap',
-    color: { default: colors.secondaryLabel, ':hover': colors.label },
+    color: {
+      default: colors.secondaryLabel,
+      ':hover': colors.label,
+      ':is([aria-expanded="true"])': colors.label,
+    },
     cursor: 'pointer',
     outlineStyle: 'none',
     boxShadow: { default: 'none', ':focus-visible': `0 0 0 ${focus.ringWidth} ${colors.accent}` },
