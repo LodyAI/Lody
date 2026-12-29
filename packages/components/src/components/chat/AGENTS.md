@@ -34,9 +34,8 @@ project.sharedWithTeam`. The selected Private segment opens `ProjectShareDialog`
   composer notice concerns only the selected machine and projects the user owns;
   unrelated private resources remain in the workspace Inbox review.
 - Composer uses the DS card material without a border; its textarea is bare
-  inside that surface (no focus ring), which owns the accent drop ring during
-  attachment drag-and-drop. Shared material lives in `chat/composer-surface.ts`;
-  the info bar uses the region rung.
+  with no focus ring, and the surface owns the accent drop ring. Shared material
+  lives in `chat/composer-surface.ts`; the info bar uses the region rung.
 - Desktop footer order: run config → permission → usage. Provider interaction mode
   belongs inside run config; the standalone button is explicit permission mode,
   falling back to legacy ACP modes. Plus / model / mode share `gap-x-1.5`; when
