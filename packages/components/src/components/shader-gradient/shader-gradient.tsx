@@ -31,6 +31,11 @@ export interface ShaderGradientProps {
   surface?: GradientSurface;
   /** A named palette, or colours listed dark to light. Changes cross-fade in OKLab. */
   palette?: GradientPaletteName | GradientPalette;
+  /**
+   * How far, in CSS pixels, the picture may break up past the left edge of its box.
+   * Whatever lies there stays visible between the cells and belongs above this element.
+   */
+  spill?: number;
   paused?: boolean;
   xstyle?: StyleXStyles;
 }
@@ -46,12 +51,13 @@ export function ShaderGradient({
   shape = 'ribbon',
   surface = 'silk',
   palette = 'analogous',
+  spill = 0,
   paused = false,
   xstyle,
 }: ShaderGradientProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const colors = resolvePalette(palette);
-  const input = { shape, surface, palette: colors, paused };
+  const input = { shape, surface, palette: colors, spill, paused };
   const inputRef = useRef(input);
   inputRef.current = input;
   const refreshRef = useRef<(() => void) | null>(null);
@@ -63,7 +69,6 @@ export function ShaderGradient({
     const canvas = document.createElement('canvas');
     canvas.className = stylex.props(styles.canvas).className ?? '';
     const gl = canvas.getContext('webgl2', {
-      alpha: false,
       antialias: false,
       depth: false,
       powerPreference: 'low-power',
@@ -79,7 +84,7 @@ export function ShaderGradient({
     let lastAt = 0;
     let visible = true;
     let lost = false;
-    let size = { width: 0, height: 0, density: 1 };
+    let size = { width: 0, height: 0, spill: 0, density: 1 };
     let shownPalette = inputRef.current.palette;
     let from: Oklab[] = paletteStops(shownPalette);
     let to = from;
@@ -88,14 +93,24 @@ export function ShaderGradient({
     const resize = () => {
       const width = host.clientWidth;
       const height = host.clientHeight;
+      const { spill } = inputRef.current;
       const density = Math.min(
         window.devicePixelRatio || 1,
         MAX_DENSITY,
-        Math.sqrt(MAX_PIXELS / Math.max(1, width * height))
+        Math.sqrt(MAX_PIXELS / Math.max(1, (width + spill) * height))
       );
-      if (width === size.width && height === size.height && density === size.density) return false;
-      size = { width, height, density };
-      canvas.width = Math.max(1, Math.round(width * density));
+      if (
+        width === size.width &&
+        height === size.height &&
+        spill === size.spill &&
+        density === size.density
+      ) {
+        return false;
+      }
+      size = { width, height, spill, density };
+      canvas.style.left = `${-spill}px`;
+      canvas.style.width = `${width + spill}px`;
+      canvas.width = Math.max(1, Math.round((width + spill) * density));
       canvas.height = Math.max(1, Math.round(height * density));
       return true;
     };
@@ -118,7 +133,8 @@ export function ShaderGradient({
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.useProgram(program.handle);
       gl.uniform2f(program.at('uSize'), size.width, size.height);
-      gl.uniform1f(program.at('uDensity'), canvas.width / size.width);
+      gl.uniform1f(program.at('uSpill'), size.spill);
+      gl.uniform1f(program.at('uDensity'), canvas.width / (size.width + size.spill));
       gl.uniform1f(program.at('uTime'), elapsed);
       gl.uniform1i(program.at('uShape'), GRADIENT_SHAPES.indexOf(shape));
       gl.uniform1i(program.at('uSurface'), GRADIENT_SURFACES.indexOf(surface));
@@ -153,6 +169,7 @@ export function ShaderGradient({
 
     const refresh = () => {
       if (lost) return;
+      resize();
       const now = performance.now();
       lastAt = now;
       // Settle a change that arrives while nothing moves: there are no frames left to fade over.
@@ -225,7 +242,7 @@ export function ShaderGradient({
   }, []);
 
   const paletteKey = colors.join();
-  useEffect(() => refreshRef.current?.(), [shape, surface, paletteKey, paused]);
+  useEffect(() => refreshRef.current?.(), [shape, surface, paletteKey, spill, paused]);
 
   return (
     <div
@@ -241,12 +258,11 @@ const styles = stylex.create({
   host: {
     position: 'absolute',
     inset: 0,
-    overflow: 'hidden',
     pointerEvents: 'none',
   },
   canvas: {
-    display: 'block',
-    width: '100%',
+    position: 'absolute',
+    top: 0,
     height: '100%',
     opacity: { default: 0, ':is([data-painted])': 1 },
     transitionProperty: 'opacity',

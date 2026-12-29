@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { motion, useReducedMotion } from 'framer-motion';
@@ -14,6 +15,15 @@ const SEA = {
   light: ['#4f70f2', '#7f9dff', '#adc2ff', '#d6e1ff', '#ffd9c8', '#fffaf5'],
   dark: ['#060b22', '#10226a', '#2046c4', '#5c80f5', '#ff9a7c', '#ffe6d6'],
 } as const satisfies Record<'light' | 'dark', GradientPalette>;
+
+/** The width at which the stylesheet puts the picture above the copy instead of beside it. */
+const STACKED_QUERY = '(max-width: 820px)';
+const stackedMedia = () => window.matchMedia?.(STACKED_QUERY);
+const subscribeStacked = (notify: () => void) => {
+  const media = stackedMedia();
+  media?.addEventListener('change', notify);
+  return () => media?.removeEventListener('change', notify);
+};
 
 const EASE = [0.22, 1, 0.36, 1] as const;
 
@@ -43,6 +53,7 @@ function Spotlight({ open, onConfigure }: Omit<LodyAgentSpotlightDialogProps, 'o
   const { t } = useTranslation();
   const reducedMotion = useReducedMotion() ?? false;
   const { resolvedTheme } = useTheme();
+  const stacked = useSyncExternalStore(subscribeStacked, () => stackedMedia()?.matches ?? false);
   const rise = (delay: number, y = 14) => ({
     initial: reducedMotion ? (false as const) : { opacity: 0, y },
     animate: { opacity: 1, y: 0 },
@@ -77,6 +88,8 @@ function Spotlight({ open, onConfigure }: Omit<LodyAgentSpotlightDialogProps, 'o
           shape="horizon"
           surface="dither"
           palette={SEA[resolvedTheme === 'dark' ? 'dark' : 'light']}
+          // The tide runs up into the empty middle of the copy column.
+          spill={stacked ? 0 : 300}
           paused={!open}
         />
       </div>

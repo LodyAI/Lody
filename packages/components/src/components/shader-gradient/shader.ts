@@ -33,6 +33,7 @@ export const FRAGMENT = `#version 300 es
 precision highp float;
 out vec4 outColor;
 uniform vec2 uSize;
+uniform float uSpill;
 uniform float uDensity;
 uniform float uTime;
 uniform int uShape;
@@ -73,6 +74,9 @@ float bayer(vec2 c) {
 
 // One wave takes this many seconds to pass.
 float beat(float seconds) { return uTime * TAU / seconds; }
+
+// The dither's cells cover whole screen pixels.
+float cellSize() { return max(1., floor(3. * uDensity + .5)) / uDensity; }
 
 vec2 centred(vec2 at) { return (at - .5 * uSize) / min(uSize.x, uSize.y); }
 
@@ -142,8 +146,8 @@ float surface(vec2 at) {
     return shape(at) + grain * .075;
   }
   if (uSurface == 2) {
-    // Cells cover whole screen pixels, and hold only the palette's own colours.
-    float size = max(1., floor(3. * uDensity + .5)) / uDensity;
+    // A cell holds only the palette's own colours.
+    float size = cellSize();
     vec2 cell = floor(at / size);
     float v = clamp(shape((cell + .5) * size), 0., 1.) * LAST;
     return min(1., (floor(v) + step(bayer(cell), fract(v))) / LAST);
@@ -224,9 +228,28 @@ vec3 toRgb(vec3 lab) {
   return mix(rgb * 12.92, 1.055 * pow(rgb, vec3(1. / 2.4)) - .055, step(.0031308, rgb));
 }
 
+// How much of the picture is left at a point before its box. It breaks into the
+// dither's cells, a little way out above and like water running up a beach below,
+// short of the last rows. The cells hold still; only the reach of each row moves.
+float remains(vec2 at) {
+  if (at.x >= 0.) return 1.;
+  float size = cellSize();
+  vec2 cell = floor(at / size), c = (cell + .5) * size;
+  float y = c.y / uSize.y;
+  float low = smoothstep(.5, .7, y);
+  float tongue = low * (1. - .62 * smoothstep(.76, .9, y));
+  float row = noise(vec2(c.y * mix(.022, .06, low) + 5., uTime * .11));
+  float reach = uSpill * mix(.08 + .14 * row, .34 + .62 * row, tongue);
+  float far = -c.x / reach;
+  float drift = noise(vec2(c.x * .016 - uTime * .1, c.y * mix(.05, .16, low)));
+  return step(bayer(cell + 64.), 1.06 - far - (drift - .5) * 1.1 * smoothstep(0., .35, far));
+}
+
 void main() {
   vec2 at = gl_FragCoord.xy / uDensity;
-  at.y = uSize.y - at.y;
+  at = vec2(at.x - uSpill, uSize.y - at.y);
+  outColor = vec4(0.);
+  if (remains(at) == 0.) return;
   // Half a level of fixed noise hides the steps an 8-bit screen would show.
   float band = (hash(gl_FragCoord.xy) + hash(gl_FragCoord.xy + 19.) - 1.) / 255.;
   outColor = vec4(toRgb(stopAt(surface(at))) + band, 1.);

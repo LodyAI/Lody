@@ -15,6 +15,9 @@ export const lodyAgentSpotlightStyles = stylex.create({
     maxHeight: 'calc(100dvh - 32px)',
   },
   copyColumn: {
+    // The picture runs in under the copy.
+    position: 'relative',
+    zIndex: 1,
     gridRow: { default: '1', [NARROW]: '2' },
     display: 'flex',
     flexDirection: 'column',
@@ -54,7 +57,7 @@ export const lodyAgentSpotlightStyles = stylex.create({
     textWrap: 'pretty',
     wordBreak: 'keep-all',
     overflowWrap: 'anywhere',
-    maxWidth: '400px',
+    maxWidth: { default: '310px', [NARROW]: '400px' },
     color: colors.secondaryLabel,
   },
   actions: {
@@ -66,7 +69,6 @@ export const lodyAgentSpotlightStyles = stylex.create({
   },
   stage: {
     position: 'relative',
-    overflow: 'hidden',
     gridRow: '1',
     minWidth: 0,
     minHeight: 0,
