@@ -147,11 +147,11 @@ lody automation run --reason "运行完整端到端测试" -- pnpm test:e2e
 
 开启时可按需勾选允许 Lody 发起的步骤（默认全选）：
 
-- **修 CI：** 检测到检查失败时请 Agent 排查并推送修复（每次开启最多 **3 次**；若某次提交持续无任何 CI 上报，等待 5 分钟宽限期后才判定为无 CI 仓库）。
+- **修 CI：** 检测到检查失败时请 Agent 排查并推送修复（每次开启最多 **3 次**；若某次提交持续无任何 CI 上报，等待 1 分钟宽限期后才判定为无 CI 仓库）。
 - **解冲突：** 检测到合并冲突时请 Agent 解决（每次开启最多 **3 次**）。
-- **合入：** 检查通过后按所选方式（`Default`、`Squash`、`Merge`、`Rebase`）请 Agent 合入（每个 HEAD 提交最多 **1 次**）。
+- **合入：** 检查通过或确认无 CI 后按所选方式（`Default`、`Squash`、`Merge`、`Rebase`）请 Agent 合入（每个 HEAD 提交最多 **1 次**）。
 
-自动交付还会自动把草稿 PR/MR 标记为可评审（每次开启最多 1 次）、完整兼容 **GitHub Merge Queue**（排队中安静等待，队列检查失败或冲突时自动修复）、支持单会话内多个 PR/MR 顺序交付；遇到缺少评审批准或修复上限耗尽等需人工介入的情况时会立即暂停并标出具体原因。本地 Daemon 不会直接改写 GitHub / GitLab，所有操作都由空闲后的 Agent 使用自身凭据完成。
+自动交付还会自动把草稿 PR/MR 标记为可评审（每次开启最多 1 次）、完整兼容 **GitHub Merge Queue** 与 **GitLab Merge Train**（排队中安静等待，队列或合并列车检查失败、超时、合入报错或冲突时自动修复）、支持单会话内多个 PR/MR 顺序交付；遇到缺少评审批准或修复上限耗尽等需人工介入的情况时会立即暂停并标出具体原因。本地 Daemon 不会直接改写 GitHub / GitLab，所有操作都由空闲后的 Agent 使用自身凭据完成。
 
 <Callout type="info" title="自动交付的适用范围">
   自动交付面向单仓库的 [GitHub](/zh/docs/github) PR 与 [GitLab](/zh/docs/gitlab) MR 会话。

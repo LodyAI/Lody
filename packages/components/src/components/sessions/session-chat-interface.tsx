@@ -8854,6 +8854,7 @@ export const SessionChatInterface = memo(
         continuationTweaks={
           continuation.value ? (
             <SessionContinuationTweaks
+              provider={gitHostProvider}
               value={continuation.value}
               onChange={(name, checked) => {
                 if (name === 'autoDeliver') {
@@ -9234,6 +9235,10 @@ export const SessionChatInterface = memo(
                                               {autoDeliveryDisplay.status ? (
                                                 <SessionAutoDeliveryNote
                                                   status={autoDeliveryDisplay.status}
+                                                  provider={gitHostProvider ?? undefined}
+                                                  knownInstances={knownGitHostInstancesFromSession(
+                                                    workspaceSession ?? session
+                                                  )}
                                                   starting={autoDeliveryDisplay.starting}
                                                   now={continuationNow}
                                                   compact={isMobile}

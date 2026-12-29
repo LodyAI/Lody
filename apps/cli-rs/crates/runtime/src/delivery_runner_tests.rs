@@ -164,7 +164,9 @@ async fn inherited_child_poll_writes_member_checkpoints_but_only_owner_lifecycle
                 head_repository: Some(repository.to_string()),
                 updated_at_ms: 1_500,
                 ci_state: Some("s".to_string()),
+                head_ci_state: None,
                 merge_state: Some("c".to_string()),
+                merge_queue_enabled: false,
                 queued_for_merge: false,
                 merge_queue_failure: None,
             })
@@ -757,5 +759,180 @@ async fn disabling_auto_deliver_withdraws_queued_message_via_cancelling() {
         !probe_after.in_message_queue,
         "queued delivery message must be withdrawn from the session MQ"
     );
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gitlab_create_pr_resolves_provider_and_retune_cancels_disallowed_unsent_step() {
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_kernel::{delivery_checkpoint_id, pull_request_checkpoint_id};
+    use lody_ports::{AutomationReceiptState, AutomationStorePort, SessionPullRequestLink};
+    use lody_sqlite::{SqliteAutomationStore, SqliteDataLayout};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mid = MachineId("m_gl_delivery".to_string());
+    let ws = WorkspaceId("ws_gl_delivery".to_string());
+    let sid = SessionId("gl-delivery".to_string());
+    let uid = lody_ports::UserId("u_gl_delivery".to_string());
+    let hub = LoroEngineHub::in_memory(mid.clone());
+    let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+    engine
+        .upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: uid.clone(),
+            owner_machine_id: mid.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: lody_ports::SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        })
+        .unwrap();
+    let mut patch = BTreeMap::new();
+    patch.insert(
+        "project".to_string(),
+        json!({
+            "kind": "gitlab",
+            "branch": "main",
+            "remoteRepo": {
+                "provider": "gitlab",
+                "baseUrl": "https://gitlab.com",
+                "repoPath": "team/app"
+            }
+        }),
+    );
+    DataPlaneSyncPort::update_loro_session_meta_fields(&*hub, &ws, &sid.0, &patch).unwrap();
+
+    let store = Arc::new(SqliteAutomationStore::new(
+        SqliteDataLayout::with_machine_id(temp.path(), mid.0.clone()),
+    ));
+    let scope = lody_ports::AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws.clone(),
+    };
+    store
+        .configure_session_settings(
+            &scope,
+            &sid,
+            &uid,
+            &json!({ "autoDeliver": { "fixCi": true, "resolveConflicts": true, "merge": true } }),
+            1_000,
+        )
+        .unwrap();
+    let runtime = crate::DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            default_cwd: temp.path().to_path_buf(),
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            automation_store: Arc::clone(&store) as Arc<dyn AutomationStorePort>,
+            ..crate::test_support::noop_deps(mid.clone())
+        },
+        Duration::from_millis(50),
+    )
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+
+    crate::delivery_runner::advance_workspace_delivery(&runtime, &ws, 2_000)
+        .await
+        .unwrap();
+    let receipts = store.actionable_receipts(&scope, i64::MAX, 16).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].event["data"]["provider"], "gitlab");
+    let prompt = receipts[0].intent["action"]["parameters"]["input"]["resumeText"]
+        .as_str()
+        .unwrap_or("");
+    assert!(prompt.contains("for this merge request."));
+    assert!(prompt.contains("After the MR exists"));
+
+    // Retune: turning off fixCi cancels an unsent fix_ci step and rolls back fixHeads.
+    let sid2 = SessionId("gl-retune".to_string());
+    let mr_url = "https://gitlab.com/team/app/-/merge_requests/11".to_string();
+    engine
+        .upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid2.clone(),
+            root_session_id: sid2.clone(),
+            owner_user_id: uid.clone(),
+            owner_machine_id: mid.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: lody_ports::SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: vec![SessionPullRequestLink {
+                url: mr_url.clone(),
+                status: "open".to_string(),
+            }],
+        })
+        .unwrap();
+    store
+        .configure_session_settings(
+            &scope,
+            &sid2,
+            &uid,
+            &json!({ "autoDeliver": { "fixCi": true, "resolveConflicts": true, "merge": true } }),
+            1_000,
+        )
+        .unwrap();
+    store
+        .write_source_checkpoint(
+            &scope,
+            &pull_request_checkpoint_id(&sid2.0, &mr_url),
+            &json!({
+                "revision": "rev1",
+                "observedAt": 1_500,
+                "data": {
+                    "provider": "gitlab",
+                    "prUrl": mr_url,
+                    "repoFullName": "team/app",
+                    "prNumber": 11,
+                    "status": "open",
+                    "headSha": "a".repeat(40),
+                    "checks": "failed",
+                    "mergeability": "clean"
+                }
+            }),
+        )
+        .unwrap();
+    crate::delivery_runner::advance_workspace_delivery(&runtime, &ws, 2_100)
+        .await
+        .unwrap();
+    let fix_receipt = store
+        .actionable_receipts(&scope, i64::MAX, 16)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.session_id.as_ref() == Some(&sid2))
+        .expect("fix_ci receipt");
+    crate::delivery_runner::configure_session_settings_with_delivery(
+        &runtime,
+        scope.clone(),
+        sid2.clone(),
+        uid,
+        json!({ "autoDeliver": { "fixCi": false, "resolveConflicts": true, "merge": true } }),
+        2_200,
+    )
+    .await
+    .unwrap();
+    let after = store.get_receipt(&scope, &fix_receipt.id).unwrap().unwrap();
+    assert_eq!(after.state, AutomationReceiptState::Cancelled);
+    let progress = store
+        .read_source_checkpoint(&scope, &delivery_checkpoint_id(&sid2.0))
+        .unwrap()
+        .expect("progress");
+    assert!(progress["data"].get("lastStep").is_none());
+    assert_eq!(progress["data"]["fixHeads"], json!([]));
     runtime.shutdown().await;
 }

@@ -48,6 +48,7 @@ const PR_FIELDS = `      number
       headRepository { nameWithOwner }
       mergeable
       mergeStateStatus
+      isMergeQueueEnabled
       isInMergeQueue
       mergeQueueEntry {
         id

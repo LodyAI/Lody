@@ -22,8 +22,9 @@ use lody_kernel::{
     DeliveryStatus, DeliveryStepDecision, PrCheckStatus, PrMergeability, PrProvider, PrStatus,
     PullRequestMergeQueueFailure, PullRequestSnapshot, StepOutcome, automation_identity,
     build_delivery_request_prompt, build_delivery_step_event_id, decide_delivery,
-    delivery_checkpoint_id, delivery_step_current, is_session_busy_block_reason,
-    is_transient_delivery_block_reason, pull_request_checkpoint_id, reconcile_selected_pr_urls,
+    delivery_checkpoint_id, delivery_step_current, is_delivery_step_allowed_by_options,
+    is_session_busy_block_reason, is_transient_delivery_block_reason, pull_request_checkpoint_id,
+    reconcile_selected_pr_urls, rollback_delivery_step_attempts,
 };
 use lody_ports::{
     AutomationReceiptPatch, AutomationReceiptRecord, AutomationReceiptState, AutomationStorePort,
@@ -80,13 +81,24 @@ fn read_pull_request_snapshot(
                 PrCheckStatus::from_compact_ci_state(data.get("ciState").and_then(Value::as_str))
             })
     };
+    let head_checks = if merge_queue_failure.is_some() {
+        data.get("headChecks")
+            .and_then(Value::as_str)
+            .and_then(PrCheckStatus::parse)
+    } else {
+        None
+    };
+    let queued_for_merge = data
+        .get("queuedForMerge")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mergeability = data
         .get("mergeability")
         .and_then(Value::as_str)
         .and_then(PrMergeability::parse)
         .unwrap_or_else(|| {
             PrMergeability::from_compact_merge_state(
-                false,
+                queued_for_merge,
                 data.get("mergeState").and_then(Value::as_str),
             )
         });
@@ -110,6 +122,7 @@ fn read_pull_request_snapshot(
         status,
         head_sha,
         checks,
+        head_checks,
         mergeability,
         merge_queue_failure,
         observed_at: unwrapped.observed_at.unwrap_or(0),
@@ -282,6 +295,7 @@ struct StepEventBuildInput<'a> {
     epoch: i64,
     retune_seq: Option<u64>,
     step: &'a DeliveryStepDecision,
+    provider_hint: PrProvider,
     options: &'a AutoDeliverOptions,
     project_group: bool,
     now_ms: i64,
@@ -294,6 +308,7 @@ fn build_step_event_and_last_step(input: StepEventBuildInput<'_>) -> (DeliveryLa
         epoch,
         retune_seq,
         step,
+        provider_hint,
         options,
         project_group,
         now_ms,
@@ -306,8 +321,9 @@ fn build_step_event_and_last_step(input: StepEventBuildInput<'_>) -> (DeliveryLa
     if let Some(a) = step.attempt() {
         data.insert("attempt".to_string(), json!(a));
     }
+    let resolved_provider = step.pr().map_or(provider_hint, |p| p.provider);
+    data.insert("provider".to_string(), json!(resolved_provider.as_str()));
     if let Some(pr) = step.pr() {
-        data.insert("provider".to_string(), json!(pr.provider.as_str()));
         data.insert("prUrl".to_string(), json!(pr.url));
         if let Some(ref repo) = pr.repo_full_name {
             data.insert("repoFullName".to_string(), json!(repo));
@@ -325,10 +341,16 @@ fn build_step_event_and_last_step(input: StepEventBuildInput<'_>) -> (DeliveryLa
             data.insert("mergeQueueFailure".to_string(), val);
         }
     }
-    if matches!(step, DeliveryStepDecision::Merge { .. })
-        && let Some(ref method) = options.merge_method
-    {
-        data.insert("mergeMethod".to_string(), json!(method));
+    if let DeliveryStepDecision::Merge { pr } = step {
+        let checks_label = if pr.checks == PrCheckStatus::None {
+            "none"
+        } else {
+            "passed"
+        };
+        data.insert("checks".to_string(), json!(checks_label));
+        if let Some(ref method) = options.merge_method {
+            data.insert("mergeMethod".to_string(), json!(method));
+        }
     }
     if project_group {
         data.insert("projectGroup".to_string(), json!(true));
@@ -477,22 +499,22 @@ pub(crate) async fn advance_workspace_delivery(
                 });
 
                 if let Some(ref step) = decision.step {
+                    let provider_hint = step.pr().map(|p| p.provider).unwrap_or_else(|| {
+                        resolve_session_project_provider(&rt_clone, &ws_clone, raw_meta.as_ref())
+                    });
                     let (last_step, event) = build_step_event_and_last_step(StepEventBuildInput {
                         workspace_id: &ws_clone,
                         session_id: sid_str,
                         epoch: decision.progress.epoch,
                         retune_seq: decision.progress.retune_seq,
                         step,
+                        provider_hint,
                         options: &options,
                         project_group,
                         now_ms,
                     });
-                    let prompt = build_delivery_request_prompt(
-                        step,
-                        &options,
-                        step.pr().map(|p| p.provider).unwrap_or(PrProvider::Github),
-                        project_group,
-                    );
+                    let prompt =
+                        build_delivery_request_prompt(step, &options, provider_hint, project_group);
                     decision.progress.last_step = Some(last_step);
                     if store
                         .publish_delivery_step_receipt(&scope, &rule, &event, &prompt, now_ms)?
@@ -634,6 +656,219 @@ pub(crate) async fn configure_session_settings_with_delivery(
     Ok(payload)
 }
 
+/// Resolves the hosting provider for a session's `CreatePr` prompt/event from its project metadata.
+fn resolve_session_project_provider(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    raw_meta: Option<&serde_json::Map<String, Value>>,
+) -> PrProvider {
+    let Some(meta) = raw_meta else {
+        return PrProvider::Github;
+    };
+    let project = meta.get("project").and_then(Value::as_object);
+    match project.and_then(|p| p.get("kind")).and_then(Value::as_str) {
+        Some("gitlab") => PrProvider::Gitlab,
+        Some("github") => PrProvider::Github,
+        Some("local") => {
+            if let Some(provider) = project
+                .and_then(|p| p.get("remoteRepo"))
+                .and_then(|r| r.get("provider"))
+                .and_then(Value::as_str)
+                .and_then(PrProvider::parse)
+            {
+                return provider;
+            }
+            if let Some(pid) = project
+                .and_then(|p| p.get("localProjectId"))
+                .and_then(Value::as_str)
+            {
+                let remotes =
+                    crate::pr_poller_runner::pr_branch_discovery::local_project_remote_map(
+                        runtime,
+                        workspace_id,
+                    );
+                if let Some((prov, _, _)) = remotes.get(pid)
+                    && let Some(parsed) = PrProvider::parse(prov)
+                {
+                    return parsed;
+                }
+            }
+            PrProvider::Github
+        }
+        Some("project") => {
+            let mut found = None;
+            if let Some(members) = meta
+                .get("projectRun")
+                .and_then(|r| r.get("members"))
+                .and_then(Value::as_object)
+            {
+                for member in members.values() {
+                    let prov = member
+                        .pointer("/remoteRepo/provider")
+                        .and_then(Value::as_str)
+                        .and_then(PrProvider::parse)
+                        .or_else(
+                            || match member.pointer("/src/kind").and_then(Value::as_str) {
+                                Some("gitlab") => Some(PrProvider::Gitlab),
+                                Some("github") => Some(PrProvider::Github),
+                                _ => None,
+                            },
+                        );
+                    let Some(p) = prov else {
+                        continue;
+                    };
+                    if let Some(prev) = found {
+                        if prev != p {
+                            return PrProvider::Github;
+                        }
+                    } else {
+                        found = Some(p);
+                    }
+                }
+            }
+            found.unwrap_or(PrProvider::Github)
+        }
+        _ => PrProvider::Github,
+    }
+}
+
+fn is_unsent_delivery_step(
+    store: &dyn AutomationStorePort,
+    scope: &AutomationWorkspaceScope,
+    event_id: &str,
+) -> bool {
+    let receipts = store
+        .find_event_receipts(scope, DELIVERY_EVENT_SOURCE, event_id)
+        .unwrap_or_default();
+    if receipts.is_empty() {
+        return false;
+    }
+    let outcome = receipts
+        .iter()
+        .max_by_key(|r| r.updated_at)
+        .map(receipt_outcome);
+    let resumable_block = matches!(
+        outcome,
+        Some(StepOutcome::Blocked { ref reason, transient })
+            if transient
+                || reason.as_deref()
+                    == Some(lody_kernel::DELIVERY_LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON)
+                || reason.as_deref() == Some("guard:delivery_ci_pending")
+    );
+    if !matches!(outcome, Some(StepOutcome::Outstanding)) && !resumable_block {
+        return false;
+    }
+    receipts.iter().all(|r| {
+        matches!(
+            r.state,
+            AutomationReceiptState::Accepted
+                | AutomationReceiptState::Waiting
+                | AutomationReceiptState::Resolved
+                | AutomationReceiptState::Blocked
+                | AutomationReceiptState::Submitting
+                | AutomationReceiptState::Queued
+        )
+    })
+}
+
+fn reconcile_delivery_progress_on_configure(
+    runtime: &DaemonRuntime,
+    scope: &AutomationWorkspaceScope,
+    session_id: &SessionId,
+    options: &AutoDeliverOptions,
+    now_ms: i64,
+) -> Option<String> {
+    let store = runtime.deps.automation_store.as_ref();
+    let existing = read_delivery_progress(store, scope, &session_id.0)?;
+    let mut progress = existing.clone();
+
+    let mut all_unfinished = Vec::new();
+    let mut seen = HashSet::new();
+    if let Ok(Some(links)) = runtime
+        .deps
+        .engine
+        .read_effective_linked_pull_requests(&scope.workspace_id, session_id)
+    {
+        for linked in links {
+            let key = linked.url.trim().to_ascii_lowercase();
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            let linked_unfinished =
+                PrStatus::parse(&linked.status).is_none_or(PrStatus::is_unfinished);
+            let snap_unfinished =
+                read_pull_request_snapshot(store, scope, &session_id.0, &linked.url)
+                    .is_none_or(|s| s.status.is_unfinished());
+            if linked_unfinished && snap_unfinished {
+                all_unfinished.push(linked.url);
+            }
+        }
+    }
+    let candidates = match options.pr_urls.as_deref().filter(|v| !v.is_empty()) {
+        Some(selected) => reconcile_selected_pr_urls(&[], &all_unfinished, selected),
+        None => all_unfinished,
+    };
+
+    let tracked = progress
+        .pr_urls
+        .clone()
+        .filter(|v| !v.is_empty())
+        .or_else(|| progress.pr_url.clone().map(|u| vec![u]))
+        .unwrap_or_default();
+    if !tracked.is_empty() {
+        if let Some(selected) = options.pr_urls.as_deref().filter(|v| !v.is_empty()) {
+            let reconciled = reconcile_selected_pr_urls(&tracked, &candidates, selected);
+            if !reconciled.is_empty() {
+                if progress
+                    .pr_url
+                    .as_deref()
+                    .is_none_or(|u| !reconciled.iter().any(|item| item == u))
+                {
+                    progress.pr_url = Some(reconciled[0].clone());
+                }
+                progress.pr_urls = Some(reconciled);
+            }
+        } else {
+            let mut merged = tracked.clone();
+            let mut seen_keys: HashSet<String> = tracked
+                .iter()
+                .map(|u| u.trim().to_ascii_lowercase())
+                .collect();
+            for candidate in &candidates {
+                let key = candidate.trim().to_ascii_lowercase();
+                if seen_keys.insert(key) {
+                    merged.push(candidate.clone());
+                }
+            }
+            if progress
+                .pr_url
+                .as_deref()
+                .is_none_or(|u| !merged.iter().any(|item| item == u))
+            {
+                progress.pr_url = merged.first().cloned();
+            }
+            progress.pr_urls = Some(merged);
+        }
+    }
+
+    let mut cancelled_event_id = None;
+    if let Some(last) = progress.last_step.clone()
+        && is_delivery_step_allowed_by_options(&last, options).is_err()
+        && is_unsent_delivery_step(store, scope, &last.event_id)
+    {
+        cancelled_event_id = Some(last.event_id.clone());
+        rollback_delivery_step_attempts(&mut progress, &last);
+        progress.last_step = None;
+        progress.retune_seq = Some(progress.retune_seq.unwrap_or(0) + 1);
+    }
+
+    if progress != existing {
+        write_delivery_progress(store, scope, &session_id.0, &progress, now_ms)
+            .log_warn_if_err("delivery.reconcile_on_configure");
+    }
+    cancelled_event_id
+}
+
 /// Updates delivery epoch / meta under `delivery_status_lock`. Returns an optional event id
 /// whose unsent receipts must be cancelled by the caller *after* releasing `delivery_status_lock`.
 fn apply_auto_deliver_configure_locked(
@@ -660,6 +895,14 @@ fn apply_auto_deliver_configure_locked(
         )
         .log_warn_if_err("delivery.start_epoch");
         return None;
+    }
+    if was_enabled
+        && let Some(opts_val) = requested.filter(|v| v.is_object())
+        && let Ok(options) = serde_json::from_value::<AutoDeliverOptions>(opts_val.clone())
+    {
+        return reconcile_delivery_progress_on_configure(
+            runtime, scope, session_id, &options, now_ms,
+        );
     }
     if requested == Some(&Value::Bool(false)) {
         let cancel_event_id = read_delivery_progress(store, scope, &session_id.0)

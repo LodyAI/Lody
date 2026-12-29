@@ -805,3 +805,88 @@ async fn supervisor_loop_does_not_block_on_hanging_gitlab_host() {
     release_tx.send_replace(true);
     srv.abort();
 }
+
+#[test]
+fn projects_gitlab_merge_train_failures_merge_errors_and_synthesizes_unregistered_hosts() {
+    let failed_train = parse_graphql_mr_node(&json!({
+        "iid": "27",
+        "webUrl": "https://gitlab.com/org/app/-/merge_requests/27",
+        "state": "opened",
+        "draft": false,
+        "sourceBranch": "feat/train-fail",
+        "updatedAt": "2026-12-01T00:00:00Z",
+        "diffHeadSha": "bbb",
+        "conflicts": false,
+        "autoMergeEnabled": true,
+        "autoMergeStrategy": "merge_train",
+        "detailedMergeStatus": "mergeable",
+        "headPipeline": {
+            "status": "FAILED",
+            "sha": "train-sha",
+            "ref": "refs/merge-requests/27/train",
+            "mergeRequestEventType": "merge_train"
+        }
+    }))
+    .unwrap();
+    assert_eq!(failed_train.ci_state.as_deref(), Some("f"));
+    assert!(!failed_train.queued_for_merge);
+    assert_eq!(
+        failed_train
+            .merge_queue_failure
+            .as_ref()
+            .and_then(|f| f.commit_sha.as_deref()),
+        Some("train-sha")
+    );
+    let cp = super::build_gitlab_pr_checkpoint("org/app", &failed_train, 123);
+    assert_eq!(cp["data"]["checks"], "failed");
+    assert_eq!(cp["data"]["mergeQueueFailure"]["commitSha"], "train-sha");
+
+    let merge_err = parse_graphql_mr_node(&json!({
+        "iid": "28",
+        "webUrl": "https://gitlab.com/org/app/-/merge_requests/28",
+        "state": "opened",
+        "draft": false,
+        "sourceBranch": "feat/err",
+        "updatedAt": "2026-12-01T00:00:00Z",
+        "diffHeadSha": "ccc",
+        "conflicts": false,
+        "autoMergeEnabled": true,
+        "mergeError": "Pipeline failed in merge train",
+        "detailedMergeStatus": "mergeable",
+        "headPipeline": { "status": "SUCCESS", "sha": "ccc", "ref": "feat/err" }
+    }))
+    .unwrap();
+    assert_eq!(merge_err.ci_state.as_deref(), Some("f"));
+    assert_eq!(merge_err.head_ci_state.as_deref(), Some("s"));
+    assert!(!merge_err.queued_for_merge);
+    assert_eq!(
+        merge_err
+            .merge_queue_failure
+            .as_ref()
+            .and_then(|f| f.reason.as_deref()),
+        Some("Pipeline failed in merge train")
+    );
+
+    let conflict_err = parse_graphql_mr_node(&json!({
+        "iid": "29",
+        "webUrl": "https://gitlab.com/org/app/-/merge_requests/29",
+        "state": "opened",
+        "draft": false,
+        "sourceBranch": "feat/conflict",
+        "updatedAt": "2026-12-01T00:00:00Z",
+        "diffHeadSha": "ddd",
+        "conflicts": false,
+        "autoMergeEnabled": true,
+        "mergeError": "Merge conflict detected",
+        "detailedMergeStatus": "mergeable",
+        "headPipeline": { "status": "SUCCESS", "sha": "ddd", "ref": "feat/conflict" }
+    }))
+    .unwrap();
+    assert_eq!(conflict_err.merge_state.as_deref(), Some("d"));
+    assert!(!conflict_err.queued_for_merge);
+
+    let synthesized = super::resolve_gitlab_instance("https://git.internal.example/gitlab", &[])
+        .expect("synthesized self-hosted gitlab instance");
+    assert_eq!(synthesized.base_url, "https://git.internal.example/gitlab");
+    assert_eq!(synthesized.auth_mode, GitHostAuthMode::Auto);
+}

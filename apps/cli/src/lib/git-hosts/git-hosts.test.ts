@@ -1136,6 +1136,105 @@ Host corp-gl
       })?.queuedForMerge
     ).toBe(true);
 
+    // Failing merge train pipeline surfaces `mergeQueueFailure` and clears `queuedForMerge`.
+    const failedTrain = parseGraphQlMrNode({
+      iid: '27',
+      webUrl: 'https://gitlab.com/org/app/-/merge_requests/27',
+      state: 'opened',
+      draft: false,
+      sourceBranch: 'feat/train-fail',
+      updatedAt: '2026-01-01T00:00:00Z',
+      diffHeadSha: 'bbb',
+      conflicts: false,
+      autoMergeEnabled: true,
+      autoMergeStrategy: 'merge_train',
+      detailedMergeStatus: 'mergeable',
+      headPipeline: {
+        status: 'FAILED',
+        sha: 'train-sha',
+        ref: 'refs/merge-requests/27/train',
+        mergeRequestEventType: 'merge_train',
+      },
+    });
+    expect(failedTrain).toMatchObject({
+      ciState: 'f',
+      mergeQueueFailure: { commitSha: 'train-sha' },
+    });
+    expect(failedTrain?.queuedForMerge).toBeUndefined();
+
+    // Non-conflict `mergeError` maps to `mergeQueueFailure`; conflict `mergeError` maps to dirty.
+    const mergeErr = parseGraphQlMrNode({
+      iid: '28',
+      webUrl: 'https://gitlab.com/org/app/-/merge_requests/28',
+      state: 'opened',
+      draft: false,
+      sourceBranch: 'feat/merge-err',
+      updatedAt: '2026-01-01T00:00:00Z',
+      diffHeadSha: 'ccc',
+      conflicts: false,
+      autoMergeEnabled: true,
+      autoMergeStrategy: 'add_to_merge_train_when_checks_pass',
+      mergeError: 'Pipeline failed in merge train',
+      detailedMergeStatus: 'mergeable',
+      headPipeline: { status: 'SUCCESS', sha: 'ccc', ref: 'feat/merge-err' },
+    });
+    expect(mergeErr).toMatchObject({
+      ciState: 'f',
+      headCiState: 's',
+      mergeQueueFailure: { reason: 'Pipeline failed in merge train' },
+    });
+    expect(mergeErr?.queuedForMerge).toBeUndefined();
+
+    const conflictErr = parseGraphQlMrNode({
+      iid: '29',
+      webUrl: 'https://gitlab.com/org/app/-/merge_requests/29',
+      state: 'opened',
+      draft: false,
+      sourceBranch: 'feat/conflict-err',
+      updatedAt: '2026-01-01T00:00:00Z',
+      diffHeadSha: 'ddd',
+      conflicts: false,
+      autoMergeEnabled: true,
+      mergeError: 'Branch cannot be merged due to merge conflict',
+      detailedMergeStatus: 'mergeable',
+      headPipeline: { status: 'SUCCESS', sha: 'ddd', ref: 'feat/conflict-err' },
+    });
+    expect(conflictErr).toMatchObject({ mergeState: 'd' });
+    expect(conflictErr?.queuedForMerge).toBeUndefined();
+
+    expect(
+      parseGraphQlMrNode({
+        iid: '30',
+        webUrl: 'https://gitlab.com/org/app/-/merge_requests/30',
+        state: 'opened',
+        draft: false,
+        sourceBranch: 'feat/train-checks',
+        updatedAt: '2026-01-01T00:00:00Z',
+        diffHeadSha: 'eee',
+        conflicts: false,
+        autoMergeEnabled: true,
+        autoMergeStrategy: 'add_to_merge_train_when_checks_pass',
+        detailedMergeStatus: 'mergeable',
+        headPipeline: { status: 'RUNNING', sha: 'eee', ref: 'feat/train-checks' },
+      })?.queuedForMerge
+    ).toBe(true);
+    expect(
+      parseGraphQlMrNode({
+        iid: '31',
+        webUrl: 'https://gitlab.com/org/app/-/merge_requests/31',
+        state: 'opened',
+        draft: false,
+        sourceBranch: 'feat/train-behind',
+        updatedAt: '2026-01-01T00:00:00Z',
+        diffHeadSha: 'fff',
+        conflicts: false,
+        autoMergeEnabled: true,
+        autoMergeStrategy: 'add_to_merge_train_when_checks_pass',
+        detailedMergeStatus: 'need_rebase',
+        headPipeline: { status: 'SUCCESS', sha: 'fff', ref: 'feat/train-behind' },
+      })?.queuedForMerge
+    ).toBeUndefined();
+
     // `Retry-After` takes precedence over `RateLimit-Reset` to resist clock skew.
     const now = 1_700_000_000_000;
     const headers = new Headers({

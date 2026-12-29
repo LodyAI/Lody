@@ -2679,7 +2679,7 @@ describe('Auto delivery', () => {
         prUrl: 'https://gitlab.com/team/service/-/merge_requests/7',
       })
     ).toBe(
-      `${origin}\n\nMark team/service merge request !7: https://gitlab.com/team/service/-/merge_requests/7 as ready for review.`
+      `(Sent by **Auto delivery** in Lody, which the user turned on for this merge request.)\n\nMark team/service merge request !7: https://gitlab.com/team/service/-/merge_requests/7 as ready for review.`
     );
   });
 
@@ -3218,6 +3218,219 @@ describe('Auto delivery', () => {
       }
     }
   );
+
+  it('repairs merge queue failure after an earlier CI fix on the same head and ignores stale MQ commits on a new head', () => {
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const ledger = enabled(opts);
+    try {
+      const head1 = 'a'.repeat(40);
+      const head2 = 'b'.repeat(40);
+      const mqCommit = 'c'.repeat(40);
+
+      observePullRequests(ledger, linked, 'owner/project', [pr(head1, 'f', 'c')], 100);
+      expect(advanceDelivery({ ledger, meta: linked, options: opts, now: 101 }).step).toMatchObject(
+        { step: 'fix_ci', attempt: 1 }
+      );
+      deliver(ledger, 102);
+      settleAll(ledger, 105);
+
+      observePullRequests(
+        ledger,
+        linked,
+        'owner/project',
+        [
+          {
+            ...pr(head1, 'f', 'c'),
+            headCiState: 's',
+            mergeQueueFailure: { commitSha: mqCommit },
+          },
+        ],
+        110
+      );
+      expect(advanceDelivery({ ledger, meta: linked, options: opts, now: 111 }).step).toMatchObject(
+        { step: 'fix_ci', attempt: 2, attemptKey: `mq:${head1}:${mqCommit}` }
+      );
+      deliver(ledger, 112);
+      settleAll(ledger, 115);
+
+      // Same MQ failure on the same head stalls as no_new_commit.
+      observePullRequests(
+        ledger,
+        linked,
+        'owner/project',
+        [
+          {
+            ...pr(head1, 'f', 'c'),
+            headCiState: 's',
+            mergeQueueFailure: { commitSha: mqCommit },
+          },
+        ],
+        120
+      );
+      expect(advanceDelivery({ ledger, meta: linked, options: opts, now: 121 }).status).toEqual({
+        state: 'stalled',
+        reason: 'no_new_commit',
+        prUrl,
+      });
+
+      // Pushing head2 while GitHub still reports the old mqCommit falls back to headCiState.
+      observePullRequests(
+        ledger,
+        linked,
+        'owner/project',
+        [
+          {
+            ...pr(head2, 'f', 'c'),
+            headCiState: 'p',
+            mergeQueueFailure: { commitSha: mqCommit },
+          },
+        ],
+        130
+      );
+      const pending = advanceDelivery({ ledger, meta: linked, options: opts, now: 131 });
+      expect(pending.step).toBeUndefined();
+      expect(pending.status.state).toBe('ci');
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('merges BEHIND PRs when mergeQueueEnabled is true and states no CI honestly in the merge prompt', () => {
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const ledger = enabled(opts);
+    try {
+      const head = 'd'.repeat(40);
+      expect(DELIVERY_CI_REPORT_GRACE_MS).toBe(60_000);
+      observePullRequests(
+        ledger,
+        linked,
+        'owner/project',
+        [{ ...pr(head, null, 'h'), mergeQueueEnabled: true }],
+        1_000
+      );
+      expect(
+        advanceDelivery({ ledger, meta: linked, options: opts, now: 1_001 }).status.state
+      ).toBe('ci');
+      observePullRequests(
+        ledger,
+        linked,
+        'owner/project',
+        [{ ...pr(head, null, 'h'), mergeQueueEnabled: true }],
+        1_000 + DELIVERY_CI_REPORT_GRACE_MS
+      );
+      const mergeDecision = advanceDelivery({
+        ledger,
+        meta: linked,
+        options: opts,
+        now: 1_001 + DELIVERY_CI_REPORT_GRACE_MS,
+      });
+      expect(mergeDecision.step?.step).toBe('merge');
+      const mergeDelivery = required(ledger.deliveries()[0]);
+      expect(mergeDelivery.event.data).toMatchObject({ step: 'merge', checks: 'none' });
+      const prompt = deliveryRequest('merge', mergeDelivery.event.data);
+      expect(prompt).toContain(`No CI checks were reported on head commit ${head}.`);
+      expect(prompt).not.toContain('Its checks passed');
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('uses GitLab MR wording for create, merge train failure, and no-CI merge requests', () => {
+    const mrUrl = 'https://gitlab.com/team/service/-/merge_requests/15';
+    const glMeta: SessionMeta = {
+      id: 'session' as SessionId,
+      createdAt: 0,
+      updatedAt: 0,
+      project: {
+        kind: 'gitlab',
+        remoteRepo: { provider: 'gitlab', baseUrl: 'https://gitlab.com', repoPath: 'team/service' },
+        branch: 'main',
+      },
+      pullRequests: [],
+    };
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const ledger = enabled(opts);
+    try {
+      const createDecision = advanceDelivery({ ledger, meta: glMeta, options: opts, now: 100 });
+      expect(createDecision.step?.step).toBe('create_pr');
+      const createDelivery = required(ledger.deliveries()[0]);
+      const createPrompt = deliveryRequest('create_pr', createDelivery.event.data);
+      expect(createPrompt).toContain('for this merge request.');
+      expect(createPrompt).toContain('After the MR exists');
+      expect(createPrompt).not.toContain('`gh`');
+      deliver(ledger, 102);
+      settleAll(ledger, 105);
+
+      const glLinked = { ...glMeta, pullRequests: [{ url: mrUrl, status: 'open' as const }] };
+      const head = 'e'.repeat(40);
+      const trainSha = 'f'.repeat(40);
+      observeNormalizedPullRequest(ledger, glLinked, {
+        provider: 'gitlab',
+        url: mrUrl,
+        repoFullName: 'team/service',
+        number: 15,
+        status: 'open',
+        headSha: head,
+        checks: 'failed',
+        headChecks: 'passed',
+        mergeability: 'clean',
+        mergeQueueFailure: { commitSha: trainSha, reason: 'job failed' },
+        observedAt: 200,
+      });
+      const fixDecision = advanceDelivery({ ledger, meta: glLinked, options: opts, now: 201 });
+      expect(fixDecision.step?.step).toBe('fix_ci');
+      const fixDelivery = required(ledger.deliveries().find((d) => d.event.data.step === 'fix_ci'));
+      const fixPrompt = deliveryRequest('fix_ci', fixDelivery.event.data);
+      expect(fixPrompt).toContain('for this merge request.');
+      expect(fixPrompt).toContain(
+        `Fix the failing merge train CI checks of team/service merge request !15: ${mrUrl} (merge train commit ${trainSha}; job failed)`
+      );
+
+      deliver(ledger, 202);
+      settleAll(ledger, 205);
+      const head2 = '1'.repeat(40);
+      observeNormalizedPullRequest(ledger, glLinked, {
+        provider: 'gitlab',
+        url: mrUrl,
+        repoFullName: 'team/service',
+        number: 15,
+        status: 'open',
+        headSha: head2,
+        checks: 'none',
+        mergeability: 'clean',
+        observedAt: 300,
+      });
+      expect(
+        advanceDelivery({ ledger, meta: glLinked, options: opts, now: 301 }).status.state
+      ).toBe('ci');
+      observeNormalizedPullRequest(ledger, glLinked, {
+        provider: 'gitlab',
+        url: mrUrl,
+        repoFullName: 'team/service',
+        number: 15,
+        status: 'open',
+        headSha: head2,
+        checks: 'none',
+        mergeability: 'clean',
+        observedAt: 300 + DELIVERY_CI_REPORT_GRACE_MS,
+      });
+      const mergeDecision = advanceDelivery({
+        ledger,
+        meta: glLinked,
+        options: opts,
+        now: 301 + DELIVERY_CI_REPORT_GRACE_MS,
+      });
+      expect(mergeDecision.step?.step).toBe('merge');
+      const mergeDelivery = required(
+        ledger.deliveries().find((d) => d.event.data.step === 'merge')
+      );
+      const mergePrompt = deliveryRequest('merge', mergeDelivery.event.data);
+      expect(mergePrompt).toContain(`No CI checks were reported on head commit ${head2}.`);
+      expect(mergePrompt).not.toContain('`gh`');
+    } finally {
+      ledger.close();
+    }
+  });
 
   it('delivers multiple PRs across and within repositories sequentially', () => {
     const firstUrl = 'https://github.com/owner/project/pull/42';

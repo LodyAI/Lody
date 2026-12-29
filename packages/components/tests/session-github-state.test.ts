@@ -285,3 +285,32 @@ it('preserves subpath self-hosted GitLab MR tab targets and groups managed GitLa
   const row = mapSessionMetaToSessionListRow(session, 'Untitled');
   expect(row.repoFullName).toBe('org/team/app');
 });
+
+it('resolves gitlab provider for a project group member before any MR exists', () => {
+  const gitlabRun = {
+    members: {
+      svc: {
+        o: 0,
+        access: 'worktree',
+        src: { kind: 'local', machineId: 'm1', localProjectId: 'svc' },
+        placement: { kind: 'root', dir: 'svc' },
+        path: 'svc',
+        base: 'main',
+        remoteRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://git.corp.internal/gitlab',
+          repoPath: 'team/svc',
+        },
+      },
+    },
+  } as unknown as NonNullable<SessionMeta['projectRun']>;
+  const session = createSession({
+    project: { kind: 'project', projectId: 'grp' } as unknown as SessionMeta['project'],
+    repoFullName: 'team/svc',
+    projectRun: gitlabRun,
+    pullRequests: [],
+  });
+  const state = getSessionGitHubState(session, undefined, 'team/svc');
+  expect(state.provider).toBe('gitlab');
+  expect(state.canShowGitHubActions).toBe(true);
+});

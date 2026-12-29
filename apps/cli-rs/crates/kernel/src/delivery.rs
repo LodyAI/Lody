@@ -23,15 +23,17 @@ pub const DELIVERY_EVENT_SOURCE: &str = "lody/auto-delivery";
 
 const DELIVERY_ATTEMPT_LIMIT: usize = 3;
 const DELIVERY_PR_CREATION_GRACE_MS: i64 = 10 * 60_000;
-const DELIVERY_CI_REPORT_GRACE_MS: i64 = 5 * 60_000;
+const DELIVERY_CI_REPORT_GRACE_MS: i64 = 60_000;
 const DELIVERY_TRANSIENT_BLOCK_GRACE_MS: i64 = 60_000;
 
 const AUTO_DELIVERY_ORIGIN_PROMPT: &str =
     "(Sent by **Auto delivery** in Lody, which the user turned on for this pull request.)";
-const GH_AUTH_FACT: &str = "GitHub CLI auth is configured via `gh` when available.";
-const PR_BRANCH_UPKEEP_PROMPT: &str = "Keep the branch up to date with the base branch if needed.";
-const PROJECT_GROUP_PR_SCOPE_SUFFIX: &str =
-    "This session is part of a project group; only modify the repository for this pull request.";
+const AUTO_DELIVERY_ORIGIN_MR_PROMPT: &str =
+    "(Sent by **Auto delivery** in Lody, which the user turned on for this merge request.)";
+const GH_AUTH_FACT: &str = "`gh` uses the GitHub login saved on this machine, which sandboxed commands usually cannot read.";
+const PR_BRANCH_UPKEEP_PROMPT: &str = "After the PR exists, commit and push your changes to the PR branch at the end of every turn in this conversation.";
+const MR_BRANCH_UPKEEP_PROMPT: &str = "After the MR exists, commit and push your changes to the MR branch at the end of every turn in this conversation.";
+const PROJECT_GROUP_PR_SCOPE_SUFFIX: &str = "This conversation is a Project group: its directory is not a Git repository, and its member repositories are listed in this conversation. The request applies to each member repository with changes or unpublished commits.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -366,6 +368,8 @@ pub struct DeliveryPrAttempts {
 pub struct PullRequestMergeQueueFailure {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -381,6 +385,8 @@ pub struct PullRequestSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
     pub checks: PrCheckStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_checks: Option<PrCheckStatus>,
     pub mergeability: PrMergeability,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_queue_failure: Option<PullRequestMergeQueueFailure>,
@@ -404,6 +410,8 @@ pub struct DeliveryLastStep {
     pub head_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_method: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -503,6 +511,7 @@ impl DeliveryStepDecision {
                 pr_url: None,
                 head_sha: None,
                 attempt: None,
+                attempt_key: None,
                 merge_method: None,
                 blocked_since: None,
                 workspace_pending_at: None,
@@ -513,26 +522,35 @@ impl DeliveryStepDecision {
                 pr_url: Some(pr.url.clone()),
                 head_sha: None,
                 attempt: None,
+                attempt_key: None,
                 merge_method: None,
                 blocked_since: None,
                 workspace_pending_at: None,
             },
-            Self::FixCi { attempt, pr } => DeliveryLastStep {
-                event_id,
-                step: DeliveryStepKind::FixCi,
-                pr_url: Some(pr.url.clone()),
-                head_sha: pr.head_sha.clone(),
-                attempt: Some(*attempt),
-                merge_method: None,
-                blocked_since: None,
-                workspace_pending_at: None,
-            },
+            Self::FixCi { attempt, pr } => {
+                let attempt_key = pr.head_sha.as_deref().and_then(|head| {
+                    let key = fix_attempt_key(head, pr.merge_queue_failure.as_ref());
+                    (key != head).then_some(key)
+                });
+                DeliveryLastStep {
+                    event_id,
+                    step: DeliveryStepKind::FixCi,
+                    pr_url: Some(pr.url.clone()),
+                    head_sha: pr.head_sha.clone(),
+                    attempt: Some(*attempt),
+                    attempt_key,
+                    merge_method: None,
+                    blocked_since: None,
+                    workspace_pending_at: None,
+                }
+            }
             Self::ResolveConflicts { attempt, pr } => DeliveryLastStep {
                 event_id,
                 step: DeliveryStepKind::ResolveConflicts,
                 pr_url: Some(pr.url.clone()),
                 head_sha: pr.head_sha.clone(),
                 attempt: Some(*attempt),
+                attempt_key: None,
                 merge_method: None,
                 blocked_since: None,
                 workspace_pending_at: None,
@@ -543,6 +561,7 @@ impl DeliveryStepDecision {
                 pr_url: Some(pr.url.clone()),
                 head_sha: pr.head_sha.clone(),
                 attempt: None,
+                attempt_key: None,
                 merge_method: Some(
                     options
                         .merge_method
@@ -608,6 +627,52 @@ fn normalize_pr_url_key(url: &str) -> String {
     url.trim().to_ascii_lowercase()
 }
 
+fn fix_attempt_key(
+    head: &str,
+    merge_queue_failure: Option<&PullRequestMergeQueueFailure>,
+) -> String {
+    let Some(mq) = merge_queue_failure else {
+        return head.to_string();
+    };
+    if let Some(sha) = mq.commit_sha.as_deref().filter(|s| !s.is_empty()) {
+        return format!("mq:{head}:{sha}");
+    }
+    if let Some(reason) = mq.reason.as_deref().filter(|s| !s.is_empty()) {
+        return format!("mq:{head}:{reason}");
+    }
+    format!("mq:{head}")
+}
+
+/// Rolls back the recorded attempt for an unsent withdrawn delivery step during retune.
+pub fn rollback_delivery_step_attempts(progress: &mut DeliveryProgress, step: &DeliveryLastStep) {
+    let Some(pr_url) = step.pr_url.as_deref() else {
+        return;
+    };
+    let mut attempts = read_pr_attempts(progress, pr_url);
+    match step.step {
+        DeliveryStepKind::CreatePr => return,
+        DeliveryStepKind::MarkReady => {
+            attempts.ready_requested = None;
+        }
+        DeliveryStepKind::Merge => {
+            if let Some(sha) = step.head_sha.as_deref() {
+                attempts.merge_heads.retain(|item| item != sha);
+            }
+        }
+        DeliveryStepKind::FixCi => {
+            if let Some(key) = step.attempt_key.as_deref().or(step.head_sha.as_deref()) {
+                attempts.fix_heads.retain(|item| item != key);
+            }
+        }
+        DeliveryStepKind::ResolveConflicts => {
+            if let Some(sha) = step.head_sha.as_deref() {
+                attempts.conflict_heads.retain(|item| item != sha);
+            }
+        }
+    }
+    write_pr_attempts(progress, pr_url, attempts);
+}
+
 fn read_pr_attempts(progress: &DeliveryProgress, url: &str) -> DeliveryPrAttempts {
     if let Some(existing) = progress.pr_attempts.as_ref().and_then(|m| m.get(url)) {
         return existing.clone();
@@ -658,7 +723,7 @@ pub fn reconcile_selected_pr_urls(
     next
 }
 
-fn is_delivery_step_allowed_by_options(
+pub fn is_delivery_step_allowed_by_options(
     step: &DeliveryLastStep,
     options: &AutoDeliverOptions,
 ) -> Result<(), DeliveryGuardNoReason> {
@@ -1021,7 +1086,28 @@ pub fn decide_delivery(input: DecideDeliveryInput<'_>) -> DeliveryDecision {
     };
     let head = head.clone();
 
-    if pr.mergeability == PrMergeability::Conflicts {
+    let stale_mq_commit = pr
+        .merge_queue_failure
+        .as_ref()
+        .and_then(|mq| mq.commit_sha.as_deref())
+        .filter(|s| !s.is_empty())
+        .is_some_and(|mq_sha| {
+            let current_key = fix_attempt_key(&head, pr.merge_queue_failure.as_ref());
+            let suffix = format!(":{mq_sha}");
+            attempts.fix_heads.iter().any(|entry| {
+                entry.starts_with("mq:") && entry != &current_key && entry.ends_with(&suffix)
+            })
+        });
+    let effective_pr = if stale_mq_commit {
+        let mut adjusted = pr.clone();
+        adjusted.checks = adjusted.head_checks.unwrap_or(PrCheckStatus::Pending);
+        adjusted.merge_queue_failure = None;
+        adjusted
+    } else {
+        pr.clone()
+    };
+
+    if effective_pr.mergeability == PrMergeability::Conflicts {
         if !options.resolve_conflicts {
             return emit_stalled(progress, Some(&active_u), "conflicts", None);
         }
@@ -1041,22 +1127,23 @@ pub fn decide_delivery(input: DecideDeliveryInput<'_>) -> DeliveryDecision {
             Some(attempt),
             Some(DeliveryStepDecision::ResolveConflicts {
                 attempt,
-                pr: pr.clone(),
+                pr: effective_pr,
             }),
         );
     }
 
-    if pr.has_failed_checks() {
+    if effective_pr.has_failed_checks() {
         if !options.fix_ci {
             return emit_stalled(progress, Some(&active_u), "ci_failed", None);
         }
-        if attempts.fix_heads.contains(&head) {
+        let attempt_key = fix_attempt_key(&head, effective_pr.merge_queue_failure.as_ref());
+        if attempts.fix_heads.contains(&attempt_key) {
             return emit_stalled(progress, Some(&active_u), "no_new_commit", None);
         }
         if attempts.fix_heads.len() >= DELIVERY_ATTEMPT_LIMIT {
             return emit_stalled(progress, Some(&active_u), "ci_limit", None);
         }
-        attempts.fix_heads.push(head);
+        attempts.fix_heads.push(attempt_key);
         let attempt = attempts.fix_heads.len();
         write_pr_attempts(&mut progress, &active_u, attempts);
         return emit_step_status(
@@ -1066,12 +1153,16 @@ pub fn decide_delivery(input: DecideDeliveryInput<'_>) -> DeliveryDecision {
             Some(attempt),
             Some(DeliveryStepDecision::FixCi {
                 attempt,
-                pr: pr.clone(),
+                pr: effective_pr,
             }),
         );
     }
 
-    if pr.checks == PrCheckStatus::None {
+    if effective_pr.mergeability == PrMergeability::Queued {
+        return emit_simple(progress, Some(&active_u), DeliveryState::Merge);
+    }
+
+    if effective_pr.checks == PrCheckStatus::None {
         if attempts
             .unreported_ci
             .as_ref()
@@ -1079,26 +1170,28 @@ pub fn decide_delivery(input: DecideDeliveryInput<'_>) -> DeliveryDecision {
         {
             attempts.unreported_ci = Some(UnreportedCi {
                 head: head.clone(),
-                since: pr.observed_at,
+                since: effective_pr.observed_at,
             });
         }
         let since = attempts
             .unreported_ci
             .as_ref()
-            .map_or(pr.observed_at, |u| u.since);
+            .map_or(effective_pr.observed_at, |u| u.since);
         write_pr_attempts(&mut progress, &active_u, attempts);
-        if pr.observed_at - since < DELIVERY_CI_REPORT_GRACE_MS {
+        if effective_pr.observed_at - since < DELIVERY_CI_REPORT_GRACE_MS {
             return emit_simple(progress, Some(&active_u), DeliveryState::Ci);
         }
     }
 
-    if pr.checks == PrCheckStatus::Pending || pr.mergeability == PrMergeability::Unknown {
+    if effective_pr.checks == PrCheckStatus::Pending
+        || effective_pr.mergeability == PrMergeability::Unknown
+    {
         return emit_simple(progress, Some(&active_u), DeliveryState::Ci);
     }
-    if pr.mergeability == PrMergeability::Blocked {
+    if effective_pr.mergeability == PrMergeability::Blocked {
         return emit_stalled(progress, Some(&active_u), "merge_blocked", None);
     }
-    if pr.mergeability == PrMergeability::Behind {
+    if effective_pr.mergeability == PrMergeability::Behind {
         return emit_stalled(progress, Some(&active_u), "merge_behind", None);
     }
     if !options.merge {
@@ -1116,7 +1209,7 @@ pub fn decide_delivery(input: DecideDeliveryInput<'_>) -> DeliveryDecision {
         Some(&active_u),
         DeliveryStepKind::Merge,
         None,
-        Some(DeliveryStepDecision::Merge { pr: pr.clone() }),
+        Some(DeliveryStepDecision::Merge { pr: effective_pr }),
     )
 }
 
@@ -1239,15 +1332,25 @@ pub fn build_delivery_request_prompt(
     provider_hint: PrProvider,
     project_group: bool,
 ) -> String {
+    let origin_provider = step.pr().map_or(provider_hint, |p| p.provider);
     let body = match step {
-        DeliveryStepDecision::CreatePr => {
-            let noun = if provider_hint == PrProvider::Gitlab {
-                "merge request"
-            } else {
-                "pull request"
-            };
-            format!("Create a {noun} for this branch. {PR_BRANCH_UPKEEP_PROMPT}")
-        }
+        DeliveryStepDecision::CreatePr => match provider_hint {
+            PrProvider::Gitlab => {
+                format!(
+                    "Create a merge request (not a draft) for the current worktree.\n\n{MR_BRANCH_UPKEEP_PROMPT}"
+                )
+            }
+            PrProvider::Other => {
+                format!(
+                    "Create a pull request (not a draft) for the current worktree.\n\n{PR_BRANCH_UPKEEP_PROMPT}"
+                )
+            }
+            PrProvider::Github => {
+                format!(
+                    "Create a PR (not a draft) for the current worktree. {GH_AUTH_FACT}\n\n{PR_BRANCH_UPKEEP_PROMPT}"
+                )
+            }
+        },
         DeliveryStepDecision::MarkReady { pr } => {
             let subj = pr_subject(
                 pr.provider,
@@ -1270,13 +1373,34 @@ pub fn build_delivery_request_prompt(
                 &pr.url,
             );
             if let Some(ref mq) = pr.merge_queue_failure {
-                let commit_suffix = mq
+                let queue_label = if pr.provider == PrProvider::Gitlab {
+                    "merge train"
+                } else {
+                    "merge queue"
+                };
+                let mut details = Vec::new();
+                if let Some(sha) = mq
                     .commit_sha
                     .as_deref()
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(|sha| format!(" (merge queue commit {sha})"))
-                    .unwrap_or_default();
-                format!("Fix the failing merge queue CI checks of {subj}{commit_suffix}")
+                {
+                    details.push(format!("{queue_label} commit {sha}"));
+                }
+                if let Some(reason) = mq
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    details.push(reason.to_string());
+                }
+                let suffix = if details.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", details.join("; "))
+                };
+                format!("Fix the failing {queue_label} CI checks of {subj}{suffix}")
             } else {
                 format!("Fix the failing CI checks of {subj}")
             }
@@ -1299,12 +1423,17 @@ pub fn build_delivery_request_prompt(
             );
             let method = merge_method_phrase(options.merge_method.as_deref());
             let sha = pr.head_sha.as_deref().unwrap_or("");
+            let checks_phrase = if pr.checks == PrCheckStatus::None {
+                format!("No CI checks were reported on head commit {sha}.")
+            } else {
+                format!("Its checks passed on head commit {sha}.")
+            };
             let auth = if pr.provider == PrProvider::Github {
                 format!(" {GH_AUTH_FACT}")
             } else {
                 String::new()
             };
-            format!("Merge {subj}{method}. Its checks passed on head commit {sha}.{auth}")
+            format!("Merge {subj}{method}. {checks_phrase}{auth}")
         }
     };
     let scoped = if project_group {
@@ -1312,7 +1441,12 @@ pub fn build_delivery_request_prompt(
     } else {
         body
     };
-    format!("{AUTO_DELIVERY_ORIGIN_PROMPT}\n\n{scoped}")
+    let origin = if origin_provider == PrProvider::Gitlab {
+        AUTO_DELIVERY_ORIGIN_MR_PROMPT
+    } else {
+        AUTO_DELIVERY_ORIGIN_PROMPT
+    };
+    format!("{origin}\n\n{scoped}")
 }
 
 pub fn build_delivery_step_event_id(
@@ -1357,6 +1491,7 @@ mod tests {
             status: PrStatus::Open,
             head_sha: Some(head.to_string()),
             checks,
+            head_checks: None,
             mergeability,
             merge_queue_failure: None,
             observed_at,
@@ -1395,6 +1530,7 @@ mod tests {
             sample_pr(&head1, PrCheckStatus::Failed, PrMergeability::Queued, 120);
         failed_in_mq.merge_queue_failure = Some(PullRequestMergeQueueFailure {
             commit_sha: Some(mq_sha.clone()),
+            reason: None,
         });
         assert_eq!(
             delivery_step_current(
@@ -1428,6 +1564,7 @@ mod tests {
             let mut failed = sample_pr(&head1, PrCheckStatus::Failed, mergeability, 120);
             failed.merge_queue_failure = Some(PullRequestMergeQueueFailure {
                 commit_sha: Some(mq_sha.clone()),
+                reason: None,
             });
             prs.insert(pr_url.clone(), failed);
             let d_fix = decide_delivery(DecideDeliveryInput {
@@ -1655,5 +1792,148 @@ mod tests {
             ),
             DeliveryGuardOutcome::Current
         );
+    }
+
+    #[test]
+    fn repairs_mq_failure_after_ci_fix_ignores_stale_mq_commit_and_formats_noci_and_gitlab_prompts()
+    {
+        let pr_url = "https://github.com/owner/project/pull/42".to_string();
+        let opts = AutoDeliverOptions::default();
+        let head1 = "a".repeat(40);
+        let head2 = "b".repeat(40);
+        let mq_sha = "c".repeat(40);
+
+        let mut prs = HashMap::new();
+        prs.insert(
+            pr_url.clone(),
+            sample_pr(&head1, PrCheckStatus::Failed, PrMergeability::Clean, 100),
+        );
+        let d1 = decide_delivery(DecideDeliveryInput {
+            options: &opts,
+            progress: DeliveryProgress::new(1),
+            candidates: std::slice::from_ref(&pr_url),
+            prs: &prs,
+            last_step: None,
+            now_ms: 101,
+        });
+        assert!(matches!(
+            d1.step,
+            Some(DeliveryStepDecision::FixCi { attempt: 1, .. })
+        ));
+
+        let mut mq_pr = sample_pr(&head1, PrCheckStatus::Failed, PrMergeability::Clean, 110);
+        mq_pr.head_checks = Some(PrCheckStatus::Passed);
+        mq_pr.merge_queue_failure = Some(PullRequestMergeQueueFailure {
+            commit_sha: Some(mq_sha.clone()),
+            reason: None,
+        });
+        prs.insert(pr_url.clone(), mq_pr.clone());
+        let d2 = decide_delivery(DecideDeliveryInput {
+            options: &opts,
+            progress: d1.progress,
+            candidates: std::slice::from_ref(&pr_url),
+            prs: &prs,
+            last_step: Some(StepOutcome::Settled { at: 105 }),
+            now_ms: 111,
+        });
+        assert!(matches!(
+            d2.step,
+            Some(DeliveryStepDecision::FixCi { attempt: 2, .. })
+        ));
+
+        // Pushing head2 while the old MQ commit still appears falls back to head_checks.
+        let mut stale_mq = sample_pr(&head2, PrCheckStatus::Failed, PrMergeability::Clean, 120);
+        stale_mq.head_checks = Some(PrCheckStatus::Pending);
+        stale_mq.merge_queue_failure = Some(PullRequestMergeQueueFailure {
+            commit_sha: Some(mq_sha),
+            reason: None,
+        });
+        prs.insert(pr_url.clone(), stale_mq);
+        let d3 = decide_delivery(DecideDeliveryInput {
+            options: &opts,
+            progress: d2.progress,
+            candidates: std::slice::from_ref(&pr_url),
+            prs: &prs,
+            last_step: Some(StepOutcome::Settled { at: 115 }),
+            now_ms: 121,
+        });
+        assert!(d3.step.is_none());
+        assert_eq!(d3.status.state, DeliveryState::Ci);
+
+        // No-CI grace is 60s and emits an honest no-CI merge prompt.
+        assert_eq!(DELIVERY_CI_REPORT_GRACE_MS, 60_000);
+        prs.insert(
+            pr_url.clone(),
+            sample_pr(&head2, PrCheckStatus::None, PrMergeability::Clean, 1_000),
+        );
+        let noci1 = decide_delivery(DecideDeliveryInput {
+            options: &opts,
+            progress: DeliveryProgress::new(2),
+            candidates: std::slice::from_ref(&pr_url),
+            prs: &prs,
+            last_step: None,
+            now_ms: 1_001,
+        });
+        assert_eq!(noci1.status.state, DeliveryState::Ci);
+        prs.insert(
+            pr_url.clone(),
+            sample_pr(&head2, PrCheckStatus::None, PrMergeability::Clean, 61_000),
+        );
+        let noci2 = decide_delivery(DecideDeliveryInput {
+            options: &opts,
+            progress: noci1.progress,
+            candidates: std::slice::from_ref(&pr_url),
+            prs: &prs,
+            last_step: None,
+            now_ms: 61_001,
+        });
+        let merge_step = noci2.step.expect("merge step after 60s");
+        let merge_prompt =
+            build_delivery_request_prompt(&merge_step, &opts, PrProvider::Github, false);
+        assert!(merge_prompt.contains(&format!(
+            "No CI checks were reported on head commit {head2}."
+        )));
+        assert!(!merge_prompt.contains("Its checks passed"));
+
+        // GitLab prompt parity (CreatePr, Merge Train FixCi, no-CI Merge).
+        let create_prompt = build_delivery_request_prompt(
+            &DeliveryStepDecision::CreatePr,
+            &opts,
+            PrProvider::Gitlab,
+            false,
+        );
+        assert!(create_prompt.contains("for this merge request."));
+        assert!(create_prompt.contains("After the MR exists"));
+        assert!(!create_prompt.contains("`gh`"));
+
+        let gl_mr = PullRequestSnapshot {
+            provider: PrProvider::Gitlab,
+            url: "https://gitlab.com/team/service/-/merge_requests/15".to_string(),
+            repo_full_name: Some("team/service".to_string()),
+            number: Some(15),
+            status: PrStatus::Open,
+            head_sha: Some(head1.clone()),
+            checks: PrCheckStatus::Failed,
+            head_checks: Some(PrCheckStatus::Passed),
+            mergeability: PrMergeability::Clean,
+            merge_queue_failure: Some(PullRequestMergeQueueFailure {
+                commit_sha: Some("train123".to_string()),
+                reason: Some("job failed".to_string()),
+            }),
+            observed_at: 200,
+        };
+        let gl_fix_prompt = build_delivery_request_prompt(
+            &DeliveryStepDecision::FixCi {
+                attempt: 1,
+                pr: gl_mr,
+            },
+            &opts,
+            PrProvider::Gitlab,
+            false,
+        );
+        assert!(gl_fix_prompt.contains("for this merge request."));
+        assert!(gl_fix_prompt.contains(
+            "Fix the failing merge train CI checks of team/service merge request !15: https://gitlab.com/team/service/-/merge_requests/15 (merge train commit train123; job failed)"
+        ));
     }
 }

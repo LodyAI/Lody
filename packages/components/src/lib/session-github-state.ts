@@ -92,13 +92,33 @@ export const getSessionGitHubState = (
     )?.trim() ?? '';
   const repoFullName =
     activeRepository === undefined ? legacyRepoFullName : (activeRepository?.trim() ?? '');
+  const memberRemoteRepo = (() => {
+    if (!sourceSession?.projectRun?.members || !repoFullName) return null;
+    const lowerRepo = repoFullName.toLowerCase();
+    for (const member of Object.values(sourceSession.projectRun.members)) {
+      if (member.remoteRepo?.repoPath.toLowerCase() === lowerRepo) {
+        return member.remoteRepo;
+      }
+      if (
+        member.src.kind === 'github' &&
+        member.src.repoFullName.toLowerCase() === lowerRepo
+      ) {
+        return {
+          provider: 'github' as const,
+          baseUrl: 'https://github.com',
+          repoPath: member.src.repoFullName,
+        };
+      }
+    }
+    return null;
+  })();
   const remoteRepo =
     activeRepository === null
       ? null
       : activeRepository === undefined ||
           projectRemoteRepo?.repoPath.toLowerCase() === repoFullName.toLowerCase()
-        ? projectRemoteRepo
-        : null;
+        ? (projectRemoteRepo ?? memberRemoteRepo)
+        : memberRemoteRepo;
   const describedRepository =
     activeRepository === undefined && !sourceSession?.projectRun ? undefined : repoFullName || null;
   const latestPrView = resolveSessionPrimaryPullRequest(sourceSession, describedRepository);
