@@ -237,7 +237,7 @@ struct ProjectControlSimpleErr<'a> {
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct AddedProjectResult<'a> {
+struct ProjectMutationResult<'a> {
     local_project_id: &'a str,
     name: &'a str,
     root_path: &'a Path,
@@ -729,7 +729,7 @@ async fn handle_project_control_inner(
                 return Ok(serialize_project_response(ProjectControlOk {
                     ok: true,
                     kind: "local-project/add",
-                    result: AddedProjectResult {
+                    result: ProjectMutationResult {
                         local_project_id: &rec.project_id.0,
                         name: &rec.name,
                         root_path: &rec.root_path,
@@ -926,16 +926,18 @@ async fn handle_project_control_inner(
                 .await
                 .map_err(|e| internal_error(e.to_string()))?;
             match resp {
-                Ok(AppResponse::ProjectRenamed(rec)) => Ok(Json(json!({
-                    "ok": true,
-                    "type": "local-project/rename",
-                    "result": {
-                        "localProjectId": rec.project_id.0,
-                        "name": rec.name,
-                        "rootPath": rec.root_path,
-                        "workspaceIds": [ws_out],
-                    }
-                }))),
+                Ok(AppResponse::ProjectRenamed(rec)) => {
+                    Ok(serialize_project_response(ProjectControlOk {
+                        ok: true,
+                        kind: "local-project/rename",
+                        result: ProjectMutationResult {
+                            local_project_id: &rec.project_id.0,
+                            name: &rec.name,
+                            root_path: &rec.root_path,
+                            workspace_ids: vec![ws_out],
+                        },
+                    }))
+                }
                 Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json("local-project/rename", &err)),
             }
