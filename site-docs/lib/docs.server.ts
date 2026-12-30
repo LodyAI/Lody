@@ -3,6 +3,7 @@ import { notFound } from '@tanstack/react-router';
 import { renderToString } from 'react-dom/server.edge';
 import { docsFaqForPath, faqJsonLd } from './docs-faq';
 import { docsSearchTitle } from './docs-search-titles.server';
+import { pageLastmod, pagePublished } from './page-lastmod.generated';
 import { pageHref } from './site-url.mjs';
 import { docsSources } from './source';
 
@@ -45,11 +46,16 @@ export async function loadDocsRouteData(
   if (!page) throw notFound();
 
   const path = docsPath(locale, slug);
+  const normalizedPath = path.replace(/\/+$/u, '') || '/';
+  const dateModified = pageLastmod[normalizedPath];
+  const datePublished = pagePublished[normalizedPath] ?? dateModified;
   return {
     title: page.data.title,
     searchTitle: docsSearchTitle(locale, slug?.join('/')),
     description: page.data.description,
     path,
+    datePublished,
+    dateModified,
     faqJsonLd: faqJsonLd(docsFaqForPath(path)),
     docPath: page.path,
     // Evaluate this once during prerender. No registry of filenames to keep in sync.

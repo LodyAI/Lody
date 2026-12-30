@@ -141,3 +141,9 @@ pnpm install --frozen-lockfile && pnpm db:push
 - ヘッドレス Linux ホストでは、SSH 切断後も `lody daemon` が落ちないよう `loginctl enable-linger "$USER"` を実行しておきます（[マシンと接続](/ja/docs/machines/)）。
 
 デスクトップ・モバイル・CLI ビルドは[ダウンロードページ](/ja/download/)、ソースコードは [GitHub](https://github.com/LodyAI/Lody) にあります。
+
+## 関連ガイド
+
+- [スマホから Claude Code・Codex をリモート操作する](/ja/blog/guides/remote-control-claude-code-codex-from-phone/) — 公式アプリ、SSH + tmux、Happy、Lody のモバイル差分確認と承認フローを比較。
+- [Lody で任意のコーディングエージェントをオーケストレーションする](/ja/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/) — 1 つのチャットから複数エージェントや並列 worktree の子セッションを統括する実践ガイド。
+- [Claude Code・Codex・Antigravity を切り替える](/ja/blog/guides/switch-claude-code-codex-antigravity/) — 利用上限に達したときも、同じ会話とリポジトリのまま別エージェントへ引き継ぐ手順。

@@ -324,7 +324,10 @@ function AdjacentLink({
 function verifiedDateItem(entry: BlogEntry, locale: BlogLocale): ReactNode {
   if (!isBlogGuide(entry)) return null;
   const normalizedUrl = entry.url.replace(/\/+$/u, '') || '/';
-  const verified = pageLastmod[normalizedUrl] ?? entry.date;
+  const candidates = [entry.updatedAt, pageLastmod[normalizedUrl], entry.date].filter(
+    (value): value is string => hasText(value)
+  );
+  const verified = candidates.sort().at(-1);
   const label = formatBlogDate(verified, locale);
   if (!hasText(verified) || !hasText(label)) return null;
   return (

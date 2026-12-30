@@ -1571,6 +1571,18 @@ pub trait ApplicationService: Send + Sync {
             lifecycle: MachineLifecycleCapability::unsupported_for_mode("unknown"),
         })
     }
+    fn session_interactions(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _reply: Option<&Value>,
+    ) -> PortResult<Value> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Session interactions unavailable",
+        ))
+    }
     fn session_live_status(
         &self,
         _caller: &VerifiedPrincipal,

@@ -13,6 +13,9 @@ import {
 } from '@lody/shared';
 import { type FileDownloadRequest, type FileDownloadResponse } from '@lody/shared';
 import {
+  InteractionResultSchema,
+  type InteractionCommand,
+  type InteractionResult,
   FilePreviewV3ResponseSchema,
   MAIN_SESSION_FILE_ROOT_ID,
   MachineMemoryRepoRequestSchema,
@@ -97,7 +100,11 @@ import {
 import type { PreviewControlOperation } from '@lody/shared';
 import { mintPreviewControlProof } from '@/lib/preview-control-api';
 import { getAutomationProofIssuer } from '@/lib/cloud-http-port';
-import type { RemoteAutomationOperation, RemoteAutomationResult } from '@lody/shared/automations';
+import {
+  sessionControlProofOperation,
+  type RemoteAutomationOperation,
+  type RemoteAutomationResult,
+} from '@lody/shared/automations';
 import type { LocalFilePreviewResource } from '@lody/shared/local-file-preview';
 import type {
   LoroStreamsMachineRpcClient,
@@ -2133,7 +2140,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
             machineId,
             sessionId,
             requesterUserId,
-            operation: current,
+            operation: sessionControlProofOperation(current),
             runtimeNonce: nonce,
             requestId: crypto.randomUUID(),
             responseKey: responseRecipient.publicKey,
@@ -2165,6 +2172,56 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       if (!response.result.next) return { type: 'list', waits };
       current = { type: 'list', after: response.result.next };
     }
+  };
+
+  const requestSessionInteractions = async (
+    machineId: MachineId,
+    sessionId: SessionId,
+    requesterUserId: string,
+    command: InteractionCommand
+  ): Promise<InteractionResult> => {
+    await deps.waitForContentAdmission?.();
+    const target = { machineId, workspaceId, timeoutMs: 10_000 };
+    const request: LocalMachineRpcRequest =
+      command.action === 'list'
+        ? { ...target, method: 'session/list-interactions', params: { sessionId } }
+        : {
+            ...target,
+            method: 'session/respond-interaction',
+            params: { sessionId, reply: command.reply },
+          };
+    let raw: unknown;
+    const local = await canUseLocalMachineRpc(machineId);
+    if (local || deps.protectedContent) {
+      const response = local
+        ? await getLocalMachineRpcSender()?.(request)
+        : await deps.requestEncryptedFeature?.(request);
+      if (!response?.ok) throw new Error(response?.error ?? 'Interaction owner unavailable');
+      raw = response.result;
+    } else {
+      const response = await requestSessionAutomationControl(
+        machineId,
+        sessionId,
+        requesterUserId,
+        {
+          type: 'interactions',
+          commandJson: JSON.stringify(command),
+        }
+      );
+      if (response.type !== 'interactions') throw new Error('Unexpected interaction response');
+      raw = response.result;
+    }
+    const result = InteractionResultSchema.parse(raw);
+    if (
+      result.sessionId !== sessionId ||
+      (command.action === 'list'
+        ? result.type !== 'session/list-interactions_response'
+        : result.type !== 'session/respond-interaction_response' ||
+          result.responseId !== command.reply.responseId)
+    ) {
+      throw new Error('Interaction response target mismatch');
+    }
+    return result;
   };
 
   const requestSessionPreviewCreate = async (
@@ -3903,6 +3960,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestSessionAutomationControl,
     requestLocalMcpTools,
     requestLocalMcpAuthentication,
+    requestSessionInteractions,
     requestSessionLiveStatus,
     requestSessionCancel,
     requestSessionSteer,

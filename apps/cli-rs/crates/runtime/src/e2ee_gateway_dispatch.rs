@@ -287,6 +287,26 @@ fn dispatch(
             context.data_dir.as_deref(),
             params,
         ),
+        "session/list-interactions" | "session/respond-interaction" => {
+            let sid = session_id(
+                params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid_input("missing params.sessionId"))?,
+            )?;
+            let reply = if method == "session/respond-interaction" {
+                Some(
+                    params
+                        .get("reply")
+                        .ok_or_else(|| invalid_input("missing params.reply"))?,
+                )
+            } else {
+                None
+            };
+            context
+                .service
+                .session_interactions(principal, workspace_id, &sid, reply)
+        }
         "session/live-status" => session_live_status(
             &context.service,
             &context.machine_id,

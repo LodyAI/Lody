@@ -75,6 +75,7 @@ const DEFAULT_OFFERED_MESSAGE_WAIT: Duration = Duration::from_secs(60);
 mod accessors;
 mod cancel;
 mod github_cred;
+mod interactions;
 mod pending_evidence;
 mod room_sync;
 mod roost_steer;

@@ -191,6 +191,7 @@ export * from './pinned-sections';
 export * from './status-view';
 export { FractionalIndex, type JitterOptions } from './vendor/loro-fractional-index';
 export * from './local-machine-rpc';
+export * from './pending-interaction';
 export * from './local-loro-data-plane';
 export * from './json-guards';
 export * from './password-validation';

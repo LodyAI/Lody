@@ -66,6 +66,7 @@ export function pageHead(args: {
   locale: SiteBcp47Locale;
   type?: 'website' | 'article';
   publishedTime?: string;
+  modifiedTime?: string;
   image?: string;
   imageAlt?: string;
   alternates?: Alternate[];
@@ -99,6 +100,9 @@ export function pageHead(args: {
       ...(args.imageAlt ? [{ property: 'og:image:alt', content: args.imageAlt }] : []),
       ...(args.publishedTime
         ? [{ property: 'article:published_time', content: args.publishedTime }]
+        : []),
+      ...(args.modifiedTime
+        ? [{ property: 'article:modified_time', content: args.modifiedTime }]
         : []),
       { name: 'twitter:card', content: 'summary_large_image' },
       { name: 'twitter:title', content: args.title },

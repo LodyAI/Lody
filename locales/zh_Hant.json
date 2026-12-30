@@ -6810,6 +6810,8 @@
   "sessions.permission.position": "{{index}}/{{total}}",
   "sessions.permission.previous": "上一個請求",
   "sessions.permission.next": "下一個請求",
+  "sessions.permission.unavailable": "無法從 Agent 載入請求。",
+  "sessions.permission.checking": "正在等候 Agent 的請求…",
   "sessions.permission.stop": "停止 Agent",
   "sessions.permission.sendFailed": "你的回覆未能傳送至 Agent，請再試一次。",
   "sessions.permission.connecting": "正在連線至工作區…",

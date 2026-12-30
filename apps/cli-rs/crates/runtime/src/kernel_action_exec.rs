@@ -151,6 +151,10 @@ pub(crate) struct SessionSlot {
     pub drain_active_tx: watch::Sender<bool>,
     pub cancel_waiters: Vec<oneshot::Sender<()>>,
     pub pending_perm_meta: BTreeMap<String, PendingPermMeta>,
+    /// Serialize publication with incoming answers, including retries that
+    /// arrive before the first ACP delivery has returned its receipt.
+    pub interaction_gate: Arc<tokio::sync::Mutex<()>>,
+    pub interaction_receipts: std::collections::VecDeque<[u8; 32]>,
     pub was_grok_always_approve: bool,
     pub pending_native_completion: Option<PendingNativeCompletion>,
     pub native_watch_tx: watch::Sender<(NativeSessionActivity, bool)>,
@@ -209,6 +213,8 @@ impl SessionSlot {
             drain_active_tx,
             cancel_waiters: Vec::new(),
             pending_perm_meta: BTreeMap::new(),
+            interaction_gate: Default::default(),
+            interaction_receipts: Default::default(),
             was_grok_always_approve: false,
             pending_native_completion: None,
             native_watch_tx,

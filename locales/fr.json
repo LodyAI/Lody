@@ -6524,6 +6524,8 @@
   "sessions.permission.position": "{{index}}/{{total}}",
   "sessions.permission.previous": "Demande précédente",
   "sessions.permission.next": "Demande suivante",
+  "sessions.permission.unavailable": "Impossible de charger la demande de l’agent.",
+  "sessions.permission.checking": "En attente de la demande de l’agent…",
   "sessions.permission.stop": "Arrêter l'agent",
   "sessions.permission.sendFailed": "Votre réponse n'a pas pu être transmise à l'agent. Réessayez.",
   "sessions.permission.connecting": "Connexion à l'espace de travail…",
