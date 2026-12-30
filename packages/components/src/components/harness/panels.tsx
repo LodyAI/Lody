@@ -40,6 +40,7 @@ import type {
   SorbetHostSettingsUpdate,
   SorbetScannedPluginEntry,
 } from '@lody/shared/local-machine-rpc';
+import type { SorbetPluginEntryView } from '@/queries/sorbet';
 
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { SearchableSelect } from '@/components/shared/searchable-select';
@@ -2100,10 +2101,14 @@ function ExternalPluginsSection() {
     }
   };
 
-  const toggleEntry = async (entry: SorbetScannedPluginEntry, next: boolean) => {
+  const toggleEntry = async (entry: SorbetPluginEntryView, next: boolean) => {
     setActionError('');
     try {
-      await plugins.configureEntry({ entryId: entry.entryId, enabled: next });
+      await plugins.configureEntry({
+        entryId: entry.entryId,
+        enabled: next,
+        ...(entry.workspace === undefined ? {} : { workspace: entry.workspace }),
+      });
     } catch {
       setActionError(
         t('harness.plugins.updateFailed', 'Could not update {{name}}.', { name: entry.name })
@@ -2242,11 +2247,22 @@ function ExternalPluginsSection() {
                 const errors = entry.diagnostics.filter((d) => d.severity === 'error');
                 const warnings = entry.diagnostics.filter((d) => d.severity === 'warning');
                 const isInvalid = entry.status === 'invalid' || errors.length > 0;
+                const isDegraded = !isInvalid && entry.status === 'degraded';
                 const checked = entry.configuredEnabled ?? entry.effectiveEnabled;
                 const canToggleEntry = !plugins.saving && (!isInvalid || checked);
+                const degradedSurfaces = entry.compatibility?.degradedSurfaces ?? [];
+                const unverifiedReasons = entry.compatibility?.unverifiedReasons ?? [];
+                const surfaceKeys = new Set(
+                  degradedSurfaces.map((surface) => `${surface.code}\u0000${surface.message}`)
+                );
+                const plainDiagnostics = entry.diagnostics.filter(
+                  (diagnostic) =>
+                    diagnostic.severity === 'error' ||
+                    !surfaceKeys.has(`${diagnostic.code}\u0000${diagnostic.message}`)
+                );
                 return (
                   <div
-                    key={entry.entryId}
+                    key={`${entry.workspace ?? ''}:${entry.entryId}`}
                     {...stylex.props(
                       ps.plug,
                       !canToggleEntry && ps.plugStatic,
@@ -2273,6 +2289,10 @@ function ExternalPluginsSection() {
                           <span {...stylex.props(parts.tag, parts.tagErr)}>
                             {t('harness.plugins.statusBlocked', 'Blocked')}
                           </span>
+                        ) : isDegraded ? (
+                          <span {...stylex.props(parts.tag, parts.tagWarn)}>
+                            {t('harness.plugins.statusDegraded', 'Degraded')}
+                          </span>
                         ) : warnings.length > 0 ? (
                           <span {...stylex.props(parts.tag, parts.tagWarn)}>
                             {t('harness.plugins.statusWarning', 'Warning')}
@@ -2291,9 +2311,9 @@ function ExternalPluginsSection() {
                           {entry.path}
                         </span>
                       </div>
-                      {entry.diagnostics.length > 0 ? (
+                      {plainDiagnostics.length > 0 ? (
                         <div {...stylex.props(ps.plugDiags)}>
-                          {entry.diagnostics.map((diagnostic, index) => (
+                          {plainDiagnostics.map((diagnostic, index) => (
                             <div
                               key={`${entry.entryId}-${diagnostic.code}-${index}`}
                               {...stylex.props(
@@ -2308,6 +2328,53 @@ function ExternalPluginsSection() {
                                 ({diagnostic.code})
                               </span>
                               <span>{diagnostic.message}</span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                      {degradedSurfaces.length > 0 || unverifiedReasons.length > 0 ? (
+                        <div {...stylex.props(ps.plugDiags)}>
+                          {entry.compatibility ? (
+                            <span {...stylex.props(ps.plugDiagRow)}>
+                              {entry.compatibility.source === 'observed'
+                                ? t(
+                                    'harness.plugins.compatibilityObserved',
+                                    'Compatibility observed at runtime'
+                                  )
+                                : t(
+                                    'harness.plugins.compatibilityStatic',
+                                    'Compatibility from static scan'
+                                  )}
+                            </span>
+                          ) : null}
+                          {degradedSurfaces.map((surface, index) => (
+                            <div
+                              key={`${surface.surface}-${index}`}
+                              {...stylex.props(ps.plugDiagRow, ps.plugDiagWarn)}
+                            >
+                              <span {...stylex.props(ps.plugDiagCode)}>{surface.surface}</span>
+                              <span>
+                                {surface.message}
+                                {surface.filePath ? (
+                                  <>
+                                    {' · '}
+                                    <span {...stylex.props(ps.plugPath)} title={surface.filePath}>
+                                      {surface.filePath}
+                                    </span>
+                                  </>
+                                ) : null}
+                              </span>
+                            </div>
+                          ))}
+                          {unverifiedReasons.map((reason, index) => (
+                            <div
+                              key={`unverified-${index}`}
+                              {...stylex.props(ps.plugDiagRow, ps.plugDiagWarn)}
+                            >
+                              <span {...stylex.props(ps.plugDiagCode)}>
+                                {t('harness.plugins.unverifiedLabel', 'Unverified')}
+                              </span>
+                              <span>{reason}</span>
                             </div>
                           ))}
                         </div>

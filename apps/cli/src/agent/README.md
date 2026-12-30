@@ -65,7 +65,8 @@ its first output or exit.
   [Sorbet authentication and control](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)
   sends interactive sign-in, credential metadata, logout, Provider reads, model refresh,
   model catalog reads, Host settings (including `locale`), and external/Pi plugin scanning and
-  `plugins.json` configuration directly through the pinned `@sorbetai/control` package against the same
+  `plugins.json` configuration (per-local-project workspace folders, with the protocol v2
+  `degraded`/compatibility projection) directly through the pinned `@sorbetai/control` package against the same
   `<LodyDataDir>/sorbet` directory. Creates, edits and removals use the shared service’s advertised
   custom Provider extension so its live registry and stored definitions change together. Closing
   the management connection does not stop the service. Authentication prompts and progress use

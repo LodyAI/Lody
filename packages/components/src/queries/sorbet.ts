@@ -11,8 +11,13 @@ import type {
   SorbetConfigurePluginEntryInput,
   SorbetHostSettings,
   SorbetHostSettingsUpdate,
+  SorbetPluginEntryConfig,
+  SorbetPluginScanDiagnostic,
   SorbetPluginScanResult,
+  SorbetPluginScanSource,
+  SorbetPluginWorkspaceConfig,
   SorbetPluginsConfig,
+  SorbetScannedPluginEntry,
 } from '@lody/shared/local-machine-rpc';
 
 import type { WorkspaceRuntime } from '@/atoms/runtime';
@@ -138,8 +143,13 @@ export const sorbetQueryKeys = {
       'host-settings',
       'update',
     ] as const,
-  pluginsScan: (workspaceId: string, machineId: string) =>
-    [...machineRpcKeys.machine(workspaceId, machineId), 'sorbet', 'plugins-scan'] as const,
+  pluginsScan: (workspaceId: string, machineId: string, workspaces: readonly string[] = []) =>
+    [
+      ...machineRpcKeys.machine(workspaceId, machineId),
+      'sorbet',
+      'plugins-scan',
+      ...workspaces,
+    ] as const,
   pluginsMutate: (workspaceId: string, machineId: string) =>
     [...machineRpcKeys.machine(workspaceId, machineId), 'sorbet', 'plugins', 'mutate'] as const,
   store: (workspaceId: string, machineId: string, configId: AgentConfigId) =>
@@ -484,14 +494,166 @@ type SorbetPluginsMutation =
   | { kind: 'update-config'; patch: SorbetPluginsConfig }
   | { kind: 'configure-entry'; input: SorbetConfigurePluginEntryInput };
 
+/** A scanned entry plus the canonical folder that produced a `pi:workspace:` entry. */
+export type SorbetPluginEntryView = SorbetScannedPluginEntry & {
+  readonly workspace?: string;
+};
+
+export type SorbetPluginScanView = Omit<SorbetPluginScanResult, 'entries'> & {
+  readonly entries: readonly SorbetPluginEntryView[];
+};
+
+/**
+ * Merges one machine's per-folder scans into the single view the panel reads.
+ * Primary and user entries repeat in every report and appear once; workspace
+ * entries keep their folder so toggling targets the right `plugins.json` key.
+ */
+export function mergeSorbetPluginScans(
+  reports: readonly SorbetPluginScanResult[]
+): SorbetPluginScanView {
+  const first = reports[0];
+  if (first === undefined) throw new Error('No plugin scan result');
+  const sources: SorbetPluginScanSource[] = [];
+  const sourceKeys = new Set<string>();
+  const entries: SorbetPluginEntryView[] = [];
+  const entryKeys = new Set<string>();
+  const diagnostics: SorbetPluginScanDiagnostic[] = [];
+  const diagnosticKeys = new Set<string>();
+  for (const report of reports) {
+    for (const source of report.sources) {
+      const key = `${source.id}\u0000${source.canonicalPath}`;
+      if (sourceKeys.has(key)) continue;
+      sourceKeys.add(key);
+      sources.push(source);
+    }
+    for (const entry of report.entries) {
+      const workspace = entry.sourceId === 'pi-workspace' ? report.workspace : undefined;
+      const key = `${entry.sourceId}\u0000${entry.entryId}\u0000${workspace ?? ''}`;
+      if (entryKeys.has(key)) continue;
+      entryKeys.add(key);
+      entries.push(workspace === undefined ? entry : { ...entry, workspace });
+    }
+    for (const diagnostic of report.diagnostics) {
+      const key = JSON.stringify([
+        diagnostic.severity,
+        diagnostic.code,
+        diagnostic.message,
+        diagnostic.sourceId ?? null,
+        diagnostic.entryId ?? null,
+        diagnostic.path ?? null,
+      ]);
+      if (diagnosticKeys.has(key)) continue;
+      diagnosticKeys.add(key);
+      diagnostics.push(diagnostic);
+    }
+  }
+  return {
+    dataDirectory: first.dataDirectory,
+    ...(reports.length === 1 && first.workspace !== undefined
+      ? { workspace: first.workspace }
+      : {}),
+    config: first.config,
+    sources,
+    entries,
+    diagnostics,
+  };
+}
+
+function configuredEntryEnabled(
+  config: SorbetPluginsConfig,
+  entry: Pick<SorbetPluginEntryView, 'entryId' | 'workspace'>
+): boolean | undefined {
+  const workspaceEntry =
+    entry.workspace === undefined
+      ? undefined
+      : config.workspaces?.[entry.workspace]?.entries?.[entry.entryId];
+  return workspaceEntry?.enabled ?? config.entries?.[entry.entryId]?.enabled;
+}
+
+function overlayPluginsConfig(
+  base: SorbetPluginScanView,
+  config: SorbetPluginsConfig
+): SorbetPluginScanView {
+  const sources = base.sources.map((source) => {
+    if (source.kind === 'pi-user' && config.discovery?.piUser !== undefined) {
+      return { ...source, enabled: config.discovery.piUser };
+    }
+    if (source.kind === 'pi-workspace' && config.discovery?.piWorkspace !== undefined) {
+      return { ...source, enabled: config.discovery.piWorkspace };
+    }
+    return source;
+  });
+  const sourceEnabledById = new Map(sources.map((source) => [source.id, source.enabled]));
+  const entries = base.entries.map((entry) => {
+    const sourceEnabled = sourceEnabledById.get(entry.sourceId) ?? true;
+    const defaultEnabled = entry.sourceId === 'primary';
+    const configured = configuredEntryEnabled(config, entry);
+    const effectiveEnabled =
+      sourceEnabled && entry.status !== 'invalid' && (configured ?? defaultEnabled);
+    const updated: SorbetPluginEntryView = { ...entry, effectiveEnabled };
+    if (configured === undefined) delete updated.configuredEnabled;
+    else updated.configuredEnabled = configured;
+    return updated;
+  });
+  return { ...base, config, sources, entries };
+}
+
+function withEntryEnabled(
+  config: SorbetPluginsConfig,
+  input: Pick<SorbetConfigurePluginEntryInput, 'entryId' | 'workspace' | 'enabled'>
+): SorbetPluginsConfig {
+  const { entryId, workspace, enabled } = input;
+  if (enabled === undefined) return config;
+  const applyEnabled = (
+    current: SorbetPluginEntryConfig | undefined
+  ): SorbetPluginEntryConfig | undefined => {
+    const entry: { enabled?: boolean; config?: SorbetPluginEntryConfig['config'] } =
+      current === undefined ? {} : { ...current };
+    if (enabled === null) delete entry.enabled;
+    else entry.enabled = enabled;
+    return entry.enabled === undefined && entry.config === undefined
+      ? undefined
+      : (entry as SorbetPluginEntryConfig);
+  };
+  const next: {
+    discovery?: SorbetPluginsConfig['discovery'];
+    entries?: Record<string, SorbetPluginEntryConfig>;
+    workspaces?: Record<string, SorbetPluginWorkspaceConfig>;
+  } = {
+    ...config,
+    ...(config.entries === undefined ? {} : { entries: { ...config.entries } }),
+    ...(config.workspaces === undefined ? {} : { workspaces: { ...config.workspaces } }),
+  };
+  if (workspace === undefined) {
+    const entries = { ...(next.entries ?? {}) };
+    const updated = applyEnabled(entries[entryId]);
+    if (updated === undefined) delete entries[entryId];
+    else entries[entryId] = updated;
+    if (Object.keys(entries).length === 0) delete next.entries;
+    else next.entries = entries;
+    return next;
+  }
+  const workspaces = { ...(next.workspaces ?? {}) };
+  const workspaceConfig = workspaces[workspace];
+  const entries = { ...(workspaceConfig?.entries ?? {}) };
+  const updated = applyEnabled(entries[entryId]);
+  if (updated === undefined) delete entries[entryId];
+  else entries[entryId] = updated;
+  if (Object.keys(entries).length === 0) delete workspaces[workspace];
+  else workspaces[workspace] = { entries };
+  if (Object.keys(workspaces).length === 0) delete next.workspaces;
+  else next.workspaces = workspaces;
+  return next;
+}
+
 /**
  * Optimistically overlays pending plugin configuration mutations onto a scan
  * snapshot without mutating the verified TanStack Query server cache.
  */
 export function applySorbetPluginsMutation(
-  base: SorbetPluginScanResult,
+  base: SorbetPluginScanView,
   mutation: SorbetPluginsMutation
-): SorbetPluginScanResult {
+): SorbetPluginScanView {
   if (mutation.kind === 'update-config') {
     const nextConfig: SorbetPluginsConfig = {
       ...base.config,
@@ -500,49 +662,10 @@ export function applySorbetPluginsMutation(
         ? { discovery: { ...base.config.discovery, ...mutation.patch.discovery } }
         : {}),
     };
-    const nextSources = base.sources.map((source) => {
-      if (source.kind === 'pi-user' && mutation.patch.discovery?.piUser !== undefined) {
-        return { ...source, enabled: mutation.patch.discovery.piUser };
-      }
-      if (source.kind === 'pi-workspace' && mutation.patch.discovery?.piWorkspace !== undefined) {
-        return { ...source, enabled: mutation.patch.discovery.piWorkspace };
-      }
-      return source;
-    });
-    const sourceEnabledById = new Map(nextSources.map((source) => [source.id, source.enabled]));
-    const nextEntries = base.entries.map((entry) => {
-      const sourceEnabled = sourceEnabledById.get(entry.sourceId) ?? true;
-      const defaultEnabled = entry.sourceId === 'primary';
-      const configured = entry.configuredEnabled ?? defaultEnabled;
-      return {
-        ...entry,
-        effectiveEnabled: sourceEnabled && entry.status === 'ready' && configured,
-      };
-    });
-    return {
-      ...base,
-      config: nextConfig,
-      sources: nextSources,
-      entries: nextEntries,
-    };
+    return overlayPluginsConfig(base, nextConfig);
   }
-
-  const { entryId, enabled } = mutation.input;
-  if (enabled === undefined) return base;
-  const sourceEnabledById = new Map(base.sources.map((source) => [source.id, source.enabled]));
-  const nextEntries = base.entries.map((entry) => {
-    if (entry.entryId !== entryId) return entry;
-    const sourceEnabled = sourceEnabledById.get(entry.sourceId) ?? true;
-    const defaultEnabled = entry.sourceId === 'primary';
-    const nextConfigured = enabled === null ? undefined : enabled;
-    const nextEffective =
-      sourceEnabled && entry.status === 'ready' && (nextConfigured ?? defaultEnabled);
-    const updated = { ...entry, effectiveEnabled: nextEffective };
-    if (nextConfigured === undefined) delete updated.configuredEnabled;
-    else updated.configuredEnabled = nextConfigured;
-    return updated;
-  });
-  return { ...base, entries: nextEntries };
+  if (mutation.input.enabled === undefined) return base;
+  return overlayPluginsConfig(base, withEntryEnabled(base.config, mutation.input));
 }
 
 export function sorbetPluginsScanQueryOptions(args: {
@@ -550,23 +673,38 @@ export function sorbetPluginsScanQueryOptions(args: {
   workspaceId: string;
   machineId: MachineId | null;
   enabled: boolean;
+  workspaces?: readonly string[];
+  includeCompatibility?: boolean;
 }) {
   const { runtime, workspaceId, machineId, enabled } = args;
-  return queryOptions<SorbetPluginScanResult>({
-    queryKey: sorbetQueryKeys.pluginsScan(workspaceId, machineId ?? ''),
+  const workspaces = args.workspaces ?? [];
+  const includeCompatibility = args.includeCompatibility === true;
+  return queryOptions<SorbetPluginScanView>({
+    queryKey: sorbetQueryKeys.pluginsScan(workspaceId, machineId ?? '', workspaces),
     enabled: Boolean(enabled && runtime?.requestLocalSorbetPlugins && machineId),
     queryFn: async () => {
-      if (!runtime?.requestLocalSorbetPlugins || !machineId) {
+      const requestLocalSorbetPlugins = runtime?.requestLocalSorbetPlugins;
+      if (!requestLocalSorbetPlugins || !machineId) {
         throw new Error('Sorbet plugins unavailable');
       }
-      const result = await runtime.requestLocalSorbetPlugins(machineId, {
-        method: 'sorbet/plugins-scan',
-        params: {},
-      });
-      if (result.type !== 'sorbet/plugins-scan') {
-        throw new Error('Unexpected plugins scan response');
-      }
-      return result.scan;
+      const scan = async (workspace: string | undefined): Promise<SorbetPluginScanResult> => {
+        const result = await requestLocalSorbetPlugins(machineId, {
+          method: 'sorbet/plugins-scan',
+          params: {
+            ...(workspace === undefined ? {} : { workspace }),
+            ...(includeCompatibility ? { includeCompatibility: true as const } : {}),
+          },
+        });
+        if (result.type !== 'sorbet/plugins-scan') {
+          throw new Error('Unexpected plugins scan response');
+        }
+        return result.scan;
+      };
+      const reports =
+        workspaces.length === 0
+          ? [await scan(undefined)]
+          : await Promise.all(workspaces.map((workspace) => scan(workspace)));
+      return mergeSorbetPluginScans(reports);
     },
   });
 }
@@ -581,12 +719,22 @@ export function useSorbetPluginsQuery(args: {
   machineId: MachineId | null;
   effectiveLoading: boolean;
   pluginsCapable: boolean;
+  workspaces?: readonly string[];
+  includeCompatibility?: boolean;
 }) {
-  const { runtime, workspaceId, machineId, effectiveLoading, pluginsCapable } = args;
+  const {
+    runtime,
+    workspaceId,
+    machineId,
+    effectiveLoading,
+    pluginsCapable,
+    workspaces = [],
+    includeCompatibility = false,
+  } = args;
   const queryClient = useQueryClient();
   const canAsk =
     !effectiveLoading && Boolean(runtime?.requestLocalSorbetPlugins && machineId && pluginsCapable);
-  const queryKey = sorbetQueryKeys.pluginsScan(workspaceId, machineId ?? '');
+  const queryKey = sorbetQueryKeys.pluginsScan(workspaceId, machineId ?? '', workspaces);
   const mutationKey = sorbetQueryKeys.pluginsMutate(workspaceId, machineId ?? '');
 
   const query = useQuery(
@@ -595,6 +743,8 @@ export function useSorbetPluginsQuery(args: {
       workspaceId,
       machineId,
       enabled: canAsk,
+      workspaces,
+      includeCompatibility,
     })
   );
 
@@ -637,10 +787,10 @@ export function useSorbetPluginsQuery(args: {
     },
   });
 
-  const effectiveScan = useMemo<SorbetPluginScanResult | null>(() => {
+  const effectiveScan = useMemo<SorbetPluginScanView | null>(() => {
     if (!canAsk || query.data === undefined) return null;
     if (pendingMutations.length === 0) return query.data;
-    return pendingMutations.reduce<SorbetPluginScanResult>(
+    return pendingMutations.reduce<SorbetPluginScanView>(
       (acc, op) => applySorbetPluginsMutation(acc, op),
       query.data
     );

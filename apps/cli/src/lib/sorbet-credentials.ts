@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import '@/agent/sorbet-oauth-flows';
 import {
   openSorbetControl,
+  type PluginCompatibilityReport,
   type PluginScanDiagnostic,
   type PluginScanResult,
   type SorbetHostSettings,
@@ -85,9 +86,29 @@ function projectPluginDiagnostic(diagnostic: PluginScanDiagnostic) {
   };
 }
 
-// Project Sorbet's plugin scan onto the strict wire schema so newer control metadata
-// (such as Pi `compatibility` reports or `'degraded'` status) never breaks older clients.
-function projectPluginScanResult(scan: PluginScanResult) {
+function projectPluginCompatibility(compatibility: PluginCompatibilityReport) {
+  return {
+    source: compatibility.source,
+    degradedSurfaces: compatibility.degradedSurfaces.map((surface) => ({
+      namespace: surface.namespace,
+      member: surface.member,
+      surface: surface.surface,
+      code: surface.code,
+      message: surface.message,
+      ...(surface.filePath !== undefined ? { filePath: surface.filePath } : {}),
+    })),
+    unverifiedReasons: [...compatibility.unverifiedReasons],
+  };
+}
+
+// Project Sorbet's plugin scan onto the strict wire schema. Clients that do not
+// opt in keep the legacy shape (`degraded` folded into `ready`, no `compatibility`)
+// so newer control metadata never breaks older strict parsers.
+function projectPluginScanResult(
+  scan: PluginScanResult,
+  options: { readonly includeCompatibility?: boolean } = {}
+) {
+  const includeCompatibility = options.includeCompatibility === true;
   return {
     dataDirectory: scan.dataDirectory,
     ...(scan.workspace !== undefined ? { workspace: scan.workspace } : {}),
@@ -120,7 +141,14 @@ function projectPluginScanResult(scan: PluginScanResult) {
         : {}),
       effectiveEnabled: entry.effectiveEnabled,
       ...(entry.config !== undefined ? { config: entry.config } : {}),
-      status: entry.status === 'invalid' ? ('invalid' as const) : ('ready' as const),
+      status: includeCompatibility
+        ? entry.status
+        : entry.status === 'invalid'
+          ? ('invalid' as const)
+          : ('ready' as const),
+      ...(includeCompatibility && entry.compatibility !== undefined
+        ? { compatibility: projectPluginCompatibility(entry.compatibility) }
+        : {}),
       diagnostics: entry.diagnostics.map(projectPluginDiagnostic),
     })),
     diagnostics: scan.diagnostics.map(projectPluginDiagnostic),
@@ -382,7 +410,8 @@ export function createSorbetCredentialsHandler(
                 ? { skipPiPreflight: options.skipPiPreflight }
                 : {}),
               signal,
-            })
+            }),
+            { includeCompatibility: options?.includeCompatibility === true }
           )
         );
       } finally {

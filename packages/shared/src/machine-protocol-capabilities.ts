@@ -177,6 +177,8 @@ export const SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION = 5;
 export const SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION = SORBET_HOST_SETTINGS_PROTOCOL_VERSION;
 /** `sorbet/plugins-{scan,config-get,config-update,entry-configure}` over Local Machine RPC. */
 export const SORBET_PLUGINS_PROTOCOL_VERSION = 1;
+/** Scan opt-in `includeCompatibility` returns `degraded` entries and their compatibility report. */
+export const SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION = 2;
 /** The encrypted feature path forwards the same machine-wide Sorbet plugins methods. */
 export const SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION = SORBET_PLUGINS_PROTOCOL_VERSION;
 /** Closed Sorbet management operations over encrypted payloads on ordinary workspace RPC. */
