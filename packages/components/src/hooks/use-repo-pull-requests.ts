@@ -5,6 +5,8 @@ import {
   DEFAULT_GITHUB_BASE_URL,
   GitHubPermissionError,
   MACHINE_PROTOCOL_CAPABILITIES,
+  MAX_PULL_REQUESTS_BY_NUMBER,
+  githubFetchPullRequestsByNumber,
   githubFetchRepoPullRequests,
   machineSupportsGitHostControl,
   machineSupportsProtocolCapability,
@@ -99,6 +101,8 @@ export type PlanRepoPullRequestFetchesInput = {
   selectedRepoKey?: string | null;
   maxAllRepos?: number;
   maxPublicRepos?: number;
+  /** Read only `candidateRepos`, never the workspace's other hosted repositories. */
+  candidatesOnly?: boolean;
 };
 
 function pickMachineForRepo(
@@ -152,6 +156,7 @@ export function planRepoPullRequestFetches({
   selectedRepoKey,
   maxAllRepos = DEFAULT_MAX_ALL_REPOS,
   maxPublicRepos = DEFAULT_MAX_PUBLIC_REPOS,
+  candidatesOnly = false,
 }: PlanRepoPullRequestFetchesInput): RepoFetchPlan[] {
   if (!enabled) return [];
 
@@ -181,7 +186,7 @@ export function planRepoPullRequestFetches({
       orderedCandidates.set(key, repo);
     }
   }
-  if (!isLocalPlatform) {
+  if (!isLocalPlatform && !candidatesOnly) {
     for (const [key, hosted] of hostedRepoByKey) {
       if (!orderedCandidates.has(key)) {
         orderedCandidates.set(key, {
@@ -280,6 +285,13 @@ export type UseRepoPullRequestsOptions = {
   stateFilter: PrOverviewStateFilter;
   enabled?: boolean;
   maxAllRepos?: number;
+  /**
+   * Ask for these pull requests (by `remoteRepoKey`) instead of listing repositories.
+   * Hosted repositories answer by number, whatever the age. Machine and public reads
+   * have no such call: they use the recent and open lists, so an older settled pull
+   * request can be missing from the result.
+   */
+  pullRequestNumbers?: ReadonlyMap<string, readonly number[]>;
 };
 
 export type UseRepoPullRequestsResult = {
@@ -408,6 +420,49 @@ async function fetchPublicGitHubPrsSafely(
   }
 }
 
+type PullRequestNumberBatch = {
+  numbers: Set<number>;
+  result: Promise<ReadonlyMap<number, RemotePullRequestSummary>>;
+};
+
+const pendingNumberBatches = new Map<string, PullRequestNumberBatch>();
+
+/**
+ * One pull request by number. Each number is its own cached query, and those that
+ * start together for one repository share a single GitHub request.
+ */
+async function fetchHostedPullRequestByNumber(input: {
+  workspaceId: string;
+  accountId: string | null;
+  repoFullName: string;
+  repositoryId?: number;
+  number: number;
+}): Promise<RemotePullRequestSummary | null> {
+  const { workspaceId, accountId, repoFullName, repositoryId, number } = input;
+  const key = JSON.stringify([workspaceId, accountId, repoFullName.toLowerCase(), repositoryId]);
+  let batch = pendingNumberBatches.get(key);
+  if (!batch || batch.numbers.size >= MAX_PULL_REQUESTS_BY_NUMBER) {
+    const numbers = new Set<number>();
+    const created: PullRequestNumberBatch = {
+      numbers,
+      result: Promise.resolve().then(async () => {
+        if (pendingNumberBatches.get(key) === created) pendingNumberBatches.delete(key);
+        const prs = await withGitHubTokenRetry(
+          workspaceId,
+          repoFullName,
+          (token) => githubFetchPullRequestsByNumber(token, repoFullName, [...numbers]),
+          repositoryId
+        );
+        return new Map(prs.map((pr) => [pr.number, pr]));
+      }),
+    };
+    batch = created;
+    pendingNumberBatches.set(key, batch);
+  }
+  batch.numbers.add(number);
+  return (await batch.result).get(number) ?? null;
+}
+
 export function useRepoPullRequests({
   workspaceId,
   candidateRepos,
@@ -416,6 +471,7 @@ export function useRepoPullRequests({
   stateFilter,
   enabled = true,
   maxAllRepos = DEFAULT_MAX_ALL_REPOS,
+  pullRequestNumbers,
 }: UseRepoPullRequestsOptions): UseRepoPullRequestsResult {
   const queryClient = useQueryClient();
   const platform = usePlatform();
@@ -566,6 +622,7 @@ export function useRepoPullRequests({
     !isLocalPlatform && githubStatus === 'allowed' && hostedRepoByKey.size > 0;
   const hostedReposSettled = !canQueryHostedRepos || workspaceRepos !== undefined;
 
+  const candidatesOnly = pullRequestNumbers !== undefined;
   const fetchPlans = useMemo(
     () =>
       planRepoPullRequestFetches({
@@ -581,9 +638,11 @@ export function useRepoPullRequests({
         preferredMachineByRepoKey,
         selectedRepoKey,
         maxAllRepos,
+        candidatesOnly,
       }),
     [
       candidateRepos,
+      candidatesOnly,
       enabled,
       githubStatus,
       hostedRepoByKey,
@@ -598,8 +657,26 @@ export function useRepoPullRequests({
     ]
   );
 
+  const reads = useMemo(
+    () =>
+      fetchPlans.flatMap(
+        (plan): { plan: RepoFetchPlan; states: PrOverviewStateFilter; number?: number }[] => {
+          if (!pullRequestNumbers) return [{ plan, states: stateFilter }];
+          if (plan.mode !== 'hosted') {
+            return [
+              { plan, states: 'all' },
+              { plan, states: 'open' },
+            ];
+          }
+          const numbers = pullRequestNumbers.get(plan.repoKey) ?? [];
+          return numbers.map((number) => ({ plan, states: 'all', number }));
+        }
+      ),
+    [fetchPlans, pullRequestNumbers, stateFilter]
+  );
+
   const queryResults = useQueries({
-    queries: fetchPlans.map((plan) => {
+    queries: reads.map(({ plan, states, number }) => {
       const isMachinePlan = plan.mode === 'machine_github' || plan.mode === 'machine_gitlab';
       const queryKey =
         plan.mode === 'hosted'
@@ -609,7 +686,7 @@ export function useRepoPullRequests({
               accountId ?? 'anon',
               'hosted',
               plan.repoFullName.toLowerCase(),
-              stateFilter,
+              number ?? states,
             ] as const)
           : isMachinePlan
             ? ([
@@ -620,30 +697,52 @@ export function useRepoPullRequests({
                 accountId ?? 'anon',
                 plan.mode,
                 plan.repoKey,
-                stateFilter,
+                states,
               ] as const)
             : ([
                 'pr-overview-remote',
                 'public',
                 'public',
                 plan.repoFullName.toLowerCase(),
-                stateFilter,
+                states,
               ] as const);
 
       return {
         queryKey,
         enabled: enabled && (!isMachinePlan || matchedRuntime !== null),
-        staleTime: PR_OVERVIEW_STALE_TIME_MS,
+        // Merged is final, so a merged chip never asks again while it is cached.
+        staleTime: (query: { state: { data?: RepoFetchResult } }) =>
+          number !== undefined && query.state.data?.prs[0]?.status === 'merged'
+            ? Number.POSITIVE_INFINITY
+            : PR_OVERVIEW_STALE_TIME_MS,
         gcTime: PR_OVERVIEW_GC_TIME_MS,
         retry: false,
+        // A chip remounts on every scroll; a failed read must not repeat with it.
+        retryOnMount: number === undefined,
         queryFn: async ({ signal }: { signal: AbortSignal }): Promise<RepoFetchResult> => {
+          if (plan.mode === 'hosted' && workspaceId && number !== undefined) {
+            const pr = await fetchHostedPullRequestByNumber({
+              workspaceId,
+              accountId,
+              repoFullName: plan.repoFullName,
+              repositoryId: plan.repositoryId,
+              number,
+            });
+            return {
+              repoKey: plan.repoKey,
+              prs: pr ? [pr] : [],
+              accessible: true,
+              publicReadable: false,
+            };
+          }
+
           if (plan.mode === 'hosted' && workspaceId) {
             const prs = await withGitHubTokenRetry(
               workspaceId,
               plan.repoFullName,
               (token) =>
                 githubFetchRepoPullRequests(token, plan.repoFullName, {
-                  states: stateFilter,
+                  states,
                   limit: 50,
                   signal,
                 }),
@@ -659,7 +758,7 @@ export function useRepoPullRequests({
             const res = await matchedRuntime.requestMachineGitHostControl(plan.machineId, {
               action: 'list-github-prs',
               repoFullName: plan.repoFullName,
-              states: stateFilter,
+              states,
               limit: 50,
             });
             if (res.ok && !res.pullRequestsUnavailableReason) {
@@ -680,7 +779,7 @@ export function useRepoPullRequests({
                 return await fetchPublicGitHubPrsSafely(
                   plan.repoKey,
                   plan.repoFullName,
-                  stateFilter,
+                  states,
                   signal
                 );
               }
@@ -690,7 +789,7 @@ export function useRepoPullRequests({
               const fallback = await fetchPublicGitHubPrsSafely(
                 plan.repoKey,
                 plan.repoFullName,
-                stateFilter,
+                states,
                 signal
               );
               if (fallback.accessible) return fallback;
@@ -713,7 +812,7 @@ export function useRepoPullRequests({
                 baseUrl: plan.baseUrl,
                 repoPath: plan.repoFullName,
               },
-              states: stateFilter,
+              states,
               limit: 50,
             });
             if (res.ok && !res.pullRequestsUnavailableReason) {
@@ -730,12 +829,7 @@ export function useRepoPullRequests({
             throw new Error(res.error);
           }
 
-          return await fetchPublicGitHubPrsSafely(
-            plan.repoKey,
-            plan.repoFullName,
-            stateFilter,
-            signal
-          );
+          return await fetchPublicGitHubPrsSafely(plan.repoKey, plan.repoFullName, states, signal);
         },
       };
     }),
