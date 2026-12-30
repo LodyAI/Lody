@@ -24,7 +24,7 @@ Dès que vous utilisez à la fois Claude Code et Codex, que vous payez via des c
 | **Confidentialité / relais** | Serveurs Anthropic / OpenAI | WireGuard direct + SSH | E2EE (TweetNaCl ; serveur auto-hébergeable) | Relais TLS hébergé (lisible par le serveur) |
 | **Push et statut** | Alertes push éditeur | Nécessite des hooks perso | Push mobile | Push, iOS Live Activities, Android 16 Live Updates |
 | **Diffs** | Blocs en ligne / diffs de fichiers | Terminal replié (~48 col.) | Diffs mobiles colorés | Visionneuse de diffs avec commentaires par ligne |
-| **Coût** | Inclus dans le forfait éditeur | Gratuit (+ app SSH) | Gratuit | Gratuit (200 sessions, 30 prompts utilisateur/session) ou [Plus](/fr/price/) (8–10 $/mois) |
+| **Coût** | Inclus dans le forfait éditeur | Gratuit (+ app SSH) | Gratuit | Gratuit (2 espaces de travail, 200 sessions/espace, tours illimités) ou [Plus](/fr/price/) (8–10 $/mois) |
 
 **Accès direct à la bonne section :**
 - Claude Code payant uniquement sur une machine → **Section 1**.
@@ -218,7 +218,7 @@ Loin du bureau, on écrit rarement de gros patchs sur téléphone. Le plus souve
 
 Sur iOS, les exécutions actives restent épinglées dans Dynamic Island et les Live Activities de l'écran verrouillé, accompagnées de widgets d'écran d'accueil pour l'avancement des sessions et les quotas 5h/7j restants des fournisseurs. Android 16 utilise les Live Updates ; Android 14 et 15 retombent sur des notifications classiques. Quand une session s'arrête pour approuver un outil, toucher l'alerte ouvre la commande complète et le diff avant validation.
 
-Une fois une branche terminée, vous pouvez relire les fichiers modifiés dans la [visionneuse de diffs](/fr/docs/diff-viewer/), joindre des commentaires par ligne directement au prochain prompt (ou les pousser vers les revues de PR GitHub via **Sync to GitHub**), ou transférer le fil de Claude Code vers Codex sur le même hôte si vous atteignez le [quota 5 heures de Claude](/fr/blog/guides/switch-claude-code-codex-antigravity/).
+Une fois une branche terminée, vous pouvez relire les fichiers modifiés dans la [visionneuse de diffs](/fr/docs/diff-viewer/), joindre des commentaires par ligne directement au prochain prompt (ou les pousser vers les revues de PR GitHub via **Sync to GitHub**), ou transférer le fil de Claude Code vers Codex sur le même hôte si vous atteignez le [quota 5 heures de Claude](/fr/blog/guides/switch-claude-code-codex-antigravity/). Si vous exécutez plusieurs branches Git isolées en parallèle et recherchez des hooks de ports/bases de données par worktree ou un comparatif entre Conductor, T3 Code et Orca, consultez [Une alternative mobile à Conductor pour les worktrees Git en parallèle](/fr/blog/guides/mobile-conductor-alternative/).
 
 <div className="guide-media-grid">
   <figure className="guide-media">
@@ -264,4 +264,4 @@ Ajoutez `sudo` devant `loginctl` si polkit le demande, puis vérifiez avec `lody
 
 ### Périmètre open source et tarifs
 
-Les applications bureau, CLI, iOS et Android de Lody sont open source sous licence Apache 2.0. Le dépôt inclut un mode bureau/CLI purement local sans compte cloud et sans limites Free de sessions ou de tours ; c'est la synchronisation distante avec le téléphone qui nécessite aujourd'hui le backend hébergé. Sur les espaces hébergés, le niveau Free offre 2 espaces de travail, jusqu'à 200 sessions existantes par espace, 30 prompts utilisateur par session et l'accès mobile (supprimer d'anciennes sessions libère des places sous le plafond de 200). **Plus** (8 $/siège/mois en annuel ou 10 $/mois) lève ces limites ([Tarifs](/fr/price/)).
+Les applications bureau, CLI, iOS et Android de Lody sont open source sous licence Apache 2.0. Le dépôt inclut un mode bureau/CLI purement local sans compte cloud et sans limites Free d'espaces de travail ou de sessions ; c'est la synchronisation distante avec le téléphone qui nécessite aujourd'hui le backend hébergé. Sur les espaces hébergés, le niveau Free offre 2 espaces de travail, jusqu'à 200 sessions existantes par espace, des tours illimités par session, jusqu'à 3 membres d'équipe et l'accès mobile (supprimer d'anciennes sessions libère des places sous le plafond de 200). **Plus** (8 $/siège/mois en annuel ou 10 $/mois) lève ces limites ([Tarifs](/fr/price/)).
