@@ -1,3 +1,4 @@
+import { chooseInputOwner, prepareOwnerInput } from './session-queue-owner';
 import { authorizePlaintextAttachmentPreparation } from './attachment-workspace-access';
 import { assertProtectedAttachmentReferences } from './encrypted-session-attachment';
 import { requireEncryptedRoostStreamsOwner } from './encrypted-roost-streams';
@@ -104,9 +105,27 @@ export async function acceptSessionUserTurn(
         })
       : { entry, queue };
   const roostBackend = meta?.historyBackend === 'roost';
-  if (pending && (unprepared || pending.hasSession(sessionId) || roostBackend)) {
+  const draft = {
+    id: entry.id,
+    sessionId,
+    workspaceId: runtime.workspaceId,
+    entry: prepared.entry,
+    delivery,
+    creation,
+    queue: prepared.queue,
+    ...(queueReplace ? { queueReplace } : {}),
+    attachments: attachments ?? [],
+    targetMachineId: meta?.machineId as MachineId | undefined,
+    historyBackend: roostBackend ? ('roost' as const) : ('loro' as const),
+  };
+  const owner = await chooseInputOwner(runtime, meta, draft);
+  if (pending && (owner || unprepared || pending.hasSession(sessionId) || roostBackend)) {
     const targetMachineId = meta?.machineId;
-    if (roostBackend && (delivery.kind === 'dispatch' || runtime.contentMode === 'e2ee')) {
+    if (
+      roostBackend &&
+      !owner &&
+      (delivery.kind === 'dispatch' || runtime.contentMode === 'e2ee')
+    ) {
       const machine = targetMachineId
         ? await runtime.repo.getDocMeta(getMachineRoomId(targetMachineId))
         : undefined;
@@ -119,19 +138,10 @@ export async function acceptSessionUserTurn(
     // refusal so an older owner cannot consume the draft or create an empty session.
     if (roostBackend && creation)
       await prepareUserTurnWrite(runtime, { sessionId, entry, delivery, creation });
-    pending.enqueue({
-      id: entry.id,
-      sessionId,
-      workspaceId: runtime.workspaceId,
-      entry: prepared.entry,
-      delivery,
-      creation,
-      queue: prepared.queue,
-      ...(queueReplace ? { queueReplace } : {}),
-      attachments: attachments ?? [],
-      targetMachineId: targetMachineId as MachineId | undefined,
-      historyBackend: meta?.historyBackend === 'roost' ? 'roost' : 'loro',
-    });
+    const routed = owner
+      ? { ...draft, owner, id: queueReplace ? owner.operationId : entry.id }
+      : draft;
+    pending.enqueue(unprepared ? routed : prepareOwnerInput(routed));
     onAccepted?.();
     return 'pending';
   }

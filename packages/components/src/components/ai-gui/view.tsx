@@ -81,7 +81,10 @@ import {
   type ImagePreviewPortalAnchorRef,
 } from '@/components/shared/zoomable-image-viewer';
 import { resolveImageFileNameFromSrc } from '@/lib/image-preview-export';
-import { useIsMessageSendingVisible } from './message-send-status-context';
+import {
+  SessionInputEvidenceContext,
+  useIsMessageSendingVisible,
+} from './message-send-status-context';
 import {
   CONVERSATION_OVERSCAN,
   NativeTextSelectionHoldContext,
@@ -117,6 +120,7 @@ import {
   isAcpThoughtLevelConfigOption,
   isAcpPlanModeConfigOption,
   isSessionHistoryDelivered,
+  sessionInputEvidence,
   isSessionHistoryStatusAwaitingStart,
   resolveSessionHistoryStatus,
   type AcpConfigOptionValue,
@@ -2073,7 +2077,7 @@ export interface SessionChatStreamViewProps {
   /** Scrolls as the first conversation row (for example, Session provenance). */
   leadingContent?: ReactNode;
   /** UI-only accepted inputs; never added to history, outline, export or dispatch facts. */
-  localUserMessages?: readonly { id: string; content: ReactNode }[];
+  localUserMessages?: readonly { id: string; revisionId?: string; content: ReactNode }[];
   /** Attachment preparation and action errors after the message rows. */
   trailingContent?: ReactNode;
   emptyState?: ReactNode;
@@ -3801,8 +3805,23 @@ export const SessionChatStreamView = forwardRef<
       // A placeholder must not evict the only available body of a local input.
       const merged = rows.map((row): ChatVirtualRow => {
         const message = local.get(row.key);
+        // An older hydrated body with this ID cannot consume the new
+        // local revision. Keep both accessible until the owner resolves it.
+        if (
+          message?.revisionId &&
+          row.type !== 'placeholder' &&
+          !(
+            row.type === 'standard' &&
+            row.item.type === 'message' &&
+            row.item.message.role === 'user' &&
+            row.item.message.queueRevisionId === message.revisionId
+          )
+        ) {
+          local.set(row.key, { ...message, id: 'local:' + message.id });
+          return row;
+        }
         local.delete(row.key);
-        return message && row.type === 'placeholder'
+        return message && (row.type === 'placeholder' || message.revisionId)
           ? {
               type: 'local-user',
               key: row.key,
@@ -7158,14 +7177,26 @@ const UserMessageRowView = ({
   // flip syncs back (the machine may run the whole turn before it can see the
   // entry to flip it).
   const rpcDeliveredTurns = useAtomValue(rpcDeliveredTurnsAtom);
-  const rpcDelivered = rpcDeliveredTurns.has(getRpcDeliveredTurnKey(sessionId, message.id));
+  const controls = useContext(SessionInputEvidenceContext);
+  const versioned = message.queueRevisionId !== undefined;
+  const evidence =
+    controls && message.queueRevisionId
+      ? sessionInputEvidence(controls, message.id, message.queueRevisionId)
+      : undefined;
+  const rpcDelivered =
+    !versioned && rpcDeliveredTurns.has(getRpcDeliveredTurnKey(sessionId, message.id));
   const queuedBehindActiveTurnIds = useContext(QueuedUserTurnIdsContext);
-  const isPendingApply = message.status === 'pending_apply' && !rpcDelivered;
-  const isDeliveryUnknown = message.status === 'delivery_unknown';
+  const isPendingApply = versioned
+    ? evidence?.delivery === 'confirming'
+    : message.status === 'pending_apply' && !rpcDelivered;
+  const isDeliveryUnknown = versioned
+    ? evidence?.status === 'delivery_unknown'
+    : message.status === 'delivery_unknown';
   // A forced machine update cancelled this turn; Continue resends it as a new
   // message instead of replaying it automatically.
   const isUpdateInterrupted =
-    message.status === 'canceled' && message.cancellationReason === 'machine_update';
+    (versioned ? evidence?.status : message.status) === 'canceled' &&
+    message.cancellationReason === 'machine_update';
   const recoveryLabel = isUpdateInterrupted
     ? t('sessions.messageStatus.interruptedByUpdate', 'Interrupted by update')
     : isDeliveryUnknown
@@ -7178,31 +7209,35 @@ const UserMessageRowView = ({
   // recovery entry point: clicking it opens a confirmation dialog that resends
   // the SAME content as a NEW message — the old turn never revives.
   const sessionMeta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
-  const isUndelivered = isUndeliveredUserTurnEntry(
-    sessionMeta?.lastMissingHistoryUserMsgId,
-    message,
-    sessionMeta?.missingHistoryUserMsgIds
-  );
+  const isUndelivered = versioned
+    ? evidence?.delivery === 'rejected'
+    : isUndeliveredUserTurnEntry(
+        sessionMeta?.lastMissingHistoryUserMsgId,
+        message,
+        sessionMeta?.missingHistoryUserMsgIds
+      );
   const isQueuedBehindActiveTurn =
     !isPendingApply &&
     !isDeliveryUnknown &&
     !isUndelivered &&
     !isUpdateInterrupted &&
-    queuedBehindActiveTurnIds.has(message.id);
+    (versioned ? evidence?.delivery === 'waiting' : queuedBehindActiveTurnIds.has(message.id));
   const isSteered =
     !isPendingApply &&
     !isQueuedBehindActiveTurn &&
     !isDeliveryUnknown &&
     !isUndelivered &&
     !isUpdateInterrupted &&
-    message.inputConfig?._lodyDeliveryKind === 'steer';
+    (versioned
+      ? evidence?.delivery === 'accepted'
+      : message.inputConfig?._lodyDeliveryKind === 'steer');
   const isDelivered =
     !isPendingApply &&
     !isQueuedBehindActiveTurn &&
-    (isSessionHistoryDelivered(message) || rpcDelivered);
+    (versioned ? evidence?.delivered === true : isSessionHistoryDelivered(message) || rpcDelivered);
   const pinCtx = useSessionPin();
   const showSendingSpinner =
-    useIsMessageSendingVisible(message.id) &&
+    useIsMessageSendingVisible(message.id, versioned ? !evidence?.delivered : undefined) &&
     !isDelivered &&
     !isQueuedBehindActiveTurn &&
     !isUndelivered &&
@@ -7362,7 +7397,7 @@ const UserMessageRowView = ({
             <span {...stylex.props(conversationSurface.metadataTimestamp)}>{timestampLabel}</span>
           ) : null}
           {isUndelivered || isDeliveryUnknown || isUpdateInterrupted ? (
-            onResendUndelivered ? (
+            onResendUndelivered && !(versioned && isDeliveryUnknown) ? (
               <button
                 type="button"
                 {...stylex.props(viewStyles.recoveryButton)}

@@ -347,7 +347,10 @@ import {
   useSessionGenuiHost,
   useSessionGenuiTurnNotes,
 } from '../ai-gui/genui/use-session-genui-host';
-import { MessageSendStatusContext } from '../ai-gui/message-send-status-context';
+import {
+  MessageSendStatusContext,
+  SessionInputEvidenceContext,
+} from '../ai-gui/message-send-status-context';
 import { format, formatDistanceToNow } from 'date-fns';
 import type { Locale } from 'date-fns';
 import { getDateFnsLocale } from '@/lib/date-fns-locale';
@@ -400,6 +403,8 @@ import { Input } from '@lody/ui/input';
 import { Separator } from '@lody/ui/separator';
 import { Tooltip } from '@lody/ui/tooltip';
 import { useSessionDoc } from '@/hooks/use-session-doc';
+import { isSessionQueueRevision } from '@lody/shared';
+import { moveOwnerRow, projectedQueue, sessionInputDocument } from '@/lib/session-queue-owner';
 import { getSessionRunConfigDraftTargetKey } from '@/atoms/session-run-config-drafts';
 import { sessionProjectMemberSelectionAtomFamily } from '@/atoms/session-project-member-selection';
 import { useSessionActions } from '@/hooks/use-session-actions';
@@ -4399,6 +4404,11 @@ export const SessionChatInterface = memo(
       () => (sessionDoc?.mq ?? []) as MessageQueueItem[],
       [sessionDoc?.mq]
     );
+    const { inputQueueReceipts, inputQueueClaims, inputQueueHeads } = sessionDoc;
+    const inputEvidence = useMemo(
+      () => sessionInputDocument({ inputQueueReceipts, inputQueueClaims, inputQueueHeads }),
+      [inputQueueReceipts, inputQueueClaims, inputQueueHeads]
+    );
     const hasPendingQueueRecords = useHasPendingQueueRecords(session.id, messageQueue);
     const documentVisible = useDocumentVisible();
     const queuedMessageEdit = useQueuedMessageComposerEdit({
@@ -7764,13 +7774,22 @@ export const SessionChatInterface = memo(
         try {
           if (runtime) {
             const current = await runtime.sendResources.withSessionStore(session.id, (store) => {
-              const queue = store.getState().mq ?? [];
+              const queue = projectedQueue(store.getState());
               const row = queue.find((candidate) => candidate.$cid === item.$cid);
               if (targetTurnId && !guide && !row?.paused && queue[0]?.$cid !== item.$cid) return;
               return row;
             });
             if (!current) return;
             item = current as MessageQueueItem;
+          }
+          if (isSessionQueueRevision(item.$cid)) {
+            if (!runtime) throw new Error(t('sessions.sendError'));
+            const action = !targetTurnId ? 'send' : guide ? 'steer' : 'interrupt';
+            if (action === 'interrupt' && targetTurnId)
+              setInterruptingQueueItem({ cid: item.$cid, turnId: targetTurnId });
+            void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
+            await moveOwnerRow(runtime, session.id, item, action, targetTurnId ?? undefined);
+            return;
           }
           if (targetTurnId && !guide && !item.paused) {
             // The head is already durable. Leave it available for retry if the
@@ -7923,7 +7942,7 @@ export const SessionChatInterface = memo(
     const tryRemoveQueueItem = useCallback(
       async (itemId: string) => {
         try {
-          if (runtime?.writer?.withdrawSessionMessage) {
+          if (!isSessionQueueRevision(itemId) && runtime?.writer?.withdrawSessionMessage) {
             await runtime.writer.withdrawSessionMessage(session.machineId, session.id, itemId);
           } else {
             await removeMessageQueueItem(itemId);
@@ -9411,78 +9430,80 @@ export const SessionChatInterface = memo(
                         fallbackRender={(props) => <MessageListErrorFallback {...props} />}
                       >
                         {/* Key forces remount on session change, preventing scroll state bleed between sessions */}
-                        <MessageSendStatusContext.Provider value={sendingMessageIds}>
-                          <MessageSelectionContext.Provider value={shareSelection.context}>
-                            <SessionAgentFileLinkMenuProvider
-                              session={session}
-                              workspaceId={workspaceId}
-                              isVisible={isVisible}
-                            >
-                              <ExternalLinkBrowserProvider
-                                onOpenUrl={onOpenBrowserUrl}
-                                canOpenManagedPreview={canOpenBrowserLoopbackUrl}
+                        <SessionInputEvidenceContext.Provider value={inputEvidence}>
+                          <MessageSendStatusContext.Provider value={sendingMessageIds}>
+                            <MessageSelectionContext.Provider value={shareSelection.context}>
+                              <SessionAgentFileLinkMenuProvider
+                                session={session}
+                                workspaceId={workspaceId}
+                                isVisible={isVisible}
                               >
-                                <SessionGenuiProvider host={genuiHost}>
-                                  <SessionChatStream
-                                    key={session.id}
-                                    ref={chatStreamRef}
-                                    sessionId={session?.id}
-                                    workspaceId={workspaceId}
-                                    showSenderIdentity={isMultiMember}
-                                    view={conversationView}
-                                    isVisible={isVisible}
-                                    unreadEntry={unreadEntry}
-                                    sessionCreatedAt={session?.createdAt}
-                                    dividerLabel={sessionDividerLabel}
-                                    {...stylex.props(styles.stream)}
-                                    leadingContent={openedByConversationStart}
-                                    emptyState={chatStreamEmptyState}
-                                    trailingContent={streamTrailingContent}
-                                    localUserMessages={pendingMessages.localUserMessages}
-                                    agentActivityLabel={agentActivityLabel}
-                                    agentActivityTone={agentActivityTone}
-                                    agentActivityShimmer={agentActivityShimmer}
-                                    liveTurnActivity={liveTurnActivity}
-                                    historyLive={historyLive}
-                                    presenceLastOutputAt={presenceLastOutputAt}
-                                    onFileDiffClick={onFileDiffClick}
-                                    onFilePathClick={
-                                      onFilePathClick ? handleFilePathClick : undefined
-                                    }
-                                    onOpenHtmlFile={handleOpenHtmlAttachment}
-                                    onOpenFileAttachment={onOpenFileAttachment}
-                                    onAnnotateImage={
-                                      isArchivedSession ? undefined : handleAnnotateImage
-                                    }
-                                    messageFileDiffEntriesByTurn={messageFileDiffEntriesByTurn}
-                                    assistantActions={assistantQuickActions}
-                                    assistantActionsMessageId={latestCompletedProposedPlan?.entryId}
-                                    onCopyContext={handleStreamCopyContext}
-                                    onForkAsText={privateChat ? undefined : handleStreamForkAsText}
-                                    onForkLastAssistant={
-                                      privateChat ? undefined : onForkLastAssistant
-                                    }
-                                    forkDraftUserId={currentUser?.id}
-                                    forkWorktreeAvailability={forkWorktreeAvailability}
-                                    forkNewSessionAvailable={forkNewSessionAvailable}
-                                    onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
-                                    onEditLastUser={
-                                      editableLastUserMessageId ? handleEditLastUser : undefined
-                                    }
-                                    editMentionContext={editMentionContext}
-                                    onResendUndelivered={handleResendUndelivered}
-                                    capacityRetry={capacityRetry ?? undefined}
-                                    forkingAssistantMessageId={forkingAssistantMessageId}
-                                    onNavigateSession={onNavigateSession}
-                                    conversationFontSize={conversationFontSize}
-                                    suppressStickyAutoScrollRef={suppressStickyAutoScrollRef}
-                                    outlineOverlayRoot={outlineOverlayRoot}
-                                  />
-                                </SessionGenuiProvider>
-                              </ExternalLinkBrowserProvider>
-                            </SessionAgentFileLinkMenuProvider>
-                          </MessageSelectionContext.Provider>
-                        </MessageSendStatusContext.Provider>
+                                <ExternalLinkBrowserProvider
+                                  onOpenUrl={onOpenBrowserUrl}
+                                  canOpenManagedPreview={canOpenBrowserLoopbackUrl}
+                                >
+                                  <SessionGenuiProvider host={genuiHost}>
+                                    <SessionChatStream
+                                      key={session.id}
+                                      ref={chatStreamRef}
+                                      sessionId={session?.id}
+                                      workspaceId={workspaceId}
+                                      showSenderIdentity={isMultiMember}
+                                      view={conversationView}
+                                      isVisible={isVisible}
+                                      unreadEntry={unreadEntry}
+                                      sessionCreatedAt={session?.createdAt}
+                                      dividerLabel={sessionDividerLabel}
+                                      {...stylex.props(styles.stream)}
+                                      leadingContent={openedByConversationStart}
+                                      emptyState={chatStreamEmptyState}
+                                      trailingContent={streamTrailingContent}
+                                      localUserMessages={pendingMessages.localUserMessages}
+                                      agentActivityLabel={agentActivityLabel}
+                                      agentActivityTone={agentActivityTone}
+                                      agentActivityShimmer={agentActivityShimmer}
+                                      liveTurnActivity={liveTurnActivity}
+                                      historyLive={historyLive}
+                                      presenceLastOutputAt={presenceLastOutputAt}
+                                      onFileDiffClick={onFileDiffClick}
+                                      onFilePathClick={
+                                        onFilePathClick ? handleFilePathClick : undefined
+                                      }
+                                      onOpenHtmlFile={handleOpenHtmlAttachment}
+                                      onOpenFileAttachment={onOpenFileAttachment}
+                                      onAnnotateImage={
+                                        isArchivedSession ? undefined : handleAnnotateImage
+                                      }
+                                      messageFileDiffEntriesByTurn={messageFileDiffEntriesByTurn}
+                                      assistantActions={assistantQuickActions}
+                                      assistantActionsMessageId={latestCompletedProposedPlan?.entryId}
+                                      onCopyContext={handleStreamCopyContext}
+                                      onForkAsText={privateChat ? undefined : handleStreamForkAsText}
+                                      onForkLastAssistant={
+                                        privateChat ? undefined : onForkLastAssistant
+                                      }
+                                      forkDraftUserId={currentUser?.id}
+                                      forkWorktreeAvailability={forkWorktreeAvailability}
+                                      forkNewSessionAvailable={forkNewSessionAvailable}
+                                      onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
+                                      onEditLastUser={
+                                        editableLastUserMessageId ? handleEditLastUser : undefined
+                                      }
+                                      editMentionContext={editMentionContext}
+                                      onResendUndelivered={handleResendUndelivered}
+                                      capacityRetry={capacityRetry ?? undefined}
+                                      forkingAssistantMessageId={forkingAssistantMessageId}
+                                      onNavigateSession={onNavigateSession}
+                                      conversationFontSize={conversationFontSize}
+                                      suppressStickyAutoScrollRef={suppressStickyAutoScrollRef}
+                                      outlineOverlayRoot={outlineOverlayRoot}
+                                    />
+                                  </SessionGenuiProvider>
+                                </ExternalLinkBrowserProvider>
+                              </SessionAgentFileLinkMenuProvider>
+                            </MessageSelectionContext.Provider>
+                          </MessageSendStatusContext.Provider>
+                        </SessionInputEvidenceContext.Provider>
                       </ErrorBoundary>
                     </div>
 

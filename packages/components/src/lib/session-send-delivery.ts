@@ -78,6 +78,7 @@ export type SessionSendRuntime = Pick<
       | 'contentMode'
       | 'prepareEncryptedDispatch'
       | 'attachmentToken'
+      | 'requestSessionQueueOperation'
       | 'requestSessionCancel'
     >
   >;

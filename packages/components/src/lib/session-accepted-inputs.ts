@@ -87,6 +87,8 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
     { kind: PendingSessionSend['delivery']['kind']; completed: boolean }
   >();
   const hasCompleted = (id: string) => deliveries.get(id)?.completed === true;
+  const fullyHostOwned = (send: PendingSessionSend) =>
+    !!send.operation && !(send.delivery.kind === 'dispatch' && send.delivery.interruptTurnId);
   const rememberDelivery = (send: Pick<PendingSessionSend, 'id' | 'delivery'>) => {
     if (!deliveries.has(send.id))
       deliveries.set(send.id, { kind: send.delivery.kind, completed: false });
@@ -193,12 +195,7 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
       ...row.send,
       creation: row.state === 'confirmed' ? undefined : row.send.creation,
       persisted: true,
-      inputState:
-        sending || row.state === 'queued'
-          ? 'sending'
-          : row.state === 'failed'
-            ? 'sending'
-            : row.state,
+      inputState: sending || row.state === 'queued' ? 'sending' : row.state,
       ...(row.error ? { error: row.error } : {}),
     };
     const found = sends.findIndex((value) => value.id === row.id);
@@ -221,8 +218,7 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
           ...row.send,
           creation: row.state === 'confirmed' ? undefined : row.send.creation,
           persisted: true,
-          inputState:
-            row.state === 'queued' || row.state === 'failed' ? ('sending' as const) : row.state,
+          inputState: row.state === 'queued' ? ('sending' as const) : row.state,
           ...(row.error ? { error: row.error } : {}),
         })),
       ...retained,
@@ -289,6 +285,18 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
         receipt = await step('write', () => ports.write(current.send, signal));
       } else {
         receipt = await step('lookup', () => ports.lookup(current.send, signal));
+        if (
+          receipt.status === 'unobserved' &&
+          row.state === 'confirmed' &&
+          current.send.operation
+        ) {
+          // A stale replica cannot revoke the owner's earlier receipt.
+          // Keep the local body until the matching version is visible.
+          // This operation made no new progress. Do not repeatedly reread
+          // it under the Session lock while the control replica catches up.
+          deliveries.set(row.id, { kind: current.send.delivery.kind, completed: true });
+          return true;
+        }
         if (receipt.status === 'unobserved') {
           // Absence is not non-delivery evidence. The immutable acceptance
           // operation can safely converge with a late original request using
@@ -331,6 +339,11 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
         (await ports.storage.patch(row.id, { state: 'confirmed', error: undefined })) ?? current;
       if (current.canceled) return true;
       resolved({ ...base, state: 'confirmed', stage });
+      // The host has already accepted both the body and the request. There
+      // is no second client-side offer to fence for a versioned Steer.
+      if (fullyHostOwned(current.send)) {
+        deliveries.set(row.id, { kind: current.send.delivery.kind, completed: true });
+      }
       project(current);
       if (!hasCompleted(row.id)) {
         // A guide may already have reached ACP even when no reply made it back.
@@ -404,9 +417,7 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
                 )
               )
                 return;
-              const rows = (await ports.storage.list()).filter(
-                (row) => row.send.sessionId === sessionId
-              );
+              const rows = await ports.storage.list(sessionId);
               let madeProgress = false;
               for (const [index, row] of rows.entries()) {
                 if (signal.aborted || closed) return;
@@ -617,12 +628,7 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
           await priorSaves;
           await ensureInitialized();
           return [
-            ...new Set([
-              ...local,
-              ...(await ports.storage.list())
-                .filter((row) => row.send.sessionId === sessionId)
-                .map((row) => row.id),
-            ]),
+            ...new Set([...local, ...(await ports.storage.list(sessionId)).map((row) => row.id)]),
           ];
         },
         undefined,
@@ -646,7 +652,9 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
             )
           )
             return { ready: false as const, observed: revision };
-          const rows = (await ports.storage.list()).filter((row) => predecessors.has(row.id));
+          const rows = (await ports.storage.list(sessionId)).filter((row) =>
+            predecessors.has(row.id)
+          );
           for (const [index, row] of rows.entries()) {
             if (row.canceled || (hasCompleted(row.id) && row.state === 'confirmed')) continue;
             // Later predecessors plus the held work wait behind this input.
@@ -673,21 +681,48 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
         { protectExit: false }
       ),
     async acknowledgeLanded(ids: Iterable<string>) {
-      const selected = [...ids].filter((id) => hasCompleted(id));
+      const landed = new Set(ids);
+      const selected = sends.filter(
+        (send) =>
+          landed.has(send.id) && (hasCompleted(send.id) || (send.persisted && fullyHostOwned(send)))
+      );
+      if (!selected.length) return;
+      let changed = false;
       await ports.resources.run(
-        async () => {
-          for (const id of selected) {
-            const row = await ports.storage.get(id);
-            if (row?.state === 'confirmed') {
+        async (signal) => {
+          for (const { id, sessionId } of selected) {
+            // Renderer IDs are hints. Serialize with the writer across windows
+            // and read both the durable attempt and its current projection again.
+            const released = await lock(sessionId, signal, async () => {
+              const row = await ports.storage.get(id);
+              if (
+                !row ||
+                row.canceled ||
+                row.send.sessionId !== sessionId ||
+                canceled.has(id) ||
+                signal.aborted ||
+                closed
+              )
+                return false;
+              const confirmed = row.state === 'confirmed' && hasCompleted(id);
+              if (!confirmed && !(fullyHostOwned(row.send) && row.state !== 'queued')) return false;
+              // A matching owner receipt and hydrated revision can arrive
+              // after RPC loss. Inspect only. Never re-offer a landed Steer.
+              if (row.send.operation && !(await ports.visible(row.send, signal))) return false;
+              if (signal.aborted || closed || canceled.has(id)) return false;
               await ports.storage.remove(id);
+              deliveries.set(id, { kind: row.send.delivery.kind, completed: true });
               removeVisible(id);
-            }
+              changed = true;
+              return !confirmed;
+            });
+            if (released) drain(sessionId);
           }
         },
         undefined,
         { protectExit: false }
       );
-      if (selected.length) ports.changed?.();
+      if (changed) ports.changed?.();
     },
     async dispose() {
       if (closed) return;

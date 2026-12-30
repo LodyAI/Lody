@@ -1,4 +1,11 @@
+import { sessionQueueFingerprint } from '@lody/shared';
 import type { PendingSessionSend } from './session-pending-sends';
+
+export function localInputRevision(send: PendingSessionSend) {
+  return send.operation && send.historyBackend
+    ? 'qr1:' + sessionQueueFingerprint(send.workspaceId, send.historyBackend, send.operation)
+    : undefined;
+}
 
 export type SessionSendState = 'sending' | 'failed';
 
@@ -86,9 +93,14 @@ export function selectPendingQueueSends(
   sessionId: string,
   queuedTurnIds: ReadonlySet<string>
 ): PendingSessionSend[] {
-  return sends.filter(
-    (send) => send.sessionId === sessionId && isQueueBoundSend(send) && !queuedTurnIds.has(send.id)
-  );
+  return sends.filter((send) => {
+    if (send.sessionId !== sessionId || !isQueueBoundSend(send)) return false;
+    // Held edits use their original row while it exists. If another
+    // consumer wins, keep the unsaved replacement as a separate draft.
+    if (send.queueReplace && queuedTurnIds.has(send.queueReplace.cid)) return false;
+    if (send.owner && !send.operation) return true;
+    return !queuedTurnIds.has(localInputRevision(send) ?? send.id);
+  });
 }
 
 /** Held composer edits of existing rows in this conversation, by row `cid`. */

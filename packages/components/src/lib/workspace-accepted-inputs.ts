@@ -3,6 +3,8 @@ import {
   getSessionRoomId,
   isLoroRepoDocDeleted,
   isSessionHistoryStatusAwaitingStart,
+  machineSupportsSessionInputOwnership,
+  machineSupportsSessionQueueOperations,
   machineSupportsSessionInputAcceptance,
   machineSupportsSessionInputDispatch,
   normalizeSessionInputBlocks,
@@ -12,6 +14,7 @@ import {
 } from '@lody/shared';
 import i18next from 'i18next';
 import { createAcceptedSessionInputs, SessionInputNotSentError } from './session-accepted-inputs';
+import { acceptOwnerInput } from './session-queue-owner';
 import { createSessionInputStorage } from './session-input-storage';
 import { assertProtectedAttachmentReferences } from './encrypted-session-attachment';
 import { requireEncryptedRoostStreamsOwner } from './encrypted-roost-streams';
@@ -68,10 +71,30 @@ export function createWorkspaceAcceptedInputs(args: {
       throw new SessionInputNotSentError(text('sessions.inputTargetUnavailable'));
     const target = meta?.machineId ?? send.creation?.machineId;
     const backend = meta?.historyBackend ?? send.creation?.historyBackend;
-    if (!send.targetMachineId || target !== send.targetMachineId || backend !== 'roost') {
+    if (
+      !send.targetMachineId ||
+      target !== send.targetMachineId ||
+      (send.operation ? (backend ?? 'loro') !== send.historyBackend : backend !== 'roost')
+    ) {
       throw new SessionInputNotSentError(text('sessions.inputTargetChanged'));
     }
     const machine = await runtime.repo.getDocMeta(getMachineRoomId(send.targetMachineId));
+    if (send.operation) {
+      const supported =
+        send.operation.command.action === 'dispatch'
+          ? machineSupportsSessionInputOwnership
+          : machineSupportsSessionQueueOperations;
+      if (
+        runtime.contentMode !== 'plaintext' ||
+        isLoroRepoDocDeleted(machine) ||
+        !supported(machine?.meta as MachineMeta | undefined) ||
+        send.workspaceId !== args.workspaceId ||
+        meta?.userId !== args.accountId ||
+        send.operation.userId !== args.accountId
+      )
+        throw new SessionInputNotSentError(text('sessions.inputTargetChanged'));
+      return;
+    }
     if (runtime.contentMode === 'e2ee') {
       requireEncryptedRoostStreamsOwner(machine?.meta as MachineMeta | undefined);
       if (send.entry.userId !== args.accountId)
@@ -121,6 +144,7 @@ export function createWorkspaceAcceptedInputs(args: {
     }),
     write: async (send, signal) => {
       await validateTarget(send);
+      if (send.operation) return acceptOwnerInput(runtime, send, signal, false);
       await prepareUserTurnWrite(runtime, send, signal);
       await persistHumanInputReceipt(runtime, send.sessionId, send.entry, signal);
       throwIfSendAborted(signal);
@@ -151,6 +175,7 @@ export function createWorkspaceAcceptedInputs(args: {
     },
     lookup: async (send, signal) => {
       await validateTarget(send);
+      if (send.operation) return acceptOwnerInput(runtime, send, signal, true);
       return runtime.sendResources.withSessionStore(
         send.sessionId,
         async (store) => {
@@ -166,9 +191,14 @@ export function createWorkspaceAcceptedInputs(args: {
       );
     },
     confirmed: (send) => {
-      if (send.delivery.kind !== 'guide') args.onDelivered?.(send.sessionId, send.id);
+      if (!send.operation && send.delivery.kind !== 'guide')
+        args.onDelivered?.(send.sessionId, send.id);
     },
     deliver: async (send, signal, receipt) => {
+      // The host owns activation and Steer. Only a separately requested
+      // interrupt may still need the existing targeted cancel path.
+      if (send.operation && !(send.delivery.kind === 'dispatch' && send.delivery.interruptTurnId))
+        return;
       if (send.delivery.kind === 'dispatch' && receipt.dispatchHandled) {
         if (send.delivery.interruptTurnId && receipt.status === 'accepted' && receipt.active) {
           throwIfSendAborted(signal);

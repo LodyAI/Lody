@@ -179,6 +179,9 @@ import {
   type SendLocalMachineRpcResult,
   type SessionCancelResponse,
   type SessionDispatchTurnResponse,
+  type SessionQueueOperation,
+  matchedSessionQueueResponse,
+  SessionQueueOperationSchema,
   type SessionId,
   SessionLiveStatusResponseSchema,
   type SessionLiveStatusResponse,
@@ -1704,6 +1707,32 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         error: error instanceof Error ? error.message : String(error),
       };
     }
+  };
+
+  const requestSessionQueueOperation = async (
+    raw: SessionQueueOperation,
+    backend: 'loro' | 'roost'
+  ) => {
+    await deps.waitForContentAdmission?.();
+    if (deps.protectedContent) return null;
+    const params = SessionQueueOperationSchema.parse(raw);
+    if (params.command.action === 'dispatch' && params.command.historyBackend !== backend)
+      return null;
+    const machineId = params.machineId as MachineId;
+    if (await canUseLocalMachineRpc(machineId)) {
+      const response = await getLocalMachineRpcSender()?.({
+        machineId,
+        workspaceId,
+        method: 'session/queue-operation',
+        params,
+        timeoutMs: 15_000,
+      });
+      return response?.ok
+        ? matchedSessionQueueResponse(response.result, workspaceId, backend, params)
+        : null;
+    }
+    if (deps.isLocalControlMachine?.(machineId)) return null;
+    return (await getMachineRpcClient(machineId)).requestSessionQueueOperation(params, backend);
   };
 
   const requestSessionSteer = async (
@@ -3905,6 +3934,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestLocalMcpAuthentication,
     requestSessionLiveStatus,
     requestSessionCancel,
+    requestSessionQueueOperation,
     requestSessionSteer,
     requestSessionGoal,
     requestSessionTerminate,

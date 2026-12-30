@@ -19,9 +19,13 @@ export type PendingSessionSend = UserTurnSend & {
   /** Set when preparation or the local write failed; blocks the conversation's FIFO. */
   error?: string;
   sequence: number;
-  /** Frozen backend at admission; ready Roost inputs have a separate durable owner. */
+  /** Captured before attachment preparation. A changed machine cannot renegotiate an admitted input. */
+  owner?: { operationId: string; leaseId?: string };
+  /** Exact actionable body saved in the per-account input store before RPC. */
+  operation?: import('@lody/shared').SessionQueueOperation;
+  /** Frozen backend at admission. */
   historyBackend?: 'loro' | 'roost';
-  inputState?: 'saving' | 'sending' | 'unknown' | 'confirmed';
+  inputState?: 'saving' | 'sending' | 'failed' | 'unknown' | 'confirmed';
   persisted?: boolean;
 };
 

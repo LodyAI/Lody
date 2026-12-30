@@ -1,5 +1,12 @@
 import { z } from 'zod';
-import { HistoryEntryWriteSchema, SessionInputBlockSchema, parseHistoryWrite } from '@lody/shared';
+import i18next from 'i18next';
+import {
+  SessionQueueOperationSchema,
+  sessionQueueFingerprint,
+  HistoryEntryWriteSchema,
+  SessionInputBlockSchema,
+  parseHistoryWrite,
+} from '@lody/shared';
 import { encryptedLocalInstance, type E2eeLocalDataIdentity } from './e2ee-local-data';
 import type { PendingSessionSend } from './session-pending-sends';
 
@@ -8,7 +15,10 @@ export const SESSION_INPUT_DATABASE = 'lody-session-inputs-v1';
 const INPUTS = 'inputs';
 const ORDER = 'order';
 export type StoredSessionInput = {
-  version: 1;
+  // V1 readers strip unfamiliar fields. V2 keeps them from reinterpreting a
+  // Roost owner operation as an ordinary, unbound request after a rollback.
+  version: 1 | 2;
+  operationFingerprint?: string;
   accountId: string;
   workspaceId: string;
   id: string;
@@ -19,61 +29,95 @@ export type StoredSessionInput = {
   deliveryStarted: boolean;
   error?: string;
 };
-const sendSchema = z
-  .object({
-    id: z.string().min(1),
-    sessionId: z.string().min(1),
-    workspaceId: z.string().min(1),
-    targetMachineId: z.string().min(1),
-    historyBackend: z.literal('roost'),
-    entry: HistoryEntryWriteSchema,
-    creation: z.record(z.string(), z.json()).optional(),
-    queue: z.record(z.string(), z.json()).optional(),
-    delivery: z.discriminatedUnion('kind', [
-      z.object({ kind: z.literal('history') }),
-      z.object({ kind: z.literal('dispatch'), interruptTurnId: z.string().min(1).optional() }),
-      z.object({ kind: z.literal('queue') }),
-      z.object({ kind: z.literal('guide'), expectedTurnId: z.string().min(1) }),
-    ]),
-    attachments: z.array(
-      z.object({
-        id: z.string().min(1),
-        kind: z.enum(['image', 'file']),
-        name: z.string(),
-        mimeType: z.string(),
-        lastModified: z.number().finite(),
-        ready: SessionInputBlockSchema,
-      })
-    ),
-    sequence: z.number().int().positive(),
-  })
-  .superRefine((send, ctx) => {
-    if (send.id !== send.entry.id || send.entry.role !== 'user' || !send.entry.userId?.trim()) {
-      ctx.addIssue({ code: 'custom', message: 'Invalid stored input identity' });
-    }
-  });
-const recordSchema = z
-  .object({
-    version: z.literal(1),
-    accountId: z.string().min(1),
-    workspaceId: z.string().min(1),
-    id: z.string().min(1),
-    sequence: z.number().int().positive(),
-    send: sendSchema,
-    state: z.enum(['queued', 'unknown', 'confirmed', 'failed']),
-    canceled: z.boolean(),
-    deliveryStarted: z.boolean(),
-    error: z.string().optional(),
-  })
-  .superRefine((row, ctx) => {
+const readableSend = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  targetMachineId: z.string().min(1),
+  historyBackend: z.enum(['loro', 'roost']),
+  owner: z.object({ operationId: z.string().min(1), leaseId: z.string().optional() }).optional(),
+  operation: SessionQueueOperationSchema.optional(),
+  queueReplace: z.object({ cid: z.string().min(1) }).optional(),
+  entry: HistoryEntryWriteSchema,
+  creation: z.record(z.string(), z.json()).optional(),
+  queue: z.record(z.string(), z.json()).optional(),
+  delivery: z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('history') }),
+    z.object({ kind: z.literal('dispatch'), interruptTurnId: z.string().min(1).optional() }),
+    z.object({ kind: z.literal('queue') }),
+    z.object({ kind: z.literal('guide'), expectedTurnId: z.string().min(1) }),
+  ]),
+  attachments: z.array(
+    z.object({
+      id: z.string().min(1),
+      kind: z.enum(['image', 'file']),
+      name: z.string(),
+      mimeType: z.string(),
+      lastModified: z.number().finite(),
+      ready: SessionInputBlockSchema,
+    })
+  ),
+  sequence: z.number().int().positive(),
+});
+const sendSchema = readableSend.superRefine((send, ctx) => {
+  const op = send.operation;
+  const command = op?.command;
+  if (op || send.owner || send.historyBackend !== 'roost') {
     if (
-      row.id !== row.send.id ||
-      row.workspaceId !== row.send.workspaceId ||
-      row.sequence !== row.send.sequence
+      !op ||
+      op.operationId !== send.owner?.operationId ||
+      op.userId !== send.entry.userId ||
+      op.machineId !== send.targetMachineId ||
+      op.sessionId !== send.sessionId ||
+      !(command?.action === 'dispatch'
+        ? command.inputId === send.entry.id &&
+          command.historyBackend === send.historyBackend &&
+          (send.delivery.kind === 'guide'
+            ? command.expectedTurnId === send.delivery.expectedTurnId
+            : send.delivery.kind === 'dispatch' && !command.expectedTurnId)
+        : send.delivery.kind === 'queue' &&
+          (command?.action === 'enqueue'
+            ? command.inputId === send.entry.id && !send.queueReplace
+            : command?.action === 'save' &&
+              command.revisionId === send.queueReplace?.cid &&
+              command.leaseId === send.owner.leaseId &&
+              op.operationId === send.id))
     ) {
-      ctx.addIssue({ code: 'custom', message: 'Invalid stored input scope' });
+      ctx.addIssue({ code: 'custom', message: 'Invalid stored Session owner binding' });
     }
-  });
+  }
+  if (
+    (send.id !== send.entry.id && command?.action !== 'save') ||
+    send.entry.role !== 'user' ||
+    !send.entry.userId?.trim()
+  ) {
+    ctx.addIssue({ code: 'custom', message: 'Invalid stored input identity' });
+  }
+});
+const recordFields = z.object({
+  version: z.union([z.literal(1), z.literal(2)]),
+  operationFingerprint: z.string().optional(),
+  accountId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  id: z.string().min(1),
+  sequence: z.number().int().positive(),
+  send: sendSchema,
+  state: z.enum(['queued', 'unknown', 'confirmed', 'failed']),
+  canceled: z.boolean(),
+  deliveryStarted: z.boolean(),
+  error: z.string().optional(),
+});
+// Only for display. A corrupt wire request must not become a legacy send.
+const recoverableBody = recordFields.extend({ send: readableSend.omit({ operation: true }) });
+const recordSchema = recordFields.superRefine((row, ctx) => {
+  if (
+    row.id !== row.send.id ||
+    row.workspaceId !== row.send.workspaceId ||
+    row.sequence !== row.send.sequence
+  ) {
+    ctx.addIssue({ code: 'custom', message: 'Invalid stored input scope' });
+  }
+});
 const request = <T>(req: IDBRequest<T>) =>
   new Promise<T>((resolve, reject) => {
     req.onsuccess = () => resolve(req.result);
@@ -97,6 +141,23 @@ export function createSessionInputStorage(
     ? `${SESSION_INPUT_DATABASE}:${encryptedLocalInstance(identity)}`
     : SESSION_INPUT_DATABASE;
   const scope = [accountId, workspaceId];
+  // The v1 reader rejects its entire workspace if any row has an unknown
+  // version. A compound key cannot alias a v1 string, even for a custom
+  // workspace ID. Keep one database, transaction and admission counter.
+  const ownedWorkspace = [workspaceId, 2];
+  const ownedScope = [accountId, ownedWorkspace];
+  const scopes = [scope, ownedScope];
+  const pack = (row: StoredSessionInput) =>
+    row.version === 2 ? { ...row, workspaceId: ownedWorkspace } : row;
+  const unpack = (value: unknown): unknown => {
+    const row = value as { version?: unknown; workspaceId?: unknown } | null;
+    const key = row?.workspaceId;
+    if (!Array.isArray(key)) return row;
+    // Keep the Session identity on a damaged envelope so its FIFO stays fenced.
+    if (row?.version !== 2 || key.length !== 2 || key[0] !== workspaceId || key[1] !== 2)
+      return row;
+    return { ...row, workspaceId };
+  };
   let opening: Promise<IDBDatabase> | undefined;
   let closed = false;
   const open = () => {
@@ -202,33 +263,106 @@ export function createSessionInputStorage(
     if (
       !parsed.success ||
       parsed.data.accountId !== accountId ||
-      parsed.data.workspaceId !== workspaceId
+      parsed.data.workspaceId !== workspaceId ||
+      parsed.data.send.workspaceId !== workspaceId ||
+      (parsed.data.version === 2) !== !!parsed.data.send.operation ||
+      (parsed.data.send.operation
+        ? parsed.data.send.operation.userId !== accountId ||
+          parsed.data.operationFingerprint !==
+            sessionQueueFingerprint(
+              workspaceId,
+              parsed.data.send.historyBackend,
+              parsed.data.send.operation
+            )
+        : parsed.data.operationFingerprint !== undefined)
     ) {
       throw new Error('Invalid stored input; recovery stopped without sending it');
     }
     return parsed.data as unknown as StoredSessionInput;
   };
-  const key = (id: string) => [...scope, id];
+  // Recovery across windows reads the whole scope. A bad row stays in
+  // IDB and fences only its own FIFO, without being writable or retryable.
+  const projectDamaged = (value: unknown): StoredSessionInput | undefined => {
+    const parsed = recoverableBody.safeParse(value);
+    if (!parsed.success) return;
+    const { data: row } = parsed;
+    if (
+      row.accountId !== accountId ||
+      row.workspaceId !== workspaceId ||
+      row.send.workspaceId !== workspaceId ||
+      row.send.entry.userId !== accountId ||
+      row.send.entry.role !== 'user' ||
+      row.id !== row.send.id ||
+      row.sequence !== row.send.sequence ||
+      !row.send.owner
+    )
+      return;
+    return {
+      ...row,
+      state: 'failed',
+      canceled: false,
+      error: i18next.t('sessions.inputStorageUnavailable') ?? 'sessions.inputStorageUnavailable',
+    } as unknown as StoredSessionInput;
+  };
+  const conflict = () => new Error('Stored input identity was reused across protocol versions');
+  const find = async (store: IDBObjectStore, id: string) => {
+    const [legacy, owned] = await Promise.all(
+      scopes.map((prefix) => request<unknown>(store.get([...prefix, id])))
+    );
+    if (legacy !== undefined && owned !== undefined) throw conflict();
+    if (owned !== undefined) return { row: decode(unpack(owned)), key: [...ownedScope, id] };
+    if (legacy !== undefined) return { row: decode(legacy), key: [...scope, id] };
+  };
   return {
-    list: () =>
-      transact('readonly', async (tx) =>
-        (await request<unknown[]>(tx.objectStore(INPUTS).index('scope').getAll(scope)))
-          .map(decode)
-          .sort((a, b) => a.sequence - b.sequence)
-      ),
-    get: (id: string) =>
+    list: (sessionId?: string) =>
       transact('readonly', async (tx) => {
-        const value: unknown = await request(tx.objectStore(INPUTS).get(key(id)));
-        return value === undefined ? undefined : decode(value);
+        const index = tx.objectStore(INPUTS).index('scope');
+        const values = await Promise.all(
+          scopes.map((prefix) => request<unknown[]>(index.getAll(prefix)))
+        );
+        // A downgraded writer cannot see the other range. A reused key
+        // puts both copies in doubt, even if their Sessions differ.
+        const seen = new Set<string>();
+        const collisions = new Set<string>();
+        const entries = values.flat().map((stored) => {
+          const value = unpack(stored);
+          const row = value as { id?: string; send?: { sessionId?: unknown } } | null;
+          const id = row?.id;
+          if (id) {
+            if (seen.has(id)) collisions.add(id);
+            seen.add(id);
+          }
+          return { value, id, session: row?.send?.sessionId };
+        });
+        const rows: StoredSessionInput[] = [];
+        for (const { value, id, session } of entries) {
+          if (sessionId !== undefined && session !== sessionId) continue;
+          if (id && collisions.has(id)) {
+            if (sessionId !== undefined) throw conflict();
+            const damaged = projectDamaged(value);
+            if (damaged) rows.push(damaged);
+            continue;
+          }
+          try {
+            rows.push(decode(value));
+          } catch (error) {
+            const damaged = projectDamaged(value);
+            if (damaged) rows.push(damaged);
+            else if (sessionId !== undefined) throw error;
+          }
+        }
+        return rows.sort((a, b) => a.sequence - b.sequence);
       }),
+    get: (id: string) =>
+      transact('readonly', async (tx) => (await find(tx.objectStore(INPUTS), id))?.row),
     save: (send: PendingSessionSend) =>
       transact('readwrite', async (tx) => {
         const store = tx.objectStore(INPUTS);
         const order = tx.objectStore(ORDER);
-        // Queue each independent pair together. In a busy renderer each
+        // Read both versions and the order together. In a busy renderer each
         // additional request after an await can cost a full render.
         const [existing, previous] = await Promise.all([
-          request<unknown>(store.get(key(send.id))),
+          find(store, send.id),
           request<unknown>(order.get(scope)),
         ]);
         const clean = (sequence: number) =>
@@ -242,7 +376,7 @@ export function createSessionInputStorage(
             attachments: send.attachments.map(({ source: _source, ...attachment }) => attachment),
           });
         if (existing !== undefined) {
-          const prior = decode(existing);
+          const prior = existing.row;
           if (JSON.stringify(prior.send) !== JSON.stringify(clean(prior.sequence)))
             throw new Error('Stored input identity was reused with different content');
           return prior;
@@ -254,12 +388,20 @@ export function createSessionInputStorage(
           throw new Error('Invalid input admission order');
         const sequence = (typeof previous === 'number' ? previous : 0) + 1;
         const row = decode({
-          version: 1,
+          version: send.operation ? 2 : 1,
           accountId,
           workspaceId,
           id: send.id,
           sequence,
           send: clean(sequence),
+          ...(send.operation &&
+            send.historyBackend && {
+              operationFingerprint: sessionQueueFingerprint(
+                workspaceId,
+                send.historyBackend,
+                send.operation
+              ),
+            }),
           state: 'queued',
           canceled: false,
           deliveryStarted: false,
@@ -267,7 +409,7 @@ export function createSessionInputStorage(
         // transact waits for the whole transaction and propagates an abort
         // from either write, including a duplicate input id.
         order.put(sequence, scope);
-        store.add(row);
+        store.add(pack(row));
         return row;
       }),
     patch: (
@@ -278,23 +420,31 @@ export function createSessionInputStorage(
     ) =>
       transact('readwrite', async (tx) => {
         const store = tx.objectStore(INPUTS);
-        const value: unknown = await request(store.get(key(id)));
-        if (value === undefined) return undefined;
-        const row = decode({ ...decode(value), ...patch });
-        await request(store.put(row));
+        const existing = await find(store, id);
+        if (!existing) return undefined;
+        const row = decode({ ...existing.row, ...patch });
+        // Earlier v2 drafts share the v1 range. Move them on the next
+        // checkpoint atomically, without ever rebuilding the wire request.
+        if (row.version === 2 && existing.key[1] === workspaceId)
+          await request(store.delete(existing.key));
+        await request(store.put(pack(row)));
         return row;
       }),
     /** Terminal authenticated membership removal only, after this workspace stops. */
     removeWorkspace: () =>
       transact('readwrite', async (tx) => {
         const store = tx.objectStore(INPUTS);
-        const keys = await request(store.index('scope').getAllKeys(scope));
-        for (const owned of keys) await request(store.delete(owned));
+        for (const prefix of scopes) {
+          const keys = await request(store.index('scope').getAllKeys(prefix));
+          for (const key of keys) await request(store.delete(key));
+        }
         await request(tx.objectStore(ORDER).delete(scope));
       }),
     remove: (id: string) =>
       transact('readwrite', async (tx) => {
-        await request(tx.objectStore(INPUTS).delete(key(id)));
+        const store = tx.objectStore(INPUTS);
+        const existing = await find(store, id);
+        if (existing) await request(store.delete(existing.key));
       }),
     close: async () => {
       closed = true;

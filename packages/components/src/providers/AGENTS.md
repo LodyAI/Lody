@@ -124,14 +124,10 @@ Replacement contract: [shared rules](../../../shared/AGENTS.md#session-history).
 
 Validate protected attachment manifests before history writes. Queue records bind their workspace. Encrypted Roost requires the owner’s advertised capability and persists signed input before delivery.
 
-`sendResources` owns preparation/I/O/borrows; cancel/join before transports/caches
-close. Only caches dispose stores. Loro commits locally, then dispatches best-effort.
-Roost freezes input/target and shares ordered leases with queues. Ordinary input
-negotiates `sessionInputDispatch` v1: one owner request commits history and activation;
-the sender uses its receipt, without history readback or second dispatch RPC.
-Guide handoff needs an owner receipt. Archive/delete cancel durable work beyond local
-snapshots and join leases (archive after committing; restore retries unconfirmed cleanup).
-Unready Blobs stay in memory; uncertain steers never replay.
+`sendResources` owns preparation, I/O and borrows. Cancel and join before closing transports or caches. Only caches dispose stores.
+Persist [owner requests](../lib/session-queue-owner.ts) before delivery. Serialize by Session. Require matching visible revisions for cleanup.
+Legacy Loro commits before best-effort dispatch. Legacy Roost freezes input and target, orders queues and activates via `sessionInputDispatch` v1 without redispatch. Guides require receipts. Archive and delete cancel durable work across windows and join leases. Commit archive first and retry cleanup on restore.
+Unready Blobs stay in memory. Never replay uncertain Steers.
 [Decision](../../../../.agents/notes/implemented/architecture/2026-10-13-backend-independent-send-acceptance.md).
 
 - Protected leases retain the captured account/reader through confirmed close. Preallocate leases

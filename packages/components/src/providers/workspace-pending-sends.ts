@@ -1,3 +1,8 @@
+import {
+  prepareOwnerInput,
+  ownerInputVisible,
+  renewHeldOwnerEdit,
+} from '../lib/session-queue-owner';
 import { isElectronRenderer } from '../lib/electron';
 import { resolveAttachmentRoute } from '../lib/session-attachment-routing';
 import { assertProtectedAttachmentReferences } from '../lib/encrypted-session-attachment';
@@ -24,13 +29,23 @@ import { throwIfSendAborted } from '../lib/session-send-resources';
 import { QUEUED_EDIT_RENEW_INTERVAL_MS } from '../lib/queued-edit-lease';
 
 /** Refresh a held edit's row lease every interval until stopped. */
-function holdQueuedEditLease(runtime: SessionSendRuntime, sessionId: SessionId, cid: string) {
+function holdQueuedEditLease(
+  runtime: SessionSendRuntime & { workspaceId: string; accountId: string },
+  send: PendingSessionSend,
+  cid: string
+) {
+  const { sessionId } = send;
   const renew = () => {
-    void runtime.writer
-      .updateSessionMessage(sessionId, cid, { isEditing: true, editingStartedAt: getServerNow() })
-      .catch((error: unknown) => {
-        console.warn('Failed to renew a queued edit lease', { sessionId, cid, error });
-      });
+    void (
+      send.owner
+        ? renewHeldOwnerEdit(runtime, send)
+        : runtime.writer.updateSessionMessage(sessionId, cid, {
+            isEditing: true,
+            editingStartedAt: getServerNow(),
+          })
+    ).catch((error: unknown) => {
+      console.warn('Failed to renew a queued edit lease', { sessionId, cid, error });
+    });
   };
   const timer = setInterval(renew, QUEUED_EDIT_RENEW_INTERVAL_MS);
   return () => clearInterval(timer);
@@ -59,6 +74,7 @@ export function createWorkspacePendingSends(args: {
       runtime.sendResources.withSessionStore(
         send.sessionId,
         (store) => {
+          if (send.operation) return ownerInputVisible(send, store);
           const index = store.history.indexOf(send.id);
           return index >= 0 && store.history.turn(index) !== undefined;
         },
@@ -74,7 +90,11 @@ export function createWorkspacePendingSends(args: {
       // An edit holds its row while it prepares: keep the CLI's editing lease
       // fresh until the replacement lands (or the edit is canceled).
       const stopLease = send.queueReplace
-        ? holdQueuedEditLease(runtime, send.sessionId, send.queueReplace.cid)
+        ? holdQueuedEditLease(
+            { ...runtime, workspaceId: args.workspaceId, accountId: args.accountId },
+            send,
+            send.queueReplace.cid
+          )
         : undefined;
       try {
         return await prepareDraftAttachments({
@@ -106,12 +126,13 @@ export function createWorkspacePendingSends(args: {
             requireEncryptedRoostStreamsOwner(machine?.meta as MachineMeta | undefined);
           }
         }
-        if (send.historyBackend !== 'roost') return writeUserTurn(runtime, send, owned);
+        if (!send.owner && send.historyBackend !== 'roost')
+          return writeUserTurn(runtime, send, owned);
         const predecessors = (await barriers.get(send.id)) ?? [];
-        if (!send.queue) {
+        if (send.owner || !send.queue) {
           throwIfSendAborted(owned);
           if (!inputOwner.getSnapshot().some((input) => input.id === send.id))
-            inputOwner.enqueue(send);
+            inputOwner.enqueue(prepareOwnerInput(send));
           return inputOwner.afterInputs(
             send.sessionId,
             [...predecessors, send.id],
@@ -124,7 +145,7 @@ export function createWorkspacePendingSends(args: {
         });
       }, signal),
     deliver: (send) =>
-      send.historyBackend === 'roost' && !send.queue
+      send.owner || (send.historyBackend === 'roost' && !send.queue)
         ? Promise.resolve()
         : deliverUserTurn(runtime, send),
   });
@@ -176,6 +197,8 @@ export function createWorkspacePendingSends(args: {
       snapshot.some((send) => send.sessionId === sessionId && send.creation),
     enqueue(send: Parameters<typeof held.enqueue>[0]) {
       if (send.workspaceId !== args.workspaceId) throw new Error('attachment_workspace_mismatch');
+      if (send.owner && send.entry.userId !== args.accountId)
+        throw new Error('input_account_mismatch');
       if (runtime.contentMode === 'e2ee') {
         assertProtectedAttachmentReferences([
           ...normalizeSessionInputBlocks(send.entry.inputConfig?.inputBlocks, ''),
@@ -184,21 +207,21 @@ export function createWorkspacePendingSends(args: {
       }
       admissionOrder.set(send.id, ++nextAdmission);
       if (
-        send.historyBackend === 'roost' &&
-        !send.queue &&
+        (send.owner || (send.historyBackend === 'roost' && !send.queue)) &&
         !send.attachments.some((attachment) => !attachment.ready) &&
         !held.hasSession(send.sessionId)
       )
-        inputOwner.enqueue(send);
+        inputOwner.enqueue(prepareOwnerInput(send));
       else {
-        if (send.historyBackend === 'roost') {
+        if (send.owner || send.historyBackend === 'roost') {
           const barrier = inputOwner.capturePredecessors(send.sessionId);
           void barrier.catch(() => {});
           barriers.set(send.id, barrier);
         }
         held.enqueue(send);
       }
-      if (send.historyBackend === 'roost' && !send.queue) inputOwner.rememberDelivery(send);
+      if (send.owner || (send.historyBackend === 'roost' && !send.queue))
+        inputOwner.rememberDelivery(send);
     },
     retry(id: string) {
       // Prepared sends remain held until the durable input finishes delivery.
