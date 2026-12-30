@@ -14,6 +14,10 @@
 //! lists the distinct build requirements for the TypeScript and Rust daemons.
 #![allow(clippy::disallowed_methods)]
 
+#[path = "support/selfhost.rs"]
+mod selfhost;
+use selfhost::{call, command, must, saved_config, send_turn, session_raw};
+
 use lody_core::{ExecutionIntentV2, IntentKind};
 use lody_mobile_projection::session_input::{Receipt, host_queue};
 use lody_mobile_uniffi::{
@@ -259,34 +263,6 @@ impl Checks {
             self.0.push(format!("{label}: {detail}"));
         }
     }
-}
-
-fn call(client: &MobileLodyClient, method: &str, params: Value) -> Result<Value, String> {
-    client
-        .runtime_call(method.into(), params.to_string())
-        .map(|raw| serde_json::from_str(&raw).expect("reply json"))
-        .map_err(|e| format!("{e:?}"))
-}
-
-fn must(client: &MobileLodyClient, method: &str, params: Value) -> Value {
-    call(client, method, params).unwrap_or_else(|e| panic!("{method} failed: {e}"))
-}
-
-fn command(client: &MobileLodyClient, cmd: Value) -> Result<Value, String> {
-    let raw = client
-        .execute_json(json!({ "schemaVersion": 1, "command": cmd }).to_string())
-        .map_err(|e| format!("{e:?}"))?;
-    Ok(serde_json::from_str::<Value>(&raw).expect("command reply")["reply"]["data"].clone())
-}
-
-/// The raw session document and Meta fields exactly as persisted in the Repo.
-fn session_raw(client: &MobileLodyClient, ws: &str, sid: &str) -> Value {
-    command(
-        client,
-        json!({ "domain": "session", "action": "get", "workspace_id": ws,
-                "session_id": sid, "payload": {} }),
-    )
-    .unwrap_or_else(|e| panic!("session get {sid}: {e}"))
 }
 
 fn roost_turns(client: &MobileLodyClient, ws: &str, sid: &str) -> Value {
@@ -739,9 +715,8 @@ fn chat_turns_journey() {
         "hold barrier never entered",
     );
     let cleared_id = "0f1e2d3c-4b5a-4968-8776-655443322101";
-    let queued = call(
+    let queued = send_turn(
         &client,
-        "sendTurn",
         json!({ "sessionId": sid_a, "machineId": machine, "id": cleared_id,
                 "text": "Clear the Role", "agentRoleId": { "value": null } }),
     );
@@ -770,11 +745,13 @@ fn chat_turns_journey() {
         })
     };
     let raw = session_raw(&client, &ws, sid_a);
-    let cleared = queued_row(&raw, cleared_id);
-    let cfg = cleared.as_ref().map(|r| &r["acpSessionConfig"]);
+    let cfg = saved_config(&raw, cleared_id);
     checks.check(
         "sendTurn agentRoleId {value:null} persists an explicit clear",
-        cfg.is_some_and(|c| c.get("agentRoleId") == Some(&Value::Null)),
+        queued_row(&raw, cleared_id).is_some()
+            && cfg
+                .as_ref()
+                .is_some_and(|c| c.get("agentRoleId") == Some(&Value::Null)),
         format!("{cfg:?}"),
     );
     let role_id = "0f1e2d3c-4b5a-4968-8776-655443322102";
