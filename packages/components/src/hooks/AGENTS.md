@@ -40,10 +40,9 @@ Edit `AGENTS.md` only. [Background](README.md).
   needing explicit error/retry UI read `useCloudQueryState`. Auth recovery stays
   separate. [Implementation](README.md#cloud-query-recovery).
 
-- Cloud auth recovery has a per-session budget and per-attempt deadline; loading or
-  visibility changes never reset it. Exhaustion requires explicit retry or sign-in.
-  Preserve mounted routes and local data.
-  [Contract](../../../../specs/auth-recovery.md).
+- [Cloud auth recovery](../../../../specs/auth-recovery.md) preserves mounted routes
+  and local data. Pause attempts during Convex disconnection. Reconnection, loading
+  and visibility changes never reset the budget. Exhaustion requires explicit retry or sign-in.
 
 - Provider overrides govern model catalogs and command previews. Sessions own actual commands.
 
@@ -68,8 +67,8 @@ Edit `AGENTS.md` only. [Background](README.md).
   rotation/success fences old responses. Transport failure or a userless in-flight read never
   signs out a recoverable user; root invalidation respects the native-login fence.
   `getAuthRecoverySupervisor`/`acquireAuthRecoverySupervisor` likewise own one room per
-  session/restart owner for the per-session budget, deadlines, availability pause and
-  automatic-command fence. `AuthenticatedConvexProvider` only bridges SDK auth state,
+  session/restart owner for the per-session budget, per-attempt deadlines, availability pause and
+  automatic-command fence. `AuthenticatedConvexProvider` only bridges SDK auth and connection state,
   borrows/releases that room, projects its snapshot and renders the nonmodal notice.
 - `setSessionParentConversation` enforces `assertCanManageSessions`, reloads the target
   and candidate ancestor chain fresh from `runtime.repo.getDocMeta` via

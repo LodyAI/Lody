@@ -500,7 +500,9 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
   };
   const persist = (owned: PendingSessionSend) => {
     if (closed || canceled.has(owned.id) || saving.has(owned.id)) return;
-    publish(sends.map((send) => (send.id === owned.id ? { ...send, error: undefined } : send)));
+    if (owned.error !== undefined) {
+      publish(sends.map((send) => (send.id === owned.id ? { ...send, error: undefined } : send)));
+    }
     const predecessor = saveTail;
     let saved = false;
     const work = ports.resources
