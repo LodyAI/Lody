@@ -39,6 +39,7 @@ import {
 } from '@/components/sessions/pr-merge-method';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
+import { sendBotInboxAction } from '@/lib/bot-inbox-client';
 import {
   isGitHubOperationTokenConnectionLostError,
   withGitHubOperationTokenRetry,
@@ -60,6 +61,7 @@ import { useAcceptBotTasks } from './bot-task-board';
 import type { BotTaskBoardRow } from './bot-task-board-model';
 
 export type BotBubbleActionExecutionRequest = {
+  readonly inboxCardId?: string;
   readonly turnId: string;
   readonly bubbleId: string;
   readonly bubbleBody: string;
@@ -70,6 +72,7 @@ export type BotBubbleActionExecutionRequest = {
 };
 
 export type BotCardFeedbackRequest = {
+  readonly inboxCardId?: string;
   readonly turnId: string;
   readonly bubbleId: string;
   readonly cardTitle: string;
@@ -80,6 +83,7 @@ export type BotCardFeedbackRequest = {
 };
 
 export type BotCardDismissRequest = {
+  readonly inboxCardId?: string;
   readonly turnId: string;
   readonly bubbleId: string;
 };
@@ -190,7 +194,43 @@ export function useBotActionExecutor(options: {
   const { addSessionHistory, requestSessionDispatch, touchSessionActivity } = useSessionActions();
 
   const persistActionResolution = useCallback(
-    async (turnId: string, bubbleId: string, actionId: string, resolution: BotActionResolution) => {
+    async (
+      turnId: string,
+      bubbleId: string,
+      actionId: string,
+      resolution: BotActionResolution,
+      inboxCardId?: string
+    ) => {
+      if (inboxCardId && runtime && currentWorkspaceId) {
+        const meta = store.get(sessionMetaAtomFamily(getSessionRoomId(coordinatorSessionId))) as
+          | SessionMeta
+          | undefined;
+        if (!meta?.machineId) throw new Error('Bot session machine is unavailable');
+        const action =
+          actionId === BOT_CARD_DISMISSED_ACTION_ID
+            ? { kind: 'dismiss' as const, cardId: inboxCardId }
+            : actionId === BOT_CUSTOM_FEEDBACK_ACTION_ID
+              ? {
+                  kind: 'resolve' as const,
+                  cardId: inboxCardId,
+                  ...(resolution.summary ? { note: resolution.summary } : {}),
+                }
+              : {
+                  kind: 'resolve' as const,
+                  cardId: inboxCardId,
+                  optionId: actionId,
+                  ...(resolution.summary ? { note: resolution.summary } : {}),
+                };
+        const settled = await sendBotInboxAction({
+          machineId: meta.machineId,
+          workspaceId: currentWorkspaceId,
+          sessionId: coordinatorSessionId,
+          action,
+        });
+        if (!settled.ok) {
+          throw new Error(settled.error ?? 'Failed to settle Bot Inbox card');
+        }
+      }
       if (!runtime) return;
       await runtime.sendResources.withSessionStore(coordinatorSessionId, async (sessionStore) => {
         await sessionStore.sessionData.commands.applyHistoryAction({
@@ -202,7 +242,7 @@ export function useBotActionExecutor(options: {
         });
       });
     },
-    [coordinatorSessionId, runtime]
+    [coordinatorSessionId, currentWorkspaceId, runtime, store]
   );
 
   const dispatchCoordinatorTriggerAction = useCallback(
@@ -564,8 +604,16 @@ export function useBotActionExecutor(options: {
 
   const executeBubbleAction = useCallback(
     async (req: BotBubbleActionExecutionRequest) => {
-      const { action, turnId, bubbleId, bubbleBody, bubbleReplyTo, activeThreadRootId, cardKind } =
-        req;
+      const {
+        action,
+        inboxCardId,
+        turnId,
+        bubbleId,
+        bubbleBody,
+        bubbleReplyTo,
+        activeThreadRootId,
+        cardKind,
+      } = req;
       const { intent } = action;
 
       if (intent.kind === 'client_command') {
@@ -581,11 +629,17 @@ export function useBotActionExecutor(options: {
           tasks,
         });
         if (result?.persistResolution) {
-          await persistActionResolution(turnId, bubbleId, action.id, {
-            status: 'executed',
-            resolvedAt: getServerNow(),
-            ...(result.summary ? { summary: result.summary } : {}),
-          });
+          await persistActionResolution(
+            turnId,
+            bubbleId,
+            action.id,
+            {
+              status: 'executed',
+              resolvedAt: getServerNow(),
+              ...(result.summary ? { summary: result.summary } : {}),
+            },
+            inboxCardId
+          );
         }
         return;
       }
@@ -617,20 +671,32 @@ export function useBotActionExecutor(options: {
               dispatch: true,
               onAccepted: () => {
                 persistedOnAccept = true;
-                void persistActionResolution(turnId, bubbleId, action.id, {
-                  status: 'executed',
-                  resolvedAt: getServerNow(),
-                });
+                void persistActionResolution(
+                  turnId,
+                  bubbleId,
+                  action.id,
+                  {
+                    status: 'executed',
+                    resolvedAt: getServerNow(),
+                  },
+                  inboxCardId
+                );
               },
             }),
           touchSessionActivity,
           requestSessionDispatch,
         });
         if (!persistedOnAccept) {
-          await persistActionResolution(turnId, bubbleId, action.id, {
-            status: 'executed',
-            resolvedAt: getServerNow(),
-          });
+          await persistActionResolution(
+            turnId,
+            bubbleId,
+            action.id,
+            {
+              status: 'executed',
+              resolvedAt: getServerNow(),
+            },
+            inboxCardId
+          );
         }
         return;
       }
@@ -653,10 +719,16 @@ export function useBotActionExecutor(options: {
 
       const sent = await onSendCoordinatorPrompt(intent.prompt, replyRef);
       if (sent) {
-        await persistActionResolution(turnId, bubbleId, action.id, {
-          status: 'executed',
-          resolvedAt: getServerNow(),
-        });
+        await persistActionResolution(
+          turnId,
+          bubbleId,
+          action.id,
+          {
+            status: 'executed',
+            resolvedAt: getServerNow(),
+          },
+          inboxCardId
+        );
       }
     },
     [
@@ -692,11 +764,17 @@ export function useBotActionExecutor(options: {
       });
       const sent = await onSendCoordinatorPrompt(trimmed, replyRef);
       if (sent) {
-        await persistActionResolution(req.turnId, req.bubbleId, BOT_CUSTOM_FEEDBACK_ACTION_ID, {
-          status: 'executed',
-          resolvedAt: getServerNow(),
-          summary: trimmed.slice(0, 140),
-        });
+        await persistActionResolution(
+          req.turnId,
+          req.bubbleId,
+          BOT_CUSTOM_FEEDBACK_ACTION_ID,
+          {
+            status: 'executed',
+            resolvedAt: getServerNow(),
+            summary: trimmed.slice(0, 140),
+          },
+          req.inboxCardId
+        );
       }
       return sent;
     },
@@ -705,10 +783,16 @@ export function useBotActionExecutor(options: {
 
   const dismissCard = useCallback(
     async (req: BotCardDismissRequest): Promise<void> => {
-      await persistActionResolution(req.turnId, req.bubbleId, BOT_CARD_DISMISSED_ACTION_ID, {
-        status: 'dismissed',
-        resolvedAt: getServerNow(),
-      });
+      await persistActionResolution(
+        req.turnId,
+        req.bubbleId,
+        BOT_CARD_DISMISSED_ACTION_ID,
+        {
+          status: 'dismissed',
+          resolvedAt: getServerNow(),
+        },
+        req.inboxCardId
+      );
     },
     [persistActionResolution]
   );

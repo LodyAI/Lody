@@ -18,6 +18,8 @@ import {
   BotActionIntentSchema,
   BotActionToneSchema,
   BotCardKindSchema,
+  botCardActionsToInboxOptions,
+  createAgentInboxCardDoc,
   BotInboxAttachmentSchema,
   BotInboxOptionSchema,
   BotInboxSubjectSchema,
@@ -80,14 +82,17 @@ import {
 import { resolveSessionLinkId } from '@lody/shared/session-link';
 import type { ChannelAttachment } from '@/automations/connectors/types';
 import {
+  deleteBotInboxCardInRepo,
   readAllBotCollabRequestsFromRepo,
   readBotCollabRequestsFromRepo,
+  readBotInboxCardsFromRepo,
   readBotWorkItemsFromRepo,
   readOwnedWorkspaceBotStrict,
   readVerifiedWorkspaceBotByIdStrict,
   readVerifiedWorkspaceBotForSessionStrict,
   readVerifiedWorkspaceBotsFromRepo,
   syncBotRequestsFlock,
+  upsertBotInboxCardInRepo,
   upsertBotWorkItemInRepo,
   writeBotCollabRequestInRepo,
 } from '@/bot/bot-catalog';
@@ -504,6 +509,45 @@ const BotSendMessageInputSchema = z
     card: BotSendMessageCardInputSchema.optional().describe(
       'Optional standalone interactive card rendered below the bubble when delegated results arrive or a user decision is needed, letting the user pick predicted next steps or send custom feedback without opening child conversations.'
     ),
+    replyToMessageId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe(
+        'Optional exact message ID. Use only when a reference to an earlier human message adds clarity or when answering a human message from an Inbox item (Needs You). Omit for ordinary replies to the latest human message and for background progress updates. Never use your own message ID or invent an ID.'
+      ),
+    replaces: z
+      .array(z.string().trim().min(1).max(128))
+      .max(8)
+      .optional()
+      .describe(
+        'One ID or a list of global sequence IDs of live progress messages in this session to supersede; global sequences must be strings and stale or already-superseded IDs are rejected'
+      ),
+    blockOnUser: z
+      .boolean()
+      .optional()
+      .describe(
+        'true pauses the turn awaiting a human reply; false posts a non-blocking progress update while you keep working'
+      ),
+    userActionRequired: z
+      .string()
+      .trim()
+      .max(60)
+      .optional()
+      .describe(
+        'terse sidebar status phrase (<= 60 chars, e.g. Review PR or Pick target) shown while block_on_user is true'
+      ),
+    sleep: z
+      .boolean()
+      .optional()
+      .describe('true transitions the session to sleeping after delivering the message'),
+    inboxItems: z
+      .array(z.string().trim().min(1).max(128))
+      .max(16)
+      .optional()
+      .describe('IDs of existing Needs-you cards to reference'),
   })
   .strict()
   .refine(
@@ -855,6 +899,12 @@ type BotTurnOutputInput =
       attachments?: string[];
       threadId?: string;
       card?: z.infer<typeof BotSendMessageCardInputSchema>;
+      replyToMessageId?: string;
+      replaces?: string[];
+      blockOnUser?: boolean;
+      userActionRequired?: string;
+      sleep?: boolean;
+      inboxItems?: string[];
     }
   | { kind: 'status'; status: string }
   | { kind: 'reaction'; emoji?: string; targetTurnId?: string };
@@ -1105,6 +1155,48 @@ export function registerBotTools(deps: BotToolsDeps): void {
       }
 
       const messageId = randomUUID();
+      if (output.sleep && output.blockOnUser) {
+        throw new Error('sleep and blockOnUser cannot both be true');
+      }
+      const userActionLabel = output.blockOnUser ? output.userActionRequired?.trim() : undefined;
+      if (output.userActionRequired?.trim() && !output.blockOnUser) {
+        throw new Error('userActionRequired requires blockOnUser');
+      }
+      if (userActionLabel && userActionLabel.length > 60) {
+        throw new Error('userActionRequired must be at most 60 characters');
+      }
+      if (isBotBackgroundContextSession(meta)) {
+        const currentTurn = turnId ? await backend.history.readTurn(turnId) : null;
+        const count =
+          currentTurn?.state === 'ready'
+            ? (currentTurn.turn.items ?? []).filter(
+                (item) => (item as { type?: string }).type === 'bot_message'
+              ).length
+            : 0;
+        if (count >= 3) {
+          throw new Error(
+            'unprompted outbound message cap (3) reached for this background turn; finish the turn or raise one concise Inbox card instead of sending more messages'
+          );
+        }
+      }
+      const inboxItemIds = output.inboxItems?.length
+        ? Array.from(new Set(output.inboxItems.map((id) => id.trim()).filter(Boolean)))
+        : undefined;
+      if (inboxItemIds?.length) {
+        const cards = await readBotInboxCardsFromRepo(
+          daemon.manager.repo,
+          workspaceId,
+          daemon.userId
+        );
+        const sessionBotId = readSessionBotId(meta);
+        for (const id of inboxItemIds) {
+          const card = cards[id];
+          if (!card) throw new Error(`unknown inbox item: ${id}`);
+          if (sessionBotId && card.botId !== sessionBotId) {
+            throw new Error(`inbox item belongs to another Bot: ${id}`);
+          }
+        }
+      }
       let images: SessionImagePayload[] | undefined;
       let files: SessionFilePayload[] | undefined;
       if (output.attachments?.length) {
@@ -1144,7 +1236,13 @@ export function registerBotTools(deps: BotToolsDeps): void {
         history: backend.history,
         activeAssistantTurnId: turnId,
         explicitThreadId: output.threadId,
+        explicitReplyToMessageId: output.replyToMessageId,
       });
+      if (output.replyToMessageId && !replyTo) {
+        throw new Error(
+          'replyToMessageId must identify a visible human message in this conversation'
+        );
+      }
       let normalizedCard: BotProactiveCardSpec | undefined = output.card
         ? normalizeBotProactiveCard({
             ...output.card,
@@ -1200,17 +1298,77 @@ export function registerBotTools(deps: BotToolsDeps): void {
         }
       }
 
-      await commitOutput({
-        kind: 'message',
-        id: messageId,
-        body: output.markdown ?? '',
-        ...(images ? { images } : {}),
-        ...(files ? { files } : {}),
-        ...(replyTo ? { replyTo } : {}),
-        ...(linkedSessionIds?.length ? { linkedSessionIds } : {}),
-        ...(normalizedCard ? { card: normalizedCard } : {}),
-        createdAt: now,
-      });
+      let inboxCardId: string | undefined;
+      if (normalizedCard) {
+        const metaBotId = readSessionBotId(meta) ?? (sessionId as unknown as BotId);
+        const cardKind = normalizedCard.kind ?? 'next_step';
+        const cardId = randomUUID();
+        const inboxCard = createAgentInboxCardDoc({
+          id: cardId,
+          forUserId: daemon.userId,
+          botId: metaBotId,
+          sourceSessionId: sessionId,
+          ...(turnId ? { sourceTurnId: turnId } : {}),
+          sourceMessageId: messageId,
+          kind: cardKind,
+          title: normalizedCard.title,
+          ...(normalizedCard.summary ? { summary: normalizedCard.summary } : {}),
+          options: botCardActionsToInboxOptions(normalizedCard.actions, normalizedCard.kind),
+          priority: 0,
+          isBlocking: cardKind === 'decision' || cardKind === 'review_ready',
+          urgency: 'important',
+          createdAt: now,
+        });
+        await upsertBotInboxCardInRepo(
+          daemon.manager.repo,
+          daemon.workspaceId,
+          daemon.userId,
+          cardId,
+          () => inboxCard
+        );
+        inboxCardId = cardId;
+      }
+      try {
+        await commitOutput({
+          kind: 'message',
+          id: messageId,
+          body: output.markdown ?? '',
+          ...(images ? { images } : {}),
+          ...(files ? { files } : {}),
+          ...(replyTo ? { replyTo } : {}),
+          ...(linkedSessionIds?.length ? { linkedSessionIds } : {}),
+          ...(inboxCardId ? { inboxCardId } : {}),
+          ...(inboxItemIds?.length ? { inboxItemIds } : {}),
+          ...(output.replaces?.length ? { replaces: output.replaces } : {}),
+          ...(output.replaces?.length ? { edited: true } : {}),
+          ...(normalizedCard ? { card: normalizedCard } : {}),
+          createdAt: now,
+        });
+      } catch (error) {
+        if (inboxCardId) {
+          await deleteBotInboxCardInRepo(
+            daemon.manager.repo,
+            daemon.workspaceId,
+            daemon.userId,
+            inboxCardId
+          ).catch(() => {});
+        }
+        throw error;
+      }
+      if (meta.bot) {
+        const turnState = output.sleep ? 'sleeping' : output.blockOnUser ? 'blocked' : 'working';
+        const userActionRequired = output.blockOnUser
+          ? (userActionLabel ?? 'Waiting for response')
+          : null;
+        await daemon.manager.repo
+          .upsertDocMeta(getSessionRoomId(sessionId), {
+            bot: patchSessionBotMarker(meta.bot, {
+              turnState,
+              userActionRequired,
+            }),
+          })
+          .catch(() => {});
+      }
 
       await sessionDoc.setLastMessageAt(now);
       if (readSessionBotContextKind(meta) === 'channel' && daemon.botTriggers) {
@@ -1231,27 +1389,10 @@ export function registerBotTools(deps: BotToolsDeps): void {
           .catch(() => {});
       }
       const totalActionCount = normalizedCard?.actions.length ?? 0;
-      if (totalActionCount > 0 && meta.bot && !isBotBackgroundContextSession(meta)) {
-        const decisionRawTitle =
-          normalizedCard?.title?.trim() ||
-          (output.markdown ?? '')
-            .split('\n')
-            .map((line) => line.replace(/[*_`#>]/g, '').trim())
-            .find(Boolean) ||
-          '';
-        const decisionTitle = decisionRawTitle.slice(0, 80).trim();
-        await daemon.manager.repo
-          .upsertDocMeta(getSessionRoomId(sessionId), {
-            bot: patchSessionBotMarker(meta.bot, {
-              pendingDecisionAt: now,
-              pendingDecisionTitle: decisionTitle || null,
-            }),
-          })
-          .catch(() => {});
-      }
       return jsonTextResult({
         ok: true,
         messageId,
+        ...(inboxCardId ? { inboxCardId } : {}),
         ...(replyTo ? { threadId: replyTo.threadRootId } : {}),
         ...(images ? { imageCount: images.length } : {}),
         ...(files ? { fileCount: files.length } : {}),
@@ -1278,6 +1419,12 @@ export function registerBotTools(deps: BotToolsDeps): void {
             attachments: args.attachments,
             threadId: args.threadId,
             card: args.card,
+            replyToMessageId: args.replyToMessageId,
+            replaces: args.replaces,
+            blockOnUser: args.blockOnUser,
+            userActionRequired: args.userActionRequired,
+            sleep: args.sleep,
+            inboxItems: args.inboxItems,
           });
         } catch (error) {
           return mcpErrorResult(error);

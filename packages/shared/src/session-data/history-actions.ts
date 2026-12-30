@@ -108,6 +108,10 @@ export type HistoryAction =
             files?: import('../ai').SessionFilePayload[];
             replyTo?: import('../bot-threads').BotReplyRef;
             linkedSessionIds?: import('../ids').SessionId[];
+            inboxCardId?: string;
+            inboxItemIds?: string[];
+            replaces?: string[];
+            edited?: boolean;
             card?: import('../bot-actions').BotProactiveCardSpec;
             createdAt: number;
           }
@@ -427,6 +431,31 @@ export function applyHistoryAction(
       }
       if (!entry) return { turns: history, matched: false };
       if (action.output.kind === 'message') {
+        const replaces = Array.from(
+          new Set((action.output.replaces ?? []).map((id) => id.trim()).filter(Boolean))
+        );
+        if (replaces.length > 0) {
+          const knownBotMessageIds = new Set<string>();
+          const alreadyReplaced = new Set<string>();
+          for (const turn of history) {
+            for (const item of turn.items ?? []) {
+              if (item.type !== 'bot_message') continue;
+              knownBotMessageIds.add(item.id);
+              for (const target of item.replaces ?? []) alreadyReplaced.add(target);
+            }
+          }
+          for (const target of replaces) {
+            if (target === action.output.id) {
+              throw new Error('a message cannot replace itself');
+            }
+            if (!knownBotMessageIds.has(target)) {
+              throw new Error(`unknown replaced message: ${target}`);
+            }
+            if (alreadyReplaced.has(target)) {
+              throw new Error(`message was already replaced: ${target}`);
+            }
+          }
+        }
         entry.items = [
           ...(entry.items ?? []),
           {
@@ -439,6 +468,12 @@ export function applyHistoryAction(
             ...(action.output.linkedSessionIds?.length
               ? { linkedSessionIds: action.output.linkedSessionIds }
               : {}),
+            ...(action.output.inboxCardId ? { inboxCardId: action.output.inboxCardId } : {}),
+            ...(action.output.inboxItemIds?.length
+              ? { inboxItemIds: action.output.inboxItemIds }
+              : {}),
+            ...(replaces.length > 0 ? { replaces } : {}),
+            ...(replaces.length > 0 || action.output.edited ? { edited: true } : {}),
             ...(action.output.card ? { card: action.output.card } : {}),
             createdAt: action.output.createdAt,
           },

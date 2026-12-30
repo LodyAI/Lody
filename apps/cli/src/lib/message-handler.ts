@@ -217,6 +217,7 @@ import {
   type MachineMeta,
   type MachineResourceInfo,
   SessionMeta,
+  patchSessionBotMarker,
   LocalProjectId,
   getMachineRoomId,
   getSessionIdFromRoomId,
@@ -13581,6 +13582,23 @@ export class MessageHandler {
     dispatchContext: MessageDispatchContext = this.createRuntimeDispatchContext()
   ): Promise<void> {
     const { sessionId, userTurnId } = message;
+    try {
+      const roomId = getSessionRoomId(sessionId);
+      const record = await this.workspaceDocument.repo.getDocMeta(roomId);
+      const meta = record?.meta as SessionMeta | undefined;
+      if (meta?.bot && (meta.bot.turnState || meta.bot.userActionRequired)) {
+        await this.workspaceDocument.repo.upsertDocMeta(roomId, {
+          bot: patchSessionBotMarker(meta.bot, {
+            turnState: 'working',
+            userActionRequired: null,
+          }),
+        });
+      }
+    } catch (error) {
+      this.logger.debug(
+        `[${sessionId}] Failed to reset Bot turn state: ${formatErrorMessage(error)}`
+      );
+    }
 
     if (dispatchContext.source === 'local') {
       dispatchContext.send({

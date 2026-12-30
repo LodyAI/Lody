@@ -3693,6 +3693,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             previewText: '另一项分页测试也在跑。',
           },
           linkedSessionIds: ['child-pagination'],
+          inboxCardId: expect.any(String),
           card: {
             title: '分页后续操作',
             actions: [

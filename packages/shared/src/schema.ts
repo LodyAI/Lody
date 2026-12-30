@@ -594,6 +594,7 @@ export type SessionHistoryBackendKind = 'loro' | 'roost';
  * Workspace Flock (`['bot', botId]`).
  */
 export type SessionBotContextKind = 'chat' | 'trigger' | 'collab_request' | 'channel';
+export type SessionBotTurnState = 'working' | 'blocked' | 'sleeping';
 
 export type SessionBotMarker = {
   version: 1;
@@ -613,6 +614,10 @@ export type SessionBotMarker = {
   pendingDecisionAt?: number;
   /** Bounded single-line title of that pending decision card (<= 80 chars). */
   pendingDecisionTitle?: string;
+  /** Persisted Bot turn intent set by `lody_bot_send_message` block/sleep semantics. */
+  turnState?: SessionBotTurnState;
+  /** Terse sidebar status phrase shown while `turnState === 'blocked'`. */
+  userActionRequired?: string;
 };
 
 /** Missing discriminator means a legacy session and must remain pinned to Loro. */

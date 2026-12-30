@@ -515,7 +515,31 @@ export async function resolveBotOutboundReplyRef(args: {
   history: SessionHistoryReader;
   activeAssistantTurnId?: string;
   explicitThreadId?: string;
+  explicitReplyToMessageId?: string;
 }): Promise<BotReplyRef | undefined> {
+  if (args.explicitReplyToMessageId) {
+    const read = await args.history.readTurn(args.explicitReplyToMessageId);
+    if (
+      read.state !== 'ready' ||
+      read.turn.role !== 'user' ||
+      !isHumanOrLegacyMessageAuthor(read.turn.author)
+    ) {
+      return undefined;
+    }
+    const config = normalizeSessionTurnInputConfig(read.turn.inputConfig);
+    const parsedThread = args.explicitThreadId
+      ? parseBotAnchorId(args.explicitThreadId)
+      : undefined;
+    const existingThreadRootId = parsedThread
+      ? formatBotAnchorId(parsedThread)
+      : config?.replyTo?.threadRootId;
+    return createBotReplyRef({
+      target: { kind: 'user_turn', turnId: read.turn.id },
+      ...(existingThreadRootId ? { existingThreadRootId } : {}),
+      author: 'user',
+      text: extractUserTurnPlainText(read.turn),
+    });
+  }
   if (args.explicitThreadId) {
     const parsed = parseBotAnchorId(args.explicitThreadId);
     if (!parsed) return undefined;

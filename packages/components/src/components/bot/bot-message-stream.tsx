@@ -1037,6 +1037,7 @@ function BotProactiveCardRow({
           coordinator?.onDismissBubbleCard
             ? () =>
                 coordinator.onDismissBubbleCard!({
+                  ...(entry.inboxCardId ? { inboxCardId: entry.inboxCardId } : {}),
                   turnId: messageId,
                   bubbleId: entry.id,
                 })
@@ -1046,6 +1047,7 @@ function BotProactiveCardRow({
           coordinator?.onExecuteBubbleAction
             ? (action) =>
                 coordinator.onExecuteBubbleAction!({
+                  ...(entry.inboxCardId ? { inboxCardId: entry.inboxCardId } : {}),
                   turnId: messageId,
                   bubbleId: entry.id,
                   bubbleBody: entry.body || resolvedCard.title,
