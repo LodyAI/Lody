@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod plugin;
+
 use lody_ports::{
     AutomationEvidenceEntry, AutomationHostOps, AutomationMatchResult, AutomationProgramContext,
     AutomationProgramEvaluation, AutomationSandboxPort, ClockPort, MonotonicMs, PortError,

@@ -20,6 +20,8 @@ extern crate alloc;
 
 pub mod delivery;
 mod history;
+pub mod plugin;
+pub mod plugin_tools;
 
 pub use history::{IndexedMessage, LocalRead, LocalWindow, read};
 
