@@ -36,6 +36,8 @@ import { withHistoryPort } from './history-port-fixture';
 import {
   capabilityConfigId,
   createBaseDeps,
+  sessionStatusFixture,
+  dispatchMetaFixture,
   createDeferred,
   encryptedExecutionFixture,
   runSilentPromptTurn,
@@ -749,7 +751,7 @@ describe('SessionExecutionService', () => {
   });
 
   it('fails a turn whose prompt completed without emitting any agent output', async () => {
-    const { deps, sessionDoc, notificationFacts, upsertDocMeta, agentClient, getHistory } =
+    const { deps, sessionDoc, notificationFacts, dispatchMeta, agentClient, getHistory } =
       await runSilentPromptTurn({
         sessionId: 'session-silent-turn',
         hasPromptEventsForTurn: false,
@@ -766,14 +768,11 @@ describe('SessionExecutionService', () => {
     expect(notificationFacts.some((fact) => fact.outcome.kind === 'succeeded')).toBe(false);
     // The pointer still advances: the prompt was delivered, so re-dispatching it
     // would repeat the same silent failure forever.
-    expect(upsertDocMeta).toHaveBeenCalledWith(
-      expect.any(String),
-      expect.objectContaining({
-        lastHandledUserMsgId: 'turn-user-1',
-        lastFailedUserMsgId: 'turn-user-1',
-        processingUserMsgId: undefined,
-      })
-    );
+    expect(dispatchMeta).toMatchObject({
+      lastHandledUserMsgId: 'turn-user-1',
+      lastFailedUserMsgId: 'turn-user-1',
+    });
+    expect(dispatchMeta.processingUserMsgId).toBeUndefined();
   });
 
   it('publishes a single successful output fact', async () => {
@@ -882,7 +881,7 @@ describe('SessionExecutionService', () => {
         history = updater(history);
       }),
     });
-    const upsertDocMeta = vi.fn(async () => {});
+    const repo = dispatchMetaFixture();
     const deps = createBaseDeps({
       sessionManager: {
         getSession: vi.fn(() => activeSession),
@@ -893,10 +892,7 @@ describe('SessionExecutionService', () => {
         validateSessionCredentials: vi.fn(async () => {}),
       } as unknown as SessionManager,
       workspaceDocument: {
-        repo: {
-          upsertDocMeta,
-          getDocMeta: vi.fn(async () => undefined),
-        },
+        repo,
         getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
         updateAcpCapabilities: vi.fn(async () => {}),
       } as unknown as LoroDocumentManager,
@@ -932,13 +928,10 @@ describe('SessionExecutionService', () => {
     expect(history[0]?.status).toBe('failed');
     expect(agentClient.prompt).not.toHaveBeenCalled();
     expect(deps.touchSession).toHaveBeenCalled();
-    expect(upsertDocMeta).toHaveBeenCalledWith(
-      expect.any(String),
-      expect.objectContaining({
-        lastHandledUserMsgId: 'turn-user-1',
-        processingUserMsgId: undefined,
-      })
-    );
+    const { meta } = repo;
+    expect(meta.lastHandledUserMsgId).toBe('turn-user-1');
+    expect(meta.lastFailedUserMsgId).toBe('turn-user-1');
+    expect(meta.processingUserMsgId).toBeUndefined();
   });
 
   it('exposes RPC invocation identity before prepared dispatch awaits machine access', async () => {
@@ -1029,7 +1022,7 @@ describe('SessionExecutionService', () => {
       updateHistory: vi.fn(async (updater: (prev: typeof history) => typeof history) => {
         history = updater(history);
       }),
-      setStatus: vi.fn(async () => {}),
+      ...sessionStatusFixture(),
     });
     const onAccessAllowed = vi.fn(async () => {});
     const onAccessDenied = vi.fn(async () => {});
@@ -1085,7 +1078,7 @@ describe('SessionExecutionService', () => {
     expect(onAccessDenied).not.toHaveBeenCalled();
     expect(onAccessIndeterminate).not.toHaveBeenCalled();
     expect(deps.clearConversationTurn).toHaveBeenCalledWith(sessionId, turnId);
-    expect(sessionDoc.setStatus).toHaveBeenCalledWith(SessionStatusFactory.idle());
+    expect(sessionDoc.getStatus()).toEqual(SessionStatusFactory.idle());
     expect(history[0]).toMatchObject({ id: userTurnId, status: 'canceled' });
     expect(service.getExecutionSnapshot(sessionId)).toMatchObject({
       hasActiveTurn: false,

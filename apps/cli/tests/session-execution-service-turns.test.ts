@@ -47,6 +47,8 @@ import { composeTestSessionDoc } from './session-doc-fixture';
 import {
   cancelCompletions,
   createBaseDeps,
+  sessionStatusFixture,
+  dispatchMetaFixture,
   createDeferred,
   registerTestTurnRuntime,
   createGitLocalProject,
@@ -309,7 +311,7 @@ describe('SessionExecutionService', () => {
           fileDiff: [],
         },
       ]),
-      setStatus: vi.fn(async () => {}),
+      ...sessionStatusFixture(),
       setProject: vi.fn(async () => {}),
       setBaseBranch: vi.fn(async () => {}),
       updateHistory: vi.fn(async () => {}),
@@ -374,7 +376,7 @@ describe('SessionExecutionService', () => {
     expect(createdSession.terminate).not.toHaveBeenCalled();
     expect(agentClient.prompt).not.toHaveBeenCalled();
     expect(deps.turnFinalization.finalizeACPState).not.toHaveBeenCalled();
-    expect(sessionDoc.setStatus).toHaveBeenCalledWith(SessionStatusFactory.idle());
+    expect(sessionDoc.getStatus()).toEqual(SessionStatusFactory.idle());
   });
 
   it('terminates a pending start session when the owner fiber is interrupted during creation', async () => {
@@ -1630,7 +1632,7 @@ describe('SessionExecutionService', () => {
         repoFullName: 'owner/repo',
         isArchived: false,
       })),
-      setStatus: vi.fn(async () => {}),
+      ...sessionStatusFixture(),
       setBaseBranch: vi.fn(async () => {}),
       getHistory: vi.fn(() => history),
       updateHistory: vi.fn(async () => {}),
@@ -1705,7 +1707,7 @@ describe('SessionExecutionService', () => {
       lastFailedUserMsgId: 'turn-restore-fail',
       processingUserMsgId: undefined,
     });
-    expect(sessionDoc.setStatus).toHaveBeenCalledWith(SessionStatusFactory.idle());
+    expect(sessionDoc.getStatus()).toEqual(SessionStatusFactory.idle());
     expect(deps.turnFinalization.finalizeACPState).toHaveBeenCalledTimes(1);
     expect(deps.turnFinalization.flushSessionUsage).toHaveBeenCalledTimes(1);
   });
@@ -1807,10 +1809,7 @@ describe('SessionExecutionService', () => {
 
   it('marks chat dispatch as failed when prompt execution throws after processing starts', async () => {
     const branchProbe = createDeferred<string | null>();
-    const persisted: Record<string, unknown> = {};
-    const upsertDocMeta = vi.fn(async (_id: string, patch: Record<string, unknown>) => {
-      Object.assign(persisted, patch);
-    });
+    const repo = dispatchMetaFixture();
     const sessionDoc = withHistoryPort({
       getMetaState: vi.fn(async () => ({ isArchived: false })),
       setStatus: vi.fn(async () => {}),
@@ -1853,10 +1852,7 @@ describe('SessionExecutionService', () => {
       syncSessionBranchName: () => branchProbe.promise,
       sessionManager,
       workspaceDocument: {
-        repo: {
-          upsertDocMeta,
-          getDocMeta: vi.fn(async () => undefined),
-        },
+        repo,
         getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
         updateAcpCapabilities: vi.fn(async () => {}),
       } as unknown as LoroDocumentManager,
@@ -1877,8 +1873,9 @@ describe('SessionExecutionService', () => {
     });
 
     // Failure must settle while the optional branch probe is still blocked.
-    expect(persisted).toMatchObject({
+    expect(repo.meta).toMatchObject({
       lastHandledUserMsgId: 'turn-chat-1',
+      lastFailedUserMsgId: 'turn-chat-1',
       processingUserMsgId: undefined,
     });
     branchProbe.resolve(null);
@@ -2496,7 +2493,7 @@ describe('SessionExecutionService', () => {
   it('stops a turn before prompt starts when the matching active turn is cancelled', async () => {
     const sessionDoc = withHistoryPort({
       getMetaState: vi.fn(async () => ({ isArchived: false })),
-      setStatus: vi.fn(async () => {}),
+      ...sessionStatusFixture(),
       setBaseBranch: vi.fn(async () => {}),
       getHistory: vi.fn(() => []),
       updateHistory: vi.fn(async () => {}),
@@ -2580,7 +2577,7 @@ describe('SessionExecutionService', () => {
     });
 
     expect(agentClient.prompt).not.toHaveBeenCalled();
-    expect(sessionDoc.setStatus).toHaveBeenCalledWith(SessionStatusFactory.idle());
+    expect(sessionDoc.getStatus()).toEqual(SessionStatusFactory.idle());
     expect(deps.turnFinalization.finalizeACPState).toHaveBeenCalledTimes(1);
   });
 
@@ -2636,7 +2633,7 @@ describe('SessionExecutionService', () => {
     });
     const sessionDoc = withHistoryPort({
       getMetaState: vi.fn(async () => ({ isArchived: false })),
-      setStatus: vi.fn(async () => {}),
+      ...sessionStatusFixture(),
       setBaseBranch: vi.fn(async () => {}),
       getHistory: vi.fn(() => history),
       updateHistory: vi.fn(async (updater: (prev: typeof history) => typeof history) => {
@@ -3020,7 +3017,7 @@ describe('SessionExecutionService', () => {
     expect(agentClient.pendingPromptCompletion).toBeNull();
     expect(service.getExecutionSnapshot(message.sessionId)).toMatchObject({ hasActiveTurn: false });
     expect(deps.processMessageQueue).not.toHaveBeenCalled();
-    expect(sessionDoc.setStatus).toHaveBeenCalledWith(SessionStatusFactory.idle());
+    expect(sessionDoc.getStatus()).toEqual(SessionStatusFactory.idle());
     // Stopping mid-prompt is the common Stop, and it never reaches finalizeTurn.
     // The agent's work is still unpublished with nothing to commit or push it,
     // so this route has to refresh the flags that raise Commit & Push.
@@ -3514,7 +3511,7 @@ describe('SessionExecutionService', () => {
       updateHistory: vi.fn(async (updater: (prev: unknown[]) => unknown[]) => {
         history = updater(history);
       }),
-      setStatus: vi.fn(async () => {}),
+      ...sessionStatusFixture(),
       setProject: vi.fn(async () => {}),
       setBaseBranch: vi.fn(async () => {}),
       roomId: 'session-session-finalizing-cancel',
@@ -3614,7 +3611,7 @@ describe('SessionExecutionService', () => {
       expect.objectContaining({ outcome: { kind: 'cancelled' } })
     );
     expect(deps.processMessageQueue).not.toHaveBeenCalled();
-    expect(sessionDoc.setStatus).toHaveBeenCalledWith(SessionStatusFactory.idle());
+    expect(sessionDoc.getStatus()).toEqual(SessionStatusFactory.idle());
     // The rest of finalization is skipped, but the interrupted turn may have
     // left unpublished work and nothing commits or pushes it now — the git-state
     // probe is the only thing that raises Commit & Push, so it still runs.
@@ -3708,7 +3705,7 @@ describe('SessionExecutionService', () => {
       getMetaState: vi.fn(async () => ({ isArchived: false })),
       setBaseBranch: vi.fn(async () => {}),
       getHistory: vi.fn(() => []),
-      setStatus: vi.fn(async () => {}),
+      ...sessionStatusFixture(),
       updateHistory: vi.fn(async () => {}),
       waitUntilSynced: vi.fn(async () => {}),
     });
@@ -3788,7 +3785,7 @@ describe('SessionExecutionService', () => {
 
     expect(result).toEqual({ success: true });
     expect(session.agentClient.cancel).toHaveBeenCalledWith('acp-3');
-    expect(sessionDoc.setStatus).toHaveBeenCalledWith(SessionStatusFactory.idle());
+    expect(sessionDoc.getStatus()).toEqual(SessionStatusFactory.idle());
     expect(upsertDocMeta).toHaveBeenCalledWith('session-session-3', {
       lastHandledUserMsgId: 'turn-cancel-1',
       processingUserMsgId: undefined,
@@ -3970,7 +3967,7 @@ describe('SessionExecutionService', () => {
     ];
     const sessionDoc = withHistoryPort({
       getHistory: vi.fn(() => history),
-      setStatus: vi.fn(async () => {}),
+      ...sessionStatusFixture(),
       updateHistory: vi.fn(async (update: (value: typeof history) => typeof history) => {
         update(history);
       }),
@@ -4009,6 +4006,6 @@ describe('SessionExecutionService', () => {
       status: 'failed',
     });
     expect(sessionDoc.updateHistory).toHaveBeenCalled();
-    expect(sessionDoc.setStatus).toHaveBeenCalledWith(SessionStatusFactory.idle());
+    expect(sessionDoc.getStatus()).toEqual(SessionStatusFactory.idle());
   });
 });

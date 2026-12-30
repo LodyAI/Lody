@@ -34,6 +34,7 @@ import {
   type PermissionOutcome,
 } from '@lody/shared';
 import {
+  isAssistantTurnFinished,
   planHistoryAction as planDomainHistoryAction,
   historyActionTarget,
   applyMarkTurnSeen,
@@ -123,11 +124,13 @@ import {
   RoostHistoryCatchup,
   type RoostCatchupQuery,
 } from './roost-history-catchup';
+import { registerSessionBackendFactory, type SessionBackendFactory } from './session-backend';
 import {
-  registerSessionBackendFactory,
-  type SessionBackendFactory,
+  planInputSettlement,
+  type InputSettlement,
+  type InputSettlementResult,
   type TurnHistoryRepairResult,
-} from './session-backend';
+} from './turn-settlement';
 import { RoostHistoryGeneration } from './roost-history-generation';
 import { closeRoostNativeClient } from './roost-native-client-close';
 import { RoostHistoryHead } from './roost-history-head';
@@ -4708,6 +4711,14 @@ const createNodeServicesForLease = async (
 
   // Re-check identity and terminal state in the same writer operation as
   // the patch. Never recreate a deleted pair or take over a different reply.
+  const readSettlementInput = async (decision: InputSettlement) => {
+    if (decision.generation !== historyGeneration.observationScope)
+      return { result: 'superseded' as const };
+    const input = await readPrivateTurn(decision.inputId);
+    const user = input.state === 'ready' ? input.turn : undefined;
+    return { user, ...planInputSettlement(user, decision) };
+  };
+
   const turnSettlement: RoostSessionBackendServices['turnSettlement'] = remotePeerWrite
     ? undefined
     : {
@@ -4782,28 +4793,34 @@ const createNodeServicesForLease = async (
             throw staleRead();
           return result;
         },
+        async settleInput(decision) {
+          let result: InputSettlementResult = 'superseded';
+          const operation = `settle-input:${decision.inputId}`;
+          await withWrites(operation, async () => {
+            const plan = await readSettlementInput(decision);
+            result = plan.result;
+            if (plan.result === 'superseded' || !plan.user || !plan.action) return false;
+            const before = [plan.user];
+            const after = planDomainHistoryAction(before, plan.action);
+            return commitTurnChanges(before, after.turns, operation, [], undefined, after.changes);
+          });
+          return result;
+        },
         async repair(decision) {
           let result: TurnHistoryRepairResult = 'pending';
           await withWrites(`settle:${decision.assistantId}`, async () => {
             result = 'pending';
-            if (decision.generation !== historyGeneration.observationScope) {
+            const plan = await readSettlementInput(decision);
+            if (plan.result === 'superseded') {
               result = 'superseded';
               return false;
             }
-            const input = await readPrivateTurn(decision.inputId);
+            const { user } = plan;
             const reply = await readPrivateTurn(decision.assistantId);
-            const user = input.state === 'ready' ? input.turn : undefined,
-              assistant = reply.state === 'ready' ? reply.turn : undefined;
-            if (!user && !assistant) {
-              // A decided local execution may predate both history records.
-              // Encrypted settlement still needs an authoritative reply.
-              if (!isEncryptedExecutionSession) result = 'missing-pair';
-              return false;
-            }
+            const assistant = reply.state === 'ready' ? reply.turn : undefined;
             if (
-              (user && user.role !== 'user') ||
-              (assistant &&
-                (assistant.role !== 'assistant' || assistant.userTurnId !== decision.inputId))
+              assistant &&
+              (assistant.role !== 'assistant' || assistant.userTurnId !== decision.inputId)
             ) {
               result = 'superseded';
               return false;
@@ -4813,46 +4830,29 @@ const createNodeServicesForLease = async (
               const visible = await lookupVisibleEntry(assistant.id);
               if (!visible || !isAuthoritativeExecutionPrimary(visible.primary)) return false;
             }
-            if (
-              user &&
-              user.status !== decision.status &&
-              ['handled', 'failed', 'canceled', 'delivery_unknown'].includes(user.status ?? '')
-            ) {
-              result = 'superseded';
-              return false;
-            }
-            // Fast-path dispatch and replication can deliver either half
-            // first. Settle only the records that are actually present.
+            // Either half can arrive first. A live writer leaves the reply to
+            // ACP. Recovery can safely finish the verified pair in one commit.
             const before = [user, assistant].filter((entry) => entry !== undefined);
-            let after = before;
-            if (user && user.status !== decision.status) {
-              after = planDomainHistoryAction(after as never, {
-                kind: 'user-status',
-                turnId: user.id,
-                status: decision.status,
-                ...(decision.status === 'canceled'
-                  ? { cancellationReason: decision.cancellationReason }
-                  : {}),
-              }).turns as SessionHistoryInput[];
-            }
-            if (assistant && !assistant.finished && assistant.endedAt === undefined) {
-              after = planDomainHistoryAction(after as never, {
+            let after = plan.action ? planDomainHistoryAction(before, plan.action).turns : before;
+            if (assistant && !isAssistantTurnFinished(assistant)) {
+              after = planDomainHistoryAction(after, {
                 kind: 'finish-assistant',
                 turnId: assistant.id,
                 endedAt: decision.endedAt,
-                force: true,
-              }).turns as SessionHistoryInput[];
+              }).turns;
             }
-            result = !user ? 'missing-input' : !assistant ? 'missing-reply' : 'settled';
+            result = { input: plan.result, replyPresent: !!assistant };
             return before === after
               ? false
               : commitTurnChanges(before, after, `settle:${decision.assistantId}`);
           });
           return result;
         },
-        async ensureFailureNotice(generation, notice) {
+        async ensureFailureNotice(decision, notice) {
           await withWrites(`failure:${notice.id}`, async () => {
-            if (generation !== historyGeneration.observationScope) return false;
+            // A live failure can report before the ordinary input write.
+            const { result } = await readSettlementInput(decision);
+            if (result === 'superseded' || typeof result === 'object') return false;
             // A lost append reply leaves the original detailed notice intact.
             const prior = await readPrivateTurn(notice.id);
             if (prior.state === 'ready') return false;

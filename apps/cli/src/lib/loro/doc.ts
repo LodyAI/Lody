@@ -19,6 +19,7 @@ import { Cause, Effect, Semaphore } from 'effect';
 import { isDeepStrictEqual } from 'node:util';
 import { reportIfLoroMemoryLimit } from './wasm-memory-recovery';
 import type { CliE2eeWorkspaceLegacy } from '../e2ee/workspace-legacy';
+import { hasOtherDispatchClaim } from '@/session/turn-settlement';
 import { projectRunMetaPatch } from '@/session/project-run-state';
 import type { LodyRateLimitsCapability } from 'acp-extension-core';
 import { terminalNotificationSchema, type TerminalNotification } from '@lody/shared/notifications';
@@ -6899,8 +6900,14 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
    * `extraPatch` lets callers fold additional meta fields into the same
    * upsert as the status transition (e.g. dispatch pointers at turn start),
    * avoiding a chain of sequential doc-meta writes on the latency-critical path.
+   * A finishing turn supplies its input ID so the same read that checks
+   * deletion also fences an old idle transition against a newer claim.
    */
-  async setStatus(status: SessionStatus, extraPatch?: Partial<SessionMeta>) {
+  async setStatus(
+    status: SessionStatus,
+    extraPatch?: Partial<SessionMeta>,
+    owner?: { inputId: string | undefined }
+  ) {
     if (!this.mirror) {
       throw new Error('Mirror not initialized');
     }
@@ -6917,6 +6924,8 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       this.logger.debug(`[${this.sessionId}] setStatus: doc deleted, skipping`);
       return;
     }
+    if (owner && hasOtherDispatchClaim(current?.meta as SessionMeta | undefined, owner.inputId))
+      return;
     this.logger.debug(
       `[${this.sessionId}] setStatus: calling upsertDocMeta (status.type=${status.type})`
     );

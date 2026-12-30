@@ -69,11 +69,22 @@ an answered input from an uncertain submission. An automatic batch has no
 authority over a direct human turn. The existing Inbox transaction therefore
 owns the small binding and verdict, independent of those records.
 
+[Live completion and repair](../../../../apps/cli/src/session/turn-settlement.ts)
+check the primary input inside the Roost writer. A terminal input keeps its
+verdict and cancellation reason even if the Inbox recorded a different outcome.
+In that case the writer skips the competing update and failure notice. A lost
+acknowledgement cannot turn the conflict into a missing input. The retained
+verdict determines the failure pointer. An older completion cannot clear a
+successor's claim or mark that session idle. A queued activation alone does not
+transfer ownership. ACP still flushes and finishes a live reply.
+
 After release, on a watcher wake or on restart, the owner retries terminal work
 under the rewrite lease without sending another prompt. It checks the generation,
 roles, input link and existing terminal evidence before patching missing fields.
-Only matching processing metadata retires. If one record arrives late, repair
-settles the other when authorized and retains the decision for the missing one.
+Only matching processing metadata retires. A terminal input alone cannot
+confirm that the reply is finished. Repair closes a verified unfinished reply
+even when the input already had a different verdict. If either record arrives
+late, repair settles the other when authorized and retains the decision.
 Failure notices have a stable ID for each binding. A lost acknowledgement
 preserves the detailed notice. A missing notice gets a generic explanation,
 keeping provider messages out of control storage. Once the pair and its claim

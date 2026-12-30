@@ -145,6 +145,25 @@ type SessionMetaTestRepo = {
   upsertDocMeta?: (roomId: string, patch: Partial<SessionMeta>) => Promise<void>;
 };
 
+export function sessionStatusFixture() {
+  let status: SessionStatus | undefined;
+  return {
+    getStatus: () => status,
+    setStatus: async (next: SessionStatus) => { status = next; },
+  };
+}
+
+export function dispatchMetaFixture() {
+  const meta: Partial<SessionMeta> = {};
+  return {
+    meta,
+    getDocMeta: async () => ({ meta }),
+    upsertDocMeta: async (_room: string, patch: Partial<SessionMeta>) => {
+      Object.assign(meta, patch);
+    },
+  };
+}
+
 const fixtureSessionMeta = new WeakMap<object, Partial<SessionMeta>>();
 
 const ensureSessionDocDefaults = <T>(
@@ -500,7 +519,7 @@ const runSilentPromptTurn = async (options: {
     notificationFacts.push(fact);
   });
   const finalizationOwners: boolean[] = [];
-  const upsertDocMeta = vi.fn(async () => {});
+  const repo = dispatchMetaFixture();
   const deps = createBaseDeps({
     workspaceId: options.workspaceId ?? 'workspace-1',
     encryptedExecution: options.encryptedExecution,
@@ -538,10 +557,7 @@ const runSilentPromptTurn = async (options: {
       interruptedNotices.push(turnId);
     }),
     workspaceDocument: {
-      repo: {
-        upsertDocMeta,
-        getDocMeta: vi.fn(async () => undefined),
-      },
+      repo,
       isSessionDocCleaning: () => false,
       getOrCreateSessionDoc: vi.fn(async () => (docDestroyed ? replacementSessionDoc : sessionDoc)),
       updateAcpCapabilities: vi.fn(async () => {}),
@@ -619,7 +635,7 @@ const runSilentPromptTurn = async (options: {
     replacementSessionDoc,
     notificationFacts,
     failureMessages,
-    upsertDocMeta,
+    dispatchMeta: repo.meta,
     agentClient,
     getHistory: () => history,
     getStatus: () => status,

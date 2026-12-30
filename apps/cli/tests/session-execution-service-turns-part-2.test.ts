@@ -64,6 +64,7 @@ import { withHistoryPort } from './history-port-fixture';
 import {
   capabilityConfigId,
   createBaseDeps,
+  sessionStatusFixture,
   createDeadlineHarness,
   createDeferred,
   createGoalService,
@@ -95,7 +96,7 @@ describe('SessionExecutionService', () => {
       ];
       const sessionDoc = withHistoryPort({
         getHistory: vi.fn(() => history),
-        setStatus: vi.fn(async () => {}),
+        ...sessionStatusFixture(),
         updateHistory: vi.fn(async (update: (value: typeof history) => typeof history) => {
           update(history);
         }),
@@ -143,7 +144,7 @@ describe('SessionExecutionService', () => {
         lastHandledUserMsgId: 'user-dead',
         processingUserMsgId: undefined,
       });
-      expect(sessionDoc.setStatus).toHaveBeenCalledWith(SessionStatusFactory.idle());
+      expect(sessionDoc.getStatus()).toEqual(SessionStatusFactory.idle());
     });
 
     it('wakes the queue after an explicit interrupt closes an orphan', async () => {

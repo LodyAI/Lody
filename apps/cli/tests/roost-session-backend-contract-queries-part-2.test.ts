@@ -102,7 +102,11 @@ function nativeExecution(
       },
       workspaceDocument: {
         getOrCreateSessionDoc: async () => doc,
-        repo: { watch: () => ({ unsubscribe() {} }), getMeta: () => ({ scan: async () => [] }) },
+        repo: {
+          watch: () => ({ unsubscribe() {} }),
+          getMeta: () => ({ scan: async () => [] }),
+          upsertDocMeta: repo.upsertDocMeta.bind(repo),
+        },
         onMetaRoomSynced: () => () => {},
       } as unknown as typeof f.deps.workspaceDocument,
       executionService: f.service,
@@ -140,7 +144,10 @@ describe('Production Roost dispatch projection', () => {
       )
     ),
     ...(['success', 'error', 'stop'] as const).flatMap((outcome) =>
-      (['finish-failed', 'status-failed'] as const).map((fault) => ({ outcome, fault }))
+      (['finish-failed', 'status-failed', 'successor', 'successor-done'] as const).map((fault) => ({
+        outcome,
+        fault,
+      }))
     ),
     { outcome: 'success', fault: 'late-stop' } as const,
     { outcome: 'error-before-prompt', fault: 'blocked-repair' } as const,
@@ -164,6 +171,7 @@ describe('Production Roost dispatch projection', () => {
       let originalWriteFailed = false;
       const beforePrompt = outcome === 'stop-before-prompt' || outcome === 'error-before-prompt';
       const stopped = outcome === 'stop-before-prompt' || outcome === 'stop';
+      const successor = fault === 'successor' || fault === 'successor-done';
       const failed = outcome === 'error' || outcome === 'error-before-prompt';
       const f = nativeExecution(native, async () => {
         received.push('prompt');
@@ -246,24 +254,24 @@ describe('Production Roost dispatch projection', () => {
         const readCheckpoint = RoostDispatchIndex.prototype.checkpoint;
         const checkpoint = vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint');
         if (fault === 'finish-failed' || fault === 'status-failed' || fault === 'late-stop') {
-          const apply = backend.applyHistoryAction.bind(backend);
-          vi.spyOn(backend, 'applyHistoryAction').mockImplementation(async (action) => {
-            if (
-              (fault === 'finish-failed' && action.kind === 'finish-assistant') ||
-              (fault === 'status-failed' &&
-                action.kind === 'user-status' &&
-                action.status !== 'processing')
-            ) {
+          if (fault === 'status-failed') {
+            vi.spyOn(backend.turnSettlement!, 'settleInput').mockImplementation(async () => {
               originalWriteFailed = true;
               throw new Error('Synthetic terminal write failure');
-            }
-            return apply(action);
-          });
+            });
+          } else if (fault === 'finish-failed') {
+            const apply = backend.applyHistoryAction.bind(backend);
+            vi.spyOn(backend, 'applyHistoryAction').mockImplementation(async (action) => {
+              if (action.kind !== 'finish-assistant') return apply(action);
+              originalWriteFailed = true;
+              throw new Error('Synthetic terminal write failure');
+            });
+          }
           if (fault === 'late-stop') {
             answer.resolve({ stopReason: 'end_turn' });
             await finishing.promise;
           }
-        } else if (fault === 'unreadable') {
+        } else if (fault === 'unreadable' || successor) {
           checkpoint.mockRejectedValue(new Error('Unreadable dispatch checkpoint'));
           await expect(backend.readDispatchHistory([])).rejects.toThrow(
             'Unreadable dispatch checkpoint'
@@ -299,6 +307,18 @@ describe('Production Roost dispatch projection', () => {
             );
           }
         }
+        if (successor) {
+          // Metadata may be ahead of an old callback even though this host
+          // still owns the old provider handle and can finish its exact pair.
+          await native.repo.upsertDocMeta(getSessionRoomId(sessionId), {
+            status:
+              fault === 'successor' ? SessionStatusFactory.running() : SessionStatusFactory.idle(),
+            processingUserMsgId: fault === 'successor' ? 'new-owner' : undefined,
+            latestUserMsgId: 'queued',
+            lastHandledUserMsgId: fault === 'successor' ? 'previous' : 'new-owner',
+            lastFailedUserMsgId: 'earlier',
+          });
+        }
         if (stopped || fault === 'late-stop') {
           await expect(f.stop(turnId, 'cancel-one')).resolves.toEqual({ success: true });
         }
@@ -321,12 +341,23 @@ describe('Production Roost dispatch projection', () => {
             : outcome === 'ambiguous'
               ? 'delivery_unknown'
               : 'handled';
-        if (outcome === 'ambiguous')
-          expect((await doc.getMetaState())?.lastFailedUserMsgId).toBeUndefined();
         expect(received).toEqual(beforePrompt ? [] : stopped ? ['prompt', 'cancel'] : ['prompt']);
         expect(f.service.getExecutionSnapshot(sessionId).hasActiveTurn).toBe(false);
-        expect((await doc.getMetaState())?.status?.type).toBe('idle');
-        expect((await doc.getMetaState())?.processingUserMsgId).toBeUndefined();
+        const meta = await doc.getMetaState();
+        if (successor) {
+          expect(meta).toMatchObject({
+            latestUserMsgId: 'queued',
+            lastHandledUserMsgId: fault === 'successor' ? 'previous' : 'new-owner',
+            lastFailedUserMsgId: 'earlier',
+            status: { type: fault === 'successor' ? 'running' : 'idle' },
+          });
+          expect(meta?.processingUserMsgId).toBe(fault === 'successor' ? 'new-owner' : undefined);
+        } else {
+          expect(meta?.status?.type).toBe('idle');
+          expect(meta?.processingUserMsgId).toBeUndefined();
+          expect(meta?.lastHandledUserMsgId).toBe(f.input.inputId);
+          expect(meta?.lastFailedUserMsgId).toBe(failed ? f.input.inputId : undefined);
+        }
         await f.expectSettled(turnId, status);
         const notices = (await backend.readHistory()).flatMap((turn) =>
           (turn.items ?? []).filter(
@@ -367,9 +398,6 @@ describe('Production Roost dispatch projection', () => {
           expect(f.service.isInboxInputCanceled(sessionId, 'human-input')).toBe(false);
           expect((await doc.getMessageQueue())[0]?.paused).toBe(true);
         }
-        if (outcome === 'success') {
-          expect((await doc.getMetaState())?.lastFailedUserMsgId).toBeUndefined();
-        }
         unfreeze?.();
         checkpoint.mockRestore();
         await repair;
@@ -386,6 +414,151 @@ describe('Production Roost dispatch projection', () => {
       }
     }
   );
+  it.each([
+    ...(['handled', 'failed', 'canceled', 'delivery_unknown'] as const).map((status) => ({
+      status,
+      failure: false,
+    })),
+    { status: 'handled', failure: true } as const,
+  ])(
+    'keeps the existing $status verdict through live completion and repair (failure=$failure)',
+    async ({ status, failure }) => {
+      const native = await nativeFixture();
+      const { backend, doc, repo } = native;
+      const f: ReturnType<typeof nativeExecution> = nativeExecution(native, async () => {
+        if (failure) {
+          await backend.applyHistoryAction({ kind: 'user-status', turnId: inputId, status });
+          throw new Error('Late failure after a completed input');
+        }
+        return { stopReason: 'end_turn' };
+      });
+      const { sessionId, inputId } = f.input;
+      let assistantId = '';
+      f.deps.createAssistantEntryForTurn = async (_sid, _doc, turnId, _model, userTurnId) => {
+        assistantId = turnId;
+        await backend.openAssistantTurn({ turnId, userTurnId, timestamp: '2026-10-12T00:00:00Z' });
+      };
+      f.deps.observePromptContentForTurn = async () => true;
+      f.deps.hasPromptEventsForTurn = () => true;
+      f.deps.turnFinalization.finalizeACPState = async () => {
+        // A failure notice can precede finalization. For success, deliver the
+        // terminal primary between the local decision and the live input write.
+        if (!failure)
+          await backend.applyHistoryAction({
+            kind: 'user-status',
+            turnId: inputId,
+            status,
+            ...(status === 'canceled' ? { cancellationReason: 'machine_update' as const } : {}),
+          });
+        await backend.applyHistoryAction({
+          kind: 'finish-assistant',
+          turnId: assistantId,
+          endedAt: 75,
+          permissionWaitMs: 11,
+        });
+      };
+      try {
+        await backend.appendHistoryTurn({
+          ...nativeUser(inputId),
+          userId: f.input.userId,
+          finished: true,
+          inputConfig: f.message.acpSessionConfig,
+        });
+        await repo.upsertDocMeta(getSessionRoomId(sessionId), { lastFailedUserMsgId: 'earlier' });
+        await f.accept();
+        await f.service.continueSession(f.message);
+        await f.service.drainInboxExecutions();
+        await f.expectSettled(assistantId, status, 75);
+        // Neither the live failure nor its repair can add a contradictory notice.
+        expect(await backend.readHistoryCount()).toBe(2);
+        expect(await backend.readTurn(assistantId)).toMatchObject({
+          turn: { permissionWaitMs: 11 },
+        });
+        if (status === 'canceled')
+          expect(await backend.readTurn(inputId)).toMatchObject({
+            turn: { cancellationReason: 'machine_update' },
+          });
+        const meta = await doc.getMetaState();
+        expect(meta?.processingUserMsgId).toBeUndefined();
+        expect(meta?.lastHandledUserMsgId).toBe(inputId);
+        expect(meta?.lastFailedUserMsgId).toBe(status === 'failed' ? inputId : 'earlier');
+        expect(meta?.status?.type).toBe('idle');
+        expect(f.service.getTerminalUserTurnStatusWithoutEntry(sessionId, inputId)).toBeUndefined();
+      } finally {
+        await f.close();
+        await native.close();
+      }
+    }
+  );
+
+  it.each([
+    { status: 'handled', reply: 'finished' },
+    { status: 'canceled', reply: 'open' },
+    { status: 'delivery_unknown', reply: 'late' },
+  ] as const)(
+    'does not replay a failed receipt over $status after a lost acknowledgment ($reply reply)',
+    async ({ status, reply }) => {
+      const native = await nativeFixture();
+      const { backend, doc } = native;
+      const f = nativeExecution(native);
+      const { input } = f;
+      const { inputId, sessionId } = input;
+      const executionId = 'old-reply';
+      try {
+        await backend.appendHistoryTurn({ ...nativeUser(inputId), status });
+        if (reply === 'finished')
+          await backend.appendHistoryTurn({
+            ...nativeAssistant(executionId),
+            userTurnId: inputId,
+            finished: true,
+            endedAt: 57,
+          });
+        if (reply === 'open') await f.appendReply(executionId);
+        await f.running('next-input');
+        f.store.inbox.accept(input);
+        expect(f.store.inbox.begin(input, executionId)).toBe(true);
+        const decision = f.bridge.decideTurn({
+          ...f.bind(executionId),
+          status: 'failed',
+          endedAt: 99,
+        });
+        f.store.inbox.release({ ...input, executionId, outcome: 'failed' });
+        vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockRejectedValue(
+          new Error('Offline')
+        );
+        if (reply === 'late') {
+          await f.service.repairTurnHistory(sessionId, doc);
+          expect(f.bridge.pendingTurns(sessionId)).toEqual([decision]);
+          expect((await doc.getMetaState())?.processingUserMsgId).toBeUndefined();
+          expect(await backend.readHistoryCount()).toBe(1);
+          await f.appendReply(executionId);
+        }
+        vi.spyOn(f.bridge, 'acknowledgeTurn').mockImplementationOnce(() => {
+          throw new Error('Lost acknowledgment');
+        });
+        await expect(f.service.repairTurnHistory(sessionId, doc)).rejects.toThrow(
+          'Lost acknowledgment'
+        );
+        expect(f.bridge.pendingTurns(sessionId)).toEqual([decision]);
+        expect(f.service.getTerminalUserTurnStatusWithoutEntry(sessionId, inputId)).toBeUndefined();
+        const meta = await doc.getMetaState();
+        expect(meta).toMatchObject({
+          latestUserMsgId: 'next-input',
+          lastHandledUserMsgId: inputId,
+          status: { type: 'idle' },
+        });
+        expect(meta?.processingUserMsgId).toBeUndefined();
+        expect(meta?.lastFailedUserMsgId).toBeUndefined();
+        await f.service.repairTurnHistory(sessionId, doc);
+        await f.expectSettled(executionId, status, reply === 'finished' ? 57 : 99);
+        expect(await backend.readHistoryCount()).toBe(2);
+      } finally {
+        await f.close();
+        await native.close();
+      }
+    }
+  );
+
   it.each(['handled', 'failed', 'canceled', 'delivery_unknown', 'interrupted'] as const)(
     'reopens %s execution without replay or overwriting a successor',
     async (outcome) => {
@@ -639,6 +812,99 @@ describe('Production Roost dispatch projection', () => {
       release?.();
       resume.resolve();
       rebuild?.resume();
+      await f.close();
+      await native.close();
+    }
+  });
+
+  it.each(['late history', 'delayed denial', 'Rust release'] as const)(
+    'rechecks the primary and processing owner after %s',
+    async (source) => {
+      const native = await nativeFixture();
+      const { doc, backend, repo } = native;
+      const f = nativeExecution(native);
+      const watcher = f.watcher();
+      const { sessionId, inputId } = f.input;
+      try {
+        const pending = { ...nativeUser(inputId), userId: f.input.userId };
+        await backend.appendHistoryTurn(pending);
+        const prior = await backend.readTurn(inputId);
+        await repo.upsertDocMeta(getSessionRoomId(sessionId), { latestUserMsgId: inputId });
+        const selected = (await doc.getMetaState())!;
+        f.service.recordTerminalUserTurnStatusWithoutEntry(sessionId, inputId, 'failed');
+        // A different verdict is published after selection, before the stale write.
+        await backend.applyHistoryAction({
+          kind: 'user-status',
+          turnId: inputId,
+          status: 'canceled',
+          cancellationReason: 'machine_update',
+        });
+        await repo.upsertDocMeta(getSessionRoomId(sessionId), {
+          status: SessionStatusFactory.running(),
+          latestUserMsgId: 'next',
+          processingUserMsgId: 'next',
+          lastHandledUserMsgId: 'previous',
+          lastFailedUserMsgId: 'earlier',
+        });
+        if (source === 'late history')
+          await watcher['maybeRepairAlreadyHandledTurn'](backend, selected, pending, []);
+        else if (source === 'delayed denial')
+          await watcher['markDispatchAccessDenied'](sessionId, doc, inputId, 'not_visible');
+        else {
+          const executionId = 'assistant-' + inputId;
+          f.store.inbox.accept(f.input);
+          expect(f.store.inbox.begin(f.input, executionId)).toBe(true);
+          f.store.inbox.release({ ...f.input, executionId, outcome: 'normal' });
+          vi.spyOn(backend, 'readTurn').mockResolvedValueOnce(prior);
+          expect(await f.service.repairCompletedRustInput(sessionId, doc, inputId)).toBe(true);
+        }
+        expect(await backend.readTurn(inputId)).toMatchObject({
+          turn: { status: 'canceled', cancellationReason: 'machine_update' },
+        });
+        expect(await doc.getMetaState()).toMatchObject({
+          status: { type: 'running' },
+          processingUserMsgId: 'next',
+          lastHandledUserMsgId: 'previous',
+          lastFailedUserMsgId: 'earlier',
+          latestUserMsgId: 'next',
+        });
+        expect(f.service.getTerminalUserTurnStatusWithoutEntry(sessionId, inputId)).toBeUndefined();
+      } finally {
+        watcher.stop();
+        await f.close();
+        await native.close();
+      }
+    }
+  );
+
+  it('closes an orphan without advancing over a different processing input', async () => {
+    const native = await nativeFixture();
+    const f = nativeExecution(native);
+    const { sessionId, inputId } = f.input;
+    try {
+      await f.appendUser();
+      await f.appendReply('orphan');
+      await native.repo.upsertDocMeta(getSessionRoomId(sessionId), {
+        status: SessionStatusFactory.running(),
+        latestUserMsgId: inputId,
+        processingUserMsgId: 'other',
+        lastHandledUserMsgId: 'previous',
+      });
+      vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockRejectedValue(new Error('Offline'));
+      expect(
+        await f.service.closeDeadAssistantTurn(sessionId, {
+          turnId: 'orphan',
+          requireSettledUserTurn: false,
+        })
+      ).toBe(true);
+      await f.expectSettled('orphan', 'canceled');
+      expect(await native.doc.getMetaState()).toMatchObject({
+        status: { type: 'running' },
+        processingUserMsgId: 'other',
+        lastHandledUserMsgId: 'previous',
+        latestUserMsgId: inputId,
+      });
+    } finally {
       await f.close();
       await native.close();
     }
@@ -1121,7 +1387,7 @@ describe('Production Roost dispatch projection', () => {
           cancellationReason: 'user_stop',
           endedAt: 56,
         })
-      ).toBe('settled');
+      ).toEqual({ input: 'settled', replyPresent: true });
       expect(await backend.readTurn('question')).toMatchObject({ turn: { status: 'canceled' } });
       expect(await backend.readTurn('answer')).toMatchObject({
         turn: { finished: true, endedAt: 56 },

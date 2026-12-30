@@ -282,6 +282,13 @@ import {
   isTerminalInputStatus,
   resolveDispatchAcpSessionId,
 } from './session-dispatch-logic';
+import {
+  dispatchAuthority,
+  terminalDispatchPatch,
+  type InputSettlement,
+  type InputSettlementResult,
+  type TurnHistoryRepairResult,
+} from './turn-settlement';
 import { buildPrompt } from './session-execution-helpers';
 import {
   AgentSwitchHistorySyncError,
@@ -355,8 +362,13 @@ function resolveRestoreAcpPlan(input: {
 }
 
 type PluginStopReason = import('@lody/plugin-sdk').TurnStopReason;
+export function setTurnIdle(doc: SessionDocument, inputId: string | undefined) {
+  return doc.setStatus(SessionStatusFactory.idle(), undefined, { inputId });
+}
+
 type FinalizeTurnContext = {
   stopReason?: PluginStopReason;
+  userTurnId?: string;
   sessionId: SessionId;
   session: ISession;
   sessionDoc: SessionDocument;
@@ -691,6 +703,48 @@ export function buildChatFailureNotice(
     fileDiff: [],
     items: [noticeItem],
   };
+}
+
+type LateInputCache = Pick<
+  SessionExecutionService,
+  'recordTerminalUserTurnStatusWithoutEntry' | 'clearTerminalUserTurnStatusWithoutEntry'
+>;
+
+/** A conflict is positive evidence. Never remember the losing verdict as a late write. */
+function observeTerminalInput(
+  cache: LateInputCache,
+  sessionId: SessionId,
+  { inputId, status }: Pick<InputSettlement, 'inputId' | 'status'>,
+  result: InputSettlementResult | 'pending'
+): InboxTurnDecision['status'] | undefined {
+  if (result === 'pending' || result === 'missing-input')
+    cache.recordTerminalUserTurnStatusWithoutEntry?.(sessionId, inputId, status);
+  else cache.clearTerminalUserTurnStatusWithoutEntry?.(sessionId, inputId);
+  if (result === 'pending' || result === 'superseded') return;
+  return typeof result === 'object' ? result.retained : status;
+}
+
+/** Only the input. No ACP flush, lease acquisition or execution side effects. */
+export async function settleSessionInput(
+  cache: LateInputCache,
+  backend: SessionBackend,
+  sessionId: SessionId,
+  input: Omit<InputSettlement, 'generation'>,
+  generation?: string
+) {
+  const port = backend.turnSettlement;
+  if (port) {
+    const result = await port.settleInput({ ...input, generation: generation ?? port.generation });
+    return observeTerminalInput(cache, sessionId, input, result);
+  }
+  const { inputId, status, cancellationReason } = input;
+  const { matched } = await backend.applyHistoryAction({
+    kind: 'user-status',
+    turnId: inputId,
+    status,
+    ...(status === 'canceled' ? { cancellationReason } : {}),
+  });
+  return observeTerminalInput(cache, sessionId, input, matched ? 'settled' : 'missing-input');
 }
 
 const describeReleaseFailure = (failure: unknown): string =>
@@ -1492,16 +1546,17 @@ export class SessionExecutionService {
     const sessionDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
     const read = await (await createSessionBackend(sessionDoc)).readTurn(turnId);
     if (read.state !== 'ready' || read.turn.role !== 'user') return;
-    if (read.turn.status === 'pending' || read.turn.status === 'seen')
-      await this.setTerminalUserTurnStatus(sessionId, sessionDoc, turnId, 'canceled');
-    else if (read.turn.status !== 'canceled') return;
-    if (this.liveTurnId(sessionId) != null) return;
-    const meta = await this.getSessionMeta(sessionId);
-    if (meta?.processingUserMsgId === turnId || meta?.latestUserMsgId === turnId)
-      await this.upsertSessionMeta(sessionId, {
-        lastHandledUserMsgId: turnId,
-        ...(meta.processingUserMsgId === turnId ? { processingUserMsgId: undefined } : {}),
-      });
+    if (read.turn.status === 'pending' || read.turn.status === 'seen') {
+      const outcome = await this.setTerminalUserTurnStatus(
+        sessionId,
+        sessionDoc,
+        turnId,
+        'canceled'
+      );
+      if (outcome) await this.retireInactiveInput(sessionId, turnId, outcome.status);
+    } else if (read.turn.status === 'canceled') {
+      await this.retireInactiveInput(sessionId, turnId, 'canceled');
+    }
   }
 
   async acceptAutomationInput(args: {
@@ -1990,7 +2045,8 @@ export class SessionExecutionService {
 
   private async markPromptWorkingEnded(
     sessionId: SessionId,
-    sessionDoc: SessionDocument
+    sessionDoc: SessionDocument,
+    userTurnId: string | undefined
   ): Promise<void> {
     try {
       // Prompt exit is one phase change, shared by both completion paths.
@@ -1999,7 +2055,7 @@ export class SessionExecutionService {
       // completion publication settle (via `onTurnOutcome` or the turn-exit fallback),
       // avoiding duplicate pushes and premature pre-finalization snapshots.
       this.deps.setSessionActivePresencePhase(sessionId, 'finalizing');
-      await sessionDoc.setStatus(SessionStatusFactory.idle());
+      await setTurnIdle(sessionDoc, userTurnId);
     } catch (error) {
       this.deps.logger.warn(
         `[${sessionId}] Failed to mark prompt idle: ${formatErrorMessage(error)}`
@@ -4561,7 +4617,7 @@ export class SessionExecutionService {
       yield* self.ignoreWithWarning(
         options.sessionId,
         'Failed to set cancelled turn status to idle',
-        self.tryPromise(() => options.sessionDoc.setStatus(SessionStatusFactory.idle()))
+        self.tryPromise(() => setTurnIdle(options.sessionDoc, options.userTurnId))
       );
 
       const sessionToDrain = options.session;
@@ -4689,7 +4745,7 @@ export class SessionExecutionService {
       if (meta?.processingUserMsgId !== userTurnId) return false;
       // A stale running pointer does not undo a user's terminal decision.
       await this.upsertSessionMeta(sessionId, { processingUserMsgId: undefined });
-      await sessionDoc.setStatus(SessionStatusFactory.idle());
+      await setTurnIdle(sessionDoc, userTurnId);
       await backend.flushLocalWrites();
       return true;
     }
@@ -4757,18 +4813,21 @@ export class SessionExecutionService {
           'error'
         );
     }
-    await this.setTerminalUserTurnStatus(sessionId, sessionDoc, userTurnId, 'failed');
+    const outcome = await this.setTerminalUserTurnStatus(
+      sessionId,
+      sessionDoc,
+      userTurnId,
+      'failed'
+    );
+    if (!outcome) return false;
     const meta = await this.getSessionMeta(sessionId);
-    // Recovery settles an old identity, not the latest execution. Never replace
-    // another turn's handled/processing pointers with this interrupted turn.
-    await this.upsertSessionMeta(sessionId, {
-      ...(!meta?.lastHandledUserMsgId || meta.lastHandledUserMsgId === userTurnId
-        ? { lastHandledUserMsgId: userTurnId, lastFailedUserMsgId: userTurnId }
-        : {}),
-      ...(meta?.processingUserMsgId === userTurnId ? { processingUserMsgId: undefined } : {}),
-    });
-    if (!meta?.processingUserMsgId || meta.processingUserMsgId === userTurnId)
-      await sessionDoc.setStatus(SessionStatusFactory.idle());
+    // An interrupted encrypted claim can predate the last handled input.
+    const patch = terminalDispatchPatch(meta, userTurnId, outcome.status, outcome.authority);
+    if (patch && (!meta?.lastHandledUserMsgId || meta.lastHandledUserMsgId === userTurnId))
+      await this.upsertSessionMeta(sessionId, patch);
+    else if (meta?.processingUserMsgId === userTurnId)
+      await this.upsertSessionMeta(sessionId, { processingUserMsgId: undefined });
+    await setTurnIdle(sessionDoc, userTurnId);
     await backend.flushLocalWrites();
     return true;
   }
@@ -4814,9 +4873,14 @@ export class SessionExecutionService {
     }
     await this.deps.recordChatFailure(options.sessionDoc, options.reason, options.message);
     if (options.userTurnId) {
-      await this.markTurnFailed(options.sessionId, options.sessionDoc, options.userTurnId);
+      await this.settleDispatch(
+        options.sessionId,
+        options.sessionDoc,
+        options.userTurnId,
+        'failed'
+      );
     }
-    await options.sessionDoc.setStatus(SessionStatusFactory.idle());
+    await setTurnIdle(options.sessionDoc, options.userTurnId);
   }
 
   /**
@@ -4853,12 +4917,14 @@ export class SessionExecutionService {
 
     if (!turn) {
       this.recordTerminalUserTurnStatusWithoutEntry(sessionId, userTurnId, 'handled');
-    } else if (turn.role === 'user' && !isTerminalInputStatus(turn.status)) {
-      await backend.applyHistoryAction({
-        kind: 'user-status',
-        turnId: userTurnId,
-        status: 'handled',
-      });
+    } else if (turn.role === 'user') {
+      if (isTerminalInputStatus(turn.status))
+        this.clearTerminalUserTurnStatusWithoutEntry(sessionId, userTurnId);
+      else
+        await settleSessionInput(this, backend, sessionId, {
+          inputId: userTurnId,
+          status: 'handled',
+        });
     }
     // Never move the last handled pointer back over a newer Rust or Node turn.
     if (
@@ -4901,7 +4967,7 @@ export class SessionExecutionService {
       timestamp: new Date(getServerNow()).toISOString(),
     });
     await this.markDispatchCancelled(sessionId, sessionDoc, userTurnId);
-    await sessionDoc.setStatus(SessionStatusFactory.idle());
+    await setTurnIdle(sessionDoc, userTurnId);
     this.deps.logger.info(
       `[${sessionId}] Interrupted Turn ${userTurnId}: ${plan.kind === 'continue' ? 'continuing' : `not continued (${plan.reason})`}`
     );
@@ -5390,7 +5456,7 @@ export class SessionExecutionService {
     if (!(await this.isUserTurnCancelled(options.sessionDoc, options.userTurnId))) {
       return false;
     }
-    await options.sessionDoc.setStatus(SessionStatusFactory.idle());
+    await setTurnIdle(options.sessionDoc, options.userTurnId);
     await this.markDispatchCancelled(options.sessionId, options.sessionDoc, options.userTurnId);
     return true;
   }
@@ -5428,7 +5494,12 @@ export class SessionExecutionService {
       if (!options.userTurnId || markedFailed) return;
       markedFailed = true;
       try {
-        await this.markTurnFailed(options.sessionId, options.sessionDoc, options.userTurnId);
+        await this.settleDispatch(
+          options.sessionId,
+          options.sessionDoc,
+          options.userTurnId,
+          'failed'
+        );
       } catch (error) {
         if (!options.runtime.settlement?.decision) throw error;
         this.deps.logger.warn(
@@ -5618,7 +5689,7 @@ export class SessionExecutionService {
       return this.deps.recordChatFailure(...args);
     await this.deps.awaitTurnHistoryGate?.(doc.sessionId);
     await settlement.port.ensureFailureNotice(
-      decision.generation,
+      decision,
       buildChatFailureNotice(reason, message, code, meta, decision)
     );
   }
@@ -5635,7 +5706,9 @@ export class SessionExecutionService {
   ): Promise<void> {
     const acpError = error ? parseACPError(error) : null;
     const providerDisconnected = error ? isAgentDisconnectedError(error) : false;
-    const turnId = this.turnControl.get(sessionId)?.turnId;
+    const active = this.turnControl.get(sessionId);
+    const turnId = active?.turnId;
+    const userTurnId = active?.data.userTurnId;
     const tryRecordChatFailure = async (
       reason: ChatFailedReason,
       message: string,
@@ -5770,7 +5843,7 @@ export class SessionExecutionService {
       );
     }
     await sessionDoc.waitUntilSynced();
-    await sessionDoc.setStatus(SessionStatusFactory.idle());
+    await setTurnIdle(sessionDoc, userTurnId);
   }
 
   private refreshCodeCollabSharedStateAfterTurn(sessionId: SessionId): void {
@@ -5967,7 +6040,7 @@ export class SessionExecutionService {
       // interrupted turn that left stale `false`s here would hide real
       // unpublished work behind a PR that looks current.
       await this.syncWorkspaceGitStateOnce(sessionId, turnId, session, signal);
-      await sessionDoc.setStatus(SessionStatusFactory.idle());
+      await setTurnIdle(sessionDoc, ctx.userTurnId);
       this.deps.touchSession(sessionId);
       return true;
     };
@@ -7866,28 +7939,6 @@ export class SessionExecutionService {
     await upsertDocMeta(getSessionRoomId(sessionId), patch);
   }
 
-  /**
-   * Map the user turn's history entry to `status`. Returns whether a matching
-   * entry existed locally — with RPC fast-path dispatch the turn can complete
-   * before the web-written entry syncs here, in which case terminal statuses
-   * must be recorded via {@link recordTerminalUserTurnStatusWithoutEntry} so the late
-   * entry is repaired instead of re-dispatched.
-   */
-  private async setUserTurnStatus(
-    backend: SessionBackend,
-    userTurnId: string,
-    status: 'pending' | 'seen' | 'processing' | InboxTurnDecision['status'],
-    cancellationReason?: 'user_stop' | 'machine_update'
-  ): Promise<boolean> {
-    const result = await backend.applyHistoryAction({
-      kind: 'user-status',
-      turnId: userTurnId,
-      status,
-      ...(status === 'canceled' ? { cancellationReason } : {}),
-    });
-    return result.matched ?? false;
-  }
-
   /** Per-session record of terminal turn statuses whose history entry was absent at write time. */
   private readonly terminalTurnStatusWithoutEntry = new Map<
     SessionId,
@@ -7985,70 +8036,73 @@ export class SessionExecutionService {
       let noticePending = false;
       for (const decision of pending) {
         if (this.operationInbox !== inbox) break;
+        let result: TurnHistoryRepairResult | undefined;
         try {
-          const result = await turnSettlement.repair({
+          result = await turnSettlement.repair({
             ...decision,
             cancellationReason:
               decision.status === 'canceled'
                 ? this.getInboxInputCancellationReason(sessionId, decision.inputId)
                 : undefined,
           });
-          if (result === 'pending' || result === 'missing-input' || result === 'missing-pair')
-            this.recordTerminalUserTurnStatusWithoutEntry(
-              sessionId,
-              decision.inputId,
-              decision.status
-            );
-          else this.clearTerminalUserTurnStatusWithoutEntry(sessionId, decision.inputId);
-          if (result === 'pending') continue;
-          if (result !== 'superseded') {
+          const input = typeof result === 'string' ? result : result.input;
+          const status = observeTerminalInput(this, sessionId, decision, input);
+          if (status) {
             const meta = await doc.getMetaState();
-            // One patch retires the matching processing claim and running
-            // state. No second metadata read can interleave a new claim.
-            if (meta?.processingUserMsgId === decision.inputId && this.operationInbox === inbox) {
+            const patch = terminalDispatchPatch(meta, decision.inputId, status, 'claimed');
+            if (patch && this.operationInbox === inbox) {
               await this.upsertSessionMeta(sessionId, {
+                ...patch,
                 status: SessionStatusFactory.idle(),
-                processingUserMsgId: undefined,
-                lastHandledUserMsgId: decision.inputId,
-                ...(decision.status === 'failed' ? { lastFailedUserMsgId: decision.inputId } : {}),
               });
               changed = true;
             }
-            if (result !== 'settled') continue;
-            if (decision.status === 'failed' || decision.status === 'delivery_unknown') {
-              const uncertain = decision.status === 'delivery_unknown';
-              try {
-                await turnSettlement.ensureFailureNotice(
-                  decision.generation,
-                  buildChatFailureNotice(
-                    uncertain ? 'agent_disconnected' : 'acp_unknown_error',
-                    uncertain
-                      ? 'The connection ended before the agent confirmed delivery.'
-                      : 'Turn execution failed.',
-                    undefined,
-                    undefined,
-                    decision
-                  )
-                );
-              } catch (cause) {
-                // The pair and its processing claim have settled. Retain the
-                // receipt for retry without fencing the next independent input.
-                this.deps.logger.warn(
-                  `[${sessionId}] Failure notice deferred: ${formatErrorMessage(cause)}`
-                );
-                noticePending = true;
-                continue;
-              }
+          }
+          if (
+            input === 'pending' ||
+            input === 'missing-input' ||
+            (typeof result === 'object' && !result.replyPresent)
+          )
+            continue;
+          if (
+            input === 'settled' &&
+            (decision.status === 'failed' || decision.status === 'delivery_unknown')
+          ) {
+            const uncertain = decision.status === 'delivery_unknown';
+            try {
+              await turnSettlement.ensureFailureNotice(
+                decision,
+                buildChatFailureNotice(
+                  uncertain ? 'agent_disconnected' : 'acp_unknown_error',
+                  uncertain
+                    ? 'The connection ended before the agent confirmed delivery.'
+                    : 'Turn execution failed.',
+                  undefined,
+                  undefined,
+                  decision
+                )
+              );
+            } catch (cause) {
+              // The pair and its processing claim have settled. Retain the
+              // receipt for retry without fencing the next independent input.
+              this.deps.logger.warn(
+                `[${sessionId}] Failure notice deferred: ${formatErrorMessage(cause)}`
+              );
+              noticePending = true;
+              continue;
             }
           }
           inbox.acknowledgeTurn(decision);
           changed = true;
         } catch (error) {
-          this.recordTerminalUserTurnStatusWithoutEntry(
-            sessionId,
-            decision.inputId,
-            decision.status
-          );
+          // Only an inconclusive history write needs the fast-path backstop.
+          // A later metadata or acknowledgment failure cannot undo what we saw.
+          if (!result)
+            this.recordTerminalUserTurnStatusWithoutEntry(
+              sessionId,
+              decision.inputId,
+              decision.status
+            );
           firstFailure ??= { cause: error };
         }
       }
@@ -8065,33 +8119,39 @@ export class SessionExecutionService {
     sessionDoc: SessionDocument,
     userTurnId: string,
     status: InboxTurnDecision['status']
-  ): Promise<InboxTurnDecision['status']> {
+  ) {
     const runtime = this.turnControl.get(sessionId)?.data;
-    if (
-      runtime?.settlement?.binding.inputId === userTurnId &&
-      runtime.inboxOwner?.input?.inputId === userTurnId
-    ) {
-      status = this.decideTurnHistory(runtime, status)?.status ?? status;
-    }
+    const binding = runtime?.settlement?.binding;
+    const bound =
+      binding?.inputId === userTurnId && runtime?.inboxOwner?.input?.inputId === userTurnId;
+    if (bound && runtime) status = this.decideTurnHistory(runtime, status)?.status ?? status;
     const meta = await this.getSessionMeta(sessionId);
-    const backend = await createSessionBackend(sessionDoc, meta);
+    const authority = dispatchAuthority(
+      meta,
+      runtime?.userTurnId === userTurnId && !!runtime.promptStarted
+    );
     if (meta?.steerTurnStatuses?.[userTurnId] === 'processing') {
       await this.setSteerHistoryStatus(sessionId, sessionDoc, userTurnId, status);
-      return status;
+      return { status, authority };
     }
-    const matched = await this.setUserTurnStatus(
-      backend,
-      userTurnId,
-      status,
+    const backend = await createSessionBackend(sessionDoc, meta);
+    const cancellationReason =
       status === 'canceled'
         ? (this.getInboxInputCancellationReason(sessionId, userTurnId) ??
-            machineTurnInterruptionReason())
-        : undefined
+          machineTurnInterruptionReason())
+        : undefined;
+    const effective = await settleSessionInput(
+      this,
+      backend,
+      sessionId,
+      {
+        inputId: userTurnId,
+        status,
+        cancellationReason,
+      },
+      bound ? binding.generation : undefined
     );
-    if (!matched) {
-      this.recordTerminalUserTurnStatusWithoutEntry(sessionId, userTurnId, status);
-    }
-    return status;
+    return effective && { status: effective, authority };
   }
 
   /** Terminal status recorded for a turn whose entry had not synced when it finished. */
@@ -8252,7 +8312,11 @@ export class SessionExecutionService {
     userTurnId: string
   ): Promise<void> {
     const backend = await this.getSessionBackend(sessionDoc, sessionDoc.sessionId);
-    await this.setUserTurnStatus(backend, userTurnId, 'processing');
+    await backend.applyHistoryAction({
+      kind: 'user-status',
+      turnId: userTurnId,
+      status: 'processing',
+    });
     await this.upsertSessionMeta(sessionId, {
       // Dispatch producers own `latestUserMsgId`. Execution only claims its
       // own processing slot, so an awaited status write can never overwrite a
@@ -8527,27 +8591,32 @@ export class SessionExecutionService {
   ): Promise<void> {
     const cancelledUserMsgId =
       userTurnId ?? (await this.getSessionMeta(sessionId))?.processingUserMsgId;
-    if (cancelledUserMsgId) {
-      await this.setTerminalUserTurnStatus(sessionId, sessionDoc, cancelledUserMsgId, 'canceled');
-      await this.upsertSessionMeta(sessionId, {
-        lastHandledUserMsgId: cancelledUserMsgId,
-        processingUserMsgId: undefined,
-      });
-      return;
-    }
-    await this.clearDispatchProcessing(sessionId);
+    if (cancelledUserMsgId)
+      await this.settleDispatch(sessionId, sessionDoc, cancelledUserMsgId, 'canceled');
   }
 
-  private async setDispatchHandled(
+  private async retireInactiveInput(
+    sessionId: SessionId,
+    inputId: string,
+    status: InboxTurnDecision['status']
+  ): Promise<void> {
+    const meta = await this.getSessionMeta(sessionId);
+    if (this.liveTurnId(sessionId) != null) return;
+    const patch = terminalDispatchPatch(meta, inputId, status, 'activated');
+    if (patch) await this.upsertSessionMeta(sessionId, patch);
+  }
+
+  private async settleDispatch(
     sessionId: SessionId,
     sessionDoc: SessionDocument,
-    userTurnId: string
+    userTurnId: string,
+    status: InboxTurnDecision['status']
   ): Promise<void> {
-    await this.setTerminalUserTurnStatus(sessionId, sessionDoc, userTurnId, 'handled');
-    await this.upsertSessionMeta(sessionId, {
-      lastHandledUserMsgId: userTurnId,
-      processingUserMsgId: undefined,
-    });
+    const outcome = await this.setTerminalUserTurnStatus(sessionId, sessionDoc, userTurnId, status);
+    if (!outcome) return;
+    const current = await this.getSessionMeta(sessionId);
+    const patch = terminalDispatchPatch(current, userTurnId, outcome.status, outcome.authority);
+    if (patch) await this.upsertSessionMeta(sessionId, patch);
   }
 
   /**
@@ -8595,26 +8664,13 @@ export class SessionExecutionService {
       SILENT_TURN_FAILURE_MESSAGE
     );
     if (options.userTurnId) {
-      await this.markTurnFailed(options.sessionId, options.sessionDoc, options.userTurnId);
+      await this.settleDispatch(
+        options.sessionId,
+        options.sessionDoc,
+        options.userTurnId,
+        'failed'
+      );
     }
-  }
-
-  private async markTurnFailed(
-    sessionId: SessionId,
-    sessionDoc: SessionDocument,
-    userTurnId: string
-  ): Promise<void> {
-    const status = await this.setTerminalUserTurnStatus(
-      sessionId,
-      sessionDoc,
-      userTurnId,
-      'failed'
-    );
-    await this.upsertSessionMeta(sessionId, {
-      lastHandledUserMsgId: userTurnId,
-      ...(status === 'failed' ? { lastFailedUserMsgId: userTurnId } : {}),
-      processingUserMsgId: undefined,
-    });
   }
 
   private resolveGitHubProjectBranch(
@@ -9755,7 +9811,7 @@ export class SessionExecutionService {
           self.deps.logger,
           'execution.mark_prompt_completed',
           { sessionId, turnId: completedTurnId },
-          async () => await self.markPromptWorkingEnded(sessionId, sessionDoc)
+          async () => await self.markPromptWorkingEnded(sessionId, sessionDoc, completedUserTurnId)
         )
       );
 
@@ -9769,6 +9825,7 @@ export class SessionExecutionService {
           { sessionId, turnId: completedTurnId },
           async () =>
             await self.finalizeTurn({
+              userTurnId: completedUserTurnId,
               stopReason: runtime.pluginStopReason,
               sessionId,
               session: activeSession,
@@ -9824,7 +9881,8 @@ export class SessionExecutionService {
               turnId: completedTurnId,
               userTurnId: completedUserTurnId,
             },
-            async () => await self.setDispatchHandled(sessionId, sessionDoc, completedUserTurnId)
+            async () =>
+              await self.settleDispatch(sessionId, sessionDoc, completedUserTurnId, 'handled')
           )
         );
       }
@@ -10804,7 +10862,8 @@ export class SessionExecutionService {
               self.deps.logger,
               'execution.mark_prompt_completed',
               { sessionId, turnId: completedTurnId },
-              async () => await self.markPromptWorkingEnded(sessionId, sessionDoc)
+              async () =>
+                await self.markPromptWorkingEnded(sessionId, sessionDoc, completedUserTurnId)
             )
           );
 
@@ -10818,6 +10877,7 @@ export class SessionExecutionService {
               { sessionId, turnId: completedTurnId },
               async () =>
                 await self.finalizeTurn({
+                  userTurnId: completedUserTurnId,
                   stopReason: runtime.pluginStopReason,
                   sessionId,
                   session,
@@ -10876,7 +10936,7 @@ export class SessionExecutionService {
                   userTurnId: completedUserTurnId,
                 },
                 async () =>
-                  await self.setDispatchHandled(sessionId, sessionDoc, completedUserTurnId)
+                  await self.settleDispatch(sessionId, sessionDoc, completedUserTurnId, 'handled')
               )
             );
           }
@@ -10985,15 +11045,17 @@ export class SessionExecutionService {
       this.deps.clearSessionActivePresence(sessionId);
       // Settle the input before the entry turns terminal, as an ordinary Stop does.
       // Pointers move only when they still name this input, never a newer one.
+      let cancelled = false;
       if (userTurnId && !userSettled) {
-        await this.setTerminalUserTurnStatus(sessionId, sessionDoc, userTurnId, 'canceled');
-        const meta = await this.getSessionMeta(sessionId);
-        if (meta?.processingUserMsgId === userTurnId || meta?.latestUserMsgId === userTurnId) {
-          await this.upsertSessionMeta(sessionId, {
-            lastHandledUserMsgId: userTurnId,
-            ...(meta.processingUserMsgId === userTurnId ? { processingUserMsgId: undefined } : {}),
-          });
-        }
+        const outcome = await this.setTerminalUserTurnStatus(
+          sessionId,
+          sessionDoc,
+          userTurnId,
+          'canceled'
+        );
+        if (!outcome) return false;
+        await this.retireInactiveInput(sessionId, userTurnId, outcome.status);
+        cancelled = outcome.status === 'canceled';
       }
       const endedAt = getServerNow();
       const persisted = await backend.applyHistoryAction({
@@ -11009,9 +11071,9 @@ export class SessionExecutionService {
           backend,
           turnId,
           endedAt,
-          userSettled ? 'unknown' : 'cancelled'
+          cancelled ? 'cancelled' : 'unknown'
         );
-      await sessionDoc.setStatus(SessionStatusFactory.idle());
+      await setTurnIdle(sessionDoc, userTurnId);
       return true;
     } finally {
       releaseConflict();

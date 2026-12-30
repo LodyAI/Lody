@@ -398,6 +398,19 @@ The latest unfinished assistant keeps Stop and queue controls available even aft
 live presence expires. The owning daemon checks for an execution under the rewrite
 lease in `SessionExecutionService.closeDeadAssistantTurn` before closing that entry.
 
+Live Roost writes, recovery and late input reconciliation use
+[the same settlement rules](turn-settlement.ts).
+The writer checks the primary input by ID. An existing terminal status wins a
+conflict, including its cancellation reason. A competing failure cannot add a
+notice or a late-write record. Live completion leaves the reply to ACP. Recovery
+verifies the pair under the rewrite lease. A terminal input can still have an
+unfinished reply. A missing reply keeps the receipt available for another wake.
+
+Only a matching processing claim can retire a submitted turn. A refusal before
+claiming checks that the handled pointer has not moved during the write. Cleanup
+of an unclaimed orphan requires its own activation. A queued activation never
+changes who owns the processing claim, and completion never publishes an activation.
+
 - On Stop the owner pauses eligible Inbox work and also checks the exact dead
   reply. A recorded Roost outcome takes precedence over orphan detection. An
   explicit Stop can cancel the last interrupted binding even outside the recent

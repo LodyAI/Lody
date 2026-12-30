@@ -30,6 +30,7 @@ import { composeTestSessionDoc } from './session-doc-fixture';
 import {
   capabilityConfigId,
   createBaseDeps,
+  dispatchMetaFixture,
   createGitLocalProject,
   createLaunchConfig,
   createSilentLogger,
@@ -1838,8 +1839,10 @@ describe('SessionExecutionService', () => {
   });
 
   it('creates and starts a new session turn', async () => {
+    const repo = dispatchMetaFixture();
+    let claimedAtPrompt: string | undefined;
     const sessionDoc = withHistoryPort({
-      getMetaState: vi.fn(async () => undefined),
+      getMetaState: async () => repo.meta,
       getHistory: vi.fn(() => []),
       setStatus: vi.fn(async () => {}),
       setProject: vi.fn(async () => {}),
@@ -1850,7 +1853,10 @@ describe('SessionExecutionService', () => {
     const agentClient = {
       isCreated: vi.fn(() => true),
       cancel: vi.fn(async () => {}),
-      prompt: vi.fn(async () => ({})),
+      prompt: vi.fn(async () => {
+        claimedAtPrompt = repo.meta.processingUserMsgId;
+        return {};
+      }),
       currentModel: undefined,
     };
     const createdSession = {
@@ -1876,14 +1882,10 @@ describe('SessionExecutionService', () => {
       terminateSession: vi.fn(),
       validateSessionCredentials: vi.fn(async () => {}),
     } as unknown as SessionManager;
-    const upsertDocMeta = vi.fn(async () => {});
     const deps = createBaseDeps({
       sessionManager,
       workspaceDocument: {
-        repo: {
-          upsertDocMeta,
-          getDocMeta: vi.fn(async () => undefined),
-        },
+        repo,
         getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
         updateAcpCapabilities: vi.fn(async () => {}),
       } as unknown as LoroDocumentManager,
@@ -1958,13 +1960,9 @@ describe('SessionExecutionService', () => {
         baseBranch: 'main',
       })
     );
-    expect(upsertDocMeta).toHaveBeenCalledWith('session-session-2', {
-      processingUserMsgId: 'turn-create-1',
-    });
-    expect(upsertDocMeta).toHaveBeenCalledWith('session-session-2', {
-      lastHandledUserMsgId: 'turn-create-1',
-      processingUserMsgId: undefined,
-    });
+    expect(claimedAtPrompt).toBe('turn-create-1');
+    expect(repo.meta.lastHandledUserMsgId).toBe('turn-create-1');
+    expect(repo.meta.processingUserMsgId).toBeUndefined();
   });
 
   it('checks out the requested local project branch on the target machine before creating a session', async () => {
@@ -2461,7 +2459,7 @@ describe('SessionExecutionService', () => {
       restoredCreated?: boolean;
     }) => {
       const events: string[] = [];
-      const upsertDocMeta = vi.fn(async () => {});
+      const repo = dispatchMetaFixture();
       const sessionDoc = withHistoryPort({
         getMetaState: vi.fn(async () => ({
           isArchived: false,
@@ -2562,10 +2560,7 @@ describe('SessionExecutionService', () => {
       const deps = createBaseDeps({
         sessionManager,
         workspaceDocument: {
-          repo: {
-            upsertDocMeta,
-            getDocMeta: vi.fn(async () => undefined),
-          },
+          repo,
           getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
           updateAcpCapabilities: vi.fn(async () => {}),
         } as unknown as LoroDocumentManager,
@@ -2599,7 +2594,7 @@ describe('SessionExecutionService', () => {
         detachSession,
         retireSessionForReconfiguration,
         createSession,
-        upsertDocMeta,
+        meta: repo.meta,
         runContinue,
       };
     };
@@ -2612,13 +2607,8 @@ describe('SessionExecutionService', () => {
       expect(harness.events).toEqual(['retire', 'restore:acp-sorbet-1', 'restored-prompt']);
       expect(harness.restoredPrompts).toEqual(['acp-sorbet-1']);
       expect(harness.deps.recordChatFailure).not.toHaveBeenCalled();
-      expect(harness.upsertDocMeta).toHaveBeenCalledWith(
-        'session-session-unready-mounted',
-        expect.objectContaining({
-          lastHandledUserMsgId: 'turn-after-idle-exit',
-          processingUserMsgId: undefined,
-        })
-      );
+      expect(harness.meta.lastHandledUserMsgId).toBe('turn-after-idle-exit');
+      expect(harness.meta.processingUserMsgId).toBeUndefined();
     });
 
     it('transparently restores when the mounted session lacks an acpSessionId', async () => {

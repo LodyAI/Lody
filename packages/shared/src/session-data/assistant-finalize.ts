@@ -61,6 +61,13 @@ const settleContextCompactionMarkers = (items: MessageContent[]): MessageContent
   return changed ? settled : undefined;
 };
 
+/** Either part of the terminal stamp can arrive first. Reopen clears both. */
+export function isAssistantTurnFinished(
+  entry: Pick<SessionHistoryInput, 'finished' | 'endedAt'>
+): boolean {
+  return entry.finished === true || typeof entry.endedAt === 'number';
+}
+
 /**
  * Stamp the terminal footprint (`finished`/`endedAt`/`permissionWaitMs`) on the
  * assistant entry a finalize call owns. Extracted from `finalizeACPState` so the
@@ -115,7 +122,7 @@ export const markAssistantTurnFinished = (
         if (settled) entry.items = settled;
       }
       // Already finalized: its terminal timing is the truth, not this call's clock.
-      if (entry.finished === true && !options.force) break;
+      if (!options.force && isAssistantTurnFinished(entry)) break;
       entry.finished = true;
       entry.endedAt = endedAt;
       if (permissionWaitMs !== undefined) {

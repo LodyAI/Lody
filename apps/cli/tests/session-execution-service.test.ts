@@ -1821,51 +1821,59 @@ describe('SessionExecutionService', () => {
     expect(meta).toMatchObject({ latestUserMsgId: 'user-3', processingUserMsgId: 'user-2' });
   });
 
-  it('cannot overwrite a newer activation while an earlier turn becomes terminal', async () => {
-    let releaseHistoryWrite!: () => void;
-    const historyWriteBlocked = new Promise<void>((resolve) => {
-      releaseHistoryWrite = resolve;
-    });
-    const updateHistory = vi.fn(async () => {
-      await historyWriteBlocked;
-    });
-    let meta: Partial<SessionMeta> = { latestUserMsgId: 'user-new' };
-    const upsertDocMeta = vi.fn(async (_room: string, patch: Partial<SessionMeta>) => {
-      meta = { ...meta, ...patch };
-    });
-    const getDocMeta = vi.fn(async () => ({ meta }));
-    const service = new SessionExecutionService(
-      createBaseDeps({
-        workspaceDocument: {
-          repo: { upsertDocMeta, getDocMeta },
-        } as unknown as LoroDocumentManager,
-      })
-    );
-    const setDispatchHandled = (
-      service as unknown as {
-        setDispatchHandled: (
-          sessionId: SessionId,
-          doc: unknown,
-          userTurnId: string
-        ) => Promise<void>;
-      }
-    ).setDispatchHandled.bind(service);
+  it.each(['queued', 'processing', 'finished'] as const)(
+    'preserves a newer %s input published during the terminal history write',
+    async (successor) => {
+      const writing = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const doc = withHistoryPort({
+        async updateHistory() {
+          writing.resolve();
+          await resume.promise;
+        },
+      });
+      let meta: Partial<SessionMeta> = {
+        processingUserMsgId: 'user-old',
+        lastHandledUserMsgId: 'previous',
+        lastFailedUserMsgId: 'previous',
+      };
+      const service = new SessionExecutionService(
+        createBaseDeps({
+          workspaceDocument: {
+            repo: {
+              getDocMeta: async () => ({ meta }),
+              upsertDocMeta: async (_room: string, patch: Partial<SessionMeta>) => {
+                meta = { ...meta, ...patch };
+              },
+            },
+          } as unknown as LoroDocumentManager,
+        })
+      );
+      const completion = service['settleDispatch'](
+        'session-terminal-pointer' as SessionId,
+        doc as unknown as SessionDocument,
+        'user-old', 'handled'
+      );
+      await writing.promise;
+      meta = {
+        ...meta,
+        latestUserMsgId: 'user-new',
+        ...(successor === 'processing' ? { processingUserMsgId: 'user-new' } : {}),
+        ...(successor === 'finished'
+          ? { processingUserMsgId: undefined, lastHandledUserMsgId: 'user-new' }
+          : {}),
+      };
+      resume.resolve();
+      await completion;
 
-    const completion = setDispatchHandled(
-      'session-terminal-pointer' as SessionId,
-      withHistoryPort({ updateHistory }),
-      'user-old'
-    );
-    await vi.waitFor(() => expect(updateHistory).toHaveBeenCalledTimes(1));
-    releaseHistoryWrite();
-    await completion;
-
-    expect(upsertDocMeta).toHaveBeenCalledWith(expect.any(String), {
-      lastHandledUserMsgId: 'user-old',
-      processingUserMsgId: undefined,
-    });
-    expect(meta).toMatchObject({ latestUserMsgId: 'user-new', lastHandledUserMsgId: 'user-old' });
-  });
+      expect(meta.latestUserMsgId).toBe('user-new');
+      expect(meta.processingUserMsgId).toBe(successor === 'processing' ? 'user-new' : undefined);
+      expect(meta.lastHandledUserMsgId).toBe(
+        successor === 'queued' ? 'user-old' : successor === 'finished' ? 'user-new' : 'previous'
+      );
+      expect(meta.lastFailedUserMsgId).toBe('previous');
+    }
+  );
 
   it('keeps a steer that failed after submission out of the dispatch queue', async () => {
     let meta: Partial<SessionMeta> = { latestUserMsgId: 'user-3' };

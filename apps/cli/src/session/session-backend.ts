@@ -28,6 +28,12 @@ import {
 } from '@lody/shared/session-data';
 import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
 import type { AcpSessionNotification, MessageContent, ModelInfo, SessionId } from '@lody/shared';
+import type {
+  InputSettlement,
+  InputSettlementResult,
+  TurnSettlement,
+  TurnHistoryRepairResult,
+} from './turn-settlement';
 import type { SessionSnapshot } from '@lody/shared/session-data';
 import {
   readDispatchHistory,
@@ -186,14 +192,6 @@ export interface SessionHistoryWritePort {
   dispose?(): void | Promise<void>;
 }
 
-export type TurnHistoryRepairResult =
-  | 'settled'
-  | 'missing-input'
-  | 'missing-reply'
-  | 'missing-pair'
-  | 'pending'
-  | 'superseded';
-
 /**
  * Logical history and delivery operations consumed by session orchestration.
  *
@@ -212,15 +210,10 @@ export interface SessionBackend
       inputId: string,
       boundary: { generation: string; cursor: string }
     ): Promise<'prior' | 'later' | 'missing'>;
-    repair(decision: {
-      generation: string;
-      inputId: string;
-      assistantId: string;
-      status: 'handled' | 'failed' | 'canceled' | 'delivery_unknown';
-      endedAt: number;
-      cancellationReason?: 'user_stop' | 'machine_update';
-    }): Promise<TurnHistoryRepairResult>;
-    ensureFailureNotice(generation: string, notice: SessionHistoryInput): Promise<void>;
+    /** The live owner alone finalizes ACP output. Recovery can fill in both records. */
+    settleInput(input: InputSettlement): Promise<InputSettlementResult>;
+    repair(decision: TurnSettlement): Promise<TurnHistoryRepairResult>;
+    ensureFailureNotice(decision: InputSettlement, notice: SessionHistoryInput): Promise<void>;
   };
 }
 

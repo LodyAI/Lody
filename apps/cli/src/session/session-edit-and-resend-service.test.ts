@@ -19,7 +19,7 @@ import {
 import type { ReplaceEditableTailInput } from '@lody/shared/session-data';
 import { turnExecutionDigest } from '@lody/shared/e2ee-execution-intent';
 import { SessionEditAndResendService } from './session-edit-and-resend-service';
-import { SessionExecutionService } from './session-execution-service';
+import { SessionExecutionService, settleSessionInput } from './session-execution-service';
 import { createSessionBackend } from './session-backend';
 
 const sessionId = 'session-1' as SessionId;
@@ -608,8 +608,12 @@ describe('SessionEditAndResendService', () => {
       nextUserTurnId: 'user-2',
     });
     // Once settled, pending_apply no longer protects the steer from editing.
-    await execution['setUserTurnStatus'](backend, 'user-2', 'handled');
+    await settleSessionInput(execution, backend, sessionId, {
+      inputId: 'user-2',
+      status: 'handled',
+    });
     const stored = harness.realDoc.sessionData.writer.read('user-2');
+    expect(stored?.status).toBe('handled');
     expect(stored?.inputConfig?._lodyDeliveryKind).toBe('steer');
     const read = await harness.realDoc.sessionData.history.readAll();
     expect(read.find((entry) => entry.id === 'user-2')?.inputConfig?._lodyDeliveryKind).toBe(

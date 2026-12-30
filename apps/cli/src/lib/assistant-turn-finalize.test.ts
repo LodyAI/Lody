@@ -41,6 +41,16 @@ describe('markAssistantTurnFinished', () => {
     expect(history[0]).toMatchObject({ finished: true, endedAt: TURN_ENDED_AT });
   });
 
+  it('preserves a terminal timestamp even if the finished flag has not arrived', () => {
+    const history = [assistantEntry({ id: 'reply', endedAt: TURN_ENDED_AT, permissionWaitMs: 28 })];
+    markAssistantTurnFinished(history, {
+      turnId: 'reply',
+      endedAt: APP_CLOSED_AT,
+      permissionWaitMs: 71,
+    });
+    expect(history[0]).toMatchObject({ endedAt: TURN_ENDED_AT, permissionWaitMs: 28 });
+  });
+
   it('records no duration for a finished entry that never carried one', () => {
     // Image-group and file entries publish `finished: true` with no `endedAt`.
     const history = [assistantEntry({ id: 'assistant-image-1', finished: true })];

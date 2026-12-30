@@ -42,7 +42,13 @@ import { formatErrorMessage } from '@/utils/format-error';
 import { startTraceSpan, traceAsync } from '@/utils/trace-span';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { subscribeSessionChanges } from '@/lib/loro/doc';
-import { SessionExecutionService, type SessionDispatchSource } from './session-execution-service';
+import {
+  SessionExecutionService,
+  setTurnIdle,
+  settleSessionInput,
+  type SessionDispatchSource,
+} from './session-execution-service';
+import { dispatchAuthority, terminalDispatchPatch } from './turn-settlement';
 import {
   extractPromptPreviewFromInputBlocks,
   normalizeSessionInputBlocks,
@@ -2269,32 +2275,27 @@ export class SessionDispatchWatcher {
     const message = this.getAccessDeniedMessage(reason);
     this.deps.logger.warn(`[${sessionId}] Refusing dispatch: ${message}`);
 
-    let entryMatched = false;
-    const backend = await createSessionBackend(sessionDoc, await sessionDoc.getMetaState());
-    await backend
-      .applyHistoryAction({ kind: 'user-status', turnId: userTurnId, status: 'failed' })
-      .then((result) => {
-        entryMatched = result.matched ?? false;
-      });
-    // An RPC-stashed turn can be denied before its history entry syncs; record
-    // the failure so the late entry gets repaired to 'failed' instead of
-    // re-dispatched, and drop the stash copy so it cannot loop back in.
-    if (!entryMatched) {
-      this.deps.executionService.recordTerminalUserTurnStatusWithoutEntry?.(
-        sessionId,
-        userTurnId,
-        'failed'
-      );
-    }
+    const meta = await sessionDoc.getMetaState();
+    const authority = dispatchAuthority(meta, false);
+    const backend = await createSessionBackend(sessionDoc, meta);
+    const status = await settleSessionInput(this.deps.executionService, backend, sessionId, {
+      inputId: userTurnId,
+      status: 'failed',
+    });
     this.consumeStashedRpcTurn(sessionId, userTurnId);
-
-    await this.deps.workspaceDocument.repo.upsertDocMeta?.(getSessionRoomId(sessionId), {
-      lastHandledUserMsgId: userTurnId,
-      lastFailedUserMsgId: userTurnId,
-      processingUserMsgId: undefined,
-    } satisfies Partial<SessionMeta>);
+    if (!status) return;
+    const patch = terminalDispatchPatch(
+      await sessionDoc.getMetaState(),
+      userTurnId,
+      status,
+      authority
+    );
+    if (patch) {
+      await this.deps.workspaceDocument.repo.upsertDocMeta?.(getSessionRoomId(sessionId), patch);
+      await setTurnIdle(sessionDoc, userTurnId);
+    }
     await this.deps.executionService.acknowledgeSteerTurn(sessionId, userTurnId);
-    await sessionDoc.setStatus(SessionStatusFactory.idle());
+    if (status !== 'failed') return;
 
     // Surface the denial to the user. Without this the turn renders as
     // "Delivered" in the web UI (isSessionHistoryDelivered treats any non-pending
@@ -3647,16 +3648,15 @@ export class SessionDispatchWatcher {
           (pausedQueueIds.has(entry.id) ||
             this.deps.executionService.isInboxInputCanceled?.(meta.id, entry.id))
         ) {
-          await backend.applyHistoryAction({
-            kind: 'user-status',
-            turnId: entry.id,
+          const status = await settleSessionInput(this.deps.executionService, backend, meta.id, {
+            inputId: entry.id,
             status: 'canceled',
             cancellationReason: this.deps.executionService.getInboxInputCancellationReason?.(
               meta.id,
               entry.id
             ),
           });
-          entry.status = 'canceled';
+          if (status) entry.status = status;
           settledInput = true;
         } else if (
           (awaitingStart || (entry.role === 'user' && entry.status === 'processing')) &&
@@ -3689,21 +3689,29 @@ export class SessionDispatchWatcher {
               meta.processingUserMsgId = undefined;
             }
           } else {
-            /** The ended input is never admitted again; settle the turn so a surviving processingUserMsgId cannot keep Path 3 re-selecting it. */
-            await backend.applyHistoryAction({
-              kind: 'user-status',
-              turnId: entry.id,
+            // An ended input cannot start again. Selection may predate a new
+            // terminal status or a successor claiming this session.
+            const status = await settleSessionInput(this.deps.executionService, backend, meta.id, {
+              inputId: entry.id,
               status: 'failed',
             });
-            entry.status = 'failed';
             settledInput = true;
+            if (!status) continue;
+            entry.status = status;
             if (meta.processingUserMsgId === entry.id) {
-              await this.deps.workspaceDocument.repo.upsertDocMeta?.(getSessionRoomId(meta.id), {
-                lastHandledUserMsgId: entry.id,
-                lastFailedUserMsgId: entry.id,
-                processingUserMsgId: undefined,
-              });
-              meta.processingUserMsgId = undefined;
+              const patch = terminalDispatchPatch(
+                await sessionDoc.getMetaState(),
+                entry.id,
+                status,
+                'claimed'
+              );
+              if (patch) {
+                await this.deps.workspaceDocument.repo.upsertDocMeta?.(
+                  getSessionRoomId(meta.id),
+                  patch
+                );
+                meta.processingUserMsgId = undefined;
+              }
             }
           }
         }
@@ -3748,7 +3756,7 @@ export class SessionDispatchWatcher {
           );
           return { turn: null, history };
         }
-        const repaired = await this.maybeRepairAlreadyHandledTurn(sessionDoc, meta, turn, history);
+        const repaired = await this.maybeRepairAlreadyHandledTurn(backend, meta, turn, history);
         if (repaired) {
           // Re-read without retaining recursive frames and stop if the repair
           // did not retire this identity. A matched write need not change it.
@@ -3786,7 +3794,7 @@ export class SessionDispatchWatcher {
    * reuses the same assistant entry. Encrypted uncertain starts settle before selection.
    */
   private async maybeRepairAlreadyHandledTurn(
-    sessionDoc: SessionDocumentHandle,
+    backend: SessionBackend,
     meta: SessionMeta,
     turn: SessionHistoryInput,
     history: SessionDispatchEntry[]
@@ -3836,17 +3844,14 @@ export class SessionDispatchWatcher {
     this.deps.logger.debug(
       `[${sessionId}] Repairing late-arriving user turn ${turn.id} to '${status}' (already executed via fast path)`
     );
-    const backend = await createSessionBackend(sessionDoc, meta);
-    await backend.applyHistoryAction({
-      kind: 'user-status',
-      turnId: turn.id,
+    await settleSessionInput(this.deps.executionService, backend, sessionId, {
+      inputId: turn.id,
       status,
       cancellationReason:
         status === 'canceled'
           ? this.deps.executionService.getInboxInputCancellationReason?.(sessionId, turn.id)
           : undefined,
     });
-    this.deps.executionService.clearTerminalUserTurnStatusWithoutEntry?.(sessionId, turn.id);
     this.consumeStashedRpcTurn(sessionId, turn.id);
     return true;
   }

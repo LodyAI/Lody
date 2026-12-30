@@ -27,7 +27,10 @@ import {
   type SessionInputBlock,
   type SessionMeta,
 } from '@lody/shared';
+import { isTerminalInputStatus } from './turn-settlement';
 import type { SessionDispatchEntry } from './session-dispatch-history';
+
+export { isTerminalInputStatus };
 
 /** All state needed for a dispatch decision, gathered by the I/O shell. */
 export type SessionDispatchSnapshot = {
@@ -64,16 +67,6 @@ export function findLastHistoryEntry<T extends SessionDispatchEntry>(
     if (entry?.id === turnId) return entry;
   }
   return undefined;
-}
-
-// Ambiguous delivery must also stop automatic dispatch. Retrying it is a user decision.
-export function isTerminalInputStatus(status: SessionDispatchEntry['status']): boolean {
-  return (
-    status === 'handled' ||
-    status === 'failed' ||
-    status === 'canceled' ||
-    status === 'delivery_unknown'
-  );
 }
 
 /**

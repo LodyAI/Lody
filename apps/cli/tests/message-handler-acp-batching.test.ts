@@ -2391,8 +2391,8 @@ describe('MessageHandler ACP batching', () => {
       try {
         if (bookkeepingRejects) {
           vi.spyOn(
-            h.service as unknown as Record<'markTurnFailed', () => Promise<void>>,
-            'markTurnFailed'
+            h.service as unknown as Record<'settleDispatch', () => Promise<void>>,
+            'settleDispatch'
           ).mockRejectedValueOnce(new Error('synthetic bookkeeping failure'));
         }
         await h.service.continueSession(h.message).catch(() => {});
