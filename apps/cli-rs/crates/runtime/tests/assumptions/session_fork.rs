@@ -100,6 +100,7 @@ impl AcpSessionPort for ForkAcpSession {
                     request_id,
                     tool_call_id,
                     title: "Run shell command".to_string(),
+                    kind: Some("execute".to_string()),
                     options: vec![json!({
                         "optionId": "allow_once",
                         "name": "Allow once",

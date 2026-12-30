@@ -464,7 +464,10 @@ pub(crate) struct LiveActivitySyncCoordinator {
     burst_window_ms: u64,
     disposed: AtomicBool,
     running_sessions: Mutex<BTreeMap<String, BTreeSet<String>>>,
-    permission_sessions: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    /// Maps `workspace_id -> session_id -> active permission request keys`.
+    /// Tracking individual requests prevents resolving one approval from clearing
+    /// another still-pending approval in the same session.
+    permission_sessions: Mutex<BTreeMap<String, BTreeMap<String, BTreeSet<String>>>>,
     states: Mutex<BTreeMap<(String, String), UserSyncState>>,
 }
 
@@ -513,25 +516,56 @@ impl LiveActivitySyncCoordinator {
     }
 
     pub(crate) fn mark_session_idle(&self, workspace_id: &WorkspaceId, session_id: &str) {
-        if let Some(set) = self.running_sessions.lock().get_mut(&workspace_id.0) {
-            set.remove(session_id);
+        {
+            let mut running = self.running_sessions.lock();
+            if let Some(set) = running.get_mut(&workspace_id.0) {
+                set.remove(session_id);
+                if set.is_empty() {
+                    running.remove(&workspace_id.0);
+                }
+            }
         }
-        if let Some(set) = self.permission_sessions.lock().get_mut(&workspace_id.0) {
-            set.remove(session_id);
+        let mut perms = self.permission_sessions.lock();
+        if let Some(sessions) = perms.get_mut(&workspace_id.0) {
+            sessions.remove(session_id);
+            if sessions.is_empty() {
+                perms.remove(&workspace_id.0);
+            }
         }
     }
 
-    pub(crate) fn mark_permission_pending(&self, workspace_id: &WorkspaceId, session_id: &str) {
+    pub(crate) fn mark_permission_request_pending(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        request_key: &str,
+    ) {
         self.permission_sessions
             .lock()
             .entry(workspace_id.0.clone())
             .or_default()
-            .insert(session_id.to_string());
+            .entry(session_id.to_string())
+            .or_default()
+            .insert(request_key.to_string());
     }
 
-    pub(crate) fn mark_permission_resolved(&self, workspace_id: &WorkspaceId, session_id: &str) {
-        if let Some(set) = self.permission_sessions.lock().get_mut(&workspace_id.0) {
-            set.remove(session_id);
+    pub(crate) fn mark_permission_request_resolved(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        request_key: &str,
+    ) {
+        let mut perms = self.permission_sessions.lock();
+        if let Some(sessions) = perms.get_mut(&workspace_id.0) {
+            if let Some(reqs) = sessions.get_mut(session_id) {
+                reqs.remove(request_key);
+                if reqs.is_empty() {
+                    sessions.remove(session_id);
+                }
+            }
+            if sessions.is_empty() {
+                perms.remove(&workspace_id.0);
+            }
         }
     }
 
@@ -772,11 +806,17 @@ impl LiveActivitySyncCoordinator {
             .get(&workspace_id.0)
             .cloned()
             .unwrap_or_default();
-        let perms = self
+        let perms: BTreeSet<String> = self
             .permission_sessions
             .lock()
             .get(&workspace_id.0)
-            .cloned()
+            .map(|sessions| {
+                sessions
+                    .iter()
+                    .filter(|(_, reqs)| !reqs.is_empty())
+                    .map(|(sid, _)| sid.clone())
+                    .collect()
+            })
             .unwrap_or_default();
         let now_ms = self.clock.now_epoch_ms().0 as i64;
         tokio::task::spawn_blocking(move || {
@@ -1331,7 +1371,7 @@ mod tests {
         assert_eq!(port.requests.lock().len(), 1);
 
         // 3. Permission request changes attention count -> escalates immediately even inside cooldown.
-        coord.mark_permission_pending(&ws, "s-1");
+        coord.mark_permission_request_pending(&ws, "s-1", "r-1");
         let r3 = coord.sync(&ws, "u-1", false).await;
         assert!(r3.sent);
         assert_eq!(port.requests.lock().len(), 2);
@@ -1450,5 +1490,64 @@ mod tests {
             port.requests.lock().is_empty(),
             "no request may be sent when security mode read fails"
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_permissions_in_same_session_keep_permission_status_until_all_resolved() {
+        let (coord, hub, _engine, _clock, port) = make_coordinator(Some("u-1"), 0);
+        let ws_a = WorkspaceId("ws-la-a".into());
+        let ws_b = WorkspaceId("ws-la-b".into());
+        for ws in [&ws_a, &ws_b] {
+            hub.create_loro_session_meta(
+                ws,
+                "s-1",
+                &BTreeMap::from([
+                    ("id".into(), json!("s-1")),
+                    ("userId".into(), json!("u-1")),
+                    ("title".into(), json!("Two approvals")),
+                    ("status".into(), json!({ "type": "running" })),
+                    ("lastRunningSeen".into(), json!(1_700_000_000_000_i64)),
+                ]),
+            )
+            .unwrap();
+        }
+        coord.mark_session_running(&ws_a, "s-1");
+        coord.mark_permission_request_pending(&ws_a, "s-1", "t1\0req-1\0tc-1");
+        coord.mark_permission_request_pending(&ws_a, "s-1", "t1\0req-2\0tc-2");
+        coord.mark_permission_request_pending(&ws_b, "s-1", "t1\0req-1\0tc-1");
+
+        // Resolving req-1 in ws_a leaves req-2 in ws_a and req-1 in ws_b pending.
+        coord.mark_permission_request_resolved(&ws_a, "s-1", "t1\0req-1\0tc-1");
+        let r1 = coord.sync(&ws_a, "u-1", true).await;
+        assert!(r1.sent);
+        assert_eq!(
+            port.requests
+                .lock()
+                .last()
+                .unwrap()
+                .status_counts
+                .permission,
+            1
+        );
+
+        let rb = coord.sync(&ws_b, "u-1", true).await;
+        assert!(rb.sent);
+        assert_eq!(
+            port.requests
+                .lock()
+                .last()
+                .unwrap()
+                .status_counts
+                .permission,
+            1
+        );
+
+        // Resolving req-2 in ws_a drops ws_a back to running.
+        coord.mark_permission_request_resolved(&ws_a, "s-1", "t1\0req-2\0tc-2");
+        let r2 = coord.sync(&ws_a, "u-1", true).await;
+        assert!(r2.sent);
+        let last = port.requests.lock().pop().unwrap();
+        assert_eq!(last.status_counts.permission, 0);
+        assert_eq!(last.status_counts.running, 1);
     }
 }

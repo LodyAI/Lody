@@ -399,6 +399,7 @@ async fn a_running_turn_goes_on_after_the_limit_but_a_synced_answer_must_be_conf
         request_id: "ask".into(),
         tool_call_id: "ask".into(),
         title: "Apply?".into(),
+        kind: None,
         options: options.as_array().unwrap().clone(),
         meta: None,
     });

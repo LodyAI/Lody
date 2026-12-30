@@ -913,6 +913,7 @@ pub(crate) enum RunningAcpEventStep {
         request_id: String,
         tool_call_id: String,
         title: String,
+        kind: Option<String>,
         options: Vec<Value>,
         meta: Option<Value>,
     },
@@ -1020,6 +1021,7 @@ pub(crate) fn translate_running_acp_event(
             request_id,
             tool_call_id,
             title,
+            kind,
             options,
             meta,
         } => {
@@ -1027,6 +1029,7 @@ pub(crate) fn translate_running_acp_event(
                 request_id,
                 tool_call_id,
                 title,
+                kind,
                 options,
                 meta,
             };

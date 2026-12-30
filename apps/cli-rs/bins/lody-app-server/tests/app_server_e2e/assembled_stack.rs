@@ -1868,12 +1868,18 @@ async fn next_status_only_reports_the_attached_local_window_and_rechecks_ownersh
     use lody_app_server::{AppServerAssemblyConfig, build_assembled_server_state};
     use lody_env::{HostEnv, keys};
 
-    async fn call(ui: &mut RawPipeClient, id: i64, action: &str, payload: Value) -> Value {
+    async fn request(
+        ui: &mut RawPipeClient,
+        id: i64,
+        version: u32,
+        action: &str,
+        payload: Value,
+    ) -> Value {
         ui.send_json(&JsonRpcRequest::new(
             RequestId::Number(id),
             METHOD_CLIENT_EXECUTE,
             Some(json!({"command": {
-                "domain": "extended", "namespace": "desktopWorkspace", "schema_version": 1,
+                "domain": "extended", "namespace": "desktopWorkspace", "schema_version": version,
                 "action": action, "payload": payload
             }})),
         ))
@@ -1884,9 +1890,14 @@ async fn next_status_only_reports_the_attached_local_window_and_rechecks_ownersh
                 continue;
             }
             assert_eq!(msg["id"], id);
-            assert!(msg["error"].is_null(), "{msg}");
-            return msg["result"]["reply"]["data"].clone();
+            return msg;
         }
+    }
+
+    async fn call(ui: &mut RawPipeClient, id: i64, action: &str, payload: Value) -> Value {
+        let msg = request(ui, id, 1, action, payload).await;
+        assert!(msg["error"].is_null(), "{msg}");
+        msg["result"]["reply"]["data"].clone()
     }
 
     let tmp = tempfile::tempdir().expect("isolated home");
@@ -1936,12 +1947,60 @@ async fn next_status_only_reports_the_attached_local_window_and_rechecks_ownersh
     let mut ui = RawPipeClient::connect(&socket).await;
     pipe_handshake(&mut ui, ClientRole::UiClient, &token, None, "status").await;
     let query = || json!({"workspaceId":"lw_status","data":{}});
+    for (id, version, action) in [(20, 2, "nextAttach"), (21, 1, "nextUnknownStop")] {
+        let msg = request(&mut ui, id, version, action, json!({})).await;
+        assert_eq!(msg["error"]["code"], error_codes::FORBIDDEN, "{msg}");
+    }
     assert_eq!(
         call(&mut ui, 2, "nextStatus", query()).await,
         json!({"error":"closed"})
     );
     let grant = call(&mut ui, 3, "nextAttach", json!({})).await;
     assert_eq!(grant["value"]["workspaceId"], "lw_status", "{grant}");
+    assert_eq!(grant["value"]["turnStop"], true);
+    assert_eq!(grant["value"]["inputSubmit"], true);
+    assert_eq!(grant["value"]["inputReceipt"], true);
+    let foreign_target = json!({
+        "workspaceId":"lw_status","sessionId":"s1","machineId":"other"
+    });
+    let typed = |id, method: &str, params| json!({"workspaceId":"lw_status","data":{"id":id,"method":method,"params":params}});
+    let stop = json!({"target":foreign_target,"expectedTurnId":"observed"});
+    let lookup = json!({
+        "query":{"kind":"inputReceipt","target":foreign_target,"inputId":"original"}
+    });
+    for (id, data) in [
+        (22, typed(1, "turn/stop", stop)),
+        (23, typed(2, "view/read", lookup)),
+    ] {
+        assert_eq!(
+            call(&mut ui, id, "nextCall", data).await,
+            json!({"error":"unauthorized"})
+        );
+    }
+    let target = json!({
+        "workspaceId":"lw_status","sessionId":"s1","machineId":grant["value"]["machineId"]
+    });
+    let stop = json!({"target":target,"expectedTurnId":" "});
+    let lookup = json!({"query":{"kind":"inputReceipt","target":target,"inputId":""}});
+    for (id, action, data) in [
+        (24, "nextCall", typed(3, "turn/stop", stop)),
+        (25, "nextCall", typed(4, "view/read", lookup)),
+        (
+            26,
+            "nextStop",
+            json!({"workspaceId":"lw_status","data":{"sessionId":"s1","turnId":" "}}),
+        ),
+        (
+            27,
+            "nextLookup",
+            json!({"workspaceId":"lw_status","data":{"sessionId":"s1","inputId":""}}),
+        ),
+    ] {
+        assert_eq!(
+            call(&mut ui, id, action, data).await,
+            json!({"error":"invalidRequest"})
+        );
+    }
     let foreign = json!({"workspaceId":"lw_other","data":{}});
     assert_eq!(
         call(&mut ui, 4, "nextStatus", foreign).await,

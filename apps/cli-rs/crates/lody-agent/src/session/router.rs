@@ -886,7 +886,6 @@ mod tests {
             json!({ "sessionUpdate": "usage_update", "used": 1200, "size": 200000 }),
             json!({ "sessionUpdate": "available_commands_update", "availableCommands": [{ "name": "plan" }] }),
             json!({ "sessionUpdate": "config_option_update", "configOptions": [{ "id": "permission_mode", "type": "select", "currentValue": "always-approve" }] }),
-            json!({ "sessionUpdate": "current_mode_update", "currentModeId": "plan" }),
             json!({ "sessionUpdate": "session_info_update", "title": "My Session", "_meta": { "ai.lody/title_source": "explicit" } }),
         ] {
             let _ = route_session_update(&mut quirks, &mut obs, "s-1", &update, false);
@@ -894,7 +893,6 @@ mod tests {
 
         assert!(obs.latest_usage.is_some());
         assert_eq!(obs.available_commands.len(), 1);
-        assert_eq!(obs.current_mode_id.as_deref(), Some("plan"));
         assert_eq!(
             obs.latest_session_info
                 .as_ref()
@@ -911,6 +909,17 @@ mod tests {
             quirks.auto_permission_outcome(&perm_req, false),
             Some(json!({ "outcome": "selected", "optionId": "allow-1" }))
         );
+
+        // A later mode change supersedes the earlier permission mode.
+        drop(route_session_update(
+            &mut quirks,
+            &mut obs,
+            "s-1",
+            &json!({ "sessionUpdate": "current_mode_update", "currentModeId": "plan" }),
+            false,
+        ));
+        assert_eq!(obs.current_mode_id.as_deref(), Some("plan"));
+        assert_eq!(quirks.auto_permission_outcome(&perm_req, false), None);
     }
 
     #[test]

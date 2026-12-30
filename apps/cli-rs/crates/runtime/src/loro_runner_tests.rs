@@ -2816,6 +2816,8 @@ async fn grok_always_approve_transition_resolves_card_agent_and_kernel_pending_s
                 },
                 tool_call_id: tc_id.to_string(),
                 options: opts,
+                title: Some("Allow command".to_string()),
+                tool_kind: Some("execute".to_string()),
             },
         );
     }
@@ -2908,6 +2910,8 @@ async fn grok_always_approve_transition_resolves_card_agent_and_kernel_pending_s
                 },
                 tool_call_id: "tc-3".to_string(),
                 options: opts_always,
+                title: Some("Late command".to_string()),
+                tool_kind: Some("execute".to_string()),
             },
         );
     }

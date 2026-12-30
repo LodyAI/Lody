@@ -871,15 +871,16 @@ fn v2_child_permission_request_routes_to_user_and_unknown_session_cancels() {
                 "options": [{ "optionId": "allow", "kind": "allow_once" }]
             }
         }),
-        // Known child session -> reaches user with exact request id 78.
+        // Known child session -> reaches user with exact request id 78, kind, and untouched _meta.
         json!({
             "jsonrpc": "2.0",
             "id": 78,
             "method": "session/request_permission",
             "params": {
                 "sessionId": "child-perm",
-                "subject": { "toolCall": { "toolCallId": "tc-child", "title": "Run tests" } },
-                "options": [{ "optionId": "allow_once", "kind": "allow_once" }]
+                "subject": { "toolCall": { "toolCallId": "tc-child", "title": "Run tests", "kind": "edit" } },
+                "options": [{ "optionId": "allow_once", "kind": "allow_once" }],
+                "_meta": { "providerTrace": "raw-keep" }
             }
         }),
     ];
@@ -899,7 +900,7 @@ fn v2_child_permission_request_routes_to_user_and_unknown_session_cancels() {
     drop(pool);
     emit_disconnected_subagents(&rpc);
 
-    let perms: Vec<(String, String, String)> = sink
+    let perms: Vec<_> = sink
         .events
         .lock()
         .iter()
@@ -908,8 +909,16 @@ fn v2_child_permission_request_routes_to_user_and_unknown_session_cancels() {
                 request_id,
                 tool_call_id,
                 title,
+                kind,
+                meta,
                 ..
-            } => Some((request_id.clone(), tool_call_id.clone(), title.clone())),
+            } => Some((
+                request_id.clone(),
+                tool_call_id.clone(),
+                title.clone(),
+                kind.clone(),
+                meta.clone(),
+            )),
             _ => None,
         })
         .collect();
@@ -918,7 +927,9 @@ fn v2_child_permission_request_routes_to_user_and_unknown_session_cancels() {
         vec![(
             "78".to_string(),
             "tc-child".to_string(),
-            "Run tests".to_string()
+            "Run tests".to_string(),
+            Some("edit".to_string()),
+            Some(json!({ "providerTrace": "raw-keep" })),
         )]
     );
     // Verify replying to request "78" writes back JSON-RPC id 78 to the agent.

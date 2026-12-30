@@ -244,7 +244,30 @@ impl LoroSessionRunner {
                     turn_id,
                     request_id,
                 } => {
-                    let perm_meta = slot.lock().pending_perm_meta.remove(&request_id);
+                    let (perm_meta, stale_owner_mismatch) = {
+                        let mut guard = slot.lock();
+                        match guard.pending_perm_meta.get(&request_id) {
+                            Some(meta)
+                                if meta.owner.user_turn_id != turn_id
+                                    || assistant_override
+                                        .is_some_and(|aid| meta.owner.assistant_id != aid) =>
+                            {
+                                (None, true)
+                            }
+                            Some(_) => (guard.pending_perm_meta.remove(&request_id), false),
+                            None => (None, false),
+                        }
+                    };
+                    if stale_owner_mismatch {
+                        lody_telemetry::tracing::debug!(
+                            workspace_id = %ws.0,
+                            session_id,
+                            turn_id = %turn_id,
+                            request_id = %request_id,
+                            "loro_runner.skip_stale_cancel_pending_permission"
+                        );
+                        continue;
+                    }
                     let now_ms = self.deps.clock.now_epoch_ms().as_u64();
                     let owned_aid;
                     let aid = match assistant_override {
@@ -254,10 +277,25 @@ impl LoroSessionRunner {
                             &owned_aid
                         }
                     };
+                    let notify_turn_id = perm_meta
+                        .as_ref()
+                        .map_or_else(|| turn_id.clone(), |meta| meta.owner.user_turn_id.clone());
+                    let notify_tool_call_id = perm_meta
+                        .as_ref()
+                        .map(|meta| meta.tool_call_id.clone())
+                        .unwrap_or_default();
+                    let notify_request_id = request_id.clone();
                     cancel_pending_permission_sink(
                         sink, ws, session_id, &turn_id, aid, request_id, perm_meta, port, now_ms,
                     )
                     .await;
+                    self.notifications.spawn_permission_resolved_for_turn(
+                        ws.clone(),
+                        session_id.to_string(),
+                        notify_turn_id,
+                        notify_request_id,
+                        notify_tool_call_id,
+                    );
                 }
                 LoroActionStep::InterruptAgent => {
                     if let Some(p) = port {

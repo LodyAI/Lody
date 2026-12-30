@@ -593,6 +593,7 @@ async fn real_loro_session_turn_and_permission_wait_releases_and_reacquires_hold
         request_id: "perm-1".to_string(),
         tool_call_id: "tc-1".to_string(),
         title: "Approve edit".to_string(),
+        kind: Some("edit".to_string()),
         options: vec![json!({ "optionId": "allow_once", "name": "Allow" })],
         meta: None,
     });

@@ -327,9 +327,42 @@ pub(crate) fn build_notification_presentation(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PermissionKey {
+    workspace_id: String,
+    session_id: String,
+    turn_id: String,
+    request_id: String,
+}
+
+impl PermissionKey {
+    fn new(workspace_id: &WorkspaceId, session_id: &str, turn_id: &str, request_id: &str) -> Self {
+        Self {
+            workspace_id: workspace_id.0.clone(),
+            session_id: session_id.to_string(),
+            turn_id: turn_id.to_string(),
+            request_id: request_id.to_string(),
+        }
+    }
+}
+
 struct PendingPermissionState {
+    tool_call_id: String,
     record_done_rx: watch::Receiver<bool>,
     resolved: Arc<AtomicBool>,
+}
+
+struct RecordedPermissionRecipient {
+    user_id: String,
+    tool_call_id: String,
+}
+
+fn permission_identity_key(turn_id: &str, request_id: &str, tool_call_id: &str) -> String {
+    format!("{turn_id}\0{request_id}\0{tool_call_id}")
+}
+
+fn tool_call_matches(stored_tool_call_id: &str, tool_call_id: &str) -> bool {
+    tool_call_id.is_empty() || stored_tool_call_id.is_empty() || stored_tool_call_id == tool_call_id
 }
 
 /// Coordinates best-effort background push notifications and permission inbox
@@ -349,13 +382,16 @@ pub(crate) struct NotificationDispatcher {
     /// `(workspace_id, session_id)` pairs whose human-origin success notification
     /// was held back while delegated Operations or pending receipts finish.
     held_human_sessions: Arc<Mutex<BTreeSet<(String, String)>>>,
-    /// Per-`request_id` completion signal and resolved flag so
-    /// `resolvePermissionRequested` runs after `recordPermissionRequested` and
-    /// an already-answered request does not send a stale mobile push.
-    pending_permissions: Arc<Mutex<BTreeMap<String, PendingPermissionState>>>,
-    /// Remembers the recipient used when `recordPermissionRequested` ran so
-    /// `resolvePermissionRequested` clears the same member's alert.
-    permission_recipients: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Per-`(workspace_id, session_id, turn_id, request_id)` completion signal
+    /// and resolved flag so `resolvePermissionRequested` runs after
+    /// `recordPermissionRequested`, an already-answered request does not send a
+    /// stale mobile push, and identical `request_id` values across sessions,
+    /// workspaces, or turns never collide.
+    pending_permissions: Arc<Mutex<BTreeMap<PermissionKey, PendingPermissionState>>>,
+    /// Remembers the recipient and `tool_call_id` used when
+    /// `recordPermissionRequested` ran so `resolvePermissionRequested` clears only
+    /// that matching request and member's alert.
+    permission_recipients: Arc<Mutex<BTreeMap<PermissionKey, RecordedPermissionRecipient>>>,
 }
 
 /// Returns `true` when `session_id` still has active delegated operations or undelivered
@@ -811,9 +847,11 @@ impl NotificationDispatcher {
         }
         let (tx, rx) = watch::channel(false);
         let resolved = Arc::new(AtomicBool::new(false));
+        let key = PermissionKey::new(&workspace_id, &session_id, &turn_id, &request_id);
         self.pending_permissions.lock().insert(
-            request_id.clone(),
+            key,
             PendingPermissionState {
+                tool_call_id: tool_call_id.clone(),
                 record_done_rx: rx,
                 resolved: Arc::clone(&resolved),
             },
@@ -897,11 +935,32 @@ impl NotificationDispatcher {
             }
         }
 
-        self.permission_recipients
-            .lock()
-            .insert(request_id.to_string(), recipient_user_id.clone());
-        self.live_activity
-            .mark_permission_pending(workspace_id, session_id);
+        if resolved.load(Ordering::SeqCst) {
+            return;
+        }
+        let key = PermissionKey::new(workspace_id, session_id, turn_id, request_id);
+        {
+            let is_current = self
+                .pending_permissions
+                .lock()
+                .get(&key)
+                .is_none_or(|state| Arc::ptr_eq(&state.resolved, &resolved));
+            if !is_current {
+                return;
+            }
+            self.permission_recipients.lock().insert(
+                key,
+                RecordedPermissionRecipient {
+                    user_id: recipient_user_id.clone(),
+                    tool_call_id: tool_call_id.to_string(),
+                },
+            );
+        }
+        self.live_activity.mark_permission_request_pending(
+            workspace_id,
+            session_id,
+            &permission_identity_key(turn_id, request_id, tool_call_id),
+        );
 
         let request_kind =
             detect_permission_request_kind(title, assistant_entry.as_ref(), tool_call_id);
@@ -1007,11 +1066,13 @@ impl NotificationDispatcher {
     }
 
     /// Spawns a background task to mark a permission/question notification resolved
-    /// so it disappears once answered or cancelled.
-    pub(crate) fn spawn_permission_resolved(
+    /// for the exact `(workspace_id, session_id, turn_id, request_id, tool_call_id)`
+    /// identity so stale resolves cannot clear another workspace, session, or turn.
+    pub(crate) fn spawn_permission_resolved_for_turn(
         self: &Arc<Self>,
         workspace_id: WorkspaceId,
         session_id: String,
+        turn_id: String,
         request_id: String,
         tool_call_id: String,
     ) {
@@ -1023,7 +1084,20 @@ impl NotificationDispatcher {
         {
             return;
         }
-        let pending = self.pending_permissions.lock().remove(&request_id);
+        let key = PermissionKey::new(&workspace_id, &session_id, &turn_id, &request_id);
+        let (pending, mismatch) = {
+            let mut map = self.pending_permissions.lock();
+            match map.get(&key) {
+                Some(state) if !tool_call_matches(&state.tool_call_id, &tool_call_id) => {
+                    (None, true)
+                }
+                Some(_) => (map.remove(&key), false),
+                None => (None, false),
+            }
+        };
+        if mismatch {
+            return;
+        }
         let wait_rx = pending.map(|state| {
             state.resolved.store(true, Ordering::SeqCst);
             state.record_done_rx
@@ -1038,13 +1112,15 @@ impl NotificationDispatcher {
             {
                 lody_telemetry::tracing::debug!(
                     session_id = %session_id,
+                    turn_id = %turn_id,
                     request_id = %request_id,
                     "notifications.record_wait_before_resolve_ended"
                 );
             }
-            this.deliver_permission_resolved(
+            this.deliver_permission_resolved_for_turn(
                 &workspace_id,
                 &session_id,
+                &turn_id,
                 &request_id,
                 &tool_call_id,
             )
@@ -1052,37 +1128,42 @@ impl NotificationDispatcher {
         });
     }
 
-    async fn deliver_permission_resolved(
+    async fn deliver_permission_resolved_for_turn(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
+        turn_id: &str,
         request_id: &str,
         tool_call_id: &str,
     ) {
-        self.live_activity
-            .mark_permission_resolved(workspace_id, session_id);
-        let recorded_recipient = self.permission_recipients.lock().remove(request_id);
+        let key = PermissionKey::new(workspace_id, session_id, turn_id, request_id);
+        // The backend resolution has no turn ID. An absent record may be a
+        // stale completion for a reused request ID. Session metadata cannot
+        // prove who received the original prompt, even if it has one member.
+        let recorded = {
+            let mut map = self.permission_recipients.lock();
+            if !map
+                .get(&key)
+                .is_some_and(|rec| tool_call_matches(&rec.tool_call_id, tool_call_id))
+            {
+                return;
+            }
+            map.remove(&key)
+        };
+        let Some(recorded) = recorded else { return };
+        let recipient_user_id = recorded.user_id;
+        let tool_call_id = recorded.tool_call_id;
+        self.live_activity.mark_permission_request_resolved(
+            workspace_id,
+            session_id,
+            &permission_identity_key(turn_id, request_id, &tool_call_id),
+        );
         let Some(backend) = self.backend.as_ref().map(Arc::clone) else {
             return;
         };
         if backend.notifications().is_none() {
             return;
         }
-        let recipient_user_id = match recorded_recipient {
-            Some(uid) => uid,
-            None => {
-                let meta_map = self
-                    .data_plane
-                    .read_session_meta_fields_map(workspace_id, session_id)
-                    .ok()
-                    .flatten();
-                let Some(uid) = Self::resolve_recipient_user_id(meta_map.as_ref(), None, None)
-                else {
-                    return;
-                };
-                uid
-            }
-        };
         if self.is_workspace_encrypted(workspace_id) {
             let owner = tokio::task::spawn_blocking({
                 let backend = Arc::clone(&backend);
@@ -1107,7 +1188,7 @@ impl NotificationDispatcher {
             session_id: SessionId(session_id.to_string()),
             user_id: UserId(recipient_user_id.clone()),
             request_id: request_id.to_string(),
-            tool_call_id: tool_call_id.to_string(),
+            tool_call_id,
         };
         let res = tokio::task::spawn_blocking(move || {
             if let Some(port) = backend.notifications() {
@@ -1698,7 +1779,7 @@ mod tests {
         assert!(recorded.perm_notified.lock().is_empty());
 
         dispatcher
-            .deliver_permission_resolved(&ws, sid, "req-1", "tc-1")
+            .deliver_permission_resolved_for_turn(&ws, sid, "turn-1", "req-1", "tc-1")
             .await;
         assert_eq!(recorded.perm_resolved.lock().len(), 1);
 
@@ -2160,7 +2241,7 @@ mod tests {
             )
             .await;
         dispatcher
-            .deliver_permission_resolved(&ws, sid, "req-member", "tc-1")
+            .deliver_permission_resolved_for_turn(&ws, sid, "t-member", "req-member", "tc-1")
             .await;
         assert_eq!(recorded.perm_recorded.lock()[0].user_id.0, "member-2");
         assert_eq!(
@@ -2340,9 +2421,10 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        dispatcher.spawn_permission_resolved(
+        dispatcher.spawn_permission_resolved_for_turn(
             ws.clone(),
             sid.to_string(),
+            "t-perm".into(),
             "req-fast".into(),
             "tc-1".into(),
         );
@@ -2454,6 +2536,264 @@ mod tests {
             recorded.completed.lock()[1].workspace_slug,
             "ws-no-slug",
             "workspaceSlug must fall back to workspaceId when absent from catalog"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_request_id_across_sessions_and_workspaces_stays_isolated() {
+        let TestDispatcherHarness {
+            dispatcher,
+            hub,
+            recorded,
+            ..
+        } = make_test_dispatcher(Some("user-a"), false);
+        let ws_a = WorkspaceId("ws-a".into());
+        let ws_b = WorkspaceId("ws-b".into());
+        for (ws, sid, uid, tid) in [
+            (&ws_a, "sess-1", "user-a", "t-1"),
+            (&ws_a, "sess-2", "user-b", "t-2"),
+            (&ws_b, "sess-1", "user-c", "t-3"),
+        ] {
+            hub.create_loro_session_meta(
+                ws,
+                sid,
+                &BTreeMap::from([("id".into(), json!(sid)), ("userId".into(), json!(uid))]),
+            )
+            .unwrap();
+            hub.mutate_loro_session_doc(
+                ws,
+                sid,
+                false,
+                &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                    turn_id: tid.into(),
+                    user_id: uid.into(),
+                    author: None,
+                    status: "processing".into(),
+                    timestamp: "2026-12-23T00:00:00Z".into(),
+                    text: "run".into(),
+                    items: None,
+                    input_config: json!({}),
+                },
+            )
+            .unwrap();
+        }
+        for (ws, sid, tid, tcid) in [
+            (&ws_a, "sess-1", "t-1", "tc-1"),
+            (&ws_a, "sess-2", "t-2", "tc-2"),
+            (&ws_b, "sess-1", "t-3", "tc-3"),
+        ] {
+            let (tx, _rx) = watch::channel(false);
+            dispatcher
+                .deliver_permission_requested(
+                    ws,
+                    sid,
+                    tid,
+                    "",
+                    "req-dup",
+                    tcid,
+                    Some("Shell"),
+                    tx,
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await;
+        }
+
+        dispatcher
+            .deliver_permission_resolved_for_turn(&ws_a, "sess-1", "t-1", "req-dup", "tc-1")
+            .await;
+        dispatcher
+            .deliver_permission_resolved_for_turn(&ws_a, "sess-2", "t-2", "req-dup", "tc-2")
+            .await;
+        dispatcher
+            .deliver_permission_resolved_for_turn(&ws_b, "sess-1", "t-3", "req-dup", "tc-3")
+            .await;
+
+        let resolved: Vec<(String, String, String)> = recorded
+            .perm_resolved
+            .lock()
+            .iter()
+            .map(|r| {
+                (
+                    r.workspace_id.0.clone(),
+                    r.session_id.0.clone(),
+                    r.user_id.0.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            resolved,
+            vec![
+                ("ws-a".into(), "sess-1".into(), "user-a".into()),
+                ("ws-a".into(), "sess-2".into(), "user-b".into()),
+                ("ws-b".into(), "sess-1".into(), "user-c".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_turn_or_tool_call_resolve_does_not_clear_newer_permission() {
+        let TestDispatcherHarness {
+            dispatcher,
+            hub,
+            recorded,
+            ..
+        } = make_test_dispatcher(Some("user-1"), false);
+        let ws = WorkspaceId("ws-turn-bind".into());
+        let sid = "sess-1";
+        hub.create_loro_session_meta(
+            &ws,
+            sid,
+            &BTreeMap::from([
+                ("id".into(), json!(sid)),
+                ("userId".into(), json!("user-1")),
+            ]),
+        )
+        .unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "turn-2".into(),
+                user_id: "user-1".into(),
+                author: None,
+                status: "processing".into(),
+                timestamp: "2026-12-23T00:00:00Z".into(),
+                text: "run".into(),
+                items: None,
+                input_config: json!({}),
+            },
+        )
+        .unwrap();
+
+        let (tx, _rx) = watch::channel(false);
+        dispatcher
+            .deliver_permission_requested(
+                &ws,
+                sid,
+                "turn-2",
+                "",
+                "req-1",
+                "tc-2",
+                Some("Shell"),
+                tx,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+
+        // Wrong turn or wrong tool_call_id must NOT clear the active permission.
+        dispatcher
+            .deliver_permission_resolved_for_turn(&ws, sid, "turn-1", "req-1", "tc-2")
+            .await;
+        dispatcher
+            .deliver_permission_resolved_for_turn(&ws, sid, "turn-2", "req-1", "tc-1")
+            .await;
+        assert!(recorded.perm_resolved.lock().is_empty());
+
+        // Matching identity clears it cleanly.
+        dispatcher
+            .deliver_permission_resolved_for_turn(&ws, sid, "turn-2", "req-1", "tc-2")
+            .await;
+        assert_eq!(recorded.perm_resolved.lock().len(), 1);
+        assert_eq!(recorded.perm_resolved.lock()[0].tool_call_id, "tc-2");
+        dispatcher
+            .deliver_permission_resolved_for_turn(&ws, sid, "turn-2", "req-1", "tc-2")
+            .await;
+        assert_eq!(recorded.perm_resolved.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn two_permissions_in_same_session_keep_live_activity_permission_until_both_resolved() {
+        let TestDispatcherHarness {
+            dispatcher,
+            hub,
+            recorded,
+            ..
+        } = make_test_dispatcher(Some("user-1"), false);
+        let ws = WorkspaceId("ws-two-perms".into());
+        let sid = "sess-1";
+        hub.create_loro_session_meta(
+            &ws,
+            sid,
+            &BTreeMap::from([
+                ("id".into(), json!(sid)),
+                ("userId".into(), json!("user-1")),
+                ("status".into(), json!({ "type": "running" })),
+                ("lastRunningSeen".into(), json!(1_700_000_000_000_i64)),
+            ]),
+        )
+        .unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "turn-1".into(),
+                user_id: "user-1".into(),
+                author: None,
+                status: "processing".into(),
+                timestamp: "2026-12-23T00:00:00Z".into(),
+                text: "run".into(),
+                items: None,
+                input_config: json!({}),
+            },
+        )
+        .unwrap();
+
+        for (req_id, tcid) in [("req-1", "tc-1"), ("req-2", "tc-2")] {
+            let (tx, _rx) = watch::channel(false);
+            dispatcher
+                .deliver_permission_requested(
+                    &ws,
+                    sid,
+                    "turn-1",
+                    "",
+                    req_id,
+                    tcid,
+                    Some("Shell"),
+                    tx,
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await;
+        }
+        assert_eq!(
+            recorded
+                .live_activity
+                .lock()
+                .last()
+                .unwrap()
+                .status_counts
+                .permission,
+            1
+        );
+
+        dispatcher
+            .deliver_permission_resolved_for_turn(&ws, sid, "turn-1", "req-1", "tc-1")
+            .await;
+        assert_eq!(
+            recorded
+                .live_activity
+                .lock()
+                .last()
+                .unwrap()
+                .status_counts
+                .permission,
+            1,
+            "resolving one approval must not clear another pending approval in the same session"
+        );
+
+        dispatcher
+            .deliver_permission_resolved_for_turn(&ws, sid, "turn-1", "req-2", "tc-2")
+            .await;
+        assert_eq!(
+            recorded
+                .live_activity
+                .lock()
+                .last()
+                .unwrap()
+                .status_counts
+                .permission,
+            0
         );
     }
 }

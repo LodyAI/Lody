@@ -5,6 +5,45 @@ use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::broadcast;
 
+#[test]
+fn only_bounded_next_stop_uses_the_control_lane_and_legacy_cancel_is_unchanged() {
+    use lody_app_protocol::next::{Call, MachineId, Request, SessionId, StopTurn, Target, TurnId};
+
+    let stop = Call {
+        id: 41,
+        request: Request::StopTurn(StopTurn {
+            target: Target {
+                workspace_id: WorkspaceId("lw_local".into()),
+                machine_id: MachineId("machine".into()),
+                session_id: SessionId("session".into()),
+            },
+            expected_turn_id: TurnId("observed".into()),
+        }),
+    };
+    let mut params = json!({"command":{
+        "domain":"extended","namespace":"desktopWorkspace",
+        "schema_version":1,"action":"nextCall",
+        "payload":{"workspaceId":"lw_local","data":stop},
+    }});
+    let control = |params: &Value| is_control_lane_request(METHOD_CLIENT_EXECUTE, params);
+    let enabled = cfg!(feature = "desktop-next");
+    assert_eq!(control(&params), enabled);
+    params["command"]["schema_version"] = json!(2);
+    assert!(!control(&params));
+    params["command"]["schema_version"] = json!(1);
+    params["command"]["payload"]["data"]["method"] = json!("input/submit");
+    assert!(!control(&params));
+    params["command"]["action"] = json!("nextFakeStop");
+    assert!(!control(&params));
+    params["command"]["action"] = json!("nextStop");
+    params["command"]["payload"]["data"] = json!({"sessionId":"session","turnId":"observed"});
+    assert_eq!(control(&params), enabled);
+    params["command"]["payload"]["data"]["turnId"] = json!("x".repeat(CONTROL_BYTES as usize));
+    assert!(!control(&params));
+    params["command"]["action"] = json!("cancelConversationSearch");
+    assert!(control(&params));
+}
+
 #[tokio::test]
 async fn abort_all_marks_subscriptions_closed_and_prevents_new_desktop_window() {
     let subs = ConnectionSubscriptions::new();
@@ -515,12 +554,15 @@ async fn daemon_stop_propagates_drain_timeout_ms_and_dispatch_preserves_p0_and_e
     let ui_ctx = make_ui_session(&server, "conn-ui-unknown");
     ui_ctx
         .dispatch_ui_client(
-            RequestId::Number(5),
-            "5",
-            "unknown/ui-method",
+            RpcCall {
+                id: RequestId::Number(5),
+                req_id_str: "5",
+                method: "unknown/ui-method",
+                workspace_id: None,
+                start_ms: 0,
+            },
             json!({}),
-            None,
-            0,
+            DispatchLane::Business,
         )
         .await;
     let (QueuedOutboundAction::Wire(unknown_frame), _, _) =

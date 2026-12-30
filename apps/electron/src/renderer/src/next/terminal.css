@@ -1,0 +1,32 @@
+.nx-tool-dialog[data-tool='terminal']:has(.nx-trm-canvas) {
+  width: min(900px, calc(100vw - 48px));
+}
+
+.nx-trm-item {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: var(--nx-radius-sm);
+  background: var(--nx-tray);
+  text-align: start;
+}
+
+.nx-trm-item:hover:enabled {
+  background: var(--nx-hover);
+}
+
+.nx-trm-canvas {
+  height: clamp(112px, 76vh - 168px, 520px);
+  min-width: 0;
+  padding: 6px;
+  border-radius: var(--nx-radius-sm);
+  background: black;
+  overflow: hidden;
+}
+
+.nx-trm-canvas .xterm {
+  height: 100%;
+}

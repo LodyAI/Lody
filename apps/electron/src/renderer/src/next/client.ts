@@ -10,6 +10,10 @@ import { providerApi } from './provider-api'
 import { projectsApi } from './projects-api'
 import { agentsApi } from './agents-api'
 import { filesApi } from './files-api'
+import { terminalApi } from './terminal-api'
+import { goalsApi } from './goals-api'
+import { scheduleApi } from './schedule-api'
+import { interactionApi } from './interaction-api'
 import { composerApi } from './composer-api'
 import { draftApi } from './draft-api'
 import { blocksApi } from './blocks-api'
@@ -64,6 +68,9 @@ type Access = {
   machineId: string
   userId: string
   pageReplace?: boolean
+  inputSubmit?: boolean
+  turnStop?: boolean
+  inputReceipt?: boolean
 }
 const budget = 65536
 
@@ -131,6 +138,7 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
     })
   }
   async function invoke<T>(action: string, payload: unknown) {
+    if (closed) throw new Error('closed')
     let result: { reply: { data: { value: T; error?: string } } }
     try {
       result = await bridge.request<{ reply: { data: { value: T; error?: string } } }>(
@@ -207,7 +215,12 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
     }
     if (!grant) throw new Error('Workspace not ready')
     access = grant
-    sdk = new NextClient(access.scopeId)
+    sdk = new NextClient(
+      access.scopeId,
+      access.inputSubmit === true,
+      access.inputReceipt === true,
+      access.turnStop === true
+    )
     attached = true
   } catch (error) {
     dispose()
@@ -223,6 +236,16 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
     sdk.fail(id)
   }
   const call = <T>(action: string, data: unknown) => invoke<T>(action, { workspaceId, data })
+  const target = (sessionId: string) => ({ workspaceId, machineId, sessionId })
+  async function command(request: Call): Promise<string> {
+    try {
+      const reply = await call<unknown>('nextCall', request)
+      return JSON.parse(current().finish(request.id, JSON.stringify(reply))) as string
+    } catch (error) {
+      failCall(request.id)
+      throw asError(error)
+    }
+  }
   function close(id: number) {
     if (!views.delete(id)) return
     if (sdk && !closed) {
@@ -306,6 +329,10 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
     agents: agentsApi(call),
     provider: providerApi(call),
     files: filesApi(call),
+    terminal: terminalApi(call),
+    goals: goalsApi(call),
+    schedule: scheduleApi(call),
+    interaction: interactionApi(call),
     blocks: blocksApi(call),
     drafts: draftApi(call),
     composer: composerApi(call),
@@ -415,7 +442,7 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
       let request: Call
       try {
         const payload: Record<string, unknown> = {
-          target: { workspaceId, machineId, sessionId },
+          target: target(sessionId),
           ...mode,
           inputId,
           text
@@ -434,22 +461,18 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
         // without asking for a receipt that cannot exist.
         return asError(reason).message === 'budgetTooSmall' ? 'tooLarge' : 'rejected'
       }
-      try {
-        const reply = await call<{ id: number; result: string }>('nextCall', request)
-        if (closed || !sdk) throw new Error('closed')
-        if (reply.id !== request.id) throw new Error('stale')
-        return reply.result
-      } catch (error) {
-        failCall(request.id)
-        throw asError(error)
-      }
+      return command(request)
     },
     async stop(sessionId: string, turnId: string) {
-      const applied = await call<boolean>('nextStop', { sessionId, turnId })
-      if (!applied) throw new Error('stale')
+      const request = current().stop(
+        JSON.stringify({ target: target(sessionId), expectedTurnId: turnId })
+      )
+      if ((await command(JSON.parse(request) as Call)) !== 'applied') throw new Error('stale')
     },
-    lookup: (sessionId: string, inputId: string) =>
-      call<string>('nextLookup', { sessionId, inputId }),
+    async lookup(sessionId: string, inputId: string) {
+      const request = current().lookup(JSON.stringify({ target: target(sessionId), inputId }))
+      return command(JSON.parse(request) as Call)
+    },
     body: (sessionId: string, id: string, version: number, offset: number) =>
       call<{ text: string; more: boolean }>('nextBody', { sessionId, id, version, offset })
   }

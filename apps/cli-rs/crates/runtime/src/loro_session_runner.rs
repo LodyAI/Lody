@@ -2417,6 +2417,7 @@ impl LoroSessionRunner {
                                 request_id,
                                 tool_call_id,
                                 title,
+                                kind,
                                 options,
                                 meta,
                             } => {
@@ -2429,6 +2430,7 @@ impl LoroSessionRunner {
                                     request_id,
                                     tool_call_id,
                                     title,
+                                    kind,
                                     options,
                                     meta,
                                     slot,

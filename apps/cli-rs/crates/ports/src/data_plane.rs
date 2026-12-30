@@ -578,6 +578,28 @@ pub enum ScheduleRunAuthority {
     Indeterminate,
 }
 
+/// Immutable version precondition checked before applying a versioned schedule edit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleEditExpectation {
+    pub activation_id: String,
+    pub definition_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_content_activity_id: Option<String>,
+}
+
+/// Authorized schedule summary paired with its stored `definition` object
+/// (omitting raw `message_payload` bytes) for lossless editing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleDefinitionView {
+    pub record: ScheduleRecord,
+    pub definition: Value,
+    pub has_message: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_content_activity_id: Option<String>,
+}
+
 /// A page of catalog rows with the total number of matches before pagination.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -608,6 +630,20 @@ pub trait ScheduleRepoPort: Send + Sync {
         workspace_id: &WorkspaceId,
         schedule_id: &str,
     ) -> PortResult<Option<ScheduleRecord>>;
+
+    /// Returns the schedule record together with its full stored `definition`
+    /// object (excluding raw `message_payload` bytes) without filtering out
+    /// disabled or non-executable schedules.
+    fn get_schedule_definition(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _schedule_id: &str,
+    ) -> PortResult<Option<ScheduleDefinitionView>> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "schedule definition read unavailable",
+        ))
+    }
     /// Returns TS-authored schedules that satisfy the safe local execution subset.
     fn list_ts_executable_schedules(
         &self,
@@ -737,6 +773,23 @@ pub trait ScheduleRepoPort: Send + Sync {
         Err(PortError::new(
             PortErrorKind::Unavailable,
             "schedule repository unavailable",
+        ))
+    }
+
+    /// Applies an edit only if the stored schedule still matches `expected`
+    /// (checked after `request_id` idempotency replay and before CAS writes).
+    fn edit_schedule_expected(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _author: &UserId,
+        _schedule_id: &str,
+        _request_id: &str,
+        _draft: &Value,
+        _expected: &ScheduleEditExpectation,
+    ) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "versioned schedule edit unavailable",
         ))
     }
 

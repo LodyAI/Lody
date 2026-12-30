@@ -139,6 +139,52 @@ impl DaemonRuntime {
         self.local_input_session(caller, machine, ws, sid)?
             .op(input_id, LocalQueueOp::Lookup { expected })
     }
+    /// Reads live pending permission requests for the authorized local plaintext session
+    /// without enumerating conversation history.
+    pub fn local_roost_pending_permissions(
+        &self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+    ) -> PortResult<Value> {
+        let session = self.local_input_session(caller, machine, ws, sid)?;
+        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+        let items = session.runner.pending_permissions(ws, &sid.0, now_ms, 32);
+        Ok(json!({
+            "sessionId": sid.0,
+            "items": items,
+        }))
+    }
+
+    /// Claims and forwards one live permission reply after verifying owner, turn,
+    /// generation, tool call, expiry, and allowed option ID inside the runner slot lock.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn local_roost_reply_permission(
+        &self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        user_turn_id: String,
+        assistant_id: String,
+        generation: u64,
+        tool_call_id: String,
+        decision: lody_ports::PermissionDecision,
+    ) -> PortResult<bool> {
+        let runner = {
+            let session = self.local_input_session(caller, machine, ws, sid)?;
+            session.runner.clone()
+        };
+        let owner = crate::session_history_sink::PermissionOwner {
+            generation: lody_kernel::Generation(generation),
+            user_turn_id,
+            assistant_id,
+        };
+        Ok(runner
+            .reply_local_permission(ws, &sid.0, (&owner, &tool_call_id), &decision)
+            .await)
+    }
 }
 
 impl Session<'_> {

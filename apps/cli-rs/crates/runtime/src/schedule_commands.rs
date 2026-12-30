@@ -7,9 +7,10 @@ use lody_app::AppResponse;
 use lody_kernel::{KernelScheduleTrigger, validate_trigger};
 use lody_ports::{
     DataPlaneRoom, LocalProjectId, LoroSessionDocMutation, PortError, PortErrorKind, PortResult,
-    ScheduleProposalInput, ScheduleProposalOutcome, SessionId, VerifiedPrincipal, WorkspaceId,
-    WorkspaceSecurityMode, validate_schedule_identifier, validate_schedule_prompt,
-    validate_schedule_rule, validate_schedule_title,
+    ScheduleDefinitionView, ScheduleEditExpectation, ScheduleProposalInput,
+    ScheduleProposalOutcome, SessionId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
+    validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
+    validate_schedule_title,
 };
 use serde_json::{Map, Value, json};
 
@@ -449,6 +450,71 @@ impl DaemonRuntime {
         })
     }
 
+    /// Reads a full schedule definition strictly for the verified local human owner.
+    pub async fn get_local_schedule_definition(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: WorkspaceId,
+        schedule_id: String,
+    ) -> PortResult<Option<ScheduleDefinitionView>> {
+        ensure_human_schedule_action(caller, None)?;
+        let author = self
+            .authorize_schedule_caller(caller, &workspace_id, None)
+            .await?;
+        let valid_sched = validate_schedule_identifier("scheduleId", &schedule_id)?;
+        let Some(view) = self
+            .deps
+            .schedule_repo
+            .get_schedule_definition(&workspace_id, &valid_sched)?
+        else {
+            return Ok(None);
+        };
+        if view.record.workspace_id != workspace_id
+            || view.record.author_user_id != author
+            || view.record.machine_id != self.deps.machine_id
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "only the Schedule owner on this machine can read its definition",
+            ));
+        }
+        Ok(Some(view))
+    }
+
+    /// Edits a local schedule strictly for the verified local human owner under
+    /// an immutable version precondition (replay checked before version match).
+    pub async fn edit_local_schedule_expected(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: WorkspaceId,
+        schedule_id: String,
+        request_id: String,
+        draft: Value,
+        expected: ScheduleEditExpectation,
+    ) -> PortResult<AppResponse> {
+        ensure_human_schedule_action(caller, None)?;
+        let draft_machine = draft
+            .get("machineId")
+            .and_then(Value::as_str)
+            .map(str::trim);
+        if draft_machine != Some(self.deps.machine_id.0.as_str()) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "local schedule edits require the local machine target",
+            ));
+        }
+        self.handle_edit_schedule_inner(
+            caller,
+            workspace_id,
+            None,
+            schedule_id,
+            request_id,
+            draft,
+            Some(expected),
+        )
+        .await
+    }
+
     pub(crate) async fn handle_edit_schedule(
         &self,
         caller: &VerifiedPrincipal,
@@ -457,6 +523,29 @@ impl DaemonRuntime {
         schedule_id: String,
         request_id: String,
         draft: Value,
+    ) -> PortResult<AppResponse> {
+        self.handle_edit_schedule_inner(
+            caller,
+            workspace_id,
+            invoking_session_id,
+            schedule_id,
+            request_id,
+            draft,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_edit_schedule_inner(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: WorkspaceId,
+        invoking_session_id: Option<SessionId>,
+        schedule_id: String,
+        request_id: String,
+        draft: Value,
+        expected: Option<ScheduleEditExpectation>,
     ) -> PortResult<AppResponse> {
         ensure_human_schedule_action(caller, invoking_session_id.as_ref())?;
         let author = self
@@ -539,13 +628,24 @@ impl DaemonRuntime {
             now_ms,
         )
         .await?;
-        if let Err(err) = self.deps.schedule_repo.edit_schedule(
-            &workspace_id,
-            &author,
-            &valid_sched,
-            &valid_req,
-            &draft,
-        ) {
+        let edit_result = match expected.as_ref() {
+            Some(exp) => self.deps.schedule_repo.edit_schedule_expected(
+                &workspace_id,
+                &author,
+                &valid_sched,
+                &valid_req,
+                &draft,
+                exp,
+            ),
+            None => self.deps.schedule_repo.edit_schedule(
+                &workspace_id,
+                &author,
+                &valid_sched,
+                &valid_req,
+                &draft,
+            ),
+        };
+        if let Err(err) = edit_result {
             crate::ts_schedule_cloud_wake::rollback_cloud_alarms(
                 self,
                 &workspace_id,

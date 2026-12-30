@@ -117,6 +117,10 @@ mod session_gc_child_activity;
 mod session_gc_tests;
 mod session_goal;
 mod session_history_sink;
+pub use session_history_sink::permission_text::{
+    MAX_PERM_KIND_BYTES, MAX_PERM_TITLE_BYTES, sanitize_perm_kind, sanitize_perm_option_kind,
+    sanitize_perm_text, sanitize_perm_title,
+};
 mod session_usage;
 pub mod sorbet_bridge;
 mod sorbet_retire;

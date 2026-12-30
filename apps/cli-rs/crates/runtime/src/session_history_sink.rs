@@ -1,3 +1,4 @@
+pub(crate) mod permission_text;
 mod worktree_script;
 
 use crate::parse_agent_config_record;
@@ -2421,6 +2422,8 @@ pub(crate) struct PendingPermMeta {
     pub owner: PermissionOwner,
     pub tool_call_id: String,
     pub options: Vec<Value>,
+    pub title: Option<String>,
+    pub tool_kind: Option<String>,
 }
 
 pub(crate) trait DrainAllPermMeta {

@@ -1,0 +1,11 @@
+.nxg-suggestion {
+  padding-top: 12px;
+  border-top: 1px solid var(--nx-separator);
+}
+
+.nxg-suggestion span {
+  flex: 1 1 12em;
+  min-width: 0;
+  user-select: text;
+  overflow-wrap: anywhere;
+}

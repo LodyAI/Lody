@@ -185,10 +185,14 @@ impl LoroSessionRunner {
                     let ws_cancel = ws_cancel.clone();
                     let sid_cancel = sid_cancel.clone();
                     Box::pin(async move {
-                        let cancelled_ids: Vec<(String, String)> = pending_perms
+                        let cancelled_ids: Vec<(String, String, String)> = pending_perms
                             .iter()
                             .map(|(req_id, meta)| {
                                 (
+                                    meta.as_ref().map_or_else(
+                                        || tid.clone(),
+                                        |m| m.owner.user_turn_id.clone(),
+                                    ),
                                     req_id.clone(),
                                     meta.as_ref()
                                         .map(|m| m.tool_call_id.clone())
@@ -205,10 +209,11 @@ impl LoroSessionRunner {
                             port_for_cancel,
                         )
                         .await;
-                        for (req_id, tcid) in cancelled_ids {
-                            notifications.spawn_permission_resolved(
+                        for (perm_turn_id, req_id, tcid) in cancelled_ids {
+                            notifications.spawn_permission_resolved_for_turn(
                                 ws_cancel.clone(),
                                 sid_cancel.clone(),
+                                perm_turn_id,
                                 req_id,
                                 tcid,
                             );
@@ -542,6 +547,7 @@ impl LoroSessionRunner {
         request_id: String,
         tool_call_id: String,
         title: String,
+        kind: Option<String>,
         options: Vec<Value>,
         meta: Option<Value>,
         slot: &Arc<Mutex<SessionSlot>>,
@@ -576,6 +582,8 @@ impl LoroSessionRunner {
                     },
                     tool_call_id: tool_call_id.clone(),
                     options: options.clone(),
+                    title: crate::sanitize_perm_title(Some(&title)),
+                    tool_kind: crate::sanitize_perm_kind(kind.as_deref()),
                 },
             );
             self.step_locked(

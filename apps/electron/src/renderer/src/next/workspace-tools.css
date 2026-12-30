@@ -1,6 +1,6 @@
 .nx-workspace-tools {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr)) 30px;
   align-items: center;
   flex-shrink: 0;
   gap: 2px;
@@ -12,7 +12,7 @@
   display: flex;
   justify-content: center;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   min-height: 32px;
   padding-inline: 4px;
   border: 0;
@@ -30,6 +30,29 @@
 
 .nx-workspace-entry:active:enabled {
   background: var(--nx-selected);
+}
+
+.nx-tool-more {
+  position: fixed;
+  inset: auto;
+  bottom: calc(anchor(top, 40px) + 6px);
+  right: anchor(right, 8px);
+  width: min(180px, calc(100vw - 16px));
+  max-height: calc(100vh - 56px);
+  margin: 0;
+  padding: 5px;
+  background: var(--nx-bg-raised);
+  color: var(--nx-label);
+  border: 1px solid var(--nx-separator-strong);
+  border-radius: var(--nx-radius-md);
+  box-shadow: var(--nx-shadow-composer);
+}
+
+.nx-tool-more .nx-workspace-entry {
+  justify-content: start;
+  width: 100%;
+  padding-inline: 10px;
+  color: var(--nx-label);
 }
 
 .nx-tool-dialog {
@@ -97,4 +120,66 @@
 .nx-tool-load span {
   flex: 1;
   color: var(--nx-label-2);
+}
+
+.nx-tool-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 0 16px 16px;
+  max-height: min(76vh, 720px, 100vh - 52px);
+  overflow-y: auto;
+  scroll-padding-top: 54px;
+}
+
+.nx-tool-header,
+.nx-tool-row {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.nx-tool-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  min-height: 48px;
+  padding-block: 6px;
+  border-bottom: 1px solid var(--nx-separator);
+  background: var(--nx-bg-raised);
+}
+
+.nx-tool-header h2 {
+  margin: 0;
+  flex: 1 1 5rem;
+  min-width: 0;
+  font-size: 1rem;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.nx-tool-panel textarea.nx-new-input {
+  height: auto;
+  min-height: 4em;
+  resize: vertical;
+  padding-block: 7px;
+}
+
+.nx-tool-notice,
+.nx-tool-muted {
+  color: var(--nx-label-2);
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+
+.nx-tool-notice[data-tone='error'] {
+  color: var(--nx-danger);
+}
+
+.nx-tool-notice[data-tone='warn'] {
+  color: var(--nx-warning);
 }

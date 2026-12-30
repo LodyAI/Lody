@@ -18,26 +18,21 @@
 use std::collections::BTreeMap;
 
 use lody_app_protocol::next::{
-    Call, Capabilities, ClientRole, Error, MESSAGE_BYTES, Notice, Page, PageRequest, Reply,
-    ScopeId, Snapshot, Submit, Watch, WatchId, decode,
+    Call, Capabilities, ClientRole, Error, InputKey, MESSAGE_BYTES, Notice, Page, PageRequest,
+    Reply, ScopeId, Snapshot, StopTurn, Submit, Watch, WatchId, decode,
 };
-use lody_client_sdk::{Connection, PendingRead, Update, View};
+use lody_client_sdk::{Connection, PendingRead, PendingReceipt, PendingStop, Update, View};
 use serde::Serialize;
 use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
 
 const MAX_WATCHES: usize = 16;
 const MAX_PENDING: usize = 32;
 
-const CAPS: Capabilities = Capabilities {
-    role: ClientRole::UiClient,
-    history: true,
-    submit: true,
-    view_delta: Some(1),
-};
-
 enum Pending {
     Watch(WatchId),
     Read(PendingRead),
+    Receipt(PendingReceipt),
+    Stop(PendingStop),
 }
 
 #[derive(Serialize)]
@@ -76,10 +71,10 @@ struct Client {
 }
 
 impl Client {
-    fn new(scope: ScopeId) -> Self {
+    fn new(scope: ScopeId, caps: Capabilities) -> Self {
         Self {
             scope,
-            connection: Connection::new(CAPS),
+            connection: Connection::new(caps),
             watches: BTreeMap::new(),
             pending: BTreeMap::new(),
             revoked: false,
@@ -116,13 +111,63 @@ impl Client {
         Ok(encoded)
     }
 
+    fn track(&mut self, call: Call, entry: Pending) -> Result<String, Error> {
+        // Reserve one control slot even if ordinary requests fill the window.
+        let limit = MAX_PENDING + usize::from(matches!(entry, Pending::Stop(_)));
+        if self.pending.len() >= limit {
+            return Err(Error::Busy);
+        }
+        let encoded = encode_json(&call)?;
+        self.pending.insert(call.id, entry);
+        Ok(encoded)
+    }
+
     fn submit(&mut self, json: &str) -> Result<String, Error> {
         if self.revoked {
             return Err(Error::Closed);
         }
         let input: Submit = decode(json.as_bytes(), MESSAGE_BYTES)?;
-        let call = self.connection.submit(input)?;
-        encode_json(&call)
+        let (pending, call) = self.connection.submit_tracked(self.scope, input)?;
+        self.track(call, Pending::Receipt(pending))
+    }
+
+    fn lookup(&mut self, json: &str) -> Result<String, Error> {
+        if self.revoked {
+            return Err(Error::Closed);
+        }
+        let key: InputKey = decode(json.as_bytes(), MESSAGE_BYTES)?;
+        let (pending, call) = self.connection.input_receipt(self.scope, key)?;
+        self.track(call, Pending::Receipt(pending))
+    }
+
+    fn stop(&mut self, json: &str) -> Result<String, Error> {
+        if self.revoked {
+            return Err(Error::Closed);
+        }
+        let request: StopTurn = decode(json.as_bytes(), MESSAGE_BYTES)?;
+        let (pending, call) = self.connection.stop_turn(self.scope, request)?;
+        self.track(call, Pending::Stop(pending))
+    }
+
+    fn finish(&mut self, id: u32, json: &str) -> Result<String, Error> {
+        if self.revoked {
+            return Err(Error::Closed);
+        }
+        // The transport selects the original request. A misdirected response
+        // must not consume the pending entry named by an untrusted reply ID.
+        match self.pending.remove(&id) {
+            Some(Pending::Receipt(pending)) => {
+                encode_json(&pending.receive(decode(json.as_bytes(), MESSAGE_BYTES)?)?)
+            }
+            Some(Pending::Stop(pending)) => {
+                encode_json(&pending.receive(decode(json.as_bytes(), MESSAGE_BYTES)?)?)
+            }
+            Some(other) => {
+                self.pending.insert(id, other);
+                Err(Error::Stale)
+            }
+            None => Err(Error::Stale),
+        }
     }
 
     fn receive(&mut self, json: &str) -> Result<String, Error> {
@@ -134,6 +179,10 @@ impl Client {
             return Err(Error::Stale);
         };
         match entry {
+            other @ (Pending::Receipt(_) | Pending::Stop(_)) => {
+                self.pending.insert(reply.id, other);
+                Err(Error::Stale)
+            }
             Pending::Read(read) => {
                 let page = read.receive(reply)?;
                 encode_json(&page)
@@ -168,8 +217,11 @@ impl Client {
                     }
                     self.watches.clear();
                     for entry in self.pending.values_mut() {
-                        if let Pending::Read(read) = entry {
-                            read.invalidate(event);
+                        match entry {
+                            Pending::Read(read) => read.invalidate(event),
+                            Pending::Receipt(receipt) => receipt.invalidate(event),
+                            Pending::Stop(stop) => stop.invalidate(event),
+                            Pending::Watch(_) => {}
                         }
                     }
                     self.pending.clear();
@@ -309,15 +361,29 @@ fn to_js(err: Error) -> JsValue {
 }
 
 /// Wasm handle exposed to the renderer. `wasm-bindgen` generates `.free()`,
-/// which runs `Drop` and releases all watches and pending reads.
+/// which runs `Drop` and releases all watches and pending requests.
 #[wasm_bindgen]
 pub struct NextClient(Client);
 
 #[wasm_bindgen]
 impl NextClient {
     #[wasm_bindgen(constructor)]
-    pub fn new(scope_id: u32) -> NextClient {
-        Self(Client::new(ScopeId(scope_id)))
+    pub fn new(
+        scope_id: u32,
+        input_submit: bool,
+        input_receipt: bool,
+        turn_stop: bool,
+    ) -> NextClient {
+        let caps = Capabilities {
+            role: ClientRole::UiClient,
+            history: true,
+            // This binding requires a scoped receipt for each submission.
+            submit: input_submit && input_receipt,
+            input_receipt,
+            turn_stop,
+            view_delta: Some(1),
+        };
+        Self(Client::new(ScopeId(scope_id), caps))
     }
 
     pub fn watch(&mut self, json: &str) -> Result<String, JsValue> {
@@ -330,6 +396,18 @@ impl NextClient {
 
     pub fn submit(&mut self, json: &str) -> Result<String, JsValue> {
         self.0.submit(json).map_err(to_js)
+    }
+
+    pub fn lookup(&mut self, json: &str) -> Result<String, JsValue> {
+        self.0.lookup(json).map_err(to_js)
+    }
+
+    pub fn stop(&mut self, json: &str) -> Result<String, JsValue> {
+        self.0.stop(json).map_err(to_js)
+    }
+
+    pub fn finish(&mut self, id: u32, json: &str) -> Result<String, JsValue> {
+        self.0.finish(id, json).map_err(to_js)
     }
 
     pub fn receive(&mut self, json: &str) -> Result<String, JsValue> {
@@ -359,6 +437,14 @@ mod tests {
     };
 
     const SCOPE: ScopeId = ScopeId(7);
+    const CAPS: Capabilities = Capabilities {
+        role: ClientRole::UiClient,
+        history: true,
+        submit: true,
+        input_receipt: true,
+        turn_stop: true,
+        view_delta: Some(1),
+    };
 
     fn query(session: &str) -> Query {
         Query::History {
@@ -420,7 +506,7 @@ mod tests {
 
     #[test]
     fn watch_patch_ack_refresh_and_stale_handling() {
-        let mut client = Client::new(SCOPE);
+        let mut client = Client::new(SCOPE, CAPS);
         let push = Some(Push {
             frames: 2,
             bytes: 1_024,
@@ -501,7 +587,7 @@ mod tests {
 
     #[test]
     fn read_submit_fail_and_scope_invalidation_release_state() {
-        let mut client = Client::new(SCOPE);
+        let mut client = Client::new(SCOPE, CAPS);
         let read_json = serde_json::to_string(&PageRequest {
             query: query("s1"),
             window: Window {
@@ -542,7 +628,38 @@ mod tests {
         })
         .unwrap();
         let sent: Call = serde_json::from_str(&client.submit(&submit_json).unwrap()).unwrap();
-        assert!(matches!(sent.request, Request::Submit(_)));
+        let Request::Submit(input) = sent.request else {
+            panic!("expected submission");
+        };
+        let key = input.key();
+        let reply = |id, result| {
+            serde_json::json!({"id":id,"scopeId":SCOPE,"key":key,"result":result}).to_string()
+        };
+        client.fail(sent.id);
+        assert_eq!(
+            client.finish(sent.id, &reply(sent.id, "accepted")),
+            Err(Error::Stale)
+        );
+        let lookup_json = serde_json::to_string(&key).unwrap();
+        let first: Call = serde_json::from_str(&client.lookup(&lookup_json).unwrap()).unwrap();
+        let second: Call = serde_json::from_str(&client.lookup(&lookup_json).unwrap()).unwrap();
+        assert!(matches!(first.request, Request::Read(Read::Point(_))));
+        assert!(matches!(second.request, Request::Read(Read::Point(_))));
+        assert_eq!(
+            client.finish(first.id, &reply(second.id, "accepted")),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            client
+                .finish(second.id, &reply(second.id, "unknown"))
+                .unwrap(),
+            r#""unknown""#
+        );
+        assert_eq!(
+            client.finish(second.id, &reply(second.id, "accepted")),
+            Err(Error::Stale)
+        );
+        let confirmed: Call = serde_json::from_str(&client.lookup(&lookup_json).unwrap()).unwrap();
 
         // Unrelated scope invalidation leaves the client open.
         let other = serde_json::to_string(&Notice::Invalidated(Invalidation {
@@ -550,13 +667,25 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(client.notice(&other).unwrap(), r#"{"invalidated":false}"#);
+        assert_eq!(
+            client
+                .finish(confirmed.id, &reply(confirmed.id, "accepted"))
+                .unwrap(),
+            r#""accepted""#
+        );
 
         // Matching scope invalidation clears active watch & pending read.
         let active: Call = serde_json::from_str(&client.watch(&watch_json("s3")).unwrap()).unwrap();
         let pending_read: Call = serde_json::from_str(&client.read(&read_json).unwrap()).unwrap();
+        let pending: Call = serde_json::from_str(&client.lookup(&lookup_json).unwrap()).unwrap();
         let revoke =
             serde_json::to_string(&Notice::Invalidated(Invalidation { scope_id: SCOPE })).unwrap();
         assert_eq!(client.notice(&revoke).unwrap(), r#"{"invalidated":true}"#);
+        assert_eq!(
+            client.finish(pending.id, &reply(pending.id, "accepted")),
+            Err(Error::Closed)
+        );
+        assert_eq!(client.lookup(&lookup_json), Err(Error::Closed));
         assert_eq!(
             client.receive(&snapshot_reply(active.id, SCOPE, None, 1, "x")),
             Err(Error::Closed)
@@ -572,7 +701,7 @@ mod tests {
 
     #[test]
     fn enforces_watch_pending_and_message_byte_bounds() {
-        let mut client = Client::new(SCOPE);
+        let mut client = Client::new(SCOPE, CAPS);
         let oversized = "x".repeat(MESSAGE_BYTES as usize + 1);
         assert_eq!(client.watch(&oversized), Err(Error::BudgetTooSmall));
         assert_eq!(client.read(&oversized), Err(Error::BudgetTooSmall));
@@ -607,11 +736,35 @@ mod tests {
             client.read(&read_json).unwrap();
         }
         assert_eq!(client.read(&read_json), Err(Error::Busy));
+        let key = serde_json::json!({
+            "target":{"workspaceId":"lw_test","machineId":"m1","sessionId":"s1"},
+            "expectedTurnId":"observed"
+        });
+        let stop = key.to_string();
+        let mut limited = Client::new(
+            SCOPE,
+            Capabilities {
+                turn_stop: false,
+                ..CAPS
+            },
+        );
+        assert_eq!(limited.stop(&stop), Err(Error::Unsupported));
+        let call: Call = serde_json::from_str(&client.stop(&stop).unwrap()).unwrap();
+        assert!(matches!(call.request, Request::StopTurn(_)));
+        assert_eq!(client.stop(&stop), Err(Error::Busy));
+        let response = serde_json::json!({
+            "id":call.id,"scopeId":SCOPE,"key":key,"result":"stale"
+        });
+        assert_eq!(
+            client.finish(call.id, &response.to_string()).unwrap(),
+            r#""stale""#
+        );
+        assert!(client.stop(&stop).is_ok());
     }
 
     #[test]
     fn wrong_scope_or_gap_releases_watch_and_pending_entries() {
-        let mut client = Client::new(SCOPE);
+        let mut client = Client::new(SCOPE, CAPS);
         let call: Call = serde_json::from_str(&client.watch(&watch_json("s1")).unwrap()).unwrap();
         assert_eq!(
             client.receive(&snapshot_reply(call.id, ScopeId(999), None, 1, "bad")),
@@ -637,7 +790,7 @@ mod tests {
 
     #[test]
     fn replace_negotiation_ack_and_default_false_json() {
-        let mut client = Client::new(SCOPE);
+        let mut client = Client::new(SCOPE, CAPS);
         let push = Some(Push {
             frames: 1,
             bytes: 1_024,

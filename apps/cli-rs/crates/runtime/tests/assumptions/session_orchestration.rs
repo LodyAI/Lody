@@ -1306,6 +1306,7 @@ async fn permission_replies_stay_on_the_original_turn_and_tool_across_replay_and
                 request_id: id.into(),
                 tool_call_id: id.into(),
                 title: "Apply?".into(),
+                kind: None,
                 options: options.clone(),
                 meta: None,
             })
@@ -1563,6 +1564,7 @@ async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
         request_id: "perm_1".to_string(),
         tool_call_id: "tc_1".to_string(),
         title: "Execute?".to_string(),
+        kind: Some("execute".to_string()),
         options: Vec::new(),
         meta: None,
     });
@@ -1684,6 +1686,7 @@ async fn permission_timeout_auto_cancels_via_configured_deadline_and_auto_resolv
         request_id: "perm_auto".to_string(),
         tool_call_id: "tc_auto".to_string(),
         title: "Confirm?".to_string(),
+        kind: None,
         options: vec![json!({
             "optionId": "allow_once",
             "autoResolveAt": 1,
@@ -2127,6 +2130,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
         request_id: "perm_loro".to_string(),
         tool_call_id: "tc_loro".to_string(),
         title: "Allow?".to_string(),
+        kind: None,
         options: Vec::new(),
         meta: None,
     });

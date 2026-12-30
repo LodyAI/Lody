@@ -90,6 +90,50 @@ pub(crate) fn resident_agents(
         .collect()
 }
 
+fn valid_perm_option_id(raw: &str) -> bool {
+    !raw.is_empty() && raw.len() <= 256 && raw.trim() == raw && !raw.contains('\0')
+}
+
+/// Validates ACP permission options as a unit: unique `optionId`, non-empty `name`,
+/// closed `kind` (`allow_once`/`allow_always`/`reject_once`/`reject_always`), and `1..=16`
+/// entries. Returns `(vec![], false)` on any malformed entry so callers disable approval
+/// while keeping the pending item visible for safe cancellation.
+fn sanitize_perm_options(raw_options: &[Value]) -> (Vec<Value>, bool) {
+    if raw_options.is_empty() || raw_options.len() > 16 {
+        return (Vec::new(), false);
+    }
+    let mut options = Vec::with_capacity(raw_options.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for opt in raw_options {
+        let Some(option_id) = opt
+            .get("optionId")
+            .and_then(Value::as_str)
+            .filter(|s| valid_perm_option_id(s))
+        else {
+            return (Vec::new(), false);
+        };
+        if !seen.insert(option_id) {
+            return (Vec::new(), false);
+        }
+        let Some(name) = crate::sanitize_perm_text(
+            opt.get("name").and_then(Value::as_str),
+            crate::MAX_PERM_TITLE_BYTES,
+        ) else {
+            return (Vec::new(), false);
+        };
+        let Some(kind) = crate::sanitize_perm_option_kind(opt.get("kind").and_then(Value::as_str))
+        else {
+            return (Vec::new(), false);
+        };
+        let mut out = serde_json::Map::new();
+        out.insert("optionId".to_string(), Value::String(option_id.to_owned()));
+        out.insert("name".to_string(), Value::String(name));
+        out.insert("kind".to_string(), Value::String(kind));
+        options.push(Value::Object(out));
+    }
+    (options, true)
+}
+
 impl LoroSessionRunner {
     pub(crate) fn with_data_dir(mut self, data_dir: Option<PathBuf>) -> Self {
         self.diff_stats.set_data_dir(data_dir.clone());
@@ -270,14 +314,94 @@ impl LoroSessionRunner {
         }
     }
 
+    pub(crate) fn pending_permissions(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        now_ms: u64,
+        limit: usize,
+    ) -> Vec<Value> {
+        let mut items = Vec::new();
+        for (_, slot) in self.existing_targets(workspace_id, session_id) {
+            let guard = slot.lock();
+            let SessionPhase::Running(running) = &guard.state.phase else {
+                continue;
+            };
+            for (request_id, pending) in &running.pending_permissions {
+                if pending
+                    .deadline_ms
+                    .is_some_and(|deadline| now_ms >= deadline)
+                {
+                    continue;
+                }
+                let Some(meta) = guard.pending_perm_meta.get(request_id) else {
+                    continue;
+                };
+                if meta.owner.generation != running.generation
+                    || meta.tool_call_id != pending.tool_call_id
+                {
+                    continue;
+                }
+                let (options, options_valid) = sanitize_perm_options(&meta.options);
+                let title = crate::sanitize_perm_title(meta.title.as_deref());
+                let tool_kind = crate::sanitize_perm_kind(meta.tool_kind.as_deref());
+                let context_complete = title.is_some() && options_valid;
+                let mut entry = serde_json::json!({
+                    "requestId": request_id,
+                    "toolCallId": pending.tool_call_id,
+                    "userTurnId": meta.owner.user_turn_id,
+                    "assistantId": meta.owner.assistant_id,
+                    "generation": meta.owner.generation.0,
+                    "requestedAtMs": pending.requested_at_ms,
+                    "deadlineMs": pending.deadline_ms,
+                    "contextComplete": context_complete,
+                    "options": options,
+                });
+                if let Some(obj) = entry.as_object_mut() {
+                    if let Some(t) = title {
+                        obj.insert("title".to_string(), Value::String(t));
+                    }
+                    if let Some(k) = tool_kind {
+                        obj.insert("kind".to_string(), Value::String(k));
+                    }
+                }
+                items.push((pending.requested_at_ms, request_id.clone(), entry));
+            }
+        }
+        items.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        items
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, val)| val)
+            .collect()
+    }
+
     pub(crate) async fn reply_permission(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
         decision: &PermissionDecision,
     ) -> bool {
-        self.apply_permission_reply(workspace_id, session_id, decision, None)
+        self.apply_permission_reply_with_mode(workspace_id, session_id, decision, None, true, false)
             .await
+    }
+
+    pub(crate) async fn reply_local_permission(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        expected: (&PermissionOwner, &str),
+        decision: &PermissionDecision,
+    ) -> bool {
+        self.apply_permission_reply_with_mode(
+            workspace_id,
+            session_id,
+            decision,
+            Some(expected),
+            true,
+            true,
+        )
+        .await
     }
 
     pub(super) async fn apply_permission_reply(
@@ -286,6 +410,26 @@ impl LoroSessionRunner {
         session_id: &str,
         decision: &PermissionDecision,
         stored: Option<(&PermissionOwner, &str)>,
+    ) -> bool {
+        self.apply_permission_reply_with_mode(
+            workspace_id,
+            session_id,
+            decision,
+            stored,
+            stored.is_none(),
+            false,
+        )
+        .await
+    }
+
+    async fn apply_permission_reply_with_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        decision: &PermissionDecision,
+        stored: Option<(&PermissionOwner, &str)>,
+        persist: bool,
+        check_option_and_deadline: bool,
     ) -> bool {
         let targets = self.existing_targets(workspace_id, session_id);
         for (ws, slot) in targets {
@@ -309,6 +453,42 @@ impl LoroSessionRunner {
                     })
                 {
                     continue;
+                }
+                if check_option_and_deadline {
+                    let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                    if pending
+                        .deadline_ms
+                        .is_some_and(|deadline| now_ms >= deadline)
+                    {
+                        continue;
+                    }
+                    if !decision.cancelled {
+                        let Some(opt_id) = decision
+                            .selected_option_id
+                            .as_deref()
+                            .filter(|s| valid_perm_option_id(s))
+                        else {
+                            continue;
+                        };
+                        let (safe_options, options_valid) = sanitize_perm_options(&meta.options);
+                        if !options_valid {
+                            continue;
+                        }
+                        let Some(selected_kind) = safe_options.iter().find_map(|opt| {
+                            (opt.get("optionId").and_then(Value::as_str) == Some(opt_id))
+                                .then(|| opt.get("kind").and_then(Value::as_str))
+                                .flatten()
+                        }) else {
+                            continue;
+                        };
+                        // Grant options (`allow_once` / `allow_always`) require non-empty
+                        // permission context (title). Explicit `reject_*` options remain
+                        // usable when options are strictly valid.
+                        let is_allow = matches!(selected_kind, "allow_once" | "allow_always");
+                        if is_allow && crate::sanitize_perm_title(meta.title.as_deref()).is_none() {
+                            continue;
+                        }
+                    }
                 }
                 let Some(perm_meta) = guard.pending_perm_meta.remove(&decision.request_id) else {
                     continue;
@@ -358,7 +538,7 @@ impl LoroSessionRunner {
                             port.as_ref(),
                             &ws,
                             session_id,
-                            stored.is_none(),
+                            persist,
                             request_id,
                             selected_option_id,
                             cancelled,
@@ -368,9 +548,10 @@ impl LoroSessionRunner {
                         )
                         .await
                         {
-                            self.notifications.spawn_permission_resolved(
+                            self.notifications.spawn_permission_resolved_for_turn(
                                 ws.clone(),
                                 session_id.to_string(),
+                                perm_meta.owner.user_turn_id.clone(),
                                 resolve_req_id.clone(),
                                 resolve_tcid,
                             );

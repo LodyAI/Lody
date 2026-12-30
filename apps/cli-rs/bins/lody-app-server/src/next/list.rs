@@ -214,7 +214,9 @@ pub(super) fn header(id: &str, obj: &Map<String, Value>) -> Option<Message> {
     } else {
         match raw_status.map(str::to_ascii_lowercase).as_deref() {
             Some("running" | "busy" | "processing") => "running".to_string(),
-            Some("waiting_permission" | "waiting") => "waiting_permission".to_string(),
+            Some("waiting_permission" | "waiting" | "requestpermission") => {
+                "waiting_permission".to_string()
+            }
             Some("error" | "failed") => "error".to_string(),
             None | Some("idle") if active_turn_raw.is_some() => "running".to_string(),
             None | Some("idle") => "idle".to_string(),
@@ -688,6 +690,34 @@ mod tests {
         long_meta.insert("title".to_string(), json!("好".repeat(200)));
         let capped = row("s-long", &long_meta, &empty_filter()).expect("capped row");
         assert!(capped.body.len() <= MAX_TITLE_BYTES);
+    }
+
+    #[test]
+    fn request_permission_status_normalizes_for_badge_sort_and_filter() {
+        let mut meta = Map::new();
+        meta.insert("machineId".to_string(), json!("m-1"));
+        meta.insert("status".to_string(), json!({ "type": "requestPermission" }));
+        meta.insert("title".to_string(), json!("Approve tool"));
+        meta.insert("createdAt".to_string(), json!(100));
+        let row = header("s-perm", &meta).expect("header");
+        let Some(RowDetail::Session { status, .. }) = &row.detail else {
+            panic!("expected session detail");
+        };
+        assert_eq!(status, "waiting_permission");
+        assert_eq!(status_rank(status), 0);
+        assert!(status_rank(status) < status_rank("running"));
+        assert!(status_rank(status) < status_rank("archived"));
+
+        let cand = Candidate::new("s-perm", &meta).expect("candidate");
+        let mut filter = SessionFilter {
+            machine_id: None,
+            project_id: None,
+            status: Some("waiting_permission".to_string()),
+            archived: false,
+            search: String::new(),
+        };
+        normalize(&mut filter);
+        assert!(cand.select(&filter).is_some());
     }
 
     #[test]

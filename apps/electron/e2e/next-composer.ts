@@ -1,4 +1,4 @@
-import { expect, type Locator, type Page } from '@playwright/test'
+import { expect, type Locator, type Page } from '../../../e2e/node_modules/@playwright/test'
 
 const DRAFT_SAVED_RE = /Draft saved locally|草稿已保存在本机/
 const WAIT_TIMEOUT_MS = 30000

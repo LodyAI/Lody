@@ -795,6 +795,8 @@ pub enum AcpInboundEvent {
         request_id: String,
         tool_call_id: String,
         title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
         #[serde(default)]
         options: Vec<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2062,6 +2064,9 @@ pub struct TerminalOpenOutcome {
 pub struct TerminalAttachReplay {
     pub title: String,
     pub scrollback: String,
+    /// Monotonic in-process chunk sequence covering `scrollback` (never serialized on the wire).
+    #[serde(skip)]
+    pub seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2073,6 +2078,9 @@ pub enum TerminalOutboundEvent {
         data: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         replay: Option<bool>,
+        /// Monotonic in-process chunk sequence assigned in the same critical section as scrollback.
+        #[serde(skip)]
+        seq: u64,
     },
     #[serde(rename_all = "camelCase")]
     Title { terminal_id: String, title: String },

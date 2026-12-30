@@ -12,8 +12,9 @@ use crate::queue::{OutboundMessageSpec, OutboundQueue};
 use crate::router::{AppServerState, ConnectionDirective, ServerPhase};
 use crate::router_helpers::{
     authorize_app_server_ui_command, elapsed_ms, extract_client_command_trace_meta,
-    handle_forward_enqueue_err, is_priority_p0_command,
+    handle_forward_enqueue_err,
 };
+use lody_app_protocol::next::{CONTROL_BYTES, DesktopNextAction, check_size};
 use lody_app_protocol::{
     APP_PROTOCOL_VERSION, ClientExecuteParams, ClientExecuteResult, ClientRole,
     DaemonDebugSnapshot, DaemonDebugSnapshotParams, DaemonStartParams, DaemonStopParams,
@@ -101,12 +102,31 @@ pub(crate) fn is_control_lane_request(method: &str, params: &Value) -> bool {
             if domain != "extended" || namespace != DESKTOP_WORKSPACE_NAMESPACE {
                 return false;
             }
-            let action = cmd
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
+            let action = cmd.get("action").and_then(Value::as_str).unwrap_or("");
+            let version = cmd
+                .get("schema_version")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or_default();
+            // Scheduling only. The normal dispatcher still authorizes and decodes
+            // the entire request before the service can touch an active turn.
+            match DesktopNextAction::classify(action, version) {
+                Ok(Some(next)) => {
+                    let Some(payload) = cmd.get("payload") else {
+                        return false;
+                    };
+                    let stop = next == DesktopNextAction::Stop
+                        || (next == DesktopNextAction::Call
+                            && payload.pointer("/data/method").and_then(Value::as_str)
+                                == Some("turn/stop"));
+                    return cfg!(feature = "desktop-next")
+                        && stop
+                        && check_size(params, CONTROL_BYTES).is_ok();
+                }
+                Err(_) => return false,
+                Ok(None) => {}
+            }
+            let action = action.trim().to_ascii_lowercase();
             action.contains("cancel")
                 || action.contains("stop")
                 || action.contains("abort")
@@ -356,7 +376,7 @@ impl PendingRequestWork {
                 params,
                 workspace_id,
                 req_start_ms,
-                ..
+                lane,
             } => {
                 if method == METHOD_DAEMON_DEBUG_SNAPSHOT {
                     ctx.dispatch_debug_snapshot(id, &req_id_str, params, req_start_ms)
@@ -377,12 +397,15 @@ impl PendingRequestWork {
                     }
                     ClientRole::UiClient => {
                         ctx.dispatch_ui_client(
-                            id,
-                            &req_id_str,
-                            &method,
+                            RpcCall {
+                                id,
+                                req_id_str: &req_id_str,
+                                method: &method,
+                                workspace_id: workspace_id.as_deref(),
+                                start_ms: req_start_ms,
+                            },
                             params,
-                            workspace_id.as_deref(),
-                            req_start_ms,
+                            lane,
                         )
                         .await;
                     }
@@ -839,43 +862,30 @@ impl ReadySessionContext {
         }
     }
 
-    async fn dispatch_ui_client(
-        &self,
-        id: RequestId,
-        req_id_str: &str,
-        method: &str,
-        params: Value,
-        workspace_id: Option<&str>,
-        req_start_ms: i64,
-    ) {
-        let call = RpcCall {
-            id,
-            req_id_str,
-            method,
-            workspace_id,
-            start_ms: req_start_ms,
-        };
-        match method {
+    async fn dispatch_ui_client(&self, call: RpcCall<'_>, params: Value, lane: DispatchLane) {
+        match call.method {
             METHOD_CLIENT_EXECUTE => {
+                let ok_priority = match lane {
+                    DispatchLane::Control => WirePriority::P0,
+                    DispatchLane::Business => WirePriority::P1,
+                };
                 let Ok(parsed) = self.parse_rpc_params::<ClientExecuteParams>(&call, params) else {
                     return;
                 };
-                if let Err(err) = authorize_app_server_ui_command(&parsed.command) {
-                    self.finish_rpc::<ClientExecuteResult>(
-                        call,
-                        RpcReplyPolicy::STANDARD,
-                        Err(err),
-                    );
-                    return;
-                }
+                let next = match authorize_app_server_ui_command(&parsed.command) {
+                    Ok(next) => next,
+                    Err(err) => {
+                        self.finish_rpc::<ClientExecuteResult>(
+                            call,
+                            RpcReplyPolicy::STANDARD,
+                            Err(err),
+                        );
+                        return;
+                    }
+                };
                 let cmd = to_lody_client_command(parsed.command);
                 let (op_label, cmd_ws, cmd_session_id) = extract_client_command_trace_meta(&cmd);
                 let ws_eff = call.workspace_id.or(cmd_ws.as_deref());
-                let ok_priority = if is_priority_p0_command(&cmd) {
-                    WirePriority::P0
-                } else {
-                    WirePriority::P1
-                };
                 let rpc_span = lody_telemetry::tracing::debug_span!(
                     "lody.rpc",
                     conn_id = %self.connection_id,
@@ -894,7 +904,7 @@ impl ReadySessionContext {
                             payload,
                             ..
                         } if namespace == DESKTOP_WORKSPACE_NAMESPACE => {
-                            self.execute_desktop_workspace(&action, payload).await
+                            self.execute_desktop_workspace(&action, next, payload).await
                         }
                         cmd => self.execute_authorized_ui_command(cmd).await,
                     }
@@ -986,13 +996,18 @@ impl ReadySessionContext {
     async fn execute_desktop_workspace(
         &self,
         action: &str,
+        next: Option<DesktopNextAction>,
         payload: Value,
     ) -> PortResult<ClientReply> {
         let window = self
             .desktop_window()
             .ok_or_else(|| PortError::capability_unavailable(DESKTOP_WORKSPACE_NAMESPACE))?;
+        #[cfg(not(feature = "desktop-next"))]
+        if next.is_some() {
+            return Err(PortError::capability_unavailable("desktop-next"));
+        }
         #[cfg(feature = "desktop-next")]
-        if action.starts_with("next") {
+        if let Some(next) = next {
             if self.role != ClientRole::UiClient || !self.server.desktop_next_allowed {
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
@@ -1006,7 +1021,7 @@ impl ReadySessionContext {
                     &self.server,
                     window,
                     self.desktop_event_sink(),
-                    action,
+                    next,
                     payload,
                     &self.connection_id,
                 )

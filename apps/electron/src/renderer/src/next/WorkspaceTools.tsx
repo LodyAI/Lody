@@ -1,10 +1,21 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ComponentType } from 'react'
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentType,
+  type KeyboardEvent,
+  type ReactNode
+} from 'react'
 import type { Client } from './client'
 import { detectLocale, type Copy } from './i18n'
 import './workspace-tools.css'
 
 const tools = ['projects', 'agents', 'files'] as const
-type Tool = (typeof tools)[number]
+const moreTools = ['terminal', 'goals', 'schedule', 'interactions'] as const
+type ExtraTool = (typeof moreTools)[number]
+type Tool = (typeof tools)[number] | ExtraTool
 type Props = {
   client: Client | null
   sessionId: string | null
@@ -12,13 +23,17 @@ type Props = {
   onChange: () => void
 }
 type Selection = { tool: Tool; client: Client; sessionId: string | null }
-type PanelProps = Props & { client: Client; onClose: () => void }
+export type PanelProps = Props & { client: Client; onClose: () => void }
 type Panel = ComponentType<PanelProps>
 
 const load: Record<Tool, () => Promise<Panel>> = {
   projects: async () => (await import('./ProjectsPanel')).ProjectsPanel,
   agents: async () => (await import('./AgentsPanel')).AgentsPanel,
-  files: async () => (await import('./FilesPanel')).FilesPanel
+  files: async () => (await import('./FilesPanel')).FilesPanel,
+  terminal: async () => (await import('./TerminalPanel')).TerminalPanel,
+  goals: async () => (await import('./GoalsPanel')).GoalsPanel,
+  schedule: async () => (await import('./SchedulePanel')).SchedulePanel,
+  interactions: async () => (await import('./InteractionsPanel')).InteractionsPanel
 }
 
 const labels = {
@@ -27,7 +42,20 @@ const labels = {
     projects: 'Projects',
     agents: 'Agents',
     files: 'Files',
-    choose: 'Select a conversation to view files',
+    more: 'More tools',
+    terminal: 'Terminal',
+    goals: 'Goals and title',
+    schedule: 'Schedules',
+    interactions: 'Pending approvals',
+    choose: 'Select a conversation first',
+    close: 'Close',
+    refresh: 'Refresh',
+    busy: 'Temporarily unavailable. Try again.',
+    unauthorized: 'You no longer have access.',
+    stale: 'This item changed. Refresh and try again.',
+    unconfirmed: 'Result unconfirmed. Refresh before retrying.',
+    unsupported: 'This action is unavailable.',
+    actionFailed: 'Could not complete this action.',
     loading: 'Loading…',
     failed: 'Could not open this panel.'
   },
@@ -36,17 +64,125 @@ const labels = {
     projects: '项目',
     agents: 'Agent',
     files: '文件',
-    choose: '选择对话后查看文件',
+    more: '更多工具',
+    terminal: '终端',
+    goals: '目标与标题',
+    schedule: '定时任务',
+    interactions: '待审批请求',
+    choose: '请先选择对话',
+    close: '关闭',
+    refresh: '刷新',
+    busy: '暂时不可用，请稍后重试。',
+    unauthorized: '已无权访问此内容。',
+    stale: '内容已变更，请刷新后重试。',
+    unconfirmed: '结果尚未确认，请刷新后再试。',
+    unsupported: '当前不支持此操作。',
+    actionFailed: '操作失败。',
     loading: '加载中…',
     failed: '暂时无法打开此面板。'
   }
 }
 
-const icons: Record<Tool, string> = {
+const icons: Record<(typeof tools)[number], string> = {
   projects: 'M2 5a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2ZM2 8h16',
   agents:
     'M10 2v3M5 5h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM7 10v2m6-2v2',
   files: 'M4 4a2 2 0 0 1 2-2h5l5 5v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2ZM11 2v5h5M7 10h6m-6 4h4'
+}
+
+export type ToolNotice = { tone: 'ok' | 'warn' | 'error'; text: string } | null
+
+export function toolError(error: unknown): NonNullable<ToolNotice> {
+  const text = labels[detectLocale()]
+  const code = error instanceof Error ? error.message : ''
+  switch (code) {
+    case 'busy':
+    case 'unauthorized':
+    case 'stale':
+    case 'unsupported':
+    case 'unconfirmed':
+      return { tone: 'error', text: text[code] }
+    default:
+      return { tone: 'error', text: text.actionFailed }
+  }
+}
+
+// The dialog is unmounted on every client or session change. Invalidate
+// completions before effects from a new selection can run.
+export function useToolGeneration() {
+  const generation = useRef(0)
+  useLayoutEffect(
+    () => () => {
+      generation.current += 1
+    },
+    []
+  )
+  return generation
+}
+
+export function ToolPanel({
+  tool,
+  title,
+  onClose,
+  refresh,
+  actions,
+  notice,
+  children,
+  onKeyDown
+}: {
+  tool: ExtraTool
+  title?: string
+  onClose: () => void
+  refresh?: (() => void) | null
+  actions?: ReactNode
+  notice?: ToolNotice
+  children: ReactNode
+  onKeyDown?: (event: KeyboardEvent<HTMLElement>) => void
+}) {
+  const text = labels[detectLocale()]
+  return (
+    <section
+      className="nx-tool-panel nx-scroll"
+      data-testid={`next-${tool}-panel`}
+      aria-label={text[tool]}
+      onKeyDown={onKeyDown}
+    >
+      <header className="nx-tool-header">
+        <h2>{title || text[tool]}</h2>
+        {actions}
+        {refresh !== undefined && (
+          <button
+            type="button"
+            className="nx-btn-ghost nx-focusable"
+            disabled={!refresh}
+            data-testid={`next-${tool}-refresh`}
+            onClick={refresh ?? undefined}
+          >
+            {text.refresh}
+          </button>
+        )}
+        <button
+          type="button"
+          className="nx-btn-ghost nx-focusable"
+          data-testid={`next-${tool}-close`}
+          onClick={onClose}
+        >
+          {text.close}
+        </button>
+      </header>
+      {notice && (
+        <div
+          className="nx-tool-notice"
+          data-tone={notice.tone}
+          role={notice.tone === 'error' ? 'alert' : 'status'}
+          data-testid={`next-${tool}-notice`}
+        >
+          {notice.text}
+        </div>
+      )}
+      {children}
+    </section>
+  )
 }
 
 function ToolDialog({ tool, client, sessionId, copy, onChange, onClose }: Selection & PanelProps) {
@@ -81,7 +217,7 @@ function ToolDialog({ tool, client, sessionId, copy, onChange, onClose }: Select
   useLayoutEffect(() => {
     ref.current
       ?.querySelector<HTMLElement>(
-        ':is(.nxp-head-actions, .nx-ag-head-actions, .nxf-head-actions, .nx-tool-load) > button:last-child'
+        ':is(.nxp-head-actions, .nx-ag-head-actions, .nxf-head-actions, .nx-tool-header, .nx-tool-load) > button:last-child'
       )
       ?.focus({ preventScroll: true })
   }, [View])
@@ -150,6 +286,9 @@ function ToolDialog({ tool, client, sessionId, copy, onChange, onClose }: Select
 
 export function WorkspaceTools({ client, sessionId, copy, onChange }: Props) {
   const text = labels[detectLocale()]
+  const menuId = useId()
+  const menu = useRef<HTMLDivElement>(null)
+  const more = useRef<HTMLButtonElement>(null)
   const [selected, setSelected] = useState<Selection | null>(null)
   // A newly authorized SDK client must never inherit an old modal, even if
   // the workspace and session IDs happen to match after a reconnect.
@@ -157,6 +296,27 @@ export function WorkspaceTools({ client, sessionId, copy, onChange }: Props) {
   useLayoutEffect(() => {
     if (selected && !active) setSelected(null)
   }, [selected, active])
+  useLayoutEffect(() => {
+    menu.current?.hidePopover()
+  }, [client, sessionId])
+
+  function navigate(event: KeyboardEvent<HTMLDivElement>) {
+    event.stopPropagation()
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+    event.preventDefault()
+    const items = Array.from(
+      event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled')
+    )
+    const current = items.findIndex((button) => button === document.activeElement)
+    const offset = event.key === 'ArrowDown' ? 1 : -1
+    const next =
+      event.key === 'Home'
+        ? 0
+        : event.key === 'End'
+          ? items.length - 1
+          : (current + offset + items.length) % items.length
+    items[next]?.focus()
+  }
 
   return (
     <>
@@ -201,6 +361,59 @@ export function WorkspaceTools({ client, sessionId, copy, onChange }: Props) {
             </button>
           )
         })}
+        <button
+          ref={more}
+          type="button"
+          className="nx-workspace-entry nx-focusable"
+          data-testid="next-tool-more"
+          disabled={!client}
+          aria-label={text.more}
+          title={text.more}
+          popoverTarget={menuId}
+        >
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+            <circle cx="3" cy="8" r="1.25" />
+            <circle cx="8" cy="8" r="1.25" />
+            <circle cx="13" cy="8" r="1.25" />
+          </svg>
+        </button>
+        <div
+          ref={menu}
+          id={menuId}
+          popover="auto"
+          className="nx-tool-more nx-no-drag nx-scroll"
+          role="group"
+          aria-label={text.more}
+          onKeyDown={navigate}
+          onToggle={(event) => {
+            if (event.currentTarget.matches(':popover-open')) {
+              event.currentTarget.querySelector<HTMLButtonElement>('button:enabled')?.focus()
+            }
+          }}
+        >
+          {moreTools.map((tool) => {
+            const needsSession = tool !== 'schedule' && !sessionId
+            return (
+              <button
+                key={tool}
+                type="button"
+                className="nx-workspace-entry nx-focusable"
+                data-testid={`next-tool-${tool}`}
+                aria-haspopup="dialog"
+                disabled={!client || needsSession}
+                title={needsSession ? text.choose : text[tool]}
+                onClick={() => {
+                  if (!client || needsSession) return
+                  menu.current?.hidePopover()
+                  more.current?.focus({ preventScroll: true })
+                  setSelected({ tool, client, sessionId })
+                }}
+              >
+                {text[tool]}
+              </button>
+            )
+          })}
+        </div>
       </nav>
       {selected && active && (
         <ToolDialog

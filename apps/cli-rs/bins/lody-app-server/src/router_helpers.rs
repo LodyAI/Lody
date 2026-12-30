@@ -1,26 +1,31 @@
 use crate::queue::{OutboundEnqueueError, OutboundQueue};
-use lody_app_protocol::{ClientRole, RequestId, authorize_ui_client_command, error_codes};
-use lody_ports::PortResult;
+use lody_app_protocol::next::DesktopNextAction;
+use lody_app_protocol::{
+    ClientCommandDto, ClientRole, RequestId, authorize_ui_client_command, error_codes,
+};
+use lody_ports::{PortError, PortErrorKind, PortResult};
 use lody_telemetry::ErrorClass;
 use serde_json::Value;
 use std::sync::Arc;
 
 pub(crate) fn authorize_app_server_ui_command(
-    command: &lody_app_protocol::ClientCommandDto,
-) -> PortResult<()> {
-    authorize_ui_client_command(command)
-}
-
-pub(crate) fn is_priority_p0_command(cmd: &lody_client::ClientCommand) -> bool {
-    let action = match cmd {
-        lody_client::ClientCommand::Extended { action, .. } => action.as_str(),
-        _ => return false,
+    command: &ClientCommandDto,
+) -> PortResult<Option<DesktopNextAction>> {
+    authorize_ui_client_command(command)?;
+    let ClientCommandDto::Extended {
+        action,
+        schema_version,
+        ..
+    } = command
+    else {
+        return Ok(None);
     };
-    let lower = action.trim().to_ascii_lowercase();
-    lower.contains("cancel")
-        || lower.contains("stop")
-        || lower.contains("abort")
-        || lower.contains("interrupt")
+    DesktopNextAction::classify(action, *schema_version).map_err(|_| {
+        PortError::new(
+            PortErrorKind::Forbidden,
+            "unsupported Desktop Next action or version",
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

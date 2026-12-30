@@ -11,6 +11,8 @@ use lody_client_sdk::Connection;
 pub const CAPS: Capabilities = Capabilities {
     role: ClientRole::UiClient,
     submit: true,
+    input_receipt: true,
+    turn_stop: true,
     history: true,
     view_delta: Some(1),
 };

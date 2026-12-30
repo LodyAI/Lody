@@ -45,6 +45,7 @@ fn ask_user_question_elicitation_bridges_answer_cancel_and_decline() {
             request_id,
             tool_call_id,
             title,
+            kind: None,
             options,
             meta: Some(meta),
         })] if request_id == "e1"
@@ -124,6 +125,7 @@ fn one_permission_prompt_can_be_rejected_immediately_and_replied_to_only_once() 
             raw_id: json!(41),
             tool_call_id: "tc".into(),
             title: "Approve".into(),
+            kind: Some("edit".into()),
             options: options.clone(),
             meta: None,
         })
@@ -131,9 +133,9 @@ fn one_permission_prompt_can_be_rejected_immediately_and_replied_to_only_once() 
     assert!(
         matches!(emitted.as_slice(), [
             ConnEffect::EmitEvent(AcpInboundEvent::PermissionRequest {
-                request_id, tool_call_id, options: published, ..
+                request_id, tool_call_id, kind, options: published, ..
             })
-        ] if request_id == "41" && tool_call_id == "tc" && published == &options),
+        ] if request_id == "41" && tool_call_id == "tc" && kind.as_deref() == Some("edit") && published == &options),
         "the first observable request must be the only prompt and contain both choices"
     );
     let rejection = json!({"outcome": "selected", "optionId": "reject-once"});
@@ -203,6 +205,7 @@ fn conn_phase_enforces_i1_i2_and_i3_invariants() {
             raw_id: json!(7),
             tool_call_id: "tc-0".to_string(),
             title: "Approve".to_string(),
+            kind: None,
             options: vec![],
             meta: None,
         })
@@ -229,6 +232,7 @@ fn conn_phase_enforces_i1_i2_and_i3_invariants() {
             raw_id: json!("perm-1"),
             tool_call_id: "tc-1".to_string(),
             title: "Approve".to_string(),
+            kind: Some("execute".to_string()),
             options: options.clone(),
             meta: None,
         })
@@ -261,6 +265,7 @@ fn conn_phase_enforces_i1_i2_and_i3_invariants() {
             raw_id: json!(99),
             tool_call_id: "tc-2".to_string(),
             title: "Late".to_string(),
+            kind: None,
             options: vec![],
             meta: None,
         })

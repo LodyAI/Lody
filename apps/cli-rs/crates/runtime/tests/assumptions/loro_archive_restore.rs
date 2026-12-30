@@ -1228,6 +1228,7 @@ async fn compound_child_archive_parent_worktree_lease_restore_permission_and_sta
         request_id: "perm-child-1".to_string(),
         tool_call_id: "tc-child-1".to_string(),
         title: "Child perm?".to_string(),
+        kind: None,
         options: vec![json!({"optionId":"allow","kind":"allow_once","name":"Allow"})],
         meta: None,
     });
@@ -1377,6 +1378,7 @@ async fn compound_child_archive_parent_worktree_lease_restore_permission_and_sta
         request_id: "perm-p3".to_string(),
         tool_call_id: "tc-p3".to_string(),
         title: "Run tool on restored worktree?".to_string(),
+        kind: None,
         options: options.clone(),
         meta: None,
     });

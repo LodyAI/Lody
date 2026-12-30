@@ -754,6 +754,12 @@ importers:
       '@vitejs/plugin-react':
         specifier: ^5.2.0
         version: 5.2.0(vite@7.3.1(@types/node@24.10.12)(jiti@2.7.0)(lightningcss@1.33.0)(terser@5.46.0)(tsx@4.23.7)(yaml@2.8.2))
+      '@xterm/addon-fit':
+        specifier: ^0.10.0
+        version: 0.10.0(@xterm/xterm@5.5.0(patch_hash=fd59e0a8e8288550716da73193d2628f900136d296c3c76d54df2397d5411a85))
+      '@xterm/xterm':
+        specifier: ^5.5.0
+        version: 5.5.0(patch_hash=fd59e0a8e8288550716da73193d2628f900136d296c3c76d54df2397d5411a85)
       electron:
         specifier: 44.12.1
         version: 44.12.1

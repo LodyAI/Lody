@@ -841,8 +841,17 @@ fn handle_permission_request(rpc: &RpcChannel, raw_id: Value, params: &Value) {
         .get("title")
         .or_else(|| params.get("title"))
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("Permission request")
         .to_string();
+    let kind = tool_call
+        .get("kind")
+        .or_else(|| params.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let options = params
         .get("options")
         .and_then(Value::as_array)
@@ -854,6 +863,7 @@ fn handle_permission_request(rpc: &RpcChannel, raw_id: Value, params: &Value) {
         raw_id,
         tool_call_id,
         title,
+        kind,
         options,
         meta: params.get("_meta").cloned(),
     }));

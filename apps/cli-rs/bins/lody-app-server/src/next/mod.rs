@@ -12,7 +12,9 @@ mod reconcile;
 mod save;
 pub(crate) use self::pending::NextPendingStore;
 mod files;
+mod goals;
 mod input;
+mod interaction;
 mod list;
 mod manage;
 mod message;
@@ -20,6 +22,9 @@ mod project_dialog;
 mod projects;
 mod provider;
 mod queue;
+mod schedule;
+mod terminal;
+
 mod source;
 mod status;
 mod watch;
@@ -45,6 +50,8 @@ const CAPS: Capabilities = Capabilities {
     role: ClientRole::UiClient,
     history: true,
     submit: true,
+    input_receipt: true,
+    turn_stop: true,
     view_delta: Some(1),
 };
 const DEADLINE: Duration = Duration::from_secs(12);
@@ -123,6 +130,7 @@ struct Host {
     cursors: Arc<Mutex<Cursors>>,
     drafts: drafts::DraftStore,
     saves: save::SaveSessions,
+    terminals: terminal::TerminalState,
     provider_auth: provider::Auth,
     list_index: Mutex<Option<Arc<source::ListIndex>>>,
 }
@@ -140,12 +148,12 @@ impl Connection {
         server: &Arc<AppServerState>,
         window: Arc<DesktopWindow>,
         sink: DesktopEventSink,
-        action: &str,
+        action: DesktopNextAction,
         payload: Value,
         connection_id: &str,
     ) -> Value {
         let run = async {
-            if action == "nextAttach" {
+            if action == DesktopNextAction::Attach {
                 if !payload.as_object().is_some_and(|v| v.is_empty()) {
                     return Err(Error::InvalidRequest);
                 }
@@ -172,6 +180,7 @@ impl Connection {
                             cursors: Arc::default(),
                             drafts: drafts::DraftStore::default(),
                             saves: save::SaveSessions::default(),
+                            terminals: terminal::TerminalState::default(),
                             provider_auth: provider::Auth::default(),
                             list_index: Mutex::new(Some(lists)),
                         });
@@ -180,9 +189,12 @@ impl Connection {
                     })
                     .await?;
                 host.verify().await?;
-                return Ok(
-                    json!({"scopeId":host.scope,"workspaceId":host.owner.ws,"machineId":host.owner.machine,"userId":host.owner.user,"pageReplace":true}),
-                );
+                return Ok(json!({
+                    "scopeId":host.scope, "workspaceId":host.owner.ws,
+                    "machineId":host.owner.machine, "userId":host.owner.user,
+                    "pageReplace":true, "turnStop":CAPS.turn_stop, "inputSubmit":CAPS.submit,
+                    "inputReceipt":CAPS.input_receipt,
+                }));
             }
             let host = self.host.get().ok_or(Error::Closed)?;
             if payload.get("workspaceId").and_then(Value::as_str) != Some(host.owner.ws.0.as_str())
@@ -190,7 +202,7 @@ impl Connection {
                 return Err(Error::Unauthorized);
             }
             check_size(&payload, MESSAGE_BYTES + 1024)?;
-            if action == "nextClose" {
+            if action == DesktopNextAction::Close {
                 let ctl: Control = parse(payload)?;
                 host.watches.lock().remove(&ctl.watch_id.0);
                 return Ok(Value::Null);
@@ -198,7 +210,7 @@ impl Connection {
             if host.cancel.is_cancelled() {
                 return Err(Error::Closed);
             }
-            host.run(action, payload).await
+            Box::pin(host.run(action, payload)).await
         };
         let result = tokio::select! {
             biased;
@@ -307,6 +319,7 @@ impl Host {
     fn release_views(&self) {
         self.drafts.clear_all();
         self.saves.clear_all();
+        self.terminals.clear();
         self.provider_auth.close();
         self.watches.lock().clear();
         self.cursors.lock().clear();
@@ -361,20 +374,59 @@ impl Host {
         }
     }
 
-    async fn run(self: &Arc<Self>, action: &str, payload: Value) -> Result<Value, Error> {
+    fn check_target(&self, target: &Target) -> Result<(), Error> {
+        if target.workspace_id != self.owner.ws || target.machine_id != self.owner.machine {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
+
+    async fn stop_turn(&self, request: &StopTurn) -> Result<StopOutcome, Error> {
+        request.validate(CAPS)?;
+        self.check_target(&request.target)?;
+        let applied = self
+            .stop(
+                request.target.session_id.clone(),
+                request.expected_turn_id.clone(),
+            )
+            .await?;
+        self.verify().await?;
+        Ok(if applied {
+            StopOutcome::Applied
+        } else {
+            StopOutcome::Stale
+        })
+    }
+
+    async fn input_receipt(&self, key: &InputKey) -> Result<Receipt, Error> {
+        key.validate(CAPS)?;
+        self.check_target(&key.target)?;
+        let sid = &key.target.session_id;
+        let receipt = self.lookup(sid, &key.input_id.0, None).await?;
+        self.record_receipt(sid, &key.input_id, receipt).await;
+        self.verify().await?;
+        Ok(receipt)
+    }
+
+    async fn run(
+        self: &Arc<Self>,
+        action: DesktopNextAction,
+        payload: Value,
+    ) -> Result<Value, Error> {
+        use DesktopNextAction as Action;
         match action {
-            "nextReady" => {
+            Action::Ready => {
                 self.control(parse::<Control>(payload)?.watch_id, watch::Control::Ready)?;
                 Ok(Value::Null)
             }
-            "nextAck" => {
+            Action::Ack => {
                 let Notice::Ack(ack) = data(payload)? else {
                     return Err(Error::InvalidRequest);
                 };
                 self.control(ack.watch_id, watch::Control::Ack(ack))?;
                 Ok(Value::Null)
             }
-            "nextCall" => {
+            Action::Call => {
                 let call: Call = data(payload)?;
                 check_size(&call, MESSAGE_BYTES)?;
                 self.verify().await?;
@@ -394,46 +446,77 @@ impl Host {
                     }
                     Request::Submit(req) => {
                         req.validate(CAPS)?;
-                        if req.target != self.target(req.target.session_id.clone()) {
-                            return Err(Error::Unauthorized);
-                        }
+                        self.check_target(&req.target)?;
+                        let key = req.key();
                         let result = self.send(req).await?;
-                        wire(Reply {
+                        wire(CommandReply {
                             id: call.id,
+                            scope_id: self.scope,
+                            key,
                             result,
                         })
                     }
+                    Request::Read(Read::Point(PointRead {
+                        query: PointQuery::InputReceipt(key),
+                    })) => wire(CommandReply {
+                        id: call.id,
+                        scope_id: self.scope,
+                        result: self.input_receipt(&key).await?,
+                        key,
+                    }),
+                    Request::StopTurn(key) => wire(CommandReply {
+                        id: call.id,
+                        scope_id: self.scope,
+                        result: self.stop_turn(&key).await?,
+                        key,
+                    }),
                 }
             }
-            "nextStatus" => self.status(payload).await,
-            "nextBlocks" => self.blocks(payload).await,
-            "nextComposer" | "nextPending" | "nextDrafts" | "nextManage" | "nextQueue"
-            | "nextProjects" | "nextAttachments" | "nextAgents" | "nextProvider" | "nextFiles" => {
+            Action::Status => self.status(payload).await,
+            Action::Blocks => self.blocks(payload).await,
+            Action::Composer
+            | Action::Pending
+            | Action::Drafts
+            | Action::Manage
+            | Action::Queue
+            | Action::Projects
+            | Action::Attachments
+            | Action::Agents
+            | Action::Provider
+            | Action::Goals
+            | Action::Schedule
+            | Action::Interaction
+            | Action::Terminal
+            | Action::Files => {
                 let request: Value = data(payload)?;
                 self.verify().await?;
                 let result = match action {
-                    "nextPending" => self.pending(request).await,
-                    "nextDrafts" => self.drafts(request).await,
-                    "nextComposer" => self.composer(request).await,
-                    "nextManage" => self.manage(request).await,
-                    "nextQueue" => self.queue(request).await,
-                    "nextProjects"
+                    Action::Pending => self.pending(request).await,
+                    Action::Drafts => self.drafts(request).await,
+                    Action::Composer => self.composer(request).await,
+                    Action::Manage => self.manage(request).await,
+                    Action::Queue => self.queue(request).await,
+                    Action::Projects
                         if request.get("action").and_then(Value::as_str)
                             == Some("addFromDialog") =>
                     {
                         self.project_dialog(request).await
                     }
-                    "nextProjects" => self.projects(request).await,
-                    "nextAttachments" => self.attachments(request).await,
-                    "nextAgents" => self.agents(request).await,
-                    "nextProvider" => self.provider(request).await,
-                    "nextFiles" => self.files(request).await,
+                    Action::Projects => self.projects(request).await,
+                    Action::Attachments => self.attachments(request).await,
+                    Action::Agents => self.agents(request).await,
+                    Action::Provider => self.provider(request).await,
+                    Action::Goals => self.goals(request).await,
+                    Action::Schedule => self.schedule(request).await,
+                    Action::Interaction => self.interaction(request).await,
+                    Action::Terminal => self.terminal(request).await,
+                    Action::Files => self.files(request).await,
                     _ => return Err(Error::Unsupported),
                 };
                 self.verify().await?;
                 wire(result?)
             }
-            "nextChoices" | "nextNew" => {
+            Action::Choices | Action::New => {
                 self.verify().await?;
                 let runtime = self
                     .server
@@ -441,7 +524,7 @@ impl Host {
                     .active_runtime()
                     .ok_or(Error::Busy)?;
                 let host = self.clone();
-                if action == "nextNew" {
+                if action == Action::New {
                     let req: NewSession = data(payload)?;
                     let sid = tokio::task::spawn_blocking(move || {
                         if host.cancel.is_cancelled() {
@@ -496,21 +579,25 @@ impl Host {
                     wire(result)
                 }
             }
-            "nextStop" => {
+            Action::Stop => {
                 let req: Stop = data(payload)?;
                 self.verify().await?;
-                wire(self.stop(req.session_id, req.turn_id).await?)
+                let key = StopTurn {
+                    target: self.target(req.session_id),
+                    expected_turn_id: req.turn_id,
+                };
+                wire(self.stop_turn(&key).await? == StopOutcome::Applied)
             }
-            "nextLookup" => {
+            Action::Lookup => {
                 let req: Lookup = data(payload)?;
                 self.verify().await?;
-                let receipt = self.lookup(&req.session_id, &req.input_id.0, None).await?;
-                self.record_receipt(&req.session_id, &req.input_id, receipt)
-                    .await;
-                self.verify().await?;
-                wire(receipt)
+                let key = InputKey {
+                    target: self.target(req.session_id),
+                    input_id: req.input_id,
+                };
+                wire(self.input_receipt(&key).await?)
             }
-            "nextBody" => {
+            Action::Body => {
                 let req: Chunk = data(payload)?;
                 self.verify().await?;
                 let row = self
@@ -520,7 +607,7 @@ impl Host {
                 let (text, more) = message::body_chunk(&row, &req.id, req.offset, req.version)?;
                 wire(json!({"text":text,"more":more}))
             }
-            _ => Err(Error::Unsupported),
+            Action::Attach | Action::Close => Err(Error::InvalidRequest),
         }
     }
 }

@@ -3,7 +3,7 @@ use lody_ports::{
     TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome, TerminalOpenSpec,
     TerminalOutboundEvent, TerminalSnapshot,
 };
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
@@ -11,24 +11,36 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-#[cfg(unix)]
 use std::time::Duration;
 
 const SCROLLBACK_MAX_BYTES: usize = 512 * 1024;
 const TITLE_PARSE_TAIL_BYTES: usize = 4096;
 #[cfg(unix)]
 const PTY_KILL_WAIT_MS: u64 = 500;
+const PTY_REAP_WAIT_MS: u64 = 250;
+
+struct ExitSignalGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for ExitSignalGuard {
+    fn drop(&mut self) {
+        let mut done = self.0.0.lock();
+        *done = true;
+        self.0.1.notify_all();
+    }
+}
 
 struct TerminalEntry {
     session_id: SessionId,
     cwd: String,
     title: String,
     scrollback: String,
+    output_seq: u64,
     title_parse_tail: String,
     master: Box<dyn MasterPty + Send>,
     writer: Option<Box<dyn Write + Send>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     pid: Option<u32>,
+    exit_signal: Arc<(Mutex<bool>, Condvar)>,
 }
 
 struct PtySharedState {
@@ -155,6 +167,19 @@ fn pgid_alive(pgid: rustix::process::Pid) -> bool {
     rustix::process::test_kill_process_group(pgid).is_ok()
 }
 
+fn wait_for_reader_reap(exit_signal: &Arc<(Mutex<bool>, Condvar)>) {
+    let (done_mu, cvar) = &**exit_signal;
+    let mut done = done_mu.lock();
+    if !*done
+        && cvar
+            .wait_for(&mut done, Duration::from_millis(PTY_REAP_WAIT_MS))
+            .timed_out()
+        && !*done
+    {
+        lody_telemetry::tracing::warn!("pty reader did not exit within the shutdown budget");
+    }
+}
+
 fn terminate_entry(mut entry: TerminalEntry) {
     use lody_telemetry::ResultObserveExt as _;
     drop(entry.writer.take());
@@ -176,10 +201,14 @@ fn terminate_entry(mut entry: TerminalEntry) {
             send_pgid_signal(pgid, Signal::KILL, "pty.terminate_kill_pgid");
             entry.killer.kill().log_trace_if_err("pty.terminate_kill");
         }
+        drop(entry.master);
+        wait_for_reader_reap(&entry.exit_signal);
         return;
     }
 
     entry.killer.kill().log_trace_if_err("pty.terminate_kill");
+    drop(entry.master);
+    wait_for_reader_reap(&entry.exit_signal);
 }
 
 fn decode_streaming_utf8(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
@@ -307,6 +336,8 @@ impl PtyPort for PortablePtyManager {
         let cwd_str = spec.cwd.to_string_lossy().into_owned();
         let initial_title = basename_for_title(&spec.cwd);
 
+        let exit_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let reader_exit_signal = Arc::clone(&exit_signal);
         {
             let mut guard = self.shared.lock();
             let current_count = guard
@@ -335,11 +366,13 @@ impl PtyPort for PortablePtyManager {
                     cwd: cwd_str.clone(),
                     title: initial_title,
                     scrollback: String::new(),
+                    output_seq: 0,
                     title_parse_tail: String::new(),
                     master: pair.master,
                     writer: Some(writer),
                     killer,
                     pid,
+                    exit_signal,
                 },
             );
         }
@@ -347,6 +380,7 @@ impl PtyPort for PortablePtyManager {
         let reader_shared = Arc::clone(&self.shared);
         let reader_tid = terminal_id.clone();
         thread::spawn(move || {
+            let _exit_guard = ExitSignalGuard(reader_exit_signal);
             let mut rdr = reader;
             let mut buf = [0u8; 4096];
             let mut utf8_pending = Vec::with_capacity(4);
@@ -359,17 +393,20 @@ impl PtyPort for PortablePtyManager {
                         if decoded.is_empty() {
                             continue;
                         }
-                        let (sinks, title_update) = {
+                        let (sinks, title_update, data_seq) = {
                             let mut guard = reader_shared.lock();
                             let sinks: Vec<Arc<dyn TerminalEventSink>> =
                                 guard.sinks.values().cloned().collect();
                             let mut title_changed = None;
+                            let mut data_seq = None;
                             if let Some(entry) = guard.records.get_mut(&reader_tid) {
                                 append_bounded_utf8(
                                     &mut entry.scrollback,
                                     &decoded,
                                     SCROLLBACK_MAX_BYTES,
                                 );
+                                entry.output_seq = entry.output_seq.saturating_add(1);
+                                data_seq = Some(entry.output_seq);
                                 append_bounded_utf8(
                                     &mut entry.title_parse_tail,
                                     &decoded,
@@ -383,7 +420,7 @@ impl PtyPort for PortablePtyManager {
                                     title_changed = Some(new_title);
                                 }
                             }
-                            (sinks, title_changed)
+                            (sinks, title_changed, data_seq)
                         };
                         if let Some(title) = title_update {
                             broadcast_event(
@@ -394,14 +431,17 @@ impl PtyPort for PortablePtyManager {
                                 },
                             );
                         }
-                        broadcast_event(
-                            &sinks,
-                            TerminalOutboundEvent::Data {
-                                terminal_id: reader_tid.clone(),
-                                data: decoded,
-                                replay: None,
-                            },
-                        );
+                        if let Some(seq) = data_seq {
+                            broadcast_event(
+                                &sinks,
+                                TerminalOutboundEvent::Data {
+                                    terminal_id: reader_tid.clone(),
+                                    data: decoded,
+                                    replay: None,
+                                    seq,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -469,6 +509,7 @@ impl PtyPort for PortablePtyManager {
         Ok(TerminalAttachReplay {
             title: entry.title.clone(),
             scrollback: entry.scrollback.clone(),
+            seq: entry.output_seq,
         })
     }
 
@@ -576,6 +617,84 @@ mod tests {
         assert!(pgid_of(0).is_none());
         assert!(pgid_of(u32::MAX).is_none());
         assert!(pgid_of(1).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attach_seq_matches_live_data_sequence_without_wire_field() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = PortablePtyManager::new();
+        let (tx, rx) = mpsc::channel::<(u64, String)>();
+        struct CaptureSink(Mutex<mpsc::Sender<(u64, String)>>);
+        impl TerminalEventSink for CaptureSink {
+            fn on_terminal_event(&self, event: TerminalOutboundEvent) {
+                if let TerminalOutboundEvent::Data { data, seq, .. } = event {
+                    drop(self.0.lock().send((seq, data)));
+                }
+            }
+        }
+        mgr.register_sink(1, Arc::new(CaptureSink(Mutex::new(tx))));
+
+        let outcome = mgr
+            .open_terminal(TerminalOpenSpec {
+                session_id: SessionId("sess-pty-seq".to_string()),
+                cwd: dir.path().to_path_buf(),
+                cols: 80,
+                rows: 24,
+                shell_program: "/bin/sh".to_string(),
+                shell_args: vec![
+                    "-c".to_string(),
+                    "printf one; IFS= read -r _ || exit 0; printf two; IFS= read -r _ || exit 0"
+                        .to_string(),
+                ],
+                env: BTreeMap::new(),
+            })
+            .expect("open pty terminal");
+
+        let mut events = Vec::<(u64, String)>::new();
+        let mut combined = String::new();
+        let recv_marker = |marker: &str, events: &mut Vec<(u64, String)>, combined: &mut String| {
+            while !combined.contains(marker) {
+                assert!(events.len() < 32, "unexpected output from the scripted PTY");
+                let ev = rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("receive PTY data before deadline");
+                combined.push_str(&ev.1);
+                events.push(ev);
+            }
+        };
+
+        recv_marker("one", &mut events, &mut combined);
+        let first_seq = events.last().expect("seq for 'one'").0;
+        let replay = mgr
+            .attach_terminal(&outcome.terminal_id, 80, 24)
+            .expect("attach after 'one'");
+        assert!(replay.scrollback.contains("one"));
+        assert!(replay.seq >= first_seq);
+        let wire = serde_json::to_value(&replay).expect("serialize replay");
+        assert!(wire.get("seq").is_none());
+
+        mgr.write_terminal_input(&outcome.terminal_id, "\n")
+            .expect("release shell to emit 'two'");
+        recv_marker("two", &mut events, &mut combined);
+        let two_seq = events.last().expect("seq for 'two'").0;
+        assert!(two_seq > replay.seq);
+        assert!(events.windows(2).all(|w| w[0].0 < w[1].0));
+
+        let wire_ev = serde_json::to_value(&TerminalOutboundEvent::Data {
+            terminal_id: outcome.terminal_id.clone(),
+            data: "x".to_string(),
+            replay: None,
+            seq: 99,
+        })
+        .expect("serialize event");
+        assert!(wire_ev.get("seq").is_none());
+
+        mgr.unregister_sink(1);
+        mgr.close_terminal(&outcome.terminal_id)
+            .expect("close terminal");
     }
 
     #[cfg(unix)]

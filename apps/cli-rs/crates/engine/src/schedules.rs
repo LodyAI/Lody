@@ -1,11 +1,12 @@
 use crate::hub::{LoroEngineHub, flock_key, map_v2_err, value_to_wire, wire_to_value};
 use lody_ports::{
-    ClockPort, MachineId, PortError, PortErrorKind, PortResult, ScheduleDestination,
-    ScheduleEditPatch, ScheduleListResult, ScheduleMisfirePolicy, ScheduleOverlapPolicy,
-    ScheduleProposalInput, ScheduleProposalOutcome, ScheduleRecord, ScheduleRepoPort,
-    ScheduleRetryPolicy, ScheduleRunAuthority, ScheduleRunExpectation, ScheduleSummary, SessionId,
-    TsExecutableSchedule, UserId, WorkspaceId, validate_schedule_identifier,
-    validate_schedule_prompt, validate_schedule_rule, validate_schedule_title,
+    ClockPort, MachineId, PortError, PortErrorKind, PortResult, ScheduleDefinitionView,
+    ScheduleDestination, ScheduleEditExpectation, ScheduleEditPatch, ScheduleListResult,
+    ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleProposalInput, ScheduleProposalOutcome,
+    ScheduleRecord, ScheduleRepoPort, ScheduleRetryPolicy, ScheduleRunAuthority,
+    ScheduleRunExpectation, ScheduleSummary, SessionId, TsExecutableSchedule, UserId, WorkspaceId,
+    validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
+    validate_schedule_title,
 };
 
 #[path = "ts_schedule_auth.rs"]
@@ -609,6 +610,14 @@ pub(super) struct TsTimelineEntry {
     pub(super) requester_session_id: Option<String>,
 }
 
+pub(super) fn last_content_activity_id(timeline: &[TsTimelineEntry]) -> Option<String> {
+    timeline
+        .iter()
+        .rev()
+        .find(|entry| matches!(entry.kind.as_str(), "created" | "edited"))
+        .map(|entry| entry.id.clone())
+}
+
 pub(super) struct ParsedTsScheduleDoc {
     pub(super) definition_obj: Map<String, Value>,
     pub(super) schedule_id: String,
@@ -1121,6 +1130,47 @@ impl ScheduleRepoPort for EngineScheduleRepo {
         self.get_record(workspace_id, schedule_id)
     }
 
+    fn get_schedule_definition(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+    ) -> PortResult<Option<ScheduleDefinitionView>> {
+        if self.is_tombstoned(workspace_id, schedule_id)? {
+            return Ok(None);
+        }
+        let registry = schedule_registry_room(workspace_id);
+        let Some(flock_val) =
+            self.hub
+                .flock_get_optional(workspace_id, &registry, &["schedule", schedule_id])?
+        else {
+            return Ok(None);
+        };
+        let Some(row) = parse_ts_registry_row(schedule_id, &flock_val) else {
+            return Ok(None);
+        };
+        let Some((_, doc_val)) =
+            self.doc_read_with_tx(workspace_id, &schedule_doc_room(schedule_id))?
+        else {
+            return Ok(None);
+        };
+        let Some(doc) = parse_ts_schedule_doc(schedule_id, &doc_val) else {
+            return Ok(None);
+        };
+        if !ts_doc_matches_registry_row(&row, &doc) {
+            return Ok(None);
+        }
+        let definition = Value::Object(doc.definition_obj.clone());
+        let has_message = doc.message_payload.is_some();
+        let last_activity = last_content_activity_id(&doc.timeline);
+        let record = doc.into_schedule_record(workspace_id, &row);
+        Ok(Some(ScheduleDefinitionView {
+            record,
+            definition,
+            has_message,
+            last_content_activity_id: last_activity,
+        }))
+    }
+
     fn list_ts_executable_schedules(
         &self,
         workspace_id: &WorkspaceId,
@@ -1478,7 +1528,26 @@ impl ScheduleRepoPort for EngineScheduleRepo {
         request_id: &str,
         draft: &Value,
     ) -> PortResult<()> {
-        self.edit_schedule_impl(workspace_id, author, schedule_id, request_id, draft)
+        self.edit_schedule_impl(workspace_id, author, schedule_id, request_id, draft, None)
+    }
+
+    fn edit_schedule_expected(
+        &self,
+        workspace_id: &WorkspaceId,
+        author: &UserId,
+        schedule_id: &str,
+        request_id: &str,
+        draft: &Value,
+        expected: &ScheduleEditExpectation,
+    ) -> PortResult<()> {
+        self.edit_schedule_impl(
+            workspace_id,
+            author,
+            schedule_id,
+            request_id,
+            draft,
+            Some(expected),
+        )
     }
 
     fn resume_schedule(

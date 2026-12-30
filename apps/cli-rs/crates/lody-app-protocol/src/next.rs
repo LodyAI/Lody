@@ -16,6 +16,7 @@
 
 pub use crate::ClientRole;
 pub use lody_ports::{MachineId, SessionId, TurnId, WorkspaceId};
+use serde::de::value::{Error as ValueError, StrDeserializer};
 use serde::{Deserialize, Serialize};
 
 /// Maximum encoded application message including its envelope.
@@ -26,6 +27,53 @@ pub const CONTROL_BYTES: u32 = 4_096;
 pub const MAX_ROWS: u16 = 128;
 /// Bound `Position::Anchor` turn identifiers in UTF-8 bytes.
 const MAX_ANCHOR_ID_BYTES: usize = 512;
+
+/// Closed set of actions carried by the experimental Desktop v1 adapter.
+/// Host-specific operations do not become methods of the portable SDK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub enum DesktopNextAction {
+    Attach,
+    Call,
+    Ready,
+    Ack,
+    Close,
+    Stop,
+    Lookup,
+    Status,
+    Blocks,
+    Body,
+    Composer,
+    Pending,
+    Drafts,
+    Manage,
+    Queue,
+    Projects,
+    Attachments,
+    Agents,
+    Provider,
+    Files,
+    Goals,
+    Schedule,
+    Interaction,
+    Terminal,
+    Choices,
+    New,
+}
+
+impl DesktopNextAction {
+    /// Only unrelated desktopWorkspace operations may fall through to the old adapter.
+    pub fn classify(action: &str, version: u32) -> Result<Option<Self>, Error> {
+        let Some(name) = action.strip_prefix("next") else {
+            return Ok(None);
+        };
+        if version != 1 {
+            return Err(Error::Unsupported);
+        }
+        Self::deserialize(StrDeserializer::<ValueError>::new(name))
+            .map(Some)
+            .map_err(|_| Error::Unsupported)
+    }
+}
 
 /// Generation of a verified scope. This ID never grants access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +95,30 @@ pub struct Target {
     pub workspace_id: WorkspaceId,
     pub session_id: SessionId,
     pub machine_id: MachineId,
+}
+
+/// Stable identity of a submitted input, scoped to the authenticated sender.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InputKey {
+    pub target: Target,
+    pub input_id: InputId,
+}
+
+/// A stop always names the activity observed by the caller.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StopTurn {
+    pub target: Target,
+    pub expected_turn_id: TurnId,
+}
+
+/// Applied confirms the targeted cancellation request, not the final turn state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StopOutcome {
+    Applied,
+    Stale,
 }
 
 /// Send modes; targeted modes require the turn observed when composing.
@@ -137,6 +209,8 @@ pub struct Capabilities {
     pub role: ClientRole,
     pub history: bool,
     pub submit: bool,
+    pub input_receipt: bool,
+    pub turn_stop: bool,
     pub view_delta: Option<u8>,
 }
 
@@ -446,12 +520,27 @@ pub struct Refresh {
     pub if_revision: Revision,
 }
 
-/// Both forms of view/read keep their distinct, closed parameter sets.
+/// A single authorized result with no pagination, subscription or resubmission.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum PointQuery {
+    InputReceipt(InputKey),
+}
+
+/// A point query has no page window or refresh position.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PointRead {
+    pub query: PointQuery,
+}
+
+/// The forms of view/read keep their distinct, closed parameter sets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Read {
     Page(PageRequest),
     Refresh(Refresh),
+    Point(PointRead),
 }
 
 /// Scope clearance bypasses outstanding data credits.
@@ -471,6 +560,8 @@ pub enum Request {
     Read(Read),
     #[serde(rename = "input/submit")]
     Submit(Submit),
+    #[serde(rename = "turn/stop")]
+    StopTurn(StopTurn),
 }
 
 /// Ordered notifications on the same experimental connection.
@@ -500,31 +591,77 @@ pub struct Reply<T> {
     pub result: T,
 }
 
-impl Submit {
-    /// Check the frozen envelope. A real host must separately authorize
-    /// the caller, exact target, expected turn and all durable effects.
-    pub fn validate(&self, caps: Capabilities) -> Result<(), Error> {
+/// One-shot command or receipt response. Older submit callers still see
+/// `Reply<Receipt>`. A new caller verifies the attachment and original key too.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommandReply<K, T> {
+    pub id: u32,
+    pub scope_id: ScopeId,
+    pub key: K,
+    pub result: T,
+}
+
+impl Target {
+    fn validate(&self, caps: Capabilities, enabled: bool) -> Result<(), Error> {
         if caps.role != ClientRole::UiClient {
             return Err(Error::Unauthorized);
         }
-        if !caps.submit {
+        if !enabled {
             return Err(Error::Unsupported);
         }
-        if self.input_id.0.is_empty()
-            || (self.text.trim().is_empty() && self.attachments.is_empty())
-            || self.target.session_id.0.is_empty()
-            || self.target.workspace_id.0.is_empty()
-            || self.target.machine_id.0.is_empty()
-            || matches!(
-                &self.mode,
-                SendMode::Steer { expected_turn_id }
-                    | SendMode::InterruptAndSend { expected_turn_id }
-                    if expected_turn_id.0.trim().is_empty()
-            )
-        {
-            return Err(Error::InvalidRequest);
+        for id in [&self.workspace_id.0, &self.session_id.0, &self.machine_id.0] {
+            valid_id(id)?;
         }
-        if self.attachments.len() > lody_ports::SESSION_FILE_MAX_COUNT {
+        Ok(())
+    }
+}
+
+fn valid_id(id: &str) -> Result<(), Error> {
+    if id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(())
+}
+
+impl InputKey {
+    /// Reading an input receipt never implies permission to send or retry it.
+    pub fn validate(&self, caps: Capabilities) -> Result<(), Error> {
+        self.target.validate(caps, caps.input_receipt)?;
+        valid_id(&self.input_id.0)
+    }
+}
+
+impl StopTurn {
+    /// The host separately verifies authority and the live activity.
+    pub fn validate(&self, caps: Capabilities) -> Result<(), Error> {
+        self.target.validate(caps, caps.turn_stop)?;
+        valid_id(&self.expected_turn_id.0)
+    }
+}
+
+impl Submit {
+    /// Retain only the business identity while awaiting a response.
+    pub fn key(&self) -> InputKey {
+        InputKey {
+            target: self.target.clone(),
+            input_id: self.input_id.clone(),
+        }
+    }
+
+    /// Check the frozen envelope. A real host must separately authorize
+    /// the caller, exact target, expected turn and all durable effects.
+    pub fn validate(&self, caps: Capabilities) -> Result<(), Error> {
+        self.target.validate(caps, caps.submit)?;
+        valid_id(&self.input_id.0)?;
+        if let SendMode::Steer { expected_turn_id }
+        | SendMode::InterruptAndSend { expected_turn_id } = &self.mode
+        {
+            valid_id(&expected_turn_id.0)?;
+        }
+        if (self.text.trim().is_empty() && self.attachments.is_empty())
+            || self.attachments.len() > lody_ports::SESSION_FILE_MAX_COUNT
+        {
             return Err(Error::InvalidRequest);
         }
         if !self.attachments.is_empty() && matches!(self.mode, SendMode::Steer { .. }) {
@@ -797,8 +934,67 @@ mod tests {
             role: ClientRole::UiClient,
             history: true,
             submit: true,
+            input_receipt: true,
+            turn_stop: true,
             view_delta: None,
         }
+    }
+
+    #[test]
+    fn input_receipt_is_a_point_read_and_stop_requires_the_observed_turn() {
+        let input = sample_submit(SendMode::Send {});
+        let key = input.key();
+        let stop = StopTurn {
+            target: input.target,
+            expected_turn_id: TurnId("observed".into()),
+        };
+        let read = Call {
+            id: 8,
+            request: Request::Read(Read::Point(PointRead {
+                query: PointQuery::InputReceipt(key.clone()),
+            })),
+        };
+        let mut value = serde_json::to_value(&read).unwrap();
+        assert_eq!(value["method"], "view/read");
+        assert_eq!(value["params"]["query"]["kind"], "inputReceipt");
+        assert_eq!(serde_json::from_value::<Call>(value.clone()).unwrap(), read);
+        value["params"]["window"] = serde_json::json!({"bytes":1024,"rows":1,"at":"tail"});
+        assert!(serde_json::from_value::<Call>(value).is_err());
+
+        let command = Call {
+            id: 9,
+            request: Request::StopTurn(stop.clone()),
+        };
+        let mut value = serde_json::to_value(&command).unwrap();
+        assert_eq!(value["method"], "turn/stop");
+        assert_eq!(value["params"]["expectedTurnId"], "observed");
+        assert_eq!(
+            serde_json::from_value::<Call>(value.clone()).unwrap(),
+            command
+        );
+        value["params"]["pauseInbox"] = serde_json::json!(false);
+        assert!(serde_json::from_value::<Call>(value).is_err());
+
+        let mut caps = submit_caps();
+        caps.turn_stop = false;
+        assert_eq!(stop.validate(caps), Err(Error::Unsupported));
+        assert_eq!(key.validate(caps), Ok(()));
+        caps.input_receipt = false;
+        assert_eq!(key.validate(caps), Err(Error::Unsupported));
+        caps.role = ClientRole::AgentRunner;
+        assert_eq!(stop.validate(caps), Err(Error::Unauthorized));
+        assert_eq!(key.validate(caps), Err(Error::Unauthorized));
+
+        let reply = CommandReply {
+            id: 7,
+            scope_id: ScopeId(1),
+            key,
+            result: Receipt::Accepted,
+        };
+        let legacy: Reply<Receipt> =
+            decode(&encode(&reply, MESSAGE_BYTES).unwrap(), MESSAGE_BYTES).unwrap();
+        assert_eq!(legacy.id, 7);
+        assert_eq!(legacy.result, Receipt::Accepted);
     }
 
     #[test]

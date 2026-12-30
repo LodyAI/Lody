@@ -1507,6 +1507,7 @@ async fn mcp_read_tracks_roost_upsert_permission_wait_options_and_crash_recovery
         request_id: "req_perm_1".to_string(),
         tool_call_id: "tc_perm_1".to_string(),
         title: "Confirm edit".to_string(),
+        kind: Some("edit".to_string()),
         options: vec![
             json!({ "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" }),
             json!({ "optionId": "reject_once", "name": "Reject once", "kind": "reject_once" }),

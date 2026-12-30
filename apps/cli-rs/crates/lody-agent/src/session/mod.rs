@@ -172,6 +172,7 @@ pub(crate) enum ConnEvent {
         raw_id: Value,
         tool_call_id: String,
         title: String,
+        kind: Option<String>,
         options: Vec<Value>,
         meta: Option<Value>,
     },
@@ -572,6 +573,7 @@ impl ConnState {
                 raw_id,
                 tool_call_id,
                 title,
+                kind,
                 options,
                 meta,
             } => {
@@ -586,6 +588,7 @@ impl ConnState {
                             request_id,
                             tool_call_id,
                             title,
+                            kind,
                             options,
                             meta,
                         }));
@@ -635,6 +638,7 @@ impl ConnState {
                             request_id,
                             tool_call_id,
                             title,
+                            kind: None,
                             options,
                             meta: Some(meta),
                         }));

@@ -31,6 +31,8 @@ import { verifyAttachments } from './next-attachments'
 import { verifyNewSessionDraft } from './next-composer'
 import { verifyNextProvider } from './next-provider'
 import { exerciseDrafts } from './next-drafts'
+import { verifyNextPermission } from './next-permission'
+import { verifyNextServices } from './next-services'
 import { verifyNextFiles } from './next-files'
 import { verifyNextProjectDialog } from './next-project-dialog'
 
@@ -303,6 +305,8 @@ test('desktop next: rename, archive and unarchive persist across windows and res
   runDesktop('manage'))
 test('desktop next: queue, refresh, reorder, withdraw, stop, steer and interrupt-and-send', async () =>
   runDesktop('s3'))
+test('desktop next: real approval and stale decisions across windows', async () =>
+  runDesktop('permissions'))
 test('desktop next: per-window drafts, project dialog and local files workflow', async () =>
   runDesktop('tools'))
 
@@ -328,7 +332,7 @@ async function readAcpEvents(tmpRoot: string): Promise<AcpEvent[]> {
 }
 
 async function runDesktop(
-  fixture: 'empty' | 'seeded' | 'large' | 'manage' | 's3' | 'tools' | 'blank'
+  fixture: 'empty' | 'seeded' | 'large' | 'manage' | 's3' | 'permissions' | 'tools' | 'blank'
 ) {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'lody-next-e2e-'))
   const dataDir = join(tmpRoot, 'data')
@@ -447,7 +451,11 @@ async function runDesktop(
         tsResolveHook,
         nextSeedScript,
         dataDir,
-        ...(fixture === 'seeded' || fixture === 'manage' || fixture === 's3' || fixture === 'tools'
+        ...(fixture === 'seeded' ||
+        fixture === 'manage' ||
+        fixture === 's3' ||
+        fixture === 'permissions' ||
+        fixture === 'tools'
           ? []
           : ['--' + fixture])
       ],
@@ -805,7 +813,7 @@ async function runDesktop(
       expect(reactErrors).toEqual([])
       return
     }
-    if (fixture === 'tools') {
+    if (fixture === 'permissions' || fixture === 'tools') {
       const openSessionWindow = async (sessionId: string): Promise<Page> => {
         const openingWin = app!.waitForEvent('window')
         await first.evaluate(
@@ -827,11 +835,24 @@ async function runDesktop(
         timeout: 15000
       })
 
+      if (fixture === 'permissions') {
+        const second = await openSessionWindow(LARGE_SESSION_ID)
+        await expect(second.getByTestId('next-message').last()).toContainText(NEWEST_MARKER)
+        await verifyNextPermission(first, second)
+        await second.close()
+        await sampleMemory('permissions-done', [['win-0', first]])
+        await saveMeasurements()
+        expect(pageErrors).toEqual([])
+        expect(reactErrors).toEqual([])
+        return
+      }
+
       // 1. Per-window in-memory draft retention and discard on close.
       const secondary = await openSessionWindow(LARGE_SESSION_ID)
       await sampleMemory('tools-draft-open', [['win-draft', secondary]])
       const fresh = await exerciseDrafts(secondary, openSessionWindow)
       await sampleMemory('tools-draft-fresh', [['win-draft-fresh', fresh]])
+      await verifyNextServices(first, fresh)
       await fresh.close()
 
       // 2. Native project chooser cancel/add/duplicate/missing-path safety.

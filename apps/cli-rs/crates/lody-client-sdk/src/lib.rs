@@ -20,10 +20,12 @@ extern crate alloc;
 
 use alloc::rc::Rc;
 use core::cell::Cell;
+use core::marker::PhantomData;
 use lody_app_protocol::next::{
-    Ack, CONTROL_BYTES, Call, Capabilities, Change, Changed, Error, Invalidation, MESSAGE_BYTES,
-    Notice, Page, PageRequest, Patch, Read, Refresh, Reply, Request, ScopeId, Snapshot, Submit,
-    Watch, WatchId, Window, check_size,
+    Ack, CONTROL_BYTES, Call, Capabilities, Change, Changed, CommandReply, Error, InputKey,
+    Invalidation, MESSAGE_BYTES, Notice, Page, PageRequest, Patch, PointQuery, PointRead, Read,
+    Receipt, Refresh, Reply, Request, ScopeId, Snapshot, StopOutcome, StopTurn, Submit, Watch,
+    WatchId, Window, check_size,
 };
 
 fn next_call(next: &Cell<u32>, request: Request) -> Result<Call, Error> {
@@ -90,11 +92,92 @@ impl Connection {
         Ok((pending, call))
     }
 
-    /// Freeze a text intent with a separate wire ID. Only the service decides
+    /// Freeze an input with a separate wire ID. Only the service decides
     /// whether recovery of an earlier acceptance is safe.
     pub fn submit(&self, input: Submit) -> Result<Call, Error> {
         input.validate(self.caps)?;
         self.request(Request::Submit(input))
+    }
+
+    /// Prepare a submission and retain only the scope and original business key.
+    pub fn submit_tracked(
+        &self,
+        scope: ScopeId,
+        input: Submit,
+    ) -> Result<(PendingReceipt, Call), Error> {
+        let key = input.key();
+        let call = self.submit(input)?;
+        Ok((PendingReceipt::new(scope, call.id, key), call))
+    }
+
+    /// An unknown outcome can be reconciled without resubmitting any input.
+    pub fn input_receipt(
+        &self,
+        scope: ScopeId,
+        key: InputKey,
+    ) -> Result<(PendingReceipt, Call), Error> {
+        key.validate(self.caps)?;
+        let call = self.request(Request::Read(Read::Point(PointRead {
+            query: PointQuery::InputReceipt(key.clone()),
+        })))?;
+        Ok((PendingReceipt::new(scope, call.id, key), call))
+    }
+
+    /// Request cancellation of exactly the observed activity.
+    pub fn stop_turn(
+        &self,
+        scope: ScopeId,
+        request: StopTurn,
+    ) -> Result<(PendingStop, Call), Error> {
+        request.validate(self.caps)?;
+        let call = self.request(Request::StopTurn(request.clone()))?;
+        check_size(&call, CONTROL_BYTES)?;
+        Ok((PendingStop::new(scope, call.id, request), call))
+    }
+}
+
+/// An input submission and its receipt query share the same business key.
+pub type PendingReceipt = PendingCommand<InputKey, Receipt>;
+/// Cancellation replies never stand in for a terminal turn state.
+pub type PendingStop = PendingCommand<StopTurn, StopOutcome>;
+
+/// One response on one attachment. Dropping this handle cannot retry the action.
+pub struct PendingCommand<K, T> {
+    scope: ScopeId,
+    id: u32,
+    key: K,
+    revoked: bool,
+    result: PhantomData<T>,
+}
+
+impl<K: PartialEq, T> PendingCommand<K, T> {
+    fn new(scope: ScopeId, id: u32, key: K) -> Self {
+        Self {
+            scope,
+            id,
+            key,
+            revoked: false,
+            result: PhantomData,
+        }
+    }
+
+    /// A late response can never revive this authorization.
+    pub fn invalidate(&mut self, event: Invalidation) {
+        self.revoked |= event.scope_id == self.scope;
+    }
+
+    /// Correlate the response to the attachment, request and original business key.
+    pub fn receive(self, reply: CommandReply<K, T>) -> Result<T, Error> {
+        if self.revoked {
+            return Err(Error::Closed);
+        }
+        if self.scope != reply.scope_id {
+            return Err(Error::Unauthorized);
+        }
+        if self.id != reply.id || self.key != reply.key {
+            return Err(Error::Stale);
+        }
+        Ok(reply.result)
     }
 }
 
@@ -537,8 +620,71 @@ mod tests {
         role: ClientRole::UiClient,
         history: true,
         submit: true,
+        input_receipt: true,
+        turn_stop: true,
         view_delta: Some(1),
     };
+
+    #[test]
+    fn reconnect_and_reused_wire_ids_cannot_confirm_another_input_or_turn() -> Result<(), Error> {
+        use lody_app_protocol::next::{InputId, MachineId, SendMode, Target};
+
+        let input = Submit {
+            target: Target {
+                workspace_id: WorkspaceId("lw_test".into()),
+                session_id: SessionId("s1".into()),
+                machine_id: MachineId("m1".into()),
+            },
+            input_id: InputId("original".into()),
+            mode: SendMode::Send {},
+            text: "once".into(),
+            attachments: alloc::vec![],
+        };
+        let key = input.key();
+        let (pending, sent) = Connection::new(CAPS).submit_tracked(SCOPE, input)?;
+        let reply = CommandReply {
+            id: sent.id,
+            scope_id: SCOPE,
+            key: key.clone(),
+            result: Receipt::Accepted,
+        };
+        let mut another = reply.clone();
+        another.key.input_id = InputId("other".into());
+        assert_eq!(pending.receive(another), Err(Error::Stale));
+
+        let next = Connection::new(CAPS);
+        let scope = ScopeId(SCOPE.0 + 1);
+        let (read, call) = next.input_receipt(scope, key.clone())?;
+        assert_eq!(call.id, sent.id);
+        assert!(matches!(call.request, Request::Read(Read::Point(_))));
+        assert_eq!(read.receive(reply), Err(Error::Unauthorized));
+
+        let stop = StopTurn {
+            target: key.target,
+            expected_turn_id: TurnId("observed".into()),
+        };
+        let (pending, call) = next.stop_turn(scope, stop.clone())?;
+        let mut response = CommandReply {
+            id: call.id,
+            scope_id: scope,
+            key: stop.clone(),
+            result: StopOutcome::Applied,
+        };
+        response.key.expected_turn_id = TurnId("newer".into());
+        assert_eq!(pending.receive(response), Err(Error::Stale));
+        let (mut pending, call) = next.stop_turn(scope, stop.clone())?;
+        pending.invalidate(Invalidation { scope_id: scope });
+        assert_eq!(
+            pending.receive(CommandReply {
+                id: call.id,
+                scope_id: scope,
+                key: stop,
+                result: StopOutcome::Applied,
+            }),
+            Err(Error::Closed)
+        );
+        Ok(())
+    }
 
     fn make_watch(frames: u16, push_bytes: u32, window_bytes: u32, replace: bool) -> Watch {
         Watch {

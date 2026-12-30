@@ -1741,6 +1741,7 @@ impl EngineScheduleRepo {
         schedule_id: &str,
         request_id: &str,
         draft: &Value,
+        expected: Option<&lody_ports::ScheduleEditExpectation>,
     ) -> PortResult<()> {
         let schedule_id = validate_schedule_identifier("scheduleId", schedule_id)?;
         let request_id = validate_schedule_identifier("requestId", request_id)?;
@@ -1822,6 +1823,19 @@ impl EngineScheduleRepo {
                 ));
             }
             return Ok(());
+        }
+        if let Some(exp) = expected {
+            let actual_activity = crate::schedules::last_content_activity_id(&doc.timeline);
+            if doc.activation_id != exp.activation_id
+                || row.activation_id != exp.activation_id
+                || row.definition_fingerprint != exp.definition_fingerprint
+                || actual_activity != exp.last_content_activity_id
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "Schedule changed concurrently; reload before editing",
+                ));
+            }
         }
         if doc.enabled
             && doc.machine_id != parsed.machine_id

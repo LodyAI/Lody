@@ -2,10 +2,13 @@
 declare module '*/generated/lody_next_wasm.js' {
   export default function init(input: { module_or_path: Uint8Array }): Promise<unknown>
   export class NextClient {
-    constructor(scope: number)
+    constructor(scope: number, inputSubmit: boolean, inputReceipt: boolean, turnStop: boolean)
     watch(input: string): string
     read(input: string): string
     submit(input: string): string
+    lookup(input: string): string
+    stop(input: string): string
+    finish(id: number, reply: string): string
     receive(reply: string): string
     notice(event: string): string
     close(id: number): void
