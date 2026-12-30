@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import {
   KNOWN_SKILL_DIRS_VERSION,
@@ -16,12 +16,13 @@ import {
   type ProjectSkillGroup,
   type WorkspaceId,
 } from '@lody/shared';
-import { getAllAgentConfigAtom, runtimeAtom, userAtom } from '@/atoms';
+import { getAllAgentConfigAtom, runtimeAtom, userAtom, type WorkspaceRuntime } from '@/atoms';
 import { createLocalProjectSkillsTransport } from '@/lib/local-project-skills-provider';
 import {
   getGitHubProjectSkillsCacheKey,
   getLocalProjectSkillsCacheKey,
   getMachineGlobalSkillsCacheKey,
+  peekProjectSkillsCacheEntry,
   readProjectSkillsCacheEntry,
   writeProjectSkillsCacheEntry,
   type ProjectSkillsCacheEntry,
@@ -254,6 +255,220 @@ function stateFromCache(
   };
 }
 
+type ProjectSkillsLoadContext = {
+  readonly key: string;
+  readonly source: NormalizedProjectSkillsSource;
+  readonly runtime: WorkspaceRuntime | null;
+  readonly requestedByUserId: string | null;
+  readonly magpieGatewayUrl?: string;
+  readonly scanDirs: readonly string[];
+  readonly cached: ProjectSkillsCacheEntry | null;
+};
+
+async function loadProjectSkillsEntry({
+  key,
+  source,
+  runtime,
+  requestedByUserId,
+  magpieGatewayUrl,
+  scanDirs,
+  cached,
+}: ProjectSkillsLoadContext): Promise<ProjectSkillsCacheEntry> {
+  // SWR cache hit: the source is unchanged, so keep the cached groups and only
+  // bump fetchedAt. Shared by the local (content fingerprint) and GitHub
+  // (commit sha) freshness checks below.
+  const reuseCachedEntry = async (
+    entry: ProjectSkillsCacheEntry
+  ): Promise<ProjectSkillsCacheEntry> => {
+    const refreshed: ProjectSkillsCacheEntry = { ...entry, fetchedAt: getServerNow() };
+    await writeProjectSkillsCacheEntry(refreshed);
+    return refreshed;
+  };
+
+  if (source.kind === 'local') {
+    if (!runtime || !requestedByUserId) {
+      throw new Error('Local project control is unavailable.');
+    }
+    const transport = createLocalProjectSkillsTransport({
+      workspaceId: source.workspaceId as WorkspaceId,
+      machineId: source.machineId as MachineId,
+      localProjectId: source.localProjectId as LocalProjectId,
+      requestedByUserId,
+      requestLocalProjectControl: (request, requestOptions) =>
+        runtime.requestLocalProjectControl(request, requestOptions),
+    });
+    const knownParts = parseLocalSkillsFingerprint(cached?.contentFingerprint);
+    const [projectResult, globalResult] = await Promise.all([
+      transport.listSkills({ skillDirs: scanDirs, knownFingerprint: knownParts?.project }),
+      transport.listGlobalSkills({ magpieGatewayUrl, knownFingerprint: knownParts?.global }),
+    ]);
+
+    const contentFingerprint = formatLocalSkillsFingerprint(
+      projectResult.contentFingerprint,
+      globalResult.contentFingerprint
+    );
+    if (cached && cached.contentFingerprint === contentFingerprint) {
+      return reuseCachedEntry(cached);
+    }
+    const combinedGroups = [
+      ...(projectResult.unchanged
+        ? (cached?.groups.filter((group) => group.scope === 'project') ?? [])
+        : projectResult.groups),
+      ...(globalResult.unchanged
+        ? (cached?.groups.filter((group) => group.scope !== 'project') ?? [])
+        : globalResult.groups),
+    ];
+
+    const nextEntry: ProjectSkillsCacheEntry = {
+      key,
+      groups: combinedGroups,
+      source: 'local',
+      contentFingerprint,
+      knownDirsVersion: KNOWN_SKILL_DIRS_VERSION,
+      fetchedAt: getServerNow(),
+    };
+    await writeProjectSkillsCacheEntry(nextEntry);
+    return nextEntry;
+  }
+
+  if (source.kind === 'global') {
+    if (!runtime || !requestedByUserId) {
+      throw new Error('Local project control is unavailable.');
+    }
+    const transport = createLocalProjectSkillsTransport({
+      workspaceId: source.workspaceId as WorkspaceId,
+      machineId: source.machineId as MachineId,
+      requestedByUserId,
+      requestLocalProjectControl: (request, requestOptions) =>
+        runtime.requestLocalProjectControl(request, requestOptions),
+    });
+    const globalResult = await transport.listGlobalSkills({
+      magpieGatewayUrl,
+      knownFingerprint: parseGlobalSkillsFingerprint(cached?.contentFingerprint),
+    });
+
+    const contentFingerprint = `${LOCAL_GLOBAL_FINGERPRINT_PREFIX}${globalResult.contentFingerprint ?? ''}`;
+    if (cached && cached.contentFingerprint === contentFingerprint) {
+      return reuseCachedEntry(cached);
+    }
+
+    const nextEntry: ProjectSkillsCacheEntry = {
+      key,
+      groups: globalResult.groups,
+      source: 'global',
+      contentFingerprint,
+      knownDirsVersion: KNOWN_SKILL_DIRS_VERSION,
+      fetchedAt: getServerNow(),
+    };
+    await writeProjectSkillsCacheEntry(nextEntry);
+    return nextEntry;
+  }
+
+  const head = await withGitHubTokenRetry(source.workspaceId, source.repoFullName, (token) =>
+    githubFetchDefaultBranchHead(token, source.repoFullName)
+  );
+
+  if (cached && cached.commitSha === head.headSha) {
+    return reuseCachedEntry(cached);
+  }
+
+  const result = await withGitHubTokenRetry(source.workspaceId, source.repoFullName, (token) =>
+    githubFetchProjectSkillsAtCommit(token, source.repoFullName, head.headSha, scanDirs)
+  );
+
+  const nextEntry: ProjectSkillsCacheEntry = {
+    key,
+    groups: result.groups,
+    source: 'github',
+    commitSha: head.headSha,
+    contentFingerprint: result.contentFingerprint,
+    knownDirsVersion: KNOWN_SKILL_DIRS_VERSION,
+    fetchedAt: getServerNow(),
+  };
+  await writeProjectSkillsCacheEntry(nextEntry);
+  return nextEntry;
+}
+
+const inFlightProjectSkillsLoads = new Map<string, Promise<ProjectSkillsCacheEntry>>();
+/**
+ * Mount-time preloading must not turn rapid session/project switching into
+ * repeated host scans. A successful validation keeps the cached entry
+ * authoritative for this window; an explicit refresh bypasses it.
+ */
+const PROJECT_SKILLS_FRESH_FOR_MS = 60_000;
+const projectSkillsValidatedAt = new Map<string, number>();
+const runtimeLoadIds = new WeakMap<object, number>();
+let nextRuntimeLoadId = 0;
+
+function runtimeLoadId(runtime: WorkspaceRuntime | null): number {
+  if (!runtime) {
+    return 0;
+  }
+  const existing = runtimeLoadIds.get(runtime);
+  if (existing !== undefined) {
+    return existing;
+  }
+  nextRuntimeLoadId += 1;
+  runtimeLoadIds.set(runtime, nextRuntimeLoadId);
+  return nextRuntimeLoadId;
+}
+
+function projectSkillsFlightKey(key: string, runtime: WorkspaceRuntime | null): string {
+  return `${key}|runtime:${runtimeLoadId(runtime)}`;
+}
+
+/**
+ * Composer instances mounted for the same project/machine (and its expansion
+ * hook) all preload the same skills key. Sharing the in-flight load keeps that
+ * preload to one RPC per cache key; a later mount inside the freshness window
+ * reuses the cached entry, and after it revalidates while cached groups stay
+ * on screen.
+ */
+function loadProjectSkillsShared(
+  context: ProjectSkillsLoadContext,
+  force: boolean
+): Promise<ProjectSkillsCacheEntry> {
+  const flightKey = projectSkillsFlightKey(context.key, context.runtime);
+  const existing = inFlightProjectSkillsLoads.get(flightKey);
+  if (existing) {
+    return existing;
+  }
+  const validatedAt = projectSkillsValidatedAt.get(flightKey);
+  if (
+    !force &&
+    context.cached &&
+    validatedAt !== undefined &&
+    Date.now() - validatedAt < PROJECT_SKILLS_FRESH_FOR_MS
+  ) {
+    return Promise.resolve(context.cached);
+  }
+  const promise = loadProjectSkillsEntry(context);
+  inFlightProjectSkillsLoads.set(flightKey, promise);
+  const settle = () => {
+    if (inFlightProjectSkillsLoads.get(flightKey) === promise) {
+      inFlightProjectSkillsLoads.delete(flightKey);
+    }
+  };
+  promise.then(() => {
+    projectSkillsValidatedAt.set(flightKey, Date.now());
+    settle();
+  }, settle);
+  return promise;
+}
+
+/** Test seam: concurrent-load dedupe is module state shared across jsdom tests. */
+export function __resetProjectSkillsLoadsForTests(): void {
+  inFlightProjectSkillsLoads.clear();
+  projectSkillsValidatedAt.clear();
+}
+
+function seededProjectSkillsState(key: string): ProjectSkillsInternalState {
+  const cached = peekProjectSkillsCacheEntry(key);
+  return cached
+    ? stateFromCache(cached, 'refreshing')
+    : { status: 'loading', key, rawGroups: [], stale: false };
+}
+
 export function useProjectSkills(
   sourceInput: ProjectSkillsSource | null | undefined,
   magpieGatewayUrl?: string
@@ -294,12 +509,14 @@ export function useProjectSkills(
   }, [inputKind, inputLocalProjectId, inputMachineId, inputRepoFullName, inputWorkspaceId]);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [loadedState, setState] = useState<ProjectSkillsInternalState>(EMPTY_INTERNAL_STATE);
+  const forceRefreshRef = useRef(false);
   const scanDirs = useMemo(() => getSkillScanCandidateDirs(), []);
   const registeredDirs = useMemo(
     () => getRegisteredDirsForSource(source, agentConfigs),
     [agentConfigs, source]
   );
   const refresh = useCallback(() => {
+    forceRefreshRef.current = true;
     setRefreshNonce((value) => value + 1);
   }, []);
 
@@ -335,170 +552,50 @@ export function useProjectSkills(
       : baseCacheKey;
 
   const state =
-    loadedState.key && loadedState.key !== sourceCacheKey ? EMPTY_INTERNAL_STATE : loadedState;
+    sourceCacheKey === null
+      ? EMPTY_INTERNAL_STATE
+      : loadedState.key === sourceCacheKey
+        ? loadedState
+        : seededProjectSkillsState(sourceCacheKey);
   const groups = useMemo(
     () => annotateAndSortGroups(state.rawGroups, registeredDirs),
     [registeredDirs, state.rawGroups]
   );
   useEffect(() => {
+    const force = forceRefreshRef.current;
+    forceRefreshRef.current = false;
     if (!source || !sourceCacheKey) {
       setState(EMPTY_INTERNAL_STATE);
       return undefined;
     }
 
+    const key = sourceCacheKey;
     let cancelled = false;
-
-    const load = async (): Promise<void> => {
-      const cached = await readProjectSkillsCacheEntry(sourceCacheKey);
+    void (async () => {
+      const cached = await readProjectSkillsCacheEntry(key);
       if (cancelled) {
         return;
       }
-
-      if (cached) {
-        setState(stateFromCache(cached, 'refreshing'));
-      } else {
-        setState({ status: 'loading', rawGroups: [], stale: false });
-      }
-
-      // SWR cache hit: the source is unchanged, so keep the cached groups and
-      // only bump fetchedAt. Shared by the local (content fingerprint) and
-      // GitHub (commit sha) freshness checks below.
-      const reuseCachedEntry = async (entry: ProjectSkillsCacheEntry): Promise<void> => {
-        const refreshed: ProjectSkillsCacheEntry = { ...entry, fetchedAt: getServerNow() };
-        await writeProjectSkillsCacheEntry(refreshed);
-        if (!cancelled) {
-          setState(stateFromCache(refreshed, 'ready'));
-        }
-      };
-
+      setState(
+        cached
+          ? stateFromCache(cached, 'refreshing')
+          : { status: 'loading', key, rawGroups: [], stale: false }
+      );
       try {
-        if (source.kind === 'local') {
-          if (!runtime || !requestedByUserId) {
-            throw new Error('Local project control is unavailable.');
-          }
-          const transport = createLocalProjectSkillsTransport({
-            workspaceId: source.workspaceId as WorkspaceId,
-            machineId: source.machineId as MachineId,
-            localProjectId: source.localProjectId as LocalProjectId,
+        const entry = await loadProjectSkillsShared(
+          {
+            key,
+            source,
+            runtime,
             requestedByUserId,
-            requestLocalProjectControl: (request, requestOptions) =>
-              runtime.requestLocalProjectControl(request, requestOptions),
-          });
-          const knownParts = parseLocalSkillsFingerprint(cached?.contentFingerprint);
-          const [projectResult, globalResult] = await Promise.all([
-            transport.listSkills({ skillDirs: scanDirs, knownFingerprint: knownParts?.project }),
-            transport.listGlobalSkills({ magpieGatewayUrl, knownFingerprint: knownParts?.global }),
-          ]);
-          if (cancelled) {
-            return;
-          }
-
-          const contentFingerprint = formatLocalSkillsFingerprint(
-            projectResult.contentFingerprint,
-            globalResult.contentFingerprint
-          );
-          if (cached && cached.contentFingerprint === contentFingerprint) {
-            await reuseCachedEntry(cached);
-            return;
-          }
-          const combinedGroups = [
-            ...(projectResult.unchanged
-              ? (cached?.groups.filter((group) => group.scope === 'project') ?? [])
-              : projectResult.groups),
-            ...(globalResult.unchanged
-              ? (cached?.groups.filter((group) => group.scope !== 'project') ?? [])
-              : globalResult.groups),
-          ];
-
-          const nextEntry: ProjectSkillsCacheEntry = {
-            key: sourceCacheKey,
-            groups: combinedGroups,
-            source: 'local',
-            contentFingerprint,
-            knownDirsVersion: KNOWN_SKILL_DIRS_VERSION,
-            fetchedAt: getServerNow(),
-          };
-          await writeProjectSkillsCacheEntry(nextEntry);
-          if (!cancelled) {
-            setState(stateFromCache(nextEntry, 'ready'));
-          }
-          return;
-        }
-
-        if (source.kind === 'global') {
-          if (!runtime || !requestedByUserId) {
-            throw new Error('Local project control is unavailable.');
-          }
-          const transport = createLocalProjectSkillsTransport({
-            workspaceId: source.workspaceId as WorkspaceId,
-            machineId: source.machineId as MachineId,
-            requestedByUserId,
-            requestLocalProjectControl: (request, requestOptions) =>
-              runtime.requestLocalProjectControl(request, requestOptions),
-          });
-          const globalResult = await transport.listGlobalSkills({
             magpieGatewayUrl,
-            knownFingerprint: parseGlobalSkillsFingerprint(cached?.contentFingerprint),
-          });
-          if (cancelled) {
-            return;
-          }
-
-          const contentFingerprint = `${LOCAL_GLOBAL_FINGERPRINT_PREFIX}${globalResult.contentFingerprint ?? ''}`;
-          if (cached && cached.contentFingerprint === contentFingerprint) {
-            await reuseCachedEntry(cached);
-            return;
-          }
-
-          const nextEntry: ProjectSkillsCacheEntry = {
-            key: sourceCacheKey,
-            groups: globalResult.groups,
-            source: 'global',
-            contentFingerprint,
-            knownDirsVersion: KNOWN_SKILL_DIRS_VERSION,
-            fetchedAt: getServerNow(),
-          };
-          await writeProjectSkillsCacheEntry(nextEntry);
-          if (!cancelled) {
-            setState(stateFromCache(nextEntry, 'ready'));
-          }
-          return;
-        }
-
-        const head = await withGitHubTokenRetry(source.workspaceId, source.repoFullName, (token) =>
-          githubFetchDefaultBranchHead(token, source.repoFullName)
+            scanDirs,
+            cached,
+          },
+          force
         );
-        if (cancelled) {
-          return;
-        }
-
-        if (cached && cached.commitSha === head.headSha) {
-          await reuseCachedEntry(cached);
-          return;
-        }
-
-        const result = await withGitHubTokenRetry(
-          source.workspaceId,
-          source.repoFullName,
-          (token) =>
-            githubFetchProjectSkillsAtCommit(token, source.repoFullName, head.headSha, scanDirs)
-        );
-        if (cancelled) {
-          return;
-        }
-
-        const nextEntry: ProjectSkillsCacheEntry = {
-          key: sourceCacheKey,
-          groups: result.groups,
-          source: 'github',
-          commitSha: head.headSha,
-          contentFingerprint: result.contentFingerprint,
-          knownDirsVersion: KNOWN_SKILL_DIRS_VERSION,
-          fetchedAt: getServerNow(),
-        };
-        await writeProjectSkillsCacheEntry(nextEntry);
         if (!cancelled) {
-          setState(stateFromCache(nextEntry, 'ready'));
+          setState(stateFromCache(entry, 'ready'));
         }
       } catch (error) {
         if (cancelled) {
@@ -507,14 +604,13 @@ export function useProjectSkills(
         const message = error instanceof Error ? error.message : String(error);
         setState((previous) => ({
           ...previous,
+          key,
           status: 'error',
           error: message,
-          stale: previous.rawGroups.length > 0,
+          stale: previous.key === key && previous.rawGroups.length > 0,
         }));
       }
-    };
-
-    void load();
+    })();
 
     return () => {
       cancelled = true;

@@ -62,8 +62,6 @@ import type { Mention as MentionRange } from '@/ui/mention/index';
 export type MentionPromptExpansionInput = {
   source: MentionProjectSource | undefined;
   skillAgent: SkillMentionAgent | undefined;
-  /** Current composer text; used to skip work when no token is present. */
-  promptValue: string;
 };
 
 export type MentionPromptExpansionArgs = {
@@ -182,7 +180,6 @@ export type MentionPromptExpansion = {
 export function useMentionPromptExpansion({
   source,
   skillAgent,
-  promptValue,
   /** Dropped from session-mention title lookup so a session cannot cite itself. */
   currentSessionId,
   botMentionScope = 'none',
@@ -193,7 +190,7 @@ export function useMentionPromptExpansion({
   excludeBotId?: BotId | null;
 }): MentionPromptExpansion {
   const workspaceId = useAtomValue(currentWorkspaceIdAtom) ?? undefined;
-  const skillRewrites = useSkillMentionRewrites(source, skillAgent, promptValue);
+  const skillRewrites = useSkillMentionRewrites(source, skillAgent);
   // Same owner as the composer menu, by module: both read the shared catalog
   // room, so the list the user picked from is the list this authorizes against.
   const agentRoleItems = useAgentRoleMentionItems();

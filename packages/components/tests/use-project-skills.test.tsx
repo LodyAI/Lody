@@ -27,7 +27,10 @@ vi.mock('../src/lib/project-skills-cache', async (importOriginal) => ({
   },
 }));
 
-import { useProjectSkills } from '../src/hooks/use-project-skills';
+import {
+  __resetProjectSkillsLoadsForTests,
+  useProjectSkills,
+} from '../src/hooks/use-project-skills';
 import { ProjectSkillsView } from '../src/components/settings/project-skills-tab';
 import { initI18n } from '../src/i18n';
 import { getLocalProjectSkillsCacheKey } from '../src/lib/project-skills-cache';
@@ -40,6 +43,7 @@ const container = document.createElement('div');
 const root = createRoot(container);
 afterEach(async () => {
   await act(async () => root.render(null));
+  __resetProjectSkillsLoadsForTests();
   state.control.mockReset();
   state.cache.clear();
 });
@@ -56,6 +60,20 @@ const group = (
     { id: `${dir}/${name}`, name, relativePath: `${dir}/${name}/SKILL.md`, isSymlink: false },
   ],
 });
+
+function RefreshProbe() {
+  const skills = useProjectSkills({
+    kind: 'local',
+    workspaceId: 'ws',
+    machineId: 'machine-1',
+    localProjectId: 'lp-1',
+  });
+  return (
+    <button type="button" onClick={skills.refresh}>
+      {skills.status}
+    </button>
+  );
+}
 
 function Probe({ gateway }: { gateway?: string }) {
   const skills = useProjectSkills(
@@ -135,6 +153,107 @@ it('keeps Magpie skill results out of the ordinary provider cache when switching
   await act(async () => root.render(<Probe />));
   expect(container.textContent).toBe('ready:');
   expect(state.cache.get(key)).toMatchObject({ groups: [] });
+});
+
+it('coalesces preloads from hooks sharing one skills source', async () => {
+  let resolveProject: (value: unknown) => void = () => {};
+  let resolveGlobal: (value: unknown) => void = () => {};
+  const projectResult = new Promise((resolve) => {
+    resolveProject = resolve;
+  });
+  const globalResult = new Promise((resolve) => {
+    resolveGlobal = resolve;
+  });
+  state.control.mockImplementation((request: { type: string }) =>
+    request.type === 'local-project/list-skills' ? projectResult : globalResult
+  );
+
+  await act(async () =>
+    root.render(
+      <>
+        <Probe />
+        <Probe />
+      </>
+    )
+  );
+  await act(async () => {});
+  expect(state.control).toHaveBeenCalledTimes(2);
+
+  await act(async () => {
+    resolveProject({
+      ok: true,
+      type: 'local-project/list-skills',
+      result: {
+        groups: [group('project', '.agents/skills', 'Review')],
+        contentFingerprint: 'P1',
+      },
+    });
+    resolveGlobal({
+      ok: true,
+      type: 'local-project/list-global-skills',
+      result: { groups: [], contentFingerprint: 'G1' },
+    });
+  });
+  await act(async () => {});
+  expect(Array.from(container.querySelectorAll('span')).map((el) => el.textContent)).toEqual([
+    'ready:Review',
+    'ready:Review',
+  ]);
+});
+
+it('reuses a fresh skills validation for 60 seconds before revalidating', async () => {
+  let clock = 1_000_000;
+  const now = vi.spyOn(Date, 'now').mockImplementation(() => clock);
+  state.control.mockImplementation(async (request: { type: string }) => ({
+    ok: true,
+    type: request.type,
+    result: {
+      groups: [],
+      contentFingerprint: request.type === 'local-project/list-skills' ? 'P1' : 'G1',
+    },
+  }));
+  try {
+    await act(async () => root.render(<Probe />));
+    await act(async () => {});
+    expect(state.control).toHaveBeenCalledTimes(2);
+
+    await act(async () => root.render(null));
+    await act(async () => root.render(<Probe />));
+    await act(async () => {});
+    expect(state.control).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toBe('ready:');
+
+    clock += 60_000;
+    await act(async () => root.render(null));
+    await act(async () => root.render(<Probe />));
+    await act(async () => {});
+    expect(state.control).toHaveBeenCalledTimes(4);
+  } finally {
+    now.mockRestore();
+  }
+});
+
+it('lets an explicit refresh bypass the freshness window', async () => {
+  const now = vi.spyOn(Date, 'now').mockReturnValue(5_000_000);
+  state.control.mockImplementation(async (request: { type: string }) => ({
+    ok: true,
+    type: request.type,
+    result: {
+      groups: [],
+      contentFingerprint: request.type === 'local-project/list-skills' ? 'P1' : 'G1',
+    },
+  }));
+  try {
+    await act(async () => root.render(<RefreshProbe />));
+    await act(async () => {});
+    expect(state.control).toHaveBeenCalledTimes(2);
+
+    await act(async () => container.querySelector('button')!.click());
+    await act(async () => {});
+    expect(state.control).toHaveBeenCalledTimes(4);
+  } finally {
+    now.mockRestore();
+  }
 });
 
 it('offers a Clear button on empty skill search results that resets the query', async () => {

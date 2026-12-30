@@ -3346,7 +3346,6 @@ export const SessionChatInputArea = memo(
     const { expand: expandPromptMentions } = useMentionPromptExpansion({
       source: isArchived ? undefined : mentionSource,
       skillAgent,
-      promptValue: userInput,
       currentSessionId: session.id,
       botMentionScope,
       excludeBotId,

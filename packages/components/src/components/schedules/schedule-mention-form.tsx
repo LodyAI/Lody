@@ -22,7 +22,6 @@ export function ScheduleMentionForm({
   const { expand } = useMentionPromptExpansion({
     source: mentionSource,
     skillAgent,
-    promptValue: prompt,
   });
   return (
     <ScheduleForm

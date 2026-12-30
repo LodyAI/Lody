@@ -125,7 +125,6 @@ describe('agent role reach from a local project composer', () => {
           localProjectId: 'p' as LocalProjectId,
         },
         skillAgent: undefined,
-        promptValue: '',
       });
       return null;
     }
