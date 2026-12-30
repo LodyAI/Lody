@@ -95,6 +95,9 @@ export function sessionShareErrorMessage(
         case 'Share attachment unavailable':
           reason = 'attachment';
           break;
+        case 'Local-only attachments cannot be included in a share; remove them or explicitly transfer them first':
+          reason = 'localAttachment';
+          break;
         case 'e2ee_upgrade-required':
           reason = 'upgradeRequired';
           break;
@@ -220,6 +223,11 @@ export function sessionShareErrorMessage(
       return t(
         'sharing.error.attachment',
         'An image could not be loaded for sharing. Check that the images open in the original conversation and that your connection is working, then retry.'
+      );
+    case 'localAttachment':
+      return t(
+        'sharing.error.localAttachment',
+        'This conversation contains attachments stored only on this device, so it cannot be shared yet. Remove or transfer those attachments before retrying; waiting for sync will not resolve this.'
       );
     case 'capture':
       return t(
