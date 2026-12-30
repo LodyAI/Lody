@@ -713,16 +713,18 @@ async fn tick_schedules(runtime: &DaemonRuntime, ws: &WorkspaceId, owner: &str, 
 }
 
 async fn wait_for_launch(acp: &RecordingAcpLauncher, expected: usize) {
-    for _ in 0..80 {
-        if acp.launches().len() >= expected {
-            return;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while acp.launches().len() < expected {
+            acp.launched.notified().await;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!(
-        "timed out waiting for {expected} ACP launches; saw {}",
-        acp.launches().len()
-    );
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for {expected} ACP launches; saw {}",
+            acp.launches().len()
+        )
+    });
 }
 
 #[tokio::test]
@@ -799,39 +801,49 @@ async fn explicit_non_empty_mcp_server_ids_are_deduped_and_override_defaults() {
 async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_checks() {
     let env = TestEnv::new_pure_local("lw_agent_overrides", "local:owner-agent");
     let hub = env.open_hub();
-    env.seed_agent_config(&hub, "cfg-agent-1");
 
     let mf_room = DataPlaneRoom::FlockDoc {
         flock_doc_id: format!("{}:mf:{}", env.ws.0, env.mid.0),
     };
-    import_flock_entries(
-        &hub,
-        &env.ws,
-        &mf_room,
-        vec![(
-            vec![json!("acpCapability"), json!("cfg-agent-1")],
-            json!({
-                "modes": [
-                    { "id": "agent", "name": "Agent" },
-                    { "id": "agent-full-access", "name": "Full Access" }
-                ],
-                "models": [
-                    { "modelId": "gpt-5", "name": "GPT-5" }
-                ],
-                "configOptions": [
-                    { "id": "plan_mode", "type": "boolean" },
-                    {
-                        "id": "reasoning_effort",
-                        "type": "select",
-                        "options": [
-                            { "value": "low" },
-                            { "value": "high" }
-                        ]
-                    }
+    let shared_capability = json!({
+        "modes": [
+            { "id": "agent", "name": "Agent" },
+            { "id": "agent-full-access", "name": "Full Access" }
+        ],
+        "models": [
+            { "modelId": "gpt-5", "name": "GPT-5" }
+        ],
+        "configOptions": [
+            { "id": "plan_mode", "type": "boolean" },
+            {
+                "id": "reasoning_effort",
+                "type": "select",
+                "options": [
+                    { "value": "low" },
+                    { "value": "high" }
                 ]
-            }),
-        )],
-    );
+            }
+        ]
+    });
+    // Each launch refreshes its own capability cache. A concurrent handshake must not
+    // change which modes and options the remaining fixtures advertise.
+    for cfg_id in [
+        "cfg-agent-ok",
+        "cfg-agent-role-model",
+        "cfg-agent-role-custom",
+        "cfg-agent-invalid",
+    ] {
+        env.seed_agent_config(&hub, cfg_id);
+        import_flock_entries(
+            &hub,
+            &env.ws,
+            &mf_room,
+            vec![(
+                vec![json!("acpCapability"), json!(cfg_id)],
+                shared_capability.clone(),
+            )],
+        );
+    }
 
     // 1. Valid elevated schedule with modeId, modelId, and legacy stringified booleans.
     let mut def_ok = make_base_definition(
@@ -839,12 +851,12 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
         &env.owner,
         &env.mid.0,
         "act-elev-1",
-        "cfg-agent-1",
+        "cfg-agent-ok",
     );
     def_ok.as_object_mut().unwrap().insert(
         "agent".into(),
         json!({
-            "agentConfigId": "cfg-agent-1",
+            "agentConfigId": "cfg-agent-ok",
             "modeId": "agent-full-access",
             "modelId": "gpt-5",
             "configOptionValues": {
@@ -869,12 +881,12 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
         &env.owner,
         &env.mid.0,
         "act-mode-1",
-        "cfg-agent-1",
+        "cfg-agent-invalid",
     );
     def_bad_mode.as_object_mut().unwrap().insert(
         "agent".into(),
         json!({
-            "agentConfigId": "cfg-agent-1",
+            "agentConfigId": "cfg-agent-invalid",
             "modeId": "unknown-mode"
         }),
     );
@@ -893,12 +905,12 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
         &env.owner,
         &env.mid.0,
         "act-model-1",
-        "cfg-agent-1",
+        "cfg-agent-invalid",
     );
     def_bad_model.as_object_mut().unwrap().insert(
         "agent".into(),
         json!({
-            "agentConfigId": "cfg-agent-1",
+            "agentConfigId": "cfg-agent-invalid",
             "modelId": "missing-model"
         }),
     );
@@ -917,12 +929,12 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
         &env.owner,
         &env.mid.0,
         "act-role-model-1",
-        "cfg-agent-1",
+        "cfg-agent-role-model",
     );
     def_role_unlisted_model.as_object_mut().unwrap().insert(
         "agent".into(),
         json!({
-            "agentConfigId": "cfg-agent-1",
+            "agentConfigId": "cfg-agent-role-model",
             "modelId": "missing-model",
             "configOptionValues": {
                 "reasoning_effort": "xhigh"
@@ -948,7 +960,7 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
         &env.owner,
         &env.mid.0,
         "act-role-custom-model-1",
-        "cfg-agent-1",
+        "cfg-agent-role-custom",
     );
     def_role_custom_unlisted_model
         .as_object_mut()
@@ -956,7 +968,7 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
         .insert(
             "agent".into(),
             json!({
-                "agentConfigId": "cfg-agent-1",
+                "agentConfigId": "cfg-agent-role-custom",
                 "configOptionValues": {
                     "model": "missing-custom-model",
                     "reasoning_effort": "xhigh"
@@ -982,12 +994,12 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
         &env.owner,
         &env.mid.0,
         "act-role-bad-type-1",
-        "cfg-agent-1",
+        "cfg-agent-invalid",
     );
     def_role_bad_effort_type.as_object_mut().unwrap().insert(
         "agent".into(),
         json!({
-            "agentConfigId": "cfg-agent-1",
+            "agentConfigId": "cfg-agent-invalid",
             "modelId": "missing-model",
             "configOptionValues": {
                 "reasoning_effort": true
@@ -1016,12 +1028,6 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
 
     tick_schedules(&runtime, &env.ws, &env.owner, now_ms).await;
     wait_for_launch(&acp, 3).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(
-        acp.launches().len(),
-        3,
-        "valid elevated and role-backed unlisted-model schedules launch"
-    );
 
     let rk_ok = lody_kernel::schedule_run_key("sched-elevated-ok", "act-elev-1", 1_776_000_060_000);
     let run_ok = ledger.get_run(&rk_ok).unwrap().expect("ok run");
@@ -1123,6 +1129,11 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
     assert_eq!(payload_bad_type["attempts"], json!(0));
 
     runtime.shutdown().await;
+    assert_eq!(
+        acp.launches().len(),
+        3,
+        "valid elevated and role-backed unlisted-model schedules launch"
+    );
 }
 
 #[tokio::test]

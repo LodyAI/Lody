@@ -135,12 +135,14 @@ impl WorktreePort for DummyWorktree {
 pub(crate) struct RecordingAcpLauncher {
     pub(crate) inner: StdioAcpLauncher,
     pub(crate) launches: Mutex<Vec<AcpSpawnSpec>>,
+    pub(crate) launched: tokio::sync::Notify,
 }
 impl RecordingAcpLauncher {
     pub(crate) fn new() -> Self {
         Self {
             inner: StdioAcpLauncher::new(2),
             launches: Mutex::new(Vec::new()),
+            launched: tokio::sync::Notify::new(),
         }
     }
 
@@ -159,6 +161,7 @@ impl AcpLauncherPort for RecordingAcpLauncher {
         sink: Arc<dyn AcpEventSink>,
     ) -> PortResult<Box<dyn AcpSessionPort>> {
         self.launches.lock().unwrap().push(spec.clone());
+        self.launched.notify_one();
         self.inner.launch_session(spec, sink)
     }
 }
