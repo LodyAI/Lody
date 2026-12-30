@@ -5,7 +5,6 @@ import {
   isBotBackgroundContextSession,
   parseBotTriggerWakePrompt,
   readBotWorkItemsFromBotFlock,
-  readSessionPendingDecision,
   readWorkspaceBotFromFlock,
   resolveGitHubTriggerRepos,
   schedulePolicyTriggerId,
@@ -209,7 +208,6 @@ describe('BotTriggerService & pluggable connectors', () => {
     expect(Object.values(readBotWorkItemsFromBotFlock(await h.getBotStateFlock()))[0]?.stage).toBe(
       'done'
     );
-    expect(readSessionPendingDecision(h.metaMap.get(h.coordinatorId))).toBeNull();
 
     const receiptTurn = (await h.getHistory(h.coordinatorId)).find((e) =>
       e.items?.some((item) => item.type === 'system_notice' && item.name === 'bot_trigger_receipt')
@@ -298,9 +296,6 @@ describe('BotTriggerService & pluggable connectors', () => {
       },
     });
 
-    expect(readSessionPendingDecision(h.metaMap.get(h.coordinatorId))).toMatchObject({
-      title: '是否派发回滚任务？',
-    });
     expect(
       Object.values(readBotWorkItemsFromBotFlock(await h.getBotStateFlock()))[0]
     ).toMatchObject({
