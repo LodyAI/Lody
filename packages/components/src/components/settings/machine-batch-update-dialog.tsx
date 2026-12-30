@@ -24,14 +24,16 @@ import {
   type BatchRowStatus,
 } from '@/lib/machine-batch-update';
 
-export type BatchUpdateMachine = Omit<BatchMachineInput, 'lifecycle'>;
+export type BatchUpdateMachine = Omit<BatchMachineInput, 'lifecycle' | 'intelMac'>;
 export type BatchUpdateProbe = {
   lifecycle: MachineLifecycleCapability | null;
   update?: ManagedDaemonUpdateStatus | null;
+  intelMac?: boolean;
 };
 type SwitchPolicy = 'when-idle' | 'immediate';
 type ProbeResult = {
   lifecycle: MachineLifecycleCapability | null;
+  intelMac?: boolean;
   /** Set when the `machine/status` read itself failed, with its error. */
   failure?: string;
   /** Another attempt is scheduled or in flight. */
@@ -171,7 +173,10 @@ export function MachineBatchUpdateDialog({
     const generation = probeGenerationRef.current;
     const attempt = async (remaining: readonly number[]): Promise<void> => {
       const outcome = await probeRef.current(machineId).then(
-        (result): Omit<ProbeResult, 'retrying'> => ({ lifecycle: result.lifecycle }),
+        (result): Omit<ProbeResult, 'retrying'> => ({
+          lifecycle: result.lifecycle,
+          intelMac: result.intelMac,
+        }),
         (error: unknown): Omit<ProbeResult, 'retrying'> => ({
           lifecycle: null,
           failure: error instanceof Error ? error.message : String(error),
@@ -218,6 +223,7 @@ export function MachineBatchUpdateDialog({
           return {
             ...machine,
             lifecycle: probe?.lifecycle ?? null,
+            intelMac: probe?.intelMac,
             probeFailed: probe?.failure !== undefined || probe?.retrying === true,
           };
         }),
@@ -399,6 +405,10 @@ export function MachineBatchUpdateDialog({
           install: t(
             'settings.machines.batchUpdate.unsupported.install',
             'This installation cannot update remotely (Windows, an encrypted workspace, or an older npm install). Run on that machine:'
+          ),
+          'intel-mac': t(
+            'settings.machines.batchUpdate.unsupported.intelMac',
+            'Intel Mac; new versions require Apple silicon'
           ),
           unknown: t(
             'settings.machines.batchUpdate.unsupported.unknown',

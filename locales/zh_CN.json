@@ -8089,6 +8089,7 @@
   "settings.machines.batchUpdate.unsupported.desktop": "桌面端，请在那台机器上更新",
   "settings.machines.batchUpdate.unsupported.foreground": "在终端用 lody start 启动的，远程更新需要后台守护进程",
   "settings.machines.batchUpdate.unsupported.install": "这种安装方式不能远程更新（Windows、加密工作区或较旧的 npm 安装）。在那台机器上运行：",
+  "settings.machines.batchUpdate.unsupported.intelMac": "Intel Mac；新版本需要 Apple 芯片",
   "settings.machines.batchUpdate.unsupported.unknown": "无法读取这台机器能否远程更新",
   "settings.machines.batchUpdate.unsupported.unreachable": "暂时无法通过 Lody 云端连接这台机器，请稍后重试。",
   "settings.machines.batchUpdate.unsupported.unreachableRetrying": "暂时无法通过 Lody 云端连接这台机器，正在重试…",

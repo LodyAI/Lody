@@ -55,6 +55,7 @@ import { useVisibleLocalProjectsFromMachineIndex } from '@/hooks/use-visible-loc
 import { useMachineActions } from '@/hooks/use-machine-actions';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
 import { useRefreshMachineAcpCapabilities } from '@/hooks/use-refresh-machine-acp-capabilities';
+import { useIntelMacMachines } from '@/hooks/use-intel-mac-machines';
 import { useMachineAcpBinaryActions } from '@/hooks/use-machine-acp-binary-actions';
 import { useProviderSetupRuntimeProgress } from '@/hooks/use-provider-setup-runtime-progress';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -1292,10 +1293,49 @@ function MachineAgentSettingsView({
     selectedCanManageLifecycle &&
     selectedEffectiveRpcOnline &&
     selectedLifecycleCapability?.canRemoteUpgrade === true;
-  const selectedLatestVersion = newerReleaseForMachine(
-    resolvedSelectedMachine?.cliVersion,
-    latestByChannel
+  const { checkBinaryStatus, installBinary } = useMachineAcpBinaryActions(runtime, workspaceId);
+
+  const batchUpdateMachines = useMemo((): BatchUpdateMachine[] => {
+    const running = new Map<string, number>();
+    for (const meta of Object.values(sessionMetaCache)) {
+      if (!meta?.machineId) continue;
+      const type = meta.status?.type;
+      if (type === 'running' || type === 'requestPermission')
+        running.set(meta.machineId, (running.get(meta.machineId) ?? 0) + 1);
+    }
+    return allItems
+      .filter((item) => item.isOwn)
+      .map((item) => ({
+        id: item.machine.id,
+        name: item.machine.name || item.machine.id,
+        isOwn: true,
+        isOnline: presumedOnlineMachineIds.has(item.machine.id),
+        os: item.machine.os,
+        cliVersion: item.machine.cliVersion,
+        supportsManagedUpdates: machineSupportsProtocolCapability(
+          item.machine,
+          MACHINE_PROTOCOL_CAPABILITIES.managedDaemonUpdates,
+          1
+        ),
+        runningSessionCount: running.get(item.machine.id) ?? 0,
+      }));
+  }, [allItems, presumedOnlineMachineIds, sessionMetaCache]);
+  const outdatedMachines = useMemo(
+    () =>
+      batchUpdateMachines.filter(
+        (machine) =>
+          machine.isOnline && !!newerReleaseForMachine(machine.cliVersion, latestByChannel)
+      ),
+    [batchUpdateMachines, latestByChannel]
   );
+  const { canOfferRelease, readIntelMac } = useIntelMacMachines(
+    outdatedMachines,
+    checkBinaryStatus
+  );
+  const selectedLatestVersion =
+    resolvedSelectedMachine && canOfferRelease(resolvedSelectedMachine)
+      ? newerReleaseForMachine(resolvedSelectedMachine.cliVersion, latestByChannel)
+      : undefined;
   const selectedDaemonUpdate =
     selectedCanRemoteUpgrade && resolvedSelectedMachine?.cliVersion && selectedLatestVersion
       ? {
@@ -1540,33 +1580,10 @@ function MachineAgentSettingsView({
     [requestMachineLifecycle]
   );
 
-  const batchUpdateMachines = useMemo((): BatchUpdateMachine[] => {
-    const running = new Map<string, number>();
-    for (const meta of Object.values(sessionMetaCache)) {
-      if (!meta?.machineId) continue;
-      const type = meta.status?.type;
-      if (type === 'running' || type === 'requestPermission')
-        running.set(meta.machineId, (running.get(meta.machineId) ?? 0) + 1);
-    }
-    return allItems
-      .filter((item) => item.isOwn)
-      .map((item) => ({
-        id: item.machine.id,
-        name: item.machine.name || item.machine.id,
-        isOwn: true,
-        isOnline: presumedOnlineMachineIds.has(item.machine.id),
-        cliVersion: item.machine.cliVersion,
-        supportsManagedUpdates: machineSupportsProtocolCapability(
-          item.machine,
-          MACHINE_PROTOCOL_CAPABILITIES.managedDaemonUpdates,
-          1
-        ),
-        runningSessionCount: running.get(item.machine.id) ?? 0,
-      }));
-  }, [allItems, presumedOnlineMachineIds, sessionMetaCache]);
   const probeBatchMachine = useCallback(
     async (machineId: string): Promise<BatchUpdateProbe> => {
       if (!runtime || !workspaceId) return { lifecycle: null };
+      const machine = batchUpdateMachines.find((entry) => entry.id === machineId);
       const responsePromise = runtime.waitForMachineStatusResponse(machineId as MachineId, {
         timeoutMs: 30000,
       });
@@ -1574,18 +1591,20 @@ function MachineAgentSettingsView({
         type: 'machine/status',
         machineId: machineId as MachineId,
         workspaceId,
-        ...(batchUpdateMachines.find((machine) => machine.id === machineId)?.supportsManagedUpdates
-          ? { includeDaemonUpdate: true }
-          : {}),
+        ...(machine?.supportsManagedUpdates ? { includeDaemonUpdate: true } : {}),
       });
       const response = await responsePromise;
       // A daemon that fails to collect resources still reports its lifecycle.
       if (response?.success || response?.lifecycle)
-        return { lifecycle: response.lifecycle ?? null, update: response.daemonUpdate };
+        return {
+          lifecycle: response.lifecycle ?? null,
+          update: response.daemonUpdate,
+          intelMac: machine ? await readIntelMac(machine) : false,
+        };
       // The read never got an answer: the dialog retries it and shows the cause.
       throw new Error(response?.error ?? 'timeout: Machine status request timed out');
     },
-    [batchUpdateMachines, runtime, workspaceId]
+    [batchUpdateMachines, readIntelMac, runtime, workspaceId]
   );
   const requestBatchUpgrade = useCallback(
     async (
@@ -1616,8 +1635,6 @@ function MachineAgentSettingsView({
       }),
     [refreshCapabilities]
   );
-
-  const { checkBinaryStatus, installBinary } = useMachineAcpBinaryActions(runtime, workspaceId);
 
   const openCreateDialog = useCallback(
     (machine: MachineViewMeta, initialForm?: Partial<AgentConfigFormData>) => {
@@ -1933,13 +1950,8 @@ function MachineAgentSettingsView({
 
   // Badge shows a newer release in the machine's channel; remote eligibility is checked on open.
   const updateMachineIds = useMemo(
-    () =>
-      new Set(
-        batchUpdateMachines
-          .filter((machine) => !!newerReleaseForMachine(machine.cliVersion, latestByChannel))
-          .map((machine) => machine.id)
-      ),
-    [batchUpdateMachines, latestByChannel]
+    () => new Set(outdatedMachines.filter(canOfferRelease).map((machine) => machine.id)),
+    [canOfferRelease, outdatedMachines]
   );
   const allFleetItems = useMemo(
     () =>

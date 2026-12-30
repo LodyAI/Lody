@@ -7799,6 +7799,7 @@
   "settings.machines.batchUpdate.unsupported.desktop": "App de bureau ; mettez-la à jour sur cette machine",
   "settings.machines.batchUpdate.unsupported.foreground": "Démarrée avec lody start dans un terminal ; la mise à jour à distance nécessite le daemon en arrière-plan",
   "settings.machines.batchUpdate.unsupported.install": "Cette installation ne peut pas être mise à jour à distance (Windows, espace de travail chiffré ou ancienne installation npm). Exécutez sur cette machine :",
+  "settings.machines.batchUpdate.unsupported.intelMac": "Mac Intel ; les nouvelles versions nécessitent Apple Silicon",
   "settings.machines.batchUpdate.unsupported.unknown": "Impossible de vérifier si cette machine peut être mise à jour à distance",
   "settings.machines.batchUpdate.unsupported.unreachable": "Impossible de joindre cette machine via le cloud Lody. Réessayez dans un instant.",
   "settings.machines.batchUpdate.unsupported.unreachableRetrying": "Impossible de joindre cette machine via le cloud Lody ; nouvelle tentative…",

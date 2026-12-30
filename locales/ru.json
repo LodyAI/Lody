@@ -7805,6 +7805,7 @@
   "settings.machines.batchUpdate.unsupported.desktop": "Десктопное приложение; обновите его на этой машине",
   "settings.machines.batchUpdate.unsupported.foreground": "Запущено через lody start в терминале; для удалённого обновления требуется фоновый демон",
   "settings.machines.batchUpdate.unsupported.install": "Эту установку нельзя обновить удалённо (Windows, зашифрованное рабочее пространство или старая установка через npm). Выполните на той машине:",
+  "settings.machines.batchUpdate.unsupported.intelMac": "Mac с Intel; для новых версий нужен Apple Silicon",
   "settings.machines.batchUpdate.unsupported.unknown": "Не удалось определить, поддерживает ли эта машина удалённое обновление",
   "settings.machines.batchUpdate.unsupported.unreachable": "Не удалось связаться с этой машиной через облако Lody. Повторите попытку чуть позже.",
   "settings.machines.batchUpdate.unsupported.unreachableRetrying": "Не удалось связаться с этой машиной через облако Lody; повторяем попытку…",
