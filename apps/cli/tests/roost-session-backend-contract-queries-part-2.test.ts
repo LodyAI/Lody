@@ -1,12 +1,8 @@
-import {
-  SessionStatusFactory,
-  getSessionRoomId,
-  type MachineId,
-  type SessionHistoryInput,
-} from '@lody/shared';
+import { SessionStatusFactory, getSessionRoomId, type SessionHistoryInput } from '@lody/shared';
 import { Identity } from '@loro-dev/roost';
 import { RoostHostError, RoostNativeClient, type RoostNodeStream } from '@loro-dev/roost-node';
 import { NodeLodyHistory } from '@loro-dev/roost/lody-history';
+import { Effect } from 'effect';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { AgentPromptTransportAmbiguousError } from '../src/agent/runtime/session-runtime';
@@ -18,7 +14,11 @@ import { dispatchEntry, selectDispatchHistory } from '../src/session/session-dis
 import { SessionDispatchWatcher } from '../src/session/session-dispatch-watcher';
 import type { SessionExecutionService } from '../src/session/session-execution-service';
 import { getDefaultLogger } from '../src/utils/logger';
-import { inboxExecutionFixture, readInboxPause } from './session-execution-service-helpers';
+import {
+  encryptedExecutionFixture,
+  inboxExecutionFixture,
+  readInboxPause,
+} from './session-execution-service-helpers';
 import {
   nativeAssistant,
   nativeDirectory,
@@ -27,6 +27,109 @@ import {
   nextOrdinal,
   registerRoostNativeBackendSuite,
 } from './roost-session-backend-test-helpers';
+
+function nativeExecution(
+  native: Awaited<ReturnType<typeof nativeFixture>> & { storePath?: string },
+  prompt: Parameters<typeof inboxExecutionFixture>[0] = async () => {
+    throw new Error('Unexpected replay');
+  }
+) {
+  const f = inboxExecutionFixture(
+    prompt,
+    undefined,
+    undefined,
+    native.doc.sessionId,
+    undefined,
+    undefined,
+    native
+  );
+  const {
+    sessionId,
+    machineId,
+    workspaceId,
+    userId,
+    userTurnId: inputId,
+    acpSessionConfig: config,
+  } = f.message;
+  const input = { workspaceId, sessionId, userId, inputId, kind: 'human' as const, config };
+  const bind = (assistantId: string, executionId = assistantId) => {
+    const generation = native.backend.turnSettlement!.generation;
+    const binding = { sessionId, inputId, executionId, assistantId, generation };
+    f.bridge.bindTurn(binding, true);
+    return binding;
+  };
+  const stop = (turnId: string, cancelId: string) =>
+    f.service.cancelSession({
+      type: 'session/cancel',
+      sessionId,
+      machineId,
+      workspaceId,
+      turnId,
+      cancelId,
+      pauseInbox: true,
+    });
+  const { backend, doc, repo } = native;
+  const appendUser = () =>
+    backend.appendHistoryTurn({ ...nativeUser(inputId), status: 'processing' });
+  const appendReply = (id: string) =>
+    backend.appendHistoryTurn({ ...nativeAssistant(id), userTurnId: inputId });
+  const running = (latestUserMsgId?: string) =>
+    repo.upsertDocMeta(getSessionRoomId(sessionId), {
+      status: SessionStatusFactory.running(),
+      processingUserMsgId: inputId,
+      ...(latestUserMsgId ? { latestUserMsgId } : {}),
+    });
+  const expectSettled = async (
+    id: string,
+    status: SessionHistoryInput['status'],
+    endedAt: number = expect.any(Number)
+  ) => {
+    expect(await backend.readTurn(inputId)).toMatchObject({ state: 'ready', turn: { status } });
+    expect(await backend.readTurn(id)).toMatchObject({
+      state: 'ready',
+      turn: { finished: true, endedAt },
+    });
+    expect(f.bridge.pendingTurns(sessionId)).toEqual([]);
+  };
+  const watcher = () =>
+    new SessionDispatchWatcher({
+      logger: getDefaultLogger(),
+      machineId: 'test-machine' as typeof machineId,
+      workspaceId,
+      userResolver: {
+        clear() {},
+        resolve: async (id) => ({ id, name: id, email: 'user@example.com' }),
+      },
+      workspaceDocument: {
+        getOrCreateSessionDoc: async () => doc,
+        repo: { watch: () => ({ unsubscribe() {} }), getMeta: () => ({ scan: async () => [] }) },
+        onMetaRoomSynced: () => () => {},
+      } as unknown as typeof f.deps.workspaceDocument,
+      executionService: f.service,
+      canUseMachine: async () => ({ outcome: 'allowed' }),
+    });
+  return { ...f, input, bind, stop, appendUser, appendReply, running, expectSettled, watcher };
+}
+
+function blockRebuild() {
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const rebuild = RoostDispatchIndex.prototype.rebuild;
+  vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockResolvedValueOnce(undefined);
+  vi.spyOn(RoostDispatchIndex.prototype, 'rebuild').mockImplementationOnce(
+    function (this: RoostDispatchIndex, cursor, count, pages, verify) {
+      async function* blocked() {
+        for await (const page of pages) {
+          yield page;
+          entered.resolve();
+          await resume.promise;
+        }
+      }
+      return rebuild.call(this, cursor, count, blocked(), verify);
+    }
+  );
+  return { entered: entered.promise, resume: resume.resolve };
+}
 
 registerRoostNativeBackendSuite();
 describe('Production Roost dispatch projection', () => {
@@ -55,26 +158,18 @@ describe('Production Roost dispatch projection', () => {
       const entered = Promise.withResolvers<void>();
       const answer = Promise.withResolvers<{ stopReason: string }>();
       const resume = Promise.withResolvers<void>();
-      const unfreeze = Promise.withResolvers<void>();
+      let unfreeze: (() => void) | undefined;
       const received: string[] = [];
       const finishing = Promise.withResolvers<void>();
       let originalWriteFailed = false;
       const beforePrompt = outcome === 'stop-before-prompt' || outcome === 'error-before-prompt';
       const stopped = outcome === 'stop-before-prompt' || outcome === 'stop';
       const failed = outcome === 'error' || outcome === 'error-before-prompt';
-      const f = inboxExecutionFixture(
-        async () => {
-          received.push('prompt');
-          entered.resolve();
-          return answer.promise;
-        },
-        undefined,
-        undefined,
-        sessionId,
-        undefined,
-        undefined,
-        native
-      );
+      const f = nativeExecution(native, async () => {
+        received.push('prompt');
+        entered.resolve();
+        return answer.promise;
+      });
       f.client.cancel = async () => {
         received.push('cancel');
       };
@@ -150,7 +245,6 @@ describe('Production Roost dispatch projection', () => {
         await backend.flushLocalWrites();
         const readCheckpoint = RoostDispatchIndex.prototype.checkpoint;
         const checkpoint = vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint');
-        const held = Promise.withResolvers<void>();
         if (fault === 'finish-failed' || fault === 'status-failed' || fault === 'late-stop') {
           const apply = backend.applyHistoryAction.bind(backend);
           vi.spyOn(backend, 'applyHistoryAction').mockImplementation(async (action) => {
@@ -175,34 +269,26 @@ describe('Production Roost dispatch projection', () => {
             'Unreadable dispatch checkpoint'
           );
         } else {
+          let held: Promise<void>;
           if (fault === 'blocked-checkpoint') {
+            const entered = Promise.withResolvers<void>();
+            const resume = Promise.withResolvers<void>();
+            held = entered.promise;
+            unfreeze = resume.resolve;
             checkpoint.mockImplementationOnce(async function (this: RoostDispatchIndex, ...args) {
-              held.resolve();
-              await unfreeze.promise;
+              entered.resolve();
+              await resume.promise;
               return readCheckpoint.apply(this, args);
             });
           } else {
-            const rebuild = RoostDispatchIndex.prototype.rebuild;
-            checkpoint.mockResolvedValueOnce(undefined);
-            vi.spyOn(RoostDispatchIndex.prototype, 'rebuild').mockImplementationOnce(
-              function (this: RoostDispatchIndex, cursor, count, pages, verify) {
-                async function* blocked() {
-                  for await (const page of pages) {
-                    yield page;
-                    held.resolve();
-                    await unfreeze.promise;
-                  }
-                }
-                return rebuild.call(this, cursor, count, blocked(), verify);
-              }
-            );
+            ({ entered: held, resume: unfreeze } = blockRebuild());
           }
           repair =
             fault === 'blocked-inspection'
               ? backend.readHistoryQuery()
               : backend.readDispatchHistory(['human-input']);
           await Promise.race([
-            held.promise,
+            held,
             repair.then(() => {
               throw Error('Expected an outstanding projection read');
             }),
@@ -214,17 +300,7 @@ describe('Production Roost dispatch projection', () => {
           }
         }
         if (stopped || fault === 'late-stop') {
-          await expect(
-            f.service.cancelSession({
-              type: 'session/cancel',
-              sessionId,
-              machineId: 'machine-1' as MachineId,
-              workspaceId: f.message.workspaceId,
-              turnId,
-              cancelId: 'cancel-one',
-              pauseInbox: true,
-            })
-          ).resolves.toEqual({ success: true });
+          await expect(f.stop(turnId, 'cancel-one')).resolves.toEqual({ success: true });
         }
         resume.resolve();
         if (outcome === 'error') answer.reject(new Error('Agent failed'));
@@ -251,14 +327,7 @@ describe('Production Roost dispatch projection', () => {
         expect(f.service.getExecutionSnapshot(sessionId).hasActiveTurn).toBe(false);
         expect((await doc.getMetaState())?.status?.type).toBe('idle');
         expect((await doc.getMetaState())?.processingUserMsgId).toBeUndefined();
-        expect(await backend.readTurn('human-input')).toMatchObject({
-          state: 'ready',
-          turn: { status },
-        });
-        expect(await backend.readTurn(turnId)).toMatchObject({
-          state: 'ready',
-          turn: { finished: true },
-        });
+        await f.expectSettled(turnId, status);
         const notices = (await backend.readHistory()).flatMap((turn) =>
           (turn.items ?? []).filter(
             (item) => item.type === 'system_notice' && item.name === 'chat_failed'
@@ -301,15 +370,14 @@ describe('Production Roost dispatch projection', () => {
         if (outcome === 'success') {
           expect((await doc.getMetaState())?.lastFailedUserMsgId).toBeUndefined();
         }
-        expect(f.bridge.pendingTurns(sessionId)).toEqual([]);
-        unfreeze.resolve();
+        unfreeze?.();
         checkpoint.mockRestore();
         await repair;
         expect(await backend.readDispatchHistory(['human-input'])).toContainEqual(
           expect.objectContaining({ id: 'human-input', status })
         );
       } finally {
-        unfreeze.resolve();
+        unfreeze?.();
         resume.resolve();
         answer.resolve({ stopReason: 'end_turn' });
         await Promise.allSettled([run, repair]);
@@ -325,13 +393,6 @@ describe('Production Roost dispatch projection', () => {
       const status = interrupted ? 'canceled' : outcome;
       const original = await nativeFixture();
       const sessionId = original.doc.sessionId;
-      const input = {
-        workspaceId: 'workspace-1',
-        sessionId,
-        userId: 'user-1',
-        inputId: 'human-input',
-        kind: 'human' as const,
-      };
       const assistantId = 'reply-one';
       const executionId = interrupted ? 'before-steer' : assistantId;
       const received: string[] = [];
@@ -339,35 +400,15 @@ describe('Production Roost dispatch projection', () => {
         received.push('unexpected prompt');
         return {};
       };
-      const first = inboxExecutionFixture(
-        prompt,
-        undefined,
-        undefined,
-        sessionId,
-        undefined,
-        undefined,
-        original
-      );
-      let second: ReturnType<typeof inboxExecutionFixture> | undefined;
+      const first = nativeExecution(original, prompt);
+      const { input } = first;
+      let second: ReturnType<typeof nativeExecution> | undefined;
       try {
-        await original.backend.appendHistoryTurn({
-          ...nativeUser(input.inputId),
-          status: 'processing',
-        });
-        await original.backend.appendHistoryTurn({
-          ...nativeAssistant(assistantId),
-          userTurnId: input.inputId,
-        });
+        await first.appendUser();
+        await first.appendReply(assistantId);
         await first.accept();
         expect(first.store.inbox.begin(input, executionId)).toBe(true);
-        const binding = {
-          inputId: input.inputId,
-          executionId,
-          assistantId,
-          sessionId,
-          generation: original.backend.turnSettlement!.generation,
-        };
-        first.bridge.bindTurn(binding, true);
+        const binding = first.bind(assistantId, executionId);
         if (interrupted) {
           for (let i = 0; i < 66; i++)
             await original.backend.appendHistoryTurn({
@@ -399,15 +440,7 @@ describe('Production Roost dispatch projection', () => {
           processingUserMsgId: successor ? 'next-user' : input.inputId,
           lastCanceledTurn: 'cancel-request:next-stop',
         });
-        second = inboxExecutionFixture(
-          prompt,
-          undefined,
-          undefined,
-          sessionId,
-          undefined,
-          undefined,
-          { ...reopened, storePath: first.storePath }
-        );
+        second = nativeExecution({ ...reopened, storePath: first.storePath }, prompt);
         vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockRejectedValue(
           new Error('Index still unavailable')
         );
@@ -418,33 +451,17 @@ describe('Production Roost dispatch projection', () => {
           expect(await second.service.repairTurnHistory(sessionId, reopened.doc)).toBe('unchanged');
           // The original reply ID still names the execution, but it no
           // longer names the visible reply after a steer handoff.
-          await expect(
-            second.service.cancelSession({
-              type: 'session/cancel',
-              sessionId,
-              machineId: 'machine-1' as MachineId,
-              workspaceId: second.message.workspaceId,
-              turnId: executionId,
-              cancelId: 'old-reply-stop',
-              pauseInbox: true,
-            })
-          ).resolves.toEqual({ success: true });
+          await expect(second.stop(executionId, 'old-reply-stop')).resolves.toEqual({
+            success: true,
+          });
           expect(readInboxPause(second.storePath, input)).toBe(0);
           expect(second.bridge.pendingTurns(sessionId)).toEqual([]);
           expect(await reopened.backend.readTurn(input.inputId)).toMatchObject({
             turn: { status: 'processing' },
           });
-          await expect(
-            second.service.cancelSession({
-              type: 'session/cancel',
-              sessionId,
-              machineId: 'machine-1' as MachineId,
-              workspaceId: second.message.workspaceId,
-              turnId: assistantId,
-              cancelId: 'stop-after-owner-loss',
-              pauseInbox: true,
-            })
-          ).resolves.toEqual({ success: true });
+          await expect(second.stop(assistantId, 'stop-after-owner-loss')).resolves.toEqual({
+            success: true,
+          });
           expect(readInboxPause(second.storePath, input)).toBe(1);
           expect(second.service.getInboxInputCancellationReason(sessionId, input.inputId)).toBe(
             'user_stop'
@@ -455,9 +472,7 @@ describe('Production Roost dispatch projection', () => {
             const blocked = vi
               .spyOn(reopened.backend.turnSettlement!, 'ensureFailureNotice')
               .mockRejectedValue(new Error('Notice unavailable'));
-            expect(await second.service.repairTurnHistory(sessionId, reopened.doc)).toBe(
-              'notice-pending'
-            );
+            expect(await second.service.repairTurnHistory(sessionId, reopened.doc)).toBe('retry');
             expect(second.bridge.pendingTurns(sessionId)).toEqual([decision]);
             expect((await reopened.doc.getMetaState())?.status?.type).toBe('idle');
             expect(await reopened.backend.readTurn(assistantId)).toMatchObject({
@@ -475,14 +490,7 @@ describe('Production Roost dispatch projection', () => {
           expect(await second.service.repairTurnHistory(sessionId, reopened.doc)).toBe('repaired');
         }
         expect(await second.service.repairTurnHistory(sessionId, reopened.doc)).toBe('unchanged');
-        expect(await reopened.backend.readTurn(input.inputId)).toMatchObject({
-          state: 'ready',
-          turn: { status },
-        });
-        expect(await reopened.backend.readTurn(assistantId)).toMatchObject({
-          state: 'ready',
-          turn: { finished: true, endedAt: decision?.endedAt ?? expect.any(Number) },
-        });
+        await second.expectSettled(assistantId, status, decision?.endedAt);
         const meta = await reopened.doc.getMetaState();
         expect(meta?.status?.type).toBe(successor ? 'running' : 'idle');
         expect(meta?.processingUserMsgId).toBe(successor ? 'next-user' : undefined);
@@ -501,67 +509,39 @@ describe('Production Roost dispatch projection', () => {
     'retires the matching claim and settles each visible record while the %s is missing',
     async (missing) => {
       const native = await nativeFixture();
-      const { backend, doc, repo } = native;
+      const { backend, doc } = native;
       const sessionId = doc.sessionId;
-      const f = inboxExecutionFixture(
-        async () => {
-          throw Error('unexpected replay');
-        },
-        undefined,
-        undefined,
-        sessionId,
-        undefined,
-        undefined,
-        native
-      );
-      const input = {
-        workspaceId: 'workspace-1',
-        sessionId,
-        userId: 'user-1',
-        inputId: 'human-input',
-        kind: 'human' as const,
-        config: f.message.acpSessionConfig,
-      };
+      const f = nativeExecution(native);
+      const { input } = f;
       const executionId = 'reply';
-      const append = (role: 'user' | 'assistant') =>
-        backend.appendHistoryTurn(
-          role === 'user'
-            ? { ...nativeUser(input.inputId), status: 'processing' }
-            : { ...nativeAssistant(executionId), userTurnId: input.inputId }
-        );
       try {
-        if (missing !== 'pair') await append(missing === 'user' ? 'assistant' : 'user');
-        await repo.upsertDocMeta(getSessionRoomId(sessionId), {
-          status: SessionStatusFactory.running(),
-          processingUserMsgId: input.inputId,
-          latestUserMsgId: 'newer',
-        });
+        if (missing === 'assistant') await f.appendUser();
+        if (missing === 'user') await f.appendReply(executionId);
+        await f.running('newer');
         f.store.inbox.accept(input);
         expect(f.store.inbox.begin(input, executionId)).toBe(true);
-        const binding = {
-          sessionId,
-          executionId,
-          inputId: input.inputId,
-          assistantId: executionId,
-          generation: backend.turnSettlement!.generation,
-        };
-        f.bridge.bindTurn(binding, true);
+        const binding = f.bind(executionId);
         const decision = f.bridge.decideTurn({ ...binding, status: 'failed', endedAt: 343 });
         f.store.inbox.release({ ...input, executionId, outcome: 'failed' });
         vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockRejectedValue(
           new Error('Broken index')
         );
-        const assertUser = async () =>
-          expect(await backend.readTurn(input.inputId)).toMatchObject({
-            turn: { status: 'failed' },
-          });
-        const assertReply = async () =>
+        const release = f.service.tryAcquireSessionRewriteConflictLease(sessionId)!;
+        try {
+          expect(await f.service.repairTurnHistory(sessionId, doc)).toBe('retry');
+          expect(f.bridge.pendingTurns(sessionId)).toEqual([decision]);
+        } finally {
+          release();
+        }
+        await f.service.repairTurnHistory(sessionId, doc);
+        if (missing === 'user')
           expect(await backend.readTurn(executionId)).toMatchObject({
             turn: { finished: true, endedAt: 343 },
           });
-        await f.service.repairTurnHistory(sessionId, doc);
-        if (missing === 'user') await assertReply();
-        else if (missing === 'assistant') await assertUser();
+        else if (missing === 'assistant')
+          expect(await backend.readTurn(input.inputId)).toMatchObject({
+            turn: { status: 'failed' },
+          });
         else expect(await backend.readHistoryCount()).toBe(0);
         expect(await doc.getMetaState()).toMatchObject({
           status: { type: 'idle' },
@@ -570,14 +550,10 @@ describe('Production Roost dispatch projection', () => {
           latestUserMsgId: 'newer',
         });
         expect(f.bridge.pendingTurns(sessionId)).toEqual([decision]);
-        if (missing === 'pair') {
-          await append('user');
-          await append('assistant');
-        } else await append(missing);
+        if (missing !== 'assistant') await f.appendUser();
+        if (missing !== 'user') await f.appendReply(executionId);
         await f.service.repairTurnHistory(sessionId, doc);
-        await assertUser();
-        await assertReply();
-        expect(f.bridge.pendingTurns(sessionId)).toEqual([]);
+        await f.expectSettled(executionId, 'failed', 343);
       } finally {
         await f.close();
         await native.close();
@@ -585,90 +561,198 @@ describe('Production Roost dispatch projection', () => {
     }
   );
 
-  it('an inactive Stop pauses the released execution and closes its exact reply without consulting dispatch', async () => {
-    const before = await nativeFixture();
-    await before.backend.appendHistoryTurn(nativeUser('old-unseen'));
-    await before.backend.appendHistoryTurn(nativeUser('old-after-resume'));
-    for (let n = 0; n < 42; n++)
-      await before.backend.appendHistoryTurn({ ...nativeUser(`settled-${n}`), status: 'handled' });
-    await before.close();
-    const native = await nativeFixture(before.doc.sessionId);
-    const { doc, backend, repo } = native;
-    const sessionId = doc.sessionId;
-    const f = inboxExecutionFixture(
-      async () => {
-        throw new Error('No replay');
-      },
-      undefined,
-      undefined,
-      sessionId,
-      undefined,
-      undefined,
-      native
-    );
+  it('retries on a busy lease and preserves the last mirror wake while dispatch is stuck', async () => {
+    const native = await nativeFixture();
+    const { backend } = native;
+    const f = nativeExecution(native);
+    const { input, service, bridge, store } = f;
+    const { sessionId, inputId } = input;
+    const reading = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const watcher = f.watcher();
+    let rebuild: ReturnType<typeof blockRebuild> | undefined;
+    let release: (() => void) | null = null;
     try {
-      const input = {
-        workspaceId: 'workspace-1',
-        sessionId,
-        userId: 'user-1',
-        kind: 'human' as const,
-        inputId: 'human-input',
-        config: f.message.acpSessionConfig,
-      };
-      const turnId = 'reply-orphan';
-      await backend.appendHistoryTurn({ ...nativeUser(input.inputId), status: 'processing' });
-      await backend.appendHistoryTurn({ ...nativeAssistant(turnId), userTurnId: input.inputId });
-      await repo.upsertDocMeta(getSessionRoomId(sessionId), {
-        status: SessionStatusFactory.running(),
-        processingUserMsgId: input.inputId,
-      });
+      await f.appendUser();
       await f.accept();
-      expect(f.store.inbox.begin(input, turnId)).toBe(true);
-      f.store.inbox.release({ ...input, executionId: turnId, outcome: 'failed' });
+      expect(store.inbox.begin(input, 'reply')).toBe(true);
+      const binding = f.bind('reply');
+      await backend.publishUserTurnActivation(inputId);
+      await backend.flushLocalWrites();
+      rebuild = blockRebuild();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await watcher.start();
+      const dispatch = watcher.enqueueSessionCheck(sessionId);
+      await Promise.race([
+        rebuild.entered,
+        dispatch.then(() => {
+          throw new Error('Expected blocked discovery');
+        }),
+      ]);
+      const decision = bridge.decideTurn({ ...binding, status: 'handled', endedAt: 17 });
+      store.inbox.release({ ...input, executionId: 'reply', outcome: 'normal' });
+
+      const port = backend.turnSettlement!;
+      const repair = port.repair.bind(port);
+      const failed = Promise.withResolvers<void>();
+      vi.spyOn(port, 'repair')
+        .mockImplementationOnce(async () => {
+          failed.resolve();
+          throw new Error('Cannot write history yet');
+        })
+        .mockImplementationOnce(async (entry) => {
+          const result = await repair(entry);
+          reading.resolve();
+          await resume.promise;
+          return result;
+        });
+      const ack = bridge.acknowledgeTurn.bind(bridge);
+      const done = Promise.withResolvers<void>();
+      vi.spyOn(bridge, 'acknowledgeTurn').mockImplementation((entry) => {
+        ack(entry);
+        done.resolve();
+      });
+      const wake = watcher.enqueueSessionCheck(sessionId);
+      await failed.promise;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridge.pendingTurns(sessionId)).toEqual([decision]);
+      release = service.tryAcquireSessionRewriteConflictLease(sessionId);
+      expect(release).toBeTypeOf('function');
+      await vi.advanceTimersByTimeAsync(250);
+      expect(bridge.pendingTurns(sessionId)).toEqual([decision]);
+      release!();
+      await vi.advanceTimersByTimeAsync(500);
+      await reading.promise;
+      // The last missing record arrives after the read, before the check finishes.
+      await f.appendReply('reply');
+      const late = watcher.enqueueSessionCheck(sessionId);
+      resume.resolve();
+      await done.promise;
+      await f.expectSettled('reply', 'handled', 17);
+      watcher.stop();
+      vi.useRealTimers();
+      rebuild.resume();
+      await Promise.all([dispatch, wake, late]);
+    } finally {
+      watcher.stop();
+      vi.useRealTimers();
+      release?.();
+      resume.resolve();
+      rebuild?.resume();
+      await f.close();
+      await native.close();
+    }
+  });
+
+  it('settles an interrupted encrypted claim even with both indexes offline', async () => {
+    const native = await nativeFixture();
+    const { doc, backend } = native;
+    const encrypted = encryptedExecutionFixture();
+    const f = nativeExecution(native);
+    const { sessionId, inputId } = f.input;
+    try {
+      const claim = { ...encrypted.intent, sessionId, userTurnId: inputId };
+      expect((await Effect.runPromise(encrypted.gate().claim(claim))).state).toBe('claimed');
+      f.deps.encryptedExecution = encrypted.gate();
+      await f.appendUser();
+      await f.appendReply('orphan');
+      await f.running();
+      await backend.flushLocalWrites();
       vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockRejectedValue(
         new Error('Broken index')
       );
-      await expect(
-        f.service.cancelSession({
-          type: 'session/cancel',
-          sessionId,
-          machineId: 'machine-1' as MachineId,
-          workspaceId: f.message.workspaceId,
-          turnId,
-          cancelId: 'orphan-stop',
-          pauseInbox: true,
-        })
-      ).resolves.toEqual({ success: true });
-      expect(readInboxPause(f.storePath, input)).toBe(1);
-      expect(await backend.readTurn(input.inputId)).toMatchObject({
+      expect(await f.service.recoverUncertainEncryptedTurn(sessionId, doc, inputId)).toBe(true);
+      await f.expectSettled('orphan', 'failed');
+      expect(await backend.readTurn('e2ee-interrupted:' + inputId)).toMatchObject({
         state: 'ready',
-        turn: { status: 'canceled' },
       });
-      expect(await backend.readTurn(turnId)).toMatchObject({
-        state: 'ready',
-        turn: { finished: true },
-      });
-      const meta = await doc.getMetaState();
-      expect(meta?.processingUserMsgId).toBeUndefined();
-      expect(meta?.status?.type).toBe('idle');
-      // These inputs were never accepted or observed on this handle. The
-      // earlier one remains canceled even after a fresh message clears pause.
-      const accept = (inputId: string) => f.service.acceptInboxHumanInput({ ...input, inputId });
-      expect(f.service.isInboxInputCanceled(sessionId, 'old-unseen')).toBe(false);
-      await accept('old-unseen');
-      expect(f.service.isInboxInputCanceled(sessionId, 'old-unseen')).toBe(true);
-      expect(readInboxPause(f.storePath, input)).toBe(1);
-      await backend.appendHistoryTurn(nativeUser('fresh'));
-      await accept('fresh');
-      expect(f.service.getPreferredInboxHumanInput(sessionId)).toBe('fresh');
-      expect(readInboxPause(f.storePath, input)).toBe(0);
-      await accept('old-after-resume');
-      expect(f.service.isInboxInputCanceled(sessionId, 'old-after-resume')).toBe(true);
-      expect(f.service.getPreferredInboxHumanInput(sessionId)).toBe('fresh');
+      expect((await doc.getMetaState())?.status?.type).toBe('idle');
+      expect(await f.service.recoverUncertainEncryptedTurn(sessionId, doc, inputId)).toBe(false);
     } finally {
       await f.close();
+      encrypted.close();
+      await native.close();
     }
   });
+
+  it.each(['unreadable', 'blocked', 'blocked-bound'] as const)(
+    'inactive Stop closes the exact released reply before queue promotion can resume (%s)',
+    async (fault) => {
+      const before = await nativeFixture();
+      await before.backend.appendHistoryTurn(nativeUser('old-unseen'));
+      await before.backend.appendHistoryTurn(nativeUser('old-after-resume'));
+      for (let n = 0; n < 42; n++)
+        await before.backend.appendHistoryTurn({
+          ...nativeUser(`settled-${n}`),
+          status: 'handled',
+        });
+      await before.close();
+      const native = await nativeFixture(before.doc.sessionId, true);
+      const { doc, backend } = native;
+      const sessionId = doc.sessionId;
+      const f = nativeExecution(native);
+      let rebuild: ReturnType<typeof blockRebuild> | undefined;
+      let promotion: Promise<unknown> | undefined;
+      try {
+        const { input } = f;
+        const turnId = 'reply-orphan';
+        await f.appendUser();
+        await f.appendReply(turnId);
+        await f.running();
+        await f.accept();
+        expect(f.store.inbox.begin(input, turnId)).toBe(true);
+        if (fault === 'blocked-bound') f.bind(turnId);
+        f.store.inbox.release({ ...input, executionId: turnId, outcome: 'failed' });
+        if (fault === 'unreadable') {
+          vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockRejectedValue(
+            new Error('Broken index')
+          );
+        } else {
+          await backend.flushLocalWrites();
+          const watcher = f.watcher();
+          rebuild = blockRebuild();
+          promotion = watcher['promoteNextQueuedMessage'](doc, (await doc.getMetaState())!);
+          await Promise.race([
+            rebuild.entered,
+            promotion.then(() => {
+              throw new Error('Rebuild not reached');
+            }),
+          ]);
+        }
+        await expect(f.stop(turnId, 'orphan-stop')).resolves.toEqual({ success: true });
+        expect(readInboxPause(f.storePath, input)).toBe(1);
+        await f.expectSettled(turnId, 'canceled');
+        const meta = await doc.getMetaState();
+        expect(meta?.processingUserMsgId).toBeUndefined();
+        expect(meta?.status?.type).toBe('idle');
+        if (rebuild) {
+          rebuild.resume();
+          await promotion;
+          expect((await backend.readTurn('queue-turn')).state).toBe('missing');
+          expect((await doc.getMessageQueue())[0]?.paused).toBe(true);
+        }
+        // These inputs were never accepted or observed on this handle. The
+        // earlier one remains canceled even after a fresh message clears pause.
+        const accept = (inputId: string) => f.service.acceptInboxHumanInput({ ...input, inputId });
+        expect(f.service.isInboxInputCanceled(sessionId, 'old-unseen')).toBe(false);
+        await accept('old-unseen');
+        expect(f.service.isInboxInputCanceled(sessionId, 'old-unseen')).toBe(true);
+        expect(readInboxPause(f.storePath, input)).toBe(1);
+        await backend.appendHistoryTurn(nativeUser('fresh'));
+        await accept('fresh');
+        expect(f.service.getPreferredInboxHumanInput(sessionId)).toBe('fresh');
+        expect(readInboxPause(f.storePath, input)).toBe(0);
+        await accept('old-after-resume');
+        expect(f.service.isInboxInputCanceled(sessionId, 'old-after-resume')).toBe(true);
+        expect(f.service.getPreferredInboxHumanInput(sessionId)).toBe('fresh');
+      } finally {
+        rebuild?.resume();
+        await Promise.allSettled([promotion]);
+        await f.close();
+        await native.close();
+      }
+    }
+  );
 
   it('uses the Stop generation to classify messages copied into a replacement after reopen', async () => {
     const first = await nativeFixture();

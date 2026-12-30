@@ -116,7 +116,8 @@ and the isolation of Roost reads alongside authorization, execution, and handove
   Native proofs gate path reuse/goal read elision; head/watch replaces Loro cursor.
   Scan catch-up receipts outside the writer queue and yield between body pages.
   Verify retained bodies against one checkpoint; shared bounded repair cancels on retirement/shutdown.
-  Keep optional index I/O outside the writer queue. Stop and terminal writes use bound identities and never await index repair.
+  Keep optional index I/O outside the writer queue and rewrite leases.
+  Stop and terminal writes use bound identities and never await index repair.
   Sync Roost streams via Effect `makeDurableStream` on `{workspaceId}:sh:{sessionId}` (`lody`
   plaintext; `lody-ec` `LSCE v2` `roost-update` under `<encryptedRepositoryDirectory>/roost/`);
   remote-owned reads use read-only partial replicas (`roost-remote-cache.sqlite3` or encrypted `remote-read.sqlite3`).

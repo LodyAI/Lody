@@ -135,7 +135,7 @@ export class InboxSqlite {
         CREATE TABLE IF NOT EXISTS inbox_turn_control(
           workspace_id TEXT NOT NULL, session_id TEXT NOT NULL,
           cancel_id TEXT, generation TEXT, cursor TEXT,
-        released_execution TEXT, released_user TEXT, released_assistant TEXT,
+          released_execution TEXT, released_user TEXT, released_assistant TEXT,
           PRIMARY KEY(workspace_id,session_id));
         CREATE TABLE IF NOT EXISTS inbox_turn_history(
           workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, execution_id TEXT NOT NULL,
@@ -677,85 +677,57 @@ export class InboxSqlite {
       return true;
     });
   }
-  /** History may lag the execution. Only its current lease can bind a visible
-   * pair. No prompt data, credentials or process handles enter this journal. */
+  private requireTurnOwner(workspaceId: string, owner: string, turn: InboxTurnBinding) {
+    const active = this.activeExecution(workspaceId, turn.sessionId);
+    if (
+      !this.currentOwner(workspaceId, owner) ||
+      active?.executionId !== turn.executionId ||
+      active.inputId !== turn.inputId
+    )
+      throw new Error('status' in turn ? 'STALE_TURN_DECISION' : 'STALE_TURN_BINDING');
+    return active;
+  }
+  /** Bind only the visible pair, never prompt data or process handles. */
   bindTurn(workspaceId: string, owner: string, binding: InboxTurnBinding, submitted = false): void {
     this.transaction(() => {
-      const { sessionId, executionId, inputId, assistantId, generation } = binding;
-      const active = this.activeExecution(workspaceId, sessionId);
-      if (
-        !this.currentOwner(workspaceId, owner) ||
-        active?.executionId !== executionId ||
-        active.inputId !== inputId
-      )
-        throw new Error('STALE_TURN_BINDING');
+      const active = this.requireTurnOwner(workspaceId, owner, binding);
       const result = this.db
         .prepare(`INSERT INTO inbox_turn_history
         (workspace_id,session_id,execution_id,input_id,assistant_id,generation,submitted)
-        VALUES(?,?,?,?,?,?,?)
+        VALUES(@workspaceId,@sessionId,@executionId,@inputId,@assistantId,@generation,@submitted)
         ON CONFLICT(workspace_id,session_id,execution_id,input_id) DO UPDATE
         SET submitted=MAX(submitted,excluded.submitted)
         WHERE assistant_id=excluded.assistant_id AND generation=excluded.generation AND status IS NULL`)
-        .run(
-          workspaceId,
-          sessionId,
-          executionId,
-          inputId,
-          assistantId,
-          generation,
-          Number(submitted)
-        );
+        .run({ ...binding, workspaceId, submitted: Number(submitted) });
       if (!result.changes) throw new Error('CONFLICTING_TURN_BINDING');
-      if (this.inputCanceled(workspaceId, sessionId, inputId))
-        this.decideActiveTurn(
-          workspaceId,
-          sessionId,
-          executionId,
-          inputId,
-          'canceled',
-          Date.parse(this.now())
-        );
+      if (this.inputCanceled(workspaceId, binding.sessionId, binding.inputId))
+        this.decideActiveTurn(active, active.executionId, active.inputId, 'canceled');
     });
   }
   private decideActiveTurn(
-    workspaceId: string,
-    sessionId: string,
+    { workspaceId, sessionId }: InboxScope,
     executionId: string,
     inputId: string,
-    status: InboxTurnDecision['status'],
-    endedAt: number
+    status: 'handled' | 'canceled'
   ) {
     this.db
       .prepare(`UPDATE inbox_turn_history SET status=?,ended_at=?
       WHERE workspace_id=? AND session_id=? AND execution_id=? AND input_id=? AND status IS NULL`)
-      .run(status, endedAt, workspaceId, sessionId, executionId, inputId);
+      .run(status, Date.parse(this.now()), workspaceId, sessionId, executionId, inputId);
   }
   /** The first committed verdict wins, including a Stop in the same DB. */
   decideTurn(workspaceId: string, owner: string, decision: InboxTurnDecision): InboxTurnDecision {
     return this.transaction(() => {
-      const { sessionId, executionId, inputId, assistantId, generation, status, endedAt } =
-        decision;
-      const active = this.activeExecution(workspaceId, sessionId);
-      if (
-        !this.currentOwner(workspaceId, owner) ||
-        active?.executionId !== executionId ||
-        active.inputId !== inputId
-      )
-        throw new Error('STALE_TURN_DECISION');
+      this.requireTurnOwner(workspaceId, owner, decision);
       const row = this.db
-        .prepare(`UPDATE inbox_turn_history SET status=COALESCE(status,?),ended_at=COALESCE(ended_at,?)
-        WHERE workspace_id=? AND session_id=? AND execution_id=? AND input_id=? AND assistant_id=? AND generation=?
+        .prepare(`UPDATE inbox_turn_history
+        SET status=COALESCE(status,@status),ended_at=COALESCE(ended_at,@endedAt)
+        WHERE workspace_id=@workspaceId AND session_id=@sessionId AND execution_id=@executionId
+          AND input_id=@inputId AND assistant_id=@assistantId AND generation=@generation
         RETURNING status,ended_at AS endedAt`)
-        .get(
-          status,
-          endedAt,
-          workspaceId,
-          sessionId,
-          executionId,
-          inputId,
-          assistantId,
-          generation
-        ) as Pick<InboxTurnDecision, 'status' | 'endedAt'> | undefined;
+        .get({ ...decision, workspaceId }) as
+        | Pick<InboxTurnDecision, 'status' | 'endedAt'>
+        | undefined;
       if (!row) throw new Error('MISSING_TURN_BINDING');
       return { ...decision, ...row };
     });
@@ -769,23 +741,13 @@ export class InboxSqlite {
       .all(workspaceId, sessionId) as InboxTurnDecision[];
   }
   acknowledgeTurn(workspaceId: string, owner: string, decision: InboxTurnDecision): void {
-    const { sessionId, executionId, inputId, assistantId, generation, status, endedAt } = decision;
     this.db
-      .prepare(`DELETE FROM inbox_turn_history WHERE workspace_id=? AND session_id=? AND execution_id=?
-      AND input_id=? AND assistant_id=? AND generation=? AND status=? AND ended_at=?
-      AND EXISTS (SELECT 1 FROM inbox_modes WHERE workspace_id=? AND owner=?)`)
-      .run(
-        workspaceId,
-        sessionId,
-        executionId,
-        inputId,
-        assistantId,
-        generation,
-        status,
-        endedAt,
-        workspaceId,
-        owner
-      );
+      .prepare(`DELETE FROM inbox_turn_history
+        WHERE workspace_id=@workspaceId AND session_id=@sessionId AND execution_id=@executionId
+          AND input_id=@inputId AND assistant_id=@assistantId AND generation=@generation
+          AND status=@status AND ended_at=@endedAt
+          AND EXISTS (SELECT 1 FROM inbox_modes WHERE workspace_id=@workspaceId AND owner=@owner)`)
+      .run({ ...decision, workspaceId, owner });
   }
   adoptExecution(previous: InboxInput, next: InboxInput, executionId: string): boolean {
     return this.transaction(() => {
@@ -798,14 +760,7 @@ export class InboxSqlite {
       )
         return false;
       if (!this.accept(next)) return false;
-      this.decideActiveTurn(
-        previous.workspaceId,
-        previous.sessionId,
-        executionId,
-        previous.inputId,
-        'handled',
-        Date.parse(this.now())
-      );
+      this.decideActiveTurn(previous, executionId, previous.inputId, 'handled');
       this.db
         .prepare(
           'UPDATE inbox_inputs SET finished=1 WHERE workspace_id=? AND session_id=? AND input_id=?'
@@ -942,33 +897,13 @@ export class InboxSqlite {
     requestedId: string,
     by: 'reply' | 'execution' = 'reply'
   ): (InboxScope & { executionId: string }) | undefined {
-    const active = this.db
-      .prepare(
-        `SELECT s.user_id,s.active_execution,s.active_input,h.assistant_id
-        FROM inbox_sessions s LEFT JOIN inbox_turn_history h ON h.workspace_id=s.workspace_id
-          AND h.session_id=s.session_id AND h.execution_id=s.active_execution AND h.input_id=s.active_input
-        WHERE s.workspace_id=? AND s.session_id=? AND s.active_execution IS NOT NULL`
-      )
-      .get(workspaceId, sessionId) as
-      | {
-          user_id: string;
-          active_execution: string;
-          active_input: string | null;
-          assistant_id: string | null;
-        }
-      | undefined;
+    const active = this.activeTurn(workspaceId, sessionId);
     if (active) {
-      const id =
-        by === 'reply' ? (active.assistant_id ?? active.active_execution) : active.active_execution;
+      const id = by === 'reply' ? (active.assistantId ?? active.executionId) : active.executionId;
       if (id === requestedId)
-        return {
-          workspaceId,
-          sessionId,
-          userId: active.user_id,
-          executionId: active.active_execution,
-        };
+        return { workspaceId, sessionId, userId: active.userId, executionId: active.executionId };
       // Only the direct automatic continuation can inherit the previous Stop.
-      if (!active.active_input?.startsWith('inbox:')) return undefined;
+      if (!active.inputId.startsWith('inbox:')) return undefined;
     }
     type ReleaseTarget = {
       user_id: string;
@@ -985,7 +920,7 @@ export class InboxSqlite {
           'SELECT user_id,execution_id FROM inbox_releases WHERE workspace_id=? AND session_id=? ORDER BY rowid DESC LIMIT 1'
         )
         .get(workspaceId, sessionId) as ReleaseTarget | undefined);
-    if (!release || (active && active.active_input !== `inbox:${release.execution_id}`))
+    if (!release || (active && active.inputId !== `inbox:${release.execution_id}`))
       return undefined;
     const id =
       by === 'reply' ? (release.released_assistant ?? release.execution_id) : release.execution_id;
@@ -993,7 +928,7 @@ export class InboxSqlite {
       ? {
           workspaceId,
           sessionId,
-          userId: active?.user_id ?? release.user_id,
+          userId: active?.userId ?? release.user_id,
           executionId: release.execution_id,
         }
       : undefined;
@@ -1045,34 +980,19 @@ export class InboxSqlite {
         .prepare('INSERT INTO inbox_stops VALUES(?,?,?,?,?,?)')
         .run(s.workspaceId, s.sessionId, cancelId, executionId, s.userId, current.revision);
       this.supersedePrepared(s);
-      const active = this.activeExecution(s.workspaceId, s.sessionId);
-      if (active) {
-        this.decideActiveTurn(
-          s.workspaceId,
-          s.sessionId,
-          active.executionId,
-          active.inputId,
-          'canceled',
-          Date.parse(this.now())
-        );
+      if (current.active_execution && current.active_input) {
+        this.decideActiveTurn(s, current.active_execution, current.active_input, 'canceled');
       } else {
-        // A lost owner leaves the outcome unknown. Only an explicit Stop on
-        // its last reply may resolve that binding, even outside the recent page.
+        // Only an explicit Stop on the last released reply can resolve a lost owner.
         const interrupted = this.db
-          .prepare(`UPDATE inbox_turn_history SET status='canceled',ended_at=?
-          WHERE workspace_id=? AND session_id=? AND execution_id=? AND status IS NULL
-          AND assistant_id=(SELECT released_assistant FROM inbox_turn_control
-            WHERE workspace_id=? AND session_id=? AND released_execution=?)
+          .prepare(`UPDATE inbox_turn_history SET status='canceled',ended_at=@endedAt
+          WHERE workspace_id=@workspaceId AND session_id=@sessionId AND execution_id=@executionId
+            AND status IS NULL AND assistant_id=(SELECT released_assistant FROM inbox_turn_control
+              WHERE workspace_id=@workspaceId AND session_id=@sessionId AND released_execution=@executionId)
           RETURNING input_id`)
-          .get(
-            Date.parse(this.now()),
-            s.workspaceId,
-            s.sessionId,
-            executionId,
-            s.workspaceId,
-            s.sessionId,
-            executionId
-          ) as { input_id: string } | undefined;
+          .get({ ...s, executionId, endedAt: Date.parse(this.now()) }) as
+          | { input_id: string }
+          | undefined;
         if (interrupted)
           this.db
             .prepare(`UPDATE inbox_inputs SET canceled=1,cancellation_reason='user_stop'
@@ -1137,14 +1057,7 @@ export class InboxSqlite {
           'UPDATE inbox_inputs SET canceled=1,cancellation_reason=COALESCE(?,cancellation_reason) WHERE workspace_id=? AND session_id=? AND input_id=?'
         )
         .run(reason ?? null, s.workspaceId, s.sessionId, state.active_input);
-      this.decideActiveTurn(
-        s.workspaceId,
-        s.sessionId,
-        executionId,
-        state.active_input,
-        'canceled',
-        Date.parse(this.now())
-      );
+      this.decideActiveTurn(s, executionId, state.active_input, 'canceled');
       return true;
     });
   }
@@ -1273,26 +1186,25 @@ export class InboxSqlite {
       );
     });
   }
-  activeExecution(
-    workspaceId: string,
-    sessionId: string
-  ): (InboxScope & { inputId: string; executionId: string }) | undefined {
-    const row = this.db
-      .prepare(
-        'SELECT user_id,active_input,active_execution FROM inbox_sessions WHERE workspace_id=? AND session_id=? AND active_execution IS NOT NULL'
-      )
+  /** Resolve the visible reply in the same observation as the current input.
+   * Steer can replace both without changing the execution ID. */
+  private activeTurn(workspaceId: string, sessionId: string) {
+    return this.db
+      .prepare(`SELECT s.user_id AS userId, s.active_execution AS executionId,
+        COALESCE(s.active_input,'') AS inputId, h.assistant_id AS assistantId
+        FROM inbox_sessions s LEFT JOIN inbox_turn_history h
+          ON h.workspace_id=s.workspace_id AND h.session_id=s.session_id
+         AND h.execution_id=s.active_execution AND h.input_id=s.active_input
+        WHERE s.workspace_id=? AND s.session_id=? AND s.active_execution IS NOT NULL`)
       .get(workspaceId, sessionId) as
-      | { user_id: string; active_input: string | null; active_execution: string }
+      | { userId: string; executionId: string; inputId: string; assistantId: string | null }
       | undefined;
-    return row
-      ? {
-          workspaceId,
-          sessionId,
-          userId: row.user_id,
-          inputId: row.active_input ?? '',
-          executionId: row.active_execution,
-        }
-      : undefined;
+  }
+  activeExecution(workspaceId: string, sessionId: string) {
+    const active = this.activeTurn(workspaceId, sessionId);
+    if (!active) return;
+    const { userId, inputId, executionId } = active;
+    return { workspaceId, sessionId, userId, inputId, executionId };
   }
   release(event: InboxRelease): void {
     this.transaction(() => {

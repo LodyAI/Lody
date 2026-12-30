@@ -56,13 +56,12 @@ earlier write/projection optimizations did not remove.
   Native selection and selected-body hydration run under the same before/after
   event-cursor fence. Loro captures both synchronously before yielding; an async
   owner must supply its own coherent observation rather than stitch independent
-  reads together. Changed observations retry within a finite bound. Queue
-  promotion refreshes its exact current head and
-  preserves older terminal duplicate witnesses. RPC stash identities participate
-  in the same evidence query.
-- Cancellation checks and pending-inbox enumeration use the same scalar evidence.
-  Explicit replay, export, fork and history replacement retain full-read semantics.
-  No Native/SDK, wire format, signing, retention or durability change is introduced.
+  reads together. Queue promotion rechecks the head and the selected input
+  under the rewrite lease. Older terminal duplicates remain evidence. RPC
+  stash identities participate in the same query.
+- Roost [Stop and settlement](2026-12-30-roost-turn-control-isolation.md) use
+  bound identities and primary history. Replay, export, fork and history
+  replacement retain full-read semantics.
 
 ```mermaid
 flowchart LR
@@ -76,12 +75,10 @@ flowchart LR
 
 ## Ownership and failure behavior
 
-History/control updates retain their existing owners and order. Projection repair
-shares the Node history owner's serialized write queue; disposal drains that queue
-before releasing the Native lease. A caller does not gain a second history writer
-or cancellation authority over shared work. A partial repair has no valid marker;
-uncertain data cannot authorize dispatch. A cache maintenance failure does not
-erase a durable content receipt: the next read repairs authoritative state.
+The Node owner serializes content writes. Projection repairs share a build per
+observation outside that queue. Only the owner can retire a shared build. A
+partial repair cannot authorize dispatch or erase a durable content receipt.
+Readers rebuild from primary records after a cache maintenance failure.
 
 Pure selection/index planning is ordinary TypeScript; the existing Promise
 backend/dispatcher boundary and its unfinished lifecycle dependencies are unchanged.

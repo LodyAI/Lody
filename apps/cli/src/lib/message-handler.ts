@@ -11191,8 +11191,8 @@ export class MessageHandler {
       )
         return 'error';
       const backend = await createSessionBackend(doc, meta);
-      // Promotion and its crash recovery hold this same lease from selection
-      // through history acceptance and removal. Never cancel an admitted turn.
+      // Promotion rechecks the draft under this lease before accepting it.
+      // Withdrawal must finish before that check or observe the accepted turn.
       const release = this.executionService.tryAcquireSessionRewriteConflictLease(sessionId);
       if (!release) return 'error';
       try {

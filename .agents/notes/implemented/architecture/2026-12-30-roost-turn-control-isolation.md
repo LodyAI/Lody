@@ -33,6 +33,11 @@ outside the writer queue, rechecking generation and cursor before returning.
 A stale worker cannot certify a replacement build. A failed projection may delay
 its own queries and discovery of the next prompt.
 
+A read outside the writer can still prevent Stop if it holds the session
+rewrite lease. Queue promotion reads the projection first and validates the
+draft and its Stop status under the lease. Interrupted encrypted claims use
+primary history pages to find completion evidence while holding that lease.
+
 ## Where Stop takes effect
 
 [Session admission](../../../../specs/session-orchestration.md#idempotent-message-consumption)
@@ -42,7 +47,8 @@ gate. One SQLite transaction checks the execution, records the request ID,
 pauses the queue and invalidates earlier pending work. The Agent signal and
 [bounded cleanup](../bug-fix/2026-10-17-turn-release-survives-failure-handling.md)
 use the live handle. Mirroring draft state can follow. The watcher acknowledges
-only the applied marker and retries unconfirmed requests independently of dispatch.
+only the applied marker. Stop and repair share backoff logic. Each retains its
+own next read independently of dispatch.
 
 For a newly discovered identity the owner checks its primary creation against
 the saved cursor, including a retained generation when a branch changes. Admission
@@ -58,7 +64,10 @@ Steer can move the visible pair while retaining the execution ID. Submission is
 recorded at the transport fence. The first decision fixes the terminal status
 and end time. Ambiguous transport failure records `delivery_unknown` and prevents
 automatic replay. A later Stop can still pause pending work. Diagnostic release
-receipts do not establish the outcome.
+receipts can be absent after a successful release. They cannot distinguish
+an answered input from an uncertain submission. An automatic batch has no
+authority over a direct human turn. The existing Inbox transaction therefore
+owns the small binding and verdict, independent of those records.
 
 After release, on a watcher wake or on restart, the owner retries terminal work
 under the rewrite lease without sending another prompt. It checks the generation,
@@ -77,8 +86,9 @@ for [orphan replies](../bug-fix/2026-10-26-dead-turns-and-orphaned-queue.md).
 
 [Native execution tests](../../../../apps/cli/tests/roost-session-backend-contract-queries-part-2.test.ts)
 hold checkpoint or rebuild operations open through completion, failure and Stop.
-They reopen partial results and exercise a reply with 2,230 tool calls.
-[Watcher tests](../../../../apps/cli/tests/session-dispatch-watcher.test.ts)
-keep dispatch blocked during a failed repair and its retry. The fixtures use
-a simulated Agent. They do not establish recovery from an unavailable database,
+They reopen partial results, exercise a reply with 2,230 tool calls, and keep
+dispatch blocked through a failed repair, a busy rewrite lease and the arrival
+of a missing reply during a read. [Watcher tests](../../../../apps/cli/tests/session-dispatch-watcher.test.ts)
+exercise repeated Stop requests and stale queue observations. These tests use a
+simulated Agent. They do not establish recovery from an unavailable database,
 a blocked Native request lane or a provider that ignores cancellation.

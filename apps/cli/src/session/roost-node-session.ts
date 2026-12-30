@@ -3212,11 +3212,7 @@ const createNodeServicesForLease = async (
     checkpoint: RoostDispatchCheckpoint
   ) => {
     const cursor = BigInt(checkpoint.header.cursor);
-    const rows: RoostDispatchRow[] = [];
-    for (let from = 0; from < checkpoint.header.count; from += 500)
-      rows.push(
-        ...(await index.range(checkpoint, from, Math.min(checkpoint.header.count, from + 500)))
-      );
+    const rows = await inspectionRows(index, checkpoint);
     return {
       cursor,
       rows,
@@ -6232,11 +6228,7 @@ const createNodeServicesForLease = async (
       }),
     readHistorySelection: (select, options) =>
       inspectHistory(async (index, checkpoint, source) => {
-        const rows: RoostDispatchRow[] = [];
-        for (let from = 0; from < checkpoint.header.count; from += 500)
-          rows.push(
-            ...(await index.range(checkpoint, from, Math.min(checkpoint.header.count, from + 500)))
-          );
+        const rows = await inspectionRows(index, checkpoint);
         const selected = select(
           await historyQueryRows(rows, index, checkpoint, source, options?.transcriptVisibility)
         );

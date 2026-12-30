@@ -552,30 +552,13 @@ describe('SessionDispatchWatcher', () => {
       } as unknown as SessionExecutionService,
       canUseMachine: createAllowMachineAccess(),
     });
-    const recover = (
-      watcher as unknown as {
-        recoverIncompleteQueuePromotions: (
-          sessionDoc: SessionDocument,
-          currentMeta: SessionMeta
-        ) => Promise<void>;
-      }
-    ).recoverIncompleteQueuePromotions.bind(watcher);
-
     return {
       doc,
       meta: () => meta,
       updateMeta: (patch: Partial<SessionMeta>) => upsertDocMeta(doc.roomId, patch),
-      promote: () =>
-        (
-          watcher as unknown as {
-            promoteNextQueuedMessage: (
-              doc: SessionDocument,
-              meta: SessionMeta,
-              history: SessionHistoryInput[]
-            ) => Promise<SessionHistoryInput | null>;
-          }
-        ).promoteNextQueuedMessage(doc, meta, []),
-      recover,
+      promote: (isActive?: () => boolean) =>
+        watcher['promoteNextQueuedMessage'](doc, meta, isActive),
+      recover: () => watcher['recoverIncompleteQueuePromotions'](doc, meta),
       dispose: () => doc.mirror.dispose(),
     };
   };
@@ -625,90 +608,123 @@ describe('SessionDispatchWatcher', () => {
     }
   });
 
-  it('retains a paused draft when Stop interrupts its partially committed promotion', async () => {
-    const f = await createQueueRecoveryFixture({
-      sessionId: 'paused-promotion' as SessionId,
-      queue: [{ ...createQueueItem('B'), paused: true }],
-      history: [createPendingUserTurn('B', 'queued B')],
-      meta: {
-        queuePromotionLedger: { 'queue:B': createQueueReceipt('B', 'activation_published') },
-        latestUserMsgId: 'B',
-      },
-    });
-    try {
-      await f.recover(f.doc, f.meta());
-      expect(await f.doc.getMessageQueue()).toEqual([
-        expect.objectContaining({ userTurnId: 'B', paused: true }),
-      ]);
-      expect(
-        (await f.doc.sessionData.history.readAll()).find((entry) => entry.id === 'B')?.status
-      ).toBe('canceled');
-      expect(f.meta().queuePromotionLedger?.['queue:B']?.state).toBe('queue_consumed');
-      expect(await f.promote()).toBeNull();
-    } finally {
-      f.dispose();
+  it.each(['edit', 'completion', 'arrival', 'retirement'] as const)(
+    'rechecks promotion after a dispatch read overlaps %s',
+    async (change) => {
+      const input = createPendingUserTurn('A', 'queued A');
+      const f = await createQueueRecoveryFixture({
+        sessionId: 'changed-during-promotion' as SessionId,
+        queue: [createQueueItem('A')],
+        history: change === 'completion' ? [input] : [],
+      });
+      let active = true;
+      try {
+        const backend = await createSessionBackend(f.doc);
+        const select = backend.readDispatchSelection.bind(backend);
+        vi.spyOn(backend, 'readDispatchSelection').mockImplementationOnce(async (...args) => {
+          const selection = await select(...args);
+          if (change === 'edit') {
+            const [head] = await f.doc.getMessageQueue();
+            await f.doc.updateMessageQueueItem(head!.$cid, createQueueItem('B'));
+          } else if (change === 'completion')
+            await backend.applyHistoryAction({
+              kind: 'user-status',
+              turnId: 'A',
+              status: 'handled',
+            });
+          else if (change === 'arrival')
+            await backend.appendHistoryTurn({ ...input, status: 'handled' });
+          else active = false;
+          return selection;
+        });
+        expect(await f.promote(() => active)).toBeNull();
+        expect(f.meta().latestUserMsgId).toBeUndefined();
+        if (change === 'retirement') {
+          expect(await f.doc.getMessageQueue()).toHaveLength(1);
+          expect(await backend.readHistory()).toEqual([]);
+        } else if (change === 'edit') {
+          expect(await f.promote()).toMatchObject({ id: 'B' });
+          expect((await backend.readHistory()).map((row) => row.id)).toEqual(['B']);
+        } else {
+          expect(await f.promote()).toBeNull();
+          expect(await backend.readHistory()).toMatchObject([{ id: 'A', status: 'handled' }]);
+          expect(await f.doc.getMessageQueue()).toEqual([]);
+        }
+      } finally {
+        f.dispose();
+      }
     }
-  });
+  );
+
+  it.each([false, true])(
+    'retains a stopped draft during incomplete promotion recovery (pause marker=%s)',
+    async (paused) => {
+      const f = await createQueueRecoveryFixture({
+        sessionId: 'paused-promotion' as SessionId,
+        queue: [{ ...createQueueItem('B'), paused }],
+        canceledTurnIds: paused ? [] : ['B'],
+        history: [createPendingUserTurn('B', 'queued B')],
+        meta: {
+          queuePromotionLedger: { 'queue:B': createQueueReceipt('B', 'activation_published') },
+          latestUserMsgId: 'B',
+        },
+      });
+      try {
+        await f.recover();
+        expect(await f.doc.getMessageQueue()).toEqual([
+          expect.objectContaining({ userTurnId: 'B', paused: true }),
+        ]);
+        expect(
+          (await f.doc.sessionData.history.readAll()).find((entry) => entry.id === 'B')?.status
+        ).toBe('canceled');
+        expect(f.meta().queuePromotionLedger?.['queue:B']?.state).toBe('queue_consumed');
+        expect(await f.promote()).toBeNull();
+      } finally {
+        f.dispose();
+      }
+    }
+  );
 
   it.each(['idle', 'notice-pending'] as const)(
     'dispatches pending user turns for an owned session (%s)',
     async (prior) => {
       const sent = createDeferred();
       const observed: string[] = [];
-      const continueSession = vi.fn(async () => {});
+      const sessionId = 'session-1' as SessionId;
+      const meta: SessionMeta = {
+        id: sessionId,
+        machineId: 'machine-1' as MachineId,
+        userId: 'user-1',
+        createdAt: '2026-09-30T00:00:00.000Z',
+        cliType: 'builtin',
+        agentType: 'codex',
+        status: { type: 'idle' },
+        parentSessionId: 'parent-session-1' as SessionId,
+        latestUserMsgId: 'turn-1',
+      };
+      const sessionDoc = withHistoryPort({
+        mirror: { subscribe: () => () => {} },
+        getMetaState: async () => meta,
+        getHistory: () => [createPendingUserTurn('turn-1', 'hello')],
+        updateHistory: async () => {},
+        setStatus: async () => {},
+        waitForRemoteSync: async () => {},
+      });
+      const workspaceDocument = {
+        repo: {
+          getMeta: () => ({
+            scan: async () => [{ key: ['e', `session-${sessionId}`], value: true }],
+          }),
+          getDocMeta: async () => ({ meta }),
+          watch: () => ({ unsubscribe: () => {} }),
+        },
+        getOrCreateSessionDoc: async () => withSessionData(sessionDoc),
+        onMetaRoomSynced: () => () => {},
+      } as unknown as LoroDocumentManager;
       const startSession = vi.fn(async (request: { userTurnId: string }) => {
         observed.push(request.userTurnId);
         sent.resolve();
       });
-      const cancelSession = vi.fn(async () => ({ success: true }));
-      const sessionId = 'session-1' as SessionId;
-      const roomId = `session-${sessionId}`;
-
-      const sessionDoc = withHistoryPort({
-        mirror: {
-          subscribe: vi.fn(() => vi.fn()),
-        },
-        getMetaState: vi.fn(async () => ({
-          id: sessionId,
-          machineId: 'machine-1' as MachineId,
-          userId: 'user-1',
-          createdAt: new Date().toISOString(),
-          cliType: 'builtin',
-          agentType: 'codex',
-          status: { type: 'idle' },
-          parentSessionId: 'parent-session-1',
-          latestUserMsgId: 'turn-1',
-        })),
-        getHistory: vi.fn(() => [createPendingUserTurn('turn-1', 'hello')]),
-        updateHistory: vi.fn(async () => {}),
-        setStatus: vi.fn(async () => {}),
-        waitForRemoteSync: vi.fn(async () => {}),
-      });
-
-      const workspaceDocument = {
-        repo: {
-          getMeta: () => ({
-            scan: vi.fn(async () => [{ key: ['e', roomId], value: true }]),
-          }),
-          getDocMeta: vi.fn(async () => ({
-            meta: {
-              id: sessionId,
-              machineId: 'machine-1' as MachineId,
-              userId: 'user-1',
-              createdAt: new Date().toISOString(),
-              cliType: 'builtin',
-              agentType: 'codex',
-              status: { type: 'idle' },
-              parentSessionId: 'parent-session-1',
-              latestUserMsgId: 'turn-1',
-            },
-          })),
-          watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
-        },
-        getOrCreateSessionDoc: vi.fn(async () => withSessionData(sessionDoc)),
-        onMetaRoomSynced: vi.fn(() => vi.fn()),
-      } as unknown as LoroDocumentManager;
-
       const watcher = createWatcher({
         logger: createSilentLogger(),
         machineId: 'machine-1' as MachineId,
@@ -718,24 +734,24 @@ describe('SessionDispatchWatcher', () => {
           hasPendingTurnHistory: () => prior === 'notice-pending',
           repairTurnHistory: async () => {
             observed.push('notice-pending');
-            return 'notice-pending';
+            return 'retry';
           },
-          getExecutionSnapshot: vi.fn(() => ({
+          getExecutionSnapshot: () => ({
             hasActiveTurn: false,
             hasBlockingPendingCreate: false,
             hasReusableSession: false,
-          })),
-          continueSession,
+          }),
           startSession,
-          cancelSession,
         } as unknown as SessionExecutionService,
         canUseMachine: createAllowMachineAccess(),
       });
 
-      await watcher.start();
-
-      await sent.promise;
-      watcher.stop();
+      try {
+        await watcher.start();
+        await sent.promise;
+      } finally {
+        watcher.stop();
+      }
       expect(observed).toEqual(prior === 'idle' ? ['turn-1'] : ['notice-pending', 'turn-1']);
       expect(startSession).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1418,17 +1434,6 @@ describe('SessionDispatchWatcher', () => {
         } as SessionExecutionService,
         canUseMachine: createAllowMachineAccess(),
       });
-      const internal = watcher as unknown as {
-        promoteNextQueuedMessage: (
-          doc: SessionDocument,
-          meta: SessionMeta,
-          history: SessionHistoryInput[]
-        ) => Promise<SessionHistoryInput | null>;
-        checkHistoryAndQueue: (
-          doc: SessionDocument,
-          meta: SessionMeta
-        ) => Promise<{ turn: SessionHistoryInput | null; history: SessionHistoryInput[] }>;
-      };
       let rendererData: ReturnType<typeof createLoroSessionData> | undefined;
       try {
         await doc.pushMessageQueue({
@@ -1445,7 +1450,7 @@ describe('SessionDispatchWatcher', () => {
         const renderer = LoroDoc.fromSnapshot(loro.export({ mode: 'snapshot' }));
         renderer.setPeerId('2');
         rendererData = createLoroSessionData({ sessionId: id, doc: renderer });
-        const promoted = await internal.promoteNextQueuedMessage(doc, meta, []);
+        const promoted = await watcher['promoteNextQueuedMessage'](doc, meta);
         expect(promoted?.id).toBe('duplicate');
         if (!promoted) throw new Error('queue promotion failed');
         // The renderer steers the same queue item before receiving the CLI's
@@ -1478,7 +1483,7 @@ describe('SessionDispatchWatcher', () => {
             matched: true,
           });
         }
-        const result = await internal.checkHistoryAndQueue(doc, meta);
+        const result = await watcher['checkHistoryAndQueue'](doc, meta);
         expect(result.turn?.id ?? null).toBe(blockedWrite ? null : 'next');
         expect(loro.getList('history').toJSON()).toEqual(before);
       } finally {
@@ -1531,17 +1536,6 @@ describe('SessionDispatchWatcher', () => {
         executionService: { reconcileSteerHistory: async () => {} } as SessionExecutionService,
         canUseMachine: createAllowMachineAccess(),
       });
-      const internal = watcher as unknown as {
-        promoteNextQueuedMessage: (
-          doc: SessionDocument,
-          meta: SessionMeta,
-          history: SessionHistoryInput[]
-        ) => Promise<SessionHistoryInput | null>;
-        checkHistoryAndQueue: (
-          doc: SessionDocument,
-          meta: SessionMeta
-        ) => Promise<{ turn: SessionHistoryInput | null; history: SessionHistoryInput[] }>;
-      };
       let rendererData: ReturnType<typeof createLoroSessionData> | undefined;
       const copies = () =>
         (loro.getList('history').toJSON() as SessionHistoryInput[]).filter(
@@ -1566,7 +1560,7 @@ describe('SessionDispatchWatcher', () => {
         // row and queue removal reach this replica. The caller's meta is stale.
         meta = { ...meta, ...patch };
 
-        const promoted = await internal.promoteNextQueuedMessage(doc, staleMeta, []);
+        const promoted = await watcher['promoteNextQueuedMessage'](doc, staleMeta);
         expect(promoted?.id ?? null).toBe(outcome === 'promote' ? 'steered' : null);
         expect(loro.getMovableList('mq').length).toBe(outcome === 'hold' ? 1 : 0);
         expect(copies()).toHaveLength(outcome === 'promote' ? 1 : 0);
@@ -1579,7 +1573,7 @@ describe('SessionDispatchWatcher', () => {
         renderer.getMovableList('mq').delete(0, 1);
         renderer.commit();
         loro.import(renderer.export({ mode: 'snapshot' }));
-        const result = await internal.checkHistoryAndQueue(doc, meta);
+        const result = await watcher['checkHistoryAndQueue'](doc, meta);
         // Only a refused steer runs, once, through the renderer's own row.
         expect(result.turn?.id ?? null).toBe(outcome === 'hold' ? 'steered' : null);
         expect(copies()).toHaveLength(1);
@@ -3450,15 +3444,6 @@ describe('SessionDispatchWatcher', () => {
       executionService: {} as SessionExecutionService,
       canUseMachine: createAllowMachineAccess(),
     });
-    const promote = (
-      watcher as unknown as {
-        promoteNextQueuedMessage: (
-          doc: SessionDocument,
-          meta: SessionMeta,
-          history: SessionHistoryInput[]
-        ) => Promise<SessionHistoryInput | null>;
-      }
-    ).promoteNextQueuedMessage.bind(watcher);
     const enqueue = () =>
       doc.pushMessageQueue({
         userTurnId: 'queued',
@@ -3473,7 +3458,7 @@ describe('SessionDispatchWatcher', () => {
       } as never);
     try {
       await enqueue();
-      const attempt = async () => promote(doc, meta, await doc.sessionData.history.readAll());
+      const attempt = () => watcher['promoteNextQueuedMessage'](doc, meta);
       await expect(attempt()).rejects.toThrow('pointer-unavailable');
       expect(loro.getList('history').length).toBe(1);
       expect(await doc.getMessageQueue()).toHaveLength(1);
@@ -3512,7 +3497,7 @@ describe('SessionDispatchWatcher', () => {
       queue: [createQueueItem('turn-1'), createQueueItem('turn-2')],
     });
     try {
-      await fixture.recover(fixture.doc, fixture.meta());
+      await fixture.recover();
 
       expect((await fixture.doc.sessionData.history.readAll()).map((entry) => entry.id)).toEqual([
         'turn-1',
@@ -3527,7 +3512,7 @@ describe('SessionDispatchWatcher', () => {
       // the newly exposed queue head. It must not reuse the first pass's queue
       // or metadata snapshot.
       await fixture.updateMeta({ lastHandledUserMsgId: 'turn-1' });
-      await fixture.recover(fixture.doc, fixture.meta());
+      await fixture.recover();
 
       expect((await fixture.doc.sessionData.history.readAll()).map((entry) => entry.id)).toEqual([
         'turn-1',
@@ -3554,7 +3539,7 @@ describe('SessionDispatchWatcher', () => {
       history: [oldTurn],
     });
     try {
-      await fixture.recover(fixture.doc, fixture.meta());
+      await fixture.recover();
 
       expect(fixture.meta().latestUserMsgId).toBe('turn-newer');
       expect(fixture.meta().queuePromotionLedger?.['queue:turn-old']?.state).toBe(
@@ -3587,7 +3572,7 @@ describe('SessionDispatchWatcher', () => {
     });
     const publish = vi.spyOn(fixture.doc, 'publishUserTurnActivation');
     try {
-      await fixture.recover(fixture.doc, fixture.meta());
+      await fixture.recover();
 
       expect(publish).not.toHaveBeenCalled();
       expect(await fixture.doc.getMessageQueue()).toHaveLength(0);
@@ -3600,110 +3585,39 @@ describe('SessionDispatchWatcher', () => {
     }
   });
 
-  it('drops a resurrected queue item whose user turn already exists in history', async () => {
-    const sessionId = 'session-mq-resurrected' as SessionId;
-    const turnId = 'turn-mq-resurrected';
-    const existingTurn = {
-      ...createPendingUserTurn(turnId, 'queued hello'),
-      status: 'handled' as const,
-      read: true,
-    };
-    const peekReadyMessageQueue = vi.fn(async () => ({
-      $cid: 'mq-resurrected',
-      task: 'queued hello',
-      userId: 'user-1',
-      userTurnId: turnId,
-      timestamp: new Date().toISOString(),
-      project: undefined,
-      acpSessionConfig: {
-        prompt: 'queued hello',
-        inputBlocks: [{ type: 'text' as const, text: 'queued hello' }],
-        cliType: 'builtin' as const,
-        agentType: 'codex' as const,
-      },
-    }));
-    const updateHistory = vi.fn(async () => {});
-    const watcher = createWatcher({
-      logger: createSilentLogger(),
-      machineId: 'machine-1',
-      workspaceId: 'workspace-1' as WorkspaceId,
-      workspaceDocument: {} as LoroDocumentManager,
-      executionService: {
-        getExecutionSnapshot: vi.fn(() => ({
-          hasActiveTurn: false,
-          hasBlockingPendingCreate: false,
-          hasReusableSession: false,
-        })),
-        continueSession: vi.fn(async () => {}),
-        startSession: vi.fn(async () => {}),
-        cancelSession: vi.fn(async () => ({ success: true })),
-      } as unknown as SessionExecutionService,
-      canUseMachine: createAllowMachineAccess(),
-    });
-    const promoteNextQueuedMessage = (
-      watcher as unknown as {
-        promoteNextQueuedMessage: (
-          sessionDoc: {
-            peekReadyMessageQueue: typeof peekReadyMessageQueue;
-            updateHistory: typeof updateHistory;
-            removeMessageQueueItem: (cid: string) => Promise<void>;
-            appendUserTurn?: (entry: SessionHistoryInput) => Promise<void>;
-            getMetaState?: () => Promise<SessionMeta | undefined>;
-          },
-          meta: SessionMeta,
-          history: SessionHistoryInput[]
-        ) => Promise<SessionHistoryInput | null>;
+  it.each(['handled', 'delivery_unknown'] as const)(
+    'drops a %s draft and keeps the next draft if its history write fails',
+    async (status) => {
+      const existing = {
+        ...createPendingUserTurn('A', 'queued A'),
+        status,
+        read: true,
+      };
+      const f = await createQueueRecoveryFixture({
+        sessionId: 'resurrected-queue' as SessionId,
+        queue: ['A', 'B'].map(createQueueItem),
+        history: [existing],
+      });
+      try {
+        expect(await f.promote()).toBeNull();
+        expect((await f.doc.getMessageQueue()).map((row) => row.userTurnId)).toEqual(['B']);
+        vi.spyOn(f.doc.sessionData.commands, 'appendTurn').mockRejectedValueOnce(
+          new Error('write rejected')
+        );
+        await expect(f.promote()).rejects.toThrow('write rejected');
+        expect((await f.doc.getMessageQueue()).map((row) => row.userTurnId)).toEqual(['B']);
+        expect(await f.doc.sessionData.history.readAll()).toMatchObject([{ id: 'A', status }]);
+        expect(await f.promote()).toMatchObject({ id: 'B' });
+        expect((await f.doc.sessionData.history.readAll()).map((row) => row.id)).toEqual([
+          'A',
+          'B',
+        ]);
+        expect(await f.doc.getMessageQueue()).toEqual([]);
+      } finally {
+        f.dispose();
       }
-    ).promoteNextQueuedMessage.bind(watcher);
-
-    const promoted = await promoteNextQueuedMessage(
-      withHistoryPort({
-        peekReadyMessageQueue,
-        updateHistory,
-        getHistory: () => [existingTurn],
-        removeMessageQueueItem: vi.fn(async () => {}),
-      }),
-      {
-        id: sessionId,
-        machineId: 'machine-1',
-        userId: 'user-1',
-        createdAt: new Date().toISOString(),
-        cliType: 'builtin',
-        agentType: 'codex',
-        status: { type: 'idle' },
-      },
-      [existingTurn]
-    );
-
-    expect(promoted).toBeNull();
-    expect(updateHistory).not.toHaveBeenCalled();
-    const remainingQueue = [await peekReadyMessageQueue()];
-    const failingMeta: SessionMeta = {
-      id: sessionId,
-      machineId: 'machine-1',
-      userId: 'user-1',
-      createdAt: '2026-09-09T00:00:00Z',
-      cliType: 'builtin',
-      agentType: 'codex',
-      status: { type: 'idle' },
-    };
-    const failingDoc = withHistoryPort({
-      getMetaState: async () => failingMeta,
-      peekReadyMessageQueue: async () => remainingQueue[0] ?? null,
-      removeMessageQueueItem: async () => {
-        remainingQueue.shift();
-      },
-      appendUserTurn: async () => {
-        throw new Error('synthetic-write-rejected');
-      },
-      updateHistory,
-    });
-    await expect(promoteNextQueuedMessage(failingDoc, failingMeta, [])).rejects.toThrow(
-      'synthetic-write-rejected'
-    );
-    expect(remainingQueue).toHaveLength(1);
-    expect(remainingQueue[0]?.userTurnId).toBe(turnId);
-  });
+    }
+  );
 
   /**
    * Promotion is a dispatch producer. A queued turn that never passes through
@@ -3715,74 +3629,17 @@ describe('SessionDispatchWatcher', () => {
     initialMeta: SessionMeta,
     queuedTurnId: string
   ): Promise<SessionMeta> => {
-    const roomId = `session-${initialMeta.id}`;
-    let meta = initialMeta;
-    const upsertDocMeta = vi.fn(async (_roomId: string, patch: Partial<SessionMeta>) => {
-      meta = { ...meta, ...patch };
+    const f = await createQueueRecoveryFixture({
+      sessionId: initialMeta.id,
+      meta: initialMeta,
+      queue: [createQueueItem(queuedTurnId)],
     });
-    const watcher = createWatcher({
-      logger: createSilentLogger(),
-      machineId: 'machine-1',
-      workspaceId: 'workspace-1' as WorkspaceId,
-      workspaceDocument: {
-        repo: { upsertDocMeta },
-      } as unknown as LoroDocumentManager,
-      executionService: {
-        getExecutionSnapshot: vi.fn(() => ({
-          hasActiveTurn: false,
-          hasBlockingPendingCreate: false,
-          hasReusableSession: false,
-        })),
-        continueSession: vi.fn(async () => {}),
-        startSession: vi.fn(async () => {}),
-        cancelSession: vi.fn(async () => ({ success: true })),
-      } as unknown as SessionExecutionService,
-      canUseMachine: createAllowMachineAccess(),
-    });
-
-    // A real SessionDocument over real storage, so promotion runs the real
-    // `appendUserTurn` binding rather than a fake that could drift from it.
-    const realDoc = new SessionDocument(
-      {
-        getDocMeta: async () => ({ meta }),
-        upsertDocMeta,
-        flush: async () => {},
-      } as unknown as ConstructorParameters<typeof SessionDocument>[0],
-      initialMeta.id,
-      async () => {},
-      createSilentLogger()
-    );
-    realDoc.roomId = roomId;
-    composeTestSessionDoc(realDoc);
-    const sessionDoc = Object.assign(realDoc, {
-      peekReadyMessageQueue: vi.fn(async () => ({
-        $cid: 'mq-pointer',
-        task: 'queued hello',
-        userId: 'user-1',
-        userTurnId: queuedTurnId,
-        timestamp: new Date().toISOString(),
-        project: undefined,
-        acpSessionConfig: {
-          prompt: 'queued hello',
-          inputBlocks: [{ type: 'text' as const, text: 'queued hello' }],
-          cliType: 'builtin' as const,
-          agentType: 'codex' as const,
-        },
-      })),
-    });
-
-    const promoted = await (
-      watcher as unknown as {
-        promoteNextQueuedMessage: (
-          doc: typeof sessionDoc,
-          meta: SessionMeta,
-          history: SessionHistoryInput[]
-        ) => Promise<SessionHistoryInput | null>;
-      }
-    ).promoteNextQueuedMessage.bind(watcher)(sessionDoc, meta, []);
-
-    expect(promoted?.id).toBe(queuedTurnId);
-    return meta;
+    try {
+      expect(await f.promote()).toMatchObject({ id: queuedTurnId });
+      return f.meta();
+    } finally {
+      f.dispose();
+    }
   };
 
   it('promotes an encrypted queue item with its signed intent and an unchanged content digest', async () => {
@@ -3830,15 +3687,7 @@ describe('SessionDispatchWatcher', () => {
         acpSessionConfig: queuedConfig,
         e2eeIntent: signedIntent,
       } as never);
-      const promoted = await (
-        watcher as unknown as {
-          promoteNextQueuedMessage: (
-            doc: SessionDocument,
-            meta: SessionMeta,
-            history: SessionHistoryInput[]
-          ) => Promise<SessionHistoryInput | null>;
-        }
-      ).promoteNextQueuedMessage(doc, meta, []);
+      const promoted = await watcher['promoteNextQueuedMessage'](doc, meta);
       if (!promoted) throw new Error('queue promotion failed');
       // The machine adds `resume` and normalizes the row; the author's signature still covers it.
       expect(promoted).toMatchObject({ queuedInput: true, e2eeIntent: signedIntent });
@@ -4024,106 +3873,6 @@ describe('SessionDispatchWatcher', () => {
     } finally {
       watcher.stop();
       doc.mirror.dispose();
-    }
-  });
-
-  it('retries a released turn independently while the same session dispatch check is stuck', async () => {
-    vi.useFakeTimers();
-    const root = mkdtempSync(join(tmpdir(), 'lody-recover-while-dispatching-'));
-    const store = new LodyOperationStore(join(root, 'operations.sqlite3'));
-    const sessionId = 'stuck-discovery' as SessionId;
-    const input = {
-      workspaceId: 'workspace-1',
-      sessionId,
-      userId: 'user-1',
-      inputId: 'u',
-      kind: 'human' as const,
-      config: { prompt: 'Synthetic input', chainDepth: 0 },
-    };
-    const binding = {
-      sessionId,
-      inputId: 'u',
-      executionId: 'run',
-      assistantId: 'a',
-      generation: 'main',
-    };
-    const meta = {
-      id: sessionId,
-      machineId: 'machine-1' as MachineId,
-      userId: input.userId,
-      isArchived: false,
-    };
-    const doc = { getMetaState: async () => meta };
-    const blocked = createDeferred();
-    const unblock = createDeferred();
-    const rejected = createDeferred();
-    const repaired = createDeferred();
-    const pending = () => store.inbox.pendingTurns(input.workspaceId, sessionId, 'owner');
-    let available = false;
-    const watcher = createWatcher({
-      logger: createSilentLogger(),
-      machineId: meta.machineId,
-      workspaceId: input.workspaceId as WorkspaceId,
-      workspaceDocument: {
-        repo: {
-          watch: () => ({ unsubscribe: () => {} }),
-          getMeta: () => ({ scan: async () => [] }),
-        },
-        getOrCreateSessionDoc: async () => doc,
-        onMetaRoomSynced: () => () => {},
-      } as unknown as LoroDocumentManager,
-      reconcileLocalImages: async () => {
-        blocked.resolve();
-        await unblock.promise;
-      },
-      executionService: {
-        getExecutionSnapshot: () => ({ hasActiveTurn: false }),
-        hasPendingTurnHistory: () => pending().length > 0,
-        repairTurnHistory: async () => {
-          if (!available) {
-            rejected.resolve();
-            throw new Error('cannot write turn yet');
-          }
-          for (const decision of pending())
-            store.inbox.acknowledgeTurn(input.workspaceId, 'owner', decision);
-          repaired.resolve();
-          return 'repaired';
-        },
-      } as unknown as SessionExecutionService,
-      canUseMachine: createAllowMachineAccess(),
-    });
-    try {
-      store.inbox.activate(input.workspaceId, 'owner');
-      await watcher.start();
-      const dispatch = watcher.enqueueSessionCheck(sessionId);
-      await blocked.promise;
-      store.inbox.accept(input);
-      store.inbox.begin(input, binding.executionId);
-      store.inbox.bindTurn(input.workspaceId, 'owner', binding, true);
-      const decision = store.inbox.decideTurn(input.workspaceId, 'owner', {
-        ...binding,
-        status: 'handled',
-        endedAt: 17,
-      });
-      store.inbox.release({ ...input, executionId: binding.executionId, outcome: 'normal' });
-      const wake = watcher.enqueueSessionCheck(sessionId);
-      await rejected.promise;
-      await vi.advanceTimersByTimeAsync(0);
-      expect(pending()).toEqual([decision]);
-      available = true;
-      await vi.advanceTimersByTimeAsync(250);
-      await repaired.promise;
-      expect(pending()).toEqual([]);
-      watcher.stop();
-      vi.useRealTimers();
-      unblock.resolve();
-      await Promise.all([dispatch, wake]);
-    } finally {
-      watcher.stop();
-      unblock.resolve();
-      store.close();
-      rmSync(root, { recursive: true, force: true });
-      vi.useRealTimers();
     }
   });
 

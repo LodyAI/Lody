@@ -35,7 +35,6 @@ import {
   getPendingUserTurnActivationId,
   hasPendingUserTurnActivation,
   readMessageAuthor,
-  resolveSessionHistoryStatus,
 } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
 import type { TonboHoldHandle } from '@/lib/tonbo-hold';
@@ -53,6 +52,7 @@ import {
   findNextDispatchableUserTurn,
   findLastHistoryEntry,
   isActivationAwaitingHistory,
+  isTerminalInputStatus,
   resolveDispatchTurnInput,
   resolveDispatchAcpSessionId,
   resolveResumableAcpSessionId,
@@ -71,7 +71,12 @@ import { resolveSessionLaunchConfig } from './session-launch-config-resolver';
 import type { SessionAccessPolicyService } from './session-access-policy';
 import { mapWithConcurrency } from '@/lib/bounded-concurrency';
 import { listAliveRoomIds } from '@/lib/loro/repo-existence';
-import { createSessionBackend, type SessionBackend } from './session-backend';
+import {
+  createSessionBackend,
+  pauseQueuedDrafts,
+  queuedInputId,
+  type SessionBackend,
+} from './session-backend';
 import { sameDispatchEntry, type SessionDispatchEntry } from './session-dispatch-history';
 
 const SESSION_RECONCILE_CONCURRENCY = 4;
@@ -195,7 +200,13 @@ type SessionReconcileOptions = {
   lifecycleGeneration?: number;
 };
 
-type ControlRetry = { attempt: number; fiber?: Fiber.Fiber<void, never> };
+type ControlKind = 'cancel' | 'settlement';
+type ControlCheck = {
+  attempt: number;
+  fiber?: Fiber.Fiber<void, never>;
+  work?: Promise<boolean>;
+  queued?: boolean;
+};
 type SessionCheckOptions = {
   /** Resolve after room/history probing, before a potentially long agent turn. */
   resolveAfterInitialProbe?: boolean;
@@ -354,7 +365,7 @@ const isConfigOptionValueRecord = (
  *
  * ### Concurrency Model
  *
- * Each session has two independent serialized promise chains:
+ * Each session serializes dispatch, Stop and terminal history repair independently.
  * - `sessionCheckChains` — at most one `maybeHandleSession` runs per session at a time.
  *   If multiple events fire while a check is in progress, exactly one follow-up check
  *   runs after it completes (coalescing): `enqueueSessionCheck` reuses the queued,
@@ -366,8 +377,8 @@ const isConfigOptionValueRecord = (
  *   ever yielding to timers (observed: 42 s of event-loop starvation). A check that
  *   follows another one in the chain also yields one macrotask first, so even a
  *   real drain cannot starve timers or the Loro heartbeat.
- * - `cancelCheckChains` — same pattern for cancel requests. Separate from dispatch
- *   so that a cancel can be processed without waiting for a long-running dispatch.
+ * - `controlChecks` — Stop and repair each coalesce one follow-up read. Neither
+ *   waits for dispatch to finish reading an optional history projection.
  *
  * ### Turn-Finding Retry Strategy
  *
@@ -450,25 +461,15 @@ export class SessionDispatchWatcher {
   private readonly sessionInitialProbes = new Map<SessionId, Set<InitialProbeRecord>>();
 
   /**
-   * Per-session serialized promise chains for cancel checks.
-   * Separate from `sessionCheckChains` so cancels are not blocked by long dispatches.
-   */
-  private readonly cancelCheckChains = new Map<
-    SessionId,
-    { started: boolean; work: Promise<void> }
-  >();
-
-  /**
    * Tracks the last Stop marker processed per session (legacy markers are turn IDs).
    * RPC and the durable control payload share one request; a new Stop for the same execution
    * has a new request identity.
    */
   private readonly cancelSeenTurn = new Map<SessionId, string>();
-  private readonly controlRetries = {
-    cancel: new Map<SessionId, ControlRetry>(),
-    settlement: new Map<SessionId, ControlRetry>(),
+  private readonly controlChecks = {
+    cancel: new Map<SessionId, ControlCheck>(),
+    settlement: new Map<SessionId, ControlCheck>(),
   };
-  private readonly historyChecks = new Map<SessionId, Promise<boolean>>();
 
   /**
    * User turns pushed via `session/dispatch-turn` RPC, keyed by userTurnId.
@@ -589,10 +590,8 @@ export class SessionDispatchWatcher {
     }
     this.sessionInitialProbes.clear();
     this.sessionCheckChains.clear();
-    this.cancelCheckChains.clear();
-    this.historyChecks.clear();
     for (const kind of ['cancel', 'settlement'] as const)
-      for (const id of this.controlRetries[kind].keys()) this.clearControlRetry(id, kind);
+      for (const id of this.controlChecks[kind].keys()) this.clearControlCheck(id, kind);
     this.cancelSeenTurn.clear();
     this.rpcTurnStash.clear();
     this.turnSourceHints.clear();
@@ -671,7 +670,7 @@ export class SessionDispatchWatcher {
     // A previous dispatch can still be waiting on its projection. Repair
     // known outcomes even if the next check is coalesced behind that wait.
     if (existing && this.started && this.isLifecycleActive(lifecycleGeneration))
-      void this.checkTurnHistory(sessionId, lifecycleGeneration)?.catch(() => {});
+      this.enqueueControlCheck(sessionId, 'settlement', lifecycleGeneration);
     if (options.reuseExistingCheck === true && existing !== undefined) {
       const probes = this.sessionInitialProbes.get(sessionId);
       const activeProbe = [...(probes ?? [])].find((probe) => probe.started && !probe.settled);
@@ -1018,126 +1017,90 @@ export class SessionDispatchWatcher {
     return this.turnSourceHints.get(key) ?? 'crdt';
   }
 
-  private checkTurnHistory(
+  /** A wake during a read can carry the last missing turn or a newer Stop.
+   * Keep one follow-up per kind, including when the dispatch chain is stuck. */
+  private enqueueControlCheck(
     sessionId: SessionId,
+    kind: ControlKind,
     generation?: number,
     opened?: SessionDocumentHandle
   ) {
-    const existing = this.historyChecks.get(sessionId);
-    if (existing) return existing;
+    const checks = this.controlChecks[kind];
+    const state = checks.get(sessionId) ?? { attempt: 0 };
+    if (state.queued) return state.work;
     const service = this.deps.executionService;
-    if (!service.hasPendingTurnHistory?.(sessionId)) {
-      this.clearControlRetry(sessionId, 'settlement');
+    if (
+      kind === 'settlement' &&
+      !state.work &&
+      (!service.hasPendingTurnHistory?.(sessionId) ||
+        service.getExecutionSnapshot(sessionId).hasActiveTurn)
+    ) {
+      this.clearControlCheck(sessionId, kind);
       return;
     }
-    if (service.getExecutionSnapshot(sessionId).hasActiveTurn) return;
-    const check = async () => {
-      const doc = opened ?? (await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId));
-      if (!opened) {
-        const meta = await doc.getMetaState();
-        if (meta?.machineId !== this.deps.machineId || meta.isArchived) return 'unchanged' as const;
-      }
-      if (!this.isLifecycleActive(generation)) return 'unchanged' as const;
-      return service.repairTurnHistory(sessionId, doc);
-    };
-    const task = check()
-      .then(
-        (progress) => {
-          if (this.isLifecycleActive(generation)) {
-            if (progress === 'notice-pending' && generation !== undefined)
-              this.retryControl(sessionId, generation, 'settlement');
-            else this.clearControlRetry(sessionId, 'settlement');
-          }
-          return progress !== 'unchanged';
-        },
-        (error) => {
-          if (generation !== undefined && this.isLifecycleActive(generation)) {
-            this.deps.logger.warn(
-              `[${sessionId}] Turn history repair deferred: ${formatErrorMessage(error)}`
-            );
-            this.retryControl(sessionId, generation, 'settlement');
-          }
-          throw error;
+    checks.set(sessionId, state);
+    state.queued = true;
+    const current = () => checks.get(sessionId) === state && this.isLifecycleActive(generation);
+    const check = async (changed: boolean) => {
+      state.queued = false;
+      if (!current()) return false;
+      let retry = false;
+      try {
+        if (kind === 'cancel') {
+          await this.maybeHandleCancelRequest(sessionId, generation);
+          return false;
         }
-      )
-      .finally(() => {
-        if (this.historyChecks.get(sessionId) === task) this.historyChecks.delete(sessionId);
-      });
-    this.historyChecks.set(sessionId, task);
-    void this.clientLossTasks.track(task);
-    return task;
-  }
-
-  /** Enqueue a cancel check (separate chain from dispatch — see class doc). */
-  private enqueueCancelCheck(sessionId: SessionId, lifecycleGeneration?: number): Promise<void> {
-    const previous = this.cancelCheckChains.get(sessionId);
-    // All mirror changes before the next check starts need one fresh marker read,
-    // even when an earlier Stop is still waiting for a durable acknowledgement.
-    if (previous && !previous.started) return previous.work;
-    const next = {
-      started: false,
-      work: (previous?.work ?? Promise.resolve())
-        .catch(() => {})
-        .then(async () => {
-          next.started = true;
-          if (
-            lifecycleGeneration !== undefined &&
-            (!this.started || lifecycleGeneration !== this.lifecycleGeneration)
-          ) {
-            return;
-          }
-          try {
-            await this.maybeHandleCancelRequest(sessionId, lifecycleGeneration);
-            this.clearControlRetry(sessionId, 'cancel');
-          } catch (error) {
-            if (!this.started || lifecycleGeneration !== this.lifecycleGeneration) return;
-            this.deps.logger.warn(
-              `[${sessionId}] Stop not confirmed: ${formatErrorMessage(error)}`
-            );
-            this.retryControl(sessionId, lifecycleGeneration, 'cancel');
-          }
-        })
-        .finally(() => {
-          if (this.cancelCheckChains.get(sessionId) === next) {
-            this.cancelCheckChains.delete(sessionId);
-          }
-        }),
+        const doc = opened ?? (await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId));
+        if (!opened) {
+          const meta = await doc.getMetaState();
+          if (meta?.machineId !== this.deps.machineId || meta.isArchived) return false;
+        }
+        if (!current()) return false;
+        const progress = await service.repairTurnHistory(sessionId, doc);
+        retry = progress === 'retry';
+        return changed || progress !== 'unchanged';
+      } catch (error) {
+        retry = true;
+        const reason = kind === 'cancel' ? 'Stop not confirmed' : 'Turn history repair deferred';
+        if (current())
+          this.deps.logger.warn(`[${sessionId}] ${reason}: ${formatErrorMessage(error)}`);
+        if (kind === 'settlement') throw error;
+        return false;
+      } finally {
+        if (current() && !state.queued) {
+          state.work = undefined;
+          if (retry && generation !== undefined) this.retryControl(sessionId, generation, kind);
+          else this.clearControlCheck(sessionId, kind);
+        }
+      }
     };
-    this.cancelCheckChains.set(sessionId, next);
-    void this.clientLossTasks.track(next.work);
-    void next.work.catch(() => undefined);
-    return next.work;
+    const prior = state.work?.catch(() => false) ?? Promise.resolve(false);
+    state.work = this.clientLossTasks.track(prior.then(check));
+    void state.work.catch(() => {});
+    return state.work;
   }
 
-  private clearControlRetry(
-    sessionId: SessionId,
-    kind: keyof SessionDispatchWatcher['controlRetries']
-  ) {
-    const retries = this.controlRetries[kind];
+  private clearControlCheck(sessionId: SessionId, kind: ControlKind) {
+    const retries = this.controlChecks[kind];
     const retry = retries.get(sessionId);
     retries.delete(sessionId);
     if (retry?.fiber) void Effect.runPromise(Fiber.interrupt(retry.fiber)).catch(() => {});
   }
 
   /** Control delivery must recover even if history dispatch never wakes again. */
-  private retryControl(
-    sessionId: SessionId,
-    generation: number,
-    kind: keyof SessionDispatchWatcher['controlRetries']
-  ) {
-    const retries = this.controlRetries[kind];
-    const retry = retries.get(sessionId) ?? { attempt: 0 };
-    if (retry.fiber) return;
+  private retryControl(sessionId: SessionId, generation: number, kind: ControlKind) {
+    const retries = this.controlChecks[kind];
+    const retry = retries.get(sessionId);
+    if (!retry || retry.fiber) return;
     const delay = Math.min(250 * 2 ** retry.attempt, 5000);
     retry.attempt = Math.min(retry.attempt + 1, 5);
-    retries.set(sessionId, retry);
     retry.fiber = Effect.runFork(
       Effect.sleep(delay).pipe(
         Effect.andThen(
           Effect.sync(() => {
             if (retries.get(sessionId) !== retry) return;
             retry.fiber = undefined;
-            if (kind === 'cancel') void this.enqueueCancelCheck(sessionId, generation);
+            if (kind === 'cancel') void this.enqueueControlCheck(sessionId, 'cancel', generation);
             else void this.enqueueSessionCheck(sessionId, { lifecycleGeneration: generation });
           })
         )
@@ -1429,10 +1392,8 @@ export class SessionDispatchWatcher {
         const watched = this.watchedSessions.get(sessionId);
         watched?.unsubscribe();
         this.watchedSessions.delete(sessionId);
-        this.cancelCheckChains.delete(sessionId);
-        this.historyChecks.delete(sessionId);
-        this.clearControlRetry(sessionId, 'cancel');
-        this.clearControlRetry(sessionId, 'settlement');
+        this.clearControlCheck(sessionId, 'cancel');
+        this.clearControlCheck(sessionId, 'settlement');
         this.cancelSeenTurn.delete(sessionId);
         // Absent metadata is "unknown", not "foreign": a freshly created
         // session's RPC turn can arrive before its meta syncs to this machine.
@@ -1476,7 +1437,7 @@ export class SessionDispatchWatcher {
         if (!this.watchedSessions.has(sessionId)) {
           const unsubscribe = subscribeSessionChanges(sessionDoc, () => {
             if (isActive()) {
-              void this.enqueueCancelCheck(sessionId, lifecycleGeneration);
+              void this.enqueueControlCheck(sessionId, 'cancel', lifecycleGeneration);
               void this.enqueueSessionCheck(sessionId, { lifecycleGeneration });
             }
           });
@@ -1488,7 +1449,7 @@ export class SessionDispatchWatcher {
         return;
       }
       phase = 'enqueue-session-checks';
-      const cancelCheck = this.enqueueCancelCheck(sessionId, lifecycleGeneration);
+      const cancelCheck = this.enqueueControlCheck(sessionId, 'cancel', lifecycleGeneration);
       const awaitInitialChecks = options.awaitInitialChecks === true;
       const sessionCheck = this.enqueueSessionCheck(
         sessionId,
@@ -1602,7 +1563,7 @@ export class SessionDispatchWatcher {
       if (
         meta.machineId === this.deps.machineId &&
         !meta.isArchived &&
-        (await this.checkTurnHistory(sessionId, lifecycleGeneration, sessionDoc))
+        (await this.enqueueControlCheck(sessionId, 'settlement', lifecycleGeneration, sessionDoc))
       ) {
         ensureActive();
         meta = await sessionDoc.getMetaState();
@@ -2722,7 +2683,13 @@ export class SessionDispatchWatcher {
             ? (read.turn as SessionHistoryInput)
             : undefined;
 
-        if (queuedItem?.paused) {
+        const canceled = this.deps.executionService.isInboxInputCanceled?.(
+          meta.id,
+          record.userTurnId
+        );
+        if (queuedItem?.paused || canceled) {
+          if (queuedItem && !queuedItem.paused && queuedInputId(queuedItem) === record.userTurnId)
+            await sessionDoc.pauseMessageQueueItems([queuedItem.$cid]);
           // Stop can arrive between history acceptance and queue removal.
           // Close the old input, retaining the draft for an explicit new send.
           if (existingEntry)
@@ -2839,58 +2806,76 @@ export class SessionDispatchWatcher {
    * the pure turn-finding logic.
    */
   private async promoteNextQueuedMessage(
-    sessionDoc: Awaited<ReturnType<LoroDocumentManager['getOrCreateSessionDoc']>>,
+    sessionDoc: SessionDocumentHandle,
     meta: SessionMeta,
-    history: SessionDispatchEntry[]
+    isActive: () => boolean = () => true
   ): Promise<SessionHistoryInput | null> {
-    const releaseQueueMutation = this.deps.executionService.tryAcquireSessionRewriteConflictLease(
-      meta.id
-    );
-    if (!releaseQueueMutation) {
-      return null;
+    const { executionService } = this.deps;
+    const backend = await createSessionBackend(sessionDoc, meta);
+    let candidate = await backend.peekReadyMessageQueue();
+    if (!isActive()) return null;
+    const canceled = (id: string) => executionService.isInboxInputCanceled?.(meta.id, id) ?? false;
+    if (candidate && canceled(queuedInputId(candidate))) {
+      const release = executionService.tryAcquireSessionRewriteConflictLease(meta.id);
+      if (!release) return null;
+      try {
+        await pauseQueuedDrafts(sessionDoc, canceled);
+      } finally {
+        release();
+      }
+      candidate = await backend.peekReadyMessageQueue();
     }
-    try {
-      const backend = await createSessionBackend(sessionDoc, meta);
-      let queuedItem = await backend.peekReadyMessageQueue();
-      // Stop retires execution eligibility, not the user's queued draft. Repair
-      // missing display markers after a crash before selecting later input.
-      while (
-        queuedItem &&
-        this.deps.executionService.isInboxInputCanceled?.(
-          meta.id,
-          queuedItem.userTurnId?.trim() || `queued-${queuedItem.$cid}`
-        )
-      ) {
-        const cid = queuedItem.$cid;
-        await sessionDoc.pauseMessageQueueItems([cid]);
-        queuedItem = await backend.peekReadyMessageQueue();
-        if (queuedItem?.$cid === cid) return null;
-      }
-      if (!queuedItem) {
-        return null;
-      }
-      // Queued input carried in by a workspace import is held, never promoted here.
-      if (isImportFencedQueueItem(meta, this.deps.workspaceId, queuedItem)) return null;
+    if (
+      !isActive() ||
+      !candidate ||
+      isImportFencedQueueItem(meta, this.deps.workspaceId, candidate)
+    )
+      return null;
 
-      const queuedTurnId = queuedItem.userTurnId?.trim() || `queued-${queuedItem.$cid}`;
-      const operationId = backend.getQueueOperationId(queuedItem);
-      // The queue can acquire a different head after the dispatch observation.
-      // Refresh its exact identity and completion evidence before promotion.
-      const selection = await backend.readDispatchSelection(
-        [queuedTurnId],
-        (entries) => findLastHistoryEntry(entries, queuedTurnId)?.id
-      );
-      history = selection.history;
+    // Index repair can stall indefinitely. Stop and settlement need the same
+    // lease, so observe first and validate the live head under the lease.
+    const queuedTurnId = queuedInputId(candidate);
+    const operationId = backend.getQueueOperationId(candidate);
+    const selection = await backend.readDispatchSelection(
+      [queuedTurnId],
+      (entries) => findLastHistoryEntry(entries, queuedTurnId)?.id
+    );
+    if (!isActive()) return null;
+    const releaseQueueMutation = executionService.tryAcquireSessionRewriteConflictLease(meta.id);
+    if (!releaseQueueMutation) return null;
+    try {
+      // The same draft can have settled or arrived while we were selecting.
+      // A primary read can veto the snapshot without consulting either index.
+      const [queuedItem, current] = await Promise.all([
+        backend.peekReadyMessageQueue(),
+        backend.readTurn(queuedTurnId),
+      ]);
+      if (
+        !isActive() ||
+        !queuedItem ||
+        queuedItem.$cid !== candidate.$cid ||
+        queuedInputId(queuedItem) !== queuedTurnId ||
+        backend.getQueueOperationId(queuedItem) !== operationId ||
+        canceled(queuedTurnId)
+      )
+        return null;
+      const history = selection.history;
       const existingSummary = findLastHistoryEntry(history, queuedTurnId);
       let existing: SessionHistoryInput | undefined;
       if (existingSummary) {
         const read = selection.turn;
-        if (read?.state !== 'ready' || !sameDispatchEntry(existingSummary, read.turn)) return null;
+        if (
+          read?.state !== 'ready' ||
+          !sameDispatchEntry(existingSummary, read.turn) ||
+          current.state !== 'ready' ||
+          !sameDispatchEntry(existingSummary, current.turn)
+        )
+          return null;
         existing = {
           ...read.turn,
           inputConfig: normalizeSessionTurnInputConfig(read.turn.inputConfig),
         } as SessionHistoryInput;
-      }
+      } else if (current.state !== 'missing') return null;
       if (existing) {
         if (existing.role === 'user' && isActivationAwaitingHistory(history, queuedTurnId)) {
           const currentMeta = await backend.getMetaState();
@@ -2983,11 +2968,10 @@ export class SessionDispatchWatcher {
       isMissingHistoryUserTurn(meta, turnId) ||
       this.deps.executionService.getTerminalUserTurnStatusWithoutEntry?.(meta.id, turnId) !==
         undefined ||
-      history.some((entry) => {
-        if (entry.role !== 'user' || entry.id !== turnId) return false;
-        const status = resolveSessionHistoryStatus(entry);
-        return status === 'handled' || status === 'failed' || status === 'canceled';
-      }) ||
+      history.some(
+        (entry) =>
+          entry.role === 'user' && entry.id === turnId && isTerminalInputStatus(entry.status)
+      ) ||
       history.some(
         (entry) =>
           entry.role === 'assistant' &&
@@ -3570,9 +3554,7 @@ export class SessionDispatchWatcher {
       const backend = await createSessionBackend(sessionDoc, meta);
       await this.recoverIncompleteQueuePromotions(sessionDoc, meta);
       const pausedQueueIds = new Set(
-        (await backend.getMessageQueue())
-          .filter((item) => item.paused)
-          .map((item) => item.userTurnId?.trim() || `queued-${item.$cid}`)
+        (await backend.getMessageQueue()).filter((item) => item.paused).map(queuedInputId)
       );
       const queued = await backend.peekReadyMessageQueue();
       let preferred = this.deps.executionService.getPreferredInboxHumanInput?.(meta.id);
@@ -3583,7 +3565,7 @@ export class SessionDispatchWatcher {
           meta.lastHandledUserMsgId,
           getPendingUserTurnActivationId(meta),
           preferred,
-          queued ? queued.userTurnId?.trim() || `queued-${queued.$cid}` : undefined,
+          queued ? queuedInputId(queued) : undefined,
           ...Object.keys(meta.steerTurnStatuses ?? {}),
           ...(this.rpcTurnStash.get(meta.id)?.keys() ?? []),
           ...pausedQueueIds,
@@ -3607,10 +3589,7 @@ export class SessionDispatchWatcher {
         for (const entry of selection.history) {
           if (!isActive()) return { turn: null, history };
           if (entry.role !== 'user' || repairedTurnIds.has(entry.id)) continue;
-          if (
-            ['handled', 'failed', 'canceled', 'delivery_unknown'].includes(entry.status ?? '') &&
-            meta.processingUserMsgId !== entry.id
-          )
+          if (isTerminalInputStatus(entry.status) && meta.processingUserMsgId !== entry.id)
             continue;
           try {
             if (
@@ -3735,11 +3714,7 @@ export class SessionDispatchWatcher {
         preferred &&
         (isMissingHistoryUserTurn(meta, preferred) ||
           meta.lastHandledUserMsgId === preferred ||
-          history.some(
-            (e) =>
-              e.id === preferred &&
-              ['handled', 'failed', 'canceled', 'delivery_unknown'].includes(e.status ?? '')
-          ))
+          history.some((e) => e.id === preferred && isTerminalInputStatus(e.status)))
       ) {
         await this.deps.executionService.abandonInboxInput?.(meta.id, preferred);
         preferred = this.deps.executionService.getPreferredInboxHumanInput?.(meta.id);
@@ -3787,7 +3762,7 @@ export class SessionDispatchWatcher {
       if (!isActive()) {
         return { turn: null, history };
       }
-      const promoted = await this.promoteNextQueuedMessage(sessionDoc, meta, history);
+      const promoted = await this.promoteNextQueuedMessage(sessionDoc, meta, isActive);
       if (!isActive()) {
         return { turn: null, history };
       }

@@ -21,6 +21,13 @@ The queue item records when the sender enqueued it. When the watcher promotes th
 item, it timestamps the new user history entry with the current server-adjusted
 time. Recovery reuses an existing history entry with its original timestamp.
 
+Selection may wait on the dispatch index, so it runs before the watcher acquires
+the rewrite lease. Under the lease it checks the live queue head, operation ID,
+Inbox cancellation and the selected input against its primary record.
+A changed observation defers promotion. The current draft supplies the payload.
+The watcher restores missing pause markers from Stop receipts and discards
+queue duplicates with unknown delivery to prevent automatic replay.
+
 An encrypted human draft can also arrive by dispatch RPC. Withdrawal removes the
 matching row, drops its RPC offer and retry, and retires its ID in the execution
 journal under the promotion lease. A selected offer rechecks retirement after
@@ -399,8 +406,11 @@ lease in `SessionExecutionService.closeDeadAssistantTurn` before closing that en
 - On release and subsequent wakes the owner retries missing terminal writes by
   input and assistant ID under the rewrite lease, even while discovery is
   blocked. A decided turn never needs another prompt. Repair preserves newer
-  pointers and already terminal history. A genuine process interruption without
-  a decision follows the continuation rules below.
+  pointers and already terminal history. Stop and repair use independent checks
+  with the same backoff. Each keeps one follow-up read for changes that arrive
+  during a check. Lease contention requests a retry. After an encrypted start
+  with an uncertain outcome, recovery reads primary pages for evidence of an
+  existing reply or failure notice. Other interruptions follow the rules below.
 - A dispatch that settles its input before the prompt (interrupted Inbox input already ended)
   closes the entry a crashed run left open, at that failure point. A `processing` input is
   never closed this way: it still owes its crash-recovery run on the same entry. Dispatch

@@ -259,6 +259,19 @@ export type SessionBackendForkSnapshot = {
 
 export const getSteerOperationId = (userTurnId: string): string => `steer:${userTurnId.trim()}`;
 
+export const queuedInputId = (item: MessageQueueItem): string =>
+  item.userTurnId?.trim() || `queued-${item.$cid}`;
+
+export async function pauseQueuedDrafts(
+  doc: SessionDocument,
+  canceled: (inputId: string) => boolean = () => true
+) {
+  const ids = (await doc.getMessageQueue())
+    .filter((item) => !item.paused && canceled(queuedInputId(item)))
+    .map((item) => item.$cid);
+  if (ids.length) await doc.pauseMessageQueueItems(ids);
+}
+
 export type QueuePromotionInput = {
   item: MessageQueueItem;
   entry: SessionHistoryInput;

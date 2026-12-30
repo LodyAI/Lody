@@ -18,7 +18,6 @@ import {
   historyItemsToInputBlocks,
   normalizeSessionInputBlocks,
   getLocalProjectHistoryProviderKey,
-  resolveSessionHistoryStatus,
   getPendingUserTurnActivationId,
   hasPendingUserTurnActivation,
   getSessionCancelRequestMarker,
@@ -67,6 +66,16 @@ export function findLastHistoryEntry<T extends SessionDispatchEntry>(
   return undefined;
 }
 
+// Ambiguous delivery must also stop automatic dispatch. Retrying it is a user decision.
+export function isTerminalInputStatus(status: SessionDispatchEntry['status']): boolean {
+  return (
+    status === 'handled' ||
+    status === 'failed' ||
+    status === 'canceled' ||
+    status === 'delivery_unknown'
+  );
+}
+
 /**
  * Whether an activation can still be explained by history that has not synced.
  *
@@ -82,8 +91,7 @@ export function isActivationAwaitingHistory(
   if (!entry || entry.role !== 'user') {
     return true;
   }
-  const status = resolveSessionHistoryStatus(entry);
-  return status !== 'handled' && status !== 'failed' && status !== 'canceled';
+  return !isTerminalInputStatus(entry.status);
 }
 
 export type DispatchAction =

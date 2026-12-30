@@ -921,15 +921,7 @@ const queuedInputHarness = Effect.fnUntraced(function* (directory: string, share
   });
   const promote = Effect.fnUntraced(function* () {
     const promoted = yield* Effect.promise(() =>
-      (
-        watcher as unknown as {
-          promoteNextQueuedMessage: (
-            sessionDoc: SessionDocument,
-            currentMeta: SessionMeta,
-            history: never[]
-          ) => Promise<{ id: string; inputConfig?: unknown; userId?: string } | null>;
-        }
-      ).promoteNextQueuedMessage(session, meta, [])
+      watcher['promoteNextQueuedMessage'](session, meta)
     );
     if (!promoted) throw new Error('queue promotion failed');
     doc.commit();
