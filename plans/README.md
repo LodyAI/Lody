@@ -15,7 +15,7 @@ state. Rust (`apps/cli-rs/**`) is explicitly out of scope for the whole stack.
 
 | Plan | Title | Priority | Effort | Depends on | Suggested stack branch | Status |
 |------|-------|----------|--------|------------|------------------------|--------|
-| 001 | Establish the first-class per-human Bot Inbox store | P1 | L | — | `lodybot/inbox-store` | TODO |
+| 001 | Establish the first-class per-human Bot Inbox store | P1 | L | — | `lodybot/inbox-store` | DONE |
 | 002 | Add the daemon-owned Bot Inbox tool, settlement RPC, and root wake | P1 | L | 001 | `lodybot/inbox-daemon` | TODO |
 | 003 | Rewrite the Bot message contract to `message_user` semantics | P1 | L | 001, 002 | `lodybot/message-contract` | TODO |
 | 004 | Bundle attachments on Bot cards, questions, and messages | P1 | L | 001, 002, 003 | `lodybot/attachments` | TODO |

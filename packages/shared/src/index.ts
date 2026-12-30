@@ -37,6 +37,8 @@ export * from './pi-provider-migration';
 export * from './message-quote';
 export * from './bot-threads';
 export * from './bot-actions';
+export * from './bot-inbox';
+export * from './bot-inbox-flock';
 export * from './bot-work-items';
 export * from './message-text-spans';
 export * from './deepseek-harness';
