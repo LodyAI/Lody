@@ -5,6 +5,7 @@ import {
   applyAgentInboxMutation,
   applyHumanInboxAction,
   createAgentInboxCardDoc,
+  escalateInboxEffort,
   getServerNow,
   getSessionRoomId,
   isBotSession,
@@ -186,6 +187,12 @@ export class BotInboxService {
         if (!input.title?.trim()) throw new Error('title is required for create');
         const { sourceSessionId, sourceTurnId, botId } = this.resolveContext(context);
         const cardId = randomUUID();
+        const effort = escalateInboxEffort({
+          kind: input.kind,
+          effort: input.effort,
+          subject: input.subject,
+          options: input.options,
+        });
         const card = createAgentInboxCardDoc({
           id: cardId,
           forUserId: this.deps.userId,
@@ -200,7 +207,7 @@ export class BotInboxService {
           ...(input.priority !== undefined ? { priority: input.priority } : {}),
           ...(input.isBlocking !== undefined ? { isBlocking: input.isBlocking } : {}),
           ...(input.urgency !== undefined ? { urgency: input.urgency } : {}),
-          ...(input.effort !== undefined ? { effort: input.effort } : {}),
+          ...(effort !== undefined ? { effort } : {}),
           ...(input.options !== undefined ? { options: input.options } : {}),
           ...(input.subject !== undefined ? { subject: input.subject } : {}),
           ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
