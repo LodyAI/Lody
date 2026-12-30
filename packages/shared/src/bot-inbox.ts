@@ -281,6 +281,40 @@ export type BotInboxHumanAction =
   | { readonly kind: 'snooze'; readonly until: number }
   | { readonly kind: 'unsnooze' };
 
+export const BotInboxHumanActionSchema = z.discriminatedUnion('kind', [
+  z
+    .object({
+      kind: z.literal('resolve'),
+      cardId: z.string().trim().min(1).max(128),
+      optionId: z.string().trim().min(1).max(BOT_INBOX_OPTION_ID_MAX_CHARS).optional(),
+      note: z.string().trim().max(BOT_INBOX_RESOLUTION_NOTE_MAX_CHARS).optional(),
+      outcome: z.enum(['succeeded', 'failed', 'unknown']).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('dismiss'),
+      cardId: z.string().trim().min(1).max(128),
+      reason: z.string().trim().max(500).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('snooze'),
+      cardId: z.string().trim().min(1).max(128),
+      until: z.number().finite().positive(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('unsnooze'),
+      cardId: z.string().trim().min(1).max(128),
+    })
+    .strict(),
+]);
+
+export type BotInboxHumanActionRequest = z.infer<typeof BotInboxHumanActionSchema>;
+
 function assertValid(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }

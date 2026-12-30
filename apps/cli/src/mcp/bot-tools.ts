@@ -18,6 +18,9 @@ import {
   BotActionIntentSchema,
   BotActionToneSchema,
   BotCardKindSchema,
+  BotInboxAttachmentSchema,
+  BotInboxOptionSchema,
+  BotInboxSubjectSchema,
   BotChannelSettingsPatchSchema,
   BotCollaborationModeSchema,
   BotExternalRefSchema,
@@ -89,8 +92,10 @@ import {
   writeBotCollabRequestInRepo,
 } from '@/bot/bot-catalog';
 import { resolveBotOutboundReplyRef } from '@/bot/bot-reply-context';
+import { BotInboxService, type BotInboxManageRequest } from '@/bot/bot-inbox-service';
 import {
   BOT_CONNECTOR_TOOL_NAME,
+  BOT_INBOX_TOOL_NAME,
   BOT_REACT_TOOL_NAME,
   BOT_REQUEST_TOOL_NAME,
   BOT_SEND_MESSAGE_TOOL_NAME,
@@ -108,6 +113,7 @@ import {
 import type { SessionAttachmentTransfer } from '@/lib/session-attachment-transfer';
 import { getDaemonWorkspace, type DaemonWorkspace } from '@/lib/session-command-environment';
 import { createSessionBackend } from '@/session/session-backend';
+import { getLogger } from '@/utils/logger';
 import { formatWorkspaceBotForMcp, registerBotManageTool } from './bot-manage';
 import type { BotToolsExposure } from './lody-mcp-http-protocol';
 import type { McpSessionContext } from './lody-mcp-server';
@@ -378,6 +384,96 @@ const BotSendMessageCardInputSchema = z
       .describe(
         '1-4 predicted next-step or decision options in the user language. Put the recommended choice first with tone: "primary" and include a 1-sentence description on each option; the user can type directly in the chat input for any other instructions.'
       ),
+  })
+  .strict();
+
+const BotInboxManageInputSchema = z
+  .object({
+    action: z
+      .enum(['list', 'create', 'update', 'adjust', 'snooze', 'close'])
+      .describe('one of: list, create, update, adjust, snooze, close'),
+    state: z
+      .enum(['open', 'on_hold', 'handled', 'all'])
+      .optional()
+      .describe('for list: open (default), on_hold, handled, or all'),
+    itemId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe('inbox item UUID for update, adjust, snooze, or close'),
+    kind: z
+      .enum(['approval', 'decision', 'freeform', 'fyi'])
+      .optional()
+      .describe('for create: approval, decision, freeform, or fyi'),
+    status: z
+      .enum(['active', 'snoozed'])
+      .optional()
+      .describe('active (default) or snoozed (requires until)'),
+    priority: z
+      .number()
+      .finite()
+      .min(-50)
+      .max(50)
+      .optional()
+      .describe(
+        'for create or adjust: sort priority from -50 to 50, including fractions (higher sorts first; default 0)'
+      ),
+    delta: z
+      .number()
+      .finite()
+      .optional()
+      .describe(
+        'for adjust: add this amount to the current priority, keeping the result between -50 and 50'
+      ),
+    tickets: z
+      .array(z.string().trim().min(1).max(240))
+      .max(5)
+      .optional()
+      .describe('up to 5 ticket references; pass [] on update to clear'),
+    attachments: z
+      .array(BotInboxAttachmentSchema)
+      .max(6)
+      .optional()
+      .describe(
+        "up to 6 screenshots, chaptered test recordings, or files the user explicitly requested that show the work behind this ask. A report or write-up of findings (yours or a child's) is never an attachment unless the user asked for the file, even when it already exists: put key findings in details and leave CI on the PR status bar. Pass [] on update to clear"
+      ),
+    connections: z
+      .array(z.string().trim().min(1).max(240))
+      .max(20)
+      .optional()
+      .describe('related work references; pass [] on update to clear'),
+    urgency: z
+      .enum(['blocking', 'important', 'low'])
+      .optional()
+      .describe('blocking, important (default), or low (forbidden on fyi)'),
+    isBlocking: z
+      .boolean()
+      .optional()
+      .describe(
+        'whether this card blocks the Bot until answered; blocking cards are protected from pacing'
+      ),
+    until: z
+      .union([z.string(), z.number()])
+      .optional()
+      .describe('future ISO-8601 deadline (<= 1 year) for snooze'),
+    title: z.string().trim().min(1).max(60).optional().describe('concise card title (<= 60 chars)'),
+    summary: z.string().trim().max(150).optional().describe('one-sentence summary (<= 150 chars)'),
+    details: z.string().trim().max(250).optional().describe('supporting context (<= 250 chars)'),
+    effort: z.enum(['quick', 'short', 'deep']).optional().describe('quick, short, or deep'),
+    subject: BotInboxSubjectSchema.optional().describe('optional typed pr or doc subject'),
+    options: z
+      .array(BotInboxOptionSchema)
+      .max(4)
+      .optional()
+      .describe('2..4 choices for decision cards, or 0..3 quick-reply buttons for freeform cards'),
+    reason: z
+      .string()
+      .trim()
+      .max(500)
+      .optional()
+      .describe('required one-line withdrawal reason for close'),
   })
   .strict();
 
@@ -1427,6 +1523,82 @@ export function registerBotTools(deps: BotToolsDeps): void {
         }
       }
     );
+
+    if (isToolAllowed(BOT_INBOX_TOOL_NAME)) {
+      registerSessionTool(
+        BOT_INBOX_TOOL_NAME,
+        {
+          summary: 'Manage Needs-you inbox cards across the full lifecycle',
+          title: 'Manage Bot Inbox cards',
+          description:
+            'Manage Needs-you inbox cards across the full lifecycle (actions: list, create, update, adjust, snooze, close). ' +
+            'Supports approval (single confirm button), decision (2 to 4 options with 1 recommended), freeform (0 to 3 quick-reply buttons), and fyi cards, typed pr/doc/change subjects, and automatic effort escalation. File a PR card only when the human must act; update an existing card rather than filing another. Use github_merge_pr for an in-card merge approval. Engagement fields are read-only; only human actions can mark a card as human-engaged.',
+          inputSchema: BotInboxManageInputSchema,
+          exemptFromHelp: true,
+        },
+        async (args) => {
+          try {
+            const context = await resolveBotToolContext({
+              toolName: BOT_INBOX_TOOL_NAME,
+              requireBotSession: true,
+              resolveCallerBot: true,
+            });
+            if (context.callerUserId && context.callerUserId !== context.daemon.userId) {
+              throw new Error(
+                'lody_bot_inbox is only available on the Bot owner daemon in this version'
+              );
+            }
+            let until: number | undefined;
+            if (args.until !== undefined) {
+              until = typeof args.until === 'number' ? args.until : Date.parse(args.until);
+              if (!Number.isFinite(until)) {
+                throw new Error('until must be a future ISO-8601 deadline');
+              }
+            }
+            const manageRequest: BotInboxManageRequest = {
+              action: args.action,
+              ...(args.state !== undefined ? { state: args.state } : {}),
+              ...(args.itemId !== undefined ? { itemId: args.itemId } : {}),
+              ...(args.kind !== undefined ? { kind: args.kind } : {}),
+              ...(args.status !== undefined ? { status: args.status } : {}),
+              ...(args.title !== undefined ? { title: args.title } : {}),
+              ...(args.summary !== undefined ? { summary: args.summary } : {}),
+              ...(args.details !== undefined ? { details: args.details } : {}),
+              ...(args.priority !== undefined ? { priority: args.priority } : {}),
+              ...(args.delta !== undefined ? { delta: args.delta } : {}),
+              ...(args.urgency !== undefined ? { urgency: args.urgency } : {}),
+              ...(args.isBlocking !== undefined ? { isBlocking: args.isBlocking } : {}),
+              ...(args.effort !== undefined ? { effort: args.effort } : {}),
+              ...(args.options !== undefined ? { options: args.options } : {}),
+              ...(args.subject !== undefined ? { subject: args.subject } : {}),
+              ...(args.attachments !== undefined ? { attachments: args.attachments } : {}),
+              ...(args.tickets !== undefined ? { tickets: args.tickets } : {}),
+              ...(args.connections !== undefined ? { connections: args.connections } : {}),
+              ...(until !== undefined ? { until } : {}),
+              ...(args.reason !== undefined ? { reason: args.reason } : {}),
+            };
+            const service = new BotInboxService({
+              workspaceId: context.daemon.workspaceId,
+              machineId: context.daemon.machineId,
+              userId: context.daemon.userId,
+              manager: context.daemon.manager,
+              logger: getLogger('bot-inbox'),
+            });
+            const result = await service.manage(manageRequest, {
+              sessionId: context.sessionId,
+              meta: context.meta,
+              bot: context.callerBot,
+              ...(context.daemon.readActiveAssistantTurnId?.(context.sessionId)
+                ? { turnId: context.daemon.readActiveAssistantTurnId(context.sessionId) }
+                : {}),
+            });
+            return jsonTextResult({ ok: true, ...result });
+          } catch (error) {
+            return mcpErrorResult(error);
+          }
+        }
+      );
+    }
 
     const resolveOwnerInteractiveBotContext = (toolName: string) =>
       resolveBotToolContext({

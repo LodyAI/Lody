@@ -11,6 +11,7 @@ export const BOT_SEND_MESSAGE_TOOL_NAME = 'lody_bot_send_message';
 export const BOT_SET_STATUS_TOOL_NAME = 'lody_bot_set_status';
 export const BOT_REACT_TOOL_NAME = 'lody_bot_react';
 export const BOT_WORK_ITEM_TOOL_NAME = 'lody_bot_work_item';
+export const BOT_INBOX_TOOL_NAME = 'lody_bot_inbox';
 export const BOT_TRIGGER_TOOL_NAME = 'lody_bot_trigger';
 export const BOT_CONNECTOR_TOOL_NAME = 'lody_bot_connector';
 export const BOT_MANAGE_TOOL_NAME = 'lody_bot_manage';
@@ -49,6 +50,7 @@ export const COLLAB_REQUEST_ALLOWED_MCP_TOOLS: ReadonlySet<string> = new Set([
 
 const BACKGROUND_BOT_TOOLS: ReadonlySet<string> = new Set([
   BOT_SEND_MESSAGE_TOOL_NAME,
+  BOT_INBOX_TOOL_NAME,
   BOT_WORK_ITEM_TOOL_NAME,
 ]);
 
@@ -63,6 +65,7 @@ const OWNER_SPECIALIST_BOT_TOOLS: ReadonlySet<string> = new Set([
   BOT_SEND_MESSAGE_TOOL_NAME,
   BOT_SET_STATUS_TOOL_NAME,
   BOT_REACT_TOOL_NAME,
+  BOT_INBOX_TOOL_NAME,
   BOT_WORK_ITEM_TOOL_NAME,
   BOT_TRIGGER_TOOL_NAME,
   BOT_CONNECTOR_TOOL_NAME,
@@ -73,6 +76,7 @@ const OWNER_PRIMARY_BOT_TOOLS: ReadonlySet<string> = new Set([
   BOT_SEND_MESSAGE_TOOL_NAME,
   BOT_SET_STATUS_TOOL_NAME,
   BOT_REACT_TOOL_NAME,
+  BOT_INBOX_TOOL_NAME,
   BOT_WORK_ITEM_TOOL_NAME,
   BOT_TRIGGER_TOOL_NAME,
   BOT_CONNECTOR_TOOL_NAME,

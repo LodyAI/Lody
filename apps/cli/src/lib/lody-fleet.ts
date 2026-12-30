@@ -1,6 +1,7 @@
 import { encryptedGithubTokenPort } from './e2ee/runtime-cloud-port';
 import { BotTriggerService, dispatchBotTriggersAction } from '@/automations/connectors/service';
 import { BotCollabRequestService } from '@/bot/bot-collab-request-service';
+import { BotInboxService } from '@/bot/bot-inbox-service';
 import { SessionUserResolver } from '@/session/session-user-resolver';
 import { projectConfigStore } from '../plugins/project-config-store';
 import { makePluginApproval } from '../plugins/plugin-control-approval';
@@ -184,6 +185,7 @@ type WorkspaceRuntimeState = {
   automations?: AutomationWorkspaceHandle;
   botTriggers?: BotTriggerService;
   botCollabRequests?: BotCollabRequestService;
+  botInbox?: BotInboxService;
   automationsStart?: Promise<AutomationWorkspaceHandle>;
   automationsRetryAt?: number;
   localProjectReconciliation?: { stop: AbortController; done: Promise<void> };
@@ -1976,6 +1978,14 @@ export class LodyFleet {
             `Bot collaboration request service failed to initialize: ${formatErrorMessage(collabInitErr)}`
           );
         }
+        const botInbox = new BotInboxService({
+          workspaceId: workspace.id as WorkspaceId,
+          machineId: this.machineId,
+          userId: this.userId,
+          manager: startedLody.documentManager,
+          logger: workspaceLogger,
+          enqueueSessionCheck: (sessionId) => startedLody.enqueueSessionCheck?.(sessionId),
+        });
         const runtime: WorkspaceRuntimeState = {
           workspace,
           lody: startedLody,
@@ -1984,6 +1994,7 @@ export class LodyFleet {
           automations,
           botTriggers,
           botCollabRequests,
+          botInbox,
           automationsRetryAt:
             !automationsSupported || automations ? undefined : Date.now() + 60_000,
         };
@@ -2706,6 +2717,19 @@ export class LodyFleet {
               { sessionId: message.sessionId, action: message.action },
               { actorUserId: this.userId }
             );
+      options.onResponse?.(response);
+      return [response];
+    }
+
+    if (message.type === 'session/bot-inbox') {
+      const response: LocalSessionControlResponse = runtime.botInbox
+        ? await runtime.botInbox.handleAction(message.sessionId, message.action)
+        : {
+            type: 'session/bot-inbox_response',
+            sessionId: message.sessionId,
+            ok: false,
+            error: 'Bot inbox service unavailable',
+          };
       options.onResponse?.(response);
       return [response];
     }

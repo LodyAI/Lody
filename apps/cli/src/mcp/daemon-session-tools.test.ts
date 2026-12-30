@@ -3370,6 +3370,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_send_message',
             'lody_bot_set_status',
             'lody_bot_react',
+            'lody_bot_inbox',
             'lody_bot_work_item',
             'lody_bot_trigger',
             'lody_bot_connector',
@@ -3383,6 +3384,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_send_message',
             'lody_bot_set_status',
             'lody_bot_react',
+            'lody_bot_inbox',
             'lody_bot_work_item',
             'lody_bot_trigger',
             'lody_bot_connector',
@@ -3397,6 +3399,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_send_message',
             'lody_bot_set_status',
             'lody_bot_react',
+            'lody_bot_inbox',
             'lody_bot_work_item',
             'lody_bot_trigger',
             'lody_bot_connector',
@@ -3413,6 +3416,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_work_item',
           ],
           exclude: [
+            'lody_bot_inbox',
             'lody_bot_trigger',
             'lody_bot_connector',
             'lody_bot_manage',
@@ -3421,7 +3425,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         },
         {
           exposure: 'trigger',
-          include: ['lody_bot_send_message', 'lody_bot_work_item'],
+          include: ['lody_bot_send_message', 'lody_bot_inbox', 'lody_bot_work_item'],
           exclude: [
             'lody_bot_set_status',
             'lody_bot_react',
@@ -3433,7 +3437,12 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         },
         {
           exposure: 'channel',
-          include: ['lody_bot_send_message', 'lody_bot_work_item', 'lody_session_create'],
+          include: [
+            'lody_bot_send_message',
+            'lody_bot_inbox',
+            'lody_bot_work_item',
+            'lody_session_create',
+          ],
           exclude: [
             'lody_bot_set_status',
             'lody_bot_react',

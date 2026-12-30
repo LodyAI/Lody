@@ -45,6 +45,7 @@ import {
   BOT_COLLAB_REQUEST_STATUSES,
   BotCollabAttachmentSchema,
 } from './bot-requests';
+import { BotInboxCardDocSchema, BotInboxHumanActionSchema } from './bot-inbox';
 import { BotExternalRefSchema } from './bot-work-items';
 import { AgentRoleSnapshotSchema } from './message-author';
 import {
@@ -2759,6 +2760,15 @@ export const LocalSessionControlRequestSchema = z.discriminatedUnion('type', [
       action: BotTriggerActionSchema,
     })
     .strict(),
+  z
+    .object({
+      type: z.literal('session/bot-inbox'),
+      machineId: MachineIdSchema,
+      workspaceId: WorkspaceIdSchema,
+      sessionId: SessionIdSchema,
+      action: BotInboxHumanActionSchema,
+    })
+    .strict(),
 ]);
 
 export const SessionBotRequestsResponseSchema = z
@@ -2908,6 +2918,16 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
     })
     .strict(),
   SessionBotTriggersResponseSchema,
+  z
+    .object({
+      type: z.literal('session/bot-inbox_response'),
+      sessionId: SessionIdSchema,
+      ok: z.boolean(),
+      error: z.string().optional(),
+      cardId: z.string().optional(),
+      card: BotInboxCardDocSchema.optional(),
+    })
+    .strict(),
 ]);
 
 const LocalProjectNameSchema = z

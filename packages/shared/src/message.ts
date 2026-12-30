@@ -1071,7 +1071,8 @@ export type LocalSessionControlRequest =
   | SessionPreviewRevokeRequest
   | SessionPreviewStatusRequest
   | SessionBotDiagnosticsRequest
-  | SessionBotTriggersRequest;
+  | SessionBotTriggersRequest
+  | SessionBotInboxRequest;
 
 export type SessionBotRequestsResponse = {
   type: 'session/bot-requests_response';
@@ -1086,6 +1087,23 @@ export type SessionBotRequestsResponse = {
   draftReplyText?: string;
   /** The draft is longer than one reply can carry, so it can only be sent unchanged. */
   draftTruncated?: boolean;
+};
+
+export type SessionBotInboxRequest = {
+  type: 'session/bot-inbox';
+  machineId: MachineId;
+  workspaceId: WorkspaceId;
+  sessionId: SessionId;
+  action: import('./bot-inbox').BotInboxHumanActionRequest;
+};
+
+export type SessionBotInboxResponse = {
+  type: 'session/bot-inbox_response';
+  sessionId: SessionId;
+  ok: boolean;
+  error?: string;
+  cardId?: string;
+  card?: import('./bot-inbox').BotInboxCardDoc;
 };
 
 type SessionBotTriggersRequest = {
@@ -1220,7 +1238,8 @@ export type LocalSessionControlResponse =
   | SessionPreviewRevokeResponse
   | SessionPreviewStatusResponse
   | SessionBotDiagnosticsResponse
-  | SessionBotTriggersResponse;
+  | SessionBotTriggersResponse
+  | SessionBotInboxResponse;
 
 export type LocalProjectFileListResult = {
   paths: string[];

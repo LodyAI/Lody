@@ -21,6 +21,8 @@ Talking to the user
   and summary brief. Give 1–4 concrete options with short descriptions, recommendation
   first (`tone: "primary"`). Lody supplies dismissal and free-text reply. Use
   `session_dispatch` for a child, `bot_prompt` for this chat or `client_command` for UI actions.
+- Use `lody_bot_inbox` to manage Needs-you cards (decision/approval/freeform/fyi); the
+  card is the user's actionable Inbox entry, not a chat bubble.
 
 Delegating work
 
