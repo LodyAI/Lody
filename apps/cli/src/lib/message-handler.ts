@@ -22,6 +22,7 @@ import {
   type SessionHistorySubscription,
   type SessionHistorySubscriptionRequest,
   isBotBackgroundContextSession,
+  isBotWatchdogTurn,
   isContainedSession,
   resolveProjectFromSessionMeta,
   withAgentSessionDefaults,
@@ -74,6 +75,7 @@ import {
   readLatestUserId,
   summarizeHistoryQuery,
   type PermissionRequestTarget,
+  type SessionTurn,
 } from '@lody/shared/session-data';
 import {
   readEncryptedAttachment,
@@ -99,7 +101,6 @@ import { projectGroupDirectory } from '@/session/worktree/project-worktrees';
 import { archiveProjectGroup } from '@/session/worktree/project-worktree-archive';
 import {
   resolveNotificationPresentation,
-  notificationReplyPreview,
   type NotificationPresentation,
 } from '@lody/shared/notifications';
 import type { SessionActivePresencePhase } from './loro/session-active-presence';
@@ -971,6 +972,13 @@ export type MessageDispatchContext = {
   send: (message: unknown) => void;
 };
 
+type ACPUpdateGroup = {
+  readonly target: ACPUpdateTarget;
+  readonly updates: BufferedACPUpdate[];
+  /** Only committed or explicitly rejected updates advance this group's ordered prefix. */
+  consumed: number;
+};
+
 type ControlMessage = LocalSessionControlRequestValidated;
 type ConversationTurnGateContext = {
   dispatchSource?: SessionDispatchSource;
@@ -1124,6 +1132,8 @@ export class MessageHandler {
   // and stay as independent tracking. All other per-session state lives in this.store.
   private sessionLifecycleWatchHandles: RepoWatchHandle[] = [];
   private readonly deletedSessionIds = new Set<SessionId>();
+  /** Machine conditions already written to a conversation since this daemon started. */
+  private readonly toldMachineConditions = new Set<string>();
   /**
    * Latest output time and running tool title per Session, for on-demand live
    * activity reads. One small entry per Session; never published.
@@ -6965,25 +6975,6 @@ export class MessageHandler {
     }
   }
 
-  private shouldMarkSessionUnread(messages: readonly AcpSessionNotification[]): boolean {
-    return messages.some((message) => {
-      switch (message.update.sessionUpdate) {
-        case 'agent_message_chunk':
-          return true;
-        case 'agent_thought_chunk':
-        case 'tool_call':
-        case 'tool_call_update':
-        case 'plan':
-        case 'available_commands_update':
-        case 'user_message_chunk':
-        case 'current_mode_update':
-        case 'session_info_update':
-        default:
-          return false;
-      }
-    });
-  }
-
   private summarizeACPUpdateBatch(batch: readonly AcpSessionNotification[]): string {
     const bySessionUpdate: Record<string, number> = {};
     const contentTypes: Record<string, number> = {};
@@ -7022,21 +7013,16 @@ export class MessageHandler {
     });
   }
 
-  private getACPUpdateTargetKey(target: ACPUpdateTarget): string {
-    return `${target.assistantEntryId}\0${target.turnEpoch}\0${target.source}`;
-  }
-
-  private groupBufferedACPUpdates(
-    queue: readonly BufferedACPUpdate[]
-  ): Array<{ target: ACPUpdateTarget; updates: BufferedACPUpdate[] }> {
-    const groups = new Map<string, { target: ACPUpdateTarget; updates: BufferedACPUpdate[] }>();
+  private groupBufferedACPUpdates(queue: readonly BufferedACPUpdate[]): ACPUpdateGroup[] {
+    const groups = new Map<string, ACPUpdateGroup>();
     for (const item of queue) {
-      const key = this.getACPUpdateTargetKey(item.target);
+      const { assistantEntryId, turnEpoch, source } = item.target;
+      const key = `${assistantEntryId}\0${turnEpoch}\0${source}`;
       const existing = groups.get(key);
       if (existing) {
         existing.updates.push(item);
       } else {
-        groups.set(key, { target: item.target, updates: [item] });
+        groups.set(key, { target: item.target, updates: [item], consumed: 0 });
       }
     }
     return [...groups.values()];
@@ -7268,21 +7254,13 @@ export class MessageHandler {
     return undefined;
   }
 
-  private async appendACPUpdatesToAssistantEntry(args: {
-    sessionId: SessionId;
-    sessionDoc: SessionDocument;
-    updates: BufferedACPUpdate[];
-    assistantEntryId: string;
-    turnId: string;
-    targetSource: ACPUpdateTarget['source'];
-    modelInfo?: ModelInfo;
-    // Counts consumed notifications (committed or explicitly rejected) in
-    // `args.updates` order. Text batches and rich-content uploads interleave inside one
-    // call, so a mid-group failure leaves a persisted prefix; the caller must
-    // only re-queue past this watermark or short text chunks (intentionally not
-    // deduplicated) would duplicate on retry.
-    progress?: { persistedNotifications: number };
-  }): Promise<void> {
+  private async appendACPUpdatesToAssistantEntry(
+    sessionDoc: SessionDocument,
+    group: ACPUpdateGroup,
+    modelInfo?: ModelInfo
+  ): Promise<void> {
+    const { sessionId } = sessionDoc;
+    const { target } = group;
     const persistNotifications = async (updates: BufferedACPUpdate[]) => {
       if (updates.length === 0) {
         return;
@@ -7290,11 +7268,11 @@ export class MessageHandler {
       const notifications = updates.map(({ notification }) => notification);
       const lateEvidenceOwners = new Set<string>();
       try {
-        const backend = await this.getSessionBackend(args.sessionDoc);
+        const backend = await this.getSessionBackend(sessionDoc);
         await appendACPNotificationsToAssistantEntry(
-          args.sessionDoc,
+          sessionDoc,
           notifications,
-          args.assistantEntryId,
+          target.assistantEntryId,
           {
             logger: this.logger,
             operationIds: updates.map(({ operationId }) => operationId),
@@ -7303,26 +7281,26 @@ export class MessageHandler {
               // standard ACP diff blocks. Collect them so the turn-end persist can gap-fill
               // them into the diff store (old text chained from the prior recorded state),
               // keeping the turn-diff badge and its clickable content from the same source.
-              const ownerTurnId = assistantEntryId ?? args.turnId;
-              this.collectCodeCollabEditEvidence(args.sessionId, ownerTurnId, edits);
-              if (ownerTurnId !== args.turnId) lateEvidenceOwners.add(ownerTurnId);
+              const ownerTurnId = assistantEntryId ?? target.turnId;
+              this.collectCodeCollabEditEvidence(sessionId, ownerTurnId, edits);
+              if (ownerTurnId !== target.turnId) lateEvidenceOwners.add(ownerTurnId);
             },
             standardDiffCallback: async (diffs, assistantEntryId) => {
-              const ownerTurnId = assistantEntryId ?? args.turnId;
-              await this.collectCodeCollabStandardDiffs(args.sessionId, ownerTurnId, diffs);
-              if (ownerTurnId !== args.turnId) lateEvidenceOwners.add(ownerTurnId);
+              const ownerTurnId = assistantEntryId ?? target.turnId;
+              await this.collectCodeCollabStandardDiffs(sessionId, ownerTurnId, diffs);
+              if (ownerTurnId !== target.turnId) lateEvidenceOwners.add(ownerTurnId);
             },
             onPersistedBatch: (persistedBatch, targetAssistantEntryId) => {
               this.recordAuthenticEncryptedToolCalls(
-                args.sessionId,
-                targetAssistantEntryId ?? args.assistantEntryId,
+                sessionId,
+                targetAssistantEntryId ?? target.assistantEntryId,
                 persistedBatch,
-                args.modelInfo
+                modelInfo
               );
             },
             backend,
           },
-          args.modelInfo
+          modelInfo
         );
       } catch (error) {
         if (!(error instanceof HistoryWriteError)) throw error;
@@ -7332,21 +7310,16 @@ export class MessageHandler {
           for (const update of updates) await persistNotifications([update]);
           return;
         }
-        this.logger.error(
-          `[${args.sessionId}] Rejected ACP history notification: ${error.message}`
-        );
-        if (args.progress) args.progress.persistedNotifications += 1;
+        this.logger.error(`[${sessionId}] Rejected ACP history notification: ${error.message}`);
+        group.consumed += 1;
         return;
       }
-      if (args.progress) {
-        args.progress.persistedNotifications += notifications.length;
-      }
-      await this.markACPNotificationsUnread(args.sessionId, args.sessionDoc, notifications);
-      if (args.targetSource === 'finalized_turn') {
-        await this.persistLateCodeCollabTurnDiffs(args.sessionId, args.turnId);
+      await this.recordCommittedACPNotifications(sessionDoc, group, notifications);
+      if (target.source === 'finalized_turn') {
+        await this.persistLateCodeCollabTurnDiffs(sessionId, target.turnId);
       }
       for (const ownerTurnId of lateEvidenceOwners) {
-        await this.persistLateCodeCollabTurnDiffs(args.sessionId, ownerTurnId);
+        await this.persistLateCodeCollabTurnDiffs(sessionId, ownerTurnId);
       }
     };
 
@@ -7355,7 +7328,7 @@ export class MessageHandler {
       // reference, so a retried write never saves the same image again.
       for (const update of updates) {
         update.notification = await materializeToolImages(update.notification, {
-          save: async (image) => await this.saveToolImage(args.sessionId, image),
+          save: async (image) => await this.saveToolImage(sessionId, image),
           logger: this.logger,
         });
       }
@@ -7380,19 +7353,19 @@ export class MessageHandler {
       if (contents.length === 0) {
         return;
       }
-      const backend = await this.getSessionBackend(args.sessionDoc);
+      const backend = await this.getSessionBackend(sessionDoc);
       await backend.applyAgentBatch({
         contents,
         operationIds,
-        targetAssistantEntryId: args.assistantEntryId,
-        createId: () => args.assistantEntryId,
+        targetAssistantEntryId: target.assistantEntryId,
+        createId: () => target.assistantEntryId,
         now: () => new Date(getServerNow()).toISOString(),
-        ...(args.modelInfo ? { model: args.modelInfo } : {}),
+        ...(modelInfo ? { model: modelInfo } : {}),
       });
     };
 
     let pendingNotifications: BufferedACPUpdate[] = [];
-    for (const update of args.updates) {
+    for (const update of group.updates) {
       const { notification } = update;
       if (!isACPAgentRichContentNotification(notification)) {
         pendingNotifications.push(update);
@@ -7406,7 +7379,7 @@ export class MessageHandler {
         update.materializedContents ??
         (await materializeACPAgentRichContent({
           workspaceId: this.workspaceId,
-          sessionId: args.sessionId,
+          sessionId,
           notification,
           logger: this.logger,
           resolveSessionWorkspaceRoot: (sessionId) => this.resolveSessionWorkspaceRoot(sessionId),
@@ -7430,15 +7403,12 @@ export class MessageHandler {
       } catch (error) {
         if (!(error instanceof HistoryWriteError)) throw error;
         this.logger.error(
-          `[${args.sessionId}] Rejected ACP rich-content history notification: ${error.message}`
+          `[${sessionId}] Rejected ACP rich-content history notification: ${error.message}`
         );
-        if (args.progress) args.progress.persistedNotifications += 1;
+        group.consumed += 1;
         continue;
       }
-      if (args.progress) {
-        args.progress.persistedNotifications += 1;
-      }
-      await this.markACPNotificationsUnread(args.sessionId, args.sessionDoc, [notification]);
+      await this.recordCommittedACPNotifications(sessionDoc, group, [notification]);
     }
 
     await flushNotifications(pendingNotifications);
@@ -7478,83 +7448,45 @@ export class MessageHandler {
     const modelInfo = session?.agentClient?.currentModel;
     const modelInfoForHistory = this.sanitizeModelInfoForHistory(modelInfo);
     let sessionDoc: SessionDocument | undefined;
-    const writtenTargetKeys = new Set<string>();
-    // A group can fail after part of it persisted (text batches and rich-content
-    // uploads interleave inside appendACPUpdatesToAssistantEntry), so failure
-    // progress is tracked per notification, not per group: re-queueing an
-    // already-persisted text prefix would duplicate short chunks, which the
-    // stream merge intentionally does not deduplicate.
-    let failedGroupKey: string | null = null;
-    let failedGroupPersisted = 0;
     try {
       sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
       const backend = await this.getSessionBackend(sessionDoc);
       for (const group of groups) {
-        const progress = { persistedNotifications: 0 };
-        try {
-          for (const buffered of group.updates) {
-            if (buffered.notification.update.sessionUpdate === 'config_option_update') {
-              this.recordSessionObservedModelConfigOptions(
-                sessionId,
-                normalizeConfigOptions(buffered.notification.update.configOptions),
-                sessionDoc
-              );
-            }
-          }
-          const runtimeConfigPatch = mergeAcpRuntimeConfigUpdates(
-            group.updates
-              .filter(
-                ({ configGeneration }) =>
-                  configGeneration === undefined || configGeneration === state.configGeneration
-              )
-              .map((update) => update.notification)
-          );
-          if (runtimeConfigPatch && group.target.userTurnId) {
-            await backend.applyAcpRuntimeConfigPatch(group.target.userTurnId, runtimeConfigPatch);
-          } else if (runtimeConfigPatch) {
-            this.logger.debug(
-              `[${sessionId}] Ignoring ACP runtime config update without a driving user turn`
+        for (const buffered of group.updates) {
+          if (buffered.notification.update.sessionUpdate === 'config_option_update') {
+            this.recordSessionObservedModelConfigOptions(
+              sessionId,
+              normalizeConfigOptions(buffered.notification.update.configOptions),
+              sessionDoc
             );
           }
-          await this.appendACPUpdatesToAssistantEntry({
-            sessionId,
-            sessionDoc,
-            updates: group.updates,
-            assistantEntryId: group.target.assistantEntryId,
-            turnId: group.target.turnId,
-            targetSource: group.target.source,
-            modelInfo: modelInfoForHistory,
-            progress,
-          });
-        } catch (error) {
-          failedGroupKey = this.getACPUpdateTargetKey(group.target);
-          failedGroupPersisted = progress.persistedNotifications;
-          throw error;
         }
-        writtenTargetKeys.add(this.getACPUpdateTargetKey(group.target));
+        const runtimeConfigPatch = mergeAcpRuntimeConfigUpdates(
+          group.updates
+            .filter(
+              ({ configGeneration }) =>
+                configGeneration === undefined || configGeneration === state.configGeneration
+            )
+            .map((update) => update.notification)
+        );
+        if (runtimeConfigPatch && group.target.userTurnId) {
+          await backend.applyAcpRuntimeConfigPatch(group.target.userTurnId, runtimeConfigPatch);
+        } else if (runtimeConfigPatch) {
+          this.logger.debug(
+            `[${sessionId}] Ignoring ACP runtime config update without a driving user turn`
+          );
+        }
+        await this.appendACPUpdatesToAssistantEntry(sessionDoc, group, modelInfoForHistory);
       }
       span.end();
     } catch (error) {
       // A global-budget rejection is recoverable: unload idle docs now so the
       // retry below can fit, instead of waiting for the next idle sweep.
       reportIfLoroMemoryLimit(error);
-      // At-least-once: re-queue every update that was not persisted at the head
-      // of the buffer (ahead of updates enqueued during this flush), so a later
-      // flush — scheduled, forced, or the finalize drain — retries instead of
-      // silently losing a window of streamed output. The failed group's
-      // persisted prefix is skipped (grouping preserves per-target queue order).
-      let skipPersistedOfFailedGroup = failedGroupPersisted;
-      const unwritten = queue.filter((item) => {
-        const key = this.getACPUpdateTargetKey(item.target);
-        if (writtenTargetKeys.has(key)) {
-          return false;
-        }
-        if (key === failedGroupKey && skipPersistedOfFailedGroup > 0) {
-          skipPersistedOfFailedGroup -= 1;
-          return false;
-        }
-        return true;
-      });
+      // A target can fail between text and attachment writes. Filter the original queue by
+      // object identity so interleaved targets retain their order ahead of newly arrived input.
+      const consumed = new Set(groups.flatMap((group) => group.updates.slice(0, group.consumed)));
+      const unwritten = queue.filter((item) => !consumed.has(item));
       if (unwritten.length > 0) {
         state.acpUpdateBuffer = [...unwritten, ...state.acpUpdateBuffer];
       }
@@ -7588,20 +7520,25 @@ export class MessageHandler {
     }
   }
 
-  private async markACPNotificationsUnread(
-    sessionId: SessionId,
+  private async recordCommittedACPNotifications(
     sessionDoc: SessionDocument,
+    group: ACPUpdateGroup,
     notifications: readonly AcpSessionNotification[]
   ): Promise<void> {
-    if (!this.shouldMarkSessionUnread(notifications)) {
-      return;
-    }
+    // Once history commits, a later bookkeeping failure must never replay the content.
+    group.consumed += notifications.length;
+    const { sessionId } = sessionDoc;
+    if (!notifications.some(({ update }) => update.sessionUpdate === 'agent_message_chunk')) return;
     const state = this.store.get(sessionId);
     if (state.turn.phase !== 'idle' || this.hasSessionActivePresence(sessionId)) {
       return;
     }
     try {
-      await sessionDoc.setLastMessageAt();
+      // Explicit Bot bubbles and failures alert independently of private late ACP output.
+      const { userTurnId } = group.target;
+      await sessionDoc.setLastMessageAt(undefined, (meta) => ({
+        alertUser: !userTurnId || !isBotWatchdogTurn(meta, userTurnId),
+      }));
     } catch (error) {
       this.logger.debug(
         `[${sessionId}] Failed to persist unread marker for out-of-turn ACP update: ${formatErrorMessage(error)}`
@@ -14727,13 +14664,21 @@ export class MessageHandler {
    * Persists runtime and host-control warnings as system notices, keeping titles
    * and replay prompts free of diagnostic text. Ordinary runtime warnings dedupe
    * by message; a supplied notice identity upserts an exact turn/phase diagnostic
-   * so a later turn can still report the same error.
+   * so a later turn can still report the same error. A machine condition is told
+   * in one conversation only: Settings keeps showing a missing sandbox, and a daemon restart
+   * tells it again.
    */
   private async recordAgentWarning(
     sessionId: SessionId,
     warning: AgentSessionWarning,
     options?: { noticeId: string }
   ): Promise<void> {
+    const condition = warning.machineCondition ? `${warning.source}\0${warning.message}` : null;
+    if (condition && this.toldMachineConditions.has(condition)) {
+      this.logger.debug(`[${sessionId}] Machine condition already told: ${warning.message}`);
+      return;
+    }
+    if (condition) this.toldMachineConditions.add(condition);
     try {
       const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
       // Order the notice after the user turn that triggered it (RPC fast-path turns).
@@ -14747,6 +14692,7 @@ export class MessageHandler {
           message: warning.message,
           ...(warning.source ? { source: warning.source } : {}),
           ...(warning.branch ? { branch: warning.branch } : {}),
+          ...(warning.machineCondition ? { machineCondition: true } : {}),
         },
       };
       const systemNotice: SessionHistoryInput = {
@@ -14770,6 +14716,7 @@ export class MessageHandler {
         message: warning.message,
       });
     } catch (error) {
+      if (condition) this.toldMachineConditions.delete(condition);
       this.logger.debug(
         `[${sessionId}] Failed to record agent warning: ${formatErrorMessage(error)}`
       );
@@ -15712,18 +15659,19 @@ export class MessageHandler {
           /* The repository name remains a useful fallback. */
         }
       }
-      const presentation = resolveNotificationPresentation(meta, inputs, projectName);
+      let reply: SessionTurn | undefined;
       if (assistantTurnId) {
         try {
-          const reply = await backend.history.readTurn(assistantTurnId);
-          if (reply.state === 'ready') {
-            presentation.replyPreview = notificationReplyPreview(reply.turn);
-          }
+          const read = await backend.history.readTurn(assistantTurnId);
+          if (read.state === 'ready') reply = read.turn;
         } catch {
           // An unavailable reply must not discard the existing display context.
         }
       }
-      return presentation;
+      return resolveNotificationPresentation(meta, inputs, {
+        localProjectName: projectName,
+        reply,
+      });
     } catch {
       return undefined;
     }

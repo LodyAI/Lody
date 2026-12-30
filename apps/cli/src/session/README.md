@@ -88,9 +88,12 @@ contract and can delay completion independently of stdio. See the
 
 ## Terminal notification facts
 
-Execution publishes typed terminal facts using the frozen invocation requester and
-input turn identity. Input author provenance determines result audience; Session
-containment does not. `onTurnOutcome` is attempted once, even on failure; its consumer
+Execution freezes the invocation requester and input and assistant IDs before
+releasing the turn. The input author determines the result audience. For a
+standalone Bot watchdog wake, completion checks that exact reply for visible
+output. A confirmed private success advances activity and refreshes Live Activity
+without adding unread or sending a notification. For eligible results,
+`onTurnOutcome` is attempted once, even on failure. Its consumer
 publishes the latest desktop projection and submits mobile independently (skipped while the
 recipient has a Lody desktop app open). Installing
 this consumer disables the legacy execution completion sender. Older embedders retain
@@ -356,7 +359,7 @@ that signal before the next mutation, so an old turn whose first configuration c
 late cannot overwrite the configuration of the turn that started after Stop.
 
 Completion notifications use the exact completed invocation's input author, including
-steer handoffs. Agent input suppresses notices but not unread publication. Execution
+steer handoffs. Agent-consumed results preserve prior human unread while advancing activity. Execution
 finishes history, releases presence and settles Inbox ownership before handing a
 frozen activity time to `turn-completion.ts`. Its Effect program persists the actual
 history backend and confirms remote history/control sync when attached, retrying

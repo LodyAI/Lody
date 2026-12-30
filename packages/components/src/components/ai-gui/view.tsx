@@ -227,6 +227,7 @@ import {
 import { Spinner } from '@/ui/spinner';
 import { ScrollToLatestButton } from '../shared/scroll-to-latest-button';
 import { MarkdownRenderer } from './markdown-renderer';
+import { prepareUserMessageMarkdown } from './user-message-markdown';
 import { CarbonInProgress } from '@/components/icons/carbon-in-progress';
 import { getGoalStatusPresentation } from '@/lib/session-goal-status';
 import { detectToolCallJsonText } from '@/lib/tool-call-json-text';
@@ -352,10 +353,7 @@ import type {
   ScheduleProposalMeta,
 } from '@lody/shared';
 import type { ComposerInlineAttachmentChipDetail } from '@lody/plugin-sdk/client';
-import {
-  MessageTextWithChips,
-  type MessageInlineAttachmentChipItem,
-} from '@/components/mentions/message-text-chips';
+import type { MessageInlineAttachmentChipItem } from '@/components/mentions/message-text-chips';
 import { getMentionKindIcon, MENTION_ICON_CLASS_NAME } from '@/components/mentions/mention-chips';
 import {
   applyQuoteSourceHighlight,
@@ -1234,12 +1232,17 @@ const viewStyles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: themeRadius.sm,
-    color: themeColors.mutedForeground,
-    ...TRANSITION_COLORS,
-    ':hover': {
-      backgroundColor: 'hsl(var(--hover) / 0.5)',
-      color: themeColors.foreground,
+    backgroundColor: {
+      default: null,
+      ':hover': 'hsl(var(--hover) / 0.5)',
+      ':is([aria-expanded="true"])': 'hsl(var(--hover) / 0.5)',
     },
+    color: {
+      default: themeColors.mutedForeground,
+      ':hover': themeColors.foreground,
+      ':is([aria-expanded="true"])': themeColors.foreground,
+    },
+    ...TRANSITION_COLORS,
     /* The Tailwind `focus-visible:ring-1` this button used to carry declared a
        full box-shadow in the utilities layer, which erased the global inset
        focus ring. The button owned no ring of its own — it showed NO focus
@@ -1919,6 +1922,8 @@ type ChatVirtualRow =
 export interface SessionChatStreamHandle {
   scrollToBottom: () => void;
   scrollToIndex: (index: number, smooth?: boolean) => void;
+  /** Bring a mounted element or range inside the stream into view through the scroll engine. */
+  revealContent: (content: Range | Element, options?: { smooth?: boolean }) => void;
   /**
    * Hold the user message `messageId` at the top of the viewport, with room
    * reserved below it for the reply, as soon as its row is rendered.
@@ -1994,20 +1999,30 @@ export type GoalCommand = SessionGoalCommand;
 
 export type VisibleTurnRange = { from: number; to: number };
 
-/** Exposes row identity at the measurement boundary without inspecting message DOM. */
+const EMPTY_SELECTABLE_ROWS_REF: { readonly current: readonly SelectableConversationRow[] } = {
+  current: [],
+};
+const ZERO_LEADING_REF: { readonly current: number } = { current: 0 };
+
+/**
+ * Exposes row identity at the measurement boundary without inspecting message DOM.
+ * `rowsRef` and `leadingRef` are read imperatively during render so per-token
+ * row array rebuilds do not broadcast context updates to every mounted row;
+ * only changes to `held` invalidate subscribers.
+ */
 const NativeSelectionRowsContext = createContext<{
-  rows: readonly SelectableConversationRow[];
-  leading: number;
+  rowsRef: { readonly current: readonly SelectableConversationRow[] };
+  leadingRef: { readonly current: number };
   held: ReadonlySet<string>;
-}>({ rows: [], leading: 0, held: new Set() });
+}>({ rowsRef: EMPTY_SELECTABLE_ROWS_REF, leadingRef: ZERO_LEADING_REF, held: new Set() });
 // Keys of the list rows that are not conversation rows (the engine keys every row).
 const LEADING_ROW_KEY = '\u0000leading';
 const AGENT_ACTIVITY_ROW_KEY = '\u0000agent-activity';
 const TRAILING_ROW_KEY = '\u0000trailing';
 
 function ConversationVirtualRow({ index, ...props }: ConversationRowComponentProps) {
-  const { rows, leading, held } = useContext(NativeSelectionRowsContext);
-  const row = rows[index - leading];
+  const { rowsRef, leadingRef, held } = useContext(NativeSelectionRowsContext);
+  const row = rowsRef.current[index - leadingRef.current];
   // Row tooltips, popovers and context menus mount on the first hover or focus
   // (see `ui/interaction-arm.tsx`): they were over a third of a switch's mounts.
   const { armed, armHandlers } = useInteractionArm();
@@ -3436,6 +3451,7 @@ const CONVERSATION_VIEWPORT_STYLE = {
 } as const;
 
 export const SCROLL_TO_LATEST_THRESHOLD_PX = 120;
+export const SCROLL_TO_LATEST_HIDE_THRESHOLD_PX = 48;
 
 const SCROLL_TO_LATEST_EXIT_MS = 140;
 const SCROLL_TO_LATEST_REDUCED_EXIT_MS = 20;
@@ -3446,6 +3462,8 @@ const SCROLL_TO_LATEST_REDUCED_EXIT_MS = 20;
  * either the reader has scrolled meaningfully away from the bottom or temporary
  * disclosure-collapse reply room is holding follow open near the end of a long
  * conversation. Residual sent-message reply room never counts as content below.
+ * Once visible, hysteresis keeps the button steady until within 48px of the
+ * bottom or until follow re-arms, avoiding oscillation near 120px while streaming.
  */
 export function shouldShowScrollToLatestFab({
   scrollHeight,
@@ -3454,6 +3472,7 @@ export function shouldShowScrollToLatestFab({
   replyRoomHeight = 0,
   disclosureSpace = false,
   isSticky,
+  currentlyVisible = false,
 }: {
   scrollHeight: number;
   clientHeight: number;
@@ -3461,6 +3480,7 @@ export function shouldShowScrollToLatestFab({
   replyRoomHeight?: number;
   disclosureSpace?: boolean;
   isSticky: boolean;
+  currentlyVisible?: boolean;
 }): boolean {
   if (isSticky) return false;
   if (
@@ -3481,7 +3501,10 @@ export function shouldShowScrollToLatestFab({
     return true;
   }
   const distanceFromBottom = effectiveScrollHeight - Math.max(0, scrollTop) - clientHeight;
-  return distanceFromBottom > SCROLL_TO_LATEST_THRESHOLD_PX;
+  const threshold = currentlyVisible
+    ? SCROLL_TO_LATEST_HIDE_THRESHOLD_PX
+    : SCROLL_TO_LATEST_THRESHOLD_PX;
+  return distanceFromBottom > threshold;
 }
 
 function ScrollToLatestFab({
@@ -4107,15 +4130,18 @@ export const SessionChatStreamView = forwardRef<
     }, [clearNativeTextSelection, scrollStreamToBottom]);
     // Every row reads this context. `holds` is a fresh Map per render, so key the
     // held set by its ids: a new set per render re-rendered every row, ~10 times
-    // per session switch.
+    // per session switch. `rows` and `leading` ride refs so streaming tokens do
+    // not notify every mounted row when nothing is held.
     const heldTurnIdsKey = [...nativeTextSelection.holds.keys()].join('\0');
     const heldTurnIds = useMemo(
       () => new Set(heldTurnIdsKey === '' ? [] : heldTurnIdsKey.split('\0')),
       [heldTurnIdsKey]
     );
+    const selectableRowsRef = useLatestRef(selectableRows);
+    const leadingRowCountRef = useLatestRef(leadingRowCount);
     const nativeSelectionRows = useMemo(
-      () => ({ rows: selectableRows, leading: leadingRowCount, held: heldTurnIds }),
-      [selectableRows, leadingRowCount, heldTurnIds]
+      () => ({ rowsRef: selectableRowsRef, leadingRef: leadingRowCountRef, held: heldTurnIds }),
+      [selectableRowsRef, leadingRowCountRef, heldTurnIds]
     );
 
     // ---- Outline rail ------------------------------------------------------
@@ -4168,10 +4194,13 @@ export const SessionChatStreamView = forwardRef<
       const isAtEnd = maxScrollOffset > 0 && vlist.scrollOffset >= maxScrollOffset - 2;
       // O(log rounds) offset lookups, and setState bails out when the round is
       // unchanged — which it is for the overwhelming majority of scroll events.
+      // `scrollRowToTop` places jumped rows at `screenY = contentOffset` (below
+      // the top padding / mobile frosted header), where the item-space reading
+      // line is `(scrollOffset - contentOffset) + contentOffset = scrollOffset`.
       const next = resolveActiveOutlineIndex(
         outlineAnchors,
         (rowIndex) => vlist.getItemOffset(rowIndex + leadingRowCount),
-        vlist.scrollOffset - vlist.contentOffset,
+        vlist.scrollOffset,
         isAtEnd
       );
       setActiveOutlineIndex(next);
@@ -4278,7 +4307,7 @@ export const SessionChatStreamView = forwardRef<
         replyRoom?.hasAttribute('data-conversation-disclosure-space') ?? false;
       const below = scrollHeight - scrollTop - clientHeight - replyRoomHeight;
       setHasContentBelow(below > 1);
-      setCanShowScrollToLatest(
+      setCanShowScrollToLatest((currentlyVisible) =>
         shouldShowScrollToLatestFab({
           scrollHeight,
           clientHeight,
@@ -4286,6 +4315,7 @@ export const SessionChatStreamView = forwardRef<
           replyRoomHeight,
           disclosureSpace,
           isSticky: isStickyRef.current,
+          currentlyVisible,
         })
       );
     }, [isStickyRef, scrollViewportElement]);
@@ -4701,10 +4731,23 @@ export const SessionChatStreamView = forwardRef<
       [disposeQuoteJump, ensureAssistantQuoteTargetExpanded]
     );
 
+    const revealContent = useCallback(
+      (content: Range | Element, options?: { smooth?: boolean }) => {
+        listRef.current?.revealContent(content, { smooth: options?.smooth ?? false });
+      },
+      []
+    );
+
     useImperativeHandle(
       ref,
-      () => ({ scrollToBottom, scrollToIndex, anchorMessage, navigateToQuoteSource }),
-      [scrollToBottom, scrollToIndex, anchorMessage, navigateToQuoteSource]
+      () => ({
+        scrollToBottom,
+        scrollToIndex,
+        revealContent,
+        anchorMessage,
+        navigateToQuoteSource,
+      }),
+      [scrollToBottom, scrollToIndex, revealContent, anchorMessage, navigateToQuoteSource]
     );
 
     useEffect(() => {
@@ -4851,15 +4894,16 @@ export const SessionChatStreamView = forwardRef<
     );
 
     const noMessagesLabel = t('sessions.noMessages');
-    const galleryEntries = useMemo(
-      () =>
-        collectSessionImageGalleryEntries(
-          items.flatMap((item) => (item.type === 'message' ? [item.message] : [])),
-          sessionId
-        ),
-      [items, sessionId]
-    );
     const [activeImageKey, setActiveImageKey] = useState<string | null>(null);
+    // Lazily collect gallery entries only while the image lightbox is open so
+    // streaming tokens do not scan every hydrated message item on every delta.
+    const galleryEntries = useMemo(() => {
+      if (!activeImageKey) return EMPTY_GALLERY_ENTRIES;
+      return collectSessionImageGalleryEntries(
+        items.flatMap((item) => (item.type === 'message' ? [item.message] : [])),
+        sessionId
+      );
+    }, [activeImageKey, items, sessionId]);
     const activeGalleryEntries = useMemo(() => {
       if (!activeImageKey) return EMPTY_GALLERY_ENTRIES;
 
@@ -6412,7 +6456,9 @@ const AgentWarningNoticeView = ({
   sessionId: SessionId;
   inTurn?: boolean;
 }) => {
-  const meta = notice.meta as { message?: string; source?: string } | undefined;
+  const meta = notice.meta as
+    | { message?: string; source?: string; machineCondition?: boolean }
+    | undefined;
   const worktreeBase = readLocalWorktreeBaseWarningMeta(meta);
   if (worktreeBase) {
     return <LocalWorktreeBaseNoticeView notice={worktreeBase} sessionId={sessionId} />;
@@ -6421,7 +6467,15 @@ const AgentWarningNoticeView = ({
     return null;
   }
 
-  return <AgentWarningNoticeBody message={meta.message} source={meta.source} inTurn={inTurn} />;
+  return (
+    <AgentWarningNoticeBody
+      message={meta.message}
+      source={meta.source}
+      // Notices written before the flag existed: a missing sandbox was always the machine's.
+      setup={meta.machineCondition === true || meta.source === 'sandboxUnavailable'}
+      inTurn={inTurn}
+    />
+  );
 };
 
 /** Every local worktree base source must have copy: a missing key fails to compile. */
@@ -6605,10 +6659,13 @@ function agentWarningCopy(
       };
     case 'sandboxUnavailable':
       return {
-        label: t('sessions.systemNotices.agentWarning.sandboxUnavailable', 'Sandbox unavailable'),
+        label: t(
+          'sessions.systemNotices.agentWarning.sandboxUnavailable',
+          'No sandbox on this machine'
+        ),
         guidance: t(
           'sessions.systemNotices.agentWarning.sandboxUnavailableGuidance',
-          'OS sandboxing is unavailable on this machine, so this session is running without a sandbox. Install the missing prerequisites listed below and start a new session to re-enable sandboxing.'
+          'The system tools that provide a sandbox are missing here, so commands run directly on this machine and Automatic review is off. You can keep working. Settings › Lody Agent › Permissions always shows the current state.'
         ),
       };
     case 'turnCancelledByAgent':
@@ -6627,31 +6684,108 @@ function agentWarningCopy(
 }
 
 /**
- * One line by default, opened on demand.
- *
- * A warning IS genuine status, so it keeps a colour — but only on the triangle.
- * A filled, tinted, tint-bordered box made an amber slab of a conversation whose
- * own language is a compact transparent timeline where even execute calls are
- * not cards. And the message is arbitrary agent text: left expanded it can run
- * for paragraphs between two turns, which is why it collapses to its first line
- * and the reader opens it if it matters.
+ * How the machine or the agent is set up, not something that went wrong in this
+ * conversation: the agent is running and nobody has to act. It reads as one
+ * muted line and opens on demand; every other warning keeps the open banner.
  */
+const AgentSetupNotice = ({
+  label,
+  guidance,
+  message,
+}: {
+  label: string;
+  guidance?: string;
+  message: string;
+}) => {
+  const [open, setOpen] = useState(false);
+  return (
+    <details
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+      {...stylex.props(setupNoticeStyles.root)}
+    >
+      <summary {...stylex.props(setupNoticeStyles.summary)}>
+        <AlertCircle {...stylex.props(viewStyles.iconSm)} aria-hidden="true" />
+        <span {...stylex.props(setupNoticeStyles.line)}>
+          {guidance ? label : `${label}: ${message}`}
+        </span>
+        <ChevronRight
+          {...stylex.props(
+            viewStyles.iconSm,
+            setupNoticeStyles.chevron,
+            open && setupNoticeStyles.chevronOpen
+          )}
+          aria-hidden="true"
+        />
+      </summary>
+      <div
+        data-text-selectable=""
+        {...stylex.props(noticeStyles.detailText, setupNoticeStyles.body)}
+      >
+        {guidance ? `${guidance}\n\n${message}` : message}
+      </div>
+    </details>
+  );
+};
+
+const setupNoticeStyles = stylex.create({
+  root: { minWidth: 0, color: 'hsl(var(--muted-foreground))' },
+  summary: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    width: 'fit-content',
+    maxWidth: '100%',
+    cursor: 'pointer',
+    listStyle: 'none',
+    borderRadius: '4px',
+    fontSize: textScale.subheadlineSize,
+    lineHeight: textScale.subheadlineLeading,
+  },
+  line: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  chevron: {
+    flexShrink: 0,
+    transitionProperty: 'transform',
+    transitionDuration: '150ms',
+  },
+  chevronOpen: { transform: 'rotate(90deg)' },
+  body: { paddingBlockStart: space[1], paddingInlineStart: '20px' },
+});
+
+/** Something stopped or cut short this conversation's work: always open, in the shared banner. */
 const AgentWarningNoticeBody = ({
   message,
   source,
+  setup = false,
   inTurn = false,
 }: {
   message: string;
   source?: string;
+  setup?: boolean;
   inTurn?: boolean;
 }) => {
   const { t } = useTranslation();
   const { label, guidance } = agentWarningCopy(source, t);
+  const frame = stylex.props(viewStyles.noticeStack, !inTurn && viewStyles.noticeStackIndented);
+  if (setup) {
+    return (
+      <div {...frame}>
+        <AgentSetupNotice
+          label={
+            guidance ? label : t('sessions.systemNotices.agentWarning.setupNote', 'Setup note')
+          }
+          guidance={guidance}
+          message={message}
+        />
+      </div>
+    );
+  }
   return (
-    <div
-      {...stylex.props(viewStyles.noticeStack, !inTurn && viewStyles.noticeStackIndented)}
-      role="alert"
-    >
+    <div {...frame} role="alert">
       <AgentNoticeBanner
         tone="warning"
         label={label}
@@ -11144,7 +11278,7 @@ const renderUserContent = (
   switch (content.type) {
     case 'text':
       return (
-        <UserPlainTextBlock
+        <UserMessageTextBlock
           messageId={options.messageId}
           text={content.text}
           spans={content.spans}
@@ -11355,7 +11489,7 @@ export const MarkdownBlock = memo(function MarkdownBlock({
   );
 });
 
-const UserPlainTextBlock = ({
+const UserMessageTextBlock = ({
   messageId,
   text,
   spans,
@@ -11399,6 +11533,26 @@ const UserPlainTextBlock = ({
   // The slice remaps its spans onto the text it produced; the full text keeps
   // the originals.
   const renderedSpans = isFullTextVisible ? spans : renderSlice.spans;
+  const truncated = !isFullTextVisible && /\S/u.test(text[renderedText.length] ?? '');
+  const userMarkdown = useMemo(
+    () =>
+      prepareUserMessageMarkdown({
+        text: renderedText,
+        spans: renderedSpans,
+        truncated,
+        messageId,
+        inlineAttachments,
+        inlineAttachmentChipDetail,
+      }),
+    [
+      renderedText,
+      renderedSpans,
+      truncated,
+      messageId,
+      inlineAttachments,
+      inlineAttachmentChipDetail,
+    ]
+  );
 
   return (
     <div {...stylex.props(conversationSurface.bubbleRow)}>
@@ -11420,22 +11574,15 @@ const UserPlainTextBlock = ({
           data-search-block-id={searchBlockId}
           data-message-quote-text=""
         >
-          {/* Search wins over chips: both want to split the same string, and a
-              match that lands inside a chip has nowhere to paint. Chips come
-              back the moment the search closes. */}
-          {isSearchActive || !renderedSpans?.length ? (
-            searchBlockId ? (
-              <SearchHighlightedText blockId={searchBlockId} text={renderedText} />
-            ) : (
-              renderedText
-            )
+          {/* The search index uses the original text, including Markdown syntax and rewrites. */}
+          {searchBlockId && searchMatch?.resultIds.length ? (
+            <SearchHighlightedText blockId={searchBlockId} text={renderedText} />
           ) : (
-            <MessageTextWithChips
+            <MarkdownRenderer
               text={renderedText}
-              spans={renderedSpans}
-              inlineAttachments={inlineAttachments}
-              inlineAttachmentChipDetail={inlineAttachmentChipDetail}
-              messageId={messageId}
+              size={fontSize}
+              flush
+              userMarkdown={userMarkdown}
             />
           )}
         </div>

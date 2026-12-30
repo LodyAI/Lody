@@ -796,6 +796,7 @@ pub(crate) fn parse_deleted_meta_info(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let project_branch = project_obj.and_then(|p| non_empty_trimmed_str(p.get("branch")));
+    let project_new_branch = project_obj.and_then(|p| non_empty_trimmed_str(p.get("newBranch")));
     let base_branch = non_empty_trimmed_str(fields.get("baseBranch"));
     let branch_name = non_empty_trimmed_str(fields.get("branchName"));
     let parent_session_id = non_empty_trimmed_str(fields.get("parentSessionId"));
@@ -841,6 +842,7 @@ pub(crate) fn parse_deleted_meta_info(
         use_worktree,
         is_worktree,
         project_branch,
+        project_new_branch,
         base_branch,
         branch_name,
         parent_session_id,

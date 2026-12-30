@@ -1942,6 +1942,8 @@ export type AgentWarningMeta = {
   source?: string;
   /** For local-worktree base notices: the Git ref the worktree started from. */
   branch?: string;
+  /** Describes the machine or the agent's own setup there, not something that went wrong in this conversation. */
+  machineCondition?: boolean;
 };
 
 /** `agent_warning` source: a resumed conversation continued although its workspace could not be fully prepared. */

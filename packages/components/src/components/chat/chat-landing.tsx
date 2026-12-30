@@ -391,8 +391,10 @@ const landingStyles = stylex.create({
     display: 'flex',
     width: '100%',
     minWidth: 0,
+    flexWrap: 'wrap',
     alignItems: 'center',
-    gap: themeSpace[2],
+    columnGap: themeSpace[2],
+    rowGap: themeSpace[1],
   },
   topSelectorRowEmbedded: { display: 'contents' },
   footerSlot: { display: 'contents' },
@@ -1482,10 +1484,79 @@ function WorkspaceChatLanding({
   const chatLandingDraftKey = embedding
     ? buildChatLandingSurfaceDraftKey(chatLandingStateOwnerKey, embedding.surface, workspaceSlug)
     : buildChatLandingDraftKey(chatLandingStateOwnerKey, workspaceSlug);
+  const draftPromptStore = useStore();
   const [sessionState, setSessionState] = useAtom(
     chatLandingSessionStateAtomFamily(chatLandingDraftKey)
   );
-  const prompt = sessionState.prompt;
+  const [draftPrompt, setDraftPrompt] = useState(sessionState.prompt);
+  const currentDraftKeyRef = useRef(chatLandingDraftKey);
+  currentDraftKeyRef.current = chatLandingDraftKey;
+  const pendingPromptPersistRef = useRef<{ draftKey: string; value: string } | null>(null);
+  const promptPersistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSyncedStoragePromptRef = useRef({
+    draftKey: chatLandingDraftKey,
+    value: sessionState.prompt,
+  });
+  const cancelPendingPromptPersist = useCallback(() => {
+    if (promptPersistTimerRef.current !== null) {
+      clearTimeout(promptPersistTimerRef.current);
+      promptPersistTimerRef.current = null;
+    }
+    pendingPromptPersistRef.current = null;
+  }, []);
+  const [renderedPromptDraftKey, setRenderedPromptDraftKey] = useState(chatLandingDraftKey);
+  if (renderedPromptDraftKey !== chatLandingDraftKey) {
+    setRenderedPromptDraftKey(chatLandingDraftKey);
+    setDraftPrompt(sessionState.prompt);
+    lastSyncedStoragePromptRef.current = {
+      draftKey: chatLandingDraftKey,
+      value: sessionState.prompt,
+    };
+  } else if (
+    lastSyncedStoragePromptRef.current.draftKey === chatLandingDraftKey &&
+    lastSyncedStoragePromptRef.current.value !== sessionState.prompt
+  ) {
+    // Any storage change that differs from our last synced write is an external
+    // mutation (e.g. TodayConvertDialog or session mention append); adopt it and
+    // cancel any pending local debounce so it cannot overwrite the external edit.
+    cancelPendingPromptPersist();
+    lastSyncedStoragePromptRef.current = {
+      draftKey: chatLandingDraftKey,
+      value: sessionState.prompt,
+    };
+    if (draftPrompt !== sessionState.prompt) {
+      setDraftPrompt(sessionState.prompt);
+    }
+  }
+  const flushPendingPromptPersist = useCallback(() => {
+    if (promptPersistTimerRef.current !== null) {
+      clearTimeout(promptPersistTimerRef.current);
+      promptPersistTimerRef.current = null;
+    }
+    const pending = pendingPromptPersistRef.current;
+    if (!pending) return;
+    pendingPromptPersistRef.current = null;
+    if (pending.draftKey === currentDraftKeyRef.current) {
+      lastSyncedStoragePromptRef.current = { draftKey: pending.draftKey, value: pending.value };
+    }
+    draftPromptStore.set(chatLandingSessionStateAtomFamily(pending.draftKey), (prev) =>
+      prev.prompt === pending.value ? prev : { ...prev, prompt: pending.value }
+    );
+  }, [draftPromptStore]);
+  const takePendingPromptForCurrentDraft = useCallback((): string | null => {
+    const pending = pendingPromptPersistRef.current;
+    if (!pending || pending.draftKey !== chatLandingDraftKey) return null;
+    if (promptPersistTimerRef.current !== null) {
+      clearTimeout(promptPersistTimerRef.current);
+      promptPersistTimerRef.current = null;
+    }
+    pendingPromptPersistRef.current = null;
+    lastSyncedStoragePromptRef.current = { draftKey: pending.draftKey, value: pending.value };
+    return pending.value;
+  }, [chatLandingDraftKey]);
+  const prompt = draftPrompt;
+  const submittingRef = useRef(false);
+  const restoreFocusAfterSubmitRef = useRef(false);
   const pastedTextDrafts = useMemo(
     () => sanitizePastedTextDrafts(sessionState.pastedTextDrafts),
     [sessionState.pastedTextDrafts]
@@ -1505,17 +1576,24 @@ function WorkspaceChatLanding({
   const persistedMentionRanges = sessionState.mentionRanges;
   const handleMentionRangesChange = useCallback(
     (ranges: MentionRange[]) => {
+      if (submittingRef.current) return;
       // Stored with the prompt so a returning draft does not have to have its
       // mentions recognised again from the text — which only works once each
       // source has loaded, and not at all for one that never does.
       const persisted = toPersistedMentionRanges(ranges);
-      setSessionState((prev) =>
-        arePersistedMentionRangesEqual(prev.mentionRanges ?? [], persisted)
-          ? prev
-          : { ...prev, mentionRanges: persisted }
-      );
+      const pendingPrompt = takePendingPromptForCurrentDraft();
+      setSessionState((prev) => {
+        const nextPrompt = pendingPrompt ?? prev.prompt;
+        if (
+          prev.prompt === nextPrompt &&
+          arePersistedMentionRangesEqual(prev.mentionRanges ?? [], persisted)
+        ) {
+          return prev;
+        }
+        return { ...prev, prompt: nextPrompt, mentionRanges: persisted };
+      });
     },
-    [setSessionState]
+    [setSessionState, takePendingPromptForCurrentDraft]
   );
   const [composerStatus, setComposerStatus] = useState<{
     message: ReactNode;
@@ -1523,37 +1601,40 @@ function WorkspaceChatLanding({
   } | null>(null);
   const setPrompt = useCallback(
     (value: string) => {
-      setSessionState((prev) => ({ ...prev, prompt: value }));
+      setDraftPrompt(value);
       setComposerStatus(null);
+      pendingPromptPersistRef.current = { draftKey: chatLandingDraftKey, value };
+      if (promptPersistTimerRef.current !== null) {
+        clearTimeout(promptPersistTimerRef.current);
+      }
+      promptPersistTimerRef.current = setTimeout(() => {
+        promptPersistTimerRef.current = null;
+        flushPendingPromptPersist();
+      }, 300);
     },
-    [setSessionState]
+    [chatLandingDraftKey, flushPendingPromptPersist]
   );
   const setComposerError = useCallback((message: string) => {
     setComposerStatus({ message, tone: 'error' });
   }, []);
   const setPastedTextDrafts = useCallback(
     (drafts: PastedTextDraft[]) => {
+      const pendingPrompt = takePendingPromptForCurrentDraft();
       setSessionState((prev) => {
+        const nextPrompt = pendingPrompt ?? prev.prompt;
         const sanitizedDrafts = sanitizePastedTextDrafts(drafts);
         if (
+          prev.prompt === nextPrompt &&
           arePastedTextDraftsEqual(sanitizePastedTextDrafts(prev.pastedTextDrafts), sanitizedDrafts)
         ) {
           return prev;
         }
-        return { ...prev, pastedTextDrafts: sanitizedDrafts };
+        return { ...prev, prompt: nextPrompt, pastedTextDrafts: sanitizedDrafts };
       });
       setComposerStatus(null);
     },
-    [setSessionState]
+    [setSessionState, takePendingPromptForCurrentDraft]
   );
-  const clearPastedTextDrafts = useCallback(() => {
-    setSessionState((prev) => {
-      if (sanitizePastedTextDrafts(prev.pastedTextDrafts).length === 0) {
-        return prev;
-      }
-      return { ...prev, pastedTextDrafts: [] };
-    });
-  }, [setSessionState]);
 
   const [selectedMachineId, setSelectedMachineId] = useState<MachineId | null>(null);
 
@@ -1624,6 +1705,12 @@ function WorkspaceChatLanding({
     [workspaceId]
   );
   const [submitting, setSubmitting] = useState(false);
+  useLayoutEffect(() => {
+    if (!submitting && restoreFocusAfterSubmitRef.current) {
+      restoreFocusAfterSubmitRef.current = false;
+      promptTextareaRef.current?.focus({ preventScroll: true });
+    }
+  }, [submitting]);
   // The project selector always uses the machine-aware picker so multi-machine
   // workspaces can choose the target explicitly. Standalone Electron entry
   // points such as the sidebar and onboarding may still use the native dialog.
@@ -2027,7 +2114,28 @@ function WorkspaceChatLanding({
   // The page keeps its draft across route unmounts; an embedded landing's
   // draft lives only as long as its host, so closing it releases previews,
   // uploads, the reserved id and the stored text.
+  useEffect(() => {
+    const onFocusOut = (event: FocusEvent) => {
+      if (event.target === promptTextareaRef.current) {
+        flushPendingPromptPersist();
+      }
+    };
+    const onPageHide = () => {
+      flushPendingPromptPersist();
+    };
+    document.addEventListener('focusout', onFocusOut);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('beforeunload', onPageHide);
+    return () => {
+      document.removeEventListener('focusout', onFocusOut);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('beforeunload', onPageHide);
+      flushPendingPromptPersist();
+    };
+  }, [chatLandingDraftKey, flushPendingPromptPersist]);
+
   const releaseEmbeddedDraftRef = useLatestRef(() => {
+    cancelPendingPromptPersist();
     clearPendingImages();
     clearPendingFiles();
     resetDraftSessionId();
@@ -2087,6 +2195,12 @@ function WorkspaceChatLanding({
         return true;
       }
 
+      cancelPendingPromptPersist();
+      setDraftPrompt(result.nextValue);
+      lastSyncedStoragePromptRef.current = {
+        draftKey: chatLandingDraftKey,
+        value: result.nextValue,
+      };
       setSessionState((prev) => ({
         ...prev,
         prompt: result.nextValue,
@@ -2101,7 +2215,15 @@ function WorkspaceChatLanding({
 
       return true;
     },
-    [numberFormatter, pastedTextDrafts, prompt, setSessionState, t]
+    [
+      cancelPendingPromptPersist,
+      chatLandingDraftKey,
+      numberFormatter,
+      pastedTextDrafts,
+      prompt,
+      setSessionState,
+      t,
+    ]
   );
 
   useEffect(() => {
@@ -2468,11 +2590,16 @@ function WorkspaceChatLanding({
     machine: selectedMachine,
   });
   const { modeOptions } = selectorOptions;
-  const { selectedModeId, selectedModelId, modelOptions, configOptionValues, configOptionSelectors } =
-    useResolvedAcpSessionConfigSelection(sessionConfigSelection, selectorOptions, {
-      cliType: selectedConfig?.cliType,
-      agentType: selectedConfig?.agentType,
-    });
+  const {
+    selectedModeId,
+    selectedModelId,
+    modelOptions,
+    configOptionValues,
+    configOptionSelectors,
+  } = useResolvedAcpSessionConfigSelection(sessionConfigSelection, selectorOptions, {
+    cliType: selectedConfig?.cliType,
+    agentType: selectedConfig?.agentType,
+  });
   const permissionDefault = useAgentPermissionDefault(selectedConfig?.id);
   const dispatchConfigOptionValues = useMemo(
     () =>
@@ -3846,7 +3973,8 @@ function WorkspaceChatLanding({
     withoutMcp = false,
     mcpChoice: { acknowledged?: boolean; ids?: readonly McpServerId[]; sessionId?: SessionId } = {}
   ) => {
-    if (submitting || reservingPrivate || preparingPrompt.current) return;
+    if (submittingRef.current || submitting || reservingPrivate || preparingPrompt.current) return;
+    flushPendingPromptPersist();
     const submitStartedAtMs = getPerformanceNowMs();
     if (hasBlockingImages || hasBlockingFiles) {
       captureSessionInputBlocked('image_upload_in_progress');
@@ -3998,6 +4126,32 @@ function WorkspaceChatLanding({
       configOptionValues,
       configOptionSelectors,
     });
+    const inputEl = promptTextareaRef.current;
+    const restoreFocusOnFailure =
+      !usesMobileKeyboardAction &&
+      !sendDetached.current &&
+      Boolean(inputEl && inputEl.ownerDocument.activeElement === inputEl);
+    let focusRelinquished = false;
+    const relinquishFocus = () => {
+      focusRelinquished = true;
+    };
+    const onFocusIn = (event: FocusEvent) => {
+      if (event.target !== promptTextareaRef.current && event.target !== document.body) {
+        relinquishFocus();
+      }
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target !== promptTextareaRef.current) {
+        relinquishFocus();
+      }
+    };
+    let submissionAccepted = false;
+    submittingRef.current = true;
+    if (restoreFocusOnFailure) {
+      document.addEventListener('focusin', onFocusIn, true);
+      document.addEventListener('pointerdown', onPointerDown, true);
+      window.addEventListener('blur', relinquishFocus);
+    }
     try {
       setSubmitting(true);
       setComposerStatus(null);
@@ -4263,12 +4417,21 @@ function WorkspaceChatLanding({
         setMobileCreatedSessionId(sessionId);
         setRestoreMobileProject(false);
       }
+      submissionAccepted = true;
       // Admission owns the snapshot now; later preference/navigation failures must not resend it.
       // A detached send released its draft when its host closed; the surface may already
       // hold the next one.
       if (!sendDetached.current) {
-        setPrompt('');
-        clearPastedTextDrafts();
+        cancelPendingPromptPersist();
+        setDraftPrompt('');
+        lastSyncedStoragePromptRef.current = { draftKey: chatLandingDraftKey, value: '' };
+        setSessionState((prev) =>
+          prev.prompt === '' &&
+          sanitizePastedTextDrafts(prev.pastedTextDrafts).length === 0 &&
+          (prev.mentionRanges?.length ?? 0) === 0
+            ? prev
+            : { prompt: '', pastedTextDrafts: [], mentionRanges: [] }
+        );
         clearPendingImages();
         clearPendingFiles();
         resetDraftSessionId();
@@ -4512,6 +4675,20 @@ function WorkspaceChatLanding({
         else toast.error(t('chat.failed'), { description: errMsg });
       }
     } finally {
+      if (restoreFocusOnFailure) {
+        document.removeEventListener('focusin', onFocusIn, true);
+        document.removeEventListener('pointerdown', onPointerDown, true);
+        window.removeEventListener('blur', relinquishFocus);
+      }
+      if (
+        !submissionAccepted &&
+        restoreFocusOnFailure &&
+        !focusRelinquished &&
+        !sendDetached.current
+      ) {
+        restoreFocusAfterSubmitRef.current = true;
+      }
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -8777,7 +8954,7 @@ function WorkspaceChatLanding({
                   focusOnContainerClick
                   pastedTextDrafts={submitting ? [] : pastedTextDrafts}
                   onPastedTextDraftsChange={submitting ? undefined : setPastedTextDrafts}
-                  onMentionRangesChange={handleMentionRangesChange}
+                  onMentionRangesChange={submitting ? undefined : handleMentionRangesChange}
                   mentionActionsRef={mentionActionsRef}
                   persistedMentions={persistedMentionRanges}
                   draftKey={chatLandingDraftKey}

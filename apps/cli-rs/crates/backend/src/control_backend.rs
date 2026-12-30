@@ -2214,6 +2214,23 @@ impl BackendPort for ControlBackendPortAdapter {
         ))
     }
 
+    fn probe_github_branches(
+        &self,
+        workspace: &WorkspaceId,
+        requester: &UserId,
+        repo: &str,
+        branches: &[&str],
+    ) -> PortResult<Vec<Option<bool>>> {
+        let Some(control) = self.github.as_ref() else {
+            return Ok(vec![None; branches.len()]);
+        };
+        let convex = control.current_convex();
+        let token = control.require_token()?;
+        Self::run_sync(crate::github_catalog::probe_github_branches(
+            &convex, &token, workspace, requester, repo, branches,
+        ))
+    }
+
     fn profile(&self) -> &BackendProfile {
         &self.port_profile
     }

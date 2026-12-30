@@ -393,5 +393,59 @@ describe('SessionContinuationNote', () => {
         t
       )
     ).toBe('正在将 PR 标记为可审阅');
+
+    localizedI18n.addResourceBundle('zh-CN', 'translation', {
+      'sessions.autoDelivery.state.mr': '等待创建 MR',
+      'sessions.autoDelivery.state.markingReadyMr': '正在将 MR 标记为可审阅',
+      'sessions.autoDelivery.reason.merge_blocked_mr': 'GitLab 要求审查或批准',
+      'sessions.autoDelivery.currentMr': '当前 MR',
+      'sessions.autoDelivery.state.ready': '已就绪，等你合入',
+    });
+    expect(autoDeliveryStatusLabel({ state: 'pr', updatedAt: NOW }, t, 'gitlab')).toBe(
+      '等待创建 MR'
+    );
+    expect(
+      autoDeliveryStatusLabel(
+        {
+          state: 'pr',
+          prUrl: 'https://gitlab.com/team/app/-/merge_requests/3',
+          updatedAt: NOW,
+        },
+        t
+      )
+    ).toBe('正在将 MR 标记为可审阅');
+    expect(
+      autoDeliveryStatusLabel(
+        {
+          state: 'stalled',
+          reason: 'merge_blocked',
+          prUrl: 'https://git.corp.internal/gitlab/team/app/-/merge_requests/9',
+          updatedAt: NOW,
+        },
+        t,
+        'gitlab'
+      )
+    ).toBe('停住了，等你：GitLab 要求审查或批准');
+    expect(
+      autoDeliveryStatusLabel(
+        {
+          state: 'stalled',
+          reason: 'merge_blocked',
+          prUrl: 'https://git.corp.internal/team/app/-/merge_requests/9',
+          updatedAt: NOW,
+        },
+        t,
+        'github',
+        [
+          {
+            id: 'gitlab:git.corp.internal',
+            kind: 'gitlab',
+            baseUrl: 'https://git.corp.internal',
+            authMode: 'auto',
+          },
+        ]
+      )
+    ).toBe('停住了，等你：GitLab 要求审查或批准');
+    expect(autoDeliveryStatusLabel({ state: 'ready', updatedAt: NOW }, t)).toBe('已就绪，等你合入');
   });
 });

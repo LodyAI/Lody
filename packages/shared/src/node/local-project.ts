@@ -1,13 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import type {
-  LocalProjectBranchListResult,
-  LocalProjectGitState,
-  LocalProjectGitSummary,
-  LocalProjectId,
-  LocalProjectListBranchesOptions,
-  LocalProjectWorkingTreeState,
+import {
+  formatBranchAlreadyExistsError,
+  hasGitBranchRefConflict,
+  isValidGitBranchName,
+  type LocalProjectBranchListResult,
+  type LocalProjectGitState,
+  type LocalProjectGitSummary,
+  type LocalProjectId,
+  type LocalProjectListBranchesOptions,
+  type LocalProjectWorkingTreeState,
 } from '../project';
 import {
   extractUnmatchedRemoteHost,
@@ -317,6 +320,45 @@ function parseBranchSelector(
     return null;
   }
   return null;
+}
+
+/**
+ * Extracts local branch names from the selector list emitted by
+ * `getLocalProjectGitStateAtRootPath`, excluding remote selectors and the
+ * `<remote>/<branch>` remote twins paired with a `lody:branch:local:<branch>`
+ * entry so callers checking local branch-name conflicts do not falsely collide
+ * with remote-tracking names such as `origin/main`.
+ */
+export function extractLocalProjectLocalBranchNames(branches: readonly string[]): string[] {
+  const explicitLocal = new Set<string>();
+  for (const entry of branches) {
+    const parsed = parseBranchSelector(entry);
+    if (parsed?.kind === 'local') {
+      explicitLocal.add(parsed.branchName);
+    }
+  }
+  const localBranches: string[] = [];
+  for (const entry of branches) {
+    const parsed = parseBranchSelector(entry);
+    if (parsed) {
+      if (parsed.kind === 'local') localBranches.push(parsed.branchName);
+      continue;
+    }
+    if (entry.startsWith('refs/remotes/')) continue;
+    if (entry.startsWith('refs/heads/')) {
+      const stripped = entry.slice('refs/heads/'.length).trim();
+      if (stripped) localBranches.push(stripped);
+      continue;
+    }
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const slashIndex = trimmed.indexOf('/');
+    if (slashIndex > 0 && explicitLocal.has(trimmed.slice(slashIndex + 1))) {
+      continue;
+    }
+    localBranches.push(trimmed);
+  }
+  return localBranches;
 }
 
 /**
@@ -1544,7 +1586,7 @@ function resolveTrackingLocalBranchNameImpl(
   return Effect.gen(function* () {
     const refsResult = yield* runGitCommandImpl(rootPath, [
       'for-each-ref',
-      '--format=%(refname)',
+      '--format=%(refname:lstrip=2)',
       'refs/heads',
     ]);
     if (refsResult.status !== 0) {
@@ -1553,19 +1595,12 @@ function resolveTrackingLocalBranchNameImpl(
         new LocalProjectGitError({ message: `Failed to inspect local git branches: ${reason}` })
       );
     }
-    const localRefs = refsResult.stdout
+    const localBranches = refsResult.stdout
       .split('\n')
       .map((line) => line.trim())
       .filter(Boolean);
-    const isAvailable = (branchName: string): boolean => {
-      const candidateRef = `refs/heads/${branchName}`;
-      return localRefs.every(
-        (existingRef) =>
-          existingRef !== candidateRef &&
-          !existingRef.startsWith(`${candidateRef}/`) &&
-          !candidateRef.startsWith(`${existingRef}/`)
-      );
-    };
+    const isAvailable = (branchName: string): boolean =>
+      !hasGitBranchRefConflict(branchName, localBranches);
     // Git's ref plumbing accepts refs/heads/-f, but its branch-creation
     // porcelain rejects a short name that starts with an option prefix.
     if (!resolvedBranch.branchName.startsWith('-') && isAvailable(resolvedBranch.branchName)) {
@@ -1640,6 +1675,22 @@ function resolveReusableTrackingBranchNameImpl(
   });
 }
 
+function assertCleanWorkingTreeImpl(
+  normalizedRootPath: string
+): Effect.Effect<void, LocalProjectError, NativeServices> {
+  return Effect.gen(function* () {
+    const workingTree = yield* getLocalProjectWorkingTreeAtRootPathImpl(normalizedRootPath);
+    if (!workingTree.clean) {
+      const blockers = getWorkingTreeBlockers(workingTree);
+      return yield* Effect.fail(
+        new LocalProjectGitError({
+          message: `Cannot switch branches with local changes: ${blockers.join(', ')}`,
+        })
+      );
+    }
+  });
+}
+
 function checkoutLocalProjectBranchAtRootPathImpl(
   rootPath: string,
   branchName: string
@@ -1681,15 +1732,7 @@ function checkoutLocalProjectBranchAtRootPathImpl(
         return { currentBranch: reusableTrackingBranch };
       }
     }
-    const workingTree = yield* getLocalProjectWorkingTreeAtRootPathImpl(normalizedRootPath);
-    if (!workingTree.clean) {
-      const blockers = getWorkingTreeBlockers(workingTree);
-      return yield* Effect.fail(
-        new LocalProjectGitError({
-          message: `Cannot switch branches with local changes: ${blockers.join(', ')}`,
-        })
-      );
-    }
+    yield* assertCleanWorkingTreeImpl(normalizedRootPath);
     const trackingBranchName =
       resolvedBranch.kind === 'remote'
         ? (reusableTrackingBranch ??
@@ -1739,6 +1782,110 @@ function checkoutLocalProjectBranchAtRootPathImpl(
   });
 }
 
+/**
+ * Direct-checkout `--new-branch` invariants:
+ * - Rejects non-git roots, invalid branch names, exact/prefix local ref
+ *   collisions (`BRANCH_ALREADY_EXISTS`), and dirty working trees before
+ *   mutating HEAD so failed starts leave the repository untouched.
+ */
+function createAndCheckoutLocalProjectBranchAtRootPathImpl(
+  rootPath: string,
+  newBranchName: string,
+  baseBranch?: string
+): Effect.Effect<
+  {
+    currentBranch: string;
+    baseRef?: string;
+  },
+  LocalProjectError,
+  NativeServices
+> {
+  return Effect.gen(function* () {
+    const normalizedRootPath = yield* ensureLocalProjectRootPathImpl(rootPath);
+    const trimmedNewBranch = newBranchName.trim();
+    if (!trimmedNewBranch) {
+      return yield* Effect.fail(new LocalProjectGitError({ message: 'Branch name is required' }));
+    }
+    if (!isValidGitBranchName(trimmedNewBranch)) {
+      return yield* Effect.fail(
+        new LocalProjectGitError({ message: `Invalid git branch name: ${trimmedNewBranch}` })
+      );
+    }
+    if (!(yield* isGitRepositoryNormalizedImpl(normalizedRootPath))) {
+      return yield* Effect.fail(
+        new LocalProjectGitError({
+          message: `Local project is not a git repository: ${normalizedRootPath}`,
+        })
+      );
+    }
+    const formatResult = yield* runGitCommandImpl(normalizedRootPath, [
+      'check-ref-format',
+      '--branch',
+      trimmedNewBranch,
+    ]);
+    if (formatResult.status !== 0) {
+      return yield* Effect.fail(
+        new LocalProjectGitError({ message: `Invalid git branch name: ${trimmedNewBranch}` })
+      );
+    }
+    const localRefsResult = yield* runGitCommandImpl(normalizedRootPath, [
+      'for-each-ref',
+      '--format=%(refname:lstrip=2)',
+      'refs/heads',
+    ]);
+    yield* checkGitStatus(localRefsResult, 'Failed to list local git branches', [0]);
+    const existingLocal = localRefsResult.stdout
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (hasGitBranchRefConflict(trimmedNewBranch, existingLocal)) {
+      return yield* Effect.fail(
+        new LocalProjectGitError({
+          message: formatBranchAlreadyExistsError('local', trimmedNewBranch),
+        })
+      );
+    }
+
+    let resolvedBaseRef: string | undefined;
+    const trimmedBase = baseBranch?.trim();
+    if (trimmedBase) {
+      const resolved = yield* resolveLocalProjectBranchAtRootPathImpl(
+        normalizedRootPath,
+        trimmedBase,
+        { preferLocalOnCollision: true }
+      );
+      resolvedBaseRef = resolved.refName;
+    }
+
+    yield* assertCleanWorkingTreeImpl(normalizedRootPath);
+
+    const checkoutArgs = resolvedBaseRef
+      ? ['checkout', '-b', trimmedNewBranch, resolvedBaseRef]
+      : ['checkout', '-b', trimmedNewBranch];
+    const checkoutResult = yield* runGitCommandImpl(normalizedRootPath, checkoutArgs, {
+      timeoutMs: GIT_CHECKOUT_TIMEOUT_MS,
+    });
+    if (checkoutResult.status !== 0) {
+      const reason =
+        checkoutResult.stderr.trim() || checkoutResult.stdout.trim() || 'unknown error';
+      if (/already exists/i.test(reason)) {
+        return yield* Effect.fail(
+          new LocalProjectGitError({
+            message: formatBranchAlreadyExistsError('local', trimmedNewBranch),
+          })
+        );
+      }
+      return yield* Effect.fail(
+        new LocalProjectGitError({ message: `Failed to create and checkout git branch: ${reason}` })
+      );
+    }
+    return {
+      currentBranch: trimmedNewBranch,
+      ...(resolvedBaseRef ? { baseRef: resolvedBaseRef } : {}),
+    };
+  });
+}
+
 const kernel = {
   normalizeLocalProjectRootPath: normalizeLocalProjectRootPathImpl,
   ensureLocalProjectRootPath: ensureLocalProjectRootPathImpl,
@@ -1756,6 +1903,7 @@ const kernel = {
   getLocalProjectWorkingTreeAtRootPath: getLocalProjectWorkingTreeAtRootPathImpl,
   getLocalProjectGitStateAtRootPath: getLocalProjectGitStateAtRootPathImpl,
   checkoutLocalProjectBranchAtRootPath: checkoutLocalProjectBranchAtRootPathImpl,
+  createAndCheckoutLocalProjectBranchAtRootPath: createAndCheckoutLocalProjectBranchAtRootPathImpl,
 };
 type LocalProjectApi = {
   [K in keyof typeof kernel]: (
@@ -1809,6 +1957,8 @@ export const LocalProjectsLive = Layer.effect(
         provide(getLocalProjectGitStateAtRootPathImpl(...args)),
       checkoutLocalProjectBranchAtRootPath: (...args) =>
         provide(checkoutLocalProjectBranchAtRootPathImpl(...args)),
+      createAndCheckoutLocalProjectBranchAtRootPath: (...args) =>
+        provide(createAndCheckoutLocalProjectBranchAtRootPathImpl(...args)),
     });
   })
 );
@@ -1904,6 +2054,12 @@ export const checkoutLocalProjectBranchAtRootPath = (
   Effect.flatMap(LocalProjects, (projects) =>
     projects.checkoutLocalProjectBranchAtRootPath(...args)
   );
+export const createAndCheckoutLocalProjectBranchAtRootPath = (
+  ...args: Parameters<typeof createAndCheckoutLocalProjectBranchAtRootPathImpl>
+) =>
+  Effect.flatMap(LocalProjects, (projects) =>
+    projects.createAndCheckoutLocalProjectBranchAtRootPath(...args)
+  );
 
 // ---- single compatibility boundary -------------------------------------
 const legacyRuntime = ManagedRuntime.make(localProjectLayer);
@@ -1994,4 +2150,7 @@ export const localProjectsLegacy = {
   checkoutLocalProjectBranchAtRootPath: (
     ...args: Parameters<typeof checkoutLocalProjectBranchAtRootPathImpl>
   ) => runLocalProjectPromiseLegacy(checkoutLocalProjectBranchAtRootPath(...args)),
+  createAndCheckoutLocalProjectBranchAtRootPath: (
+    ...args: Parameters<typeof createAndCheckoutLocalProjectBranchAtRootPathImpl>
+  ) => runLocalProjectPromiseLegacy(createAndCheckoutLocalProjectBranchAtRootPath(...args)),
 };

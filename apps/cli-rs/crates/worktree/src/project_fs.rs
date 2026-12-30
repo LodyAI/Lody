@@ -937,152 +937,450 @@ fn run_git_capture(root: &Path, args: &[&str]) -> Result<(i32, String, String), 
     ))
 }
 
+struct ResolvedLocalBranch {
+    is_local: bool,
+    local_name: String,
+    full_ref: String,
+}
+
+fn ensure_git_repo_root(root: &Path) -> PortResult<PathBuf> {
+    let (_, _, canonical_root) = prepare_project_root(root)?;
+    let (top_code, top_out, _) =
+        run_git_capture(&canonical_root, &["rev-parse", "--show-toplevel"]).map_err(|_| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "Failed to inspect git repository",
+            )
+        })?;
+    if top_code != 0 {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Local project is not a git repository",
+        ));
+    }
+    let top_real = fs::canonicalize(top_out.trim()).map_err(|_| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            "Local project is not a git repository",
+        )
+    })?;
+    if normalize_canonical_path_string(&top_real)
+        != normalize_canonical_path_string(&canonical_root)
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Local project is not a git repository",
+        ));
+    }
+    Ok(canonical_root)
+}
+
+fn git_ref_exists(repo_dir: &Path, full_ref: &str) -> bool {
+    run_git_capture(repo_dir, &["show-ref", "--verify", "--quiet", full_ref])
+        .is_ok_and(|(code, _, _)| code == 0)
+}
+
+fn resolve_local_branch_ref(
+    canonical_root: &Path,
+    raw_branch: &str,
+) -> PortResult<ResolvedLocalBranch> {
+    let trimmed = raw_branch.trim();
+    if trimmed.is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Branch name is required",
+        ));
+    }
+    let not_found = || {
+        PortError::new(
+            PortErrorKind::NotFound,
+            lody_ports::format_branch_not_found_error(lody_ports::BranchProvider::Local, trimmed),
+        )
+    };
+
+    if let Some(enc) = trimmed.strip_prefix("lody:branch:local:") {
+        let Some(branch) = percent_decode(enc).filter(|s| !s.is_empty() && !s.starts_with('-'))
+        else {
+            return Err(not_found());
+        };
+        let full_ref = format!("refs/heads/{branch}");
+        return if git_ref_exists(canonical_root, &full_ref) {
+            Ok(ResolvedLocalBranch {
+                is_local: true,
+                local_name: branch,
+                full_ref,
+            })
+        } else {
+            Err(not_found())
+        };
+    }
+
+    if let Some(enc) = trimmed.strip_prefix("lody:branch:remote:") {
+        if let Some((rem_enc, br_enc)) = enc.split_once(':')
+            && let (Some(rem), Some(br)) = (percent_decode(rem_enc), percent_decode(br_enc))
+            && !rem.is_empty()
+            && !br.is_empty()
+            && !br.starts_with('-')
+        {
+            let full_ref = format!("refs/remotes/{rem}/{br}");
+            if git_ref_exists(canonical_root, &full_ref) {
+                return Ok(ResolvedLocalBranch {
+                    is_local: false,
+                    local_name: br,
+                    full_ref,
+                });
+            }
+        }
+        return Err(not_found());
+    }
+
+    if trimmed.starts_with('-') {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("Invalid branch name: {trimmed}"),
+        ));
+    }
+
+    if let Some(local_name) = trimmed.strip_prefix("refs/heads/") {
+        if !local_name.is_empty() && git_ref_exists(canonical_root, trimmed) {
+            return Ok(ResolvedLocalBranch {
+                is_local: true,
+                local_name: local_name.to_owned(),
+                full_ref: trimmed.to_owned(),
+            });
+        }
+        return Err(not_found());
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("refs/remotes/") {
+        if let Some((_, local_name)) = rest.split_once('/')
+            && !local_name.is_empty()
+            && git_ref_exists(canonical_root, trimmed)
+        {
+            return Ok(ResolvedLocalBranch {
+                is_local: false,
+                local_name: local_name.to_owned(),
+                full_ref: trimmed.to_owned(),
+            });
+        }
+        return Err(not_found());
+    }
+
+    let local_ref = format!("refs/heads/{trimmed}");
+    if git_ref_exists(canonical_root, &local_ref) {
+        return Ok(ResolvedLocalBranch {
+            is_local: true,
+            local_name: trimmed.to_owned(),
+            full_ref: local_ref,
+        });
+    }
+
+    let origin_ref = format!("refs/remotes/origin/{trimmed}");
+    if git_ref_exists(canonical_root, &origin_ref) {
+        return Ok(ResolvedLocalBranch {
+            is_local: false,
+            local_name: trimmed.to_owned(),
+            full_ref: origin_ref,
+        });
+    }
+
+    if let Ok((0, out, _)) = run_git_capture(
+        canonical_root,
+        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+    ) {
+        let matches: Vec<&str> = out
+            .lines()
+            .map(str::trim)
+            .filter(|r| {
+                !r.ends_with("/HEAD")
+                    && r.strip_prefix("refs/remotes/")
+                        .and_then(|rest| rest.split_once('/'))
+                        .is_some_and(|(_, br)| br == trimmed)
+            })
+            .collect();
+        if matches.len() == 1 {
+            return Ok(ResolvedLocalBranch {
+                is_local: false,
+                local_name: trimmed.to_owned(),
+                full_ref: matches[0].to_owned(),
+            });
+        }
+    }
+
+    Err(not_found())
+}
+
+fn ensure_clean_working_tree(canonical_root: &Path) -> PortResult<()> {
+    let (st_code, st_out, st_err) = run_git_capture(
+        canonical_root,
+        &["status", "--porcelain", "--untracked-files=normal"],
+    )
+    .map_err(|_| PortError::new(PortErrorKind::Unavailable, "Failed to inspect working tree"))?;
+    if st_code != 0 {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            format!("Failed to inspect working tree: {}", st_err.trim()),
+        ));
+    }
+    if !st_out.trim().is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "Cannot switch branches with local changes",
+        ));
+    }
+    Ok(())
+}
+
+/// Fail-closed ref-namespace collision check shared by local preflight, local worktrees,
+/// direct checkouts, and GitHub/GitLab bare caches.
+///
+/// Checks exact and parent/child D/F collisions against `refs/heads`, and—when
+/// `include_origin_remotes` is true—against `refs/remotes/origin` as well so remote-only
+/// origin branches cannot be silently clobbered when preflight was offline.
+pub(crate) fn ensure_branch_available(
+    repo_dir: &Path,
+    candidate: &lody_ports::GitBranchName,
+    provider: lody_ports::BranchProvider,
+    include_origin_remotes: bool,
+) -> PortResult<()> {
+    let mut existing: Vec<String> = Vec::new();
+    let (code, out, err) = run_git_capture(
+        repo_dir,
+        &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"],
+    )
+    .map_err(|e| {
+        PortError::new(
+            PortErrorKind::Unavailable,
+            format!("Failed to list local git branches: {e}"),
+        )
+    })?;
+    if code != 0 {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            format!("Failed to list local git branches: {}", err.trim()),
+        ));
+    }
+    existing.extend(
+        out.lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+    );
+    if include_origin_remotes {
+        let (rc, rout, rerr) = run_git_capture(
+            repo_dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname:lstrip=3)",
+                "refs/remotes/origin",
+            ],
+        )
+        .map_err(|e| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                format!("Failed to list origin git branches: {e}"),
+            )
+        })?;
+        if rc != 0 {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                format!("Failed to list origin git branches: {}", rerr.trim()),
+            ));
+        }
+        existing.extend(
+            rout.lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "HEAD")
+                .map(ToOwned::to_owned),
+        );
+    }
+    if lody_ports::has_git_branch_ref_conflict(
+        candidate.as_str(),
+        existing.iter().map(String::as_str),
+    ) {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            lody_ports::format_branch_already_exists_error(provider, candidate.as_str()),
+        ));
+    }
+    Ok(())
+}
+
 pub fn checkout_branch(root: &Path, branch_name: &str) -> CheckoutBranchOutcome {
+    checkout_local_branch(
+        root,
+        lody_ports::DirectCheckoutTarget::Existing(branch_name),
+    )
+}
+
+/// Switch to an existing branch or create and switch to a new branch in a local git project.
+///
+/// Requires a clean working tree and rejects ref-namespace collisions before mutating HEAD.
+pub fn checkout_local_branch(
+    root: &Path,
+    target: lody_ports::DirectCheckoutTarget<'_>,
+) -> CheckoutBranchOutcome {
     let fail = |msg: String| CheckoutBranchOutcome {
         success: false,
         current_branch: None,
         error: Some(msg),
     };
-
-    let (_, _, canonical_root) = match prepare_project_root(root) {
-        Ok(t) => t,
-        Err(e) => return fail(e.message),
-    };
-    let trimmed_branch = branch_name.trim();
-    if trimmed_branch.is_empty() {
-        return fail("Branch name is required".to_string());
-    }
-
-    let Ok((top_code, top_out, _)) =
-        run_git_capture(&canonical_root, &["rev-parse", "--show-toplevel"])
-    else {
-        return fail("Failed to inspect git repository".to_string());
-    };
-    if top_code != 0 {
-        return fail("Local project is not a git repository".to_string());
-    }
-    let Ok(top_real) = fs::canonicalize(top_out.trim()) else {
-        return fail("Local project is not a git repository".to_string());
-    };
-    if normalize_canonical_path_string(&top_real)
-        != normalize_canonical_path_string(&canonical_root)
-    {
-        return fail("Local project is not a git repository".to_string());
-    }
-
-    let parsed_target: Result<(bool, String, String), String> =
-        if let Some(enc) = trimmed_branch.strip_prefix("lody:branch:local:") {
-            match percent_decode(enc).filter(|s| !s.is_empty() && !s.starts_with('-')) {
-                Some(b) => Ok((true, b.clone(), format!("refs/heads/{b}"))),
-                None => Err(format!("Local project branch not found: {trimmed_branch}")),
-            }
-        } else if let Some(enc) = trimmed_branch.strip_prefix("lody:branch:remote:") {
-            if let Some((rem_enc, br_enc)) = enc.split_once(':')
-                && let (Some(rem), Some(br)) = (percent_decode(rem_enc), percent_decode(br_enc))
-                && !rem.is_empty()
-                && !br.is_empty()
-                && !br.starts_with('-')
-            {
-                Ok((false, br.clone(), format!("refs/remotes/{rem}/{br}")))
-            } else {
-                Err(format!("Local project branch not found: {trimmed_branch}"))
-            }
-        } else if trimmed_branch.starts_with('-') {
-            Err(format!("Invalid branch name: {trimmed_branch}"))
-        } else {
-            let local_ref = format!("refs/heads/{trimmed_branch}");
-            let local_exists = run_git_capture(
-                &canonical_root,
-                &["show-ref", "--verify", "--quiet", &local_ref],
-            )
-            .is_ok_and(|(c, _, _)| c == 0);
-            if local_exists {
-                Ok((true, trimmed_branch.to_string(), local_ref))
-            } else {
-                let remote_ref = format!("refs/remotes/origin/{trimmed_branch}");
-                let remote_exists = run_git_capture(
-                    &canonical_root,
-                    &["show-ref", "--verify", "--quiet", &remote_ref],
-                )
-                .is_ok_and(|(c, _, _)| c == 0);
-                if remote_exists {
-                    Ok((false, trimmed_branch.to_string(), remote_ref))
-                } else {
-                    Err(format!("Local project branch not found: {trimmed_branch}"))
-                }
-            }
-        };
-
-    let (is_local, target_local_branch, full_ref) = match parsed_target {
-        Ok(v) => v,
-        Err(msg) => return fail(msg),
+    let canonical_root = match ensure_git_repo_root(root) {
+        Ok(p) => p,
+        Err(err) => return fail(err.message),
     };
 
-    if run_git_capture(
-        &canonical_root,
-        &["show-ref", "--verify", "--quiet", &full_ref],
-    )
-    .map(|(c, _, _)| c)
-        != Ok(0)
-    {
-        return fail(format!("Local project branch not found: {trimmed_branch}"));
-    }
-
-    let Ok((st_code, st_out, st_err)) = run_git_capture(
-        &canonical_root,
-        &["status", "--porcelain", "--untracked-files=normal"],
-    ) else {
-        return fail("Failed to inspect working tree".to_string());
-    };
-    if st_code != 0 {
-        return fail(format!("Failed to inspect working tree: {}", st_err.trim()));
-    }
-    if !st_out.trim().is_empty() {
-        return fail("Cannot switch branches with local changes".to_string());
-    }
-
-    let checkout_res = if is_local {
-        run_git_capture(
-            &canonical_root,
-            &["switch", "--no-guess", "--", &target_local_branch],
-        )
-    } else {
-        run_git_capture(
-            &canonical_root,
-            &["checkout", "--track", "-b", &target_local_branch, &full_ref],
-        )
-    };
-
-    match checkout_res {
-        Ok((0, _, _)) => {}
-        Ok((_, out, err)) => {
-            let reason = if !err.trim().is_empty() {
-                err.trim()
-            } else {
-                out.trim()
+    match target {
+        lody_ports::DirectCheckoutTarget::Existing(branch_name) => {
+            let resolved = match resolve_local_branch_ref(&canonical_root, branch_name) {
+                Ok(v) => v,
+                Err(err) => return fail(err.message),
             };
-            return fail(format!("Failed to checkout git branch: {reason}"));
-        }
-        Err(err) => return fail(format!("Failed to checkout git branch: {err}")),
-    }
-
-    match run_git_capture(&canonical_root, &["symbolic-ref", "--quiet", "HEAD"]) {
-        Ok((0, out, _)) => {
-            let trimmed = out.trim();
-            if let Some(short) = trimmed.strip_prefix("refs/heads/")
-                && !short.is_empty()
-            {
-                CheckoutBranchOutcome {
-                    success: true,
-                    current_branch: Some(short.to_string()),
-                    error: None,
-                }
+            if let Err(err) = ensure_clean_working_tree(&canonical_root) {
+                return fail(err.message);
+            }
+            let checkout_res = if resolved.is_local {
+                run_git_capture(
+                    &canonical_root,
+                    &["switch", "--no-guess", "--", &resolved.local_name],
+                )
             } else {
-                fail("Current git branch is detached after checkout".to_string())
+                run_git_capture(
+                    &canonical_root,
+                    &[
+                        "checkout",
+                        "--track",
+                        "-b",
+                        &resolved.local_name,
+                        &resolved.full_ref,
+                    ],
+                )
+            };
+            match checkout_res {
+                Ok((0, _, _)) => {}
+                Ok((_, out, err)) => {
+                    let reason = if !err.trim().is_empty() {
+                        err.trim()
+                    } else {
+                        out.trim()
+                    };
+                    return fail(format!("Failed to checkout git branch: {reason}"));
+                }
+                Err(err) => return fail(format!("Failed to checkout git branch: {err}")),
+            }
+            match run_git_capture(&canonical_root, &["symbolic-ref", "--quiet", "HEAD"]) {
+                Ok((0, out, _)) => {
+                    let trimmed = out.trim();
+                    if let Some(short) = trimmed.strip_prefix("refs/heads/")
+                        && !short.is_empty()
+                    {
+                        CheckoutBranchOutcome {
+                            success: true,
+                            current_branch: Some(short.to_string()),
+                            error: None,
+                        }
+                    } else {
+                        fail("Current git branch is detached after checkout".to_string())
+                    }
+                }
+                _ => fail("Failed to resolve current git branch after checkout".to_string()),
             }
         }
-        _ => fail("Failed to resolve current git branch after checkout".to_string()),
+        lody_ports::DirectCheckoutTarget::NewBranch { name, base } => {
+            if let Err(err) = ensure_branch_available(
+                &canonical_root,
+                name,
+                lody_ports::BranchProvider::Local,
+                false,
+            ) {
+                return fail(err.message);
+            }
+            let resolved_base = match base.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(b) => match resolve_local_branch_ref(&canonical_root, b) {
+                    Ok(v) => Some(v.full_ref),
+                    Err(err) => return fail(err.message),
+                },
+                None => None,
+            };
+            if let Err(err) = ensure_clean_working_tree(&canonical_root) {
+                return fail(err.message);
+            }
+            let checkout_res = if let Some(ref base_ref) = resolved_base {
+                run_git_capture(
+                    &canonical_root,
+                    &["checkout", "-b", name.as_str(), base_ref],
+                )
+            } else {
+                run_git_capture(&canonical_root, &["checkout", "-b", name.as_str()])
+            };
+            match checkout_res {
+                Ok((0, _, _)) => CheckoutBranchOutcome {
+                    success: true,
+                    current_branch: Some(name.as_str().to_owned()),
+                    error: None,
+                },
+                Ok((_, out, err)) => {
+                    let reason = if !err.trim().is_empty() {
+                        err.trim()
+                    } else {
+                        out.trim()
+                    };
+                    fail(format!(
+                        "Failed to create and checkout git branch: {reason}"
+                    ))
+                }
+                Err(err) => fail(format!("Failed to create and checkout git branch: {err}")),
+            }
+        }
     }
+}
+
+pub fn validate_local_branch_request(
+    root: &Path,
+    base_branch: Option<&str>,
+    new_branch: Option<&lody_ports::GitBranchName>,
+    use_worktree: bool,
+) -> PortResult<()> {
+    let base = base_branch.map(str::trim).filter(|s| !s.is_empty());
+    if !use_worktree && base.is_none() && new_branch.is_none() {
+        return Ok(());
+    }
+    let canonical_root = match ensure_git_repo_root(root) {
+        Ok(p) => p,
+        Err(err) if err.kind == PortErrorKind::InvalidInput => {
+            let err_msg = if use_worktree {
+                "Cannot use --worktree with a local project that is not a git repository."
+            } else if base.is_some() {
+                "Cannot use --branch with a local project that is not a git repository."
+            } else {
+                "Cannot use --new-branch with a local project that is not a git repository."
+            };
+            return Err(PortError::new(PortErrorKind::InvalidInput, err_msg));
+        }
+        Err(err) => return Err(err),
+    };
+    if let Some(nb) = new_branch {
+        ensure_branch_available(
+            &canonical_root,
+            nb,
+            lody_ports::BranchProvider::Local,
+            false,
+        )?;
+    }
+    if let Some(b) = base {
+        resolve_local_branch_ref(&canonical_root, b)?;
+    } else if use_worktree {
+        let has_head =
+            run_git_capture(&canonical_root, &["rev-parse", "--verify", "HEAD^{commit}"])
+                .is_ok_and(|(c, _, _)| c == 0);
+        if !has_head {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "The local project does not have a branch to use as a worktree base.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]

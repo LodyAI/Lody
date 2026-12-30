@@ -194,8 +194,9 @@ export function useChatLandingKeyboardNav(
       keyboardModalityRef.current = true;
       const root = rootRef.current;
       if (!root) return;
-      // A picker/menu dropdown is open: it owns arrows / Enter / Esc.
-      const dropdownOpen = root.querySelector('[aria-expanded="true"]') !== null;
+      // A picker/menu dropdown or slash hub is open: it owns arrows / Enter / Esc.
+      const dropdownOpen =
+        root.querySelector('[aria-expanded="true"], [data-slash-hub-open="true"]') !== null;
       const active = document.activeElement as HTMLElement | null;
       const inTextField =
         !!active &&

@@ -59,8 +59,6 @@ import {
   upsertBotWorkItemBestEffort,
   withKeyedLock,
   type BotTurnOutcomeInput,
-  type ExtractedAssistantReply,
-  type ExtractedBotMessage,
 } from './dispatch';
 import {
   authorizeChannelActor,
@@ -276,11 +274,7 @@ function resolveInboundMediaFailure(args: {
   return null;
 }
 
-export type {
-  BotTurnOutcomeInput as ChannelTurnOutcomeInput,
-  ExtractedAssistantReply,
-  ExtractedBotMessage,
-};
+export type { BotTurnOutcomeInput as ChannelTurnOutcomeInput };
 
 function mergeConnectionSecrets(
   stored: Readonly<Record<string, string>> | null,
@@ -2171,9 +2165,8 @@ export class BotConnectionRuntime {
   }
 
   /**
-   * Delivers every settled assistant turn from a bound `contextKind: 'channel'` session
-   * back to its originating IM conversation, deduplicated per `(context_session_id, assistant_turn_id)`
-   * and skipping individual `bot_message` bubbles already delivered mid-turn.
+   * Delivers remaining explicit Bot messages to their originating IM conversation once,
+   * skipping bubbles already delivered mid-turn.
    */
   async handleTurnOutcome(input: BotTurnOutcomeInput): Promise<boolean> {
     if (this.lifecycle.isDisposingOrDisposed) return false;

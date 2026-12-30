@@ -66,6 +66,7 @@ import { ProviderQuotaRefreshCache } from './provider-quota-refresh-cache';
 import type { TonboHoldHandle } from '@/lib/tonbo-hold';
 import type { TurnOutcome, TurnOutcomeFact, TurnResultAudience } from '@lody/shared/notifications';
 import {
+  isQuietBotWatchdogReply,
   isStandaloneCreateInputConfig,
   resolveEffectiveTurnAudience,
 } from '@/lib/notifications/turn-notification-audience';
@@ -510,6 +511,8 @@ type TurnInvocation = {
   notificationAudience?: TurnResultAudience;
   /** True when the persisted turn carries `_lodyStandaloneCreate: true`. */
   standaloneCreate?: boolean;
+  /** Bound to this promoted Bot wake only. A steer replaces the invocation. */
+  botWatchdog?: boolean;
 };
 
 type SessionStopFailurePhase = 'cancel' | 'timeout' | 'terminate';
@@ -5380,10 +5383,49 @@ export class SessionExecutionService {
   private async prepareLocalProjectBranch(options: {
     project: Extract<ProjectRef, { kind: 'local' }>;
     workdir: string;
-    branch: string;
+    branch?: string;
+    newBranch?: string;
     onBaseRefResolved?: (baseRef: string) => Promise<void>;
-  }): Promise<{ executionBranch: string; baseRef: string }> {
-    const { project, workdir, branch } = options;
+  }): Promise<{ executionBranch: string; baseRef?: string }> {
+    const { project, workdir, branch, newBranch } = options;
+
+    if (newBranch && project.useWorktree !== true) {
+      let resolvedBaseRef: string | undefined;
+      if (branch) {
+        try {
+          resolvedBaseRef = (
+            await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(workdir, branch, {
+              preferLocalOnCollision: true,
+            })
+          ).refName;
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            (error.name === 'LocalProjectNotGitRepositoryError' ||
+              error.message.includes('not a git repository'))
+          ) {
+            throw new Error(`Local project is not a git repository: ${project.localProjectId}`, {
+              cause: error,
+            });
+          }
+          throw error;
+        }
+        await options.onBaseRefResolved?.(resolvedBaseRef);
+      }
+      const created = await localProjectsLegacy.createAndCheckoutLocalProjectBranchAtRootPath(
+        workdir,
+        newBranch,
+        resolvedBaseRef
+      );
+      return {
+        executionBranch: created.currentBranch,
+        baseRef: resolvedBaseRef ?? created.baseRef,
+      };
+    }
+
+    if (!branch) {
+      throw new Error('Branch is required for local project branch preparation');
+    }
 
     // Resolve the target branch directly instead of calling
     // `getLocalProjectGitStateAtRootPath`, which enumerates every branch in the
@@ -7234,6 +7276,13 @@ export class SessionExecutionService {
     } finally {
       // Freeze the outcome before waking a successor; delivery owns no prompt slot.
       const fact = this.resolveTurnOutcomeFact(runtime, !!inboxInput);
+      const alertUser = (fact?.audience ?? this.effectiveTurnAudience(runtime)).kind !== 'agent';
+      const watchdogReplyId =
+        this.isWatchdogOnlyTurn(runtime) &&
+        runtime.notificationOutcome?.kind === 'succeeded' &&
+        !runtime.cancelRequested
+          ? runtime.turnId
+          : undefined;
       const completedAt = getServerNow();
       // Register before freeTurnSlot so an MCP `settle` arriving during `await inbox.wake()`
       // never falls into a gap between `turnControl` and `pendingCompletionSettles`.
@@ -7306,11 +7355,8 @@ export class SessionExecutionService {
           });
         };
         const notify = async () => {
-          if (fact) {
-            await this.publishTurnOutcomeFact(fact);
-          } else {
-            syncTurnExitLiveActivityFallback();
-          }
+          if (fact) await this.publishTurnOutcomeFact(fact);
+          else syncTurnExitLiveActivityFallback();
         };
         const own = (work: Promise<unknown>) => {
           const owned = Promise.allSettled([work]);
@@ -7321,28 +7367,34 @@ export class SessionExecutionService {
           });
         };
         // Failure attention is independent of successful delivery. Never delay it on sync.
-        const effectiveAudience = this.effectiveTurnAudience(runtime);
-        const alertUser = effectiveAudience.kind !== 'agent';
         const publishCompletion = (settlement: 'settled' | 'interrupted', at: number) => {
           void this.wakeDelegatedRequesterCloudMachine(sessionId, sessionDoc, runtime);
           return publishTurnCompletionLegacy({
             signal: this.completionPublicationAbort.signal,
             completedAt: at,
             alertUser,
+            quietWhen:
+              watchdogReplyId && settlement === 'settled'
+                ? {
+                    turnId: watchdogReplyId,
+                    matches: isQuietBotWatchdogReply,
+                    onQuiet: syncTurnExitLiveActivityFallback,
+                  }
+                : undefined,
             shouldSettleOnCompletion: () =>
               runtime.handle.settleOnCompletion || pendingSettle.settleOnCompletion,
             sessionDoc,
             workspaceDocument: this.deps.workspaceDocument,
-            notify:
-              fact && fact.outcome.kind !== 'succeeded'
-                ? async () => {}
-                : fact && settlement === 'interrupted'
-                  ? () =>
-                      this.publishTurnOutcomeFact({
-                        ...fact,
-                        outcome: { kind: 'unknown', code: 'native_work_interrupted' },
-                      })
-                  : notify,
+            notify: async () => {
+              if (fact && fact.outcome.kind !== 'succeeded') return;
+              if (fact && settlement === 'interrupted') {
+                return this.publishTurnOutcomeFact({
+                  ...fact,
+                  outcome: { kind: 'unknown', code: 'native_work_interrupted' },
+                });
+              }
+              return notify();
+            },
           })
             .catch((error: unknown) => {
               this.deps.logger.warn(
@@ -7538,7 +7590,20 @@ export class SessionExecutionService {
   shouldAlertUserForActiveTurn(sessionId: SessionId): boolean {
     const runtime = this.turnControl.get(sessionId)?.data;
     if (!runtime) return true;
-    return this.effectiveTurnAudience(runtime).kind !== 'agent';
+    // Explicit Bot bubbles mark their own unread. Defer other upload activity to settlement.
+    return (
+      !this.isWatchdogOnlyTurn(runtime) && this.effectiveTurnAudience(runtime).kind !== 'agent'
+    );
+  }
+
+  private isWatchdogOnlyTurn(runtime: TurnRuntimeState): boolean {
+    const invocation = runtime.invocation;
+    return (
+      invocation?.botWatchdog === true &&
+      !runtime.inboxOwner?.batch &&
+      !invocation.standaloneCreate &&
+      !isStandaloneCreateInputConfig(invocation.inputConfig)
+    );
   }
 
   /** Freeze causal sender provenance once the exact input is available; never changes authorization. */
@@ -9886,7 +9951,7 @@ export class SessionExecutionService {
       existingMeta?.project?.kind === 'local' &&
       hasPriorAcpSession
     ) {
-      const { branch: _legacyBranch, ...directProject } = project;
+      const { branch: _legacyBranch, newBranch: _legacyNewBranch, ...directProject } = project;
       project = directProject;
     }
     const githubRepoFullName = resolveProjectGitHubRepo(project);
@@ -9901,6 +9966,10 @@ export class SessionExecutionService {
       !hasPriorAcpSession &&
       !acpSessionConfig.resume;
     let branch = project?.branch?.trim() || undefined;
+    const requestedNewBranch =
+      !message.parentSessionId && !hasPriorAcpSession && !acpSessionConfig.resume
+        ? project?.newBranch?.trim() || undefined
+        : undefined;
     const fromFeedbackPostId =
       message.meta?.fromFeedbackPostId?.trim() ||
       existingMeta?.fromFeedbackPostId?.trim() ||
@@ -9922,6 +9991,7 @@ export class SessionExecutionService {
       env: summarizeEnvForLog(env),
       githubRepo: githubRepoFullName,
       branch,
+      ...(requestedNewBranch ? { newBranch: requestedNewBranch } : {}),
       project,
       projectRun: existingMeta?.projectRun ?? message.projectRun,
       worktreeSetup: message.worktreeSetup,
@@ -9981,6 +10051,7 @@ export class SessionExecutionService {
       env,
       githubRepo: githubRepoFullName,
       branch,
+      ...(requestedNewBranch ? { newBranch: requestedNewBranch } : {}),
       project,
       projectRun: existingMeta?.projectRun ?? message.projectRun,
       worktreeSetup: message.worktreeSetup,
@@ -10150,13 +10221,14 @@ export class SessionExecutionService {
               );
               return undefined;
             }
-            if (branch) {
+            if (branch || (requestedNewBranch && project.useWorktree !== true)) {
               const requestedBranch = branch;
               const preparedBranch = yield* self.tryPromise(() =>
                 self.prepareLocalProjectBranch({
                   project,
                   workdir,
                   branch: requestedBranch,
+                  newBranch: requestedNewBranch,
                   onBaseRefResolved: async (baseRef) => {
                     // Worktree creation records the start ref it actually used; a retried
                     // start must not reset it to the selection.

@@ -227,7 +227,9 @@ describe('WorktreeManager', () => {
         `chore: archive backup for session ${sessionId.slice(0, 8)}`
       );
 
-      const restored = await manager.createWorktree(sessionId, undefined, renamedBranch);
+      const restored = await manager.createWorktree(sessionId, {
+        target: { kind: 'restore', branchName: renamedBranch },
+      });
       expect(restored.branch).toBe(renamedBranch);
       expect(fs.readFileSync(path.join(restored.hostPath, 'README.md'), 'utf8')).toBe(
         '# archived\n'

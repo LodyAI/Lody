@@ -32,17 +32,19 @@ Exact defaults and limits are in `skill://lody-automations/references/commands.s
 ## Auto delivery
 
 `autoDeliver: {"fixCi": true, "resolveConflicts": true, "merge": true}` hands this
-Session's current pull request to Lody. Defaults: `fixCi` and `resolveConflicts`
-true, and `merge` true as well; pass `merge: false` when the user did not ask
-for the merge.
-Without a PR, Lody first sends the Create PR request. It then waits for PR
+Session's current GitHub pull request or GitLab merge request to Lody. Defaults: `fixCi`
+and `resolveConflicts` true, and `merge` true as well; pass `merge: false` when the user
+did not ask for the merge.
+Without a PR/MR, Lody first sends the Create PR/MR request. It then waits for PR/MR
 observations and, while the Session group is idle, sends the same Fix CI, Resolve
-Conflicts or merge request as the Info Bar buttons. Lody requests each repair at most
-three times and one merge per head commit. It stops and shows the reason when limits
-run out, GitHub requires review or an up-to-date branch, the PR closes, or a request
-pushed no new commit. Merging turns the setting off. The progress appears in the
-conversation and sidebar; Session Stop pauses it. Encrypted workspaces reject it
-because they do not observe pull requests.
+Conflicts or merge request as the Info Bar buttons (including GitHub Merge Queue and
+GitLab Merge Train check failures, and proceeding after 60 seconds when a repository
+reports no CI checks). Lody requests each repair at most three times and one merge per
+head commit. It stops and shows the reason when limits run out, the host requires review
+or an up-to-date branch (outside a merge queue), the PR/MR closes, or a request pushed
+no new commit. Merging turns the setting off. The progress appears in the conversation
+and sidebar; Session Stop pauses it. Encrypted workspaces reject it because they do not
+observe pull or merge requests.
 
 Times are milliseconds. `cacheTtlMs` is an operator estimate, not a detected Provider
 cache expiry or a guaranteed discount; agents that publish cache facts (Sorbet reports the

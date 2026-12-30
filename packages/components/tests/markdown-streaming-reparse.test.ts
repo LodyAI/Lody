@@ -7,6 +7,7 @@ import { createStore, Provider } from 'jotai';
 import { inlineMathEnabledAtom } from '../src/atoms/settings';
 import { AgentFileLinkIndexContext } from '../src/components/ai-gui/agent-file-link-context';
 import { MarkdownRenderer } from '../src/components/ai-gui/markdown-renderer';
+import { NativeTextSelectionHoldContext } from '../src/hooks/use-conversation-text-selection';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n();
@@ -673,5 +674,51 @@ End of synthetic document.`,
     expect(fencedCode).not.toBeNull();
     expect(fencedCode?.classList.contains('stream-char')).toBe(false);
     expect(fencedCode?.querySelector('.stream-char')).toBeNull();
+  });
+
+  it('defers the 1s post-stream renderer handoff while a native selection hold is active', async () => {
+    const renderHeld = async (text: string, isStreaming: boolean, held: boolean) => {
+      await act(async () => {
+        root?.render(
+          withTestI18n(
+            createElement(
+              NativeTextSelectionHoldContext.Provider,
+              { value: held },
+              createElement(MarkdownRenderer, { text, isStreaming })
+            ),
+            testI18n
+          )
+        );
+      });
+    };
+
+    const content = 'Select this freshly completed paragraph without losing the DOM range.';
+    await renderHeld(content, true, false);
+    await waitForElement('.streamdown-animated');
+
+    vi.useFakeTimers();
+    try {
+      // Stream finishes, and the user immediately starts selecting during the 1s window.
+      await renderHeld(content, false, true);
+      const paragraphNode = container?.querySelector('p');
+      expect(paragraphNode).not.toBeNull();
+
+      await act(async () => {
+        vi.advanceTimersByTime(1500);
+      });
+      // Streaming tree stays mounted (same DOM node) while held.
+      expect(container?.querySelector('.streamdown-animated')).not.toBeNull();
+      expect(container?.querySelector('p')).toBe(paragraphNode);
+
+      // Once selection clears, the handoff completes cleanly after the delay.
+      await renderHeld(content, false, false);
+      await act(async () => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(container?.querySelector('.streamdown-animated')).toBeNull();
+      expect(container?.textContent).toContain(content);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

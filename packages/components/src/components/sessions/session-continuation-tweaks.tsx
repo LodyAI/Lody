@@ -16,7 +16,7 @@ import {
   type CompactWhenIdleDetection,
   type CompactWhenIdleOptions,
 } from '@lody/shared/automations';
-import type { SessionContextWindowUsage } from '@lody/shared';
+import type { GitHostKind, SessionContextWindowUsage } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Popover } from '@lody/ui/popover';
 import { AutoDeliveryOptionsFields } from './session-auto-delivery';
@@ -51,6 +51,8 @@ export type SessionContinuationTweaksProps = {
   /** Steps chosen for Auto delivery while it is on; shown under its switch. */
   autoDeliverOptions?: AutoDeliverOptions | null;
   onAutoDeliverOptionsChange?: (options: AutoDeliverOptions) => void;
+  /** Active host provider for PR vs MR copy. */
+  provider?: GitHostKind | null;
   /** Stored idle-compaction options; undefined until the switch is enabled. */
   compactWhenIdleOptions?: CompactWhenIdleOptions | null;
   /** Host-detected facts for idle compaction (cache report, context, native /compact). */
@@ -295,6 +297,7 @@ export function SessionContinuationTweaks({
   capabilities,
   autoDeliverOptions,
   onAutoDeliverOptionsChange,
+  provider,
   compactWhenIdleOptions,
   compactDetection,
   contextWindowUsage,
@@ -364,7 +367,12 @@ export function SessionContinuationTweaks({
             t('sessions.continuation.tweaks.unsupported', '当前会话不支持'))
           : thresholdWarning
             ? t('sessions.continuation.tweaks.compactThresholdOverWindow', '阈值超过上下文窗口')
-            : t(row.descriptionKey, row.description);
+            : row.key === 'autoDeliver' && provider === 'gitlab'
+              ? t(
+                  'sessions.continuation.tweaks.autoDeliverDescriptionMr',
+                  'Keeps the current MR moving; off after merge'
+                )
+              : t(row.descriptionKey, row.description);
         return (
           <div key={row.key}>
             <SessionAutomationTweakRow

@@ -49,7 +49,6 @@ import {
   hasPendingPermissionRequest,
   isSessionActiveForPendingRequests,
   RequestPositionControl,
-  RequestQueueStrip,
   usePendingRequestQueue,
   type PendingAskUserQuestion,
   type PendingPermission,
@@ -89,6 +88,16 @@ const styles = stylex.create({
   permissionBody: {
     marginInline: themeSpace[3],
     marginBottom: themeSpace[2],
+  },
+  questionHeaderStrip: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: '2px',
+    marginBottom: space[1],
+    fontSize: text.footnoteSize,
+    color: colors.tertiaryLabel,
+    fontVariantNumeric: 'tabular-nums',
   },
   /**
    * It stands in the composer's place, so it is the composer's rung and scale:
@@ -275,6 +284,8 @@ export interface PermissionPromptProps {
   position?: RequestPosition;
   /** Stop the agent instead of answering. */
   onStop?: () => void;
+  /** True while a stop request is in flight for the active turn. */
+  isStopping?: boolean;
   /** Take keyboard focus on arrival when nothing else holds it. */
   autoFocus?: boolean;
   className?: string;
@@ -302,6 +313,7 @@ export function PermissionPrompt({
   isReady = true,
   position,
   onStop,
+  isStopping = false,
   autoFocus = false,
   className,
 }: PermissionPromptProps) {
@@ -551,11 +563,21 @@ export function PermissionPrompt({
                 variant="ghost"
                 size="small"
                 icon
-                aria-label={t('sessions.permission.stop', 'Stop the agent')}
-                title={t('sessions.permission.stop', 'Stop the agent')}
+                disabled={isStopping || !isReady}
+                aria-busy={isStopping}
+                aria-label={
+                  isStopping
+                    ? t('sessions.stopping', 'Stopping…')
+                    : t('sessions.permission.stop', 'Stop the agent')
+                }
+                title={
+                  isStopping
+                    ? t('sessions.stopping', 'Stopping…')
+                    : t('sessions.permission.stop', 'Stop the agent')
+                }
                 onClick={onStop}
               >
-                <CircleStop aria-hidden="true" />
+                {isStopping ? <Spinner size="small" /> : <CircleStop aria-hidden="true" />}
               </Button>
             ) : null}
           </div>
@@ -643,9 +665,17 @@ export function PermissionPrompt({
         <div {...stylex.props(styles.footer)}>{families.map(renderFamily)}</div>
       ) : onStop ? (
         <div {...stylex.props(styles.footer)}>
-          <Button variant="secondary" size="small" disabled={!isReady} onClick={onStop}>
-            <CircleStop aria-hidden="true" />
-            {t('sessions.permission.stop', 'Stop the agent')}
+          <Button
+            variant="secondary"
+            size="small"
+            disabled={!isReady || isStopping}
+            aria-busy={isStopping}
+            onClick={onStop}
+          >
+            {isStopping ? <Spinner size="small" /> : <CircleStop aria-hidden="true" />}
+            {isStopping
+              ? t('sessions.stopping', 'Stopping…')
+              : t('sessions.permission.stop', 'Stop the agent')}
           </Button>
         </div>
       ) : null}
@@ -698,6 +728,10 @@ export interface FloatingPermissionRequestProps {
   sessionHistory: PendingPermissionHistorySource;
   /** Stop the agent instead of answering; the composer holding Stop is hidden. */
   onStop?: () => void;
+  /** True while a stop request is in flight for the active turn. */
+  isStopping?: boolean;
+  /** Take keyboard focus on arrival when nothing else holds it (defaults to true). */
+  autoFocus?: boolean;
 }
 
 type Sending = { requestId: string; optionId: string } | null;
@@ -721,6 +755,8 @@ export function FloatingPermissionRequest({
   sessionStatus,
   sessionHistory,
   onStop,
+  isStopping = false,
+  autoFocus = true,
 }: FloatingPermissionRequestProps) {
   const { t } = useTranslation();
   const { respondToPermission, isReady } = usePermissionResponse();
@@ -783,6 +819,9 @@ export function FloatingPermissionRequest({
   const sendingOptionId = sending?.requestId === requestId ? sending.optionId : null;
   const error = sendError?.requestId === requestId ? sendError.message : null;
   const isCurrentQuestion = current.askQuestionMeta !== null;
+  const stopLabel = isStopping
+    ? t('sessions.stopping', 'Stopping…')
+    : t('sessions.permission.stop', 'Stop the agent');
 
   // Keep each pending form mounted across request navigation. Only the current
   // one is visible and answerable; removing a request releases its local draft.
@@ -798,7 +837,25 @@ export function FloatingPermissionRequest({
         viewportRef={askQuestionScrollRef}
       >
         <ConversationColumn>
-          <RequestQueueStrip position={position} />
+          {position || onStop ? (
+            <div {...stylex.props(styles.questionHeaderStrip)}>
+              {position ? <RequestPositionControl position={position} /> : null}
+              {onStop ? (
+                <Button
+                  variant="ghost"
+                  size="small"
+                  icon
+                  disabled={isStopping || !isReady}
+                  aria-busy={isStopping}
+                  aria-label={stopLabel}
+                  title={stopLabel}
+                  onClick={onStop}
+                >
+                  {isStopping ? <Spinner size="small" /> : <CircleStop aria-hidden="true" />}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
           {pendingList
             .filter((entry): entry is PendingAskUserQuestion => entry.askQuestionMeta !== null)
             .map((entry) => {
@@ -837,7 +894,8 @@ export function FloatingPermissionRequest({
               error={error}
               position={position}
               onStop={onStop}
-              autoFocus
+              isStopping={isStopping}
+              autoFocus={autoFocus}
               onSelect={(optionId) => {
                 void respond(current, optionId, { outcome: 'selected', optionId });
               }}

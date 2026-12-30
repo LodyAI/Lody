@@ -463,4 +463,87 @@ describe('PermissionPrompt', () => {
     expect(bdiLabels).toContain('السماح لـ origin/main');
     expect(bdiLabels).toContain('pnpm test');
   });
+
+  it('exposes Stop on AskUserQuestion prompts and respects autoFocus={false} on PermissionPrompt', async () => {
+    const onStop = vi.fn();
+    const { toolCall } = makeRequest(
+      [
+        { optionId: 'answer', name: 'Submit answers', kind: 'allow_once' },
+        { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+      ],
+      {
+        meta: {
+          lody: {
+            elicitation: {
+              version: 1,
+              questions: [
+                {
+                  question: 'Proceed with deploy?',
+                  header: 'Deploy',
+                  options: [{ label: 'Yes', description: '' }],
+                  multiSelect: false,
+                },
+              ],
+            },
+          },
+        },
+        toolCall: { kind: 'think', title: 'Proceed with deploy?', content: [] },
+      }
+    );
+    const history = [
+      { id: 'turn-q', role: 'assistant', items: [toolCall] },
+    ] as unknown as SessionDoc['history'];
+
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={'session-q' as SessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={history}
+          onStop={onStop}
+        />
+      )
+    );
+    const stopButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Stop the agent"]'
+    );
+    expect(stopButton).not.toBeNull();
+    await act(async () => stopButton!.click());
+    expect(onStop).toHaveBeenCalledTimes(1);
+
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={'session-q' as SessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={history}
+          onStop={onStop}
+          isStopping
+        />
+      )
+    );
+    const stoppingButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Stopping…"]'
+    );
+    expect(stoppingButton?.disabled).toBe(true);
+    expect(stoppingButton?.getAttribute('aria-busy')).toBe('true');
+
+    // When autoFocus={false}, an incoming permission prompt does not hijack focus from body.
+    const perm = makeRequest([ALLOW_ONCE, REJECT_ONCE]);
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={'session-p' as SessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={
+            [
+              { id: 'turn-p', role: 'assistant', items: [perm.toolCall] },
+            ] as unknown as SessionDoc['history']
+          }
+          autoFocus={false}
+        />
+      )
+    );
+    expect(document.activeElement).not.toBe(prompt());
+  });
 });

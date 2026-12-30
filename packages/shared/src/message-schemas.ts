@@ -698,6 +698,7 @@ export const ProjectRefSchema = z.discriminatedUnion('kind', [
       kind: z.literal('github'),
       repoFullName: SharedStringSchema,
       branch: SharedTrimmedNonEmptyStringSchema,
+      newBranch: SharedTrimmedNonEmptyStringSchema.optional(),
     })
     .strict(),
   z
@@ -705,6 +706,7 @@ export const ProjectRefSchema = z.discriminatedUnion('kind', [
       kind: z.literal('gitlab'),
       remoteRepo: GitLabRepoRefSchema,
       branch: SharedTrimmedNonEmptyStringSchema,
+      newBranch: SharedTrimmedNonEmptyStringSchema.optional(),
     })
     .strict(),
   z
@@ -712,6 +714,7 @@ export const ProjectRefSchema = z.discriminatedUnion('kind', [
       kind: z.literal('local'),
       localProjectId: LocalProjectIdSchema,
       branch: z.string().trim().min(1).optional(),
+      newBranch: z.string().trim().min(1).optional(),
       githubRepoFullName: z.string().trim().min(1).optional(),
       remoteRepo: RemoteRepoRefSchema.optional(),
       useWorktree: z.boolean().optional(),
@@ -4074,6 +4077,7 @@ export const AgentWarningMetaSchema = z.object({
   message: SharedStringSchema,
   source: SharedOptionalStringSchema,
   branch: SharedOptionalStringSchema,
+  machineCondition: z.boolean().optional(),
 });
 
 export const MessageItemActorSchema = z.object({

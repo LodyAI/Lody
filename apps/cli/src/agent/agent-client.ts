@@ -402,7 +402,25 @@ export type AgentSessionWarning = {
   source?: string;
   /** For local-worktree base notices: the Git ref the worktree started from. */
   branch?: string;
+  /**
+   * True for what an agent reports about the machine or its own setup each time
+   * it opens a session: a missing sandbox tool, a plugin that did not load. The
+   * host tells it once instead of repeating it in every conversation.
+   */
+  machineCondition?: boolean;
 };
+
+/** Notice sources an agent sends while opening a session, before any work of this conversation. */
+const MACHINE_CONDITION_NOTICE_SOURCES: ReadonlySet<string> = new Set([
+  'sandboxUnavailable',
+  'configWarning',
+]);
+
+const agentNoticeWarning = (message: string, source: string | undefined): AgentSessionWarning => ({
+  message,
+  ...(source ? { source } : {}),
+  ...(source && MACHINE_CONDITION_NOTICE_SOURCES.has(source) ? { machineCondition: true } : {}),
+});
 
 export type SteerApplicationLease = {
   release: () => void;
@@ -1350,10 +1368,7 @@ export class AgentClient {
       notification.update._meta as Record<string, unknown> | null | undefined
     );
     if (notice && (notice.level === 'warning' || notice.level === 'error')) {
-      this.options.onAgentWarning?.({
-        message: notice.message,
-        ...(notice.source ? { source: notice.source } : {}),
-      });
+      this.options.onAgentWarning?.(agentNoticeWarning(notice.message, notice.source));
     }
   }
 
@@ -1659,7 +1674,7 @@ export class AgentClient {
             const message =
               structuredNotice?.message ??
               (update.description ? `${update.title}: ${update.description}` : update.title);
-            this.options.onAgentWarning?.({ message, source });
+            this.options.onAgentWarning?.(agentNoticeWarning(message, source));
           }
           return;
         }

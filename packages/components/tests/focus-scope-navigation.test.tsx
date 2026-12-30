@@ -49,15 +49,31 @@ function Harness({ interceptRight = false }: { interceptRight?: boolean }) {
   );
 }
 
-function ModalHarness() {
+function ModalHarness({
+  mode = 'radix',
+}: {
+  mode?: 'radix' | 'base-ui-dialog' | 'base-ui-alertdialog';
+}) {
   useFocusScopeSwitcher();
   return (
     <>
       <ListScope id="background" />
-      <div role="dialog" data-state="open">
-        <ListScope id="dialog-left" />
-        <ListScope id="dialog-right" />
-      </div>
+      {mode === 'radix' ? (
+        <div role="dialog" data-state="open">
+          <ListScope id="dialog-left" />
+          <ListScope id="dialog-right" />
+        </div>
+      ) : mode === 'base-ui-dialog' ? (
+        <div role="dialog" data-open="">
+          <ListScope id="dialog-left" />
+          <ListScope id="dialog-right" />
+        </div>
+      ) : (
+        <div role="alertdialog" data-open="">
+          <ListScope id="dialog-left" />
+          <ListScope id="dialog-right" />
+        </div>
+      )}
     </>
   );
 }
@@ -218,21 +234,24 @@ describe('focus-scope keyboard navigation', () => {
     expect(document.activeElement).toBe(left2);
   });
 
-  it('keeps scope switching inside an open dialog', async () => {
-    await act(async () =>
-      root.render(
-        <Provider store={createStore()}>
-          <ModalHarness />
-        </Provider>
-      )
-    );
-    const dialogLeft = container.querySelector<HTMLElement>('[data-id="dialog-left-1"]')!;
-    const dialogRight = container.querySelector<HTMLElement>('[data-id="dialog-right-1"]')!;
+  it.each(['radix', 'base-ui-dialog', 'base-ui-alertdialog'] as const)(
+    'keeps scope switching inside an open dialog (%s)',
+    async (mode) => {
+      await act(async () =>
+        root.render(
+          <Provider store={createStore()}>
+            <ModalHarness mode={mode} />
+          </Provider>
+        )
+      );
+      const dialogLeft = container.querySelector<HTMLElement>('[data-id="dialog-left-1"]')!;
+      const dialogRight = container.querySelector<HTMLElement>('[data-id="dialog-right-1"]')!;
 
-    await act(async () => dialogLeft.focus());
-    await act(async () => press(dialogLeft, 'ArrowLeft'));
-    expect(document.activeElement).toBe(dialogLeft);
-    await act(async () => press(dialogLeft, 'ArrowRight'));
-    expect(document.activeElement).toBe(dialogRight);
-  });
+      await act(async () => dialogLeft.focus());
+      await act(async () => press(dialogLeft, 'ArrowLeft'));
+      expect(document.activeElement).toBe(dialogLeft);
+      await act(async () => press(dialogLeft, 'ArrowRight'));
+      expect(document.activeElement).toBe(dialogRight);
+    }
+  );
 });

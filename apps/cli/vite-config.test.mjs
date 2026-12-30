@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
-import { loadConfigFromFile } from 'vite';
+import { build, loadConfigFromFile } from 'vite';
 
 const directory = fileURLToPath(new URL('.', import.meta.url));
 async function config(mode = 'cli-runtime') {
@@ -87,11 +89,11 @@ test('embedded Nightly CLI carries the same frozen identity as Electron packagin
     process.env = old;
   });
   const { resolveElectronReleaseProfile } = await import('../electron/release-profile.mjs');
-  const { readFile } = await import('node:fs/promises');
   const pkg = JSON.parse(
     await readFile(new URL('../electron/package.json', import.meta.url), 'utf8')
   );
   const [major, minor] = pkg.version.split('.').map(Number);
+  const nightlyVersion = `${major}.${minor + 1}.0-nightly.1`;
   Object.assign(process.env, {
     LODY_PLATFORM: 'cloud',
     LODY_ENV: 'production',
@@ -101,12 +103,57 @@ test('embedded Nightly CLI carries the same frozen identity as Electron packagin
     LODY_NIGHTLY_BUILD_NUMBER: '10000',
     LODY_BUILD_RUN_ID: '100',
     LODY_BUILD_TIMESTAMP: '2026-11-21T00:00:00.000Z',
-    LODY_NIGHTLY_VERSION: `${major}.${minor + 1}.0-nightly.1`,
+    LODY_NIGHTLY_VERSION: nightlyVersion,
   });
   const built = await config();
-  assert.deepEqual(
-    JSON.parse(JSON.parse(built.define.__LODY_DESKTOP_BUILD_JSON__)),
-    resolveElectronReleaseProfile({ environment: 'production', baseVersion: pkg.version })
-  );
+  const expectedProfile = resolveElectronReleaseProfile({
+    environment: 'production',
+    baseVersion: pkg.version,
+  });
+  assert.deepEqual(JSON.parse(JSON.parse(built.define.__LODY_DESKTOP_BUILD_JSON__)), expectedProfile);
   assert.equal(built.define['process.env.LODY_AUTH_URL'], undefined);
+
+  const workDir = await mkdtemp(path.join(tmpdir(), 'lody-cli-vite-nightly-'));
+  t.after(async () => {
+    await rm(workDir, { recursive: true, force: true });
+  });
+  const entryPath = path.join(workDir, 'entry.ts');
+  const outDir = path.join(workDir, 'dist');
+  await writeFile(
+    entryPath,
+    [
+      "import pkg, { name, version } from '@/pkg';",
+      'export const result = { name, version, defaultName: pkg.name, defaultVersion: pkg.version };',
+    ].join('\n'),
+    'utf8'
+  );
+  await build({
+    configFile: false,
+    root: directory,
+    logLevel: 'silent',
+    plugins: built.plugins,
+    define: built.define,
+    resolve: built.resolve,
+    ssr: built.ssr,
+    build: {
+      ...built.build,
+      outDir,
+      sourcemap: false,
+      rollupOptions: {
+        ...built.build.rollupOptions,
+        input: { entry: entryPath },
+      },
+    },
+  });
+  const mod = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
+  assert.deepEqual(mod.result, {
+    name: 'lody',
+    version: nightlyVersion,
+    defaultName: 'lody',
+    defaultVersion: nightlyVersion,
+  });
+  const provenance = JSON.parse(
+    await readFile(path.join(outDir, 'lody-desktop-build.json'), 'utf8')
+  );
+  assert.deepEqual(provenance, expectedProfile);
 });

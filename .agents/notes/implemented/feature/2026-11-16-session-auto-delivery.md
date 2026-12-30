@@ -61,7 +61,13 @@ instead of retrying.
   metadata only on the owner.
 - **No reported check is not a pass.** A new head reports no check until its suites
   register, so treating `null` as green merged before CI ran. A head counts as having
-  no CI only after a five-minute grace measured between polls.
+  no CI only after a one-minute (60-second) grace measured between polls, and the merge
+  request states that no CI checks were reported instead of claiming they passed.
+- **Merge queue / merge train failures repair cleanly.** Both GitHub Merge Queue and
+  GitLab Merge Train failures (`RemovedFromMergeQueueEvent`, failing train pipelines, and
+  `mergeError`) trigger `fix_ci` or `resolve_conflicts` with a queue-failure attempt key
+  so an earlier head CI fix does not stall as `no_new_commit`, while stale ejection commits
+  fall back to the head commit's own CI rollup.
 - **Earlier pull requests are not adopted.** Only a current pull request that both
   `SessionMeta` and its ledger observation show open or draft binds a new enablement;
   binding a merged one ended delivery immediately. The poller records the observation

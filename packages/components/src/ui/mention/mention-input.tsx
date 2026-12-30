@@ -30,7 +30,11 @@ import {
   notifyEditableHistoryChange,
   registerEditableHistoryOwner,
 } from '@/lib/editable-history-registry';
-import { isImeComposingKeyboardEvent } from '@/lib/ime';
+import {
+  clearImeCompositionEnd,
+  isImeComposingKeyboardEvent,
+  recordImeCompositionEnd,
+} from '@/lib/ime';
 import {
   $domPointToOffset,
   $ensureMentionCaretTarget,
@@ -367,6 +371,8 @@ interface MentionInputProps extends Omit<
   readOnly?: boolean;
   disabled?: boolean;
   required?: boolean;
+  /** Suppress the default focus ring on the editor surface. */
+  focusRing?: boolean;
   containerClassName?: string;
   xstyle?: stylex.StyleXStyles;
   containerXstyle?: stylex.StyleXStyles;
@@ -384,6 +390,8 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
     readOnly,
     disabled,
     required,
+    focusRing,
+    'aria-expanded': ariaExpandedProp,
     className,
     xstyle,
     containerXstyle,
@@ -1068,6 +1076,9 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
       if (isImeComposingKeyboardEvent(event)) {
         return;
       }
+      if (event.key !== 'Enter') {
+        clearImeCompositionEnd(element);
+      }
 
       const value = documentRef.current.text;
       const { start: cursorPosition, end: selectionEnd } = readSelection();
@@ -1472,12 +1483,14 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
 
   const onCompositionStartPrimitive = React.useCallback(() => {
     composingRef.current = true;
+    clearImeCompositionEnd(element);
     compositionBaseTextRef.current = documentRef.current.text;
     contextRef.current.cancelMentionPreparation();
-  }, []);
+  }, [element]);
 
   const onCompositionEndPrimitive = React.useCallback(() => {
     composingRef.current = false;
+    recordImeCompositionEnd(element);
     // Lexical commits the composed text in its own handler, which runs before
     // this one; make sure the owner received it and flush any deferred edits.
     if (!isComposingNow()) {
@@ -1487,7 +1500,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
         publish(documentRef.current, readSelection().end);
       }
     }
-  }, [flushPendingTransactions, isComposingNow, isPublished, publish, readSelection]);
+  }, [element, flushPendingTransactions, isComposingNow, isPublished, publish, readSelection]);
 
   const mirrorSelection = !!context.getMentionChip;
   const containerProps = stylex.props(inputStyles.container, containerXstyle);
@@ -1497,7 +1510,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
       <div
         role="combobox"
         id={context.inputId}
-        aria-expanded={context.open}
+        aria-expanded={context.open || ariaExpandedProp === true || ariaExpandedProp === 'true'}
         aria-controls={context.listId}
         aria-labelledby={context.labelId}
         aria-autocomplete="list"
@@ -1514,6 +1527,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
         {...elementProps}
         ref={composedRef}
         data-composer-editor=""
+        data-no-focus-ring={focusRing === false ? '' : undefined}
         data-placeholder={placeholder}
         data-empty={paint.empty ? '' : undefined}
         data-system-selection={mirrorSelection ? '' : undefined}
@@ -1538,6 +1552,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
           // Some engines end a composition by blurring, without compositionend.
           const wasComposing = composingRef.current;
           composingRef.current = false;
+          clearImeCompositionEnd(element);
           setFocused(false);
           const flushed = flushPendingTransactions();
           compositionBaseTextRef.current = null;

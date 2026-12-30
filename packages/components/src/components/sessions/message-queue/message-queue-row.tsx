@@ -188,13 +188,9 @@ export const queueRowStyles = stylex.create({
   },
   sender: { display: 'flex', flexShrink: 0, alignItems: 'center', paddingTop: '2px' },
   roomySender: { paddingTop: 0 },
-  configTag: {
+  tag: {
     display: 'inline-block',
-    maxWidth: '40%',
-    flexShrink: 1,
-    minWidth: 0,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
+    flexShrink: 0,
     whiteSpace: 'nowrap',
     verticalAlign: 'top',
     marginInlineEnd: themeSpace[1.5],
@@ -206,6 +202,13 @@ export const queueRowStyles = stylex.create({
     fontWeight: themeFontWeight.medium,
     backgroundColor: 'hsl(var(--foreground) / 0.06)',
     color: 'hsl(var(--muted-foreground) / 1)',
+  },
+  configTag: {
+    maxWidth: '40%',
+    flexShrink: 1,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
   },
   overflowCount: { fontSize: type.captionSize, color: MUTED_FOREGROUND_70 },
   externalOrigin: {
@@ -583,8 +586,16 @@ function RowBody(props: MessageQueueRowProps & { imageBlocks: QueuedImageBlock[]
             ),
           }}
         >
+          {item.paused === true ? (
+            <span {...stylex.props(queueRowStyles.tag)} data-queue-paused-tag="">
+              {t('sessions.messageQueue.pausedTag', 'Paused')}
+            </span>
+          ) : null}
           {tag ? (
-            <span {...stylex.props(queueRowStyles.configTag)} data-queue-config-tag="">
+            <span
+              {...stylex.props(queueRowStyles.tag, queueRowStyles.configTag)}
+              data-queue-config-tag=""
+            >
               {tag}
             </span>
           ) : null}

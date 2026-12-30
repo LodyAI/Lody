@@ -152,7 +152,9 @@ export function useComposerMessageRecall({
       const vertical = event.key === 'ArrowUp' || event.key === 'ArrowDown';
       const plain = !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey;
       // An open mention or command menu owns the arrows.
-      const menuOpen = inputRef.current?.getAttribute('aria-expanded') === 'true';
+      const menuOpen =
+        inputRef.current?.getAttribute('aria-expanded') === 'true' ||
+        inputRef.current?.getAttribute('data-slash-hub-open') === 'true';
       if (vertical && plain && !menuOpen) {
         if (current) {
           event.preventDefault();
