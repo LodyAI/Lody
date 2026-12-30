@@ -3389,7 +3389,6 @@
   "sessions.messageQueue.failedCount": "{{count}} 件未送信",
   "sessions.messageQueue.preparingCount": "{{count}} 件準備中",
   "sessions.messageQueue.dragToReorder": "ドラッグして並べ替え",
-  "sessions.messageQueue.editMessage": "キュー内のメッセージを編集",
   "sessions.messageQueue.guide": "このメッセージで進行中の応答を誘導",
   "sessions.messageQueue.guideAction": "誘導",
   "sessions.messageQueue.interruptAndSend": "進行中の応答を中断してこのメッセージを送信",

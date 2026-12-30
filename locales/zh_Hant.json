@@ -3676,7 +3676,6 @@
   "sessions.messageQueue.failedCount": "{{count}} 則未傳送",
   "sessions.messageQueue.preparingCount": "{{count}} 則準備中",
   "sessions.messageQueue.dragToReorder": "拖曳以調整順序",
-  "sessions.messageQueue.editMessage": "編輯佇列訊息",
   "sessions.messageQueue.guide": "使用此訊息引導目前的回覆",
   "sessions.messageQueue.guideAction": "引導",
   "sessions.messageQueue.interruptAndSend": "中斷目前的回覆並傳送此訊息",

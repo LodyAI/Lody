@@ -3559,7 +3559,6 @@
   "sessions.messageQueue.failedCount": "{{count}} not sent",
   "sessions.messageQueue.preparingCount": "{{count}} preparing",
   "sessions.messageQueue.dragToReorder": "Drag to reorder",
-  "sessions.messageQueue.editMessage": "Edit queued message",
   "sessions.messageQueue.guide": "Steer the active response with this message",
   "sessions.messageQueue.guideAction": "Steer",
   "sessions.messageQueue.interruptAndSend": "Interrupt the active response and send this message",
