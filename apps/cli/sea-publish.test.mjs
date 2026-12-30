@@ -99,7 +99,7 @@ test('unsigned Windows artifacts publish with the full matrix, immutable retries
     old = fixture('1.2.3-nightly.1');
   try {
     await publishDaemonRelease(f);
-    assert.equal(f.objects.size, 24);
+    assert.equal(f.objects.size, 20);
     const frozen = new Map(f.objects);
     await publishDaemonRelease(f);
     assert.deepEqual(f.objects, frozen);
@@ -321,13 +321,13 @@ const rewriteManifest = (f, platform, change) => {
   fs.writeFileSync(file, JSON.stringify(manifest));
 };
 
-test('the Rust daemon publishes four platforms under its own immutable keys and channel pointers', async () => {
+test('the Rust daemon publishes three platforms under its own immutable keys and channel pointers', async () => {
   const f = rustFixture(),
     older = rustFixture('0.124.0-nightly.1');
   try {
     await publishDaemonRelease(f);
-    assert.deepEqual(rustPlatforms, ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64']);
-    assert.equal(f.objects.size, 12);
+    assert.deepEqual(rustPlatforms, ['darwin-arm64', 'linux-arm64', 'linux-x64']);
+    assert.equal(f.objects.size, 9);
     for (const platform of rustPlatforms) {
       const frozen = fs.readFileSync(path.join(f.directory, platform, 'manifest.json'));
       const prefix = `runtimes/lody-rs-daemon/${f.version}/${platform}`;

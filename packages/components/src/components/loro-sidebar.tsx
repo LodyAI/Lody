@@ -140,6 +140,7 @@ import type { SidebarOrganizeMode } from '@/atoms/sidebar-state';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useSessionDragAutoScroll } from '@/hooks/use-session-drag-auto-scroll';
 import { useStableNow } from '@/hooks/use-stable-now';
+import { loadArchiveView, loadPrOverviewView, loadTodayPage } from '@/lib/workspace-route-code';
 import {
   SIDEBAR_ROW_TEXT_CLASS,
   SIDEBAR_CAPTION_TEXT_CLASS,
@@ -1357,12 +1358,24 @@ function useCommandBinding(id: ShortcutCommandId): string | null {
   return binding || null;
 }
 
+const preloadTodayRoute = () => {
+  void loadTodayPage().catch(() => {});
+};
+const preloadPrsRoute = () => {
+  void loadPrOverviewView().catch(() => {});
+};
+const preloadArchiveRoute = () => {
+  void loadArchiveView().catch(() => {});
+};
+
 export function NavButton({
   active,
   isMobile,
   label,
   icon,
   onClick,
+  onPointerEnter,
+  onFocus,
   action,
   badge,
   shortcut,
@@ -1372,6 +1385,8 @@ export function NavButton({
   label: ReactNode;
   icon: ReactNode;
   onClick?: () => void;
+  onPointerEnter?: () => void;
+  onFocus?: () => void;
   /** Unread/attention count badge rendered next to the label. */
   badge?: number;
   /**
@@ -1392,6 +1407,8 @@ export function NavButton({
       <button
         type="button"
         onClick={onClick}
+        onPointerEnter={onPointerEnter}
+        onFocus={onFocus}
         className={cn(
           // Same size as the session titles below: a smaller label reads as
           // undersized next to its 16px icon.
@@ -2300,7 +2317,9 @@ export const LoroSidebar = memo(function LoroSidebar({
             xstyle={shellStyles.switcherGap}
             icon={Archive}
             data-rail-workspace-archive=""
-            onClick={() => onArchiveClicked?.()}
+            onPointerEnter={preloadArchiveRoute}
+ onFocus={preloadArchiveRoute}
+ onClick={() => onArchiveClicked?.()}
           >
             {t('archive.title', 'Archive')}
           </Menu.Item>
@@ -2388,6 +2407,8 @@ export const LoroSidebar = memo(function LoroSidebar({
             label: t('today.nav', 'Today'),
             shortcut: todayBinding ? formatKeyBinding(todayBinding) : null,
             onClick: onTodayClicked,
+            onPointerEnter: preloadTodayRoute,
+            onFocus: preloadTodayRoute,
           },
         ]
       : []),
@@ -2398,6 +2419,8 @@ export const LoroSidebar = memo(function LoroSidebar({
             label: t('prs.nav', 'Pull Requests'),
             shortcut: prsBinding ? formatKeyBinding(prsBinding) : null,
             onClick: onPullRequestsClicked,
+            onPointerEnter: preloadPrsRoute,
+            onFocus: preloadPrsRoute,
           },
         ]
       : []),
@@ -2782,6 +2805,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                         <CalendarDays {...stylex.props(themeStyles.glyph2)} strokeWidth={1.5} />
                       }
                       onClick={onTodayClicked}
+                      onPointerEnter={preloadTodayRoute}
+                      onFocus={preloadTodayRoute}
                       shortcut={todayBinding}
                     />
                   )
@@ -2797,6 +2822,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                         <GitPullRequest {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />
                       }
                       onClick={onPullRequestsClicked}
+                      onPointerEnter={preloadPrsRoute}
+                      onFocus={preloadPrsRoute}
                       shortcut={prsBinding}
                     />
                   )
@@ -3183,6 +3210,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                   }
                   title={activeNav === 'archive' ? t('archive.leave', 'Leave Archive') : undefined}
                   active={activeNav === 'archive'}
+ onPointerEnter={preloadArchiveRoute}
+ onFocus={preloadArchiveRoute}
                   onClick={
                     activeNav === 'archive'
                       ? () => {

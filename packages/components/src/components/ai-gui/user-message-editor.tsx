@@ -184,7 +184,6 @@ function UserMessageEditorContent({
   const { expand: expandMentions } = useMentionPromptExpansion({
     source: mentionSource,
     skillAgent,
-    promptValue: value,
     currentSessionId,
     botMentionScope: 'direct',
   });

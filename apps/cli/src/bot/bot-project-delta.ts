@@ -1,11 +1,13 @@
 import {
   buildBotPrSignature,
   deriveSessionPullRequestReadiness,
+  isChildSessionInBotScope,
   isSessionOwnedByBotWorkItems,
   normalizeBotWorkItemsMap,
   parseGitHubPullRequestUrl,
   readMessageAuthor,
   resolveEffectiveWorkItemId,
+  type BotChildSessionScope,
   type BotId,
   type BotWorkItemDoc,
   type SessionId,
@@ -195,7 +197,7 @@ export async function resolveBotProjectFactsDelta(args: {
   workspaceId: WorkspaceId;
   coordinatorSessionId: SessionId;
   coordinatorBotId?: BotId | null;
-  coordinatorUserId: string;
+  childScope: BotChildSessionScope | null;
   userTurnId: string;
   allSessionMetas: readonly SessionMeta[];
   rawWorkItems?: unknown;
@@ -210,13 +212,13 @@ export async function resolveBotProjectFactsDelta(args: {
     return cached.length > 0 ? cached : undefined;
   }
 
-  if (!args.coordinatorUserId) return undefined;
+  if (!args.childScope) return undefined;
   const workItems = normalizeBotWorkItemsMap(args.rawWorkItems);
 
   const managedMetas = args.allSessionMetas.filter(
     (meta) =>
       Boolean(meta) &&
-      meta.userId === args.coordinatorUserId &&
+      isChildSessionInBotScope(meta, args.childScope!) &&
       isSessionOwnedByBotWorkItems(
         meta,
         args.coordinatorSessionId,

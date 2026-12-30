@@ -10,8 +10,9 @@ exclamation mark to see the context warning or undo the selection before sending
 
 Conversation rows summarize activity in their internal Tabs, so running work,
 permission requests, failures, and unread replies remain visible from the list.
-Tabs stay inside their conversation; independently opened child conversations
-retain their own status.
+Attached sub-conversations show running work, permission requests and failures.
+Only the parent shows unread replies. Creating a standalone conversation or
+detaching a child gives it its own unread indicator.
 
 In Archived, choose Select in the Chats view menu or long-press a row and choose
 Select to start with that conversation checked. iOS also supports two-finger

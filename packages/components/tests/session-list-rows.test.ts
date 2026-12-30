@@ -473,8 +473,38 @@ describe('buildSessionListRows opened-by provenance', () => {
 });
 
 describe.each([getEffectiveSessionActivitySummary, getTaskActivitySummary])(
-  'closed conversation activity',
+  'conversation activity',
   (summarize) => {
+    test('only standalone conversations expose unread, including rolled-up Tab output', () => {
+      const child = makeSession({
+        id: 'child',
+        openedBySessionId: 'opener' as SessionId,
+        lastMessageAt: 200,
+        unreadMessageAt: 150,
+        lastReadAt: 100,
+      });
+      const tab = makeSession({ id: 'tab', parentSessionId: child.id, lastMessageAt: 300 });
+      const tabs = buildChildSessionsByParent([child, tab]);
+      const presence = new Map<string, SessionStatus>([[tab.id, { type: 'requestPermission' }]]);
+      expect(summarize(child, tabs, presence)).toMatchObject({
+        hasUnreadMessages: false,
+        isWaitingPermission: true,
+        latestMessageAt: 300,
+      });
+      expect(
+        summarize({
+          ...child,
+          openedBySessionId: undefined,
+          parentConversationId: 'other' as SessionId,
+        }).hasUnreadMessages
+      ).toBe(false);
+      const standalone = { ...child, parentConversationId: null };
+      expect(summarize(standalone).hasUnreadMessages).toBe(true);
+      expect(summarize({ ...standalone, lastReadAt: 200 }).hasUnreadMessages).toBe(false);
+      expect(summarize({ ...standalone, lastReadAt: 200 }, tabs).hasUnreadMessages).toBe(true);
+      expect(planSidebarMarkAllRead([child], new Map([[child.id, child]]), tabs)).toEqual([]);
+    });
+
     test('ignores closed output while retaining live status and open child unread', () => {
       const parent = makeSession({ id: 'parent', isTabClosed: true, lastMessageAt: 100 });
       const child = makeSession({

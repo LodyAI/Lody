@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-const SUPPORTED_ARCHES = new Set(['arm64', 'x64'])
+const SUPPORTED_ARCHES = new Set(['arm64'])
 const ELECTRON_HEADERS_URL = 'https://electronjs.org/headers'
 const defaultElectronAppDir = fileURLToPath(new URL('..', import.meta.url))
 const defaultNativeDir = path.join(defaultElectronAppDir, 'native', 'passkey')
@@ -69,7 +69,7 @@ export function resolveNodeGypBin({ electronAppDir = defaultElectronAppDir } = {
 /** Parse `--out <dir>` and optional `--arches <csv>` CLI arguments. */
 export function parseBuildArgs(argv) {
   let outDir
-  let arches = ['arm64', 'x64']
+  let arches = ['arm64']
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
@@ -102,7 +102,7 @@ export function parseBuildArgs(argv) {
 
 function validateArches(arches) {
   if (!Array.isArray(arches) || arches.length === 0) {
-    throw new Error('At least one target architecture (arm64 or x64) is required')
+    throw new Error('At least one target architecture (arm64) is required')
   }
   for (const arch of arches) {
     if (!SUPPORTED_ARCHES.has(arch)) {
@@ -117,7 +117,7 @@ function validateArches(arches) {
 /** Build and stage `passkey_bridge.node` per architecture under `<outDir>/<arch>/`. */
 export function buildPasskeyAddons({
   outDir,
-  arches = ['arm64', 'x64'],
+  arches = ['arm64'],
   electronAppDir = defaultElectronAppDir,
   nativeDir = defaultNativeDir
 }) {
@@ -157,7 +157,7 @@ export function buildPasskeyAddons({
       const destPath = path.join(destDir, 'passkey_bridge.node')
       mkdirSync(destDir, { recursive: true })
       copyFileSync(builtNodePath, destPath)
-      execFileSync('lipo', [destPath, '-verify_arch', arch === 'x64' ? 'x86_64' : arch])
+      execFileSync('lipo', [destPath, '-verify_arch', arch])
     }
   } finally {
     // Keep the native source tree clean so intermediate build artifacts never enter app.asar.

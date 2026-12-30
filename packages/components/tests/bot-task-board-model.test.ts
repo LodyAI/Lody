@@ -66,7 +66,7 @@ function board(sessions: SessionMeta[], { live, ...rest }: BoardOptions = {}) {
     sessions,
     childSessionsByParent: buildChildSessionsByParent(sessions),
     coordinatorSessionId: coordinator.id,
-    currentUserId: 'user-1',
+    sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
     liveSessionStatuses: new Map(Object.entries(live ?? {})),
     sendStates: {},
     ...rest,
@@ -124,7 +124,7 @@ describe('project board', () => {
         hostedSessionIds,
         childSessionsByParent: buildChildSessionsByParent(sessions),
         botSessionId: coordinator.id,
-        currentUserId: 'user-1',
+        sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
         liveSessionStatuses: new Map(),
         sendStates: {},
       })
@@ -204,6 +204,48 @@ describe('project board', () => {
     ]);
 
     expect(ids(Object.values(result).flat())).toEqual(['dispatched-elsewhere']);
+
+    const teamSessions = [
+      coordinator,
+      session('dispatched-elsewhere', {
+        ...openedByCoord(),
+        workItemId: 'wi-shared',
+        project: { kind: 'github', repoFullName: 'acme/other' },
+      }),
+      session('teammate', { userId: 'user-2', awaitingUserSince: 10 }),
+      session('teammate-dispatched', {
+        userId: 'user-2',
+        ...openedByCoord(),
+        workItemId: 'wi-shared',
+        awaitingUserSince: 20,
+      }),
+    ];
+    const teamResult = board(teamSessions, { sessionScope: { kind: 'team_shared' } });
+    expect(teamResult.needsYou).toHaveLength(1);
+    expect(teamResult.needsYou[0]?.members.map((m) => m.session.id).sort()).toEqual([
+      'dispatched-elsewhere',
+      'teammate-dispatched',
+    ]);
+    expect(
+      countBotNeedsYouTasks({
+        sessions: teamSessions,
+        childSessionsByParent: buildChildSessionsByParent(teamSessions),
+        botSessionId: coordinator.id,
+        sessionScope: { kind: 'team_shared' },
+        liveSessionStatuses: new Map(),
+        sendStates: {},
+      })
+    ).toBe(1);
+    expect(
+      countBotNeedsYouTasks({
+        sessions: teamSessions,
+        childSessionsByParent: buildChildSessionsByParent(teamSessions),
+        botSessionId: coordinator.id,
+        sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
+        liveSessionStatuses: new Map(),
+        sendStates: {},
+      })
+    ).toBe(0);
   });
 
   it('derives cross-project and cross-machine origins and counts Bot needs-you child tasks', () => {
@@ -263,7 +305,7 @@ describe('project board', () => {
         sessions: all,
         childSessionsByParent: buildChildSessionsByParent(all),
         botSessionId: bot.id,
-        currentUserId: 'user-1',
+        sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
         liveSessionStatuses: live,
         sendStates: {},
       })
@@ -617,7 +659,7 @@ describe('project board', () => {
         botSessionId: newSessionId,
         botId,
         workItems,
-        currentUserId: 'user-1',
+        sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
         liveSessionStatuses: live,
         sendStates: {},
       })

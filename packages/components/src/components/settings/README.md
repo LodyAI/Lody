@@ -365,6 +365,15 @@ static. Motion follows the existing `isOnline` value and adds no presence pollin
 The [OnlineStatusMotion story](../../stories/DevicesDesktopLayout.stories.tsx)
 uses the real machine card with a controlled online/offline value for inspection.
 
+## Daemon updates on Intel Macs
+
+New releases have no Intel Mac build, and machine metadata carries only the OS.
+`useIntelMacMachines` asks each online Mac with a newer release for its platform
+through the read-only `machine/acp-binary-status`, which every installed daemon
+answers. The badge and update buttons appear only after a Mac answers that it is
+not Intel; a failed read is retried. The batch dialog lists an Intel Mac with its
+reason and never sends it a request. [Decision](../../../../../.agents/notes/implemented/process/2026-12-30-macos-intel-retirement.md).
+
 ## Restoring a daemon identity
 
 Machines > the selected owned daemon > Advanced settings > Restore old machine

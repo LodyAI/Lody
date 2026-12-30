@@ -1419,15 +1419,11 @@ pub fn execute_offline_oneshot_with_data_dir(
             path, workspace, ..
         } => {
             let (workspace_id, _) = resolve_project_workspace(service, &caller, workspace)?;
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "project".to_string());
             let resp = service.execute(
                 &caller,
                 AppCommand::RegisterWorkspaceProject {
                     workspace_id: workspace_id.clone(),
-                    name,
+                    name: None,
                     root_path: path,
                 },
             )?;

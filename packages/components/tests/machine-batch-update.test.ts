@@ -34,6 +34,8 @@ describe('one-click update plan covers only the requester’s own machines', () 
         machine({ id: 'teammate', isOwn: false }),
         machine({ id: 'current', cliVersion: '1.1.0' }),
         machine({ id: 'offline', isOnline: false }),
+        machine({ id: 'intel', intelMac: true }),
+        machine({ id: 'intel-current', intelMac: true, cliVersion: '1.1.0' }),
         machine({
           id: 'desktop',
           lifecycle: {
@@ -66,6 +68,8 @@ describe('one-click update plan covers only the requester’s own machines', () 
       ['a', 'update', undefined],
       ['current', 'up-to-date', undefined],
       ['offline', 'offline', undefined],
+      ['intel', 'unsupported', 'intel-mac'],
+      ['intel-current', 'up-to-date', undefined],
       ['desktop', 'unsupported', 'desktop'],
       ['foreground', 'unsupported', 'foreground'],
       ['install', 'unsupported', 'install'],

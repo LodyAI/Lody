@@ -243,8 +243,7 @@ export function buildAndStageAppServerForMatrix(options) {
   const fsImpl = options.fsImpl ?? fs
   const allTargets = resolveRustBuildTargets({
     target: options.target,
-    buildScript: options.buildScript,
-    hostArch: process.arch
+    buildScript: options.buildScript
   })
   const hasPackagedTargets = allTargets.some((entry) =>
     APP_SERVER_PACKAGING_PLATFORMS.includes(entry.platform)

@@ -70,6 +70,7 @@ import { useOpenToday } from '@/components/today/use-open-today';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
   DEFAULT_GITHUB_BASE_URL,
+  isAttachedConversation,
   isBotSession,
   machineSupportsLocalProjectRemovalProtocol,
   remoteRepoKey,
@@ -948,7 +949,8 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
     Boolean(pinSectionMenu) &&
     (!readOnly || (session.snoozedUntil == null && session.settledAt == null));
   const canCopyUrl = typeof onCopyUrl === 'function';
-  const canMarkUnread = typeof onMarkUnread === 'function' && !hasUnreadMessages;
+  const canMarkUnread =
+    !currentParentId && typeof onMarkUnread === 'function' && !hasUnreadMessages;
   const hasContextMenuActions = !isMobile;
   const openedByOpener = openedByTree?.kind === 'opener' ? openedByTree : null;
   const contextMenuLabels = useMemo(
@@ -3655,7 +3657,9 @@ export function LoroAppSidebar({
           ?.some((child) => sessionHasUnreadMessages(child, nowMs)) ?? false;
       const enriched: SidebarUpdatedItem = {
         ...item,
-        hasUnreadMessages: sessionHasUnreadMessages(meta, nowMs) || hasUnreadChild,
+        hasUnreadMessages:
+          !isAttachedConversation(meta) &&
+          (sessionHasUnreadMessages(meta, nowMs) || hasUnreadChild),
         orderKey: meta.orderKey ?? null,
         snoozedUntil: typeof meta.snoozedUntil === 'number' ? meta.snoozedUntil : null,
         settledAt: typeof meta.settledAt === 'number' ? meta.settledAt : null,
@@ -3761,7 +3765,10 @@ export function LoroAppSidebar({
     () =>
       allSidebarItems.map((item) => {
         const meta = sessionById.get(item.id);
-        const unreadMessageAt = normalizeUnreadMessageAt(meta?.unreadMessageAt);
+        const unreadMessageAt =
+          meta && isAttachedConversation(meta)
+            ? null
+            : normalizeUnreadMessageAt(meta?.unreadMessageAt);
         return {
           ...toStatusViewSession(item),
           lastMessageAt: typeof meta?.lastMessageAt === 'number' ? meta.lastMessageAt : null,

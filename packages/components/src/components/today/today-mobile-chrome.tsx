@@ -1523,7 +1523,7 @@ export function TodayMobileSessionMentionSheet(props: {
               </div>
 
               <div {...stylex.props(styles.statusGrid)}>
-                {display.unread ? (
+                {!display.canToggleUnread ? null : display.unread ? (
                   <button
                     type="button"
                     {...stylex.props(styles.statusChipBtn)}

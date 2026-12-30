@@ -2,11 +2,20 @@ import type { SettingsTabId } from './settings-tabs';
 
 function settingsCodeLoader<T>(load: () => Promise<T>) {
   let loading: Promise<T> | undefined;
-  return () =>
-    (loading ??= load().catch((error: unknown) => {
-      loading = undefined;
-      throw error;
-    }));
+  let resolved: T | undefined;
+  return Object.assign(
+    () =>
+      (loading ??= load()
+        .then((value) => {
+          resolved = value;
+          return value;
+        })
+        .catch((error: unknown) => {
+          loading = undefined;
+          throw error;
+        })),
+    { peek: () => resolved }
+  );
 }
 
 export const loadWorkspaceSettings = settingsCodeLoader(() =>
@@ -108,10 +117,18 @@ const panels = {
   plugins: loadPluginsSettings,
   feedback: loadFeedbackSettingsComponent,
   about: loadAboutSettingsComponent,
-} satisfies Record<SettingsTabId, () => Promise<unknown>>;
+} satisfies Record<SettingsTabId, { (): Promise<unknown>; peek: () => unknown }>;
 export const loadSettingsModal = settingsCodeLoader(() =>
   import('./desktop-settings-modal').then((module) => ({ default: module.DesktopSettingsModal }))
 );
+export function peekSettingsPanel<T extends SettingsTabId>(
+  tab: T
+): Awaited<ReturnType<(typeof panels)[T]>>['default'] | undefined {
+  // TypeScript cannot narrow indexed union return types from a generic key `T`.
+  return panels[tab].peek()?.default as
+    | Awaited<ReturnType<(typeof panels)[T]>>['default']
+    | undefined;
+}
 export function preloadSettingsPanel(tab: SettingsTabId) {
   return panels[tab]();
 }

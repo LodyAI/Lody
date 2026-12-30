@@ -43,6 +43,22 @@ import { getIpcServices } from '@/lib/electron-ipc-client';
 import { NAVIGATION_RAIL_WIDTH, navigationRailChromeStyles } from './navigation-rail';
 import { useVerticalDivision } from './mobile/use-vertical-division';
 
+import { beginSidebarLayoutTransition } from '@/lib/sidebar-layout-transition';
+
+const SIDEBAR_TRANSITION_MS = 220;
+const SIDEBAR_TRANSITION_EASING = 'cubic-bezier(0.32, 0.72, 0, 1)';
+const SIDEBAR_TRANSITION_FALLBACK_MS = SIDEBAR_TRANSITION_MS + 60;
+
+function readElementTranslateX(element: HTMLElement): number {
+  const transform = getComputedStyle(element).transform;
+  if (!transform || transform === 'none') return 0;
+  if (typeof DOMMatrixReadOnly === 'function') {
+    return new DOMMatrixReadOnly(transform).m41;
+  }
+  const match = transform.match(/matrix\([^,]+,[^,]+,[^,]+,[^,]+,\s*([^,]+),/);
+  return match ? Number.parseFloat(match[1] ?? '0') || 0 : 0;
+}
+
 const DesktopSidebarContent = memo(function DesktopSidebarContent({
   pathname,
   fitDivision,
@@ -134,33 +150,13 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
   const sidebarLastWidth = useAtomValue(sidebarLastWidthAtom);
   const shouldReduceMotion = useReducedMotion();
   const sidebarRef = useRef<HTMLDivElement>(null);
+  const mainPaneRef = useRef<HTMLDivElement>(null);
+  const mainPaneAnimRef = useRef<Animation | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const [layoutRoot, setLayoutRoot] = useState<HTMLDivElement | null>(null);
   const wasSidebarVisibleRef = useRef(effectiveSidebarVisible);
 
-  useLayoutEffect(() => {
-    const wasVisible = wasSidebarVisibleRef.current;
-    wasSidebarVisibleRef.current = effectiveSidebarVisible;
-    if (!wasVisible || effectiveSidebarVisible || compact || isSettingsRoute(pathname)) return;
-    const active = document.activeElement;
-    // Setting inert can move focus to <body> before layout effects run. A
-    // sidebar popover can also have focus in a portal outside this subtree.
-    // Preserve focus in another panel or a modal, but dismiss sidebar popovers.
-    const inOtherScope =
-      active instanceof Element &&
-      active.closest('[data-focus-scope]') &&
-      !sidebarRef.current?.contains(active);
-    const inModal = active instanceof Element && active.closest('[aria-modal="true"]');
-    if (!inOtherScope && !inModal) {
-      contentRef.current?.focus({ preventScroll: true });
-    }
-  }, [compact, pathname, effectiveSidebarVisible]);
-  useKeyboardNavigation();
-
-  // Keep the sidebar mounted while its transform and flex footprint transition
-  // together. The margin transition lets the content pane resize smoothly;
-  // retaining the sidebar avoids rebuilding every session row on each Cmd+B.
   // LoroSidebar clamps its persisted default. The hidden wrapper must release
   // that same actual width, or an old out-of-range preference leaves a gap.
   const sidebarSlideWidth = Math.min(
@@ -185,6 +181,131 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
       ? division
       : null;
   const visibleSidebarWidth = fold ? fold.left - visibleRailWidth : sidebarSlideWidth;
+
+  const wasFullPageRef = useRef(fullPageRailRoute);
+  useLayoutEffect(() => {
+    const wasFullPage = wasFullPageRef.current;
+    wasFullPageRef.current = fullPageRailRoute;
+    const wasVisible = wasSidebarVisibleRef.current;
+    wasSidebarVisibleRef.current = effectiveSidebarVisible;
+    if (wasVisible === effectiveSidebarVisible) return undefined;
+
+    if (wasVisible && !effectiveSidebarVisible && !compact && !settingsRoute) {
+      const active = document.activeElement;
+      // Setting inert can move focus to <body> before layout effects run. A
+      // sidebar popover can also have focus in a portal outside this subtree.
+      // Preserve focus in another panel or a modal, but dismiss sidebar popovers.
+      const inOtherScope =
+        active instanceof Element &&
+        active.closest('[data-focus-scope]') &&
+        !sidebarRef.current?.contains(active);
+      const inModal = active instanceof Element && active.closest('[aria-modal="true"]');
+      if (!inOtherScope && !inModal) {
+        contentRef.current?.focus({ preventScroll: true });
+      }
+    }
+
+    if (compact || shouldReduceMotion || settingsRoute || fullPageRailRoute || wasFullPage) return undefined;
+    const sidebarEl = sidebarRef.current;
+    const mainPaneEl = mainPaneRef.current;
+    const finishTransition = beginSidebarLayoutTransition(SIDEBAR_TRANSITION_FALLBACK_MS);
+    if (!sidebarEl) return finishTransition;
+
+    const restMarginRight = `${effectiveSidebarVisible ? (fold?.width ?? 0) : -visibleSidebarWidth}px`;
+    const activeMainAnim = mainPaneAnimRef.current;
+    const currentOffset = activeMainAnim && mainPaneEl ? readElementTranslateX(mainPaneEl) : null;
+    if (activeMainAnim) {
+      activeMainAnim.cancel();
+      mainPaneAnimRef.current = null;
+    }
+
+    // GPU-composited push-slide: keep the content pane at full width during the
+    // 220 ms slide and translate both panes on the compositor so Chromium never
+    // runs per-frame layout/paint/ResizeObserver storms across the content tree.
+    let anim: Animation | null = null;
+    if (
+      fold === null &&
+      mainPaneEl &&
+      typeof mainPaneEl.animate === 'function' &&
+      visibleSidebarWidth > 0
+    ) {
+      if (effectiveSidebarVisible) {
+        // Opening: hold the negative margin during the slide so the right edge
+        // stays full-width, then settle the resting margin once on completion.
+        sidebarEl.style.marginRight = `${-visibleSidebarWidth}px`;
+        const fromX = currentOffset ?? 0;
+        anim = mainPaneEl.animate(
+          [
+            { transform: `translateX(${fromX}px)` },
+            { transform: `translateX(${visibleSidebarWidth}px)` },
+          ],
+          { duration: SIDEBAR_TRANSITION_MS, easing: SIDEBAR_TRANSITION_EASING }
+        );
+      } else {
+        // Closing: the negative margin is already committed (one layout); slide
+        // the full-width content pane smoothly left alongside the sidebar.
+        const fromX = currentOffset ?? visibleSidebarWidth;
+        anim = mainPaneEl.animate(
+          [{ transform: `translateX(${fromX}px)` }, { transform: 'translateX(0px)' }],
+          { duration: SIDEBAR_TRANSITION_MS, easing: SIDEBAR_TRANSITION_EASING }
+        );
+      }
+      mainPaneAnimRef.current = anim;
+    }
+
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      if (anim && mainPaneAnimRef.current === anim) {
+        mainPaneAnimRef.current = null;
+      }
+      if (effectiveSidebarVisible && fold === null) {
+        sidebarEl.style.marginRight = restMarginRight;
+      }
+      anim?.cancel();
+      finishTransition();
+    };
+
+    if (anim) {
+      anim.onfinish = settle;
+      anim.oncancel = () => {
+        if (mainPaneAnimRef.current === anim) mainPaneAnimRef.current = null;
+      };
+    }
+
+    const handleTransitionEnd = (event: TransitionEvent) => {
+      if (event.target !== sidebarEl) return;
+      if (event.propertyName === 'transform') {
+        settle();
+      }
+    };
+    sidebarEl.addEventListener('transitionend', handleTransitionEnd);
+    sidebarEl.addEventListener('transitioncancel', handleTransitionEnd);
+    return () => {
+      sidebarEl.removeEventListener('transitionend', handleTransitionEnd);
+      sidebarEl.removeEventListener('transitioncancel', handleTransitionEnd);
+      if (anim) {
+        anim.onfinish = null;
+        anim.oncancel = null;
+        anim.cancel();
+        if (mainPaneAnimRef.current === anim) mainPaneAnimRef.current = null;
+      }
+      if (effectiveSidebarVisible && fold === null) {
+        sidebarEl.style.marginRight = restMarginRight;
+      }
+      finishTransition();
+    };
+  }, [
+    compact,
+    fold,
+    fullPageRailRoute,
+    settingsRoute,
+    shouldReduceMotion,
+    effectiveSidebarVisible,
+    visibleSidebarWidth,
+  ]);
+  useKeyboardNavigation();
 
   const pinnedToday =
     todayColumnShown && TodayPinnedColumn ? (
@@ -273,9 +394,9 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
                         marginRight: effectiveSidebarVisible
                           ? (fold?.width ?? 0)
                           : -visibleSidebarWidth,
-                        transitionProperty: 'transform, margin-right',
-                        transitionDuration: shouldReduceMotion ? '0ms' : '220ms',
-                        transitionTimingFunction: 'cubic-bezier(0.32, 0.72, 0, 1)',
+                        transitionProperty: 'transform',
+                        transitionDuration: shouldReduceMotion ? '0ms' : `${SIDEBAR_TRANSITION_MS}ms`,
+                        transitionTimingFunction: SIDEBAR_TRANSITION_EASING,
                       }
                 }
                 aria-hidden={!effectiveSidebarVisible}
@@ -288,6 +409,7 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
                 />
               </div>
             ) : null}
+            <div ref={mainPaneRef} {...stylex.props(styles.mainPane)}>
             {!railShellActive && pinnedToday}
             <FocusScope
               ref={contentRef}
@@ -312,6 +434,7 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
                 </WorkspaceCard>
               </ErrorBoundary>
             </FocusScope>
+            </div>
           </WorkspaceColumns>
         </div>
       )}
@@ -353,6 +476,16 @@ const styles = stylex.create({
     flexBasis: '0%',
     overflow: 'hidden',
   },
+  /** Encloses any trailing Today column and content pane so both translate together on GPU. */
+  mainPane: {
+    display: 'flex',
+    minWidth: 'calc(var(--spacing) * 0)',
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    height: '100%',
+    overflow: 'hidden',
+  },
   /** The content pane shrinks beside the sidebar and clips its own viewport. */
   content: {
     position: 'relative',
@@ -371,6 +504,7 @@ const styles = stylex.create({
     zIndex: 10,
     height: '100%',
     flexShrink: 0,
+    contain: 'layout style',
   },
   sidebarColumnHidden: {
     display: 'none',

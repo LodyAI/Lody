@@ -4,14 +4,13 @@ import { pathToFileURL } from 'node:url';
 
 export const installerPlatforms = [
   'darwin-arm64',
-  'darwin-x64',
   'linux-arm64',
   'linux-x64',
   'win32-arm64',
   'win32-x64',
 ];
 
-/** The Rust daemon is built for the four native platforms and published on nightly only. */
+/** The Rust daemon is built for macOS and Linux and published on nightly only. */
 export const rustInstallerPlatforms = installerPlatforms.filter((platform) =>
   /^(darwin|linux)-/.test(platform)
 );

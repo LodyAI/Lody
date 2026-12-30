@@ -13,11 +13,10 @@ import { notarizeMacExecutable, signMacExecutable, startMacSigning } from './sea
 
 export const RUST_DAEMON_DISTRIBUTION = 'lody-rs-daemon';
 export const RUST_DAEMON_FILE = 'lody.gz';
-export const rustDaemonPlatforms = ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64'];
+export const rustDaemonPlatforms = ['darwin-arm64', 'linux-arm64', 'linux-x64'];
 /** Mirrors `apps/electron/scripts/rust-cli-packaging.mjs`, which owns the glibc floor for Linux. */
 const TRIPLES = {
   'darwin-arm64': 'aarch64-apple-darwin',
-  'darwin-x64': 'x86_64-apple-darwin',
   'linux-arm64': 'aarch64-unknown-linux-gnu',
   'linux-x64': 'x86_64-unknown-linux-gnu',
 };

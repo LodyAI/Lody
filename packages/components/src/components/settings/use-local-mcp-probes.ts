@@ -1,14 +1,20 @@
-import { useEffect, useRef, useState } from 'react';
+import { useQueries } from '@tanstack/react-query';
+import { useCallback, useMemo } from 'react';
 import { useAtomValue } from 'jotai';
 import {
   mcpConnectionFingerprint,
-  type MachineId,
   type McpAuthenticationResult,
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { userAtom } from '@/atoms';
+import { useLodyQueryClient } from '@/lib/query-client';
+import {
+  mcpAuthStatusQueryOptions,
+  mcpToolsQueryOptions,
+  settingsMachineRpcKeys,
+} from '@/queries/settings';
 import type { McpToolProbe } from './mcp-row-state';
 
 type Probe = { tools?: McpToolProbe; authentication?: McpAuthenticationResult };
@@ -20,90 +26,133 @@ const probeKey = (entry: WorkspaceMcpServerMeta) =>
 /**
  * What this window learned from its own daemon about each entry: sign-in state
  * and tool listings. Sign-in lives in this machine's vault, so each entry's
- * status is asked once rather than trusted from an older published row. A
- * change of workspace runtime, machine or user drops everything and fences
- * replies still in flight.
+ * status is asked once rather than trusted from an older published row.
+ * Query keys are scoped by workspace, machine, user, server and connection
+ * fingerprint so context changes isolate replies automatically.
  */
 export function useLocalMcpProbes(servers: readonly WorkspaceMcpServerMeta[]) {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
-  const localMachineId = useAtomValue(localMachineIdAtom) as MachineId | null | undefined;
+  const localMachineId = useAtomValue(localMachineIdAtom);
   const userId = useAtomValue(userAtom)?.id;
-  const [probes, setProbes] = useState<Record<string, Probe>>({});
-  const scope = useRef(0);
-  const asked = useRef(new Set<string>());
+  const workspaceId = runtime?.workspaceId ?? '';
+  const queryClient = useLodyQueryClient();
 
-  useEffect(() => {
-    setProbes({});
-    asked.current = new Set();
-    return () => {
-      scope.current += 1;
-    };
-  }, [runtime, localMachineId, userId]);
-
-  const update = (entry: WorkspaceMcpServerMeta, change: (probe: Probe) => Probe) => {
-    const key = probeKey(entry);
-    setProbes((current) => ({ ...current, [key]: change(current[key] ?? {}) }));
-  };
-  /** True until the runtime, machine or user changes. */
-  const current = () => {
-    const requestScope = scope.current;
-    return () => requestScope === scope.current;
-  };
-
-  const askStatus = (entry: WorkspaceMcpServerMeta) =>
-    runtime && localMachineId && userId
-      ? runtime.requestLocalMcpAuthentication(localMachineId, {
+  const authQueries = useQueries(
+    {
+      queries: servers.map((server) =>
+        mcpAuthStatusQueryOptions({
+          runtime,
+          workspaceId,
+          machineId: localMachineId,
           requesterUserId: userId,
-          action: 'status',
-          server: entry,
+          server,
+          enabled: Boolean(
+            runtime && localMachineId && userId && server.connection?.authentication === 'local'
+          ),
         })
-      : Promise.reject(new Error('This machine is not connected.'));
+      ),
+    },
+    queryClient
+  );
 
-  useEffect(() => {
-    if (!runtime || !localMachineId || !userId) return;
-    for (const entry of servers) {
-      if (entry.connection?.authentication !== 'local') continue;
-      const key = probeKey(entry);
-      if (asked.current.has(key)) continue;
-      asked.current.add(key);
-      const live = current();
-      askStatus(entry)
-        .then((status) => {
-          if (live())
-            update(entry, (probe) =>
-              probe.authentication ? probe : { ...probe, authentication: status }
-            );
+  const toolQueries = useQueries(
+    {
+      queries: servers.map((server) =>
+        mcpToolsQueryOptions({
+          runtime,
+          workspaceId,
+          machineId: localMachineId,
+          requesterUserId: userId,
+          server,
+          enabled: false,
         })
-        .catch(() => undefined);
+      ),
+    },
+    queryClient
+  );
+
+  const probeByKey = useMemo(() => {
+    const map = new Map<string, Probe>();
+    for (let index = 0; index < servers.length; index += 1) {
+      const server = servers[index]!;
+      const authQuery = authQueries[index];
+      const toolQuery = toolQueries[index];
+      const tools: McpToolProbe | undefined = toolQuery?.isFetching
+        ? { status: 'loading' }
+        : toolQuery?.isError
+          ? { status: 'error' }
+          : toolQuery?.data;
+      const authentication = authQuery?.data;
+      if (tools !== undefined || authentication !== undefined) {
+        map.set(probeKey(server), {
+          ...(tools !== undefined ? { tools } : {}),
+          ...(authentication !== undefined ? { authentication } : {}),
+        });
+      }
     }
-  }, [runtime, localMachineId, userId, servers]);
+    return map;
+  }, [authQueries, servers, toolQueries]);
 
   const reachable = Boolean(runtime && localMachineId);
 
   /** Lists the entry's tools on this machine; on failure, asks why. */
-  const check = async (entry: WorkspaceMcpServerMeta) => {
-    if (!runtime || !localMachineId || !entry.connection) return;
-    const live = current();
-    const pending: McpToolProbe = { status: 'loading' };
-    const settle = (tools: McpToolProbe) => {
-      if (live()) update(entry, (probe) => (probe.tools === pending ? { ...probe, tools } : probe));
-    };
-    update(entry, (probe) => ({ ...probe, tools: pending }));
-    try {
-      const { tools } = await runtime.requestLocalMcpTools(localMachineId, entry, userId);
-      settle({ status: 'success', tools });
-    } catch {
-      const status = await askStatus(entry).catch(() => undefined);
-      if (status && live()) update(entry, (probe) => ({ ...probe, authentication: status }));
-      settle({ status: 'error' });
-    }
-  };
+  const check = useCallback(
+    async (entry: WorkspaceMcpServerMeta) => {
+      if (!runtime || !localMachineId || !entry.connection) return;
+      try {
+        await queryClient.fetchQuery({
+          ...mcpToolsQueryOptions({
+            runtime,
+            workspaceId,
+            machineId: localMachineId,
+            requesterUserId: userId,
+            server: entry,
+            enabled: true,
+          }),
+          staleTime: 0,
+        });
+      } catch {
+        if (userId) {
+          await queryClient
+            .fetchQuery({
+              ...mcpAuthStatusQueryOptions({
+                runtime,
+                workspaceId,
+                machineId: localMachineId,
+                requesterUserId: userId,
+                server: entry,
+                enabled: true,
+              }),
+              staleTime: 0,
+            })
+            .catch(() => undefined);
+        }
+      }
+    },
+    [localMachineId, queryClient, runtime, userId, workspaceId]
+  );
+
+  const setAuthentication = useCallback(
+    (entry: WorkspaceMcpServerMeta, status: McpAuthenticationResult) => {
+      if (!localMachineId || !userId) return;
+      if (status.status === 'error' && status.reason === 'connection_failed') return;
+      const key = settingsMachineRpcKeys.mcpAuthStatus(
+        workspaceId,
+        localMachineId,
+        userId,
+        entry.id,
+        mcpConnectionFingerprint(entry.connection)
+      );
+      if (Object.is(queryClient.getQueryData<McpAuthenticationResult>(key), status)) return;
+      queryClient.setQueryData(key, status);
+    },
+    [localMachineId, queryClient, userId, workspaceId]
+  );
 
   return {
     reachable,
-    probe: (entry: WorkspaceMcpServerMeta): Probe => probes[probeKey(entry)] ?? {},
+    probe: (entry: WorkspaceMcpServerMeta): Probe => probeByKey.get(probeKey(entry)) ?? {},
     check,
-    setAuthentication: (entry: WorkspaceMcpServerMeta, status: McpAuthenticationResult) =>
-      update(entry, (probe) => ({ ...probe, authentication: status })),
+    setAuthentication,
   };
 }
