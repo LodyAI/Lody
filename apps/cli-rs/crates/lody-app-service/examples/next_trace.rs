@@ -13,7 +13,7 @@ use lody_app_service::{
 };
 use lody_client_sdk::{Connection, DraftAction, Retention, Retry, Update};
 use serde_json::{Value, json};
-use support::{CAPS, Fixture, SCOPE, page, watch};
+use support::{CAPS, Fixture, SCOPE, messages, page, watch};
 
 fn scenario() -> Result<Vec<Value>, Error> {
     let store = Fixture::new();
@@ -77,7 +77,7 @@ fn scenario() -> Result<Vec<Value>, Error> {
         return Err(Error::Gap);
     }
     let call = view.refresh()?;
-    let Request::Refresh(query) = call.request else {
+    let Request::Read(Read::Refresh(query)) = call.request else {
         return Err(Error::InvalidRequest);
     };
     store.grant.set(Access::Unconfirmed);
@@ -95,7 +95,7 @@ fn scenario() -> Result<Vec<Value>, Error> {
     result.push(json!({"pendingAccess":reason, "page":view.page()}));
     store.grant.set(Access::Allowed(SCOPE));
     let retry = view.access_confirmed(call.id, SCOPE)?;
-    if retry.request != Request::Refresh(query) || retry.id == call.id {
+    if retry.request != Request::Read(Read::Refresh(query)) || retry.id == call.id {
         return Err(Error::Stale);
     }
     let Ok(answer) = server.refresh(&store, retry.id, query) else {
@@ -146,7 +146,7 @@ fn scenario() -> Result<Vec<Value>, Error> {
         return Err(Error::Gap);
     }
     let call = view.refresh()?;
-    let Request::Refresh(query) = call.request else {
+    let Request::Read(Read::Refresh(query)) = call.request else {
         return Err(Error::InvalidRequest);
     };
     store.grant.set(Access::Denied);
@@ -166,7 +166,44 @@ fn scenario() -> Result<Vec<Value>, Error> {
         return Err(Error::Unauthorized);
     }
     result.push(json!({"invalidated":event,"visible":view.page()}));
+
+    result.push(paging()?);
     Ok(result)
+}
+
+fn paging() -> Result<Value, Error> {
+    let connection = Connection::new(CAPS);
+    let store = Fixture::new();
+    store.set(messages(4))?;
+    let fetch = |at| {
+        store.fetch(
+            &connection,
+            Window {
+                at,
+                rows: 2,
+                bytes: MESSAGE_BYTES,
+            },
+        )
+    };
+    fn ids(p: &Page) -> Vec<&str> {
+        p.items.iter().map(|m| m.id.0.as_str()).collect()
+    }
+
+    let tail = fetch(Position::Tail)?;
+    let before = tail.info.before.clone().ok_or(Error::Gap)?;
+    if ids(&tail) != ["m3", "m4"] || tail.info.after.is_some() {
+        return Err(Error::Gap);
+    }
+    let older = fetch(Position::Before(before))?;
+    let after = older.info.after.clone().ok_or(Error::Gap)?;
+    if ids(&older) != ["m1", "m2"] || older.info.before.is_some() {
+        return Err(Error::Gap);
+    }
+    let newer = fetch(Position::After(after))?;
+    if ids(&newer) != ["m3", "m4"] || newer.info.before.is_none() || newer.info.after.is_some() {
+        return Err(Error::Gap);
+    }
+    Ok(json!({"paging":{"tail":tail,"older":older,"newer":newer}}))
 }
 
 /// The native binary prints the identical value returned to the browser.

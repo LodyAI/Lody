@@ -19,8 +19,8 @@
 use core::cell::Cell;
 use lody_app_protocol::next::{
     Ack, CONTROL_BYTES, Call, Capabilities, Change, Changed, Error, Invalidation, MESSAGE_BYTES,
-    Notice, Page, Patch, Refresh, Reply, Request, ScopeId, Snapshot, Submit, Watch, WatchId,
-    check_size,
+    Notice, Page, PageRequest, Patch, Read, Refresh, Reply, Request, ScopeId, Snapshot, Submit,
+    Watch, WatchId, Window, check_size,
 };
 
 /// One direction on a single authenticated connection. The host creates a fresh
@@ -66,11 +66,65 @@ impl Connection {
         Ok((view, call))
     }
 
+    /// Issue a one-shot authorized page read without creating a subscription.
+    /// Recording `scope` before the reply lets `PendingRead::invalidate` kill
+    /// an in-flight read before data arrives.
+    pub fn read(&self, scope: ScopeId, request: PageRequest) -> Result<(PendingRead, Call), Error> {
+        request.validate(self.caps)?;
+        let window = request.window.clone();
+        let call = self.request(Request::Read(Read::Page(request)))?;
+        let pending = PendingRead {
+            scope,
+            id: call.id,
+            window,
+            revoked: false,
+        };
+        Ok((pending, call))
+    }
+
     /// Freeze a text intent with a separate wire ID. Only the service decides
     /// whether recovery of an earlier acceptance is safe.
     pub fn submit(&self, input: Submit) -> Result<Call, Error> {
         input.validate(self.caps)?;
         self.request(Request::Submit(input))
+    }
+}
+
+/// One-shot pending `view/read` page request. Consumed by [`Self::receive`],
+/// so it never caches pages or turns into a subscription.
+pub struct PendingRead {
+    scope: ScopeId,
+    id: u32,
+    window: Window,
+    revoked: bool,
+}
+
+impl PendingRead {
+    /// Immediately poison this in-flight read if its scope is invalidated.
+    pub fn invalidate(&mut self, event: Invalidation) {
+        if event.scope_id == self.scope {
+            self.revoked = true;
+        }
+    }
+
+    /// Validate identity, scope, absence of push credits, and window limits
+    /// before returning the single page.
+    pub fn receive(self, reply: Reply<Snapshot>) -> Result<Page, Error> {
+        if self.revoked {
+            return Err(Error::Closed);
+        }
+        if reply.id != self.id {
+            return Err(Error::Stale);
+        }
+        let snapshot = reply.result;
+        if snapshot.scope_id != self.scope {
+            return Err(Error::Unauthorized);
+        }
+        if snapshot.push.is_some() {
+            return Err(Error::InvalidRequest);
+        }
+        snapshot.validate(self.id, &self.window)?;
+        Ok(snapshot.page)
     }
 }
 
@@ -267,11 +321,13 @@ impl View<'_> {
             return Err(Error::Stale);
         };
         let if_revision = self.page().ok_or(Error::Closed)?.revision;
-        let call = self.connection.request(Request::Refresh(Refresh {
-            watch_id: self.id,
-            seen_seq: seq,
-            if_revision,
-        }))?;
+        let call = self
+            .connection
+            .request(Request::Read(Read::Refresh(Refresh {
+                watch_id: self.id,
+                seen_seq: seq,
+                if_revision,
+            })))?;
         self.state = State::Refreshing { id: call.id, seq };
         Ok(call)
     }

@@ -75,6 +75,12 @@ Each query must declare its allowed filters and full sort key.
 
 `snapshot` fixes the query version, membership, order, evaluation time and selected projection. Resume exclusively after the full key. Read the nearest preceding slice for reverse paging, returning display order. Seek head, tail and anchors via index. Identify missing anchors explicitly. Offer neighbors only if the former sort position is verifiable. Continue that version or return `stale`. Preserve stable append-only prefixes when possible. Observe changing status separately by row.
 
+**Reading conversation history from the end**
+
+`history` must seek directly to the last locally visible message. The inclusive `tail` position corresponds to an end-relative index of `-1`. Scan backward from the end of the index for up to `rows` messages, then return them oldest first. This requires no total, page number or alignment to pages counted from the beginning. Return local results even during catch-up and report `sync` separately.
+
+`before` and `after` take the nearest older and newer messages respectively, excluding the boundary. Keep the side closest to the starting position when either the row or byte budget binds. Boundaries identify visible messages. A user message and reply projected from a single stored record can land on different pages. Reading history need not wait for a legacy recount. Independently enforce any history integrity checks required to write or execute again.
+
 **Live source**
 
 `live` covers sources that cannot freeze. Merge visible results by source and stable ID. Declare scan order and provisional ranks. Forward-only sources expose direction and retained lookback. Arbitrary backward navigation requires a bounded index in Rust. Otherwise restrict it to retained ranges. Never rescan from the beginning per page.
@@ -192,7 +198,7 @@ Count the buffers the renderer holds. A single 3840 × 2160 copy at four bytes p
 
 **Warm and cold reads**
 
-Limit per-principal and global resources throughout. Rust separately limits memory, storage, counts and idle time for documents, snapshots, indexes, temporary files, queues, jobs and plugin instances. Hot reads seek and visit just the rows and dependencies needed. Bound candidates, bytes, CPU and concurrency per cold step, returning progress and a continuation. Increment shared indexes and rebuild after eviction. No repeated full scans per page, exact-total barrier to first screen or automatic traversal to the end. Explicit jobs such as backup can scan incrementally to a service-owned destination.
+Limit per-principal and global resources throughout. Rust separately limits memory, storage, counts and idle time for documents, snapshots, indexes, temporary files, queues, jobs and plugin instances. Hot reads seek and visit just the rows and dependencies needed. Bound candidates, bytes, CPU and concurrency per cold step, returning progress and a continuation. Increment shared indexes and rebuild after eviction. Never rescan the full index for each page, block the first screen on an exact count or traverse from the first page to reach the tail. Explicit jobs such as backup can scan incrementally to a service-owned destination.
 
 ### 5.5 Measurement
 
@@ -346,7 +352,17 @@ These limits apply between Rust and its V3 peer. The personal service still page
 
 ## 8. Example of moving a watch between history anchors
 
-For example, `history(session, messages)` reads 24 rows around user message `m7`. A row carries tool name, state and an output reference. Expanding requests the first range of output version `v4`. Continue an append at the confirmed offset only with proof of unchanged prefix. Re-read edits from the earliest affected position. Never splice different content versions. Collapse cancels pending reads.
+The SDK can watch just the tail when a conversation opens. These requests share the `history(s1, messages)` query. Assume the local snapshot contains `m1` through `m100` and 30 messages fit. `B71` and `A70` stand for server-issued cursors. Clients must never derive them from message IDs.
+
+| Action | Method | `window` | Display order |
+| --- | --- | --- | --- |
+| Open and follow the tail | `view/watch` | `{"at":"tail","rows":30,"bytes":32768}` | `m71` through `m100` |
+| Scroll up using the previous `before` | `view/read` | `{"at":{"before":"B71"},"rows":30,"bytes":32768}` | `m41` through `m70` |
+| Scroll down using this page’s `after` | `view/read` | `{"at":{"after":"A70"},"rows":30,"bytes":32768}` | `m71` through `m100` |
+
+One-shot reads create no watch. If `m101` arrives during paging, the live tail moves to `m72` through `m101`. Old cursors still refer to the previous snapshot or return `stale`. Never concatenate pages from different versions.
+
+When following a quote, `history(session, messages)` reads 24 rows around user message `m7`. A row carries tool name, state and an output reference. Expanding requests the first range of output version `v4`. Continue an append at the confirmed offset only with proof of unchanged prefix. Re-read edits from the earliest affected position. Never splice different content versions. Collapse cancels pending reads.
 
 After insertion, a refreshed `around(m7)` stays at `m7` while another window following `tail(1)` shows the new last row. Watch the tail of an expanded long reply separately. When the start moves from 0 to 3, even one new character cannot be appended to the previous slice in place.
 

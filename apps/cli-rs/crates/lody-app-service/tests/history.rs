@@ -2,10 +2,13 @@
 //! Follow-up requests are the oracle for containment. No wall-clock scheduling.
 mod support;
 use lody_app_protocol::next::*;
-use lody_app_service::{Access, Authority, Observation, RefreshError, open};
+use lody_app_service::{
+    Access, Authority, IndexedMessage, LocalRead, LocalWindow, Observation, RefreshError, open,
+    read,
+};
 use lody_client_sdk::{Connection, DraftAction, Retention, Retry, Update, View};
 use std::{cell::Cell, rc::Rc};
-use support::{CAPS, Fixture, Lease, SCOPE, page, watch};
+use support::{CAPS, Fixture, Lease, SCOPE, messages, page, watch};
 
 fn attach<'a>(
     client: &'a Connection,
@@ -95,7 +98,7 @@ fn rewrites_and_oversize_appends_coalesce_until_the_exact_refresh() -> Result<()
     }));
     let call = view.refresh()?;
     assert_eq!(view.refresh(), Err(Error::Stale));
-    let Request::Refresh(req) = call.request else {
+    let Request::Read(Read::Refresh(req)) = call.request else {
         return Err(Error::InvalidRequest);
     };
     store.set(page(5, "重写"))?;
@@ -305,7 +308,7 @@ fn transient_refresh_contention_keeps_one_hint_and_exhaustion_is_local() -> Resu
     store.set(page(7, "改"))?;
     assert_eq!(view.change(next(&mut server, &store)?)?, Update::Refresh);
     let first = view.refresh()?;
-    let Request::Refresh(original) = first.request else {
+    let Request::Read(Read::Refresh(original)) = first.request else {
         return Err(Error::Gap);
     };
     let lock = store.local.borrow_mut();
@@ -318,7 +321,7 @@ fn transient_refresh_contention_keeps_one_hint_and_exhaustion_is_local() -> Resu
     drop(lock);
     let retry = view.retry_refresh(first.id)?;
     assert_ne!(retry.id, first.id);
-    assert_eq!(retry.request, Request::Refresh(original));
+    assert_eq!(retry.request, Request::Read(Read::Refresh(original)));
     assert_eq!(view.retry_refresh(first.id), Err(Error::Stale));
     view.receive(
         server
@@ -371,7 +374,7 @@ fn refresh_requires_fresh_evidence_and_never_rearms_from_a_late_timer() -> Resul
     store.set(page(4, "重写"))?;
     view.change(next(&mut server, &store)?)?;
     let call = view.refresh()?;
-    let Request::Refresh(params) = call.request else {
+    let Request::Read(Read::Refresh(params)) = call.request else {
         return Err(Error::Gap);
     };
     store.grant.set(Access::Unconfirmed);
@@ -397,7 +400,7 @@ fn refresh_requires_fresh_evidence_and_never_rearms_from_a_late_timer() -> Resul
     server.changed();
     store.grant.set(Access::Allowed(SCOPE));
     let retry = view.access_confirmed(call.id, SCOPE)?;
-    assert_eq!(retry.request, Request::Refresh(params));
+    assert_eq!(retry.request, Request::Read(Read::Refresh(params)));
     assert_eq!(view.access_confirmed(call.id, SCOPE), Err(Error::Stale));
     view.receive(
         server
@@ -426,7 +429,7 @@ fn denial_at_the_refresh_cut_clears_peers_even_if_the_local_read_is_busy() -> Re
     store.set(page(4, "变更"))?;
     view.change(next(&mut server, &store)?)?;
     let call = view.refresh()?;
-    let Request::Refresh(params) = call.request else {
+    let Request::Read(Read::Refresh(params)) = call.request else {
         return Err(Error::Gap);
     };
     let authority = DenyAtCut(Cell::new(Access::Allowed(SCOPE)));
@@ -457,5 +460,286 @@ fn denial_at_the_refresh_cut_clears_peers_even_if_the_local_read_is_busy() -> Re
     );
     assert_eq!(view.access_confirmed(call.id, SCOPE), Err(Error::Stale));
     assert!(view.page().is_none() && peer.page().is_none());
+    Ok(())
+}
+
+#[test]
+fn last_page_never_needs_a_length_or_the_unread_prefix() -> Result<(), Error> {
+    // A reverse index can seek to its last key. The rest of the index is
+    // unavailable until sync catches up. Reading even one earlier row fails.
+    struct TailOnly(u64);
+    impl LocalWindow for TailOnly {
+        fn snapshot(&self, read: &LocalRead<'_>) -> Result<Page, Error> {
+            assert!(read.reverse());
+            let rows = (0..).map(|i| {
+                if i >= 30 {
+                    return Err(Error::Busy);
+                }
+                let id = self.0 - i;
+                Ok(IndexedMessage {
+                    message: Message {
+                        id: TurnId(id.to_string()),
+                        version: Revision(1),
+                        body: "行".into(),
+                    },
+                    before: Some(format!("older:{id}")),
+                    after: (i > 0).then(|| format!("newer:{id}")),
+                })
+            });
+            let info = PageInfo {
+                coverage: Coverage::Partial,
+                ..page(1, "").info
+            };
+            read.page(Revision(1), info, rows)
+        }
+    }
+    let grant = Fixture::new();
+    let request = PageRequest {
+        query: watch().query,
+        window: Window::tail(30, 32768),
+    };
+    for end in [10_000, 1_000_000_000] {
+        let result = read(&grant, &TailOnly(end), CAPS, 1, &request)?.result.page;
+        assert_eq!(result.items.len(), 30);
+        for (row, id) in result.items.iter().zip(end - 29..=end) {
+            assert_eq!(row.id.0, id.to_string());
+        }
+        assert_eq!(result.info.before, Some(format!("older:{}", end - 29)));
+        assert_eq!(result.info.after, None);
+        assert_eq!(result.info.coverage, Coverage::Partial);
+        assert_eq!(result.info.sync, Sync::CatchingUp);
+    }
+    Ok(())
+}
+
+#[test]
+fn tail_watch_moves_while_single_reads_keep_their_own_cut() -> Result<(), Error> {
+    let client = Connection::new(CAPS);
+    let store = Fixture::new();
+    store.set(messages(100))?;
+    let request = Watch {
+        window: Window::tail(30, 32768),
+        ..watch()
+    };
+    let (mut view, mut server) = attach(&client, &store, request.clone())?;
+    let tail = view.page().ok_or(Error::Gap)?;
+    assert_eq!(tail.items, messages(100).items[70..]);
+    let token = tail.info.before.clone().ok_or(Error::Gap)?;
+    let mut older = PageRequest {
+        query: request.query,
+        window: request.window,
+    };
+    older.window.at = Position::Before(token.clone());
+    let first = read(&store, &store, CAPS, 2, &older)?.result;
+    assert_eq!(first.page.items, messages(70).items[40..]);
+    assert_eq!(read(&store, &store, CAPS, 3, &older)?.result, first);
+    assert_eq!(first.push, None);
+    let mut wrong = older.clone();
+    wrong.window.at = Position::After(token);
+    assert_eq!(read(&store, &store, CAPS, 4, &wrong), Err(Error::Stale));
+    wrong = older.clone();
+    wrong.window.rows -= 1;
+    assert_eq!(read(&store, &store, CAPS, 5, &wrong), Err(Error::Stale));
+    let mut updated = messages(101);
+    updated.revision = Revision(2);
+    store.set(updated)?;
+    assert_eq!(read(&store, &store, CAPS, 6, &older), Err(Error::Stale));
+    assert_eq!(view.change(next(&mut server, &store)?)?, Update::Refresh);
+    let call = view.refresh()?;
+    let Request::Read(Read::Refresh(refresh)) = call.request else {
+        return Err(Error::Gap);
+    };
+    view.receive(
+        server
+            .refresh(&store, call.id, refresh)
+            .map_err(|_| Error::Gap)?,
+    )?;
+    let current = view.page().ok_or(Error::Gap)?;
+    assert_eq!(current.items, messages(101).items[71..]);
+    assert_eq!(current.revision, Revision(2));
+    assert_eq!(first.page.revision, Revision(1));
+    assert_eq!(Rc::strong_count(&store.local), 2);
+    Ok(())
+}
+
+#[test]
+fn one_shot_read_isolates_revocation_busy_cuts_and_scope_switches() -> Result<(), Error> {
+    struct Switch(Cell<Access>, Access);
+    impl Authority for Switch {
+        fn check(&self, _: &Query) -> Access {
+            self.0.replace(self.1)
+        }
+    }
+    let store = Fixture::new();
+    store.set(messages(2))?;
+    let client = Connection::new(CAPS);
+    let req = PageRequest {
+        query: watch().query,
+        window: Window::tail(1, 32768),
+    };
+    let next_scope = ScopeId(8);
+    let (mut revoked, revoked_call) = client.read(SCOPE, req.clone())?;
+    let Request::Read(Read::Page(params)) = revoked_call.request else {
+        return Err(Error::InvalidRequest);
+    };
+    // Capture an authorized in-flight reply before revocation reaches the SDK.
+    let inflight = read(&store, &store, CAPS, revoked_call.id, &params)?;
+
+    // Both denial and scope switch at the local read cut must beat Error::Busy.
+    let lock = store.local.borrow_mut();
+    let deny = Switch(Cell::new(Access::Allowed(SCOPE)), Access::Denied);
+    assert_eq!(
+        read(&deny, &store, CAPS, revoked_call.id, &params),
+        Err(Error::Unauthorized)
+    );
+    let switch = Switch(
+        Cell::new(Access::Allowed(SCOPE)),
+        Access::Allowed(next_scope),
+    );
+    assert_eq!(
+        read(&switch, &store, CAPS, revoked_call.id, &params),
+        Err(Error::Unauthorized)
+    );
+    drop(lock);
+
+    let old_boundary = inflight.result.page.info.before.clone().ok_or(Error::Gap)?;
+    revoked.invalidate(Invalidation { scope_id: SCOPE });
+    assert_eq!(revoked.receive(inflight), Err(Error::Closed));
+
+    // Old-scope pending read rejects a switched-scope reply, and an old-scope
+    // cursor token fails as stale under the new scope.
+    let (old_token, old_call) = client.read(SCOPE, req.clone())?;
+    let stale_reply = read(&switch, &store, CAPS, old_call.id, &params)?;
+    assert_eq!(stale_reply.result.scope_id, next_scope);
+    assert_eq!(old_token.receive(stale_reply), Err(Error::Unauthorized));
+
+    let mut older_req = req.clone();
+    older_req.window.at = Position::Before(old_boundary);
+    assert_eq!(
+        read(&switch, &store, CAPS, old_call.id + 1, &older_req),
+        Err(Error::Stale)
+    );
+
+    // An independent read under the new scope remains usable.
+    let (fresh, fresh_call) = client.read(next_scope, req)?;
+    let fresh_reply = read(&switch, &store, CAPS, fresh_call.id, &params)?;
+    assert_eq!(fresh_reply.result.scope_id, next_scope);
+    assert_eq!(fresh.receive(fresh_reply)?.items, messages(2).items[1..]);
+    assert_eq!(Rc::strong_count(&store.local), 1);
+    Ok(())
+}
+
+#[test]
+fn escaped_json_bytes_shorten_pages_without_gaps_or_oversized_frames() -> Result<(), Error> {
+    let body = "\u{0000}\u{0007}\"\n\t\\中文".repeat(28);
+    let mut db = messages(5);
+    for m in &mut db.items {
+        m.body.clone_from(&body);
+    }
+    let items = db.items.clone();
+    let store = Fixture::new();
+    store.set(db)?;
+    // An escaped body is larger than its source. Leave enough room for
+    // two rows and response metadata, but never three escaped bodies.
+    let msg_bytes = encoded_len(&items[0], MESSAGE_BYTES)?;
+    assert!(msg_bytes as usize > body.len());
+    let budget = msg_bytes * 3 - 1;
+    let client = Connection::new(CAPS);
+    let fetch = |at, bytes| store.fetch(&client, Window { at, rows: 5, bytes });
+    let (mut pages, mut at) = (Vec::new(), Position::Tail);
+    loop {
+        assert!(pages.len() < items.len());
+        let p = fetch(at, budget)?;
+        assert!((1..=2).contains(&p.items.len()));
+        let next = p.info.before.clone();
+        pages.push(p);
+        let Some(cursor) = next else { break };
+        at = Position::Before(cursor);
+    }
+    assert_eq!(
+        pages.iter().map(|p| p.items.len()).collect::<Vec<_>>(),
+        [2, 2, 1]
+    );
+    assert!(pages[0].info.after.is_none());
+    let backward: Vec<_> = pages.iter().rev().flat_map(|p| p.items.clone()).collect();
+    assert_eq!(backward, items);
+    let oldest = pages.last().ok_or(Error::Gap)?;
+    let (mut forward, mut after) = (oldest.items.clone(), oldest.info.after.clone());
+    while let Some(cursor) = after {
+        assert!(forward.len() < items.len());
+        let p = fetch(Position::After(cursor), budget)?;
+        assert!((1..=2).contains(&p.items.len()));
+        after = p.info.after.clone();
+        forward.extend(p.items);
+    }
+    assert_eq!(forward, items);
+    assert_eq!(fetch(Position::Tail, msg_bytes), Err(Error::BudgetTooSmall));
+    Ok(())
+}
+
+#[test]
+fn page_and_refresh_cannot_be_confused_and_a_missing_edge_is_not_eof() -> Result<(), Error> {
+    let query = watch().query;
+    let params = serde_json::json!({
+        "query":query, "window":{"at":"tail","rows":30,"bytes":32768}
+    });
+    let request = |params: serde_json::Value| {
+        let value = serde_json::json!({"id":1,"method":"view/read","params":params});
+        decode::<Call>(&encode(&value, MESSAGE_BYTES)?, MESSAGE_BYTES)
+    };
+    let call = request(params.clone())?;
+    assert_eq!(
+        call.request,
+        Request::Read(Read::Page(PageRequest {
+            query,
+            window: Window::tail(30, 32768),
+        }))
+    );
+    let mut ambiguous = params;
+    ambiguous["watchId"] = 7.into();
+    ambiguous["seenSeq"] = 8.into();
+    ambiguous["ifRevision"] = 2.into();
+    assert_eq!(request(ambiguous), Err(Error::InvalidRequest));
+    let mut response = serde_json::json!(page(4, "older"));
+    response.as_object_mut().ok_or(Error::Gap)?.remove("before");
+    assert_eq!(
+        decode::<Page>(&encode(&response, MESSAGE_BYTES)?, MESSAGE_BYTES),
+        Err(Error::InvalidRequest)
+    );
+    Ok(())
+}
+
+#[test]
+fn empty_local_tail_can_wake_once_even_when_the_first_message_exceeds_budget() -> Result<(), Error>
+{
+    let client = Connection::new(CAPS);
+    let store = Fixture::new();
+    store.set(messages(0))?;
+    let request = Watch {
+        window: Window::tail(2, 512),
+        ..watch()
+    };
+    let (mut view, mut server) = attach(&client, &store, request)?;
+    let initial = view.page().ok_or(Error::Gap)?;
+    assert!(initial.items.is_empty());
+    assert_eq!(initial.info.sync, Sync::CatchingUp);
+    store.set(page(2, &"界".repeat(512)))?;
+    assert_eq!(view.change(next(&mut server, &store)?)?, Update::Refresh);
+    assert_eq!(server.poll(&store)?, None);
+    let call = view.refresh()?;
+    let Request::Read(Read::Refresh(params)) = call.request else {
+        return Err(Error::Gap);
+    };
+    assert_eq!(
+        server.refresh(&store, call.id, params),
+        Err(RefreshError::Failed(Error::BudgetTooSmall))
+    );
+    assert_eq!(
+        view.read_failed(call.id, Error::BudgetTooSmall),
+        Err(Error::BudgetTooSmall)
+    );
+    assert!(view.page().is_none());
+    let (other, _lease) = attach(&client, &store, watch())?;
+    assert_eq!(other.page().ok_or(Error::Gap)?.items.len(), 1);
     Ok(())
 }

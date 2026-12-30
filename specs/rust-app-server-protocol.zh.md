@@ -1040,7 +1040,7 @@ Sorbet 的凭据目录与退出、端点增改删与重置、探测、模型刷�
 
 ### 13.1 发送后丢失回包
 
-打开会话时，SDK 分别观察 `sessionState(s1)` 和 `history(s1, messages)` 的尾页。窗口立即回显输入 `i7`。下图中 SDK 代窗口收发协议消息。
+打开会话时，SDK 分别观察 `sessionState(s1)` 和 `history(s1, messages)` 的[尾页](rust-app-server-views.zh.md#8-历史视图换页示例)。直接定位最后一条本地可见消息，向上滚动按游标补读。窗口立即回显输入 `i7`。下图中 SDK 代窗口收发协议消息。
 
 ```mermaid
 sequenceDiagram

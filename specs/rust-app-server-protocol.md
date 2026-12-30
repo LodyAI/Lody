@@ -1040,7 +1040,7 @@ Examples show relevant fields and actions only. They omit transport encoding.
 
 ### 13.1 Lost reply after submission
 
-On opening a session the SDK watches `sessionState(s1)` and the tail of `history(s1, messages)` independently. The window echoes input `i7` immediately. In this diagram the SDK handles wire messages on behalf of the window.
+On opening a session the SDK watches `sessionState(s1)` and the [tail of `history(s1, messages)`](rust-app-server-views.md#8-example-of-moving-a-watch-between-history-anchors) independently. Seek directly to the last locally visible message and read older pages by cursor on scroll. The window echoes input `i7` immediately. In this diagram the SDK handles wire messages on behalf of the window.
 
 ```mermaid
 sequenceDiagram

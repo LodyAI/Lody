@@ -19,6 +19,9 @@
 extern crate alloc;
 
 pub mod delivery;
+mod history;
+
+pub use history::{IndexedMessage, LocalRead, LocalWindow, read};
 
 use alloc::{borrow::ToOwned, collections::VecDeque};
 
@@ -48,12 +51,6 @@ pub trait Authority {
 pub trait LocalHistory {
     type Lease: LocalWindow;
     fn subscribe(&self, watch: &Watch) -> Result<Self::Lease, Error>;
-}
-
-/// Read one pinned local projection. Cursors are scoped by the host connection.
-/// Drop must release this registration without closing other owners' leases.
-pub trait LocalWindow {
-    fn snapshot(&self) -> Result<Page, Error>;
 }
 
 /// A single authorized subscription. It owns no executor, thread, lock or timer.
@@ -105,16 +102,19 @@ pub fn open<S: LocalHistory>(
             bytes: p.bytes,
         });
     let lease = source.subscribe(&watch)?;
-    let page = lease.snapshot()?;
+    let page = LocalRead {
+        scope_id,
+        query: &watch.query,
+        window: &watch.window,
+        push,
+    }
+    .load(&lease, authority)?;
     let current = Snapshot {
         scope_id,
         push,
         page,
     };
     current.validate(id.0, &watch.window)?;
-    if authorize(authority.check(&watch.query))? != scope_id {
-        return Err(Error::Unauthorized);
-    }
     let reply = Reply {
         id: id.0,
         result: current.clone(),
@@ -166,11 +166,14 @@ impl<L: LocalWindow> Observation<L> {
         }
     }
 
-    fn read_checked(&mut self, authority: &impl Authority) -> Result<Page, Error> {
-        let result = self.lease.as_ref().ok_or(Error::Closed)?.snapshot();
-        // Loss of authority wins even over a read failure at the same cut.
-        self.recheck(authority)?;
-        result
+    fn read_checked(&self, authority: &impl Authority) -> Result<Page, Error> {
+        LocalRead {
+            scope_id: self.current.scope_id,
+            query: &self.watch.query,
+            window: &self.watch.window,
+            push: self.current.push,
+        }
+        .load(self.lease.as_ref().ok_or(Error::Closed)?, authority)
     }
 
     /// A failed check retires this scope before any data can leave. A temporary
@@ -189,9 +192,14 @@ impl<L: LocalWindow> Observation<L> {
             return Ok(None);
         }
         let next_seq = self.seq.checked_add(1).ok_or(Error::Closed)?;
-        let mut delta = None;
         if let Some(push) = self.current.push {
-            let next = self.read_checked(authority)?;
+            let next = match self.read_checked(authority) {
+                Ok(page) => page,
+                // A moved boundary or an oversized new tail must wake the
+                // reader even if this was the last write to the session.
+                Err(Error::Stale | Error::BudgetTooSmall) => return self.mark_dirty(next_seq),
+                Err(error) => return Err(error),
+            };
             if next == self.current.page {
                 self.pending = false;
                 return Ok(None);
@@ -213,15 +221,18 @@ impl<L: LocalWindow> Observation<L> {
                 if check_size(&frame, push.bytes).is_ok() {
                     self.current = replacement;
                     self.outstanding.push_back((next_seq, revision));
-                    delta = Some(frame);
+                    self.pending = false;
+                    self.seq = next_seq;
+                    return Ok(Some(frame));
                 }
             }
         }
+        self.mark_dirty(next_seq)
+    }
+
+    fn mark_dirty(&mut self, next_seq: u32) -> Result<Option<Notice>, Error> {
         self.pending = false;
         self.seq = next_seq;
-        if let Some(frame) = delta {
-            return Ok(Some(frame));
-        }
         self.dirty = true;
         let hint = Notice::Changed(Changed {
             watch_id: self.id,

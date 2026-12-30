@@ -139,12 +139,15 @@ pub enum Projection {
     Messages,
 }
 
-/// End of history or a version-bound continuation from the local store.
+/// Positions in the authorized *visible* order. Pages always display oldest first.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Position {
+    /// Include the last local message. Seek from the end without a count.
     Tail,
+    /// Take the closest older messages, excluding the boundary.
     Before(String),
+    /// Take the closest newer messages, excluding the boundary.
     After(String),
 }
 
@@ -155,6 +158,25 @@ pub struct Window {
     pub at: Position,
     pub rows: u16,
     pub bytes: u32,
+}
+
+impl Window {
+    /// Start at the last visible row (the equivalent of an end-relative -1).
+    pub fn tail(rows: u16, bytes: u32) -> Self {
+        Self {
+            at: Position::Tail,
+            rows,
+            bytes,
+        }
+    }
+}
+
+/// One local page. This read does not create a watch or grant push credit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageRequest {
+    pub query: Query,
+    pub window: Window,
 }
 
 /// Outstanding notification count and encoded size per notification.
@@ -210,7 +232,11 @@ pub enum Sync {
 /// Cursors come from the authorized local adapter at this revision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageInfo {
+    /// Explicit null proves the older edge. A missing edge is a malformed page.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub before: Option<String>,
+    /// Explicit null proves the newer edge.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub after: Option<String>,
     pub consistency: Consistency,
     pub coverage: Coverage,
@@ -305,6 +331,14 @@ pub struct Refresh {
     pub if_revision: Revision,
 }
 
+/// Both forms of view/read keep their distinct, closed parameter sets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Read {
+    Page(PageRequest),
+    Refresh(Refresh),
+}
+
 /// Scope clearance bypasses outstanding data credits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -319,7 +353,7 @@ pub enum Request {
     #[serde(rename = "view/watch")]
     Watch(Watch),
     #[serde(rename = "view/read")]
-    Refresh(Refresh),
+    Read(Read),
     #[serde(rename = "input/submit")]
     Submit(Submit),
 }
@@ -374,9 +408,8 @@ impl Submit {
     }
 }
 
-impl Watch {
-    /// Validate wire limits before reserving storage or reading local data.
-    pub fn validate(&self, caps: Capabilities) -> Result<(), Error> {
+impl Query {
+    fn validate_window(&self, window: &Window, caps: Capabilities) -> Result<(), Error> {
         if caps.role != ClientRole::UiClient {
             return Err(Error::Unauthorized);
         }
@@ -387,16 +420,33 @@ impl Watch {
             workspace_id,
             session_id,
             ..
-        } = &self.query;
+        } = self;
         if workspace_id.0.is_empty()
             || session_id.0.is_empty()
-            || self.window.rows == 0
-            || self.window.rows > MAX_ROWS
-            || !(1..=MESSAGE_BYTES).contains(&self.window.bytes)
-            || matches!(&self.window.at, Position::Before(s) | Position::After(s) if s.is_empty())
-            || self
-                .push
-                .is_some_and(|v| v.frames == 0 || !(1..=MESSAGE_BYTES).contains(&v.bytes))
+            || !(1..=MAX_ROWS).contains(&window.rows)
+            || !(1..=MESSAGE_BYTES).contains(&window.bytes)
+            || matches!(&window.at, Position::Before(s) | Position::After(s) if s.trim().is_empty())
+        {
+            return Err(Error::InvalidRequest);
+        }
+        Ok(())
+    }
+}
+
+impl PageRequest {
+    /// Check the same capability and window limits as a watch.
+    pub fn validate(&self, caps: Capabilities) -> Result<(), Error> {
+        self.query.validate_window(&self.window, caps)
+    }
+}
+
+impl Watch {
+    /// Validate wire limits before reserving storage or reading local data.
+    pub fn validate(&self, caps: Capabilities) -> Result<(), Error> {
+        self.query.validate_window(&self.window, caps)?;
+        if self
+            .push
+            .is_some_and(|v| v.frames == 0 || !(1..=MESSAGE_BYTES).contains(&v.bytes))
         {
             return Err(Error::InvalidRequest);
         }
@@ -409,6 +459,17 @@ impl Snapshot {
     pub fn validate(&self, id: u32, window: &Window) -> Result<(), Error> {
         if self.page.items.len() > usize::from(window.rows) {
             return Err(Error::BudgetTooSmall);
+        }
+        let before = self.page.info.before.as_deref();
+        let after = self.page.info.after.as_deref();
+        if before.into_iter().chain(after).any(|s| s.trim().is_empty())
+            || match &window.at {
+                Position::Tail => after.is_some(),
+                Position::Before(token) => before == Some(token),
+                Position::After(token) => after == Some(token),
+            }
+        {
+            return Err(Error::Gap);
         }
         let mut ids = std::collections::BTreeSet::new();
         for row in &self.page.items {
@@ -450,21 +511,28 @@ fn write_frame(
     value: &impl Serialize,
     limit: u32,
     output: Option<&mut Vec<u8>>,
-) -> Result<(), Error> {
-    let writer = Encoder {
-        remaining: limit.min(MESSAGE_BYTES),
+) -> Result<u32, Error> {
+    let limit = limit.min(MESSAGE_BYTES);
+    let mut writer = Encoder {
+        remaining: limit,
         output,
     };
-    serde_json::to_writer(writer, value).map_err(|err| match err.io_error_kind() {
+    serde_json::to_writer(&mut writer, value).map_err(|err| match err.io_error_kind() {
         Some(std::io::ErrorKind::WriteZero) => Error::BudgetTooSmall,
         Some(std::io::ErrorKind::OutOfMemory) => Error::Busy,
         _ => Error::InvalidRequest,
-    })
+    })?;
+    Ok(limit - writer.remaining)
+}
+
+/// Count escaped JSON bytes without allocating the encoded representation.
+pub fn encoded_len(value: &impl Serialize, limit: u32) -> Result<u32, Error> {
+    write_frame(value, limit, None)
 }
 
 /// Measure a complete frame before enqueueing it, including all escaped text.
 pub fn check_size(value: &impl Serialize, limit: u32) -> Result<(), Error> {
-    write_frame(value, limit, None)
+    encoded_len(value, limit).map(|_| ())
 }
 
 /// Serialize a typed message with the negotiated per-hop upper bound.
