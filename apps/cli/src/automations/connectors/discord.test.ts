@@ -1,6 +1,12 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { BotConnectionConfig, MachineId, SessionId, WorkspaceId } from '@lody/shared';
+import {
+  createSpecialistBotId,
+  type BotConnectionConfig,
+  type MachineId,
+  type SessionId,
+  type WorkspaceId,
+} from '@lody/shared';
 import {
   createDeferred,
   createTriggerHarness,
@@ -539,7 +545,7 @@ describe('BotTriggerService Discord end-to-end integration', () => {
       coordinatorId: 'bot-dc-1' as SessionId,
       extraBots: [
         {
-          id: 'bot_specialist_dc' as never,
+          id: createSpecialistBotId('user-owner-dc', 'dc'),
           sessionId: 'bot-dc-spec' as SessionId,
           name: 'Spec Bot',
         },

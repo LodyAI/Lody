@@ -95,6 +95,11 @@ const TrimmedAgentConfigIdSchema = SharedTrimmedNonEmptyStringSchema.transform(
 );
 
 export const SessionIdSchema = z.string().transform((value) => value as SessionId);
+export const NonEmptySessionIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .transform((value) => value as SessionId);
 const BotIdSchema = SharedTrimmedNonEmptyStringSchema.transform((value) => value as BotId);
 export const MachineIdSchema = z.string();
 export const WorkspaceIdSchema = z.string();
@@ -2743,6 +2748,29 @@ export const LocalSessionControlRequestSchema = z.discriminatedUnion('type', [
     .strict(),
 ]);
 
+export const SessionBotTriggersResponseSchema = z
+  .object({
+    type: z.literal('session/bot-triggers_response'),
+    sessionId: SessionIdSchema,
+    ok: z.boolean(),
+    error: z.string().optional(),
+    triggerId: z.string().optional(),
+    connectionId: z.string().optional(),
+    matchedCount: z.number().optional(),
+    remoteBotName: z.string().optional(),
+    remoteBotId: z.string().optional(),
+    connectors: BotConnectorStatusSummarySchema.optional(),
+    pluginManifests: z.array(ConnectorPluginManifestSchema).optional(),
+    lastCheckAtByTriggerId: z.record(z.string(), z.number()).optional(),
+    triggers: z.array(BotTriggerDocSchema).optional(),
+    connections: z.array(BotConnectionDocSchema).optional(),
+    connectionRuntimeById: z.record(z.string(), BotConnectionRuntimeStatusSchema).optional(),
+    pendingPairings: z.array(BotConnectionPendingPairingSchema).optional(),
+    channelContexts: z.array(BotChannelContextSummarySchema).optional(),
+    knownGroups: z.array(BotConnectionGroupSummarySchema).optional(),
+  })
+  .strict();
+
 export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
   z
     .object({
@@ -2852,28 +2880,7 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
       ),
     })
     .strict(),
-  z
-    .object({
-      type: z.literal('session/bot-triggers_response'),
-      sessionId: SessionIdSchema,
-      ok: z.boolean(),
-      error: z.string().optional(),
-      triggerId: z.string().optional(),
-      connectionId: z.string().optional(),
-      matchedCount: z.number().optional(),
-      remoteBotName: z.string().optional(),
-      remoteBotId: z.string().optional(),
-      connectors: BotConnectorStatusSummarySchema.optional(),
-      pluginManifests: z.array(ConnectorPluginManifestSchema).optional(),
-      lastCheckAtByTriggerId: z.record(z.string(), z.number()).optional(),
-      triggers: z.array(BotTriggerDocSchema).optional(),
-      connections: z.array(BotConnectionDocSchema).optional(),
-      connectionRuntimeById: z.record(z.string(), BotConnectionRuntimeStatusSchema).optional(),
-      pendingPairings: z.array(BotConnectionPendingPairingSchema).optional(),
-      channelContexts: z.array(BotChannelContextSummarySchema).optional(),
-      knownGroups: z.array(BotConnectionGroupSummarySchema).optional(),
-    })
-    .strict(),
+  SessionBotTriggersResponseSchema,
   z
     .object({
       type: z.literal('session/bot-requests_response'),

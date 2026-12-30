@@ -27,6 +27,7 @@ import {
   resolveProjectFromSessionMeta,
   withAgentSessionDefaults,
 } from '@lody/shared';
+import { dispatchBotTriggersAction } from '@/automations/connectors/service';
 import type { BotChannelMediaStore } from '@/automations/connectors/types';
 import { createBotChannelMediaStore } from '@/lib/bot-channel-media-store';
 import { getDefaultGitHostService, handleMachineGitHostControl } from '@/lib/git-hosts';
@@ -5002,6 +5003,11 @@ export class MessageHandler {
                   listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
                   allowMachineOwnerGitHubCredentials: false,
                 }),
+          // Withheld in encrypted workspaces so remote bot-trigger traffic only enters
+          // through the owner-verified E2EE feature channel.
+          controlBotTriggers: this.encryptedAttachments
+            ? undefined
+            : async (operation) => await this.controlBotTriggers(operation, this.userId),
           controlAgentConfig: this.encryptedAttachments
             ? undefined
             : async (operation) => this.controlMachineAgents(operation),
@@ -9536,6 +9542,15 @@ export class MessageHandler {
   }
 
   /** The one place that changes this machine's Agents, whichever route a request took. */
+  private async controlBotTriggers(
+    operation: import('@lody/shared').MachineBotTriggersOperation,
+    actorUserId: string
+  ): Promise<import('@lody/shared').SessionBotTriggersResponse> {
+    return await dispatchBotTriggersAction(this.botRuntime.getTriggers(), operation, {
+      actorUserId,
+    });
+  }
+
   private controlMachineAgents(operation: AgentConfigControlOperation): AgentConfigControlResult {
     const store = getBoundMachineAgentStore(this.workspaceDocument.repo, this.machineId);
     if (!store) throw new Error('This machine does not own its Agents in this workspace');
@@ -9998,7 +10013,7 @@ export class MessageHandler {
   async handleLocalMachineRpc(
     request: LocalMachineRpcRequestValidated,
     signal?: AbortSignal,
-    options?: { allowMachineOwnerGitHubCredentials?: boolean }
+    options?: { allowMachineOwnerGitHubCredentials?: boolean; verifiedActorUserId?: string }
   ): Promise<LocalMachineRpcResponse> {
     if (!isPluginMachineRequest(request) && isCodeCollabV3Method(request.method)) {
       const reader = this.collabReads;
@@ -10256,7 +10271,7 @@ export class MessageHandler {
   private async dispatchLocalMachineRpc(
     request: Exclude<LocalMachineRpcRequestValidated, PluginMachineRequest>,
     signal?: AbortSignal,
-    options?: { allowMachineOwnerGitHubCredentials?: boolean }
+    options?: { allowMachineOwnerGitHubCredentials?: boolean; verifiedActorUserId?: string }
   ): Promise<LocalMachineRpcResult> {
     const assertOwner = async (sessionId: SessionId): Promise<void> => {
       if (!request.ownerSessionId) {
@@ -10881,6 +10896,19 @@ export class MessageHandler {
           allowMachineOwnerGitHubCredentials: options?.allowMachineOwnerGitHubCredentials ?? true,
           signal,
         });
+      case 'machine/bot-triggers': {
+        if (
+          request.ownerSessionId ||
+          request.workspaceId !== this.workspaceId ||
+          request.machineId !== this.machineId
+        ) {
+          throw new Error('Bot trigger scope mismatch');
+        }
+        return await this.controlBotTriggers(
+          request.params,
+          options?.verifiedActorUserId ?? this.userId
+        );
+      }
       case 'machine/pi-extensions':
         return await this.executionService.listMachinePiExtensions(
           request.params.configId as AgentConfigId | undefined

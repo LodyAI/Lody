@@ -1,4 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
+import {
+  createRpcSecretRecipient,
+  encryptRpcSecret,
+  LoroStreamsMachineRpcClient,
+  LoroStreamsMachineRpcServer,
+  type LoroJsonLiveBatchHandler,
+  type LoroJsonStreamBatch,
+  type LoroStreamsJsonStreamClient,
+} from '@lody/loro-streams-rpc';
 import {
   formatConnectorTriggerSummary,
   getWorkspaceFlockDocId,
@@ -21,7 +31,9 @@ import {
   appendTurn,
   createTriggerHarness,
   disposeTrackedServices,
+  makeFeishuConnectionPayload,
 } from './connector-test-harness.test-support';
+import { dispatchBotTriggersAction } from './service';
 import { githubConnectorPlugin, type GitHubConnectorCursor } from './github';
 import { createDefaultConnectorRegistry } from './registry';
 import {
@@ -1290,5 +1302,314 @@ describe('BotTriggerService & pluggable connectors', () => {
       h.service.listForSession(h.coordinatorId, h.botId).find((t) => t.id === 'trg_fence_1')
         ?.enabled
     ).toBe(false);
+  });
+
+  it('enforces fail-closed owner, host-machine, archive, and session checks on handleAction', async () => {
+    const h = await createTriggerHarness({
+      workspaceId: 'ws-trg-authz' as WorkspaceId,
+      machineId: 'machine-host' as MachineId,
+      userId: 'user-owner',
+    });
+
+    // Non-owner actor is rejected for read, configure, and enable.
+    const nonOwnerStatus = await h.service.handleAction(
+      h.coordinatorId,
+      { kind: 'status' },
+      { actorUserId: 'user-intruder' }
+    );
+    expect(nonOwnerStatus).toMatchObject({
+      ok: false,
+      error: expect.stringMatching(/Only the Bot owner/i),
+    });
+
+    const nonOwnerUpsert = await h.service.handleAction(
+      h.coordinatorId,
+      {
+        kind: 'upsert',
+        payload: {
+          triggerId: 'trg_denied',
+          title: 'Denied Trigger',
+          enabled: true,
+          config: {
+            pluginId: 'schedule',
+            trigger: { kind: 'cron', expression: '0 9 * * *', timeZone: 'UTC' },
+          },
+          instruction: 'Should not save',
+          policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 1 },
+        },
+      },
+      { actorUserId: 'user-intruder' }
+    );
+    expect(nonOwnerUpsert.ok).toBe(false);
+    expect(h.service.listForSession(h.coordinatorId, h.botId)).toEqual([]);
+
+    // Verified owner succeeds on the host machine.
+    const ownerUpsert = await h.service.handleAction(
+      h.coordinatorId,
+      {
+        kind: 'upsert',
+        payload: {
+          triggerId: 'trg_allowed',
+          title: 'Allowed Trigger',
+          enabled: true,
+          config: {
+            pluginId: 'schedule',
+            trigger: { kind: 'cron', expression: '0 9 * * *', timeZone: 'UTC' },
+          },
+          instruction: 'Allowed',
+          policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 1 },
+        },
+      },
+      { actorUserId: 'user-owner' }
+    );
+    expect(ownerUpsert.ok).toBe(true);
+
+    // Unknown/missing session fails closed.
+    const missingSession = await h.service.handleAction('session-missing' as SessionId, {
+      kind: 'status',
+    });
+    expect(missingSession.ok).toBe(false);
+
+    // Moved Bot fails closed on the old host machine.
+    const flockHandle = await h.manager.repo.openFlockDoc!(
+      getWorkspaceFlockDocId('ws-trg-authz' as WorkspaceId)
+    );
+    const bot = readWorkspaceBotFromFlock(flockHandle.flock, h.botId)!;
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      ...bot,
+      machineId: 'machine-other' as MachineId,
+      revision: bot.revision + 1,
+    });
+    const movedRes = await h.service.handleAction(h.coordinatorId, { kind: 'status' });
+    expect(movedRes).toMatchObject({
+      ok: false,
+      error: expect.stringMatching(/another machine/i),
+    });
+
+    // Archived Bot fails closed.
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      ...bot,
+      machineId: 'machine-host' as MachineId,
+      isArchived: true,
+      revision: bot.revision + 2,
+    });
+    const archivedRes = await h.service.handleAction(h.coordinatorId, {
+      kind: 'toggle',
+      triggerId: 'trg_allowed',
+      enabled: false,
+    });
+    expect(archivedRes).toMatchObject({
+      ok: false,
+      error: expect.stringMatching(/archived/i),
+    });
+
+    // Tampered Bot ownership row (ownerUserId mismatch against BotId encoding) fails verification.
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      ...bot,
+      machineId: 'machine-host' as MachineId,
+      ownerUserId: 'user-spoofed',
+      isArchived: undefined,
+      revision: bot.revision + 3,
+    });
+    const tamperedRes = await h.service.handleAction(h.coordinatorId, { kind: 'status' });
+    expect(tamperedRes.ok).toBe(false);
+
+    // Deleted session fails closed.
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      ...bot,
+      machineId: 'machine-host' as MachineId,
+      ownerUserId: 'user-owner',
+      isArchived: undefined,
+      revision: bot.revision + 4,
+    });
+    const origGetDocMeta = h.manager.repo.getDocMeta.bind(h.manager.repo);
+    h.manager.repo.getDocMeta = async (docId) => {
+      const rec = await origGetDocMeta(docId);
+      return rec ? { ...rec, exists: false } : rec;
+    };
+    const deletedRes = await h.service.handleAction(h.coordinatorId, { kind: 'status' });
+    expect(deletedRes).toMatchObject({ ok: false, error: expect.stringMatching(/unavailable/i) });
+  });
+
+  it('routes sealed remote machine/bot-triggers RPC end-to-end into BotTriggerService SQLite and secret store', async () => {
+    const h = await createTriggerHarness({
+      workspaceId: 'ws-remote-e2e' as WorkspaceId,
+      machineId: 'machine-remote-host' as MachineId,
+      userId: 'user-owner-e2e',
+      coordinatorId: 'bot-remote-e2e' as SessionId,
+      withFeishu: { validSecret: 'sec_remote_sealed_feishu' },
+      start: true,
+    });
+
+    const createChannel = () => {
+      const queued: LoroJsonStreamBatch[] = [];
+      const waiters: Array<(b: LoroJsonStreamBatch) => void> = [];
+      return {
+        push(value: unknown) {
+          const batch: LoroJsonStreamBatch = { messages: [value], nextOffset: '1', upToDate: true };
+          const waiter = waiters.shift();
+          if (waiter) waiter(batch);
+          else queued.push(batch);
+        },
+        readJsonLive: async (
+          _id: string,
+          _state: unknown,
+          onBatch: LoroJsonLiveBatchHandler,
+          opts?: { signal?: AbortSignal }
+        ) => {
+          while (!opts?.signal?.aborted) {
+            const batch =
+              queued.shift() ??
+              (await new Promise<LoroJsonStreamBatch>((resolve, reject) => {
+                const onAbort = () => reject(new Error('aborted'));
+                opts?.signal?.addEventListener('abort', onAbort, { once: true });
+                waiters.push((next) => {
+                  opts?.signal?.removeEventListener('abort', onAbort);
+                  resolve(next);
+                });
+              }));
+            await onBatch(batch);
+          }
+        },
+      };
+    };
+
+    const reqCh = createChannel();
+    const resCh = createChannel();
+    const wireLog: unknown[] = [];
+    const makeStream = (
+      inCh: ReturnType<typeof createChannel>,
+      outCh: ReturnType<typeof createChannel>
+    ): LoroStreamsJsonStreamClient => ({
+      ensureJsonStream: async () => {},
+      appendJson: async (_id, value) => {
+        wireLog.push(value);
+        outCh.push(value);
+        return '1';
+      },
+      readJsonLive: inCh.readJsonLive,
+    });
+
+    const noopLogger = { warn: () => {}, info: () => {}, debug: () => {}, error: () => {} };
+    const server = new LoroStreamsMachineRpcServer({
+      logger: noopLogger,
+      workspaceId: h.workspaceId,
+      machineId: h.machineId,
+      streamClient: makeStream(reqCh, resCh),
+      getMachineStatus: async () => {
+        throw new Error('unused');
+      },
+      refreshMachineAcpCapabilities: async () => {
+        throw new Error('unused');
+      },
+      controlBotTriggers: async (operation) =>
+        await dispatchBotTriggersAction(h.service, operation, { actorUserId: h.userId }),
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId: h.workspaceId,
+      machineId: h.machineId,
+      streamClient: makeStream(resCh, reqCh),
+    });
+
+    const callSealed = async (action: import('@lody/shared').BotTriggerAction) => {
+      const requestId = randomUUID();
+      const prepared = await client.requestMachineBotTriggers({
+        action: 'prepare',
+        requestId,
+        rpcSecretVersion: 2 as const,
+      });
+      if (prepared?.success !== true || prepared.action !== 'prepare') {
+        throw new Error('prepare failed');
+      }
+      const context = JSON.stringify([
+        'machine/bot-triggers',
+        h.workspaceId,
+        h.machineId,
+        requestId,
+        prepared.runtimeNonce,
+      ]);
+      const recipient = await createRpcSecretRecipient();
+      try {
+        const executed = await client.requestMachineBotTriggers({
+          action: 'execute',
+          requestId,
+          runtimeNonce: prepared.runtimeNonce,
+          operationEnvelope: await encryptRpcSecret(
+            prepared.operationPublicKey,
+            JSON.stringify({ sessionId: h.coordinatorId, action }),
+            context
+          ),
+          responseKey: recipient.publicKey,
+        });
+        if (executed?.success !== true || executed.action !== 'execute') {
+          throw new Error('execute failed');
+        }
+        return (
+          JSON.parse(await recipient.decrypt(executed.resultEnvelope, context)) as {
+            result: import('@lody/shared').SessionBotTriggersResponse;
+          }
+        ).result;
+      } finally {
+        recipient.dispose();
+      }
+    };
+
+    await server.start();
+    try {
+      const connectRes = await callSealed({
+        kind: 'connection_upsert',
+        payload: makeFeishuConnectionPayload({
+          connectionId: 'conn_e2e_1',
+          appSecret: 'sec_remote_sealed_feishu',
+        }),
+      });
+      expect(connectRes).toMatchObject({ ok: true, connectionId: 'conn_e2e_1' });
+      expect(await h.secretStore.get('conn_e2e_1')).toEqual({
+        appSecret: 'sec_remote_sealed_feishu',
+      });
+
+      const enableRes = await callSealed({
+        kind: 'upsert',
+        payload: {
+          triggerId: 'trg_e2e_cron',
+          title: 'Remote E2E Digest',
+          enabled: true,
+          config: {
+            pluginId: 'schedule',
+            trigger: { kind: 'cron', expression: '0 9 * * *', timeZone: 'Asia/Singapore' },
+          },
+          instruction: 'Send morning digest',
+          policy: { mode: 'auto_delegate', maxChildrenPerRun: 2 },
+        },
+      });
+      expect(enableRes).toMatchObject({ ok: true, triggerId: 'trg_e2e_cron' });
+
+      const statusRes = await callSealed({ kind: 'status' });
+      expect(statusRes.ok).toBe(true);
+      expect(statusRes.connections?.map((c) => c.id)).toEqual(['conn_e2e_1']);
+      expect(statusRes.triggers?.map((t) => t.id)).toEqual(['trg_e2e_cron']);
+
+      // Secrets and trigger titles never appear in plaintext on the stream wire.
+      const wireTranscript = JSON.stringify(wireLog);
+      expect(wireTranscript).not.toContain('sec_remote_sealed_feishu');
+      expect(wireTranscript).not.toContain('Remote E2E Digest');
+
+      // Moving the Bot away fails closed over remote RPC too.
+      const flockHandle = await h.manager.repo.openFlockDoc!(getWorkspaceFlockDocId(h.workspaceId));
+      const bot = readWorkspaceBotFromFlock(flockHandle.flock, h.botId)!;
+      writeWorkspaceBotToFlock(flockHandle.flock, {
+        ...bot,
+        machineId: 'machine-moved-elsewhere' as MachineId,
+        revision: bot.revision + 1,
+      });
+      const movedRes = await callSealed({ kind: 'status' });
+      expect(movedRes).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/another machine/i),
+      });
+    } finally {
+      client.stop();
+      server.stop();
+    }
   });
 });

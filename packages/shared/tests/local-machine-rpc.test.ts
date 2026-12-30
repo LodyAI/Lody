@@ -229,6 +229,39 @@ it('accepts machine/memory-repo requests and marks them ownerOnly in E2EE policy
   });
 });
 
+it('accepts machine/bot-triggers requests and marks them ownerOnly in E2EE policy', () => {
+  const request = {
+    machineId: 'machine-remote',
+    workspaceId: 'workspace',
+    method: 'machine/bot-triggers',
+    params: {
+      sessionId: 'bot-session-1',
+      action: { kind: 'status' as const },
+    },
+  };
+  expect(E2eeFeatureInputSchema.safeParse({ requestId: '1'.repeat(32), request }).success).toBe(
+    true
+  );
+  expect(
+    LocalMachineRpcRequestSchema.safeParse({
+      ...request,
+      params: { ...request.params, extra: true },
+    }).success
+  ).toBe(false);
+  expect(
+    LocalMachineRpcRequestSchema.safeParse({
+      ...request,
+      params: { ...request.params, sessionId: '   ' },
+    }).success
+  ).toBe(false);
+  expect(e2eeRpcPolicy('machine/bot-triggers')).toEqual({
+    lane: 'write',
+    scope: 'machine',
+    remoteControl: true,
+    ownerOnly: true,
+  });
+});
+
 it.each(['ios-simulator', 'android-emulator'] as const)(
   'admits signed %s controls while keeping agent-control local',
   (platform) => {

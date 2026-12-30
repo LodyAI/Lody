@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  createSpecialistBotId,
   getSessionRoomId,
   getWorkspaceFlockDocId,
   readBotWorkItemsFromBotFlock,
@@ -698,7 +699,13 @@ describe('BotTriggerService Feishu channel integration', () => {
       botName: 'Issue Triage Bot',
       botVisibility: 'private',
       initialNowMs: Date.parse('2026-12-15T12:00:00.000Z'),
-      extraBots: [{ id: 'bot_other' as BotId, sessionId: otherBotSessionId, name: 'Other Bot' }],
+      extraBots: [
+        {
+          id: createSpecialistBotId('user-owner-triage', 'other'),
+          sessionId: otherBotSessionId,
+          name: 'Other Bot',
+        },
+      ],
       withGitHubFeed: true,
       start: true,
       withFeishu: {

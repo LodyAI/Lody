@@ -5147,6 +5147,149 @@ describe('rpc-secret (X-Wing) in ordinary workspaces', () => {
     }
   });
 
+  it('Bot triggers control seals secrets end-to-end and rejects replayed or nonce-tampered executions', async () => {
+    const { sent, replies, serverStream, clientStream } = wire();
+    const receivedActions: Array<{ sessionId: string; kind: string }> = [];
+    const server = new LoroStreamsMachineRpcServer({
+      logger: createSilentLogger(),
+      workspaceId,
+      machineId,
+      streamClient: serverStream,
+      getMachineStatus: vi.fn(),
+      refreshMachineAcpCapabilities: vi.fn(),
+      controlBotTriggers: async (operation) => {
+        receivedActions.push({ sessionId: operation.sessionId, kind: operation.action.kind });
+        return {
+          type: 'session/bot-triggers_response',
+          sessionId: operation.sessionId,
+          ok: true,
+          connectionId: 'conn_feishu_1',
+        };
+      },
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId,
+      machineId,
+      streamClient: clientStream,
+    });
+    await server.start();
+    try {
+      const secretValue = 'feishu-super-secret-value-never-plaintext';
+      const requestId = crypto.randomUUID();
+      const prepared = await client.requestMachineBotTriggers({
+        action: 'prepare',
+        requestId,
+        rpcSecretVersion: 2 as const,
+      });
+      if (prepared?.success !== true || prepared.action !== 'prepare') {
+        throw new Error('not prepared');
+      }
+      const context = JSON.stringify([
+        'machine/bot-triggers',
+        workspaceId,
+        machineId,
+        requestId,
+        prepared.runtimeNonce,
+      ]);
+      const responseRecipient = await createRpcSecretRecipient();
+      const operationEnvelope = await encryptRpcSecret(
+        prepared.operationPublicKey,
+        JSON.stringify({
+          sessionId: 'bot-remote-1',
+          action: {
+            kind: 'connection_upsert',
+            payload: {
+              enabled: true,
+              config: {
+                pluginId: 'feishu',
+                settings: { domain: 'feishu', appId: 'cli_remote_001' },
+                channel: {
+                  enableDm: true,
+                  enableGroupAt: false,
+                  replyToMessage: true,
+                  accessPolicy: 'owner_only',
+                  allowedGroupIds: [],
+                },
+              },
+              secrets: { appSecret: secretValue },
+            },
+          },
+        }),
+        context
+      );
+      const executed = await client.requestMachineBotTriggers({
+        action: 'execute',
+        requestId,
+        runtimeNonce: prepared.runtimeNonce,
+        operationEnvelope,
+        responseKey: responseRecipient.publicKey,
+      });
+      if (executed?.success !== true || executed.action !== 'execute') {
+        throw new Error('not executed');
+      }
+      const decrypted = JSON.parse(
+        await responseRecipient.decrypt(executed.resultEnvelope, context)
+      ) as { result: unknown };
+      responseRecipient.dispose();
+      expect(decrypted.result).toMatchObject({
+        type: 'session/bot-triggers_response',
+        sessionId: 'bot-remote-1',
+        ok: true,
+        connectionId: 'conn_feishu_1',
+      });
+      const wireTranscript = JSON.stringify([sent, replies]);
+      expect(wireTranscript).not.toContain(secretValue);
+      expect(wireTranscript).not.toContain('conn_feishu_1');
+
+      // Single-use recipient: replaying the consumed execute envelope fails closed.
+      const replayRecipient = await createRpcSecretRecipient();
+      const replayed = await client.requestMachineBotTriggers({
+        action: 'execute',
+        requestId,
+        runtimeNonce: prepared.runtimeNonce,
+        operationEnvelope,
+        responseKey: replayRecipient.publicKey,
+      });
+      replayRecipient.dispose();
+      expect(replayed).toMatchObject({ type: 'machine/bot-triggers_response', success: false });
+
+      // Wrong runtimeNonce / AAD tamper on execute is refused without invoking handler.
+      const tamperReqId = crypto.randomUUID();
+      const tamperPrepared = await client.requestMachineBotTriggers({
+        action: 'prepare',
+        requestId: tamperReqId,
+        rpcSecretVersion: 2 as const,
+      });
+      if (tamperPrepared?.success !== true || tamperPrepared.action !== 'prepare') {
+        throw new Error('not prepared');
+      }
+      const tamperRespRecipient = await createRpcSecretRecipient();
+      const tampered = await client.requestMachineBotTriggers({
+        action: 'execute',
+        requestId: tamperReqId,
+        runtimeNonce: crypto.randomUUID(),
+        operationEnvelope: await encryptRpcSecret(
+          tamperPrepared.operationPublicKey,
+          JSON.stringify({ sessionId: 'bot-remote-1', action: { kind: 'status' } }),
+          JSON.stringify([
+            'machine/bot-triggers',
+            workspaceId,
+            machineId,
+            tamperReqId,
+            tamperPrepared.runtimeNonce,
+          ])
+        ),
+        responseKey: tamperRespRecipient.publicKey,
+      });
+      tamperRespRecipient.dispose();
+      expect(tampered).toMatchObject({ type: 'machine/bot-triggers_response', success: false });
+      expect(receivedActions).toEqual([{ sessionId: 'bot-remote-1', kind: 'connection_upsert' }]);
+    } finally {
+      client.stop();
+      server.stop();
+    }
+  });
+
   it('Git host control keeps the machine error readable when the machine refuses it', async () => {
     const { serverStream, clientStream } = wire();
     // An encrypted-workspace daemon has no ordinary Git host handler.

@@ -4,16 +4,17 @@ import {
   BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT,
   BotTriggerPolicySchema,
   ConnectorTriggerConfigSchema,
+  canManageWorkspaceBot,
   formatBotTriggerWakePrompt,
   formatConnectorTriggerSummary,
   getServerNow,
   getSessionRoomId,
   isBotSession,
+  isLoroRepoDocDeleted,
   normalizeBotExternalRefs,
   patchSessionBotMarker,
   resolveEffectivePrimaryChatDelivery,
   schedulePolicyTriggerId,
-  verifyWorkspaceBot,
   type BotChannelSettings,
   type BotChannelSettingsPatch,
   type BotConnectionDoc,
@@ -32,6 +33,7 @@ import {
   type ConnectorPluginId,
   type ConnectorPluginStatus,
   type ConnectorTriggerConfig,
+  type MachineBotTriggersOperation,
   type MachineId,
   type NormalizedTriggerEvent,
   type SessionBotTriggersResponse,
@@ -43,7 +45,7 @@ import {
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
   pruneCompletedTriggerWorkItemsInRepo,
-  readWorkspaceBotByIdFromRepo,
+  readVerifiedWorkspaceBotForSessionStrict,
   resolveBotHostStatus,
 } from '@/bot/bot-catalog';
 import { enqueueBotSessionTurn } from '@/bot/bot-turn-enqueue';
@@ -65,7 +67,6 @@ import {
   pruneRowsByLimit,
   readAliveSessionMeta,
   resolveActivePrimaryBotSession,
-  resolveBotIdForSession,
   rowBelongsToBot,
   summarizeSingleLine,
   upsertBotWorkItemBestEffort,
@@ -518,26 +519,62 @@ export class BotTriggerService {
     return this.connectionRuntime.listConnectedChannels(botId);
   }
 
-  private async resolveOwnedBotId(botSessionId: SessionId): Promise<BotId | null> {
-    const botId = await resolveBotIdForSession(
-      this.deps.manager,
+  private async resolveOwnedBotId(
+    botSessionId: SessionId,
+    options?: { readonly actorUserId?: string }
+  ): Promise<BotId | null> {
+    const actorUserId = options?.actorUserId ?? this.deps.userId;
+    if (actorUserId !== this.deps.userId) {
+      throw new Error('Only the Bot owner can manage connectors');
+    }
+    const sessionRecord = await this.deps.manager.repo
+      .getDocMeta(getSessionRoomId(botSessionId))
+      .catch(() => undefined);
+    if (this.lifecycle.isDisposingOrDisposed) {
+      throw new Error('Bot trigger service is disposed');
+    }
+    if (!sessionRecord?.meta || isLoroRepoDocDeleted(sessionRecord)) {
+      throw new Error('Bot session is unavailable');
+    }
+    const sessionMeta = sessionRecord.meta as SessionMeta;
+    if (sessionMeta.machineId && sessionMeta.machineId !== this.deps.machineId) {
+      throw new Error('Bot is hosted on another machine');
+    }
+    const read = await readVerifiedWorkspaceBotForSessionStrict(
+      this.deps.manager.repo,
       this.deps.workspaceId,
-      botSessionId
+      { ...sessionMeta, id: botSessionId }
     );
     if (this.lifecycle.isDisposingOrDisposed) {
       throw new Error('Bot trigger service is disposed');
     }
-    if (botId) {
-      const [sessionRecord, bot] = await Promise.all([
-        this.deps.manager.repo.getDocMeta(getSessionRoomId(botSessionId)).catch(() => undefined),
-        readWorkspaceBotByIdFromRepo(this.deps.manager.repo, this.deps.workspaceId, botId),
-      ]);
-      const sessionMeta = sessionRecord?.meta as SessionMeta | undefined;
-      if (bot && sessionMeta?.userId && bot.ownerUserId !== sessionMeta.userId) {
+    if (read.status === 'read_error') {
+      throw new Error('Unable to verify Bot ownership');
+    }
+    if (read.status !== 'ok') {
+      throw new Error('Bot not found or ownership could not be verified');
+    }
+    const bot = read.bot;
+    if (bot) {
+      if (bot.isArchived === true) {
+        throw new Error('Bot is archived');
+      }
+      if (bot.machineId !== this.deps.machineId) {
+        throw new Error('Bot is hosted on another machine');
+      }
+      if (
+        !canManageWorkspaceBot(bot, actorUserId) ||
+        bot.ownerUserId !== this.deps.userId ||
+        (sessionMeta.userId && bot.ownerUserId !== sessionMeta.userId)
+      ) {
         throw new Error('Only the Bot owner can manage connectors');
       }
+      return bot.id;
     }
-    return botId;
+    if (sessionMeta.userId && sessionMeta.userId !== actorUserId) {
+      throw new Error('Only the Bot owner can manage connectors');
+    }
+    return null;
   }
 
   /**
@@ -815,7 +852,8 @@ export class BotTriggerService {
 
   async handleAction(
     botSessionId: SessionId,
-    action: BotTriggerAction
+    action: BotTriggerAction,
+    options?: { readonly actorUserId?: string }
   ): Promise<SessionBotTriggersResponse> {
     if (this.lifecycle.isDisposingOrDisposed) {
       return {
@@ -828,7 +866,7 @@ export class BotTriggerService {
     return await this.lifecycle.track(
       (async (): Promise<SessionBotTriggersResponse> => {
         try {
-          const botId = await this.resolveOwnedBotId(botSessionId);
+          const botId = await this.resolveOwnedBotId(botSessionId, options);
           switch (action.kind) {
             case 'status': {
               const connectors = await this.readConnectorStatuses(botSessionId);
@@ -1719,21 +1757,16 @@ export class BotTriggerService {
     }
     const { meta: primaryMeta, cliType, agentType } = primary;
 
-    const effectiveBotId =
-      botId ??
-      (await resolveBotIdForSession(this.deps.manager, this.deps.workspaceId, primarySessionId));
-    const verifiedBot =
-      resolvedVerifiedBot ??
-      (effectiveBotId
-        ? verifyWorkspaceBot(
-            await readWorkspaceBotByIdFromRepo(
-              this.deps.manager.repo,
-              this.deps.workspaceId,
-              effectiveBotId
-            ),
-            this.deps.workspaceId
-          )
-        : null);
+    let verifiedBot = resolvedVerifiedBot;
+    if (!verifiedBot) {
+      const read = await readVerifiedWorkspaceBotForSessionStrict(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        { ...primaryMeta, id: primarySessionId }
+      );
+      verifiedBot = read.status === 'ok' ? read.bot : null;
+    }
+    const effectiveBotId = botId ?? verifiedBot?.id ?? null;
     const botMemory = verifiedBot && !verifiedBot.isArchived ? verifiedBot.memory : undefined;
     const policy = parsePolicy(row.policy_json);
     const config = parseTriggerConfig(row.config_json, this.deps.logger, row.id);
@@ -1999,13 +2032,14 @@ export class BotTriggerService {
           const botId = (turnRow.bot_id as BotId | null) ?? null;
           let primarySessionId = turnRow.primary_session_id as SessionId;
           if (botId) {
-            const bot = await readWorkspaceBotByIdFromRepo(
+            const hostStatus = await resolveBotHostStatus(
               this.deps.manager.repo,
               this.deps.workspaceId,
+              this.deps.machineId,
               botId
             );
-            if (bot && !bot.isArchived) {
-              primarySessionId = bot.activeSessionId;
+            if (hostStatus.kind === 'hosted' && hostStatus.bot) {
+              primarySessionId = hostStatus.bot.activeSessionId;
             }
           }
 
@@ -2445,4 +2479,25 @@ export class BotTriggerService {
       })()
     );
   }
+}
+
+/**
+ * Single daemon-side dispatch entrypoint for `machine/bot-triggers` and local
+ * `session/bot-triggers` control requests. Requires explicit caller identity so remote
+ * and local transports never silently assume an actor.
+ */
+export async function dispatchBotTriggersAction(
+  service: BotTriggerService | undefined,
+  operation: MachineBotTriggersOperation,
+  options: { readonly actorUserId: string }
+): Promise<SessionBotTriggersResponse> {
+  if (!service) {
+    return {
+      type: 'session/bot-triggers_response',
+      sessionId: operation.sessionId,
+      ok: false,
+      error: 'Coordinator trigger service unavailable',
+    };
+  }
+  return await service.handleAction(operation.sessionId, operation.action, options);
 }

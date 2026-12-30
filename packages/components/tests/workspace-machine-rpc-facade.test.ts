@@ -1616,6 +1616,265 @@ describe('rpc-secret peer requirements in the facade', () => {
     expect(res).toMatchObject({ type: 'machine/git-host-control', ok: false });
   });
 
+  it('routes remote machine/bot-triggers end-to-end through real sealed LoroStreamsMachineRpcClient/Server without leaking secrets', async () => {
+    const { LoroStreamsMachineRpcClient, LoroStreamsMachineRpcServer } =
+      await import('@lody/loro-streams-rpc');
+    const remoteSessionId = 'bot-remote-session' as import('@lody/shared').SessionId;
+    const secretValue = 'discord-bot-secret-token-xyz';
+
+    const createChannel = () => {
+      const queued: Array<{ messages: unknown[]; nextOffset: string; upToDate: boolean }> = [];
+      const waiters: Array<
+        (b: { messages: unknown[]; nextOffset: string; upToDate: boolean }) => void
+      > = [];
+      return {
+        push(value: unknown) {
+          const batch = { messages: [value], nextOffset: '1', upToDate: true };
+          const waiter = waiters.shift();
+          if (waiter) waiter(batch);
+          else queued.push(batch);
+        },
+        readJsonLive: async (
+          _id: string,
+          _state: unknown,
+          onBatch: (b: {
+            messages: unknown[];
+            nextOffset: string;
+            upToDate: boolean;
+          }) => Promise<void>,
+          opts?: { signal?: AbortSignal }
+        ) => {
+          while (!opts?.signal?.aborted) {
+            const batch =
+              queued.shift() ??
+              (await new Promise<{ messages: unknown[]; nextOffset: string; upToDate: boolean }>(
+                (resolve, reject) => {
+                  const onAbort = () => reject(new Error('aborted'));
+                  opts?.signal?.addEventListener('abort', onAbort, { once: true });
+                  waiters.push((next) => {
+                    opts?.signal?.removeEventListener('abort', onAbort);
+                    resolve(next);
+                  });
+                }
+              ));
+            await onBatch(batch);
+          }
+        },
+      };
+    };
+
+    const runWithServer = async (controlBotTriggers?: (op: any) => Promise<any>) => {
+      const reqCh = createChannel();
+      const resCh = createChannel();
+      const wireLog: unknown[] = [];
+      const makeStream = (
+        inCh: ReturnType<typeof createChannel>,
+        outCh: ReturnType<typeof createChannel>
+      ) => ({
+        ensureJsonStream: async () => {},
+        appendJson: async (_id: string, value: unknown) => {
+          wireLog.push(value);
+          outCh.push(value);
+          return '1';
+        },
+        readJsonLive: inCh.readJsonLive,
+      });
+      const server = new LoroStreamsMachineRpcServer({
+        logger: { warn: () => {} },
+        workspaceId,
+        machineId: remoteMachineId,
+        streamClient: makeStream(reqCh, resCh) as never,
+        getMachineStatus: vi.fn(),
+        refreshMachineAcpCapabilities: vi.fn(),
+        ...(controlBotTriggers ? { controlBotTriggers } : {}),
+      });
+      const client = new LoroStreamsMachineRpcClient({
+        workspaceId,
+        machineId: remoteMachineId,
+        streamClient: makeStream(resCh, reqCh) as never,
+      });
+      const facade = createWorkspaceMachineRpcFacade({
+        workspaceId,
+        getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> => ({
+          botTriggersControl: 1,
+          rpcSecretV2: 1,
+        }),
+        targetRouter: {
+          getPlaneForMachine: () => 'cloud',
+          resolvePlaneForMachine: async () => 'cloud',
+        },
+        getMachineRpcClient: async () => client,
+      });
+      await server.start();
+      return {
+        facade,
+        wireLog,
+        stop: () => {
+          client.stop();
+          server.stop();
+        },
+      };
+    };
+
+    const received: unknown[] = [];
+    const live = await runWithServer(async (op) => {
+      received.push(op);
+      return {
+        type: 'session/bot-triggers_response' as const,
+        sessionId: op.sessionId,
+        ok: true,
+        connectionId: 'conn_sealed_1',
+      };
+    });
+    try {
+      const res = await live.facade.requestMachineBotTriggers(remoteMachineId, {
+        sessionId: remoteSessionId,
+        action: {
+          kind: 'connection_upsert',
+          payload: {
+            enabled: true,
+            config: {
+              pluginId: 'discord',
+              settings: { applicationId: '1234567890' },
+              channel: {
+                enableDm: true,
+                enableGroupAt: true,
+                replyToMessage: false,
+                accessPolicy: 'owner_only',
+                groupSessionScope: 'per_chat',
+                allowedGroupIds: [],
+              },
+            },
+            secrets: { botToken: secretValue },
+          },
+        },
+      });
+      expect(res).toMatchObject({ ok: true, connectionId: 'conn_sealed_1' });
+      expect(received).toHaveLength(1);
+      expect(JSON.stringify(live.wireLog)).not.toContain(secretValue);
+      expect(JSON.stringify(live.wireLog)).not.toContain('conn_sealed_1');
+    } finally {
+      live.stop();
+    }
+
+    // Encrypted-workspace daemon withholding ordinary controlBotTriggers surfaces a clear error.
+    const withheld = await runWithServer(undefined);
+    try {
+      const refused = await withheld.facade.requestMachineBotTriggers(remoteMachineId, {
+        sessionId: remoteSessionId,
+        action: { kind: 'status' },
+      });
+      expect(refused).toMatchObject({
+        type: 'session/bot-triggers_response',
+        ok: false,
+        error: expect.stringMatching(/Bot trigger remote control unavailable/i),
+      });
+    } finally {
+      withheld.stop();
+    }
+  });
+
+  it('gates remote machine/bot-triggers on botTriggersControl capability and E2EE encrypted channel fail-closed', async () => {
+    const remoteSessionId = 'bot-remote-session' as import('@lody/shared').SessionId;
+    let clientCalled = false;
+
+    const outdatedFacade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> => ({
+        rpcSecretV2: 1,
+      }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        clientCalled = true;
+        return null as never;
+      },
+    });
+    const outdatedRes = await outdatedFacade.requestMachineBotTriggers(remoteMachineId, {
+      sessionId: remoteSessionId,
+      action: { kind: 'status' },
+    });
+    expect(clientCalled).toBe(false);
+    expect(outdatedRes).toMatchObject({
+      type: 'session/bot-triggers_response',
+      ok: false,
+      error: expect.stringMatching(/Update Lody/i),
+    });
+
+    // Encrypted workspace uses requestEncryptedFeature and never falls back to ordinary Streams.
+    const encryptedRequests: unknown[] = [];
+    const e2eeFacade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> => ({
+        botTriggersControl: 1,
+        e2eeRemoteControl: 1,
+      }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      requestEncryptedFeature: async (req) => {
+        encryptedRequests.push(req);
+        return {
+          ok: true,
+          result: {
+            type: 'session/bot-triggers_response',
+            sessionId: remoteSessionId,
+            ok: true,
+            triggers: [],
+          },
+        };
+      },
+      getMachineRpcClient: async () => {
+        clientCalled = true;
+        return null as never;
+      },
+    });
+    const e2eeRes = await e2eeFacade.requestMachineBotTriggers(remoteMachineId, {
+      sessionId: remoteSessionId,
+      action: { kind: 'status' },
+    });
+    expect(clientCalled).toBe(false);
+    expect(e2eeRes).toMatchObject({ ok: true, triggers: [] });
+    expect(encryptedRequests).toEqual([
+      expect.objectContaining({
+        machineId: remoteMachineId,
+        workspaceId,
+        method: 'machine/bot-triggers',
+      }),
+    ]);
+
+    // Encrypted workspace without requestEncryptedFeature fails closed.
+    const e2eeUnavailableFacade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> => ({
+        botTriggersControl: 1,
+        rpcSecretV2: 1,
+      }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        clientCalled = true;
+        return null as never;
+      },
+    });
+    const e2eeUnavailableRes = await e2eeUnavailableFacade.requestMachineBotTriggers(
+      remoteMachineId,
+      {
+        sessionId: remoteSessionId,
+        action: { kind: 'status' },
+      }
+    );
+    expect(clientCalled).toBe(false);
+    expect(e2eeUnavailableRes).toMatchObject({ ok: false });
+  });
+
   it('decrypts large remote Sorbet model catalogs (>30 KB)', async () => {
     const configId = 'sorbet-config' as import('@lody/shared').AgentConfigId;
     const { createRpcSecretRecipient, encryptRpcSecret } = await import('@lody/loro-streams-rpc');
