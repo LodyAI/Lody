@@ -1,11 +1,12 @@
+import { useQuery } from '@tanstack/react-query';
 import { McpAuthenticationView } from './mcp-authentication-view';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import {
   MACHINE_PROTOCOL_CAPABILITIES,
   MCP_AUTHENTICATION_CALLBACK_PASTE_PROTOCOL_VERSION,
   machineSupportsProtocolCapability,
-  type MachineId,
+  mcpConnectionFingerprint,
   type McpAuthenticationResult,
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
@@ -14,6 +15,9 @@ import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { userAtom } from '@/atoms';
 import { openExternalUrl } from '@/lib/native-browser';
+import { useLodyQueryClient } from '@/lib/query-client';
+import { mcpAuthStatusQueryOptions, settingsMachineRpcKeys } from '@/queries/settings';
+import type { McpToolProbe } from './mcp-row-state';
 
 const failed: McpAuthenticationResult = {
   type: 'mcp/authentication',
@@ -43,68 +47,115 @@ export function McpAuthenticationPanel({
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const machineId = useAtomValue(localMachineIdAtom);
   const requesterUserId = useAtomValue(userAtom)?.id;
-  const [status, setStatus] = useState<McpAuthenticationResult>();
+  const workspaceId = runtime?.workspaceId ?? '';
+  const queryClient = useLodyQueryClient();
+  const [localError, setLocalError] = useState(false);
   const [busy, setBusy] = useState(false);
   const [clientId, setClientId] = useState('');
   const [clientSecret, setClientSecret] = useState('');
   const [callbackUrl, setCallbackUrl] = useState('');
   const [callbackRejected, setCallbackRejected] = useState(false);
-  const machine = useAtomValue(
-    getMachineMetaByIdAtomFamily((machineId ?? undefined) as MachineId | undefined)
-  );
+  const machine = useAtomValue(getMachineMetaByIdAtomFamily(machineId ?? undefined));
   const canPasteCallback = machineSupportsProtocolCapability(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.mcpLocalAuthentication,
     MCP_AUTHENTICATION_CALLBACK_PASTE_PROTOCOL_VERSION
   );
   const generation = useRef(0);
-  const ownedAttempt = useRef<string | undefined>(undefined);
+  const ownedAttempt = useRef<{ attemptId: string; server: WorkspaceMcpServerMeta } | undefined>(
+    undefined
+  );
   const currentServer = useRef(server);
   currentServer.current = server;
   const callbacks = useRef({ onStatus, onConnected });
   callbacks.current = { onStatus, onConnected };
   const destination = server.connection?.transport === 'http' ? server.connection.url : '';
 
+  const authStatusQuery = useQuery(
+    mcpAuthStatusQueryOptions({
+      runtime,
+      workspaceId,
+      machineId,
+      requesterUserId,
+      server,
+      enabled: Boolean(runtime && machineId && requesterUserId),
+    }),
+    queryClient
+  );
+
+  const status: McpAuthenticationResult | undefined = localError
+    ? failed
+    : (authStatusQuery.data ?? (authStatusQuery.isError ? failed : undefined));
+
   useEffect(() => {
-    const current = ++generation.current;
-    setStatus(undefined);
+    if (authStatusQuery.data && !localError) {
+      callbacks.current.onStatus(authStatusQuery.data);
+    }
+  }, [authStatusQuery.data, localError]);
+
+  const publish = useCallback(
+    (target: WorkspaceMcpServerMeta, value: McpAuthenticationResult) => {
+      setLocalError(false);
+      if (machineId && requesterUserId) {
+        const key = settingsMachineRpcKeys.mcpAuthStatus(
+          workspaceId,
+          machineId,
+          requesterUserId,
+          target.id,
+          mcpConnectionFingerprint(target.connection)
+        );
+        void queryClient.cancelQueries({ queryKey: key, exact: true });
+        queryClient.setQueryData<McpAuthenticationResult>(key, value);
+      }
+      callbacks.current.onStatus(value);
+    },
+    [machineId, queryClient, requesterUserId, workspaceId]
+  );
+
+  const publishFailure = useCallback(() => {
+    setLocalError(true);
+    callbacks.current.onStatus(failed);
+  }, []);
+
+  useEffect(() => {
+    generation.current++;
+    setLocalError(false);
     setBusy(false);
     setClientId('');
     setClientSecret('');
     setCallbackUrl('');
     setCallbackRejected(false);
-    if (runtime && machineId && requesterUserId)
-      void runtime
-        .requestLocalMcpAuthentication(machineId, {
-          requesterUserId: requesterUserId ?? '',
-          action: 'status',
-          server: currentServer.current,
-        })
-        .then((value) => {
-          if (generation.current === current) {
-            setStatus(value);
-            callbacks.current.onStatus(value);
-          }
-        })
-        .catch(() => {
-          if (generation.current === current) setStatus(failed);
-        });
     return () => {
       // eslint-disable-next-line react-hooks/exhaustive-deps -- This is an RPC epoch counter, not a DOM ref.
       generation.current++;
-      const attemptId = ownedAttempt.current;
+      const attempt = ownedAttempt.current;
       ownedAttempt.current = undefined;
-      if (runtime && machineId && attemptId)
+      if (runtime && machineId && attempt) {
+        const invalidate = () => {
+          if (!requesterUserId) return;
+          void queryClient.invalidateQueries({
+            queryKey: settingsMachineRpcKeys.mcpAuthStatus(
+              workspaceId,
+              machineId,
+              requesterUserId,
+              attempt.server.id,
+              mcpConnectionFingerprint(attempt.server.connection)
+            ),
+            exact: true,
+          });
+        };
         void runtime
           .requestLocalMcpAuthentication(machineId, {
             requesterUserId: requesterUserId ?? '',
             action: 'cancel',
-            server: currentServer.current,
-            attemptId,
+            server: attempt.server,
+            attemptId: attempt.attemptId,
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(invalidate);
+      }
     };
-  }, [runtime, machineId, requesterUserId, server.id, destination]);
+  }, [queryClient, runtime, workspaceId, machineId, requesterUserId, server.id, destination]);
 
   useEffect(() => {
     if (!runtime || !machineId || !requesterUserId || status?.status !== 'waiting')
@@ -120,8 +171,7 @@ export function McpAuthenticationPanel({
           server: currentServer.current,
         });
         if (stopped || generation.current !== current) return;
-        setStatus(value);
-        callbacks.current.onStatus(value);
+        publish(currentServer.current, value);
         if (value.status === 'authorized') {
           ownedAttempt.current = undefined;
           callbacks.current.onConnected(currentServer.current);
@@ -135,12 +185,8 @@ export function McpAuthenticationPanel({
       stopped = true;
       clearTimeout(timer);
     };
-  }, [runtime, machineId, requesterUserId, status?.status]);
+  }, [publish, runtime, machineId, requesterUserId, status?.status]);
 
-  const publish = (value: McpAuthenticationResult) => {
-    setStatus(value);
-    callbacks.current.onStatus(value);
-  };
   const authorize = async () => {
     if (!runtime || !machineId || !requesterUserId || disabled) return;
     const current = ++generation.current;
@@ -164,7 +210,7 @@ export function McpAuthenticationPanel({
         setClientSecret('');
         if (generation.current !== current) return;
         if (configured.status === 'error') {
-          publish(configured);
+          publish(target, configured);
           return;
         }
       }
@@ -184,8 +230,10 @@ export function McpAuthenticationPanel({
           });
         return;
       }
-      ownedAttempt.current = value.attemptId;
-      publish(value);
+      ownedAttempt.current = value.attemptId
+        ? { attemptId: value.attemptId, server: target }
+        : undefined;
+      publish(target, value);
       if (value.authorizationUrl) {
         const url = new URL(value.authorizationUrl);
         if (
@@ -201,11 +249,11 @@ export function McpAuthenticationPanel({
               server: target,
               attemptId: value.attemptId,
             });
-          if (generation.current === current) publish(failed);
+          if (generation.current === current) publishFailure();
         }
       }
     } catch {
-      if (generation.current === current) publish(failed);
+      if (generation.current === current) publishFailure();
     } finally {
       if (generation.current === current) setBusy(false);
     }
@@ -223,16 +271,16 @@ export function McpAuthenticationPanel({
       });
       if (generation.current === current) {
         ownedAttempt.current = undefined;
-        publish(value);
+        publish(currentServer.current, value);
       }
     } catch {
-      if (generation.current === current) publish(failed);
+      if (generation.current === current) publishFailure();
     } finally {
       if (generation.current === current) setBusy(false);
     }
   };
   const complete = async () => {
-    const attemptId = status?.attemptId ?? ownedAttempt.current;
+    const attemptId = status?.attemptId ?? ownedAttempt.current?.attemptId;
     const pasted = callbackUrl.trim();
     if (!runtime || !machineId || !requesterUserId || !attemptId || !pasted) return;
     const current = generation.current;
@@ -253,10 +301,10 @@ export function McpAuthenticationPanel({
       setCallbackUrl('');
       setCallbackRejected(false);
       ownedAttempt.current = undefined;
-      publish(value);
+      publish(currentServer.current, value);
       if (value.status === 'authorized') callbacks.current.onConnected(currentServer.current);
     } catch {
-      if (generation.current === current) publish(failed);
+      if (generation.current === current) publishFailure();
     } finally {
       if (generation.current === current) setBusy(false);
     }
@@ -266,17 +314,30 @@ export function McpAuthenticationPanel({
     const current = generation.current;
     setBusy(true);
     try {
-      await runtime
-        .requestLocalMcpTools(machineId, currentServer.current, requesterUserId)
+      const target = currentServer.current;
+      const toolsResult = await runtime
+        .requestLocalMcpTools(machineId, target, requesterUserId)
         .catch(() => undefined);
+      if (toolsResult && generation.current === current) {
+        queryClient.setQueryData<McpToolProbe>(
+          settingsMachineRpcKeys.mcpTools(
+            workspaceId,
+            machineId,
+            requesterUserId,
+            target.id,
+            mcpConnectionFingerprint(target.connection)
+          ),
+          { status: 'success', tools: toolsResult.tools }
+        );
+      }
       const value = await runtime.requestLocalMcpAuthentication(machineId, {
         requesterUserId: requesterUserId ?? '',
         action: 'status',
-        server: currentServer.current,
+        server: target,
       });
-      if (generation.current === current) publish(value);
+      if (generation.current === current) publish(target, value);
     } catch {
-      if (generation.current === current) publish(failed);
+      if (generation.current === current) publishFailure();
     } finally {
       if (generation.current === current) setBusy(false);
     }

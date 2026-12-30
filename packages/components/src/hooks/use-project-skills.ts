@@ -99,6 +99,12 @@ const EMPTY_INTERNAL_STATE: ProjectSkillsInternalState = {
   stale: false,
 };
 
+const SKILLS_FRESHNESS_WINDOW_MS = 60_000;
+
+function isFreshSkillsCacheEntry(entry: ProjectSkillsCacheEntry, now: number): boolean {
+  return now - entry.fetchedAt < SKILLS_FRESHNESS_WINDOW_MS;
+}
+
 const LOCAL_PROJECT_FINGERPRINT_PREFIX = 'project:';
 const LOCAL_GLOBAL_FINGERPRINT_PREFIX = 'global:';
 
@@ -424,6 +430,16 @@ function projectSkillsFlightKey(key: string, runtime: WorkspaceRuntime | null): 
  * reuses the cached entry, and after it revalidates while cached groups stay
  * on screen.
  */
+function isFreshProjectSkillsEntry(
+  entry: ProjectSkillsCacheEntry,
+  validatedAt: number | undefined
+): boolean {
+  if (validatedAt !== undefined && Date.now() - validatedAt < PROJECT_SKILLS_FRESH_FOR_MS) {
+    return true;
+  }
+  return isFreshSkillsCacheEntry(entry, getServerNow());
+}
+
 function loadProjectSkillsShared(
   context: ProjectSkillsLoadContext,
   force: boolean
@@ -434,12 +450,7 @@ function loadProjectSkillsShared(
     return existing;
   }
   const validatedAt = projectSkillsValidatedAt.get(flightKey);
-  if (
-    !force &&
-    context.cached &&
-    validatedAt !== undefined &&
-    Date.now() - validatedAt < PROJECT_SKILLS_FRESH_FOR_MS
-  ) {
+  if (!force && context.cached && isFreshProjectSkillsEntry(context.cached, validatedAt)) {
     return Promise.resolve(context.cached);
   }
   const promise = loadProjectSkillsEntry(context);
@@ -462,11 +473,19 @@ export function __resetProjectSkillsLoadsForTests(): void {
   projectSkillsValidatedAt.clear();
 }
 
-function seededProjectSkillsState(key: string): ProjectSkillsInternalState {
+function seededProjectSkillsState(
+  key: string,
+  runtime: WorkspaceRuntime | null
+): ProjectSkillsInternalState {
   const cached = peekProjectSkillsCacheEntry(key);
-  return cached
-    ? stateFromCache(cached, 'refreshing')
-    : { status: 'loading', key, rawGroups: [], stale: false };
+  if (!cached) {
+    return { status: 'loading', key, rawGroups: [], stale: false };
+  }
+  const validatedAt = projectSkillsValidatedAt.get(projectSkillsFlightKey(key, runtime));
+  return stateFromCache(
+    cached,
+    isFreshProjectSkillsEntry(cached, validatedAt) ? 'ready' : 'refreshing'
+  );
 }
 
 export function useProjectSkills(
@@ -508,18 +527,16 @@ export function useProjectSkills(
     return null;
   }, [inputKind, inputLocalProjectId, inputMachineId, inputRepoFullName, inputWorkspaceId]);
   const [refreshNonce, setRefreshNonce] = useState(0);
+  const handledRefreshNonceRef = useRef(0);
   const [loadedState, setState] = useState<ProjectSkillsInternalState>(EMPTY_INTERNAL_STATE);
-  const forceRefreshRef = useRef(false);
   const scanDirs = useMemo(() => getSkillScanCandidateDirs(), []);
   const registeredDirs = useMemo(
     () => getRegisteredDirsForSource(source, agentConfigs),
     [agentConfigs, source]
   );
   const refresh = useCallback(() => {
-    forceRefreshRef.current = true;
     setRefreshNonce((value) => value + 1);
   }, []);
-
   const baseCacheKey = useMemo(() => {
     if (!source || !requestedByUserId) {
       return null;
@@ -556,24 +573,28 @@ export function useProjectSkills(
       ? EMPTY_INTERNAL_STATE
       : loadedState.key === sourceCacheKey
         ? loadedState
-        : seededProjectSkillsState(sourceCacheKey);
+        : seededProjectSkillsState(sourceCacheKey, runtime);
   const groups = useMemo(
     () => annotateAndSortGroups(state.rawGroups, registeredDirs),
     [registeredDirs, state.rawGroups]
   );
   useEffect(() => {
-    const force = forceRefreshRef.current;
-    forceRefreshRef.current = false;
     if (!source || !sourceCacheKey) {
       setState(EMPTY_INTERNAL_STATE);
       return undefined;
     }
 
     const key = sourceCacheKey;
+    const force = refreshNonce > handledRefreshNonceRef.current;
     let cancelled = false;
     void (async () => {
-      const cached = await readProjectSkillsCacheEntry(key);
+      const cached = peekProjectSkillsCacheEntry(key) ?? (await readProjectSkillsCacheEntry(key));
       if (cancelled) {
+        return;
+      }
+      const validatedAt = projectSkillsValidatedAt.get(projectSkillsFlightKey(key, runtime));
+      if (!force && cached && isFreshProjectSkillsEntry(cached, validatedAt)) {
+        setState(stateFromCache(cached, 'ready'));
         return;
       }
       setState(
@@ -595,20 +616,27 @@ export function useProjectSkills(
           force
         );
         if (!cancelled) {
+          handledRefreshNonceRef.current = refreshNonce;
           setState(stateFromCache(entry, 'ready'));
         }
       } catch (error) {
         if (cancelled) {
           return;
         }
+        handledRefreshNonceRef.current = refreshNonce;
         const message = error instanceof Error ? error.message : String(error);
-        setState((previous) => ({
-          ...previous,
-          key,
-          status: 'error',
-          error: message,
-          stale: previous.key === key && previous.rawGroups.length > 0,
-        }));
+        setState((previous) => {
+          const sameKey = previous.key === key;
+          const rawGroups = sameKey ? previous.rawGroups : [];
+          return {
+            ...(sameKey ? previous : EMPTY_INTERNAL_STATE),
+            key,
+            rawGroups,
+            status: 'error',
+            error: message,
+            stale: rawGroups.length > 0,
+          };
+        });
       }
     })();
 

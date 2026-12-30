@@ -12,7 +12,10 @@ import {
   AuthenticatedConvexContext,
   type AuthenticatedConvexContextValue,
 } from '../src/hooks/use-authenticated-convex';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { createTestQueryClient } from '../src/lib/query-client';
 import {
+  isRetainableAcrossRemount,
   useRecoverableConvexQuery,
   useOptionalRecoverableConvexQuery,
   usePublicConvexQuery,
@@ -478,5 +481,218 @@ describe('useRecoverableConvexQuery', () => {
     expect(container.textContent).toContain("This part couldn't be shown");
     expect(container.textContent).not.toContain('CONVEX');
     expect(container.textContent).not.toContain('Server Error');
+  });
+
+  it('serves cached data from QueryClient across remounts for allowlisted UI queries and updates on fresh delivery', async () => {
+    const queryClient = createTestQueryClient();
+    const allowlistedQuery = makeFunctionReference<'query', { id: string }, { label: string }>(
+      'feedback:listMine'
+    );
+    function AllowlistedConsumer() {
+      const value = useRecoverableConvexQuery(allowlistedQuery, { id: 'project-1' });
+      return <div>{value?.label ?? 'local loading'}</div>;
+    }
+    const renderInQueryClient = (mounted: boolean) => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AuthenticatedConvexContext.Provider value={context}>
+            {mounted ? <AllowlistedConsumer /> : null}
+          </AuthenticatedConvexContext.Provider>
+        </QueryClientProvider>
+      );
+    };
+
+    mocks.queryResult = { label: 'cached-v1' };
+    await act(async () => renderInQueryClient(true));
+    expect(container.textContent).toBe('cached-v1');
+
+    // Unmount and clear Convex local result so remount observes `undefined` initially.
+    await act(async () => renderInQueryClient(false));
+    mocks.queryResult = undefined;
+
+    await act(async () => renderInQueryClient(true));
+    expect(container.textContent).toBe('cached-v1');
+
+    await deliver({ label: 'fresh-v2' });
+    expect(container.textContent).toBe('fresh-v2');
+
+    // A different auth session must never read the previous session's cached entry.
+    await act(async () => renderInQueryClient(false));
+    mocks.queryResult = undefined;
+    context = { ...context, authSessionId: 'session-2' };
+    await act(async () => renderInQueryClient(true));
+    expect(container.textContent).toBe('local loading');
+  });
+
+  it('preserves explicit null query results across remounts via the SWR envelope', async () => {
+    const queryClient = createTestQueryClient();
+    const nullableQuery = makeFunctionReference<'query', { id: string }, { label: string } | null>(
+      'referrals:getOverview'
+    );
+
+    function NullableConsumer() {
+      const value = useRecoverableConvexQuery(nullableQuery, { id: 'missing' });
+      return (
+        <div>
+          {value === undefined ? 'loading' : value === null ? 'explicit-null' : value.label}
+        </div>
+      );
+    }
+
+    const renderNullable = (mounted: boolean) => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AuthenticatedConvexContext.Provider value={context}>
+            {mounted ? <NullableConsumer /> : null}
+          </AuthenticatedConvexContext.Provider>
+        </QueryClientProvider>
+      );
+    };
+
+    mocks.queryResult = null;
+    await act(async () => renderNullable(true));
+    expect(container.textContent).toBe('explicit-null');
+
+    await act(async () => renderNullable(false));
+    mocks.queryResult = undefined;
+
+    await act(async () => renderNullable(true));
+    expect(container.textContent).toBe('explicit-null');
+  });
+
+  it('uses a fail-closed allowlist so only approved UI queries retain across remounts', async () => {
+    for (const allowed of [
+      'feedback:listMine',
+      'usage:getWorkspaceUsageTimeline',
+      'usage:getWorkspaceUsageSummary',
+      'usage:getWorkspaceUsageCalendar',
+      'usage:getWorkspaceUsageDay',
+      'referrals:getOverview',
+      'referrals:listLedger',
+      'github:getWorkspaceRepositories',
+      'github:listWorkspaceReposWithStatus',
+      'github:getPrCacheVersions',
+      'inbox:listMine',
+    ]) {
+      expect(isRetainableAcrossRemount(allowed)).toBe(true);
+    }
+
+    for (const blocked of [
+      'cloudMachines:listReadyForWorkspace',
+      'usage:getWorkspaceUsageSummaryBundleFromCliToken',
+      'usage:getWorkspaceUsageTimelineFromCliToken',
+      'machines:listVisibleMachines',
+      'machines:listSessionAccess',
+      'localProjects:listVisibleLocalProjects',
+      'machinePairing:getRequest',
+      'workspaceMembers:list',
+      'sessionSharing:list',
+      'sessionSharing:getManagement',
+      'referrals:getCheckoutOffer',
+      'auth:getSession',
+      'auth:getWorkspaceAccessBySlug',
+      'billing:getPlan',
+      'billing:getWorkspaceBillingEntitlement',
+      'machineCredentials:getMachineCredentialState',
+      'promptShortcuts:listAccessibleDocuments',
+      'e2ee:getState',
+      'e2eeWorkspaces:describe',
+      'e2eeMembers:workspaces',
+      'cloudMachines:getWorkspaceAccess',
+      'workspaceJoinRequests:getOwnerState',
+      'inbox:getSharingReviewState',
+      'teamPolicy:canExport',
+    ]) {
+      expect(isRetainableAcrossRemount(blocked)).toBe(false);
+    }
+
+    const queryClient = createTestQueryClient();
+    const blockedQueries = [
+      makeFunctionReference<'query', { id: string }, { label: string }>('e2eeWorkspaces:describe'),
+      makeFunctionReference<'query', { id: string }, { label: string }>(
+        'cloudMachines:getWorkspaceAccess'
+      ),
+      makeFunctionReference<'query', { id: string }, { label: string }>(
+        'machines:listVisibleMachines'
+      ),
+      makeFunctionReference<'query', { id: string }, { label: string }>(
+        'referrals:getCheckoutOffer'
+      ),
+      makeFunctionReference<'query', { id: string }, { label: string }>('teamPolicy:canExport'),
+    ];
+
+    for (const blockedQuery of blockedQueries) {
+      function BlockedConsumer() {
+        const value = useRecoverableConvexQuery(blockedQuery, { id: 'ws-1' });
+        return <div>{value?.label ?? 'local loading'}</div>;
+      }
+
+      const renderBlocked = (mounted: boolean) => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <AuthenticatedConvexContext.Provider value={context}>
+              {mounted ? <BlockedConsumer /> : null}
+            </AuthenticatedConvexContext.Provider>
+          </QueryClientProvider>
+        );
+      };
+
+      mocks.queryResult = { label: 'secret-access' };
+      await act(async () => renderBlocked(true));
+      expect(container.textContent).toBe('secret-access');
+
+      await act(async () => renderBlocked(false));
+      mocks.queryResult = undefined;
+
+      await act(async () => renderBlocked(true));
+      expect(container.textContent).toBe('local loading');
+    }
+  });
+
+  it('evicts SWR cache entries on non-auth query errors and confirmed logout', async () => {
+    const queryClient = createTestQueryClient();
+    const allowlistedQuery = makeFunctionReference<'query', { id: string }, { label: string }>(
+      'usage:getWorkspaceUsageSummary'
+    );
+    function AllowlistedConsumer() {
+      const value = useRecoverableConvexQuery(allowlistedQuery, { id: 'project-1' });
+      return <div>{value?.label ?? 'local loading'}</div>;
+    }
+    const renderInQueryClient = (mounted: boolean) => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AuthenticatedConvexContext.Provider value={context}>
+            {mounted ? <AllowlistedConsumer /> : null}
+          </AuthenticatedConvexContext.Provider>
+        </QueryClientProvider>
+      );
+    };
+
+    mocks.queryResult = { label: 'before-error' };
+    await act(async () => renderInQueryClient(true));
+    expect(container.textContent).toBe('before-error');
+
+    // Non-auth structured error must evict the cached SWR snapshot.
+    await deliver(new ConvexError('Permission denied'));
+    expect(container.textContent).toBe('local loading');
+
+    await act(async () => renderInQueryClient(false));
+    mocks.queryResult = undefined;
+    await act(async () => renderInQueryClient(true));
+    expect(container.textContent).toBe('local loading');
+
+    // Re-populate and verify confirmedUnauthenticated also evicts the SWR entry.
+    await deliver({ label: 'before-logout' });
+    expect(container.textContent).toBe('before-logout');
+
+    context = {
+      ...context,
+      isAuthenticated: false,
+      isLoading: false,
+      confirmedUnauthenticated: true,
+    };
+    await act(async () => renderInQueryClient(true));
+    expect(container.textContent).toBe('local loading');
+    expect(queryClient.getQueryCache().findAll({ queryKey: ['convex-swr'] })).toHaveLength(0);
   });
 });
