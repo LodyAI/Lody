@@ -2868,3 +2868,59 @@ fn a_window_that_is_up_to_date_receives_only_what_changed() {
         .unwrap();
     assert_eq!(changes_since(version.as_deref()).0, 2);
 }
+
+#[test]
+fn suspended_hub_cannot_move_or_register_folders_after_another_hub_opens() {
+    use lody_ports::LocalWorkspacesPort;
+
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _guard = rt.enter();
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let active = temp.path().join("active");
+    let other = temp.path().join("other");
+    std::fs::create_dir(&active).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let manifest = active.join("lody-workspace.json");
+    let registry = data.join("local-workspaces.json");
+    let mid = MachineId("m_lw_suspend".into());
+    let ws = WorkspaceId("lw_active".into());
+    let second = WorkspaceId("lw_new".into());
+    let old = LoroEngineHub::open_dir(&data, mid.clone()).unwrap();
+    old.create(&ws, &active, "Active").unwrap();
+    rt.block_on(old.suspend_storage()).unwrap();
+    let current = LoroEngineHub::open_dir(&data, mid).unwrap();
+
+    // set_moved used to rewrite the manifest before detach reported the shutdown.
+    let before = std::fs::read(&manifest).unwrap();
+    let folders = std::fs::read(&registry).unwrap();
+    let moved = old.set_moved(&ws, &WorkspaceId("ws_stale".into()));
+    assert_eq!(moved.unwrap_err().kind, PortErrorKind::Unavailable);
+    assert_eq!(std::fs::read(&manifest).unwrap(), before);
+    assert_eq!(
+        old.create(&second, &other, "Stale").unwrap_err().kind,
+        PortErrorKind::Unavailable
+    );
+    assert_eq!(old.close(&ws).unwrap_err().kind, PortErrorKind::Unavailable);
+    assert_eq!(
+        old.open(&active).unwrap_err().kind,
+        PortErrorKind::Unavailable
+    );
+    assert_eq!(std::fs::read(&registry).unwrap(), folders);
+    assert!(std::fs::read_dir(&other).unwrap().next().is_none());
+
+    current.create(&second, &other, "New").unwrap();
+    current
+        .set_moved(&ws, &WorkspaceId("ws_fresh".into()))
+        .unwrap();
+    let updated: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(updated["movedTo"], "ws_fresh");
+    assert!(current.directory(&ws).is_none());
+    current.close(&second).unwrap();
+    let folders = std::fs::read(&registry).unwrap();
+    assert_eq!(
+        old.open(&other).unwrap_err().kind,
+        PortErrorKind::Unavailable
+    );
+    assert_eq!(std::fs::read(&registry).unwrap(), folders);
+}

@@ -8,7 +8,13 @@ import Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import { Identity } from '@loro-dev/roost';
 import { fromApplicationJson } from '@loro-dev/roost/lody-history';
-import { createRoostHistoryReader } from '@lody/shared/session-data';
+import { createRoostHistoryReader, type SessionEntry } from '@lody/shared/session-data';
+import {
+  RoostDispatchIndex,
+  inspectHistoryEntry,
+  type RoostDispatchRow,
+} from '../src/session/roost-dispatch-index';
+import { dispatchEntry } from '../src/session/session-dispatch-history';
 import { createRoostReadPort } from '../src/session/roost-history-port';
 import { RoostNativeClient } from '@loro-dev/roost-node';
 import { reportRoostHistoryFailure } from '../src/session/roost-history-diagnostics';
@@ -1004,20 +1010,47 @@ describe('legacy Rust turn record read-only projection', () => {
     });
   }, 30000);
 
-  it('traverses >40 mixed physical primaries via small tail/older/oldest/newer pages without duplicates, gaps, or rewrites', async () => {
+  const pageCases = [
+    {
+      name: 'mixed pages without a checkpoint',
+      workspaceId: 'lw_11112222333344445555666677778888',
+      sessionId: 'sess-legacy-rust-multipage',
+      physicalCount: 45,
+      expandedLegacyIndices: new Set([0, 4, 5, 40, 44]),
+      canceledLegacyIndex: 12,
+      writeStaleCheckpoint: false,
+    },
+    {
+      name: 'older compact records omitted by a checkpoint at the current cursor',
+      workspaceId: 'lw_22223333444455556666777788889999',
+      sessionId: 'sess-legacy-rust-stale-checkpoint',
+      physicalCount: 43,
+      expandedLegacyIndices: new Set([0, 1]),
+      canceledLegacyIndex: -1,
+      writeStaleCheckpoint: true,
+    },
+  ];
+  const verifyPages = async (testCase: (typeof pageCases)[number]) => {
+    const {
+      workspaceId,
+      sessionId,
+      physicalCount,
+      expandedLegacyIndices,
+      canceledLegacyIndex,
+      writeStaleCheckpoint,
+    } = testCase;
     const { NodeLodyHistory } = await import('@loro-dev/roost/lody-history');
-    const physicalCount = 45;
-    const expandedLegacyIndices = new Set([0, 4, 5, 40, 44]);
-    const canceledLegacyIndex = 12;
     const expectedIds: string[] = [];
     const rawById = new Map<string, Record<string, unknown>>();
     let initialCursor = 0n;
 
     await withLegacySessionFixture({
-      workspaceId: 'lw_11112222333344445555666677778888',
-      sessionId: 'sess-legacy-rust-multipage',
+      workspaceId,
+      sessionId,
       seed: async ({ streamId, owner, client }) => {
-        const history = new NodeLodyHistory(client.stream(streamId), owner);
+        const stream = client.stream(streamId);
+        const history = new NodeLodyHistory(stream, owner);
+        const standardRows: RoostDispatchRow[] = [];
         for (let i = 0; i < physicalCount; i += 1) {
           const id = `mp-${String(i).padStart(2, '0')}`;
           if (expandedLegacyIndices.has(i)) {
@@ -1064,26 +1097,49 @@ describe('legacy Rust turn record read-only projection', () => {
             );
           } else {
             const isUser = i % 2 === 0;
+            const entry: SessionEntry = {
+              id,
+              role: isUser ? 'user' : 'assistant',
+              timestamp: `2026-10-03T00:00:${String(i).padStart(2, '0')}.000Z`,
+              ...(isUser ? { status: 'handled' as const } : { finished: true }),
+              items: [{ type: 'text', text: `node entry ${i}` }],
+              fileDiff: [],
+            };
             expectedIds.push(id);
-            await history.accept(
+            const accepted = await history.accept(
               {
                 kind: 'message',
                 businessId: id,
                 segmentId: 'primary',
                 parents: [],
-                content: fromApplicationJson({
-                  id,
-                  role: isUser ? 'user' : 'assistant',
-                  timestamp: `2026-10-03T00:00:${String(i).padStart(2, '0')}.000Z`,
-                  ...(isUser ? { status: 'handled' } : { finished: true }),
-                  items: [{ type: 'text', text: `node entry ${i}` }],
-                }),
+                content: fromApplicationJson(entry),
               },
               { seal: true }
             );
+            if (writeStaleCheckpoint) {
+              standardRows.push({
+                position: standardRows.length,
+                entry: dispatchEntry(entry),
+                inspection: inspectHistoryEntry(entry),
+                segments: [
+                  { turnId: Buffer.from(accepted.turnId).toString('hex'), segmentId: 'primary' },
+                ],
+              });
+            }
           }
         }
         initialCursor = await history.observedEventCursor();
+        if (writeStaleCheckpoint) {
+          // Old Node excluded records with no role from the dispatch index.
+          await new RoostDispatchIndex(stream).rebuild(
+            initialCursor,
+            standardRows.length,
+            (async function* () {
+              yield standardRows;
+            })(),
+            async () => {}
+          );
+        }
       },
       run: async ({ dbPath, streamId, owner, services }) => {
         const history = services.sessionData.history;
@@ -1130,6 +1186,10 @@ describe('legacy Rust turn record read-only projection', () => {
           }
           expect(fwdPage.hasMoreNewer).toBe(false);
           expect(fwdIds).toEqual(expectedIds);
+          if (writeStaleCheckpoint) {
+            expect((await history.readTurn('mp-00')).state).toBe('ready');
+            expect((await history.readTurn('assistant:mp-00')).state).toBe('ready');
+          }
           expect(fullReadSpy).not.toHaveBeenCalled();
         } finally {
           fullReadSpy.mockRestore();
@@ -1165,5 +1225,7 @@ describe('legacy Rust turn record read-only projection', () => {
         }
       },
     });
-  }, 30000);
+  };
+
+  it.each(pageCases)('pages both ways without gaps or rewrites, $name', verifyPages, 30000);
 });

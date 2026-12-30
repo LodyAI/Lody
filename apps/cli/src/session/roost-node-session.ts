@@ -1723,7 +1723,12 @@ const createNodeServicesForLease = async (
       if (
         dispatchCheckpoint?.header.cursor === cursor.toString() &&
         dispatchCheckpoint.header.count >= dedupedPageEntries.length &&
-        dispatchCheckpoint.header.count <= rawNextCount
+        // Older Node checkpoints excluded compact Rust turns. Even at this cursor they
+        // cannot explain a count below the physical total. Recount those local pages
+        // before deciding that the entire history is writable and needs no projection.
+        (allowLegacyRustRecords
+          ? dispatchCheckpoint.header.count === rawNextCount
+          : dispatchCheckpoint.header.count <= rawNextCount)
       ) {
         nextCount = dispatchCheckpoint.header.count;
         knownExcludedPrimaryCount = {

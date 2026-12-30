@@ -288,7 +288,7 @@ pub struct LoroEngineHub {
     /// Workspaces/machines registered via `register_local_machine`, for capability republication.
     pub(crate) registered_machines: RwLock<BTreeSet<(WorkspaceId, String)>>,
     /// Kept last so `RepoEngine` drops and releases `loro/files.lock` before releasing this lock.
-    local_writer_lock: Mutex<Option<crate::local_writer_lock::LocalWriterLock>>,
+    local_writer_lock: tokio::sync::RwLock<Option<crate::local_writer_lock::LocalWriterLock>>,
 }
 
 fn archive_machine_restore(root: &Path, ws: &WorkspaceId, bytes: &[u8]) -> std::io::Result<()> {
@@ -491,7 +491,7 @@ impl LoroEngineHub {
             clock: RwLock::new(None),
             host_node_version: RwLock::new(None),
             registered_machines: RwLock::new(BTreeSet::new()),
-            local_writer_lock: Mutex::new(Some(local_writer_lock)),
+            local_writer_lock: tokio::sync::RwLock::new(Some(local_writer_lock)),
         });
         hub.import_node_workspaces(data_dir);
         Ok(hub)
@@ -544,7 +544,7 @@ impl LoroEngineHub {
             clock: RwLock::new(None),
             host_node_version: RwLock::new(None),
             registered_machines: RwLock::new(BTreeSet::new()),
-            local_writer_lock: Mutex::new(None),
+            local_writer_lock: tokio::sync::RwLock::new(None),
         })
     }
 
@@ -747,15 +747,39 @@ impl LoroEngineHub {
         &self.engine
     }
 
+    /// Direct filesystem operations are outside RepoEngine's drain. Keep this permit
+    /// through the last write or cleanup so shutdown cannot hand off the directory early.
+    pub(crate) fn local_write_permit(
+        &self,
+    ) -> PortResult<crate::local_writer_lock::LocalWritePermit<'_>> {
+        let unavailable =
+            || PortError::new(PortErrorKind::Unavailable, "local storage is not active");
+        let writer = self
+            .local_writer_lock
+            .try_read()
+            .map_err(|_| unavailable())?;
+        if self.engine.lifecycle_state() != loro_repo_engine::EngineLifecycleState::Active {
+            return Err(unavailable());
+        }
+        tokio::sync::RwLockReadGuard::try_map(writer, Option::as_ref).map_err(|_| unavailable())
+    }
+
     /// Terminal shutdown. Reopen a fresh hub to reacquire both locks before writing again.
     /// Background owners can retain an Arc after storage has already been drained.
     pub async fn suspend_storage(&self) -> PortResult<()> {
-        let report = self
-            .engine
-            .suspend(SuspendOptions::default())
-            .await
-            .map_err(map_v2_err)?;
-        let mut writer = self.local_writer_lock.lock();
+        let options = SuspendOptions::default();
+        // A queued writer closes admission to new file operations. Never block the
+        // executor on a filesystem writer or unlock on timeout or incomplete drain.
+        let mut writer =
+            tokio::time::timeout(options.drain_timeout, self.local_writer_lock.write())
+                .await
+                .map_err(|_| {
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        "local file writes did not drain during shutdown",
+                    )
+                })?;
+        let report = self.engine.suspend(options).await.map_err(map_v2_err)?;
         if !report.all_storage_released || (writer.is_some() && !report.directory_lock_released) {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
@@ -1482,6 +1506,7 @@ impl LoroEngineHub {
         // Retain the original Flock including clocks outside every synced namespace.
         // No plaintext state is imported. The empty doc goes first so Meta remains
         // the retry signal across interruption until both rooms are safe.
+        let _permit = self.local_write_permit()?;
         archive_machine_restore(root, ws, &bytes).map_err(|error| {
             PortError::new(
                 PortErrorKind::Unavailable,

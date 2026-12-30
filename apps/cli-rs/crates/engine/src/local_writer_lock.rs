@@ -1,4 +1,5 @@
 use lody_ports::{PortError, PortErrorKind, PortResult};
+use parking_lot::Mutex;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,8 +16,11 @@ pub(crate) const LOCAL_WRITER_LOCK_FILENAME: &str = "local-writer.sqlite3";
 /// On process crash, the OS releases the SQLite advisory lock automatically.
 pub(crate) struct LocalWriterLock {
     // Declared last on `LoroEngineHub` so `RepoEngine` closes before this lock drops.
-    _conn: Connection,
+    // A write permit shares only the lifetime of the transaction, never its connection.
+    _conn: Mutex<Connection>,
 }
+
+pub(crate) type LocalWritePermit<'a> = tokio::sync::RwLockReadGuard<'a, LocalWriterLock>;
 
 impl LocalWriterLock {
     pub(crate) fn path(data_dir: &Path) -> PathBuf {
@@ -81,7 +85,9 @@ impl LocalWriterLock {
                 )
             }
         })?;
-        Ok(Self { _conn: conn })
+        Ok(Self {
+            _conn: Mutex::new(conn),
+        })
     }
 }
 

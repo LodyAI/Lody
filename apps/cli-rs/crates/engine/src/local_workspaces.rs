@@ -107,6 +107,40 @@ impl LoroEngineHub {
         write_json(&data_dir.join(REGISTRY_FILE), &registry)
     }
 
+    fn close_folder(
+        &self,
+        workspace_id: &WorkspaceId,
+        moved_to: Option<&WorkspaceId>,
+    ) -> PortResult<()> {
+        let mut entries = self.local_workspaces.lock();
+        let Some(index) = entries
+            .iter()
+            .position(|entry| entry.workspace_id == workspace_id.0 && !entry.closed)
+        else {
+            if moved_to.is_some() {
+                return Ok(());
+            }
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("{} is not a workspace in a folder", workspace_id.0),
+            ));
+        };
+        let _permit = self.local_write_permit()?;
+        if let Some(target) = moved_to {
+            let path = entries[index].directory.join(MANIFEST_FILE);
+            if let Some(mut manifest) = read_json::<Manifest>(&path)? {
+                manifest.moved_to = Some(target.0.clone());
+                write_json(&path, &manifest)?;
+            }
+        }
+        if entries[index].failure.is_none() {
+            self.detach_folder(&workspace_id.0)?;
+        }
+        entries[index].closed = true;
+        entries[index].failure = Some(LocalWorkspaceState::Missing);
+        self.save_local_workspaces(&entries)
+    }
+
     fn detach_folder(&self, workspace_id: &str) -> PortResult<()> {
         tokio::runtime::Handle::current()
             .block_on(self.engine().detach_namespace_dir(workspace_id))
@@ -133,6 +167,7 @@ impl LocalWorkspacesPort for LoroEngineHub {
         directory: &Path,
         name: &str,
     ) -> PortResult<LocalWorkspace> {
+        let _permit = self.local_write_permit()?;
         let mut entries = self.local_workspaces.lock();
         let directory = absolute(directory)?;
         let manifest_path = directory.join(MANIFEST_FILE);
@@ -166,6 +201,7 @@ impl LocalWorkspacesPort for LoroEngineHub {
     }
 
     fn open(&self, directory: &Path) -> PortResult<LocalWorkspace> {
+        let _permit = self.local_write_permit()?;
         let mut entries = self.local_workspaces.lock();
         let directory = absolute(directory)?;
         let Some(manifest) = read_json::<Manifest>(&directory.join(MANIFEST_FILE))? else {
@@ -224,34 +260,11 @@ impl LocalWorkspacesPort for LoroEngineHub {
     }
 
     fn close(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
-        let mut entries = self.local_workspaces.lock();
-        let Some(index) = entries
-            .iter()
-            .position(|entry| entry.workspace_id == workspace_id.0 && !entry.closed)
-        else {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                format!("{} is not a workspace in a folder", workspace_id.0),
-            ));
-        };
-        if entries[index].failure.is_none() {
-            self.detach_folder(&workspace_id.0)?;
-        }
-        entries[index].closed = true;
-        entries[index].failure = Some(LocalWorkspaceState::Missing);
-        self.save_local_workspaces(&entries)
+        self.close_folder(workspace_id, None)
     }
 
     fn set_moved(&self, workspace_id: &WorkspaceId, target: &WorkspaceId) -> PortResult<()> {
-        let Some(directory) = self.directory(workspace_id) else {
-            return Ok(());
-        };
-        let path = directory.join(MANIFEST_FILE);
-        if let Some(mut manifest) = read_json::<Manifest>(&path)? {
-            manifest.moved_to = Some(target.0.clone());
-            write_json(&path, &manifest)?;
-        }
-        self.close(workspace_id)
+        self.close_folder(workspace_id, Some(target))
     }
 
     fn directory(&self, workspace_id: &WorkspaceId) -> Option<PathBuf> {

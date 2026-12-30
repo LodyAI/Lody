@@ -15,7 +15,8 @@ use std::{
 type Rows = BTreeMap<String, Value>;
 type StoreGuard<'a> = parking_lot::MutexGuard<'a, BTreeMap<WorkspaceId, AgentStore>>;
 
-pub(crate) struct AgentStoreFile {
+pub(crate) struct AgentStoreFile<'a> {
+    _permit: crate::local_writer_lock::LocalWritePermit<'a>,
     path: PathBuf,
     encrypted_owner: Option<String>,
 }
@@ -314,7 +315,12 @@ impl AgentStore {
         }
         Ok(())
     }
-    fn load(root: &Path, ws: &WorkspaceId, mid: &str, file: &AgentStoreFile) -> PortResult<Self> {
+    fn load(
+        root: &Path,
+        ws: &WorkspaceId,
+        mid: &str,
+        file: &AgentStoreFile<'_>,
+    ) -> PortResult<Self> {
         let store: Self = match fs::read(&file.path) {
             Ok(bytes) => {
                 let mut store: Self = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
@@ -371,7 +377,7 @@ impl AgentStore {
         store.validate_loaded(mid)?;
         Ok(store)
     }
-    pub(crate) fn persist(&self, file: &AgentStoreFile) -> PortResult<()> {
+    pub(crate) fn persist(&self, file: &AgentStoreFile<'_>) -> PortResult<()> {
         let path = &file.path;
         let dir = path.parent().ok_or_else(unavailable)?;
         let mut builder = fs::DirBuilder::new();
@@ -652,7 +658,7 @@ impl AgentStore {
     }
 }
 impl LoroEngineHub {
-    fn owner_file(&self, ws: &WorkspaceId) -> PortResult<AgentStoreFile> {
+    fn owner_file(&self, ws: &WorkspaceId) -> PortResult<AgentStoreFile<'_>> {
         let dir = self
             .data_dir()
             .and_then(Path::parent)
@@ -683,6 +689,7 @@ impl LoroEngineHub {
         };
         let digest = hex::encode(Sha256::digest(identity.to_string()));
         Ok(AgentStoreFile {
+            _permit: self.local_write_permit()?,
             path: dir.join(format!("{digest}.json")),
             encrypted_owner: encrypted.then_some(digest),
         })
@@ -692,7 +699,7 @@ impl LoroEngineHub {
     pub(crate) fn lock_agent_store(
         &self,
         ws: &WorkspaceId,
-    ) -> PortResult<(AgentStoreFile, StoreGuard<'_>)> {
+    ) -> PortResult<(AgentStoreFile<'_>, StoreGuard<'_>)> {
         let mut stores = self.agents.lock();
         let file = self.owner_file(ws)?;
         if stores
@@ -1012,7 +1019,7 @@ impl LoroEngineHub {
         stores: &mut BTreeMap<WorkspaceId, AgentStore>,
         ws: &WorkspaceId,
         mid: &str,
-        file: &AgentStoreFile,
+        file: &AgentStoreFile<'_>,
         room: &RoomKey,
     ) -> PortResult<()> {
         self.load_and_migrate_store_report(stores, ws, mid, file, room)
@@ -1024,7 +1031,7 @@ impl LoroEngineHub {
         stores: &mut BTreeMap<WorkspaceId, AgentStore>,
         ws: &WorkspaceId,
         mid: &str,
-        file: &AgentStoreFile,
+        file: &AgentStoreFile<'_>,
         room: &RoomKey,
     ) -> PortResult<bool> {
         let keep_all = file.encrypted_owner.is_none();
@@ -1787,6 +1794,53 @@ mod republish_tests {
             cfg.is_some(),
             "cached unmigrated store must not hide synced config from read_agent_config"
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_an_admitted_agent_write_and_fences_late_saves_after_reopen() {
+        use std::task::{Context, Waker};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mid = "m-drain";
+        let ws = WorkspaceId("local".into());
+        let open = || LoroEngineHub::open_dir(dir.path(), MachineId(mid.into()));
+        let old = open().expect("old hub");
+        let file = old.owner_file(&ws).expect("admitted agent update");
+        let path = file.path.clone();
+        let mut shutdown = std::pin::pin!(old.suspend_storage());
+        // Queue shutdown deterministically while the previous write owns its file.
+        assert!(
+            shutdown
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!(
+            matches!(old.owner_file(&ws), Err(error) if error.kind == PortErrorKind::Unavailable)
+        );
+        assert!(matches!(open(), Err(error) if error.kind == PortErrorKind::Conflict));
+        AgentStore {
+            version: 1,
+            migrated: true,
+            ..AgentStore::default()
+        }
+        .persist(&file)
+        .expect("finish the admitted write");
+        drop(file);
+        shutdown.await.expect("storage released");
+
+        let current = open().expect("fresh hub");
+        let save = |op, id| save_op(op, id, id, mid, Value::Null);
+        let saved = current
+            .control_agents(&ws, save("11111111-1111-4111-8111-111111111111", "fresh"))
+            .expect("save on new hub");
+        assert_eq!(saved["ok"], true);
+        let committed = fs::read(&path).expect("new agent store");
+        let late = old
+            .control_agents(&ws, save("22222222-2222-4222-8222-222222222222", "late"))
+            .expect_err("old writer refused");
+        assert_eq!(late.kind, PortErrorKind::Unavailable);
+        assert_eq!(fs::read(&path).expect("agent store intact"), committed);
     }
 
     #[test]
