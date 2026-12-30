@@ -198,11 +198,13 @@ async function countMessagesContaining(page: Page, needle: string): Promise<numb
 }
 
 test('desktop next: create the first conversation in a fresh local workspace', async () =>
-  runDesktop(true))
+  runDesktop('empty'))
 test('desktop next: local seeded history, list controls, two windows, streaming hold, reconnect, stop and memory', async () =>
-  runDesktop(false))
+  runDesktop('seeded'))
+test('desktop next: cold open seeks the last page of 10,000 messages without replay', async () =>
+  runDesktop('large'))
 
-async function runDesktop(empty: boolean) {
+async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'lody-next-e2e-'))
   const dataDir = join(tmpRoot, 'data')
   const homeDir = join(tmpRoot, 'home')
@@ -311,7 +313,13 @@ async function runDesktop(empty: boolean) {
     const seedEnv = buildLocalEnv(homeDir, dataDir, {})
     const seedResult = await execFileAsync(
       process.execPath,
-      ['--import', tsResolveHook, nextSeedScript, dataDir, ...(empty ? ['--empty'] : [])],
+      [
+        '--import',
+        tsResolveHook,
+        nextSeedScript,
+        dataDir,
+        ...(fixture === 'seeded' ? [] : ['--' + fixture])
+      ],
       {
         cwd: repoRoot,
         env: seedEnv,
@@ -395,7 +403,7 @@ async function runDesktop(empty: boolean) {
     await expect(first.getByTestId('next-shell')).toBeVisible({ timeout: 30000 })
     await expect(first.getByTestId('next-list')).toBeVisible({ timeout: 30000 })
     await waitForConnection(first, 30000)
-    if (empty) {
+    if (fixture === 'empty') {
       await expect(first.getByTestId('next-session')).toHaveCount(0)
       await first.getByTestId('next-new-session').click()
       await first.getByTestId('next-new-title').fill('First conversation')
@@ -439,11 +447,44 @@ async function runDesktop(empty: boolean) {
         .getByTestId('next-session')
         .filter({ hasText: ARCHIVED_SESSION_TITLE })
     ).toHaveCount(0)
-    await expect(first.getByTestId('next-message').last()).toContainText(NEWEST_MARKER, {
+    const messageCount = fixture === 'large' ? 10_000 : 1_000
+    const newest = fixture === 'large' ? 'history-9999' : NEWEST_MARKER
+    await expect(first.getByTestId('next-message').last()).toContainText(newest, {
       timeout: 15000
     })
     await sampleMemory('initial', [['win-0', first]])
     await first.screenshot({ path: test.info().outputPath('latest.png') })
+
+    // Bound the whole cold open, including the first live snapshot. A small
+    // response alone would miss a sequence of extra reads before first paint.
+    const opening = await readVisibleHistory(first)
+    expect(opening.texts.map(parseHistoryIndex)).toEqual(
+      Array.from({ length: 24 }, (_, i) => messageCount - 24 + i)
+    )
+    const checkOpeningReads = async () => {
+      await expect
+        .poll(async () => (await trace()).some((line) => line.includes('Next history seek')))
+        .toBe(true)
+      const events = (await trace()).filter(
+        (line) =>
+          line.includes('Desktop Roost index catch-up') ||
+          line.includes('Roost full room projection') ||
+          line.includes('Next history seek')
+      )
+      await writeFile(test.info().outputPath('before-scroll.jsonl'), events.join('\n'))
+      expect(events).toHaveLength(1)
+      const seek = JSON.parse(events[0]!)
+      expect(seek.message).toBe('Next history seek')
+      expect(seek.fields).toMatchObject({ tail: true, partial: true, limit: 24, read: 24 })
+      expect(seek.fields.scanned).toBeLessThanOrEqual(48)
+    }
+    await checkOpeningReads()
+    if (fixture === 'large') {
+      await saveMeasurements()
+      expect(pageErrors).toEqual([])
+      expect(reactErrors).toEqual([])
+      return
+    }
 
     // 2. Search, archive toggle, sort, and group controls.
     const search = first.getByTestId('next-search')
@@ -585,15 +626,7 @@ async function runDesktop(empty: boolean) {
 
     // Hold the tail live through list browsing. An acknowledgement should
     // never start a hidden full pass in the background.
-    const initialReads = (await trace()).filter(
-      (line) =>
-        line.includes('Desktop Roost index catch-up') ||
-        line.includes('Roost full room projection') ||
-        line.includes('Next history seek')
-    )
-    expect(initialReads.length).toBeGreaterThan(0)
-    expect(initialReads.every((line) => line.includes('Next history seek'))).toBe(true)
-    await writeFile(test.info().outputPath('before-scroll.jsonl'), initialReads.join('\n'))
+    await checkOpeningReads()
     const olderBtn = first.getByTestId('next-older')
     for (let step = 0; step < 60; step += 1) {
       const current = await readVisibleHistory(first)

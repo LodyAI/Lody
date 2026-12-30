@@ -2,13 +2,13 @@
 // Usage:
 //   LODY_PARITY_RUST_BIN=/path/to/lody \
 //   LODY_SCRIPTED_ACP_BIN=/path/to/lody-scripted-acp \
-//   node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir>
+//   node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--large]
 //
 // Starts the real Rust daemon in local-only mode, seeds:
 // - one local git project
 // - one custom ACP AgentConfig backed by LODY_SCRIPTED_ACP_BIN (supports [SCRIPTED:HOLD:...])
-// - one resumable Roost session "next-large" ("Large history") with 1000 ordered plain-text
-//   entries ("history-0000" .. "history-0999") written in a single batched copy_history RPC
+// - one resumable Roost session "next-large" ("Large history") with 1,000 ordered plain-text
+//   entries (10,000 with --large) written in a single batched copy_history RPC
 // - 60 additional Roost sessions ("Session 00" .. "Session 59", last one archived)
 // Then shuts the daemon down cleanly while preserving dataDir, homeDir, repoDir and event log.
 import assert from 'node:assert/strict';
@@ -25,7 +25,7 @@ import {
 import { control, history } from './local-workspace-lib.mts';
 
 const LARGE_SESSION_ID = 'next-large';
-const LARGE_MESSAGE_COUNT = 1000;
+const LARGE_MESSAGE_COUNT = process.argv[3] === '--large' ? 10_000 : 1_000;
 const EXTRA_SESSION_COUNT = 60;
 const BASE_TIME_MS = Date.UTC(2026, 0, 1, 0, 0, 0);
 
@@ -185,7 +185,7 @@ async function main(): Promise<void> {
   const rawDataDir = process.argv[2]?.trim();
   if (!rawDataDir) {
     throw new Error(
-      'Usage: node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir>'
+      'Usage: node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--large]'
     );
   }
   const rustBin = requireExecutableEnv('LODY_PARITY_RUST_BIN');
@@ -359,7 +359,7 @@ async function main(): Promise<void> {
       dp.close();
     }
 
-    // Batch-write 1000 ordered plain-text entries into "next-large" without invoking the Agent.
+    // Batch-write ordered plain-text entries into "next-large" without invoking the Agent.
     const largeEntries: Array<Record<string, unknown>> = [];
     for (let i = 0; i < LARGE_MESSAGE_COUNT; i += 1) {
       const idx = String(i).padStart(4, '0');
@@ -381,7 +381,10 @@ async function main(): Promise<void> {
     const verifiedLarge = await history(scoped, LARGE_SESSION_ID);
     assert.ok(verifiedLarge && verifiedLarge.length === LARGE_MESSAGE_COUNT);
     assert.equal(verifiedLarge[0]?.items?.[0]?.text, 'history-0000');
-    assert.equal(verifiedLarge.at(-1)?.items?.[0]?.text, 'history-0999');
+    assert.equal(
+      verifiedLarge.at(-1)?.items?.[0]?.text,
+      'history-' + String(LARGE_MESSAGE_COUNT - 1).padStart(4, '0')
+    );
 
     // Seed one minimal Roost entry for each extra session so opening any list item works.
     for (let i = 0; i < extraSessionIds.length; i += 1) {
