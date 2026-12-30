@@ -6,8 +6,9 @@ import { mkdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { Context, Data, Effect, Exit, Layer, Result, Scope, Semaphore } from 'effect';
+import { Context, Data, Effect, Exit, Layer, Result, Scope, Semaphore, Schedule } from 'effect';
 import {
+  PrivateSessions as P,
   InstalledEpochHistory,
   InstalledEpochKeys,
   KeyReceiver,
@@ -323,6 +324,12 @@ const newerRetainedOrigin = (db: DatabaseSync, value: string): UpgradeHalt | nul
 export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (options: {
   directory: string;
   workspaceId: string;
+  readDirectory?: (after: string) => Promise<import('@lody/cloud-api').PrivateDirectoryPage>;
+  readPolicy?: (session: string) => Promise<import('@lody/cloud-api').PrivateSharingState | null>;
+  readBranch?: (
+    member: string,
+    version: string
+  ) => Promise<{ version: string; delivery: { sender: string; frameHex: string } | null } | null>;
   custody: Pick<NodeE2eeCustody, 'protection' | 'installed' | 'candidate' | 'deviceCredential'>;
   device: NodeE2eeDevice;
   genesisRecord?: Uint8Array;
@@ -363,7 +370,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       const connection = new DatabaseSync(join(options.directory, 'history.sqlite'));
       try {
         connection.exec(
-          'PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS records(position INTEGER PRIMARY KEY,record BLOB NOT NULL,locator TEXT); CREATE TABLE IF NOT EXISTS cache(id INTEGER PRIMARY KEY CHECK(id=1),name TEXT NOT NULL,origin TEXT); CREATE TABLE IF NOT EXISTS origin_chunks(chunk_index INTEGER PRIMARY KEY,data BLOB NOT NULL)'
+          'PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS records(position INTEGER PRIMARY KEY,record BLOB NOT NULL,locator TEXT); CREATE TABLE IF NOT EXISTS cache(id INTEGER PRIMARY KEY CHECK(id=1),name TEXT NOT NULL,origin TEXT); CREATE TABLE IF NOT EXISTS origin_chunks(chunk_index INTEGER PRIMARY KEY,data BLOB NOT NULL); CREATE TABLE IF NOT EXISTS private_branches(id TEXT PRIMARY KEY,sender TEXT NOT NULL,frame TEXT NOT NULL); CREATE TABLE IF NOT EXISTS private_policies(session TEXT PRIMARY KEY,revision INTEGER NOT NULL,policy TEXT NOT NULL)'
         );
       } catch (error) {
         connection.close();
@@ -918,6 +925,177 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       yield* serial.withPermit(Effect.void);
     })
   );
+  // Only the signed, recipient-bound ciphertext is durable. A cold miss waits
+  // outside the workspace semaphore, so unrelated rooms continue to sync.
+  const branchLocks = new Map<string, Semaphore.Semaphore>();
+  const loadRoom = (session: string, control: boolean) => {
+    const route = P.parseSessionId(session);
+    if (Result.isFailure(route)) return Effect.fail(failure('invalid-input'));
+    const id = route.success.member + route.success.version;
+    let lock = branchLocks.get(id);
+    if (!lock) {
+      lock = Semaphore.makeUnsafe(1);
+      branchLocks.set(id, lock);
+    }
+    return lock.withPermit(privateRoom(session, control));
+  };
+  const privatePairs = new Map<string, P.PairSecret>();
+  const privateRings = new Map<string, P.PrivateSessionKeyring>();
+  const refreshers = new Map<string, (request: string) => Effect.Effect<void, unknown>>();
+  const scanPolicies = Effect.gen(function* () {
+    const list = options.readDirectory;
+    if (!list) return;
+    let after = '';
+    for (;;) {
+      const page = yield* Effect.tryPromise({
+        try: () => list(after),
+        catch: () => failure('storage'),
+      });
+      yield* Effect.forEach(
+        page.heads,
+        ({ session, request }) =>
+          (refreshers.get(session)?.(request) ?? Effect.void).pipe(Effect.ignore),
+        { concurrency: 4, discard: true }
+      );
+      if (!page.next || page.next <= after) return;
+      after = page.next;
+    }
+  });
+  const policyShape = z.strictObject({
+    revision: z.number().int().positive(),
+    previous: z.string(),
+    request: z.string(),
+    sender: z.string(),
+    signature: z.string(),
+    audience: z.array(z.string()).max(128),
+    cuts: z.array(z.string()).min(1).max(128),
+  });
+  const privateRoom = Effect.fnUntraced(function* (session: string, control: boolean) {
+    const room = (control ? 'control:' : 'history:') + session;
+    const existing = privateRings.get(room);
+    if (existing) return existing;
+    const { member, machine, version } = yield* Effect.fromResult(P.parseSessionId(session));
+    if (machine !== hex(options.device.ledgerSigner.deviceId))
+      return yield* failure('invalid-input');
+    const id = member + machine + version;
+    let pair = privatePairs.get(id);
+    if (!pair) {
+      const local = yield* sql(() =>
+        db.prepare('SELECT sender,frame FROM private_branches WHERE id=?').get(id)
+      );
+      let delivery;
+      if (local) delivery = { sender: String(local.sender), frameHex: String(local.frame) };
+      else {
+        const read = options.readBranch;
+        if (!read) return yield* failure('storage');
+        const row = yield* Effect.tryPromise({
+          try: () => read(member, version),
+          catch: () => failure('storage'),
+        });
+        if (row?.version !== version || !row.delivery) return yield* failure('storage');
+        delivery = row.delivery;
+      }
+      const { sender, frameHex } = delivery;
+      if (frameHex.length > 2850 || !/^(?:[0-9a-f]{2})+$/.test(frameHex))
+        return yield* failure('invalid-input');
+      const secret = yield* Scope.provide(
+        Effect.acquireRelease(
+          P.receiveDelivery(
+            { kind: 'pair', scope: { genesis: hex(genesis.toBytes()), member, machine, version } },
+            sender,
+            unhex(frameHex),
+            local ? 'retained-branch' : undefined
+          ).pipe(
+            Effect.provideService(VerifiedLedger, verified),
+            Effect.provideService(DeviceIdentity, {
+              ledgerSigner: options.device.ledgerSigner,
+              signer: options.device,
+              encryptionKeyPair: options.device.encryption,
+            })
+          ),
+          (key) => Effect.sync(() => P.dispose(key))
+        ),
+        scope
+      );
+      if (secret.kind !== 'pair') return yield* failure('invalid-input');
+      if (!local)
+        yield* sql(() =>
+          db
+            .prepare('INSERT OR IGNORE INTO private_branches(id,sender,frame) VALUES(?,?,?)')
+            .run(id, sender, frameHex)
+        );
+      pair = secret;
+      privatePairs.set(id, pair);
+    }
+    const branch = pair;
+    const derive = (cut: string) =>
+      Scope.provide(
+        Effect.acquireRelease(
+          Effect.suspend(() =>
+            Effect.fromResult(
+              control ? P.forControl(branch, session) : P.forSession(branch, session, cut)
+            )
+          ),
+          (key) => Effect.sync(() => P.dispose(key))
+        ),
+        scope
+      );
+    const ring = yield* Effect.fromResult(P.keyring(yield* derive(P.INITIAL_CUT), 0));
+    if (!control) {
+      let installed: P.Policy | undefined;
+      const install = Effect.fnUntraced(function* (input: P.Policy, remote: boolean) {
+        const checked = policyShape.safeParse(input);
+        if (!checked.success) return yield* failure('invalid-input');
+        if (installed?.signature === checked.data.signature) return;
+        const policy = yield* P.verifyPolicy(session, checked.data, installed).pipe(
+          Effect.provideService(VerifiedLedger, verified)
+        );
+        if (remote) {
+          const applied = yield* sql(() =>
+            db
+              .prepare(
+                'INSERT INTO private_policies VALUES(?,?,?) ON CONFLICT(session) DO UPDATE SET revision=excluded.revision,policy=excluded.policy WHERE excluded.revision>private_policies.revision OR excluded.policy=private_policies.policy'
+              )
+              .run(session, policy.revision, JSON.stringify(policy))
+          );
+          if (!applied.changes) return yield* failure('local-evidence-conflict');
+        }
+        for (let i = installed?.cuts.length ?? 1; i < policy.cuts.length; i++)
+          yield* Effect.fromResult(P.install(ring, yield* derive(policy.cuts[i]!), i));
+        installed = policy;
+      });
+      const saved = yield* sql(() =>
+        db.prepare('SELECT policy FROM private_policies WHERE session=?').get(session)
+      );
+      if (saved)
+        yield* install(
+          yield* sql(() => policyShape.parse(JSON.parse(String(saved.policy)))),
+          false
+        );
+      const read = options.readPolicy;
+      if (read) {
+        const refresh = Effect.gen(function* () {
+          const next = yield* Effect.tryPromise({
+            try: () => read(session),
+            catch: () => failure('storage'),
+          });
+          if (next) yield* install(next.policy, true);
+        });
+        const first = refreshers.size === 0;
+        refreshers.set(session, (request) =>
+          installed?.request === request ? Effect.void : refresh
+        );
+        if (first)
+          yield* scanPolicies.pipe(
+            Effect.ignore,
+            Effect.repeat(Schedule.spaced('60 seconds')),
+            Effect.forkIn(scope)
+          );
+      }
+    }
+    privateRings.set(room, ring);
+    return ring;
+  });
   return {
     status: () => serial.withPermit(status()),
     /** The durable `upgrade-required` stop position, or null; while set nothing is authorized. */
@@ -1254,43 +1432,50 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       model: 'loro' | 'flock' | 'roost',
       writeEpoch: number | 'current'
     ) =>
-      makeStreamsUpdateBinding({
-        genesis,
-        resource,
-        model,
-        // A cached provider selection cannot authorize new writes at an old epoch.
-        writeEpoch: 'current',
-        signer: options.device.ledgerSigner,
-        ledger: () =>
-          Effect.gen(function* () {
-            const stop = yield* effectiveUpgradeRequired();
-            if (stop !== null) return yield* failure('upgrade-required');
-            const view = yield* verified.current();
-            if (typeof writeEpoch === 'number' && writeEpoch > view.inspectState().epoch.number) {
-              return yield* failure('invalid-input');
-            }
-            return view;
-          }),
-        readEpochKey: (epoch) =>
-          Effect.gen(function* () {
-            const stop = yield* effectiveUpgradeRequired();
-            if (stop !== null) return yield* failure('upgrade-required');
-            return yield* history.read(epoch);
-          }),
-      }).pipe(
-        Effect.provideService(VerifiedLedger, {
-          ...verified,
-          current: () =>
+      Effect.gen(function* () {
+        const session = P.privateRoom(resource);
+        const privateSession =
+          session === undefined ? undefined : yield* loadRoom(session, model === 'loro');
+        return yield* makeStreamsUpdateBinding({
+          privateSession,
+          refreshPrivate: session && model === 'roost' ? refreshers.get(session)?.('') : undefined,
+          genesis,
+          resource,
+          model,
+          // A cached provider selection cannot authorize new writes at an old epoch.
+          writeEpoch: 'current',
+          signer: options.device.ledgerSigner,
+          ledger: () =>
             Effect.gen(function* () {
               const stop = yield* effectiveUpgradeRequired();
-              if (stop !== null) {
-                return yield* new VerifiedLedgerError({ reason: 'upgrade-required' });
+              if (stop !== null) return yield* failure('upgrade-required');
+              const view = yield* verified.current();
+              if (typeof writeEpoch === 'number' && writeEpoch > view.inspectState().epoch.number) {
+                return yield* failure('invalid-input');
               }
-              return yield* verified.current();
+              return view;
             }),
-          upgradeRequired: () => effectiveUpgradeRequired(),
-        })
-      ),
+          readEpochKey: (epoch) =>
+            Effect.gen(function* () {
+              const stop = yield* effectiveUpgradeRequired();
+              if (stop !== null) return yield* failure('upgrade-required');
+              return yield* history.read(epoch);
+            }),
+        }).pipe(
+          Effect.provideService(VerifiedLedger, {
+            ...verified,
+            current: () =>
+              Effect.gen(function* () {
+                const stop = yield* effectiveUpgradeRequired();
+                if (stop !== null) {
+                  return yield* new VerifiedLedgerError({ reason: 'upgrade-required' });
+                }
+                return yield* verified.current();
+              }),
+            upgradeRequired: () => effectiveUpgradeRequired(),
+          })
+        );
+      }),
     /**
      * Installs this machine's verified state into the native engine keyring through
      * `sink` (core `EngineKeyringSync`): genesis, admitted devices, epoch keys, the seal

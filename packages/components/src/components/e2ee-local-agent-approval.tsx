@@ -15,6 +15,8 @@ import * as stylex from '@stylexjs/stylex';
 import { Cpu } from 'lucide-react';
 
 type Pairing = Awaited<ReturnType<NonNullable<E2eeWorkspaceRuntime['prepareLocalAgent']>>>;
+/** A click, a bounded check while waiting, or the page asking on the user's behalf. */
+type Trigger = 'click' | 'recheck' | 'ask';
 type Runtime = Pick<
   E2eeWorkspaceRuntime,
   'prepareLocalAgent' | 'admitLocalAgent' | 'status' | 'resetLocalAgent' | 'resetIdentity'
@@ -107,6 +109,8 @@ export function E2eeLocalAgentApproval(props: {
   runtime: Runtime | undefined;
   enabled: boolean;
   localAgentRunning: boolean | null;
+  /** Opens the confirmation without a click. Consent itself stays with the user. */
+  askNow?: boolean;
 }) {
   // No pairing, approval or phase crosses to another workspace.
   return <LocalAgentApproval key={props.workspaceId} {...props} />;
@@ -117,11 +121,13 @@ function LocalAgentApproval({
   runtime,
   enabled,
   localAgentRunning,
+  askNow = false,
 }: {
   workspaceId: string;
   runtime: Runtime | undefined;
   enabled: boolean;
   localAgentRunning: boolean | null;
+  askNow?: boolean;
 }) {
   const { t } = useTranslation();
   const [phase, setPhase] = useState<
@@ -166,7 +172,13 @@ function LocalAgentApproval({
   const attempt = useRef(0);
   const current = (owner: number) => active.current && attempt.current === owner;
   const [recheck, setRecheck] = useState(0);
-  const prepareRef = useRef<(automatic: boolean) => Promise<void>>(async () => {});
+  const prepareRef = useRef<(trigger: Trigger) => Promise<void>>(async () => {});
+  const asked = useRef(false);
+  useEffect(() => {
+    if (!askNow || asked.current || localAgentRunning !== false || available !== true) return;
+    asked.current = true;
+    void prepareRef.current('ask');
+  }, [askNow, localAgentRunning, available]);
   // A running workspace answers an idle offer or a pending activation. An attempt the
   // user is in the middle of (confirming, admitting, recovering) keeps its own phase.
   const runningHere = localAgentRunning === true && (phase === 'idle' || phase === 'waiting');
@@ -176,7 +188,7 @@ function LocalAgentApproval({
     if (phase !== 'waiting' || runningHere || recheck >= LOCAL_AGENT_RECHECK_DELAYS_MS.length)
       return undefined;
     let visibilityWait: (() => void) | undefined;
-    const run = () => void prepareRef.current(true);
+    const run = () => void prepareRef.current('recheck');
     const timer = window.setTimeout(() => {
       if (document.visibilityState !== 'hidden') return run();
       const visible = () => {
@@ -234,10 +246,10 @@ function LocalAgentApproval({
       fail(owner, error);
     }
   };
-  const prepare = async (automatic = false) => {
+  const prepare = async (trigger: Trigger) => {
     if (busy) return;
     // A click starts a fresh round of automatic checks; an automatic check uses one.
-    setRecheck((count) => (automatic ? count + 1 : 0));
+    setRecheck((count) => (trigger === 'recheck' ? count + 1 : 0));
     const owner = ++attempt.current;
     setPhase('preparing');
     try {
@@ -259,6 +271,8 @@ function LocalAgentApproval({
       // continues without asking again. A lost CLI identity (`admitted: false`) asks again.
       if (approved.current && (previousSession === material.pairingSessionId || material.admitted))
         await admit(material, owner);
+      // An admitted machine that is still starting needs no question of its own accord.
+      else if (trigger === 'ask' && material.admitted) setPhase('idle');
       else {
         approved.current = false;
         setPhase('confirm');
@@ -296,7 +310,7 @@ function LocalAgentApproval({
             variant="secondary"
             shape="pill"
             disabled={busy}
-            onClick={() => void prepare(false)}
+            onClick={() => void prepare('click')}
           >
             {t(
               busy

@@ -1,11 +1,31 @@
 import type { SessionHistoryParsed } from '@lody/shared';
 import type { SessionTurnTokenUsage } from '@lody/shared/session-data';
-import type { DurationUnitLabels } from '@/lib/format-duration';
+import { formatDurationCompact, type DurationUnitLabels } from '@/lib/format-duration';
 import { isSyncingRoomSyncState, type RoomSyncState } from '@/lib/room-sync-state';
 import {
   resolveLiveSessionHistoryDurationMs,
   resolveSessionHistoryDurationMs,
 } from '@/lib/session-history-duration';
+
+/**
+ * Elapsed durations shorter than one second would print as `0s` ("Worked for
+ * 0s"), which reads as a timing glitch on newly started or instantaneous turns.
+ */
+export const MIN_WORKED_DURATION_MS = 1_000;
+
+/**
+ * Formats an assistant turn's "Worked for …" duration, suppressing sub-second
+ * spans (`< 1s`) so live and finished labels never render `Worked for 0s`.
+ */
+export const formatWorkedDuration = (
+  durationMs: number | null,
+  units: DurationUnitLabels
+): string => {
+  if (durationMs === null || !Number.isFinite(durationMs) || durationMs < MIN_WORKED_DURATION_MS) {
+    return '';
+  }
+  return formatDurationCompact(durationMs, units);
+};
 
 /**
  * Silence on a live turn after which its "Last update" reads as a weak
@@ -273,20 +293,59 @@ export const formatTurnClockTime = (
   };
 };
 
-/**
- * Minimum effective turn duration required before displaying an average output
- * token rate. Below one second the Duration row reads `0s` and sub-second
- * clock or permission-wait jitter can fabricate absurdly high rates.
- */
+/** Shorter samples after deducting waits are too sensitive to clock jitter. */
 export const MIN_TURN_TPS_DURATION_MS = 1_000;
 
 const MIN_DISPLAY_TURN_TPS = 0.1;
 
 /**
- * Average output tokens (including reasoning) per second over the turn's
- * effective duration (`resolveSessionHistoryDurationMs`). Returns `null` when
- * there are no output tokens or the duration is missing or below 1s.
+ * Estimate the time available for output. History has no per-step first-token
+ * timestamps, so the estimate still includes that latency.
  */
+export const resolveAssistantTurnOutputDurationMs = (
+  turn: Pick<SessionHistoryParsed, 'timestamp' | 'endedAt' | 'permissionWaitMs' | 'items'>
+): number | null => {
+  const turnStart = Date.parse(turn.timestamp);
+  const turnEnd = finiteNumber(turn.endedAt);
+  if (!Number.isFinite(turnStart) || turnEnd === null || turnEnd < turnStart) return null;
+
+  const spans: [number, number][] = [];
+  for (const item of turn.items) {
+    if (item.type !== 'tool_call' || (item.status !== 'completed' && item.status !== 'failed')) {
+      continue;
+    }
+    // Thinking and compaction can be model work. An explicit retry is a wait.
+    if (
+      item.activityKind === 'context_compaction' ||
+      (item.kind === 'think' && item.activityKind !== 'codex_retry')
+    ) {
+      continue;
+    }
+    const start = finiteNumber(item.startedAtMs);
+    const end = finiteNumber(item.endedAtMs);
+    if (start === null || end === null) continue;
+    const from = Math.max(turnStart, start);
+    const to = Math.min(turnEnd, end);
+    if (to > from) spans.push([from, to]);
+  }
+
+  // Count wall time once across parallel, nested and out-of-order calls.
+  spans.sort(([a], [b]) => a - b);
+  let coveredUntil = turnStart;
+  let toolMs = 0;
+  for (const [from, to] of spans) {
+    if (to <= coveredUntil) continue;
+    toolMs += to - Math.max(from, coveredUntil);
+    coveredUntil = to;
+  }
+
+  // An adapter can request approval after starting a tool. The approval total
+  // has no timestamps, so adding it to tool time risks deducting the same wait twice.
+  const waitMs = Math.max(toolMs, finiteNumber(turn.permissionWaitMs) ?? 0);
+  return Math.max(0, turnEnd - turnStart - waitMs);
+};
+
+/** The output and reasoning buckets are disjoint. Both count toward the rate. */
 export const resolveAssistantTurnOutputTps = (
   usage: Pick<SessionTurnTokenUsage, 'outputTokens' | 'reasoningOutputTokens'>,
   durationMs: number | null | undefined
@@ -300,7 +359,7 @@ export const resolveAssistantTurnOutputTps = (
   }
   const outputTokens = usage.outputTokens + usage.reasoningOutputTokens;
   if (!Number.isFinite(outputTokens) || outputTokens <= 0) return null;
-  return (outputTokens * 1_000) / durationMs;
+  return outputTokens / (durationMs / 1_000);
 };
 
 /**

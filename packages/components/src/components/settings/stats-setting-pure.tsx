@@ -1,5 +1,6 @@
 import { lazy, Suspense, useMemo, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
+import { focus, text } from '@lody/ui/tokens/scales.stylex';
 import NumberFlow from '@number-flow/react';
 import { useTranslation } from 'react-i18next';
 import { Coins, DollarSign, Share2 } from 'lucide-react';
@@ -65,7 +66,7 @@ export type StatsSettingsViewProps = {
 const RANGE_ORDER: SettingsUsageRange[] = ['day', 'week', 'month', 'total'];
 const DARK_THEME =
   ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
-const COLOR_MIX = '@supports (color: color-mix(in lab, red, red))';
+const RANGE_FOCUS_RING = `0 0 0 ${focus.ringWidth} hsl(var(--ring))`;
 
 const styles = stylex.create({
   page: { display: 'flex', flexDirection: 'column', gap: '16px' },
@@ -82,15 +83,17 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '1.125rem',
-    fontWeight: 400,
-    lineHeight: 1.25,
+    fontSize: text.titleSize,
+    fontWeight: 500,
+    lineHeight: text.titleLeading,
+    letterSpacing: text.headingTracking,
     color: 'hsl(var(--foreground))',
   },
   windowCaption: {
     marginTop: '2px',
-    fontSize: '0.75rem',
-    lineHeight: '1rem',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--muted-foreground))',
   },
   headerActions: { display: 'flex', alignItems: 'center', gap: '6px' },
@@ -106,11 +109,14 @@ const styles = stylex.create({
     padding: '2px',
   },
   rangeTab: {
+    cursor: 'pointer',
+    boxShadow: { default: 'none', ':focus-visible': RANGE_FOCUS_RING },
     borderRadius: 'var(--radius-md)',
     paddingInline: '12px',
     paddingBlock: '4px',
-    fontSize: '0.75rem',
-    lineHeight: '1rem',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    letterSpacing: text.controlTracking,
     fontWeight: 400,
     transitionProperty:
       'color, background-color, border-color, text-decoration-color, fill, stroke',
@@ -124,7 +130,10 @@ const styles = stylex.create({
   rangeTabSelected: {
     backgroundColor: 'hsl(var(--background))',
     color: 'hsl(var(--foreground))',
-    boxShadow: themeShadow.xs,
+    boxShadow: {
+      default: themeShadow.xs,
+      ':focus-visible': `${RANGE_FOCUS_RING}, ${themeShadow.xs}`,
+    },
   },
   statGrid: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '12px' },
   statTile: {
@@ -142,7 +151,12 @@ const styles = stylex.create({
     backgroundColor: 'hsl(var(--card) / 0.6)',
     padding: '16px',
   },
-  statLabel: { fontSize: '0.8rem', fontWeight: 400, color: 'hsl(var(--muted-foreground))' },
+  statLabel: {
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    fontWeight: 400,
+    color: 'hsl(var(--muted-foreground))',
+  },
   statContents: { marginTop: 'auto' },
   statValue: {
     display: 'flex',
@@ -152,42 +166,20 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: 'clamp(1.5rem, 16cqw, 2.75rem)',
     fontWeight: 400,
-    lineHeight: 1,
-    letterSpacing: '-0.025em',
+    lineHeight: 1.15,
+    letterSpacing: text.headingTracking,
     fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--foreground))',
   },
   statFooter: { marginTop: '8px', pointerEvents: 'none' },
-  watermarkTokens: {
+  watermark: {
     position: 'absolute',
-    right: '-32px',
-    bottom: '-32px',
-    width: '15rem',
-    height: '15rem',
-    color: {
-      default: 'hsl(var(--muted-foreground) / 1)',
-      [COLOR_MIX]: 'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 10%, transparent)',
-      [DARK_THEME]: {
-        default: 'hsl(var(--muted-foreground) / 1)',
-        [COLOR_MIX]: 'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 5%, transparent)',
-      },
-    },
-  },
-  watermarkCost: {
-    position: 'absolute',
-    right: '-40px',
-    bottom: '-20px',
-    width: '12.5rem',
-    height: '12.5rem',
-    transform: 'rotate(-25deg)',
-    color: {
-      default: 'hsl(var(--muted-foreground) / 1)',
-      [COLOR_MIX]: 'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 10%, transparent)',
-      [DARK_THEME]: {
-        default: 'hsl(var(--muted-foreground) / 1)',
-        [COLOR_MIX]: 'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 5%, transparent)',
-      },
-    },
+    right: '-10px',
+    bottom: '-14px',
+    width: '7rem',
+    height: '7rem',
+    color: 'hsl(var(--muted-foreground))',
+    opacity: { default: 0.06, [DARK_THEME]: 0.04 },
   },
   workspaceRequired: {
     borderWidth: '1px',
@@ -195,8 +187,8 @@ const styles = stylex.create({
     borderColor: 'hsl(var(--border))',
     borderRadius: 'var(--radius-md)',
     padding: '16px',
-    fontSize: '0.875rem',
-    lineHeight: '1.25rem',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     color: 'hsl(var(--muted-foreground))',
   },
 });
@@ -389,7 +381,7 @@ export function StatsSettingsView({
       <div {...stylex.props(styles.statGrid)}>
         <StatTile
           label={t('workspace.usage.tokens')}
-          footer={<Coins {...stylex.props(styles.watermarkTokens)} />}
+          footer={<Coins {...stylex.props(styles.watermark)} />}
         >
           <CountUpValue
             value={totals?.tokens ?? 0}
@@ -400,7 +392,7 @@ export function StatsSettingsView({
         </StatTile>
         <StatTile
           label={<UsageCostLabel totals={totals} />}
-          footer={<DollarSign {...stylex.props(styles.watermarkCost)} />}
+          footer={<DollarSign {...stylex.props(styles.watermark)} />}
         >
           <CountUpValue
             value={totals?.costUSD ?? 0}

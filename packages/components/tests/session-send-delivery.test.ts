@@ -386,6 +386,27 @@ describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', 
     ]);
   });
 
+  it('activates private turns without sending their prompt through either dispatch accelerator', async () => {
+    const turn = userTurn('private-input');
+    const h = makeRoostRuntime({ turn });
+    const prepare = vi.fn();
+    const runtime = {
+      ...h.runtime,
+      contentMode: 'e2ee' as const,
+      prepareEncryptedDispatch: prepare,
+    };
+    await dispatchUserTurn(runtime, 'ps1_reserved' as SessionId, turn.id, {
+      entry: turn,
+      machineId: 'machine-1' as MachineId,
+    });
+    expect(prepare).not.toHaveBeenCalled();
+    expect(h.dispatchCalls).toEqual([]);
+    expect(h.upserts).toContainEqual({
+      roomId: 'session-ps1_reserved',
+      patch: { latestUserMsgId: turn.id },
+    });
+  });
+
   it('dispatchUserTurn gates Roost fast-path RPC on waitForUploadAck while always advancing latestUserMsgId', async () => {
     const turn = userTurn('u-roost-1');
 

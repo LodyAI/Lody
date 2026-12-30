@@ -3,6 +3,7 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use lody_app::WorkspaceId;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, Write as _};
@@ -250,7 +251,7 @@ pub(crate) async fn handle_today_asset_store_local(
             "Invalid Today image encoding".to_string(),
         );
     };
-    let data_dir = st.data_dir.clone();
+    let data_dir = workspace_files_dir(st, workspace_id);
     let workspace_id = workspace_id.to_string();
     let asset_id = asset_id.to_string();
     let res = tokio::task::spawn_blocking(move || {
@@ -270,6 +271,13 @@ pub(crate) async fn handle_today_asset_store_local(
     }
 }
 
+fn workspace_files_dir(st: &ServerState, workspace_id: &str) -> PathBuf {
+    st.service
+        .local_workspaces()
+        .and_then(|port| port.directory(&WorkspaceId(workspace_id.to_string())))
+        .unwrap_or_else(|| st.data_dir.clone())
+}
+
 pub(crate) async fn handle_today_asset_resolve_local(
     st: &Arc<ServerState>,
     headers: &HeaderMap,
@@ -279,7 +287,7 @@ pub(crate) async fn handle_today_asset_resolve_local(
         Ok(target) => target,
         Err(err) => return error_envelope(headers, RESOLVE_RESPONSE_TYPE, err),
     };
-    let data_dir = st.data_dir.clone();
+    let data_dir = workspace_files_dir(st, workspace_id);
     let workspace_id = workspace_id.to_string();
     let asset_id = asset_id.to_string();
     let res = tokio::task::spawn_blocking(move || {

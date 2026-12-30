@@ -58,26 +58,26 @@ catalogs:
       specifier: 4.0.2
       version: 4.0.2
     '@loro-dev/flock-wasm':
-      specifier: ^0.5.0
-      version: 0.5.0
+      specifier: ^0.6.1
+      version: 0.6.1
     '@loro-dev/loro-cli':
       specifier: 0.6.0
       version: 0.6.0
     '@loro-dev/loro-repo-client':
-      specifier: 0.2.0-next.11
-      version: 0.2.0-next.11
+      specifier: 0.3.1
+      version: 0.3.1
     '@loro-dev/loro-repo-engine':
-      specifier: 0.2.0-next.11
-      version: 0.2.0-next.11
+      specifier: 0.3.1
+      version: 0.3.1
     '@loro-dev/roost':
-      specifier: 0.4.0
-      version: 0.4.0
+      specifier: 0.5.0
+      version: 0.5.0
     '@loro-dev/streams-client':
-      specifier: 0.17.2
-      version: 0.17.2
+      specifier: 0.19.0
+      version: 0.19.0
     '@loro-dev/streams-crdt':
-      specifier: 0.26.2
-      version: 0.26.2
+      specifier: 0.28.0
+      version: 0.28.0
     '@tanstack/react-query':
       specifier: 5.108.7
       version: 5.108.7
@@ -184,11 +184,11 @@ overrides:
   '@storybook/react-vite@>=10.6.0 <10.6.2': 10.6.2
   '@storybook/react-dom-shim@>=10.6.0 <10.6.2': 10.6.2
   '@storybook/builder-vite@>=10.6.0 <10.6.2': 10.6.2
-  '@loro-dev/streams-crdt>@loro-dev/flock-wasm': ^0.5.0
-  '@loro-dev/streams-crdt>@loro-dev/streams-client': 0.17.2
-  '@loro-dev/roost>@loro-dev/streams-client': 0.17.2
-  loro-repo>@loro-dev/flock-wasm: ^0.5.0
-  loro-repo>@loro-dev/streams-crdt: 0.26.2
+  '@loro-dev/streams-crdt>@loro-dev/flock-wasm': ^0.6.1
+  '@loro-dev/streams-crdt>@loro-dev/streams-client': 0.19.0
+  '@loro-dev/roost>@loro-dev/streams-client': 0.19.0
+  loro-repo>@loro-dev/flock-wasm: ^0.6.1
+  loro-repo>@loro-dev/streams-crdt: 0.28.0
   '@opencode/codemode>effect': 4.0.2
   '@peculiar/x509>@peculiar/asn1-schema': 2.10.0
   '@sorbetai/acp>undici': 8.14.1
@@ -213,12 +213,9 @@ patchedDependencies:
   '@lobehub/streamdown@1.4.0':
     hash: 8612b888268c5005fef076aaaf07e990520f59477a48a755d63a93eb4a58cda1
     path: patches/@lobehub__streamdown@1.4.0.patch
-  '@loro-dev/streams-client@0.17.2':
-    hash: 7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73
-    path: patches/@loro-dev__streams-client@0.17.2.patch
-  '@loro-dev/streams-crdt@0.26.2':
-    hash: a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777
-    path: patches/@loro-dev__streams-crdt@0.26.2.patch
+  '@loro-dev/streams-client@0.19.0':
+    hash: e612d3916385cde495737b31fae8557b32b48cf85495a775fcd7ae08533965c5
+    path: patches/@loro-dev__streams-client@0.19.0.patch
   '@pierre/diffs@1.6.1':
     hash: aab2e41d50fec44724aaa299eea55b766a4ee9e33c044424319b5cecb5e8e6eb
     path: patches/@pierre__diffs@1.6.1.patch
@@ -301,19 +298,19 @@ importers:
         version: 4.0.2(effect@4.0.2)
       '@loro-dev/loro-repo-engine':
         specifier: 'catalog:'
-        version: 0.2.0-next.11
+        version: 0.3.1
       '@loro-dev/roost-node':
-        specifier: 0.4.0
-        version: 0.4.0
+        specifier: 0.5.0
+        version: 0.5.0
       '@lydell/node-pty':
         specifier: 1.2.0-beta.14
         version: 1.2.0-beta.14
       '@sorbetai/acp':
-        specifier: 0.1.0-alpha.50
-        version: 0.1.0-alpha.50(@aws-sdk/credential-provider-node@3.972.97)(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)(zod@4.6.7))(@earendil-works/pi-tui@1.6.0)(@modelcontextprotocol/server@2.0.0)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)
+        specifier: 0.1.0-alpha.55
+        version: 0.1.0-alpha.55(@aws-sdk/credential-provider-node@3.972.97)(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)(zod@4.6.7))(@earendil-works/pi-tui@1.6.0)(@modelcontextprotocol/server@2.0.0)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)
       '@sorbetai/control':
-        specifier: 0.1.0-alpha.50
-        version: 0.1.0-alpha.50(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
+        specifier: 0.1.0-alpha.55
+        version: 0.1.0-alpha.55(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
       better-sqlite3:
         specifier: 'catalog:'
         version: 13.0.3
@@ -386,22 +383,22 @@ importers:
         version: link:../../packages/turn-diff-store
       '@loro-dev/flock-wasm':
         specifier: 'catalog:'
-        version: 0.5.0
+        version: 0.6.1
       '@loro-dev/loro-repo-client':
         specifier: 'catalog:'
-        version: 0.2.0-next.11(loro-crdt@1.21.1)
+        version: 0.3.1(loro-crdt@1.21.1)
       '@loro-dev/roost':
         specifier: 'catalog:'
-        version: 0.4.0(effect@4.0.2)
+        version: 0.5.0(effect@4.0.2)
       '@loro-dev/sqlite-riverrun':
         specifier: 0.5.0
         version: 0.5.0
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
+        version: 0.19.0(patch_hash=e612d3916385cde495737b31fae8557b32b48cf85495a775fcd7ae08533965c5)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
-        version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
+        version: 0.28.0(@loro-dev/flock-wasm@0.6.1)(effect@4.0.2)(loro-crdt@1.21.1)
       '@modelcontextprotocol/client':
         specifier: 2.0.0
         version: 2.0.0
@@ -536,7 +533,7 @@ importers:
         version: 2.3.2(loro-crdt@1.21.1)
       loro-repo:
         specifier: 'catalog:'
-        version: 0.29.2(patch_hash=231ed60482a093d3f87fe0b23d7ae5b4d64182c03b33e7c193defa35b8db8295)(@loro-dev/flock-wasm@0.5.0)(@loro-dev/flock@4.4.4)(@loro-dev/streams-crdt@0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1))(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)(effect@4.0.2)(loro-crdt@1.21.1)
+        version: 0.29.2(patch_hash=231ed60482a093d3f87fe0b23d7ae5b4d64182c03b33e7c193defa35b8db8295)(@loro-dev/flock-wasm@0.6.1)(@loro-dev/flock@4.4.4)(@loro-dev/streams-crdt@0.28.0(@loro-dev/flock-wasm@0.6.1)(effect@4.0.2)(loro-crdt@1.21.1))(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)(effect@4.0.2)(loro-crdt@1.21.1)
       ora:
         specifier: ^8.2.0
         version: 8.2.0
@@ -1473,9 +1470,9 @@ importers:
       '@floating-ui/react':
         specifier: ^0.27.4
         version: 0.27.17(react-dom@19.2.0(react@19.2.0))(react@19.2.0)
-      '@fontsource/inter':
-        specifier: ^5.2.8
-        version: 5.2.8
+      '@fontsource-variable/inter':
+        specifier: ^5.3.2
+        version: 5.3.2
       '@fontsource/jetbrains-mono':
         specifier: ^5.2.8
         version: 5.2.8
@@ -1523,16 +1520,16 @@ importers:
         version: link:../views
       '@loro-dev/flock-wasm':
         specifier: 'catalog:'
-        version: 0.5.0
+        version: 0.6.1
       '@loro-dev/roost':
         specifier: 'catalog:'
-        version: 0.4.0(effect@4.0.2)
+        version: 0.5.0(effect@4.0.2)
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
+        version: 0.19.0(patch_hash=e612d3916385cde495737b31fae8557b32b48cf85495a775fcd7ae08533965c5)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
-        version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
+        version: 0.28.0(@loro-dev/flock-wasm@0.6.1)(effect@4.0.2)(loro-crdt@1.21.1)
       '@meowdown/core':
         specifier: 0.59.0
         version: 0.59.0(@lezer/common@1.5.2)(@shikijs/types@4.3.1)(@types/hast@3.0.5)(highlight.js@11.11.1)(loro-crdt@1.21.1)(lowlight@3.3.0)(prosemirror-model@1.25.11)(prosemirror-state@1.4.4)(prosemirror-transform@1.12.0)(prosemirror-view@1.42.2)(refractor@5.0.0)
@@ -1694,7 +1691,7 @@ importers:
         version: 2.3.2(loro-crdt@1.21.1)(loro-mirror@2.3.2(loro-crdt@1.21.1))(react@19.2.0)
       loro-repo:
         specifier: 'catalog:'
-        version: 0.29.2(patch_hash=231ed60482a093d3f87fe0b23d7ae5b4d64182c03b33e7c193defa35b8db8295)(@loro-dev/flock-wasm@0.5.0)(@loro-dev/flock@4.4.4)(@loro-dev/streams-crdt@0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1))(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)(effect@4.0.2)(loro-crdt@1.21.1)
+        version: 0.29.2(patch_hash=231ed60482a093d3f87fe0b23d7ae5b4d64182c03b33e7c193defa35b8db8295)(@loro-dev/flock-wasm@0.6.1)(@loro-dev/flock@4.4.4)(@loro-dev/streams-crdt@0.28.0(@loro-dev/flock-wasm@0.6.1)(effect@4.0.2)(loro-crdt@1.21.1))(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)(effect@4.0.2)(loro-crdt@1.21.1)
       loro-websocket:
         specifier: 'catalog:'
         version: 0.6.2(@loro-dev/flock@4.4.4)(loro-crdt@1.21.1)
@@ -2005,13 +2002,13 @@ importers:
     devDependencies:
       '@loro-dev/loro-repo-engine':
         specifier: 'catalog:'
-        version: 0.2.0-next.11
+        version: 0.3.1
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
+        version: 0.19.0(patch_hash=e612d3916385cde495737b31fae8557b32b48cf85495a775fcd7ae08533965c5)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
-        version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
+        version: 0.28.0(@loro-dev/flock-wasm@0.6.1)(effect@4.0.2)(loro-crdt@1.21.1)
       '@playwright/test':
         specifier: 1.58.2
         version: 1.58.2
@@ -2047,16 +2044,16 @@ importers:
         version: link:../e2ee-core
       '@loro-dev/flock-wasm':
         specifier: 'catalog:'
-        version: 0.5.0
+        version: 0.6.1
       '@loro-dev/sqlite-riverrun':
         specifier: 0.5.0
         version: 0.5.0
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
+        version: 0.19.0(patch_hash=e612d3916385cde495737b31fae8557b32b48cf85495a775fcd7ae08533965c5)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
-        version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
+        version: 0.28.0(@loro-dev/flock-wasm@0.6.1)(effect@4.0.2)(loro-crdt@1.21.1)
       better-sqlite3:
         specifier: 'catalog:'
         version: 13.0.3
@@ -2180,7 +2177,7 @@ importers:
         version: link:../shared
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
+        version: 0.19.0(patch_hash=e612d3916385cde495737b31fae8557b32b48cf85495a775fcd7ae08533965c5)(effect@4.0.2)
       '@noble/hashes':
         specifier: 2.2.0
         version: 2.2.0
@@ -2263,16 +2260,16 @@ importers:
         version: 4.0.2(effect@4.0.2)
       '@loro-dev/loro-repo-client':
         specifier: 'catalog:'
-        version: 0.2.0-next.11(loro-crdt@1.21.1)
+        version: 0.3.1(loro-crdt@1.21.1)
       '@loro-dev/roost':
         specifier: 'catalog:'
-        version: 0.4.0(effect@4.0.2)
+        version: 0.5.0(effect@4.0.2)
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
+        version: 0.19.0(patch_hash=e612d3916385cde495737b31fae8557b32b48cf85495a775fcd7ae08533965c5)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
-        version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
+        version: 0.28.0(@loro-dev/flock-wasm@0.6.1)(effect@4.0.2)(loro-crdt@1.21.1)
       '@types/semver':
         specifier: ^7.8.0
         version: 7.8.0
@@ -2324,10 +2321,10 @@ importers:
         version: 4.0.2(effect@4.0.2)(vitest@5.0.2)
       '@loro-dev/flock-wasm':
         specifier: 'catalog:'
-        version: 0.5.0
+        version: 0.6.1
       '@loro-dev/loro-repo-engine':
         specifier: 'catalog:'
-        version: 0.2.0-next.11
+        version: 0.3.1
       '@loro-dev/sqlite-riverrun':
         specifier: 0.5.0
         version: 0.5.0
@@ -2345,7 +2342,7 @@ importers:
         version: 0.27.0
       loro-repo:
         specifier: 'catalog:'
-        version: 0.29.2(patch_hash=231ed60482a093d3f87fe0b23d7ae5b4d64182c03b33e7c193defa35b8db8295)(@loro-dev/flock-wasm@0.5.0)(@loro-dev/flock@4.4.4)(@loro-dev/streams-crdt@0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1))(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)(effect@4.0.2)(loro-crdt@1.21.1)
+        version: 0.29.2(patch_hash=231ed60482a093d3f87fe0b23d7ae5b4d64182c03b33e7c193defa35b8db8295)(@loro-dev/flock-wasm@0.6.1)(@loro-dev/flock@4.4.4)(@loro-dev/streams-crdt@0.28.0(@loro-dev/flock-wasm@0.6.1)(effect@4.0.2)(loro-crdt@1.21.1))(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)(effect@4.0.2)(loro-crdt@1.21.1)
       typescript:
         specifier: 'catalog:'
         version: 5.9.3
@@ -4312,8 +4309,8 @@ packages:
   '@floating-ui/utils@0.2.12':
     resolution: {integrity: sha512-HpCo8tmWzLVad5s2d19EhAz5zqrrQ6s69qd6moPMQvkOuSwDT1YgRfWSVuc4ennqrgv3OHppiOGMQ7oC13yIww==}
 
-  '@fontsource/inter@5.2.8':
-    resolution: {integrity: sha512-P6r5WnJoKiNVV+zvW2xM13gNdFhAEpQ9dQJHt3naLvfg+LkF2ldgSLiF4T41lf1SQCM9QmkqPTn4TH568IRagg==}
+  '@fontsource-variable/inter@5.3.2':
+    resolution: {integrity: sha512-uCZvVMkXSHx/ZIfx4ahVFFH1iyI+Lm2utPI5X12NXXfoAjWBm50tC6N9clm5vBrAl0Fm0sa5Vrnr1qYGcEs67A==}
 
   '@fontsource/jetbrains-mono@5.2.8':
     resolution: {integrity: sha512-6w8/SG4kqvIMu7xd7wt6x3idn1Qux3p9N62s6G3rfldOUYHpWcc2FKrqf+Vo44jRvqWj2oAtTHrZXEP23oSKwQ==}
@@ -4961,16 +4958,16 @@ packages:
       react: ^19.0.0
       react-dom: ^19.0.0
 
-  '@loro-dev/flock-wasm@0.5.0':
-    resolution: {integrity: sha512-gfjAXSd/OewCCH1wVnOhmFdXD40p0ZPGHfGW/tIxBvqO+qcvtdH37QTYWi4PQdKXMHHH7jfGXX4Oitguf+0pkg==}
+  '@loro-dev/flock-wasm@0.6.1':
+    resolution: {integrity: sha512-XXLstnPo2phrwI5FDW1IY0rv+nkYNcJX1b9Y3Tc5n8Pk1UwRnCPvdyCIYyQnOXapFQJQMySsayZ6Szta0Iy6DA==}
     engines: {node: '>=18'}
 
   '@loro-dev/flock@4.4.4':
     resolution: {integrity: sha512-0hrjuGGF+PbUWEx50L2/mfVdJ1fpXZiaorD+O3tKrj912eyEHZiA21/XfkD8sU6BXGLYZ9SEsEkt2OmX7eUXNw==}
     engines: {node: '>=18'}
 
-  '@loro-dev/json-patch@0.2.0-next.11':
-    resolution: {integrity: sha512-HGXvvAMj4924X0foBq/W46bM31UQP38mK5ijnwi76ZWKW+bHPS+F5uhTDk8R8uAw2nLtSgXOlTDB8d6QTdqu3Q==}
+  '@loro-dev/json-patch@0.3.1':
+    resolution: {integrity: sha512-Ajf0rqUOI5I9GFv8tW/AwBudjhBcukmmn9lBqGtB2bFxWRWwONwWbjtMa2akNlfnVd16eBG8+DI5CitKWb3y7A==}
     engines: {node: '>=20'}
     peerDependencies:
       loro-crdt: '>=1.17.0'
@@ -4983,91 +4980,91 @@ packages:
     engines: {node: '>=22'}
     hasBin: true
 
-  '@loro-dev/loro-repo-client@0.2.0-next.11':
-    resolution: {integrity: sha512-GAg1w4ZtseeT5FfWbKqEfJLMDW4wCoCY5WaNEt/V3BDJ3oyBuIGJO/IR36xm5Yrt8z6is0Fn//WAgEuM4l0Y5Q==}
+  '@loro-dev/loro-repo-client@0.3.1':
+    resolution: {integrity: sha512-gkUy9IOxcUoXST0jTsr0e1ypeB7y+nMde05yJ99uQwGfoP68Tg0TTlP0iDBZYd2grm3F7VpLXEgpJcrh3zIfpg==}
     engines: {node: '>=20'}
 
-  '@loro-dev/loro-repo-engine-darwin-arm64@0.2.0-next.11':
-    resolution: {integrity: sha512-uEMhmU++kXbQ33D1WgCtJy1YFXy1OXAYNRaG7HZpxEr0SdTYw6dQLfdKyJBERW4o1SKddQlVP/vCBHh6IfyNEw==}
+  '@loro-dev/loro-repo-engine-darwin-arm64@0.3.1':
+    resolution: {integrity: sha512-HjHC4Jg20FBdWBDUHWkPD/mSRtKut55vRfgrsgdLcFgm7uSZDkFj9mypBY8MpZwgO40uV/mDlDWxM3BBq39VQw==}
     cpu: [arm64]
     os: [darwin]
 
-  '@loro-dev/loro-repo-engine-darwin-x64@0.2.0-next.11':
-    resolution: {integrity: sha512-3p//MR/+8rRYwQEQ2qRIvcmytE5Bsjyw6gjK0+GA/s4/3h3+Xwqk2r73qE5o3UPcasMin2T0xWgw/smD7og8sQ==}
+  '@loro-dev/loro-repo-engine-darwin-x64@0.3.1':
+    resolution: {integrity: sha512-LbVw7gFS0wTE8uCraMaqb8YKb136irfshql6EDDSe/dJtB7WuZZHi5KvgmvmmXbUniCdcqDaPvUc6jdR0lg/Lw==}
     cpu: [x64]
     os: [darwin]
 
-  '@loro-dev/loro-repo-engine-linux-arm64-gnu@0.2.0-next.11':
-    resolution: {integrity: sha512-P7rpIVWCMYq50RJcwYT2S592K+2gZCEgRrOeVzpX3yQ0HIwxzcOlyss+4pRuHMq0yFAnmNEHG5wzKLuj45EBrQ==}
+  '@loro-dev/loro-repo-engine-linux-arm64-gnu@0.3.1':
+    resolution: {integrity: sha512-JaCEHR7sIYePMu7lbsw8YGcdlTX3CvJF6UVmb6wKcpoIyBy/BPz6rxUZruuazXpnyjDOROb6Dunok7UXWAHJ2w==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@loro-dev/loro-repo-engine-linux-x64-gnu@0.2.0-next.11':
-    resolution: {integrity: sha512-ecidb8gh2JlfLFPG3zuGbQ95V8AA8ru5TsSNLADa7oSlojPdlrLxtOyajWURlM3mKVi1MXkq1TxACLVZXgPDPw==}
+  '@loro-dev/loro-repo-engine-linux-x64-gnu@0.3.1':
+    resolution: {integrity: sha512-2/e5NzpUPSSmxBSJqMUFb1jIlkj36Mcful4tBytax1RRWBkL/F+APg396ROl6n2NBIk5Nqsk+tZ/PsrEohrQgQ==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@loro-dev/loro-repo-engine-win32-arm64-msvc@0.2.0-next.11':
-    resolution: {integrity: sha512-6W7WZH+9tW1CQHTKNwqtqz6W5aTDuGk5AY6HlHFXHB7+C3t/exS7wp/c+8ui3p1bOK+a/4ItlJ/En5yjLVcgwQ==}
+  '@loro-dev/loro-repo-engine-win32-arm64-msvc@0.3.1':
+    resolution: {integrity: sha512-layw+qWbFHlkmlNqCTrh3u2sP7mYyXSf9owPf27UY5MpSYOmSKJHYJUBh4BU0jOBy9Wq9cwsrzUP5b/EdaaiiQ==}
     cpu: [arm64]
     os: [win32]
 
-  '@loro-dev/loro-repo-engine-win32-x64-msvc@0.2.0-next.11':
-    resolution: {integrity: sha512-jNejdhzLfFLDjnl0eKxN7OjgD30HqgAcK1N62ihgi8aXaw23clF3+w8ZcZpmeKZPg00IJIWpDMy+uMsyukNcMw==}
+  '@loro-dev/loro-repo-engine-win32-x64-msvc@0.3.1':
+    resolution: {integrity: sha512-0bEZB9uY1qf7VPZT5mELNj1kYT31QwhXhRdim8iXyAZ1iXklgFNjcKqoRCPYuTgypDvdykq86yscEYQlQ6dFGQ==}
     cpu: [x64]
     os: [win32]
 
-  '@loro-dev/loro-repo-engine@0.2.0-next.11':
-    resolution: {integrity: sha512-f5mdFVgDdg1+dUsEMO7Y3TBT2/rW8FK8jfh3MqOLPVsTmPbToiq1KMfF84lV1jAoqq51IubeuRSJmIHZHHVGlg==}
+  '@loro-dev/loro-repo-engine@0.3.1':
+    resolution: {integrity: sha512-U+Zx7MNZABjVPqgNLWF7oFgAix+2/ocKQIvdEBV1aTqisqnPvfxOQEInRIFyoRgO0DgGUJpRSDfJ+nu8z/4BlA==}
     engines: {node: '>= 20'}
     hasBin: true
 
-  '@loro-dev/roost-node-darwin-arm64@0.4.0':
-    resolution: {integrity: sha512-cmTufcVwwH7njmQfQ8haXEXZksYMrcAeK7wf6ENyUEIsPQWkDWBApCYqPFlSfQExk9GUWGxgIsbPaIhpspBORA==}
+  '@loro-dev/roost-node-darwin-arm64@0.5.0':
+    resolution: {integrity: sha512-07tVfC5Of6sfgratZHyQ1XWRlTzexEH7Ll//99CrvVe48qWl58HsjjsG4rI8mgA9bBo/rl22KO5LYNBLXVqkKQ==}
     engines: {node: '>=22.14.0'}
     cpu: [arm64]
     os: [darwin]
 
-  '@loro-dev/roost-node-darwin-x64@0.4.0':
-    resolution: {integrity: sha512-JVLQotUUSIe19s46gBWhOXRAQDh4qxPVs/gsEqcSl7EQPPXtzlcGXUxFuK+mq/m2DfdU2eatmKD0PETvu9PObQ==}
+  '@loro-dev/roost-node-darwin-x64@0.5.0':
+    resolution: {integrity: sha512-y/BePTUIfsnqIF4QBqK9c9NNv480TKyEgIetYLABv3n2Ud4Pc2VRhgxR4TO4am3OOg4Mm8F9d46eXGTqycyORw==}
     engines: {node: '>=22.14.0'}
     cpu: [x64]
     os: [darwin]
 
-  '@loro-dev/roost-node-linux-arm64-gnu@0.4.0':
-    resolution: {integrity: sha512-vDlsWGGd8jbWCZvfiOXDpxb2G4ebXRZtZrVred3dT4MMuUfYyqG8ZEIricC2W4Zs0AT/PlWnYIa2I9O4M1UvqQ==}
+  '@loro-dev/roost-node-linux-arm64-gnu@0.5.0':
+    resolution: {integrity: sha512-PS4hu5G0qRixgC2U10GZWsuSG9Ox0RbM2sXSK6B/V+d+PCpZXBEiYX7nS3zJUb94oqmQ2estQyA9yOF3EFjYjg==}
     engines: {node: '>=22.14.0'}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@loro-dev/roost-node-linux-x64-gnu@0.4.0':
-    resolution: {integrity: sha512-LFQXjxqnAki4lpEYIIc+o3aDk+CNNR6DCH4EPgb5GKh3snog+WmpZl5EiJxHb0gtI9Io6ACt8JjQlNb8jfaj+A==}
+  '@loro-dev/roost-node-linux-x64-gnu@0.5.0':
+    resolution: {integrity: sha512-S/cDBcJI4SfQW0Y3m52dHy+PpT5YynDi5dSubLYXCvISqYlLLYvYzpAFgr5uIiQqkZEBfB0plx1sVAc9ya38sQ==}
     engines: {node: '>=22.14.0'}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@loro-dev/roost-node-win32-arm64-msvc@0.4.0':
-    resolution: {integrity: sha512-r93/jGa4KkjSvpFpFrieZmM3iJwM5GUrecwuYWcyX/CoNA8LUAc4+8nq/fJwlSbseoFC+QV77TT3GCTU/XZCVg==}
+  '@loro-dev/roost-node-win32-arm64-msvc@0.5.0':
+    resolution: {integrity: sha512-q3jwUenZqn9cfI0lYZjr8DEA50W/m6Xb4Ql1f78ARwCHTby6D8RHQxi0Q0C3pH5mk2quluf7Y1Um9l4ov9C9jA==}
     engines: {node: '>=22.14.0'}
     cpu: [arm64]
     os: [win32]
 
-  '@loro-dev/roost-node-win32-x64-msvc@0.4.0':
-    resolution: {integrity: sha512-MM/Yp6DoQxQG4GzNQ9UTQMDY3jds19ItmWQ6M8BWoNLDd82fxo9rljgbtT6J13s4c0TOrRglGYfshKQ4im9dZg==}
+  '@loro-dev/roost-node-win32-x64-msvc@0.5.0':
+    resolution: {integrity: sha512-Pnl8g4pCAWiOd2vpNhGWrNQOBuAscxliUnafF1D+5Fc5ZX8CFoN2o5DdxQMCCPhBtlS07Bv4M2OX3mAFE1ja9w==}
     engines: {node: '>=22.14.0'}
     cpu: [x64]
     os: [win32]
 
-  '@loro-dev/roost-node@0.4.0':
-    resolution: {integrity: sha512-UWe66WQDSdX0ZkNhBEDVYVFS/ZfTHbPwczgNnp8m32bKSDHTMOGWHRm8uHcfh2OVZgtpi+NHJOp6r6x9KfBPdA==}
+  '@loro-dev/roost-node@0.5.0':
+    resolution: {integrity: sha512-kETgLa7tGwjBd8d63r0TSDgRyOttW7cqHzoTjWjrcPEuX6wDpv4RZM++5+Q3yMxU1wGvPsQcBzwSLMV8b/IMxQ==}
     engines: {node: '>=22.14.0'}
 
-  '@loro-dev/roost@0.4.0':
-    resolution: {integrity: sha512-ZbUuUKMw1CKKN80fTX+10aiAqnWBYz48LC2qd2WvMt+6sNi+DJn0VNQZrIucJWKWhcL5lWw+u4xjrPU1rqQMyA==}
+  '@loro-dev/roost@0.5.0':
+    resolution: {integrity: sha512-9bh6rI8hOg5nOUtlijyrO6jjB961X6e/zjei5m/f4BdBJTh7CwhB554HRUnjqyMVL9+5eklDpwHJPBUu2JcTTQ==}
 
   '@loro-dev/sqlite-riverrun-darwin-arm64@0.5.0':
     resolution: {integrity: sha512-mluPCbwdkPBFeE1wtIcTBFqgJTDX/bBIuj9hakxfn4T7LOmMP/q/wjlTtmn/ha23A4HXJSG/Yd2LGb2NKP5Pcw==}
@@ -5106,8 +5103,8 @@ packages:
     engines: {node: '>=22'}
     hasBin: true
 
-  '@loro-dev/streams-client@0.17.2':
-    resolution: {integrity: sha512-HbCwyxl1hr5V/KmhN5x19QEDeYNb3V0RHnsNUCS0/K0Kh+5gNsaw+8nQo4s7m2O1GSOYyDgxJW8cG2npBVXKXQ==}
+  '@loro-dev/streams-client@0.19.0':
+    resolution: {integrity: sha512-JvSAVOaiT2Y2yIEKy7GJ5uS8pmeGF8vVabeUEnv/Q7E6ZpI63EsM1Pm/x3tTR3h6M0qKwoK1RZaSfV4lbvPkXQ==}
     engines: {node: '>=18'}
     peerDependencies:
       effect: 4.0.2
@@ -5119,10 +5116,10 @@ packages:
     resolution: {integrity: sha512-O+LphfngoJe0g0QmRV2OIQKsiytZuvHoSsQeYxiRK00UYHcpqjiZw2OmcXCU4Q5reuxI5kZJz6du24iAamBVtQ==}
     engines: {node: '>=18'}
 
-  '@loro-dev/streams-crdt@0.26.2':
-    resolution: {integrity: sha512-7tCYdenr8GXABLVr7tUk8yCjiCp6VL2FlZYBkphAOtlq0d6luhSH+0LXdxqJnaU2z9nJKX9aAyJZkSoPcb7WhA==}
+  '@loro-dev/streams-crdt@0.28.0':
+    resolution: {integrity: sha512-LywmyS1beZNKIF5+42I+Wi0rBO0otrs4Zp3Py1+it/6YnCoUQ19d5pY9Yu0cnXfn9x9cF9POtFT5pGiuBI3+Pw==}
     peerDependencies:
-      '@loro-dev/flock-wasm': ^0.5.0
+      '@loro-dev/flock-wasm': ^0.6.1
       effect: 4.0.2
       loro-crdt: ^1.17.0
     peerDependenciesMeta:
@@ -7451,34 +7448,34 @@ packages:
   '@so-ric/colorspace@1.1.6':
     resolution: {integrity: sha512-/KiKkpHNOBgkFJwu9sh48LkHSMYGyuTcSFK/qMBdnOAlrRJzRSXAOFB5qwzaVQuDl8wAvHVMkaASQDReTahxuw==}
 
-  '@sorbetai/acp-darwin-arm64@0.1.0-alpha.50':
-    resolution: {integrity: sha512-KOLCc7nczh7dHXvxxpi67CT1UsFq67yiBU3mR3FvqooMyvlqpTjQqfHW25pGlVVv424GWfLezuRMG4HCIZ0yHQ==}
+  '@sorbetai/acp-darwin-arm64@0.1.0-alpha.55':
+    resolution: {integrity: sha512-1yvCh+ZNo/yWn3wEPDQNjm4dlrLTvVGDx5VAEik7LxlSQwrUqKKN0JJVFpMyJJTdfAsyOruuxm6YFVkH88sDzA==}
     cpu: [arm64]
     os: [darwin]
     hasBin: true
 
-  '@sorbetai/acp-darwin-x64@0.1.0-alpha.50':
-    resolution: {integrity: sha512-vssk431JAxQe+LAF6w7yU/10YkNDbtIsOrfIn0ymH8TZQ96yEl5oIedT5pIx33C7QIIM/k9HtmWFgoPfOhZNug==}
+  '@sorbetai/acp-darwin-x64@0.1.0-alpha.55':
+    resolution: {integrity: sha512-zG5PsC28LlYADlGgG1VUDlFhq5mjLnW5rkT+1gsKH487oEqmKR7XYei8TwtAO4QxQbNhXeHyctA7bqYEAbobdw==}
     cpu: [x64]
     os: [darwin]
     hasBin: true
 
-  '@sorbetai/acp-linux-arm64@0.1.0-alpha.50':
-    resolution: {integrity: sha512-XW9YVtu/kb9N3XGNg4f6pmJ2DXcFvF6ZtYF5uVvRNhNtZNLpoNOgEs1I+KKb8xb5c+padLRzLKoMIzLZdURstw==}
+  '@sorbetai/acp-linux-arm64@0.1.0-alpha.55':
+    resolution: {integrity: sha512-HdfY5JX3mYcc+I6MsK+u/EzLoKr6Em5tnpkWtuAqPkN65Hwis8p4Uayf3wGKK6Gu3N7VT//xePjpJKkOaKsBog==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
     hasBin: true
 
-  '@sorbetai/acp-linux-x64@0.1.0-alpha.50':
-    resolution: {integrity: sha512-BPOt/z6GfIEvNWyV9Ag8kp4uk+6btDvxxtWIGpy92YTEYtwmviExRkEj+NYHVCiJE3P9fXjNPMdMB0uVqxfGgw==}
+  '@sorbetai/acp-linux-x64@0.1.0-alpha.55':
+    resolution: {integrity: sha512-TSZBqyDzirOptDnLXlGaZZfQDwxZCztWTprm4CWTcv1oBpnXn8PFwgrVtcsYmrBf0dZzgE58pTpp/0XUb5gdZw==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
     hasBin: true
 
-  '@sorbetai/acp@0.1.0-alpha.50':
-    resolution: {integrity: sha512-Sj/fsq6G8GD5BjjF3ySAGzsqSXbVIE2EwFmaq8vUykclwYgM7oCXvGALTVpErUS2Z3fdg/4UbT2T8X6wB+ZCSA==}
+  '@sorbetai/acp@0.1.0-alpha.55':
+    resolution: {integrity: sha512-8iZW3Kblfnk7kJ6znkuqPF7jyZEFZjIQHe5R1ICW6IldcMXcrSLv86D3G0Pxpqeziwl3YBGV5irLZd9aaWrZJw==}
     engines: {node: '>=22.22.0'}
     hasBin: true
     peerDependencies:
@@ -7490,28 +7487,32 @@ packages:
       '@earendil-works/pi-tui':
         optional: true
 
-  '@sorbetai/artifacts@0.1.0-alpha.50':
-    resolution: {integrity: sha512-+ZG4kgnj3H18gxVqBDQtKMpwMbzBbyAQdqKpb1nf87WmpKRCRIUD1eF2kH0I2NSISuKvifj8XAJSl9mWglZ7/Q==}
+  '@sorbetai/artifacts@0.1.0-alpha.55':
+    resolution: {integrity: sha512-w9Z/wFsVZnM8LHC4KKUsWroZ4vk7232kQLh6ZT2Qaf0SMuMspmmht63j52sPBnfc0Lb01NlQ/O6N0SEbXXuCtA==}
 
-  '@sorbetai/context@0.1.0-alpha.50':
-    resolution: {integrity: sha512-kgzF6lU1SPI2hLxjuDoubXYQ9brpBJEtMQW92OcRMLCxEy3BHZrnawphlawpmoNs0Az8GBJNjY9eGSbTaFAebA==}
+  '@sorbetai/context@0.1.0-alpha.55':
+    resolution: {integrity: sha512-N7x2td2B5Rlrc/LKejGsqtHNzIc1xaI6PB1qNzTKGptTOhE44co2ToTpKCQxf0wc+E0GRXRc1tkm0KwJDXwqCA==}
 
-  '@sorbetai/control@0.1.0-alpha.50':
-    resolution: {integrity: sha512-Cyl/WmvYYd2lwklM4EyQoUSkVXDYp00J4hnmOP06iHX2fDslExbqMk56KcpZbqKgEdprLBnLpPPpJZypY02nVQ==}
+  '@sorbetai/control@0.1.0-alpha.55':
+    resolution: {integrity: sha512-peU+GbGbe9cZfHO3sNh0ytyuVyC/zixiQ832Y+MFvZIi/GRMW3a1/tmikuMw34i+Hz7pjbO7ih6g+d5fO7jg3w==}
     engines: {node: '>=22.22.0'}
 
-  '@sorbetai/plugins@0.1.0-alpha.50':
-    resolution: {integrity: sha512-KasIfxByEVcOUX4FNGGN2vH9MPDEDGFjnlUrxJfXFA917oi4NY2+aKn0xKNGVrIZ69UX8v8u2YRmHLLwVyf4Fg==}
-
-  '@sorbetai/providers@0.1.0-alpha.50':
-    resolution: {integrity: sha512-5rLqjE3PzTGh18NGzAqxZSmgDZhfFBaDQAVw6936+21968oZcmlZDYBt8tvi9OPzIBZrYMKhAgMGXML6UzgSHA==}
+  '@sorbetai/i18n@0.1.0-alpha.55':
+    resolution: {integrity: sha512-AN++2OqeLjfPd51YRgUPznQIxVTVDBY/8xOVQ8VyPp+jtdNnKRljY+9YmdgXKAfoyHMBmCK8fdp56zu9ciMjDw==}
     engines: {node: '>=22.22.0'}
 
-  '@sorbetai/runtime@0.1.0-alpha.50':
-    resolution: {integrity: sha512-/U5qfOWBljQo3e1cq2gBEMgQhDpuz4ZM0MItW5y2w4d3aGVIfEpAiJkPI+bnS02GZy5ssXyRo/QjAjg3Poy9Mg==}
+  '@sorbetai/plugins@0.1.0-alpha.55':
+    resolution: {integrity: sha512-5VfnOD/q4QOctd7IzLwQDM2wYmnYTMrN4h8DtqrY37ZkuZKmEI/7jGhXFUGQW+PFHK8eduLODT9KK+1OW+9P1g==}
 
-  '@sorbetai/schema@0.1.0-alpha.50':
-    resolution: {integrity: sha512-cIk1MkgU/N6BHhqN/4L0JmGIhdTKXtackNTXkgPSwcp82WttsIZworA5snTd1Y2XzzMZvmurJQ9Oixlf/gOsoA==}
+  '@sorbetai/providers@0.1.0-alpha.55':
+    resolution: {integrity: sha512-GfGu75IQioPAnq1HLHxYTDU/UZ8CEeoj8d7G17cN4NSk+qVG+IZDbic9XW2i9zZ27iA5GvMwHak4uv/VDkxnZA==}
+    engines: {node: '>=22.22.0'}
+
+  '@sorbetai/runtime@0.1.0-alpha.55':
+    resolution: {integrity: sha512-BHIF2DGdwhAHL8hJ1apA80iCB3yTmSNZSHiM41tBYSQaADaIxBzuuEsnt3g1Z0v5p0pLBH+4av4dUA39zJ1fZw==}
+
+  '@sorbetai/schema@0.1.0-alpha.55':
+    resolution: {integrity: sha512-89GDNkxRaB/Tt1Joys3dHyJPHM0lGU6O0Wa74oDAqxKtZ71D4dHdHQbBEw/gsj4fvl60uPxmTQ9BgWBgWpTKxQ==}
 
   '@sqlite.org/sqlite-wasm@3.50.1-build1':
     resolution: {integrity: sha512-yH4M/SHN98NibniIwTVk6rwTJjy7n39l7zwWY3u+qsfZBGTi4lC1uEl2NDvIlkzsFtfCBvHBJJFJ1iuU3UzzEQ==}
@@ -11687,8 +11688,8 @@ packages:
     resolution: {integrity: sha512-OpuXXSKfPjNn+XF9VltyUxLdVkfAZZqzSe3UUhlFRe6cppWsEYSUWqxaLlAQN3T0rjHACOQsi/9lojvjBumXsQ==}
     engines: {node: '>=18'}
     peerDependencies:
-      '@loro-dev/flock-wasm': ^0.5.0
-      '@loro-dev/streams-crdt': 0.26.2
+      '@loro-dev/flock-wasm': ^0.6.1
+      '@loro-dev/streams-crdt': 0.28.0
       '@types/better-sqlite3': ^7.6.0
       better-sqlite3: '>=11'
       effect: ^4.0.2
@@ -17312,7 +17313,7 @@ snapshots:
 
   '@floating-ui/utils@0.2.12': {}
 
-  '@fontsource/inter@5.2.8': {}
+  '@fontsource-variable/inter@5.3.2': {}
 
   '@fontsource/jetbrains-mono@5.2.8': {}
 
@@ -18031,12 +18032,12 @@ snapshots:
       - '@types/react'
       - supports-color
 
-  '@loro-dev/flock-wasm@0.5.0': {}
+  '@loro-dev/flock-wasm@0.6.1': {}
 
   '@loro-dev/flock@4.4.4':
     optional: true
 
-  '@loro-dev/json-patch@0.2.0-next.11(loro-crdt@1.21.1)':
+  '@loro-dev/json-patch@0.3.1(loro-crdt@1.21.1)':
     dependencies:
       '@msgpack/msgpack': 3.1.3
     optionalDependencies:
@@ -18049,69 +18050,69 @@ snapshots:
       js-yaml: 4.1.1
       loro-crdt: 1.21.1
 
-  '@loro-dev/loro-repo-client@0.2.0-next.11(loro-crdt@1.21.1)':
+  '@loro-dev/loro-repo-client@0.3.1(loro-crdt@1.21.1)':
     dependencies:
-      '@loro-dev/json-patch': 0.2.0-next.11(loro-crdt@1.21.1)
+      '@loro-dev/json-patch': 0.3.1(loro-crdt@1.21.1)
     transitivePeerDependencies:
       - loro-crdt
 
-  '@loro-dev/loro-repo-engine-darwin-arm64@0.2.0-next.11':
+  '@loro-dev/loro-repo-engine-darwin-arm64@0.3.1':
     optional: true
 
-  '@loro-dev/loro-repo-engine-darwin-x64@0.2.0-next.11':
+  '@loro-dev/loro-repo-engine-darwin-x64@0.3.1':
     optional: true
 
-  '@loro-dev/loro-repo-engine-linux-arm64-gnu@0.2.0-next.11':
+  '@loro-dev/loro-repo-engine-linux-arm64-gnu@0.3.1':
     optional: true
 
-  '@loro-dev/loro-repo-engine-linux-x64-gnu@0.2.0-next.11':
+  '@loro-dev/loro-repo-engine-linux-x64-gnu@0.3.1':
     optional: true
 
-  '@loro-dev/loro-repo-engine-win32-arm64-msvc@0.2.0-next.11':
+  '@loro-dev/loro-repo-engine-win32-arm64-msvc@0.3.1':
     optional: true
 
-  '@loro-dev/loro-repo-engine-win32-x64-msvc@0.2.0-next.11':
+  '@loro-dev/loro-repo-engine-win32-x64-msvc@0.3.1':
     optional: true
 
-  '@loro-dev/loro-repo-engine@0.2.0-next.11':
+  '@loro-dev/loro-repo-engine@0.3.1':
     optionalDependencies:
-      '@loro-dev/loro-repo-engine-darwin-arm64': 0.2.0-next.11
-      '@loro-dev/loro-repo-engine-darwin-x64': 0.2.0-next.11
-      '@loro-dev/loro-repo-engine-linux-arm64-gnu': 0.2.0-next.11
-      '@loro-dev/loro-repo-engine-linux-x64-gnu': 0.2.0-next.11
-      '@loro-dev/loro-repo-engine-win32-arm64-msvc': 0.2.0-next.11
-      '@loro-dev/loro-repo-engine-win32-x64-msvc': 0.2.0-next.11
+      '@loro-dev/loro-repo-engine-darwin-arm64': 0.3.1
+      '@loro-dev/loro-repo-engine-darwin-x64': 0.3.1
+      '@loro-dev/loro-repo-engine-linux-arm64-gnu': 0.3.1
+      '@loro-dev/loro-repo-engine-linux-x64-gnu': 0.3.1
+      '@loro-dev/loro-repo-engine-win32-arm64-msvc': 0.3.1
+      '@loro-dev/loro-repo-engine-win32-x64-msvc': 0.3.1
 
-  '@loro-dev/roost-node-darwin-arm64@0.4.0':
+  '@loro-dev/roost-node-darwin-arm64@0.5.0':
     optional: true
 
-  '@loro-dev/roost-node-darwin-x64@0.4.0':
+  '@loro-dev/roost-node-darwin-x64@0.5.0':
     optional: true
 
-  '@loro-dev/roost-node-linux-arm64-gnu@0.4.0':
+  '@loro-dev/roost-node-linux-arm64-gnu@0.5.0':
     optional: true
 
-  '@loro-dev/roost-node-linux-x64-gnu@0.4.0':
+  '@loro-dev/roost-node-linux-x64-gnu@0.5.0':
     optional: true
 
-  '@loro-dev/roost-node-win32-arm64-msvc@0.4.0':
+  '@loro-dev/roost-node-win32-arm64-msvc@0.5.0':
     optional: true
 
-  '@loro-dev/roost-node-win32-x64-msvc@0.4.0':
+  '@loro-dev/roost-node-win32-x64-msvc@0.5.0':
     optional: true
 
-  '@loro-dev/roost-node@0.4.0':
+  '@loro-dev/roost-node@0.5.0':
     optionalDependencies:
-      '@loro-dev/roost-node-darwin-arm64': 0.4.0
-      '@loro-dev/roost-node-darwin-x64': 0.4.0
-      '@loro-dev/roost-node-linux-arm64-gnu': 0.4.0
-      '@loro-dev/roost-node-linux-x64-gnu': 0.4.0
-      '@loro-dev/roost-node-win32-arm64-msvc': 0.4.0
-      '@loro-dev/roost-node-win32-x64-msvc': 0.4.0
+      '@loro-dev/roost-node-darwin-arm64': 0.5.0
+      '@loro-dev/roost-node-darwin-x64': 0.5.0
+      '@loro-dev/roost-node-linux-arm64-gnu': 0.5.0
+      '@loro-dev/roost-node-linux-x64-gnu': 0.5.0
+      '@loro-dev/roost-node-win32-arm64-msvc': 0.5.0
+      '@loro-dev/roost-node-win32-x64-msvc': 0.5.0
 
-  '@loro-dev/roost@0.4.0(effect@4.0.2)':
+  '@loro-dev/roost@0.5.0(effect@4.0.2)':
     dependencies:
-      '@loro-dev/streams-client': 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
+      '@loro-dev/streams-client': 0.19.0(patch_hash=e612d3916385cde495737b31fae8557b32b48cf85495a775fcd7ae08533965c5)(effect@4.0.2)
       '@noble/curves': 2.4.0
       '@noble/hashes': 2.4.0
     transitivePeerDependencies:
@@ -18140,18 +18141,18 @@ snapshots:
       '@loro-dev/sqlite-riverrun-linux-x64-gnu': 0.5.0
       '@loro-dev/sqlite-riverrun-win32-x64': 0.5.0
 
-  '@loro-dev/streams-client@0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)':
+  '@loro-dev/streams-client@0.19.0(patch_hash=e612d3916385cde495737b31fae8557b32b48cf85495a775fcd7ae08533965c5)(effect@4.0.2)':
     optionalDependencies:
       effect: 4.0.2
 
   '@loro-dev/streams-client@0.7.0': {}
 
-  '@loro-dev/streams-crdt@0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)':
+  '@loro-dev/streams-crdt@0.28.0(@loro-dev/flock-wasm@0.6.1)(effect@4.0.2)(loro-crdt@1.21.1)':
     dependencies:
-      '@loro-dev/streams-client': 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
+      '@loro-dev/streams-client': 0.19.0(patch_hash=e612d3916385cde495737b31fae8557b32b48cf85495a775fcd7ae08533965c5)(effect@4.0.2)
       effect: 4.0.2
     optionalDependencies:
-      '@loro-dev/flock-wasm': 0.5.0
+      '@loro-dev/flock-wasm': 0.6.1
       loro-crdt: 1.21.1
 
   '@lydell/node-pty-darwin-arm64@1.2.0-beta.14':
@@ -20280,19 +20281,19 @@ snapshots:
       color: 5.0.3
       text-hex: 1.0.0
 
-  '@sorbetai/acp-darwin-arm64@0.1.0-alpha.50':
+  '@sorbetai/acp-darwin-arm64@0.1.0-alpha.55':
     optional: true
 
-  '@sorbetai/acp-darwin-x64@0.1.0-alpha.50':
+  '@sorbetai/acp-darwin-x64@0.1.0-alpha.55':
     optional: true
 
-  '@sorbetai/acp-linux-arm64@0.1.0-alpha.50':
+  '@sorbetai/acp-linux-arm64@0.1.0-alpha.55':
     optional: true
 
-  '@sorbetai/acp-linux-x64@0.1.0-alpha.50':
+  '@sorbetai/acp-linux-x64@0.1.0-alpha.55':
     optional: true
 
-  '@sorbetai/acp@0.1.0-alpha.50(@aws-sdk/credential-provider-node@3.972.97)(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)(zod@4.6.7))(@earendil-works/pi-tui@1.6.0)(@modelcontextprotocol/server@2.0.0)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)':
+  '@sorbetai/acp@0.1.0-alpha.55(@aws-sdk/credential-provider-node@3.972.97)(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)(zod@4.6.7))(@earendil-works/pi-tui@1.6.0)(@modelcontextprotocol/server@2.0.0)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)':
     dependencies:
       '@agentclientprotocol/sdk': 2.12.1(@modelcontextprotocol/server@2.0.0)(zod@4.6.7)
       '@anthropic-ai/sandbox-runtime': 0.0.81
@@ -20325,10 +20326,10 @@ snapshots:
     optionalDependencies:
       '@earendil-works/pi-coding-agent': 1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)(zod@4.6.7)
       '@earendil-works/pi-tui': 1.6.0
-      '@sorbetai/acp-darwin-arm64': 0.1.0-alpha.50
-      '@sorbetai/acp-darwin-x64': 0.1.0-alpha.50
-      '@sorbetai/acp-linux-arm64': 0.1.0-alpha.50
-      '@sorbetai/acp-linux-x64': 0.1.0-alpha.50
+      '@sorbetai/acp-darwin-arm64': 0.1.0-alpha.55
+      '@sorbetai/acp-darwin-x64': 0.1.0-alpha.55
+      '@sorbetai/acp-linux-arm64': 0.1.0-alpha.55
+      '@sorbetai/acp-linux-x64': 0.1.0-alpha.55
     transitivePeerDependencies:
       - '@aws-sdk/credential-provider-node'
       - '@cfworker/json-schema'
@@ -20342,27 +20343,28 @@ snapshots:
       - utf-8-validate
       - ws
 
-  '@sorbetai/artifacts@0.1.0-alpha.50':
+  '@sorbetai/artifacts@0.1.0-alpha.55':
     dependencies:
       '@earendil-works/pi-schema': 1.6.0
-      '@sorbetai/schema': 0.1.0-alpha.50
+      '@sorbetai/schema': 0.1.0-alpha.55
       es-toolkit: 1.54.0
 
-  '@sorbetai/context@0.1.0-alpha.50':
+  '@sorbetai/context@0.1.0-alpha.55':
     dependencies:
       '@earendil-works/pi-schema': 1.6.0
-      '@sorbetai/schema': 0.1.0-alpha.50
+      '@sorbetai/schema': 0.1.0-alpha.55
       es-toolkit: 1.54.0
 
-  '@sorbetai/control@0.1.0-alpha.50(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)':
+  '@sorbetai/control@0.1.0-alpha.55(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)':
     dependencies:
       '@babel/parser': 7.29.20
       '@earendil-works/pi-ai': 1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
       '@earendil-works/pi-schema': 1.6.0
-      '@sorbetai/artifacts': 0.1.0-alpha.50
-      '@sorbetai/providers': 0.1.0-alpha.50(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
-      '@sorbetai/runtime': 0.1.0-alpha.50
-      '@sorbetai/schema': 0.1.0-alpha.50
+      '@sorbetai/artifacts': 0.1.0-alpha.55
+      '@sorbetai/i18n': 0.1.0-alpha.55
+      '@sorbetai/providers': 0.1.0-alpha.55(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
+      '@sorbetai/runtime': 0.1.0-alpha.55
+      '@sorbetai/schema': 0.1.0-alpha.55
       es-toolkit: 1.54.0
       race-signal: 2.0.2
     transitivePeerDependencies:
@@ -20379,11 +20381,13 @@ snapshots:
       - ws
       - zod
 
-  '@sorbetai/plugins@0.1.0-alpha.50':
+  '@sorbetai/i18n@0.1.0-alpha.55': {}
+
+  '@sorbetai/plugins@0.1.0-alpha.55':
     dependencies:
       '@earendil-works/pi-schema': 1.6.0
-      '@sorbetai/context': 0.1.0-alpha.50
-      '@sorbetai/schema': 0.1.0-alpha.50
+      '@sorbetai/context': 0.1.0-alpha.55
+      '@sorbetai/schema': 0.1.0-alpha.55
       acorn: 8.19.0
       acorn-walk: 8.3.5
       canonicalize: 5.1.0
@@ -20391,11 +20395,11 @@ snapshots:
       ensure-error: 5.0.0
       es-toolkit: 1.54.0
 
-  '@sorbetai/providers@0.1.0-alpha.50(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)':
+  '@sorbetai/providers@0.1.0-alpha.55(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)':
     dependencies:
       '@earendil-works/pi-ai': 1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
       '@earendil-works/pi-schema': 1.6.0
-      '@sorbetai/schema': 0.1.0-alpha.50
+      '@sorbetai/schema': 0.1.0-alpha.55
       ensure-error: 5.0.0
       es-toolkit: 1.54.0
       race-signal: 2.0.2
@@ -20413,20 +20417,20 @@ snapshots:
       - ws
       - zod
 
-  '@sorbetai/runtime@0.1.0-alpha.50':
+  '@sorbetai/runtime@0.1.0-alpha.55':
     dependencies:
       '@earendil-works/pi-schema': 1.6.0
-      '@sorbetai/artifacts': 0.1.0-alpha.50
-      '@sorbetai/context': 0.1.0-alpha.50
-      '@sorbetai/plugins': 0.1.0-alpha.50
-      '@sorbetai/schema': 0.1.0-alpha.50
+      '@sorbetai/artifacts': 0.1.0-alpha.55
+      '@sorbetai/context': 0.1.0-alpha.55
+      '@sorbetai/plugins': 0.1.0-alpha.55
+      '@sorbetai/schema': 0.1.0-alpha.55
       ensure-error: 5.0.0
       es-toolkit: 1.54.0
       eventemitter3: 5.0.4
       minisearch: 7.2.0
       race-signal: 2.0.2
 
-  '@sorbetai/schema@0.1.0-alpha.50':
+  '@sorbetai/schema@0.1.0-alpha.55':
     dependencies:
       '@earendil-works/pi-schema': 1.6.0
       es-toolkit: 1.54.0
@@ -25924,15 +25928,15 @@ snapshots:
 
   loro-protocol@0.3.0: {}
 
-  loro-repo@0.29.2(patch_hash=231ed60482a093d3f87fe0b23d7ae5b4d64182c03b33e7c193defa35b8db8295)(@loro-dev/flock-wasm@0.5.0)(@loro-dev/flock@4.4.4)(@loro-dev/streams-crdt@0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1))(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)(effect@4.0.2)(loro-crdt@1.21.1):
+  loro-repo@0.29.2(patch_hash=231ed60482a093d3f87fe0b23d7ae5b4d64182c03b33e7c193defa35b8db8295)(@loro-dev/flock-wasm@0.6.1)(@loro-dev/flock@4.4.4)(@loro-dev/streams-crdt@0.28.0(@loro-dev/flock-wasm@0.6.1)(effect@4.0.2)(loro-crdt@1.21.1))(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)(effect@4.0.2)(loro-crdt@1.21.1):
     dependencies:
-      '@loro-dev/flock-wasm': 0.5.0
+      '@loro-dev/flock-wasm': 0.6.1
       loro-adaptors: 0.6.1(@loro-dev/flock@4.4.4)(loro-crdt@1.21.1)
       loro-crdt: 1.21.1
       loro-protocol: 0.3.0
       loro-websocket: 0.6.2(@loro-dev/flock@4.4.4)(loro-crdt@1.21.1)
     optionalDependencies:
-      '@loro-dev/streams-crdt': 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
+      '@loro-dev/streams-crdt': 0.28.0(@loro-dev/flock-wasm@0.6.1)(effect@4.0.2)(loro-crdt@1.21.1)
       '@types/better-sqlite3': 7.6.13
       better-sqlite3: 13.0.3
       effect: 4.0.2

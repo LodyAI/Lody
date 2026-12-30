@@ -1,6 +1,6 @@
 ---
 title: "Flujo de trabajo recomendado"
-description: "Construye un flujo de trabajo de alto impacto en Lody: combina worktrees paralelos, equipos de agentes con @Roles, Atajos de prompt (/comandos) reutilizables, Today, vistas previas, Automatizaciones y seguimiento en móvil nativo."
+description: "Combina worktrees paralelos, equipos con @Roles, Atajos de prompt (/comandos), Today, vistas previas, Automatizaciones y seguimiento móvil."
 ---
 
 # Flujo de trabajo recomendado
@@ -18,7 +18,7 @@ Antes de empezar, completa el [Inicio rápido](/es/docs/quickstart) y prueba [Tu
 
 Mantén **una sesión = un cambio enfocado** (una corrección de bug, una refactorización o un PR/MR). Un alcance menor mantiene nítido el contexto del agente y acelera tus revisiones de diff.
 
-- **Captura en Today:** Anota ideas, pendientes y borradores en [Today](/es/docs/today) mientras trabajas. Cuando un elemento esté listo, selecciónalo y pulsa **Convertir en tarea**: Lody rellena el editor con el nodo y sus subnodos y reemplaza la nota por una mención de estado en vivo.
+- **Captura en Today:** Anota ideas, pendientes y borradores en [Today](/es/docs/today-notes) mientras trabajas. Cuando un elemento esté listo, selecciónalo y pulsa **Convertir en tarea**: Lody rellena el editor con el nodo y sus subnodos y reemplaza la nota por una mención de estado en vivo.
 - **Arranca en segundos con Atajos de prompt:** Para tareas recurrentes (triaje de bugs, auditorías de PR o listas de lanzamiento), escribe `/<slug>` en el editor para expandir un [Atajo de prompt](/es/docs/prompt-shortcuts) con referencias `@rol`, `$skill` y `@archivo` ya configuradas.
 
 </Step>
@@ -31,6 +31,8 @@ Lanza varias tareas independientes a la vez desde el inicio. Cada sesión de Git
 - **Funciona en todos tus entornos Git:** [GitHub](/es/docs/github), [GitLab](/es/docs/gitlab) y [Proyectos locales](/es/docs/local-project).
 - **Combina proveedores libremente:** ejecuta Claude Code en una refactorización, Codex en pruebas unitarias, Antigravity en ajustes de UI y Kimi Code en documentación, todo al mismo tiempo en el mismo espacio de trabajo.
 - **Orquesta un Agent Team con `@rol`:** cuando una tarea abarca varios repositorios o fases de implementación + revisión + documentación, deja que una sesión coordinadora delegue en [Roles de agente](/es/docs/agent-roles) especializados (`@fixer`, `@reviewer`, `@docs`). Las sesiones hijas se pliegan bajo la principal sin ruido de no leídos y despiertan al coordinador automáticamente al terminar ([Colaboración multiagente](/es/docs/agent-collaboration)).
+
+¿Buscas scripts de aislamiento de puertos y bases de datos por worktree y una comparativa frente a Conductor, T3 Code y Orca? Consulta [Una alternativa móvil a Conductor para worktrees de Git en paralelo](/es/blog/guides/mobile-conductor-alternative/).
 
 <SessionListPreview locale="es" />
 
@@ -70,9 +72,9 @@ Archivar despeja la lista activa y recupera los directorios de [worktree](/es/do
 </Step>
 </Steps>
 
-## Cuatro hábitos que multiplican tu productividad
+## Cuatro prácticas para un trabajo paralelo eficiente
 
-Una vez dominado el ciclo diario, estas cuatro prácticas convierten Lody en un sistema de ingeniería repetible:
+Una vez dominado el ciclo diario, estas cuatro prácticas reducen la configuración y aumentan la productividad:
 
 ### 1. Crea tu pequeño Agent Team con `@rol`
 
@@ -149,7 +151,7 @@ Evita reutilizar sesiones terminadas para trabajo no relacionado. Archivar liber
 
 ### ¿Qué pasa si mi máquina alcanza el límite de cuota del proveedor a mitad del día?
 
-Activa **Recuperación tras límite de capacidad** en [Automatizaciones](/es/docs/automations) para reanudar turnos pausados automáticamente cuando vuelva la cuota, o cambia a otro proveedor a mitad de sesión desde el menú del editor (ver [Sesiones](/es/docs/session)).
+Activa **Recuperación tras límite de capacidad** en [Automatizaciones](/es/docs/automations/) para reanudar turnos pausados automáticamente cuando vuelva la cuota, o cambia a otro proveedor a mitad de sesión desde el menú del editor (ver [Sesiones](/es/docs/session/)). Para ver una guía paso a paso sobre cómo traspasar un hilo bloqueado, consulta [¿Alcanzaste el límite de 5 horas de Claude Code? Cambia a Codex o Antigravity](/es/blog/guides/switch-claude-code-codex-antigravity/).
 
 ## Siguiente paso
 

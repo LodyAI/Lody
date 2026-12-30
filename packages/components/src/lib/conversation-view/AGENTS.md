@@ -22,6 +22,9 @@
 - Preserve the cursor of a retained older prefix during live append. Rebase a
   stale branch cursor across the loaded window only; retries must not silently
   fetch the unloaded prefix. Page membership and positions must agree before merge.
+  A Roost append can skip the prefix only when the affected ids are all new
+  and the latest page confirms the old tail followed by exactly those ids.
+  Share pending body reads only across matching membership and content epochs.
 - Outline summaries are lazy: opening builds the directory and retained tail only.
   Hover reads the selected question and replies; released/evicted previews refresh
   on demand after content edits. Business fact derivation is a separate consumer.

@@ -98,14 +98,15 @@ Session ownership and active registration for every call. CodeMode combines thes
 observations into predicates using its supported JavaScript subset. Resources describe available data, not a
 catalog of business conditions.
 
-| Resource              | Observation                                                                         |
-| --------------------- | ----------------------------------------------------------------------------------- |
-| `session`             | Bound Session's input identifiers and stopped/archived flags                        |
-| `session.group`       | Authoritative group settlement (`yes`, `no` or `unknown`), excluding this wait      |
-| `github.pullRequests` | Associated PR lifecycle and timestamped poll observations                           |
-| `github.workflowRuns` | Current PR HEAD's trusted Run/Attempt observations, or `status: "unknown"`          |
-| `provider.capacity`   | Current binding's sanitized quota windows and eligibility; no active provider query |
-| `events`              | Bound Session's persisted facts; optional `since` timestamp and `limit` (1–100)     |
+| Resource                | Observation                                                                         |
+| ----------------------- | ----------------------------------------------------------------------------------- |
+| `session`               | Bound Session's input identifiers and stopped/archived flags                        |
+| `session.group`         | Authoritative group settlement (`yes`, `no` or `unknown`), excluding this wait      |
+| `bot.workItems` | Coordinator Session's managed `WorkItem`s, member `SessionMeta`, PRs and view focus |
+| `github.pullRequests`   | Associated PR lifecycle and timestamped poll observations                           |
+| `github.workflowRuns`   | Current PR HEAD's trusted Run/Attempt observations, or `status: "unknown"`          |
+| `provider.capacity`     | Current binding's sanitized quota windows and eligibility; no active provider query |
+| `events`                | Bound Session's persisted facts; optional `since` timestamp and `limit` (1–100)     |
 
 All other resources/parameters are rejected. A new resource adapter belongs beside
 its existing owner and must define its scope, freshness and admission evidence.
@@ -284,33 +285,60 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   wire-compatible with `lody-mobile-projection`'s 8-state whitelist (`catalog.rs`),
   `SessionMeta.autoDelivery` keeps `state: 'pr'` for both steps (no `prUrl` = creating
   a PR, `prUrl` present = marking a linked draft PR ready).
-  A GitHub merge queue entry keeps delivery waiting without requesting another
-  merge unless its merge queue checks fail (while still queued or after ejection),
-  which triggers `fix_ci` (or `resolve_conflicts` on merge-queue conflicts) instead
-  of waiting or stalling as `merge_failed`. Only a provider-reported merge completes
-  delivery.
+  A GitHub merge queue entry or GitLab merge train keeps delivery waiting without
+  requesting another merge unless its checks fail (while still queued or after ejection,
+  including timeout/merge errors), which triggers `fix_ci` (or `resolve_conflicts` on
+  conflicts) instead of waiting or stalling as `merge_failed`. Queue/train repair attempts
+  dedupe by queue failure commit so an earlier ordinary `fix_ci` on the same head still
+  repairs, and stale ejection commits fall back to the head's own CI rollup. Only a
+  provider-reported merge completes delivery.
   Opened Sessions have independent lifecycles. Progress is written to
   `SessionMeta.autoDelivery` at transitions only, under a `Semaphore` that `configure`
   also holds, so a pass never republishes a status the user cleared. Only an open or
-  draft current PR binds an enablement; a head with no reported check waits out
-  `DELIVERY_CI_REPORT_GRACE_MS` before it counts as having no CI, and local workspace
+  draft current PR/MR binds an enablement; a head with no reported check waits out
+  `DELIVERY_CI_REPORT_GRACE_MS` (60 s) before it counts as having no CI (and the merge
+  request states that no checks were reported), and local workspace
   dirty/unpushed flags never block delivery (they may reflect submodule updates or a
-  different checkout than the linked PR); legacy workspace-blocked merge requests still
-  wait for a post-block PR observation before dispatch. Turning it off cancels a request that
+  different checkout than the linked PR/MR); legacy workspace-blocked merge requests still
+  wait for a post-block PR/MR observation before dispatch. Turning it off cancels a request that
   has not reached the Session queue, since a disabled rule's receipt would stay
-  `blocked` and keep the group from settling. The daemon never mutates GitHub;
-  the agent merges with `gh`. The session UI does not offer it in encrypted workspaces yet,
+  `blocked` and keep the group from settling. The daemon never mutates GitHub or GitLab;
+  the agent merges with its own CLI/auth access (`gh` on GitHub, GitLab tooling on GitLab). The session UI does not offer it in encrypted workspaces yet,
   although the daemon accepts the setting there and its local PR poller supplies the observations.
 - **Idle compact:** context occupancy must reach the configured threshold. The same
-  idle turn must still be current. The provider preview gates preparation. Before
+  idle turn and its finished assistant boundary must still be current. The finalized
+  observation freezes a versioned whitelist of model, mode, Role, memory, MCP and
+  option selections before Inbox release; prompt content, attachments, provenance and
+  launch overrides never enter the maintenance receipt. New receipts prepare from that
+  snapshot, while receipts written by older builds retain their source-turn read path.
+  Goal and Inbox turns inherit missing selections from their preceding execution
+  context and mounted MCP/memory configuration; explicit empty selections still clear
+  them. Unprovable inheritance omits this maintenance boundary with a diagnostic.
+  The provider preview gates preparation. Before
   sending, the CLI checks the live native Session's commands, waiting up to two
   seconds within the deadline for the first advertisement. An empty list or a
   skill named `compact` prevents automatic submission.
-  New input or the deadline invalidates maintenance. `cacheTtlMs` is an operator
+  A passive unmatched condition may keep observing the Session without blocking
+  compaction; an active check, matched continuation or managed run still blocks it.
+  Admission rechecks the boundary before queueing and again when execution starts;
+  the latter ignores only this compact input's exact queue/dispatch slot, not later
+  input, active Goals, native work or other Automation work. New input, a newer
+  assistant, runtime drift or the deadline invalidates maintenance. A temporarily
+  unreadable assistant boundary waits within the existing deadline. `cacheTtlMs` is an operator
   estimate, not provider cache evidence or a guaranteed discount. Agents that
   publish cache facts take precedence: Sorbet reports the real expiry deadline in
   its usage metadata, and that deadline replaces the estimate for both the
-  schedule and the admission guard.
+  schedule and the admission guard. `settings` and `configure` also return a
+  read-only `compactWhenIdleDetection` snapshot (latest finalized turn's cache
+  facts with `observedAt`, Session context usage, and native `/compact`
+  capability). The shared default matcher derives a new setting from that snapshot:
+  threshold 80% of the detected window capped at 300k, and the reported cache TTL
+  when present. Stored explicit values stay authoritative.
+  If later input arrives after compact has been promoted to history, admission
+  supersedes and cancels that unstarted compact so the later input can advance.
+  New builds read legacy receipts, including empty source configurations. Downgrading
+  while a new receipt is unfinished is unsupported: older builds' strict action
+  schema cannot read its `idleBoundary` field.
 
 Action deadlines remain in the accepted receipt across restart. A persisted action deadline writes
 a deduplicated `timer.due` fact when due; it does not create a second invocation or establish

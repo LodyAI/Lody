@@ -100,11 +100,10 @@ lifecycle and mixed batches use HistoryWriter's indexed window across their orig
 owning turns; never force them into the active turn. Nested child output is windowed
 too. Structural/singleton updates and unwindowable storage retain the legacy fallback.
 
-These bind `../message-handler.ts` and `../session-transient-store.ts`, which drive
-this pipeline. Flush retries retain notification-level progress and cached
-rich-content materialization — never re-upload an attachment after only its history
-write failed — stop after a bounded backoff budget, and carry the enqueue-time turn id
-into Code Collab evidence. Evidence arriving for a finalized target is serialized
+In `../message-handler.ts`, each target group retains the original buffered objects
+and counts its consumed prefix. Retry unconsumed objects in original queue order,
+ahead of new arrivals. Reuse materialized attachments and bound retry backoff.
+Carry the enqueue-time turn ID into Code Collab evidence. Evidence arriving for a finalized target is serialized
 through the same per-turn persistence chain as normal finalization; a failed attempt
 restores both captured evidence sets ahead of concurrently collected evidence and
 schedules bounded, evidence-only backoff retries that never replay the

@@ -36,7 +36,7 @@ Read parent rules and linked context.
   Registry, stacking-context (`desktopPanelShell`), and detached-window invariants live in
   [side-panel/AGENTS.md](side-panel/AGENTS.md).
 - Side Chat is a durable child Session (`childSessionPlacement: 'side-panel'`):
-  no top tab or sidebar row; rolls up into the parent row. Only tab close deletes it;
+  no top tab or sidebar row; rolls up into parent. Close sets `isTabClosed`, stops agent;
   mount lazily.
 - `SessionMeta.openedBySessionId` is presentation-only provenance: never
   `parentSessionId`, never rolled into the opener, never filtered out of the
@@ -51,7 +51,7 @@ Read parent rules and linked context.
 - Managed Preview accepts only agent LOOPBACK; everything else uses public-browser capability without iframe/system-browser/CLI/gateway fallback.
 - Approval never authorizes LAN previews; `fromPage` refuses private LAN (address bar only).
 - Preload one bounded frame after live confirmation; require atomic moves, no polling, and safe cleanup after takeover.
-- Static HTML uses `srcdoc` (`useManagedPreviewFrame`) or consented `local-html-preview.tsx`; never render partial text, and destroy static frames with their tab.
+- Executable HTML uses `useManagedPreviewFrame` or `local-html-preview.tsx`. Never render partial text. Destroy static frames when hidden.
 - `PublicBrowserSurface` uses `observeBlockingOverlay(..., { includeMenus: true })` so native `WebContentsView` never covers popovers or menus; external links use `openExternalUrl`.
 - Encrypted remote preview controls require the protected feature host and verified write role, never ordinary proofs, and disclose plaintext tunnel transit.
 - Preview comment writes go through `runtime.writer.mutatePreviewVisualComments`, never the store's `setState`.

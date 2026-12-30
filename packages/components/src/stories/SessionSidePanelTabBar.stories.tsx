@@ -45,6 +45,23 @@ const storyLayoutStylesStyles = stylex.create({
     borderColor: 'color-mix(in oklab, hsl(var(--border) / 1) 70%, transparent)',
     backgroundColor: 'hsl(var(--background) / 1)',
   },
+  narrowPair: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: '24px',
+  },
+  narrowFrame: {
+    display: 'flex',
+    height: '220px',
+    width: '360px',
+    flexDirection: 'column',
+    overflow: 'hidden',
+    borderStyle: 'solid',
+    borderWidth: '1px',
+    borderColor: 'color-mix(in oklab, hsl(var(--border) / 1) 70%, transparent)',
+    borderRadius: 'var(--radius-md)',
+    backgroundColor: 'hsl(var(--background) / 1)',
+  },
 });
 
 const storyOverrides = stylex.create({
@@ -173,6 +190,7 @@ function SidePanelTabBarStory({ pending = false }: { pending?: boolean }) {
     <div {...stylex.props(storyLayout.frame)}>
       <div data-testid="side-panel-story-frame" {...stylex.props(storyLayoutStylesStyles.stack)}>
         <SessionSidePanelTabBar
+          scopeKey="story-side-panel-interactive"
           tabs={tabs}
           activeTabId={activeTabId}
           availablePanels={availablePanels}
@@ -242,6 +260,7 @@ function DeviceSplitStory({ initialSplit }: { initialSplit: SidePanelTabSplit | 
     <div {...stylex.props(mergedStoryLayout.part1)}>
       <div data-testid="side-panel-story-frame" {...stylex.props(mergedStoryLayout.part2)}>
         <SessionSidePanelTabBar
+          scopeKey="story-side-panel-split"
           tabs={tabs}
           activeTabId={activeTabId}
           onTabSelect={setActiveTabId}
@@ -305,6 +324,7 @@ const meta = {
   component: SessionSidePanelTabBar,
   parameters: { layout: 'fullscreen' },
   args: {
+    scopeKey: 'story-side-panel',
     tabs: INITIAL_TABS,
     activeTabId: 'files',
     availablePanels: ALL_PANELS,
@@ -323,6 +343,81 @@ export const UnifiedTabs: Story = {
   render: () => <SidePanelTabBarStory />,
 };
 
+const NARROW_EN_TABS: SessionSidePanelTabItem[] = [
+  { id: 'changes', label: 'All Changes', kind: 'changes', closeable: true },
+  { id: 'files', label: 'Files', kind: 'files', closeable: true },
+  {
+    id: 'file:src/auth.ts',
+    label: 'auth.ts',
+    kind: 'file',
+    filePath: 'src/auth.ts',
+    closeable: true,
+  },
+  { id: 'diff:all-changes', label: 'Conversation Diff', kind: 'diff', closeable: true },
+];
+
+const NARROW_ZH_TABS: SessionSidePanelTabItem[] = [
+  { id: 'changes', label: '全部更改', kind: 'changes', closeable: true },
+  { id: 'files', label: '文件', kind: 'files', closeable: true },
+  {
+    id: 'file:src/auth.ts',
+    label: 'auth.ts',
+    kind: 'file',
+    filePath: 'src/auth.ts',
+    closeable: true,
+  },
+  { id: 'diff:all-changes', label: '全部变更', kind: 'diff', closeable: true },
+];
+
+export const NarrowEnglishAndChinese: Story = {
+  render: () => (
+    <div {...stylex.props(storyLayout.frame)}>
+      <div {...stylex.props(storyLayoutStylesStyles.narrowPair)}>
+        <div data-testid="narrow-en-frame" {...stylex.props(storyLayoutStylesStyles.narrowFrame)}>
+          <SessionSidePanelTabBar
+            scopeKey="story-narrow-en"
+            tabs={NARROW_EN_TABS}
+            activeTabId="changes"
+            availablePanels={ALL_PANELS}
+            onTabSelect={() => {}}
+            onTabClose={() => {}}
+            onPanelOpen={() => {}}
+            addPanelLabel="Add panel"
+            closeTabLabel={(label) => `Close ${label}`}
+            endSlot={
+              <Button variant="ghost" size="small" icon>
+                <PanelRight {...stylex.props(storyLayoutStyles.frame)} />
+              </Button>
+            }
+            xstyle={storyOverrides.border}
+          />
+          <div {...stylex.props(storyLayoutStylesStyles.row)}>English (360px right panel)</div>
+        </div>
+        <div data-testid="narrow-zh-frame" {...stylex.props(storyLayoutStylesStyles.narrowFrame)}>
+          <SessionSidePanelTabBar
+            scopeKey="story-narrow-zh"
+            tabs={NARROW_ZH_TABS}
+            activeTabId="changes"
+            availablePanels={ALL_PANELS}
+            onTabSelect={() => {}}
+            onTabClose={() => {}}
+            onPanelOpen={() => {}}
+            addPanelLabel="添加面板"
+            closeTabLabel={(label) => `关闭 ${label}`}
+            endSlot={
+              <Button variant="ghost" size="small" icon>
+                <PanelRight {...stylex.props(storyLayoutStyles.frame)} />
+              </Button>
+            }
+            xstyle={storyOverrides.border}
+          />
+          <div {...stylex.props(storyLayoutStylesStyles.row)}>中文（360px 右栏）</div>
+        </div>
+      </div>
+    </div>
+  ),
+};
+
 export const PendingTab: Story = { render: () => <SidePanelTabBarStory pending /> };
 /** Drag one device tab onto the other to pair them; drag a member out to split them again. */
 export const DeviceTabs: Story = {
@@ -338,6 +433,7 @@ export const EmptyState: Story = {
     <div {...stylex.props(storyLayout.frame)}>
       <div {...stylex.props(storyLayoutStylesStyles.stack2)}>
         <SessionSidePanelTabBar
+          scopeKey="story-empty"
           tabs={[]}
           activeTabId={null}
           availablePanels={ALL_PANELS}

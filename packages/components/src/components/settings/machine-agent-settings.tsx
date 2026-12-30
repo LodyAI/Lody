@@ -102,8 +102,8 @@ import {
 } from '@/components/chat/use-machine-pairing-flow';
 import { AddMachineButton, formatMachinePairingUnavailableReason } from './add-machine-button';
 import { Button } from '@lody/ui/button';
-import { colors } from '@lody/ui/tokens/colors.stylex';
-import { corner, duration, ease, radius, space } from '@lody/ui/tokens/scales.stylex';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
+import { corner, duration, ease, focus, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
 import { MobileSettingsRow, MobileSettingsSection } from '@/components/mobile/mobile-settings-row';
 import { MobileSettingsFoldPanels } from '@/components/mobile/mobile-settings-fold-panels';
@@ -157,7 +157,6 @@ import { filterMachineFleetItems, type MachineFleetFilterPreset } from './machin
 import { SettingsPageActions, useInSettingsPane } from './settings-page-header';
 import { SettingsLineTabs } from './settings-line-tabs';
 import { settingsSurface as surface } from './surface';
-import { settingsType as type } from './type.stylex';
 import type { ProviderRefreshHandler } from './provider-row';
 
 const TRUNCATE = {
@@ -182,6 +181,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[2],
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   bannerSlot: { paddingInline: space[3], paddingTop: space[3] },
@@ -194,6 +194,7 @@ const styles = stylex.create({
     height: '100%',
     padding: space[4],
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   column: { display: 'flex', flexDirection: 'column', width: '100%', minWidth: 0 },
@@ -214,7 +215,12 @@ const styles = stylex.create({
   },
   grow: { flexGrow: 1, minHeight: 0 },
   machineLabel: { display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 },
-  machineName: { ...TRUNCATE, fontSize: '0.95em', lineHeight: type.leading, fontWeight: 400 },
+  machineName: {
+    ...TRUNCATE,
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+    fontWeight: 400,
+  },
   dot: {
     flexShrink: 0,
     width: '8px',
@@ -229,7 +235,8 @@ const styles = stylex.create({
     paddingTop: space[3],
     paddingBottom: space[1],
     textAlign: 'center',
-    fontSize: '0.95em',
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
   },
   srOnly: {
     position: 'absolute',
@@ -263,7 +270,8 @@ const styles = stylex.create({
     backgroundColor: { default: 'transparent', ':active': colors.hoverFill },
     color: colors.label,
     fontFamily: 'inherit',
-    fontSize: '1em',
+    fontSize: uiText.bodySize,
+    lineHeight: uiText.bodyLeading,
     textAlign: 'start',
     cursor: 'pointer',
     transitionProperty: 'background-color',
@@ -271,12 +279,18 @@ const styles = stylex.create({
     transitionTimingFunction: ease.standard,
   },
   pickerText: { flexGrow: 1, minWidth: 0 },
-  pickerName: { ...TRUNCATE, display: 'block', fontSize: '0.95em' },
+  pickerName: {
+    ...TRUNCATE,
+    display: 'block',
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+  },
   pickerMeta: {
     ...TRUNCATE,
     display: 'block',
     marginTop: '2px',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   pickerCheck: {
@@ -304,6 +318,7 @@ const styles = stylex.create({
     margin: 0,
     marginTop: '2px',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   stack: { display: 'flex', flexDirection: 'column', gap: space[6] },
@@ -343,24 +358,41 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
     fontFamily: 'inherit',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     fontWeight: 500,
+    letterSpacing: uiText.controlTracking,
     cursor: 'pointer',
     whiteSpace: 'nowrap',
-    transitionProperty: 'background-color, color',
+    outlineStyle: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
+    transitionProperty: 'background-color, color, box-shadow',
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
   },
   fleetFilterPillActive: {
     backgroundColor: colors.trayRaised,
     color: colors.label,
-    boxShadow: `0 0 0 0.5px ${colors.separator}, 0 1px 2px rgba(0, 0, 0, 0.06)`,
+    boxShadow: {
+      default: shadow.card,
+      ':focus-visible': `inset 0 0 0 ${focus.ringWidth} ${colors.accent}, ${shadow.card}`,
+    },
   },
   privateSection: { display: 'flex', flexDirection: 'column', gap: space[3], paddingTop: space[3] },
   privateHeading: { paddingInline: space[1] },
   privateTitleLine: { display: 'flex', alignItems: 'center', gap: space[2] },
-  privateTitle: { margin: 0, fontSize: uiText.footnoteSize, fontWeight: 400, color: colors.label },
+  privateTitle: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontWeight: 400,
+    color: colors.label,
+  },
   count: {
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
@@ -369,6 +401,7 @@ const styles = stylex.create({
     paddingBlock: space[8],
     textAlign: 'center',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   /** The disclosure is the card's first line; the pointer fills the whole of it. */
@@ -386,6 +419,7 @@ const styles = stylex.create({
     color: colors.label,
     fontFamily: 'inherit',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     fontWeight: 400,
     textAlign: 'start',
     cursor: 'pointer',
@@ -396,7 +430,7 @@ const styles = stylex.create({
     paddingInline: space[4],
     paddingBottom: '10px',
     fontSize: uiText.footnoteSize,
-    lineHeight: 1.375,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   /** A private machine: a line of the card that opens it. */
@@ -414,10 +448,16 @@ const styles = stylex.create({
     color: colors.label,
     fontFamily: 'inherit',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     textAlign: 'start',
     cursor: 'pointer',
   },
-  manage: { flexShrink: 0, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
+  manage: {
+    flexShrink: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
 });
 
 export type MachineAgentSettingsProps = {
@@ -1572,6 +1612,7 @@ function MachineAgentSettingsView({
         runtimeOverrides: config.runtimeOverrides,
         readModelOptions: true,
         onModelOptionsProgress: options?.onModelOptionsProgress,
+        onBinaryProgress: options?.onBinaryProgress,
       }),
     [refreshCapabilities]
   );
@@ -1590,6 +1631,14 @@ function MachineAgentSettingsView({
     setDialogMachineId(machine.id);
     setDialogMode(mode);
   }, []);
+  const dialogModeRef = useRef(dialogMode);
+  dialogModeRef.current = dialogMode;
+  const reopenDialog = (mode: AgentConfigDialogMode) => {
+    if (dialogModeRef.current || !dialogMachineId) return false;
+    setDialogMachineId(dialogMachineId);
+    setDialogMode(mode);
+    return true;
+  };
   const { openEditor, reviewDialog } = useAgentEditor(showEditDialog);
   const openEditDialog = useCallback(
     async (machine: MachineViewMeta, config: AgentConfigMeta) => {
@@ -1699,68 +1748,57 @@ function MachineAgentSettingsView({
   const handleDialogSubmit = useCallback(
     async (payload: AgentConfigSubmitPayload) => {
       if (!dialogMachineId || !dialogMode) return undefined;
-      try {
-        if (dialogMode.kind === 'create') {
-          const config: AgentConfigMeta = {
-            id: payload.id,
-            codexAuth: payload.codexAuth,
-            accountProfile: payload.accountProfile,
-            profileSharedAssets: payload.profileSharedAssets,
-            name: payload.name,
-            description: payload.description,
-            cliType: payload.cliType,
-            agentType: payload.agentType,
-            customAcp: payload.customAcp,
-            runtimeOverrides: payload.runtimeOverrides,
-            magpieGatewayUrl: payload.magpieGatewayUrl,
-            env: payload.env,
-            prompt: payload.prompt,
-            titleGeneration: payload.titleGeneration,
-            brandId: payload.brandId,
-            machineId: dialogMachineId,
-          };
-          return await submitConfig({
-            config,
-            isNew: true,
-            setup: payload.backgroundSetup,
-            edit: payload.edit,
-          });
-        }
+      if (dialogMode.kind === 'create') {
+        const config: AgentConfigMeta = {
+          id: payload.id,
+          codexAuth: payload.codexAuth,
+          accountProfile: payload.accountProfile,
+          profileSharedAssets: payload.profileSharedAssets,
+          name: payload.name,
+          description: payload.description,
+          cliType: payload.cliType,
+          agentType: payload.agentType,
+          customAcp: payload.customAcp,
+          runtimeOverrides: payload.runtimeOverrides,
+          magpieGatewayUrl: payload.magpieGatewayUrl,
+          env: payload.env,
+          prompt: payload.prompt,
+          titleGeneration: payload.titleGeneration,
+          brandId: payload.brandId,
+          machineId: dialogMachineId,
+        };
         return await submitConfig({
-          config: {
-            id: dialogMode.config.id as AgentConfigId,
-            codexAuth: payload.codexAuth,
-            accountProfile: payload.accountProfile,
-            profileSharedAssets: payload.profileSharedAssets,
-            machineId: dialogMode.config.machineId,
-            name: payload.name,
-            description: payload.description,
-            cliType: payload.cliType,
-            agentType: payload.agentType,
-            customAcp: payload.customAcp,
-            runtimeOverrides: payload.runtimeOverrides,
-            magpieGatewayUrl: payload.magpieGatewayUrl,
-            env: payload.env,
-            prompt: payload.prompt,
-            titleGeneration: payload.titleGeneration,
-            brandId: payload.brandId,
-            sessionDefaults: payload.sessionDefaults ?? dialogMode.config.sessionDefaults,
-          },
-          isNew: false,
+          config,
+          isNew: true,
+          setup: payload.backgroundSetup,
           edit: payload.edit,
         });
-      } catch (error) {
-        console.error('Failed to save agent config:', error);
-        toast.error(
-          dialogMode.kind === 'create'
-            ? t('agents.createConfigError', 'Failed to create configuration')
-            : t('agents.updateConfigError', 'Failed to update configuration'),
-          { description: machineAgentErrorMessage(error, t) }
-        );
-        throw error;
       }
+      return await submitConfig({
+        config: {
+          id: dialogMode.config.id as AgentConfigId,
+          codexAuth: payload.codexAuth,
+          accountProfile: payload.accountProfile,
+          profileSharedAssets: payload.profileSharedAssets,
+          machineId: dialogMode.config.machineId,
+          name: payload.name,
+          description: payload.description,
+          cliType: payload.cliType,
+          agentType: payload.agentType,
+          customAcp: payload.customAcp,
+          runtimeOverrides: payload.runtimeOverrides,
+          magpieGatewayUrl: payload.magpieGatewayUrl,
+          env: payload.env,
+          prompt: payload.prompt,
+          titleGeneration: payload.titleGeneration,
+          brandId: payload.brandId,
+          sessionDefaults: payload.sessionDefaults ?? dialogMode.config.sessionDefaults,
+        },
+        isNew: false,
+        edit: payload.edit,
+      });
     },
-    [dialogMachineId, dialogMode, submitConfig, t]
+    [dialogMachineId, dialogMode, submitConfig]
   );
 
   const handleRetrySetup = useCallback(
@@ -1851,6 +1889,7 @@ function MachineAgentSettingsView({
         machine={dialogMachine}
         existingConfigs={allConfigs.filter((c) => c.machineId === dialogMachine.id)}
         onSubmit={handleDialogSubmit}
+        onReopen={reopenDialog}
         onRefreshCapabilities={refreshCapabilities}
         onScanPiExtensions={
           runtime
@@ -2576,7 +2615,9 @@ function MachineAgentSettingsView({
                 title={
                   separatesPrivateMachines
                     ? t('settings.machines.workspaceMachines', 'Workspace machines')
-                    : t('settings.tabs.machines', 'Machines')
+                    : inSettingsPane
+                      ? undefined
+                      : t('settings.tabs.machines', 'Machines')
                 }
                 boxed
               >

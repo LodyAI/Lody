@@ -1,7 +1,9 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useAtomValue } from 'jotai';
 import i18next from 'i18next';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
+import { PlatformContext } from '@lody/platform/react';
 import {
   ChevronDown,
   ChevronRight,
@@ -35,6 +37,7 @@ import {
   InstaboxAdoptInputSchema,
   InstaboxAwakeResultSchema,
   InstaboxEmptyInputSchema,
+  InstaboxInstallDaemonInputSchema,
   InstaboxInstallResultSchema,
   InstaboxProvisionInputSchema,
   InstaboxStatusResultSchema,
@@ -44,6 +47,8 @@ import {
   type InstaboxStatusResult,
   type InstaboxTemplate,
 } from '@lody/shared/plugins/instabox';
+import { activeWorkspaceRuntimeAtom, authTokenAtom } from '@/atoms/runtime';
+import { createMachinePairing } from '@/lib/cli-api-key';
 import { AlertDialog } from '@/ui/dialog';
 import { CompactRow, CompactSection } from '../../components/settings/compact-layout';
 
@@ -77,7 +82,7 @@ const adoptDescriptor = defineMutation('machine', INSTABOX_DESCRIPTOR_IDS.adopt,
   output: InstaboxStatusResultSchema,
 });
 const installDaemonDescriptor = defineMutation('machine', INSTABOX_DESCRIPTOR_IDS.installDaemon, {
-  input: InstaboxEmptyInputSchema,
+  input: InstaboxInstallDaemonInputSchema,
   output: InstaboxInstallResultSchema,
 });
 const sleepDescriptor = defineMutation('machine', INSTABOX_DESCRIPTOR_IDS.sleep, {
@@ -300,16 +305,22 @@ let managerSnapshot: { machine: MachineRef; state: InstaboxSandboxState } | null
  * hostname, so matching either maps the sandbox to its Lody machine.
  */
 let sandboxMachineId: string | null = null;
+let sandboxMachinePresence: 'online' | 'offline' | 'unknown' | null = null;
+let wakeInFlight: Promise<void> | null = null;
 
 /** Resolves the sandbox's Lody machine from the machines the workspace lists. */
-function sandboxMachineFor(
+function sandboxMachineFor<T extends { name: string }>(
   sandboxName: string | undefined,
-  machines: ReadonlyArray<{ name: string; machine: MachineRef }>
-): MachineRef | null {
+  machines: readonly T[]
+): T | null {
   if (!sandboxName) return null;
-  const prefixed = 'instabox-' + sandboxName;
+  const lower = sandboxName.toLowerCase();
+  const prefixed = 'instabox-' + lower;
   return (
-    machines.find((item) => item.name === sandboxName || item.name === prefixed)?.machine ?? null
+    machines.find((item) => {
+      const name = item.name.toLowerCase();
+      return name === lower || name === prefixed;
+    }) ?? null
   );
 }
 
@@ -320,8 +331,7 @@ function sandboxMachineFor(
 const DRAFT_SETTLE_MS = 2_500;
 let draftSettleTimer: ReturnType<typeof setTimeout> | null = null;
 
-const SETTLED_AWAKE: ReadonlySet<InstaboxSandboxState> = new Set([
-  'running',
+const BOOTING_STATES: ReadonlySet<InstaboxSandboxState> = new Set([
   'starting',
   'resuming',
   'creating',
@@ -334,12 +344,30 @@ function cancelDraftSettle(): void {
 
 function wakeIfAsleep(lody: ClientPluginRegistry, targetMachineId?: string): void {
   const snapshot = managerSnapshot;
-  if (!snapshot || SETTLED_AWAKE.has(snapshot.state)) return;
+  if (!snapshot) return;
   if (targetMachineId === snapshot.machine.machineId) return;
   if (sandboxMachineId && targetMachineId && targetMachineId !== sandboxMachineId) return;
-  void lody.mutate(snapshot.machine, ensureAwakeDescriptor, {}).catch((error: unknown) => {
-    console.warn('[instabox] sandbox wake failed', error);
-  });
+  // Skip only while a boot is already in progress, or when both InstaBox state and live
+  // Lody presence confirm the sandbox is awake. InstaBox auto-suspends silently on idle, so
+  // a stale cached `running` state with an offline Lody machine must still trigger a wake.
+  if (BOOTING_STATES.has(snapshot.state)) return;
+  if (snapshot.state === 'running' && sandboxMachinePresence === 'online') return;
+  if (wakeInFlight) return;
+  const targetHost = snapshot.machine;
+  const pending = lody
+    .mutate(targetHost, ensureAwakeDescriptor, {})
+    .then((result) => {
+      if (managerSnapshot?.machine.machineId === targetHost.machineId) {
+        managerSnapshot = { machine: targetHost, state: result.sandbox.state };
+      }
+    })
+    .catch((error: unknown) => {
+      console.warn('[instabox] sandbox wake failed', error);
+    })
+    .finally(() => {
+      if (wakeInFlight === pending) wakeInFlight = null;
+    });
+  wakeInFlight = pending;
 }
 
 function instaboxMachineInstallations(
@@ -460,10 +488,12 @@ function InstaboxSettingsPage({ workspace }: Omit<MachineSettingsProps, 'machine
       ) : (
         <InstaboxMachinePanel
           key={targetRow.machine.machineId}
+          workspace={workspace}
           machine={targetRow.machine}
           machineName={targetRow.name}
           machineInstalled={installedMachines.has(targetRow.machine.machineId)}
           machineEnabled={enabledMachines.has(targetRow.machine.machineId)}
+          workspaceMachines={rows}
         />
       )}
     </>
@@ -472,25 +502,41 @@ function InstaboxSettingsPage({ workspace }: Omit<MachineSettingsProps, 'machine
 
 /**
  * Uses Lody's native CompactSection/CompactRow + record Menu grammar:
- * - Sandbox section: 1 row when active (name + live state, power button + `…` menu),
- *   or 2 rows when empty (Create with template picker, Attach existing).
- * - Configuration: API key + pairing token in one clean card, with infrequent
- *   parameters collapsed under Advanced options.
+ * - Sandbox section: 1 row when active (name + live VM & Lody connection state,
+ *   power/connect controls + `…` menu), or 2 rows when empty (Create with
+ *   template picker, Attach existing).
+ * - Configuration: API key in one clean card; pairing tokens are minted
+ *   automatically per boot, with manual overrides collapsed under Advanced options.
  */
 function InstaboxMachinePanel({
+  workspace,
   machine,
   machineName,
   machineInstalled,
   machineEnabled,
+  workspaceMachines,
 }: {
+  workspace: Omit<MachineSettingsProps, 'machine'>['workspace'];
   machine: MachineRef;
   machineName: string;
   machineInstalled: boolean;
   machineEnabled: boolean;
+  workspaceMachines: ReadonlyArray<{
+    name: string;
+    presence: 'online' | 'offline' | 'unknown';
+    machine: MachineRef;
+  }>;
 }) {
   const { t } = useTranslation();
   const adoptLabelId = useId();
   const adoptHelperId = useId();
+  const platform = useContext(PlatformContext);
+  const authToken = useAtomValue(authTokenAtom);
+  const activeRuntime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const isE2eeWorkspace = activeRuntime?.contentMode === 'e2ee';
+  const canAutoPair = Boolean(
+    !isE2eeWorkspace && platform?.capabilities.has('remoteMachines') && authToken
+  );
   const status = useQuery(machine, statusDescriptor, {});
   const templates = useQuery(machine, templatesDescriptor, {});
   const provision = useMutation(machine, provisionDescriptor);
@@ -505,7 +551,10 @@ function InstaboxMachinePanel({
   const [installOutput, setInstallOutput] = useState<string | null>(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [pairingPending, setPairingPending] = useState(false);
+  const [followingBootstrap, setFollowingBootstrap] = useState(false);
   const [lastReadyStatus, setLastReadyStatus] = useState<InstaboxStatusResult | null>(null);
+  const pendingFollowAfterCreateRef = useRef(false);
 
   useEffect(() => {
     if (status.status === 'ready') setLastReadyStatus(status.data);
@@ -515,10 +564,18 @@ function InstaboxMachinePanel({
   statusRefreshRef.current = 'refresh' in status ? status.refresh : null;
   const templatesRefreshRef = useRef<(() => void) | null>(null);
   templatesRefreshRef.current = 'refresh' in templates ? templates.refresh : null;
+  const installDaemonMutateRef = useRef(installDaemon.mutate);
+  installDaemonMutateRef.current = installDaemon.mutate;
 
   const statusData = status.status === 'ready' ? status.data : lastReadyStatus;
   const sandbox = statusData?.sandbox ?? null;
   const configured = statusData?.configured ?? false;
+
+  const sandboxMachine = useMemo(
+    () => sandboxMachineFor(sandbox?.name, workspaceMachines),
+    [sandbox?.name, workspaceMachines]
+  );
+  const daemonOnline = sandboxMachine?.presence === 'online';
 
   const isTransitioning = Boolean(
     sandbox &&
@@ -534,6 +591,65 @@ function InstaboxMachinePanel({
     }, TRANSITIONAL_POLL_MS);
     return () => clearInterval(timer);
   }, [isTransitioning]);
+
+  useEffect(() => {
+    if (
+      pendingFollowAfterCreateRef.current &&
+      sandbox &&
+      sandbox.state === 'running' &&
+      sandbox.ready !== false
+    ) {
+      pendingFollowAfterCreateRef.current = false;
+      setFollowingBootstrap(true);
+    }
+  }, [sandbox]);
+
+  useEffect(() => {
+    if (!followingBootstrap) return;
+    if (!sandbox || sandbox.state !== 'running' || sandbox.ready === false || daemonOnline) {
+      if (daemonOnline) setFollowingBootstrap(false);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        if (cancelled) return;
+        try {
+          const result = await installDaemonMutateRef.current({ attachOnly: true });
+          if (cancelled) return;
+          if (result.output) setInstallOutput(result.output);
+          if (result.exitCode !== null) {
+            setFollowingBootstrap(false);
+            return;
+          }
+        } catch {
+          if (!cancelled) setFollowingBootstrap(false);
+          return;
+        }
+      }
+      if (!cancelled) setFollowingBootstrap(false);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [daemonOnline, followingBootstrap, sandbox]);
+
+  const issueAutoPairingToken = useCallback(async (): Promise<string | undefined> => {
+    if (!canAutoPair || !authToken) return undefined;
+    setPairingPending(true);
+    try {
+      const pairing = await createMachinePairing({
+        sessionToken: authToken,
+        workspaceId: workspace.workspaceId,
+      });
+      if (!pairing.ok) {
+        throw new Error(pairing.error);
+      }
+      return pairing.value.token;
+    } finally {
+      setPairingPending(false);
+    }
+  }, [authToken, canAutoPair, workspace.workspaceId]);
 
   const templateRows = useMemo(
     () => (templates.status === 'ready' ? deduplicateTemplates(templates.data.templates) : []),
@@ -564,6 +680,7 @@ function InstaboxMachinePanel({
   );
 
   const busy =
+    pairingPending ||
     provision.pending ||
     ensureAwake.pending ||
     adopt.pending ||
@@ -603,6 +720,12 @@ function InstaboxMachinePanel({
   const canInstallDaemon = Boolean(
     sandbox && sandbox.state === 'running' && sandbox.ready !== false
   );
+  const daemonConnecting = Boolean(
+    canInstallDaemon &&
+    !daemonOnline &&
+    (followingBootstrap || installDaemon.pending || pairingPending)
+  );
+  const daemonDisconnected = Boolean(canInstallDaemon && !daemonOnline && !daemonConnecting);
   const canWake = Boolean(
     sandbox &&
     (sandbox.state === 'suspended' || sandbox.state === 'stopped' || sandbox.state === 'error')
@@ -618,12 +741,28 @@ function InstaboxMachinePanel({
 
   const statusDotStyle = (() => {
     if (!sandbox) return null;
+    if (sandbox.state === 'running' && !daemonOnline) return styles.statusDotWarning;
     const tone = STATE_TONE[sandbox.state];
     if (tone === 'running') return styles.statusDotRunning;
     if (tone === 'warning') return styles.statusDotWarning;
     if (tone === 'danger') return styles.statusDotDanger;
     return null;
   })();
+
+  const runInstallDaemon = () =>
+    run(
+      async () => {
+        const registrationToken = await issueAutoPairingToken();
+        const result = await installDaemon.mutate(registrationToken ? { registrationToken } : {});
+        setInstallOutput(
+          result.output || (result.exitCode === null ? '' : 'exit ' + String(result.exitCode))
+        );
+        if (result.exitCode === null) {
+          setFollowingBootstrap(true);
+        }
+      },
+      { refreshStatus: false }
+    );
 
   const handleCopyId = () => {
     if (!sandbox?.sandboxId || typeof navigator === 'undefined' || !navigator.clipboard) return;
@@ -702,6 +841,18 @@ function InstaboxMachinePanel({
                 <span role="status" {...stylex.props(styles.statusLine)}>
                   <span aria-hidden="true" {...stylex.props(styles.statusDot, statusDotStyle)} />
                   <span>{stateLabel(sandbox.state)}</span>
+                  {sandbox.state === 'running' && sandbox.ready !== false ? (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {daemonOnline
+                          ? t('extensions.instabox.lodyConnected', 'Lody connected')
+                          : daemonConnecting
+                            ? t('extensions.instabox.lodyConnecting', 'Connecting to Lody…')
+                            : t('extensions.instabox.lodyDisconnected', 'Not connected to Lody')}
+                      </span>
+                    </>
+                  ) : null}
                   {idleLabel(sandbox.autoSuspendSeconds) ? (
                     <>
                       <span aria-hidden="true">·</span>
@@ -712,6 +863,11 @@ function InstaboxMachinePanel({
               }
             >
               <div {...stylex.props(styles.inlineControl)}>
+                {daemonDisconnected ? (
+                  <Button size="small" variant="primary" disabled={busy} onClick={runInstallDaemon}>
+                    {t('extensions.instabox.connectDaemon', 'Connect Lody')}
+                  </Button>
+                ) : null}
                 {canWake ? (
                   <Button
                     size="small"
@@ -733,6 +889,7 @@ function InstaboxMachinePanel({
                     disabled={busy || !canSuspend}
                     onClick={() =>
                       run(async () => {
+                        setFollowingBootstrap(false);
                         const next = await sleep.mutate({});
                         setLastReadyStatus(next);
                       })
@@ -767,18 +924,7 @@ function InstaboxMachinePanel({
                     <Menu.Item
                       icon={Terminal}
                       disabled={!canInstallDaemon}
-                      onClick={() =>
-                        run(
-                          async () => {
-                            const result = await installDaemon.mutate({});
-                            setInstallOutput(
-                              result.output ||
-                                (result.exitCode === null ? '' : 'exit ' + String(result.exitCode))
-                            );
-                          },
-                          { refreshStatus: false }
-                        )
-                      }
+                      onClick={runInstallDaemon}
                     >
                       {t('extensions.instabox.reinstallDaemon', 'Reinstall daemon')}
                     </Menu.Item>
@@ -840,10 +986,18 @@ function InstaboxMachinePanel({
                     disabled={busy || !selectedTemplate}
                     onClick={() =>
                       run(async () => {
-                        const next = await provision.mutate(
-                          selectedTemplate ? { templateId: selectedTemplate } : {}
-                        );
+                        const registrationToken = await issueAutoPairingToken();
+                        const next = await provision.mutate({
+                          ...(selectedTemplate ? { templateId: selectedTemplate } : {}),
+                          ...(registrationToken ? { registrationToken } : {}),
+                        });
+                        setInstallOutput(null);
                         setLastReadyStatus(next);
+                        if (next.sandbox?.state === 'running' && next.sandbox.ready !== false) {
+                          setFollowingBootstrap(true);
+                        } else if (next.sandbox) {
+                          pendingFollowAfterCreateRef.current = true;
+                        }
                       })
                     }
                   >
@@ -928,7 +1082,18 @@ function InstaboxMachinePanel({
         </CompactSection>
       ) : null}
 
-      <PluginConfigForm scope="machine" target={machine} fields={['apiKey', 'registrationToken']} />
+      {isE2eeWorkspace && configured ? (
+        <Alert.Root tone="warning">
+          <Alert.Description>
+            {t(
+              'extensions.instabox.e2eePairingHint',
+              'Encrypted workspaces require manual approval via Add machine. Set a custom bootstrap command with --e2ee-offer under Advanced options to pair this sandbox.'
+            )}
+          </Alert.Description>
+        </Alert.Root>
+      ) : null}
+
+      <PluginConfigForm scope="machine" target={machine} fields={['apiKey']} />
 
       {statusData && !configured ? (
         <Alert.Root tone="warning">
@@ -963,6 +1128,7 @@ function InstaboxMachinePanel({
             'templateId',
             'autoSuspendSeconds',
             'deleteAfterHours',
+            'registrationToken',
             'bootstrapCommand',
             'daemonStartCommand',
           ]}
@@ -998,6 +1164,8 @@ function InstaboxMachinePanel({
                 onClick={() => {
                   setConfirmDeleteOpen(false);
                   run(async () => {
+                    pendingFollowAfterCreateRef.current = false;
+                    setFollowingBootstrap(false);
                     const next = await destroy.mutate({});
                     setInstallOutput(null);
                     setLastReadyStatus(next);
@@ -1025,6 +1193,9 @@ function InstaboxStatusChip({
   const { t } = useTranslation();
   const status = useQuery(machine, statusDescriptor, {});
   const machines = useLodyQuery(workspace, lodyQueries.machines);
+  const statusRefreshRef = useRef<(() => void) | null>(null);
+  statusRefreshRef.current = 'refresh' in status ? status.refresh : null;
+  const refreshedOfflineForSandboxRef = useRef<string | null>(null);
   const sandbox = status.status === 'ready' ? status.data.sandbox : null;
   const state = sandbox?.state;
   useEffect(() => {
@@ -1037,16 +1208,42 @@ function InstaboxStatusChip({
   const sandboxMachine = useMemo(
     () =>
       sandbox && machines.status === 'ready'
-        ? sandboxMachineFor(
-            sandbox.name,
-            machines.data.items.map((item) => ({ name: item.name, machine: item.machine }))
-          )
+        ? sandboxMachineFor(sandbox.name, machines.data.items)
         : null,
     [machines, sandbox]
   );
   useEffect(() => {
-    if (!sandbox) return;
-    sandboxMachineId = sandboxMachine?.machineId ?? null;
+    if (!sandbox) {
+      sandboxMachineId = null;
+      sandboxMachinePresence = null;
+      return;
+    }
+    sandboxMachineId = sandboxMachine?.machine.machineId ?? null;
+    sandboxMachinePresence = sandboxMachine?.presence ?? null;
+    return () => {
+      if (sandboxMachineId === (sandboxMachine?.machine.machineId ?? null)) {
+        sandboxMachineId = null;
+        sandboxMachinePresence = null;
+      }
+    };
+  }, [sandbox, sandboxMachine]);
+
+  // Refresh once (read-only GET) when a previously online sandbox daemon drops offline while
+  // cached status still says `running`, so idle auto-suspend is reflected without polling.
+  useEffect(() => {
+    if (!sandbox || !sandboxMachine) return;
+    if (sandboxMachine.presence === 'online') {
+      refreshedOfflineForSandboxRef.current = null;
+      return;
+    }
+    if (
+      sandbox.state === 'running' &&
+      sandboxMachine.presence === 'offline' &&
+      refreshedOfflineForSandboxRef.current !== sandbox.sandboxId
+    ) {
+      refreshedOfflineForSandboxRef.current = sandbox.sandboxId;
+      statusRefreshRef.current?.();
+    }
   }, [sandbox, sandboxMachine]);
   if (!sandbox) return null;
   const localizedState = t(
@@ -1100,4 +1297,11 @@ export default defineClientPlugin((lody) => {
     Component: InstaboxSettingsPage,
   });
   lody.statusBar.items.add({ id: 'instabox-status', Component: InstaboxStatusBarItem });
+  return () => {
+    cancelDraftSettle();
+    managerSnapshot = null;
+    sandboxMachineId = null;
+    sandboxMachinePresence = null;
+    wakeInFlight = null;
+  };
 });

@@ -1,6 +1,6 @@
 # native 引擎上的云同步与加密工作区
 
-Status: draft
+Status: draft · 已实现的部分已批准（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#2026-12-23-的已实现状态)）
 Translation: current
 
 [English](native-engine-cloud-e2ee.md)

@@ -26,36 +26,36 @@ pub use lody_ports::{
     CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES, CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES,
     CODE_COLLAB_V3_MAX_BLOCKS_PER_RESPONSE, CODE_COLLAB_V3_MAX_CANDIDATES_PER_STEP,
     CODE_COLLAB_V3_MAX_CHECK_PATHS, CODE_COLLAB_V3_MAX_DIFF_PATHS, CODE_COLLAB_V3_MAX_DIFF_READS,
-    CODE_COLLAB_V3_MAX_KNOWN_KEYS, CODE_COLLAB_V3_MAX_LIMIT, CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
-    CODE_COLLAB_V3_MAX_PATH_BYTES, CODE_COLLAB_V3_MAX_QUERY_BYTES,
-    CODE_COLLAB_V3_MAX_READ_RAW_BYTES, CODE_COLLAB_V3_MAX_SAFE_JS_INT,
-    CODE_COLLAB_V3_MAX_SAVE_BLOCKS, CODE_COLLAB_V3_MAX_TEXT_BYTES, CODE_COLLAB_V3_MAX_TOKEN_LEN,
-    CODE_COLLAB_V3_SAVE_BITMAP_MAX_BYTES, CapabilitySet, CheckoutBranchOutcome, ClockPort,
-    CloudAttachmentUploadPort, CodeCollabCallContext, CodeCollabCheckPathsOk,
-    CodeCollabCheckPathsRequest, CodeCollabDirEntryKind, CodeCollabEncodedTextPayload,
-    CodeCollabErrorCode, CodeCollabFileIndexSnapshot, CodeCollabInitDirectoryOk,
-    CodeCollabInitDirectoryRequest, CodeCollabListDirEntry, CodeCollabListDirOk,
-    CodeCollabOpenDiffManifestRequest, CodeCollabOpenDiffManifestResponse, CodeCollabOpenTextOk,
-    CodeCollabReadBlobOk, CodeCollabReadBlobRequest, CodeCollabRefreshTextRequest,
-    CodeCollabRefreshTextResponse, CodeCollabRpcError, CodeCollabRpcPort, CodeCollabRpcResult,
-    CodeCollabSaveTextRequest, CodeCollabSaveTextResponse, CodeCollabSearchFilesOk,
-    CodeCollabTextFormat, CodeCollabV3AbortedStatus, CodeCollabV3BlockEncoding,
-    CodeCollabV3Capabilities, CodeCollabV3CheckEntry, CodeCollabV3CheckEntryKind,
-    CodeCollabV3CheckPage, CodeCollabV3CommittingStatus, CodeCollabV3CommonParams,
-    CodeCollabV3ConflictStatus, CodeCollabV3Consistency, CodeCollabV3ContentMatchesStatus,
-    CodeCollabV3ContextOk, CodeCollabV3ContextRequest, CodeCollabV3ContextResponse,
-    CodeCollabV3Coverage, CodeCollabV3DataBlock, CodeCollabV3DiffBlobDescriptor,
-    CodeCollabV3DiffDetail, CodeCollabV3DiffDetailStatus, CodeCollabV3DiffDetailsOk,
-    CodeCollabV3DiffEntry, CodeCollabV3DiffEntryStatus, CodeCollabV3DiffInlineBlocks,
-    CodeCollabV3DiffInlinePatch, CodeCollabV3DiffPage, CodeCollabV3DiffPatchDescriptor,
-    CodeCollabV3DiffReadItem, CodeCollabV3DiffReadItemErr, CodeCollabV3DiffReadItemError,
-    CodeCollabV3DiffReadItemOk, CodeCollabV3DiffReadItemResult, CodeCollabV3DiffReadOk,
-    CodeCollabV3DiffReadRequest, CodeCollabV3DiffReadResponse, CodeCollabV3DiffRequest,
-    CodeCollabV3DiffResponse, CodeCollabV3DiffSide, CodeCollabV3DiffSource, CodeCollabV3DirEntry,
-    CodeCollabV3DirPage, CodeCollabV3DiskState, CodeCollabV3EncodedBlock,
-    CodeCollabV3EntryOrTooLarge, CodeCollabV3ErrorCode, CodeCollabV3ErrorResponse,
-    CodeCollabV3ErrorStatus, CodeCollabV3FileDescriptor, CodeCollabV3FileIdentity,
-    CodeCollabV3FileInspection, CodeCollabV3FileKind, CodeCollabV3FileOk,
+    CODE_COLLAB_V3_MAX_FILE_READ_BYTES, CODE_COLLAB_V3_MAX_KNOWN_KEYS, CODE_COLLAB_V3_MAX_LIMIT,
+    CODE_COLLAB_V3_MAX_MESSAGE_BYTES, CODE_COLLAB_V3_MAX_PATH_BYTES,
+    CODE_COLLAB_V3_MAX_QUERY_BYTES, CODE_COLLAB_V3_MAX_READ_RAW_BYTES,
+    CODE_COLLAB_V3_MAX_SAFE_JS_INT, CODE_COLLAB_V3_MAX_SAVE_BLOCKS, CODE_COLLAB_V3_MAX_TEXT_BYTES,
+    CODE_COLLAB_V3_MAX_TOKEN_LEN, CODE_COLLAB_V3_SAVE_BITMAP_MAX_BYTES, CapabilitySet,
+    CheckoutBranchOutcome, ClockPort, CloudAttachmentUploadPort, CodeCollabCallContext,
+    CodeCollabCheckPathsOk, CodeCollabCheckPathsRequest, CodeCollabDirEntryKind,
+    CodeCollabEncodedTextPayload, CodeCollabErrorCode, CodeCollabFileIndexSnapshot,
+    CodeCollabInitDirectoryOk, CodeCollabInitDirectoryRequest, CodeCollabListDirEntry,
+    CodeCollabListDirOk, CodeCollabOpenDiffManifestRequest, CodeCollabOpenDiffManifestResponse,
+    CodeCollabOpenTextOk, CodeCollabReadBlobOk, CodeCollabReadBlobRequest,
+    CodeCollabRefreshTextRequest, CodeCollabRefreshTextResponse, CodeCollabRpcError,
+    CodeCollabRpcPort, CodeCollabRpcResult, CodeCollabSaveTextRequest, CodeCollabSaveTextResponse,
+    CodeCollabSearchFilesOk, CodeCollabTextFormat, CodeCollabV3AbortedStatus,
+    CodeCollabV3BlockEncoding, CodeCollabV3Capabilities, CodeCollabV3CheckEntry,
+    CodeCollabV3CheckEntryKind, CodeCollabV3CheckPage, CodeCollabV3CommittingStatus,
+    CodeCollabV3CommonParams, CodeCollabV3ConflictStatus, CodeCollabV3Consistency,
+    CodeCollabV3ContentMatchesStatus, CodeCollabV3ContextOk, CodeCollabV3ContextRequest,
+    CodeCollabV3ContextResponse, CodeCollabV3Coverage, CodeCollabV3DataBlock,
+    CodeCollabV3DiffBlobDescriptor, CodeCollabV3DiffDetail, CodeCollabV3DiffDetailStatus,
+    CodeCollabV3DiffDetailsOk, CodeCollabV3DiffEntry, CodeCollabV3DiffEntryStatus,
+    CodeCollabV3DiffInlineBlocks, CodeCollabV3DiffInlinePatch, CodeCollabV3DiffPage,
+    CodeCollabV3DiffPatchDescriptor, CodeCollabV3DiffReadItem, CodeCollabV3DiffReadItemErr,
+    CodeCollabV3DiffReadItemError, CodeCollabV3DiffReadItemOk, CodeCollabV3DiffReadItemResult,
+    CodeCollabV3DiffReadOk, CodeCollabV3DiffReadRequest, CodeCollabV3DiffReadResponse,
+    CodeCollabV3DiffRequest, CodeCollabV3DiffResponse, CodeCollabV3DiffSide,
+    CodeCollabV3DiffSource, CodeCollabV3DirEntry, CodeCollabV3DirPage, CodeCollabV3DiskState,
+    CodeCollabV3EncodedBlock, CodeCollabV3EntryOrTooLarge, CodeCollabV3ErrorCode,
+    CodeCollabV3ErrorResponse, CodeCollabV3ErrorStatus, CodeCollabV3FileDescriptor,
+    CodeCollabV3FileIdentity, CodeCollabV3FileInspection, CodeCollabV3FileKind, CodeCollabV3FileOk,
     CodeCollabV3FileUnchanged, CodeCollabV3InlineRange, CodeCollabV3ItemTooLarge,
     CodeCollabV3LocateLineFound, CodeCollabV3LocateLineSeeking, CodeCollabV3LocateStepResult,
     CodeCollabV3MessageBudget, CodeCollabV3MessageEncoding, CodeCollabV3OkStatus,
@@ -80,14 +80,15 @@ pub use lody_ports::{
     HistoryTurnRecord, IdGeneratorPort, InboxCategory, LODY_MACHINE_MONITOR_STATE_TTL_MS,
     LocalImageSource, LocalMachineRegistration, LocalProjectGitSummary, LocalProjectId,
     LocalProjectRecord, LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem,
-    LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
-    MAX_SCHEDULE_PROMPT_BYTES, MachineDiskInfo, MachineFlockSessionCommand, MachineId,
-    MachineIdentityRestoreOutcome, MachineLifecycleCapability, MachineMonitorObserverState,
-    MachineMonitorResourceUsage, MachineMonitorSampler, MachineMonitorSnapshot,
-    MachineResourceInfo, MachineStatusSnapshot, McpEnvVar, McpHttpHeader, McpServerMount,
-    McpServerTransport, MonitorLeaseEffect, MonitorLeaseMachine, MonitorLeasePhase, MonotonicMs,
-    PendingInboxInputSummary, PermissionDecision, PlatformCapability, PortError, PortErrorKind,
-    PortResult, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
+    LocalWorkspace, LocalWorkspaceState, LocalWorkspacesPort, LoroMetaSessionInfo,
+    LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
+    MAX_SCHEDULE_PROMPT_BYTES, MachineDiskInfo, MachineId, MachineIdentityRestoreOutcome,
+    MachineLifecycleCapability, MachineMonitorObserverState, MachineMonitorResourceUsage,
+    MachineMonitorSampler, MachineMonitorSnapshot, MachineResourceInfo, MachineStatusSnapshot,
+    McpEnvVar, McpHttpHeader, McpServerMount, McpServerTransport, MonitorLeaseEffect,
+    MonitorLeaseMachine, MonitorLeasePhase, MonotonicMs, PendingInboxInputSummary,
+    PermissionDecision, PlatformCapability, PortError, PortErrorKind, PortResult,
+    PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
     PreparedProjectAdd, PreparedSessionImage, PreviewCandidateRecord, ProfileId,
     ProjectFileReadResult, ProjectHistoryAction, ProjectHistoryPort, ProjectHistoryProvider,
     ProjectHistoryRequest, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
@@ -111,8 +112,9 @@ pub use lody_ports::{
     UploadedSessionFile, UploadedSessionImage, UserId, VerifiedPrincipal, VirtualClock,
     WorkspaceBundleExportSummary, WorkspaceBundleGap, WorkspaceBundleImportCounts,
     WorkspaceBundleImportOutcome, WorkspaceBundlePlan, WorkspaceBundlePlanRoom,
-    WorkspaceBundlePort, WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceSecurityMode,
-    encode_uri_component, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
+    WorkspaceBundlePort, WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceMove,
+    WorkspaceMoveProgress, WorkspaceSecurityMode, encode_uri_component,
+    get_machine_monitor_observer_key, get_machine_monitor_snapshot_key, is_local_workspace_id,
     is_valid_v3_accept_encodings, is_valid_v3_content_key, is_valid_v3_diff_rel_path,
     is_valid_v3_rel_file_path, is_valid_v3_root_id, is_valid_v3_save_id, is_valid_v3_sha256_digest,
     is_valid_v3_text_format, parse_v3_diff_read_request, parse_v3_diff_request,
@@ -245,12 +247,20 @@ pub enum AppCommand {
         turn_id: TurnId,
         local_project_id: Option<LocalProjectId>,
         base_branch: Option<String>,
+        #[serde(default)]
+        new_branch: Option<String>,
         use_worktree: bool,
         adapter_id: String,
         custom_acp: Option<CustomCommandSpec>,
         #[serde(default)]
         mcp_server_ids: Vec<String>,
         prompt: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        mode_id: Option<String>,
+        #[serde(default)]
+        model_id: Option<String>,
     },
     SendChat {
         workspace_id: WorkspaceId,
@@ -318,6 +328,9 @@ pub enum AppCommand {
     ArchiveSession {
         workspace_id: WorkspaceId,
         session_id: SessionId,
+    },
+    DeliverSessionInbox {
+        req: SessionInboxDeliverRequest,
     },
     ProposeSchedule {
         workspace_id: WorkspaceId,
@@ -492,7 +505,8 @@ impl AppCommand {
             | Self::TerminalInput { .. }
             | Self::TerminalResize { .. }
             | Self::TerminalClose { .. }
-            | Self::TerminalCloseSession { .. } => None,
+            | Self::TerminalCloseSession { .. }
+            | Self::DeliverSessionInbox { .. } => None,
         }
     }
 
@@ -526,23 +540,6 @@ impl AppCommand {
                 | Self::WithdrawQueuedInput { .. }
                 | Self::ReportPreviewCandidate { .. }
         )
-    }
-
-    pub fn is_new_remote_dispatch(&self, caller: &VerifiedPrincipal) -> bool {
-        caller.is_remote()
-            && matches!(
-                self,
-                Self::CreateSession { .. }
-                    | Self::SendChat { .. }
-                    | Self::SteerTurn { .. }
-                    | Self::McpSessionCreate { .. }
-                    | Self::McpSessionChat { .. }
-                    | Self::ProposeSchedule { .. }
-                    | Self::ProposeScheduleEdit { .. }
-                    | Self::AutomationRegister { .. }
-                    | Self::AutomationRun { .. }
-                    | Self::AutomationConfigure { .. }
-            )
     }
 }
 
@@ -626,12 +623,14 @@ pub enum AppQuery {
         root_path: Option<PathBuf>,
         skill_dirs: Vec<String>,
         known_fingerprint: Option<String>,
+        include_display_names: bool,
     },
     ListGlobalSkills {
         home_dir: PathBuf,
         known_fingerprint: Option<String>,
         data_dir: Option<PathBuf>,
         magpie_gateway_url: Option<String>,
+        include_display_names: bool,
     },
     ListWorktreeFiles {
         workspace_id: WorkspaceId,
@@ -815,6 +814,51 @@ pub struct AttachedWorkspaceView {
     pub active_session_count: usize,
 }
 
+/// Optional provenance metadata attached to an external `/session-inbox-deliver` message.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInboxDeliverMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_type: Option<String>,
+}
+
+/// Request payload for `POST /session-inbox-deliver`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInboxDeliverRequest {
+    pub source: String,
+    pub session_id: SessionId,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedupe_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<SessionInboxDeliverMetadata>,
+}
+
+/// Wire-compatible response for `POST /session-inbox-deliver`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SessionInboxDeliverOutcome {
+    Queued {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "userTurnId")]
+        user_turn_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deduplicated: Option<bool>,
+    },
+    Retry {
+        reason: String,
+    },
+    Unsubscribe {
+        reason: String,
+    },
+}
+
 /// Projects registered on this machine in a single visible workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceProjects {
@@ -894,6 +938,7 @@ pub enum AppResponse {
     SessionArchived {
         session_id: SessionId,
     },
+    SessionInboxDelivered(SessionInboxDeliverOutcome),
     SessionsListed {
         sessions: Vec<SessionMetaSnapshot>,
     },
@@ -1008,11 +1053,7 @@ impl SessionSteerRpcOutcome {
     }
 }
 
-pub fn enforce_command_policy(
-    caller: &VerifiedPrincipal,
-    cmd: &AppCommand,
-    entitlement: Option<&EntitlementStatus>,
-) -> PortResult<()> {
+pub fn enforce_command_policy(caller: &VerifiedPrincipal, cmd: &AppCommand) -> PortResult<()> {
     if cmd.requires_local_host_authority() && !caller.has_local_host_authority() {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
@@ -1138,12 +1179,6 @@ pub fn enforce_command_policy(
         }
     }
 
-    if cmd.is_new_remote_dispatch(caller)
-        && let Some(EntitlementStatus::ExpiredReadOnly { reason }) = entitlement
-    {
-        return Err(PortError::entitlement_read_only(reason.clone()));
-    }
-
     Ok(())
 }
 
@@ -1251,6 +1286,13 @@ pub fn enforce_query_policy(caller: &VerifiedPrincipal, query: &AppQuery) -> Por
         }
     }
     Ok(())
+}
+
+/// Host-verified workflow grant context for encrypted `plugin/catalog` and `plugin/control` RPCs.
+#[derive(Debug, Clone, Default)]
+pub struct EncryptedPluginWorkflowContext {
+    pub target_device: Option<String>,
+    pub grant_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1420,6 +1462,15 @@ pub trait ApplicationService: Send + Sync {
         Err(PortError::capability_unavailable("machineRpcProxy"))
     }
     fn refresh_local_project_git_metadata(&self) {}
+    /// Returns a formatted unread completed-operation notice for MCP tool replies, if any.
+    fn mcp_unread_inbox_notice(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+    ) -> Option<String> {
+        None
+    }
     /// Workspace RPCs are restricted to approved builtin launch settings.
     fn cloud_provider_check(
         &self,
@@ -1458,8 +1509,34 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<AcpAuthenticateOutcome> {
         Err(PortError::capability_unavailable("acpAuthentication"))
     }
+    fn refresh_provider_rate_limits(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _config_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
     fn set_data_plane_push_sink(&self, _sink: Arc<dyn DataPlanePushSink>) {}
     fn set_remote_sync_handle(&self, _handle: Arc<dyn RemoteSyncHandle>) {}
+    fn mcp_list_tools(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _requester_user_id: Option<&UserId>,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("mcpToolDiscovery"))
+    }
+    fn mcp_authentication(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _requester_user_id: &UserId,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("mcpLocalAuthentication"))
+    }
     fn cloud_diagnostics(&self) -> Option<RemoteCloudDiagnostics> {
         None
     }
@@ -1578,6 +1655,19 @@ pub trait ApplicationService: Send + Sync {
     fn workspace_bundle(&self) -> Option<Arc<dyn WorkspaceBundlePort>> {
         None
     }
+    fn local_workspaces(&self) -> Option<Arc<dyn LocalWorkspacesPort>> {
+        None
+    }
+    /// Whether an Agent is working in the workspace.
+    fn is_workspace_busy(&self, _workspace_id: &WorkspaceId) -> bool {
+        false
+    }
+    /// Gives `target` a copy of the attachments, images and diffs of `source`.
+    fn copy_workspace_files(&self, _source: &WorkspaceId, _target: &WorkspaceId) -> PortResult<()> {
+        Err(PortError::capability_unavailable("localWorkspaces"))
+    }
+    /// Looks for attachments that are only on this machine and uploads them in the background.
+    fn upload_workspace_files(&self, _workspace_id: &WorkspaceId) {}
     fn clock(&self) -> Arc<dyn ClockPort> {
         Arc::new(VirtualClock::default())
     }
@@ -1618,6 +1708,11 @@ pub trait ApplicationService: Send + Sync {
     /// Summarizes local E2EE custody and workspace state for `lody doctor`.
     fn e2ee_doctor_summary(&self) -> Value {
         json!({ "enabled": false, "workspaces": [] })
+    }
+
+    /// Returns the last disk-full storage write failure (`SQLITE_FULL` / `ENOSPC`), if any.
+    fn storage_write_failure(&self) -> Option<lody_ports::StorageWriteFailureSnapshot> {
+        None
     }
 
     /// Returns whether `workspace_id` is currently managed as an encrypted workspace.
@@ -1717,6 +1812,11 @@ pub trait ApplicationService: Send + Sync {
             "session control unavailable",
         ))
     }
+
+    /// Cancels every active running turn in `workspace_id` while preserving pending input
+    /// (called when remote workspace access or account authentication is revoked).
+    fn cancel_active_turns_for_workspace(&self, _workspace_id: &WorkspaceId) {}
+
     fn has_web_preview(&self) -> bool {
         false
     }
@@ -1739,7 +1839,10 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<bool> {
         Err(PortError::capability_unavailable("session/preview-revoke"))
     }
-    fn resolve_session_tool_account_binding(&self) -> PortResult<SessionToolAccountBinding> {
+    fn resolve_session_tool_account_binding(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<SessionToolAccountBinding> {
         Ok(SessionToolAccountBinding::LocalOnly)
     }
     fn resolve_session_tool_invocation_context(
@@ -1819,12 +1922,14 @@ pub trait ApplicationService: Send + Sync {
     }
 
     /// Dispatches an encrypted-workspace `plugin/*` machine RPC through the lazy plugin worker.
+    #[allow(clippy::too_many_arguments)]
     fn plugin_machine_rpc_encrypted(
         &self,
         _caller: &VerifiedPrincipal,
         _workspace_id: &WorkspaceId,
         _machine_owner: bool,
         _scope_grant: Option<Value>,
+        _workflow_ctx: Option<&EncryptedPluginWorkflowContext>,
         _method: &str,
         _params: &Value,
     ) -> PortResult<Value> {

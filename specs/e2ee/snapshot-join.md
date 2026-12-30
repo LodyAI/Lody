@@ -1,6 +1,6 @@
 # Checkpoint joins (formerly snapshot-first workspace invitations)
 
-Status: draft · checkpoint joins replace endorser-signed snapshots ([proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)); this revision adds the `cloud-api` snapshot read interface and authorization rules
+Status: approved · checkpoint joins replace endorser-signed snapshots ([proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)); this revision adds the `cloud-api` snapshot read interface and authorization rules · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#implemented-state-as-of-2026-12-23)
 Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Translation: current
 

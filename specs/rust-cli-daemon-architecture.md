@@ -233,9 +233,9 @@ explicitly.
 Ports stay vendor-neutral. Six are fixed now: the control plane (including OIDC
 sign-in, a custom CA and proxies), negotiated object upload, the artifact source
 (public, internal mirror, offline bundle), code hosting, the preview tunnel, and
-entitlement status. An expired entitlement refuses only new remote collaboration
-dispatch; reading local history, local recovery and workspace export always remain
-available.
+entitlement status. The control plane decides whether a plan allows new remote
+collaboration; the daemon does not check the plan before running a turn. Reading local
+history, local recovery and workspace export always remain available.
 
 ## Separate-process boundaries
 

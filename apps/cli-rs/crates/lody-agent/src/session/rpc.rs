@@ -591,7 +591,7 @@ impl RpcChannel {
         if self.shutdown_completed.swap(true, Ordering::AcqRel) {
             return;
         }
-        let close_target = {
+        let (close_target, close_on_shutdown) = {
             let mut st = self.state.lock();
             let target = match &st.phase {
                 ConnPhase::Ready {
@@ -610,11 +610,12 @@ impl RpcChannel {
                 } => Some((*version, session_id.clone())),
                 _ => None,
             };
+            let close_flag = st.close_session_on_shutdown;
             if let Ok(effects) = st.apply(super::ConnEvent::BeginClosing) {
                 drop(st);
                 execute_effects(&self.supervisor, self.sink.as_ref(), effects);
             }
-            target
+            (target, close_flag)
         };
 
         if let Some(tm) = &self.terminal_manager {
@@ -622,7 +623,7 @@ impl RpcChannel {
         }
 
         if let Some((ver, sid)) = close_target
-            && ver == lody_ports::AcpProtocolVersion::V2
+            && (ver == lody_ports::AcpProtocolVersion::V2 || close_on_shutdown)
         {
             let close_fn = |timeout: Duration| -> Result<(), AcpFailure> {
                 drop(self.call_blocking("session/close", json!({ "sessionId": sid }), timeout)?);

@@ -80,12 +80,108 @@ fn parse<T: DeserializeOwned>(
     })
 }
 
+/// v2 human withdrawal never cancels an input already admitted to history.
+/// The authenticated account and the exact draft are checked again under the
+/// same Session lock that promotes the next input at natural completion.
+pub(crate) fn withdraw_user_draft(
+    runner: &LoroSessionRunner,
+    principal: &VerifiedPrincipal,
+    ws: &WorkspaceId,
+    params: Value,
+) -> PortResult<Value> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Draft {
+        session_id: String,
+        user_turn_id: String,
+        queue_item_id: String,
+        user_id: String,
+    }
+
+    let draft: Draft = parse(principal, params, "session/withdraw-input")?;
+    if !matches!(principal, VerifiedPrincipal::EncryptedMember { account_id, .. } if account_id.0 == draft.user_id)
+    {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "e2ee_feature_requester",
+        ));
+    }
+    let sid = &draft.session_id;
+    if [
+        sid,
+        &draft.user_turn_id,
+        &draft.user_id,
+        &draft.queue_item_id,
+    ]
+    .iter()
+    .any(|id| id.trim().is_empty())
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Missing queued input identity",
+        ));
+    }
+    let dp = &runner.data_plane;
+    let meta = dp
+        .read_session_meta_entry(ws, sid)?
+        .filter(|meta| {
+            meta.machine_id == runner.deps.machine_id.0 && !meta.is_archived && !meta.is_deleted
+        })
+        .ok_or_else(|| {
+            PortError::new(PortErrorKind::Forbidden, "No live Session on this machine")
+        })?;
+    let room = lody_ports::DataPlaneRoom::Doc {
+        doc_id: format!("session-{sid}"),
+    };
+    let mutation = LoroSessionDocMutation::WithdrawUserDraft {
+        queue_item_id: draft.queue_item_id,
+        turn_id: draft.user_turn_id.clone(),
+        user_id: draft.user_id,
+    };
+    let withdraw = || {
+        dp.mutate_loro_session_doc(
+            ws,
+            sid,
+            meta.history_backend.as_deref() == Some("roost"),
+            &mutation,
+        )
+    };
+    let mut result = withdraw()?;
+    // The RPC can overtake the queue insertion on the room subscription.
+    // A pull is only a catch-up opportunity. Only a committed deletion is success.
+    if result.is_none() {
+        let sync = runner.remote_sync.read().clone();
+        if let Some(sync) = sync {
+            const PULL_TIMEOUT_MS: u64 = 2_000;
+            sync.sync_room_for_read_blocking(
+                &ws.0,
+                room.clone(),
+                PULL_TIMEOUT_MS,
+                PULL_TIMEOUT_MS,
+            )?;
+            result = withdraw()?;
+        }
+    }
+    let outcome = result.as_deref().unwrap_or("not_found");
+    if outcome == "withdrawn" {
+        runner.retire_withdrawn_draft(ws, sid, &draft.user_turn_id);
+        runner.notify_room(&ws.0, room);
+    }
+    Ok(json!({
+        "type": "session/withdraw-input_response",
+        "sessionId": sid,
+        "userTurnId": draft.user_turn_id,
+        "outcome": outcome,
+    }))
+}
+
 pub(crate) fn session_terminate(
     runtime: &DaemonRuntime,
     principal: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
     params: Value,
 ) -> PortResult<Value> {
+    runtime.ensure_connected_member_plaintext_workspace(principal, workspace_id)?;
     let params: TerminateParams = parse(principal, params, "session/terminate")?;
     require_own_name(principal, params.user_id.as_deref())?;
     let session_id = params.session_id;
@@ -100,7 +196,11 @@ pub(crate) fn session_terminate(
         .as_ref()
         .ok_or_else(|| PortError::capability_unavailable("sessionTerminate"))?;
     runtime.block_on_sync("tokio runtime unavailable", async {
-        runner.stop_session_runtime(workspace_id, &session_id).await;
+        if runner.stop_session_runtime(workspace_id, &session_id).await {
+            runner
+                .reschedule_if_owned_in_meta(workspace_id, &session_id)
+                .await;
+        }
         Ok(())
     })?;
     Ok(json!({ "type": "session/terminate_response", "sessionId": session_id, "success": true }))
@@ -112,13 +212,15 @@ pub(crate) fn session_edit_and_resend(
     workspace_id: &WorkspaceId,
     params: Value,
 ) -> PortResult<Value> {
+    runtime.ensure_connected_member_plaintext_workspace(principal, workspace_id)?;
     let params: EditParams = parse(principal, params, "session/edit-and-resend")?;
     let named = params.user_id.as_deref();
     require_own_name(principal, named)?;
     require_own_name(principal, Some(&params.requested_by_user_id))?;
+    let trust = runtime.e2ee_gateway.trust_port();
     let outcome = runtime.block_on_sync("tokio runtime unavailable", async {
         Ok(match &runtime.loro_runner {
-            Some(runner) => edit_and_resend(runner, workspace_id, &params).await,
+            Some(runner) => edit_and_resend(runner, trust.as_ref(), workspace_id, &params).await,
             None => Err(refusal("INTERNAL_ERROR", "Session storage is unavailable.")),
         })
     })?;
@@ -136,6 +238,7 @@ pub(crate) fn session_edit_and_resend(
 
 async fn edit_and_resend(
     runner: &LoroSessionRunner,
+    trust: &dyn crate::E2eeWorkspaceTrustPort,
     workspace_id: &WorkspaceId,
     params: &EditParams,
 ) -> Result<(), Refusal> {
@@ -174,12 +277,9 @@ async fn edit_and_resend(
         ));
     }
     let is_roost = meta.history_backend.as_deref() == Some("roost");
-    let history = if is_roost {
-        data_plane.roost_read_raw_entries(workspace_id, session_id)
-    } else {
-        data_plane.read_loro_session_history_entries(workspace_id, session_id)
-    }
-    .map_err(internal)?;
+    let history = data_plane
+        .read_history_entries(workspace_id, session_id, is_roost)
+        .map_err(internal)?;
     let last_user = history
         .iter()
         .rev()
@@ -248,6 +348,22 @@ async fn edit_and_resend(
         })
     });
 
+    let input_config_val = Value::Object(input_config);
+    let e2ee_intent = crate::machine_input_intent::maybe_sign_machine_turn_input(
+        runner.deps.engine.as_ref(),
+        trust,
+        workspace_id,
+        &runner.deps.machine_id,
+        &meta.machine_id,
+        session_id,
+        replacement,
+        &input_config_val,
+        None,
+        None,
+        None,
+    )
+    .map_err(|_| refusal("E2EE_SIGNATURE_UNAVAILABLE", "e2ee_signature_unavailable"))?;
+
     runner.stop_session_runtime(workspace_id, session_id).await;
     let now_ms = runner.deps.clock.now_epoch_ms().as_i64();
     let meta_fields = BTreeMap::from([
@@ -274,8 +390,9 @@ async fn edit_and_resend(
                 turn_id: replacement.to_string(),
                 user_id: params.requested_by_user_id.clone(),
                 text: prompt,
-                input_config: Value::Object(input_config),
+                input_config: input_config_val,
                 timestamp: params.timestamp.clone(),
+                e2ee_intent,
             },
             meta_fields,
         )

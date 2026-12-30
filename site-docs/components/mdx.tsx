@@ -47,7 +47,7 @@ export function getMDXComponents(components?: MDXComponents) {
   return {
     ...defaultMdxComponents,
     ...AccordionComponents,
-    Callout,
+    Callout: (props: ComponentProps<typeof Callout>) => <Callout {...props} data-callout="" />,
     CookiePreferences,
     ...FilesComponents,
     ...InlineTocComponents,

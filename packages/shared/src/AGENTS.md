@@ -8,6 +8,8 @@
   barrel defines reaches every module the barrel re-exports, and each daemon process then
   evaluates their Zod schemas ([decision](../../../.agents/notes/implemented/architecture/2026-11-21-daemon-memory-footprint.md)).
 
+- Encrypted Web must await a matching `sessionInputWithdraw` v2 receipt from the machine before removing an active human draft from the queue.
+
 Parent contracts apply. Before changing MCP catalog serialization, also read
 [the authorization decision](../../../.agents/notes/implemented/architecture/2026-10-26-mcp-oauth-local-credentials.md).
 
@@ -103,8 +105,7 @@ permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
   lookup needs no mention grant.
 - Each Role target binds `machineId + agentConfigId`; never guess or fall back. One
   target is a v1 row, more are v2 ([Spec](../../../specs/agent-role-machine-targets.md)).
-  Unavailable targets stay listed, unmentionable; a retired model or mode pin counts
-  only when an exact runtime probe lists alternatives. Freeze prompt/target/revision/config
+  Unavailable targets stay listed, unmentionable; only a retired mode pin counts, when a runtime probe lists alternatives. Model pins never block and fall back on rejection. Freeze prompt/target/revision/config
   at acceptance; retries ignore edits. Session Role metadata: provenance only.
   `resolveSessionExecutionInputBlocks` owns text; raw blocks supply attachments.
 - Memory stores provider/id references, frozen per turn; daemon/env rules:
@@ -121,7 +122,12 @@ permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
 - `planSessionImageCompression` keeps screenshots, PNG, WebP, transparent,
   animated, and long (`>= 3:1`) images lossless at original dimensions (`supportsTrueLossless`
   only for verified bit-exact encoders, never browser Canvas WebP) and routes
-  oversized protected or animated inputs to `fallback-file`.
+  oversized protected or animated inputs above `SESSION_IMAGE_PROMPT_MAX_RAW_BYTES`
+  (`3.75 MiB` raw / `5 MiB` Base64) to `fallback-file`, while keeping
+  `SESSION_IMAGE_MAX_SIZE_BYTES` at `5 MiB` for storage/wire compatibility.
+  Keep `image-sniff.ts` and Rust `lody-ports::image_sniff` aligned: bytes win
+  over declared MIME, non-images/disallowed rasters fail or degrade, and
+  unrecognized bytes preserve normalized hints.
 - ACP extension dictionaries retain declared `_meta`/extension keys; closed
   execution configuration still selects declared fields.
 - `resolveSessionAcpTargetId` never returns `pendingAcpFork` (prevents resume/archive hijacking parent threads); use `resolveForkableAcpOrigin` for native fork and `resolveSessionAcpIdentity` for dispatch mode.
@@ -156,6 +162,13 @@ permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
 - `computeActivityWatermarkPatch` in `status-view/meta.ts` is the sole monotonic
   patch planner for `lastMessageAt`, `unreadMessageAt`, `settledAt`, and
   `snoozedUntil`.
+
+## Bots
+
+- Update `SessionMeta.bot` with `patchSessionBotMarker` (`bot-session.ts`) to preserve `botId`, `contextKind`, and `contextKey` (`null` clears pending-decision fields; `undefined` retains them).
+- Verify Workspace Flock `WorkspaceBot` rows with `verifyWorkspaceBot` (`workspace-bot.ts`, returning branded `VerifiedWorkspaceBot`) before trusting `kind`, `ownerUserId`, or primary `workspaceId`.
+- Normalize persisted MCP selections with `normalizeMcpServerIdSelection` (`workspace-mcp.ts`) so absent (`undefined`) stays distinct from empty (`[]`).
+- Serialize JSON inside XML prompt envelopes with `escapeJsonForXmlTag` or `formatJsonTagEnvelope` (`bot-envelope.ts`), escaping `<` as `\u003c`.
 
 ## ACP history application
 

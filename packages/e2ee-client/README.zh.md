@@ -38,6 +38,20 @@ runtime 导出合并已保存的审批原件和本地后缀，每个绝对位置
 - `close()` 停止接纳，取消并等待操作，再释放密钥、credential 和数据库所有者。
   close/logout/清缓存不删除身份。组合不创建定时器、文档 Repo 或普通传输。
 
+## 私密对话首次配置
+
+已获准的个人设备可以通过可选的 `privateKeys` 接口调用 `initializePrivateSessions()`，
+首次创建或接收用户密钥，按版本保存用本机公钥加密的原件。向获准的个人设备或可信机器
+投递时单独调用 `deliverPrivateKeys(version, recipientDeviceId, kind)`。结果未知时传入相同参数重试。
+当前版本尚未向本机投递时保持待领取状态。
+
+`privateConversation(version, machineDeviceId, sessionId)` 从本机已安装的密钥打开初始分享代次，
+无需查询最新版本或等待投递完成。调用方必须独立确认这三个标识。普通 `document()` 使用独立绑定。
+现有对话不会自动转为私聊。支持私聊的机器由个人宿主调用 `preparePrivateConversation` 预留 ID。
+`document` 根据 ID 分别派生控制钥和历史阅读钥。`privateDirectory` 只负责发现，读者须通过 `privateRole` 核验授权。
+后台按工作区合并查询。分享操作先确认签名策略已提交，再按历史代次发阅读钥。中途失败可以重新加载后保存相同读者列表续传。
+已安装的密钥不依赖这次刷新，离线时仍可继续写入。
+
 ## 封装 epoch
 
 新文档、Meta 和 Flock 的 seal 在 core 内部选择当前已验证 epoch。
@@ -84,8 +98,9 @@ runtime open 仅取得控制 reader：只重开 ready 的既有身份，重验�
 RPC 方法只在真实原件 store 存在时出现。可选 machineSharing 在固定身份/scope、已验证
 账本源和 installed-key history 上构建 PersonalMachineSharing Layer；真实策略 owner 负责
 既有密码、持久原件、generation pin 和 freshness。缺失时不暴露两个共享方法，不用空
-handler 宣称其他审批/产品通道已支持。管理沿用原件提交、refresh 和 ACK；移除成员使用
-原子 remove-and-publish，换代先恢复原有候选。
+handler 宣称其他审批/产品通道已支持。管理沿用原件提交、refresh 和 ACK。所有者移除成员时
+在同一条记录中发布下一代密钥，随后立即由发布会话在后台向剩余设备的邮箱投递。
+管理员移除成员后需另行更新密钥。换代先恢复原有候选。
 
 每次 open 返回 readerOwner，关闭该租约不影响其他 reader。可选
 readerLeases: preallocated-v1 接受 open 第四个参数中的唯一调用标签，provider 可在首次
@@ -142,6 +157,9 @@ mailbox 分发随后在现有 session 下执行，记录失败，不重新打开
 `cancelPendingMemberJoin(workspaceId, expectedRequestId)` 先确认保留的申请就是页面看到的那个，
 否则以 `conflict` 拒绝；随后请 relay 以 `cancelPending` 撤回它。只有 `cancelled` 回复才写入
 终态 claim 收据，下一个邀请因此准备替换身份；`admitting` 或 `committed` 回复原样返回，先前的加入继续。
+
+确认成员已被移除后，新邀请会创建独立的设备身份。旧申请的审批原件保留，无需向中继取消。
+重试会复用新申请，只有账本验证新身份已获准加入后才会启用它。
 
 ## 后量子身份与持有证据
 
@@ -235,6 +253,9 @@ KeyReceiver 仍验证每个预览信封并实际安装密钥。能力缺失、�
 128 位秘密，并在任何网络步骤前记录请求；页面显示得到的配对码，电脑还会把它显示为普通的
 `lody://pair/…` 二维码。随后它向账号的其他设备公告该请求（账号、工作区、genesis、设备名、截止时间）。
 公告只用于发现，绝不携带配对码。
+
+用户也可以直接在设置里输入配对码并批准。宿主确认原 `lookupId` 对应的申请已加入发起请求的工作区后，
+申请端会在后台把自己的公告标为已批准。即使通知发送失败、公告一直显示到过期，密钥接收仍会继续。
 
 批准设备先验证自己保留的本地身份，再展示公告。在用户键入、粘贴或扫描新设备的配对码之前不签任何内容：
 `verifyAutomaticPairingCode(id, code)` 让 host 用该码取回并认证请求，只有请求包含公告的工作区且截止时间

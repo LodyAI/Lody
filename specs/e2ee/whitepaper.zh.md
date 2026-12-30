@@ -207,7 +207,7 @@ Owner/Admin 仍可主动换代。Owner/Admin 的个人设备也可以在一条�
 
 普通密钥换代时，获准发送端只需用 R 的公钥封装新钥并上传信封，**无需用户再次打开恢复文件，也无需服务器解密 R**。备份检测时间与当前代信封状态分开显示，不把旧检测冒充本次换代已实测。
 
-恢复时，用户在新设备打开恢复库，解出目标工作区 R；从通过认证的恢复包里的 genesis 重放账本，要求链在包内记录的长度处经过包内 head，且 R 仍有效；然后领取并解开当前代信封，再沿历史包恢复旧钥。新设备生成独立密钥 C，由 R 授权入账，之后使用 C 并清理 R 的临时秘密。仅当 R 有效、所需密文已保存且工作区未达在用设备上限，才无需管理员此刻在线；达到上限时，新设备要等其他成员或管理员腾出空位，因为 R 不能自己撤销丢失的设备。R 签署的准入同样计入该成员在用 32 台、累计 128 次的设备上限：达到任一上限的成员实例无法再经 R 准入新设备，客户端会如实报告这一点，而不是显示等待工作区空位。Guest 也可以登记自己的 R，恢复出的设备仍是只读的 Guest；缺失的新钥不能凭空恢复：恢复先尝试最新的已提交代次，信封缺失、无效或仍在投递时就退到更早的代次；它凭能打开的最新钥匙让新设备入账，并在装上当前代钥之前报告部分恢复。一把钥匙都打不开时就等待；只有仍处于代次 0、且密钥证据已确定不可用的工作区，可以只恢复治理权限。C 按用户当前角色取得权限，恢复不扩大角色。
+恢复时，用户在新设备打开恢复库，解出目标工作区 R；从通过认证的恢复包里的 genesis 重放账本，要求链在包内记录的长度处经过包内 head，且 R 仍有效；然后领取并解开当前代信封，再沿历史包恢复旧钥。新设备生成独立密钥 C，由 R 授权入账，之后使用 C 并清理 R 的临时秘密。仅当 R 有效、所需密文已保存且工作区未达在用设备上限，才无需管理员此刻在线；达到上限时，新设备要等其他成员或管理员腾出空位，因为 R 不能自己撤销丢失的设备。R 签署的准入同样计入该成员在用 32 台的设备上限：达到该上限的成员实例无法再经 R 准入新设备，客户端会如实报告这一点，而不是显示等待工作区空位。Guest 也可以登记自己的 R，恢复出的设备仍是只读的 Guest；缺失的新钥不能凭空恢复：恢复先尝试最新的已提交代次，信封缺失、无效或仍在投递时就退到更早的代次；它凭能打开的最新钥匙让新设备入账，并在装上当前代钥之前报告部分恢复。一把钥匙都打不开时就等待；只有仍处于代次 0、且密钥证据已确定不可用的工作区，可以只恢复治理权限。C 按用户当前角色取得权限，恢复不扩大角色。
 
 **Passkey。** 仅在实际支持 [WebAuthn PRF](https://www.w3.org/TR/webauthn-3/#prf-extension) 且验证恢复成功时，才可作为同一恢复库的另一解锁入口。普通 Passkey 登录不等于解密。vault-v1 包装格式见上文。原生 PRF 路径使用 macOS 15+ 和 iOS 18.4+ 上的 AuthenticationServices 模块。**2026-11-10 已批准修订：** Mac/iOS/Web 的 RP 统一为 `lody.ai`，恢复直接在普通网页版内完成，取代 2026-11-06 的 `vault.lody.ai` 专用界面。主站、官网营销页、统计脚本和子域都可尝试请求恢复仪式；系统确认与用户验证仍是屏障，但不再承诺专用主机隔离。未来登录凭据须使用不同 RP，这能防止正常代码误选恢复凭据，不能阻止被入侵子域请求父 RP。方向、信任代价与上线边界（最初默认关闭）见[恢复保险库修订](recovery-vault.zh.md#passkey-解锁)。iOS 原生模块只在设置了对应开关的构建中启用，该开关默认关闭。每条路径都必须报告真实的 32 字节 PRF 结果，没有降级，也不设白名单；Lody 只承诺并测试 iCloud 钥匙串。Windows 和 Linux 桌面应用使用恢复文件或恢复密码。这不恢复“所有工作区共用 R”的旧方案。
 
@@ -219,7 +219,7 @@ Owner/Admin 仍可主动换代。Owner/Admin 的个人设备也可以在一条�
 
 ## 7. 远程机器与执行授权
 
-本节描述 Node CLI 中的机器服务，其保证目前还不覆盖可选的 Rust 守护进程。
+本节描述 Node CLI 中的机器服务。可选的 Rust 守护进程同样执行其中的 15 分钟撤权上限和后端故障窗口；其他保证目前还不覆盖它。
 
 机器通过前端生成的命令和一次性 auth key 与当前 Org、前端设备配对，再回传自身公钥。前端显示由连接 IP 估算的位置，帮助用户确认预期机器；位置不代替身份核验。机器本地与前端显示一致公钥摘要，用户核对后点击授权。命令按哈希固定创世，并固定批准设备的 deviceId 及该设备核验过的最新检查点；机器从这个检查点加入（§5.2），并保留一次配对中第一条命令的锚点，所以同一成员的另一台个人设备接手完成的配对，仍按这个锚点核对。建议先登记 CAS 并验证，再发送按机器公钥加密的 key package；一次性码本身不授予权限。机器用只有本用户可读的本地文件保存密钥，前端在授权前明确显示这一点。
 
@@ -266,7 +266,7 @@ Org 执行权限常规使用最坏 15 分钟撤权上限，由机器从自己经
 
 中英文描述同一设计。权限与交互的确认边界见[权限账本](permission-ledger.zh.md)，其中建议和待确认项不是已批准规则；逐项实施清单未公开。
 
-0.21 版是已批准的冻结前修订（2026-12-04 批准，[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)）。0.21 修订的精确字节布局、规范编码与域字符串见 [v1 线缆与持久化字节格式规范](formats-v1.zh.md)（草案）。同一变更也修订了受影响的配套 Spec：[基础边界](../e2ee-foundations.zh.md)、[检查点加入](snapshot-join.zh.md)、[邀请信任](invitation-trust.zh.md)、[恢复保险库](recovery-vault.zh.md)、[客户端保管](client-custody.zh.md)、[桌面密钥保管](desktop-custody.zh.md)、[机器共享](machine-sharing.zh.md)、[原子移除](atomic-removal.zh.md)、[控制面可用性](control-plane-availability.zh.md)、[权限账本](permission-ledger.zh.md)、[原生引擎](../native-engine-cloud-e2ee.zh.md)、[Roost 流格式](../roost-streams-format.zh.md)和[主机身份密钥](../host-identity-keys.zh.md)，上述配套 Spec 均已于 2026-12-04 与本文一起批准。
+0.21 版是已批准的冻结前修订（2026-12-04 批准，[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)）。0.21 修订的精确字节布局、规范编码与域字符串见 [v1 线缆与持久化字节格式规范](formats-v1.zh.md)。同一变更也修订了受影响的配套 Spec：[基础边界](../e2ee-foundations.zh.md)、[检查点加入](snapshot-join.zh.md)、[邀请信任](invitation-trust.zh.md)、[恢复保险库](recovery-vault.zh.md)、[客户端保管](client-custody.zh.md)、[桌面密钥保管](desktop-custody.zh.md)、[机器共享](machine-sharing.zh.md)、[原子移除](atomic-removal.zh.md)、[控制面可用性](control-plane-availability.zh.md)、[权限账本](permission-ledger.zh.md)、[原生引擎](../native-engine-cloud-e2ee.zh.md)、[Roost 流格式](../roost-streams-format.zh.md)和[主机身份密钥](../host-identity-keys.zh.md)，上述配套 Spec 均已于 2026-12-04 与本文一起批准。
 
 本公开 Spec 保留固定来源的设计意图。文中的独立包实现指来源原型，不表示本公共仓已完成。私有设计线的 22 项决策记录未公开，本文已同步其方案方向。[恢复保险库](recovery-vault.zh.md)（2026-10-31 整体批准，2026-11-06 修订）与[桌面密钥保管](desktop-custody.zh.md) Spec 有已批准基线；批准不代表已实现、已部署或真机验收，恢复保险库仍不在 MVP 内。
 
@@ -289,11 +289,11 @@ Org 执行权限常规使用最坏 15 分钟撤权上限，由机器从自己经
 
 | 日期       | 修订                                                                                                                                                           | 批准                                                                                                                         |
 | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| 2026-12-22 | 与现有代码对齐：元数据、当前限制、可选 Rust 运行时和已实现的接入；不改变已批准的设计 | 待 owner 确认 |
+| 2026-12-22 | 与现有代码对齐：元数据、当前限制、可选 Rust 运行时和已实现的接入；不改变已批准的设计 | [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#2026-12-23-的已实现状态) |
 | 2026-12-04 | 冻结前后量子签名与带检查点账本（版本 0.21）：ML-DSA-65 + ECDSA-P384 复合控制签名（RFC 10073）、独立的 ECDSA-P384 设备签名、deviceId 指纹、持有证据移出账本、位置为 129 倍数的检查点取代快照背书、按加入路径区分的锚点、自动配对只用配对码、执行意图中的分叉声明、快照不设格式大小上限、涉及私钥的运算不再有 JavaScript 回退 | [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021) |
-| 2026-12-03 | 冻结前迁移至后量子混合 X-Wing（`0x647A`）HPKE（`hpke-epoch/v2\0`、`epoch-env/v2\0`、1,216B 公钥 / 1,120B enc / 2,048B 信封上限）、创世七元组（`suiteId = 1`）、快照/保留状态 v6 压缩与恢复设备 R 独立 `credentialSecret`（`recovery-credential/v2\0`） | 草案，待确认精确 Spec 修订（[决策记录](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）        |
+| 2026-12-03 | 冻结前迁移至后量子混合 X-Wing（`0x647A`）HPKE（`hpke-epoch/v2\0`、`epoch-env/v2\0`、1,216B 公钥 / 1,120B enc / 2,048B 信封上限）、创世七元组（`suiteId = 1`）、快照/保留状态 v6 压缩与恢复设备 R 独立 `credentialSecret`（`recovery-credential/v2\0`） | [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#2026-12-23-的已实现状态)（[决策记录](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）        |
 | 2026-11-24 | 邮件邀请统一改为 Owner/Admin 显式手动批准（禁用无人值守自动接纳）；GA 基线与控制面规范批准                                                                      | [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批) |
-| 2026-11-11 | 结构整理与如实化：头部压缩、新增 §1.1 信任表与 §1.3 元数据、§2 补充承诺与信封定义、§4.2／§7 细节移入基础规范附录、纠正历史包描述，不改变已批准行为             | 待 owner 确认（[PR #2547](https://github.com/LodyAI/Lody/pull/2547)）                                                        |
+| 2026-11-11 | 结构整理与如实化：头部压缩、新增 §1.1 信任表与 §1.3 元数据、§2 补充承诺与信封定义、§4.2／§7 细节移入基础规范附录、纠正历史包描述，不改变已批准行为             | [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#2026-12-23-的已实现状态)（[PR #2547](https://github.com/LodyAI/Lody/pull/2547)）                                                        |
 | 2026-11-10 | iroh 首选通道                                                                                                                                                  | [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#iroh-首选通道)                   |
 | 2026-11-10 | 同源网页恢复：RP 统一为 `lody.ai`（zxch3n 批准）                                                                                                               | [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#同源网页恢复)                    |
 | 2026-11-07 | 后端故障期间的执行新鲜度                                                                                                                                       | [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后端故障期间的执行新鲜度)        |

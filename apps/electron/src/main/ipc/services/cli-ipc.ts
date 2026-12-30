@@ -73,7 +73,7 @@ export class CliIpc extends ProductWindowIpcService {
     cliService.attachCliStateSender(event.sender)
     if (appServerRuntime?.isHostControlActive) {
       cliService.setCliAutoStartPreference(enabledRaw)
-      loroDataPlaneRelay.setEnabled(enabledRaw)
+      appServerRuntime.setDataPlaneEnabled(enabledRaw)
       await appServerRuntime.setAgentSubsystemEnabled(enabledRaw)
       return { ok: true, enabled: enabledRaw }
     }

@@ -9,6 +9,7 @@ import {
   machineAgentErrorMessage,
   readMachineAgentView,
 } from '@/lib/machine-agent-control';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { toast } from '@/lib/toast';
 import type { AgentConfigDialogMode } from './agent-config-dialog';
 import { MachineAgentReviewDialog } from './machine-agent-review-dialog';
@@ -69,7 +70,24 @@ export function useAgentEditor(
         machineName={review.machine.name || review.machine.id}
         view={review.view}
         onDecide={(decision) =>
-          reviewConfig({ config: review.config, revision: review.view.revision, decision })
+          void runConfirmedAction(
+            t,
+            async () => {
+              try {
+                await reviewConfig({
+                  config: review.config,
+                  revision: review.view.revision,
+                  decision,
+                });
+              } catch (error) {
+                throw new Error(machineAgentErrorMessage(error, t) ?? t('common.tryAgain'));
+              }
+            },
+            {
+              pendingTitle: t('common.saving'),
+              failureTitle: t('common.saveNamedFailed', { name: review.view.name }),
+            }
+          )
         }
       />
     ) : null,

@@ -449,15 +449,17 @@ jobs:
             git config --global "url.https://x-access-token:${LORO_GIT_TOKEN}@github.com/loro-dev/.insteadOf" "https://github.com/loro-dev/"
           fi
           cargo fetch --locked --manifest-path apps/cli-rs/Cargo.toml
-      - name: Build and stage lody-app-server (--features connected)
+      - name: Build and stage lody-app-server (--features connected,embedded-js)
         if: steps.appserver-fetch.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 45
         env:
           CARGO_NET_OFFLINE: 'true'
+          LODY_APP_SERVER_VERSION: ${{ steps.identity.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
+          corepack pnpm --dir apps/cli run build:rust-assets
           node apps/electron/scripts/app-server-packaging.mjs build-stage \
             --target "${{ matrix.target }}" \
             --stage-dir "${LODY_APP_SERVER_STAGE_DIR}"
@@ -683,15 +685,17 @@ jobs:
             git config --global "url.https://x-access-token:${LORO_GIT_TOKEN}@github.com/loro-dev/.insteadOf" "https://github.com/loro-dev/"
           fi
           cargo fetch --locked --manifest-path apps/cli-rs/Cargo.toml
-      - name: Build and stage lody-app-server (--features connected)
+      - name: Build and stage lody-app-server (--features connected,embedded-js)
         if: steps.appserver-fetch.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 45
         env:
           CARGO_NET_OFFLINE: 'true'
+          LODY_APP_SERVER_VERSION: ${{ steps.identity.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
+          corepack pnpm --dir apps/cli run build:rust-assets
           node apps/electron/scripts/app-server-packaging.mjs build-stage \
             --target "${{ matrix.target }}" \
             --stage-dir "${LODY_APP_SERVER_STAGE_DIR}"

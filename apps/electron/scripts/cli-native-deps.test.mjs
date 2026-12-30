@@ -497,6 +497,7 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
     }
     const distFiles = fs.readdirSync(path.join(stagedSorbetDir, 'dist'))
     assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'dist', 'build-id')), true)
+    assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'dist', 'version')), true)
     assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'dist', 'image-worker.js')), true)
     assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'dist', 'plugin', 'runtime.js')), true)
     assert.equal(
@@ -987,7 +988,7 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
 test('Sorbet target binary staging swaps connector, sandbox-runtime vendor assets, and win32 koffi per target platform and arch', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'lody-sorbet-target-'))
   try {
-    const version = '0.1.0-alpha.50'
+    const version = '0.1.0-alpha.55'
     const koffiVersion = '3.3.7'
     const emptySourceRoot = path.join(root, 'empty-source')
     await mkdir(emptySourceRoot, { recursive: true })

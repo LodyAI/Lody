@@ -775,6 +775,26 @@ pub async fn list_gitlab_branches(
     Ok(Value::Object(out))
 }
 
+/// Exact branch existence probe against GitLab REST API (`200 => Some(true)`, `404 => Some(false)`).
+pub async fn gitlab_branch_exists(
+    transport: &GitLabTransport,
+    instance: &GitLabInstanceConfig,
+    token: &str,
+    repo_path: &str,
+    branch: &str,
+) -> Option<bool> {
+    let base = build_gitlab_project_api_base(instance, repo_path);
+    let url = format!(
+        "{base}/repository/branches/{}",
+        encode_uri_component(branch)
+    );
+    match transport.rest_raw(instance, token, Method::GET, &url).await {
+        Ok(res) if res.status().as_u16() == 200 => Some(true),
+        Ok(res) if res.status().as_u16() == 404 => Some(false),
+        _ => None,
+    }
+}
+
 pub async fn fetch_gitlab_mr_details(
     transport: &GitLabTransport,
     instance: &GitLabInstanceConfig,

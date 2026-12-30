@@ -259,6 +259,11 @@ describe('Lody MCP tool catalog', () => {
               resources: expect.any(Array),
             },
             {
+              uri: 'skill://lody-connectors/SKILL.md',
+              frontmatter: { name: 'lody-connectors' },
+              resources: expect.any(Array),
+            },
+            {
               uri: 'skill://genui/SKILL.md',
               frontmatter: { name: 'genui' },
               resources: expect.any(Array),
@@ -388,6 +393,45 @@ describe('Lody MCP tool catalog', () => {
             missing.push(`${command}: ${text}`);
       }
       expect(missing).toEqual([]);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  it('restricts settle to explicit user requests in instructions, tool discovery, and help', async () => {
+    const server = buildLodyMcpServer();
+    const client = new Client({ name: 'settle-guidance-test-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const readHelp = async (args: Record<string, unknown>) => {
+      const result = CallToolResultSchema.parse(
+        await client.callTool({ name: 'lody_help', arguments: args })
+      );
+      const block = result.content.find((item) => item.type === 'text');
+      if (!block || block.type !== 'text' || result.isError) throw new Error('Missing help');
+      return JSON.parse(block.text) as { summary?: string; description?: string };
+    };
+    try {
+      const settleGuidance =
+        'Do not automatically settle completed sub-conversations; call lody_session_manage(action="settle") only when the user explicitly asks.';
+      expect(client.getInstructions()).toContain(settleGuidance);
+      const { tools } = await client.listTools();
+      const manageTool = tools.find((tool) => tool.name === 'lody_session_manage');
+      expect(manageTool?.description).toContain('only on explicit user request');
+      const manageHelp = await readHelp({ command: 'lody_session_manage' });
+      expect(manageHelp.summary).toContain('only on explicit user request');
+      expect(manageHelp.description).toContain(
+        'only when the user explicitly asks, never automatically after sub-conversations finish'
+      );
+      const settleHelp = await readHelp({ command: 'lody_session_manage', action: 'settle' });
+      expect(settleHelp.summary).toContain('only when the user explicitly asks');
+      expect(settleHelp.description).toContain(
+        'Use only when the user explicitly asks to settle conversations; do not automatically settle completed sub-conversations on your own.'
+      );
+      for (const command of ['lody_session_create', 'lody_session_chat']) {
+        const help = await readHelp({ command });
+        expect(help.description).toContain(settleGuidance);
+      }
     } finally {
       await Promise.all([client.close(), server.close()]);
     }
@@ -1370,6 +1414,23 @@ describe('session MCP input schemas', () => {
     ).input;
     expect(sameMachine.useCurrentSessionAsParent).toBe(true);
     expect(sameMachine).not.toHaveProperty('workContext');
+
+    const botSameMachine = resolveMcpSessionCreate(
+      input,
+      { chainDepth: 0, frozenInputConfig },
+      { ...requester, machineId: 'remote-machine', bot: { version: 1 } },
+      agentRole(),
+      'loro-dev/lody-oss'
+    ).input;
+    expect(botSameMachine.useCurrentSessionAsParent).toBe(false);
+
+    const botPlainDispatch = resolveMcpSessionCreate(
+      { operationId: 'bot-plain', prompt: 'Inspect repo.' },
+      { chainDepth: 0, frozenInputConfig },
+      { machineId: 'remote-machine', project: undefined, bot: { version: 1 } },
+      undefined
+    ).input;
+    expect(botPlainDispatch.useCurrentSessionAsParent).toBe(false);
   });
 
   it('inherits GitLab workContext for Role creates and maps explicit GitLab workContext into CLI options', () => {

@@ -73,7 +73,19 @@ export function setNativeEngineSetting(enabled: boolean): NativeEngineSwitchView
  * Native engine diagnostics for one workspace's bug report: counts, minutes ago
  * and states from the connection main already holds; never starts a host.
  */
-export async function collectDesktopNativeDiagnostics(workspaceId: string) {
+export async function collectDesktopNativeDiagnostics(
+  workspaceId: string,
+  appServerRuntime?: {
+    readonly isHostControlActive: boolean
+    collectDiagnostics(
+      workspaceId: string
+    ): Promise<Awaited<ReturnType<typeof collectNativeEngineDiagnostics>> | null>
+  }
+) {
+  if (appServerRuntime?.isHostControlActive) {
+    const diagnostics = await appServerRuntime.collectDiagnostics(workspaceId).catch(() => null)
+    if (diagnostics) return diagnostics
+  }
   const dataDir = nativeRepoDataDir(isLocalPlatform() ? 'local' : 'cloud')
   const connection = await existingNativeRepoConnection(dataDir)?.catch(() => undefined)
   return collectNativeEngineDiagnostics({

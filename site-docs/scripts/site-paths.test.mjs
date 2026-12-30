@@ -4,7 +4,13 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { structure } from 'fumadocs-core/mdx-plugins';
-import { collectSitePaths, isSitemapPath, localePrefix, SITE_LOCALES } from './site-paths.mjs';
+import {
+  collectSitePaths,
+  isSitemapPath,
+  localePrefix,
+  SITE_LOCALES,
+  slugFromMdxFile,
+} from './site-paths.mjs';
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -125,6 +131,45 @@ await test('site links preserve query, fragment, files and off-site/app destinat
   assert.equal(absolutePageUrl('/docs/package.json'), 'https://lody.ai/docs/package.json/');
 });
 
+await test('Guides keep their published links in the guide index and stay out of team subscriptions', async () => {
+  const { execFileSync } = await import('node:child_process');
+  for (const generator of ['generate-rss.mjs', 'generate-llms.mjs']) {
+    execFileSync(process.execPath, [path.join(packageRoot, 'scripts', generator)]);
+  }
+  const published = collectSitePaths(packageRoot);
+  const index = readFileSync(path.join(packageRoot, 'public', 'llms.txt'), 'utf8');
+  const [posts, guides] = index.split('## Guides');
+  for (const slug of [
+    'handoff-claude-code-session',
+    'guides/switch-claude-code-codex-antigravity',
+  ]) {
+    const href = `https://lody.ai/blog/${slug}/`;
+    assert.ok(guides.includes(href), href);
+    assert.ok(!posts.includes(href), href);
+  }
+
+  for (const locale of SITE_LOCALES) {
+    const prefix = `${localePrefix(locale)}/blog/`;
+    const feed = locale === 'en' ? 'rss.xml' : `rss-${locale}.xml`;
+    const xml = readFileSync(path.join(packageRoot, 'public', feed), 'utf8');
+    const urls = [...xml.matchAll(/<guid isPermaLink="true">([^<]+)<\/guid>/gu)].map(
+      ([, href]) => href
+    );
+    const handoff = `${prefix}handoff-claude-code-session`;
+    assert.ok(published.includes(`${prefix}guides`));
+    assert.ok(published.includes(`${prefix}guides/switch-claude-code-codex-antigravity`));
+    assert.ok(published.includes(handoff), 'Existing session-sharing links must remain valid');
+    assert.ok(!published.includes(`${prefix}guides/handoff-claude-code-session`));
+    const team = published
+      .filter(
+        (route) =>
+          route.startsWith(prefix) && route !== handoff && !route.startsWith(`${prefix}guides`)
+      )
+      .map((route) => `https://lody.ai${route}/`);
+    assert.deepEqual(urls.sort(), team.sort(), feed);
+  }
+});
+
 await test('generated sitemap index and 8 locale sitemaps use canonical directory URLs with real lastmod', async () => {
   const { execFileSync } = await import('node:child_process');
   const { detectPathLocale } = await import('./site-paths.mjs');
@@ -185,11 +230,12 @@ await test('generated sitemap index and 8 locale sitemaps use canonical director
 
   assert.equal(seenUrls.size, allPaths.length);
 
-  // Every published route must have 8-locale parity so hreflang alternates never 404.
+  // New guides can launch in English first. The guide index remains available in every locale.
   const { stripLocalePrefix } = await import('./site-paths.mjs');
   const basePathsByLocale = new Map(SITE_LOCALES.map((locale) => [locale, new Set()]));
   for (const sitePath of allPaths) {
     const { locale, basePath } = stripLocalePrefix(sitePath);
+    if (basePath.startsWith('/blog/guides/')) continue;
     basePathsByLocale.get(locale).add(basePath);
   }
   const enBasePaths = [...basePathsByLocale.get('en')].sort();
@@ -197,7 +243,7 @@ await test('generated sitemap index and 8 locale sitemaps use canonical director
     assert.deepEqual(
       [...basePathsByLocale.get(locale)].sort(),
       enBasePaths,
-      `Locale "${locale}" sitemap routes must stay in 1:1 parity with English for valid hreflang`
+      `Locale "${locale}" sitemap routes outside individual guides must match English`
     );
   }
 
@@ -452,7 +498,7 @@ await test('git shallow clones (depth=1 and depth=2) skip boundary commits inste
   }
 });
 
-await test('robots.txt declares valid user-agent groups and canonical sitemap', () => {
+await test('robots.txt allows search and AI crawlers on public routes without blocking static pages', () => {
   const raw = readFileSync(path.join(packageRoot, 'public/robots.txt'), 'utf8');
   const groups = new Map();
   const sitemaps = [];
@@ -494,11 +540,69 @@ await test('robots.txt declares valid user-agent groups and canonical sitemap', 
     false,
     'Use official GoogleOther token, not Google-Other'
   );
-  assert.deepEqual(groups.get('GoogleOther'), [{ field: 'allow', value: '/' }]);
-  assert.deepEqual(groups.get('*'), [
-    { field: 'content-signal', value: 'search=yes, ai-input=yes, ai-train=no' },
-    { field: 'allow', value: '/' },
-  ]);
+
+  const expectedOpenAgents = [
+    '*',
+    'OAI-SearchBot',
+    'ChatGPT-User',
+    'GPTBot',
+    'Claude-SearchBot',
+    'Claude-User',
+    'ClaudeBot',
+    'anthropic-ai',
+    'PerplexityBot',
+    'Perplexity-User',
+    'GoogleOther',
+    'Google-Extended',
+    'Applebot-Extended',
+    'CCBot',
+    'Meta-ExternalAgent',
+    'Bytespider',
+  ];
+
+  const publicRoutes = collectSitePaths(packageRoot);
+
+  for (const agent of expectedOpenAgents) {
+    const directives = groups.get(agent);
+    assert.ok(directives, `Missing User-agent group: ${agent}`);
+    assert.ok(
+      directives.some(
+        (d) => d.field === 'content-signal' && d.value === 'search=yes, ai-input=yes, ai-train=yes'
+      ),
+      `${agent} must declare Content-signal allowing search, ai-input, and ai-train`
+    );
+    assert.ok(
+      directives.some(
+        (d) => d.field === 'content-usage' && d.value === 'search=y, ai-use=y, train-ai=y'
+      ),
+      `${agent} must declare Content-Usage allowing search, ai-use, and train-ai`
+    );
+    assert.ok(
+      directives.some((d) => d.field === 'allow' && d.value === '/'),
+      `${agent} must allow public root /`
+    );
+    assert.equal(
+      directives.some((d) => d.field === 'disallow' && d.value === '/'),
+      false,
+      `${agent} must not disallow public root /`
+    );
+    assert.ok(
+      directives.some((d) => d.field === 'disallow' && d.value === '/_app/'),
+      `${agent} must exclude private /_app/ shell`
+    );
+
+    const disallows = directives.filter((d) => d.field === 'disallow').map((d) => d.value);
+    for (const route of publicRoutes) {
+      for (const prefix of disallows) {
+        assert.equal(
+          route.startsWith(prefix),
+          false,
+          `robots.txt Disallow ${prefix} for ${agent} must not block public route ${route}`
+        );
+      }
+    }
+  }
+
   assert.deepEqual(sitemaps, ['https://lody.ai/sitemap.xml']);
 });
 
@@ -540,7 +644,7 @@ await test('all MDX internal routes, locale prefixes, and #fragment anchors reso
           return slug ? `${prefix}/docs/${slug}` : `${prefix}/docs`;
         },
       ],
-      ['blog', (rel) => `${prefix}/blog/${rel.replace(/\.mdx$/u, '')}`],
+      ['blog', (rel) => `${prefix}/blog/${slugFromMdxFile(rel, '.')}`],
       ['changelog', (rel) => `${prefix}/changelog/${rel.replace(/\.mdx$/u, '')}`],
       ['pages', (rel) => `${prefix}/${rel.replace(/\.mdx$/u, '')}`],
     ];
@@ -677,4 +781,165 @@ await test('public docs exclude Developer mode and Beta-gated features across al
   }
 
   assert.deepEqual(violations, []);
+});
+
+await test('Today docs use /docs/today-notes across all 8 locales without emitting colliding /docs/today routes or redirects', async () => {
+  const { legacyPageRedirects, retiredDocRedirects } =
+    await import('./finalize-prerender-html.mjs');
+  const paths = collectSitePaths(packageRoot);
+  const redirects = `${legacyPageRedirects(paths)}${retiredDocRedirects()}`;
+
+  for (const locale of SITE_LOCALES) {
+    const prefix = localePrefix(locale);
+    assert.ok(paths.includes(`${prefix}/docs/today-notes`), `Missing ${prefix}/docs/today-notes`);
+    assert.equal(
+      paths.includes(`${prefix}/docs/today`),
+      false,
+      `Forbidden colliding route ${prefix}/docs/today`
+    );
+    const guidesMeta = JSON.parse(
+      readFileSync(path.join(packageRoot, 'content/docs', locale, '(guides)/meta.json'), 'utf8')
+    );
+    assert.ok(
+      guidesMeta.pages.includes('today-notes'),
+      `${locale} guides meta missing today-notes`
+    );
+    assert.equal(
+      guidesMeta.pages.includes('today'),
+      false,
+      `${locale} guides meta must not include today`
+    );
+  }
+
+  assert.doesNotMatch(redirects, /^\/(?:[a-z-]+\/)?docs\/today(?:\.html)?\s/mu);
+});
+
+await test('robots.txt keeps user-facing private routes crawlable so search engines can read noindex headers', () => {
+  const robots = readFileSync(path.join(packageRoot, 'public', 'robots.txt'), 'utf8');
+  const disallows = [...robots.matchAll(/^Disallow:\s*(\S+)\s*$/gmu)].map((m) => m[1]);
+  assert.ok(disallows.includes('/_app/'), 'robots.txt must keep Disallow: /_app/');
+
+  const toRobotsRegex = (rule) => {
+    const anchoredEnd = rule.endsWith('$');
+    const body = anchoredEnd ? rule.slice(0, -1) : rule;
+    const pattern = body.replace(/[.+?^${}()|[\]\\]/gu, '\\$&').replaceAll('*', '.*');
+    return new RegExp(`^${pattern}${anchoredEnd ? '$' : ''}`);
+  };
+  const compiled = disallows.map((rule) => ({ rule, re: toRobotsRegex(rule) }));
+
+  for (const sample of [
+    '/login',
+    '/onboarding',
+    '/recovery',
+    '/app/',
+    '/workspace/create',
+    '/settings/github',
+    '/invite/token',
+    '/leynos/sessions',
+    '/leynos/sessions/e52c07e4-3d4b-403e-b22d-312a85bb5dfd',
+    '/leynos/settings',
+    '/leynos/settings/billing',
+    '/leynos/chat',
+    '/leynos/prs',
+    '/leynos/today',
+  ]) {
+    const blockedBy = compiled.find(({ re }) => re.test(sample));
+    assert.equal(
+      blockedBy,
+      undefined,
+      `private route ${sample} must remain crawlable so Google can read X-Robots-Tag: noindex (blocked by ${blockedBy?.rule})`
+    );
+  }
+});
+
+await test('sitemap date generator derives deterministic published and updatedAt dates without fabricating on shallow clones', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const os = await import('node:os');
+  const { pathToFileURL } = await import('node:url');
+  const { generateSitemaps, readMdxFrontmatterLastmod } = await import('./generate-sitemap.mjs');
+
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'lody-dates-test-'));
+  const originRepo = path.join(tmpRoot, 'origin');
+  const shallowRepo = path.join(tmpRoot, 'shallow');
+  const git = (cwd, args, dateIso) =>
+    execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+        ...(dateIso ? { GIT_AUTHOR_DATE: dateIso, GIT_COMMITTER_DATE: dateIso } : {}),
+      },
+    });
+
+  try {
+    mkdirSync(path.join(originRepo, 'site-docs/content/docs/en'), { recursive: true });
+    mkdirSync(path.join(originRepo, 'site-docs/content/blog/en'), { recursive: true });
+    git(originRepo, ['init', '-b', 'main']);
+
+    const guideFile = path.join(originRepo, 'site-docs/content/blog/en/post.mdx');
+    const docFile = path.join(originRepo, 'site-docs/content/docs/en/index.mdx');
+    writeFileSync(docFile, '---\ntitle: Docs\ndescription: Docs\n---\n# Docs\n');
+    writeFileSync(
+      guideFile,
+      '---\ntitle: Post\ndate: 2026-02-01\nupdatedAt: 2026-02-15\ndescription: Post\n---\nBody\n'
+    );
+    git(originRepo, ['add', '.']);
+    git(originRepo, ['commit', '-m', 'init'], '2026-02-01T10:00:00Z');
+
+    writeFileSync(docFile, '---\ntitle: Docs\ndescription: Docs v2\n---\n# Docs v2\n');
+    git(originRepo, ['add', '.']);
+    git(originRepo, ['commit', '-m', 'update docs'], '2026-02-20T10:00:00Z');
+
+    assert.equal(readMdxFrontmatterLastmod(guideFile), '2026-02-15');
+
+    generateSitemaps(path.join(originRepo, 'site-docs'));
+    const fullGenerated = readFileSync(
+      path.join(originRepo, 'site-docs/lib/page-lastmod.generated.ts'),
+      'utf8'
+    );
+    assert.match(fullGenerated, /"\/docs": "2026-02-20"/u);
+    assert.match(fullGenerated, /pagePublished[\s\S]*"\/docs": "2026-02-01"/u);
+    assert.match(fullGenerated, /"\/blog\/post": "2026-02-15"/u);
+    assert.match(fullGenerated, /pagePublished[\s\S]*"\/blog\/post": "2026-02-01"/u);
+
+    git(tmpRoot, ['clone', '--depth=1', pathToFileURL(originRepo).href, shallowRepo]);
+    generateSitemaps(path.join(shallowRepo, 'site-docs'));
+    const shallowGenerated = readFileSync(
+      path.join(shallowRepo, 'site-docs/lib/page-lastmod.generated.ts'),
+      'utf8'
+    );
+    assert.doesNotMatch(shallowGenerated, /pagePublished[\s\S]*"\/docs":/u);
+    assert.match(shallowGenerated, /pagePublished[\s\S]*"\/blog\/post": "2026-02-01"/u);
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+await test('IndexNow submission helper collects canonical sitemap URLs and validates key format', async () => {
+  const { buildIndexNowPayloads, collectSitemapUrls } = await import('./submit-indexnow.mjs');
+  const urls = collectSitemapUrls(path.join(packageRoot, 'public'));
+  assert.ok(urls.length > 0);
+  assert.ok(urls.every((url) => url.startsWith('https://lody.ai/')));
+
+  const payloads = buildIndexNowPayloads({
+    host: 'lody.ai',
+    key: '0123456789abcdef0123456789abcdef',
+    keyLocation: 'https://lody.ai/0123456789abcdef0123456789abcdef.txt',
+    urls,
+  });
+  assert.equal(payloads.length, 1);
+  assert.equal(payloads[0].urlList.length, urls.length);
+  assert.throws(() =>
+    buildIndexNowPayloads({
+      host: 'lody.ai',
+      key: 'bad key!',
+      keyLocation: 'https://lody.ai/bad.txt',
+      urls,
+    })
+  );
 });

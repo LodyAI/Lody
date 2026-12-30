@@ -1,4 +1,4 @@
-import { focus, radius as sharedRadius, space } from '@lody/ui/tokens/scales.stylex';
+import { focus, radius as sharedRadius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
@@ -51,10 +51,14 @@ const styles = stylex.create({
     borderWidth: 0,
     backgroundColor: 'transparent',
     fontFamily: 'inherit',
-    fontSize: '13.5px',
+    fontSize: text.subheadlineSize,
     fontWeight: 500,
     whiteSpace: 'nowrap',
-    color: { default: colors.secondaryLabel, ':hover': colors.label },
+    color: {
+      default: colors.secondaryLabel,
+      ':hover': colors.label,
+      ':is([aria-expanded="true"])': colors.label,
+    },
     cursor: 'pointer',
     outlineStyle: 'none',
     boxShadow: { default: 'none', ':focus-visible': `0 0 0 ${focus.ringWidth} ${colors.accent}` },
@@ -74,7 +78,7 @@ const styles = stylex.create({
   },
   count: {
     marginInlineStart: '2px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: 500,
     color: colors.tertiaryLabel,
     fontVariantNumeric: 'tabular-nums',
@@ -99,7 +103,7 @@ const styles = stylex.create({
     margin: 0,
     paddingInline: space[2],
     paddingBlock: space[1.5],
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: colors.tertiaryLabel,
   },
 });

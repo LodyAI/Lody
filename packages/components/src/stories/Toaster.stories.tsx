@@ -45,6 +45,21 @@ const meta: Meta<typeof Toast.Provider> = {
       <Button
         variant="secondary"
         onClick={() =>
+          toast('Session settled', {
+            id: 'story:settle-undo',
+            duration: 5000,
+            action: {
+              label: 'Undo',
+              onClick: () => toast.dismiss('story:settle-undo'),
+            },
+          })
+        }
+      >
+        Show compact undo toast
+      </Button>
+      <Button
+        variant="secondary"
+        onClick={() =>
           toast('Session updated', {
             description: 'Your changes were saved to the workspace.',
           })

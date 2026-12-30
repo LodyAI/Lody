@@ -104,9 +104,7 @@ and file responsibilities: [../README.md](../README.md).
   metadata before dispatch, has no ACP session id, and must retain an explicitly requested branch.
   ACP restore and legacy direct-session reinitialization must never switch back to the Session's
   recorded branch.
-- A fresh local/GitHub worktree always owns a newly allocated branch from its selected base
-  ref; suffix collisions instead of attaching to an existing ref. Reattaching an existing
-  branch is reserved for an explicit `restoreBranchName` from the same Session.
+- A fresh local/GitHub worktree owns a newly allocated branch from its base ref (suffixing auto-allocated collisions; explicit `newBranch` fails closed with `BRANCH_ALREADY_EXISTS`, checks origin refs on remote repos, and skips first-task rename). Reattaching an existing branch is reserved for an explicit `restoreBranchName` from the same Session.
 - `createWorktree` refreshes a selected local-project base (`refs/heads/*` or
   `refs/remotes/*`) only when it cuts a fresh worktree; an existing worktree, a restored
   branch, a fork's exact start point and an unselected `HEAD` base never fetch. The fetch

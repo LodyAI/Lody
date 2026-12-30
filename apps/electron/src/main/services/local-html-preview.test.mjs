@@ -3,6 +3,7 @@ import test from 'node:test'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { STATIC_HTML_PREVIEW_URL } from '@lody/shared/local-file-preview'
 import {
   blocksHtmlPreviewFrameNavigation,
   isHtmlPreviewPermissionRequester,
@@ -26,6 +27,34 @@ const get = (sites, url) => sites.respond(new Request(url))
 // Node's URL reports `null` for custom-scheme origins; Electron treats the
 // registered standard scheme like http, where the token host is the origin.
 const originOf = (url) => `lody-html-preview://${new URL(url).hostname}`
+
+void test('the desktop static frame has an independent policy and no disk site', async (t) => {
+  const { page } = await site(t)
+  const sites = new LocalHtmlPreviewSites()
+  const local = sites.open(1, join(page, 'index.html'), true)
+  const response = await get(sites, STATIC_HTML_PREVIEW_URL)
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('content-type'), 'text/html; charset=utf-8')
+  assert.equal(response.headers.get('referrer-policy'), 'no-referrer')
+  const policy = response.headers.get('content-security-policy').split('; ')
+  assert.ok(policy.includes('sandbox allow-scripts allow-forms'))
+  assert.ok(policy.includes("script-src 'unsafe-inline'"))
+  assert.ok(policy.includes("form-action 'none'"))
+  assert.ok(policy.includes("connect-src 'none'"))
+  assert.ok(policy.includes("default-src 'none'"))
+  assert.equal(
+    (await get(sites, new URL(new URL(local).pathname, STATIC_HTML_PREVIEW_URL))).status,
+    404
+  )
+  assert.equal((await get(sites, new URL('assets/app.css', STATIC_HTML_PREVIEW_URL))).status, 404)
+  assert.equal(blocksHtmlPreviewFrameNavigation(STATIC_HTML_PREVIEW_URL, local), true)
+  assert.equal(blocksHtmlPreviewFrameNavigation(STATIC_HTML_PREVIEW_URL + '#tab', local), true)
+  assert.equal(
+    blocksHtmlPreviewFrameNavigation(STATIC_HTML_PREVIEW_URL, 'https://example.com'),
+    true
+  )
+  assert.equal(isHtmlPreviewPermissionRequester(STATIC_HTML_PREVIEW_URL), true)
+})
 
 void test('local HTML preview serves the page and sibling assets from a private origin', async (t) => {
   const { page } = await site(t)

@@ -224,11 +224,108 @@ describe('WorkspaceJoinRequestRoute', () => {
       (button) => button.textContent === 'Retry'
     );
     expect(retryButton).toBeTruthy();
+    const buttonLabels = [...container.querySelectorAll('button')].map((b) => b.textContent);
+    expect(buttonLabels).toEqual(['Back to home', 'Retry']);
     await act(async () => retryButton!.click());
     expect(mocks.retry).toHaveBeenCalledOnce();
 
     await act(async () => root.unmount());
     container.remove();
+  });
+
+  it('keeps the form and user text intact with an inline alert when submitting fails, and lets pending users navigate home', async () => {
+    await initI18n('en');
+    mocks.session = { user: { id: 'user-1', email: 'member@example.com', emailVerified: true } };
+    mocks.query.mockReturnValue({
+      status: 'available',
+      workspaceName: 'PKU Research Lab',
+      workspaceSlug: 'pku',
+      expiresAt: 9_000_000_000_000_000,
+      viewer: {
+        emailVerified: true,
+        alreadyMember: false,
+        request: null,
+      },
+    });
+    mocks.submit.mockRejectedValueOnce(new Error('network down')).mockResolvedValueOnce(undefined);
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(<WorkspaceJoinRequestRoute />);
+      });
+
+      const textarea = container.querySelector<HTMLTextAreaElement>('#join-request-reason')!;
+      expect(textarea).not.toBeNull();
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(
+          textarea,
+          'Joining to collaborate on experiments.'
+        );
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(container.textContent).toContain('38 / 1000');
+
+      const submitBtn = [...container.querySelectorAll('button')].find((b) =>
+        b.textContent?.includes('Submit request')
+      )!;
+      await act(async () => submitBtn.click());
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const textareaAfterFail =
+        container.querySelector<HTMLTextAreaElement>('#join-request-reason')!;
+      expect(textareaAfterFail).not.toBeNull();
+      expect(textareaAfterFail.value).toBe('Joining to collaborate on experiments.');
+      expect(textareaAfterFail.getAttribute('aria-invalid')).toBe('true');
+      const alert = container.querySelector('[role="alert"]');
+      expect(alert).not.toBeNull();
+      expect(alert!.textContent).toContain('Unable to submit this request');
+
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(
+          textareaAfterFail,
+          'Joining to collaborate on experiments (updated).'
+        );
+        textareaAfterFail.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      const retrySubmitBtn = [...container.querySelectorAll('button')].find((b) =>
+        b.textContent?.includes('Submit request')
+      )!;
+      await act(async () => retrySubmitBtn.click());
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(mocks.submit).toHaveBeenCalledTimes(2);
+
+      mocks.query.mockReturnValue({
+        status: 'available',
+        workspaceName: 'PKU Research Lab',
+        workspaceSlug: 'pku',
+        expiresAt: 9_000_000_000_000_000,
+        viewer: {
+          emailVerified: true,
+          alreadyMember: false,
+          request: { status: 'pending', reason: 'Joining' },
+        },
+      });
+      await act(async () => {
+        root.render(<WorkspaceJoinRequestRoute />);
+      });
+      const backHome = [...container.querySelectorAll('button')].find(
+        (b) => b.textContent === 'Back to home'
+      );
+      expect(backHome).toBeDefined();
+      await act(async () => backHome!.click());
+      expect(mocks.navigate).toHaveBeenCalledWith({ to: '/' });
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
   });
 
   it('does not offer email-verification sign-out for an encrypted invitation while the session is optimistic or retrying', async () => {

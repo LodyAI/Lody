@@ -592,6 +592,214 @@ hosts:
     }
 
     #[tokio::test]
+    async fn discovery_resolves_ssh_aliases_and_remotes_to_existing_http_and_ssh_host_instances() {
+        let (http_base_url, server_task) = spawn_fake_server(move |method, path, _auth| {
+            let json_hdr = vec![("Content-Type", "application/json".to_owned())];
+            match (method, path) {
+                ("GET", "/api/v4/version") => (200, json_hdr, r#"{"version":"17.8.0"}"#.to_owned()),
+                ("GET", "/api/v4/user") => {
+                    (200, json_hdr, r#"{"id":11,"username":"alice"}"#.to_owned())
+                }
+                ("GET", "/api/v4/personal_access_tokens/self") => {
+                    (200, json_hdr, r#"{"scopes":["api"]}"#.to_owned())
+                }
+                ("POST", "/api/graphql") => (
+                    200,
+                    json_hdr,
+                    r#"{"data":{"__typename":"Query"}}"#.to_owned(),
+                ),
+                _ => (404, json_hdr, r#"{"message":"Not Found"}"#.to_owned()),
+            }
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ssh_dir = tmp.path().join(".ssh");
+        fs::create_dir_all(&ssh_dir).expect("mkdir .ssh");
+        fs::write(
+            ssh_dir.join("config"),
+            "\
+Host gitlab-local
+  HostName 127.0.0.1
+Host gitlab-ssh-alias
+  HostName gitlab-ssh.corp.internal
+",
+        )
+        .expect("write ssh config");
+
+        let repo_dir = tmp.path().join("demo-repo");
+        fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["remote", "add", "origin", "git@gitlab-local:team/demo.git"]);
+        run_git(&[
+            "remote",
+            "add",
+            "corp",
+            "git@gitlab-ssh.corp.internal:team/core.git",
+        ]);
+
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let store = GitHostStore::new(tmp.path().to_path_buf(), clock.clone()).with_overrides(
+            BTreeMap::new(),
+            tmp.path().to_path_buf(),
+            true,
+        );
+        let service = GitHostService::with_store(store, clock);
+
+        let upsert_http = service
+            .execute_control_operation(
+                json!({
+                    "action": "upsert",
+                    "input": {
+                        "kind": "gitlab",
+                        "baseUrl": http_base_url,
+                        "token": "glpat-http-only"
+                    }
+                }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(upsert_http["ok"], true);
+
+        let upsert_ssh_host = service
+            .execute_control_operation(
+                json!({
+                    "action": "upsert",
+                    "input": {
+                        "kind": "gitlab",
+                        "baseUrl": "https://git-web.corp.internal",
+                        "sshHosts": ["gitlab-ssh.corp.internal"]
+                    }
+                }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(upsert_ssh_host["ok"], true);
+
+        let projects = [LocalProjectDiscoveryHint {
+            name: "demo".to_owned(),
+            root_path: repo_dir.display().to_string(),
+        }];
+
+        let disc = service
+            .execute_control_operation(
+                json!({ "action": "discover", "probe": false }),
+                &projects,
+                true,
+            )
+            .await;
+        assert_eq!(disc["ok"], true);
+        let discovered = disc["discovered"].as_array().expect("discovered array");
+        let urls: Vec<&str> = discovered
+            .iter()
+            .filter_map(|item| item["baseUrl"].as_str())
+            .collect();
+        assert!(
+            !urls.contains(&"https://127.0.0.1"),
+            "must not fabricate https://127.0.0.1 when HTTP manual instance is configured: {urls:?}"
+        );
+        assert!(
+            !urls.contains(&"https://gitlab-ssh.corp.internal"),
+            "must not fabricate https://gitlab-ssh.corp.internal when matched by sshHosts: {urls:?}"
+        );
+
+        let http_candidate = discovered
+            .iter()
+            .find(|item| item["baseUrl"].as_str() == Some(http_base_url.as_str()))
+            .expect("HTTP manual instance matched by SSH discovery");
+        assert_eq!(http_candidate["alreadyConfigured"], true);
+        assert_eq!(http_candidate["sshHosts"], json!(["gitlab-local"]));
+        assert_eq!(http_candidate["projectNames"], json!(["demo"]));
+
+        let corp_candidate = discovered
+            .iter()
+            .find(|item| item["baseUrl"].as_str() == Some("https://git-web.corp.internal"))
+            .expect("separate sshHosts instance matched by SSH discovery");
+        assert_eq!(corp_candidate["alreadyConfigured"], true);
+        assert_eq!(
+            corp_candidate["sshHosts"],
+            json!(["gitlab-ssh-alias", "gitlab-ssh.corp.internal"])
+        );
+        assert_eq!(corp_candidate["projectNames"], json!(["demo"]));
+
+        // Removing a previously added https://127.0.0.1 entry must not cause discovery to
+        // re-synthesize it while the HTTP instance remains configured.
+        let _ = service
+            .execute_control_operation(
+                json!({
+                    "action": "upsert",
+                    "input": { "kind": "gitlab", "baseUrl": "https://127.0.0.1" }
+                }),
+                &[],
+                true,
+            )
+            .await;
+        let removed = service
+            .execute_control_operation(
+                json!({ "action": "remove", "instanceId": "gitlab:127.0.0.1" }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(removed["ok"], true);
+        assert_eq!(removed["removed"], true);
+
+        // Keep only the loopback HTTP host active before running a live probe so the test never
+        // performs external DNS lookups.
+        run_git(&["remote", "remove", "corp"]);
+        fs::write(
+            ssh_dir.join("config"),
+            "\
+Host gitlab-local
+  HostName 127.0.0.1
+",
+        )
+        .expect("update ssh config");
+        let _ = service
+            .execute_control_operation(
+                json!({ "action": "remove", "instanceId": "gitlab:git-web.corp.internal" }),
+                &[],
+                true,
+            )
+            .await;
+
+        let after_remove = service
+            .execute_control_operation(
+                json!({ "action": "discover", "probe": true }),
+                &projects,
+                true,
+            )
+            .await;
+        assert_eq!(after_remove["ok"], true);
+        let after_discovered = after_remove["discovered"]
+            .as_array()
+            .expect("after remove discovered");
+        assert!(
+            !after_discovered
+                .iter()
+                .any(|item| item["baseUrl"].as_str() == Some("https://127.0.0.1")),
+            "removed https duplicate must not reappear"
+        );
+        let http_probed = after_discovered
+            .iter()
+            .find(|item| item["baseUrl"].as_str() == Some(http_base_url.as_str()))
+            .expect("HTTP candidate retained and probed");
+        assert_eq!(http_probed["probeStatus"], "gitlab-ready");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
     async fn v2_and_v3_repos_branches_mr_review_actions_and_pr_listing_against_fake_servers() {
         use super::super::github_prs::GhTokenHarvest;
 
@@ -911,5 +1119,189 @@ hosts:
         let mut short_truncated = vec![b'a'; 10];
         short_truncated.push(0xe4);
         assert!(!sniff_looks_like_text(&short_truncated));
+    }
+
+    #[tokio::test]
+    async fn github_pr_details_changes_and_file_content_enforce_owner_gate_and_return_payloads() {
+        use axum::{Router, extract::Path, routing::get};
+
+        let app = Router::new()
+            .route(
+                "/repos/{owner}/{repo}/pulls/{num}",
+                get(|Path((owner, repo, num)): Path<(String, String, u64)>| async move {
+                    axum::Json(json!({
+                        "number": num,
+                        "node_id": "PR_661",
+                        "title": format!("{owner}/{repo} #{num}"),
+                        "body": "Body",
+                        "state": "open",
+                        "merged": false,
+                        "draft": false,
+                        "html_url": format!("https://github.com/{owner}/{repo}/pull/{num}"),
+                        "base": { "ref": "main", "sha": "base-sha" },
+                        "head": { "ref": "feat/test", "sha": "head-sha" },
+                        "user": { "login": "alice", "id": 1, "avatar_url": "", "html_url": "https://github.com/alice" },
+                        "created_at": "2026-12-01T00:00:00Z",
+                        "updated_at": "2026-12-01T01:00:00Z",
+                        "merged_at": null,
+                        "closed_at": null,
+                        "additions": 2,
+                        "deletions": 1,
+                        "changed_files": 1,
+                        "commits": 1,
+                        "mergeable": true,
+                        "mergeable_state": "clean"
+                    }))
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/{num}/comments",
+                get(|| async { axum::Json(json!([])) }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/{num}/reviews",
+                get(|| async { axum::Json(json!([])) }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/issues/{num}/comments",
+                get(|| async { axum::Json(json!([])) }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/commits/{sha}/check-runs",
+                get(|| async {
+                    axum::Json(json!({
+                        "check_runs": [{
+                            "id": 1,
+                            "name": "ci",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "html_url": "https://github.com/recall-org/Recall/runs/1",
+                            "started_at": "2026-12-01T00:00:00Z",
+                            "completed_at": "2026-12-01T00:05:00Z",
+                            "app": { "name": "GitHub Actions" }
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/{num}/commits",
+                get(|| async {
+                    axum::Json(json!([{
+                        "sha": "head-sha",
+                        "html_url": "https://github.com/recall-org/Recall/commit/head-sha",
+                        "commit": { "message": "feat: rust gh pr\n\ndetails", "author": { "date": "2026-12-01T00:00:00Z" } },
+                        "author": { "login": "alice" },
+                        "parents": [{ "sha": "base-sha" }]
+                    }]))
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/compare/{range}",
+                get(|| async {
+                    axum::Json(json!({
+                        "merge_base_commit": { "sha": "base-sha" },
+                        "files": [{
+                            "filename": "src/lib.rs",
+                            "previous_filename": null,
+                            "status": "modified",
+                            "additions": 2,
+                            "deletions": 1,
+                            "changes": 3,
+                            "sha": "blob-1",
+                            "blob_url": null,
+                            "raw_url": null,
+                            "patch": "@@ -1 +1 @@\n-old\n+new"
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/contents/{*path}",
+                get(|axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                    if q.get("ref").map(String::as_str) == Some("base-sha") {
+                        "old\n"
+                    } else {
+                        "new\n"
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let store = GitHostStore::new(tmp.path().to_path_buf(), clock.clone());
+        let service = GitHostService::with_store(store, clock).with_gh_rest_override(
+            format!("http://{addr}"),
+            super::super::GhTokenHarvest::Token("gho_rust_test".to_owned()),
+        );
+
+        let denied = service
+            .execute_control_operation(
+                json!({ "action": "github-pr-get-details", "repoFullName": "recall-org/Recall", "prNumber": 661 }),
+                &[],
+                false,
+            )
+            .await;
+        assert_eq!(denied["ok"], false);
+        assert_eq!(denied["error"], "Verified machine owner required");
+
+        let details = service
+            .execute_control_operation(
+                json!({ "action": "github-pr-get-details", "repoFullName": "recall-org/Recall", "prNumber": 661 }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(details["ok"], true, "details: {details}");
+        assert_eq!(
+            details["mrDetails"]["pullRequest"]["title"],
+            "recall-org/Recall #661"
+        );
+        assert_eq!(details["mrDetails"]["checkRuns"]["conclusion"], "success");
+
+        let changes = service
+            .execute_control_operation(
+                json!({
+                    "action": "github-pr-get-changes",
+                    "repoFullName": "recall-org/Recall",
+                    "prNumber": 661,
+                    "baseRef": "main",
+                    "baseSha": "base-sha",
+                    "headSha": "head-sha",
+                    "selection": { "type": "all" }
+                }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(changes["ok"], true, "changes: {changes}");
+        assert_eq!(changes["mrChanges"]["files"][0]["path"], "src/lib.rs");
+        assert_eq!(changes["mrChanges"]["headSha"], "head-sha");
+
+        let file = service
+            .execute_control_operation(
+                json!({
+                    "action": "github-pr-get-file-content",
+                    "repoFullName": "recall-org/Recall",
+                    "path": "src/lib.rs",
+                    "baseSha": "base-sha",
+                    "headSha": "head-sha",
+                    "status": "modified"
+                }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(file["ok"], true, "file: {file}");
+        assert_eq!(file["mrFileContent"]["status"], "ready");
+        assert_eq!(file["mrFileContent"]["oldText"], "old\n");
+        assert_eq!(file["mrFileContent"]["newText"], "new\n");
+
+        task.abort();
     }
 }

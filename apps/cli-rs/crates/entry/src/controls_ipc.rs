@@ -17,10 +17,10 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-fn local_host_caller(st: &ServerState) -> VerifiedPrincipal {
+fn local_host_caller(st: &ServerState, workspace_id: &WorkspaceId) -> VerifiedPrincipal {
     VerifiedPrincipal::LocalHost {
         caller_pid: None,
-        account_id: Some(UserId(st.current_local_user_id())),
+        account_id: Some(UserId(st.user_id_in(&workspace_id.0))),
     }
 }
 
@@ -105,7 +105,7 @@ pub(crate) async fn handle_schedule_control(
         .filter(|s| !s.trim().is_empty())
         .map(|s| SessionId(s.to_string()));
     let workspace_id = WorkspaceId(ws_str.to_string());
-    let caller = local_host_caller(&st);
+    let caller = local_host_caller(&st, &workspace_id);
     let service = Arc::clone(&st.service);
 
     match action {
@@ -380,20 +380,20 @@ pub(crate) async fn handle_schedule_control(
 pub(crate) async fn handle_automation_control(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(payload): Json<Value>,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
     if let Err(err) = check_token(&headers, &st.token) {
         return err.into_response();
     }
+    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+        return control_err(StatusCode::BAD_REQUEST, "invalid_request");
+    };
     let req_machine = payload
         .get("machineId")
         .and_then(Value::as_str)
         .unwrap_or("");
     if !req_machine.is_empty() && req_machine != st.machine_id {
-        return error_map::http_json_error(&PortError::with_code(
-            ErrorCode::MachineIdMismatch,
-            "AUTOMATION_MACHINE_MISMATCH",
-        ));
+        return control_err(StatusCode::FORBIDDEN, "AUTOMATION_MACHINE_MISMATCH");
     }
     let Some(ws_str) = payload
         .get("workspaceId")
@@ -410,8 +410,8 @@ pub(crate) async fn handle_automation_control(
     let Some(command_val) = payload.get("command") else {
         return control_err(StatusCode::BAD_REQUEST, "command is required");
     };
-    let caller = local_host_caller(&st);
     let workspace_id = WorkspaceId(ws_str.to_string());
+    let caller = local_host_caller(&st, &workspace_id);
     match crate::mcp_http::dispatch_automation_command(
         Arc::clone(&st.service),
         caller,
@@ -461,6 +461,23 @@ pub(crate) async fn handle_workspace_bundle(
     };
     let workspace_id = WorkspaceId(ws_str.to_string());
 
+    let actor_user_id = st.user_id_in(&workspace_id.0);
+    if matches!(operation, "export" | "import") {
+        match bundle_port.verify_bundle_role(&workspace_id, &actor_user_id, operation) {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Err(err) = crate::workspace_bundle_cli::authorize_bundle_workspace_role(
+                    &st.data_dir,
+                    ws_str,
+                    operation,
+                ) {
+                    return error_map::ok_false_envelope(&err);
+                }
+            }
+            Err(err) => return error_map::ok_false_envelope(&err),
+        }
+    }
+
     match operation {
         "export" => {
             let Some(out_str) = payload
@@ -471,10 +488,18 @@ pub(crate) async fn handle_workspace_bundle(
             else {
                 return control_err(StatusCode::BAD_REQUEST, "out path is required");
             };
+            let offline = payload
+                .get("offline")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let out_path = PathBuf::from(out_str);
-            let actor_user_id = st.current_local_user_id();
             let res = tokio::task::spawn_blocking(move || {
-                bundle_port.export_bundle_with_actor(&workspace_id, &out_path, &actor_user_id)
+                bundle_port.export_bundle_with_options(
+                    &workspace_id,
+                    &out_path,
+                    &actor_user_id,
+                    offline,
+                )
             })
             .await;
             match res {
@@ -500,7 +525,6 @@ pub(crate) async fn handle_workspace_bundle(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let file_path = PathBuf::from(file_str);
-            let actor_user_id = st.current_local_user_id();
             let res = tokio::task::spawn_blocking(move || {
                 bundle_port.import_bundle_with_actor(
                     &workspace_id,

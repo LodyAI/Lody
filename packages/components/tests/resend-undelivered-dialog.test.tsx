@@ -126,6 +126,13 @@ describe('UserMessageRowView undelivered resend dialog', () => {
     expect(document.body.textContent).not.toContain('did not run');
   });
 
+  it('closes before the resend is answered', async () => {
+    await renderRow(() => new Promise<boolean>(() => {}));
+    await click(queryBodyButton('Not delivered'));
+    await click(queryBodyButton('Resend message'));
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+  });
+
   it('warns that unknown delivery may repeat work and waits for explicit confirmation', async () => {
     const submissions: unknown[] = [];
     await renderRow(

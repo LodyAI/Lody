@@ -87,6 +87,7 @@ import {
   MachineOfflineError,
   readSessionLiveStatusesMany,
   parseCreateProjectSelection,
+  type CreateOptions,
   validateSessionCreateOptions,
   resolveSessionCommandRequesterUserId,
   resolveTurnDispatchConfigFromInputConfig,
@@ -1380,6 +1381,384 @@ describe('session command helpers', () => {
     }
   });
 
+  it('refuses permanent deletion inside an agent session and enforces owner/admin permissions in CLI delete', async () => {
+    const { assertCliSessionDeleteAllowed } = await import('./session');
+    const root = createSessionMeta({ isArchived: true, userId: 'owner-user' });
+    const unowned = createSessionMeta({
+      id: 'unowned-root' as SessionId,
+      isArchived: true,
+      userId: undefined,
+    });
+    const child = createSessionMeta({
+      id: 'child-tab' as SessionId,
+      parentSessionId: root.id,
+      userId: 'other-member',
+      isArchived: true,
+    });
+
+    // Refused inside an agent session even for workspace owner.
+    expect(() =>
+      assertCliSessionDeleteAllowed({
+        session: root,
+        parentSession: undefined,
+        currentUserId: 'owner-user',
+        workspaceRole: 'owner',
+        env: { LODY_SESSION_ID: 'agent-session-1' },
+      })
+    ).toThrow(/archive/i);
+
+    // Conversation owner allowed (including child tab/side chat of their root).
+    expect(() =>
+      assertCliSessionDeleteAllowed({
+        session: root,
+        parentSession: undefined,
+        currentUserId: 'owner-user',
+        workspaceRole: 'member',
+        env: {},
+      })
+    ).not.toThrow();
+    expect(() =>
+      assertCliSessionDeleteAllowed({
+        session: child,
+        parentSession: root,
+        currentUserId: 'owner-user',
+        workspaceRole: 'member',
+        env: {},
+      })
+    ).not.toThrow();
+
+    // Workspace owner & admin allowed for any session including unowned.
+    for (const role of ['owner', 'admin'] as const) {
+      expect(() =>
+        assertCliSessionDeleteAllowed({
+          session: unowned,
+          parentSession: undefined,
+          currentUserId: 'other-member',
+          workspaceRole: role,
+          env: {},
+        })
+      ).not.toThrow();
+    }
+
+    // Member denied on colleague's session, colleague's child (even if member created child), and unowned session.
+    expect(() =>
+      assertCliSessionDeleteAllowed({
+        session: root,
+        parentSession: undefined,
+        currentUserId: 'other-member',
+        workspaceRole: 'member',
+        env: {},
+      })
+    ).toThrow(/owner|admin/i);
+    expect(() =>
+      assertCliSessionDeleteAllowed({
+        session: child,
+        parentSession: root,
+        currentUserId: 'other-member',
+        workspaceRole: 'member',
+        env: {},
+      })
+    ).toThrow(/owner|admin/i);
+    expect(() =>
+      assertCliSessionDeleteAllowed({
+        session: unowned,
+        parentSession: undefined,
+        currentUserId: 'other-member',
+        workspaceRole: 'member',
+        env: {},
+      })
+    ).toThrow(/owner|admin/i);
+  });
+
+  it('skips machine editing access check for verified workspace owner/admin in CLI delete while requiring it for plain members and unknown roles', async () => {
+    const { assertCliSessionDeleteTargetAccess } = await import('./session');
+    const root = createSessionMeta({ isArchived: true, userId: 'owner-user' });
+    const repo = await LoroRepo.create({});
+    try {
+      await repo.upsertDocMeta(getSessionRoomId(root.id), root);
+      const manager = { repo } as unknown as Parameters<
+        typeof assertCliSessionDeleteTargetAccess
+      >[0]['manager'];
+      const assertManagement = vi.fn(async () => {
+        throw new Error('machine_access_denied');
+      });
+
+      // Workspace admin skips machine access check and succeeds.
+      await expect(
+        assertCliSessionDeleteTargetAccess({
+          manager,
+          targetId: root.id,
+          currentUserId: 'admin-user',
+          workspaceRole: 'admin',
+          env: {},
+          assertManagementAccess: assertManagement,
+        })
+      ).resolves.toBeUndefined();
+      expect(assertManagement).not.toHaveBeenCalled();
+
+      // Plain member (even conversation owner) STILL runs machine access check and is refused without access.
+      await expect(
+        assertCliSessionDeleteTargetAccess({
+          manager,
+          targetId: root.id,
+          currentUserId: 'owner-user',
+          workspaceRole: 'member',
+          env: {},
+          assertManagementAccess: assertManagement,
+        })
+      ).rejects.toThrow('machine_access_denied');
+      expect(assertManagement).toHaveBeenCalledTimes(1);
+
+      // Unknown / empty role is NOT admin and still requires machine access.
+      await expect(
+        assertCliSessionDeleteTargetAccess({
+          manager,
+          targetId: root.id,
+          currentUserId: 'admin-user',
+          workspaceRole: '',
+          env: {},
+          assertManagementAccess: assertManagement,
+        })
+      ).rejects.toThrow('machine_access_denied');
+      expect(assertManagement).toHaveBeenCalledTimes(2);
+
+      // Admin still cannot delete inside an agent session.
+      await expect(
+        assertCliSessionDeleteTargetAccess({
+          manager,
+          targetId: root.id,
+          currentUserId: 'admin-user',
+          workspaceRole: 'admin',
+          env: { LODY_SESSION_ID: 'agent-1' },
+          assertManagementAccess: assertManagement,
+        })
+      ).rejects.toThrow(/archive/i);
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('uses verified encrypted ledger role (never server workspace.role) for E2EE CLI delete and re-reads role per check', async () => {
+    const { assertCliSessionDeleteTargetAccess } = await import('./session');
+    const root = createSessionMeta({ isArchived: true, userId: 'owner-user' });
+    const repo = await LoroRepo.create({});
+    try {
+      await repo.upsertDocMeta(getSessionRoomId(root.id), root);
+      let verifiedRole: 'owner' | 'admin' | 'member' | 'guest' | null = null;
+      const manager = {
+        repo,
+        isEncryptedWorkspace: () => true,
+        getVerifiedEncryptedMemberRole: async () => verifiedRole,
+      } as unknown as Parameters<typeof assertCliSessionDeleteTargetAccess>[0]['manager'];
+      const assertManagement = vi.fn(async () => {
+        throw new Error('machine_access_denied');
+      });
+
+      // Unverified server workspace.role says 'admin', but verified ledger role is null -> must require machine access.
+      await expect(
+        assertCliSessionDeleteTargetAccess({
+          manager,
+          targetId: root.id,
+          currentUserId: 'admin-user',
+          workspaceRole: 'admin',
+          env: {},
+          assertManagementAccess: assertManagement,
+        })
+      ).rejects.toThrow('machine_access_denied');
+      expect(assertManagement).toHaveBeenCalledTimes(1);
+
+      // Once verified ledger role is 'admin', machine access check is skipped.
+      verifiedRole = 'admin';
+      await expect(
+        assertCliSessionDeleteTargetAccess({
+          manager,
+          targetId: root.id,
+          currentUserId: 'admin-user',
+          workspaceRole: 'member',
+          env: {},
+          assertManagementAccess: assertManagement,
+        })
+      ).resolves.toBeUndefined();
+      expect(assertManagement).toHaveBeenCalledTimes(1);
+
+      // Demoted in ledger before write -> next call refuses.
+      verifiedRole = 'member';
+      await expect(
+        assertCliSessionDeleteTargetAccess({
+          manager,
+          targetId: root.id,
+          currentUserId: 'admin-user',
+          workspaceRole: 'admin',
+          env: {},
+          assertManagementAccess: assertManagement,
+        })
+      ).rejects.toThrow('machine_access_denied');
+      expect(assertManagement).toHaveBeenCalledTimes(2);
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('returns null from resolveVerifiedEncryptedMemberRole when upgrade is required, workspace is locked/missing key, refresh fails, or member was demoted/removed remotely', async () => {
+    const { resolveVerifiedEncryptedMemberRole } = await import('@/lib/e2ee/workspace-legacy');
+
+    // 1. Upgrade required -> null (never trusts stale role).
+    await expect(
+      resolveVerifiedEncryptedMemberRole({
+        isClosed: () => false,
+        refreshAndConfirm: async () => true,
+        readStatus: async () => ({
+          upgradeRequired: 42,
+          hasCurrentKey: true,
+          membershipId: 'm-1',
+        }),
+        readLedgerRole: async () => 'admin',
+      })
+    ).resolves.toBeNull();
+
+    // 2. No current key (locked / waiting for key) -> null.
+    await expect(
+      resolveVerifiedEncryptedMemberRole({
+        isClosed: () => false,
+        refreshAndConfirm: async () => true,
+        readStatus: async () => ({
+          upgradeRequired: null,
+          hasCurrentKey: false,
+          membershipId: 'm-1',
+        }),
+        readLedgerRole: async () => 'owner',
+      })
+    ).resolves.toBeNull();
+
+    // 3. Fresh ledger refresh fails / cannot be confirmed -> null.
+    await expect(
+      resolveVerifiedEncryptedMemberRole({
+        isClosed: () => false,
+        refreshAndConfirm: async () => false,
+        readStatus: async () => ({
+          upgradeRequired: null,
+          hasCurrentKey: true,
+          membershipId: 'm-1',
+        }),
+        readLedgerRole: async () => 'admin',
+      })
+    ).resolves.toBeNull();
+
+    // 4. Demoted or removed remotely since workspace was opened -> fresh catch-up sees member/null.
+    let remoteRole: 'owner' | 'admin' | 'member' | 'guest' | null = 'admin';
+    const readFresh = () =>
+      resolveVerifiedEncryptedMemberRole({
+        isClosed: () => false,
+        refreshAndConfirm: async () => true,
+        readStatus: async () => ({
+          upgradeRequired: null,
+          hasCurrentKey: true,
+          membershipId: 'm-1',
+        }),
+        readLedgerRole: async () => remoteRole,
+      });
+    await expect(readFresh()).resolves.toBe('admin');
+    remoteRole = 'member';
+    await expect(readFresh()).resolves.toBe('member');
+    remoteRole = null;
+    await expect(readFresh()).resolves.toBeNull();
+  });
+
+  it('accepts only a ledger confirmation that started after readVerifiedMemberRole was called', async () => {
+    const { isAuthorityConfirmedSince, resolveVerifiedEncryptedMemberRole } =
+      await import('@/lib/e2ee/workspace-legacy');
+    const earlierStart = { wall: 1000, monotonic: 100n };
+    const requestedAt = { wall: 1001, monotonic: 200n };
+    const freshStart = { wall: 1002, monotonic: 300n };
+
+    // An earlier background refresh finishing after our call must NOT count as confirmed if our round failed.
+    expect(isAuthorityConfirmedSince(earlierStart, requestedAt)).toBe(false);
+    expect(isAuthorityConfirmedSince(undefined, requestedAt)).toBe(false);
+    expect(isAuthorityConfirmedSince(freshStart, requestedAt)).toBe(true);
+
+    await expect(
+      resolveVerifiedEncryptedMemberRole({
+        isClosed: () => false,
+        refreshAndConfirm: async () => isAuthorityConfirmedSince(earlierStart, requestedAt),
+        readStatus: async () => ({
+          upgradeRequired: null,
+          hasCurrentKey: true,
+          membershipId: 'm-1',
+        }),
+        readLedgerRole: async () => 'admin',
+      })
+    ).resolves.toBeNull();
+  });
+
+  it('fetches plain workspace role once before preflight and once before the first write across a multi-child delete', async () => {
+    const { assertCliSessionDeleteTargetAccess } = await import('./session');
+    const repo = await LoroRepo.create({});
+    const rootId = 'plain-root' as SessionId;
+    const childIds = ['plain-c1', 'plain-c2', 'plain-c3', 'plain-c4'] as SessionId[];
+    await repo.upsertDocMeta(getSessionRoomId(rootId), {
+      id: rootId,
+      title: 'Root',
+      userId: 'other-user',
+      machineId: 'm1',
+      isArchived: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+    });
+    for (const cid of childIds) {
+      await repo.upsertDocMeta(getSessionRoomId(cid), {
+        id: cid,
+        parentSessionId: rootId,
+        title: cid,
+        userId: 'other-user',
+        machineId: 'm1',
+        isArchived: true,
+        createdAt: '2026-12-01T00:01:00.000Z',
+      });
+    }
+    const manager = {
+      repo,
+      sync: async () => {},
+      syncMetaOrThrow: async () => {},
+      waitUntilMetaSynced: async () => true,
+      flush: async () => {},
+      cleanSessionDoc: async () => {},
+    } as unknown as LoroDocumentManager;
+
+    try {
+      let fetchCalls = 0;
+      let cachedRole: string | null = null;
+      await runSessionOperationWithSyncedMetadata(
+        manager,
+        rootId,
+        'delete',
+        async (targetId) => {
+          await assertCliSessionDeleteTargetAccess({
+            manager,
+            targetId,
+            currentUserId: 'admin-user',
+            workspaceRole: cachedRole,
+            env: {},
+            assertManagementAccess: async () => {
+              throw new Error('no machine access');
+            },
+          });
+        },
+        {
+          onBeforePhase: async () => {
+            fetchCalls += 1;
+            cachedRole = 'admin';
+          },
+        }
+      );
+      expect(fetchCalls).toBe(2);
+      expect(isLoroRepoDocDeleted(await repo.getDocMeta(getSessionRoomId(rootId)))).toBe(true);
+      for (const cid of childIds) {
+        expect(isLoroRepoDocDeleted(await repo.getDocMeta(getSessionRoomId(cid)))).toBe(true);
+      }
+    } finally {
+      await repo.destroy();
+    }
+  });
+
   it('filters local project candidates to authorized project ids before selection', () => {
     const authorizedProject = {
       id: 'authorized-project',
@@ -1665,6 +2044,51 @@ describe('session command helpers', () => {
         requestedBranch: 'feature/missing',
       })
     ).toThrow('Local project branch not found: feature/missing');
+  });
+
+  it('preflights local --branch existence and --new-branch collisions without blocking remote twins', () => {
+    expect(() =>
+      resolveLocalProjectCreateGitContext({
+        gitState: createLocalProjectGitState({ branches: ['lody:branch:local:main'] }),
+        requestedBranch: 'feat/unpushed',
+        useWorktree: true,
+      })
+    ).toThrow(/BRANCH_NOT_FOUND: Local project branch not found: feat\/unpushed/);
+
+    for (const colliding of ['main', 'main/sub']) {
+      expect(() =>
+        resolveLocalProjectCreateGitContext({
+          gitState: createLocalProjectGitState({ branches: ['lody:branch:local:main'] }),
+          newBranch: colliding,
+          useWorktree: true,
+        })
+      ).toThrow(/BRANCH_ALREADY_EXISTS:/);
+    }
+
+    // Remote twin `origin/main` paired with `lody:branch:local:main` must not falsely
+    // trigger a local ref-namespace prefix collision against `--new-branch origin`.
+    expect(
+      resolveLocalProjectCreateGitContext({
+        gitState: createLocalProjectGitState({
+          branches: ['lody:branch:local:main', 'origin/main'],
+          currentBranch: 'lody:branch:local:main',
+          defaultBranch: 'lody:branch:local:main',
+          githubRepoFullName: null,
+        }),
+        newBranch: 'origin',
+        useWorktree: true,
+      })
+    ).toEqual({
+      branch: 'lody:branch:local:main',
+      newBranch: 'origin',
+    });
+
+    expect(() =>
+      resolveLocalProjectCreateGitContext({
+        gitState: { git: false },
+        newBranch: 'feat/x',
+      })
+    ).toThrow(/Cannot use --new-branch with a local project that is not a git repository/);
   });
 
   it('downgrades session activity timestamp write failures to warnings', async () => {
@@ -3044,6 +3468,81 @@ describe('Machine Flock freshness fallback validation', () => {
     }
   });
 
+  it('allows Agent Role creation with an unlisted modelId or generic model option', async () => {
+    const confirmed = readFixture(createAcpCapability()).manager;
+    const roleResult = await resolve(
+      confirmed,
+      { modelId: 'unlisted-role-model' },
+      { agentRoleId: 'role-1' }
+    );
+    expect(roleResult.modelId).toBe('unlisted-role-model');
+
+    const effortOnlyCapability: AcpCapabilityCacheEntry = {
+      ...createAcpCapability(),
+      provenance: 'runtime',
+      configOptions: [
+        {
+          id: 'thought_level',
+          name: 'Thinking Level',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: 'medium',
+          options: [{ value: 'medium', name: 'Medium' }],
+        },
+      ],
+    };
+    const customNoSelectorResult = await resolve(
+      readFixture(effortOnlyCapability).manager,
+      { configOptionValues: { model: 'unlisted-custom', thought_level: 'xhigh' } },
+      { agentRoleId: 'role-1' }
+    );
+    expect(customNoSelectorResult.configOptionValues).toEqual({
+      model: 'unlisted-custom',
+      thought_level: 'xhigh',
+    });
+
+    const genericCapability: AcpCapabilityCacheEntry = {
+      ...createAcpCapability(),
+      provenance: 'runtime',
+      configOptions: [
+        ...(createAcpCapability().configOptions ?? []),
+        {
+          id: 'agent_model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'model-a',
+          options: [{ value: 'model-a', name: 'Model A' }],
+        },
+        {
+          id: 'thought_level',
+          name: 'Thinking Level',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: 'medium',
+          options: [{ value: 'medium', name: 'Medium' }],
+        },
+      ],
+    };
+    const genericConfirmed = readFixture(genericCapability).manager;
+    const genericRoleResult = await resolve(
+      genericConfirmed,
+      { configOptionValues: { agent_model: 'unlisted-generic-model', thought_level: 'xhigh' } },
+      { agentRoleId: 'role-1' }
+    );
+    expect(genericRoleResult.configOptionValues).toEqual({
+      agent_model: 'unlisted-generic-model',
+      thought_level: 'xhigh',
+    });
+    await expect(
+      resolve(
+        confirmed,
+        { modeId: 'unknown-mode', modelId: 'unlisted-role-model' },
+        { agentRoleId: 'role-1' }
+      )
+    ).rejects.toThrow('Unsupported ACP mode');
+  });
+
   it('does not classify explicit Plan/permission conflicts as stale capability data', async () => {
     const capability = {
       ...createAcpCapability(),
@@ -3441,6 +3940,82 @@ describe('paired machine billing entitlement while offline', () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it('allows free workspaces with 30 and >30 existing user turns to keep sending while still blocking checkoutPending', async () => {
+    const { checkSessionTurnQuotaAndReadHistory } = await import('./session');
+    const { SessionDocument } = await import('../lib/loro/doc');
+    const { composeTestSessionDoc } = await import('../../tests/session-doc-fixture');
+    const { LoroMap } = await import('loro-crdt');
+    const loro = new LoroDoc();
+    for (let index = 0; index < 31; index += 1) {
+      const map = loro.getList('history').insertContainer(index, new LoroMap());
+      map.set('id', `user-turn-${index + 1}`);
+      map.set('role', 'user');
+      map.set('timestamp', '2026-12-24T00:00:00.000Z');
+      map.set('items', [{ type: 'text', text: `Turn ${index + 1}` }]);
+    }
+    loro.commit();
+    const sessionDoc = new SessionDocument(
+      { getDocMeta: async () => ({ meta: {} }) } as never,
+      'session-over-30' as SessionId,
+      async () => {},
+      getLogger('session')
+    );
+    composeTestSessionDoc(sessionDoc, { doc: loro });
+
+    try {
+      let currentEntitlement = { effectivePlanTier: 'free' as const, checkoutPending: false };
+      const makeManager = () =>
+        ({
+          cloudBilling: {
+            getWorkspaceEntitlement: async () => currentEntitlement,
+          },
+        }) as unknown as Parameters<typeof checkSessionTurnQuotaAndReadHistory>[0]['manager'];
+
+      // Free workspace at 31 existing user turns must be allowed without throwing.
+      await expect(
+        checkSessionTurnQuotaAndReadHistory({
+          manager: makeManager(),
+          workspace: { id: 'ws-free-over-30', name: 'Free', slug: 'free', role: 'owner' },
+          sessionDoc,
+          userTurnId: 'user-turn-32',
+        })
+      ).resolves.toBeUndefined();
+
+      // Pending checkout must still block sending a new turn on the same 31-turn session.
+      currentEntitlement = { effectivePlanTier: 'free', checkoutPending: true };
+      await expect(
+        checkSessionTurnQuotaAndReadHistory({
+          manager: makeManager(),
+          workspace: {
+            id: 'ws-free-checkout-pending',
+            name: 'Pending',
+            slug: 'pending',
+            role: 'owner',
+          },
+          sessionDoc,
+          userTurnId: 'user-turn-32',
+        })
+      ).rejects.toThrow('Complete checkout before sending messages in this workspace.');
+
+      // Idempotent retry of an already-persisted userTurnId still passes even while checkoutPending.
+      await expect(
+        checkSessionTurnQuotaAndReadHistory({
+          manager: makeManager(),
+          workspace: {
+            id: 'ws-free-checkout-pending-idempotent',
+            name: 'Pending',
+            slug: 'pending',
+            role: 'owner',
+          },
+          sessionDoc,
+          userTurnId: 'user-turn-31',
+        })
+      ).resolves.toHaveLength(31);
+    } finally {
+      sessionDoc.mirror?.dispose();
+    }
+  });
 });
 
 describe('Focus orderKey placement during CLI session creation', () => {
@@ -3619,13 +4194,10 @@ describe('Focus orderKey placement during CLI session creation', () => {
     ]);
   });
 
-  it.each([
-    ['work', 'work'],
-    [undefined, undefined],
-  ])('copies only a named section from the opener (%s)', async (section, expected) => {
+  it('leaves the placement of a sub-conversation to its opener, whatever section that is in', async () => {
     const opener = makeSessionMeta('33333333-0000-4000-8000-000000000002', {
       isPinned: true,
-      pinSectionId: section,
+      pinSectionId: 'work',
     });
     const { manager } = await createFocusOrderFixture([opener]);
     const child = await prepareSessionInput(
@@ -3643,9 +4215,49 @@ describe('Focus orderKey placement during CLI session creation', () => {
       },
       { inheritSessionDefaults: false, mcpServerIds: [] }
     );
-    expect(child.meta.pinSectionId).toBe(expected);
-    expect(Boolean(child.meta.isPinned)).toBe(Boolean(expected));
+    expect(child.meta).not.toHaveProperty('isPinned');
+    expect(child.meta).not.toHaveProperty('pinSectionId');
     expect(child.meta.orderKey).toBeUndefined();
+  });
+
+  it('creates a top-level conversation from inside a session with --standalone', async () => {
+    const opener = makeSessionMeta('33333333-0000-4000-8000-000000000002', { orderKey: '800001' });
+    const { manager } = await createFocusOrderFixture([opener]);
+    const create = (options: Partial<CreateOptions>) =>
+      prepareSessionInput(
+        auth,
+        workspace,
+        manager,
+        'Independent work',
+        {
+          standalone: true,
+          currentSessionId: opener.id,
+          workspaceMetaPrewriteSatisfied: true,
+          cloudMachineWakeSatisfied: true,
+          bypassSessionQuota: true,
+          historyBackend: 'loro',
+          ...options,
+        },
+        { inheritSessionDefaults: false, mcpServerIds: [] }
+      );
+
+    const { meta } = await create({});
+    expect(meta.parentConversationId).toBeNull();
+    expect(meta.openedBySessionId).toBe(opener.id);
+    const { focus } = buildStatusViewLayout({
+      sessions: statusViewSessionsFromMetas([opener, meta]),
+      sections: [],
+      sectionsLoaded: true,
+      canManageSections: true,
+      nowMs: 1_800_000_002_000,
+    });
+    expect(focus.map((row) => [row.id, row.children.length])).toEqual([
+      [meta.id, 0],
+      [opener.id, 0],
+    ]);
+
+    await expect(create({ parent: opener.id })).rejects.toThrow('--standalone');
+    await expect(create({ useCurrentSessionAsParent: true })).rejects.toThrow('--standalone');
   });
 
   it('omits orderKey for opened-by sub-conversations, explicit parentConversationId children, and child Tabs', async () => {
@@ -3816,6 +4428,24 @@ describe('GitLab worktree session creation', () => {
         { hasParent: false }
       )
     ).toThrow(/at most one/);
+    expect(
+      parseCreateProjectSelection(
+        { repo: 'LodyAI/Lody', newBranch: 'fix/blur-commit' },
+        { hasParent: false }
+      )
+    ).toEqual({
+      kind: 'github',
+      repoFullName: 'LodyAI/Lody',
+      newBranch: 'fix/blur-commit',
+    });
+    expect(() =>
+      parseCreateProjectSelection({ newBranch: 'feat/orphan' }, { hasParent: false })
+    ).toThrow(/--new-branch together with/);
+    for (const invalid of ['-bad', 'HEAD', 'feat..bar', 'bad branch', 'foo.lock']) {
+      expect(() =>
+        parseCreateProjectSelection({ repo: 'org/repo', newBranch: invalid }, { hasParent: false })
+      ).toThrow(/Invalid --new-branch name/);
+    }
     expect(() =>
       parseCreateProjectSelection({ gitlabRepo: 'group/repo' }, { hasParent: true })
     ).toThrow(/--parent cannot be used/);

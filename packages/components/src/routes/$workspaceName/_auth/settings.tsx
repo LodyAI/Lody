@@ -4,6 +4,7 @@ import { Outlet, createFileRoute, useLocation, useNavigate } from '@tanstack/rea
 import { useTranslation } from 'react-i18next';
 import { useAtomValue, useSetAtom } from 'jotai';
 import {
+  botModeFeatureEnabledAtom,
   lodyAgentFeatureEnabledAtom,
   settingsPluginTargetAtom,
   settingsActiveTabAtom,
@@ -151,6 +152,7 @@ export function SettingsLayoutComponent() {
   // URL's tab and redirect the URL back to where settings was opened from (or chat) so
   // the workspace stays visible behind the dialog instead of a blank settings page.
   const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
   const setSettingsModalOpen = useSetAtom(settingsDialogOpenAtom);
   const setPluginTarget = useSetAtom(settingsPluginTargetAtom);
   const setSettingsModalTab = useSetAtom(settingsActiveTabAtom);
@@ -167,7 +169,8 @@ export function SettingsLayoutComponent() {
         : null
     );
     const resolvedTabId =
-      activeTabId === 'lody-agent' && !lodyAgentEnabled
+      (activeTabId === 'lody-agent' && !lodyAgentEnabled) ||
+      (activeTabId === 'bot' && !botModeEnabled)
         ? 'agents'
         : (activeTabId ?? SETTINGS_DEFAULT_TAB);
     setSettingsModalTab(resolvedTabId);
@@ -211,6 +214,7 @@ export function SettingsLayoutComponent() {
     isMobile,
     activeTabId,
     lodyAgentEnabled,
+    botModeEnabled,
     settingsFrom,
     navigate,
     workspaceName,

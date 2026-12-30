@@ -72,6 +72,7 @@ export type SessionSendRuntime = Pick<
 } & Partial<
     Pick<
       WorkspaceRuntime,
+      | 'nativeEngine'
       | 'isMachineRpcUnreachable'
       | 'isLocalControlMachine'
       | 'contentMode'
@@ -409,11 +410,14 @@ export async function replaceQueueItem(
   next: MessageQueueItem
 ): Promise<void> {
   const sealed = await sealEditedQueueItem(runtime, sessionId, current, next);
-  await runtime.writer.updateSessionMessage(
-    sessionId,
-    cid,
-    sealed as unknown as Record<string, unknown>
+  // Replaying the whole snapshot to acquire or renew an editing lock would
+  // restore stale content if another device saved an edit in the meantime.
+  const patch = Object.fromEntries(
+    Object.entries(sealed).filter(
+      ([key, value]) => key !== '$cid' && !Object.is(current[key as keyof MessageQueueItem], value)
+    )
   );
+  await runtime.writer.updateSessionMessage(sessionId, cid, patch);
 }
 
 /**
@@ -460,7 +464,11 @@ export async function prepareUserTurnWrite(
     // Target routing resolves the owning machine from this metadata, so it
     // precedes the turn. Only absent fields are written; later edits win.
     const patch = Object.fromEntries(
-      Object.entries(send.creation).filter(([key]) => !meta || !(key in meta))
+      Object.entries(send.creation).filter(
+        ([key]) =>
+          (!sessionId.startsWith('ps1_') || !['title', 'titleSource'].includes(key)) &&
+          (!meta || !(key in meta))
+      )
     );
     if (Object.keys(patch).length) await runtime.writer.upsertDocMeta(roomId, patch);
   } else if (!meta?.id) {
@@ -545,6 +553,7 @@ export async function dispatchUserTurn(
   // Local encrypted execution already consumes the signed turn and activation.
   // A redundant remote dispatch can block the machine's feature RPC stream.
   if (
+    !sessionId.startsWith('ps1_') &&
     !options?.waitForUploadAck &&
     runtime.contentMode === 'e2ee' &&
     runtime.prepareEncryptedDispatch &&
@@ -744,6 +753,12 @@ export async function steerUserTurn(
       await promoteGuideToFollowUp(runtime, sessionId, userTurnId, { inputConfig, machineId });
       return false;
     }
+    // The steer RPC carries the entire input. Use the already signed turn
+    // as a follow-up, through the protected history and activation pointer.
+    if (sessionId.startsWith('ps1_')) {
+      await promoteGuideToFollowUp(runtime, sessionId, userTurnId, { inputConfig, machineId });
+      return false;
+    }
     const response = await runtime.requestSessionSteer(machineId, {
       sessionId,
       expectedTurnId,
@@ -831,9 +846,9 @@ export async function cancelSessionTurn(
     cancelId && (!isInterrupt || machineSupportsSessionCancelPolicy(machine?.meta))
   );
 
-  let acknowledgement: Promise<boolean> | undefined;
-  if (resolvedMachineId && runtime.requestSessionCancel) {
-    acknowledgement = runtime
+  const requestCancel = () => {
+    if (!resolvedMachineId || !runtime.requestSessionCancel) return;
+    return runtime
       .requestSessionCancel(resolvedMachineId, sessionId, turnId, {
         timeoutMs: 2_000,
         ...(cancelId ? { cancelId } : {}),
@@ -855,24 +870,39 @@ export async function cancelSessionTurn(
         log('session %s rpc threw for %s/%s: %o', options.mode, sessionId, turnId, error);
         return false;
       });
-  }
+  };
 
+  const nativeStop = runtime.nativeEngine && !isInterrupt;
+  const acknowledgement = nativeStop ? undefined : requestCancel();
   if (!isInterrupt || persistControlRequest) {
-    await runtime.sendResources.withSessionStore(sessionId, (sessionStore) => {
-      sessionStore.setState((draft: SessionDocDraft) => {
-        if (!isInterrupt) {
-          for (const item of draft.mq ?? []) item.paused = true;
-        }
-        if (persistControlRequest && cancelId) {
-          draft.cancelRequest = {
-            id: cancelId,
-            turnId,
-            // Mirror keeps optional keys present as undefined, which diffed data treats as absent.
-            pauseInbox: isInterrupt ? false : undefined,
-          };
-        }
-      });
-    });
+    const updateControl = (draft: SessionDocDraft) => {
+      if (!isInterrupt) {
+        for (const item of draft.mq ?? []) item.paused = true;
+      }
+      if (persistControlRequest && cancelId) {
+        draft.cancelRequest = {
+          id: cancelId,
+          turnId,
+          // Mirror keeps optional keys present as undefined, which diffed data treats as absent.
+          pauseInbox: isInterrupt ? false : undefined,
+        };
+      }
+    };
+    if (nativeStop) {
+      // Stop releases the running turn. Let prior removals and the pause reach
+      // the local engine first, but still try the RPC if that write fails.
+      try {
+        await runtime.sendResources.withSessionStore(sessionId, (store) =>
+          commitSessionState(store, updateControl)
+        );
+      } finally {
+        void requestCancel();
+      }
+    } else {
+      await runtime.sendResources.withSessionStore(sessionId, (store) =>
+        store.setState(updateControl)
+      );
+    }
     await runtime.writer.upsertDocMeta(roomId, {
       lastCanceledTurn:
         persistControlRequest && cancelId ? getSessionCancelRequestMarker(cancelId) : turnId,

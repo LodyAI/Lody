@@ -117,7 +117,7 @@ lody session history <sessionId> --json
 再利用可能な [Agent Roles](/ja/docs/agent-roles)（例：`Reviewer`、`Frontend`、`Release`）を用意しておくと、外部エージェントは毎回 `--machine`、`--agent-config`、`--model`、`--mode` を組み立てる代わりに `--agent-role <名前>` だけで正確に委譲できます。
 </Callout>
 
-## `lody-cli` に組み込まれた安全・信頼性ガードレール
+## 安全デフォルト
 
 公式 `lody-cli` スキルを導入することで、外部エージェントが CLI フラグを推測して失敗する代表的なトラブルを防げます：
 

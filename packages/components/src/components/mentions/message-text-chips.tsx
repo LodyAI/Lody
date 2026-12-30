@@ -20,7 +20,10 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { Dialog } from '@/ui/dialog';
 import { Drawer } from '@lody/ui/drawer';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
-import { useQuoteSourceNavigator } from '@/components/ai-gui/quote-source-context';
+import {
+  useQuoteNavigation,
+  useQuoteSourceNavigator,
+} from '@/components/ai-gui/quote-source-context';
 import { useSessionLinkNavigator } from '@/components/ai-gui/session-link-context';
 import { SessionReadonlyContext } from '@/components/ai-gui/session-readonly-context';
 import {
@@ -372,7 +375,7 @@ export function MessageTextWithChips({
   // Markdown session links; absent the provider (share pages, settings,
   // read-only views) they keep their ordinary chip presentation.
   const navigateSession = useSessionLinkNavigator();
-  const navigateQuoteSource = useQuoteSourceNavigator();
+  const navigateToQuote = useQuoteNavigation(useQuoteSourceNavigator());
   const readonly = React.useContext(SessionReadonlyContext);
   const resolved = React.useMemo(() => sanitizeMessageTextSpans(text, spans), [spans, text]);
   const [expanded, setExpanded] = React.useState<ReadonlySet<number>>(() => new Set());
@@ -389,39 +392,8 @@ export function MessageTextWithChips({
     [inlineAttachments]
   );
   const [fallbackQuote, setFallbackQuote] = React.useState<string | null>(null);
-  const quoteActivateTokenRef = React.useRef(0);
-  React.useEffect(
-    () => () => {
-      quoteActivateTokenRef.current += 1;
-    },
-    []
-  );
-
-  const handleQuoteActivate = React.useCallback(
-    (snapshot: string) => {
-      const token = ++quoteActivateTokenRef.current;
-      if (!navigateQuoteSource) {
-        setFallbackQuote(snapshot);
-        return;
-      }
-      const result = navigateQuoteSource({ snapshot, fromMessageId: messageId });
-      if (result === false) {
-        setFallbackQuote(snapshot);
-        return;
-      }
-      if (result && typeof result === 'object' && 'then' in result) {
-        void result.then(
-          (found) => {
-            if (quoteActivateTokenRef.current === token && !found) setFallbackQuote(snapshot);
-          },
-          () => {
-            if (quoteActivateTokenRef.current === token) setFallbackQuote(snapshot);
-          }
-        );
-      }
-    },
-    [messageId, navigateQuoteSource]
-  );
+  const handleQuoteActivate = (snapshot: string) =>
+    navigateToQuote({ snapshot, fromMessageId: messageId }, () => setFallbackQuote(snapshot));
 
   if (!resolved) return <>{text}</>;
 

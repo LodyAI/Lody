@@ -832,7 +832,8 @@ fn inbox_queue_withdrawal_and_delegated_operation_queries_persist_across_reopen(
     drop(store);
     let reopened = SqliteStore::open(layout).unwrap();
     let got = reopened
-        .get_delegated_result_by_operation(&ws, "op_101")
+        .list_delegated_results(&ws, None, 100)
+        .map(|rows| rows.into_iter().find(|r| r.operation_id == "op_101"))
         .unwrap()
         .expect("delegated op persisted");
     assert_eq!(got.child_session_id, SessionId("child_1".to_string()));
@@ -1176,7 +1177,8 @@ fn inbox_batch_states_and_delegated_completion_json_match_node_zod_schemas() {
     }
 
     let ok_rec = store
-        .get_delegated_result_by_operation(&ws, "op_p04_ok")
+        .list_delegated_results(&ws, None, 100)
+        .map(|rows| rows.into_iter().find(|r| r.operation_id == "op_p04_ok"))
         .unwrap()
         .unwrap();
     assert!(ok_rec.succeeded);
@@ -1184,7 +1186,8 @@ fn inbox_batch_states_and_delegated_completion_json_match_node_zod_schemas() {
     assert_eq!(ok_rec.summary_preview, "all checks green");
 
     let fail_rec = store
-        .get_delegated_result_by_operation(&ws, "op_p04_fail")
+        .list_delegated_results(&ws, None, 100)
+        .map(|rows| rows.into_iter().find(|r| r.operation_id == "op_p04_fail"))
         .unwrap()
         .unwrap();
     assert!(!fail_rec.succeeded);

@@ -110,6 +110,12 @@ custom providers. An empty model selector overrides any legacy model array.
 The timestamp can predate a successful check that returned unchanged data.
 It describes the previous list even if the refresh replaced it with an empty one.
 
+In ordinary workspaces, Rust CLI 0.121.0 only probes built-in Agents over remote
+RPC. **Test command** saves the custom configuration before requesting the same
+probe as model refresh. When this CLI rejects the probe, both surfaces suggest
+using the TypeScript CLI on the target machine. The editor drops the Retry prompt
+and keeps **Test command** available for a fresh check after the switch.
+
 ## Built-in runtime status
 
 The Provider list shows the launchable version by the name and the download
@@ -149,6 +155,10 @@ profiles display a lightweight ToS compliance reminder.
 
 ## Lody Agent setup
 
+`LodyAgentSpotlightHost` introduces Lody Agent once to everyone who can use it and has
+not set it up, with no separate release switch: its gate is `lodyAgentFeatureEnabledAtom`
+alone. Its copy names no provider: which ones exist is the setup page's to show.
+
 The Harness keeps its existing onboarding visible before a Sorbet config is
 published. Provider rows and their login/API-key actions come from the selected
 machine's Sorbet Control authentication directory, including providers with no
@@ -180,7 +190,9 @@ saved credential marks local setup complete and enters Settings directly. Review
 retains its progressive check display, but completion also requires an online
 device, a published config, a readable connected provider and an available
 selected model. Optional MCP synchronization remains visible without blocking
-completion.
+completion. Once the first step meets the same conditions, its primary action is
+already **Open chat**; the later steps only tune defaults and stay reachable through
+**Adjust defaults**.
 
 **Open chat** opens the workspace composer (the new-chat sheet on narrow screens)
 without sending. An empty draft can use the configured machine and Agent once,
@@ -233,12 +245,6 @@ answer always wins; the rows are never merged with it.
 The Support tab patches only `harnessFeedback.enabled` in Sorbet Host settings on the
 selected machine. It defaults to off; ACP and TUI register `harness_feedback` when
 assembling a new Session, so changing it leaves existing tool lists intact.
-
-The Tools tab patches Sorbet's `tools` read/search/edit execution policy on the selected
-machine. Control replaces the whole `tools` object on update, so each control merges its
-change over the stored policy; omitted fields keep Sorbet's defaults. The running agent
-re-reads the policy before each new Session and Run. Machines below Host settings v5,
-which do not carry `tools` or accept `includeTools`, show these controls as unsupported.
 
 ### Session defaults
 
@@ -405,3 +411,31 @@ parameters never select the workspace or a desktop target. Anonymous returns use
 the existing login flow; retry capabilities are never placed in its redirect query.
 
 Ordinary and encrypted ownership-transfer dialogs map active auto-renewing subscriptions and unpaid balances to localized Billing advice. Native adapters retain only the two allowlisted billing refusal codes; unknown submission outcomes keep their original signed record for reconciliation.
+
+## Checkout referral offers
+
+Both checkout confirmation surfaces — workspace upgrade (`billing-setting.tsx` /
+`billing-setting-pure.tsx`) and paid workspace creation (`routes/workspace/create.tsx` /
+`create-workspace-page.tsx`) — share `useCheckoutReferralOffer`, `checkout-offer.ts`,
+and `CheckoutOfferNotice` (`ReferralOfferNotice` / `PromoOfferNotice`).
+
+- **Wire boundary & backward compatibility**: Parse `referrals.getCheckoutOffer`
+  once through `normalizeCheckoutReferralOffer` into the `CheckoutReferralOffer`
+  discriminated union. Server `discount === true` is the sole authority for
+  applying a referral discount; local storage codes are hints only. Older
+  backends may omit `status`, `referrer`, and `ignoredDifferentCode`. Suppress
+  `status: 'unavailable'` when there is no local referral hint, bound claim, or
+  referrer identity so non-referred users are never disturbed.
+- **Type-enforced vs. surface precedence invariants**: `CheckoutReferralOffer`
+  forbids `onRemove` on bound offers and isolates `retained` /
+  `ignoredDifferentCode` to `'bound'` discounts. Across surfaces,
+  `resolveCheckoutOffer` owns the precedence rule: `monthlyDiscount`,
+  `selectedOfferKey`, and `canScheduleAfterGift` block referral discounts;
+  promotional discounts win only when strictly greater than the referral
+  discount (or when referral discounts are blocked); non-discount statuses never
+  strike through prices or suppress `ReferralCreditNotice`.
+- **Privacy, security & boundaries**: Render only server-masked referrer emails
+  and restrict `referrer.avatarUrl` to `http:` / `https:` with
+  `referrerPolicy="no-referrer"`, falling back to the masked email's first
+  alphanumeric character and then a generic user icon. Do not duplicate landing
+  click feedback in the public repository or alter attribution/payment rules.

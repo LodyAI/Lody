@@ -12,7 +12,8 @@ use crate::protocol::ProtocolVersionCache;
 use crate::quirks::OpenPreference;
 use lody_ports::{
     AcpAuthMethodSummary, AcpFailure, AcpForkRequest, AcpGoalCapability, AcpOp, AcpProtocolVersion,
-    AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSpawnSpec, McpServerTransport,
+    AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSessionStartupConfig, AcpSpawnSpec,
+    McpServerTransport,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -26,6 +27,7 @@ pub struct NegotiatedAcpCapabilities {
     pub auth_methods: Vec<AcpAuthMethodSummary>,
     pub options_probe: bool,
     pub session_fork: bool,
+    pub session_delete: bool,
     pub session_archive: bool,
     pub session_native_archive: bool,
     pub session_set_title: bool,
@@ -35,6 +37,7 @@ pub struct NegotiatedAcpCapabilities {
     pub mcp_http: bool,
     pub mcp_sse: bool,
     pub mcp_stdio: bool,
+    pub prompt_skill_block: bool,
     pub acknowledged_steer: bool,
     pub goal_actions: Vec<String>,
     pub goal_capability: Option<AcpGoalCapability>,
@@ -43,6 +46,7 @@ pub struct NegotiatedAcpCapabilities {
     pub steer_capability: Option<AcknowledgedSteerCapability>,
     pub archive_mode: Option<AcpSessionArchiveMode>,
     pub subagents_cancel: bool,
+    pub rate_limits_query: bool,
     pub raw_init_result: Value,
 }
 
@@ -175,6 +179,9 @@ pub fn extract_negotiated_capabilities(
                 .and_then(Value::as_bool)
                 != Some(false);
 
+        let prompt_caps = session.and_then(|s| s.get("prompt"));
+        let prompt_skill_block = prompt_caps.and_then(|p| p.get("skill")).is_some();
+
         return NegotiatedAcpCapabilities {
             protocol_version,
             agent_name,
@@ -182,6 +189,7 @@ pub fn extract_negotiated_capabilities(
             auth_methods,
             options_probe: bool_or_obj(session.and_then(|s| s.get("options"))),
             session_fork: bool_or_obj(session.and_then(|s| s.get("fork"))),
+            session_delete: bool_or_obj(session.and_then(|s| s.get("delete"))),
             session_archive,
             session_native_archive,
             session_set_title: bool_or_obj(
@@ -196,6 +204,7 @@ pub fn extract_negotiated_capabilities(
                 .and_then(|m| m.get("stdio"))
                 .map(|v| bool_or_obj(Some(v)))
                 .unwrap_or(true),
+            prompt_skill_block,
             acknowledged_steer,
             goal_actions: parse_goal_actions(meta),
             goal_capability: lody_ext.goal_capability,
@@ -204,6 +213,7 @@ pub fn extract_negotiated_capabilities(
             steer_capability: lody_ext.acknowledged_steer,
             archive_mode: lody_ext.archive_mode,
             subagents_cancel: lody_ext.subagents_cancel,
+            rate_limits_query: has_rate_limits_query_capability(meta),
             raw_init_result: init_res.clone(),
         };
     }
@@ -226,6 +236,9 @@ pub fn extract_negotiated_capabilities(
         || meta
             .and_then(|m| read_lody_extension_meta(m, lody_meta_keys::FORK_AT_TURN, "forkAtTurn"))
             .is_some();
+    let session_delete = session_caps
+        .and_then(|s| s.get("delete"))
+        .is_some_and(|v| !v.is_null() && !matches!(v, Value::Bool(false)));
     let session_archive = lody_ext.archive_mode.is_some();
     let session_set_title = lody_ext.session_title;
     let session_load_legacy = caps
@@ -241,6 +254,7 @@ pub fn extract_negotiated_capabilities(
         auth_methods,
         options_probe: false,
         session_fork,
+        session_delete,
         session_archive,
         session_native_archive: false,
         session_set_title,
@@ -256,6 +270,7 @@ pub fn extract_negotiated_capabilities(
             .and_then(Value::as_bool)
             .unwrap_or(false),
         mcp_stdio: true,
+        prompt_skill_block: false,
         acknowledged_steer,
         goal_actions: parse_goal_actions(meta),
         goal_capability: lody_ext.goal_capability,
@@ -264,8 +279,17 @@ pub fn extract_negotiated_capabilities(
         steer_capability: lody_ext.acknowledged_steer,
         archive_mode: lody_ext.archive_mode,
         subagents_cancel: lody_ext.subagents_cancel,
+        rate_limits_query: has_rate_limits_query_capability(meta),
         raw_init_result: init_res.clone(),
     }
+}
+
+fn has_rate_limits_query_capability(meta: Option<&Value>) -> bool {
+    meta.and_then(|m| read_lody_extension_meta(m, lody_meta_keys::RATE_LIMITS, "rateLimits"))
+        .is_some_and(|rl| {
+            rl.get("version").and_then(Value::as_u64) == Some(1)
+                && rl.get("query").and_then(Value::as_bool) == Some(true)
+        })
 }
 
 /// Single unified V2-first handshake negotiation used by session startup,
@@ -500,15 +524,42 @@ fn build_mcp_servers_and_bridges(
                 }));
             }
             McpServerTransport::Stdio { command, args, env } => {
-                if negotiated.protocol_version == AcpProtocolVersion::V2
-                    && (!negotiated.mcp_stdio || (m.name != "lody" && !command.is_absolute()))
-                {
-                    lody_telemetry::tracing::warn!(
-                        server_name = ?m.name,
-                        "could not mount stdio MCP server: ACP v2 requires stdio support and an absolute command path"
-                    );
-                    continue;
-                }
+                let resolved_command = if negotiated.protocol_version == AcpProtocolVersion::V2 {
+                    if !negotiated.mcp_stdio {
+                        lody_telemetry::tracing::warn!(
+                            server_name = ?m.name,
+                            "could not mount stdio MCP server: ACP v2 requires stdio support"
+                        );
+                        continue;
+                    }
+                    if command.is_absolute() {
+                        command.clone()
+                    } else {
+                        let raw = command.to_string_lossy();
+                        let trimmed = raw.trim();
+                        let is_bare = is_bare_mcp_command(trimmed);
+                        let path_override = spec
+                            .env
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                            .map(|(_, v)| v.as_str());
+                        let resolved = is_bare
+                            .then(|| resolve_command_from_path(trimmed, path_override))
+                            .flatten();
+                        let Some(resolved) = resolved else {
+                            let message =
+                                format_unresolvable_stdio_mcp_message(&m.name, &raw, is_bare);
+                            lody_telemetry::tracing::warn!(
+                                server_name = ?m.name,
+                                "{message}"
+                            );
+                            continue;
+                        };
+                        resolved
+                    }
+                } else {
+                    command.clone()
+                };
                 let env_json: Vec<Value> = env
                     .iter()
                     .map(|e| json!({ "name": e.name, "value": e.value }))
@@ -517,14 +568,14 @@ fn build_mcp_servers_and_bridges(
                     servers.push(json!({
                         "type": "stdio",
                         "name": m.name,
-                        "command": command,
+                        "command": resolved_command,
                         "args": args,
                         "env": env_json,
                     }));
                 } else {
                     servers.push(json!({
                         "name": m.name,
-                        "command": command,
+                        "command": resolved_command,
                         "args": args,
                         "env": env_json,
                     }));
@@ -534,6 +585,60 @@ fn build_mcp_servers_and_bridges(
     }
 
     (servers, bridges)
+}
+
+struct SessionEstablishRequest<'a> {
+    method: &'a str,
+    base_params: serde_json::Map<String, Value>,
+    /// Non-config metadata (provider quirks and `forkAtTurn`) preserved across fallback retries.
+    base_meta: Option<Value>,
+    initial_config: Option<&'a AcpSessionStartupConfig>,
+    protocol_version: AcpProtocolVersion,
+    allow_v2_config_options: bool,
+}
+
+impl SessionEstablishRequest<'_> {
+    fn build_params(&self, include_initial_config: bool) -> (Value, bool) {
+        let mut params = self.base_params.clone();
+        let mut meta = self.base_meta.clone();
+        let mut has_initial_config = false;
+        if include_initial_config && let Some(sc) = self.initial_config {
+            if self.allow_v2_config_options
+                && let Some(cfg_opts) = encode_v2_initial_config_options(sc)
+            {
+                params.insert("configOptions".to_string(), Value::Array(cfg_opts));
+                has_initial_config = true;
+            }
+            if let Some(encoded) =
+                encode_session_setup_config_meta(self.protocol_version, sc, meta.clone())
+            {
+                meta = Some(encoded);
+                has_initial_config = true;
+            }
+        }
+        if let Some(meta) = meta {
+            params.insert("_meta".to_string(), meta);
+        }
+        (Value::Object(params), has_initial_config)
+    }
+
+    fn call(&self, rpc: &RpcChannel, timeout: Duration) -> Result<Value, AcpFailure> {
+        let (params, has_initial_config) = self.build_params(true);
+        match rpc.call_blocking(self.method, params, timeout) {
+            Err(err) if has_initial_config && err.is_initial_session_config_rejection() => {
+                lody_telemetry::tracing::warn!(
+                    adapter_id = %rpc.supervisor.adapter_id(),
+                    pid = rpc.supervisor.pid(),
+                    method = self.method,
+                    error = %err,
+                    "acp session open rejected initial config; retrying without initial model/config"
+                );
+                let (fallback_params, _) = self.build_params(false);
+                rpc.call_blocking(self.method, fallback_params, timeout)
+            }
+            other => other,
+        }
+    }
 }
 
 pub(crate) fn open_session_with_policy(
@@ -577,43 +682,40 @@ pub(crate) fn open_session_with_policy(
         return Err(AcpFailure::Unsupported(AcpOp::SessionResume));
     }
 
-    let setup_meta = |sid_hint: Option<&str>| {
-        let base = rpc
-            .state
+    let base_setup_meta = |sid_hint: Option<&str>| {
+        rpc.state
             .lock()
             .quirks
-            .session_setup_meta(negotiated.protocol_version, sid_hint);
-        match spec.session_config.as_ref() {
-            Some(sc) => encode_session_setup_config_meta(negotiated.protocol_version, sc, base),
-            None => base,
-        }
+            .session_setup_meta(negotiated.protocol_version, sid_hint)
     };
-    let setup_v2_config_options = || {
-        (negotiated.protocol_version == AcpProtocolVersion::V2 && negotiated.options_probe)
-            .then_some(spec.session_config.as_ref())
-            .flatten()
-            .and_then(encode_v2_initial_config_options)
-    };
+    let additional_directories = resolve_additional_directories(spec, negotiated)?;
 
     let try_existing = |method: &str,
                         existing_sid: &str,
                         is_v2_resume: bool|
      -> Result<Option<(String, Value)>, AcpFailure> {
-        let mut params = serde_json::Map::new();
-        params.insert("sessionId".to_string(), json!(existing_sid));
-        params.insert("cwd".to_string(), json!(spec.cwd));
-        params.insert("mcpServers".to_string(), json!(mcp_servers));
+        let mut base_params = serde_json::Map::new();
+        base_params.insert("sessionId".to_string(), json!(existing_sid));
+        base_params.insert("cwd".to_string(), json!(spec.cwd));
+        base_params.insert("mcpServers".to_string(), json!(mcp_servers));
+        if !additional_directories.is_empty() {
+            base_params.insert(
+                "additionalDirectories".to_string(),
+                json!(additional_directories),
+            );
+        }
         if is_v2_resume {
-            params.insert("replayFrom".to_string(), json!({ "type": "start" }));
-            if let Some(cfg_opts) = setup_v2_config_options() {
-                params.insert("configOptions".to_string(), Value::Array(cfg_opts));
-            }
+            base_params.insert("replayFrom".to_string(), json!({ "type": "start" }));
         }
-        if let Some(meta) = setup_meta(Some(existing_sid)) {
-            params.insert("_meta".to_string(), meta);
-        }
-
-        match rpc.call_blocking(method, Value::Object(params), timeout) {
+        let req = SessionEstablishRequest {
+            method,
+            base_params,
+            base_meta: base_setup_meta(Some(existing_sid)),
+            initial_config: spec.session_config.as_ref(),
+            protocol_version: negotiated.protocol_version,
+            allow_v2_config_options: is_v2_resume && negotiated.options_probe,
+        };
+        match req.call(rpc, timeout) {
             Ok(res) => {
                 let sid = res
                     .get("sessionId")
@@ -631,10 +733,7 @@ pub(crate) fn open_session_with_policy(
                         err,
                         AcpFailure::SessionNotFound { .. }
                             | AcpFailure::Unsupported(_)
-                            | AcpFailure::AgentRpc {
-                                code: -32001 | -32601,
-                                ..
-                            }
+                            | AcpFailure::AgentRpc { code: -32601, .. }
                     ) =>
             {
                 lody_telemetry::tracing::warn!(
@@ -647,13 +746,9 @@ pub(crate) fn open_session_with_policy(
                 );
                 Ok(None)
             }
-            Err(AcpFailure::AgentRpc {
-                code: -32001,
-                message,
-                ..
-            }) if !allow_resume_fallback => Err(AcpFailure::SessionNotFound {
+            Err(AcpFailure::SessionNotFound { detail, .. }) => Err(AcpFailure::SessionNotFound {
                 session_id: existing_sid.to_string(),
-                detail: message,
+                detail,
             }),
             Err(err) => Err(err),
         }
@@ -672,16 +767,25 @@ pub(crate) fn open_session_with_policy(
     let (sid, session_resp) = match restored {
         Some(pair) => pair,
         None => {
-            let mut params = serde_json::Map::new();
-            params.insert("cwd".to_string(), json!(spec.cwd));
-            params.insert("mcpServers".to_string(), json!(mcp_servers));
-            if let Some(cfg_opts) = setup_v2_config_options() {
-                params.insert("configOptions".to_string(), Value::Array(cfg_opts));
+            let mut base_params = serde_json::Map::new();
+            base_params.insert("cwd".to_string(), json!(spec.cwd));
+            base_params.insert("mcpServers".to_string(), json!(mcp_servers));
+            if !additional_directories.is_empty() {
+                base_params.insert(
+                    "additionalDirectories".to_string(),
+                    json!(additional_directories),
+                );
             }
-            if let Some(meta) = setup_meta(Some(&rpc.supervisor.pid().to_string())) {
-                params.insert("_meta".to_string(), meta);
+            let new_res = SessionEstablishRequest {
+                method: "session/new",
+                base_params,
+                base_meta: base_setup_meta(Some(&rpc.supervisor.pid().to_string())),
+                initial_config: spec.session_config.as_ref(),
+                protocol_version: negotiated.protocol_version,
+                allow_v2_config_options: negotiated.protocol_version == AcpProtocolVersion::V2
+                    && negotiated.options_probe,
             }
-            let new_res = rpc.call_blocking("session/new", Value::Object(params), timeout)?;
+            .call(rpc, timeout)?;
             let sid = new_res
                 .get("sessionId")
                 .and_then(Value::as_str)
@@ -704,6 +808,13 @@ pub(crate) fn open_session_with_policy(
                 });
         }
     }
+    if let Some(cmds) = session_resp
+        .get("availableCommands")
+        .and_then(Value::as_array)
+        .filter(|cmds| !cmds.is_empty())
+    {
+        rpc.state.lock().router_obs.available_commands = cmds.clone();
+    }
 
     rpc.apply_and_run(ConnEvent::SessionOpened {
         session_id: sid.clone(),
@@ -713,6 +824,32 @@ pub(crate) fn open_session_with_policy(
     })?;
 
     Ok((sid, session_resp))
+}
+
+/// Folders outside the working directory the Agent must reach, such as the plain-folder members of
+/// a project group.
+fn resolve_additional_directories(
+    spec: &AcpSpawnSpec,
+    negotiated: &NegotiatedAcpCapabilities,
+) -> Result<Vec<String>, AcpFailure> {
+    let supports_additional_directories = negotiated
+        .raw_init_result
+        .get("agentCapabilities")
+        .and_then(|c| c.get("sessionCapabilities"))
+        .and_then(|s| s.get("additionalDirectories"))
+        .is_some_and(|v| !v.is_null());
+    match spec
+        .session_config
+        .as_ref()
+        .and_then(|c| c.resolve_additional_directories.as_ref())
+    {
+        Some(resolver) => resolver
+            .resolve(supports_additional_directories)
+            .map_err(|err| AcpFailure::ProtocolNegotiation {
+                detail: err.message().to_owned(),
+            }),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// Reads the adapter-assigned turn id from `update._meta.lody.turnId`, matching TS
@@ -728,19 +865,11 @@ pub(crate) fn read_adapter_turn_id(update: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// Builds `session/fork` params like the TS V1/V2 drivers: V1 carries
-/// `_meta.lody.forkAtTurn`, V2 additionally carries `ai.lody/fork_at_turn`.
-pub(crate) fn build_session_fork_params(
+fn with_fork_at_turn_meta(
     protocol_version: AcpProtocolVersion,
-    cwd: &std::path::Path,
-    mcp_servers: &[Value],
     fork: &AcpForkRequest,
     client_meta: Option<Value>,
-) -> Value {
-    let mut params = serde_json::Map::new();
-    params.insert("sessionId".to_string(), json!(fork.source_session_id));
-    params.insert("cwd".to_string(), json!(cwd));
-    params.insert("mcpServers".to_string(), json!(mcp_servers));
+) -> Option<Value> {
     let mut meta = client_meta
         .and_then(|m| m.as_object().cloned())
         .unwrap_or_default();
@@ -762,8 +891,25 @@ pub(crate) fn build_session_fork_params(
             meta.insert("ai.lody/fork_at_turn".to_string(), marker);
         }
     }
-    if !meta.is_empty() {
-        params.insert("_meta".to_string(), Value::Object(meta));
+    (!meta.is_empty()).then_some(Value::Object(meta))
+}
+
+/// Builds `session/fork` params like the TS V1/V2 drivers: V1 carries
+/// `_meta.lody.forkAtTurn`, V2 additionally carries `ai.lody/fork_at_turn`.
+#[cfg(test)]
+fn build_session_fork_params(
+    protocol_version: AcpProtocolVersion,
+    cwd: &std::path::Path,
+    mcp_servers: &[Value],
+    fork: &AcpForkRequest,
+    client_meta: Option<Value>,
+) -> Value {
+    let mut params = serde_json::Map::new();
+    params.insert("sessionId".to_string(), json!(fork.source_session_id));
+    params.insert("cwd".to_string(), json!(cwd));
+    params.insert("mcpServers".to_string(), json!(mcp_servers));
+    if let Some(meta) = with_fork_at_turn_meta(protocol_version, fork, client_meta) {
+        params.insert("_meta".to_string(), meta);
     }
     Value::Object(params)
 }
@@ -790,33 +936,35 @@ pub(crate) fn fork_session_over_channel(
         rpc.supervisor.protect_external_mcp_credentials();
     }
     let (mcp_servers, bridges) = build_mcp_servers_and_bridges(spec, negotiated);
-    let client_meta = {
+    let base_meta = {
         let mut st = rpc.state.lock();
         st.mcp_http_bridges = bridges;
-        let base = st
+        let quirks_meta = st
             .quirks
             .session_setup_meta(negotiated.protocol_version, Some(&fork.source_session_id));
-        match spec.session_config.as_ref() {
-            Some(sc) => encode_session_setup_config_meta(negotiated.protocol_version, sc, base),
-            None => base,
-        }
+        with_fork_at_turn_meta(negotiated.protocol_version, fork, quirks_meta)
     };
-    let mut params = build_session_fork_params(
-        negotiated.protocol_version,
-        &spec.cwd,
-        &mcp_servers,
-        fork,
-        client_meta,
-    );
-    if negotiated.protocol_version == AcpProtocolVersion::V2
-        && negotiated.options_probe
-        && let Some(sc) = spec.session_config.as_ref()
-        && let Some(cfg_opts) = encode_v2_initial_config_options(sc)
-        && let Some(obj) = params.as_object_mut()
-    {
-        obj.insert("configOptions".to_string(), Value::Array(cfg_opts));
+    let additional_directories = resolve_additional_directories(spec, negotiated)?;
+    let mut base_params = serde_json::Map::new();
+    base_params.insert("sessionId".to_string(), json!(fork.source_session_id));
+    base_params.insert("cwd".to_string(), json!(spec.cwd));
+    base_params.insert("mcpServers".to_string(), json!(mcp_servers));
+    if !additional_directories.is_empty() {
+        base_params.insert(
+            "additionalDirectories".to_string(),
+            json!(additional_directories),
+        );
     }
-    let res = rpc.call_blocking("session/fork", params, timeout)?;
+    let res = SessionEstablishRequest {
+        method: "session/fork",
+        base_params,
+        base_meta,
+        initial_config: spec.session_config.as_ref(),
+        protocol_version: negotiated.protocol_version,
+        allow_v2_config_options: negotiated.protocol_version == AcpProtocolVersion::V2
+            && negotiated.options_probe,
+    }
+    .call(rpc, timeout)?;
     let sid = res
         .get("sessionId")
         .and_then(Value::as_str)
@@ -834,6 +982,13 @@ pub(crate) fn fork_session_over_channel(
                     config_options: opts.clone(),
                 });
         }
+    }
+    if let Some(cmds) = res
+        .get("availableCommands")
+        .and_then(Value::as_array)
+        .filter(|cmds| !cmds.is_empty())
+    {
+        rpc.state.lock().router_obs.available_commands = cmds.clone();
     }
     rpc.apply_and_run(ConnEvent::SessionOpened {
         session_id: sid.clone(),
@@ -892,6 +1047,59 @@ pub(crate) fn source_version_hint(spec: &AcpSpawnSpec) -> String {
     format!("{}:{}", spec.command.display(), spec.args.join(" "))
 }
 
+fn is_bare_mcp_command(command: &str) -> bool {
+    !command.is_empty()
+        && !command.contains('\0')
+        && !command.contains('/')
+        && !command.contains('\\')
+}
+
+fn format_unresolvable_stdio_mcp_message(name: &str, command: &str, is_bare: bool) -> String {
+    if is_bare {
+        format!(
+            "MCP server “{name}” was not started because “{command}” could not be found in PATH. Install it or set an absolute executable path in Settings → MCP."
+        )
+    } else {
+        format!(
+            "MCP server “{name}” was not started because “{command}” is not an absolute executable path. Install it or set an absolute executable path in Settings → MCP."
+        )
+    }
+}
+
+/// Resolves a bare command name through absolute `PATH` entries only, matching TS
+/// `packages/shared/src/node/process.ts:163-187`.
+fn resolve_command_from_path(
+    command: &str,
+    path_override: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    if !is_bare_mcp_command(command) {
+        return None;
+    }
+    let path_value = path_override?;
+    for entry in std::env::split_paths(path_value) {
+        if entry.as_os_str().is_empty() || !entry.is_absolute() {
+            continue;
+        }
+        let candidate = entry.join(command);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -934,6 +1142,52 @@ mod tests {
             Some("t1")
         );
         assert_eq!(read_adapter_turn_id(&json!({ "_meta": {} })), None);
+    }
+
+    #[test]
+    fn establish_request_preserves_fork_and_quirks_meta_across_config_fallback() {
+        let fork = AcpForkRequest {
+            source_session_id: "parent".to_string(),
+            fork_at_turn_id: Some("turn-9".to_string()),
+        };
+        let base_meta =
+            with_fork_at_turn_meta(AcpProtocolVersion::V2, &fork, Some(json!({ "quirk": "q" })));
+        let cfg = AcpSessionStartupConfig {
+            model_id: Some("retired-model".to_string()),
+            ..Default::default()
+        };
+        let req = SessionEstablishRequest {
+            method: "session/fork",
+            base_params: serde_json::Map::new(),
+            base_meta: base_meta.clone(),
+            initial_config: Some(&cfg),
+            protocol_version: AcpProtocolVersion::V2,
+            allow_v2_config_options: true,
+        };
+        let (initial, has_initial) = req.build_params(true);
+        assert!(has_initial);
+        assert_eq!(
+            initial["_meta"]["lody"]["sessionConfig"]["modelId"],
+            "retired-model"
+        );
+        let (fallback, fallback_has_initial) = req.build_params(false);
+        assert!(!fallback_has_initial);
+        assert!(fallback["_meta"]["lody"].get("sessionConfig").is_none());
+        assert_eq!(fallback["_meta"]["quirk"], "q");
+        assert_eq!(fallback["_meta"]["lody"]["forkAtTurn"]["turnId"], "turn-9");
+        assert_eq!(
+            fallback["_meta"]["ai.lody/fork_at_turn"]["turnId"],
+            "turn-9"
+        );
+
+        let empty_cfg = AcpSessionStartupConfig::default();
+        let empty_req = SessionEstablishRequest {
+            initial_config: Some(&empty_cfg),
+            ..req
+        };
+        let (empty_params, empty_has_initial) = empty_req.build_params(true);
+        assert!(!empty_has_initial);
+        assert_eq!(empty_params["_meta"], base_meta.unwrap());
     }
 
     #[test]
@@ -993,5 +1247,122 @@ mod tests {
             select_session_open_plan(AcpProtocolVersion::V1, true, true, false, Some("  ")),
             SessionOpenPlan::New
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v2_stdio_mcp_resolves_bare_commands_from_absolute_path_entries_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exec_path = dir.path().join("nmem");
+        std::fs::write(&exec_path, "#!/bin/sh\n").expect("write exec");
+        let mut perms = std::fs::metadata(&exec_path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&exec_path, perms).expect("chmod");
+
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "PATH".to_string(),
+            format!("relative/dir:{}", dir.path().to_string_lossy()),
+        );
+        let spec = AcpSpawnSpec {
+            adapter_id: "test-v2".to_string(),
+            command: std::path::PathBuf::from("node"),
+            args: vec![],
+            cwd: dir.path().to_path_buf(),
+            env,
+            mcp_mounts: vec![
+                lody_ports::McpServerMount {
+                    name: "bare".to_string(),
+                    transport: McpServerTransport::Stdio {
+                        command: std::path::PathBuf::from("nmem"),
+                        args: vec!["--stdio".to_string()],
+                        env: vec![],
+                    },
+                },
+                lody_ports::McpServerMount {
+                    name: "rel".to_string(),
+                    transport: McpServerTransport::Stdio {
+                        command: std::path::PathBuf::from("./nmem"),
+                        args: vec![],
+                        env: vec![],
+                    },
+                },
+                lody_ports::McpServerMount {
+                    name: "missing".to_string(),
+                    transport: McpServerTransport::Stdio {
+                        command: std::path::PathBuf::from("does-not-exist-mcp"),
+                        args: vec![],
+                        env: vec![],
+                    },
+                },
+            ],
+            resume_session_id: None,
+            session_config: None,
+        };
+        let negotiated = extract_negotiated_capabilities(
+            AcpProtocolVersion::V2,
+            &json!({
+                "protocolVersion": 2,
+                "info": { "name": "agent", "version": "1" },
+                "capabilities": {
+                    "mcpTransports": { "stdio": true },
+                    "session": { "prompt": { "skill": {} } }
+                }
+            }),
+        );
+        assert!(negotiated.prompt_skill_block);
+        let (servers, _) = build_mcp_servers_and_bridges(&spec, &negotiated);
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["name"], json!("bare"));
+        assert_eq!(servers[0]["command"], json!(exec_path.to_string_lossy()));
+        assert!(
+            format_unresolvable_stdio_mcp_message("missing", "does-not-exist-mcp", true)
+                .contains("could not be found in PATH")
+        );
+        assert!(
+            format_unresolvable_stdio_mcp_message("rel", "./nmem", false)
+                .contains("is not an absolute executable path")
+        );
+    }
+
+    #[test]
+    fn extract_negotiated_capabilities_detects_session_delete_for_v1_and_v2() {
+        let v1_yes = extract_negotiated_capabilities(
+            AcpProtocolVersion::V1,
+            &json!({ "agentCapabilities": { "sessionCapabilities": { "delete": {} } } }),
+        );
+        assert!(v1_yes.session_delete);
+
+        let v1_no = extract_negotiated_capabilities(
+            AcpProtocolVersion::V1,
+            &json!({ "agentCapabilities": { "sessionCapabilities": { "fork": {} } } }),
+        );
+        assert!(!v1_no.session_delete);
+
+        let v1_false = extract_negotiated_capabilities(
+            AcpProtocolVersion::V1,
+            &json!({ "agentCapabilities": { "sessionCapabilities": { "delete": false } } }),
+        );
+        assert!(!v1_false.session_delete);
+
+        let v2_yes = extract_negotiated_capabilities(
+            AcpProtocolVersion::V2,
+            &json!({ "capabilities": { "session": { "delete": {} } } }),
+        );
+        assert!(v2_yes.session_delete);
+
+        let v2_null = extract_negotiated_capabilities(
+            AcpProtocolVersion::V2,
+            &json!({ "capabilities": { "session": { "delete": null } } }),
+        );
+        assert!(!v2_null.session_delete);
+
+        let v2_no = extract_negotiated_capabilities(
+            AcpProtocolVersion::V2,
+            &json!({ "capabilities": { "session": {} } }),
+        );
+        assert!(!v2_no.session_delete);
     }
 }

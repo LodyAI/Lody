@@ -7,22 +7,51 @@ import { SiteAnchor } from '@site/components/site-anchor';
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
 import { LANDING_COPY } from './landing-copy';
 import {
-  DOWNLOAD_BASE,
   detectPlatform,
   resolvePrimaryDownloadAction,
+  resolveSecondaryMacIntelHref,
   type PlatformKey,
 } from './landing-platform-download';
+import { stableAndroidRelease, stableDesktopRelease } from '../lib/stable-downloads';
 
 export function LandingDownloads({ locale, hero = false }: { locale: SiteLocale; hero?: boolean }) {
   const t = LANDING_COPY[locale];
   const [platform, setPlatform] = useState<PlatformKey | null>(null);
+  const [desktop, setDesktop] = useState(stableDesktopRelease.read);
+  const [androidDownloadUrl, setAndroidDownloadUrl] = useState(stableAndroidRelease.read);
+
   useEffect(() => {
-    setPlatform(detectPlatform(navigator.userAgent, navigator.platform));
+    let active = true;
+    const detected = detectPlatform(navigator.userAgent, navigator.platform);
+    setPlatform(detected);
+    if (detected === 'android') {
+      void stableAndroidRelease.refresh().then((next) => {
+        if (active) setAndroidDownloadUrl(next);
+      });
+    } else if (
+      detected === 'mac-arm' ||
+      detected === 'mac-intel' ||
+      detected === 'win' ||
+      detected === 'linux'
+    ) {
+      void stableDesktopRelease.refresh().then((next) => {
+        if (active) setDesktop(next);
+      });
+    }
+    return () => {
+      active = false;
+    };
   }, []);
 
   // The prerendered CTA works even if platform detection never runs.
   const allPlatforms = { label: t.download, href: localizeSitePath('/download', locale) };
-  const primary = resolvePrimaryDownloadAction({ platform, labels: t.labels, allPlatforms });
+  const primary = resolvePrimaryDownloadAction({
+    platform,
+    labels: t.labels,
+    allPlatforms,
+    desktopDownloads: desktop.downloads,
+    androidDownloadUrl,
+  });
 
   return (
     <div className="landing-downloads">
@@ -61,7 +90,7 @@ export function LandingDownloads({ locale, hero = false }: { locale: SiteLocale;
         {primary.key === 'mac-arm' && (
           <>
             <span aria-hidden="true">·</span>
-            <SiteAnchor href={`${DOWNLOAD_BASE}/Lody-latest-x64.dmg`} download>
+            <SiteAnchor href={resolveSecondaryMacIntelHref(desktop.downloads)} download>
               {t.labels.macIntel}
             </SiteAnchor>
           </>

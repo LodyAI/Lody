@@ -3,6 +3,7 @@ import * as stylex from '@stylexjs/stylex';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { ExternalLink, MessageSquare } from 'lucide-react';
 import type { ScheduleDestination } from '@lody/shared';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
 import { Combobox } from '@lody/ui/combobox';
 import { Select } from '@lody/ui/select';
@@ -16,14 +17,18 @@ const styles = stylex.create({
   chatPickerButton: { maxWidth: 'calc(var(--spacing) * 64)' },
   chatPickerContent: { width: 'min(24rem, var(--available-width))' },
   ownSessionActions: { display: 'flex', alignItems: 'center', gap: 'calc(var(--spacing) * 1)' },
-  mutedValue: { fontSize: '0.9em', color: 'hsl(var(--muted-foreground) / 1)' },
+  mutedValue: {
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    color: 'hsl(var(--muted-foreground) / 1)',
+  },
   sessionName: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   sessionDetail: {
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '0.85em',
-    lineHeight: 1.35,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: 'hsl(var(--muted-foreground) / 1)',
   },
   sessionSummary: {

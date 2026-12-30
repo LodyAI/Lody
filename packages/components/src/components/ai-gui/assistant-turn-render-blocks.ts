@@ -5,6 +5,7 @@ import {
   buildAssistantMessageRenderItems,
   type AssistantMessageRenderItem,
 } from './assistant-message-render-items';
+import { isPendingPermissionRequest } from './permission-record';
 
 type ToolCallMessage = Extract<MessageContent, { type: 'tool_call' }>;
 type ThoughtMessage = Extract<MessageContent, { type: 'thought' }>;
@@ -25,6 +26,8 @@ export const isVisibleActivity = (entry: AssistantActivityRenderItem) =>
 export type AssistantActivitySummary = {
   hasThought: boolean;
   commandCount: number;
+  pendingApprovalCommandCount: number;
+  pendingApprovalOtherCount: number;
   readFileCount: number;
   editFileCount: number;
   searchCount: number;
@@ -130,6 +133,8 @@ export const summarizeAssistantActivity = (
   let readCallsWithoutPaths = 0;
   let editCallsWithoutPaths = 0;
   let commandCount = 0;
+  let pendingApprovalCommandCount = 0;
+  let pendingApprovalOtherCount = 0;
   let searchCount = 0;
   let fetchCount = 0;
   let otherCount = 0;
@@ -142,6 +147,14 @@ export const summarizeAssistantActivity = (
       continue;
     }
     const toolCall = content;
+    if (isPendingPermissionRequest(toolCall.permissionRequest)) {
+      if (isCommandToolCall(toolCall)) {
+        pendingApprovalCommandCount += 1;
+      } else {
+        pendingApprovalOtherCount += 1;
+      }
+      continue;
+    }
 
     switch (toolCall.kind) {
       case 'execute':
@@ -188,6 +201,8 @@ export const summarizeAssistantActivity = (
   return {
     hasThought,
     commandCount,
+    pendingApprovalCommandCount,
+    pendingApprovalOtherCount,
     readFileCount: readPaths.size + readCallsWithoutPaths,
     editFileCount: editPaths.size + editCallsWithoutPaths,
     searchCount,

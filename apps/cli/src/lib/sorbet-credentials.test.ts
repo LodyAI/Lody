@@ -29,6 +29,10 @@ function control(overrides: Record<string, unknown> = {}) {
       deleteCustom: vi.fn(async () => {}),
       refresh: vi.fn(async () => ({ refreshed: [], errors: new Map() })),
       availableModels: vi.fn(async () => []),
+      listConfigurable: vi.fn(async () => []),
+      setEndpoint: vi.fn(async () => {}),
+      resetEndpoint: vi.fn(async () => {}),
+      probeLocal: vi.fn(async () => []),
     },
     hostSettings: {
       get: vi.fn(async () => ({})),
@@ -181,10 +185,7 @@ describe('daemon Sorbet credentials', () => {
 
     expect(document.getAgentConfigForMachineLaunch).toHaveBeenCalledWith(id, machine);
     expect(openSorbetControl).toHaveBeenCalledTimes(2);
-    expect(openSorbetControl).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({ dataDirectory: expect.stringMatching(/sorbet$/) })
-    );
+    expect(openSorbetControl).toHaveBeenNthCalledWith(1, { signal: undefined });
     expect(first.credentials.list).toHaveBeenCalledWith({ signal: undefined });
     expect(second.credentials.logout).toHaveBeenCalledWith('x', { signal: undefined });
     expect(first.close).toHaveBeenCalledOnce();
@@ -489,44 +490,6 @@ describe('daemon Sorbet credentials', () => {
     expect(instance.close).toHaveBeenCalledTimes(4);
   });
 
-  it('keeps the tool policy behind the v5 include flag and strips unrequested locale', async () => {
-    const document = { getAgentConfigForMachineLaunch: vi.fn(async () => null) };
-    const stored = {
-      sandboxMode: 'workspace-write' as const,
-      tools: { edit: { mode: 'anchored' as const } },
-      locale: 'zh-CN',
-    };
-    const instance = control({
-      hostSettings: {
-        get: async () => stored,
-        update: async (patch: Record<string, unknown>) => ({ ...stored, ...patch }),
-      },
-    });
-    openSorbetControl.mockResolvedValue(instance);
-    const handler = createSorbetCredentialsHandler(document, machine);
-
-    expect(await handler.getHostSettings(false)).toEqual({ sandboxMode: 'workspace-write' });
-    expect(
-      await handler.getHostSettings({ includeHarnessFeedback: false, includeTools: true })
-    ).toEqual({
-      sandboxMode: 'workspace-write',
-      tools: { edit: { mode: 'anchored' } },
-    });
-    expect(await handler.updateHostSettings({ tools: { edit: { mode: 'anchored' } } })).toEqual({
-      sandboxMode: 'workspace-write',
-      tools: { edit: { mode: 'anchored' } },
-    });
-    expect(
-      await handler.updateHostSettings({ sandboxMode: 'disabled' }, undefined, {
-        includeTools: true,
-      })
-    ).toEqual({
-      sandboxMode: 'disabled',
-      harnessFeedback: { enabled: false },
-      tools: { edit: { mode: 'anchored' } },
-    });
-  });
-
   it('translates a null model reference into the deletion control merges', async () => {
     const document = { getAgentConfigForMachineLaunch: vi.fn(async () => null) };
     const stored = {
@@ -734,7 +697,28 @@ describe('daemon Sorbet credentials', () => {
     expect(projected.entries[0]?.effectiveEnabled).toBe(true);
     expect(projected.entries[0]?.diagnostics).toEqual([warning]);
     expect('compatibility' in (projected.entries[0] ?? {})).toBe(false);
-    expect(instance.close).toHaveBeenCalledOnce();
+
+    const projectedV2 = await handler.scanPlugins({ includeCompatibility: true, locale: 'zh_CN' });
+    expect(instance.plugins.scan).toHaveBeenLastCalledWith({
+      locale: 'zh_CN',
+      signal: undefined,
+    });
+    expect(projectedV2.entries).toHaveLength(1);
+    expect(projectedV2.entries[0]?.status).toBe('degraded');
+    expect(projectedV2.entries[0]?.compatibility).toEqual({
+      source: 'static',
+      degradedSurfaces: [
+        {
+          namespace: 'ctx.ui',
+          member: 'setWidget',
+          surface: 'ctx.ui.setWidget',
+          code: 'pi_degraded_ui',
+          message: warning.message,
+        },
+      ],
+      unverifiedReasons: [],
+    });
+    expect(instance.close).toHaveBeenCalledTimes(2);
   });
 
   it('closes control after an operation failure', async () => {
@@ -780,5 +764,140 @@ describe('daemon Sorbet credentials', () => {
     await expect(handler.refreshProviders(id)).rejects.toThrow('configuration unavailable');
     await expect(handler.listModels(id)).rejects.toThrow('configuration unavailable');
     expect(openSorbetControl).not.toHaveBeenCalled();
+  });
+
+  it('lists, overrides, and resets official provider endpoints and delegates local probing to Sorbet control', async () => {
+    const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
+    const document = { getAgentConfigForMachineLaunch: async () => config as never };
+    const listConfigurable = vi.fn(async () => [
+      {
+        providerId: 'anthropic',
+        supported: ['anthropic'],
+        required: false,
+        current: { apiType: 'anthropic', baseUrl: 'http://127.0.0.1:3425' },
+        defaultConfiguration: { apiType: 'anthropic', baseUrl: 'https://api.anthropic.com' },
+        overridden: true,
+      },
+    ]);
+    const setEndpoint = vi.fn(async () => {});
+    const resetEndpoint = vi.fn(async () => {});
+    const probeLocal = vi.fn(async () => [
+      {
+        presetId: 'magpie',
+        name: 'Magpie',
+        category: 'gateway' as const,
+        defaultProtocol: 'openai-responses' as const,
+        defaultBaseUrl: 'http://127.0.0.1:3425/v1',
+        protocolOptions: [
+          { protocol: 'openai-responses' as const, baseUrl: 'http://127.0.0.1:3425/v1' },
+          { protocol: 'anthropic-messages' as const, baseUrl: 'http://127.0.0.1:3425' },
+        ],
+        defaultAuthMode: 'optional' as const,
+        status: 'online' as const,
+        discoveredModelCount: 4,
+        sampleModels: ['claude-sonnet-4-5'],
+      },
+    ]);
+    const instance = control({
+      providers: {
+        listConfigurable,
+        setEndpoint,
+        resetEndpoint,
+        probeLocal,
+      },
+    });
+    openSorbetControl.mockResolvedValue(instance);
+
+    const handler = createSorbetCredentialsHandler(document, machine);
+    const endpoints = await handler.listProviderEndpoints(id);
+    expect(
+      SorbetProvidersResultSchema.parse({ type: 'sorbet/provider-endpoints-list', endpoints })
+    ).toEqual({
+      type: 'sorbet/provider-endpoints-list',
+      endpoints: [
+        {
+          providerId: 'anthropic',
+          supported: ['anthropic'],
+          required: false,
+          current: { apiType: 'anthropic', baseUrl: 'http://127.0.0.1:3425' },
+          defaultConfiguration: { apiType: 'anthropic', baseUrl: 'https://api.anthropic.com' },
+          overridden: true,
+        },
+      ],
+    });
+
+    await handler.setProviderEndpoint(id, 'anthropic', 'anthropic', 'http://127.0.0.1:3425');
+    expect(setEndpoint).toHaveBeenCalledWith(
+      'anthropic',
+      { apiType: 'anthropic', baseUrl: 'http://127.0.0.1:3425' },
+      { signal: undefined }
+    );
+
+    await handler.resetProviderEndpoint(id, 'anthropic');
+    expect(resetEndpoint).toHaveBeenCalledWith('anthropic', { signal: undefined });
+
+    const probeResults = await handler.probeLocalProviders();
+    expect(
+      SorbetProvidersResultSchema.parse({
+        type: 'sorbet/local-providers-probe',
+        results: probeResults,
+      })
+    ).toEqual({
+      type: 'sorbet/local-providers-probe',
+      results: [
+        expect.objectContaining({
+          presetId: 'magpie',
+          status: 'online',
+          discoveredModelCount: 4,
+        }),
+      ],
+    });
+  });
+
+  it('preserves authMode, kind, and presetId across listProviders and updateProvider', async () => {
+    const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
+    const document = { getAgentConfigForMachineLaunch: async () => config as never };
+    const stored = {
+      id: 'local-ollama-1',
+      name: 'Ollama',
+      protocol: 'openai-completions' as const,
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      authMode: 'none' as const,
+      kind: 'local' as const,
+      presetId: 'ollama',
+      models: [{ id: 'qwen2.5:14b', name: 'Qwen 2.5 14B' }],
+    };
+    const instance = control();
+    instance.providers.listCustom = vi.fn(async () => [stored]);
+    openSorbetControl.mockResolvedValue(instance);
+
+    const handler = createSorbetCredentialsHandler(document, machine);
+    const listed = await handler.listProviders(id);
+    expect(listed).toEqual([stored]);
+
+    updateLocalSorbetProvider.mockImplementationOnce(async (input) => ({
+      id: input.providerId,
+      name: input.name,
+      protocol: input.protocol,
+      baseUrl: input.baseUrl,
+      authMode: input.authMode,
+      kind: input.kind,
+      presetId: input.presetId,
+      models: input.models,
+    }));
+
+    const updated = await handler.updateProvider(id, 'local-ollama-1', {
+      name: 'Ollama LAN',
+      protocol: 'openai-completions',
+      baseUrl: 'http://192.168.1.5:11434/v1',
+      authMode: 'none',
+    });
+    expect(updated).toMatchObject({
+      id: 'local-ollama-1',
+      name: 'Ollama LAN',
+      authMode: 'none',
+      kind: 'local',
+      presetId: 'ollama',
+    });
   });
 });

@@ -495,8 +495,7 @@ export function createRoostHistoryCache(scope: string, namespace?: string) {
         }
 
         const incomingSet = new Set(incomingIds);
-        const coversWindow =
-          !page.hasMoreOlder || head.turnIds.every((id) => incomingSet.has(id));
+        const coversWindow = !page.hasMoreOlder || head.turnIds.every((id) => incomingSet.has(id));
 
         if (!replaceHead && head.revision === revision) {
           if (!page.checkpoint && (head.checkpoint || head.recoveryCheckpoint)) return done(false);

@@ -154,6 +154,46 @@ export const SIDE_PANEL_REGISTRY = {
     detachedShortcutPassthrough: false,
     detachedWindowDefaults: DEFAULT_WIDE_WINDOW,
   },
+  url: {
+    cardinality: 'keyed',
+    splittable: false,
+    detachable: false,
+    detachedPersistence: 'session',
+    persistSelection: false,
+    redockOnDetachedClose: false,
+    detachedShortcutPassthrough: false,
+    detachedWindowDefaults: DEFAULT_WIDE_WINDOW,
+  },
+  board: {
+    cardinality: 'keyed',
+    splittable: false,
+    detachable: false,
+    detachedPersistence: 'session',
+    persistSelection: false,
+    redockOnDetachedClose: false,
+    detachedShortcutPassthrough: false,
+    detachedWindowDefaults: DEFAULT_NARROW_WINDOW,
+  },
+  connectors: {
+    cardinality: 'keyed',
+    splittable: false,
+    detachable: false,
+    detachedPersistence: 'session',
+    persistSelection: false,
+    redockOnDetachedClose: false,
+    detachedShortcutPassthrough: false,
+    detachedWindowDefaults: DEFAULT_NARROW_WINDOW,
+  },
+  memory: {
+    cardinality: 'keyed',
+    splittable: false,
+    detachable: false,
+    detachedPersistence: 'session',
+    persistSelection: false,
+    redockOnDetachedClose: false,
+    detachedShortcutPassthrough: false,
+    detachedWindowDefaults: DEFAULT_NARROW_WINDOW,
+  },
 } as const satisfies Record<string, SidePanelDefinition>;
 
 export type SidePanelKind = keyof typeof SIDE_PANEL_REGISTRY;
@@ -179,8 +219,11 @@ export type MultiPanelTabId<K extends MultiInstanceSidePanelKind = MultiInstance
 
 export type SplittableSidePanelTabId = MultiPanelTabId<SplittableSidePanelKind>;
 export type SideSessionTabId = `side-session:${SessionId}`;
-export type ViewerTabKind = Exclude<KeyedSidePanelKind, 'session'>;
-export type ViewerTabId = `${ViewerTabKind}:${string}`;
+export type ViewerTabKind = Exclude<
+  KeyedSidePanelKind,
+  'session' | 'board' | 'connectors' | 'memory'
+>;
+export type ViewerTabId = `${ViewerTabKind | 'pr'}:${string}`;
 
 export type SidePanelInstance =
   | { [K in SingletonSidePanelKind]: { readonly kind: K; readonly id: K } }[SingletonSidePanelKind]
@@ -221,7 +264,7 @@ export type ParsedSidePanelTabId =
     }
   | {
       readonly category: 'viewer';
-      readonly kind: ViewerTabKind;
+      readonly kind: ViewerTabKind | 'pr';
       readonly target: string;
     };
 
@@ -281,7 +324,11 @@ export const parseSideSessionPanelTabId = (tabId: string): SessionId | null =>
     : null;
 
 export const isViewerTabId = (tabId: string): tabId is ViewerTabId =>
-  tabId.startsWith('file:') || tabId.startsWith('diff:') || tabId.startsWith('attachment:');
+  tabId.startsWith('file:') ||
+  tabId.startsWith('diff:') ||
+  tabId.startsWith('attachment:') ||
+  tabId.startsWith('pr:') ||
+  tabId.startsWith('url:');
 
 export const parseSidePanelTabId = (tabId: string): ParsedSidePanelTabId | null => {
   if (tabId.startsWith('file:')) {
@@ -292,6 +339,12 @@ export const parseSidePanelTabId = (tabId: string): ParsedSidePanelTabId | null 
   }
   if (tabId.startsWith('attachment:')) {
     return { category: 'viewer', kind: 'attachment', target: tabId.slice(11) };
+  }
+  if (tabId.startsWith('pr:')) {
+    return { category: 'viewer', kind: 'pr', target: tabId.slice(3) };
+  }
+  if (tabId.startsWith('url:')) {
+    return { category: 'viewer', kind: 'url', target: tabId.slice(4) };
   }
   if (tabId.startsWith(SIDE_SESSION_PANEL_PREFIX)) {
     const sessionId = tabId.slice(SIDE_SESSION_PANEL_PREFIX.length);

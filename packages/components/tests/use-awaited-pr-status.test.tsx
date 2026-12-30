@@ -22,16 +22,24 @@ describe('useAwaitedPrStatus', () => {
   let container: HTMLDivElement;
   let current: AwaitedPrStatus;
 
-  function Probe({ url, status }: { url: string | null; status: PrStatus | null }) {
-    const result = useAwaitedPrStatus(url, status);
+  function Probe({
+    url,
+    status,
+    settled,
+  }: {
+    url: string | null;
+    status: PrStatus | null;
+    settled?: boolean;
+  }) {
+    const result = useAwaitedPrStatus(url, status, settled);
     useEffect(() => {
       current = result;
     });
     return null;
   }
 
-  const render = async (url: string | null, status: PrStatus | null) => {
-    await act(async () => root.render(createElement(Probe, { url, status })));
+  const render = async (url: string | null, status: PrStatus | null, settled?: boolean) => {
+    await act(async () => root.render(createElement(Probe, { url, status, settled })));
   };
 
   beforeEach(() => {
@@ -76,6 +84,18 @@ describe('useAwaitedPrStatus', () => {
     await render(second, 'open');
     expect(current.awaiting).toBeNull();
     await render(first, 'open');
+    expect(current.awaiting).toBeNull();
+  });
+
+  it('keeps awaiting an open status until post-draft state settles or times out', async () => {
+    await render(first, 'draft', true);
+    await act(async () => current.awaitStatus(['open']));
+    expect(current.awaiting).toEqual(['open']);
+
+    await render(first, 'open', false);
+    expect(current.awaiting).toEqual(['open']);
+
+    await render(first, 'open', true);
     expect(current.awaiting).toBeNull();
   });
 });

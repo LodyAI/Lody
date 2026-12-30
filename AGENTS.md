@@ -7,7 +7,7 @@
 Read the ancestor and scoped `AGENTS.md` files for the paths you change, then
 the Specs, `.agents/docs/` pages, module READMEs, and the notes they link.
 Search notes before reversing a recorded decision. Triggers below also bind
-callers outside the owner's directory. [README.md](README.md#repository) lists
+callers outside the owner's directory. [CONTRIBUTING.md](CONTRIBUTING.md#repository-layout) lists
 directories and is not the rule source. Archives are history, not current authority.
 
 - Encrypted workspaces, account pairing, recovery, ledger identity, key delivery,
@@ -109,6 +109,15 @@ when migration facts change.
 - Viewer packaging/version changes must follow its [rules](packages/code-review-viewer/AGENTS.md).
   Package-scope or cloud/local composition changes require `pnpm check:public-boundary`.
 
+## Interaction
+
+- Every client (desktop, web, iOS, Android) answers a confirmed action at once: close
+  the dialog or sheet in the same interaction, show the chosen state, and never hold
+  the interface for a remote reply. A failure rolls that state back and reports without
+  a modal, with the user's input still retryable. Only a step whose result the user
+  needs in order to continue (sign-in, payment, pairing, a one-time secret) may wait in
+  place, and it stays dismissible.
+
 ## Contributions and checks
 
 - Identify once: Lody team if the user says so or GitHub login is `zxch3n`,
@@ -152,6 +161,11 @@ when migration facts change.
   re-check or commit instructions, or their negations, that the user did not ask for:
   each delivery would steer or repeat agent work. Standing guidance the product owner
   explicitly approves is the only exception, recorded in a note, one sentence per surface.
+- Keep UI surfaces quiet and self-explanatory. Do not add permanent helper paragraphs,
+  disclaimers, or prose summaries that restate values the controls already show; surface
+  validation errors and caveats only when triggered or actionable. Size inputs to their
+  content, align control edges cleanly, and use the surface's design-system type and ink
+  tokens rather than ad-hoc sizes.
 
 ## Code Review Rules
 

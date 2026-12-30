@@ -1,4 +1,4 @@
-import { useLocation, useNavigate, useRouter } from '@tanstack/react-router';
+import { useLocation, useNavigate } from '@tanstack/react-router';
 import { RootProvider } from 'fumadocs-ui/provider/tanstack';
 import { lazy, useEffect, type ReactNode } from 'react';
 import { installSiteAnalyticsListeners } from '@site/lib/site-analytics';
@@ -12,7 +12,6 @@ import {
 } from '@site/src/site-pages/shared';
 
 import { SiteAnchor } from './site-anchor';
-import { scheduleAfterLoadIdle } from '@site/lib/after-first-paint';
 export { APP_OWNED_PATHS } from '../lib/site-url.mjs';
 import { CookieConsentBanner } from './cookie-consent-banner';
 
@@ -131,40 +130,11 @@ const translationsByLocale: Record<
 
 const frameworkComponents = { Link: SiteAnchor };
 
-// Warm just the five navigation destinations for the current language. Leave articles,
-// other locales and bandwidth-constrained visitors on demand.
-function usePrimaryRoutes(locale: SiteLocale) {
-  const router = useRouter();
-  useEffect(() => {
-    const { connection, deviceMemory } = navigator as Navigator & {
-      connection?: { saveData?: boolean; effectiveType?: string };
-      deviceMemory?: number;
-    };
-    if (
-      matchMedia('(hover: none), (pointer: coarse)').matches ||
-      connection?.saveData ||
-      /2g|3g/.test(connection?.effectiveType ?? '') ||
-      (deviceMemory && deviceMemory <= 4) ||
-      navigator.hardwareConcurrency <= 4
-    )
-      return;
-    return scheduleAfterLoadIdle(() => {
-      if (document.hidden) return;
-      for (const path of ['/docs', '/changelog', '/blog', '/price', '/download']) {
-        const to = localizeSitePath(path, locale);
-        if (router.state.location.pathname.replace(/\/$/u, '') === to) continue;
-        void router.preloadRoute({ to: to as never }).catch(() => undefined);
-      }
-    });
-  }, [locale, router]);
-}
-
 export function SiteRootProvider({ children }: { children: ReactNode }) {
   const location = useLocation();
   const navigate = useNavigate();
   const pathname = location.pathname;
   const locale = detectSiteLocaleFromPath(pathname);
-  usePrimaryRoutes(locale);
 
   useEffect(
     () =>

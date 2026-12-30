@@ -1,4 +1,5 @@
 import type {
+  MachineId,
   PreviewVisualCommentMutation,
   SessionId,
   SessionHistory,
@@ -102,7 +103,13 @@ export interface WorkspaceWriter {
 
   /** Message-queue mutations (durable CRDT on the session doc). */
   enqueueSessionMessage(sessionId: string, item: Record<string, unknown>): Promise<void>;
-  removeSessionMessage(sessionId: string, itemId: string): Promise<void>;
+  /** Explicit user withdrawal on encrypted Web. Manual Send uses removeSessionMessage after admission. */
+  withdrawSessionMessage?(
+    machineId: MachineId,
+    sessionId: SessionId,
+    itemId: string
+  ): Promise<void>;
+  removeSessionMessage(sessionId: string, itemId: string, reason?: 'after-send'): Promise<void>;
   updateSessionMessage(
     sessionId: string,
     itemId: string,

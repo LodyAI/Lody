@@ -75,7 +75,6 @@ async fn embedded_daemon_control_backend_uses_desktop_host_cli_token_and_follows
  {
     use lody_ports::{MachineAccessCheck, MachineAccessDecision, MachineId, UserId};
     use std::sync::Mutex;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     struct MockDesktopHostBridge {
         cred: Mutex<Option<(String, Option<String>)>>,
@@ -100,94 +99,37 @@ async fn embedded_daemon_control_backend_uses_desktop_host_cli_token_and_follows
     let recorded_tokens: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let recorded_clone = Arc::clone(&recorded_tokens);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind mock convex");
-    let addr = listener.local_addr().expect("local addr");
-    let server = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let recorded = Arc::clone(&recorded_clone);
-            tokio::spawn(async move {
-                let mut raw = Vec::new();
-                let mut buf = [0u8; 4096];
-                let mut content_len: Option<usize> = None;
-                let mut header_end: Option<usize> = None;
-                while let Ok(n) = stream.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    raw.extend_from_slice(&buf[..n]);
-                    if header_end.is_none()
-                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
-                    {
-                        header_end = Some(pos + 4);
-                        let headers = String::from_utf8_lossy(&raw[..pos]);
-                        for line in headers.lines() {
-                            if let Some((k, v)) = line.split_once(':')
-                                && k.eq_ignore_ascii_case("content-length")
-                            {
-                                content_len = v.trim().parse::<usize>().ok();
-                            }
-                        }
-                    }
-                    if let Some(end) = header_end {
-                        let need = content_len.unwrap_or(0);
-                        if raw.len() >= end + need {
-                            break;
-                        }
-                    }
-                }
-                let body_bytes = header_end.map_or(&[][..], |end| &raw[end..]);
-                let body: serde_json::Value =
-                    serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null);
-                let path = body["path"].as_str().unwrap_or("");
-                let resp_json = match path {
-                    "deviceAuth:validateCliToken" | "deviceAuth:listMyWorkspacesForCliToken" => {
-                        let tok = body["args"]["token"].as_str().unwrap_or("");
-                        let uid = if tok.starts_with("tok-a-") {
-                            "user-a"
-                        } else if tok.starts_with("tok-b-") {
-                            "user-b"
-                        } else {
-                            ""
-                        };
-                        serde_json::json!({
-                            "status": "success",
-                            "value": {
-                                "valid": !uid.is_empty(),
-                                "userId": uid,
-                                "user": { "id": uid, "name": uid },
-                                "workspaces": []
-                            }
-                        })
-                    }
-                    "machines:canUseMachineFromCliToken" => {
-                        let tok = body["args"]["cliToken"].as_str().unwrap_or("").to_string();
-                        recorded.lock().unwrap().push(tok);
-                        serde_json::json!({
-                            "status": "success",
-                            "value": { "allowed": true }
-                        })
-                    }
-                    _ => serde_json::json!({
-                        "status": "success",
-                        "value": { "ok": true }
-                    }),
+    let _server = crate::mock_convex_server::MockConvexServer::start_sync(move |req| {
+        let body = req.json_body().unwrap_or(serde_json::Value::Null);
+        let path = body["path"].as_str().unwrap_or("");
+        let value = match path {
+            "deviceAuth:validateCliToken" | "deviceAuth:listMyWorkspacesForCliToken" => {
+                let tok = body["args"]["token"].as_str().unwrap_or("");
+                let uid = if tok.starts_with("tok-a-") {
+                    "user-a"
+                } else if tok.starts_with("tok-b-") {
+                    "user-b"
+                } else {
+                    ""
                 };
-                let resp_body = resp_json.to_string();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    resp_body.len(),
-                    resp_body
-                );
-                drop(stream.write_all(resp.as_bytes()).await);
-            });
-        }
-    });
-    let base_url = format!("http://{addr}");
+                serde_json::json!({
+                    "valid": !uid.is_empty(),
+                    "userId": uid,
+                    "user": { "id": uid, "name": uid },
+                    "workspaces": []
+                })
+            }
+            "machines:canUseMachineFromCliToken" => {
+                let tok = body["args"]["cliToken"].as_str().unwrap_or("").to_string();
+                recorded_clone.lock().unwrap().push(tok);
+                serde_json::json!({ "allowed": true })
+            }
+            _ => serde_json::json!({ "ok": true }),
+        };
+        crate::mock_convex_server::MockHttpResponse::convex_success(value)
+    })
+    .await;
+    let base_url = _server.url().to_string();
 
     let dir = tempfile::tempdir().expect("tempdir");
     let data_dir = dir.path().join("data");
@@ -209,6 +151,10 @@ async fn embedded_daemon_control_backend_uses_desktop_host_cli_token_and_follows
     .expect("host env");
 
     let profile = build_desktop_host_profile_from_env(&host_env).expect("desktop host profile");
+    assert!(
+        profile.supports(lody_ports::PlatformCapability::Billing),
+        "a paid plan is read by the desktop's cloud daemon"
+    );
     let convex_control = Arc::new(
         lody_backend::ConvexControlBackend::from_profile(profile.clone(), None, Arc::clone(&clock))
             .expect("control backend"),
@@ -337,48 +283,16 @@ async fn embedded_daemon_control_backend_uses_desktop_host_cli_token_and_follows
         .disable(AgentSubsystemDisableParams::default(), 4)
         .await
         .expect("final disable");
-    server.abort();
 }
 
 #[cfg(feature = "connected")]
 #[tokio::test]
 async fn bearer_token_app_server_disable_agent_preserves_control_backend_token() {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::net::TcpListener;
-
-    let recorded_tokens: Arc<std::sync::Mutex<Vec<String>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
-    let recorded_for_srv = Arc::clone(&recorded_tokens);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let base_url = format!("http://{addr}");
-
-    let server = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let recorded = Arc::clone(&recorded_for_srv);
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                if let Some((_, raw_body)) = req.split_once("\r\n\r\n")
-                    && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_body)
-                    && let Some(tok) = parsed
-                        .get("args")
-                        .and_then(|a| a.get("token"))
-                        .and_then(serde_json::Value::as_str)
-                {
-                    recorded.lock().unwrap().push(tok.to_string());
-                }
-                let body = r#"{"status":"success","value":{"valid":true,"userId":"user-startup"}}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                drop(stream.write_all(resp.as_bytes()).await);
-            });
-        }
-    });
+    let server = crate::mock_convex_server::MockConvexServer::fixed_convex_success(
+        serde_json::json!({"valid": true, "userId": "user-startup"}),
+    )
+    .await;
+    let base_url = server.url().to_string();
 
     let tmp = tempfile::tempdir().expect("temp dir");
     let data_dir = tmp.path().join("app-data");
@@ -453,7 +367,7 @@ async fn bearer_token_app_server_disable_agent_preserves_control_backend_token()
 
     // Non-DesktopHost app-server's UI control backend must keep its startup bearer token
     // even after disabling the agent subsystem.
-    recorded_tokens.lock().unwrap().clear();
+    let prior_count = server.request_count();
     let reply = state
         .ports
         .client_port
@@ -467,11 +381,15 @@ async fn bearer_token_app_server_disable_agent_preserves_control_backend_token()
         panic!("expected JSON reply, got {reply:?}");
     };
     assert_eq!(data["userId"], serde_json::json!("user-startup"));
-    assert_eq!(
-        recorded_tokens.lock().unwrap().last().map(String::as_str),
-        Some("startup-bearer-tok")
-    );
-    server.abort();
+    let reqs = server.requests();
+    let last_token = reqs[prior_count..]
+        .iter()
+        .filter_map(|r| {
+            r.json_body()
+                .and_then(|v| v.get("args")?.get("token")?.as_str().map(str::to_string))
+        })
+        .last();
+    assert_eq!(last_token.as_deref(), Some("startup-bearer-tok"));
 }
 
 #[cfg(feature = "connected")]
@@ -621,5 +539,93 @@ async fn embedded_daemon_keeps_e2ee_business_rpc_executor_alive_until_stopped() 
     assert!(
         after_stop.message.contains("e2eeBusinessRpc"),
         "expected e2eeBusinessRpc unavailable after stop, got: {after_stop}"
+    );
+}
+
+#[cfg(feature = "connected")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn embedded_app_server_wires_cloud_notifications_through_backend_adapter() {
+    use lody_ports::{
+        BackendPort, NotificationOutcome, SessionId, TurnOutcomeNotificationRequest, UserId,
+        VirtualClock, WorkspaceId,
+    };
+
+    let server = crate::mock_convex_server::MockConvexServer::fixed_convex_success(
+        serde_json::json!({"sent": true, "ended": false}),
+    )
+    .await;
+    let origin = server.url().to_string();
+    let doc = json!({
+        "schemaVersion": 1,
+        "instanceId": "app-server-notif",
+        "controlApiUrl": origin,
+        "authIssuerUrl": origin,
+        "capabilities": {
+            "capabilities": ["cloudSync", "notifications"]
+        }
+    });
+    let profile = lody_core::ServerProfile::from_discovery_json(
+        &origin,
+        &doc.to_string(),
+        lody_ports::BackendNetworkPolicy::default(),
+    )
+    .expect("discovery profile");
+    let clock: Arc<dyn lody_ports::ClockPort> = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let control_backend: Arc<dyn LodyControlBackend> = Arc::new(
+        lody_backend::ConvexControlBackend::from_profile(
+            profile,
+            Some("embedded_cli_tok".to_string()),
+            clock,
+        )
+        .expect("convex control backend"),
+    );
+    let adapter = AppServerControlBackendPortAdapter::new(control_backend);
+    let notif = adapter
+        .notifications()
+        .expect("embedded AppServerControlBackendPortAdapter must expose CloudNotificationPort");
+    notif
+        .notify_session_completed(&TurnOutcomeNotificationRequest {
+            workspace_id: WorkspaceId("ws-embedded".to_string()),
+            workspace_slug: "ws-embedded".to_string(),
+            session_id: SessionId("sess-embedded".to_string()),
+            user_id: UserId("user-embedded".to_string()),
+            occurrence_id: "turn-embedded".to_string(),
+            outcome: NotificationOutcome::Succeeded,
+            presentation: None,
+        })
+        .expect("notify_session_completed through embedded adapter");
+
+    let la_res = notif
+        .sync_live_activity_summary(&lody_ports::LiveActivitySummaryRequest {
+            workspace_id: WorkspaceId("ws-embedded".to_string()),
+            user_id: UserId("user-embedded".to_string()),
+            activity_id: "lody-conversations:v5:ws-embedded:user-embedded".to_string(),
+            total_count: 1,
+            status_counts: lody_ports::LiveActivityStatusCounts {
+                permission: 0,
+                question: 0,
+                running: 1,
+                unread: 0,
+            },
+            items: Vec::new(),
+            updated_at: 1_700_000_000_000,
+        })
+        .expect("sync_live_activity_summary through embedded adapter");
+    assert!(la_res.sent);
+
+    let log: Vec<serde_json::Value> = server
+        .requests()
+        .into_iter()
+        .filter_map(|r| r.json_body())
+        .collect();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0]["path"], "notifications:notifySessionCompleted");
+    assert_eq!(log[0]["args"]["cliToken"], "embedded_cli_tok");
+    assert_eq!(log[0]["args"]["outcome"], "succeeded");
+    assert!(log[0]["args"].get("presentation").is_none());
+    assert_eq!(log[1]["path"], "notifications:syncLiveActivitySummary");
+    assert_eq!(
+        log[1]["args"]["activityId"],
+        "lody-conversations:v5:ws-embedded:user-embedded"
     );
 }

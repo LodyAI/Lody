@@ -146,6 +146,20 @@ impl DaemonRuntime {
             );
         }
         let input_config = Value::Object(cfg);
+        let trust = self.e2ee_gateway.trust_port();
+        let e2ee_intent = crate::machine_input_intent::maybe_sign_machine_turn_input(
+            self.deps.engine.as_ref(),
+            trust.as_ref(),
+            workspace_id,
+            &self.deps.machine_id,
+            &meta.machine_id,
+            &session_id.0,
+            &turn_id.0,
+            &input_config,
+            None,
+            None,
+            None,
+        )?;
 
         let dp_write = Arc::clone(&dp);
         let ws = workspace_id.clone();
@@ -158,7 +172,7 @@ impl DaemonRuntime {
                 &ws,
                 &sid.0,
                 is_roost,
-                &LoroSessionDocMutation::AppendUserTurn {
+                &LoroSessionDocMutation::AppendSignedUserTurn {
                     turn_id: tid.0.clone(),
                     user_id,
                     author: None,
@@ -167,6 +181,8 @@ impl DaemonRuntime {
                     items: None,
                     input_config,
                     timestamp,
+                    e2ee_intent,
+                    derived_from: None,
                 },
             )
         })

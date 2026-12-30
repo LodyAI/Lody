@@ -23,6 +23,10 @@ platform/cloud-api 定义。见[共享记录](../../.agents/notes/implemented/ar
 Web/移动端保管已有 [已批准合同](../../specs/e2ee/client-custody.zh.md)及 services 入口的
 可选客户端保护/安装端口。可选适配器实现浏览器保护；这些声明不启用产品宿主或原生实现。
 
+### 私密对话（显式启用）
+
+可信宿主可以为 Streams 文档指定已安装的 `PrivateSessions` 密钥环。绑定关闭前保留借用的阅读密钥，关闭后销毁。分享须经所有者明确批准，投递前保存密文原件。仅在验证并持久保存变更后安装新的分享代次。此前各端继续用本地已有密钥写入，离线端的新内容可能仍对原读者可见。现有客户端不会自动开启私聊，流外副本需要单独保护。[格式说明](src/internal/private-session/README.md)（英文）。
+
 ## 从这里开始
 
 | 你想要… | 阅读 |
@@ -171,7 +175,7 @@ pnpm --filter @lody/e2ee-core test        # 包含公开文档测试
 pnpm --filter @lody/e2ee-core check:docs  # 公开导出、命名空间与 service 成员
 ```
 
-测试使用固定的合成向量、真实 SQLite、真实 P-384、ML-DSA-65、X-Wing HPKE 和子进程。`test/generate-*.py` 用于重新生成合成向量，但[账本冻结](INVARIANTS.md)后绝不重新生成 `ledger-v2-vector.json`。`ledger-rejections-v1-vector.json` 在该链之后追加记录，每条只违反 formats-v1 §2–§4 的一条规则；新增账本规则时在此补用例。`pq-boundary-vector.json` 收录公开的 ML-DSA-65、ML-KEM-768 与 P-384 边界用例，由 `test/select-pq-boundary-vectors.py` 选取。
+测试使用固定的合成向量、真实 SQLite、真实 P-384、ML-DSA-65、X-Wing HPKE 和子进程。`test/generate-*.py` 用于重新生成合成向量，但[账本冻结](INVARIANTS.md)后绝不重新生成 `ledger-v2-vector.json`。`ledger-rejections-v1-vector.json` 在该链之后追加记录，每条只违反 formats-v1 §2–§4 的一条规则；新增账本规则时在此补用例，并把文件复制到 loro-repo，那边的 Rust 测试运行同一份字节。`pq-boundary-vector.json` 收录公开的 ML-DSA-65、ML-KEM-768 与 P-384 边界用例，由 `test/select-pq-boundary-vectors.py` 选取。
 
 
 Streams 适配器与 Lab 使用当前 workspace catalog 版本。Node 宿主可共用

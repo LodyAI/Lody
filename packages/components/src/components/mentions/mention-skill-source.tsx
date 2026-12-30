@@ -8,6 +8,7 @@ import {
   getRegisteredSkillDirs,
   getRegisteredSystemSkillDirs,
   isRegisteredSkillAgentType,
+  type AgentAccountKind,
   type AgentConfigCliType,
   type ProjectSkill,
   type ProjectSkillGroup,
@@ -53,6 +54,7 @@ export type SkillMentionAgent = {
   agentType: string;
   machineId?: string;
   magpieGatewayUrl?: string;
+  accountKind?: AgentAccountKind;
 };
 
 export type SkillMentionItem = {
@@ -212,17 +214,16 @@ export function getAllowedSkillMentionDirs(
     return null;
   }
   const agent = { cliType: skillAgent.cliType, agentType: skillAgent.agentType };
-  const dirs = new Set([
+  const isMagpieCodex =
+    agent.cliType === 'builtin' &&
+    agent.agentType === 'codex' &&
+    (Boolean(skillAgent.magpieGatewayUrl) || skillAgent.accountKind === 'gateway');
+  return new Set([
+    ...(isMagpieCodex ? MAGPIE_CODEX_SKILLS.map((name) => `${CODEX_USER_SKILL_DIR}/${name}`) : []),
     ...getRegisteredSkillDirs([agent]),
     ...getRegisteredGlobalSkillDirs([agent]),
     ...getRegisteredSystemSkillDirs([agent]),
   ]);
-  if (agent.cliType === 'builtin' && agent.agentType === 'codex' && skillAgent.magpieGatewayUrl) {
-    for (const name of MAGPIE_CODEX_SKILLS) {
-      dirs.add(`${CODEX_USER_SKILL_DIR}/${name}`);
-    }
-  }
-  return dirs;
 }
 
 export function getSkillMentionReferencePath(item: SkillMentionItem): string {

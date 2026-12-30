@@ -16,6 +16,7 @@ import { Provider, createStore, type Store } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   getMachineRoomId,
+  type AgentConfigId,
   type MachineId,
   type ProviderSetupTask,
   type WorkspaceId,
@@ -74,11 +75,19 @@ import {
   resolveDesktopOnboardingPhase,
 } from '../src/components/onboarding/onboarding-overlay';
 
-import { getDesktopOnboardingSteps } from '../src/components/onboarding/onboarding-steps';
+import {
+  getDesktopOnboardingSteps,
+  OnboardingStepsProvider,
+} from '../src/components/onboarding/onboarding-steps';
 import { LoginScreen } from '../src/components/onboarding/screens/login-screen';
 import { ProjectsScreen } from '../src/components/onboarding/screens/projects-screen';
 import { ProvidersScreenView } from '../src/components/onboarding/screens/providers-screen';
 import { SummaryScreen } from '../src/components/onboarding/screens/summary-screen';
+import { ThemeScreenView } from '../src/components/onboarding/screens/theme-screen';
+import {
+  OnboardingShell,
+  OnboardingShellHost,
+} from '../src/components/onboarding/onboarding-shell';
 import { initI18n } from '../src/i18n';
 import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform';
 import { PlatformContext } from '@lody/platform/react';
@@ -87,8 +96,11 @@ import {
   createStore as createPlatformStore,
   type CloudApi,
   type PlatformSessionState,
+  type ReadonlyStore,
+  type WorkspacesState,
 } from '@lody/platform';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
+import { recordWorkspaceModeRejection } from '../src/lib/e2ee-workspace-storage';
 import {
   desktopOnboardingPhaseAtom,
   developerModeEnabledAtom,
@@ -142,6 +154,60 @@ function setInputValue(input: HTMLInputElement, value: string) {
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
   setter?.call(input, value);
   input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+const personalWorkspace = {
+  id: 'personal',
+  slug: 'octocat',
+  name: "octocat's workspace",
+  role: 'owner',
+};
+const teamWorkspace = { id: 'team', slug: 'acme', name: 'Acme', role: 'member' };
+
+function signedInPlatform(
+  workspaces: readonly object[],
+  options: {
+    activeWorkspaceId?: string | null;
+    setActive?: (id: string) => Promise<void>;
+    incomplete?: true;
+    state?: ReadonlyStore<WorkspacesState>;
+  } = {}
+) {
+  return {
+    ...TEST_CLOUD_PLATFORM,
+    identity: {
+      ...TEST_CLOUD_PLATFORM.identity,
+      session: createStaticStore<PlatformSessionState>({
+        status: 'authenticated',
+        user: { id: 'account' },
+      }),
+    },
+    workspaces: {
+      ...TEST_CLOUD_PLATFORM.workspaces,
+      state:
+        options.state ??
+        createStaticStore({
+          status: 'ready',
+          workspaces,
+          activeWorkspaceId:
+            options.activeWorkspaceId === undefined ? 'personal' : options.activeWorkspaceId,
+          ...(options.incomplete ? { incomplete: true } : {}),
+        } as never),
+      ...(options.setActive ? { setActive: options.setActive } : {}),
+    },
+  };
+}
+
+async function renderOverlay(root: Root | undefined, store: Store, platform: object) {
+  await act(async () => {
+    root?.render(
+      <PlatformContext.Provider value={platform as typeof TEST_CLOUD_PLATFORM}>
+        <Provider store={store}>
+          <OnboardingOverlay onCompleted={vi.fn()} />
+        </Provider>
+      </PlatformContext.Provider>
+    );
+  });
 }
 
 function findButton(container: HTMLElement, label: string): HTMLButtonElement {
@@ -219,36 +285,262 @@ describe('desktop onboarding flow', () => {
   });
 
   it('derives steps and repairs stale phases from platform capabilities', () => {
-    expect(getDesktopOnboardingSteps({ cloudAccount: false, multiWorkspace: false })).toEqual([
-      'ceremony',
-      'providers',
-      'projects',
-      'firstTask',
-    ]);
-    expect(getDesktopOnboardingSteps({ cloudAccount: true, multiWorkspace: true })).toEqual([
-      'ceremony',
-      'login',
-      'workspace',
-      'providers',
-      'projects',
-      'firstTask',
-    ]);
+    expect(
+      getDesktopOnboardingSteps({
+        cloudAccount: false,
+        multiWorkspace: false,
+        localWorkspaces: false,
+        soleWorkspace: false,
+      })
+    ).toEqual(['ceremony', 'providers', 'projects', 'firstTask']);
+    expect(
+      getDesktopOnboardingSteps({
+        cloudAccount: true,
+        multiWorkspace: true,
+        localWorkspaces: false,
+        soleWorkspace: false,
+      })
+    ).toEqual(['ceremony', 'login', 'workspace', 'providers', 'projects', 'firstTask']);
     expect(
       resolveDesktopOnboardingPhase('login', {
         cloudAccount: false,
         multiWorkspace: false,
+        localWorkspaces: false,
+        soleWorkspace: false,
         hasAgent: false,
         hasProject: false,
       })
     ).toBe('providers');
+    // Without an account, a desktop with local workspaces still offers signing in.
+    const local = {
+      cloudAccount: false,
+      multiWorkspace: false,
+      localWorkspaces: true,
+      soleWorkspace: false,
+    };
+    expect(getDesktopOnboardingSteps(local)).toEqual([
+      'ceremony',
+      'login',
+      'providers',
+      'projects',
+      'firstTask',
+    ]);
+    expect(
+      resolveDesktopOnboardingPhase('login', { ...local, hasAgent: false, hasProject: false })
+    ).toBe('login');
     expect(
       resolveDesktopOnboardingPhase('firstTask', {
         cloudAccount: false,
         multiWorkspace: false,
+        localWorkspaces: false,
+        soleWorkspace: false,
         hasAgent: true,
         hasProject: false,
       })
     ).toBe('projects');
+    const soleCloud = {
+      cloudAccount: true,
+      multiWorkspace: true,
+      localWorkspaces: false,
+      soleWorkspace: true,
+    };
+    expect(getDesktopOnboardingSteps(soleCloud)).toEqual([
+      'ceremony',
+      'login',
+      'providers',
+      'projects',
+      'firstTask',
+    ]);
+  });
+
+  it.each([
+    {
+      name: 'enters the only active workspace without asking',
+      workspaces: [personalWorkspace],
+      skips: true,
+    },
+    {
+      name: 'asks which workspace when there are several',
+      workspaces: [personalWorkspace, teamWorkspace],
+      skips: false,
+    },
+    {
+      name: 'asks for a sole workspace listed as encrypted',
+      workspaces: [{ ...personalWorkspace, contentMode: 'e2ee' }],
+      skips: false,
+    },
+    {
+      name: 'asks while the encrypted workspace directory has not answered',
+      workspaces: [personalWorkspace],
+      incomplete: true as const,
+      skips: false,
+    },
+    {
+      name: 'asks for a sole workspace with local encrypted evidence',
+      workspaces: [personalWorkspace],
+      localEvidence: true,
+      skips: false,
+    },
+  ])('$name', async ({ workspaces, skips, ...input }) => {
+    if ('localEvidence' in input) {
+      recordWorkspaceModeRejection(localStorage, 'account', personalWorkspace.id, 'e2ee');
+    }
+    store.set(desktopOnboardingPhaseAtom, 'workspace');
+    await renderOverlay(
+      root,
+      store,
+      signedInPlatform(workspaces, 'incomplete' in input ? { incomplete: input.incomplete } : {})
+    );
+    await act(async () => undefined);
+
+    if (skips) {
+      await vi.waitFor(() => expect(container.textContent).toContain('Connect a coding agent'));
+      expect(store.get(desktopOnboardingPhaseAtom)).toBe('providers');
+      expect(store.get(currentWorkspaceSlugAtom)).toBe('octocat');
+      expect(store.get(currentWorkspaceIdAtom)).toBe('personal');
+    } else {
+      expect(container.textContent).toContain('Choose your workspace');
+      expect(store.get(desktopOnboardingPhaseAtom)).toBe('workspace');
+    }
+  });
+
+  it('restores the sole workspace context when onboarding reloads past the Workspace step', async () => {
+    store.set(desktopOnboardingPhaseAtom, 'providers');
+    await renderOverlay(root, store, signedInPlatform([personalWorkspace]));
+
+    expect(store.get(currentWorkspaceIdAtom)).toBe('personal');
+    expect(container.textContent).toContain('Connect a coding agent');
+  });
+
+  it('stays on the create form when a timed-out activation finishes late', async () => {
+    vi.useFakeTimers();
+    try {
+      let finish: (() => void) | undefined;
+      const setActive = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            finish = resolve;
+          })
+      );
+      const state = createPlatformStore<WorkspacesState>({
+        status: 'ready',
+        workspaces: [personalWorkspace],
+        activeWorkspaceId: null,
+      });
+      store.set(desktopOnboardingPhaseAtom, 'workspace');
+      await renderOverlay(root, store, signedInPlatform([], { state, setActive }));
+      await act(async () => undefined);
+      expect(setActive).toHaveBeenCalledWith('personal');
+
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+      });
+      await act(async () => {
+        findButton(container, 'Create a new workspace').click();
+      });
+      await act(async () => {
+        finish?.();
+        state.set({
+          status: 'ready',
+          workspaces: [personalWorkspace],
+          activeWorkspaceId: 'personal',
+        });
+        await Promise.resolve();
+      });
+
+      expect(store.get(desktopOnboardingPhaseAtom)).toBe('workspace');
+      expect(container.textContent).toContain('Create a workspace');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not re-lock the step with an automatic confirm after a manual one times out', async () => {
+    vi.useFakeTimers();
+    try {
+      const setActive = vi.fn(() => new Promise<void>(() => undefined));
+      const inactive = {
+        status: 'ready' as const,
+        workspaces: [personalWorkspace],
+        activeWorkspaceId: null,
+      };
+      const state = createPlatformStore<WorkspacesState>({ ...inactive, incomplete: true });
+      store.set(desktopOnboardingPhaseAtom, 'workspace');
+      await renderOverlay(root, store, signedInPlatform([], { state, setActive }));
+      await act(async () => {
+        findButton(container, "octocat's workspace").click();
+      });
+      await act(async () => {
+        findButton(container, 'Next').click();
+      });
+      await act(async () => {
+        state.set(inactive);
+      });
+
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+      });
+      await act(async () => undefined);
+
+      expect(setActive).toHaveBeenCalledTimes(1);
+      expect(findButton(container, 'Next').disabled).toBe(false);
+      expect(findButton(container, 'Back').disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('activates a sole workspace that is not active yet, without asking', async () => {
+    const setActive = vi.fn(async (_id: string) => undefined);
+    store.set(desktopOnboardingPhaseAtom, 'workspace');
+    await renderOverlay(
+      root,
+      store,
+      signedInPlatform([personalWorkspace], { activeWorkspaceId: null, setActive })
+    );
+    await act(async () => undefined);
+
+    expect(setActive).toHaveBeenCalledWith('personal');
+    expect(store.get(desktopOnboardingPhaseAtom)).toBe('providers');
+    expect(store.get(currentWorkspaceIdAtom)).toBe('personal');
+  });
+
+  it('keeps the Workspace step retryable when activating the sole workspace fails', async () => {
+    const setActive = vi.fn(async (_id: string) => {
+      throw new Error('network down');
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    store.set(desktopOnboardingPhaseAtom, 'workspace');
+    await renderOverlay(
+      root,
+      store,
+      signedInPlatform([personalWorkspace], { activeWorkspaceId: null, setActive })
+    );
+    await act(async () => undefined);
+
+    expect(store.get(desktopOnboardingPhaseAtom)).toBe('workspace');
+    expect(container.textContent).toContain('Choose your workspace');
+    expect(findButton(container, 'Next').disabled).toBe(false);
+  });
+
+  it.each([
+    { from: 'providers', workspaces: [personalWorkspace] },
+    { from: 'workspace', workspaces: [personalWorkspace, teamWorkspace] },
+  ] as const)('goes Back from $from to the intro without passing sign-in', async (input) => {
+    store.set(desktopOnboardingPhaseAtom, input.from);
+    const visited: unknown[] = [];
+    const unsubscribe = store.sub(desktopOnboardingPhaseAtom, () => {
+      visited.push(store.get(desktopOnboardingPhaseAtom));
+    });
+    await renderOverlay(root, store, signedInPlatform(input.workspaces));
+
+    await act(async () => {
+      findButton(container, 'Back').click();
+    });
+    unsubscribe();
+
+    expect(visited).not.toContain('login');
+    expect(store.get(desktopOnboardingPhaseAtom)).toBe('ceremony');
   });
 
   it.each(['unknown', 'provisional'] as const)(
@@ -984,6 +1276,332 @@ describe('desktop onboarding flow', () => {
 
     expect(onCompleted).toHaveBeenCalledOnce();
     expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(true);
+  });
+
+  it('renders segmented setup step progress excluding ceremony and aligns Summary to the final step', async () => {
+    const localOnlySteps = getDesktopOnboardingSteps({
+      cloudAccount: false,
+      multiWorkspace: false,
+      localWorkspaces: false,
+      soleWorkspace: false,
+    });
+    await act(async () => {
+      root?.render(
+        <OnboardingStepsProvider steps={localOnlySteps}>
+          <ProvidersScreenView
+            configs={[]}
+            testStatuses={{}}
+            noLocalMachine={false}
+            onEdit={vi.fn()}
+            onTest={vi.fn()}
+            onDelete={vi.fn()}
+            onAdd={vi.fn()}
+            onBack={vi.fn()}
+            onSkip={vi.fn()}
+            onNext={vi.fn()}
+          />
+        </OnboardingStepsProvider>
+      );
+    });
+
+    const progress = container.querySelector('[role="progressbar"]');
+    expect(progress?.getAttribute('aria-valuenow')).toBe('1');
+    expect(progress?.getAttribute('aria-valuemin')).toBe('1');
+    expect(progress?.getAttribute('aria-valuemax')).toBe('3');
+    expect(container.textContent).toContain('Step 1 of 3');
+
+    const localWorkspaceSteps = getDesktopOnboardingSteps({
+      cloudAccount: false,
+      multiWorkspace: false,
+      localWorkspaces: true,
+      soleWorkspace: false,
+    });
+    await act(async () => {
+      root?.render(
+        <OnboardingStepsProvider steps={localWorkspaceSteps}>
+          <ProvidersScreenView
+            configs={[]}
+            testStatuses={{}}
+            noLocalMachine={false}
+            onEdit={vi.fn()}
+            onTest={vi.fn()}
+            onDelete={vi.fn()}
+            onAdd={vi.fn()}
+            onBack={vi.fn()}
+            onSkip={vi.fn()}
+            onNext={vi.fn()}
+          />
+        </OnboardingStepsProvider>
+      );
+    });
+
+    const workspaceProgress = container.querySelector('[role="progressbar"]');
+    expect(workspaceProgress?.getAttribute('aria-valuenow')).toBe('2');
+    expect(workspaceProgress?.getAttribute('aria-valuemax')).toBe('4');
+    expect(container.textContent).toContain('Step 2 of 4');
+
+    await act(async () => {
+      root?.render(
+        <OnboardingStepsProvider steps={localWorkspaceSteps}>
+          <SummaryScreen agentState="missing" onBack={vi.fn()} onComplete={vi.fn()} />
+        </OnboardingStepsProvider>
+      );
+    });
+
+    const summaryProgress = container.querySelector('[role="progressbar"]');
+    expect(summaryProgress?.getAttribute('aria-valuenow')).toBe('4');
+    expect(summaryProgress?.getAttribute('aria-valuemax')).toBe('4');
+    expect(container.textContent).toContain('Step 4 of 4');
+  });
+
+  it('demotes Add another Agent to secondary once providers exist and disables +N more without local machine', async () => {
+    const config = {
+      id: 'cfg-1' as AgentConfigId,
+      machineId,
+      name: 'Codex',
+      description: undefined,
+      cliType: 'builtin' as const,
+      agentType: 'codex' as const,
+      env: {},
+    };
+
+    await act(async () => {
+      root?.render(
+        <ProvidersScreenView
+          configs={[]}
+          testStatuses={{}}
+          noLocalMachine={false}
+          onEdit={vi.fn()}
+          onTest={vi.fn()}
+          onDelete={vi.fn()}
+          onAdd={vi.fn()}
+          onBack={vi.fn()}
+          onSkip={vi.fn()}
+          onNext={vi.fn()}
+        />
+      );
+    });
+    expect(findButton(container, 'Add your first Agent').dataset.variant).toBe('primary');
+
+    await act(async () => {
+      root?.render(
+        <ProvidersScreenView
+          configs={[config]}
+          testStatuses={{}}
+          noLocalMachine={false}
+          onEdit={vi.fn()}
+          onTest={vi.fn()}
+          onDelete={vi.fn()}
+          onAdd={vi.fn()}
+          onBack={vi.fn()}
+          onSkip={vi.fn()}
+          onNext={vi.fn()}
+        />
+      );
+    });
+
+    expect(findButton(container, 'Add another Agent').dataset.variant).toBe('secondary');
+    expect(findButton(container, 'Next').dataset.variant).toBe('primary');
+
+    await act(async () => {
+      root?.render(
+        <ProvidersScreenView
+          configs={[]}
+          testStatuses={{}}
+          noLocalMachine
+          onEdit={vi.fn()}
+          onTest={vi.fn()}
+          onDelete={vi.fn()}
+          onAdd={vi.fn()}
+          onBack={vi.fn()}
+          onSkip={vi.fn()}
+          onNext={vi.fn()}
+        />
+      );
+    });
+
+    const moreButton = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => /\+\d+\s+more/.test(btn.textContent ?? '')
+    );
+    expect(moreButton?.disabled).toBe(true);
+  });
+
+  it('supports ceremony beat navigation, keyboard stepping, Skip intro, and pauses auto-advance on manual step', async () => {
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        root?.render(
+          <TestCloudPlatformProvider>
+            <Provider store={store}>
+              <OnboardingOverlay onCompleted={vi.fn()} />
+            </Provider>
+          </TestCloudPlatformProvider>
+        );
+      });
+
+      const progressGroup = container.querySelector('[aria-label="Intro progress"]');
+      expect(progressGroup).not.toBeNull();
+      const pills = Array.from(progressGroup!.querySelectorAll<HTMLButtonElement>('button'));
+      expect(pills).toHaveLength(4);
+      expect(pills[0]?.getAttribute('aria-current')).toBe('step');
+
+      const prevBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Previous step"]'
+      );
+      const nextBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Next step"]');
+      expect(prevBtn?.disabled).toBe(true);
+      expect(nextBtn?.disabled).toBe(false);
+      expect(container.textContent).not.toContain('Configure Lody');
+
+      // Step forward via Next button — pauses auto-advance.
+      await act(async () => {
+        nextBtn!.click();
+      });
+      expect(container.textContent).toContain('Step away with confidence.');
+      expect(pills[1]?.getAttribute('aria-current')).toBe('step');
+      expect(prevBtn?.disabled).toBe(false);
+
+      // Even after 10 seconds, manual step keeps auto-advance paused on beat 1.
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(pills[1]?.getAttribute('aria-current')).toBe('step');
+
+      // ArrowRight advances to beat 2; ArrowLeft steps back to beat 1.
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      });
+      expect(pills[2]?.getAttribute('aria-current')).toBe('step');
+      expect(container.textContent).toContain('Pick up anytime.');
+
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+      });
+      expect(pills[1]?.getAttribute('aria-current')).toBe('step');
+
+      // Previous step button returns to beat 0 and disables itself at the start.
+      await act(async () => {
+        prevBtn!.click();
+      });
+      expect(pills[0]?.getAttribute('aria-current')).toBe('step');
+      expect(prevBtn?.disabled).toBe(true);
+
+      // Skip intro jumps to beat 4 and reveals Configure Lody while hiding Next and Skip.
+      await act(async () => {
+        findButton(container, 'Skip intro').click();
+      });
+      expect(pills[3]?.getAttribute('aria-current')).toBe('step');
+      expect(container.textContent).toContain('Configure Lody');
+      expect(container.querySelector('button[aria-label="Next step"]')).toBeNull();
+
+      // Users can still revisit beat 0 from beat 4.
+      await act(async () => {
+        pills[0]!.click();
+      });
+      expect(pills[0]?.getAttribute('aria-current')).toBe('step');
+      expect(container.textContent).not.toContain('Configure Lody');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('renders ThemeScreenView preview swatches, commits mode on click only, and avoids hardcoded light inline backdrop/veil styles', async () => {
+    const onModeChange = vi.fn();
+    const onBack = vi.fn();
+    const onNext = vi.fn();
+
+    await act(async () => {
+      root?.render(
+        <ThemeScreenView mode="dark" onModeChange={onModeChange} onBack={onBack} onNext={onNext} />
+      );
+    });
+
+    const stage = container.querySelector<HTMLElement>('[data-onboarding-stage="theme"]');
+    expect(stage).not.toBeNull();
+    // Backdrop must be token-driven via StyleX rather than an inline light-mode radial gradient.
+    const backdrop = stage!.querySelector<HTMLElement>(':scope > [aria-hidden="true"]');
+    expect(backdrop).not.toBeNull();
+    expect(backdrop!.style.backgroundImage).toBe('');
+
+    const radiogroup = container.querySelector<HTMLElement>('[role="radiogroup"]');
+    expect(radiogroup).not.toBeNull();
+    const labelledBy = radiogroup!.getAttribute('aria-labelledby');
+    expect(labelledBy).toBeTruthy();
+    expect(document.getElementById(labelledBy!)?.textContent).toBe('Mode');
+
+    const radios = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
+    expect(radios.map((radio) => radio.textContent)).toEqual(['Light', 'Dark', 'System']);
+    expect(radios.map((radio) => radio.getAttribute('aria-checked'))).toEqual([
+      'false',
+      'true',
+      'false',
+    ]);
+
+    // Each card renders a decorative preview swatch; System splits light and dark halves.
+    const lightSwatch = radios[0]!.querySelector('[data-theme-swatch="light"]');
+    const darkSwatch = radios[1]!.querySelector('[data-theme-swatch="dark"]');
+    const systemSwatch = radios[2]!.querySelector('[data-theme-swatch="system"]');
+    expect(lightSwatch?.getAttribute('aria-hidden')).toBe('true');
+    expect(darkSwatch?.getAttribute('aria-hidden')).toBe('true');
+    expect(systemSwatch?.getAttribute('aria-hidden')).toBe('true');
+    expect(
+      Array.from(lightSwatch!.querySelectorAll('[data-theme-swatch-tone]')).map((el) =>
+        el.getAttribute('data-theme-swatch-tone')
+      )
+    ).toEqual(['light']);
+    expect(
+      Array.from(darkSwatch!.querySelectorAll('[data-theme-swatch-tone]')).map((el) =>
+        el.getAttribute('data-theme-swatch-tone')
+      )
+    ).toEqual(['dark']);
+    expect(
+      Array.from(systemSwatch!.querySelectorAll('[data-theme-swatch-tone]')).map((el) =>
+        el.getAttribute('data-theme-swatch-tone')
+      )
+    ).toEqual(['light', 'dark']);
+
+    // Hover does not preview; click commits the selected mode.
+    await act(async () => {
+      radios[0]!.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    });
+    expect(onModeChange).not.toHaveBeenCalled();
+
+    await act(async () => {
+      radios[0]!.click();
+      radios[2]!.click();
+    });
+    expect(onModeChange.mock.calls).toEqual([['light'], ['system']]);
+
+    await act(async () => {
+      findButton(container, 'Back').click();
+      findButton(container, 'Next').click();
+    });
+    expect(onBack).toHaveBeenCalledOnce();
+    expect(onNext).toHaveBeenCalledOnce();
+
+    // When the stage veil mounts beside the product preview, its background is also token-driven.
+    await act(async () => {
+      root?.render(
+        <TestCloudPlatformProvider>
+          <OnboardingShellHost>
+            <OnboardingShell stepKey="appearance" title="Appearance">
+              <div>Content</div>
+            </OnboardingShell>
+          </OnboardingShellHost>
+        </TestCloudPlatformProvider>
+      );
+    });
+    const appearanceStage = container.querySelector<HTMLElement>(
+      '[data-onboarding-stage="appearance"]'
+    );
+    expect(appearanceStage).not.toBeNull();
+    const ariaHiddenLayers = Array.from(
+      appearanceStage!.querySelectorAll<HTMLElement>(':scope > [aria-hidden="true"]')
+    );
+    expect(ariaHiddenLayers.length).toBe(2);
+    for (const layer of ariaHiddenLayers) {
+      expect(layer.style.backgroundImage).toBe('');
+    }
   });
 });
 

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
+import http from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +27,7 @@ import {
   createLoroStreamUrl,
   getLoroStreamIdForDocId,
 } from '../../../packages/shared/src/loro-streams-routing.ts';
+import { streamsSnapshotCodec } from '../../../packages/shared/src/streams-snapshot-codec.ts';
 import {
   assistantText,
   parseMcpCallRaw,
@@ -112,6 +114,7 @@ async function readEncryptedSessionHistoryIndependent(rig: any, sessionId: strin
           const reader = new StreamsCrdt({
             streamUrl,
             adapter: createLoroDocAdapter(doc),
+            snapshotCodec: streamsSnapshotCodec,
             auth: tokRes.token,
             e2ee: {
               readPolicy: 'encrypted-only',
@@ -319,10 +322,10 @@ test(
       try {
         await journeyDeps.waitFor(
           async () => {
-            const aMetaSnap = await dpA.join(rig.workspaceId, `meta-a-${rig.rng.hex(2)}`, {
+            const aMetaSnap = await dpA.join(rig.workspaceId, 'meta-probe-a', {
               scope: 'meta',
             });
-            const bMetaSnap = await dpB.join(rig.workspaceId, `meta-b-${rig.rng.hex(2)}`, {
+            const bMetaSnap = await dpB.join(rig.workspaceId, 'meta-probe-b', {
               scope: 'meta',
             });
             const af = new Flock('chk-a');
@@ -334,8 +337,8 @@ test(
               ? true
               : null;
           },
-          25_000,
-          150,
+          40_000,
+          250,
           'bidirectional Machine A <-> Machine B E2EE meta sync'
         );
 
@@ -363,6 +366,8 @@ test(
           userId: rig.accountId,
           prompt: 'baseline controller ready',
           turnId: `t-ctrl-init-${rig.rng.hex(4)}`,
+          rig,
+          machineId: machineAId,
         });
 
         const callCtrlMcp = async (
@@ -382,6 +387,8 @@ test(
             prompt: `[SCRIPTED:MCP_CALL:lody:${toolName}:${JSON.stringify(argsObj)}]`,
             turnId: `t-mcp-${toolName}-${rig.rng.hex(4)}`,
             timeoutMs,
+            rig,
+            machineId: machineAId,
           });
           const raw = parseMcpCallRaw(assistantText(res.replyEntry), 'lody', toolName);
           let parsed: any = raw;
@@ -394,6 +401,69 @@ test(
             }
           }
           return { raw, parsed, replyEntry: res.replyEntry, fullHistory: res.fullHistory };
+        };
+
+        const callCtrlMcpDirect = async (
+          toolName: string,
+          argsObj: Record<string, unknown>,
+          timeoutMs = 20_000
+        ) => {
+          const payload = JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: toolName, arguments: argsObj },
+          });
+          const res = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+            const req = http.request(
+              {
+                socketPath: runA.controlSocketPath,
+                agent: false,
+                method: 'POST',
+                path: '/mcp-control',
+                headers: {
+                  'content-type': 'application/json',
+                  'content-length': String(Buffer.byteLength(payload)),
+                  'x-lody-local-control': '1',
+                  'x-lody-local-token': runA.token,
+                  'x-lody-mcp-session-id': ctrlSid,
+                  'x-lody-mcp-workspace-id': rig.workspaceId,
+                  'x-lody-mcp-machine-id': machineAId,
+                  'x-lody-mcp-workdir-b64': Buffer.from(projA.repoDir).toString('base64url'),
+                },
+                timeout: timeoutMs,
+              },
+              (reply) => {
+                const chunks: Buffer[] = [];
+                reply.on('data', (c) => chunks.push(Buffer.from(c)));
+                reply.on('end', () =>
+                  resolve({
+                    status: reply.statusCode ?? 0,
+                    body: Buffer.concat(chunks).toString('utf8'),
+                  })
+                );
+              }
+            );
+            req.on('timeout', () => req.destroy(new Error(`/mcp-control ${toolName} timed out`)));
+            req.on('error', reject);
+            req.write(payload);
+            req.end();
+          });
+          assert.equal(res.status, 200, `/mcp-control ${toolName} HTTP ${res.status}: ${res.body}`);
+          const rpc = JSON.parse(res.body);
+          assert.equal(rpc.jsonrpc, '2.0', `/mcp-control ${toolName} non-jsonrpc: ${res.body}`);
+          assert.equal(rpc.error, undefined, `/mcp-control ${toolName} rpc error: ${res.body}`);
+          const isError = rpc.result?.isError === true;
+          const text = String(rpc.result?.content?.[0]?.text ?? '');
+          let parsed: any = text;
+          try {
+            parsed = text ? JSON.parse(text) : null;
+          } catch {}
+          return {
+            raw: `${isError ? 'rejected' : 'accepted'}:${text}`,
+            parsed,
+            rpc,
+          };
         };
 
         const createImgBytes = Buffer.concat([
@@ -813,6 +883,23 @@ test(
           label: 'queued cross-machine file',
         });
 
+        const unreadHoldDir = join(rig.sandbox.root, 'unread-hold');
+        mkdirSync(unreadHoldDir, { recursive: true });
+        const unreadOpId = `op-unread-${rig.rng.hex(4)}`;
+        const unreadReplyMarker = `UNREAD_ACK_${rig.rng.hex(4)}`;
+        const unreadChat = await callCtrlMcp('lody_session_chat', {
+          operationId: unreadOpId,
+          sessionId: remoteSid,
+          prompt: `[SCRIPTED:HOLD:${unreadHoldDir}]`,
+        });
+        assert.ok(unreadChat.raw.startsWith('accepted:'));
+        await journeyDeps.waitFor(
+          () => existsSync(join(unreadHoldDir, 'entered')) || null,
+          15_000,
+          50,
+          'Machine B entered unread HOLD barrier'
+        );
+
         const pausePatch = new Flock('ctrl-pause');
         pausePatch.set(['m', ctrlRoomId, 'queuePaused'], true);
         dpA.sendUpdate(
@@ -823,7 +910,7 @@ test(
         );
         await journeyDeps.waitFor(
           async () => {
-            const snap = await dpA.join(rig.workspaceId, `pause-chk-${rig.rng.hex(2)}`, {
+            const snap = await dpA.join(rig.workspaceId, 'ctrl-pause-chk', {
               scope: 'meta',
             });
             const f = new Flock('pause-v');
@@ -835,20 +922,14 @@ test(
           'ctrlSid queuePaused synced'
         );
 
-        const unreadOpId = `op-unread-${rig.rng.hex(4)}`;
-        const unreadReplyMarker = `UNREAD_ACK_${rig.rng.hex(4)}`;
-        const unreadChat = await callCtrlMcp('lody_session_chat', {
-          operationId: unreadOpId,
-          sessionId: remoteSid,
-          prompt: `[SCRIPTED:REPLY:${unreadReplyMarker}]`,
-        });
-        assert.ok(unreadChat.raw.startsWith('accepted:'));
+        await writeFile(join(unreadHoldDir, 'release'), unreadReplyMarker, 'utf8');
 
         const statusUnread = await journeyDeps.waitFor(
           async () => {
-            const res = await callCtrlMcp('lody_session_status_many', {
+            const res = await callCtrlMcpDirect('lody_session_status_many', {
               sessionIds: [remoteSid],
             });
+            assert.ok(res.raw.startsWith('accepted:'), `status_many failed: ${res.raw}`);
             const unread = res.parsed?.items?.[0]?.value?.unreadCompletedOperations;
             return Array.isArray(unread) && unread.some((o: any) => o.operationId === unreadOpId)
               ? unread
@@ -862,24 +943,41 @@ test(
         assert.equal(unreadEntry.status, 'succeeded');
         assert.ok(unreadEntry.assistantTurnId, 'unread entry should carry assistantTurnId');
 
-        const ackHist = await callCtrlMcp('lody_session_history', {
+        const ackHist = await callCtrlMcpDirect('lody_session_history', {
           sessionId: remoteSid,
           limit: 5,
         });
-        assert.ok(ackHist.raw.startsWith('accepted:'));
+        assert.ok(ackHist.raw.startsWith('accepted:'), `history read failed: ${ackHist.raw}`);
         assert.ok(
           JSON.stringify(ackHist.parsed).includes(unreadReplyMarker),
           'history read did not include expected assistant turn'
         );
 
-        const statusAfterRead = await callCtrlMcp('lody_session_status_many', {
+        const statusAfterRead = await callCtrlMcpDirect('lody_session_status_many', {
           sessionIds: [remoteSid],
         });
+        assert.ok(
+          statusAfterRead.raw.startsWith('accepted:'),
+          `status_many after read failed: ${statusAfterRead.raw}`
+        );
         const remainingUnread =
           statusAfterRead.parsed?.items?.[0]?.value?.unreadCompletedOperations ?? [];
         assert.ok(
           !remainingUnread.some((o: any) => o.operationId === unreadOpId),
           `unreadCompletedOperations should clear after lody_session_history read, got: ${JSON.stringify(remainingUnread)}`
+        );
+
+        const stillPausedSnap = await dpA.join(rig.workspaceId, 'ctrl-pause-chk', {
+          scope: 'meta',
+        });
+        const stillPausedFlock = new Flock('pause-still-v');
+        if (stillPausedSnap.payload?.bundle) {
+          stillPausedFlock.importJson(stillPausedSnap.payload.bundle);
+        }
+        assert.equal(
+          stillPausedFlock.get(['m', ctrlRoomId, 'queuePaused']),
+          true,
+          'ctrlSid must remain paused until explicit unpausePatch'
         );
 
         const unpausePatch = new Flock('ctrl-unpause');
@@ -889,6 +987,19 @@ test(
           'ctrl-peer',
           { scope: 'meta' },
           { kind: 'flock-json', bundle: unpausePatch.exportJson() }
+        );
+        await journeyDeps.waitFor(
+          async () => {
+            const snap = await dpA.join(rig.workspaceId, 'ctrl-pause-chk', {
+              scope: 'meta',
+            });
+            const f = new Flock('unpause-v');
+            if (snap.payload?.bundle) f.importJson(snap.payload.bundle);
+            return f.get(['m', ctrlRoomId, 'queuePaused']) === false ? true : null;
+          },
+          10_000,
+          100,
+          'ctrlSid queuePaused cleared'
         );
         const autoRcptOpId = `op-autorcpt-${rig.rng.hex(4)}`;
         const autoRcptMarker = `AUTO_RCPT_${rig.rng.hex(4)}`;

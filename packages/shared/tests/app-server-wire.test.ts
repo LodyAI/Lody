@@ -6,8 +6,6 @@ import {
   MAX_REASSEMBLED_MESSAGE_BYTES,
   MAX_WIRE_FRAME_HEADER_BYTES,
   MAX_WIRE_FRAME_PAYLOAD_BYTES,
-  OUTBOUND_BYTE_BUDGET_BYTES,
-  OUTBOUND_MESSAGE_BUDGET,
   WIRE_FLAG_CAS_REF,
   WIRE_FLAG_COMPRESSED,
   WIRE_FLAG_CONTINUATION,
@@ -17,14 +15,15 @@ import {
   WireFrameReassembler,
   WireFrameStreamDecoder,
   WireMessageStreamDecoder,
-  WireOutboundScheduler,
   WireProtocolError,
   WireSeqAckWindow,
   createControlWireFrame,
   decodeWireFrame,
   encodeWireFrame,
   encodeWireText,
+  estimateJsonWireBytes,
   extractPipeIpcPath,
+  measurePortMessageBytes,
   parsePortClientMessage,
   parsePortServerMessage,
   splitIntoWireChunks,
@@ -187,66 +186,66 @@ describe('app-server-wire', () => {
     expect(WIRE_FLAG_CONTINUATION).toBe(0x02);
   });
 
-  it('schedules P0 > P1 > P2 priorities and enforces 16 MiB / 4096 outbound budgets', () => {
-    const scheduler = new WireOutboundScheduler();
-    expect(scheduler.byteBudgetRemaining).toBe(OUTBOUND_BYTE_BUDGET_BYTES);
-    expect(scheduler.messageBudgetRemaining).toBe(OUTBOUND_MESSAGE_BUDGET);
-
-    scheduler.enqueue({
-      kind: 'doc_open_snapshot',
-      flags: WIRE_FLAG_FIN,
-      seqId: 1,
-      ackId: 0,
-      streamId: 1,
-      header: { priority: 'p2' },
-      payload: encodeWireText('p2-snapshot'),
-    });
-    scheduler.enqueue({
-      kind: 'rpc_json',
-      flags: WIRE_FLAG_FIN,
-      seqId: 2,
-      ackId: 0,
-      streamId: 2,
-      header: { priority: 'p1' },
-      payload: encodeWireText('p1-rpc'),
-    });
-    scheduler.enqueue(createControlWireFrame('ping', 2));
-
-    const drained = scheduler.drain();
-    expect(drained.map((f) => f.kind)).toEqual(['ping', 'rpc_json', 'doc_open_snapshot']);
-    expect(scheduler.queuedCount).toBe(0);
-    expect(scheduler.bufferedBytes).toBe(0);
-
-    const tinyBudget = new WireOutboundScheduler({ maxBytes: 100, maxMessages: 2 });
-    tinyBudget.enqueue({
-      kind: 'rpc_json',
-      flags: WIRE_FLAG_FIN,
-      seqId: 1,
-      ackId: 0,
-      streamId: 1,
-      payload: new Uint8Array(40),
-    });
+  it('rejects > 16 MiB multi-chunk reassembly and enforces MAX_ACTIVE_REASSEMBLY_STREAMS (256)', () => {
+    const reassembler = new WireFrameReassembler();
+    const maxChunk = new Uint8Array(MAX_WIRE_FRAME_PAYLOAD_BYTES);
+    const chunkCount = MAX_REASSEMBLED_MESSAGE_BYTES / MAX_WIRE_FRAME_PAYLOAD_BYTES;
+    expect(
+      reassembler.push({
+        kind: 'doc_open_snapshot',
+        flags: 0,
+        seqId: 1,
+        ackId: 0,
+        streamId: 1,
+        payload: maxChunk,
+      })
+    ).toBeNull();
+    for (let i = 1; i < chunkCount; i += 1) {
+      expect(
+        reassembler.push({
+          kind: 'doc_open_snapshot',
+          flags: WIRE_FLAG_CONTINUATION,
+          seqId: i + 1,
+          ackId: 0,
+          streamId: 1,
+          payload: maxChunk,
+        })
+      ).toBeNull();
+    }
     expect(() =>
-      tinyBudget.enqueueMany([
-        {
-          kind: 'rpc_json',
-          flags: WIRE_FLAG_FIN,
-          seqId: 2,
+      reassembler.push({
+        kind: 'doc_open_snapshot',
+        flags: WIRE_FLAG_CONTINUATION | WIRE_FLAG_FIN,
+        seqId: chunkCount + 1,
+        ackId: 0,
+        streamId: 1,
+        payload: new Uint8Array(1),
+      })
+    ).toThrowError(/16 MiB cap/);
+
+    const streamCapReassembler = new WireFrameReassembler();
+    for (let streamId = 1; streamId <= MAX_ACTIVE_REASSEMBLY_STREAMS; streamId += 1) {
+      expect(
+        streamCapReassembler.push({
+          kind: 'doc_remote_update',
+          flags: 0,
+          seqId: streamId,
           ackId: 0,
-          streamId: 1,
-          payload: new Uint8Array(30),
-        },
-        {
-          kind: 'rpc_json',
-          flags: WIRE_FLAG_FIN,
-          seqId: 3,
-          ackId: 0,
-          streamId: 1,
-          payload: new Uint8Array(30),
-        },
-      ])
-    ).toThrowError(WireProtocolError);
-    expect(tinyBudget.queuedCount).toBe(1);
+          streamId,
+          payload: new Uint8Array([1]),
+        })
+      ).toBeNull();
+    }
+    expect(() =>
+      streamCapReassembler.push({
+        kind: 'doc_remote_update',
+        flags: 0,
+        seqId: 999,
+        ackId: 0,
+        streamId: MAX_ACTIVE_REASSEMBLY_STREAMS + 1,
+        payload: new Uint8Array([1]),
+      })
+    ).toThrowError(/maximum concurrent reassembly streams/);
   });
 
   it('tracks seq/ack watermarks, wraparound, and bounded replay after resume', () => {
@@ -334,11 +333,15 @@ describe('app-server-wire', () => {
     expect(channel.queuedCount).toBe(1);
     expect(channel.queuedBytes).toBe(500);
 
-    expect(channel.applyAck({ connectionEpoch: 99, totalConsumedBytes: 600, bytes: 600 })).toEqual([]);
+    expect(channel.applyAck({ connectionEpoch: 99, totalConsumedBytes: 600, bytes: 600 })).toEqual(
+      []
+    );
     const drained = channel.applyAck({ connectionEpoch: 1, totalConsumedBytes: 600, bytes: 600 });
     expect(drained.map((d) => d.item.tag)).toEqual(['rpc-2']);
     expect(channel.available + channel.inFlight).toBe(1024);
-    expect(channel.applyAck({ connectionEpoch: 1, totalConsumedBytes: 600, bytes: 600 })).toEqual([]);
+    expect(channel.applyAck({ connectionEpoch: 1, totalConsumedBytes: 600, bytes: 600 })).toEqual(
+      []
+    );
 
     const r3 = channel.trySendOrEnqueue({ tag: 'rpc-3' }, 600, 'req-3');
     expect(r3.status).toBe('queued');
@@ -364,5 +367,107 @@ describe('app-server-wire', () => {
       bytes: 50,
     });
     expect(extractPipeIpcPath('12345')).toBe('12345');
+  });
+
+  it('estimates UTF-8 JSON wire bytes without serialization for primitives, Unicode, binary, cycles, and caps', () => {
+    const exact = (value: unknown) => encodeWireText(JSON.stringify(value)).byteLength;
+
+    const samples: unknown[] = [
+      null,
+      true,
+      false,
+      0,
+      -0,
+      42,
+      -1234567890,
+      Number.MAX_SAFE_INTEGER,
+      Number.MIN_SAFE_INTEGER,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      '',
+      'hello world',
+      'quotes " and \\ and \n\r\t\b\f and \u0001\u001f',
+      'café naïve',
+      '你好世界',
+      'emoji 🚀👨‍💻',
+      'lone high \ud800 and low \udc00',
+      [],
+      [1, 'two', true, null, undefined, { nested: ['α', '中', '😀'] }],
+      { a: 1, b: undefined, c: 'ok', d: { e: [true, false, null] }, '键\n"': '值' },
+      {
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'client/execute',
+        params: {
+          command: { domain: 'extended', action: 'open', payload: { workspaceId: 'ws-1' } },
+        },
+      },
+    ];
+    for (const sample of samples) {
+      expect(estimateJsonWireBytes(sample)).toBe(exact(sample));
+    }
+
+    // Non-integer floats stay conservative (>= exact) without allocating.
+    for (const num of [0.5, -3.141592653589793, 1.2345678901234567e-300, -1.7976931348623157e308]) {
+      const est = estimateJsonWireBytes(num);
+      expect(est).toBeGreaterThanOrEqual(exact(num));
+      expect(est).toBeLessThanOrEqual(25);
+    }
+
+    // Binary views and ArrayBuffers report raw byteLength.
+    expect(estimateJsonWireBytes(new Uint8Array(1234))).toBe(1234);
+    expect(estimateJsonWireBytes(new ArrayBuffer(512))).toBe(512);
+    expect(estimateJsonWireBytes(new Int16Array(16))).toBe(32);
+    expect(estimateJsonWireBytes(new Date(0))).toBe(exact(new Date(0).toISOString()));
+
+    // Respects maxBytes cap and stops early.
+    const big = '中'.repeat(10_000);
+    expect(estimateJsonWireBytes(big, 1024)).toBe(1024);
+    expect(estimateJsonWireBytes({ payload: big })).toBe(exact({ payload: big }));
+
+    // Handles cycles and deep nesting safely with a bounded positive result by default.
+    const cyclic: Record<string, unknown> = { a: 1 };
+    cyclic.self = cyclic;
+    const cyclicBytes = estimateJsonWireBytes(cyclic, 4096);
+    expect(cyclicBytes).toBeGreaterThan(0);
+    expect(cyclicBytes).toBeLessThanOrEqual(4096);
+    expect(estimateJsonWireBytes({ seq: 1n })).toBeGreaterThan(0);
+
+    // strictJson rejects BigInt and circular structures (even under a small cap) while allowing Uint8Array.
+    expect(() =>
+      estimateJsonWireBytes({ patch: { seq: 1n } }, 4096, { strictJson: true })
+    ).toThrowError(TypeError);
+    expect(() => estimateJsonWireBytes(cyclic, 16, { strictJson: true })).toThrowError(TypeError);
+    expect(() =>
+      estimateJsonWireBytes({ huge: 'x'.repeat(2048), bad: 1n }, 64, { strictJson: true })
+    ).toThrowError(TypeError);
+    expect(estimateJsonWireBytes(new Uint8Array(32), 4096, { strictJson: true })).toBe(32);
+
+    let deep: Record<string, unknown> = { leaf: 'x' };
+    for (let i = 0; i < 100; i += 1) {
+      deep = { next: deep };
+    }
+    const deepBytes = estimateJsonWireBytes(deep, 4096);
+    expect(deepBytes).toBeGreaterThan(0);
+    expect(deepBytes).toBeLessThanOrEqual(4096);
+
+    // measurePortMessageBytes honors creditBytes, uses payload length for binary, and falls back to estimateJsonWireBytes.
+    expect(measurePortMessageBytes({ type: 'credit', bytes: 100 })).toBe(0);
+    expect(
+      measurePortMessageBytes({ type: 'rpc-notification', method: 'm', creditBytes: 77 })
+    ).toBe(77);
+    expect(
+      measurePortMessageBytes({
+        type: 'binary',
+        kind: 'doc_local_update',
+        payload: new Uint8Array(250),
+      })
+    ).toBe(250);
+    const note = {
+      type: 'rpc-notification' as const,
+      method: 'desktop-workspace/event',
+      params: { ok: true },
+    };
+    expect(measurePortMessageBytes(note)).toBe(exact(note));
   });
 });

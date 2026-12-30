@@ -37,10 +37,15 @@ import {
   useAgentRoleMentionItems,
   type AgentRoleMentionItem,
 } from '@/components/mentions/mention-agent-role-source';
+import {
+  hydrateBotMentionsFromText,
+  useBotMentionItems,
+  type BotMentionItem,
+} from '@/components/mentions/mention-bot-source';
 import { applyAgentRoleEmojiChip } from '@/components/mentions/mention-chips';
 import {
   buildAttachmentMentionInsertRequests,
-  removeAttachmentMentionsFromDraft,
+  getAttachmentMentionRemovalSpans,
   type ComposerAttachmentMentionItem,
 } from '@/components/mentions/mention-attachment-source';
 import { toPathMentionInsertion, type PathMentionInsertion } from '@/lib/dropped-local-path';
@@ -128,6 +133,8 @@ function TwoLevelMentionMenu({
   commandsEnabled,
   enableAgentRoleMentions,
   agentRoleItems,
+  enableBotMentions,
+  botItems,
   attachmentItems,
   pinAttachmentsOnRoot,
   surface,
@@ -163,6 +170,8 @@ function TwoLevelMentionMenu({
   commandsEnabled: boolean;
   enableAgentRoleMentions: boolean;
   agentRoleItems: readonly AgentRoleMentionItem[];
+  enableBotMentions: boolean;
+  botItems: readonly BotMentionItem[];
   attachmentItems?: readonly ComposerAttachmentMentionItem[];
   pinAttachmentsOnRoot?: boolean;
   surface: MentionSurface;
@@ -361,6 +370,11 @@ function TwoLevelMentionMenu({
     [agentRoleItems, enableAgentRoleMentions]
   );
 
+  const botSource = React.useMemo<NonNullable<MentionCategorySources['bot']>>(
+    () => ({ enabled: enableBotMentions, items: botItems }),
+    [botItems, enableBotMentions]
+  );
+
   const referencedAttachmentIds = React.useMemo(
     () =>
       new Set(
@@ -397,6 +411,7 @@ function TwoLevelMentionMenu({
         skill: templateScope ? { ...skillSource, enabled: true } : skillSource,
         session: sessionSource,
         agentRole: templateScope ? { ...agentRoleSource, enabled: true } : agentRoleSource,
+        bot: templateScope ? undefined : botSource,
         command:
           isCommandMenuTrigger(context.trigger) && !/^[/、]\S*$/.test(context.inputValue)
             ? undefined
@@ -406,6 +421,7 @@ function TwoLevelMentionMenu({
       [
         attachmentSource,
         agentRoleSource,
+        botSource,
         context.trigger,
         context.inputValue,
         promptShortcutSource,
@@ -433,7 +449,9 @@ function TwoLevelMentionMenu({
   React.useEffect(() => {
     if (fileTerm !== null) searchRemoteFiles?.(fileTerm);
   }, [fileTerm, searchRemoteFiles]);
-  const fileSearch = useMentionFileSearch(fileData.entry, fileTerm);
+  const fileSearch = useMentionFileSearch(fileData.entry, fileTerm, {
+    keepAlive: active && enableFileMentions,
+  });
   const searchedCategories = React.useMemo(
     () =>
       baseCategories.map((category) => {
@@ -643,6 +661,28 @@ function AgentRoleMentionHydrator({
   return null;
 }
 
+function BotMentionHydrator({
+  getKnownFileTokens,
+  text,
+  items,
+  enabled,
+}: {
+  /** Paths the file source knows; they win a token both sources claim. */
+  getKnownFileTokens: () => ReadonlySet<string>;
+  text: string;
+  items: readonly BotMentionItem[];
+  enabled: boolean;
+}) {
+  const hydrate = React.useCallback(
+    (value: string) =>
+      value.includes('@') ? hydrateBotMentionsFromText(value, items, getKnownFileTokens()) : null,
+    [getKnownFileTokens, items]
+  );
+  useMentionHydration('BotMentionHydrator', { text, enabled, hydrate });
+
+  return null;
+}
+
 /**
  * What a surface outside the composer may write into it.
  *
@@ -658,9 +698,25 @@ export type CombinedMentionTextareaHandle = {
     text: string;
     id: string;
     at: number;
+    replaceEnd?: number;
+    /** Plain text written right before the atom in the same transaction. */
+    prefix?: string;
     /** Plain text written right after the atom in the same transaction. */
     suffix?: string;
+    /** Immutable opaque payload retained on the Lexical node across undo/redo. */
+    meta?: unknown;
+    /** Whether to focus the input after inserting. @default true */
+    focus?: boolean;
+    /** History grouping for this edit. @default 'push' */
+    history?: 'push' | 'merge';
   }) => boolean;
+  /** Replace `[start, end)` with plain text inside the editor's single undo transaction. */
+  replaceRange: (
+    start: number,
+    end: number,
+    text: string,
+    options?: { history?: 'push' | 'merge'; focus?: boolean }
+  ) => boolean;
   /**
    * Append a session mention. Returns false when nothing was written: an
    * unknown/archived/own session, or one the draft already mentions.
@@ -744,10 +800,35 @@ function MentionActionsBridge({
   React.useImperativeHandle(
     actionsRef,
     () => ({
-      insertExternalMention: ({ text, id, at, suffix }) => {
+      insertExternalMention: ({
+        text,
+        id,
+        at,
+        replaceEnd,
+        prefix,
+        suffix,
+        meta,
+        focus,
+        history,
+      }) => {
         if (context.disabled || context.readonly || !text) return false;
-        onMentionInsert({ text, value: id, kind: 'pasted_text', at, suffix });
+        onMentionInsert({
+          text,
+          value: id,
+          kind: 'pasted_text',
+          at,
+          replaceEnd,
+          prefix,
+          suffix,
+          meta,
+          focus,
+          history,
+        });
         return true;
+      },
+      replaceRange: (start, end, text, options) => {
+        if (context.disabled || context.readonly) return false;
+        return context.onReplaceRange(start, end, text, options);
       },
       insertSessionMention: (sessionId, options) => {
         // Session mentions being disabled IS an empty list, so the lookup is
@@ -786,14 +867,18 @@ function MentionActionsBridge({
       },
       removeAttachmentMentions: (attachmentId) => {
         if (context.disabled || context.readonly || !attachmentId) return false;
-        const result = removeAttachmentMentionsFromDraft({
+        const cuts = getAttachmentMentionRemovalSpans({
           text: context.inputValue,
           mentions,
           attachmentId,
         });
-        if (!result.changed) return false;
-        context.onMentionsChange(result.mentions);
-        context.onInputValueChange(result.text);
+        if (cuts.length === 0) return false;
+        // Removing an attachment outside the editor is irreversible; merge the
+        // chip cleanup into the current history entry so Undo never resurrects
+        // a dangling chip for a deleted attachment.
+        for (const { start, end } of cuts) {
+          context.onReplaceRange(start, end, '', { history: 'merge' });
+        }
         return true;
       },
       resetMentionsForDraftSwap: () => {
@@ -898,8 +983,6 @@ export interface CombinedMentionTextareaProps
   label?: string;
   resetOnEmpty?: boolean;
   externalMentions?: MentionRange[];
-  atomicUndoHistory?: boolean;
-  onAtomicHistoryRetainValues?: (values: ReadonlySet<string>) => void;
   onExternalMentionsChange?: (mentions: MentionRange[]) => void;
   onMentionClick?: (mention: MentionRange) => void;
   /** Renders matching ranges as icon chips instead of plain highlights. */
@@ -941,6 +1024,9 @@ export interface CombinedMentionTextareaProps
   /** Draft attachments offered as inline `@` mentions when inline-attachments is active. */
   attachmentMentionItems?: readonly ComposerAttachmentMentionItem[];
   pinAttachmentsOnRoot?: boolean;
+  /** Controls which Bots appear in `@` mentions: `'direct'` (own + shared Team Bots) or `'all'` (also colleague Primary Bots). */
+  botMentionScope?: import('@lody/shared').BotMentionScope;
+  excludeBotId?: import('@lody/shared').BotId | null;
   /** Desktop Composer Slash Command Hub controller. When present, owns `/` and `、` triggers on desktop. */
   slashHub?: SlashHubController;
 }
@@ -972,8 +1058,6 @@ export const CombinedMentionTextarea = React.forwardRef<
       label = 'Message',
       resetOnEmpty = true,
       externalMentions = [],
-      atomicUndoHistory = false,
-      onAtomicHistoryRetainValues,
       onExternalMentionsChange,
       onMentionClick,
       getMentionChip,
@@ -983,6 +1067,8 @@ export const CombinedMentionTextarea = React.forwardRef<
       mentionActionsRef,
       attachmentMentionItems,
       pinAttachmentsOnRoot = true,
+      botMentionScope = 'none',
+      excludeBotId = null,
       slashHub,
       className,
       xstyle,
@@ -1082,6 +1168,7 @@ export const CombinedMentionTextarea = React.forwardRef<
     const agentRoleItems = useAgentRoleMentionItems(
       (skillAgent?.machineId as MachineId | undefined) ?? null
     );
+    const botItems = useBotMentionItems({ scope: botMentionScope, excludeBotId });
     // A committed range carries only the Role id, so the caller's chip resolver
     // cannot reach the Role's emoji on its own. The composer already owns the
     // mentionable list, so it upgrades the glyph on the way through.
@@ -1202,6 +1289,7 @@ export const CombinedMentionTextarea = React.forwardRef<
     const prevValueRef = React.useRef(value);
     const [hydrationKey, setHydrationKey] = React.useState(0);
     const [menuOpen, setMenuOpen] = React.useState(false);
+    const [slashHubOpen, setSlashHubOpen] = React.useState(false);
 
     // A draft swap, applied during render so the outgoing draft's ranges are
     // never painted over the incoming text — not even for one frame. Remounting
@@ -1213,6 +1301,7 @@ export const CombinedMentionTextarea = React.forwardRef<
       setInternalMentions([]);
       setHasLiveMentionSnapshot(false);
       setMenuOpen(false);
+      setSlashHubOpen(false);
       // The swap is not an edit, so it must not read as one: an incoming empty
       // draft would otherwise trip the cleared-input reset below and report the
       // *new* draft's ranges as emptied.
@@ -1255,6 +1344,7 @@ export const CombinedMentionTextarea = React.forwardRef<
     // filtered by visibility, so an empty one means there is nothing this
     // composer could offer.
     const enableAgentRoleMentions = agentRoleItems.length > 0;
+    const enableBotMentions = !templateScope && botItems.length > 0;
     const enableAttachmentMentions =
       !templateScope && Boolean(attachmentMentionItems && attachmentMentionItems.length > 0);
     const enableShortcutMentions = !templateScope && Boolean(promptShortcutSource?.enabled);
@@ -1266,6 +1356,7 @@ export const CombinedMentionTextarea = React.forwardRef<
       enableSkillMentions ||
       enableSessionMentions ||
       enableAgentRoleMentions ||
+      enableBotMentions ||
       enableShortcutMentions;
     const enableDesktopSlashHub = !templateScope && Boolean(slashHub);
     const slashHubRef = React.useRef<DesktopSlashCommandHubHandle | null>(null);
@@ -1331,6 +1422,11 @@ export const CombinedMentionTextarea = React.forwardRef<
           at: replaceStart,
           replaceEnd,
         }) ?? false,
+      []
+    );
+    const handleReplaceRange = React.useCallback(
+      (start: number, end: number, text: string) =>
+        internalActionsBridgeRef.current?.replaceRange(start, end, text) ?? false,
       []
     );
     const enableMentions =
@@ -1407,8 +1503,6 @@ export const CombinedMentionTextarea = React.forwardRef<
         key={draftKey}
         disabled={props.disabled}
         readonly={props.readOnly}
-        undoHistory={atomicUndoHistory}
-        onHistoryRetainValues={onAtomicHistoryRetainValues}
         open={value !== '' && menuOpen}
         onOpenChange={setMenuOpen}
         triggers={triggers}
@@ -1449,6 +1543,12 @@ export const CombinedMentionTextarea = React.forwardRef<
             items={agentRoleItems}
             enabled={enableAgentRoleMentions && !templateScope}
           />
+          <BotMentionHydrator
+            getKnownFileTokens={getKnownFileTokens}
+            text={value}
+            items={botItems}
+            enabled={enableBotMentions}
+          />
           {mentionActionsRef || enableDesktopSlashHub ? (
             <MentionActionsBridge
               actionsRef={composedActionsBridgeRef}
@@ -1488,6 +1588,7 @@ export const CombinedMentionTextarea = React.forwardRef<
           ref={composedInputRef as React.Ref<HTMLDivElement>}
           // See the data attribute note above — scopes the ⇧Tab mode cycle.
           data-lody-composer-input=""
+          aria-expanded={enableDesktopSlashHub && slashHubOpen ? true : undefined}
           value={value}
           containerClassName={containerClassName}
           containerXstyle={[fillHeight && styles.fillHeight, containerXstyle]}
@@ -1534,6 +1635,8 @@ export const CombinedMentionTextarea = React.forwardRef<
             onInsertAgentRoleMention={handleInsertAgentRoleMention}
             onInsertCommandMention={handleInsertCommandMention}
             onInsertPreparedPrompt={handleInsertPreparedPrompt}
+            onReplaceRange={handleReplaceRange}
+            onOpenChange={setSlashHubOpen}
             disabled={props.disabled || props.readOnly}
           />
         ) : null}
@@ -1562,6 +1665,8 @@ export const CombinedMentionTextarea = React.forwardRef<
           commandsEnabled={commandsEnabled}
           enableAgentRoleMentions={enableAgentRoleMentions}
           agentRoleItems={agentRoleItems}
+          enableBotMentions={enableBotMentions}
+          botItems={botItems}
           attachmentItems={attachmentMentionItems}
           pinAttachmentsOnRoot={pinAttachmentsOnRoot}
           surface={mentionSurface}

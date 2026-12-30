@@ -74,10 +74,11 @@ export function resolveSessionDetailPresenceState(args: {
     return 'loading';
   }
 
-  // Session not in local cache. Wait for remote metadata sync before
-  // concluding "not-found" — the session may exist on the server
-  // (e.g. shared link, first visit from another device).
-  if (controlConnectionState !== 'online' && controlConnectionState !== 'reconnecting') {
+  // Session not in local cache. Wait for an online workspace connection before
+  // concluding "not-found" — the session may exist on the server (e.g. shared
+  // link, first visit from another device) or the connection may still be
+  // reconnecting after a transient disconnect.
+  if (controlConnectionState !== 'online') {
     return 'loading';
   }
 

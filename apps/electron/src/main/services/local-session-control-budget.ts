@@ -6,6 +6,7 @@ import type { LocalSessionControlRequest } from '@lody/shared/message'
 import { SESSION_HISTORY_SUBSCRIPTION_TIMEOUT_MS } from '@lody/shared/message-schemas'
 
 const REQUEST_TIMEOUT_MS = 10_000
+const BOT_TRIGGER_NETWORK_TIMEOUT_MS = 30_000
 const BINARY_INSTALL_TIMEOUT_MS = 300_000
 const FILE_SEND_TIMEOUT_MS = 120_000
 
@@ -28,6 +29,28 @@ export function resolveLocalSessionControlTimeoutMs(message: LocalSessionControl
     case 'session/attachment-prepare':
     case 'session/file-send-local':
       return FILE_SEND_TIMEOUT_MS
+    case 'session/bot-triggers':
+      switch (message.action.kind) {
+        case 'connection_test':
+        case 'connection_upsert':
+        case 'connection_pair_confirm':
+        case 'run_now':
+          return BOT_TRIGGER_NETWORK_TIMEOUT_MS
+        case 'status':
+        case 'upsert':
+        case 'toggle':
+        case 'delete':
+        case 'set_policy':
+        case 'connection_toggle':
+        case 'connection_delete':
+        case 'connection_unbind_identity':
+        case 'connection_reset_context':
+          return REQUEST_TIMEOUT_MS
+        default: {
+          const _exhaustive: never = message.action
+          throw new Error(`Unhandled bot trigger action: ${String(_exhaustive)}`)
+        }
+      }
     case 'machine/dsh-providers':
     case 'session/create':
     case 'session/chat':
@@ -48,6 +71,8 @@ export function resolveLocalSessionControlTimeoutMs(message: LocalSessionControl
     case 'session/preview-create':
     case 'session/preview-revoke':
     case 'session/preview-status':
+    case 'session/bot-diagnostics':
+    case 'session/bot-requests':
       return REQUEST_TIMEOUT_MS
     default: {
       const exhaustive: never = message

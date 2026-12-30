@@ -1,4 +1,5 @@
 import { loadSettingsModal } from './settings/settings-code';
+import { preloadTodayPinnedColumn } from './today/today-pinned-column-code';
 
 export function* workspaceSurfaceCode({
   mobile,
@@ -14,18 +15,22 @@ export function* workspaceSurfaceCode({
   yield () => import('./ai-gui/markdown-renderer');
   // Narrow to Streamdown so Rollup can tree-shake unused LaTeX helpers containing Safari < 16.4 lookbehind regexes.
   yield () => import('@lobehub/streamdown').then(({ Streamdown }) => Streamdown);
-  yield () => import('./sessions/session-monaco-text-viewer');
-  yield () => import('./sessions/session-file-docx-renderer');
-  yield () => import('./sessions/session-file-xlsx-renderer');
-  yield () => import('./sessions/session-file-pptx-renderer');
-  yield () => import('./sessions/session-file-pdf-preview');
+  // Electron can load bundled viewers from disk on first use. Keep their code
+  // out of chat-only renderers for the lifetime of each workspace window.
+  if (!electron) {
+    yield () => import('./sessions/session-monaco-text-viewer');
+    yield () => import('./sessions/session-file-docx-renderer');
+    yield () => import('./sessions/session-file-xlsx-renderer');
+    yield () => import('./sessions/session-file-pptx-renderer');
+    yield () => import('./sessions/session-file-pdf-preview');
+  }
   if (mobile) {
     yield () => import('./mobile/mobile-workspace-layout');
     yield () => import('./mobile/mobile-workspace-stack');
     yield () => import('./files/mobile-project-file-browser');
   } else {
     yield loadSettingsModal;
-    yield () => import('./today/today-pinned-column');
+    yield preloadTodayPinnedColumn;
   }
   if (electron && !mobile) {
     yield () => import('./terminal/terminal-dock');

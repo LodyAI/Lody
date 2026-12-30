@@ -132,7 +132,7 @@ test('Today normal cloud sync, mention parsing/resolution/edit-preservation, and
     onAuthorizeDsRequest: ({ method, url }) => {
       if (
         blockTodayWrites &&
-        method === 'POST' &&
+        (method === 'POST' || method === 'PUT') &&
         url.includes(encodeURIComponent(`${wsId}:td:`))
       ) {
         return 'unavailable';
@@ -467,9 +467,15 @@ test('Today normal cloud sync, mention parsing/resolution/edit-preservation, and
       expectText: preservedEdit.node.text,
     });
     assert.equal(reconnectPendingEdit.sync, 'pending');
+    const pendingRead = await callToday('lody_today', 'read', { date: rustDate });
     assert.ok(
-      fs.existsSync(path.join(dataDir, 'today-pending-sync.json')),
-      'Dirty Today pending manifest must be persisted on failure'
+      String(pendingRead.nodes[0]?.text).includes('Auto-replayed reconnect '),
+      JSON.stringify(pendingRead)
+    );
+    assert.equal(pendingRead.nodes[0]?.mentions.length, 2, JSON.stringify(pendingRead));
+    assert.equal(
+      readTodayNodesWithMentions(peerDoc)[0]?.rawText,
+      'Updated review \uFFFC with \uFFFC'
     );
 
     blockTodayWrites = false;
@@ -485,11 +491,6 @@ test('Today normal cloud sync, mention parsing/resolution/edit-preservation, and
       'TS peer automatically received pending Today edit after outage cleared (no follow-up edit)',
       15_000
     );
-    await waitUntil(
-      () => !fs.existsSync(path.join(dataDir, 'today-pending-sync.json')),
-      'Dirty Today pending manifest drained after auto-replay',
-      5_000
-    );
 
     blockTodayWrites = true;
     const restartPendingEdit = await callToday('lody_today_edit', 'edit', {
@@ -500,7 +501,10 @@ test('Today normal cloud sync, mention parsing/resolution/edit-preservation, and
       allowDropMentions: true,
     });
     assert.equal(restartPendingEdit.sync, 'pending');
-    assert.ok(fs.existsSync(path.join(dataDir, 'today-pending-sync.json')));
+    assert.equal(
+      readTodayNodesWithMentions(peerDoc)[0]?.rawText,
+      'Auto-replayed reconnect \uFFFC with \uFFFC'
+    );
 
     await daemon.stop({ preserveTmp: true });
     daemon = null;
@@ -521,11 +525,12 @@ test('Today normal cloud sync, mention parsing/resolution/edit-preservation, and
       'TS peer automatically received pending Today edit after daemon restart (no follow-up edit)',
       15_000
     );
-    await waitUntil(
-      () => !fs.existsSync(path.join(dataDir, 'today-pending-sync.json')),
-      'Dirty Today pending manifest drained after restart auto-replay',
-      5_000
+    const readAfterRestart = await callToday('lody_today', 'read', { date: rustDate });
+    assert.ok(
+      String(readAfterRestart.nodes[0]?.text).includes('Auto-replayed restart '),
+      JSON.stringify(readAfterRestart)
     );
+    assert.equal(readAfterRestart.nodes[0]?.mentions.length, 1, JSON.stringify(readAfterRestart));
   } finally {
     await rustPagePeer?.close().catch(() => {});
     await tsSeedPeer?.close().catch(() => {});
@@ -1059,21 +1064,34 @@ test('Today fake E2EE cloud sync, mentions, ciphertext opacity, and reconnect', 
       streamId: getLoroStreamIdForDocId(wsId, pendingDocId),
     });
     const pendingPath = new URL(pendingStreamUrl).pathname;
-    cloud.failOnce(pendingPath, 503);
-    cloud.failOnce(pendingPath, 503);
-    const pendingAdd = await callToday('lody_today_edit', 'add', {
-      date: pendingDate,
-      todo: true,
-      text: `${todayCanary} pending-restart E2EE with lody://member/${collabUserId} on lody://session/${accessibleSid}?workspace=${wsId}`,
-    });
-    assert.equal(pendingAdd.ok, true, JSON.stringify(pendingAdd));
-    assert.equal(pendingAdd.sync, 'pending');
-    assert.ok(
-      fs.existsSync(path.join(sandbox.dataDir, 'today-pending-sync.json')),
-      'Dirty E2EE Today pending manifest must be persisted on failure'
-    );
+    const stopPendingOutage = cloud.failWhile(pendingPath, 503, { methods: ['PUT', 'POST'] });
+    try {
+      const pendingAdd = await callToday('lody_today_edit', 'add', {
+        date: pendingDate,
+        todo: true,
+        text: `${todayCanary} pending-restart E2EE with lody://member/${collabUserId} on lody://session/${accessibleSid}?workspace=${wsId}`,
+      });
+      assert.equal(pendingAdd.ok, true, JSON.stringify(pendingAdd));
+      assert.equal(pendingAdd.sync, 'pending');
 
-    await daemonProc.restart();
+      const pendingLocalRead = await callToday('lody_today', 'read', { date: pendingDate });
+      assert.equal(pendingLocalRead.ok, true, JSON.stringify(pendingLocalRead));
+      assert.ok(
+        String(pendingLocalRead.nodes[0]?.text).includes(todayCanary),
+        JSON.stringify(pendingLocalRead)
+      );
+
+      const beforeRestartRemote = await fetch(pendingStreamUrl, {
+        headers: { authorization: `Bearer ${contentToken}` },
+      });
+      assert.equal(beforeRestartRemote.status, 404);
+
+      await daemonProc.restart(() => {
+        stopPendingOutage();
+      });
+    } finally {
+      stopPendingOutage();
+    }
 
     const pendingPeerDoc = new LoroDoc();
     configureTodayMentionStyle(pendingPeerDoc);
@@ -1103,11 +1121,6 @@ test('Today fake E2EE cloud sync, mentions, ciphertext opacity, and reconnect', 
         'Independent TS E2EE peer automatically decrypted pending Today page after daemon restart (no follow-up edit)',
         20_000
       );
-      await waitUntil(
-        () => !fs.existsSync(path.join(sandbox.dataDir, 'today-pending-sync.json')),
-        'Dirty E2EE Today pending manifest drained after restart auto-replay',
-        5_000
-      );
     } finally {
       await pendingPeerCrdt.close().catch(() => {});
     }
@@ -1119,14 +1132,26 @@ test('Today fake E2EE cloud sync, mentions, ciphertext opacity, and reconnect', 
       bucketId: 'lody-ec',
       streamId: getLoroStreamIdForDocId(wsId, reconnectDocId),
     });
-    cloud.failOnce(new URL(reconnectStreamUrl).pathname, 503);
-    const reconnectAdd = await callToday('lody_today_edit', 'add', {
-      date: reconnectDate,
-      todo: true,
-      text: `${todayCanary} pending-reconnect E2EE with lody://member/${collabUserId}`,
+    const reconnectPath = new URL(reconnectStreamUrl).pathname;
+    const stopReconnectOutage = cloud.failWhile(reconnectPath, 503, {
+      methods: ['PUT', 'POST'],
     });
-    assert.equal(reconnectAdd.ok, true, JSON.stringify(reconnectAdd));
-    assert.equal(reconnectAdd.sync, 'pending');
+    try {
+      const reconnectAdd = await callToday('lody_today_edit', 'add', {
+        date: reconnectDate,
+        todo: true,
+        text: `${todayCanary} pending-reconnect E2EE with lody://member/${collabUserId}`,
+      });
+      assert.equal(reconnectAdd.ok, true, JSON.stringify(reconnectAdd));
+      assert.equal(reconnectAdd.sync, 'pending');
+
+      const duringOutageRemote = await fetch(reconnectStreamUrl, {
+        headers: { authorization: `Bearer ${contentToken}` },
+      });
+      assert.equal(duringOutageRemote.status, 404);
+    } finally {
+      stopReconnectOutage();
+    }
 
     const reconnectPeerDoc = new LoroDoc();
     configureTodayMentionStyle(reconnectPeerDoc);

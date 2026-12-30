@@ -8,25 +8,44 @@ use super::lifecycle::{WorkspaceE2eeSlot, map_runtime_err};
 use super::{DEFAULT_KEK_ID, LoroE2eeRuntimeEngine};
 use crate::e2ee::{
     ClientE2eeEngine, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, E2EE_REASON_UPGRADE_REQUIRED,
+    E2eeCloudRpcPort,
 };
+use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use crate::util::{is_lowercase_hex_64, random_bytes};
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use lody_core::GenesisHash;
+use lody_core::e2ee::machine_pairing::LocalE2eePrepareResponseV2;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
+use loro_e2ee::clock::OsCryptoRng;
+use loro_e2ee::loro_e2ee_core::GroupId;
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
 use loro_e2ee::loro_e2ee_core::cbor::{CborLimits, CborValue, encode_bounded};
 use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::{NodeDeviceKind, NodeDeviceSecrets};
-use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{KeyBundle, MembershipId};
-use loro_e2ee::{
-    CustodyContainer, CustodyScope, E2eeStore, GroupLocalState, KekCustody,
-    LedgerCheckpointPayload, RuntimeError, WrappedKekBlob, custody_kek_aad,
+use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::{
+    EpochEnvelopeContext, seal_epoch_envelope_with_rng,
 };
+use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{DeviceKind, KeyBundle, MembershipId};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::{
+    LedgerStateSnapshot, Operation, sign_ordinary_record_with_rng,
+};
+use loro_e2ee::loro_e2ee_core::protocol::pairing::{
+    AdmissionDeviceKind, decode_and_verify_device_evidence,
+};
+use loro_e2ee::{
+    AppendLedgerReceipt, BackendError, CustodyContainer, CustodyScope, E2eeBackend, E2eeStore,
+    EnvelopePage, GroupLocalState, KekCustody, LedgerCheckpointPayload, LedgerEventRecord,
+    LedgerPage, RuntimeError, SignedSnapshotRecord, StageToken, StagedEpochBundle, WrappedKekBlob,
+    custody_kek_aad,
+};
+use parking_lot::Mutex as SyncMutex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -54,6 +73,145 @@ const MEMBER_KEY_DELIVERIES_AAD: &[u8] = b"lody-e2ee/custody-state/member-key-de
 
 static STATE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Minimal offline-only [`E2eeBackend`] for local custody unlock/rewrap and local group-creation
+/// bootstrap capture without instantiating `SimControlCloud` in production code.
+pub(super) struct LocalOnlyOfflineBackend {
+    bootstrap_events: Option<SyncMutex<BTreeMap<GroupId, Vec<Vec<u8>>>>>,
+}
+
+impl LocalOnlyOfflineBackend {
+    pub(super) fn offline() -> Self {
+        Self {
+            bootstrap_events: None,
+        }
+    }
+
+    pub(super) fn local_create_capture() -> Self {
+        Self {
+            bootstrap_events: Some(SyncMutex::new(BTreeMap::new())),
+        }
+    }
+}
+
+#[async_trait]
+impl E2eeBackend for LocalOnlyOfflineBackend {
+    async fn fetch_ledger_events(
+        &self,
+        group: &GroupId,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<LedgerPage, BackendError> {
+        let Some(store) = &self.bootstrap_events else {
+            return Err(BackendError::Unsupported("local_only_offline"));
+        };
+        let guard = store.lock();
+        let Some(records) = guard.get(group) else {
+            return Ok(LedgerPage::default());
+        };
+        let head_seq = records.len() as u64;
+        let start = after_seq as usize;
+        if start >= records.len() {
+            return Ok(LedgerPage {
+                events: Vec::new(),
+                head_seq,
+                has_more: false,
+            });
+        }
+        let max_take = if limit == 0 { 128 } else { limit as usize };
+        let end = records.len().min(start.saturating_add(max_take));
+        let events = (start..end)
+            .map(|idx| LedgerEventRecord {
+                seq: (idx + 1) as u64,
+                signed_event_cbor: records[idx].clone(),
+            })
+            .collect();
+        Ok(LedgerPage {
+            events,
+            head_seq,
+            has_more: end < records.len(),
+        })
+    }
+
+    async fn append_ledger_event(
+        &self,
+        group: &GroupId,
+        expected_head_seq: u64,
+        signed_event_cbor: Vec<u8>,
+    ) -> Result<AppendLedgerReceipt, BackendError> {
+        let Some(store) = &self.bootstrap_events else {
+            return Err(BackendError::Unsupported("local_only_offline"));
+        };
+        let mut guard = store.lock();
+        let records = guard.entry(*group).or_default();
+        if records.len() as u64 != expected_head_seq {
+            return Err(BackendError::Conflict);
+        }
+        records.push(signed_event_cbor);
+        Ok(AppendLedgerReceipt {
+            seq: records.len() as u64,
+            server_time_ms: 0,
+        })
+    }
+
+    async fn fetch_latest_snapshot(
+        &self,
+        _group: &GroupId,
+    ) -> Result<Option<SignedSnapshotRecord>, BackendError> {
+        Err(BackendError::Unsupported("local_only_offline"))
+    }
+
+    async fn publish_snapshot(
+        &self,
+        _group: &GroupId,
+        _snapshot: SignedSnapshotRecord,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported("local_only_offline"))
+    }
+
+    async fn fetch_envelopes(
+        &self,
+        _group: &GroupId,
+        _recipient: &loro_e2ee::loro_e2ee_core::DeviceId,
+        _cursor: Option<&str>,
+    ) -> Result<EnvelopePage, BackendError> {
+        Err(BackendError::Unsupported("local_only_offline"))
+    }
+
+    async fn ack_envelopes(
+        &self,
+        _group: &GroupId,
+        _recipient: &loro_e2ee::loro_e2ee_core::DeviceId,
+        _ids: &[String],
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported("local_only_offline"))
+    }
+
+    async fn stage_epoch(
+        &self,
+        _group: &GroupId,
+        _staged: StagedEpochBundle,
+    ) -> Result<StageToken, BackendError> {
+        Err(BackendError::Unsupported("local_only_offline"))
+    }
+
+    async fn commit_staged_epoch(
+        &self,
+        _group: &GroupId,
+        _stage_token: &StageToken,
+        _signed_commit_event_cbor: Vec<u8>,
+    ) -> Result<AppendLedgerReceipt, BackendError> {
+        Err(BackendError::Unsupported("local_only_offline"))
+    }
+
+    async fn abort_staged_epoch(
+        &self,
+        _group: &GroupId,
+        _stage_token: &StageToken,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported("local_only_offline"))
+    }
+}
+
 /// Unsealed workspace custody material obtained from a single SQLite load + single KEK unwrap.
 pub(super) struct UnsealedWorkspaceCustody {
     pub(super) scope: CustodyScope,
@@ -63,8 +221,8 @@ pub(super) struct UnsealedWorkspaceCustody {
     pub(super) credential_hex: Zeroizing<String>,
     pub(super) secrets: NodeDeviceSecrets,
     pub(super) checkpoint: Option<([u8; 32], u64)>,
-    container: CustodyContainer,
-    dek: Zeroizing<[u8; 32]>,
+    pub(super) container: CustodyContainer,
+    pub(super) dek: Zeroizing<[u8; 32]>,
 }
 
 impl UnsealedWorkspaceCustody {
@@ -134,6 +292,63 @@ impl UnsealedWorkspaceCustody {
     }
 }
 
+fn hash_wrapped_dek(blob: &WrappedKekBlob) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((blob.provider_id.len() as u64).to_be_bytes());
+    hasher.update(blob.provider_id.as_bytes());
+    hasher.update((blob.ciphertext.len() as u64).to_be_bytes());
+    hasher.update(&blob.ciphertext);
+    hasher.finalize().into()
+}
+
+#[derive(Default)]
+pub(super) struct UnsealedDekCache {
+    entries: BTreeMap<WorkspaceId, CachedWorkspaceDek>,
+    ws_gens: BTreeMap<WorkspaceId, u64>,
+    clear_gen: u64,
+}
+
+impl UnsealedDekCache {
+    pub(super) fn clear_gen(&self) -> u64 {
+        self.clear_gen
+    }
+
+    pub(super) fn ws_gen(&self, ws: &WorkspaceId) -> u64 {
+        self.ws_gens.get(ws).copied().unwrap_or(0)
+    }
+
+    pub(super) fn evict_workspace(&mut self, ws: &WorkspaceId) {
+        let next = self.ws_gen(ws).wrapping_add(1);
+        self.ws_gens.insert(ws.clone(), next);
+        self.entries.remove(ws);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.clear_gen = self.clear_gen.wrapping_add(1);
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn get(&self, ws: &WorkspaceId) -> Option<&CachedWorkspaceDek> {
+        self.entries.get(ws)
+    }
+}
+
+pub(super) struct CachedWorkspaceDek {
+    server_id: String,
+    group_id: [u8; 32],
+    device_id: [u8; 32],
+    key_id: String,
+    wrapped_dek_hash: [u8; 32],
+    logout_gen: u64,
+    dek: Zeroizing<[u8; 32]>,
+}
+
 pub(super) struct RawUnsealedCustody {
     pub(super) device_id: [u8; 32],
     pub(super) member_id: MembershipId,
@@ -143,29 +358,12 @@ pub(super) struct RawUnsealedCustody {
     pub(super) dek: Zeroizing<[u8; 32]>,
 }
 
-/// Unwraps and decrypts a persisted [`GroupLocalState`] custody container in a single KEK call.
-pub(super) async fn unseal_custody_blob(
-    engine: &LoroE2eeRuntimeEngine,
-    kek_ws: &WorkspaceId,
+fn open_custody_materials(
     scope: &CustodyScope,
-    loaded: &GroupLocalState,
+    container: CustodyContainer,
+    dek: Zeroizing<[u8; 32]>,
     open_secrets: bool,
 ) -> PortResult<RawUnsealedCustody> {
-    let container = CustodyContainer::decode(&loaded.custody_blob)
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    if container.wiped {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            format!("{E2EE_REASON_REVOKED}workspace custody container wiped"),
-        ));
-    }
-    let aad = custody_kek_aad(scope, &container.device_id).map_err(|e| map_runtime_err(&e))?;
-    let dek = engine
-        .kek_adapter(kek_ws, "lody-host-kek")
-        .unwrap_kek(&container.key_id, &aad, &container.wrapped_dek)
-        .await
-        .map_err(|e| map_runtime_err(&RuntimeError::Kek(e)))?;
-
     let credential_hex = container
         .encrypted_credential_blob
         .as_deref()
@@ -182,7 +380,7 @@ pub(super) async fn unseal_custody_blob(
         .transpose()?;
 
     let secrets = if open_secrets {
-        let (s, _ident) = loro_e2ee::custody::open_device_secrets(
+        let (s, ident) = loro_e2ee::custody::open_device_secrets(
             &dek,
             &scope.group_id,
             NodeDeviceKind::Personal,
@@ -190,6 +388,12 @@ pub(super) async fn unseal_custody_blob(
             &container.encrypted_device_blob,
         )
         .map_err(|e| map_runtime_err(&e))?;
+        if ident.device_id != container.device_id {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "custody device_id mismatch after decrypt",
+            ));
+        }
         s
     } else {
         NodeDeviceSecrets {
@@ -209,9 +413,47 @@ pub(super) async fn unseal_custody_blob(
     })
 }
 
+/// Unwraps and decrypts a persisted [`GroupLocalState`] custody container in a single KEK call.
+pub(super) async fn unseal_custody_blob(
+    engine: &LoroE2eeRuntimeEngine,
+    kek_ws: &WorkspaceId,
+    scope: &CustodyScope,
+    loaded: &GroupLocalState,
+    open_secrets: bool,
+) -> PortResult<RawUnsealedCustody> {
+    unseal_custody_blob_with_bridge(&engine.host_bridge, kek_ws, scope, loaded, open_secrets).await
+}
+
+pub(super) async fn unseal_custody_blob_with_bridge(
+    host_bridge: &std::sync::Arc<dyn crate::host_bridge::ClientHostBridge>,
+    kek_ws: &WorkspaceId,
+    scope: &CustodyScope,
+    loaded: &GroupLocalState,
+    open_secrets: bool,
+) -> PortResult<RawUnsealedCustody> {
+    let container = CustodyContainer::decode(&loaded.custody_blob)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    if container.wiped {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            format!("{E2EE_REASON_REVOKED}workspace custody container wiped"),
+        ));
+    }
+    let aad = custody_kek_aad(scope, &container.device_id).map_err(|e| map_runtime_err(&e))?;
+    let dek = crate::e2ee_adapter::HostBridgeKekAdapter::new(
+        std::sync::Arc::clone(host_bridge),
+        kek_ws.0.clone(),
+        "lody-host-kek",
+    )
+    .unwrap_kek(&container.key_id, &aad, &container.wrapped_dek)
+    .await
+    .map_err(|e| map_runtime_err(&RuntimeError::Kek(e)))?;
+    open_custody_materials(scope, container, dek, open_secrets)
+}
+
 impl LoroE2eeRuntimeEngine {
-    /// Single primitive loading SQLite custody and unwrapping the host KEK once for an active,
-    /// unlocked, unrevoked workspace.
+    /// Single primitive loading SQLite custody and unwrapping (or reusing a generation-fenced
+    /// cached DEK for) an active, unlocked, unrevoked workspace.
     pub(super) async fn unseal_workspace_custody(
         &self,
         ws: &WorkspaceId,
@@ -219,11 +461,42 @@ impl LoroE2eeRuntimeEngine {
         self.unseal_workspace_custody_checked(ws, None, true).await
     }
 
+    /// Always performs a fresh Keychain `unwrap_kek` bypassing the in-memory DEK cache.
+    pub(super) async fn unseal_workspace_custody_uncached(
+        &self,
+        ws: &WorkspaceId,
+    ) -> PortResult<UnsealedWorkspaceCustody> {
+        self.unseal_workspace_custody_checked_uncached(ws, None, true)
+            .await
+    }
+
+    /// Always performs a fresh Keychain `unwrap_kek` with optional genesis check and secret opening.
+    pub(super) async fn unseal_workspace_custody_checked_uncached(
+        &self,
+        ws: &WorkspaceId,
+        expected_genesis_hex: Option<&str>,
+        open_secrets: bool,
+    ) -> PortResult<UnsealedWorkspaceCustody> {
+        self.unseal_workspace_custody_inner(ws, expected_genesis_hex, open_secrets, false)
+            .await
+    }
+
     pub(super) async fn unseal_workspace_custody_checked(
         &self,
         ws: &WorkspaceId,
         expected_genesis_hex: Option<&str>,
         open_secrets: bool,
+    ) -> PortResult<UnsealedWorkspaceCustody> {
+        self.unseal_workspace_custody_inner(ws, expected_genesis_hex, open_secrets, true)
+            .await
+    }
+
+    async fn unseal_workspace_custody_inner(
+        &self,
+        ws: &WorkspaceId,
+        expected_genesis_hex: Option<&str>,
+        open_secrets: bool,
+        use_cache: bool,
     ) -> PortResult<UnsealedWorkspaceCustody> {
         let expected_gid = expected_genesis_hex
             .map(|raw| GenesisHash::parse_lowercase_hex(raw).map(GenesisHash::into_bytes))
@@ -271,13 +544,21 @@ impl LoroE2eeRuntimeEngine {
             ));
         }
 
+        // Snapshot all cache generations before the first `.await` (Invariant 6) so a
+        // reader close, lock, reset, or logout racing with `store.load` cannot be masked.
+        let (start_logout_gen, logout_clear, start_clear_gen, start_ws_gen) = {
+            let guard = self.unsealed_deks.read();
+            (
+                self.logout_gen.load(Ordering::SeqCst),
+                self.logout_in_progress.load(Ordering::SeqCst) == 0,
+                guard.clear_gen(),
+                guard.ws_gen(ws),
+            )
+        };
+
+        let backend = self.control_backend();
         let scope = CustodyScope {
-            server_id: self
-                .control_backend
-                .profile()
-                .server_id
-                .as_str()
-                .to_string(),
+            server_id: backend.profile().server_id.as_str().to_string(),
             group_id,
         };
         let loaded = self
@@ -322,7 +603,108 @@ impl LoroE2eeRuntimeEngine {
             .flatten()
             .map(|c| (c.head, c.length));
 
-        let raw = unseal_custody_blob(self, ws, &scope, &loaded, open_secrets).await?;
+        let container = CustodyContainer::decode(&loaded.custody_blob)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        if container.wiped {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!("{E2EE_REASON_REVOKED}workspace custody container wiped"),
+            ));
+        }
+
+        let wrapped_dek_hash = hash_wrapped_dek(&container.wrapped_dek);
+
+        let (hit, stale) = if use_cache
+            && logout_clear
+            && self.logout_in_progress.load(Ordering::SeqCst) == 0
+            && self.logout_gen.load(Ordering::SeqCst) == start_logout_gen
+        {
+            let guard = self.unsealed_deks.read();
+            if guard.clear_gen() == start_clear_gen && guard.ws_gen(ws) == start_ws_gen {
+                match guard.entries.get(ws) {
+                    Some(cached)
+                        if cached.logout_gen == start_logout_gen
+                            && cached.server_id == scope.server_id
+                            && cached.group_id == scope.group_id
+                            && cached.device_id == container.device_id
+                            && cached.key_id == container.key_id
+                            && cached.wrapped_dek_hash == wrapped_dek_hash =>
+                    {
+                        (Some(cached.dek.clone()), false)
+                    }
+                    Some(_) => (None, true),
+                    None => (None, false),
+                }
+            } else {
+                (None, false)
+            }
+        } else {
+            (None, false)
+        };
+        if stale {
+            let mut guard = self.unsealed_deks.write();
+            if guard.clear_gen() == start_clear_gen && guard.ws_gen(ws) == start_ws_gen {
+                guard.entries.remove(ws);
+            }
+        }
+        let cached_dek = if hit.is_some()
+            && self.logout_in_progress.load(Ordering::SeqCst) == 0
+            && self.logout_gen.load(Ordering::SeqCst) == start_logout_gen
+        {
+            hit
+        } else {
+            None
+        };
+
+        let raw = if let Some(dek) = cached_dek {
+            match open_custody_materials(&scope, container, dek, open_secrets) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    self.unsealed_deks.write().evict_workspace(ws);
+                    return Err(err);
+                }
+            }
+        } else {
+            let aad =
+                custody_kek_aad(&scope, &container.device_id).map_err(|e| map_runtime_err(&e))?;
+            let dek = crate::e2ee_adapter::HostBridgeKekAdapter::new(
+                std::sync::Arc::clone(&self.host_bridge),
+                ws.0.clone(),
+                "lody-host-kek",
+            )
+            .unwrap_kek(&container.key_id, &aad, &container.wrapped_dek)
+            .await
+            .map_err(|e| map_runtime_err(&RuntimeError::Kek(e)))?;
+
+            if use_cache
+                && logout_clear
+                && self.logout_gen.load(Ordering::SeqCst) == start_logout_gen
+                && self.logout_in_progress.load(Ordering::SeqCst) == 0
+                && self.is_workspace_unlocked(ws)
+            {
+                let mut guard = self.unsealed_deks.write();
+                if self.logout_gen.load(Ordering::SeqCst) == start_logout_gen
+                    && self.logout_in_progress.load(Ordering::SeqCst) == 0
+                    && guard.clear_gen() == start_clear_gen
+                    && guard.ws_gen(ws) == start_ws_gen
+                {
+                    guard.entries.insert(
+                        ws.clone(),
+                        CachedWorkspaceDek {
+                            server_id: scope.server_id.clone(),
+                            group_id: scope.group_id,
+                            device_id: container.device_id,
+                            key_id: container.key_id.clone(),
+                            wrapped_dek_hash,
+                            logout_gen: start_logout_gen,
+                            dek: dek.clone(),
+                        },
+                    );
+                }
+            }
+
+            open_custody_materials(&scope, container, dek, open_secrets)?
+        };
         let credential_hex = raw.credential_hex.ok_or_else(|| {
             PortError::new(
                 PortErrorKind::Unauthorized,
@@ -353,6 +735,229 @@ pub(super) async fn resolve_active_device_credential_hex(
         .unseal_workspace_custody_checked(workspace_id, expected_genesis_hex, false)
         .await
         .map(|c| c.credential_hex)
+}
+
+/// Off-ledger metadata attached to an ordinary signed ledger append.
+#[derive(Default)]
+pub(super) struct LedgerAppendMetadata<'a> {
+    pub(super) credential_hash: Option<&'a [u8; 32]>,
+    pub(super) machine_pairing_session_id: Option<&'a str>,
+    pub(super) evidence_cbor: Option<&'a [u8]>,
+}
+
+/// Signs an ordinary ledger operation using `custody` and appends it via `E2eeWorkspacesAppendRecord`.
+pub(super) async fn append_signed_ledger_record(
+    cloud: &dyn E2eeCloudRpcPort,
+    workspace_id: &WorkspaceId,
+    custody: &UnsealedWorkspaceCustody,
+    head: &[u8; 32],
+    operation: &Operation,
+    metadata: LedgerAppendMetadata<'_>,
+    crypto_err: fn() -> PortError,
+) -> PortResult<(Vec<u8>, [u8; 32], Value)> {
+    let (record, hash) = sign_ordinary_record_with_rng(
+        &custody.signature_seed(),
+        &custody.device_id,
+        head,
+        operation,
+        &mut OsCryptoRng,
+        &ProtocolProfile::LODY_V1,
+    )
+    .map_err(|_| crypto_err())?;
+    let rec_hash_hex = hex::encode(hash);
+    let append_res = cloud
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
+            workspace_id: workspace_id.0.clone(),
+            request_id: rec_hash_hex,
+            record_hex: hex::encode(&record),
+            credential_hash: metadata.credential_hash.map(hex::encode),
+            machine_pairing_session_id: metadata.machine_pairing_session_id.map(ToOwned::to_owned),
+            evidence_hex: metadata.evidence_cbor.map(hex::encode),
+        })
+        .await?;
+    Ok((record, hash, append_res))
+}
+
+/// Returns `true` when `append_res` confirms the record hash committed on the ledger.
+pub(super) fn is_ledger_append_committed(append_res: &Value, rec_hash: &[u8; 32]) -> bool {
+    append_res["status"] == "committed" && append_res["recordHash"] == hex::encode(rec_hash)
+}
+
+/// Verifies a machine's prepared possession evidence, binding signature, and key bundle.
+pub(super) fn verify_machine_prepare_material(
+    gid: [u8; 32],
+    membership: [u8; 16],
+    expected_machine_id: Option<&str>,
+    session_hex: &str,
+    target: &LocalE2eePrepareResponseV2,
+    invalid_err: fn() -> PortError,
+) -> PortResult<(KeyBundle, [u8; 32], Vec<u8>)> {
+    let profile = ProtocolProfile::LODY_V1;
+    let (proof, digest) = decode_and_verify_device_evidence(&target.possession_evidence)
+        .map_err(|_| invalid_err())?;
+    let keys = &proof.key_bundle;
+    let machine_matches = match expected_machine_id {
+        Some(expected) => {
+            proof.machine_id.as_deref() == Some(expected) && target.machine_id == expected
+        }
+        None => proof.machine_id.as_ref() == Some(&target.machine_id),
+    };
+    if proof.kind != AdmissionDeviceKind::Machine
+        || proof.genesis != gid
+        || proof.target_membership_id != membership
+        || !machine_matches
+        || keys.device_id(&profile) != target.device_id
+        || hex::encode(target.pairing_session_id) != session_hex
+    {
+        return Err(invalid_err());
+    }
+    target.verify_binding_signature(gid, &keys.signing_public_key)?;
+    let bundle = KeyBundle::from_parts(
+        &keys.control_public_key,
+        &keys.signing_public_key,
+        &keys.encryption_public_key,
+        &keys.transport_public_key,
+    )
+    .map_err(|_| invalid_err())?;
+    Ok((bundle, digest, keys.encryption_public_key.to_vec()))
+}
+
+/// Returns `true` when `target` is already active on `view` with matching machine identity & keys.
+pub(super) fn is_machine_device_admitted(
+    view: &LedgerStateSnapshot,
+    gid: [u8; 32],
+    membership: [u8; 16],
+    target: &LocalE2eePrepareResponseV2,
+    bundle: &KeyBundle,
+) -> bool {
+    view.genesis == gid
+        && view.devices.get(&target.device_id).is_some_and(|d| {
+            d.kind == DeviceKind::Machine
+                && d.membership_id == membership
+                && d.machine_id.as_ref() == Some(&target.machine_id)
+                && &d.key_bundle == bundle
+        })
+}
+
+/// Finds an existing active machine device on `snapshot` that should be replaced by `target_device_id`.
+pub(super) fn find_replaced_machine_device(
+    snapshot: &LedgerStateSnapshot,
+    target_device_id: &[u8; 32],
+    membership: [u8; 16],
+    machine_id: &str,
+) -> Option<[u8; 32]> {
+    snapshot
+        .devices
+        .iter()
+        .find(|(did, d)| {
+            *did != target_device_id
+                && d.kind == DeviceKind::Machine
+                && d.membership_id == membership
+                && d.machine_id.as_deref() == Some(machine_id)
+        })
+        .map(|(did, _)| *did)
+}
+
+/// Signs and commits an `AdmitDevice` record for a machine device.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn append_machine_admission_record(
+    cloud: &dyn E2eeCloudRpcPort,
+    workspace_id: &WorkspaceId,
+    custody: &UnsealedWorkspaceCustody,
+    head: &[u8; 32],
+    bundle: &KeyBundle,
+    digest: [u8; 32],
+    replaces: Option<[u8; 32]>,
+    target: &LocalE2eePrepareResponseV2,
+    machine_pairing_session_id: Option<&str>,
+    crypto_err: fn() -> PortError,
+    unconfirmed_err: fn() -> PortError,
+) -> PortResult<[u8; 32]> {
+    let op = Operation::AdmitDevice {
+        kind: DeviceKind::Machine,
+        key_bundle: bundle.clone(),
+        possession_digest: digest,
+        machine_id: Some(target.machine_id.clone()),
+        replaces,
+    };
+    let (_record, hash, append_res) = append_signed_ledger_record(
+        cloud,
+        workspace_id,
+        custody,
+        head,
+        &op,
+        LedgerAppendMetadata {
+            credential_hash: Some(&target.credential_hash),
+            machine_pairing_session_id,
+            evidence_cbor: Some(&target.possession_evidence),
+        },
+        crypto_err,
+    )
+    .await?;
+    if !is_ledger_append_committed(&append_res, &hash) {
+        return Err(unconfirmed_err());
+    }
+    Ok(hash)
+}
+
+/// Seals the current epoch key for a machine device and delivers it to its mailbox.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn deliver_machine_epoch_key(
+    cloud: &dyn E2eeCloudRpcPort,
+    workspace_id: &WorkspaceId,
+    custody: &UnsealedWorkspaceCustody,
+    view: &LedgerStateSnapshot,
+    session_hex: &str,
+    recipient_device_id: [u8; 32],
+    encryption_public_key: &[u8],
+    missing_epoch_err: fn() -> PortError,
+    seal_err: fn() -> PortError,
+    receipt_err: fn() -> PortError,
+) -> PortResult<()> {
+    let epoch_key = custody
+        .open_installed_epoch(view.epoch, &view.epoch_commitment)?
+        .ok_or_else(missing_epoch_err)?;
+    let ctx = EpochEnvelopeContext {
+        genesis: custody.scope.group_id,
+        epoch: view.epoch,
+        sender_device_id: custody.device_id,
+        recipient_device_id,
+    };
+    let sig_seed = custody.signature_seed();
+    let frame = seal_epoch_envelope_with_rng(
+        &ctx,
+        &ProtocolProfile::LODY_V1,
+        &sig_seed,
+        encryption_public_key,
+        &epoch_key,
+        Some(&view.epoch_commitment),
+        &mut OsCryptoRng,
+    )
+    .map_err(|_| seal_err())?;
+    let frame_hex = hex::encode(frame);
+    let mut id_hasher = Sha256::new();
+    id_hasher.update(b"lody-e2ee/machine-mailbox-id/v1\0");
+    id_hasher.update(session_hex.as_bytes());
+    id_hasher.update(b"\0");
+    id_hasher.update(recipient_device_id);
+    id_hasher.update(view.epoch.to_be_bytes());
+    // Each sealing differs, and the mailbox refuses a different one under a used id,
+    // so admitting again after a lost reply needs an id of its own.
+    id_hasher.update(frame_hex.as_bytes());
+    let mailbox_id = hex::encode(&id_hasher.finalize()[..16]);
+    let receipt = cloud
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMailboxPut {
+            workspace_id: workspace_id.0.clone(),
+            credential: custody.credential_hex.clone(),
+            id: mailbox_id,
+            frame_hex: frame_hex.clone(),
+            include_receipt: true,
+        })
+        .await?;
+    if receipt["frameHex"] != frame_hex {
+        return Err(receipt_err());
+    }
+    Ok(())
 }
 
 /// Encodes a [`KeyBundle`] into its canonical 4-element CBOR array for `admit_member`.

@@ -81,9 +81,14 @@ sharing when permitted.
   cluster│stage divider alone conveys activation); stage SUMMARY + resting ↗
   = the item's single detail surface (popover or action). The deliberate
   multi-action exception is the context stage: its PR marker opens PR details,
-  branch text copies `SessionMeta.branchName`, and ±diff selects the fixed All Changes
-  side-panel tab (it must never create a duplicate `diff:all-changes` viewer tab); the
-  repository name stays inert. A session with an on-disk location also renders
+  branch text copies `SessionMeta.branchName` (preceded by a quiet 12px
+  `GitBranch` icon whenever the leading slot is not already the fallback branch
+  glyph, hidden below 480px container width so narrow panes keep branch text
+  legible), and ±diff selects the fixed All Changes side-panel tab (it must
+  never create a duplicate `diff:all-changes` viewer tab); the repository name
+  stays inert and yields when a primary PR, an on-disk `LocationControl`, and a
+  branch are all visible (still surfaced in `LocationControl`'s tooltip and
+  accessible name). A session with an on-disk location also renders
   its location glyph as a `LocationControl` copy button (StageChip
   `iconOverride` when no PR, else in the `leading` slot). The glyph reflects the
   session's identity, NOT just its on-disk layout: a GitHub session
@@ -113,10 +118,13 @@ labelClassName`) so the stage diffstat never clips. Wired from
   `EmptyNotSyncingHidden` stories.
   The control has a HOVER bg only (not persistent) and never relayouts, so it
   respects the no-collapse spirit while adding the copy affordance. CI is NOT its own
-  cluster item: the `PrCiPill` (a "CI" text pill tinted by verdict, "done/
-  total" while running) rides inside the context item's expanded stage
-  content, right after the PR number, so it is only visible when the PR is
-  expanded; one click toggles its check-run popover (`PrCiRun[]` is
+  cluster item: the `PrCiPill` (a "CI" verdict icon, plus "done/total" while
+  running) rides inside the context stage's unified concentric `PR · CI` capsule
+  right beside the PR number (no vertical divider; at ≥420px while `PrCiPill`
+  is shown, `SessionPrIcon` omits its duplicate corner CI badge, while below
+  420px where `PrCiPill` hides, the compact `SessionPrIcon` retains the metadata
+  verdict), so it is only visible when the PR is expanded; one click toggles its
+  check-run popover (`PrCiRun[]` is
   presentational; production maps the active PR's live GitHub check-run fetch
   into it via `mapGitHubCheckRunToPrCiRun`; live runs only list checks, while the
   PR status mark, CI verdict and action gating read session metadata through the
@@ -297,7 +305,10 @@ offline non-merged `SessionMeta.autoDelivery` remains fallback evidence that it 
 on). Selecting Auto delivery opens `AutoDeliveryDialog`, which detects whether
 an open or draft PR/MR is linked and shows neutral guidance to create one (or make
 changes first) when none is linked, or lets the user retune or turn off an active
-delivery. Intent: [Spec](../../specs/session-auto-delivery.md).
+delivery. The dialog closes on the click: `useLocalSessionContinuation` overlays the
+unconfirmed setting until the owning Host answers, and `useAutoDeliveryDisplay` shows
+"Starting…" (or hides the status line after turning off) until the Host publishes
+`SessionMeta.autoDelivery`. A failed change rolls both back and reports a toast. Intent: [Spec](../../specs/session-auto-delivery.md).
 
 ## Repositories panel and the active repository
 

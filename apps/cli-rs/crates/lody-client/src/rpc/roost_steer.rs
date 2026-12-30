@@ -96,7 +96,7 @@ pub(crate) async fn write_and_seal_roost_supersession(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
-    writer_seed_b64: &str,
+    owner_b64: &str,
     _old_turn_id: &str,
     physical_turn_id: &str,
     sealed_hash: &str,
@@ -130,13 +130,7 @@ pub(crate) async fn write_and_seal_roost_supersession(
         hash_hex: hash_lower,
     }];
     atomic_write_and_seal_roost_turn_with_parents(
-        ns,
-        ws,
-        sid,
-        writer_seed_b64,
-        &key_b64,
-        &envelope,
-        parents,
+        ns, ws, sid, owner_b64, &key_b64, &envelope, parents,
     )
     .await
 }
@@ -169,7 +163,7 @@ pub(crate) async fn record_roost_burned_primary(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
-    writer_seed_b64: &str,
+    owner_b64: &str,
     stable_mq_key: &str,
     write_res: &AtomicRoostWriteResult,
     now_ms: u64,
@@ -197,7 +191,7 @@ pub(crate) async fn record_roost_burned_primary(
         ns,
         ws,
         sid,
-        writer_seed_b64,
+        owner_b64,
         stable_mq_key,
         &record.physical_turn_id,
         &record.sealed_hash,
@@ -227,7 +221,7 @@ pub(crate) async fn retire_burned_primary_supersession(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
-    writer_seed_b64: &str,
+    owner_b64: &str,
     burned: &BurnedPrimaryRecord,
 ) -> PortResult<()> {
     if burned.supersession_sealed {
@@ -237,7 +231,7 @@ pub(crate) async fn retire_burned_primary_supersession(
         ns,
         ws,
         sid,
-        writer_seed_b64,
+        owner_b64,
         &burned.logical_turn_id,
         &burned.physical_turn_id,
         &burned.sealed_hash,
@@ -652,7 +646,7 @@ pub(super) async fn steer_roost_interrupt(
             Err(err) => return Err(err),
         };
 
-        let burned_writer_seed_b64 = if burned_primary.is_some() {
+        let burned_owner_b64 = if burned_primary.is_some() {
             match load_roost_writer_identity(runtime).await {
                 Ok((seed, _)) => Some(seed),
                 Err(err) if err.kind == PortErrorKind::Forbidden => {
@@ -820,14 +814,14 @@ pub(super) async fn steer_roost_interrupt(
             if let Some(ref burned) = burned_primary
                 && !supersession_written
             {
-                let writer_seed_b64 = burned_writer_seed_b64.as_deref().ok_or_else(|| {
+                let owner_b64 = burned_owner_b64.as_deref().ok_or_else(|| {
                     PortError::new(
                         PortErrorKind::Internal,
-                        "missing preloaded roost writer seed for burned primary",
+                        "missing preloaded roost owner for burned primary",
                     )
                 })?;
                 if let Err(err) =
-                    retire_burned_primary_supersession(ns, ws, sid, writer_seed_b64, burned).await
+                    retire_burned_primary_supersession(ns, ws, sid, owner_b64, burned).await
                 {
                     if err.kind == PortErrorKind::Forbidden {
                         prep_abort_reason = Some(
@@ -1244,7 +1238,7 @@ pub(super) async fn steer_roost_queued_input(
     if duplicate_in_other_mq {
         return Ok(not_applied("message_not_queued"));
     }
-    let (writer_seed_b64, owner_hex) = match load_roost_writer_identity(runtime).await {
+    let (owner_b64, owner_hex) = match load_roost_writer_identity(runtime).await {
         Ok(pair) => pair,
         Err(err) if err.kind == PortErrorKind::Forbidden => {
             let reason = resolve_canonical_forbidden_reason(runtime, ws, &err.message, false).await;
@@ -1371,8 +1365,7 @@ pub(super) async fn steer_roost_queued_input(
         return Ok(not_applied(&block_reason));
     }
     if let Some(ref burned) = burned_primary {
-        if let Err(err) =
-            retire_burned_primary_supersession(ns, ws, sid, &writer_seed_b64, burned).await
+        if let Err(err) = retire_burned_primary_supersession(ns, ws, sid, &owner_b64, burned).await
         {
             let reason = resolve_post_commit_error_reason(runtime, ws, &err).await;
             drop(session_coord.refresh_session(sid, false, true).await);
@@ -1406,9 +1399,7 @@ pub(super) async fn steer_roost_queued_input(
         });
         let envelope = build_lody_message_envelope(&identity.turn_id, "primary", &roost_entry);
         let key_b64 = roost_binding_key_b64("message", &identity.turn_id, "primary");
-        match atomic_write_and_seal_roost_turn(ns, ws, sid, &writer_seed_b64, &key_b64, &envelope)
-            .await
-        {
+        match atomic_write_and_seal_roost_turn(ns, ws, sid, &owner_b64, &key_b64, &envelope).await {
             Ok(res) => res,
             Err(err) => {
                 let reason = resolve_post_commit_error_reason(runtime, ws, &err).await;
@@ -1470,7 +1461,7 @@ pub(super) async fn steer_roost_queued_input(
                 ns,
                 ws,
                 sid,
-                &writer_seed_b64,
+                &owner_b64,
                 &stable_mq_key,
                 &write_res,
                 now_ms,

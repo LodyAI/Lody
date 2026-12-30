@@ -57,12 +57,31 @@ function ToastList({ closeLabel: explicitCloseLabel }: { closeLabel?: string }) 
     <>
       {toasts.map((toast) => {
         const tone = toneOf(toast.type);
+        const hasDescription =
+          toast.description != null && toast.description !== false && toast.description !== '';
+        const inlineAction = toast.actionProps != null && !hasDescription;
         const Mark = TONE_GLYPHS[tone];
         const mark = stylex.props(surface.mark, TONE_MARKS[tone]);
         const body = stylex.props(surface.body);
         const title = stylex.props(surface.title, surface.toastTitle);
         const description = stylex.props(surface.description);
         const actions = stylex.props(surface.actions);
+        const trailing = stylex.props(surface.toastTrailing);
+        const close = (
+          <BaseToast.Close
+            render={
+              <Button
+                variant="ghost"
+                size="small"
+                icon
+                aria-label={closeLabel}
+                {...stylex.props(surface.toastClose)}
+              >
+                <CrossGlyph />
+              </Button>
+            }
+          />
+        );
         return (
           <BaseToast.Root
             key={toast.id}
@@ -87,31 +106,30 @@ function ToastList({ closeLabel: explicitCloseLabel }: { closeLabel?: string }) 
               {toast.title != null ? (
                 <BaseToast.Title className={title.className} style={title.style} />
               ) : null}
-              {toast.description != null ? (
+              {hasDescription ? (
                 <BaseToast.Description
                   className={description.className}
                   style={description.style}
                 />
               ) : null}
-              {toast.actionProps ? (
+              {toast.actionProps && !inlineAction ? (
                 <div className={actions.className} style={actions.style}>
                   <BaseToast.Action render={<Button variant="secondary" size="small" />} />
                 </div>
               ) : null}
             </div>
-            <BaseToast.Close
-              render={
-                <Button
-                  variant="ghost"
-                  size="small"
-                  icon
-                  aria-label={closeLabel}
-                  {...stylex.props(surface.toastClose)}
-                >
-                  <CrossGlyph />
-                </Button>
-              }
-            />
+            {inlineAction ? (
+              <div className={trailing.className} style={trailing.style}>
+                <BaseToast.Action
+                  render={
+                    <Button variant="secondary" size="small" xstyle={surface.toastInlineAction} />
+                  }
+                />
+                {close}
+              </div>
+            ) : (
+              close
+            )}
           </BaseToast.Root>
         );
       })}

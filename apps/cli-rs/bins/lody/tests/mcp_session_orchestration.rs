@@ -158,6 +158,7 @@ struct MockAcpSession {
     spec: AcpSpawnSpec,
     state: Arc<MockAcpState>,
     sink: Arc<dyn AcpEventSink>,
+    in_flight_prompt: Mutex<Option<(Arc<std::sync::atomic::AtomicBool>, tokio::task::AbortHandle)>>,
 }
 
 impl AcpSessionPort for MockAcpSession {
@@ -196,17 +197,31 @@ impl AcpSessionPort for MockAcpSession {
             }
             PromptScript::HoldUntilRelease { mut release, reply } => {
                 let sink = Arc::clone(&self.sink);
-                tokio::spawn(async move {
+                let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let cancelled_task = Arc::clone(&cancelled);
+                let handle = tokio::spawn(async move {
                     while !*release.borrow() {
                         if release.changed().await.is_err() {
                             return;
                         }
+                    }
+                    if cancelled_task.load(Ordering::SeqCst) {
+                        return;
                     }
                     sink.on_acp_event(AcpInboundEvent::MessageChunk { text: reply });
                     sink.on_acp_event(AcpInboundEvent::PromptFinished {
                         stop_reason: "end_turn".to_string(),
                     });
                 });
+                if let Some((prev_cancelled, prev_handle)) = self
+                    .in_flight_prompt
+                    .lock()
+                    .expect("in_flight_prompt lock")
+                    .replace((cancelled, handle.abort_handle()))
+                {
+                    prev_cancelled.store(true, Ordering::SeqCst);
+                    prev_handle.abort();
+                }
                 Ok(())
             }
             PromptScript::FailSend(msg) => {
@@ -258,6 +273,15 @@ impl AcpSessionPort for MockAcpSession {
     }
 
     fn cancel_turn(&self) -> PortResult<()> {
+        if let Some((cancelled, handle)) = self
+            .in_flight_prompt
+            .lock()
+            .expect("in_flight_prompt lock")
+            .take()
+        {
+            cancelled.store(true, Ordering::SeqCst);
+            handle.abort();
+        }
         self.state.cancel_count.fetch_add(1, Ordering::SeqCst);
         self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
             stop_reason: "cancelled".to_string(),
@@ -266,6 +290,15 @@ impl AcpSessionPort for MockAcpSession {
     }
 
     fn terminate(&self) -> PortResult<()> {
+        if let Some((cancelled, handle)) = self
+            .in_flight_prompt
+            .lock()
+            .expect("in_flight_prompt lock")
+            .take()
+        {
+            cancelled.store(true, Ordering::SeqCst);
+            handle.abort();
+        }
         Ok(())
     }
 }
@@ -294,6 +327,7 @@ impl AcpLauncherPort for MockAcpLauncher {
             spec: spec.clone(),
             state: Arc::clone(&self.state),
             sink,
+            in_flight_prompt: Mutex::new(None),
         }))
     }
 }
@@ -903,7 +937,10 @@ async fn active_loro_parent_create_reaches_mock_acp_writes_history_and_settles_o
     let prompts = h.acp_state.prompts();
     assert_eq!(prompts.len(), 2);
     assert_eq!(prompts[1].adapter_id, "parity-mock");
-    assert_eq!(prompts[1].prompt, "do child work");
+    assert_eq!(
+        prompts[1].prompt,
+        "[Lody] This message was sent by another agent, not by a human.\nSource Session: \"Session sess_parent\" (sess_parent), Session sess_parent\n\ndo child work"
+    );
     assert!(
         h.runtime
             .session_handle(&h.ws, &SessionId(child_sid.clone()))
@@ -1043,7 +1080,10 @@ async fn existing_finished_loro_session_chat_uses_target_config_resume_history_a
     let prompts = h.acp_state.prompts();
     assert_eq!(prompts.len(), 3);
     assert_eq!(prompts[2].adapter_id, "parity-mock");
-    assert_eq!(prompts[2].prompt, "follow up round 2");
+    assert_eq!(
+        prompts[2].prompt,
+        "[Lody] This message was sent by another agent, not by a human.\nSource Session: \"Session sess_parent2\" (sess_parent2), Session sess_parent2\n\nfollow up round 2"
+    );
     assert_eq!(
         prompts[2].resume_session_id.as_deref(),
         Some("acp-resume-xyz")
@@ -1411,7 +1451,7 @@ async fn busy_target_queue_earlier_priority_steer_and_scoped_interrupt() {
         .expect("earlier ran");
     let idx_later = prompts_order
         .iter()
-        .position(|p| p == "later chat input")
+        .position(|p| p.ends_with("later chat input"))
         .expect("later ran");
     assert!(
         idx_earlier < idx_later,
@@ -1530,6 +1570,21 @@ async fn busy_target_queue_earlier_priority_steer_and_scoped_interrupt() {
     caller_rel_tx.send_replace(true);
     h.wait_session_idle("sess_worker").await;
     h.wait_session_idle("sess_caller").await;
+    let worker_hist = h
+        .hub
+        .read_loro_session_history_entries(&h.ws, "sess_worker")
+        .expect("read worker history");
+    let worker_texts: String = worker_hist
+        .iter()
+        .filter(|e| e["role"] == "assistant")
+        .flat_map(|e| e["items"].as_array().into_iter().flatten())
+        .filter_map(|i| i["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !worker_texts.contains("never reached before cancel"),
+        "cancelled prompt must not emit output after cancel: {worker_texts}"
+    );
 
     // 4. SteerVerdict::NotApplied falls back to queued; SteerVerdict::Unknown rejects with STEER_DELIVERY_UNKNOWN;
     // interrupt against unknown target rejects without cancelling.
@@ -1747,7 +1802,7 @@ async fn work_context_routing_parent_placement_worktree_and_strict_project_id() 
         h.acp_state
             .prompts()
             .iter()
-            .any(|p| p.prompt == "work in project b" && p.cwd == dir_b),
+            .any(|p| p.prompt.ends_with("work in project b") && p.cwd == dir_b),
         "expected ACP cwd {} (dir_b), got {:?}",
         dir_b.display(),
         h.acp_state.prompts()
@@ -1790,7 +1845,7 @@ async fn work_context_routing_parent_placement_worktree_and_strict_project_id() 
         h.acp_state
             .prompts()
             .iter()
-            .any(|p| p.prompt == "exact id lookup" && p.cwd == dir_c)
+            .any(|p| p.prompt.ends_with("exact id lookup") && p.cwd == dir_c)
     );
 
     // 3) Default workContext chat: no parentSessionId, cwd == data_dir/chats/<child_sid>.
@@ -1826,7 +1881,7 @@ async fn work_context_routing_parent_placement_worktree_and_strict_project_id() 
         h.acp_state
             .prompts()
             .iter()
-            .any(|p| p.prompt == "independent chat" && p.cwd == expected_chat_cwd),
+            .any(|p| p.prompt.ends_with("independent chat") && p.cwd == expected_chat_cwd),
         "expected chat cwd {}, got {:?}",
         expected_chat_cwd.display(),
         h.acp_state.prompts()
@@ -1870,7 +1925,7 @@ async fn work_context_routing_parent_placement_worktree_and_strict_project_id() 
         h.acp_state
             .prompts()
             .iter()
-            .any(|p| p.prompt == "share parent dir" && p.cwd == dir_a)
+            .any(|p| p.prompt.ends_with("share parent dir") && p.cwd == dir_a)
     );
 
     // Reject useCurrentSessionAsParent=true combined with local projectId, and reject nested child.
@@ -1906,7 +1961,10 @@ async fn work_context_routing_parent_placement_worktree_and_strict_project_id() 
     assert!(nest_err);
     assert_eq!(nest_res["error"]["code"], "INVALID_INPUT");
 
-    // 5) branch without worktree=true rejects; worktree=true + branch acquires worktree cwd.
+    // 5) A branch without worktree=true uses the project's own directory, as in the TypeScript
+    // daemon; worktree=true + branch acquires a worktree cwd.
+    h.acp_state
+        .push_script(PromptScript::ImmediateReply("branch done".to_string()));
     let (br_err, br_res) = h
         .call_mcp(
             "sess_parent_a",
@@ -1919,8 +1977,29 @@ async fn work_context_routing_parent_placement_worktree_and_strict_project_id() 
             }),
         )
         .await;
-    assert!(br_err);
-    assert_eq!(br_res["error"]["code"], "INVALID_INPUT");
+    assert!(!br_err, "create on a branch failed: {br_res}");
+    let br_sid = br_res["items"][0]["target"]["sessionId"]
+        .as_str()
+        .expect("br_sid")
+        .to_string();
+    h.poll_operation_finished("sess_parent_a", "op_branch_no_wt")
+        .await;
+    let br_meta = h
+        .hub
+        .read_session_meta_fields_map(&h.ws, &br_sid)
+        .expect("meta")
+        .expect("branch meta");
+    assert_eq!(br_meta["project"]["branch"], json!("feat/x"));
+    assert_ne!(br_meta["project"]["useWorktree"], json!(true));
+    let unused_wt_cwd = h.worktree_base.join(format!("wt-proj_b-{br_sid}"));
+    assert!(
+        h.acp_state
+            .prompts()
+            .iter()
+            .any(|p| p.prompt.ends_with("branch without worktree") && p.cwd != unused_wt_cwd),
+        "expected a turn in the project directory, got {:?}",
+        h.acp_state.prompts()
+    );
 
     h.acp_state
         .push_script(PromptScript::ImmediateReply("worktree done".to_string()));
@@ -1955,7 +2034,7 @@ async fn work_context_routing_parent_placement_worktree_and_strict_project_id() 
         h.acp_state
             .prompts()
             .iter()
-            .any(|p| p.prompt == "isolated worktree task" && p.cwd == expected_wt_cwd),
+            .any(|p| p.prompt.ends_with("isolated worktree task") && p.cwd == expected_wt_cwd),
         "expected worktree cwd {}, got {:?}",
         expected_wt_cwd.display(),
         h.acp_state.prompts()
@@ -2411,7 +2490,8 @@ async fn parent_busy_cancel_child_fail_read_state_and_restart_deliver_receipt_on
         .expect("set lastCanceledTurn");
     h.runtime
         .notify_data_plane_room_changed(&h.ws, &DataPlaneRoom::Meta);
-    release_tx.send(true).expect("release parent turn 1");
+    // The cancel may already have ended the held prompt and dropped its receiver.
+    release_tx.send_replace(true);
 
     h.acp_state.prompt_signal.wait_for_at_least(3).await;
     tokio::time::timeout(Duration::from_secs(5), async {

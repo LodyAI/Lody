@@ -50,6 +50,8 @@ lody dsh plugin remove <package> --agent-config <configId>
 - Omettez `--agent-config` dans un terminal interactif pour choisir parmi les fournisseurs DSH locaux.
 - Ne passez **pas** `--profile` / `-p` ; Lody lie directement le profil au fournisseur sélectionné.
 
+Pour la configuration bureau, le jumelage QR sur Tailscale avec `dsh web` et l'exécution de DeepSeek Harness sur bureau, mobile et hôtes partagés, consultez [DeepSeek Harness sur bureau, mobile et hôtes partagés](/fr/blog/guides/deepseek-harness-desktop-mobile-remote/).
+
 ## lody agent-role
 
 Inspectez les [Rôles d'agent](/fr/docs/agent-roles) ou proposez de créer/mettre à jour un Rôle qui vous appartient. Les propositions s'affichent sous forme de carte de confirmation dans une session active (`--session <id>` ou `LODY_SESSION_ID`) — cliquez sur **Enregistrer** dans Lody pour les appliquer.
@@ -98,7 +100,7 @@ lody mcp auth status
 
 ## lody today
 
-Lisez, recherchez, éditez et exportez vos notes quotidiennes [Today](/fr/docs/today). Les références de nœuds acceptent les liens canoniques `lody://today/<userId>/<YYYY-MM-DD>?workspace=<id>&focus=<treeId>`, les liens web cloud ou les `TreeID` bruts au sein d'une page, et suivent automatiquement les nœuds déplacés vers un autre jour.
+Lisez, recherchez, éditez et exportez vos notes quotidiennes [Today](/fr/docs/today-notes). Les références de nœuds acceptent les liens canoniques `lody://today/<userId>/<YYYY-MM-DD>?workspace=<id>&focus=<treeId>`, les liens web cloud ou les `TreeID` bruts au sein d'une page, et suivent automatiquement les nœuds déplacés vers un autre jour.
 
 | Sous-commande | Rôle |
 | --- | --- |

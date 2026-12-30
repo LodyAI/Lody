@@ -159,6 +159,7 @@ pub(crate) struct DiffContext<'a> {
     pub session_id: &'a SessionId,
     pub owner_session_id: &'a str,
     pub root: &'a Path,
+    pub group: Option<&'a [super::project_group::GroupRepository]>,
     pub default_scope: CodeCollabAllChangesScope,
     pub now_ms: i64,
 }
@@ -174,6 +175,13 @@ enum Mode {
 }
 
 impl DiffContext<'_> {
+    fn diff_root(&self) -> super::project_group::DiffRoot<'_> {
+        super::project_group::DiffRoot {
+            root: self.root,
+            group: self.group,
+        }
+    }
+
     fn issue(&self, key: &str, raw_bytes: usize, source: BlobSource) {
         REGISTRY.lock().issue(
             &self.session_id.0,
@@ -302,7 +310,7 @@ impl DiffContext<'_> {
             }
             None => {
                 let scope = req.scope.unwrap_or(self.default_scope);
-                match self.files.resolve_diff_base(self.root, scope) {
+                match self.diff_root().resolve_base(self.files, scope) {
                     Ok(base) => (Mode::Git { scope }, base, None),
                     Err(reason) => return unavailable(reason),
                 }
@@ -358,7 +366,7 @@ impl DiffContext<'_> {
                 }
                 (None, Some(turn_paths), _) => turn_paths,
                 (None, None, Mode::Git { scope }) => {
-                    match self.files.list_changes(self.root, *scope) {
+                    match self.diff_root().list_changes(self.files, *scope) {
                         Ok(changes) if changes.base == base => changes.paths,
                         Ok(_) => return Ok(Err(stale("Diff base changed while listing."))),
                         Err(reason) => return unavailable(reason),
@@ -413,7 +421,7 @@ impl DiffContext<'_> {
             });
         }
         Ok(Ok(CodeCollabOpenDiffManifestResponse::Ok {
-            base: Some(base),
+            base: Some(super::project_group::display_base(&base).to_owned()),
             entries,
             next_cursor: (end < paths.len()).then(|| format!("{page_id}:{end}")),
         }))
@@ -457,12 +465,7 @@ impl DiffContext<'_> {
                         }
                     })
                 };
-                let old = match read(self.files.read_git_base_file(
-                    self.root,
-                    base,
-                    rel_path,
-                    CODE_COLLAB_DIFF_MAX_RAW_BYTES,
-                )) {
+                let old = match read(self.diff_root().read_base_file(self.files, base, rel_path)) {
                     Ok(old) => self.describe_read(old, None),
                     Err(failure) => return Ok(Err(failure)),
                 };
@@ -506,7 +509,7 @@ impl DiffContext<'_> {
                 length,
             )?,
             BlobSource::Git { oid } => {
-                let all = self.files.read_git_object(self.root, oid)?;
+                let all = self.diff_root().read_object(self.files, oid)?;
                 if all.len() != handle.raw_bytes {
                     return Err(stale("Blob size changed."));
                 }
@@ -681,6 +684,7 @@ mod tests {
             session_id: session,
             owner_session_id: "owner",
             root,
+            group: None,
             default_scope: CodeCollabAllChangesScope::Uncommitted,
             now_ms,
         }

@@ -69,8 +69,6 @@ their hands already are, and they must not answer by accident.
 
 - Edit requests arrive without their diff: history drops edit `diff` content
   before storage, so the prompt can show the paths but not the change.
-- The iOS Live Activity approves with the `allow_always` option when one exists,
-  which contradicts "an always answer is never the suggestion".
 - The 20-minute server timeout is not shown before it withdraws the request.
 
 ## Evidence

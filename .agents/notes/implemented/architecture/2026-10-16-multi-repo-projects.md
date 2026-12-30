@@ -827,3 +827,23 @@ and reuses the project surfaces instead of a section and a Settings tab of its o
 The shared contract, daemon and composer behavior are unchanged. Deleting a
 multi-repository project is desktop-only (Settings › Projects).
 
+## Revision: the Rust engine
+
+**Decision** (2026-12-23). The Rust daemon runs project-group conversations and
+advertises `multiRepoProject`. It uses the same directory layout, branch names and
+`projectRun` fields as the TypeScript daemon, so a conversation opens under either.
+
+- **An interrupted start is finished, never undone.** Git keeps a new worktree
+  locked as "initializing" until every file is written. The next start completes
+  such a checkout. Once the branch is recorded, it adds only missing files, because
+  a file on disk may already be the user's.
+- **Failures stay visible.** If a member cannot be resolved, nothing is created and
+  the turn fails. A group never falls back to its first repository alone.
+- **Diffs.** The main root is not a repository, so its comparison names one commit
+  per repository and each path starts with the member's directory.
+- **Sharing.** In an encrypted workspace, a group conversation is open only to
+  someone who may use every local project in it.
+- **Not covered yet.** Groups with submodule members are refused with a message.
+  Archive keeps the worktrees on disk. Non-Git members are always linked rather than
+  passed to the agent as additional directories. Setup scripts, upstream base refresh
+  and preparation progress are absent.

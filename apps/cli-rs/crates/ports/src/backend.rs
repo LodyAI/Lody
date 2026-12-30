@@ -157,11 +157,69 @@ pub enum CloudMachineWakeDecision {
     },
 }
 
+const MAX_STREAMS_SHARD_HOST_SUFFIX_LEN: usize = 253;
+const MAX_STREAMS_ROUTE_CANDIDATES: usize = 8;
+const MAX_STREAMS_ROUTE_CANDIDATE_LEN: usize = 32;
+
+/// Validates a bare DNS shard host suffix (dot-separated ASCII labels, no scheme/port/path),
+/// matching TS `normalizeLoroStreamsShardHostSuffix`.
+#[must_use]
+pub fn normalize_streams_shard_host_suffix(value: &str) -> Option<String> {
+    let trimmed = value.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > MAX_STREAMS_SHARD_HOST_SUFFIX_LEN {
+        return None;
+    }
+    let mut labels = trimmed.split('.');
+    let mut count = 0usize;
+    for label in &mut labels {
+        count += 1;
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return None;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return None;
+        }
+    }
+    (count >= 2).then_some(trimmed)
+}
+
+/// Normalizes server-supplied Streams `routeCandidates` (bounded count & length, matching TS
+/// `LoroStreamsTokenResponseSchema.routeCandidates`). Unknown route names are preserved as
+/// sanitized strings so callers can ignore unsupported ones cleanly.
+#[must_use]
+pub fn sanitize_streams_route_candidates(raw: Option<Vec<String>>) -> Vec<String> {
+    let Some(items) = raw else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items.into_iter().take(MAX_STREAMS_ROUTE_CANDIDATES) {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_STREAMS_ROUTE_CANDIDATE_LEN {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamsSyncToken {
     pub token: String,
     pub sync_url: String,
     pub expires_at_epoch_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_host_suffix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_candidates: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +258,34 @@ pub struct CloudScheduleAlarmDeleteRequest {
     pub workspace_id: WorkspaceId,
     pub machine_id: MachineId,
     pub schedule_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceUserProfile {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_login: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_account_id: Option<String>,
+}
+
+/// Result of a per-command managed GitHub credential candidate lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GithubCredentialCandidate {
+    Available {
+        token: String,
+        token_source: String,
+        expires_at_ms: Option<u64>,
+    },
+    Unavailable {
+        reason: String,
+    },
+    RepoNotLinked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +334,27 @@ pub trait ControlPlanePort: Send + Sync {
         machine_id: &MachineId,
     ) -> PortResult<()>;
     fn mint_streams_sync_token(&self, workspace_id: &WorkspaceId) -> PortResult<StreamsSyncToken>;
+    /// Requests a per-command managed GitHub credential candidate (`personal` or `app`).
+    #[allow(clippy::too_many_arguments)]
+    fn issue_github_credential_candidate(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _repo_full_name: &str,
+        _requester_user_id: &UserId,
+        _machine_id: &MachineId,
+        _credential_source: &str,
+        _invalidated_personal_token: Option<&str>,
+    ) -> PortResult<GithubCredentialCandidate> {
+        Err(PortError::capability_unavailable("scm_integration"))
+    }
+    /// Resolves a workspace member's profile (name, email, GitHub login/account ID) for commit identity.
+    fn resolve_workspace_user_profile(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _user_id: &UserId,
+    ) -> PortResult<Option<WorkspaceUserProfile>> {
+        Ok(None)
+    }
     fn verify_session_history_read(
         &self,
         workspace_id: &WorkspaceId,
@@ -265,6 +372,11 @@ pub trait ControlPlanePort: Send + Sync {
     /// Reports whether a locally verifiable login credential is active without forcing
     /// network discovery I/O (`None` when unspecified by the backend adapter).
     fn has_authenticated_session(&self) -> Option<bool> {
+        None
+    }
+    /// Returns the locally cached authenticated login account user ID without network I/O,
+    /// or `None` when unknown / unauthenticated.
+    fn cached_authenticated_user_id(&self) -> Option<UserId> {
         None
     }
     /// Returns the currently authenticated login account user ID from the control-plane
@@ -411,6 +523,23 @@ pub struct GithubReadCredential {
     pub token: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUsageReport {
+    pub workspace_id: String,
+    pub session_id: String,
+    pub acp_session_id: String,
+    pub user_id: String,
+    pub machine_id: String,
+    pub cli_type: String,
+    pub usage: serde_json::Value,
+    pub model_usage: serde_json::Map<String, serde_json::Value>,
+}
+
+pub trait UsageReportingPort: Send + Sync {
+    fn upsert_session_usage(&self, report: &SessionUsageReport) -> PortResult<bool>;
+}
+
 pub trait BackendPort: Send + Sync {
     /// Check membership and the exact enabled repository before preparing a new checkout.
     /// Catalog-only backends retain their existing host Git transport.
@@ -446,6 +575,31 @@ pub trait BackendPort: Send + Sync {
         Err(PortError::capability_unavailable("githubRepositoryCatalog"))
     }
 
+    /// Lightweight preflight probe for whether GitHub branches exist on origin.
+    /// Each entry returns `Some(true)` on 200, `Some(false)` on 404, or `None` when
+    /// the backend cannot authoritatively probe GitHub (e.g. offline stub or transient error).
+    fn probe_github_branches(
+        &self,
+        _workspace: &WorkspaceId,
+        _requester: &UserId,
+        _repo: &str,
+        branches: &[&str],
+    ) -> PortResult<Vec<Option<bool>>> {
+        Ok(vec![None; branches.len()])
+    }
+
+    /// The shared `setup` or `cleanup` script configuration of an enabled repository. Only the
+    /// worktree script runner may ask; discovery never exposes scripts.
+    fn github_worktree_script(
+        &self,
+        _workspace: &WorkspaceId,
+        _requester: &UserId,
+        _repo: &str,
+        _phase: &str,
+    ) -> PortResult<Option<serde_json::Value>> {
+        Err(PortError::capability_unavailable("githubRepositoryCatalog"))
+    }
+
     fn profile(&self) -> &BackendProfile;
     fn capabilities(&self) -> &CapabilitySet {
         &self.profile().discovery.capabilities
@@ -467,5 +621,67 @@ pub trait BackendPort: Send + Sync {
         &self,
     ) -> Option<&dyn crate::attachments::CloudAttachmentUploadPort> {
         None
+    }
+    fn notifications(&self) -> Option<&dyn crate::notifications::CloudNotificationPort> {
+        None
+    }
+    fn usage_reporting(&self) -> Option<&dyn UsageReportingPort> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod streams_grant_tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_streams_shard_host_suffix_matching_ts_contract() {
+        assert_eq!(
+            normalize_streams_shard_host_suffix("  Streams-Example.Loro.Dev "),
+            Some("streams-example.loro.dev".to_string())
+        );
+        for invalid in [
+            "",
+            "   ",
+            "localhost",
+            "https://streams.example.test",
+            "streams.example.test/path",
+            "streams.example.test:443",
+            "-bad.example.test",
+            "bad-.example.test",
+            "bad..example.test",
+            "bad_label.example.test",
+        ] {
+            assert_eq!(
+                normalize_streams_shard_host_suffix(invalid),
+                None,
+                "expected invalid suffix to be rejected: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitizes_streams_route_candidates_preserving_order_and_bounds() {
+        assert_eq!(
+            sanitize_streams_route_candidates(None),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            sanitize_streams_route_candidates(Some(vec![
+                " tokyo ".to_string(),
+                "".to_string(),
+                "gcp".to_string(),
+                "tokyo".to_string(),
+                "future-route".to_string(),
+                "x".repeat(33),
+            ])),
+            vec![
+                "tokyo".to_string(),
+                "gcp".to_string(),
+                "future-route".to_string()
+            ]
+        );
+        let many: Vec<String> = (0..12).map(|i| format!("r{i}")).collect();
+        assert_eq!(sanitize_streams_route_candidates(Some(many)).len(), 8);
     }
 }

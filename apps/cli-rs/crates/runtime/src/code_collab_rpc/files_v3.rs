@@ -2,8 +2,9 @@ use super::{ResolvedV3Session, RuntimeCodeCollabRpc};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use lody_app::{
-    CODE_COLLAB_V3_CAPABILITY_GENERATION, CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES,
-    CODE_COLLAB_V3_MAX_BLOCKS_PER_RESPONSE, CODE_COLLAB_V3_MAX_READ_RAW_BYTES,
+    CODE_COLLAB_V3_CAPABILITY_GENERATION, CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
+    CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES, CODE_COLLAB_V3_MAX_BLOCKS_PER_RESPONSE,
+    CODE_COLLAB_V3_MAX_FILE_READ_BYTES, CODE_COLLAB_V3_MAX_READ_RAW_BYTES,
     CODE_COLLAB_V3_MAX_SAVE_BLOCKS, CodeCollabCallContext, CodeCollabTextFormat,
     CodeCollabV3BlockEncoding, CodeCollabV3Capabilities, CodeCollabV3DataBlock,
     CodeCollabV3DiskState, CodeCollabV3ErrorCode, CodeCollabV3ErrorResponse,
@@ -775,8 +776,58 @@ impl RuntimeCodeCollabRpc {
             || params.known_digest.is_some()
             || params.known_keys.as_ref().is_some_and(|k| !k.is_empty());
 
-        let inspection = match files.v3_inspect_file(&resolved.root, &params.path, need_digest) {
+        let inspection = match files.v3_inspect_file(
+            &resolved.root,
+            &params.path,
+            need_digest,
+            CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
+        ) {
             Ok(insp) => insp,
+            Err(CodeCollabV3ErrorCode::TooLarge)
+                if params.require_digest == Some(false) && !need_digest =>
+            {
+                let large_allowed = if !resolved.is_remote {
+                    Ok(true)
+                } else {
+                    match self
+                        .runtime
+                        .deps
+                        .backend
+                        .as_deref()
+                        .and_then(|backend| backend.entitlement())
+                    {
+                        Some(port) => port
+                            .allows_large_file_download(&resolved.workspace_id)
+                            .map_err(|_| CodeCollabV3ErrorCode::Unavailable),
+                        None => Ok(false),
+                    }
+                };
+                match large_allowed {
+                    Ok(true) => match files.v3_inspect_file(
+                        &resolved.root,
+                        &params.path,
+                        false,
+                        CODE_COLLAB_V3_MAX_FILE_READ_BYTES,
+                    ) {
+                        Ok(insp) => insp,
+                        Err(code) => {
+                            return Ok(CodeCollabV3QueryResponse::Error(
+                                self.make_v3_query_error(code),
+                            ));
+                        }
+                    },
+                    Ok(false) => {
+                        return Ok(CodeCollabV3QueryResponse::Error(
+                            self.make_v3_query_error(CodeCollabV3ErrorCode::TooLarge),
+                        ));
+                    }
+                    Err(code) => {
+                        return Ok(CodeCollabV3QueryResponse::Error(
+                            self.make_v3_query_error(code),
+                        ));
+                    }
+                }
+            }
             Err(code) => {
                 return Ok(CodeCollabV3QueryResponse::Error(
                     self.make_v3_query_error(code),
@@ -964,7 +1015,12 @@ impl RuntimeCodeCollabRpc {
                     rec.prev_was_cr,
                 )
             } else {
-                let inspection = match files.v3_inspect_file(&resolved.root, &params.path, false) {
+                let inspection = match files.v3_inspect_file(
+                    &resolved.root,
+                    &params.path,
+                    false,
+                    CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
+                ) {
                     Ok(i) => i,
                     Err(code) => {
                         return Ok(CodeCollabV3QueryResponse::Error(
@@ -1608,8 +1664,12 @@ impl RuntimeCodeCollabRpc {
                     }
                 }
                 // Crash / post-rename receipt failure recovery: check if disk bytes equal target.
-                if let Ok(insp) = files.v3_inspect_file(&resolved.root, &record.rel_path, true)
-                    && insp.digest.as_deref() == Some(record.new_digest.as_str())
+                if let Ok(insp) = files.v3_inspect_file(
+                    &resolved.root,
+                    &record.rel_path,
+                    true,
+                    CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
+                ) && insp.digest.as_deref() == Some(record.new_digest.as_str())
                     && insp.raw_bytes == record.raw_bytes
                 {
                     CodeCollabV3SaveResponse::content_matches(
@@ -1898,7 +1958,12 @@ impl RuntimeCodeCollabRpc {
         };
 
         // Verify disk preconditions before allocating staging (§5.2).
-        match files.v3_inspect_file(&resolved.root, path, true) {
+        match files.v3_inspect_file(
+            &resolved.root,
+            path,
+            true,
+            CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
+        ) {
             Ok(insp) => {
                 let is_text = insp.kind == CodeCollabV3FileKind::Text;
                 let disk_state = if is_text {

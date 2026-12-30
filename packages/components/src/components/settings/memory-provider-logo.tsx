@@ -1,4 +1,7 @@
+import { LODY_MEMORY_PROVIDER_ID } from '@lody/shared';
+import { colors } from '@lody/ui/tokens/colors.stylex';
 import * as stylex from '@stylexjs/stylex';
+import { Brain } from 'lucide-react';
 import evermeLogo from '@/assets/everme.png';
 import nowledgeLogo from '@/assets/nowledge-mem.png';
 import powercontextLogo from '@/assets/powercontext.png';
@@ -16,6 +19,13 @@ const styles = stylex.create({
     height: '16px',
   },
   logoBrandColor: { filter: 'none' },
+  icon: {
+    flexShrink: 0,
+    color: colors.secondaryLabel,
+  },
+  iconBrandColor: {
+    color: colors.accent,
+  },
 });
 
 const PROVIDER_LOGOS: Record<string, { src: string; alt: string }> = {
@@ -37,6 +47,17 @@ export function MemoryProviderLogo({
   decorative?: boolean;
   size?: 'small' | 'medium';
 }) {
+  if (providerId === LODY_MEMORY_PROVIDER_ID) {
+    return (
+      <Brain
+        size={size === 'small' ? 16 : 20}
+        aria-hidden={decorative ? true : undefined}
+        aria-label={decorative ? undefined : 'Lody Memory'}
+        role={decorative ? undefined : 'img'}
+        {...stylex.props(styles.icon, brandColor && styles.iconBrandColor)}
+      />
+    );
+  }
   const logo = PROVIDER_LOGOS[providerId];
   return logo ? (
     <img

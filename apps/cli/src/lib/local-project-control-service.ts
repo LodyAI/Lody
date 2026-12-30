@@ -874,7 +874,8 @@ function toHomeDisplayPath(relativePath: string): string {
 
 async function resolveProjectEntry(
   rootRealPath: string,
-  absolutePath: string
+  absolutePath: string,
+  additionalAllowedRoots: readonly string[] = []
 ): Promise<ResolvedProjectEntry | null> {
   let lstat: fs.Stats;
   try {
@@ -895,7 +896,10 @@ async function resolveProjectEntry(
     }
     throw error;
   }
-  if (!isPathWithinRoot(rootRealPath, realPath)) {
+  const withinAllowedRoot =
+    isPathWithinRoot(rootRealPath, realPath) ||
+    additionalAllowedRoots.some((allowedRoot) => isPathWithinRoot(allowedRoot, realPath));
+  if (!withinAllowedRoot) {
     if (lstat.isSymbolicLink()) {
       return { kind: 'external-symlink', realPath };
     }
@@ -939,11 +943,26 @@ type ScannedSkillGroup = {
   skippedExternalSymlinks: number;
 };
 
+function resolveContainingRoot(
+  rootRealPath: string,
+  additionalAllowedRoots: readonly string[],
+  targetRealPath: string
+): string {
+  if (isPathWithinRoot(rootRealPath, targetRealPath)) {
+    return rootRealPath;
+  }
+  return (
+    additionalAllowedRoots.find((allowedRoot) => isPathWithinRoot(allowedRoot, targetRealPath)) ??
+    rootRealPath
+  );
+}
+
 async function statSkillMarkdownFile(
   rootRealPath: string,
-  absolutePath: string
+  absolutePath: string,
+  additionalAllowedRoots: readonly string[] = []
 ): Promise<{ stat: fs.Stats; realPath: string; isSymlink: boolean } | null | 'external-symlink'> {
-  const resolved = await resolveProjectEntry(rootRealPath, absolutePath);
+  const resolved = await resolveProjectEntry(rootRealPath, absolutePath, additionalAllowedRoots);
   if (!resolved) {
     return null;
   }
@@ -977,6 +996,7 @@ async function readSkillMarkdownContent(realPath: string): Promise<string | null
 
 async function addProjectSkillFromDirectory(args: {
   rootRealPath: string;
+  additionalAllowedRoots?: readonly string[];
   scope: ProjectSkillScope;
   groupDir: string;
   displaySkillDir: string;
@@ -985,17 +1005,25 @@ async function addProjectSkillFromDirectory(args: {
   candidates: SkillCandidate[];
   fingerprintParts: SkillFingerprintPart[];
 }): Promise<'added' | 'missing' | 'external-symlink'> {
+  const additionalAllowedRoots = args.additionalAllowedRoots ?? [];
   const skillMdPath = path.join(args.realSkillDir, 'SKILL.md');
-  const skillMd = await statSkillMarkdownFile(args.rootRealPath, skillMdPath);
+  const skillMd = await statSkillMarkdownFile(
+    args.rootRealPath,
+    skillMdPath,
+    additionalAllowedRoots
+  );
   if (skillMd === null) {
     return 'missing';
   }
   if (skillMd === 'external-symlink') {
     return 'external-symlink';
   }
-  if (
-    isBlockedLocalProjectRelativePath(toProjectRelativePath(args.rootRealPath, skillMd.realPath))
-  ) {
+  const containingRoot = resolveContainingRoot(
+    args.rootRealPath,
+    additionalAllowedRoots,
+    skillMd.realPath
+  );
+  if (isBlockedLocalProjectRelativePath(toProjectRelativePath(containingRoot, skillMd.realPath))) {
     return 'missing';
   }
 
@@ -1019,11 +1047,14 @@ async function addProjectSkillFromDirectory(args: {
 
 async function scanProjectSkillGroup(args: {
   rootRealPath: string;
+  additionalAllowedRoots?: readonly string[];
   scope: ProjectSkillScope;
   skillDir: string;
   singleSkillPath?: string;
+  excludedChildren?: readonly string[];
   fingerprintParts: SkillFingerprintPart[];
 }): Promise<ScannedSkillGroup | null> {
+  const additionalAllowedRoots = args.additionalAllowedRoots ?? [];
   const groupDir = normalizeSkillScanDir(args.skillDir);
   if (isBlockedLocalProjectRelativePath(groupDir)) {
     return null;
@@ -1031,7 +1062,11 @@ async function scanProjectSkillGroup(args: {
 
   const groupPath =
     args.singleSkillPath ?? resolveSafeProjectDirectoryPath(args.rootRealPath, groupDir);
-  const resolvedGroup = await resolveProjectEntry(args.rootRealPath, groupPath);
+  const resolvedGroup = await resolveProjectEntry(
+    args.rootRealPath,
+    groupPath,
+    additionalAllowedRoots
+  );
   if (!resolvedGroup) {
     return null;
   }
@@ -1050,8 +1085,13 @@ async function scanProjectSkillGroup(args: {
     return null;
   }
 
-  const resolvedGroupRelativePath = toProjectRelativePath(
+  const containingGroupRoot = resolveContainingRoot(
     args.rootRealPath,
+    additionalAllowedRoots,
+    resolvedGroup.realPath
+  );
+  const resolvedGroupRelativePath = toProjectRelativePath(
+    containingGroupRoot,
     resolvedGroup.realPath
   );
   if (isBlockedLocalProjectRelativePath(resolvedGroupRelativePath)) {
@@ -1065,6 +1105,7 @@ async function scanProjectSkillGroup(args: {
   // shows every entry (the scan is depth-1, so duplicates can't cause a loop).
   const rootSkillResult = await addProjectSkillFromDirectory({
     rootRealPath: args.rootRealPath,
+    additionalAllowedRoots,
     scope: args.scope,
     groupDir,
     displaySkillDir: groupDir,
@@ -1094,7 +1135,7 @@ async function scanProjectSkillGroup(args: {
     if (!entry.isDirectory() && !entry.isSymbolicLink()) {
       continue;
     }
-    if (args.scope === 'global' && `~/${groupDir}` === CODEX_USER_SKILL_DIR && name === '.system') {
+    if (args.excludedChildren?.includes(name)) {
       continue;
     }
 
@@ -1405,7 +1446,11 @@ async function scanHomeSkillDirs(
   knownSkillDirs: readonly string[],
   scope: Extract<ProjectSkillScope, 'global' | 'system'>,
   fingerprintParts: SkillFingerprintPart[],
-  singleSkillPaths?: ReadonlyMap<string, string>
+  options: {
+    singleSkillPaths?: ReadonlyMap<string, string>;
+    additionalAllowedRoots?: readonly string[];
+    excludedCodexChildren?: readonly string[];
+  } = {}
 ): Promise<ScannedSkillGroupResult[]> {
   const uniqueSkillDirs = [
     ...new Map(
@@ -1421,9 +1466,14 @@ async function scanHomeSkillDirs(
       try {
         const group = await scanProjectSkillGroup({
           rootRealPath: homeRealPath,
+          additionalAllowedRoots: options.additionalAllowedRoots,
           scope,
           skillDir: skillDir.relativeDir,
-          singleSkillPath: singleSkillPaths?.get(skillDir.displayDir),
+          singleSkillPath: options.singleSkillPaths?.get(skillDir.displayDir),
+          excludedChildren:
+            skillDir.displayDir === CODEX_USER_SKILL_DIR
+              ? options.excludedCodexChildren
+              : undefined,
           fingerprintParts,
         });
         return group ? { kind: 'scanned', rootRealPath: homeRealPath, group } : null;
@@ -1458,7 +1508,10 @@ async function listGlobalSkillsAtHomePath(
   const homeRealPath = await fs.promises.realpath(homePath);
   const fingerprintParts: SkillFingerprintPart[] = [];
   const [globalGroups, systemGroups] = await Promise.all([
-    scanHomeSkillDirs(homeRealPath, ALL_KNOWN_GLOBAL_SKILL_DIRS, 'global', fingerprintParts),
+    scanHomeSkillDirs(homeRealPath, ALL_KNOWN_GLOBAL_SKILL_DIRS, 'global', fingerprintParts, {
+      // Separately scanned entries must not contribute to the native group's fingerprint.
+      excludedCodexChildren: magpieGatewayUrl ? ['.system', ...MAGPIE_CODEX_SKILLS] : ['.system'],
+    }),
     scanHomeSkillDirs(homeRealPath, ALL_KNOWN_SYSTEM_SKILL_DIRS, 'system', fingerprintParts),
   ]);
 
@@ -1468,32 +1521,22 @@ async function listGlobalSkillsAtHomePath(
       magpieGatewayUrl,
       'codex'
     );
+    const profileRealPath = await fs.promises.realpath(profile).catch(() => null);
+    const additionalAllowedRoots = profileRealPath ? [profileRealPath] : [];
     const paths = new Map<string, string>();
     for (const entry of await codexMagpieSkillEntries(profile, homeRealPath)) {
       if (entry.existing || entry.writable) {
         paths.set(
-          `~/.codex/skills/${entry.name}`,
+          `${CODEX_USER_SKILL_DIR}/${entry.name}`,
           entry.existing ? entry.destination : entry.native
         );
       }
     }
-    const profileSkillDirs = new Set(MAGPIE_CODEX_SKILLS.map((name) => '.codex/skills/' + name));
-    // Keep ordinary native skills while letting the profile scan own these two entries.
-    for (const entry of globalGroups) {
-      if (entry.kind === 'scanned' && entry.group.dir === '.codex/skills') {
-        entry.group.candidates = entry.group.candidates.filter(
-          (candidate) => !profileSkillDirs.has(candidate.displaySkillDir)
-        );
-      }
-    }
     globalGroups.push(
-      ...(await scanHomeSkillDirs(
-        homeRealPath,
-        [...paths.keys()],
-        'global',
-        fingerprintParts,
-        paths
-      ))
+      ...(await scanHomeSkillDirs(homeRealPath, [...paths.keys()], 'global', fingerprintParts, {
+        singleSkillPaths: paths,
+        additionalAllowedRoots,
+      }))
     );
   }
   return await finishSkillsResult(

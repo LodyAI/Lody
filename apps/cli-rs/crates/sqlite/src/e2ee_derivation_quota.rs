@@ -378,45 +378,6 @@ impl SqliteMemberDerivationQuotaStore {
         Ok(changed > 0)
     }
 
-    /// Releases a reservation only when its recorded `target_machine_id` also matches.
-    pub fn release_matching_target(
-        &self,
-        scope: &MemberDerivationScope,
-        reservation_id: &str,
-        target_machine_id: &str,
-    ) -> PortResult<bool> {
-        validate_scope(scope)?;
-        if reservation_id.trim().is_empty() {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "e2ee_derivation_reservation_invalid: reservation_id must not be empty",
-            ));
-        }
-
-        let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_sql_err)?;
-        let changed = tx
-            .execute(
-                "DELETE FROM e2ee_member_derivation_reservations
-                 WHERE workspace_id = ?1 AND genesis_hex = ?2 AND root_turn_id = ?3
-                   AND member_user_id = ?4 AND reservation_id = ?5 AND target_machine_id = ?6",
-                params![
-                    &scope.workspace_id.0,
-                    &scope.genesis_hex,
-                    &scope.root_turn_id,
-                    &scope.member_user_id,
-                    reservation_id,
-                    target_machine_id,
-                ],
-            )
-            .map_err(map_sql_err)?;
-        tx.commit().map_err(map_sql_err)?;
-        restrict_private_db_files(&self.db_path);
-        Ok(changed > 0)
-    }
-
     /// Returns the number of active reservations for `scope`.
     pub fn count(&self, scope: &MemberDerivationScope) -> PortResult<usize> {
         validate_scope(scope)?;

@@ -102,21 +102,25 @@ const styles = stylex.create({
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
     color: themeColors.destructive,
+    textWrap: 'pretty',
   },
   mutedText: {
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
     color: themeColors.mutedForeground,
+    textWrap: 'pretty',
   },
   title: {
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
     fontWeight: themeFontWeight.medium,
+    textWrap: 'balance',
   },
   caption: {
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
     color: themeColors.mutedForeground,
+    textWrap: 'pretty',
   },
   slowHint: {
     maxWidth: '26rem',
@@ -171,6 +175,7 @@ const styles = stylex.create({
     gap: themeSpace[1.5],
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
+    fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
   },
   expiryGlyph: { marginTop: '1px' },

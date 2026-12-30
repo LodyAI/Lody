@@ -22,6 +22,7 @@ import type { MessageQueueItem, SessionId, SessionInputBlock } from '@lody/share
 import { MessageTextWithChips } from '@/components/mentions/message-text-chips';
 import { formatExternalAuthorOrigin } from '@/components/ai-gui/message-author-identity';
 import { normalizeSessionInputBlocks, readMessageAuthor } from '@lody/shared';
+import { Button } from '@lody/ui/button';
 import { Menu } from '@lody/ui/menu';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Popover } from '@lody/ui/popover';
@@ -97,7 +98,7 @@ export const queueRowStyles = stylex.create({
   },
   leadingIndex: {
     transform: 'translateY(1px)',
-    fontSize: '11px',
+    fontSize: type.captionSize,
     fontWeight: themeFontWeight.medium,
     fontVariantNumeric: 'tabular-nums',
   },
@@ -109,11 +110,8 @@ export const queueRowStyles = stylex.create({
       default: null,
       '@media (hover: hover)': { ':hover': 'hsl(var(--hover) / 1)' },
     },
-    // The old Tailwind `focus-visible:ring-*` painted nothing — the app forces
-    // Tailwind's own ring transparent — but it still declared a `box-shadow`,
-    // and a utility-layer shadow beats the base layer's inset focus ring. So
-    // the handle showed NO focus indicator at all. Keep it that way.
-    boxShadow: { default: null, ':focus-visible': 'none' },
+    boxShadow: { default: 'none', ':focus-visible': `inset 0 0 0 2px ${colors.accent}` },
+    outline: 'none',
   },
   leadingButtonInk: {
     color: {
@@ -154,7 +152,7 @@ export const queueRowStyles = stylex.create({
     paddingInline: themeSpace[1],
     borderRadius: '0.25rem',
     borderWidth: 0,
-    fontSize: '11px',
+    fontSize: type.captionSize,
     fontWeight: themeFontWeight.medium,
     whiteSpace: 'nowrap',
     backgroundColor: {
@@ -163,7 +161,8 @@ export const queueRowStyles = stylex.create({
     },
     color: colors.accent,
     cursor: 'pointer',
-    boxShadow: { default: null, ':focus-visible': 'none' },
+    boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${colors.accent}` },
+    outline: 'none',
   },
   // Why a saved edit did not land, kept to one quiet line; details carry the rest.
   heldFailure: {
@@ -172,8 +171,8 @@ export const queueRowStyles = stylex.create({
     gap: themeSpace[1],
     minWidth: 0,
     marginTop: '1px',
-    fontSize: '11.5px',
-    lineHeight: '16px',
+    fontSize: type.footnoteSize,
+    lineHeight: type.footnoteLeading,
     color: colors.destructive,
   },
   heldFailureText: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
@@ -182,33 +181,36 @@ export const queueRowStyles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: themeSpace[1],
-    fontSize: '11px',
+    fontSize: type.captionSize,
     color: 'hsl(var(--muted-foreground) / 1)',
     fontVariantNumeric: 'tabular-nums',
     whiteSpace: 'nowrap',
   },
   sender: { display: 'flex', flexShrink: 0, alignItems: 'center', paddingTop: '2px' },
   roomySender: { paddingTop: 0 },
-  configTag: {
+  tag: {
     display: 'inline-block',
-    maxWidth: '40%',
-    flexShrink: 1,
-    minWidth: 0,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
+    flexShrink: 0,
     whiteSpace: 'nowrap',
     verticalAlign: 'top',
     marginInlineEnd: themeSpace[1.5],
     paddingInline: themeSpace[1.5],
     borderRadius: '0.25rem',
-    fontSize: '11px',
+    fontSize: type.captionSize,
     lineHeight: '18px',
     marginTop: '3px',
     fontWeight: themeFontWeight.medium,
     backgroundColor: 'hsl(var(--foreground) / 0.06)',
     color: 'hsl(var(--muted-foreground) / 1)',
   },
-  overflowCount: { fontSize: '10px', color: MUTED_FOREGROUND_70 },
+  configTag: {
+    maxWidth: '40%',
+    flexShrink: 1,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+  },
+  overflowCount: { fontSize: type.captionSize, color: MUTED_FOREGROUND_70 },
   externalOrigin: {
     marginRight: themeSpace[1],
     fontSize: type.captionSize,
@@ -233,7 +235,7 @@ export const queueRowStyles = stylex.create({
   },
   rowOverflow: {
     marginLeft: themeSpace[0.5],
-    fontSize: '10px',
+    fontSize: type.captionSize,
     color: MUTED_FOREGROUND_70,
     fontVariantNumeric: 'tabular-nums',
   },
@@ -245,6 +247,12 @@ export const queueRowStyles = stylex.create({
     overflow: 'hidden',
   },
   rowActions: { display: 'flex', flexShrink: 0, alignItems: 'center' },
+  secondaryActions: {
+    display: 'inline-flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: '2px',
+  },
   actionButton: {
     display: 'flex',
     height: themeSpace[5],
@@ -253,13 +261,11 @@ export const queueRowStyles = stylex.create({
     justifyContent: 'center',
     borderRadius: '0.25rem',
     paddingInline: themeSpace[1.5],
-    // Same as the drag handle above: the old Tailwind `focus-visible:ring-*`
-    // erased the base layer's inset focus ring, so the button showed NO focus
-    // indicator. Keep it that way.
-    boxShadow: { default: null, ':focus-visible': 'none' },
+    boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${colors.accent}` },
+    outline: 'none',
   },
   actionInk: {
-    fontSize: '11px',
+    fontSize: type.captionSize,
     fontWeight: themeFontWeight.medium,
     backgroundColor: {
       default: null,
@@ -277,10 +283,8 @@ export const queueRowStyles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: sharedRadius.mini,
-    // Same as the drag handle above: the old Tailwind `focus-visible:ring-*`
-    // erased the base layer's inset focus ring, so the button showed NO focus
-    // indicator. Keep it that way.
-    boxShadow: { default: null, ':focus-visible': 'none' },
+    boxShadow: { default: 'none', ':focus-visible': `inset 0 0 0 2px ${colors.accent}` },
+    outline: 'none',
   },
   iconInk: {
     backgroundColor: {
@@ -322,12 +326,15 @@ export type MessageQueueRowProps = {
   showSteerAction: boolean;
   nativeSteerAvailable: boolean;
   sendWhileIdle?: boolean;
+  /** Interrupt-and-send or finalizing handoff is already in progress for this row. */
+  sending?: boolean;
   canReorder: boolean;
   /** This device is editing the row in the composer. */
   isEditing: boolean;
   /** Another row of this queue is being edited; only one edit runs at a time. */
   editBlocked?: boolean;
   pendingEdit?: QueuedRowPendingEdit;
+  removing?: boolean;
   onStartEdit: (item: MessageQueueItem) => void;
   /** The held row's "Editing" label returns to the composer. */
   onFocusEdit?: (item: MessageQueueItem) => void;
@@ -348,7 +355,7 @@ export type MessageQueueRowProps = {
 export function MessageQueueRow(props: MessageQueueRowProps) {
   const { item, canReorder, isEditing, pendingEdit } = props;
   const touchRow = Boolean(props.touch);
-  const held = isEditing || pendingEdit !== undefined;
+  const held = isEditing || pendingEdit !== undefined || Boolean(props.removing);
   const sortable = useSortable({ id: item.$cid, disabled: !canReorder || held || touchRow });
   const constrainedTransform = sortable.transform
     ? { ...sortable.transform, x: 0, scaleX: 1, scaleY: 1 }
@@ -390,8 +397,12 @@ export function MessageQueueRow(props: MessageQueueRowProps) {
   return (
     <div
       ref={setRowRef}
+      data-queue-row=""
       data-message-queue-row=""
-      data-queue-row-state={isEditing ? 'editing' : pendingEdit ? 'saving' : 'idle'}
+      data-queue-row-open={detailsOpen ? '' : undefined}
+      data-queue-row-state={
+        props.removing ? 'removing' : isEditing ? 'editing' : pendingEdit ? 'saving' : 'idle'
+      }
       {...rowProps}
       style={style}
       className={cn(
@@ -535,7 +546,7 @@ function RowBody(props: MessageQueueRowProps & { imageBlocks: QueuedImageBlock[]
             (props.roomy || props.touch) && queueRowStyles.roomySender,
             dim
           )}
-          title={item.userName}
+          title={externalAuthor?.kind === 'agent' ? undefined : item.userName}
         >
           {senderAvatar}
         </span>
@@ -575,8 +586,16 @@ function RowBody(props: MessageQueueRowProps & { imageBlocks: QueuedImageBlock[]
             ),
           }}
         >
+          {item.paused === true ? (
+            <span {...stylex.props(queueRowStyles.tag)} data-queue-paused-tag="">
+              {t('sessions.messageQueue.pausedTag', 'Paused')}
+            </span>
+          ) : null}
           {tag ? (
-            <span {...stylex.props(queueRowStyles.configTag)} data-queue-config-tag="">
+            <span
+              {...stylex.props(queueRowStyles.tag, queueRowStyles.configTag)}
+              data-queue-config-tag=""
+            >
               {tag}
             </span>
           ) : null}
@@ -737,6 +756,7 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
     isFirst,
     showSteerAction,
     nativeSteerAvailable,
+    sending = false,
     held,
     editBlocked,
     onStartEdit,
@@ -749,8 +769,18 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
   const useMenu = useTouchMenu || Boolean(props.compact);
   const fine = !useTouchMenu && !props.roomy;
 
-  // A held row keeps its place: it offers its details and its edit status only.
-  if (held && useMenu) {
+  const removeAction = (
+    <IconAction
+      roomy={props.roomy}
+      icon={X}
+      label={t('sessions.messageQueue.remove', 'Remove from queue')}
+      destructive
+      busy={props.removing}
+      onClick={() => void onRemove(item.$cid)}
+    />
+  );
+
+  if (props.removing || (held && useMenu)) {
     return (
       <div
         {...stylex.props(
@@ -759,7 +789,7 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
           props.touch && queueSurface.touchActions
         )}
       >
-        <CompactHeldStatus props={props} />
+        {props.removing ? removeAction : <CompactHeldStatus props={props} />}
       </div>
     );
   }
@@ -790,7 +820,7 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
     nativeSteerAvailable,
   });
   const offerInterrupt = steer && primaryAction === 'steer' && (isFirst || item.paused === true);
-  const interruptText = t('sessions.messageQueue.interruptAndSendAction', 'Interrupt & send');
+  const interruptText = t('sessions.messageQueue.interruptAndSendAction', 'Send now');
   const interruptLabel = t(
     'sessions.messageQueue.interruptAndSend',
     'Interrupt the active response and send this message'
@@ -808,6 +838,8 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
         ? t('sessions.messageQueue.guide', 'Steer the active response with this message')
         : interruptLabel;
 
+  const sendingLabel = t('sessions.messageSending', 'Sending…');
+
   // Phones, native Capacitor shells, coarse-pointer devices, and any sheet too
   // narrow for inline actions fold every action into More.
   if (useMenu) {
@@ -822,12 +854,16 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
         <Menu.Root>
           <Menu.Trigger render={<MoreTrigger fine={fine} />} />
           <Menu.Content align="end" width="compact">
-            {steer ? (
+            {sending ? (
+              <Menu.Item icon={Send} disabled>
+                {sendingLabel}
+              </Menu.Item>
+            ) : steer ? (
               <Menu.Item icon={Send} onClick={() => void onSteer(item)}>
                 {primaryActionText}
               </Menu.Item>
             ) : null}
-            {offerInterrupt ? (
+            {!sending && offerInterrupt ? (
               <Menu.Item icon={Send} onClick={() => void onSteer(item, true)}>
                 {interruptText}
               </Menu.Item>
@@ -872,46 +908,82 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
         props.roomy && queueSurface.roomyActions
       )}
     >
-      {steer ? (
-        <button
-          type="button"
-          aria-label={primaryActionAriaLabel}
-          {...stylex.props(queueSurface.steer)}
-          onClick={() => {
-            void onSteer(item);
-          }}
-        >
-          {primaryActionText}
-        </button>
+      {sending ? (
+        <div {...stylex.props(queueSurface.primaryActions)}>
+          <Button
+            type="button"
+            variant="secondary"
+            size="mini"
+            disabled
+            aria-label={sendingLabel}
+            data-message-queue-sending=""
+          >
+            <SessionSendProgressRing />
+            {sendingLabel}
+          </Button>
+        </div>
+      ) : steer ? (
+        <div {...stylex.props(queueSurface.primaryActions, !isFirst && queueSurface.revealAction)}>
+          <QueueActionButton
+            variant="secondary"
+            label={primaryActionText}
+            tooltip={primaryActionAriaLabel}
+            onClick={() => {
+              void onSteer(item);
+            }}
+          />
+          {offerInterrupt ? (
+            <QueueActionButton
+              variant="ghost"
+              label={interruptText}
+              tooltip={interruptLabel}
+              onClick={() => void onSteer(item, true)}
+            />
+          ) : null}
+        </div>
       ) : null}
-      {offerInterrupt ? (
-        <button
-          type="button"
-          aria-label={interruptLabel}
-          {...stylex.props(queueSurface.steer)}
-          onClick={() => void onSteer(item, true)}
-        >
-          {interruptText}
-        </button>
-      ) : null}
-      <IconAction roomy={props.roomy} icon={Info} label={detailsLabel} onClick={onOpenDetails} />
-      <IconAction
-        roomy={props.roomy}
-        icon={Pencil}
-        label={t('sessions.messageQueue.editMessage', 'Edit queued message')}
-        disabled={editBlocked}
-        onClick={() => onStartEdit(item)}
-      />
-      <IconAction
-        roomy={props.roomy}
-        icon={X}
-        label={t('sessions.messageQueue.remove', 'Remove from queue')}
-        destructive
-        onClick={() => {
-          void onRemove(item.$cid);
-        }}
-      />
+      <span
+        {...stylex.props(
+          queueRowStyles.secondaryActions,
+          (sending || steer) && isFirst ? queueSurface.quietAction : queueSurface.revealAction
+        )}
+      >
+        <IconAction roomy={props.roomy} icon={Info} label={detailsLabel} onClick={onOpenDetails} />
+        <IconAction
+          roomy={props.roomy}
+          icon={Pencil}
+          label={t('sessions.messageQueue.editMessage', 'Edit queued message')}
+          disabled={editBlocked}
+          onClick={() => onStartEdit(item)}
+        />
+        {removeAction}
+      </span>
     </div>
+  );
+}
+
+function QueueActionButton({
+  variant,
+  label,
+  tooltip,
+  onClick,
+}: {
+  variant: 'secondary' | 'ghost';
+  label: string;
+  tooltip: string;
+  onClick: () => void;
+}) {
+  const button = (
+    <Button type="button" variant={variant} size="mini" aria-label={tooltip} onClick={onClick}>
+      {label}
+    </Button>
+  );
+  if (tooltip === label) return button;
+  return (
+    <Tooltip.Root>
+      <Tooltip.Trigger delay={300} render={button} />
+      <Tooltip.Content side="top">{tooltip}</Tooltip.Content>
+    </Tooltip.Root>
   );
 }
 
@@ -964,6 +1036,7 @@ export function IconAction({
   roomy,
   label,
   destructive,
+  busy,
   disabled,
   onClick,
 }: {
@@ -971,6 +1044,7 @@ export function IconAction({
   roomy?: boolean | 'airy';
   label: string;
   destructive?: boolean;
+  busy?: boolean;
   disabled?: boolean;
   onClick: () => void;
 }) {
@@ -982,7 +1056,8 @@ export function IconAction({
           <button
             type="button"
             aria-label={label}
-            disabled={disabled}
+            aria-busy={busy}
+            disabled={busy || disabled}
             {...stylex.props(
               queueSurface.action,
               queueRowStyles.iconButton,
@@ -993,7 +1068,7 @@ export function IconAction({
             )}
             onClick={onClick}
           >
-            <Icon size={roomy ? 16 : 14} strokeWidth={1.5} />
+            {busy ? <SessionSendProgressRing /> : <Icon size={roomy ? 16 : 14} strokeWidth={1.5} />}
           </button>
         }
       />

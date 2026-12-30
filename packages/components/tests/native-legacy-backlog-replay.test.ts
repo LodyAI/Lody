@@ -368,7 +368,7 @@ async function seedLegacyRoostDatabase(input: {
   try {
     const physicalStreamId = getLoroSessionHistoryStreamId(input.workspaceId, input.sessionId);
     const stream = store.stream(physicalStreamId);
-    const identity = Identity.fromSeed(new Uint8Array(32).fill(7));
+    const identity = Identity.fromLegacySeed(new Uint8Array(32).fill(7));
     const history = new LodyHistory(stream, identity);
     const explicitSync = new ExplicitSync(storage);
     const remoteId = await computeRemoteId(input.bucketId, physicalStreamId);

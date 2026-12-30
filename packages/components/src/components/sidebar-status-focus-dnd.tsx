@@ -225,6 +225,14 @@ export function SidebarFocusDndContainer({
   const [activeRow, setActiveRow] = useState<string | null>(null);
   const [activeGhost, setActiveGhost] = useState<HTMLElement | null>(null);
   const rootIdsRef = useLatestRef(effectiveRootIds);
+  const itemsRef = useLatestRef(items);
+  /** A row its parent places can be dropped as a mention, but moves nowhere. */
+  const isPlaceable = useCallback(
+    (target: { kind: string; id: string }) =>
+      target.kind === 'row' &&
+      !itemsRef.current.find((item) => item.id === target.id)?.followsParent,
+    [itemsRef]
+  );
   const allowPinTarget = typeof onDropIntoPinSection === 'function';
 
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
@@ -244,35 +252,39 @@ export function SidebarFocusDndContainer({
     setPinnedPointerDrag(false);
   }, []);
 
-  const handleDragStart = useCallback(({ active, activatorEvent }: DragStartEvent) => {
-    setPinnedPointerDrag(true);
-    const track = (event: PointerEvent) => {
-      pointerRef.current = { x: event.clientX, y: event.clientY };
-    };
-    window.addEventListener('pointermove', track, true);
-    stopPointerTracking.current = () => window.removeEventListener('pointermove', track, true);
-    const target = parsePinnedDndId(active.id);
-    if (target?.kind !== 'row' && target?.kind !== 'child-row') return;
-    setActiveRow(target.id);
-    const slotAttr = target.kind === 'child-row' ? 'data-pin-child-node' : 'data-pin-node';
-    const slot = Array.from(document.querySelectorAll(`[${slotAttr}]`)).find(
-      (node) => node.getAttribute(slotAttr) === target.id
-    );
-    const ghost = slot ? (slot.cloneNode(true) as HTMLElement) : null;
-    if (ghost) {
-      ghost.style.transform = '';
-      ghost.style.transition = '';
-      ghost.style.opacity = '';
-      ghost.style.pointerEvents = 'none';
-    }
-    setActiveGhost(ghost);
-    // The overlay keeps the grab offset: Today aims a drop with the copy's left edge.
-    const grabX = dndPointerPoint({ activatorEvent, delta: { x: 0, y: 0 } })?.x;
-    armSessionMentionDrag(
-      target.id,
-      slot && grabX !== undefined ? grabX - slot.getBoundingClientRect().left : undefined
-    );
-  }, []);
+  const handleDragStart = useCallback(
+    ({ active, activatorEvent }: DragStartEvent) => {
+      setPinnedPointerDrag(true);
+      const track = (event: PointerEvent) => {
+        pointerRef.current = { x: event.clientX, y: event.clientY };
+      };
+      window.addEventListener('pointermove', track, true);
+      stopPointerTracking.current = () => window.removeEventListener('pointermove', track, true);
+      const target = parsePinnedDndId(active.id);
+      if (target?.kind !== 'row' && target?.kind !== 'child-row') return;
+      setActiveRow(target.id);
+      const slotAttr = target.kind === 'child-row' ? 'data-pin-child-node' : 'data-pin-node';
+      const slot = Array.from(document.querySelectorAll(`[${slotAttr}]`)).find(
+        (node) => node.getAttribute(slotAttr) === target.id
+      );
+      const ghost = slot ? (slot.cloneNode(true) as HTMLElement) : null;
+      if (ghost) {
+        ghost.style.transform = '';
+        ghost.style.transition = '';
+        ghost.style.opacity = '';
+        ghost.style.pointerEvents = 'none';
+      }
+      setActiveGhost(ghost);
+      // The overlay keeps the grab offset: Today aims a drop with the copy's left edge.
+      const grabX = dndPointerPoint({ activatorEvent, delta: { x: 0, y: 0 } })?.x;
+      armSessionMentionDrag(
+        target.id,
+        slot && grabX !== undefined ? grabX - slot.getBoundingClientRect().left : undefined,
+        isPlaceable(target)
+      );
+    },
+    [isPlaceable]
+  );
 
   const handleDragMove = useCallback(
     (event: DragMoveEvent) => {
@@ -280,10 +292,12 @@ export function SidebarFocusDndContainer({
       if (dragged?.kind !== 'row' && dragged?.kind !== 'child-row') return;
       const point = pointerOf(event);
       setPinnedPointerTarget(
-        point ? focusOrPinPointerTargetAt(point, dragged.id, allowPinTarget) : null
+        point && isPlaceable(dragged)
+          ? focusOrPinPointerTargetAt(point, dragged.id, allowPinTarget)
+          : null
       );
     },
-    [allowPinTarget]
+    [allowPinTarget, isPlaceable]
   );
 
   const handleDragEnd = useCallback(
@@ -295,6 +309,10 @@ export function SidebarFocusDndContainer({
       }
       const point = pointerOf(event);
       if (point && dropSessionMentionAtPoint(point.x, point.y, dragged.id)) {
+        endPointerDrag();
+        return;
+      }
+      if (!isPlaceable(dragged)) {
         endPointerDrag();
         return;
       }
@@ -354,6 +372,7 @@ export function SidebarFocusDndContainer({
       activeGhost,
       allowPinTarget,
       endPointerDrag,
+      isPlaceable,
       onDropFocusSession,
       onDropIntoPinSection,
       propsRootIds,

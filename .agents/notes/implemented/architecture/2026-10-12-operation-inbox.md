@@ -37,18 +37,25 @@ Manual Stop shares its request ID between RPC and persistent fallback, preventin
 
 Source provenance is separate from display snapshots. A retained current Operation with no author snapshot but a saved `sourceTurnId` reads as minimal Agent provenance from its frozen requester Session/source Turn, using the generic `Agent` label without Role/model/catalog reconstruction. Create/chat reject delegated input without source identity before publication; ordinary human entry points remain human-authored. Reverse checks use the exact input’s Agent Session, never parent relationships. This preserves existing Operations and does not rewrite history.
 
-Stop request details now live in one replaceable `cancelRequest` control-document slot, rather than an extra metadata ID field. The renderer persists the payload before publishing `lastCanceledTurn = cancel-request:<id>`; RPC remains an immediate fast path with the same ID. The watcher waits for matching control data and processes control arrivals on its separate cancellation chain. Legacy turn-ID markers remain supported. SQLite owns durable deduplication, so reopen and late RPC/fallback cannot pause fresh input again, while a new click has an independent ID. Resource ownership, actual-release handoff and failed-pause recovery are unchanged; this adapter adjustment does not extend the native migration.
+Stop request details now live in one replaceable `cancelRequest` control-document slot, rather than an extra metadata ID field. For Stop on the native engine, the renderer commits prior queue removals and pauses remaining drafts locally before sending the RPC and publishing `lastCanceledTurn = cancel-request:<id>`. Otherwise cancellation can release the next draft while its removal is still optimistic. The RPC uses the same ID and is still attempted if the local write fails. Interrupt keeps its immediate RPC. The watcher waits for matching control data and processes control arrivals on its separate cancellation chain. Legacy turn-ID markers remain supported. SQLite owns durable deduplication, so reopen and late RPC/fallback cannot pause fresh input again, while a new click has an independent ID. Resource ownership, actual-release handoff and failed-pause recovery are unchanged; this adapter adjustment does not extend the native migration.
 
 Integration with main `09407b3b7` preserves raw ACP drain → presence clear → Turn/Inbox handoff. Presence cleanup failure is reported; the old Agent is detached and its turn slot returned. Daemon shutdown cancels history-owned work and drains/recover-closes Inbox. Merged dependency pins remain unchanged, including Streams 0.17.0 and Effect 4.0.2. Capability registration retains Inbox v2 alongside main’s new Magpie/DSH capabilities.
 
 ## Database startup degradation
+
+A directory watch only hints that another connection wrote to SQLite. Treating a
+watch error as storage failure would disable a working Inbox, while ignoring it
+could strand a receipt until another event. Each coordinator start owns a watch
+fiber. It retires failed handles, polls through the same reconciliation path and
+rescans after subscribing again to cover writes during replacement. Stop interrupts
+and joins the fiber. Late events cannot wake a successor.
 
 SQLite open/activation failure belongs to the optional coordinator, not workspace
 startup. Ordinary human dispatch uses the existing no-Inbox path; dependent tools
 check the daemon's current availability before touching storage, including cached
 connections. This avoids accepting delegated work whose receipt cannot run.
 The facade owns one startup timer, doubles from 30 seconds to a 10-minute cap,
-detaches Inbox on any synchronous startup failure, drains partial resources through
+detaches Inbox on synchronous failure of required startup steps, drains partial resources through
 the stop owner before retry without canceling or waiting for ordinary turns, and cancels retry on stop/recoverStop.
 Incompatible schema/protocol needs a compatible binary, so it does not auto-retry.
 The local runtime warning clears on recovery. Existing unknown-submission and

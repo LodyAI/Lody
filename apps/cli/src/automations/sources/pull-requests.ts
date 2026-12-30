@@ -28,6 +28,7 @@ export type NormalizedPullRequestObservation = {
   number?: number;
   status: 'open' | 'draft' | 'merged' | 'closed';
   headSha?: string;
+  headChecks?: PullRequestCheckStatus;
   branch?: string;
   headRepository?: string;
   mergeability: PullRequestMergeability;
@@ -95,7 +96,9 @@ export function observeNormalizedPullRequest(
   const repoFullName = observation.repoFullName ?? observation.url;
   const prNumber = observation.number ?? 0;
   const mqFailureKey = observation.mergeQueueFailure
-    ? `mqfail:${observation.mergeQueueFailure.commitSha ?? ''}`
+    ? observation.mergeQueueFailure.reason
+      ? `mqfail:${observation.mergeQueueFailure.commitSha ?? ''}:${observation.mergeQueueFailure.reason}`
+      : `mqfail:${observation.mergeQueueFailure.commitSha ?? ''}`
     : '';
   ledger.observe(
     checkpointId,
@@ -114,6 +117,7 @@ export function observeNormalizedPullRequest(
         headRepository: observation.headRepository ?? null,
         checks: observation.checks,
         mergeability: observation.mergeability,
+        ...(observation.headChecks ? { headChecks: observation.headChecks } : {}),
         ...(observation.mergeQueueFailure
           ? { mergeQueueFailure: observation.mergeQueueFailure }
           : {}),
@@ -195,14 +199,20 @@ export function observePullRequests(
           branch: observation.headRefName,
           ...(observation.headRepository ? { headRepository: observation.headRepository } : {}),
           ...(observation.mergeQueueFailure
-            ? { checks: 'failed' as const, mergeQueueFailure: observation.mergeQueueFailure }
+            ? {
+                checks: 'failed' as const,
+                mergeQueueFailure: observation.mergeQueueFailure,
+                headChecks: mapGitHubCiState(observation.headCiState),
+              }
             : { checks: mapGitHubCiState(observation.ciState) }),
           mergeability:
             observation.mergeState === 'd'
               ? 'conflicts'
               : observation.queuedForMerge
                 ? 'queued'
-                : mapGitHubMergeState(observation.mergeState),
+                : observation.mergeQueueEnabled && observation.mergeState === 'h'
+                  ? 'clean'
+                  : mapGitHubMergeState(observation.mergeState),
           observedAt: now,
           providerUpdatedAt,
         },

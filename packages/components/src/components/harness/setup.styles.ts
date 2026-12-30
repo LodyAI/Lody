@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { hx } from './harness.tokens.stylex';
 
 /**
@@ -39,7 +40,7 @@ export const setupStyles = stylex.create({
   },
   countTotal: {
     fontStyle: 'normal',
-    fontSize: '15px',
+    fontSize: text.calloutSize,
     fontWeight: 500,
     letterSpacing: 0,
     color: hx.faint,
@@ -65,7 +66,7 @@ export const setupStyles = stylex.create({
   segmentReached: { backgroundColor: hx.ink },
   stepname: {
     minWidth: 0,
-    fontSize: '12.5px',
+    fontSize: text.footnoteSize,
     color: hx.muted,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -95,16 +96,22 @@ export const setupStyles = stylex.create({
   cornerBottomEnd: { bottom: '-3.5px', insetInlineEnd: '-3.5px' },
 
   body: { overflow: 'hidden', borderRadius: `${hx.rLg} ${hx.rLg} 0 0` },
-  bodyInner: { position: 'relative', padding: '24px 24px 22px' },
+  bodyInner: {
+    position: 'relative',
+    padding: {
+      default: '24px 24px 22px',
+      '@media (max-width: 600px)': '18px 16px 16px',
+    },
+  },
   head: { display: 'grid', gap: '5px', marginBlockEnd: '20px' },
   title: {
     margin: 0,
-    fontSize: '18px',
+    fontSize: text.titleSize,
     fontWeight: 600,
-    letterSpacing: '-0.015em',
+    letterSpacing: text.headingTracking,
     color: hx.ink,
   },
-  lede: { margin: 0, fontSize: '13px', color: hx.muted, textWrap: 'pretty' },
+  lede: { margin: 0, fontSize: text.subheadlineSize, color: hx.muted, textWrap: 'pretty' },
 
   /**
    * The way on stays reachable while the step above it scrolls. Its fill is a
@@ -118,8 +125,15 @@ export const setupStyles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
+    flexWrap: {
+      default: 'nowrap',
+      '@media (max-width: 600px)': 'wrap',
+    },
     gap: '12px',
-    padding: '10px 12px 10px 16px',
+    padding: {
+      default: '10px 12px 10px 16px',
+      '@media (max-width: 600px)': '10px 12px',
+    },
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
     borderTopColor: hx.lineSoft,
@@ -147,5 +161,6 @@ export const setupStyles = stylex.create({
   footFillAway: { opacity: 0 },
   /** The `<clipPath>` the landed layer points at: present, never painted. */
   footClipDefs: { position: 'absolute', width: 0, height: 0 },
-  footHint: { fontSize: '12.5px', color: hx.faint },
+  footActions: { display: 'flex', alignItems: 'center', gap: '4px', marginInlineStart: 'auto' },
+  footHint: { fontSize: text.footnoteSize, color: hx.faint },
 });

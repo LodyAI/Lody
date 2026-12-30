@@ -6,17 +6,14 @@ use crate::app_service::git_hosts::store::GitHostStore;
 use crate::app_service::git_hosts::types::{
     GitHostAuthMode, GitHostKind, GitHostUpsertInput, GitLabInstanceConfig,
 };
-use crate::test_support::{NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox};
 use crate::{DaemonDependencies, DaemonRuntime, WorkspaceSecurityMode};
 use lody_app::{LocalProjectRecord, MachineId, PortResult, SessionId, WorkspaceId};
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_kernel::pull_request_checkpoint_id;
 use lody_ports::{
     AutomationStorePort, AutomationWorkspaceScope, ClockPort, DataPlaneSyncPort,
-    LocalProjectGitSummary, LocalProjectId, ManagedArtifactSource, PrPollerStorePort,
-    ProjectStorePort, RemoteRepoRef, SequentialIdGenerator, StaticMachineIdentity,
-    StorageLeaseMode, UnavailableAutomationSandbox, UnavailableGithubPollerClient,
-    UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, VirtualClock,
+    LocalProjectGitSummary, LocalProjectId, PrPollerStorePort, ProjectStorePort, RemoteRepoRef,
+    SequentialIdGenerator, VirtualClock,
 };
 use lody_sqlite::{SqliteAutomationStore, SqliteDataLayout, SqlitePrPollerStore};
 use lody_worktree::GitWorktreeManager;
@@ -193,32 +190,15 @@ fn make_runtime(
     let poller_store =
         Arc::new(SqlitePrPollerStore::open(tmp.path().join("pr-poller.sqlite")).unwrap());
     let deps = DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
         default_cwd: tmp.path().to_path_buf(),
-        shell_command: ("/bin/sh".to_owned(), vec![]),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
         engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
-        inbox: Arc::new(NoopInbox),
-        history: Arc::new(NoopHistory),
         projects,
         worktree: Arc::new(GitWorktreeManager::new(tmp.path().join("wt"))),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(UnavailablePtyPort),
-        backend: None,
         clock,
         ids: Arc::new(SequentialIdGenerator::new(1)),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
         automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
         pr_poller_store: Arc::clone(&poller_store) as Arc<dyn PrPollerStorePort>,
-        github_poller: Arc::new(UnavailableGithubPollerClient),
-        storage_lease: None,
+        ..crate::test_support::noop_deps(mid.clone())
     };
     let mut runtime =
         DaemonRuntime::new(deps).with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
@@ -746,32 +726,15 @@ async fn supervisor_loop_does_not_block_on_hanging_gitlab_host() {
     let poller_store =
         Arc::new(SqlitePrPollerStore::open(tmp.path().join("pr-poller.sqlite")).unwrap());
     let deps = DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
         default_cwd: tmp.path().to_path_buf(),
-        shell_command: ("/bin/sh".to_owned(), vec![]),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
         engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
-        inbox: Arc::new(NoopInbox),
-        history: Arc::new(NoopHistory),
         projects: Arc::new(SyncTrackingProjects::new()),
         worktree: Arc::new(GitWorktreeManager::new(tmp.path().join("wt"))),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(UnavailablePtyPort),
-        backend: None,
         clock,
         ids: Arc::new(SequentialIdGenerator::new(1)),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
         automation_store: auto_store as Arc<dyn AutomationStorePort>,
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
         pr_poller_store: poller_store as Arc<dyn PrPollerStorePort>,
-        github_poller: Arc::new(UnavailableGithubPollerClient),
-        storage_lease: None,
+        ..crate::test_support::noop_deps(mid.clone())
     };
     let mut runtime =
         DaemonRuntime::new(deps).with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
@@ -841,4 +804,202 @@ async fn supervisor_loop_does_not_block_on_hanging_gitlab_host() {
         .expect("detach workspace");
     release_tx.send_replace(true);
     srv.abort();
+}
+
+#[test]
+fn projects_gitlab_merge_train_failures_merge_errors_and_synthesizes_unregistered_hosts() {
+    let failed_train = parse_graphql_mr_node(&json!({
+        "iid": "27",
+        "webUrl": "https://gitlab.com/org/app/-/merge_requests/27",
+        "state": "opened",
+        "draft": false,
+        "sourceBranch": "feat/train-fail",
+        "updatedAt": "2026-12-01T00:00:00Z",
+        "diffHeadSha": "bbb",
+        "conflicts": false,
+        "autoMergeEnabled": true,
+        "autoMergeStrategy": "merge_train",
+        "detailedMergeStatus": "mergeable",
+        "headPipeline": {
+            "status": "FAILED",
+            "sha": "train-sha",
+            "ref": "refs/merge-requests/27/train",
+            "mergeRequestEventType": "merge_train"
+        }
+    }))
+    .unwrap();
+    assert_eq!(failed_train.ci_state.as_deref(), Some("f"));
+    assert_eq!(failed_train.head_ci_state.as_deref(), Some("p"));
+    assert!(!failed_train.queued_for_merge);
+    assert_eq!(
+        failed_train
+            .merge_queue_failure
+            .as_ref()
+            .and_then(|f| f.commit_sha.as_deref()),
+        Some("train-sha")
+    );
+    let cp = super::build_gitlab_pr_checkpoint("org/app", &failed_train, 123);
+    assert_eq!(cp["data"]["checks"], "failed");
+    assert_eq!(cp["data"]["headChecks"], "pending");
+    assert_eq!(cp["data"]["mergeQueueFailure"]["commitSha"], "train-sha");
+
+    let disabled_train = parse_graphql_mr_node(&json!({
+        "iid": "27",
+        "webUrl": "https://gitlab.com/org/app/-/merge_requests/27",
+        "state": "opened",
+        "draft": false,
+        "sourceBranch": "feat/train-off",
+        "updatedAt": "2026-12-01T00:00:00Z",
+        "diffHeadSha": "bbb2",
+        "conflicts": false,
+        "autoMergeEnabled": false,
+        "autoMergeStrategy": "merge_train",
+        "detailedMergeStatus": "mergeable",
+        "headPipeline": { "status": "SUCCESS", "sha": "bbb2", "ref": "feat/train-off" }
+    }))
+    .unwrap();
+    assert!(!disabled_train.queued_for_merge);
+
+    let merge_err = parse_graphql_mr_node(&json!({
+        "iid": "28",
+        "webUrl": "https://gitlab.com/org/app/-/merge_requests/28",
+        "state": "opened",
+        "draft": false,
+        "sourceBranch": "feat/err",
+        "updatedAt": "2026-12-01T00:00:00Z",
+        "diffHeadSha": "ccc",
+        "conflicts": false,
+        "autoMergeEnabled": true,
+        "mergeError": "Pipeline failed in merge train",
+        "detailedMergeStatus": "mergeable",
+        "headPipeline": { "status": "SUCCESS", "sha": "ccc", "ref": "feat/err" }
+    }))
+    .unwrap();
+    assert_eq!(merge_err.ci_state.as_deref(), Some("f"));
+    assert_eq!(merge_err.head_ci_state.as_deref(), Some("s"));
+    assert!(!merge_err.queued_for_merge);
+    assert_eq!(
+        merge_err
+            .merge_queue_failure
+            .as_ref()
+            .and_then(|f| f.reason.as_deref()),
+        Some("Pipeline failed in merge train")
+    );
+
+    let conflict_err = parse_graphql_mr_node(&json!({
+        "iid": "29",
+        "webUrl": "https://gitlab.com/org/app/-/merge_requests/29",
+        "state": "opened",
+        "draft": false,
+        "sourceBranch": "feat/conflict",
+        "updatedAt": "2026-12-01T00:00:00Z",
+        "diffHeadSha": "ddd",
+        "conflicts": false,
+        "autoMergeEnabled": true,
+        "mergeError": "Merge conflict detected",
+        "detailedMergeStatus": "mergeable",
+        "headPipeline": { "status": "SUCCESS", "sha": "ddd", "ref": "feat/conflict" }
+    }))
+    .unwrap();
+    assert_eq!(conflict_err.merge_state.as_deref(), Some("d"));
+    assert!(!conflict_err.queued_for_merge);
+
+    let synthesized = super::resolve_gitlab_instance("https://git.internal.example/gitlab", &[])
+        .expect("synthesized self-hosted gitlab instance");
+    assert_eq!(synthesized.base_url, "https://git.internal.example/gitlab");
+    assert_eq!(synthesized.auth_mode, GitHostAuthMode::Auto);
+}
+
+#[tokio::test]
+async fn polls_unregistered_self_hosted_gitlab_target_using_matching_env_token() {
+    let tmp = TempDir::new().unwrap();
+    let projects = Arc::new(SyncTrackingProjects::new());
+    let (runtime, hub, auto_store, _poller_store) = make_runtime(&tmp, projects);
+
+    let url_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let url_c = Arc::clone(&url_holder);
+    let (server_url, _srv) = spawn_fake_server(move |method, path, auth| {
+        if method == "POST" && path == "/api/graphql" && auth == Some("Bearer tok-unreg") {
+            let base = url_c.lock().clone();
+            return (
+                200,
+                vec![],
+                json!({
+                    "data": {
+                        "project": {
+                            "id": "gid://gitlab/Project/12",
+                            "fullPath": "team/internal",
+                            "statusMrs": {
+                                "nodes": [{
+                                    "iid": "9",
+                                    "webUrl": format!("{base}/team/internal/-/merge_requests/9"),
+                                    "state": "opened",
+                                    "draft": false,
+                                    "sourceBranch": "feat/unreg",
+                                    "updatedAt": "2026-12-15T00:00:00Z",
+                                    "diffHeadSha": "abc123",
+                                    "detailedMergeStatus": "mergeable",
+                                    "headPipeline": { "status": "SUCCESS", "sha": "abc123", "ref": "feat/unreg" }
+                                }]
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            );
+        }
+        (401, vec![], "{}".to_owned())
+    })
+    .await;
+    *url_holder.lock() = server_url.clone();
+
+    let ws = WorkspaceId("ws_unreg".to_owned());
+    let sid = SessionId("sess_unreg".to_owned());
+    let mr_url = format!("{server_url}/team/internal/-/merge_requests/9");
+    hub.create_loro_session_meta(
+        &ws,
+        &sid.0,
+        &BTreeMap::from([
+            ("machineId".to_owned(), json!("mach_gl")),
+            ("userId".to_owned(), json!("usr_1")),
+            ("isArchived".to_owned(), json!(false)),
+            ("isDeleted".to_owned(), json!(false)),
+            (
+                "pullRequests".to_owned(),
+                json!([{ "url": mr_url, "status": "open" }]),
+            ),
+        ]),
+    )
+    .unwrap();
+
+    // Do NOT register server_url in GitHostStore; only provide matching host-scoped env vars.
+    let targets = collect_workspace_gitlab_mr_poll_targets(&runtime, &ws).await;
+    assert_eq!(targets.len(), 1);
+    let data_dir = tmp.path().join("data");
+    let store = Arc::new(
+        GitHostStore::new(data_dir, Arc::clone(&runtime.deps.clock)).with_overrides(
+            BTreeMap::from([
+                ("GITLAB_HOST".to_owned(), server_url.clone()),
+                ("GITLAB_TOKEN".to_owned(), "tok-unreg".to_owned()),
+            ]),
+            tmp.path().join("empty-home"),
+            true,
+        ),
+    );
+    let summary =
+        super::poll_gitlab_targets_with_store(&runtime, store, &targets, 1_700_000_000_000)
+            .await
+            .expect("unregistered host poll ok");
+    assert_eq!(summary.polled, 1);
+    let auto_scope = AutomationWorkspaceScope {
+        machine_id: runtime.deps.machine_id.clone(),
+        workspace_id: ws,
+    };
+    let cp_key = pull_request_checkpoint_id(&sid.0, &mr_url);
+    let cp: Value = auto_store
+        .read_source_checkpoint(&auto_scope, &cp_key)
+        .unwrap()
+        .expect("unregistered host checkpoint");
+    assert_eq!(cp["data"]["status"], "open");
+    assert_eq!(cp["data"]["checks"], "passed");
 }

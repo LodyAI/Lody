@@ -196,7 +196,7 @@ struct LodyTokenWidgetView: View {
             if !isSmall {
                 Rectangle().fill(ink.opacity(0.1)).frame(width: 0.5, height: 32)
                 if let breakdown = summary.breakdown {
-                    HStack(spacing: 12) {
+                    HStack(alignment: .bottom, spacing: 12) {
                         detail("tokenWidget.input", value: breakdown.input)
                         detail("tokenWidget.output", value: breakdown.output)
                         detail("tokenWidget.cache", value: breakdown.cacheRead)
@@ -230,7 +230,8 @@ struct LodyTokenWidgetView: View {
         VStack(alignment: .leading, spacing: 5) {
             Text(localized(key)).font(.system(size: 9, weight: .medium))
                 .foregroundStyle(ink.opacity(0.52)).lineLimit(2)
-                .frame(height: 22, alignment: .bottomLeading)
+                .minimumScaleFactor(0.8)
+                .frame(minHeight: 22, alignment: .bottomLeading)
             Text(value?.label ?? "—")
                 .font(.system(size: 14, weight: .medium, design: .rounded))
                 .monospacedDigit().lineLimit(1).minimumScaleFactor(0.6)
@@ -285,7 +286,7 @@ struct LodyTokenWidgetView: View {
             Text(localized(summary == nil ? "tokenWidget.empty.body" : "tokenWidget.stale.body"))
                 .font(.system(size: isSmall ? 10 : 11))
                 .foregroundStyle(ink.opacity(0.56))
-                .lineLimit(isSmall ? 2 : 1)
+                .lineLimit(2)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }

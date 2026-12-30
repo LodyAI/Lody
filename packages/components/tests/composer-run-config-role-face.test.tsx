@@ -2,17 +2,22 @@
 import { act, createElement, type ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
-import { getDefaultStore } from 'jotai';
+import { createStore, getDefaultStore, Provider } from 'jotai';
+import { useSessionAgentSwitch } from '../src/hooks/use-session-agent-switch';
 import { agentConfigMetaCacheAtom, machineMetaCacheAtom } from '../src/atoms/doc-meta';
 import {
   AGENT_ROLE_VERSION,
+  CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  getAgentConfigRoomId,
   getMachineRoomId,
   getRateLimitEntryKey,
+  type ACPSessionId,
   type AgentConfigId,
   type AgentConfigMeta,
   type AgentRole,
   type AgentRoleId,
   type MachineId,
+  type SessionId,
 } from '@lody/shared';
 
 // Simulate missing/offline presence independently of the known Agent catalog.
@@ -267,16 +272,111 @@ describe('DesktopRunConfigMenu role face', () => {
     expect(view.textContent).not.toContain('Read-only');
   });
 
-  const openMenu = async (view: HTMLElement) => {
-    // Radix opens the menu on pointerdown, not click.
+  async function openAgentOptions(view: HTMLElement, count: number) {
     await act(async () => {
       view
         .querySelector('button[aria-label="Run configuration"]')
         ?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
-      await new Promise((resolve) => setTimeout(resolve, 40));
     });
-    return document.querySelector('[role="menu"]') as HTMLElement;
-  };
+    await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).not.toBeNull());
+    const agent = document.querySelector<HTMLElement>('[data-testid="run-config-agent-trigger"]');
+    expect(agent).not.toBeNull();
+    expect(agent!.getAttribute('aria-disabled')).not.toBe('true');
+    await act(async () => {
+      agent!.focus();
+      agent!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true })
+      );
+    });
+    await vi.waitFor(() =>
+      expect(document.querySelectorAll('[data-testid="chat-agent-option"]')).toHaveLength(count)
+    );
+  }
+
+  it('lets an existing session explicitly switch to the only replacement custom Agent', async () => {
+    const store = createStore();
+    const session = {
+      id: 'old-session' as SessionId,
+      machineId,
+      agentConfigId: 'old-config' as AgentConfigId,
+      cliType: 'custom' as const,
+      agentType: 'custom-old',
+      acpSessionId: 'old-acp' as ACPSessionId,
+    };
+    const replacement: AgentConfigMeta = {
+      ...agentConfig,
+      name: 'Replacement',
+      cliType: 'custom',
+      agentType: 'custom-new',
+      customAcp: { command: 'fixture-agent' },
+    };
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        name: 'Machine',
+        cliVersion: '1.0.0',
+        os: 'linux',
+        sessions: [session.id],
+        protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      },
+    });
+    store.set(agentConfigMetaCacheAtom, { [getAgentConfigRoomId(replacement.id)]: replacement });
+
+    let agent!: ReturnType<typeof useSessionAgentSwitch>;
+    function SessionMenu() {
+      agent = useSessionAgentSwitch({
+        session,
+        mq: [],
+        hasPendingConfig: false,
+        conversationConfig: { agentConfigId: session.agentConfigId, modeId: 'agent-full-access' },
+        sessionRuntimeConfig: null,
+        isEmptyConversation: false,
+        allowEmptyAgentSelection: false,
+        hasRuntime: true,
+        onUpdateEmptyAgent: () => {
+          throw new Error('unexpected empty session update');
+        },
+      });
+      const { target, mode } = agent.resolveComposerAgent();
+      return (
+        <DesktopRunConfigMenu
+          {...baseProps}
+          availableAgentConfigs={undefined}
+          allowedMachineIds={[machineId]}
+          agentSelection={
+            target.agentConfigId ? { agentId: target.agentConfigId, machineId } : null
+          }
+          agentLockMode={mode.kind}
+          onAgentConfigChange={mode.kind === 'locked' ? undefined : mode.onSelectAgent}
+        />
+      );
+    }
+    await act(async () => {
+      root!.render(
+        <Provider store={store}>
+          <Tooltip.Provider delayDuration={0}>
+            <SessionMenu />
+          </Tooltip.Provider>
+        </Provider>
+      );
+    });
+
+    await openAgentOptions(container!, 1);
+    expect(agent.preferences.modeId).toBe('agent-full-access');
+    expect(agent.prepareTurnSend().fields).toMatchObject({
+      agentConfigId: session.agentConfigId,
+      resume: session.acpSessionId,
+    });
+    const option = document.querySelector<HTMLElement>('[data-testid="chat-agent-option"]')!;
+    expect(option.dataset.agentConfigId).toBe(replacement.id);
+    await act(async () => option.click());
+    expect(agent.prepareTurnSend().fields).toEqual({
+      agentConfigId: replacement.id,
+      cliType: 'custom',
+      agentType: replacement.agentType,
+    });
+    expect(agent.preferences.modeId).toBeUndefined();
+  });
 
   it('lets a blank tab switch Agents without online presence and keeps its machine scope', async () => {
     const second: AgentConfigMeta = {
@@ -302,29 +402,7 @@ describe('DesktopRunConfigMenu role face', () => {
         chosen = selection;
       },
     });
-    await act(async () => {
-      view
-        .querySelector('button[aria-label="Run configuration"]')
-        ?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
-    });
-    await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).not.toBeNull());
-    const agent = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((element) =>
-      element.textContent?.startsWith('Agent')
-    );
-    expect(agent?.getAttribute('aria-disabled')).not.toBe('true');
-    await act(async () => {
-      agent!.focus();
-      agent!.dispatchEvent(
-        new KeyboardEvent('keydown', {
-          key: 'ArrowRight',
-          code: 'ArrowRight',
-          bubbles: true,
-        })
-      );
-    });
-    await vi.waitFor(() =>
-      expect(document.querySelectorAll('[data-testid="chat-agent-option"]')).toHaveLength(2)
-    );
+    await openAgentOptions(view, 2);
     const target = document.querySelector<HTMLElement>(
       `[data-agent-config-id="${second.id}"][data-testid="chat-agent-option"]`
     );
@@ -375,25 +453,7 @@ describe('DesktopRunConfigMenu role face', () => {
         chosen = selection;
       },
     });
-    await act(async () => {
-      view
-        .querySelector('button[aria-label="Run configuration"]')
-        ?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
-    });
-    await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).not.toBeNull());
-    const agent = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((element) =>
-      element.textContent?.startsWith('Agent')
-    );
-    expect(agent).toBeDefined();
-    await act(async () => {
-      agent!.focus();
-      agent!.dispatchEvent(
-        new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true })
-      );
-    });
-    await vi.waitFor(() =>
-      expect(document.querySelectorAll('[data-testid="chat-agent-option"]')).toHaveLength(2)
-    );
+    await openAgentOptions(view, 2);
     const options = [
       ...document.querySelectorAll<HTMLElement>('[data-testid="chat-agent-option"]'),
     ];

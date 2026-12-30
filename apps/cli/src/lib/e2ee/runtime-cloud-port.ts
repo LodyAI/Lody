@@ -113,6 +113,7 @@ export function encryptedRuntimeCloudPort(port: CloudPort, accountId?: string): 
     remoteAutomation: undefined,
     sessionSharing: null,
     prAssociation: null,
+    memoryStorage: null,
     githubTokens: encryptedGithubTokenPort(port.githubTokens, accountId),
   };
 }

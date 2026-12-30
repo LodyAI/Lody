@@ -1693,16 +1693,9 @@ pub fn is_member_signable_input(input_config: &Value) -> bool {
     matches!(build_complete_queued_input_value(input_config), Ok(Some(_)))
 }
 
-/// Canonical JSON string binding what a turn runs (`turnExecutionContent` in
-/// `packages/shared/src/e2ee-execution-intent.ts:169-194`).
-///
-/// Supports optional top-level `derived_from` (`derivedFrom`) and `schedule_run`
-/// (`scheduleRun`) metadata for machine-authored turns.
-pub fn turn_execution_content(
-    input_config: &Value,
-    derived_from: Option<&Value>,
-    schedule_run: Option<&Value>,
-) -> PortResult<String> {
+/// Returns the canonical normalized `input` object covered by `turn_execution_content`,
+/// without ever reading unsigned history `items`.
+pub fn turn_execution_input_value(input_config: &Value) -> PortResult<Value> {
     if !input_config.is_object() {
         return Err(invalid_intent("e2ee_intent_input_invalid"));
     }
@@ -1715,14 +1708,27 @@ pub fn turn_execution_content(
         return Err(invalid_intent("e2ee_intent_input_invalid"));
     };
 
-    let input_val = match build_complete_queued_input_value(&config)? {
-        Some(complete) => complete,
+    match build_complete_queued_input_value(&config)? {
+        Some(complete) => Ok(complete),
         None => {
             let mut chosen = config_obj.clone();
             chosen.remove("resume");
-            Value::Object(chosen)
+            Ok(Value::Object(chosen))
         }
-    };
+    }
+}
+
+/// Canonical JSON string binding what a turn runs (`turnExecutionContent` in
+/// `packages/shared/src/e2ee-execution-intent.ts:169-194`).
+///
+/// Supports optional top-level `derived_from` (`derivedFrom`) and `schedule_run`
+/// (`scheduleRun`) metadata for machine-authored turns.
+pub fn turn_execution_content(
+    input_config: &Value,
+    derived_from: Option<&Value>,
+    schedule_run: Option<&Value>,
+) -> PortResult<String> {
+    let input_val = turn_execution_input_value(input_config)?;
 
     let mut payload = Map::new();
     payload.insert("v".to_string(), json!(1));

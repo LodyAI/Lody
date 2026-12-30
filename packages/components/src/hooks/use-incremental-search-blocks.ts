@@ -4,6 +4,7 @@ import type { SessionHistory } from '@lody/shared';
 import { loadedStart, subscribeOnFrame, type ConversationView } from '@/lib/conversation-view';
 import {
   extractSearchBlocksForMessage,
+  isHiddenBotSearchTurn,
   searchBlockForItem,
   type SessionSearchBlock,
 } from '@/lib/session-chat-search';
@@ -22,8 +23,10 @@ const EMPTY_BLOCKS: SessionSearchBlock[] = [];
  */
 export function useIncrementalSearchBlocks(
   view: ConversationView | null | undefined,
-  isSearchOpen: boolean
+  isSearchOpen: boolean,
+  options?: { bot?: boolean }
 ): SessionSearchBlock[] {
+  const bot = options?.bot === true;
   const [blocks, setBlocks] = useState<SessionSearchBlock[]>(EMPTY_BLOCKS);
   useEffect(() => {
     if (!isSearchOpen || !view) {
@@ -60,8 +63,10 @@ export function useIncrementalSearchBlocks(
         let cached = cache.get(turn);
         if (!cached || cached.index !== i) {
           const items = turn.items;
-          if (!Array.isArray(items) || items.length <= 128) {
-            cached = { index: i, blocks: extractSearchBlocksForMessage(turn, i) };
+          if (bot && isHiddenBotSearchTurn(turn)) {
+            cached = { index: i, blocks: [] };
+          } else if (!Array.isArray(items) || items.length <= 128) {
+            cached = { index: i, blocks: extractSearchBlocksForMessage(turn, i, { bot }) };
           } else {
             const found: SessionSearchBlock[] = [];
             for (let j = 0; j < items.length; j++) {
@@ -80,7 +85,7 @@ export function useIncrementalSearchBlocks(
                   role: turn.role,
                   turn: i,
                   item: j,
-                  block: searchBlockForItem(turn, i, item, j),
+                  block: searchBlockForItem(turn, i, item, j, { bot }),
                 };
                 byItem.set(item, hit);
               }
@@ -133,7 +138,7 @@ export function useIncrementalSearchBlocks(
       directory?.release();
       range?.release();
     };
-  }, [isSearchOpen, view]);
+  }, [bot, isSearchOpen, view]);
 
   return isSearchOpen ? blocks : EMPTY_BLOCKS;
 }

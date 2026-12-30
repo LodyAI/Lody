@@ -69,11 +69,7 @@ import {
   resolveSessionLocalProjectRootPath,
 } from '@/lib/session-local-file-source';
 import { useSessionFileActions } from '@/hooks/use-session-file-actions';
-import {
-  LocalHtmlPreviewConsentDialog,
-  LocalHtmlPreviewFrame,
-  useLocalHtmlPreview,
-} from './local-html-preview';
+import { LocalHtmlPreviewFrame, useLocalHtmlPreview } from './local-html-preview';
 import { chooseSessionFileSurfaceSource } from '@/lib/session-file-source-selection';
 import { resolveEffectiveCodeCollabWorkspaceId } from '@/lib/code-collab-workspace-id';
 import {
@@ -129,6 +125,7 @@ import {
 } from '@/hooks/use-code-collab-save-text';
 import { Button } from '@lody/ui/button';
 import { Tooltip } from '@lody/ui/tooltip';
+import { DiffFileViewModeTabs } from './session-panel-segmented-tabs';
 import { useCodeCollabLsp, type CodeCollabLspState } from '@/hooks/use-code-collab-lsp';
 import { useLatestRef } from '@/hooks/use-latest-ref';
 import {
@@ -243,25 +240,44 @@ const styles = stylex.create({
     flexDirection: 'column',
     overflow: 'hidden',
   },
-  /* The surface's own edge (the side-panel tab strip, the mobile drawer header)
-     already separates it; the bar is the same surface as the body, not a frame. */
   toolbar: {
     display: 'flex',
-    height: '2rem',
+    width: '100%',
+    height: '36px',
+    minHeight: '36px',
     flexShrink: 0,
     alignItems: 'center',
-    gap: '4px',
+    gap: '12px',
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: 'color-mix(in oklab, hsl(var(--border)) 60%, transparent)',
     backgroundColor: 'hsl(var(--background))',
-    paddingInline: '8px',
+    paddingInline: '12px',
   },
-  toolbarActions: { display: 'flex', marginInlineStart: 'auto', alignItems: 'center', gap: '4px' },
+  toolbarPath: {
+    minWidth: 0,
+    flex: '1 1 0%',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: 'hsl(var(--muted-foreground))',
+  },
+  toolbarActions: {
+    display: 'flex',
+    marginInlineStart: 'auto',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: '2px',
+  },
   toolButton: {
     display: 'flex',
-    width: '24px',
-    height: '24px',
+    width: '26px',
+    height: '26px',
     alignItems: 'center',
     justifyContent: 'center',
-    borderRadius: '4px',
+    borderRadius: '6px',
     color: {
       default: 'hsl(var(--muted-foreground))',
       ':hover': 'hsl(var(--foreground))',
@@ -270,7 +286,7 @@ const styles = stylex.create({
     transitionDuration: '150ms',
     backgroundColor: {
       default: null,
-      ':hover': 'hsl(var(--accent))',
+      ':hover': 'hsl(var(--hover))',
     },
     cursor: {
       default: null,
@@ -352,7 +368,7 @@ const styles = stylex.create({
     borderTopColor: 'hsl(var(--border) / 0.5)',
     backgroundColor: 'hsl(var(--background))',
     paddingInline: '8px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: text.captionLeading,
     color: 'hsl(var(--muted-foreground))',
   },
@@ -403,7 +419,7 @@ const styles = stylex.create({
     backgroundColor: 'rgb(245 158 11 / 0.1)',
     paddingBlock: '4px',
     paddingInline: '8px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     color: {
       default: '#92400e',
       ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
@@ -564,6 +580,8 @@ export type SessionFileContentViewProps = {
     readonly line?: number;
     readonly character?: number;
   }) => void;
+  /** Switch to the diff view for this file when it has workspace changes. */
+  onOpenDiff?: (filePath: string) => void;
   visualAnnotationReferenceKeys?: readonly string[];
   onAddVisualAnnotationToChat?: (reference: VisualAnnotationReferencePayload) => boolean | void;
   onAddSelectionToChat?: (selection: DocumentSelection) => boolean;
@@ -609,6 +627,7 @@ function SessionFileContentViewImpl({
   fileProviderRole,
   onSaveStateChange,
   onOpenFile,
+  onOpenDiff,
   visualAnnotationReferenceKeys,
   onAddVisualAnnotationToChat,
   onAddSelectionToChat,
@@ -1476,8 +1495,8 @@ function SessionFileContentViewImpl({
   const supportsHtmlPreview =
     htmlScriptSupport === 'automatic' || (htmlScriptSupport === 'opt-in' && htmlScriptsOptedIn);
   // Desktop + file on this machine: serve the real file from its own isolated
-  // origin so relative assets load, after a per-entry consent that decides
-  // JavaScript. Everything else keeps the inline srcdoc preview below.
+  // origin with scripts enabled so relative assets load directly. Everything
+  // else keeps the inline srcdoc preview below.
   const [localHtmlUnavailablePath, setLocalHtmlUnavailablePath] = useState<string | null>(null);
   const localHtmlHostPath =
     localHtmlUnavailablePath !== normalizedPath && sessionFileActions.localHost
@@ -1491,7 +1510,6 @@ function SessionFileContentViewImpl({
       data.snapshot.kind === 'paged-text');
   const showHtmlRendered =
     !fileEditor && isActiveSurface && canPreviewHtml && htmlRenderMode === 'rendered';
-  const handleLocalHtmlCancel = useCallback(() => setHtmlRenderMode('code'), []);
   const handleLocalHtmlUnavailable = useCallback(
     () => setLocalHtmlUnavailablePath(normalizedPath),
     [normalizedPath]
@@ -1500,7 +1518,6 @@ function SessionFileContentViewImpl({
     active: showHtmlRendered,
     machineId: session.machineId,
     hostPath: localHtmlHostPath,
-    onCancel: handleLocalHtmlCancel,
     onUnavailable: handleLocalHtmlUnavailable,
   });
   const useLocalHtml = localHtmlPreview.enabled;
@@ -2345,6 +2362,7 @@ function SessionFileContentViewImpl({
     (editingEnabled || isProviderEditorDirty);
   const showRefreshButton = isProviderContentSurface && isTextFileReady && !showHtmlRendered;
   const showViewerTopBar =
+    Boolean(onOpenDiff) ||
     showPreviewToggle ||
     isMarkdownTextFile ||
     (isHtmlFile && isTextFileReady) ||
@@ -2358,6 +2376,14 @@ function SessionFileContentViewImpl({
     <div className={[viewerRootClassName, className].filter(Boolean).join(' ')}>
       {showViewerTopBar ? (
         <div {...stylex.props(styles.toolbar)}>
+          {onOpenDiff ? (
+            <>
+              <DiffFileViewModeTabs value="file" onSelectDiff={() => onOpenDiff(normalizedPath)} />
+              <span {...stylex.props(styles.toolbarPath)} title={normalizedPath}>
+                {normalizedPath}
+              </span>
+            </>
+          ) : null}
           <div {...stylex.props(styles.toolbarActions)}>
             {showPreviewToggle ? (
               <FilePreviewToggle
@@ -2387,8 +2413,7 @@ function SessionFileContentViewImpl({
                 showLabel={
                   !fileEditor &&
                   canPreviewHtml &&
-                  !localHtmlHostPath &&
-                  htmlScriptSupport === 'automatic'
+                  (localHtmlHostPath !== null || htmlScriptSupport === 'automatic')
                     ? t('sessions.fileViewer.htmlPreview.show', 'Preview HTML (runs scripts)')
                     : t('sessions.fileViewer.preview.show', 'Preview')
                 }
@@ -2624,15 +2649,6 @@ function SessionFileContentViewImpl({
               : false
           }
           t={t}
-        />
-      ) : null}
-      {useLocalHtml && localHtmlPreview.state.status === 'confirming' ? (
-        <LocalHtmlPreviewConsentDialog
-          key={localHtmlHostPath}
-          open
-          fileName={normalizedPath.split('/').pop() ?? normalizedPath}
-          onConfirm={localHtmlPreview.confirm}
-          onCancel={localHtmlPreview.cancel}
         />
       ) : null}
     </div>

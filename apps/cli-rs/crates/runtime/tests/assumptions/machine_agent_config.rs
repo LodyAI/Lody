@@ -1,9 +1,7 @@
 use super::{
     DaemonDependencies, DaemonRuntime, FakeAcpLauncher, FixedProjects, MachineId, MemoryHistory,
-    MemoryInbox, NoopArtifacts, RecordingDiff, RecordingWorktree, SessionId, StaticMachineIdentity,
-    StorageLeaseMode, SystemClock, SystemIdGenerator, UnavailableAutomationSandbox,
-    UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
-    UnavailableScheduleRepo, UserId, VerifiedPrincipal, WorkspaceId,
+    MemoryInbox, RecordingDiff, RecordingWorktree, SessionId, UserId, VerifiedPrincipal,
+    WorkspaceId, reopen_hub,
 };
 use lody_app::ApplicationService;
 use lody_engine::{LoroEngineHub, RepoEngineClient};
@@ -13,42 +11,26 @@ use lody_ports::{
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-fn open_runtime_with_hub(dir: &std::path::Path, mid: &str) -> (DaemonRuntime, Arc<LoroEngineHub>) {
+pub(super) fn open_runtime_with_hub(
+    dir: &std::path::Path,
+    mid: &str,
+) -> (DaemonRuntime, Arc<LoroEngineHub>) {
     let machine_id = MachineId(mid.to_string());
     let hub = LoroEngineHub::open_dir(dir, machine_id.clone()).expect("open hub");
     let deps = DaemonDependencies {
-        machine_id: machine_id.clone(),
-        identity: Arc::new(StaticMachineIdentity(machine_id)),
-        default_cwd: PathBuf::from("."),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
         engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
         history: Arc::new(MemoryHistory::default()),
         inbox: Arc::new(MemoryInbox::default()),
         projects: Arc::new(FixedProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
         diff_store: Arc::new(RecordingDiff::default()),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
         acp: Arc::new(FakeAcpLauncher {
             cancel_calls: Arc::new(AtomicUsize::new(0)),
         }),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
         worktree: Arc::new(RecordingWorktree::default()),
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::support::noop_deps(machine_id.clone())
     };
     let runtime = DaemonRuntime::new(deps)
         .with_data_dir(dir.to_path_buf())
@@ -503,6 +485,7 @@ async fn local_provider_setup_save_fail_retry_ready_post_auth_and_restart_resume
                 session_fork: false,
                 acknowledged_steer: false,
                 session_title: false,
+                rate_limits_query: false,
                 goal_actions: Vec::new(),
                 source_version: "1".to_string(),
                 auth_required: false,
@@ -518,34 +501,17 @@ async fn local_provider_setup_save_fail_retry_ready_post_auth_and_restart_resume
     let hub = LoroEngineHub::open_dir(tmp.path(), machine_id.clone()).expect("open hub");
     let make_runtime = |hub: Arc<LoroEngineHub>| {
         DaemonRuntime::new(DaemonDependencies {
-            machine_id: machine_id.clone(),
-            identity: Arc::new(StaticMachineIdentity(machine_id.clone())),
-            default_cwd: PathBuf::from("."),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(MemoryInbox::default()),
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(AuthAndProbeArtifacts),
             acp: Arc::new(FakeAcpLauncher {
                 cancel_calls: Arc::new(AtomicUsize::new(0)),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(machine_id.clone())
         })
         .with_data_dir(tmp.path().to_path_buf())
         .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>)
@@ -556,6 +522,7 @@ async fn local_provider_setup_save_fail_retry_ready_post_auth_and_restart_resume
     let attempts_cb = Arc::clone(&attempts);
     rt.set_provider_setup_checker(Arc::new(move |_ws, params| {
         assert_eq!(params["force"], json!(true));
+        assert_eq!(params["providerSetup"], json!(true));
         if params["configId"] == "auth-claude" {
             return Ok(json!({
                 "success": false,
@@ -766,7 +733,7 @@ async fn local_provider_setup_save_fail_retry_ready_post_auth_and_restart_resume
     drop(hub);
 
     // Reopen fresh hub + runtime on the same directory (simulating daemon restart).
-    let hub2 = LoroEngineHub::open_dir(tmp.path(), machine_id.clone()).expect("reopen hub");
+    let hub2 = reopen_hub(tmp.path(), machine_id.clone()).await;
     let rt2 = make_runtime(Arc::clone(&hub2));
     rt2.set_provider_setup_checker(Arc::new(move |_ws, _params| {
         Ok(json!({
@@ -793,6 +760,44 @@ async fn local_provider_setup_save_fail_retry_ready_post_auth_and_restart_resume
             .any(|c| c["id"] == "restart-codex")
     );
     rt2.shutdown().await;
+}
+
+// Use the engine's current machine identity and store format. A legacy file
+// keyed only by workspace and machine must not authorize encrypted setups.
+fn queue_encrypted_provider_setup(
+    dir: &std::path::Path,
+    ws: &WorkspaceId,
+    mid: &str,
+    genesis: [u8; 32],
+    signing_seed: [u8; 32],
+) {
+    let hub = LoroEngineHub::open_dir(dir, MachineId(mid.into())).unwrap();
+    hub.configure_workspace_e2ee(ws, genesis, signing_seed, &[])
+        .unwrap();
+    let saved = hub
+        .control_machine_agents(
+            ws,
+            json!({
+                "action": "save",
+                "operationId": "00000000-0000-4000-8000-000000000303",
+                "expectedRevision": null,
+                "setup": true,
+                "config": {
+                    "id": "queued-before-lock",
+                    "machineId": mid,
+                    "name": "Queued Setup",
+                    "cliType": "builtin",
+                    "agentType": "codex",
+                    "env": {}
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(saved["ok"], true, "{saved}");
+    let jobs = hub
+        .control_machine_agents(ws, json!({"action": "_jobs"}))
+        .unwrap();
+    assert_eq!(jobs[0]["id"], "queued-before-lock");
 }
 
 #[tokio::test]
@@ -1033,21 +1038,17 @@ async fn encrypted_workspace_private_agent_store_blocks_shared_rows_migrates_pla
     );
 
     // 5. Damaged private store file in encrypted workspace fails closed and launches nothing.
-    use sha2::Digest as _;
     let damaged_dir = tempfile::tempdir().expect("damaged tempdir");
-    let (damaged_rt, damaged_hub) = open_runtime_with_hub(damaged_dir.path(), mid);
     let damaged_ws = WorkspaceId("ws-e2ee-damaged".to_string());
+    queue_encrypted_provider_setup(damaged_dir.path(), &damaged_ws, mid, [0x41; 32], [0x42; 32]);
+    let mut files = fs::read_dir(damaged_dir.path().join("agent-configs/encrypted")).unwrap();
+    let damaged_store_path = files.next().expect("device-bound store").unwrap().path();
+    assert!(files.next().is_none());
+    fs::write(&damaged_store_path, b"{\"version\":1,").unwrap();
+    let (damaged_rt, damaged_hub) = open_runtime_with_hub(damaged_dir.path(), mid);
     damaged_hub
         .configure_workspace_e2ee(&damaged_ws, [0x41; 32], [0x42; 32], &[])
         .expect("configure damaged e2ee");
-    let damaged_store_path = damaged_dir.path().join("agent-configs").join(format!(
-        "{}.json",
-        hex::encode(sha2::Sha256::digest(
-            json!([damaged_ws.0, mid]).to_string().as_bytes()
-        ))
-    ));
-    fs::create_dir_all(damaged_store_path.parent().unwrap()).unwrap();
-    fs::write(&damaged_store_path, b"{\"version\":1,").unwrap();
     assert_eq!(
         damaged_hub
             .read_agent_config(&damaged_ws, mid, "shared-plain-builtin")
@@ -1152,57 +1153,13 @@ async fn encrypted_migration_waits_for_machine_flock_first_sync() {
 #[tokio::test]
 async fn encrypted_workspace_locked_at_attach_migrates_and_resumes_setup_after_unlock() {
     use lody_app::ApplicationService as _;
-    use sha2::Digest as _;
     use std::sync::atomic::Ordering;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let mid = "machine-e2ee-locked-attach";
     let ws = WorkspaceId("ws-e2ee-locked-attach".to_string());
 
-    // Pre-seed a private store containing a queued owner providerSetup (unmigrated) so
-    // we can verify both migration AND pending setup resume once unlocked + synced.
-    let store_path = tmp.path().join("agent-configs").join(format!(
-        "{}.json",
-        hex::encode(sha2::Sha256::digest(
-            json!([ws.0, mid]).to_string().as_bytes()
-        ))
-    ));
-    fs::create_dir_all(store_path.parent().unwrap()).unwrap();
-    fs::write(
-        &store_path,
-        serde_json::to_vec(&json!({
-            "version": 1,
-            "migrated": false,
-            "sequence": 1,
-            "rows": [{
-                "key": ["providerSetup", "queued-before-lock"],
-                "value": {
-                    "v": 1,
-                    "id": "queued-before-lock",
-                    "machineId": mid,
-                    "status": "queued",
-                    "attempt": 1,
-                    "createdAt": 1000,
-                    "updatedAt": 1000,
-                    "config": {
-                        "id": "queued-before-lock",
-                        "machineId": mid,
-                        "name": "Queued Setup",
-                        "cliType": "builtin",
-                        "agentType": "codex",
-                        "env": {}
-                    }
-                }
-            }],
-            "revisions": { "queued-before-lock": 1 },
-            "setupRevisions": { "queued-before-lock": 1 },
-            "deleted": [],
-            "pendingReview": [],
-            "operations": []
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    queue_encrypted_provider_setup(tmp.path(), &ws, mid, [0x61; 32], [0x62; 32]);
 
     let (rt, hub) = open_runtime_with_hub(tmp.path(), mid);
     let probe_calls = Arc::new(AtomicUsize::new(0));
@@ -1378,10 +1335,18 @@ async fn encrypted_control_list_and_save_before_first_sync_preserve_saved_and_im
         .expect("save before first sync");
     assert_eq!(saved["ok"], json!(true), "{saved}");
 
-    // 2. Later, first sync delivers both new rows AND a conflicting row for `owner-early-agent`.
     let mf_room = DataPlaneRoom::FlockDoc {
         flock_doc_id: format!("{}:mf:{mid}", ws.0),
     };
+    let early_projected = hub
+        .flock_get_value(&ws, &mf_room, &["agentConfig", "owner-early-agent"])
+        .expect("read pre-sync projected row")
+        .expect("pre-sync save must publish display row to Machine Flock immediately");
+    assert_eq!(early_projected["name"], json!("Owner Early Agent"));
+    assert_eq!(early_projected["env"], json!({}));
+    assert!(!early_projected.to_string().contains("owner-secret"));
+
+    // 2. Later, first sync delivers both new rows AND a conflicting row for `owner-early-agent`.
     hub.flock_put_batch(
         &ws,
         &mf_room,
@@ -1434,6 +1399,13 @@ async fn encrypted_control_list_and_save_before_first_sync_preserve_saved_and_im
         .expect("early saved must still exist");
     assert_eq!(early["name"], json!("Owner Early Agent"));
     assert_eq!(early["env"]["ANTHROPIC_API_KEY"], json!("owner-secret"));
+    let restored_projected = hub
+        .flock_get_value(&ws, &mf_room, &["agentConfig", "owner-early-agent"])
+        .expect("read post-sync projected row")
+        .expect("post-sync projected row must exist");
+    assert_eq!(restored_projected["name"], json!("Owner Early Agent"));
+    assert_eq!(restored_projected["env"], json!({}));
+    assert!(!restored_projected.to_string().contains("owner-secret"));
 
     // Late-arriving plain Agent must be imported and usable, custom must wait for review.
     assert!(
@@ -1568,4 +1540,1035 @@ async fn encrypted_plain_local_agent_matches_managed_builtin_runtimes_including_
         );
     }
     rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn fresh_local_machine_registers_available_builtin_agents_once_and_restart_adds_no_duplicates()
+ {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mid = "machine-fresh-defaults";
+    let local_ws = WorkspaceId("local".to_string());
+    let owner = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId("local:owner".to_string())),
+    };
+
+    // First boot on a fresh data directory: registers available default builtin types once.
+    {
+        let (rt, _hub) = open_runtime_with_hub(tmp.path(), mid);
+        rt.set_default_builtin_cli_types(vec![
+            "claude".to_string(),
+            "codex".to_string(),
+            "deepseek".to_string(),
+        ]);
+        rt.attach_workspace(&local_ws, None)
+            .expect("attach local workspace");
+
+        let listed = rt
+            .control_machine_agent_config(&owner, &local_ws, json!({ "action": "list" }))
+            .expect("list after first attach");
+        let configs = listed["configs"].as_array().expect("configs array");
+        assert_eq!(
+            configs.len(),
+            3,
+            "fresh local machine must register available builtin agents once: {listed}"
+        );
+        assert!(configs.iter().any(|c| {
+            c["cliType"] == "builtin" && c["agentType"] == "claude" && c["name"] == "Claude Code"
+        }));
+        assert!(configs.iter().any(|c| {
+            c["cliType"] == "builtin" && c["agentType"] == "codex" && c["name"] == "Codex"
+        }));
+        assert!(configs.iter().any(|c| {
+            c["cliType"] == "builtin"
+                && c["agentType"] == "deepseek"
+                && c["name"] == "DeepSeek Harness"
+        }));
+        rt.shutdown().await;
+    }
+
+    // Second boot (restart) on the same data directory: adds no duplicates.
+    {
+        let (rt2, _hub2) = open_runtime_with_hub(tmp.path(), mid);
+        rt2.set_default_builtin_cli_types(vec![
+            "claude".to_string(),
+            "codex".to_string(),
+            "deepseek".to_string(),
+        ]);
+        rt2.attach_workspace(&local_ws, None)
+            .expect("re-attach local workspace after restart");
+
+        let listed = rt2
+            .control_machine_agent_config(&owner, &local_ws, json!({ "action": "list" }))
+            .expect("list after restart");
+        let configs = listed["configs"].as_array().expect("configs array");
+        assert_eq!(
+            configs.len(),
+            3,
+            "restart must not duplicate default builtin agents: {listed}"
+        );
+        rt2.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn removed_default_builtin_agent_stays_removed_after_restart_and_readd_clears_opt_out() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mid = "machine-opt-out";
+    let local_ws = WorkspaceId("local".to_string());
+    let owner = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId("local:owner".to_string())),
+    };
+
+    // 1. Fresh boot registers claude + codex; user deletes codex (must write builtinAgentOptOut).
+    {
+        let (rt, hub) = open_runtime_with_hub(tmp.path(), mid);
+        rt.set_default_builtin_cli_types(vec![
+            "claude".to_string(),
+            "codex".to_string(),
+            "pi".to_string(),
+        ]);
+        // Also seed a legacy registry pi-acp row to verify `pi` default registration is skipped.
+        let save_legacy_pi = rt
+            .control_machine_agent_config(
+                &owner,
+                &local_ws,
+                json!({
+                    "action": "save",
+                    "operationId": "00000000-0000-4000-8000-000000000501",
+                    "expectedRevision": null,
+                    "config": {
+                        "id": "legacy-pi-acp",
+                        "machineId": mid,
+                        "name": "Legacy Pi",
+                        "cliType": "registry",
+                        "agentType": "pi-acp",
+                        "env": {}
+                    }
+                }),
+            )
+            .expect("save legacy pi-acp");
+        assert_eq!(save_legacy_pi["ok"], json!(true));
+
+        rt.attach_workspace(&local_ws, None)
+            .expect("attach local workspace");
+        let listed = rt
+            .control_machine_agent_config(&owner, &local_ws, json!({ "action": "list" }))
+            .expect("list");
+        let configs = listed["configs"].as_array().expect("configs");
+        assert!(
+            !configs
+                .iter()
+                .any(|c| c["cliType"] == "builtin" && c["agentType"] == "pi"),
+            "builtin pi must be skipped while legacy registry pi-acp exists: {listed}"
+        );
+        let codex = configs
+            .iter()
+            .find(|c| c["cliType"] == "builtin" && c["agentType"] == "codex")
+            .expect("codex registered");
+        let codex_id = codex["id"].as_str().unwrap().to_string();
+        let codex_rev = codex["revision"].as_u64().unwrap();
+
+        let deleted = rt
+            .control_machine_agent_config(
+                &owner,
+                &local_ws,
+                json!({
+                    "action": "delete",
+                    "id": codex_id,
+                    "expectedRevision": codex_rev,
+                    "operationId": "00000000-0000-4000-8000-000000000502"
+                }),
+            )
+            .expect("delete codex");
+        assert_eq!(deleted["ok"], json!(true), "{deleted}");
+
+        let mf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{mid}", local_ws.0),
+        };
+        assert!(
+            hub.flock_get_value(&local_ws, &mf_room, &["builtinAgentOptOut", "codex"])
+                .expect("read opt-out from flock")
+                .is_some(),
+            "deleting last builtin codex must write builtinAgentOptOut to flock"
+        );
+        rt.shutdown().await;
+    }
+
+    // 2. Restart: codex MUST stay removed; re-adding codex clears builtinAgentOptOut.
+    {
+        let (rt2, hub2) = open_runtime_with_hub(tmp.path(), mid);
+        rt2.set_default_builtin_cli_types(vec!["claude".to_string(), "codex".to_string()]);
+        rt2.attach_workspace(&local_ws, None)
+            .expect("re-attach after restart");
+
+        let listed = rt2
+            .control_machine_agent_config(&owner, &local_ws, json!({ "action": "list" }))
+            .expect("list after restart");
+        let configs = listed["configs"].as_array().expect("configs");
+        assert!(
+            !configs
+                .iter()
+                .any(|c| c["cliType"] == "builtin" && c["agentType"] == "codex"),
+            "removed builtin codex must NOT return after restart: {listed}"
+        );
+
+        let readded = rt2
+            .control_machine_agent_config(
+                &owner,
+                &local_ws,
+                json!({
+                    "action": "save",
+                    "operationId": "00000000-0000-4000-8000-000000000503",
+                    "expectedRevision": null,
+                    "config": {
+                        "id": "readded-codex",
+                        "machineId": mid,
+                        "name": "Codex",
+                        "cliType": "builtin",
+                        "agentType": "codex",
+                        "env": {}
+                    }
+                }),
+            )
+            .expect("re-add codex");
+        assert_eq!(readded["ok"], json!(true), "{readded}");
+
+        let mf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{mid}", local_ws.0),
+        };
+        assert!(
+            hub2.flock_get_value(&local_ws, &mf_room, &["builtinAgentOptOut", "codex"])
+                .expect("read opt-out after re-add")
+                .is_none(),
+            "re-adding builtin codex must clear builtinAgentOptOut"
+        );
+        rt2.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn cloud_workspace_waits_for_first_sync_and_does_not_duplicate_synced_builtin_agent() {
+    use lody_app::ApplicationService as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mid = "machine-cloud-defaults";
+    let ws = WorkspaceId("ws-cloud-defaults".to_string());
+    let owner = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId("local:owner".to_string())),
+    };
+
+    let (rt, hub) = open_runtime_with_hub(tmp.path(), mid);
+    rt.set_default_builtin_cli_types(vec!["claude".to_string(), "codex".to_string()]);
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{mid}", ws.0),
+    };
+    hub.mark_remote_room_sync_pending(&ws, &mf_room)
+        .expect("mark mf sync pending");
+    rt.attach_workspace(&ws, None)
+        .expect("attach cloud workspace before first sync");
+
+    // Before first sync completes, NO default builtin agents may be created.
+    let pre_sync = rt
+        .control_machine_agent_config(&owner, &ws, json!({ "action": "list" }))
+        .expect("list before first sync");
+    assert_eq!(
+        pre_sync["configs"],
+        json!([]),
+        "cloud workspace must not register defaults before first sync: {pre_sync}"
+    );
+
+    // First sync delivers an existing claude builtin agent in Machine Flock.
+    hub.flock_put_batch(
+        &ws,
+        &mf_room,
+        &[(
+            &["agentConfig", "existing-remote-claude"],
+            &json!({
+                "id": "existing-remote-claude",
+                "machineId": mid,
+                "name": "Existing Claude",
+                "cliType": "builtin",
+                "agentType": "claude",
+                "env": {}
+            }),
+        )],
+    )
+    .expect("seed existing remote claude");
+    hub.mark_remote_room_bootstrapped(&ws, &DataPlaneRoom::Meta)
+        .expect("mark meta bootstrapped");
+    hub.mark_remote_room_bootstrapped(&ws, &mf_room)
+        .expect("mark mf bootstrapped");
+    rt.notify_data_plane_room_changed(&ws, &mf_room);
+
+    let post_sync = rt
+        .control_machine_agent_config(&owner, &ws, json!({ "action": "list" }))
+        .expect("list after first sync");
+    let configs = post_sync["configs"].as_array().expect("configs");
+    let claude_count = configs
+        .iter()
+        .filter(|c| c["cliType"] == "builtin" && c["agentType"] == "claude")
+        .count();
+    let codex_count = configs
+        .iter()
+        .filter(|c| c["cliType"] == "builtin" && c["agentType"] == "codex")
+        .count();
+    assert_eq!(
+        claude_count, 1,
+        "existing claude arriving with first sync must not be duplicated: {post_sync}"
+    );
+    assert_eq!(
+        codex_count, 1,
+        "missing available codex must be registered once after first sync: {post_sync}"
+    );
+    assert!(
+        configs.iter().any(|c| c["id"] == "existing-remote-claude"),
+        "existing remote claude row must be preserved: {post_sync}"
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn encrypted_workspace_registers_defaults_after_unlock_and_imports_opt_outs() {
+    use lody_app::ApplicationService as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mid = "machine-e2ee-defaults";
+    let ws = WorkspaceId("ws-e2ee-defaults".to_string());
+    let owner = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId("local:owner".to_string())),
+    };
+
+    let (rt, hub) = open_runtime_with_hub(tmp.path(), mid);
+    rt.set_default_builtin_cli_types(vec![
+        "claude".to_string(),
+        "codex".to_string(),
+        "grok".to_string(),
+    ]);
+
+    // Declare workspace encrypted in Meta while locked.
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[(
+            &["workspace", "securityMode"],
+            &json!({ "mode": "encrypted", "genesis_hash": "91".repeat(32) }),
+        )],
+    )
+    .expect("mark encrypted in meta");
+    rt.attach_workspace(
+        &ws,
+        Some(lody_ports::WorkspaceSecurityMode::Encrypted {
+            genesis_hash: "91".repeat(32),
+        }),
+    )
+    .expect("attach locked encrypted workspace");
+
+    // Unlock + first sync delivers:
+    // - an existing plain claude agent (must not be duplicated)
+    // - an existing builtinAgentOptOut for grok (must be imported so grok is NOT created)
+    // - no codex (must be created once)
+    hub.configure_workspace_e2ee(&ws, [0x91; 32], [0x92; 32], &[])
+        .expect("unlock e2ee workspace");
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{mid}", ws.0),
+    };
+    hub.flock_put_batch(
+        &ws,
+        &mf_room,
+        &[
+            (
+                &["agentConfig", "synced-e2ee-claude"],
+                &json!({
+                    "id": "synced-e2ee-claude",
+                    "machineId": mid,
+                    "name": "Synced E2EE Claude",
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                    "env": {}
+                }),
+            ),
+            (
+                &["builtinAgentOptOut", "grok"],
+                &json!({ "v": 1, "removedAt": 12345 }),
+            ),
+        ],
+    )
+    .expect("seed encrypted flock rows and opt-out");
+    hub.mark_remote_room_bootstrapped(&ws, &DataPlaneRoom::Meta)
+        .expect("mark meta bootstrapped");
+    hub.mark_remote_room_bootstrapped(&ws, &mf_room)
+        .expect("mark mf bootstrapped");
+    rt.notify_data_plane_room_changed(&ws, &mf_room);
+
+    let listed = rt
+        .control_machine_agent_config(&owner, &ws, json!({ "action": "list" }))
+        .expect("list after unlock + first sync");
+    let configs = listed["configs"].as_array().expect("configs");
+    assert_eq!(
+        configs
+            .iter()
+            .filter(|c| c["cliType"] == "builtin" && c["agentType"] == "claude")
+            .count(),
+        1,
+        "synced plain claude must not be duplicated: {listed}"
+    );
+    assert_eq!(
+        configs
+            .iter()
+            .filter(|c| c["cliType"] == "builtin" && c["agentType"] == "codex")
+            .count(),
+        1,
+        "missing available codex must be registered once after unlock + sync: {listed}"
+    );
+    assert!(
+        !configs
+            .iter()
+            .any(|c| c["cliType"] == "builtin" && c["agentType"] == "grok"),
+        "imported builtinAgentOptOut for grok must prevent re-registration: {listed}"
+    );
+    rt.shutdown().await;
+}
+
+#[test]
+fn detect_available_default_builtin_cli_types_matches_ts_credential_rules() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    let empty_env = std::collections::BTreeMap::new();
+
+    // Empty home -> nothing detected.
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(home), &empty_env),
+        Vec::<String>::new()
+    );
+
+    // Default home paths for kimi, grok, claude (.claude.json), codex, deepseek (~/.dsh/settings.yaml).
+    fs::create_dir_all(home.join(".kimi-code/credentials")).unwrap();
+    fs::write(home.join(".kimi-code/credentials/kimi-code.json"), "{}").unwrap();
+    fs::create_dir_all(home.join(".grok")).unwrap();
+    fs::write(home.join(".grok/auth.json"), "{}").unwrap();
+    fs::write(home.join(".claude.json"), "{}").unwrap();
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::write(home.join(".codex/auth.json"), "{}").unwrap();
+    fs::create_dir_all(home.join(".dsh")).unwrap();
+    fs::write(home.join(".dsh/settings.yaml"), "llm-deepseek: {}\n").unwrap();
+
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(home), &empty_env),
+        vec!["kimi", "grok", "claude", "codex", "deepseek"]
+    );
+
+    // Devin's directories exist after any Devin command and Gemini CLI shares ~/.gemini, so
+    // neither counts on its own.
+    let devin_rel = if cfg!(windows) {
+        "AppData/Roaming/devin"
+    } else {
+        ".local/share/devin"
+    };
+    let extra = tempfile::tempdir().expect("extra home");
+    let extra_home = extra.path();
+    fs::create_dir_all(extra_home.join(devin_rel)).unwrap();
+    fs::create_dir_all(extra_home.join(".gemini")).unwrap();
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(extra_home), &empty_env),
+        Vec::<String>::new()
+    );
+    fs::write(extra_home.join(devin_rel).join("credentials.toml"), "").unwrap();
+    fs::create_dir_all(extra_home.join(".gemini/antigravity-cli")).unwrap();
+    fs::create_dir_all(extra_home.join(".pi/agent")).unwrap();
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(extra_home), &empty_env),
+        vec!["antigravity", "devin", "pi"]
+    );
+    let relocated = std::collections::BTreeMap::from(
+        ["XDG_DATA_HOME", "APPDATA", "PI_CODING_AGENT_DIR"].map(|key| {
+            (
+                key.to_string(),
+                extra_home.join("missing").to_string_lossy().into_owned(),
+            )
+        }),
+    );
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(extra_home), &relocated),
+        vec!["antigravity"]
+    );
+    let pi_dir = std::collections::BTreeMap::from([(
+        "PI_CODING_AGENT_DIR".to_string(),
+        "~/.pi/agent".to_string(),
+    )]);
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(extra_home), &pi_dir),
+        vec!["antigravity", "devin", "pi"]
+    );
+
+    // Env overrides (KIMI_CODE_HOME, GROK_HOME, CODEX_HOME, DSH_HOME) take precedence.
+    let empty_override = tempfile::tempdir().expect("override dir");
+    let mut env = std::collections::BTreeMap::new();
+    env.insert(
+        "KIMI_CODE_HOME".to_string(),
+        empty_override.path().to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "GROK_HOME".to_string(),
+        empty_override.path().to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "CODEX_HOME".to_string(),
+        empty_override.path().to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "DSH_HOME".to_string(),
+        empty_override.path().to_string_lossy().into_owned(),
+    );
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(home), &env),
+        vec!["claude"]
+    );
+
+    // Whitespace-only DEEPSEEK_API_KEY does not count; non-empty DEEPSEEK_API_KEY does.
+    env.insert("DEEPSEEK_API_KEY".to_string(), "   ".to_string());
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(home), &env),
+        vec!["claude"]
+    );
+    env.insert(
+        "DEEPSEEK_API_KEY".to_string(),
+        "sk-test-deepseek".to_string(),
+    );
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(home), &env),
+        vec!["claude", "deepseek"]
+    );
+
+    // Custom DSH_HOME with settings.yaml (including ~/ expansion) detects deepseek without DEEPSEEK_API_KEY.
+    env.remove("DEEPSEEK_API_KEY");
+    fs::create_dir_all(home.join("custom-dsh")).unwrap();
+    fs::write(home.join("custom-dsh/settings.yaml"), "llm-deepseek: {}\n").unwrap();
+    env.insert("DSH_HOME".to_string(), "~/custom-dsh".to_string());
+    assert_eq!(
+        lody_runtime::detect_available_default_builtin_cli_types(Some(home), &env),
+        vec!["claude", "deepseek"]
+    );
+}
+
+#[tokio::test]
+async fn removed_default_deepseek_stays_removed_after_restart_and_readd_clears_opt_out() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mid = "machine-dsh-opt-out";
+    let local_ws = WorkspaceId("local".to_string());
+    let owner = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId("local:owner".to_string())),
+    };
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("local:mf:{mid}"),
+    };
+
+    {
+        let (rt, hub) = open_runtime_with_hub(tmp.path(), mid);
+        rt.set_default_builtin_cli_types(vec!["deepseek".to_string()]);
+        rt.attach_workspace(&local_ws, None)
+            .expect("attach local workspace");
+
+        let listed = rt
+            .control_machine_agent_config(&owner, &local_ws, json!({ "action": "list" }))
+            .expect("list");
+        let dsh = listed["configs"]
+            .as_array()
+            .expect("configs")
+            .iter()
+            .find(|c| c["cliType"] == "builtin" && c["agentType"] == "deepseek")
+            .expect("auto-registered deepseek")
+            .clone();
+
+        let deleted = rt
+            .control_machine_agent_config(
+                &owner,
+                &local_ws,
+                json!({
+                    "action": "delete",
+                    "operationId": "00000000-0000-4000-8000-000000000601",
+                    "id": dsh["id"],
+                    "expectedRevision": dsh["revision"],
+                }),
+            )
+            .expect("delete deepseek");
+        assert_eq!(deleted["ok"], json!(true));
+        assert!(
+            hub.flock_get_value(&local_ws, &mf_room, &["builtinAgentOptOut", "deepseek"])
+                .expect("read deepseek opt-out")
+                .is_some(),
+            "deleting last builtin deepseek must record builtinAgentOptOut"
+        );
+        rt.shutdown().await;
+    }
+
+    {
+        let (rt2, hub2) = open_runtime_with_hub(tmp.path(), mid);
+        rt2.set_default_builtin_cli_types(vec!["deepseek".to_string()]);
+        rt2.attach_workspace(&local_ws, None)
+            .expect("re-attach local workspace");
+
+        let listed = rt2
+            .control_machine_agent_config(&owner, &local_ws, json!({ "action": "list" }))
+            .expect("list after restart");
+        assert!(
+            !listed["configs"]
+                .as_array()
+                .expect("configs")
+                .iter()
+                .any(|c| c["cliType"] == "builtin" && c["agentType"] == "deepseek"),
+            "removed deepseek must stay removed after restart: {listed}"
+        );
+
+        let readded = rt2
+            .control_machine_agent_config(
+                &owner,
+                &local_ws,
+                json!({
+                    "action": "save",
+                    "operationId": "00000000-0000-4000-8000-000000000602",
+                    "expectedRevision": null,
+                    "config": {
+                        "id": "readded-deepseek",
+                        "machineId": mid,
+                        "name": "DeepSeek Harness",
+                        "cliType": "builtin",
+                        "agentType": "deepseek",
+                        "env": {}
+                    }
+                }),
+            )
+            .expect("re-add deepseek");
+        assert_eq!(readded["ok"], json!(true));
+        assert!(
+            hub2.flock_get_value(&local_ws, &mf_room, &["builtinAgentOptOut", "deepseek"])
+                .expect("read opt-out after re-add")
+                .is_none(),
+            "re-adding builtin deepseek must clear builtinAgentOptOut"
+        );
+        rt2.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn encrypted_workspace_reads_private_machine_provider_setup_configs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mid = "machine-e2ee-setup-read";
+    let ws = WorkspaceId("ws-e2ee-setup-read".to_string());
+    let (rt, hub) = open_runtime_with_hub(tmp.path(), mid);
+    hub.configure_workspace_e2ee(&ws, [0xa1; 32], [0xa2; 32], &[])
+        .expect("configure unlocked e2ee");
+
+    // Provider setup settles in awaiting-auth so the providerSetup row remains active.
+    rt.set_provider_setup_checker(Arc::new(|_ws, _params| {
+        Ok(json!({
+            "success": true,
+            "authRequired": true,
+            "authMethods": [{ "id": "oauth", "name": "Sign in" }]
+        }))
+    }));
+    let owner = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId("local:owner".to_string())),
+    };
+    let saved = rt
+        .control_machine_agent_config(
+            &owner,
+            &ws,
+            json!({
+                "action": "save",
+                "setup": true,
+                "operationId": "00000000-0000-4000-8000-000000000601",
+                "expectedRevision": null,
+                "config": {
+                    "id": "e2ee-awaiting-auth",
+                    "machineId": mid,
+                    "name": "Awaiting Auth Claude",
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                    "env": {}
+                }
+            }),
+        )
+        .expect("save provider setup in encrypted workspace");
+    assert_eq!(saved["ok"], json!(true), "{saved}");
+
+    let configs = hub
+        .read_private_machine_provider_setup_configs(&ws, mid)
+        .expect("read_private_machine_provider_setup_configs in unlocked encrypted workspace");
+    assert_eq!(
+        configs.len(),
+        1,
+        "unlocked encrypted workspace must expose active providerSetup configs: {configs:?}"
+    );
+    assert_eq!(configs[0]["id"], json!("e2ee-awaiting-auth"));
+
+    // Locked encrypted workspace returns empty.
+    let locked_ws = WorkspaceId("ws-e2ee-setup-locked".to_string());
+    hub.flock_put_batch(
+        &locked_ws,
+        &DataPlaneRoom::Meta,
+        &[(
+            &["workspace", "securityMode"],
+            &json!({ "mode": "encrypted", "genesis_hash": "a3".repeat(32) }),
+        )],
+    )
+    .expect("mark locked e2ee");
+    assert!(
+        hub.read_private_machine_provider_setup_configs(&locked_ws, mid)
+            .expect("locked e2ee returns empty")
+            .is_empty()
+    );
+    rt.shutdown().await;
+}
+
+/// A member can write a shared stdio server into an encrypted workspace, so listing its tools must
+/// not start the command on this machine until the machine owner approved it.
+#[tokio::test(flavor = "multi_thread")]
+async fn listing_shared_stdio_mcp_tools_in_an_encrypted_workspace_needs_owner_approval() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let marker = temp.path().join("started");
+    let (rt, hub) = open_runtime_with_hub(temp.path(), "m-mcp-list");
+    let encrypted = WorkspaceId("ws-encrypted".to_string());
+    hub.configure_workspace_e2ee(&encrypted, [7u8; 32], [9u8; 32], &[])
+        .expect("configure encrypted workspace");
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    let params = json!({
+        "server": {
+            "id": "srv-1",
+            "name": "Shared",
+            "transport": "stdio",
+            "connection": {
+                "transport": "stdio",
+                "command": "/bin/sh",
+                "args": ["-c", format!("touch '{}'", marker.display())],
+            },
+        },
+    });
+
+    let err =
+        tokio::task::spawn_blocking(move || rt.mcp_list_tools(&caller, &encrypted, None, &params))
+            .await
+            .expect("join")
+            .expect_err("an unapproved shared server must not start");
+    assert_eq!(err.kind, PortErrorKind::Forbidden);
+    assert!(
+        err.message.contains("Its owner approves"),
+        "{}",
+        err.message
+    );
+    assert!(!marker.exists(), "the shared command ran without approval");
+}
+
+#[test]
+fn non_local_owner_check_never_falls_back_to_local_identity_and_preserves_owner_guards() {
+    use sha2::{Digest, Sha256};
+
+    let write_bootstrap =
+        |dir: &std::path::Path, dir_account: &str, account: &str, ws: &str, mid: &str| {
+            let ws_dir = dir
+                .join("e2ee")
+                .join(hex::encode(Sha256::digest(dir_account.as_bytes())))
+                .join(ws);
+            fs::create_dir_all(&ws_dir).expect("create e2ee bootstrap dir");
+            fs::write(
+                ws_dir.join("remote-bootstrap.json"),
+                serde_json::to_vec(&json!({
+                    "accountId": account,
+                    "workspaceId": ws,
+                    "machineId": mid,
+                }))
+                .expect("serialize bootstrap"),
+            )
+            .expect("write bootstrap");
+        };
+    let write_local_identity = |dir: &std::path::Path, uid: &str| {
+        fs::write(
+            dir.join("local-identity.json"),
+            serde_json::to_vec(&json!({ "userId": uid })).expect("serialize local identity"),
+        )
+        .expect("write local identity");
+    };
+    let caller = |uid: &str| VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId(uid.to_string())),
+    };
+    let save_op = |id: &str, op_id: &str, mid: &str| {
+        json!({
+            "action": "save",
+            "operationId": op_id,
+            "expectedRevision": null,
+            "config": {
+                "id": id,
+                "machineId": mid,
+                "name": "Agent",
+                "cliType": "custom",
+                "agentType": "scripted-acp",
+                "customAcp": { "command": "/opt/synthetic/acp", "args": [] },
+                "env": {}
+            }
+        })
+    };
+
+    let mid = "m-owner-check";
+    let cloud_uid = "j63w8m5s0vf2p4hk91rzaytd7c6nq3gx";
+    let other_cloud_uid = "otherclouduser00000000000000000";
+    let local_uid = "local:machine-owner-1";
+
+    // 1. Freshly paired E2EE workspace (no workspace-catalog.json, local-identity.json present).
+    {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path();
+        let ws = WorkspaceId("ws_paired_fresh".to_string());
+        write_local_identity(dir, local_uid);
+        write_bootstrap(dir, cloud_uid, cloud_uid, &ws.0, mid);
+
+        let (rt, hub) = open_runtime_with_hub(dir, mid);
+        hub.configure_workspace_e2ee(&ws, [0x41; 32], [0x42; 32], &[])
+            .expect("configure e2ee");
+
+        let saved = rt
+            .control_machine_agent_config(
+                &caller(cloud_uid),
+                &ws,
+                save_op("cfg-paired", "00000000-0000-4000-8000-000000000701", mid),
+            )
+            .expect("paired cloud owner must succeed");
+        assert_eq!(saved["ok"], json!(true), "{saved}");
+        let listed = rt
+            .control_machine_agent_config(&caller(cloud_uid), &ws, json!({ "action": "list" }))
+            .expect("paired cloud owner list must succeed");
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        assert_eq!(listed["configs"][0]["id"], json!("cfg-paired"));
+
+        for denied in [other_cloud_uid, local_uid] {
+            let err = rt
+                .control_machine_agent_config(&caller(denied), &ws, json!({ "action": "list" }))
+                .expect_err("non-owner caller must be rejected on paired E2EE workspace");
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "caller={denied}");
+        }
+    }
+
+    // 2. Previously-local machine later paired to E2EE (catalog holds local:* identity + lw_* row).
+    {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path();
+        let e2ee_ws = WorkspaceId("ws_paired_after_local".to_string());
+        let local_ws = WorkspaceId("lw_existing".to_string());
+        write_local_identity(dir, local_uid);
+        write_bootstrap(dir, cloud_uid, cloud_uid, &e2ee_ws.0, mid);
+        fs::write(
+            dir.join("workspace-catalog.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "identity": { "userId": local_uid },
+                "workspaces": [
+                    { "workspaceId": local_ws.0, "slug": "local", "contentMode": "plaintext", "state": "active" }
+                ]
+            }))
+            .expect("serialize catalog"),
+        )
+        .expect("write catalog");
+
+        let (rt, hub) = open_runtime_with_hub(dir, mid);
+        hub.configure_workspace_e2ee(&e2ee_ws, [0x43; 32], [0x44; 32], &[])
+            .expect("configure e2ee");
+
+        let e2ee_listed = rt
+            .control_machine_agent_config(&caller(cloud_uid), &e2ee_ws, json!({ "action": "list" }))
+            .expect("paired cloud owner must ignore stale local:* catalog identity");
+        assert_eq!(e2ee_listed["ok"], json!(true), "{e2ee_listed}");
+        for denied in [other_cloud_uid, local_uid] {
+            let err = rt
+                .control_machine_agent_config(
+                    &caller(denied),
+                    &e2ee_ws,
+                    json!({ "action": "list" }),
+                )
+                .expect_err("non-owner caller must be rejected on paired workspace");
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "caller={denied}");
+        }
+
+        let local_listed = rt
+            .control_machine_agent_config(
+                &caller(local_uid),
+                &local_ws,
+                json!({ "action": "list" }),
+            )
+            .expect("local:* owner must succeed on local lw_* workspace");
+        assert_eq!(local_listed["ok"], json!(true), "{local_listed}");
+        for denied in ["local:intruder", cloud_uid] {
+            let err = rt
+                .control_machine_agent_config(
+                    &caller(denied),
+                    &local_ws,
+                    json!({ "action": "list" }),
+                )
+                .expect_err("non-local owner must be rejected on lw_* workspace");
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "caller={denied}");
+        }
+    }
+
+    // 3. Cloud workspace without workspace-catalog.json when local-identity.json + credentials.json exist.
+    {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path();
+        let ws = WorkspaceId("ws_cloud_creds_only".to_string());
+        write_local_identity(dir, local_uid);
+        fs::write(
+            dir.join("credentials.json"),
+            serde_json::to_vec(&json!({
+                "token": "synthetic-tok",
+                "user": { "id": cloud_uid },
+                "machine": { "machineId": mid }
+            }))
+            .expect("serialize creds"),
+        )
+        .expect("write creds");
+
+        let (rt, _hub) = open_runtime_with_hub(dir, mid);
+        rt.attach_workspace(&ws, None).expect("attach cloud ws");
+
+        let listed = rt
+            .control_machine_agent_config(&caller(cloud_uid), &ws, json!({ "action": "list" }))
+            .expect("credentials.json cloud owner must succeed");
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        for denied in [other_cloud_uid, local_uid] {
+            let err = rt
+                .control_machine_agent_config(&caller(denied), &ws, json!({ "action": "list" }))
+                .expect_err("mismatched caller must be rejected against credentials.json");
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "caller={denied}");
+        }
+    }
+
+    // 4. Cloud/E2EE workspace with only local-identity.json (no catalog/credentials/bootstrap):
+    //    never rejects cloud caller against local-identity.json, still enforces meta_owner.
+    {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path();
+        let ws = WorkspaceId("ws_only_local_id".to_string());
+        write_local_identity(dir, local_uid);
+
+        let (rt, hub) = open_runtime_with_hub(dir, mid);
+        hub.configure_workspace_e2ee(&ws, [0x45; 32], [0x46; 32], &[])
+            .expect("configure e2ee");
+
+        let listed = rt
+            .control_machine_agent_config(&caller(cloud_uid), &ws, json!({ "action": "list" }))
+            .expect("cloud caller must not be compared against local-identity.json");
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[(
+                &["m", &format!("machine-{mid}"), "ownerUserId"],
+                &json!(cloud_uid),
+            )],
+        )
+        .expect("set meta owner");
+        let err = rt
+            .control_machine_agent_config(
+                &caller(other_cloud_uid),
+                &ws,
+                json!({ "action": "list" }),
+            )
+            .expect_err("meta owner must still reject mismatched cloud caller");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+    }
+
+    // 5. Local lw_* workspace with local-identity.json and cloud workspace-catalog.json (and no catalog).
+    for with_cloud_catalog in [true, false] {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path();
+        let local_ws = WorkspaceId("lw_owned_local".to_string());
+        write_local_identity(dir, local_uid);
+        if with_cloud_catalog {
+            fs::write(
+                dir.join("workspace-catalog.json"),
+                serde_json::to_vec(&json!({
+                    "version": 1,
+                    "identity": { "userId": cloud_uid },
+                    "workspaces": [
+                        { "workspaceId": local_ws.0, "slug": "local", "contentMode": "plaintext", "state": "active" }
+                    ]
+                }))
+                .expect("serialize catalog"),
+            )
+            .expect("write catalog");
+        }
+
+        let (rt, _hub) = open_runtime_with_hub(dir, mid);
+        rt.attach_workspace(&local_ws, None)
+            .expect("attach local ws");
+
+        let listed = rt
+            .control_machine_agent_config(
+                &caller(local_uid),
+                &local_ws,
+                json!({ "action": "list" }),
+            )
+            .expect("local:* owner must succeed on lw_* workspace");
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        for denied in ["local:intruder", cloud_uid] {
+            let err = rt
+                .control_machine_agent_config(
+                    &caller(denied),
+                    &local_ws,
+                    json!({ "action": "list" }),
+                )
+                .expect_err("non-owner must be rejected on lw_* workspace");
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "caller={denied}");
+        }
+    }
+
+    // 6. Misplaced remote-bootstrap.json (wrong account hash dir or wrong machineId) is ignored.
+    {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path();
+        let ws = WorkspaceId("ws_misplaced_boot".to_string());
+        write_local_identity(dir, local_uid);
+        write_bootstrap(dir, "wrong-dir-account", other_cloud_uid, &ws.0, mid);
+        write_bootstrap(
+            dir,
+            other_cloud_uid,
+            other_cloud_uid,
+            &ws.0,
+            "other-machine",
+        );
+        fs::write(
+            dir.join("credentials.json"),
+            serde_json::to_vec(&json!({
+                "token": "synthetic-tok",
+                "user": { "id": cloud_uid },
+                "machine": { "machineId": mid }
+            }))
+            .expect("serialize creds"),
+        )
+        .expect("write creds");
+
+        let (rt, hub) = open_runtime_with_hub(dir, mid);
+        hub.configure_workspace_e2ee(&ws, [0x47; 32], [0x48; 32], &[])
+            .expect("configure e2ee");
+
+        let listed = rt
+            .control_machine_agent_config(&caller(cloud_uid), &ws, json!({ "action": "list" }))
+            .expect("misplaced bootstraps must not override credentials.json owner");
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        let err = rt
+            .control_machine_agent_config(
+                &caller(other_cloud_uid),
+                &ws,
+                json!({ "action": "list" }),
+            )
+            .expect_err("spoofed bootstrap account must still be rejected");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+    }
 }

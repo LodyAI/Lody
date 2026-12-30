@@ -1,5 +1,6 @@
 //! E2EE core security and wire-format primitives shared across Lody client and host layers:
 //! - [`execution_intent`][] — `ExecutionIntentV2` (ECDSA-P384 + 170B / 227-char canonical encoding + ECMA canonical JSON)
+//! - [`ledger_authority`][] — age limit on the verified ledger that admits remote requests (15 min; 4 h / 24 h outage windows)
 //! - [`machine_custody`][] — lazy machine KEK custody (owner-only private file custody / non-release `dev-custody`)
 //! - [`machine_pairing`][] — Local + Remote Machine Pairing v2 codecs, `possess/v3` evidence, claim MAC, and bootstrap verification
 //! - [`machine_sharing`][] — `MachineSharingV4` state machine (generation isolation, monotonic pin, RAM `<15m` clock fence, inline head validation)
@@ -12,15 +13,18 @@ pub mod account_id;
 pub mod encrypted_attachment;
 pub mod execution_intent;
 mod execution_intent_normalize;
+pub mod ledger_authority;
 pub mod machine_custody;
 pub mod machine_pairing;
 pub mod machine_sharing;
+pub mod private_session;
 pub mod retained_binding;
 pub mod rpc_secret;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lody_ports::{PortError, PortErrorKind, PortResult};
+use loro_e2ee_core::protocol::epoch::envelope::EpochEnvelopeContext;
 use loro_e2ee_core::{CborError, HpkeError, PqSigError};
 
 pub use encrypted_attachment::{
@@ -39,7 +43,7 @@ pub use execution_intent::{
     canonical_intent_digest, canonical_intent_json, canonicalize_permission_response_prompt,
     format_ecma_number, has_unsafe_proto_key, is_js_whitespace, is_member_signable_input, js_trim,
     js_trim_start, permission_prompt_binding, permission_response_content, strip_mirror_metadata,
-    turn_execution_content,
+    turn_execution_content, turn_execution_input_value,
 };
 #[cfg(any(test, feature = "dev-custody"))]
 pub use machine_custody::DeterministicDevCustody;
@@ -75,17 +79,16 @@ pub use machine_pairing::{
 };
 pub use machine_sharing::{
     MACHINE_SHARING_DENIAL_COOLDOWN_MS, MACHINE_SHARING_FRESHNESS_TTL_MS,
-    MACHINE_SHARING_MAX_ID_BYTES, MACHINE_SHARING_MAX_LIST_LEN, MACHINE_SHARING_MAX_SAFE_INT,
-    MACHINE_SHARING_OUTER_CBOR_MAX_BYTES, MACHINE_SHARING_POLICY_CBOR_MAX_BYTES,
-    MACHINE_SHARING_POLICY_PURPOSE, MACHINE_SHARING_V4_DOMAIN, MACHINE_SHARING_V4_VERSION,
-    MachineExecutionAllowReason, MachineExecutionDecision, MachineExecutionDenialReason,
-    MachineSharingAudience, MachineSharingCacheStats, MachineSharingChange,
-    MachineSharingClockStamp, MachineSharingHead, MachineSharingHeadStatus,
-    MachineSharingHostState, MachineSharingOuterEnvelope, MachineSharingPendingRequest,
-    MachineSharingPin, MachineSharingPolicyBody, MachineSharingReadHeadReply, MachineSharingScope,
-    MachineSharingSessionGrant, MachineSharingSessionLevel, MachineSharingState, MachineSharingV4,
-    OriginalFetchPlan, PendingRequestState, ReadFence, VerifiedCachedPolicy,
-    extract_head_without_inline, machine_sharing_resource, open_machine_sharing_frame_v1,
+    MACHINE_SHARING_MAX_ID_BYTES, MACHINE_SHARING_MAX_SAFE_INT, MACHINE_SHARING_POLICY_PURPOSE,
+    MACHINE_SHARING_V4_DOMAIN, MACHINE_SHARING_V4_VERSION, MachineExecutionAllowReason,
+    MachineExecutionDecision, MachineExecutionDenialReason, MachineSharingAudience,
+    MachineSharingCacheStats, MachineSharingChange, MachineSharingClockStamp, MachineSharingHead,
+    MachineSharingHeadStatus, MachineSharingHostState, MachineSharingOuterEnvelope,
+    MachineSharingPendingRequest, MachineSharingPin, MachineSharingPolicyBody,
+    MachineSharingReadHeadReply, MachineSharingScope, MachineSharingSessionGrant,
+    MachineSharingSessionLevel, MachineSharingState, MachineSharingV4, OriginalFetchPlan,
+    PendingRequestState, ReadFence, VerifiedCachedPolicy, extract_head_without_inline,
+    machine_sharing_resource, open_machine_sharing_frame_v1,
     seal_machine_sharing_frame_v1_with_nonce, select_original_source, update_machine_sharing_state,
 };
 pub use retained_binding::{
@@ -101,20 +104,19 @@ pub use rpc_secret::{
     E2EE_CODE_COLLAB_V3_REQUEST_HEADER_BASE_BYTES, E2EE_CODE_COLLAB_V3_RESPONSE_HEADER_BYTES,
     E2EE_CODE_COLLAB_V3_STREAMS_ENVELOPE_OVERHEAD_BYTES, E2EE_LOCAL_ONLY_METHODS,
     E2EE_RPC_POLICIES, E2eeFeatureTarget, E2eeLocalOnlyMethod, E2eeRpcLane, E2eeRpcPolicy,
-    E2eeRpcScope, RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS, RPC_SECRET_ENVELOPE_V2_TYPE,
-    RPC_SECRET_KEY_ID_MAX_CHARS, RPC_SECRET_PUBLIC_KEY_V2_TYPE, RPC_SECRET_V2_ALGORITHM,
-    RPC_SECRET_V2_INFO, RPC_SECRET_V2_MAX_SEALED_CHARS, RPC_SECRET_V2_MIN_SEALED_CHARS,
-    RpcSecretEnvelopeV2, RpcSecretPublicKeyV2, RpcSecretRecipientV2, RpcSecretV2,
-    XWING_PUBLIC_KEY_BASE64URL_LENGTH, XWING_SEALED_BOX_OVERHEAD_BYTES,
-    agent_config_exchange_context, android_emulator_viewer_secret_context,
-    authorize_remote_e2ee_rpc, automation_response_secret_context, build_rpc_secret_v2_aad,
+    E2eeRpcScope, RPC_SECRET_ENVELOPE_V2_TYPE, RPC_SECRET_KEY_ID_MAX_CHARS,
+    RPC_SECRET_PUBLIC_KEY_V2_TYPE, RPC_SECRET_V2_ALGORITHM, RPC_SECRET_V2_INFO,
+    RPC_SECRET_V2_MIN_SEALED_CHARS, RpcSecretEnvelopeV2, RpcSecretPublicKeyV2,
+    RpcSecretRecipientV2, RpcSecretV2, XWING_PUBLIC_KEY_BASE64URL_LENGTH,
+    XWING_SEALED_BOX_OVERHEAD_BYTES, agent_config_exchange_context,
+    android_emulator_viewer_secret_context, authorize_remote_e2ee_rpc,
+    automation_response_secret_context, build_rpc_secret_v2_aad,
     e2ee_acp_interaction_input_context, e2ee_acp_interaction_response_context,
     e2ee_code_collab_v3_request_envelope_bytes, e2ee_code_collab_v3_response_envelope_bytes,
     e2ee_code_collab_v3_sealed_envelope_bytes, e2ee_feature_target, e2ee_rpc_policy,
-    encrypt_rpc_secret_v2, encrypt_rpc_secret_v2_with_entropy,
-    encrypt_rpc_secret_v2_with_max_chars, ios_simulator_viewer_secret_context,
-    is_code_collab_v3_e2ee_method, is_e2ee_feature_method, is_e2ee_local_only_method,
-    is_e2ee_project_scoped_method, is_e2ee_read_query, is_e2ee_remote_control_method,
+    encrypt_rpc_secret_v2, ios_simulator_viewer_secret_context, is_code_collab_v3_e2ee_method,
+    is_e2ee_feature_method, is_e2ee_local_only_method, is_e2ee_project_scoped_method,
+    is_e2ee_read_query, is_e2ee_remote_control_method,
     machine_acp_authentication_input_secret_context, machine_acp_authorization_code_secret_context,
     open_xwing_sealed_box, seal_xwing_sealed_box, seal_xwing_sealed_box_with_entropy,
 };
@@ -292,8 +294,40 @@ pub(crate) fn map_hpke_err(err: HpkeError) -> PortError {
     PortError::new(kind, err.to_string())
 }
 
+/// Sender mailbox slot for both pairing and epoch distribution. Matches
+/// `epochDeliveryId` in packages/e2ee-core/src/internal/keys/delivery.ts.
+pub fn epoch_delivery_id(context: &EpochEnvelopeContext) -> Result<String, CborError> {
+    use loro_e2ee_core::cbor::{CborValue, encode_cbor};
+    use sha2::{Digest, Sha256};
+
+    let cbor = encode_cbor(&CborValue::Array(vec![
+        CborValue::Bytes(b"lody-e2ee/local-epoch-delivery/v0".to_vec()),
+        CborValue::Bytes(context.genesis.to_vec()),
+        CborValue::Unsigned(u64::from(context.epoch)),
+        CborValue::Bytes(context.sender_device_id.to_vec()),
+        CborValue::Bytes(context.recipient_device_id.to_vec()),
+    ]))?;
+    Ok(hex::encode(&Sha256::digest(cbor)[..16]))
+}
+
 pub(crate) fn map_cbor_err(err: CborError) -> PortError {
     PortError::new(PortErrorKind::InvalidInput, err.to_string())
+}
+
+/// Returns `true` for E2EE domain/ledger authorization refusal codes that are
+/// policy rejections rather than revoked or expired user credentials.
+pub fn is_e2ee_domain_authorization_refusal(code: &str) -> bool {
+    matches!(
+        code,
+        "e2ee_staging_unauthorized" | "e2ee_unauthorized_transition"
+    )
+}
+
+/// Returns `true` for server-emitted epoch-staging payload rejection codes that
+/// definitively reject an unstaged candidate rather than indicating a local decode
+/// or transport error.
+pub fn is_e2ee_staging_protocol_refusal(code: &str) -> bool {
+    matches!(code, "e2ee_staging_invalid" | "e2ee_staging_corrupt")
 }
 
 #[cfg(test)]

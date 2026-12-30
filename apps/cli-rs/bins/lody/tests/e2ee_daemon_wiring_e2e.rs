@@ -65,12 +65,17 @@ struct MockCloudState {
     streams_token: String,
     gateway_origin: String,
     server_time_ms: u64,
+    account_id: String,
     workspace_id: String,
     genesis_hash: String,
     records: Vec<Vec<u8>>,
     record_hashes: Vec<String>,
     mailboxes: Vec<(u32, String, String, String)>,
     admitted_credential_hashes: Vec<[u8; 32]>,
+    reject_cli_token: bool,
+    well_known_hits: usize,
+    pairing_complete_count: usize,
+    pairing_sessions: BTreeMap<String, pair_start::MockPairingSession>,
     streams: BTreeMap<(String, String), StreamSlot>,
     notify: watch::Sender<u64>,
     request_poll: Option<(String, Arc<tokio::sync::Notify>)>,
@@ -99,12 +104,17 @@ impl Default for MockCloudState {
             streams_token: String::new(),
             gateway_origin: String::new(),
             server_time_ms: 0,
+            account_id: String::new(),
             workspace_id: String::new(),
             genesis_hash: String::new(),
             records: Vec::new(),
             record_hashes: Vec::new(),
             mailboxes: Vec::new(),
             admitted_credential_hashes: Vec::new(),
+            reject_cli_token: false,
+            well_known_hits: 0,
+            pairing_complete_count: 0,
+            pairing_sessions: BTreeMap::new(),
             streams: BTreeMap::new(),
             notify,
             request_poll: None,
@@ -324,7 +334,15 @@ async fn handle_convex_rpc(
         .unwrap_or("")
         .to_string();
     let args = body.get("args").cloned().unwrap_or(Value::Null);
-    let guard = st.lock();
+    let mut guard = st.lock();
+
+    if guard.reject_cli_token && args.get("cliToken").is_some() {
+        return convex_err(
+            StatusCode::UNAUTHORIZED,
+            "e2ee_device_unauthorized",
+            "cliToken is not a valid API key",
+        );
+    }
 
     match path.as_str() {
         "e2eeWorkspaces:history" => {
@@ -392,6 +410,8 @@ async fn handle_convex_rpc(
                 "attachmentExpiresIn": 300,
             }))
         }
+        "e2eeMachinePairing:complete" => pair_start::handle_pairing_complete(&mut guard, &args),
+        "e2eeMachinePairing:bootstrap" => pair_start::handle_pairing_bootstrap(&guard, &args),
         other => convex_err(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
@@ -562,11 +582,32 @@ async fn handle_streams_get(
         .expect("resp")
 }
 
+async fn handle_well_known(State(st): State<Arc<Mutex<MockCloudState>>>) -> Json<Value> {
+    let mut guard = st.lock();
+    guard.well_known_hits += 1;
+    let origin = guard.gateway_origin.clone();
+    Json(json!({
+        "schemaVersion": 1,
+        "instanceId": "mock-selfhost-e2e",
+        "controlApiUrl": origin,
+        "authIssuerUrl": origin,
+        "siteOrigin": origin,
+        "streamsSyncUrl": origin,
+        "blobServiceUrl": origin,
+        "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+    }))
+}
+
 async fn spawn_mock_cloud(
     state: Arc<Mutex<MockCloudState>>,
 ) -> (String, tokio::task::JoinHandle<()>) {
     let app = Router::new()
+        .route("/.well-known/lody-configuration", get(handle_well_known))
         .route("/api/{kind}", post(handle_convex_rpc))
+        .route(
+            "/api/e2ee/machine-pairing/claim",
+            post(pair_start::handle_pairing_claim),
+        )
         .route(
             "/ds/{bucket}/{stream_id}",
             get(handle_streams_get)
@@ -680,7 +721,7 @@ impl RunningDaemon {
         let home_srv = effective_data_dir.to_path_buf();
         let ext_shutdown = shutdown.child_token();
         let server_task = tokio::spawn(async move {
-            if let Err(err) = lody_entry::serve_local_daemon_with_options(
+            if let Err(err) = lody_entry::serve_local_daemon(
                 &data_dir_srv,
                 &home_srv,
                 "local",
@@ -2759,3 +2800,6 @@ async fn daemon_restores_legacy_namespace_without_losing_unsynced_sessions_or_to
     hub.suspend_storage().await.unwrap();
     cloud_srv.abort();
 }
+
+#[path = "e2ee_daemon_wiring_e2e/pair_start.rs"]
+mod pair_start;

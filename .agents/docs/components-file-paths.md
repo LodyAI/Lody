@@ -34,7 +34,8 @@ that need the shell; native executable and protocol fallbacks remain available.
 Default-application opening checks executable suffixes on the filename and macOS
 application bundles on ancestor paths, including symlink targets. Execute bits
 refuse unknown or extensionless regular files; known documents remain openable
-on volumes that mark every file executable. Users can still
+on volumes that mark every file executable. Every other file opens with its
+default application, like a double-click in the file manager. Users can still
 reveal these files in the file manager or open them in a configured editor.
 
 ## Two path origins and two cache keys
@@ -58,6 +59,24 @@ Without both cache keys, either saving says the file was not opened or change
 checks/reopens miss their cached entry. Refreshing only one key after save leaves
 the other holding the old digest and makes the next check report our own write as
 an external edit.
+
+## Leading-slash Windows drive paths and v3 file-read routing
+
+External links and citations can arrive in URL-style Windows drive form
+(`/D:/...` or `\D:\...`). One shared helper (`stripLeadingSlashWindowsDrivePath`
+in `packages/shared/src/project-path.ts`, mirrored in `lody-ports` for Rust)
+strips a single leading slash before `[A-Za-z]:[\\/]`, never touching UNC
+`//`/`\\` paths. Host/Node boundaries (`file-preview-path-policy.ts`,
+`local-path-launcher-core.ts`, and `cli-rs`) gate this stripping on `win32` so
+Unix hosts still treat `/D:/...` as an ordinary POSIX path, and normalize before
+sensitive-path checks so denylists cannot be bypassed. Percent-encoded `%3A`
+drive colons are decoded only inside `markdown-agent-file-link.ts` so literal
+filesystem directory names are never rewritten.
+
+Code Collab v3 `files` queries accept only workspace-relative, non-home paths
+(`CodeCollabV3RelativePathSchema` plus an explicit `~` guard). Absolute paths
+(including normalized Windows drive paths) and `~/...` paths bypass v3 file
+reads and route through File Preview v3.
 
 ## Known gaps
 

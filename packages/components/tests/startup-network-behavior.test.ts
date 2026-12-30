@@ -717,6 +717,93 @@ describe('startup network behavior', () => {
     await runtime.dispose();
   });
 
+  it('clears a config-scoped downloading snapshot when a cold npx refresh is aborted or fails without terminal progress', async () => {
+    const workspaceId = 'ws-clear-download' as WorkspaceId;
+    const machineId = 'machine-clear-download' as MachineId;
+    const configId = 'cfg-dsh-1' as AgentConfigId;
+
+    const deferreds: Array<
+      ReturnType<typeof Promise.withResolvers<MachineAcpCapabilitiesRefreshResponse | null>>
+    > = [];
+    const emitProgressFns: Array<(progress: Record<string, unknown>) => void> = [];
+
+    mocks.setRpcRefreshImpl(async (options) => {
+      const deferred = Promise.withResolvers<MachineAcpCapabilitiesRefreshResponse | null>();
+      deferreds.push(deferred);
+      emitProgressFns.push((progress) => options.onProgress?.(progress));
+      return await deferred.promise;
+    });
+
+    const runtime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      token: 'auth-token',
+    });
+
+    // Case 1: aborted mid-download clears the snapshot synchronously.
+    const abortController = new AbortController();
+    const abortedRun = runtime.requestMachineAcpCapabilitiesRefresh(
+      {
+        type: 'machine/acp-capabilities-refresh',
+        workspaceId,
+        machineId,
+        configId,
+      },
+      { signal: abortController.signal }
+    );
+    await vi.waitFor(() => expect(emitProgressFns).toHaveLength(1));
+
+    emitProgressFns[0]!({
+      type: 'machine/acp-binary-progress',
+      machineId,
+      agentType: 'deepseek',
+      configId,
+      status: 'downloading',
+      version: '0.3.0-rc.4',
+    });
+    expect(runtime.getMachineAcpBinaryProgress(machineId, 'deepseek')?.status).toBe('downloading');
+
+    abortController.abort();
+    expect(runtime.getMachineAcpBinaryProgress(machineId, 'deepseek')).toBeNull();
+    await expect(abortedRun).resolves.toBeNull();
+    deferreds[0]!.resolve(null);
+
+    // Case 2: failed response without terminal progress clears the snapshot on settlement.
+    const failedRun = runtime.requestMachineAcpCapabilitiesRefresh({
+      type: 'machine/acp-capabilities-refresh',
+      workspaceId,
+      machineId,
+      configId,
+    });
+    await vi.waitFor(() => expect(emitProgressFns).toHaveLength(2));
+
+    emitProgressFns[1]!({
+      type: 'machine/acp-binary-progress',
+      machineId,
+      agentType: 'deepseek',
+      configId,
+      status: 'downloading',
+      version: '0.3.0-rc.4',
+    });
+    expect(runtime.getMachineAcpBinaryProgress(machineId, 'deepseek')?.status).toBe('downloading');
+
+    deferreds[1]!.resolve({
+      type: 'machine/acp-capabilities-refresh_response',
+      machineId,
+      configId,
+      cliType: 'builtin',
+      agentType: 'deepseek',
+      success: false,
+      error: 'ENOTFOUND',
+    });
+    await failedRun;
+    expect(runtime.getMachineAcpBinaryProgress(machineId, 'deepseek')).toBeNull();
+
+    await runtime.dispose();
+  });
+
   it('skips startup ACP refresh in a second Electron window when another window holds the Web Lock', async () => {
     const workspaceId = 'ws-lock' as WorkspaceId;
     const machineId = 'machine-lock' as MachineId;

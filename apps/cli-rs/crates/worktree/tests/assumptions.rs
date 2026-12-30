@@ -497,7 +497,7 @@ fn project_fs_enforces_root_containment_atomic_directory_creation_branch_guards_
     .unwrap();
 
     let skills_first = mgr
-        .list_project_skills(&repo, &[".agents/skills".to_string()], None)
+        .list_project_skills(&repo, &[".agents/skills".to_string()], None, false)
         .unwrap();
     assert_eq!(skills_first.unchanged, None);
     assert_eq!(skills_first.groups.len(), 1);
@@ -508,7 +508,7 @@ fn project_fs_enforces_root_containment_atomic_directory_creation_branch_guards_
     );
     let fp = skills_first.content_fingerprint.clone().unwrap();
     let skills_cached = mgr
-        .list_project_skills(&repo, &[".agents/skills".to_string()], Some(&fp))
+        .list_project_skills(&repo, &[".agents/skills".to_string()], Some(&fp), false)
         .unwrap();
     assert_eq!(skills_cached.unchanged, Some(true));
     assert!(skills_cached.groups.is_empty());
@@ -972,6 +972,7 @@ fn project_skills_ignore_gitignore_while_preserving_git_symlink_and_file_browse_
                 ".git/skills".to_string(),
             ],
             None,
+            false,
         )
         .unwrap();
 
@@ -1056,4 +1057,109 @@ fn project_skills_ignore_gitignore_while_preserving_git_symlink_and_file_browse_
             .iter()
             .any(|p| p == ".agents/skills/installed/SKILL.md")
     );
+}
+
+#[test]
+fn local_branch_preflight_direct_checkout_and_worktree_new_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = GitWorktreeManager::new(tmp.path().join("repos"));
+
+    // Non-git directory rejects --worktree, --branch, and --new-branch before any mutation.
+    let non_git = tmp.path().join("plain");
+    fs::create_dir_all(&non_git).unwrap();
+    let feat_x = lody_ports::GitBranchName::parse("feat/x").unwrap();
+    assert_eq!(
+        mgr.validate_local_branch_request(&non_git, None, None, true)
+            .unwrap_err()
+            .kind(),
+        PortErrorKind::InvalidInput
+    );
+    assert_eq!(
+        mgr.validate_local_branch_request(&non_git, Some("main"), None, false)
+            .unwrap_err()
+            .kind(),
+        PortErrorKind::InvalidInput
+    );
+    assert_eq!(
+        mgr.validate_local_branch_request(&non_git, None, Some(&feat_x), false)
+            .unwrap_err()
+            .kind(),
+        PortErrorKind::InvalidInput
+    );
+
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+
+    // Missing base branch -> BRANCH_NOT_FOUND; exact or ref-namespace prefix collision -> BRANCH_ALREADY_EXISTS.
+    let missing = mgr
+        .validate_local_branch_request(&repo, Some("nope"), None, true)
+        .unwrap_err();
+    assert_eq!(missing.kind(), PortErrorKind::NotFound);
+    assert!(missing.message().starts_with("BRANCH_NOT_FOUND:"));
+
+    for colliding in ["main", "main/sub"] {
+        let candidate = lody_ports::GitBranchName::parse(colliding).unwrap();
+        let err = mgr
+            .validate_local_branch_request(&repo, Some("main"), Some(&candidate), true)
+            .unwrap_err();
+        assert_eq!(err.kind(), PortErrorKind::Conflict);
+        assert!(err.message().starts_with("BRANCH_ALREADY_EXISTS:"));
+    }
+
+    // Direct checkout with NewBranch creates and switches cleanly, then rejects duplicates.
+    let direct_name = lody_ports::GitBranchName::parse("feat/direct").unwrap();
+    let out = mgr.checkout_local_branch(
+        &repo,
+        lody_ports::DirectCheckoutTarget::NewBranch {
+            name: &direct_name,
+            base: Some("main"),
+        },
+    );
+    assert!(out.success, "expected success: {:?}", out.error);
+    assert_eq!(out.current_branch.as_deref(), Some("feat/direct"));
+
+    let dup_out = mgr.checkout_local_branch(
+        &repo,
+        lody_ports::DirectCheckoutTarget::NewBranch {
+            name: &direct_name,
+            base: Some("main"),
+        },
+    );
+    assert!(!dup_out.success);
+    assert!(
+        dup_out
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("BRANCH_ALREADY_EXISTS:"))
+    );
+
+    // Worktree mode with NewBranch cuts the named branch and fails closed on collision.
+    let pid = LocalProjectId("p_local_new_branch".to_string());
+    let wt_name = lody_ports::GitBranchName::parse("feat/worktree-custom").unwrap();
+    let lease = mgr
+        .acquire_worktree_with_mode(
+            &pid,
+            &repo,
+            &SessionId("s_custom_wt_1".to_string()),
+            lody_ports::WorktreeBranchMode::NewBranch {
+                name: &wt_name,
+                base: Some("main"),
+            },
+        )
+        .expect("custom worktree branch");
+    assert_eq!(lease.branch_name, "feat/worktree-custom");
+
+    let wt_dup = mgr
+        .acquire_worktree_with_mode(
+            &pid,
+            &repo,
+            &SessionId("s_custom_wt_2".to_string()),
+            lody_ports::WorktreeBranchMode::NewBranch {
+                name: &wt_name,
+                base: Some("main"),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(wt_dup.kind(), PortErrorKind::Conflict);
+    assert!(wt_dup.message().starts_with("BRANCH_ALREADY_EXISTS:"));
 }

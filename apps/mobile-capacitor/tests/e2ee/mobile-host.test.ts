@@ -37,6 +37,7 @@ import {
 } from '@lody/e2ee-core/protocol';
 import {
   PersonalCloseIncomplete,
+  PersonalHostError,
   decodePersonalRequest,
   type PersonalPairingOffer,
 } from '@lody/e2ee-client';
@@ -59,6 +60,8 @@ const boundary = vi.hoisted(() => ({
   openFailure: undefined as (() => unknown) | undefined,
   /** The inner runtime's `status` rejects with this instead of reading the ledger. */
   statusFailure: undefined as (() => unknown) | undefined,
+  /** Rewrites a status the inner runtime returned. */
+  statusValue: undefined as (<A extends object>(status: A) => A) | undefined,
   /** Each observing wrapper's real runtime, which owns its account-pairing identity. */
   wrapped: new WeakMap<object, never>(),
 }));
@@ -80,7 +83,9 @@ vi.mock('@lody/e2ee-client', async (original) => {
             status: (...invocation: Parameters<typeof runtime.status>) =>
               boundary.statusFailure
                 ? Promise.reject(boundary.statusFailure())
-                : runtime.status(...invocation),
+                : runtime
+                    .status(...invocation)
+                    .then((status) => boundary.statusValue?.(status) ?? status),
           };
           boundary.wrapped.set(observed, runtime as never);
           return observed;
@@ -180,6 +185,8 @@ async function fixture() {
     requestHex = '',
     admitted = false,
     offline = false,
+    // The HTTP status every call answers with, as an expired login or a broken gateway.
+    httpFailure: number | null = null,
     // The backend's verdict on this phone's own device credential, once revoked or removed.
     credentialRefusal: string | null = null,
     accountHistoryAfterRefusal = 0,
@@ -361,6 +368,8 @@ async function fixture() {
     if (input.workspaceId !== offer.workspaceId) throw new Error('wrong workspace');
     if (name.startsWith('e2eeJoinMailbox:')) {
       if (name.endsWith(':begin')) {
+        // A different request is a new pairing: nothing has admitted it yet.
+        if (requestHex !== String(input.requestHex)) admitted = false;
         requestHex = String(input.requestHex);
         request = decodePersonalRequest(requestHex);
       }
@@ -457,6 +466,7 @@ async function fixture() {
   const client = new ConvexHttpClient('https://synthetic.example.test', {
     fetch: async (_url, init) => {
       if (offline) throw new Error('synthetic offline');
+      if (httpFailure) return new Response('synthetic failure', { status: httpFailure });
       const body = JSON.parse(String(init?.body)) as {
         path: string;
         args: Record<string, unknown>[];
@@ -675,6 +685,15 @@ async function fixture() {
     offline: () => {
       offline = true;
     },
+    failHttp: (status: number) => {
+      httpFailure = status;
+    },
+    /** How many protection keys this phone holds for one account and workspace. */
+    protectionKeys: (accountId = 'account-A', workspaceId = offer.workspaceId) =>
+      [...plugin.keys].filter((row) => {
+        const [account, workspace] = JSON.parse(row) as string[];
+        return account === accountId && workspace === workspaceId;
+      }).length,
     /** The next calls of `name` stay unanswered until released. */
     hold: (name: string) => {
       const hold = { entered: signal(), release: signal() };
@@ -1588,13 +1607,13 @@ it('a revoked phone reads the signed revocation despite its refused credential, 
   expect(refreshed).toSatisfy(exactLoss('e2ee_device_revoked'));
   expect(f.accountHistoryAfterRefusal()).toBe(0);
   // Same offer and genesis, no longer routed as ready: never deleted, never swapped.
-  expect(await pinOf(id)).toEqual({
+  expect(await pinOf(id)).toMatchObject({
     version: 1,
     accountId: 'account-A',
     offer: f.offer,
     phase: 'cancelled',
   });
-  // A relaunched app finds the verified revocation in its own ledger and refuses at once.
+  // A relaunched app remembers the confirmed revocation and refuses at once.
   await first.owner.close();
   const relaunched = f.boot();
   const reopened = await relaunched.runtime.open(id).then(
@@ -1626,32 +1645,211 @@ it.each([
   ['a non-terminal refusal', 'stale'],
   ['a matching code from an account-session endpoint', 'account-endpoint'],
   ['an uncertain login', 'uncertain'],
-] as const)('%s never reports access loss or stops routing the pairing', async (_label, kind) => {
-  const { f, first, id } = await pairedPhone();
-  if (kind === 'offline') f.offline();
-  if (kind === 'stale') f.refuse('e2eeContent:contentStreamsToken', 'e2ee_mailbox_ledger_stale');
-  if (kind === 'account-endpoint') f.refuse('e2eeJoinMailbox:claim', 'e2ee_device_revoked');
-  if (kind === 'uncertain') {
-    f.refuseCredential('e2ee_device_revoked');
-    f.session.set({ status: 'unauthenticated', uncertain: true });
-  }
-  const outcomes = await Promise.all(
-    [
-      () => first.runtime.refresh(id),
-      () => first.runtime.contentStreamsToken(id),
-      () => first.runtime.claimPersonalJoin!(id, f.offer.pairingSessionId),
-    ].map((work) =>
-      work().then(
-        () => null,
-        (error: unknown) => error
+  ['an expired login', 'expired-login'],
+  ['a failing server', 'server-error'],
+  ['a refusal with an unknown code', 'unknown-code'],
+] as const)(
+  '%s never reports access loss, stops routing the pairing or deletes its key',
+  async (_label, kind) => {
+    const { f, first, id } = await pairedPhone();
+    if (kind === 'expired-login') f.failHttp(401);
+    if (kind === 'server-error') f.failHttp(500);
+    if (kind === 'unknown-code') f.refuseCredential('e2ee_unexpected_refusal');
+    if (kind === 'offline') f.offline();
+    if (kind === 'stale') f.refuse('e2eeContent:contentStreamsToken', 'e2ee_mailbox_ledger_stale');
+    if (kind === 'account-endpoint') f.refuse('e2eeJoinMailbox:claim', 'e2ee_device_revoked');
+    if (kind === 'uncertain') {
+      f.refuseCredential('e2ee_device_revoked');
+      f.session.set({ status: 'unauthenticated', uncertain: true });
+    }
+    const outcomes = await Promise.all(
+      [
+        () => first.runtime.refresh(id),
+        () => first.runtime.contentStreamsToken(id),
+        () => first.runtime.claimPersonalJoin!(id, f.offer.pairingSessionId),
+      ].map((work) =>
+        work().then(
+          () => null,
+          (error: unknown) => error
+        )
       )
-    )
-  );
-  for (const outcome of outcomes) {
-    expect(outcome).not.toSatisfy(exactLoss('e2ee_device_revoked'));
-    expect(outcome).not.toSatisfy(exactLoss('e2ee_member_removed'));
+    );
+    for (const outcome of outcomes) {
+      expect(outcome).not.toSatisfy(exactLoss('e2ee_device_revoked'));
+      expect(outcome).not.toSatisfy(exactLoss('e2ee_member_removed'));
+    }
+    expect((await pinOf(id))?.phase).toBe('ready');
+    // Nothing was scheduled for a later start either.
+    await first.owner.close();
+    await f.boot().runtime.account();
+    expect(f.protectionKeys()).toBe(1);
   }
+);
+
+it('an unanswered call never reports access loss or deletes the key', async () => {
+  const { f, first, id } = await pairedPhone();
+  await first.owner.close();
+  const clock = ManagedRuntime.make(TestClock.layer({ warningDelay: '1 hour' }));
+  stops.push(() => clock.dispose());
+  const { runtime } = f.boot((work) => clock.runPromise(work));
+  await runtime.open(id);
+  const hold = f.hold('e2eeContent:contentStreamsToken');
+  const outcome = outcomeOf(runtime.contentStreamsToken(id));
+  await hold.entered;
+  await clock.runPromise(TestClock.adjust(30_000));
+  expect(await outcome).toBeInstanceOf(Error);
+  expect(await outcome).not.toSatisfy(exactLoss('e2ee_device_revoked'));
+  hold.release();
   expect((await pinOf(id))?.phase).toBe('ready');
+  expect(f.protectionKeys()).toBe(1);
+});
+
+const outcomeOf = (work: Promise<unknown>) =>
+  work.then(
+    () => null,
+    (error: unknown) => error
+  );
+/** The same desktop's invitation for another pairing of this phone. */
+const nextOffer = (offer: PersonalPairingOffer): PersonalPairingOffer => ({
+  ...offer,
+  pairingSessionId: '22'.repeat(16),
+});
+const otherKeys = [
+  { accountId: 'account-A', workspaceId: 'workspace-B' },
+  { accountId: 'account-B', workspaceId: 'workspace-A' },
+].map((scope) => ({
+  ...scope,
+  genesisHash: '01'.repeat(32),
+  deviceId: '02'.repeat(32),
+  installationId: '03'.repeat(16),
+}));
+
+it.each(['e2ee_device_revoked', 'e2ee_member_removed'] as const)(
+  'a confirmed %s deletes only the protection key of the lost identity',
+  async (code) => {
+    const { f, first, id } = await pairedPhone();
+    for (const other of otherKeys) await f.plugin.install(other);
+    f.refuseCredential(code);
+    expect(await outcomeOf(first.runtime.contentStreamsToken(id))).toSatisfy(exactLoss(code));
+    // The next acquisition waits for the deletion and repeats the exact answer.
+    expect(await outcomeOf(first.runtime.open(id))).toSatisfy(exactLoss(code));
+    expect(f.protectionKeys()).toBe(0);
+    for (const other of otherKeys)
+      expect(f.protectionKeys(other.accountId, other.workspaceId)).toBe(1);
+  }
+);
+
+it('a phone whose key was deleted after revocation pairs again under a new identity', async () => {
+  const { f, first, id } = await pairedPhone();
+  const before = (await first.runtime.status(id)).signingPublicKey;
+  await f.revokePhone();
+  expect(await outcomeOf(first.runtime.refresh(id))).toSatisfy(exactLoss('e2ee_device_revoked'));
+  await first.owner.close();
+  f.refuseCredential(null);
+  const { runtime } = f.boot();
+  const offer = nextOffer(f.offer);
+  await runtime.preparePersonalJoin!(offer);
+  expect(await outcomeOf(runtime.open(id))).toBeInstanceOf(Error);
+  await f.approve();
+  await expect(runtime.claimPersonalJoin!(id, offer.pairingSessionId)).resolves.toMatchObject({
+    ready: true,
+  });
+  await runtime.open(id, undefined, 'account-A', 'again');
+  const after = await runtime.refresh(id, { keyMode: 'full' });
+  expect(after).toMatchObject({ hasCurrentKey: true });
+  expect(after.signingPublicKey).not.toBe(before);
+  expect(f.protectionKeys()).toBe(1);
+  expect(await pinOf(id)).toEqual({ version: 1, accountId: 'account-A', offer, phase: 'ready' });
+});
+
+it('an interrupted deletion finishes at the next start of the same account only', async () => {
+  const { f, first, id } = await pairedPhone();
+  for (const other of otherKeys) await f.plugin.install(other);
+  await f.revokePhone();
+  f.plugin.failDelete = true;
+  expect(await outcomeOf(first.runtime.refresh(id))).toSatisfy(exactLoss('e2ee_device_revoked'));
+  expect(await outcomeOf(first.runtime.open(id))).toSatisfy(exactLoss('e2ee_device_revoked'));
+  await first.owner.close();
+  expect(f.protectionKeys()).toBe(1);
+  f.plugin.failDelete = false;
+
+  const stranger = f.boot(
+    undefined,
+    createStore<PlatformSessionState>({
+      status: 'authenticated',
+      user: { id: 'account-B', name: 'B', email: 'b@example.test' },
+    })
+  );
+  await stranger.runtime.account();
+  await stranger.owner.close();
+  expect(f.protectionKeys()).toBe(1);
+
+  // Deletion was already confirmed, so it needs neither the network nor an open workspace.
+  f.offline();
+  const again = f.boot();
+  await again.runtime.account();
+  await vi.waitFor(() => expect(f.protectionKeys()).toBe(0));
+  for (const other of otherKeys)
+    expect(f.protectionKeys(other.accountId, other.workspaceId)).toBe(1);
+  expect(await outcomeOf(again.runtime.open(id))).toSatisfy(exactLoss('e2ee_device_revoked'));
+});
+
+it('a key that cannot be deleted never blocks pairing again, and is still deleted later', async () => {
+  const { f, first, id } = await pairedPhone();
+  await f.revokePhone();
+  f.plugin.failDelete = true;
+  expect(await outcomeOf(first.runtime.refresh(id))).toSatisfy(exactLoss('e2ee_device_revoked'));
+  f.refuseCredential(null);
+  const offer = nextOffer(f.offer);
+  await first.runtime.preparePersonalJoin!(offer);
+  await f.approve();
+  await first.runtime.claimPersonalJoin!(id, offer.pairingSessionId);
+  await expect(first.runtime.open(id)).resolves.toMatchObject({ deviceKind: 'personal' });
+  await first.owner.close();
+  expect(f.protectionKeys()).toBe(2);
+  f.plugin.failDelete = false;
+  const again = f.boot();
+  await again.runtime.account();
+  await vi.waitFor(() => expect(f.protectionKeys()).toBe(1));
+  await expect(again.runtime.open(id)).resolves.toMatchObject({ deviceKind: 'personal' });
+});
+
+it('a device missing from a ledger view without its signed removal keeps its key', async () => {
+  const { f, first, id } = await pairedPhone();
+  boundary.openFailure = () => new PersonalHostError({ code: 'revoked' });
+  try {
+    expect(await outcomeOf(first.runtime.open(id))).toSatisfy(exactLoss('e2ee_device_revoked'));
+  } finally {
+    boundary.openFailure = undefined;
+  }
+  await first.owner.close();
+  const { runtime } = f.boot();
+  await runtime.account();
+  expect((await pinOf(id))?.lost).toBeUndefined();
+  expect(f.protectionKeys()).toBe(1);
+  // Pairing again replaces it, but the ledger still admits the old device: its key stays.
+  const offer = nextOffer(f.offer);
+  await runtime.preparePersonalJoin!(offer);
+  await f.approve();
+  await expect(runtime.claimPersonalJoin!(id, offer.pairingSessionId)).resolves.toMatchObject({
+    ready: true,
+  });
+  await expect(runtime.open(id)).resolves.toMatchObject({ deviceKind: 'personal' });
+  expect(f.protectionKeys()).toBe(2);
+});
+
+it('a status that only lacks this device stops routing it but keeps its key', async () => {
+  const { f, first, id } = await pairedPhone();
+  boundary.statusValue = (status) => ({ ...status, deviceKind: null, memberRole: null });
+  try {
+    expect(await outcomeOf(first.runtime.status(id))).toSatisfy(exactLoss('e2ee_device_revoked'));
+  } finally {
+    boundary.statusValue = undefined;
+  }
+  await first.owner.close();
+  expect(await pinOf(id)).toMatchObject({ phase: 'cancelled' });
+  expect((await pinOf(id))?.lost).toBeUndefined();
+  expect(f.protectionKeys()).toBe(1);
 });
 
 it('a pairing cancelled before admission is never reported as revoked', async () => {
@@ -1693,7 +1891,7 @@ it('a phone revoked while the app was closed reports the loss on its first cold 
       (error: unknown) => error
     ));
   expect(loss).toSatisfy(exactLoss('e2ee_device_revoked'));
-  expect(await pinOf(id)).toEqual({
+  expect(await pinOf(id)).toMatchObject({
     version: 1,
     accountId: 'account-A',
     offer: f.offer,

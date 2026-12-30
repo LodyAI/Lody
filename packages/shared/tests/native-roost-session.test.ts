@@ -43,10 +43,13 @@ import {
   nativeLocalIdentities,
   nativePendingWipeMarker,
 } from '../src/node/native-encrypted-workspace';
-import { RepoRoostNativeClient } from '../src/node/native-roost-client';
+import {
+  RepoRoostNativeClient,
+  nativeRoostOwnerFromLegacySeed,
+} from '../src/node/native-roost-client';
 import {
   createNativeRoostSessionHandle,
-  loadOrCreateNativeRoostDesktopSeed,
+  loadOrCreateNativeRoostDesktopOwner,
 } from '../src/node/native-roost-session';
 
 const hostScript = fileURLToPath(new URL('./fixtures/native-repo-host.mjs', import.meta.url));
@@ -217,44 +220,45 @@ describe('native-roost-session (real loro-repo-rs host)', () => {
     return { baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
   }
 
-  it('atomically creates, persists (0600), and validates the desktop Roost author seed', async () => {
+  it('atomically creates, persists (0600), and validates the desktop Roost author identity', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'lody-roost-seed-'));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
 
     const [first, second] = await Promise.all([
-      loadOrCreateNativeRoostDesktopSeed(dir),
-      loadOrCreateNativeRoostDesktopSeed(dir),
+      loadOrCreateNativeRoostDesktopOwner(dir),
+      loadOrCreateNativeRoostDesktopOwner(dir),
     ]);
-    expect(first.byteLength).toBe(32);
-    expect(Buffer.from(first).equals(Buffer.from(second))).toBe(true);
+    expect(first.ownerId.byteLength).toBe(32);
+    expect(second).toEqual(first);
 
-    const third = await loadOrCreateNativeRoostDesktopSeed(dir);
-    expect(Buffer.from(third).equals(Buffer.from(first))).toBe(true);
+    const third = await loadOrCreateNativeRoostDesktopOwner(dir);
+    expect(third).toEqual(first);
 
     const seedPath = join(dir, 'native-roost-desktop-seed.bin');
-    expect((await readFile(seedPath)).byteLength).toBe(32);
+    // Older builds sign with this file. Every frame publishes its owner, so callers may only see the
+    // public key derived from it.
+    const storedSeed = new Uint8Array(await readFile(seedPath));
+    expect(storedSeed.byteLength).toBe(32);
+    expect(first.ownerId).not.toEqual(storedSeed);
+    expect(first).toEqual(nativeRoostOwnerFromLegacySeed(storedSeed));
     if (process.platform !== 'win32') {
       const mode = (await stat(seedPath)).mode & 0o777;
       expect(mode).toBe(0o600);
     }
     expect((await readdir(dir)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
 
-    const acctA = await loadOrCreateNativeRoostDesktopSeed(dir, 'account-a');
-    const acctB = await loadOrCreateNativeRoostDesktopSeed(dir, 'account-b');
-    const traversal = await loadOrCreateNativeRoostDesktopSeed(dir, '../../outside/seed');
-    expect(Buffer.from(acctA).equals(Buffer.from(acctB))).toBe(false);
-    expect(Buffer.from(acctA).equals(Buffer.from(traversal))).toBe(false);
-    expect(
-      Buffer.from(acctA).equals(
-        Buffer.from(await loadOrCreateNativeRoostDesktopSeed(dir, 'account-a'))
-      )
-    ).toBe(true);
+    const acctA = await loadOrCreateNativeRoostDesktopOwner(dir, 'account-a');
+    const acctB = await loadOrCreateNativeRoostDesktopOwner(dir, 'account-b');
+    const traversal = await loadOrCreateNativeRoostDesktopOwner(dir, '../../outside/seed');
+    expect(acctA).not.toEqual(acctB);
+    expect(acctA).not.toEqual(traversal);
+    expect(await loadOrCreateNativeRoostDesktopOwner(dir, 'account-a')).toEqual(acctA);
     const createdFiles = await readdir(dir);
     expect(createdFiles.every((name) => name.startsWith('native-roost-desktop-seed'))).toBe(true);
 
     await chmod(seedPath, 0o600);
     await writeFile(seedPath, Buffer.alloc(16));
-    await expect(loadOrCreateNativeRoostDesktopSeed(dir)).rejects.toThrow(
+    await expect(loadOrCreateNativeRoostDesktopOwner(dir)).rejects.toThrow(
       /Invalid native Roost desktop seed/
     );
   });
@@ -265,11 +269,15 @@ describe('native-roost-session (real loro-repo-rs host)', () => {
     const sessionId = 'sess_interop' as SessionId;
     const streamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
 
-    const desktopSeed = await loadOrCreateNativeRoostDesktopSeed(dir);
+    const desktopOwner = await loadOrCreateNativeRoostDesktopOwner(dir);
     const daemonSeed = new Uint8Array(randomBytes(32));
 
-    const desktopAdapter = new RepoRoostNativeClient(client, workspaceId, desktopSeed);
-    const daemonAdapter = new RepoRoostNativeClient(client, workspaceId, daemonSeed);
+    const desktopAdapter = new RepoRoostNativeClient(client, workspaceId, desktopOwner);
+    const daemonAdapter = new RepoRoostNativeClient(
+      client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(daemonSeed)
+    );
     cleanups.push(async () => {
       await desktopAdapter.closeAsync();
       await daemonAdapter.closeAsync();
@@ -466,10 +474,14 @@ describe('native-roost-session (real loro-repo-rs host)', () => {
     const sessionId = 'sess_paging' as SessionId;
     const streamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
 
-    const desktopSeed = await loadOrCreateNativeRoostDesktopSeed(dir);
+    const desktopOwner = await loadOrCreateNativeRoostDesktopOwner(dir);
     const peerSeed = new Uint8Array(randomBytes(32));
-    const desktopAdapter = new RepoRoostNativeClient(client, workspaceId, desktopSeed);
-    const peerAdapter = new RepoRoostNativeClient(client, workspaceId, peerSeed);
+    const desktopAdapter = new RepoRoostNativeClient(client, workspaceId, desktopOwner);
+    const peerAdapter = new RepoRoostNativeClient(
+      client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(peerSeed)
+    );
     cleanups.push(async () => {
       await desktopAdapter.closeAsync();
       await peerAdapter.closeAsync();
@@ -575,12 +587,16 @@ describe('native-roost-session (real loro-repo-rs host)', () => {
     const encSession = 'sess_deep_perm' as SessionId;
     const encStreamId = getLoroSessionHistoryStreamId(encWs, encSession);
     setNativeNamespaceEncryption(client, encWs, 'encrypted');
-    const encDesktopAdapter = new RepoRoostNativeClient(client, encWs, desktopSeed);
-    const encDaemonAdapter = new RepoRoostNativeClient(client, encWs, peerSeed);
+    const encDesktopAdapter = new RepoRoostNativeClient(client, encWs, desktopOwner);
+    const encDaemonAdapter = new RepoRoostNativeClient(
+      client,
+      encWs,
+      nativeRoostOwnerFromLegacySeed(peerSeed)
+    );
     const encSpoofAdapter = new RepoRoostNativeClient(
       client,
       encWs,
-      new Uint8Array(randomBytes(32))
+      nativeRoostOwnerFromLegacySeed(new Uint8Array(randomBytes(32)))
     );
     cleanups.push(async () => {
       await encDesktopAdapter.closeAsync();
@@ -740,12 +756,12 @@ describe('native-roost-session (real loro-repo-rs host)', () => {
     const desktopAdapter = new RepoRoostNativeClient(
       hostDesktop.client,
       workspaceId,
-      await loadOrCreateNativeRoostDesktopSeed(hostDesktop.dir)
+      await loadOrCreateNativeRoostDesktopOwner(hostDesktop.dir)
     );
     const daemonAdapter = new RepoRoostNativeClient(
       hostDaemon.client,
       workspaceId,
-      new Uint8Array(randomBytes(32))
+      nativeRoostOwnerFromLegacySeed(new Uint8Array(randomBytes(32)))
     );
     cleanups.push(async () => {
       await desktopAdapter.closeAsync();
@@ -816,13 +832,21 @@ describe('native-roost-session (real loro-repo-rs host)', () => {
     setNativeNamespaceEncryption(client, workspaceId, 'encrypted');
     setNativeNamespaceCloudSynced(client, workspaceId, true);
 
-    const desktopSeed = await loadOrCreateNativeRoostDesktopSeed(dir);
+    const desktopOwner = await loadOrCreateNativeRoostDesktopOwner(dir);
     const daemonSeed = new Uint8Array(randomBytes(32));
     const otherDeviceSeed = new Uint8Array(randomBytes(32));
 
-    const desktopAdapter = new RepoRoostNativeClient(client, workspaceId, desktopSeed);
-    const daemonAdapter = new RepoRoostNativeClient(client, workspaceId, daemonSeed);
-    const otherAdapter = new RepoRoostNativeClient(client, workspaceId, otherDeviceSeed);
+    const desktopAdapter = new RepoRoostNativeClient(client, workspaceId, desktopOwner);
+    const daemonAdapter = new RepoRoostNativeClient(
+      client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(daemonSeed)
+    );
+    const otherAdapter = new RepoRoostNativeClient(
+      client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(otherDeviceSeed)
+    );
     cleanups.push(async () => {
       await desktopAdapter.closeAsync();
       await daemonAdapter.closeAsync();
@@ -1131,8 +1155,8 @@ describe('native-roost-session (real loro-repo-rs host)', () => {
     cleanups.push(async () => attached.close());
     await waitForCondition(() => nativeNamespaceRemote(client, workspaceId) !== undefined);
 
-    const desktopSeed = await loadOrCreateNativeRoostDesktopSeed(dir);
-    const desktopAdapter = new RepoRoostNativeClient(client, workspaceId, desktopSeed);
+    const desktopOwner = await loadOrCreateNativeRoostDesktopOwner(dir);
+    const desktopAdapter = new RepoRoostNativeClient(client, workspaceId, desktopOwner);
     cleanups.push(() => desktopAdapter.closeAsync());
     const desktop = createNativeRoostSessionHandle(desktopAdapter, workspaceId, sessionId);
     cleanups.push(async () => desktop.close());
@@ -1143,7 +1167,7 @@ describe('native-roost-session (real loro-repo-rs host)', () => {
     await client.roostWriteBatch(
       workspaceId,
       { kind: 'roost_stream', id: streamId },
-      new Uint8Array(randomBytes(32)),
+      { ownerId: new Uint8Array(randomBytes(32)) },
       [{ kind: 'create', contentJson: JSON.stringify({ foreignHeld: true }) }],
       { writer: daemonWriter }
     );
@@ -1320,7 +1344,7 @@ describe('native-roost-session (real loro-repo-rs host)', () => {
     const unboundStreamId = getLoroSessionHistoryStreamId(unboundWs, unboundSession);
     setNativeNamespaceCloudSynced(client, unboundWs, true);
     setNativeNamespaceRemote(client, unboundWs, NATIVE_CONTENT_REMOTE_ID);
-    const unboundAdapter = new RepoRoostNativeClient(client, unboundWs, desktopSeed);
+    const unboundAdapter = new RepoRoostNativeClient(client, unboundWs, desktopOwner);
     cleanups.push(() => unboundAdapter.closeAsync());
     const unboundHandle = createNativeRoostSessionHandle(unboundAdapter, unboundWs, unboundSession);
     cleanups.push(async () => unboundHandle.close());
@@ -1351,8 +1375,8 @@ describe('native-roost-session (real loro-repo-rs host)', () => {
     const workspaceId = 'ws_roost_resilience' as WorkspaceId;
     const sessionId = 'sess_resilience' as SessionId;
     const streamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
-    const seed = await loadOrCreateNativeRoostDesktopSeed(dir);
-    const adapter = new RepoRoostNativeClient(client, workspaceId, seed);
+    const owner = await loadOrCreateNativeRoostDesktopOwner(dir);
+    const adapter = new RepoRoostNativeClient(client, workspaceId, owner);
     cleanups.push(async () => adapter.closeAsync());
 
     const handle = createNativeRoostSessionHandle(adapter, workspaceId, sessionId);
@@ -1413,7 +1437,7 @@ describe('native-roost-session (real loro-repo-rs host)', () => {
     cleanups.push(async () => slowCloud.close());
     await waitForCondition(() => nativeNamespaceRemote(client, slowWs) !== undefined);
 
-    const slowAdapter = new RepoRoostNativeClient(client, slowWs, seed);
+    const slowAdapter = new RepoRoostNativeClient(client, slowWs, owner);
     cleanups.push(async () => slowAdapter.closeAsync());
     const slowHandle = createNativeRoostSessionHandle(slowAdapter, slowWs, slowSession);
     cleanups.push(async () => slowHandle.close());
@@ -1438,7 +1462,7 @@ describe('native-roost-session (real loro-repo-rs host)', () => {
     const pendingSession = 'sess-pending-writer-abort' as SessionId;
     setNativeNamespaceWriter(client, pendingWs, 'personal:pending-abort');
     setNativeWriterState(client, pendingWs, 'pending');
-    const pendingAdapter = new RepoRoostNativeClient(client, pendingWs, seed);
+    const pendingAdapter = new RepoRoostNativeClient(client, pendingWs, owner);
     const pendingHandle = createNativeRoostSessionHandle(pendingAdapter, pendingWs, pendingSession);
     cleanups.push(async () => {
       pendingHandle.close();

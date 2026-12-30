@@ -3,8 +3,9 @@ import {
   automationRegistrationSchema,
   automationRunSchema,
   automationSettingsSchema,
+  automationSettingsSnapshotSchema,
 } from './conditions';
-import { RpcSecretPublicKeyV2Schema, createRpcSecretEnvelopeV2Schema } from '../rpc-secret';
+import { RpcSecretEnvelopeV2Schema, RpcSecretPublicKeyV2Schema } from '../rpc-secret';
 
 const id = z.string().min(1).max(512);
 export const AUTOMATION_CONTROL_PATH = '/automation-control';
@@ -114,7 +115,7 @@ export const remoteAutomationResultSchema = z.discriminatedUnion('type', [
       next: id.optional(),
     })
     .strict(),
-  z.object({ type: z.literal('settings'), settings: automationSettingsSchema }).strict(),
+  z.object({ type: z.literal('settings'), settings: automationSettingsSnapshotSchema }).strict(),
   z.object({ type: z.literal('cancel') }).strict(),
 ]);
 export type RemoteAutomationResult = z.infer<typeof remoteAutomationResultSchema>;
@@ -157,7 +158,7 @@ export const remoteAutomationRpcResultSchema = z.discriminatedUnion('success', [
 export type RemoteAutomationHandshake = z.infer<typeof remoteAutomationHandshakeSchema>;
 export type RemoteAutomationRpcResult = z.infer<typeof remoteAutomationRpcResultSchema>;
 /** The response envelope, encrypted to the caller's `responseKey`. */
-export const remoteAutomationSecretEnvelopeSchema = createRpcSecretEnvelopeV2Schema(65_536);
+export const remoteAutomationSecretEnvelopeSchema = RpcSecretEnvelopeV2Schema;
 export const remoteAutomationEncryptedResponseSchema = z
   .object({
     type: z.literal('session/automation-control_encrypted'),

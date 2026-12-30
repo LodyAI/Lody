@@ -6,6 +6,10 @@ import {
   requestLocalCliHostUpgrade,
   type LocalCliHostRecord,
 } from '@lody/shared/node/local-cli-host-lease';
+import {
+  detectRunningRustDaemon,
+  formatRustDaemonOwnershipMessage,
+} from '@/lib/rust-daemon-detect';
 import { createInterface } from 'node:readline/promises';
 import { statSync } from 'node:fs';
 import path from 'node:path';
@@ -288,6 +292,10 @@ export async function installManagedDaemon(
       pairedService = readDaemonServiceMode();
   } catch (error) {
     throw new InstallActionRequiredError(error instanceof Error ? error.message : String(error));
+  }
+  const rustDaemon = await detectRunningRustDaemon();
+  if (rustDaemon) {
+    throw new InstallActionRequiredError(formatRustDaemonOwnershipMessage(rustDaemon));
   }
   const host = await inspectLocalCliHost();
   if (host) await releaseExistingHost(host, options, ports);

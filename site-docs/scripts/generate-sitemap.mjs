@@ -46,8 +46,19 @@ export function maxIsoDate(dates) {
   return latest;
 }
 
-export function parseGitLastmodLog(output, shallowBoundaries = new Set()) {
+export function minIsoDate(dates) {
+  let earliest;
+  for (const candidate of dates) {
+    if (!candidate) continue;
+    if (!earliest || candidate < earliest) earliest = candidate;
+  }
+  return earliest;
+}
+
+export function parseGitDatesLog(output, shallowBoundaries = new Set()) {
   const lastmodByFile = new Map();
+  const publishedByFile = new Map();
+  const isShallow = shallowBoundaries.size > 0;
   let currentDate;
 
   for (const rawLine of output.split(/\r?\n/u)) {
@@ -70,9 +81,16 @@ export function parseGitLastmodLog(output, shallowBoundaries = new Set()) {
     if (!lastmodByFile.has(normalizedPath)) {
       lastmodByFile.set(normalizedPath, currentDate);
     }
+    if (!isShallow) {
+      publishedByFile.set(normalizedPath, currentDate);
+    }
   }
 
-  return lastmodByFile;
+  return { lastmodByFile, publishedByFile };
+}
+
+export function parseGitLastmodLog(output, shallowBoundaries = new Set()) {
+  return parseGitDatesLog(output, shallowBoundaries).lastmodByFile;
 }
 
 export function readShallowBoundaryCommits(packageRoot) {
@@ -102,7 +120,7 @@ export function readShallowBoundaryCommits(packageRoot) {
  * because git diffs a grafted boundary commit against an empty tree, which
  * would otherwise attribute the boundary date to every untouched file.
  */
-export function collectGitLastmodByFile(packageRoot) {
+export function collectGitDatesByFile(packageRoot) {
   try {
     const shallowBoundaries = readShallowBoundaryCommits(packageRoot);
     const logOutput = execFileSync(
@@ -124,10 +142,14 @@ export function collectGitLastmodByFile(packageRoot) {
         stdio: ['ignore', 'pipe', 'ignore'],
       }
     );
-    return parseGitLastmodLog(logOutput, shallowBoundaries);
+    return parseGitDatesLog(logOutput, shallowBoundaries);
   } catch {
-    return new Map();
+    return { lastmodByFile: new Map(), publishedByFile: new Map() };
   }
+}
+
+export function collectGitLastmodByFile(packageRoot) {
+  return collectGitDatesByFile(packageRoot).lastmodByFile;
 }
 
 export function readMdxFrontmatterLastmod(filePath) {
@@ -139,10 +161,29 @@ export function readMdxFrontmatterLastmod(filePath) {
     const frontmatter = parseYaml(match[1]);
     if (!frontmatter || typeof frontmatter !== 'object') return undefined;
     return maxIsoDate([
+      normalizeLastmodDate(frontmatter.updatedAt),
       normalizeLastmodDate(frontmatter.updated),
       normalizeLastmodDate(frontmatter.lastModified),
       normalizeLastmodDate(frontmatter.dateModified),
       normalizeLastmodDate(frontmatter.date),
+    ]);
+  } catch {
+    return undefined;
+  }
+}
+
+export function readMdxFrontmatterPublished(filePath) {
+  if (!filePath.endsWith('.mdx') || !existsSync(filePath)) return undefined;
+  try {
+    const source = readFileSync(filePath, 'utf8');
+    const match = /^---\r?\n([\s\S]*?)\r?\n---/u.exec(source);
+    if (!match) return undefined;
+    const frontmatter = parseYaml(match[1]);
+    if (!frontmatter || typeof frontmatter !== 'object') return undefined;
+    return minIsoDate([
+      normalizeLastmodDate(frontmatter.date),
+      normalizeLastmodDate(frontmatter.datePublished),
+      normalizeLastmodDate(frontmatter.publishedAt),
     ]);
   } catch {
     return undefined;
@@ -182,9 +223,17 @@ function renderSitemapIndex(sitemaps) {
 
 export function generateSitemaps(packageRoot, options = {}) {
   const publicDir = options.publicDir ?? path.join(packageRoot, 'public');
-  const gitLastmodByFile = options.gitLastmodByFile ?? collectGitLastmodByFile(packageRoot);
+  const collectedGitDates =
+    options.gitLastmodByFile && options.gitPublishedByFile
+      ? undefined
+      : options.gitLastmodByFile
+        ? { lastmodByFile: options.gitLastmodByFile, publishedByFile: new Map() }
+        : collectGitDatesByFile(packageRoot);
+  const gitLastmodByFile = options.gitLastmodByFile ?? collectedGitDates.lastmodByFile;
+  const gitPublishedByFile = options.gitPublishedByFile ?? collectedGitDates.publishedByFile;
   const sourcesByPath = collectSitePathSources(packageRoot);
   const frontmatterDateCache = new Map();
+  const frontmatterPublishedCache = new Map();
 
   const fileLastmod = (relativeSource) => {
     const gitDate = gitLastmodByFile.get(relativeSource);
@@ -199,6 +248,21 @@ export function generateSitemaps(packageRoot, options = {}) {
       fmDate = frontmatterDateCache.get(relativeSource);
     }
     return maxIsoDate([gitDate, fmDate]);
+  };
+
+  const filePublished = (relativeSource) => {
+    let fmDate;
+    if (relativeSource.endsWith('.mdx')) {
+      if (!frontmatterPublishedCache.has(relativeSource)) {
+        frontmatterPublishedCache.set(
+          relativeSource,
+          readMdxFrontmatterPublished(path.join(packageRoot, relativeSource))
+        );
+      }
+      fmDate = frontmatterPublishedCache.get(relativeSource);
+    }
+    if (fmDate) return fmDate;
+    return gitPublishedByFile.get(relativeSource);
   };
 
   const pathsByLocale = new Map(SITE_LOCALES.map((locale) => [locale, []]));
@@ -238,6 +302,38 @@ export function generateSitemaps(packageRoot, options = {}) {
   }
 
   writeFileSync(path.join(publicDir, 'sitemap.xml'), renderSitemapIndex(indexEntries), 'utf8');
+
+  if (!options.publicDir) {
+    const lastmodByPath = {};
+    const publishedByPath = {};
+    for (const locale of SITE_LOCALES) {
+      const localePaths = pathsByLocale.get(locale) ?? [];
+      for (const sitePath of localePaths) {
+        const sources = sourcesByPath.get(sitePath) ?? [];
+        const lastmod = maxIsoDate(sources.map(fileLastmod));
+        const published = minIsoDate(sources.map(filePublished));
+        if (lastmod) {
+          lastmodByPath[sitePath] = lastmod;
+        }
+        const resolvedPublished = published && lastmod && published > lastmod ? lastmod : published;
+        if (resolvedPublished) {
+          publishedByPath[sitePath] = resolvedPublished;
+        }
+      }
+    }
+    const generatedPath = path.join(packageRoot, 'lib', 'page-lastmod.generated.ts');
+    mkdirSync(path.dirname(generatedPath), { recursive: true });
+    const generated = `// Generated by scripts/generate-sitemap.mjs. Do not edit by hand.\nexport const pageLastmod: Record<string, string> = ${JSON.stringify(
+      lastmodByPath,
+      null,
+      2
+    )};\n\nexport const pagePublished: Record<string, string> = ${JSON.stringify(
+      publishedByPath,
+      null,
+      2
+    )};\n`;
+    writeFileSync(generatedPath, generated, 'utf8');
+  }
 
   return { indexEntries, totalUrls };
 }

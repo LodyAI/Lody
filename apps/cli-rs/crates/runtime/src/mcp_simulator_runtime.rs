@@ -71,16 +71,12 @@ fn ios_manager_for(runtime: &DaemonRuntime) -> Arc<IosSimulatorManager> {
     entry
 }
 
-pub(crate) fn close_ios_simulator_session(
-    runtime: &DaemonRuntime,
+pub(crate) fn close_ios_simulator_session_for_host(
+    host_instance: &str,
     workspace_id: &WorkspaceId,
     session_id: &SessionId,
 ) {
-    if let Some(mgr) = ios_managers()
-        .read()
-        .get(&runtime.code_collab_v3_host_instance)
-        .cloned()
-    {
+    if let Some(mgr) = ios_managers().read().get(host_instance).cloned() {
         mgr.close_session(&workspace_id.0, &session_id.0);
     }
 }
@@ -238,16 +234,12 @@ fn android_manager_for(runtime: &DaemonRuntime) -> Arc<AndroidEmulatorManager> {
     entry
 }
 
-pub(crate) fn close_android_emulator_session(
-    runtime: &DaemonRuntime,
+pub(crate) fn close_android_emulator_session_for_host(
+    host_instance: &str,
     workspace_id: &WorkspaceId,
     session_id: &SessionId,
 ) {
-    if let Some(mgr) = android_managers()
-        .read()
-        .get(&runtime.code_collab_v3_host_instance)
-        .cloned()
-    {
+    if let Some(mgr) = android_managers().read().get(host_instance).cloned() {
         mgr.close_session(&workspace_id.0, &session_id.0);
     }
 }

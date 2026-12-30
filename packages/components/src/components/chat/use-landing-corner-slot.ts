@@ -104,6 +104,9 @@ export function useLandingCornerSlotPlacement(
     observer.observe(screen);
     const composer = screen.querySelector<HTMLElement>('[data-lody-composer-box]');
     if (composer) observer.observe(composer);
+    /* The card arrives after its data does; measured while empty, it counts as hidden. */
+    const slot = screen.querySelector<HTMLElement>('[data-testid="chat-landing-corner-slot"]');
+    if (slot) observer.observe(slot);
     window.addEventListener('resize', scheduleMeasure);
     measure();
 

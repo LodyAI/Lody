@@ -57,4 +57,68 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
       },
     ]);
   });
+
+  test(`separates terminal background from canvas surface synchronously with ${reducedMotion} motion`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion });
+    await page.route('**/terminal-theme-surface-test', (route) =>
+      route.fulfill({ contentType: 'text/html', body: '<!doctype html><body></body>' })
+    );
+    await page.goto('/terminal-theme-surface-test');
+
+    const result = await page.evaluate(async () => {
+      const stylesheet = '/src/style/index.css';
+      const modulePath = '/src/components/terminal/terminal-theme.ts';
+      await import(stylesheet);
+      const { buildTerminalTheme } = await import(modulePath);
+
+      const dockSurface = document.createElement('div');
+      dockSurface.setAttribute('data-terminal-dock-surface', '');
+      dockSurface.style.transitionProperty = 'none';
+      const host = document.createElement('div');
+      dockSurface.appendChild(host);
+      document.body.appendChild(dockSurface);
+
+      try {
+        // Light mode: --terminal-background === --background (#f9f9f9)
+        dockSurface.style.setProperty('--background', '0 0% 97.6%');
+        dockSurface.style.setProperty('--foreground', '0 0% 11%');
+        dockSurface.style.setProperty('--terminal-background', 'hsl(var(--background))');
+        dockSurface.style.setProperty('--terminal-cursor-accent', 'hsl(var(--background))');
+        dockSurface.style.backgroundColor =
+          'color-mix(in srgb, hsl(220 14% 46%) 5.5%, hsl(var(--background)))';
+        const lightProbe = document.createElement('span');
+        lightProbe.style.color = 'hsl(var(--background))';
+        dockSurface.appendChild(lightProbe);
+        const lightCanvas = getComputedStyle(lightProbe).color;
+        lightProbe.remove();
+        const lightTheme = buildTerminalTheme(host);
+
+        // Switch to dark mode in place (verifies synchronous update under reduced motion)
+        dockSurface.style.setProperty('--background', '220 7.7% 8%');
+        dockSurface.style.setProperty('--foreground', '225 14% 93%');
+        dockSurface.style.backgroundColor =
+          'color-mix(in srgb, hsl(var(--foreground)) 2.8%, hsl(var(--background)))';
+        const darkProbe = document.createElement('span');
+        darkProbe.style.color = 'hsl(var(--background))';
+        dockSurface.appendChild(darkProbe);
+        const darkCanvas = getComputedStyle(darkProbe).color;
+        darkProbe.remove();
+        const darkTheme = buildTerminalTheme(host);
+
+        return { lightCanvas, lightTheme, darkCanvas, darkTheme };
+      } finally {
+        dockSurface.remove();
+      }
+    });
+
+    expect(result.lightTheme.background).toMatch(/^rgb\(/);
+    expect(result.lightTheme.background).not.toBe(result.lightCanvas);
+    expect(result.lightTheme.cursorAccent).toBe(result.lightTheme.background);
+    expect(result.darkTheme.background).toMatch(/^rgb\(/);
+    expect(result.darkTheme.background).not.toBe(result.darkCanvas);
+    expect(result.darkTheme.cursorAccent).toBe(result.darkTheme.background);
+    expect(result.darkTheme.background).not.toBe(result.lightTheme.background);
+  });
 }

@@ -8,8 +8,8 @@ use lody_mobile_projection::{
     CheckTurnQuotaParams, CheckTurnQuotaResult, ControlTurnAction, ControlTurnParams,
     ControlTurnResult, CreateSessionParams, CreateSessionRejectReason, CreateSessionResult,
     CreateTabParams, CreatedSession, ForgetPendingInputParams, ManageMessageQueueParams,
-    ManageMessageQueueResult, ManageMessageQueueResultState, OpenSessionParams, QuotaReason,
-    RawRoostTurn, RespondPermissionParams, RespondPermissionResult, RespondPermissionResultState,
+    ManageMessageQueueResult, ManageMessageQueueResultState, OpenSessionParams, RawRoostTurn,
+    RespondPermissionParams, RespondPermissionResult, RespondPermissionResultState,
     RetryPendingInputResult, RetryPendingInputState, RoostProjectionOptions, SendTurnParams,
     SendTurnResult, append_message_quotes, build_queue_task_preview, check_session_quota_reason,
     count_active_workspace_sessions, mq_item_matches_id, normalize_and_validate_attachments,
@@ -87,7 +87,7 @@ pub(super) async fn handle_check_turn_quota(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: CheckTurnQuotaParams = decode_params("checkTurnQuota", params)?;
-    let sid = validate_non_empty_session_id(&parsed.session_id)?;
+    let _sid = validate_non_empty_session_id(&parsed.session_id)?;
     let Some(ref ws_for_gate) = effective_workspace else {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
@@ -96,46 +96,7 @@ pub(super) async fn handle_check_turn_quota(
     };
     check_workspace_e2ee_read_pregate(runtime, ws_for_gate).await?;
 
-    if parsed
-        .billing_entitlement
-        .as_ref()
-        .is_some_and(|e| e.checkout_pending)
-    {
-        return encode_result(
-            "checkTurnQuota",
-            CheckTurnQuotaResult::NotSent {
-                reason: QuotaReason::WorkspacePaymentRequired,
-            },
-        );
-    }
-    if parsed
-        .billing_entitlement
-        .as_ref()
-        .map(|e| e.effective_plan_tier.as_str())
-        != Some("free")
-    {
-        return encode_result("checkTurnQuota", CheckTurnQuotaResult::Allowed);
-    }
-
-    let (ws, ns, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
-    let is_roost = match load_session_meta_fields_strict(runtime, &ws, &sid).await {
-        Ok((_, meta_fields)) => is_roost_session(&meta_fields),
-        Err(err) if err.kind == PortErrorKind::NotFound => false,
-        Err(err) => return Err(err),
-    };
-    let reason = resolve_turn_quota_reason(
-        runtime,
-        &ws,
-        &ns,
-        &sid,
-        &session_coord,
-        is_roost,
-        parsed.billing_entitlement.as_ref(),
-        None,
-    )
-    .await?;
-
-    let result = match reason {
+    let result = match resolve_turn_quota_reason(parsed.billing_entitlement.as_ref()) {
         Some(reason) => CheckTurnQuotaResult::NotSent { reason },
         None => CheckTurnQuotaResult::Allowed,
     };
@@ -276,28 +237,14 @@ async fn preflight_send_turn(
     let user_id = require_user_id(runtime, parsed.user_id.as_deref())
         .await
         .map_err(SendTurnPreflightAbort::HardErr)?;
-    let quota_reason = resolve_turn_quota_reason(
-        runtime,
-        ws,
-        ns,
-        sid,
-        session_coord,
-        is_roost,
-        parsed.billing_entitlement.as_ref(),
-        None,
-    )
-    .await
-    .map_err(|err| SendTurnPreflightAbort::NotSentOrUnknown {
-        reason: sync_readiness_reason(err),
-        use_minted_id: false,
-    })?;
+    let quota_reason = resolve_turn_quota_reason(parsed.billing_entitlement.as_ref());
     if let Some(reason) = quota_reason
         && !is_turn_already_sealed_locally(runtime, ws, sid, Some(session_coord), caller_id).await
     {
         let reason_str = serde_json::to_value(reason)
             .ok()
             .and_then(|v| v.as_str().map(ToOwned::to_owned))
-            .unwrap_or_else(|| "free_session_turn_limit_reached".to_string());
+            .unwrap_or_else(|| "workspace_payment_required".to_string());
         return Err(SendTurnPreflightAbort::NotSentOrUnknown {
             reason: reason_str,
             use_minted_id: false,
@@ -363,24 +310,22 @@ async fn preflight_send_turn(
     //    Even when `tracked_synced == true`, read `:s:<sid>` directly from local SQLite rather than
     //    potentially lagging async-observer `tracked_doc` so removed `mq` items / new receipts are
     //    never missed (`INV-6`).
-    let (tracked_synced, tracked_doc, tracked_roost) = session_coord
+    let (tracked_synced, tracked_roost) = session_coord
         .session_remote_synced_snapshot(sid)
-        .unwrap_or((false, None, Vec::new()));
-    let session_root = if tracked_synced {
-        match read_session_doc_root(&session_doc(ns, sid), ReadMode::LocalOnly).await {
-            Ok((_, root)) => root,
-            Err(_) => tracked_doc.unwrap_or(Value::Null),
-        }
+        .unwrap_or_default();
+    let local = if tracked_synced {
+        read_session_doc_root(&session_doc(ns, sid), ReadMode::LocalOnly).await
     } else {
-        match read_session_doc_root_strict(runtime, ns, ws, sid).await {
-            Ok((_, root)) => root,
-            Err(err) if err.kind == PortErrorKind::NotFound => Value::Null,
-            Err(err) => {
-                return Err(SendTurnPreflightAbort::NotSentOrUnknown {
-                    reason: sync_readiness_reason(err),
-                    use_minted_id: true,
-                });
-            }
+        read_session_doc_root_strict(runtime, ns, ws, sid).await
+    };
+    let session_root = match local {
+        Ok((_, root)) => root,
+        Err(err) if err.kind == PortErrorKind::NotFound => Value::Null,
+        Err(err) => {
+            return Err(SendTurnPreflightAbort::NotSentOrUnknown {
+                reason: sync_readiness_reason(err),
+                use_minted_id: true,
+            });
         }
     };
     if is_roost && encrypted {
@@ -1551,6 +1496,9 @@ async fn handle_create_session_inner(
     };
     let sid = SessionId(sid_raw.clone());
     let doc_id = session_doc_id(&sid);
+    if is_doc_soft_deleted(&meta_rows, &doc_id) {
+        return create_rejected("createSession", None);
+    }
     if session_present(&meta_rows, &doc_id) {
         return encode_result(
             "createSession",
@@ -2114,6 +2062,9 @@ async fn handle_create_session_inner(
                 Err(err) => return reject_meta(&err),
             };
         let latest_rows = map_to_flock_rows(&latest_scan.rows);
+        if is_doc_soft_deleted(&latest_rows, &doc_id) {
+            return create_rejected("createSession", None);
+        }
         if session_present(&latest_rows, &doc_id) {
             return create_unknown(Some(created));
         }
@@ -2412,9 +2363,9 @@ pub(super) async fn handle_control_turn(
         }
         Err(err) => return Err(err),
     };
-    let (tracked_synced, _tracked_doc, tracked_roost) = session_coord
+    let (tracked_synced, tracked_roost) = session_coord
         .session_remote_synced_snapshot(&sid)
-        .unwrap_or((false, None, Vec::new()));
+        .unwrap_or_default();
 
     let mut roost_opts = session_coord.roost_projection_options_for(&sid);
     let effective_roost = match hydrate_roost_turns_if_cold(
@@ -2688,8 +2639,6 @@ pub(super) async fn handle_respond_permission(
             has_explicit_outcome,
             explicit_outcome: explicit_outcome.as_ref(),
             answers_val: answers_val.as_ref(),
-            writer_seed_b64: parsed.writer_seed_b64.as_deref(),
-            owner_hex: parsed.owner_hex.as_deref(),
         })
         .await?;
         return encode_result("respondPermission", RespondPermissionResult { state });

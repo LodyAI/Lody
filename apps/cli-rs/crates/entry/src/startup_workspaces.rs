@@ -1,9 +1,42 @@
 use lody_app::{ApplicationService, PortErrorKind, UserId, WorkspaceId};
+use lody_telemetry::ResultObserveExt as _;
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalIdentity<'a> {
+    user_id: &'a str,
+    created_at: String,
+}
+
+/// The `local:*` user who owns the local workspaces of this machine.
+pub(crate) fn local_identity_user_id(data_dir: &Path) -> Option<String> {
+    let raw = fs::read(data_dir.join("local-identity.json")).ok()?;
+    let identity: Value = serde_json::from_slice(&raw).ok()?;
+    lody_ports::local_identity_user_id(&identity).map(ToOwned::to_owned)
+}
+
+pub(crate) fn ensure_local_identity(data_dir: &Path, derived_user_id: &str, now_ms: u64) -> String {
+    if let Some(uid) = local_identity_user_id(data_dir) {
+        return uid;
+    }
+    let identity = LocalIdentity {
+        user_id: derived_user_id,
+        created_at: lody_telemetry::format_iso_utc_timestamp(now_ms as i64),
+    };
+    serde_json::to_vec_pretty(&identity)
+        .map_err(std::io::Error::other)
+        .and_then(|raw| {
+            crate::ipc::write_private_file_atomic(&data_dir.join("local-identity.json"), &raw)
+        })
+        .log_warn_if_err("startup.write_local_identity");
+    derived_user_id.to_string()
+}
 
 fn non_empty_str(val: Option<&Value>) -> Option<&str> {
     val.and_then(Value::as_str)
@@ -25,7 +58,7 @@ fn is_trusted_local_workspace_entry(
     e2ee_catalog_map: Option<&serde_json::Map<String, Value>>,
 ) -> Option<String> {
     let ws_id = non_empty_str(ws.get("workspaceId"))?.to_string();
-    if ws_id != "local" && !ws_id.starts_with("lw_") {
+    if !lody_ports::names_local_workspace(&ws_id) {
         return None;
     }
 
@@ -53,6 +86,63 @@ fn is_trusted_local_workspace_entry(
     Some(ws_id)
 }
 
+/// Classifies on-disk E2EE sidecar and `e2ee/<account>/<ws>/binding.json` evidence.
+///
+/// Workspace-specific evidence (unsafe `workspace_id`, `binding.json`, unreadable `e2ee/`
+/// dir/metadata, or `workspace_id` listed in a readable `.e2ee` file even when `.e2ee-invalid`
+/// also exists) takes precedence over machine-wide unavailability (`.e2ee-invalid` present or
+/// `.e2ee` unreadable/malformed).
+pub(crate) fn classify_disk_e2ee_catalog_or_binding(
+    data_dir: &Path,
+    workspace_id: &str,
+) -> lody_ports::CatalogE2eeEvidence {
+    use lody_ports::CatalogE2eeEvidence;
+    use std::io::ErrorKind;
+
+    if !(1..=128).contains(&workspace_id.len())
+        || !workspace_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return CatalogE2eeEvidence::WorkspaceSpecific;
+    }
+    match fs::read_dir(data_dir.join("e2ee")) {
+        Ok(accounts) => {
+            for acc in accounts {
+                let Ok(acc) = acc else {
+                    return CatalogE2eeEvidence::WorkspaceSpecific;
+                };
+                // Skip sibling files (e.g. controller-index.json) so ENOTDIR is not read as a binding.
+                if acc.file_type().is_ok_and(|kind| kind.is_file()) {
+                    continue;
+                }
+                match fs::symlink_metadata(acc.path().join(workspace_id).join("binding.json")) {
+                    Ok(_) => return CatalogE2eeEvidence::WorkspaceSpecific,
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(_) => return CatalogE2eeEvidence::WorkspaceSpecific,
+                }
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(_) => return CatalogE2eeEvidence::WorkspaceSpecific,
+    }
+    let sidecar_evidence = match fs::read_to_string(data_dir.join("workspace-catalog.json.e2ee")) {
+        Ok(raw) => lody_ports::classify_e2ee_sidecar_doc(&raw, workspace_id),
+        Err(err) if err.kind() == ErrorKind::NotFound => CatalogE2eeEvidence::None,
+        Err(_) => CatalogE2eeEvidence::MachineWideUnavailable,
+    };
+    let invalid_evidence = if data_dir
+        .join("workspace-catalog.json.e2ee-invalid")
+        .try_exists()
+        .unwrap_or(true)
+    {
+        CatalogE2eeEvidence::MachineWideUnavailable
+    } else {
+        CatalogE2eeEvidence::None
+    };
+    sidecar_evidence.merge(invalid_evidence)
+}
+
 pub(crate) fn select_trusted_cold_start_supervisor_candidates(
     catalog_path: &Path,
     machine_id: &str,
@@ -71,9 +161,6 @@ pub(crate) fn select_trusted_cold_start_supervisor_candidates(
         .get("version")
         .is_some_and(|v| v.as_i64() != Some(1))
     {
-        return Vec::new();
-    }
-    if non_empty_str(catalog.pointer("/identity/userId")) != Some(expected_user_id) {
         return Vec::new();
     }
     if non_empty_str(catalog.pointer("/machine/machineId")) != Some(machine_id) {
@@ -224,10 +311,6 @@ mod tests {
 
         assert!(
             select_trusted_cold_start_supervisor_candidates(&catalog_path, "m_other", uid)
-                .is_empty()
-        );
-        assert!(
-            select_trusted_cold_start_supervisor_candidates(&catalog_path, mid, "local:other")
                 .is_empty()
         );
     }

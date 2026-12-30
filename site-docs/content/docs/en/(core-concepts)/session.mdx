@@ -1,6 +1,6 @@
 ---
 title: Sessions & Tabs
-description: Master the full Lody session lifecycle — composer defaults, forking, tabs, side panels, detached windows, mid-session agent switching, status views, in-session search, Markdown export, and archiving.
+description: "Master the Lody session lifecycle: composer defaults, forking, tabs, mid-session agent switching, status views, search, Markdown export, and archiving."
 ---
 
 # Sessions & Tabs
@@ -26,6 +26,7 @@ Lody offers several ways to branch work, add parallel views, or bring someone el
 | --- | --- | --- | --- |
 | **Fork to new tab** | Yes (up to that reply) | Yes (same uncommitted changes) | Trying an alternative prompt or follow-up on the current edits |
 | **Fork to new worktree** | Yes (up to that reply) | No (fresh worktree from `HEAD`) | Exploring a divergent implementation without touching current files |
+| **Fork to new session** | Yes (up to that reply) | No (standalone non-worktree session) | Branching a standalone chat or non-worktree local project into an independent top-level session |
 | **Fork as text** | Yes, as text (up to that message) | You choose the project | Continuing with a different Agent, project, or machine |
 | **Edit in a New Tab** | Yes (up to previous reply) | Yes (same current files) | Rewriting an earlier prompt while keeping the original thread intact |
 | **Side Chat** | Yes (latest eligible reply) | Yes (same directory) | Asking a quick review or explanation question beside the main chat |
@@ -42,6 +43,7 @@ When the active Agent supports native session forking, the latest completed Agen
   - **Fork to new tab:** opens a new tab sharing the same directory and uncommitted changes as the source session.
   - **Fork to new worktree:** creates an independent session in a fresh worktree checked out from the latest committed `HEAD` (uncommitted and untracked files remain on the source).
   - If **Fork to new worktree** is not offered, forking stays on the current workspace. Side Chat always uses the shared workspace.
+- **Fork to new session (non-worktree sessions):** For standalone chats and local projects without Git Worktree, choose **Fork to new session** to branch into an independent top-level session.
 - **Edit in a new tab:** On an earlier plain-text prompt you sent, open the fork menu and choose **Edit in a new tab** when available. The new tab keeps history up to the preceding reply and preloads your prompt as an editable draft; sending leaves the original thread untouched while both tabs share current files.
 - **Fork as text (any Agent):** open the fork menu under any message and choose **Fork conversation as text**. The new-conversation page opens with the history up to that message attached as **Fork this conversation**, with its name and approximate token count. Pick a different project, machine, Agent, or model, add your own message and files, then send; remove the attachment to stop forking. The new session links back to its source. File changes are not carried over, and anyone who can read the new session can read the attached history.
 
@@ -68,7 +70,7 @@ Clicking a file path in chat, a file in a round diff, or an entry in the **Files
 Keep auxiliary tools docked beside your conversation using the session toolbar or the right panel's `+` button:
 
 - On desktop, choose **Sub-conversations** from the right panel’s `+` menu to see all levels of sub-conversations grouped by Unread, Idle, Working and Settled. Select a title to open it. Archived conversations are hidden.
-- **Side Chat:** forks the latest eligible Agent reply into the right pane for fast follow-ups or code review without leaving the main thread. You can keep multiple Side Chats open and close any tab with `×`.
+- **Side Chat:** forks the latest eligible Agent reply into the right pane for fast follow-ups or code review without leaving the main thread. You can keep multiple Side Chats open, close any tab with `×` (which stops its agent and hides it without deleting its history), and reopen closed Side Chats from the **Closed conversations** list in the top tab bar.
 - **Browser & Simulator (multi-instance & split):** open multiple **Browser** or **Simulator** instances side by side in the right pane, drag the split divider to view two side-panel tabs simultaneously, or **detach** a side panel into its own floating window on desktop. See [Lody Preview](/docs/preview) for URLs and remote port access.
 
 ### Detached windows
@@ -79,7 +81,7 @@ On desktop, **`Cmd/Ctrl+Click`** any session in the sidebar — or right-click a
 
 On supported machines, you can switch to another Agent directly from the composer's run-config menu inside an existing session — useful when one provider's quota runs out or you want a second opinion in the same thread.
 
-Selecting another Agent stages the switch in the composer and takes effect when you send the next message. Switching back or clicking **Revert** before sending leaves the active session untouched. On iOS and Android, tap the Agent icon in the composer to pick another Agent on the same computer, and tap the warning icon to inspect or undo the staged switch.
+Selecting another Agent stages the switch in the composer and takes effect when you send the next message. Switching back or clicking **Revert** next to the Agent’s name before sending leaves the active session untouched. On iOS and Android, tap the Agent icon in the composer to pick another Agent on the same computer, and tap the warning icon to inspect or undo the staged switch.
 
 <Callout type="warn" title="Trade-offs of switching Agents in place">
   Switching Agents mid-session starts a fresh native runtime on the target Agent:
@@ -91,11 +93,15 @@ Selecting another Agent stages the switch in the composer and takes effect when 
   To preserve coherent history across the handoff boundary, editing/resending or native forking from turns before an agent switch is disabled.
 </Callout>
 
+For a step-by-step walkthrough of continuing a thread when Claude Code hits its 5-hour quota, see [switching from Claude Code to Codex or Antigravity](/blog/guides/switch-claude-code-codex-antigravity/).
+
 ## Sidebar views & status organization
 
 The left sidebar shows sessions from chats, local projects, GitHub, and GitLab. Hover any row to inspect its repository, branch, PR/MR badge, CI status, and diff line count in the hover card; right-click for quick actions (rename, pin, move to section, snooze, archive, copy URL, copy branch, or open in new window).
 
-Every conversation list ends with **Settled**. Hover over an active conversation on desktop or swipe left on mobile to mark it as settled; in **Settled**, the same shortcut archives it. Parent and child conversations nest only within the same section — moving one leaves the others in place.
+You can also customize which optional top navigation entries (**Pull Requests**, **Today**, and **Schedules**) appear in the sidebar by right-clicking any sidebar navigation item (**Hide from sidebar** / **Customize sidebar…**) or toggling them under **Settings → Preferences → Sidebar**. Hidden pages stay reachable through the Command Palette.
+
+Every conversation list ends with **Settled**. Hover over an active conversation on desktop or swipe left on mobile to mark it as settled; in **Settled**, the same shortcut archives it. Child conversations stay under their parent and move with it, except that each is settled on its own; a settled child shows its unsettled parent as a dimmed placeholder. To place a child separately, choose **Detach as standalone** first.
 
 <SessionListPreview locale="en" />
 
@@ -106,7 +112,7 @@ Switch between three sidebar organizations:
 - **By status:** action-oriented triage divided into four sections:
   - **Pinned & custom Pinned Sections:** pin priority threads at the top, and create custom named groups (**New Section…**) to organize workstreams (for example, `Release`, `Reviews`, or `Waiting on CI`). Drag sessions between sections or hide sections you don't need right now.
   - **Focus:** every conversation you have not pinned, snoozed, settled, or archived. Inactivity alone never moves one out.
-  - **Later:** snoozed sessions hidden from **Focus** until they are due again. Right-click a session → **Later** and choose a preset — **1h**, **3h**, **Tomorrow morning**, **Next week**, or **Custom** — and the session automatically returns to **Focus** when the timer expires.
+  - **Snoozed (Later):** snoozed sessions appear in a unified **Snoozed** section across all sidebar sort views (**By project**, **By updated**, and **By status**) until they are due again. Right-click a session → **Later** and choose a preset — **1h**, **3h**, **Tomorrow morning**, **Next week**, or **Custom**. When the timer expires, the session returns quietly to your list without floating to the top or marking itself unread.
   - **Settled:** completed conversations. Hover the section header and open **…** to **Mark all as read** (respecting current filters, including collapsed items) or bulk **Archive** sessions settled more than 30 days ago, more than 7 days ago, or all in the section.
 
 ## Find in session & Copy / Share
@@ -128,15 +134,22 @@ Unlike global navigation search (`Cmd/Ctrl+K`, which matches session titles, pro
 | ✅ Indexed | Your messages, Agent replies, thinking blocks, proposed plans (including text inside collapsed work groups), and file paths or code written directly in prose |
 | ❌ Excluded | Tool call titles/paths/JSON payloads, terminal commands & output, code diffs, structured plan checklists, goals, and worktree script output |
 
-To search files or source code across the repository itself, use [File Tree & Code Search](/docs/file-list).
+To search files or source code across the repository itself, use [File Tree & Code Search](/docs/file-list/).
+
+### Quoting passages & Markdown messages
+
+- **Multi-passage & formula quote highlighting:** Select one or more passages—or rendered math formulas—in any message and click **Quote** to attach them to your draft. Quoted passages stay highlighted in the conversation (formulas highlight as a single box) until you send or remove the quote; clicking a draft quote chip jumps straight back to and flashes the exact source passage.
+- **Markdown in user messages:** Prompts you send render Markdown formatting (headings, lists, inline code, fenced code blocks, links, and blockquotes) directly in the conversation thread.
 
 ### Copy & share
+
+For some successful shell commands, session history shows only a command preview, status, and duration. If you need the full output, ask the Agent to save it to a file when running the command.
 
 - **Copy (single message):** click the **Copy** icon below any message bubble to copy that individual message.
 - **Copy context as Markdown:** open a completed reply's fork/context menu and choose **Copy context as Markdown** to copy conversation history up to that point.
 - **Copy as Markdown (full session):** open the session `…` menu → **Copy** → **Copy as Markdown** (or run `/copy-markdown`). For long threads, Lody automatically trims verbose tool call details, thinking blocks, terminal output, or long tool results to fit a practical token budget and shows a toast telling you exactly what was trimmed.
 - **Copy URL / Copy branch / Copy workspace path:** available from the session `…` menu or sidebar context menu for quick sharing and terminal handoff.
-- **Share as image:** choose **Share as image…** from the session menu, select the messages to include, pick **Chat** or **Post** layout, choose a background, and optionally set an integer **PNG width** (scales export/copy resolution without altering line breaks; leave blank for auto).
+- **Share as image:** choose **Share as image…** from the session menu, select the messages to include, choose the **Chat** or **Post** layout, and pick a background. Drag the **Canvas width** slider to adjust the layout. Text wraps automatically at the same font size. Copied and exported images match the preview.
 
 <Callout type="info" title="Static snapshot vs live collaboration">
   Copying Markdown, exporting a PNG, or pasting a session URL shares a snapshot or link — it does **not** grant workspace access or invite someone into the live agent turn. To collaborate in the same thread and worktree, see [Share & Hand Off a Session](/docs/session-handoff) and [Share Link vs Live Handoff](/docs/compare/share-link-vs-live-handoff).
@@ -156,8 +169,8 @@ When a task is done, clean up your sidebar while keeping full control over recov
 
 - **Archive:** hover a session in the sidebar (or tap on mobile) and click the archive button. Archived sessions leave the active list while preserving full conversation history. The owning machine can then reclaim the Lody-managed [worktree directory](/docs/worktrees#automatic-cleanup) after committing non-ignored changes locally (original local project directories are never deleted).
 - **Restore (Unarchive):** click the Archive button at the bottom-right of the left sidebar, search or sort archived sessions, and click **Restore** to bring a session back to your active list. Continuing a restored session recreates its worktree from the preserved local branch and re-runs the setup script.
-- **Delete permanently:** inside the Archive view, click the delete icon next to a session to permanently erase the conversation and its history (cannot be undone). Any local Git branch and commits remain preserved under the [worktree cleanup rules](/docs/worktrees#automatic-cleanup). For projectless chats, deletion permanently removes the Lody-managed chat folder and all files inside it with no backup.
-- **Bulk restore and delete:** hover an archived row and tick its checkbox to enter multi-select mode, select additional rows, and use the top-right batch controls to restore or delete them together.
+- **Delete permanently:** inside the Archive view, the conversation's owner, workspace owner, or workspace admins can click the delete icon next to a session so it disappears from all devices and cannot be restored (images in it are not removed). Any local Git branch and commits remain preserved under the [worktree cleanup rules](/docs/worktrees#automatic-cleanup). For projectless chats, deletion removes the Lody-managed chat folder and all files inside it with no backup.
+- **Bulk restore and delete:** hover an archived row and tick its checkbox to enter multi-select mode, select additional rows, and use the top-right batch controls to restore or delete them together (bulk deletion is disabled when the selection includes conversations you do not have permission to permanently delete).
 
 ## Next
 

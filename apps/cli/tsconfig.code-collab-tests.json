@@ -4,6 +4,7 @@
     "lib": ["ES2023", "DOM", "DOM.Iterable"]
   },
   "include": [
+    "src/types/raw.d.ts",
     "src/lib/code-collab/**/*.test.ts",
     "tests/code-collab-v2-service-helpers.ts",
     "tests/local-project-control-service.test.ts"

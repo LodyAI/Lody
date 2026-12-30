@@ -41,7 +41,32 @@ runtime method returns it.
   not silently reconcile a different intent or re-sign an unknown submission.
 - `close()` fences admission, interrupts/joins operations, then releases key,
   credential and database owners. Close/logout/cache cleanup never delete identity.
+  Replacing an identity the verified ledger shows removed deletes its KEK.
   The composition creates no timer, document Repo or ordinary transport.
+
+## Private conversation bootstrap
+
+An admitted personal host with the optional `privateKeys` port can call
+`initializePrivateSessions()` for first use or to receive an approved delivery.
+It retains a self-encrypted original per version. Call
+`deliverPrivateKeys(version, recipientDeviceId, kind)` separately for an approved
+personal device or trusted machine. Retry an unknown outcome with the same target.
+An existing owner version with no delivery for this device remains pending.
+
+`privateConversation(version, machineDeviceId, sessionId)` opens the initial cut
+from the local installation. It never waits for delivery or requests a head.
+The caller must pin those identifiers independently. Ordinary `document()`
+bindings are separate. The product uses preparePrivateConversation to reserve
+a ps1_ ID on a capable machine. Both control and history resolve through
+document. Control uses a distinct non-shareable key. Read-only clients use
+privateRole to verify the history grant before mounting the reader.
+
+The privateDirectory result is a discovery hint. The background job coalesces
+workspace reads and retries delivery to eligible devices. setPrivateSharing
+checks the expected request, commits a signed snapshot and only then releases
+the historical cuts. After an interrupted publication, reload privateSharing
+and resubmit the same audience to resume. Writers continue on their installed
+cut until a signed replacement is available locally.
 
 ## Sealing epoch
 
@@ -102,8 +127,10 @@ Layer with the fixed identity/scope, verified ledger source and installed-key hi
 its real policy owner remains responsible for canonical crypto, durable originals,
 generation pins and freshness. Absence omits both sharing methods. No empty handler
 advertises personal/member/machine approval or other unsupported product channels.
-Ordinary ledger management uses the existing submit/refresh/ACK workflows; member
-removal uses atomic remove-and-publish, and rotation resumes retained candidates.
+Ordinary ledger management uses the existing submit/refresh/ACK workflows.
+Owner removal publishes the next epoch atomically and immediately starts background
+mailbox delivery to remaining devices on the publishing session. Administrator
+removal leaves rotation to a separate key update. Rotation resumes retained candidates.
 
 Each open returns an ephemeral `readerOwner`; releasing it spares other readers.
 The optional `readerLeases: 'preallocated-v1'` contract accepts a unique caller label
@@ -196,6 +223,10 @@ for approval. `cancelPendingMemberJoin(workspaceId, expectedRequestId)` refuses 
 to retire it with `cancelPending`. Only a `cancelled` reply writes the terminal claim
 receipt, so the next invitation prepares a replacement identity; an `admitting` or
 `committed` reply is returned unchanged and the earlier join continues.
+
+After confirmed member removal, a new invitation prepares a separate device without
+retiring the approved request at the relay. Its originals remain intact. The new
+request survives retries and requires its own verified admission before activation.
 
 ## Post-quantum identities and possession evidence
 
@@ -344,6 +375,11 @@ any network step; the page shows the resulting code, and a computer also shows i
 ordinary `lody://pair/…` QR code. It then announces the request (account, workspace,
 genesis, device name, deadline) to the account's other devices. The announcement is
 discovery only and never carries the code.
+
+Settings can approve the code without opening the inbox. Once the host reports the
+opened workspace joined under the original `lookupId`, the requester marks its own
+announcement approved in the background. Key reception continues even if the notice
+fails and the announcement stays visible until expiry.
 
 An approving device first verifies its retained local identity before presenting an
 announcement. Nothing is signed until the person types, pastes or scans the new device's

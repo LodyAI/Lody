@@ -1,4 +1,3 @@
-use crate::lock::{ExclusiveFileLock, ensure_private_dir, socket_lock_path};
 use crate::queue::{OutboundQueue, QueuedOutboundAction};
 use crate::router::{AppServerState, ConnectionDirective, ConnectionSession, ServerPhase};
 use lody_app_protocol::{
@@ -7,6 +6,7 @@ use lody_app_protocol::{
     WireFrameKind, WireFrameReassembler,
 };
 use lody_ports::{PortError, PortErrorKind, PortResult};
+use lody_runtime::lock::{ExclusiveFileLock, ensure_private_dir, socket_lock_path};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -22,6 +22,55 @@ const MAX_RAW_READ_BUFFER_BYTES: usize = WIRE_FRAME_HEADER_BYTES
     + MAX_WIRE_FRAME_HEADER_BYTES
     + MAX_WIRE_FRAME_PAYLOAD_BYTES
     + 64 * 1024;
+const RAW_READ_COMPACT_THRESHOLD_BYTES: usize = 64 * 1024;
+
+/// Cursor-backed read buffer avoiding O(N²) `Vec::drain(..consumed)` on multi-frame bursts.
+struct RawReadBuffer {
+    buf: Vec<u8>,
+    read_pos: usize,
+    max_bytes: usize,
+}
+
+impl RawReadBuffer {
+    fn with_capacity(capacity: usize, max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(capacity),
+            read_pos: 0,
+            max_bytes,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> Result<(), ()> {
+        let unread = self.buf.len().saturating_sub(self.read_pos);
+        if unread.saturating_add(chunk.len()) > self.max_bytes {
+            return Err(());
+        }
+        if self.buf.len().saturating_add(chunk.len()) > self.max_bytes {
+            self.buf.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    fn unread(&self) -> &[u8] {
+        &self.buf[self.read_pos..]
+    }
+
+    fn consume(&mut self, consumed: usize) {
+        self.read_pos = (self.read_pos.saturating_add(consumed)).min(self.buf.len());
+    }
+
+    fn compact(&mut self) {
+        if self.read_pos == self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+        } else if self.read_pos >= RAW_READ_COMPACT_THRESHOLD_BYTES {
+            self.buf.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+    }
+}
 
 /// Supported transport endpoints for `lody-app-server`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -775,7 +824,7 @@ where
         }
     });
 
-    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut read_buf = RawReadBuffer::with_capacity(8192, MAX_RAW_READ_BUFFER_BYTES);
     let mut scratch = [0u8; 16 * 1024];
     let mut reassembler = WireFrameReassembler::new();
     let mut graceful_or_silent_close = false;
@@ -794,7 +843,7 @@ where
                     Ok(0) | Err(_) => break 'read_loop,
                     Ok(n) => n,
                 };
-                if buf.len().saturating_add(n) > MAX_RAW_READ_BUFFER_BYTES {
+                if read_buf.push(&scratch[..n]).is_err() {
                     lody_telemetry::tracing::warn!(
                         conn_id = %connection_id,
                         error_class = lody_telemetry::ErrorClass::Actionable.as_str(),
@@ -815,12 +864,11 @@ where
                     graceful_or_silent_close = true;
                     break 'read_loop;
                 }
-                buf.extend_from_slice(&scratch[..n]);
 
                 loop {
-                    match WireFrame::try_decode_prefix(&buf) {
+                    match WireFrame::try_decode_prefix(read_buf.unread()) {
                         Ok(Some((frame, consumed))) => {
-                            buf.drain(..consumed);
+                            read_buf.consume(consumed);
                             match reassembler.push(frame) {
                                 Ok(Some(msg)) => {
                                     if matches!(state.shutdown.phase(), ServerPhase::Stopped) {
@@ -866,7 +914,10 @@ where
                                 }
                             }
                         }
-                        Ok(None) => break,
+                        Ok(None) => {
+                            read_buf.compact();
+                            break;
+                        }
                         Err(err) => {
                             lody_telemetry::tracing::warn!(
                                 conn_id = %connection_id,
@@ -1025,4 +1076,212 @@ where
 pub async fn serve_stdio(state: Arc<AppServerState>) -> PortResult<()> {
     let conn_id = state.ports.ids.next_prefixed("stdio");
     serve_ndjson_stream(tokio::io::stdin(), tokio::io::stdout(), state, conn_id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_runtime::lock::{
+        DataDirLock, ERROR_CODE_LOCKED_LEGACY_OR_OTHER, ERROR_CODE_LOCKED_SAME_OR_NEWER,
+        LockConflictKind, data_dir_lock_path,
+    };
+
+    #[test]
+    fn data_dir_lock_distinguishes_same_newer_older_and_external_daemon_holders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock_path = data_dir_lock_path(dir.path());
+        let held = ExclusiveFileLock::try_acquire(&lock_path)
+            .expect("try acquire")
+            .expect("first lock succeeds");
+
+        // 1. Same/newer app-server holder metadata.
+        let same_meta = AppServerEndpointMetadata {
+            pid: 4242,
+            endpoint: "unix:///tmp/same.sock".to_string(),
+            protocol_version: 1,
+            version: "0.2.0".to_string(),
+            transport: "raw-pipe-v1".to_string(),
+        };
+        AppServerEndpointMetadata::write_atomic(dir.path(), &same_meta).expect("write meta");
+        let conflict = DataDirLock::try_acquire(dir.path(), "0.1.0", 1)
+            .err()
+            .expect("second lock must conflict");
+        let c = conflict.as_conflict().expect("conflict details");
+        assert_eq!(c.kind, LockConflictKind::SameOrNewerAppServer);
+        assert_eq!(c.error_code, ERROR_CODE_LOCKED_SAME_OR_NEWER);
+        let holder = c.holder.as_ref().expect("holder metadata");
+        assert_eq!(holder.version.as_deref(), Some("0.2.0"));
+        assert_eq!(holder.protocol_version, Some(1));
+        assert_eq!(holder.pipe_path.as_deref(), Some("unix:///tmp/same.sock"));
+
+        // 2. Older app-server holder metadata.
+        let older_meta = AppServerEndpointMetadata {
+            pid: 4243,
+            endpoint: "unix:///tmp/old.sock".to_string(),
+            protocol_version: 1,
+            version: "0.0.9".to_string(),
+            transport: "raw-pipe-v1".to_string(),
+        };
+        AppServerEndpointMetadata::write_atomic(dir.path(), &older_meta).expect("write older meta");
+        let older_conflict = DataDirLock::try_acquire(dir.path(), "0.1.0", 1)
+            .err()
+            .expect("older lock must conflict");
+        let oc = older_conflict.as_conflict().expect("older details");
+        assert_eq!(oc.kind, LockConflictKind::LegacyOrOtherImplementation);
+        assert_eq!(oc.error_code, ERROR_CODE_LOCKED_LEGACY_OR_OTHER);
+
+        drop(held);
+        AppServerEndpointMetadata::remove_if_pid(dir.path(), 4243);
+
+        // 3. External daemon lock (online-host.lock) blocks startup with LegacyOrOtherImplementation.
+        let locks_dir = dir.path().join("locks");
+        let ext_lock = ExclusiveFileLock::try_acquire(&locks_dir.join("online-host.lock"))
+            .expect("acquire external")
+            .expect("external lock ok");
+        fs::create_dir_all(dir.path().join("run")).expect("mkdir run");
+        fs::write(
+            dir.path().join("run").join("daemon.json"),
+            r#"{"pid":7777,"version":"0.115.0","socketPath":"/tmp/node-daemon.sock"}"#,
+        )
+        .expect("write daemon.json");
+        let ext_err = DataDirLock::try_acquire(dir.path(), "0.1.0", 1)
+            .err()
+            .expect("external daemon lock must fail closed");
+        let ec = ext_err.as_conflict().expect("external conflict");
+        assert_eq!(ec.kind, LockConflictKind::LegacyOrOtherImplementation);
+        assert_eq!(ec.error_code, ERROR_CODE_LOCKED_LEGACY_OR_OTHER);
+        assert_eq!(
+            ec.holder.as_ref().and_then(|h| h.version.as_deref()),
+            Some("0.115.0")
+        );
+        assert_eq!(
+            ec.holder.as_ref().and_then(|h| h.pipe_path.as_deref()),
+            Some("/tmp/node-daemon.sock")
+        );
+
+        drop(ext_lock);
+
+        // 4. Stale daemon.json without an active lock or live socket must NOT block takeover.
+        let acquired = DataDirLock::try_acquire(dir.path(), "0.1.0", 1)
+            .expect("stale daemon.json must allow clean takeover");
+        assert_eq!(acquired.lock_path(), lock_path);
+    }
+
+    fn encode_test_frame(seq_id: u32, payload: &[u8]) -> Vec<u8> {
+        WireFrame::new(WireFrameKind::RpcJson, seq_id, 0, 0, None, payload.to_vec())
+            .encode()
+            .expect("encode frame")
+    }
+
+    #[test]
+    fn raw_read_buffer_decodes_bursts_partial_frames_and_compacts() {
+        let mut rb = RawReadBuffer::with_capacity(64, MAX_RAW_READ_BUFFER_BYTES);
+
+        // Multi-frame burst in one push decodes all frames without draining mid-burst.
+        let f1 = encode_test_frame(1, br#"{"jsonrpc":"2.0","id":1}"#);
+        let f2 = encode_test_frame(2, br#"{"jsonrpc":"2.0","id":2}"#);
+        let f3 = encode_test_frame(3, br#"{"jsonrpc":"2.0","id":3}"#);
+        let mut burst = Vec::with_capacity(f1.len() + f2.len() + f3.len());
+        burst.extend_from_slice(&f1);
+        burst.extend_from_slice(&f2);
+        burst.extend_from_slice(&f3);
+        rb.push(&burst).expect("push burst");
+
+        let mut decoded_seqs = Vec::new();
+        while let Some((frame, consumed)) =
+            WireFrame::try_decode_prefix(rb.unread()).expect("decode prefix")
+        {
+            decoded_seqs.push(frame.seq_id);
+            rb.consume(consumed);
+        }
+        assert_eq!(decoded_seqs, vec![1, 2, 3]);
+        assert_eq!(rb.read_pos, burst.len());
+        rb.compact();
+        assert_eq!(rb.buf.len(), 0);
+        assert_eq!(rb.read_pos, 0);
+
+        // Partial frame split across multiple pushes decodes once complete.
+        let split_frame = encode_test_frame(4, br#"{"jsonrpc":"2.0","id":4,"ok":true}"#);
+        let (part1, part2) = split_frame.split_at(11);
+        let (part2, part3) = part2.split_at(10);
+        rb.push(part1).expect("push part1");
+        assert!(
+            WireFrame::try_decode_prefix(rb.unread())
+                .expect("partial1")
+                .is_none()
+        );
+        rb.compact();
+        rb.push(part2).expect("push part2");
+        assert!(
+            WireFrame::try_decode_prefix(rb.unread())
+                .expect("partial2")
+                .is_none()
+        );
+        rb.compact();
+        rb.push(part3).expect("push part3");
+        let (frame, consumed) = WireFrame::try_decode_prefix(rb.unread())
+            .expect("decode complete")
+            .expect("frame present");
+        assert_eq!(frame.seq_id, 4);
+        rb.consume(consumed);
+        rb.compact();
+        assert!(rb.buf.is_empty());
+        assert_eq!(rb.read_pos, 0);
+
+        // Compaction triggers once read_pos >= 64 KiB while preserving trailing unread bytes.
+        let chunk_payload = vec![b'x'; 40 * 1024];
+        let big_frame_a = encode_test_frame(5, &chunk_payload);
+        let big_frame_b = encode_test_frame(6, &chunk_payload);
+        let tail_partial = encode_test_frame(7, br#"{"partial":true}"#);
+        rb.push(&big_frame_a).expect("push big_a");
+        rb.push(&big_frame_b).expect("push big_b");
+        rb.push(&tail_partial[..9]).expect("push tail partial");
+        let mut big_seqs = Vec::new();
+        while let Some((decoded, consumed)) =
+            WireFrame::try_decode_prefix(rb.unread()).expect("decode big")
+        {
+            big_seqs.push(decoded.seq_id);
+            rb.consume(consumed);
+        }
+        assert_eq!(big_seqs, vec![5, 6]);
+        assert!(rb.read_pos >= RAW_READ_COMPACT_THRESHOLD_BYTES);
+        rb.compact();
+        assert_eq!(rb.read_pos, 0);
+        assert_eq!(rb.buf.len(), 9);
+        assert_eq!(rb.unread(), &tail_partial[..9]);
+        rb.push(&tail_partial[9..]).expect("push tail rest");
+        let (tail_decoded, consumed) = WireFrame::try_decode_prefix(rb.unread())
+            .expect("decode tail")
+            .expect("tail frame");
+        assert_eq!(tail_decoded.seq_id, 7);
+        rb.consume(consumed);
+        rb.compact();
+        assert!(rb.buf.is_empty());
+    }
+
+    #[test]
+    fn raw_read_buffer_enforces_overflow_ceiling_with_nonzero_read_pos() {
+        let mut rb = RawReadBuffer::with_capacity(64, 128);
+        rb.push(&[1u8; 100]).expect("initial 100 bytes");
+        rb.consume(60); // 40 unread bytes, buf.len() == 100, read_pos == 60.
+
+        // buf.len() + 50 == 150 > 128, but unread (40) + 50 == 90 <= 128: compacts and succeeds.
+        rb.push(&[2u8; 50])
+            .expect("must compact before checking total vec len");
+        assert_eq!(rb.read_pos, 0);
+        assert_eq!(rb.buf.len(), 90);
+        assert_eq!(&rb.unread()[..40], &[1u8; 40][..]);
+        assert_eq!(&rb.unread()[40..], &[2u8; 50][..]);
+
+        // Advance cursor by 10 -> 80 unread bytes; adding 49 exceeds 128 unread ceiling.
+        rb.consume(10);
+        assert!(rb.push(&[3u8; 49]).is_err());
+        assert_eq!(rb.unread().len(), 80);
+
+        // Exactly hitting ceiling succeeds after compaction.
+        rb.push(&[4u8; 48]).expect("exact ceiling fits");
+        assert_eq!(rb.read_pos, 0);
+        assert_eq!(rb.buf.len(), 128);
+        assert!(rb.push(&[5u8]).is_err());
+    }
 }

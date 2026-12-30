@@ -2,7 +2,7 @@ import { providerBindingFingerprint, type ProviderBinding } from './automation-o
 import { CommandTimedOut } from '@lody/shared/node/process';
 import { TURN_BUDGETS } from './turn-budgets';
 import { nativeSessionCredentials, type SessionCredentials } from './session-credentials';
-import { memoryEnvironment } from '@/lib/memory-providers';
+import { applyMemoryEnvironment } from '@/lib/memory-providers';
 import EventEmitter from 'eventemitter3';
 import { clearGitHubTokenEnv } from '@/lib/gh-token-env';
 import { applyNonOwnerShellEnv } from '@/lib/non-owner-shell-env';
@@ -14,6 +14,7 @@ import {
   type AgentConfigId,
   type AgentType,
   getServerNow,
+  isLodyMemoryBinding,
   MachineId,
   SessionId,
 } from '@lody/shared';
@@ -53,7 +54,6 @@ import { resolveDeepSeekHarnessSpawn } from '@/agent/deepseek-harness-runtime';
 import {
   type AcpLauncher,
   captureAcpSpawnFailed,
-  captureAcpSpawnStarted,
   classifyCliSpawnReason,
   resolveAcpLauncher,
 } from '@/agent/acp-analytics';
@@ -678,7 +678,8 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     };
 
     const attemptCreateAgent = async (
-      startupTimeouts?: AcpStartupTimeoutOptions
+      startupTimeouts?: AcpStartupTimeoutOptions,
+      markRuntimeReady?: () => void
     ): Promise<string> => {
       lastStderrTail = '';
       lastAgentProcessHandle = null;
@@ -687,23 +688,23 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           callbacks.command
         } args=${JSON.stringify(callbacks.args ?? [])})`
       );
-      captureAcpSpawnStarted(spawnAnalyticsProps);
       let agentProcessHandle: SessionProcessHandle;
       let preparedLaunch: PreparedProfileLaunch | undefined;
       try {
         callbacks.abortSignal?.throwIfAborted();
         const managedProfile = this.config.managedProfile;
-        let spawnEnv = env;
         let spawnArgs = callbacks.args ?? [];
         if (managedProfile) {
           preparedLaunch = await prepareProfileSpawn(toProfileExecution(managedProfile), env, {
             mode: 'acp',
             logger: this.logger,
           });
-          spawnEnv = preparedLaunch.env;
           spawnArgs = [...preparedLaunch.prependArgs, ...spawnArgs];
         }
-        Object.assign(spawnEnv, memoryEnvironment(this.config.memory));
+        const spawnEnv = applyMemoryEnvironment(
+          preparedLaunch ? preparedLaunch.env : env,
+          this.config.memory
+        );
         const startupEnv = await prepareAcpProcessEnvironmentLegacy(
           { command: callbacks.command, args: spawnArgs, env: callbacks.env },
           spawnEnv,
@@ -882,13 +883,22 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           },
           modelId: this.config.modelId,
           configOptionValues: this.config.configOptionValues,
+          systemPrompt: this.config.systemPrompt,
+          botTools: this.config.exposeBotTools,
+          memoryTools:
+            this.config.exposeBotTools !== 'none' && isLodyMemoryBinding(this.config.memory),
           launcher,
           workspaceId: this.config.workspaceId,
           machineId: this.config.machineId as MachineId,
           resumeSessionId: callbacks.resumeSessionId,
           forkSessionId: callbacks.forkSessionId,
           forkSessionTurnId: callbacks.forkSessionTurnId,
-          onStartupStage: callbacks.onStartupStage,
+          onStartupStage: (event) => {
+            if (event.type === 'initialize_end') {
+              markRuntimeReady?.();
+            }
+            callbacks.onStartupStage?.(event);
+          },
           onUpdateMessage: callbacks.onUpdateMessage,
           onRequestPermission: callbacks.onRequestPermission,
           onUsageUpdate: (usage, accountingId) => {
@@ -929,6 +939,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
         acpCapabilities = normalizeAcpSessionCapabilities(started.sessionResponse, {
           sessionFork: started.client.supportsSessionFork(),
           sessionTitle: started.client.supportsSessionTitleGeneration(),
+          systemPrompt: started.client.supportsSystemPrompt(),
           rateLimits: started.client.getRateLimitsCapability(),
           acknowledgedSteer: started.client.supportsAcknowledgedSteer(),
           goalActions: started.client.getGoalCapability()?.actions.slice(),
@@ -988,7 +999,9 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
             env,
             logger: this.logger,
             logPrefix: `[${this.sessionId}]`,
-            attempt: ({ startupTimeouts }) => attemptCreateAgent(startupTimeouts),
+            signal: callbacks.abortSignal,
+            attempt: ({ startupTimeouts, markRuntimeReady }) =>
+              attemptCreateAgent(startupTimeouts, markRuntimeReady),
             cleanupFailedAttempt,
             getStderrTail: () => lastStderrTail,
           });

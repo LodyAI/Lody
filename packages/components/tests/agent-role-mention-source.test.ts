@@ -171,8 +171,8 @@ describe('agent role availability in mentions', () => {
 });
 
 describe('agent role menu rows', () => {
-  it('explains and blocks a Role whose agent retired its pinned model', () => {
-    const stale = role({ runConfig: { modelId: 'model-old' } });
+  it('explains and blocks a Role whose agent retired its pinned permission mode', () => {
+    const stale = role({ runConfig: { modeId: 'mode-old' } });
     const machine = {
       name: 'MacBook',
       acpCapabilities: {
@@ -180,8 +180,8 @@ describe('agent role menu rows', () => {
           agentType: 'codex',
           cliType: 'builtin',
           provenance: 'runtime',
-          models: [{ modelId: 'model-new', name: 'New' }],
-          modes: [],
+          models: [],
+          modes: [{ id: 'mode-new', name: 'New' }],
           fetchedAt: 1,
         },
       },
@@ -215,7 +215,7 @@ describe('agent role menu rows', () => {
     );
     expect(candidate).toMatchObject({
       disabled: true,
-      subtitle: 'settings.agentRoles.unavailable.modelUnavailable',
+      subtitle: 'settings.agentRoles.unavailable.modeUnavailable',
       subtitleTone: 'warning',
     });
     expect(

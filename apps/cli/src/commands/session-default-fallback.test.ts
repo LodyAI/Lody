@@ -2689,7 +2689,7 @@ describe('MCP chat steering', () => {
     }
   });
 
-  it('appends quoted messages with their recorded author to the frozen prompt', async () => {
+  it('freezes quoted authors and preserves both ends and the source of a long instruction', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'lody-chat-quotes-'));
     roots.add(root);
     vi.stubEnv('LODY_DATA_DIR', root);
@@ -2711,6 +2711,17 @@ describe('MCP chat steering', () => {
       fileDiff: [],
     } as never);
 
+    const head = '🚀'.repeat(1_000);
+    const tail = 'x'.repeat(987) + 'Do not merge.';
+    await backend.appendHistoryTurn({
+      id: 'long-rule',
+      role: 'user',
+      author: { v: 1, kind: 'human', userId: 'owner-1' },
+      timestamp: '2026-11-02T14:05:01.000Z',
+      items: [{ type: 'text', text: head + '中间内容' + tail }],
+      fileDiff: [],
+    });
+
     const send = () =>
       fixture.runMcp(requesterSessionId, () =>
         __lodyMcpServerInternals.startSessionChatOperation(
@@ -2718,7 +2729,11 @@ describe('MCP chat steering', () => {
             operationId: 'chat-with-quotes',
             sessionId,
             prompt: 'Apply the owner rule below.',
-            quotes: [{ messageId: 'owner-rule' }, { messageId: 'missing-message' }],
+            quotes: [
+              { messageId: 'owner-rule' },
+              { messageId: 'long-rule' },
+              { messageId: 'missing-message' },
+            ],
           })
         )
       );
@@ -2729,6 +2744,7 @@ describe('MCP chat steering', () => {
       [
         'Apply the owner rule below.',
         `[Lody] Quoted from human user owner-1, Session (${requesterSessionId}), 2026-11-02T14:05:00.000Z:\n> Only report P0/P1.\n> Write the exact head.`,
+        `[Lody] Quoted from human user owner-1, Session (${requesterSessionId}), 2026-11-02T14:05:01.000Z:\n> ${head}\n[Lody] 4 characters omitted from ${requesterSessionId}/long-rule.\n> ${tail}`,
         `[Lody] Quoted message ${requesterSessionId}/missing-message could not be read; treat it as an unverified relay.`,
       ].join('\n\n')
     );

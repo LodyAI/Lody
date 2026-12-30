@@ -1,10 +1,12 @@
+#[path = "session_loro/token_usage.rs"]
+mod token_usage;
+
 use crate::hub::{LoroEngineHub, map_v2_err, wire_to_value};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
-    LoroMetaSessionInfo, LoroSessionControlSnapshot, LoroSessionDocMutation,
-    MachineFlockSessionCommand, PortError, PortErrorKind, PortResult, WorkspaceId,
-    encode_uri_component,
+    LoroMetaSessionInfo, LoroSessionControlSnapshot, LoroSessionDocMutation, PortError,
+    PortErrorKind, PortResult, WorkspaceId, encode_uri_component,
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroText, LoroValue, ValueOrContainer};
@@ -14,6 +16,8 @@ use loro_repo_types::{ListFieldSpec, WirePath};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+
+mod backfill;
 
 const LODY_PRESENCE_TTL_MS: i64 = 90_000;
 
@@ -87,6 +91,56 @@ pub(crate) fn session_preview(
         commit_session_doc_delta(hub, ws, &room, &doc, &before)?;
     }
     Ok(loro_to_json(&map.get_deep_value()))
+}
+
+pub(crate) fn publish_terminal_notification(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    sid: &str,
+    notification: &Value,
+) -> PortResult<()> {
+    let Some(obj) = notification.as_object() else {
+        return Ok(());
+    };
+    let lock = hub.session_doc_lock(ws, sid);
+    let _guard = lock.lock();
+    let (room, doc) = load_session_doc(hub, ws, sid)?;
+    let before = doc.oplog_vv();
+    let map = doc.get_map("notification");
+    let existing_keys: Vec<String> = map.keys().map(|k| k.to_string()).collect();
+    for k in existing_keys {
+        if !obj.contains_key(&k) {
+            map.delete(&k)
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        }
+    }
+    for (k, v) in obj {
+        if v.is_null() {
+            map.delete(k)
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        } else {
+            map.insert(k, json_to_loro_value(v))
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        }
+    }
+    commit_session_doc_delta(hub, ws, &room, &doc, &before)
+}
+
+pub(crate) fn read_terminal_notification(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    sid: &str,
+) -> PortResult<Option<Value>> {
+    let lock = hub.session_doc_lock(ws, sid);
+    let _guard = lock.lock();
+    let (_, doc) = load_session_doc(hub, ws, sid)?;
+    let map = doc.get_map("notification");
+    let val = loro_to_json(&map.get_deep_value());
+    if val.as_object().is_some_and(|m| !m.is_empty()) {
+        Ok(Some(val))
+    } else {
+        Ok(None)
+    }
 }
 
 fn load_session_doc(
@@ -318,6 +372,7 @@ pub(crate) fn parse_meta_session_info(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let project_branch = non_empty_trimmed_str(project_obj.and_then(|p| p.get("branch")));
+    let project_new_branch = non_empty_trimmed_str(project_obj.and_then(|p| p.get("newBranch")));
     let base_branch = non_empty_trimmed_str(fields.get("baseBranch"));
     let branch_name = non_empty_trimmed_str(fields.get("branchName"));
     let parent_session_id = non_empty_trimmed_str(fields.get("parentSessionId"));
@@ -369,6 +424,7 @@ pub(crate) fn parse_meta_session_info(
         use_worktree,
         is_worktree,
         project_branch,
+        project_new_branch,
         base_branch,
         branch_name,
         parent_session_id,
@@ -390,71 +446,11 @@ pub(crate) fn parse_meta_session_info(
     }
 }
 
-pub(crate) fn read_session_meta_fields(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-) -> PortResult<Option<serde_json::Map<String, Value>>> {
-    let meta_room = RoomKey::meta();
-    hub.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
-    let room_id = format!("session-{session_id}");
-    let exists = hub
-        .flock_get_optional(workspace_id, &meta_room, &["e", &room_id])?
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !exists {
-        return Ok(None);
-    }
-    let rows = hub.flock_scan_prefix(workspace_id, &meta_room, &["m", &room_id])?;
-    let mut fields = serde_json::Map::new();
-    for (key, val) in rows {
-        if key.len() == 2
-            && let Some(obj) = val.as_object()
-        {
-            for (k, v) in obj {
-                fields.insert(k.clone(), v.clone());
-            }
-        } else if key.len() >= 3 {
-            fields.insert(key[2].clone(), val);
-        }
-    }
-    Ok(Some(fields))
-}
-
-pub(crate) fn list_session_meta_fields(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-) -> PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
-    meta_scan::list_active_session_meta_fields_paged(hub, workspace_id)
-}
-
-pub(crate) fn write_session_meta_entry(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-    exists: bool,
-    fields: &BTreeMap<String, Value>,
-) -> PortResult<()> {
-    let meta_room = RoomKey::meta();
-    hub.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
-    let room_id = format!("session-{session_id}");
-    if !exists {
-        return hub.flock_delete(workspace_id, &meta_room, &["e", &room_id]);
-    }
-    hub.flock_put(workspace_id, &meta_room, &["e", &room_id], &json!(true))?;
-    update_loro_session_meta_fields(hub, workspace_id, session_id, fields)
-}
-
-pub(crate) fn read_session_meta_entry(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-) -> PortResult<Option<LoroMetaSessionInfo>> {
-    let Some(fields) = read_session_meta_fields(hub, workspace_id, session_id)? else {
-        return Ok(None);
-    };
-    Ok(Some(parse_meta_session_info(session_id, &fields)))
-}
+mod meta_io;
+pub(crate) use meta_io::{
+    is_meta_doc_deleted, list_session_meta_fields, read_session_meta_entry,
+    read_session_meta_fields, update_loro_session_meta_fields, write_session_meta_entry,
+};
 
 pub(crate) use meta_scan::{
     list_diff_children, list_machine_pr_poll_sessions, list_machine_sessions_needing_dispatch,
@@ -511,11 +507,28 @@ pub(crate) fn read_loro_session_history_entries(
     workspace_id: &WorkspaceId,
     session_id: &str,
 ) -> PortResult<Vec<Value>> {
+    Ok(read_loro_session_rows(hub, workspace_id, session_id)?.history)
+}
+
+struct SessionRows {
+    history: Vec<Value>,
+    queue: Vec<Value>,
+}
+
+fn read_loro_session_rows(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<SessionRows> {
     let (_, doc) = load_session_doc(hub, workspace_id, session_id)?;
     let mut root = loro_to_json(&doc.get_deep_value());
-    Ok(match root.get_mut("history").map(Value::take) {
+    let mut rows = |key: &str| match root.get_mut(key).map(Value::take) {
         Some(Value::Array(entries)) => entries,
         _ => Vec::new(),
+    };
+    Ok(SessionRows {
+        history: rows("history"),
+        queue: rows("mq"),
     })
 }
 
@@ -532,19 +545,18 @@ pub(crate) fn read_loro_session_history_entry(
 
 mod roost;
 pub(crate) use roost::{
-    RoostExportRead, RoostStoredEntry, resolve_roost_active_room, roost_append_raw_entry,
+    RoostExportRead, RoostStoredEntry, roost_append_raw_entry, roost_copy_history,
     roost_export_visible_entries, roost_read_raw_entries, roost_read_raw_entry_records,
     roost_read_stored_entries, roost_replace_raw_entries, roost_upsert_raw_entry,
     roost_upsert_raw_entry_with_seal,
 };
 #[cfg(test)]
 pub(in crate::session_loro) use roost::{
-    canonical_roost_room, legacy_roost_room, roost_append_raw_entry_with_seal,
-    roost_test_append_cancel_state_with_seed, roost_test_create_turn_with_seed,
+    canonical_roost_room, roost_append_raw_entry_with_seal,
+    roost_test_append_cancel_state_with_owner, roost_test_create_turn_with_owner,
     roost_test_edit_turn_at_seq, roost_test_repair_with_after_read_hook,
-    roost_test_repair_with_conditional_write_override, roost_test_room_exists,
-    roost_test_seed_legacy_raw_turn, roost_test_turn_next_seq, roost_test_turn_sealed,
-    roost_test_update_entry_with_after_read_hook,
+    roost_test_repair_with_conditional_write_override, roost_test_turn_next_seq,
+    roost_test_turn_sealed, roost_test_update_entry_with_after_read_hook,
 };
 use roost::{
     retry_roost_locked_write, roost_append_raw_entry_locked, roost_find_queued_turn_status,
@@ -554,14 +566,17 @@ use roost::{
 
 mod admission;
 pub(crate) mod external_history;
+mod file_diff;
 mod late_repair;
 mod meta_scan;
 pub(crate) use meta_scan::LifecycleScans;
 pub(crate) use meta_scan::visit_active_sessions_once;
+pub(crate) mod command_history;
 mod prepared_history;
 mod queue;
 mod subagent_events;
 mod system_notice;
+mod worktree_script;
 mod write;
 
 pub(crate) use admission::{read_pending_loro_session_turns, rpc_turn_state};
@@ -744,38 +759,6 @@ pub(crate) fn read_loro_session_control(
     })
 }
 
-/// Tri-state session metadata fields where JSON `null` has distinct semantics from an
-/// absent (`undefined`) key and must be persisted verbatim rather than deleted:
-/// - `parentConversationId`: `null` detaches as standalone; absent falls back to `openedBySessionId`.
-/// - `unreadMessageAt`: `null` suppresses human unread; absent falls back to `lastMessageAt`.
-fn preserves_explicit_null_meta_field(field: &str) -> bool {
-    matches!(field, "parentConversationId" | "unreadMessageAt")
-}
-
-pub(crate) fn update_loro_session_meta_fields(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-    fields: &BTreeMap<String, Value>,
-) -> PortResult<()> {
-    if fields.is_empty() {
-        return Ok(());
-    }
-    let meta_room = RoomKey::meta();
-    let room_id = format!("session-{session_id}");
-    for (k, v) in fields {
-        if v.is_null() && !preserves_explicit_null_meta_field(k) {
-            lody_telemetry::ResultObserveExt::log_debug_if_err(
-                hub.flock_delete(workspace_id, &meta_room, &["m", &room_id, k]),
-                "engine.session_meta_delete_field",
-            );
-        } else {
-            hub.flock_put(workspace_id, &meta_room, &["m", &room_id, k], v)?;
-        }
-    }
-    Ok(())
-}
-
 fn merge_json_objects(existing: &mut Value, incoming: &Value) {
     if let (Some(dst), Some(src)) = (existing.as_object_mut(), incoming.as_object()) {
         for (k, v) in src {
@@ -806,6 +789,75 @@ fn permission_for_write(previous: Option<Value>, incoming: &Value) -> Value {
         return stored;
     }
     incoming.clone()
+}
+
+fn update_tool_fields(
+    item_obj: &mut serde_json::Map<String, Value>,
+    mutation: &LoroSessionDocMutation,
+) {
+    let LoroSessionDocMutation::UpsertAssistantToolCall {
+        title,
+        status,
+        kind,
+        raw_input,
+        raw_output,
+        content,
+        meta,
+        locations,
+        tool_name,
+        permission_request,
+        now_ms,
+        ..
+    } = mutation
+    else {
+        return;
+    };
+    let previous = command_history::Previous::of(item_obj);
+    item_obj.insert("status".to_string(), json!(status));
+    if matches!(status.as_str(), "completed" | "failed") {
+        item_obj
+            .entry("endedAtMs".to_string())
+            .or_insert_with(|| json!(now_ms));
+    }
+    if let Some(t) = title
+        && !t.is_empty()
+    {
+        item_obj.insert("title".to_string(), json!(t));
+    }
+    if let Some(k) = kind
+        && !k.is_empty()
+    {
+        item_obj.insert("kind".to_string(), json!(k));
+    }
+    if let Some(ri) = raw_input {
+        item_obj.insert("rawInput".to_string(), ri.clone());
+    }
+    if let Some(ro) = raw_output {
+        item_obj.insert("rawOutput".to_string(), ro.clone());
+    }
+    if let Some(ct) = content {
+        item_obj.insert("content".to_string(), ct.clone());
+    }
+    if let Some(incoming_meta) = meta {
+        if let Some(existing_meta) = item_obj.get_mut("_meta") {
+            merge_json_objects(existing_meta, incoming_meta);
+        } else {
+            item_obj.insert("_meta".to_string(), incoming_meta.clone());
+        }
+    }
+    if !locations.is_empty() {
+        item_obj.insert("locations".to_string(), json!(locations));
+    }
+    if let Some(tn) = tool_name
+        && !tn.trim().is_empty()
+    {
+        item_obj.insert("toolName".to_string(), json!(tn));
+    }
+    if let Some(pr) = permission_request {
+        let request = permission_for_write(item_obj.remove("permissionRequest"), pr);
+        item_obj.insert("permissionRequest".to_string(), request);
+    }
+    command_history::compact(item_obj, previous);
 }
 
 fn append_json_streaming_text(entry: &mut Value, item_type: &str, text: &str) {
@@ -914,6 +966,20 @@ fn mutate_roost_session_entries_locked(
             )?;
             Ok(None)
         }
+        LoroSessionDocMutation::SetAssistantFileDiff {
+            assistant_id,
+            file_diff,
+        } => {
+            file_diff::set_assistant_file_diff_in_roost(
+                hub,
+                workspace_id,
+                session_id,
+                assistant_id,
+                file_diff,
+                doc_guard,
+            )?;
+            Ok(None)
+        }
         LoroSessionDocMutation::ReplaceEditableTail {
             from_turn_id,
             turn_id,
@@ -921,6 +987,7 @@ fn mutate_roost_session_entries_locked(
             text,
             input_config,
             timestamp,
+            e2ee_intent,
         } => {
             let entry = write::user_turn_entry(
                 turn_id,
@@ -931,6 +998,8 @@ fn mutate_roost_session_entries_locked(
                 None,
                 input_config,
                 timestamp,
+                e2ee_intent.as_deref(),
+                None,
             );
             roost_replace_tail_locked(hub, workspace_id, session_id, from_turn_id, &entry)?;
             Ok(None)
@@ -967,6 +1036,26 @@ fn mutate_roost_session_entries_locked(
                 turn_id,
                 doc_guard,
             )
+        }
+        LoroSessionDocMutation::SetUserTurnStatusIfPendingApply { turn_id, status } => {
+            let _updated = roost_update_entry_by_id_locked(
+                hub,
+                workspace_id,
+                session_id,
+                turn_id,
+                |found| {
+                    let Some(obj) = found.as_object_mut() else {
+                        return false;
+                    };
+                    if obj.get("status").and_then(Value::as_str) != Some("pending_apply") {
+                        return false;
+                    }
+                    obj.insert("status".to_string(), json!(status));
+                    true
+                },
+                doc_guard,
+            )?;
+            Ok(None)
         }
         LoroSessionDocMutation::EnsureAssistantTurn {
             assistant_id,
@@ -1037,20 +1126,129 @@ fn mutate_roost_session_entries_locked(
             }
             Ok(None)
         }
+        LoroSessionDocMutation::AppendAssistantItems {
+            assistant_id,
+            items,
+        } => {
+            if items.is_empty() {
+                return Ok(None);
+            }
+            let updated = roost_update_entry_by_id_locked(
+                hub,
+                workspace_id,
+                session_id,
+                assistant_id,
+                |found| {
+                    let Some(obj) = found.as_object_mut() else {
+                        return false;
+                    };
+                    let items_val = obj
+                        .entry("items".to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if !items_val.is_array() {
+                        *items_val = Value::Array(Vec::new());
+                    }
+                    if let Some(arr) = items_val.as_array_mut() {
+                        arr.extend(items.iter().cloned());
+                        return true;
+                    }
+                    false
+                },
+                doc_guard,
+            )?;
+            Ok(updated.then(|| "matched".to_string()))
+        }
+        LoroSessionDocMutation::FlipLocalFileToR2 {
+            file_id,
+            relay_file_id,
+            machine_id,
+            encryption,
+        } => {
+            let entries = roost_read_stored_entries(hub, workspace_id, session_id)?;
+            let mut flipped = false;
+            for stored in &entries {
+                let Some(entry_id) = stored.entry.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let mut probe = stored.entry.clone();
+                if backfill::flip_local_file_in_entry(
+                    &mut probe,
+                    file_id,
+                    relay_file_id,
+                    machine_id,
+                    encryption.as_ref(),
+                ) && roost_update_entry_by_id_locked(
+                    hub,
+                    workspace_id,
+                    session_id,
+                    entry_id,
+                    |found| {
+                        backfill::flip_local_file_in_entry(
+                            found,
+                            file_id,
+                            relay_file_id,
+                            machine_id,
+                            encryption.as_ref(),
+                        )
+                    },
+                    doc_guard,
+                )? {
+                    flipped = true;
+                }
+            }
+            Ok(flipped.then(|| "flipped".to_string()))
+        }
+        LoroSessionDocMutation::PromoteLocalImageToR2 {
+            local_image_id,
+            machine_id,
+            image_id,
+            size_bytes,
+            width,
+            height,
+        } => {
+            let entries = roost_read_stored_entries(hub, workspace_id, session_id)?;
+            let mut promoted = false;
+            for stored in &entries {
+                let Some(entry_id) = stored.entry.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let mut probe = stored.entry.clone();
+                if backfill::promote_local_image_in_entry(
+                    &mut probe,
+                    local_image_id,
+                    machine_id,
+                    image_id,
+                    *size_bytes,
+                    *width,
+                    *height,
+                ) && roost_update_entry_by_id_locked(
+                    hub,
+                    workspace_id,
+                    session_id,
+                    entry_id,
+                    |found| {
+                        backfill::promote_local_image_in_entry(
+                            found,
+                            local_image_id,
+                            machine_id,
+                            image_id,
+                            *size_bytes,
+                            *width,
+                            *height,
+                        )
+                    },
+                    doc_guard,
+                )? {
+                    promoted = true;
+                }
+            }
+            Ok(promoted.then(|| "promoted".to_string()))
+        }
         LoroSessionDocMutation::UpsertAssistantToolCall {
             assistant_id,
             tool_call_id,
-            title,
-            status,
-            kind,
-            raw_input,
-            raw_output,
-            content,
-            meta,
-            locations,
-            tool_name,
-            permission_request,
             now_ms,
+            ..
         } => {
             let _updated = roost_update_entry_by_id_locked(
                 hub,
@@ -1086,51 +1284,7 @@ fn mutate_roost_session_entries_locked(
                             }
                         };
                         if let Some(item_obj) = item_val.as_object_mut() {
-                            item_obj.insert("status".to_string(), json!(status));
-                            if matches!(status.as_str(), "completed" | "failed") {
-                                item_obj
-                                    .entry("endedAtMs".to_string())
-                                    .or_insert_with(|| json!(now_ms));
-                            }
-                            if let Some(t) = title
-                                && !t.is_empty()
-                            {
-                                item_obj.insert("title".to_string(), json!(t));
-                            }
-                            if let Some(k) = kind
-                                && !k.is_empty()
-                            {
-                                item_obj.insert("kind".to_string(), json!(k));
-                            }
-                            if let Some(ri) = raw_input {
-                                item_obj.insert("rawInput".to_string(), ri.clone());
-                            }
-                            if let Some(ro) = raw_output {
-                                item_obj.insert("rawOutput".to_string(), ro.clone());
-                            }
-                            if let Some(ct) = content {
-                                item_obj.insert("content".to_string(), ct.clone());
-                            }
-                            if let Some(incoming_meta) = meta {
-                                if let Some(existing_meta) = item_obj.get_mut("_meta") {
-                                    merge_json_objects(existing_meta, incoming_meta);
-                                } else {
-                                    item_obj.insert("_meta".to_string(), incoming_meta.clone());
-                                }
-                            }
-                            if !locations.is_empty() {
-                                item_obj.insert("locations".to_string(), json!(locations));
-                            }
-                            if let Some(tn) = tool_name
-                                && !tn.trim().is_empty()
-                            {
-                                item_obj.insert("toolName".to_string(), json!(tn));
-                            }
-                            if let Some(pr) = permission_request {
-                                let request =
-                                    permission_for_write(item_obj.remove("permissionRequest"), pr);
-                                item_obj.insert("permissionRequest".to_string(), request);
-                            }
+                            update_tool_fields(item_obj, mutation);
                         }
                     }
                     true
@@ -1172,6 +1326,28 @@ fn mutate_roost_session_entries_locked(
                             items.push(plan_item);
                         }
                     }
+                    true
+                },
+                doc_guard,
+            )?;
+            Ok(None)
+        }
+        LoroSessionDocMutation::AddAssistantTokenUsage { assistant_id, add } => {
+            let _updated = roost_update_entry_by_id_locked(
+                hub,
+                workspace_id,
+                session_id,
+                assistant_id,
+                |found| {
+                    let Some(obj) = found.as_object_mut() else {
+                        return false;
+                    };
+                    let Some(next) =
+                        token_usage::add_session_turn_token_usage(obj.get("tokenUsage"), add)
+                    else {
+                        return false;
+                    };
+                    obj.insert("tokenUsage".to_string(), next);
                     true
                 },
                 doc_guard,
@@ -1248,10 +1424,9 @@ fn mutate_roost_session_entries_locked(
         }
         LoroSessionDocMutation::PromoteFirstQueuedMessage { .. }
         | LoroSessionDocMutation::EnqueueMqMessage { .. }
-        | LoroSessionDocMutation::WithdrawMqMessage { .. } => {
-            unreachable!(
-                "PromoteFirstQueuedMessage/EnqueueMqMessage/WithdrawMqMessage handled before session_doc_lock"
-            )
+        | LoroSessionDocMutation::WithdrawMqMessage { .. }
+        | LoroSessionDocMutation::WithdrawUserDraft { .. } => {
+            unreachable!("queue mutations handled before session_doc_lock")
         }
         LoroSessionDocMutation::AppendUserTurn {
             turn_id,
@@ -1275,6 +1450,38 @@ fn mutate_roost_session_entries_locked(
                 items.as_deref(),
                 input_config,
                 timestamp,
+                None,
+                None,
+                doc_guard,
+            )?;
+            Ok(Some(existing_status))
+        }
+        LoroSessionDocMutation::AppendSignedUserTurn {
+            turn_id,
+            user_id,
+            author,
+            status,
+            text,
+            items,
+            input_config,
+            timestamp,
+            e2ee_intent,
+            derived_from,
+        } => {
+            let existing_status = write::append_user_turn_to_roost_locked(
+                hub,
+                workspace_id,
+                session_id,
+                turn_id,
+                user_id,
+                author.as_ref(),
+                status,
+                text,
+                items.as_deref(),
+                input_config,
+                timestamp,
+                e2ee_intent.as_deref(),
+                derived_from.as_ref(),
                 doc_guard,
             )?;
             Ok(Some(existing_status))
@@ -1329,6 +1536,10 @@ fn mutate_roost_session_entries_locked(
             },
             doc_guard,
         ),
+        LoroSessionDocMutation::UpsertWorktreeScript { entry, .. } => {
+            roost_upsert_raw_entry_locked(hub, workspace_id, session_id, entry, doc_guard)?;
+            Ok(None)
+        }
         LoroSessionDocMutation::UpsertSystemNotice {
             notice_id, entry, ..
         } => retry_roost_locked_write(
@@ -1367,6 +1578,58 @@ fn mutate_roost_session_entries_locked(
                 );
                 roost_upsert_raw_entry_locked(hub, workspace_id, session_id, &entry, doc_guard)?;
                 Ok(Some(notice_id.clone()))
+            },
+            doc_guard,
+        ),
+        LoroSessionDocMutation::UpsertThreadGoal {
+            goal,
+            target_turn_id,
+            fallback_id,
+            timestamp,
+        } => retry_roost_locked_write(
+            || {
+                let mut entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
+                let changed = apply_upsert_thread_goal_entries(
+                    &mut entries,
+                    goal,
+                    target_turn_id.as_deref(),
+                    fallback_id,
+                    timestamp,
+                );
+                for entry in changed {
+                    roost_upsert_raw_entry_locked(
+                        hub,
+                        workspace_id,
+                        session_id,
+                        &entry,
+                        doc_guard,
+                    )?;
+                }
+                Ok(goal
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned))
+            },
+            doc_guard,
+        ),
+        LoroSessionDocMutation::ClearThreadGoal {
+            thread_id,
+            updated_at,
+        } => retry_roost_locked_write(
+            || {
+                let mut entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
+                let changed = apply_clear_thread_goal_entries(&mut entries, thread_id, *updated_at);
+                let matched = !changed.is_empty();
+                for entry in changed {
+                    roost_upsert_raw_entry_locked(
+                        hub,
+                        workspace_id,
+                        session_id,
+                        &entry,
+                        doc_guard,
+                    )?;
+                }
+                Ok(matched.then(|| thread_id.clone()))
             },
             doc_guard,
         ),
@@ -1435,6 +1698,7 @@ pub(crate) fn mutate_loro_session_doc(
         new_turn_id,
         timestamp,
         now_ms,
+        expected_user_turn_id,
     } = mutation
     {
         return queue::promote_first_queued_message(
@@ -1445,6 +1709,7 @@ pub(crate) fn mutate_loro_session_doc(
             new_turn_id,
             timestamp,
             *now_ms,
+            expected_user_turn_id.as_deref(),
         );
     }
     if let LoroSessionDocMutation::EnqueueMqMessage { item } = mutation {
@@ -1462,6 +1727,23 @@ pub(crate) fn mutate_loro_session_doc(
             is_roost,
             operation_id,
             turn_id,
+            None,
+        );
+    }
+    if let LoroSessionDocMutation::WithdrawUserDraft {
+        queue_item_id,
+        turn_id,
+        user_id,
+    } = mutation
+    {
+        return write::commit_mq_withdraw_only(
+            hub,
+            workspace_id,
+            session_id,
+            is_roost,
+            "",
+            turn_id,
+            Some((queue_item_id, user_id)),
         );
     }
     let doc_lock = hub.session_doc_lock(workspace_id, session_id);
@@ -1564,6 +1846,17 @@ pub(crate) fn mutate_loro_session_doc(
                 returned_id = Some("promoted".to_string());
             }
         }
+        LoroSessionDocMutation::SetUserTurnStatusIfPendingApply { turn_id, status } => {
+            if let Some(map) = find_history_entry_map(&history, turn_id) {
+                let entry = loro_to_json(&map.get_deep_value());
+                if entry.get("role").and_then(Value::as_str) == Some("user")
+                    && entry.get("status").and_then(Value::as_str) == Some("pending_apply")
+                {
+                    map.insert("status", status.as_str())
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+            }
+        }
         LoroSessionDocMutation::EnsureAssistantTurn {
             assistant_id,
             user_turn_id,
@@ -1607,20 +1900,63 @@ pub(crate) fn mutate_loro_session_doc(
                 append_streaming_text_item(&map, "thought", text)?;
             }
         }
+        LoroSessionDocMutation::AppendAssistantItems {
+            assistant_id,
+            items,
+        } => {
+            if !items.is_empty()
+                && let Some(map) = find_history_entry_map(&history, assistant_id)
+            {
+                let list = get_or_create_items_list(&map)?;
+                for item in items {
+                    list.push(json_to_loro_value(item))
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+                returned_id = Some("matched".to_string());
+            }
+        }
+        LoroSessionDocMutation::FlipLocalFileToR2 {
+            file_id,
+            relay_file_id,
+            machine_id,
+            encryption,
+        } => {
+            if backfill::flip_local_file_in_loro_history(
+                &history,
+                file_id,
+                relay_file_id,
+                machine_id,
+                encryption.as_ref(),
+            )? {
+                returned_id = Some("flipped".to_string());
+            }
+        }
+        LoroSessionDocMutation::PromoteLocalImageToR2 {
+            local_image_id,
+            machine_id,
+            image_id,
+            size_bytes,
+            width,
+            height,
+        } => {
+            if backfill::promote_local_image_in_loro_doc(
+                &doc,
+                &history,
+                local_image_id,
+                machine_id,
+                image_id,
+                *size_bytes,
+                *width,
+                *height,
+            )? {
+                returned_id = Some("promoted".to_string());
+            }
+        }
         LoroSessionDocMutation::UpsertAssistantToolCall {
             assistant_id,
             tool_call_id,
-            title,
-            status,
-            kind,
-            raw_input,
-            raw_output,
-            content,
-            meta,
-            locations,
-            tool_name,
-            permission_request,
             now_ms,
+            ..
         } => {
             if let Some(map) = find_history_entry_map(&history, assistant_id) {
                 let items = get_or_create_items_list(&map)?;
@@ -1656,88 +1992,23 @@ pub(crate) fn mutate_loro_session_doc(
                         created
                     }
                 };
-                item_map
-                    .insert("status", status.as_str())
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                if matches!(status.as_str(), "completed" | "failed")
-                    && item_map.get("endedAtMs").is_none()
-                {
-                    item_map
-                        .insert("endedAtMs", *now_ms as i64)
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                // Plan the changes on this one tool before touching any payload
+                // fields. Writing and then deleting output would retain it in the oplog.
+                let Value::Object(before) = loro_to_json(&item_map.get_deep_value()) else {
+                    return Err(PortError::new(PortErrorKind::Internal, "invalid tool map"));
+                };
+                let mut next = before.clone();
+                update_tool_fields(&mut next, mutation);
+                for (key, value) in &next {
+                    if before.get(key) != Some(value) {
+                        item_map
+                            .insert(key, json_to_loro_value(value))
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                    }
                 }
-                if let Some(t) = title
-                    && !t.is_empty()
-                {
+                for key in before.keys().filter(|key| !next.contains_key(*key)) {
                     item_map
-                        .insert("title", t.as_str())
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                }
-                if let Some(k) = kind
-                    && !k.is_empty()
-                {
-                    item_map
-                        .insert("kind", k.as_str())
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                }
-                if let Some(ri) = raw_input {
-                    item_map
-                        .insert("rawInput", json_to_loro_value(ri))
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                }
-                if let Some(ro) = raw_output {
-                    item_map
-                        .insert("rawOutput", json_to_loro_value(ro))
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                }
-                if let Some(ct) = content {
-                    item_map
-                        .insert("content", json_to_loro_value(ct))
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                }
-                if let Some(incoming_meta) = meta {
-                    let merged = match item_map.get("_meta") {
-                        Some(ValueOrContainer::Value(v)) => {
-                            let mut existing = loro_to_json(&v);
-                            merge_json_objects(&mut existing, incoming_meta);
-                            existing
-                        }
-                        Some(ValueOrContainer::Container(c)) => match c.into_map() {
-                            Ok(m) => {
-                                let mut existing = loro_to_json(&m.get_deep_value());
-                                merge_json_objects(&mut existing, incoming_meta);
-                                existing
-                            }
-                            Err(_) => incoming_meta.clone(),
-                        },
-                        None => incoming_meta.clone(),
-                    };
-                    item_map
-                        .insert("_meta", json_to_loro_value(&merged))
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                }
-                if !locations.is_empty() {
-                    item_map
-                        .insert(
-                            "locations",
-                            json_to_loro_value(&Value::Array(locations.clone())),
-                        )
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                }
-                if let Some(tn) = tool_name
-                    && !tn.trim().is_empty()
-                {
-                    item_map
-                        .insert("toolName", tn.as_str())
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                }
-                if let Some(pr) = permission_request {
-                    let previous = item_map
-                        .get("permissionRequest")
-                        .map(|value| loro_to_json(&value.get_deep_value()));
-                    let request = permission_for_write(previous, pr);
-                    item_map
-                        .insert("permissionRequest", json_to_loro_value(&request))
+                        .delete(key)
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 }
             }
@@ -1777,6 +2048,19 @@ pub(crate) fn mutate_loro_session_doc(
                         json_to_loro_value(&Value::Array(plan_entries.clone())),
                     )
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            }
+        }
+        LoroSessionDocMutation::AddAssistantTokenUsage { assistant_id, add } => {
+            if let Some(map) = find_history_entry_map(&history, assistant_id) {
+                let existing = map
+                    .get("tokenUsage")
+                    .map(|val| loro_to_json(&val.get_deep_value()));
+                if let Some(next) =
+                    token_usage::add_session_turn_token_usage(existing.as_ref(), add)
+                {
+                    map.insert("tokenUsage", json_to_loro_value(&next))
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
             }
         }
         LoroSessionDocMutation::ApplySubagentEvent {
@@ -1826,6 +2110,12 @@ pub(crate) fn mutate_loro_session_doc(
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
             }
         }
+        LoroSessionDocMutation::SetAssistantFileDiff {
+            assistant_id,
+            file_diff,
+        } => {
+            file_diff::set_assistant_file_diff_in_loro(&history, assistant_id, file_diff)?;
+        }
         LoroSessionDocMutation::ReplaceEditableTail {
             from_turn_id,
             turn_id,
@@ -1833,6 +2123,7 @@ pub(crate) fn mutate_loro_session_doc(
             text,
             input_config,
             timestamp,
+            e2ee_intent,
         } => {
             let (start, _) =
                 find_history_entry_index_and_map(&history, from_turn_id).ok_or_else(|| {
@@ -1862,6 +2153,8 @@ pub(crate) fn mutate_loro_session_doc(
                 None,
                 input_config,
                 timestamp,
+                e2ee_intent.as_deref(),
+                None,
             )?;
         }
         LoroSessionDocMutation::FinishAssistantTurn {
@@ -1883,10 +2176,9 @@ pub(crate) fn mutate_loro_session_doc(
         }
         LoroSessionDocMutation::PromoteFirstQueuedMessage { .. }
         | LoroSessionDocMutation::EnqueueMqMessage { .. }
-        | LoroSessionDocMutation::WithdrawMqMessage { .. } => {
-            unreachable!(
-                "PromoteFirstQueuedMessage/EnqueueMqMessage/WithdrawMqMessage handled above"
-            )
+        | LoroSessionDocMutation::WithdrawMqMessage { .. }
+        | LoroSessionDocMutation::WithdrawUserDraft { .. } => {
+            unreachable!("queue mutations handled above")
         }
         LoroSessionDocMutation::AppendUserTurn {
             turn_id,
@@ -1908,6 +2200,41 @@ pub(crate) fn mutate_loro_session_doc(
                 items.as_deref(),
                 input_config,
                 timestamp,
+                None,
+                None,
+            )?;
+            if !inserted {
+                if let Some(slot) = reusable {
+                    *slot.lock() = Some(doc);
+                }
+                return Ok(Some(existing_status));
+            }
+            returned_id = Some(existing_status);
+        }
+        LoroSessionDocMutation::AppendSignedUserTurn {
+            turn_id,
+            user_id,
+            author,
+            status,
+            text,
+            items,
+            input_config,
+            timestamp,
+            e2ee_intent,
+            derived_from,
+        } => {
+            let (inserted, existing_status) = write::append_user_turn_to_loro_history(
+                &history,
+                turn_id,
+                user_id,
+                author.as_ref(),
+                status,
+                text,
+                items.as_deref(),
+                input_config,
+                timestamp,
+                e2ee_intent.as_deref(),
+                derived_from.as_ref(),
             )?;
             if !inserted {
                 if let Some(slot) = reusable {
@@ -1963,6 +2290,12 @@ pub(crate) fn mutate_loro_session_doc(
                 returned_id = Some(continuation_turn_id.clone());
             }
         }
+        LoroSessionDocMutation::UpsertWorktreeScript {
+            entry,
+            before_turn_id,
+        } => {
+            worktree_script::upsert(&history, entry, before_turn_id.as_deref())?;
+        }
         LoroSessionDocMutation::UpsertSystemNotice {
             notice_id,
             entry,
@@ -2007,6 +2340,191 @@ pub(crate) fn mutate_loro_session_doc(
                     meta,
                 )?;
                 returned_id = Some(notice_id.clone());
+            }
+        }
+        LoroSessionDocMutation::UpsertThreadGoal {
+            goal,
+            target_turn_id,
+            fallback_id,
+            timestamp,
+        } => {
+            let Some(thread_id) = goal.get("threadId").and_then(Value::as_str) else {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "goal missing threadId",
+                ));
+            };
+            let mut replaced = false;
+            let mut target_idx: Option<usize> = None;
+            let mut fallback_idx: Option<usize> = None;
+            for idx in 0..history.len() {
+                if let Some(ValueOrContainer::Container(c)) = history.get(idx)
+                    && let Ok(map) = c.into_map()
+                {
+                    let role = map.get("role").and_then(|v| match v {
+                        ValueOrContainer::Value(LoroValue::String(s)) => Some(s.to_string()),
+                        _ => None,
+                    });
+                    if role.as_deref() == Some("assistant") {
+                        let entry_id = map.get("id").and_then(|v| match v {
+                            ValueOrContainer::Value(LoroValue::String(s)) => Some(s.to_string()),
+                            _ => None,
+                        });
+                        if target_turn_id.is_some()
+                            && target_turn_id.as_deref() == entry_id.as_deref()
+                        {
+                            target_idx = Some(idx);
+                        }
+                        let finished = matches!(
+                            map.get("finished"),
+                            Some(ValueOrContainer::Value(LoroValue::Bool(true)))
+                        );
+                        let has_ended_at = matches!(
+                            map.get("endedAt"),
+                            Some(ValueOrContainer::Value(
+                                LoroValue::I64(_) | LoroValue::Double(_)
+                            ))
+                        );
+                        if !finished && !has_ended_at {
+                            fallback_idx = Some(idx);
+                        }
+                    }
+                    // Mutate only goal items in place so sibling LoroText/LoroMap containers
+                    // stay intact for in-flight streaming text and tool-call updates.
+                    if let Some(ValueOrContainer::Container(ic)) = map.get("items")
+                        && let Ok(items_list) = ic.into_list()
+                    {
+                        let mut ops: Vec<(usize, bool)> = Vec::new();
+                        for item_idx in 0..items_list.len() {
+                            let item_json = match items_list.get(item_idx) {
+                                Some(ValueOrContainer::Value(v)) => loro_to_json(&v),
+                                Some(ValueOrContainer::Container(c)) => match c.into_map() {
+                                    Ok(item_map) => loro_to_json(&item_map.get_deep_value()),
+                                    Err(_) => continue,
+                                },
+                                None => continue,
+                            };
+                            if item_json.get("type").and_then(Value::as_str) == Some("goal") {
+                                if item_json.get("threadId").and_then(Value::as_str)
+                                    == Some(thread_id)
+                                {
+                                    ops.push((item_idx, true));
+                                } else if item_json.get("status").and_then(Value::as_str)
+                                    == Some("cleared")
+                                {
+                                    ops.push((item_idx, false));
+                                }
+                            }
+                        }
+                        for (item_idx, is_match) in ops.into_iter().rev() {
+                            items_list.delete(item_idx, 1).map_err(|e| {
+                                PortError::new(PortErrorKind::Internal, e.to_string())
+                            })?;
+                            if is_match {
+                                items_list
+                                    .insert(item_idx, json_to_loro_value(goal))
+                                    .map_err(|e| {
+                                        PortError::new(PortErrorKind::Internal, e.to_string())
+                                    })?;
+                                replaced = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !replaced {
+                if let Some(idx) = target_idx.or(fallback_idx)
+                    && let Some(ValueOrContainer::Container(c)) = history.get(idx)
+                    && let Ok(map) = c.into_map()
+                {
+                    let list = get_or_create_items_list(&map)?;
+                    list.push(json_to_loro_value(goal))
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                } else {
+                    let fb = json!({
+                        "id": fallback_id,
+                        "role": "assistant",
+                        "timestamp": timestamp,
+                        "finished": true,
+                        "fileDiff": [],
+                        "items": [goal],
+                    });
+                    let map = history
+                        .push_container(LoroMap::new())
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                    write_history_entry_map_from_json(&map, &fb)?;
+                }
+            }
+            returned_id = Some(thread_id.to_owned());
+        }
+        LoroSessionDocMutation::ClearThreadGoal {
+            thread_id,
+            updated_at,
+        } => {
+            let mut matched = false;
+            for idx in 0..history.len() {
+                if let Some(ValueOrContainer::Container(c)) = history.get(idx)
+                    && let Ok(map) = c.into_map()
+                    && let Some(ValueOrContainer::Container(ic)) = map.get("items")
+                    && let Ok(items_list) = ic.into_list()
+                {
+                    let mut to_replace: Vec<(usize, Value)> = Vec::new();
+                    for item_idx in 0..items_list.len() {
+                        match items_list.get(item_idx) {
+                            Some(ValueOrContainer::Container(c)) => {
+                                if let Ok(item_map) = c.into_map() {
+                                    let item_json = loro_to_json(&item_map.get_deep_value());
+                                    if item_json.get("type").and_then(Value::as_str) == Some("goal")
+                                        && item_json.get("threadId").and_then(Value::as_str)
+                                            == Some(thread_id)
+                                        && item_json.get("status").and_then(Value::as_str)
+                                            != Some("cleared")
+                                    {
+                                        item_map.insert("status", "cleared").map_err(|e| {
+                                            PortError::new(PortErrorKind::Internal, e.to_string())
+                                        })?;
+                                        item_map.insert("updatedAt", *updated_at as f64).map_err(
+                                            |e| {
+                                                PortError::new(
+                                                    PortErrorKind::Internal,
+                                                    e.to_string(),
+                                                )
+                                            },
+                                        )?;
+                                        matched = true;
+                                    }
+                                }
+                            }
+                            Some(ValueOrContainer::Value(v)) => {
+                                let mut item_json = loro_to_json(&v);
+                                if item_json.get("type").and_then(Value::as_str) == Some("goal")
+                                    && item_json.get("threadId").and_then(Value::as_str)
+                                        == Some(thread_id)
+                                    && item_json.get("status").and_then(Value::as_str)
+                                        != Some("cleared")
+                                    && let Some(obj) = item_json.as_object_mut()
+                                {
+                                    obj.insert("status".to_owned(), json!("cleared"));
+                                    obj.insert("updatedAt".to_owned(), json!(updated_at));
+                                    to_replace.push((item_idx, item_json));
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    for (item_idx, updated) in to_replace.into_iter().rev() {
+                        items_list
+                            .delete(item_idx, 1)
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                        items_list
+                            .insert(item_idx, json_to_loro_value(&updated))
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                        matched = true;
+                    }
+                }
+            }
+            if matched {
+                returned_id = Some(thread_id.clone());
             }
         }
         LoroSessionDocMutation::EnsurePreparedHistoryEntries { entries } => {
@@ -2111,15 +2629,6 @@ pub(crate) fn discard_legacy_machine_flock_session_commands(
     Ok(discarded_flock_rows)
 }
 
-pub(crate) fn drain_machine_flock_session_commands(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    machine_id: &str,
-) -> PortResult<Vec<MachineFlockSessionCommand>> {
-    discard_legacy_machine_flock_session_commands(hub, workspace_id, machine_id)
-        .map(|_count| Vec::new())
-}
-
 pub(crate) fn encode_session_presence(
     machine_id: &str,
     instance_id: &str,
@@ -2163,5 +2672,116 @@ pub(crate) fn encode_session_presence(
     }
 }
 
+fn apply_upsert_thread_goal_entries(
+    entries: &mut [Value],
+    goal: &Value,
+    target_turn_id: Option<&str>,
+    fallback_id: &str,
+    timestamp: &str,
+) -> Vec<Value> {
+    let Some(thread_id) = goal.get("threadId").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let mut replaced = false;
+    let mut changed = Vec::new();
+    for entry in entries.iter_mut() {
+        let Some(items) = entry.get_mut("items").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut entry_changed = false;
+        let mut next_items = Vec::with_capacity(items.len());
+        for item in items.iter() {
+            if item.get("type").and_then(Value::as_str) == Some("goal") {
+                if item.get("threadId").and_then(Value::as_str) == Some(thread_id) {
+                    next_items.push(goal.clone());
+                    replaced = true;
+                    entry_changed = true;
+                    continue;
+                }
+                if item.get("status").and_then(Value::as_str) == Some("cleared") {
+                    entry_changed = true;
+                    continue;
+                }
+            }
+            next_items.push(item.clone());
+        }
+        if entry_changed {
+            *items = next_items;
+            changed.push(entry.clone());
+        }
+    }
+    if !replaced {
+        let target_idx = target_turn_id
+            .and_then(|tid| {
+                entries.iter().position(|e| {
+                    e.get("role").and_then(Value::as_str) == Some("assistant")
+                        && e.get("id").and_then(Value::as_str) == Some(tid)
+                })
+            })
+            .or_else(|| {
+                entries.iter().rposition(|e| {
+                    e.get("role").and_then(Value::as_str) == Some("assistant")
+                        && e.get("finished").and_then(Value::as_bool) != Some(true)
+                        && !e.get("endedAt").is_some_and(Value::is_number)
+                })
+            });
+        if let Some(idx) = target_idx {
+            let entry = &mut entries[idx];
+            if let Some(obj) = entry.as_object_mut() {
+                let items = obj
+                    .entry("items".to_owned())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = items.as_array_mut() {
+                    arr.push(goal.clone());
+                } else {
+                    *items = Value::Array(vec![goal.clone()]);
+                }
+            }
+            changed.push(entry.clone());
+        } else {
+            changed.push(json!({
+                "id": fallback_id,
+                "role": "assistant",
+                "timestamp": timestamp,
+                "finished": true,
+                "fileDiff": [],
+                "items": [goal],
+            }));
+        }
+    }
+    changed
+}
+
+fn apply_clear_thread_goal_entries(
+    entries: &mut [Value],
+    thread_id: &str,
+    updated_at: u64,
+) -> Vec<Value> {
+    let mut changed = Vec::new();
+    for entry in entries.iter_mut() {
+        let Some(items) = entry.get_mut("items").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut entry_changed = false;
+        for item in items.iter_mut() {
+            if item.get("type").and_then(Value::as_str) == Some("goal")
+                && item.get("threadId").and_then(Value::as_str) == Some(thread_id)
+                && item.get("status").and_then(Value::as_str) != Some("cleared")
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.insert("status".to_owned(), json!("cleared"));
+                obj.insert("updatedAt".to_owned(), json!(updated_at));
+                entry_changed = true;
+            }
+        }
+        if entry_changed {
+            changed.push(entry.clone());
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod goal_tests;
 #[cfg(test)]
 mod tests;

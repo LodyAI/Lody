@@ -2,7 +2,7 @@
 
 Rules bind callers too. [Background](../../../../.agents/docs/components-package.md).
 
-- Direct ordinary attachment uploads require trusted mode admission for the current account and workspace before sending source bytes; a provisional runtime is not that proof. Protected attachment failures never enable ordinary HTTP or plaintext local fallback.
+- Direct ordinary attachment uploads require trusted mode admission for the current account and workspace before sending source bytes; a provisional runtime is not that proof. Protected attachment failures never enable ordinary HTTP or plaintext local fallback. `uploadSessionImage` accepts only branded `CanonicalSessionImageFile` values produced by single-read magic-byte sniffing and starts `authorizePlaintextAttachmentUpload` synchronously.
 - Send/cancel/RPC await local commits, never Repo flush; interrupt follows turn write. Save `humanInputReceipts` before activation; RPC is redundant.
 - Encrypted sends refuse a host-verified machine withdrawal before any write. [Gate](../../../../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md#sender-withdrawal-gate).
 - Retry immutable Roost input; absent receipts stay unknown. Direct browser Roost writes follow [conversation-view rules](conversation-view/AGENTS.md).
@@ -149,6 +149,7 @@ shells supply `window.__LODY_CLIPBOARD__` (Android WebView denies the web API).
   `formatAgentRateLimitWindowLabel`, even when duration/utilization/reset match.
 - Before creating top-level or child sessions, call `filterAcpSessionConfigOptionValues()`
   so cached values outside the current selector schema are neither dispatched nor persisted.
+- Stage-1 `buildAcpSelectorOptions` stays catalog-only under authoritative capabilities; Stage-2 `resolveAcpSessionConfigSelection` owns unlisted Role-model preservation and enriched selector options.
 
 ## Machine access and Cloud Machine permissions
 

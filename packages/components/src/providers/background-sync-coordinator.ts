@@ -555,7 +555,9 @@ export function createBackgroundSyncCoordinator(
       }
     }
     const recentlySynced =
-      started && !paused ? registry.getRecentlySynced(clock.now(), policy.freshnessTtlMs) : undefined;
+      started && !paused
+        ? registry.getRecentlySynced(clock.now(), policy.freshnessTtlMs)
+        : undefined;
     for (const snap of candidates) {
       latest.set(snap.sessionId, snap);
       evaluate(snap.sessionId, recentlySynced);

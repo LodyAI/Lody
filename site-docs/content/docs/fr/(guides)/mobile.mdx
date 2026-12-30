@@ -1,6 +1,6 @@
 ---
 title: Accès mobile
-description: Installez les apps 100 % natives Lody pour iOS (Swift) et Android (Kotlin/Compose) sur téléphones et tablettes pour lancer des sessions, relire des diffs, utiliser GenUI, gérer PR et automatisations, éditer Today et configurer votre espace de travail.
+description: "Installez les apps natives Lody pour iOS et Android pour lancer des sessions, relire les diffs, valider les actions, gérer PR et notes Today."
 ---
 
 # Accès mobile
@@ -13,7 +13,8 @@ Les clients Lody sur **iOS** et **Android** sont désormais des **apps 100 % nat
 <Tab value="iOS">
 
 - **Installation :** [Télécharger sur l'App Store](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) pour iPhone et iPad, ou rejoindre [TestFlight](https://testflight.apple.com/join/unptfXM3) pour les versions en avant-première.
-- **Activités en direct et Dynamic Island :** suivez l'avancement des agents sur l'écran verrouillé et la Dynamic Island, et validez ou refusez les permissions directement depuis la notification sans rouvrir l'app.
+- **Activités en direct et Dynamic Island :** suivez vos exécutions d'agents en parallèle en temps réel sur l'écran verrouillé et la Dynamic Island ; touchez une notification pour ouvrir Lody, consulter la commande complète et le diff, puis confirmer.
+- Recherchez Lody dans la galerie des **widgets de l’écran d’accueil**. Choisissez **Avancement des conversations**, **Utilisation des jetons** ou **Quotas d'agents**, en petit ou moyen format. Touchez le widget pour ouvrir Lody et actualiser les données de l’espace de travail standard actif. Elles sont masquées après 15 minutes sans mise à jour.
 - **Extension de partage et Universal Links :** partagez texte, liens, captures ou fichiers depuis n'importe quelle app iOS vers Lody (même hors ligne via la boîte de réception locale), et ouvrez tout lien `https://lody.ai/<workspace>/sessions/<id>` directement dans la bonne conversation et le bon onglet.
 - **Ergonomie native iOS et iPadOS :** navigation Liquid Glass, mise en page adaptative sur iPad, sélection à deux doigts dans les archives, **lecture vocale** (**Paramètres → Préférences → Langue de lecture**) et icônes d'app personnalisées (**Paramètres → Préférences**).
 
@@ -38,22 +39,26 @@ Les clients Lody sur **iOS** et **Android** sont désormais des **apps 100 % nat
 - **Panneau des messages en file d'attente :** mettez des instructions en file pendant que l'agent travaille, puis déployez le panneau au-dessus du compositeur pour **Orienter / Envoyer maintenant**, **Éditer** dans le compositeur principal, réordonner ou supprimer des entrées.
 - **Approuver les permissions et répondre aux questions :** débloquez vos agents depuis n'importe où grâce aux feuilles natives d'autorisation et de questions.
 
+Vous exécutez des branches Git en parallèle sur macOS, Windows et Linux et les débloquez depuis iOS ou Android ? Consultez [Une alternative mobile à Conductor pour les worktrees Git en parallèle](/fr/blog/guides/mobile-conductor-alternative/).
+
 ### Relire le code, les médias, les PR et les automatisations
 
 - **Diffs, commentaires de ligne et fichiers de projet :** consultez les [diffs](/fr/docs/diff-viewer) par tour, laissez des commentaires ligne par ligne ou ouvrez **Projets → Fichiers** pour parcourir l'arborescence et prévisualiser du code sans ouvrir de session.
-- **Cartes GenUI natives :** interagissez avec les estimateurs, graphiques, schémas et boutons [GenUI](/fr/docs/genui) affichés avec des composants natifs iOS et Android au cœur du fil.
+- **Cartes GenUI natives (les 69 composants) :** interagissez avec l'ensemble des 69 composants [GenUI](/fr/docs/genui/) — dont les organigrammes, tableaux, diffs de code, frises chronologiques, estimateurs, graphiques et boutons d'action — affichés nativement sur iOS et Android.
 - **Piles d'images, lecteur vidéo natif et Partage en image :** faites défiler les piles d'images envoyées par les agents, zoomez sur les originaux en plein écran (Copier / Enregistrer / Partager), lisez les vidéos locales dans le lecteur natif, téléchargez des fichiers distants volumineux ou sélectionnez des tours pour exporter une carte PNG **Partager en image**.
-- **PR, aperçus distants et Automations :** consultez les PR GitHub et GitLab liées (statut **Merge Queue `Queued`**, Merge, Ready for review, commentaires, dissociation), ouvrez les [aperçus en direct](/fr/docs/preview) Quick Tunnel dans l'app et suivez ou reprenez la [Livraison auto et les Automations](/fr/docs/automations) depuis la conversation.
+- **Vue d'ensemble native des Pull Requests, aperçus en direct et Automations :** parcourez les PR et MR ouvertes entre vos dépôts dans la vue d'ensemble native des Pull Requests, consultez les PR GitHub et GitLab liées (statut **Merge Queue `Queued`**, Merge, Ready for review, commentaires, dissociation), ouvrez les [aperçus en direct](/fr/docs/preview/) Quick Tunnel dans l'app et suivez ou reprenez la [Livraison auto et les Automations](/fr/docs/automations/) depuis la conversation.
 
 ### Gérer Today, les planifications et les paramètres d'espace
 
-- **Today et tâches planifiées :** ouvrez [Today](/fr/docs/today) depuis la barre supérieure pour éditer vos notes quotidiennes, insérer des mentions `@` et **Convertir en tâche** ; consultez, créez, mettez en pause ou modifiez vos [tâches planifiées](/fr/docs/scheduled-tasks).
+- **Today et tâches planifiées :** ouvrez [Today](/fr/docs/today-notes) depuis la barre supérieure pour éditer vos notes quotidiennes, insérer des mentions `@` et **Convertir en tâche** ; consultez, créez, mettez en pause ou modifiez vos [tâches planifiées](/fr/docs/scheduled-tasks).
 - **Paramètres complets alignés sur le bureau :** gérez **Général et Membres**, **Machines** (état en ligne, partage d'équipe, **Ping** de latence à la demande), **Projets** (scripts Setup/Cleanup de worktree, surcharges MCP par défaut du projet, synchronisation/import de l'historique local), **Intégrations Git** (GitHub et GitLab), **Fournisseurs d'IA** (quotas en direct, actualisation des modèles, connexion ACP), **Rôles d'agent** (édition multi-machines complète), **Prompts** et **Utilisation IA**. *(L'ajout ou l'édition des définitions de serveurs MCP d'espace reste sur bureau, web ou CLI, tandis que l'activation MCP par conversation et par projet fonctionne directement sur mobile.)*
 - **Vue d'équipe, lecture hors ligne et reconnexion transparente :** basculez entre **Mes tâches** et **Tâches d'équipe** (avec filtre par coéquipier), supprimez des sessions archivées par lot, lisez vos conversations et diffs en cache hors ligne et laissez Lody se reconnecter automatiquement au retour au premier plan.
 
 ## Notifications push
 
-Activez les alertes dans **Paramètres → Préférences → Notifications** pour être averti dès qu'un tour se termine ou qu'une approbation est attendue. Consultez [Notifications](/fr/docs/notification) pour toutes les règles.
+Activez les alertes dans **Paramètres → Préférences → Notifications** pour être averti dès qu'un tour se termine ou qu'une approbation est attendue. Consultez [Notifications](/fr/docs/notification/) pour toutes les règles.
+
+Vous comparez Lody à Claude Code `/rc`, au jumelage ChatGPT Desktop, à SSH + `tmux` sur Tailscale et à Happy ? Lisez [Contrôler Claude Code et Codex à distance depuis son téléphone](/fr/blog/guides/remote-control-claude-code-codex-from-phone/).
 
 <NotificationPreview locale="fr" variant="mobile" />
 
@@ -73,7 +78,7 @@ Exportez à tout moment des journaux locaux assainis depuis **Paramètres → Di
   <Card href="/fr/docs/notification" title="Notifications">
     Configurez les alertes bureau, navigateur et mobile pour les livraisons et approbations.
   </Card>
-  <Card href="/fr/docs/today" title="Today (Notes quotidiennes)">
+  <Card href="/fr/docs/today-notes" title="Today (Notes quotidiennes)">
     Notez vos idées et convertissez des puces en tâches d'agent sur bureau, web et mobile.
   </Card>
   <Card href="/fr/docs/agent-roles" title="Rôles d'agent">
@@ -81,5 +86,11 @@ Exportez à tout moment des journaux locaux assainis depuis **Paramètres → Di
   </Card>
   <Card href="/fr/docs/machines" title="Machines et connexions">
     Découvrez comment postes fixes, serveurs distants et machines partagées exécutent vos sessions mobiles.
+  </Card>
+  <Card href="/fr/blog/guides/remote-control-claude-code-codex-from-phone/" title="Contrôler Claude Code et Codex depuis votre téléphone">
+    Comparez les apps officielles, SSH + tmux, Happy et Lody pour diffs et validations mobiles.
+  </Card>
+  <Card href="/fr/blog/guides/mobile-conductor-alternative/" title="Alternative mobile à Conductor pour worktrees Git parallèles">
+    Comparez les espaces de worktrees parallèles sur macOS, Windows, Linux, iOS et Android.
   </Card>
 </Cards>

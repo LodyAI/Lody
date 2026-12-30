@@ -50,6 +50,8 @@ lody dsh plugin remove <package> --agent-config <configId>
 - Omite `--agent-config` en una terminal interactiva para elegir entre los proveedores DSH locales.
 - **No** pases `--profile` / `-p`; Lody enlaza el perfil directamente al proveedor seleccionado.
 
+Para la configuración de escritorio, el emparejamiento por QR con Tailscale y `dsh web`, y cómo ejecutar DeepSeek Harness en escritorio, móvil y hosts compartidos, consulta [DeepSeek Harness en escritorio, móvil y hosts compartidos](/es/blog/guides/deepseek-harness-desktop-mobile-remote/).
+
 ## lody agent-role
 
 Inspecciona [Roles de agente](/es/docs/agent-roles) o propón crear/actualizar un Rol de tu propiedad. Las propuestas aparecen como una tarjeta de confirmación dentro de una sesión activa (`--session <id>` o `LODY_SESSION_ID`); haz clic en **Guardar** en Lody para aplicarlas.
@@ -98,7 +100,7 @@ lody mcp auth status
 
 ## lody today
 
-Lee, busca, edita y exporta notas diarias de esquema de [Today](/es/docs/today). Las referencias de nodos aceptan enlaces canónicos `lody://today/<userId>/<YYYY-MM-DD>?workspace=<id>&focus=<treeId>`, enlaces web en la nube o `TreeID` directos dentro de una misma página, y siguen automáticamente los nodos movidos a otro día.
+Lee, busca, edita y exporta notas diarias de esquema de [Today](/es/docs/today-notes). Las referencias de nodos aceptan enlaces canónicos `lody://today/<userId>/<YYYY-MM-DD>?workspace=<id>&focus=<treeId>`, enlaces web en la nube o `TreeID` directos dentro de una misma página, y siguen automáticamente los nodos movidos a otro día.
 
 | Subcomando | Propósito |
 | --- | --- |

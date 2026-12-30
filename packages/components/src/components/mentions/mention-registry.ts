@@ -34,6 +34,10 @@ import {
   type AgentRoleMentionItem,
 } from '@/components/mentions/mention-agent-role-source';
 import {
+  selectBotMentionCandidates,
+  type BotMentionItem,
+} from '@/components/mentions/mention-bot-source';
+import {
   formatAttachmentMentionToken,
   selectAttachmentMentionCandidates,
   type ComposerAttachmentMentionItem,
@@ -61,7 +65,8 @@ export type MentionCategoryId =
   | 'command'
   | 'prompt_shortcut'
   | 'session'
-  | 'agent_role';
+  | 'agent_role'
+  | 'bot';
 
 export type MentionIcon =
   | 'attachment'
@@ -73,7 +78,8 @@ export type MentionIcon =
   | 'command'
   | 'prompt_shortcut'
   | 'session'
-  | 'agent_role';
+  | 'agent_role'
+  | 'bot';
 
 export type MentionCategoryStatus = 'ready' | 'loading' | 'error' | 'disabled';
 
@@ -684,8 +690,7 @@ export function toAgentRoleCandidate(
   const emoji = getAgentRoleEmoji(role);
   const { availability } = item;
   const needsEdit =
-    availability.kind === 'unavailable' &&
-    (availability.reason === 'model_unavailable' || availability.reason === 'mode_unavailable');
+    availability.kind === 'unavailable' && availability.reason === 'mode_unavailable';
   return {
     // The range payload is the stable Role id; the text only carries the token
     // derived from the name, which its owner may rename at any time.
@@ -730,6 +735,57 @@ export function buildAgentRoleCandidates(
   return selectAgentRoleMentionCandidates(items, term, limit).map((item) =>
     toAgentRoleCandidate(item, availabilityText?.(item))
   );
+}
+
+export function buildBotCandidates(
+  items: readonly BotMentionItem[],
+  term: string,
+  labels: {
+    personalAssistantHint: (ownerName: string) => string;
+    teamBotHint: (ownerName?: string) => string;
+    myBotHint: string;
+    requiresApproval: string;
+    directChatAvailable: string;
+    ownerRowLabel: string;
+    botNameRowLabel: string;
+  },
+  limit?: number
+): MentionCandidate[] {
+  return selectBotMentionCandidates(items, term, limit).map((item) => {
+    const hint = item.isColleaguePrimary
+      ? labels.personalAssistantHint(item.ownerName ?? item.label)
+      : item.isSharedSpecialist
+        ? labels.teamBotHint(item.ownerName)
+        : labels.myBotHint;
+    const rows: Array<{ label: string; value: string }> = [];
+    if (item.ownerName) {
+      rows.push({ label: labels.ownerRowLabel, value: item.ownerName });
+    }
+    if (item.isColleaguePrimary && item.bot.name && item.bot.name !== item.label) {
+      rows.push({ label: labels.botNameRowLabel, value: item.bot.name });
+    }
+    return {
+      value: item.value,
+      label: item.slug,
+      insertText: `${MENTION_TRIGGER}${item.slug}`,
+      kind: 'bot',
+      icon: 'bot',
+      title: item.label,
+      hint,
+      detail: {
+        title: item.label,
+        meta: [
+          item.isColleaguePrimary
+            ? labels.requiresApproval
+            : item.isSharedSpecialist
+              ? labels.directChatAvailable
+              : labels.myBotHint,
+        ],
+        ...(item.bot.description ? { description: item.bot.description } : {}),
+        ...(rows.length > 0 ? { rows } : {}),
+      },
+    };
+  });
 }
 
 export function toCommandCandidate(
@@ -818,6 +874,9 @@ export type MentionCategorySources = {
   agentRole?: SourceState & {
     items: readonly AgentRoleMentionItem[];
   };
+  bot?: SourceState & {
+    items: readonly BotMentionItem[];
+  };
 };
 
 export type MentionSourceKey = keyof MentionCategorySources;
@@ -828,7 +887,8 @@ export type MentionSourceKey = keyof MentionCategorySources;
  */
 export function useMentionCategories(sources: MentionCategorySources): MentionCategory[] {
   const { t } = useTranslation();
-  const { attachment, file, issuePr, skill, command, promptShortcut, session, agentRole } = sources;
+  const { attachment, file, issuePr, skill, command, promptShortcut, session, agentRole, bot } =
+    sources;
 
   // Partitioned once: the cache holds both types, and re-splitting it inside
   // `getCandidates` would walk the whole list twice on every keystroke.
@@ -978,6 +1038,39 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
       });
     }
 
+    if (bot?.enabled) {
+      categories.push({
+        id: 'bot',
+        namespace: 'bot',
+        label: t('mention.category.bot.label', 'Bots'),
+        icon: 'bot',
+        ...sourceCategoryFields('bot', bot),
+        getCandidates: (term, limit) =>
+          buildBotCandidates(
+            bot.items,
+            term,
+            {
+              personalAssistantHint: (ownerName) =>
+                t('mention.bot.personalAssistantHint', '{{name}}’s assistant', {
+                  name: ownerName,
+                }),
+              teamBotHint: (ownerName) =>
+                ownerName
+                  ? t('mention.bot.teamBotByOwnerHint', 'Team Bot · by {{name}}', {
+                      name: ownerName,
+                    })
+                  : t('mention.bot.teamBotHint', 'Team Bot'),
+              myBotHint: t('mention.bot.myBotHint', 'My Bot'),
+              requiresApproval: t('mention.bot.requiresApproval', 'Notify or request help'),
+              directChatAvailable: t('mention.bot.directChatAvailable', 'Team shared'),
+              ownerRowLabel: t('mention.bot.ownerLabel', 'Owner'),
+              botNameRowLabel: t('mention.bot.botNameLabel', 'Assistant'),
+            },
+            limit
+          ),
+      });
+    }
+
     if (promptShortcut?.enabled) {
       categories.push({
         id: 'prompt_shortcut',
@@ -1006,6 +1099,7 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
   }, [
     attachment,
     agentRole,
+    bot,
     command,
     promptShortcut,
     file,

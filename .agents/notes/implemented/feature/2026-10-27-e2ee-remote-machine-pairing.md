@@ -39,6 +39,17 @@ original storage only. Mobile enables it with its build configuration. Private W
 must pass `remoteMachineEndpoints` to `personalEntry` and forward the ports input;
 that composition is outside this repository.
 
+## Rust CLI upgrades
+
+The v2 command has no content route. A new machine cannot mint a grant until
+approval, which can revoke the working TS device. Rust therefore checks the
+relay's content bucket header before preparing a replacement. Older TS clients
+validate the entire display JSON strictly, so adding a field there would hide
+the account and workspace they display. A missing header leaves the old device
+usable but delays upgrades even on compatible deployments until the relay reports
+its route. The hint grants no access. The machine checks the bucket on its own
+Streams grant as well. Neither check migrates encrypted history.
+
 ## Service access and running
 
 The machine generates and protects a random per-workspace credential before preparation; only its hash is relayed. The backend activates it as a machine service credential after verified admission (or explicit confirmation of the same active device). It is never a Better Auth API key. Each narrow request derives its account from that grant and checks workspace/genesis, the bound active device/machine/member, account and workspace deletion fences, and projection/checkpoint agreement. It cannot authenticate ordinary account APIs or manage the workspace.
@@ -56,9 +67,10 @@ stopped must not offer its old identity again. Before a new offer, the CLI retir
 workspace's identity when it is known revoked: the daemon's device-bound
 `revoked-device.json`, written from the exact `e2ee_device_revoked` answer to its own
 credential, or the same exact answer to a probe made with the retained credential at
-pairing time. The original device file is renamed for historical evidence, never deleted
-or reused, and the existing replacement path creates a new signing and encryption
-identity. Any other probe outcome is unknown and keeps the identity. Membership, content
+pairing time. The original device file is renamed and never reused, and the existing
+replacement path creates a new signing and encryption identity. Since 2026-12-23 the
+renamed file is no longer kept as evidence: once `activation.json` names the new
+identity, it is deleted with that identity's credential and runtime directory. Any other probe outcome is unknown and keeps the identity. Membership, content
 and other workspaces are untouched, unlike member removal. A desktop that still receives
 a reused historical key reports `e2ee_pairing_key_revoked` instead of `invalid-input`,
 and the page asks for a new identity. Local pairing has no cloud probe and relies on the

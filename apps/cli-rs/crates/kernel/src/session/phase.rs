@@ -71,7 +71,8 @@ impl SessionPhase {
 pub struct SessionState {
     pub session_id: String,
     pub workspace_encrypted: bool,
-    pub permission_timeout_ms: u64,
+    #[serde(default)]
+    pub permission_timeout_ms: Option<u64>,
     pub has_worktree_or_project: bool,
     pub is_delegated_child: bool,
     pub default_requester_user_id: String,
@@ -126,7 +127,7 @@ impl SessionState {
         };
         match self.native_activity {
             NativeSessionActivity::Running | NativeSessionActivity::Background => true,
-            NativeSessionActivity::Idle => false,
+            NativeSessionActivity::Idle | NativeSessionActivity::RequiresAction => false,
             NativeSessionActivity::Unsupported => retained_turn
                 .as_ref()
                 .and_then(|r| r.late_activity_until_ms)
@@ -139,6 +140,16 @@ impl SessionState {
             self.phase,
             SessionPhase::Idle { .. } | SessionPhase::Archived
         ) || self.has_live_out_of_turn_work(now_ms)
+            || matches!(
+                (&self.phase, self.native_activity),
+                (
+                    SessionPhase::Idle {
+                        warm_agent: Some(_),
+                        ..
+                    },
+                    NativeSessionActivity::RequiresAction
+                )
+            )
     }
 
     pub fn is_busy(&self) -> bool {
@@ -164,8 +175,31 @@ impl SessionState {
         }
     }
 
-    /// Returns `true` if `requested_turn_id` targets the currently active turn (or live
-    /// out-of-turn retained work).
+    /// Generation of the warm agent performing live out-of-turn work, if any.
+    fn live_out_of_turn_generation(&self, now_ms: u64) -> Option<Generation> {
+        if !self.has_live_out_of_turn_work(now_ms) {
+            return None;
+        }
+        match &self.phase {
+            SessionPhase::Idle {
+                retained_turn: Some(r),
+                warm_agent: Some(_),
+            } => Some(r.generation),
+            SessionPhase::Idle {
+                retained_turn: None,
+                warm_agent: Some(_),
+            } => self
+                .next_generation
+                .0
+                .checked_sub(1)
+                .filter(|&g| g > 0)
+                .map(Generation),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `requested_turn_id` targets the active turn or live out-of-turn work.
+    /// Blank targets never match; `Idle { retained_turn: None }` accepts any non-blank target while live.
     pub fn cancel_target_matches(&self, requested_turn_id: &str) -> bool {
         match &self.phase {
             SessionPhase::Preparing { invocation, .. } => {
@@ -187,8 +221,11 @@ impl SessionState {
             SessionPhase::Idle {
                 retained_turn: None,
                 ..
+            } => {
+                !requested_turn_id.trim().is_empty()
+                    && self.has_live_out_of_turn_work(self.last_observed_clock_ms)
             }
-            | SessionPhase::Archived => false,
+            SessionPhase::Archived => false,
         }
     }
 
@@ -203,18 +240,30 @@ impl SessionState {
         let SessionPhase::Running(r) = &self.phase else {
             return None;
         };
-        r.pending_permissions.values().map(|p| p.deadline_ms).min()
+        r.pending_permissions
+            .values()
+            .filter_map(|p| p.deadline_ms)
+            .min()
     }
 
     pub fn live_snapshot(&self) -> SessionLiveSnapshot {
         match &self.phase {
-            SessionPhase::Idle { .. } | SessionPhase::Archived => {
+            SessionPhase::Idle { warm_agent, .. } => {
                 if self.has_live_out_of_turn_work(self.last_observed_clock_ms) {
                     SessionLiveSnapshot {
                         state: "running",
                         turn_started_at: None,
                         last_output_at: self.last_output_at_ms,
                         current_action: Some("running".to_string()),
+                    }
+                } else if warm_agent.is_some()
+                    && self.native_activity == NativeSessionActivity::RequiresAction
+                {
+                    SessionLiveSnapshot {
+                        state: "waiting",
+                        turn_started_at: None,
+                        last_output_at: self.last_output_at_ms,
+                        current_action: Some("waiting_permission".to_string()),
                     }
                 } else {
                     SessionLiveSnapshot {
@@ -225,6 +274,12 @@ impl SessionState {
                     }
                 }
             }
+            SessionPhase::Archived => SessionLiveSnapshot {
+                state: "idle",
+                turn_started_at: None,
+                last_output_at: self.last_output_at_ms,
+                current_action: None,
+            },
             SessionPhase::Preparing { started_at_ms, .. } => SessionLiveSnapshot {
                 state: "initializing",
                 turn_started_at: Some(*started_at_ms),
@@ -369,10 +424,17 @@ pub enum KernelEvent {
         generation: Generation,
         outcome: SteerOutcome,
     },
+    AgentPromptAccepted {
+        generation: Generation,
+    },
     AgentPromptFinished {
         generation: Generation,
     },
     AgentCrashed {
+        generation: Generation,
+        code: String,
+    },
+    AgentTurnFailed {
         generation: Generation,
         code: String,
     },
@@ -468,7 +530,8 @@ pub enum KernelAction {
         turn_id: String,
         request_id: String,
         tool_call_id: String,
-        deadline_ms: u64,
+        #[serde(default)]
+        deadline_ms: Option<u64>,
     },
     ForwardPermissionReply {
         generation: Generation,
@@ -805,7 +868,9 @@ fn build_finalization_ctx(
     let has_native_background_work = matches!(outcome, TurnOutcome::Completed)
         && matches!(
             state.native_activity,
-            NativeSessionActivity::Running | NativeSessionActivity::Background
+            NativeSessionActivity::Running
+                | NativeSessionActivity::RequiresAction
+                | NativeSessionActivity::Background
         );
     FinalizationContext {
         has_visible_output,
@@ -1230,7 +1295,11 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
         } => {
             if warm_generation_matches(&state.phase, generation) {
                 state.native_activity = activity;
-                if let SessionPhase::Idle { retained_turn, .. } = &mut state.phase {
+                if let SessionPhase::Idle {
+                    retained_turn,
+                    warm_agent,
+                } = &mut state.phase
+                {
                     let retained_turn_id = retained_turn
                         .as_ref()
                         .map(|r| r.invocation.turn_id.clone())
@@ -1244,6 +1313,14 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                                 reason: PresencePublishReason::NativeWorkRunning,
                             });
                         }
+                        NativeSessionActivity::RequiresAction => {
+                            if let Some(r) = retained_turn {
+                                r.late_activity_until_ms = None;
+                            }
+                            actions.push(KernelAction::PublishRunningPresence {
+                                reason: PresencePublishReason::WaitingPermission,
+                            });
+                        }
                         NativeSessionActivity::Idle => {
                             if let Some(r) = retained_turn {
                                 r.late_activity_until_ms = None;
@@ -1253,6 +1330,17 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                                     turn_id: retained_turn_id,
                                     interrupted: false,
                                 });
+                            }
+                            if warm_agent.as_ref().is_some_and(|a| {
+                                a.reuse_policy
+                                    == crate::types::WarmAgentReusePolicy::RetireAfterTurn
+                            }) {
+                                state.native_activity = NativeSessionActivity::Unsupported;
+                                if let Some(a) = warm_agent.take() {
+                                    actions.push(KernelAction::RetireAgent {
+                                        agent_instance_id: a.agent_instance_id,
+                                    });
+                                }
                             }
                             actions.push(KernelAction::ClearRunningPresence);
                             maybe_dispatch_when_idle(state, &mut actions);
@@ -1271,7 +1359,9 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
             {
                 let was_running_native = matches!(
                     state.native_activity,
-                    NativeSessionActivity::Running | NativeSessionActivity::Background
+                    NativeSessionActivity::Running
+                        | NativeSessionActivity::RequiresAction
+                        | NativeSessionActivity::Background
                 );
                 state.native_activity = NativeSessionActivity::Unsupported;
                 *warm_agent = None;
@@ -1321,7 +1411,7 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                 let expired_ids: Vec<String> = running
                     .pending_permissions
                     .iter()
-                    .filter(|(_, req)| now_ms >= req.deadline_ms)
+                    .filter(|(_, req)| req.deadline_ms.is_some_and(|dl| now_ms >= dl))
                     .map(|(id, _)| id.clone())
                     .collect();
                 if !expired_ids.is_empty() {
@@ -1575,7 +1665,7 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                     });
                     return actions;
                 }
-                let deadline_ms = requested_at_ms.saturating_add(timeout_ms);
+                let deadline_ms = timeout_ms.map(|ms| requested_at_ms.saturating_add(ms));
                 running.pending_permissions.insert(
                     request_id.clone(),
                     PendingPermissionRequest {
@@ -1673,6 +1763,7 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                             .insert(replacement.turn_id.clone());
                         running.user_turn_durable =
                             state.durable_user_turn_ids.contains(&replacement.turn_id);
+                        running.any_events_observed = true;
                         running.invocation = replacement;
                     }
                     SteerOutcome::NotApplied => {
@@ -1682,6 +1773,13 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                         state.inbox.mark_uncertain_and_retire(&replacement.turn_id);
                     }
                 }
+            }
+        }
+        KernelEvent::AgentPromptAccepted { generation } => {
+            if let SessionPhase::Running(running) = &mut state.phase
+                && running.generation == generation
+            {
+                running.any_events_observed = true;
             }
         }
         KernelEvent::AgentPromptFinished { generation } => match take_phase(&mut state.phase) {
@@ -1738,6 +1836,32 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
             }
             other => state.phase = other,
         },
+        KernelEvent::AgentTurnFailed { generation, code } => match take_phase(&mut state.phase) {
+            SessionPhase::Running(running) if running.generation == generation => {
+                let (reason, outcome, early_persisted) = if running.cancelling {
+                    (TurnTerminalReason::Canceled, TurnOutcome::Canceled, true)
+                } else {
+                    (
+                        TurnTerminalReason::AgentFailed { code },
+                        TurnOutcome::Failed,
+                        false,
+                    )
+                };
+                finish_running(
+                    state,
+                    *running,
+                    FinishRunningDisposition {
+                        detach_agent: false,
+                        reason,
+                        outcome,
+                        early_persisted,
+                        flush_outputs: true,
+                    },
+                    &mut actions,
+                );
+            }
+            other => state.phase = other,
+        },
         KernelEvent::CancelDrainTimedOut { generation } => match take_phase(&mut state.phase) {
             SessionPhase::Running(running)
                 if running.generation == generation && running.cancelling =>
@@ -1776,6 +1900,8 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                 return actions;
             }
             state.inbox.paused |= pause_inbox;
+            let out_of_turn_interrupt_gen =
+                state.live_out_of_turn_generation(state.last_observed_clock_ms);
             if matches!(
                 state.native_activity,
                 NativeSessionActivity::Running | NativeSessionActivity::Background
@@ -1785,10 +1911,22 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
             match take_phase(&mut state.phase) {
                 SessionPhase::Idle {
                     mut retained_turn,
-                    warm_agent,
+                    mut warm_agent,
                 } => {
                     if let Some(r) = &mut retained_turn {
                         r.late_activity_until_ms = None;
+                    }
+                    if warm_agent.as_ref().is_some_and(|a| {
+                        a.reuse_policy == crate::types::WarmAgentReusePolicy::RetireAfterTurn
+                    }) {
+                        state.native_activity = NativeSessionActivity::Unsupported;
+                        if let Some(a) = warm_agent.take() {
+                            actions.push(KernelAction::RetireAgent {
+                                agent_instance_id: a.agent_instance_id,
+                            });
+                        }
+                    } else if let Some(generation) = out_of_turn_interrupt_gen {
+                        actions.push(KernelAction::InterruptAgent { generation });
                     }
                     actions.push(KernelAction::ClearRunningPresence);
                     state.phase = SessionPhase::Idle {
@@ -1880,11 +2018,30 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                         generation,
                         late_activity_until_ms: None,
                     });
-                let warm_agent = if matches!(reason, TurnTerminalReason::AgentFailed { .. }) {
-                    state.native_activity = NativeSessionActivity::Unsupported;
-                    None
-                } else {
-                    agent
+                let keep_for_native_work = matches!(reason, TurnTerminalReason::Completed)
+                    && matches!(
+                        state.native_activity,
+                        NativeSessionActivity::Running
+                            | NativeSessionActivity::RequiresAction
+                            | NativeSessionActivity::Background
+                    );
+                let warm_agent = match agent {
+                    Some(a)
+                        if a.reuse_policy
+                            == crate::types::WarmAgentReusePolicy::RetireAfterTurn
+                            && !keep_for_native_work =>
+                    {
+                        state.native_activity = NativeSessionActivity::Unsupported;
+                        actions.push(KernelAction::RetireAgent {
+                            agent_instance_id: a.agent_instance_id,
+                        });
+                        None
+                    }
+                    None => {
+                        state.native_activity = NativeSessionActivity::Unsupported;
+                        None
+                    }
+                    other => other,
                 };
                 actions.push(KernelAction::FinalizeTurn {
                     turn_id,
@@ -1898,6 +2055,18 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                 if state.has_live_out_of_turn_work(state.last_observed_clock_ms) {
                     actions.push(KernelAction::PublishRunningPresence {
                         reason: PresencePublishReason::NativeWorkRunning,
+                    });
+                } else if matches!(state.native_activity, NativeSessionActivity::RequiresAction)
+                    && matches!(
+                        state.phase,
+                        SessionPhase::Idle {
+                            warm_agent: Some(_),
+                            ..
+                        }
+                    )
+                {
+                    actions.push(KernelAction::PublishRunningPresence {
+                        reason: PresencePublishReason::WaitingPermission,
                     });
                 } else {
                     actions.push(KernelAction::ClearRunningPresence);

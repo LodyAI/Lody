@@ -197,21 +197,18 @@ export function applyStatusViewMove(layout: StatusViewLayout, move: MoveCommand)
   const from = findStatusViewEntry(layout, move.sessionId);
   if (!from) return layout;
   const tier = move.to.area === 'focus' ? 'focus' : 'pinned';
-  const source = from.place.area;
-  const keepChildren =
-    source.area === move.to.area &&
-    (source.area !== 'pinned' ||
-      (move.to.area === 'pinned' && source.sectionId === move.to.sectionId));
-  const landed: StatusViewRow = {
-    ...from.row,
-    children: keepChildren ? from.row.children : [],
+  const place = (row: StatusViewRow): StatusViewRow => ({
+    ...row,
+    // Nested rows follow their parent, as the write planner moves them.
+    children: row.children.map(place),
     tier,
     snoozedUntil: null,
     woken: false,
-  };
+  });
+  const landed = place(from.row);
   const remove = (rows: readonly StatusViewRow[]) =>
     rows
-      .flatMap((row) => (row.id !== move.sessionId ? [row] : keepChildren ? [] : row.children))
+      .filter((row) => row.id !== move.sessionId)
       .map((row) =>
         row.children.some((child) => child.id === move.sessionId)
           ? { ...row, children: row.children.filter((child) => child.id !== move.sessionId) }

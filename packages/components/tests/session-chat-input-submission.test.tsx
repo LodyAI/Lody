@@ -152,6 +152,7 @@ vi.mock('../src/hooks/use-code-collab-session-file-provider', () => ({
 import {
   SessionChatInputArea,
   clearSessionChatInputDrafts,
+  evictSessionChatInputMemoryDraftsForTest,
   setSessionChatInputTextDraft,
   type SessionChatInputAreaHandle,
   type SessionChatInputAreaProps,
@@ -1045,7 +1046,7 @@ describe('SessionChatInputArea submission feedback', () => {
         new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true })
       )
     );
-    expect(textarea.value).toBe('focus regression draft');
+    expect(textarea.value).toBe(' focus regression draft');
     await act(async () =>
       textarea.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true })
@@ -1063,7 +1064,7 @@ describe('SessionChatInputArea submission feedback', () => {
         })
       )
     );
-    expect(textarea.value).toBe('focus regression draft');
+    expect(textarea.value).toBe(' focus regression draft');
     await act(async () =>
       textarea.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true })
@@ -1132,7 +1133,7 @@ describe('SessionChatInputArea submission feedback', () => {
     });
     expect(submitted).toHaveLength(0);
     expect(textarea.value.startsWith('focus ')).toBe(true);
-    expect(textarea.value.endsWith('regression draft')).toBe(true);
+    expect(textarea.value.endsWith(' regression draft')).toBe(true);
     await submit('button');
     const block = submitted[0]![0]!;
     expect(block).toMatchObject({
@@ -1140,7 +1141,7 @@ describe('SessionChatInputArea submission feedback', () => {
       spans: [{ kind: 'message_quote', quoteVersion: 1 }],
     });
     const sent = block.type === 'text' ? block.text : '';
-    expect(sent).toBe('focus ' + formatMessageQuote('Keep this') + 'regression draft');
+    expect(sent).toBe('focus ' + formatMessageQuote('Keep this') + ' regression draft');
   });
 
   it('preserves a quote draft when the target machine loses support', async () => {
@@ -1264,6 +1265,76 @@ describe('SessionChatInputArea submission feedback', () => {
     localStorage.removeItem(key);
   });
 
+  it('persists plain composer text across a cold reload and retires it only after acceptance', async () => {
+    const workspace = 'plain-draft-restart-workspace';
+    const sessionId = `plain-draft-restart-${++nextSession}`;
+    getDefaultStore().set(currentWorkspaceIdAtom, workspace as never);
+    const key = conversationQuoteDraftKey(workspace, sessionId);
+
+    const firstInput = await renderComposer({
+      sessionId,
+      overrides: { initialInputText: undefined },
+      onSendMessage: async () => true,
+    });
+    await act(async () => {
+      firstInput.edit('先让审核员对照实际尺寸检查一轮，不要直接合并');
+    });
+    // Keystroke persistence is debounced (300ms) and flushes immediately on unmount.
+    expect(localStorage.getItem(key)).toBeNull();
+
+    await act(async () => root?.unmount());
+    expect(localStorage.getItem(key)).toBe(
+      JSON.stringify({ text: '先让审核员对照实际尺寸检查一轮，不要直接合并' })
+    );
+    root = null;
+    container?.remove();
+    container = null;
+    evictSessionChatInputMemoryDraftsForTest(sessionId as SessionId);
+
+    const submitted: SessionInputBlock[][] = [];
+    const reloadedInput = await renderComposer({
+      sessionId,
+      overrides: { initialInputText: undefined },
+      onSendMessage: async (blocks) => {
+        submitted.push(blocks);
+        return true;
+      },
+    });
+    expect(reloadedInput.value).toBe('先让审核员对照实际尺寸检查一轮，不要直接合并');
+
+    await submit('button');
+    expect(submitted).toEqual([
+      [{ type: 'text', text: '先让审核员对照实际尺寸检查一轮，不要直接合并' }],
+    ]);
+    expect(reloadedInput.value).toBe('');
+    expect(localStorage.getItem(key)).toBeNull();
+  });
+
+  it('hydrates a persisted composer draft when workspaceId resolves after initial mount instead of wiping it', async () => {
+    const workspace = 'delayed-workspace-id';
+    const sessionId = `delayed-draft-${++nextSession}`;
+    const key = conversationQuoteDraftKey(workspace, sessionId);
+    localStorage.setItem(key, JSON.stringify({ text: '等真机同步恢复后再发一版验证' }));
+    getDefaultStore().set(currentWorkspaceIdAtom, null);
+
+    const textarea = await renderComposer({
+      sessionId,
+      overrides: { initialInputText: undefined },
+      onSendMessage: async () => true,
+    });
+    expect(textarea.value).toBe('');
+    expect(localStorage.getItem(key)).not.toBeNull();
+
+    await act(async () => {
+      getDefaultStore().set(currentWorkspaceIdAtom, workspace as never);
+    });
+    expect(textarea.value).toBe('等真机同步恢复后再发一版验证');
+    expect(localStorage.getItem(key)).toBe(
+      JSON.stringify({ text: '等真机同步恢复后再发一版验证' })
+    );
+    localStorage.removeItem(key);
+  });
+
   it('expands the current quote range when typing and Enter occur before the next render', async () => {
     scheduleMachine.value = { protocolCapabilities: { messageQuotes: 1 } } as MachineMeta;
     const composerRef = createRef<SessionChatInputAreaHandle>();
@@ -1310,6 +1381,7 @@ describe('SessionChatInputArea submission feedback', () => {
     } as MachineMeta;
     const docs = new Map<string, LoroDoc>();
     const rows = new Map<string, unknown>();
+    const flushed = Promise.withResolvers<void>();
     const port: ScheduleRepositoryPort = {
       openPersistedDoc: async (id) => {
         if (!docs.has(id)) docs.set(id, new LoroDoc());
@@ -1324,6 +1396,7 @@ describe('SessionChatInputArea submission feedback', () => {
       }),
       flush: async () => {
         if (fail) throw new Error('Synthetic durable write failure');
+        flushed.resolve();
       },
     };
     store.set(runtimeAtom, {
@@ -1367,6 +1440,7 @@ describe('SessionChatInputArea submission feedback', () => {
     return {
       composerRef,
       ordinary,
+      flushed: flushed.promise,
       repository: new ScheduleRepository(port, 'workspace-upload' as never),
     };
   }
@@ -1486,6 +1560,7 @@ describe('SessionChatInputArea submission feedback', () => {
     expect(container!.querySelector('img[alt="sample.png"]')).not.toBeNull();
     await act(async () => {
       container!.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click();
+      await h.flushed;
     });
     const saved = await h.repository.read('scheduled-test');
     expect(saved?.message?.inputBlocks).toContainEqual(
@@ -1969,7 +2044,6 @@ describe('SessionChatInputArea submission feedback', () => {
     { isMachineRemoved: true },
     { isExternalHistoryRefreshing: true },
     { durableAgentRoleReady: false },
-    { freeTurnLimitNotice: { current: 20, limit: 20 } },
     { isArchived: true },
     { isVisible: false },
   ])('does not hand off drafts when blocked: %j', async (overrides) => {
@@ -2805,5 +2879,143 @@ describe('SessionChatInputArea submission feedback', () => {
       },
       { type: 'text', text: 'Inspect this screenshot' },
     ]);
+  });
+
+  it('keeps a compact Stop action beside Send when drafting while busy and labels busy routes', async () => {
+    const onStop = vi.fn();
+    const sessionId = `busy-controls-${++nextSession}`;
+    const textarea = await renderComposer({
+      sessionId,
+      overrides: {
+        initialInputText: '',
+        isAgentBusy: true,
+        canStopAgent: true,
+        busySubmitRoute: 'queue',
+        canInvertBusySubmit: true,
+        onStop,
+      },
+    });
+    // Empty draft: primary action is Stop.
+    const emptyStop = container!.querySelector<HTMLButtonElement>('[data-testid="composer-stop"]')!;
+    expect(emptyStop).not.toBeNull();
+    expect(container!.querySelector('[data-testid="composer-send"]')).toBeNull();
+
+    // Typing a follow-up draft keeps Stop available alongside the route-labeled Send button.
+    await act(async () => {
+      textarea.edit('Follow-up question');
+    });
+    const compactStop = container!.querySelector<HTMLButtonElement>(
+      '[data-testid="composer-stop"]'
+    )!;
+    const queueSend = container!.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')!;
+    expect(compactStop).not.toBeNull();
+    expect(queueSend).not.toBeNull();
+    expect(queueSend.getAttribute('aria-label')).toBe('Queue message');
+    expect(queueSend.getAttribute('data-busy-route')).toBe('queue');
+
+    await act(async () => compactStop.click());
+    expect(onStop).toHaveBeenCalledTimes(1);
+
+    // Stopping feedback disables Stop and updates its accessible label.
+    await renderComposer({
+      sessionId,
+      overrides: {
+        initialInputText: '',
+        isAgentBusy: true,
+        canStopAgent: true,
+        isStoppingAgent: true,
+        busySubmitRoute: 'guide',
+        canInvertBusySubmit: true,
+        onStop,
+      },
+    });
+    const stoppingButton = container!.querySelector<HTMLButtonElement>(
+      '[data-testid="composer-stop"]'
+    )!;
+    expect(stoppingButton.disabled).toBe(true);
+    expect(stoppingButton.getAttribute('aria-busy')).toBe('true');
+    expect(stoppingButton.getAttribute('aria-label')).toBe('Stopping…');
+    expect(
+      container!.querySelector('[data-testid="composer-send"]')?.getAttribute('aria-label')
+    ).toBe('Steer response');
+  });
+
+  it('preserves comment and visual annotation references across composer unmount and remount', async () => {
+    const sessionId = `ref-cache-${++nextSession}`;
+    const composerRef = createRef<SessionChatInputAreaHandle>();
+    const submitted: SessionInputBlock[][] = [];
+    await renderComposer({
+      sessionId,
+      composerRef,
+      overrides: { initialInputText: '' },
+      onSendMessage: async (blocks) => {
+        submitted.push(blocks);
+        return true;
+      },
+    });
+    await act(async () => {
+      composerRef.current!.addCommentReference({
+        source: 'lody',
+        path: 'src/app.ts',
+        lineNumber: 10,
+        side: 'additions',
+        commentBody: 'check null',
+        authorName: 'Reviewer',
+      });
+      composerRef.current!.addVisualAnnotationReference({
+        source: 'visual_annotation',
+        commentId: 'ann-1',
+        body: 'Align button',
+        anchor: {
+          version: 1,
+          page: {
+            url: 'http://localhost:3000/',
+            pathname: '/',
+            viewport: { width: 1280, height: 800, scrollX: 0, scrollY: 0 },
+          },
+          click: {
+            clientX: 10,
+            clientY: 10,
+            pageX: 10,
+            pageY: 10,
+            viewportXRatio: 0.1,
+            viewportYRatio: 0.1,
+          },
+          target: {
+            tag: 'button',
+            selector: 'button.primary',
+            rectRatio: { x: 0.1, y: 0.1, width: 0.1, height: 0.05 },
+          },
+          context: { nearbyText: ['Align button'] },
+        },
+      });
+    });
+
+    // Simulate permission prompt temporarily unmounting the composer.
+    await act(async () => root?.unmount());
+    root = null;
+    container?.remove();
+    container = null;
+
+    await renderComposer({
+      sessionId,
+      overrides: { initialInputText: '' },
+      onSendMessage: async (blocks) => {
+        submitted.push(blocks);
+        return true;
+      },
+    });
+    const sendButton = container!.querySelector<HTMLButtonElement>(
+      '[data-testid="composer-send"]'
+    )!;
+    expect(sendButton.disabled).toBe(false);
+    await act(async () => sendButton.click());
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0]).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'comment_reference', path: 'src/app.ts', lineNumber: 10 }),
+        expect.objectContaining({ type: 'visual_annotation_reference', commentId: 'ann-1' }),
+      ])
+    );
   });
 });

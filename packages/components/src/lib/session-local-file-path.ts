@@ -1,3 +1,5 @@
+import { stripLeadingSlashWindowsDrivePath } from '@lody/shared';
+
 const WINDOWS_ABSOLUTE_PATH = /^[A-Za-z]:[\\/]/u;
 // `~` or `~/...` (either separator). The `~user` form is not home-rooted here:
 // other users' homes cannot be resolved, so it stays workspace-relative.
@@ -43,7 +45,9 @@ export function resolveLocalWorkspaceFilePath(
   const root = workspacePath?.trim();
   const relative = relativePath?.trim();
   if (!relative) return null;
-  if (isAbsoluteFilePath(relative)) return allowExternalPaths ? relative : null;
+  if (isAbsoluteFilePath(relative)) {
+    return allowExternalPaths ? stripLeadingSlashWindowsDrivePath(relative) : null;
+  }
   if (HOME_ROOTED_PATH.test(relative)) {
     const home = homeDir?.trim();
     if (!allowExternalPaths || !home) return null;

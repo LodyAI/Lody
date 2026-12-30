@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { hx } from './harness.tokens.stylex';
 
 /**
@@ -43,7 +44,7 @@ export const harnessToastStyles = stylex.create({
     boxShadow: `${hx.float}, inset 0 0 0 1px ${hx.lineSoft}`,
     color: hx.ink,
     fontFamily: 'var(--font-sans, ui-sans-serif, system-ui, -apple-system, sans-serif)',
-    fontSize: '12.5px',
+    fontSize: text.subheadlineSize,
     lineHeight: 1.4,
     fontFeatureSettings: "'cv11', 'ss01', 'ss03'",
     translate: 'var(--toast-swipe-movement-x, 0) var(--toast-swipe-movement-y, 0)',
@@ -126,7 +127,7 @@ export const harnessToastStyles = stylex.create({
   title: {
     margin: 0,
     fontWeight: 540,
-    letterSpacing: '-0.01em',
+    letterSpacing: text.controlTracking,
     color: hx.ink,
     whiteSpace: 'nowrap',
   },
@@ -135,7 +136,7 @@ export const harnessToastStyles = stylex.create({
   },
   description: {
     margin: 0,
-    fontSize: '11.5px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.4,
     color: hx.muted,
   },

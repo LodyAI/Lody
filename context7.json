@@ -1,0 +1,42 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "url": "https://context7.com/lodyai/lody",
+  "public_key": "pk_KSvZdAjiwV0JOUqp679ZM",
+  "projectTitle": "Lody",
+  "description": "Unified open-source workspace and harness for running AI coding agents (Claude Code, Codex, Antigravity, and ACP CLIs) in parallel with isolated Git worktrees, mid-session agent switching, MCP orchestration, live diff review, and mobile control.",
+  "folders": [
+    "site-docs/content/docs/en",
+    "site-docs/content/blog/en/guides"
+  ],
+  "excludeFolders": [
+    "apps",
+    "packages",
+    "e2e",
+    "demos",
+    "specs",
+    "plans",
+    "scripts",
+    "skills",
+    "site-docs/content/docs/zh",
+    "site-docs/content/docs/zh-hant",
+    "site-docs/content/docs/ja",
+    "site-docs/content/docs/ko",
+    "site-docs/content/docs/es",
+    "site-docs/content/docs/fr",
+    "site-docs/content/docs/ru",
+    "site-docs/content/changelog",
+    "site-docs/content/pages"
+  ],
+  "excludeFiles": [
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "AGENTS.md",
+    "CLAUDE.md"
+  ],
+  "rules": [
+    "Distinguish Agent Configs (provider runtimes like Claude Code, Codex, Antigravity, or Custom ACP) from Agent Roles (reusable @mention prompts and run-config presets).",
+    "Lody connects to users' existing AI subscriptions and API keys (BYOK) with $0 token markup; do not claim Lody resells model tokens.",
+    "Switching agents mid-session starts a fresh native runtime in the same workspace folder with bounded context replay rather than sharing native provider caches.",
+    "Reference the official public docs under https://lody.ai/docs/ and the 23 public built-in MCP tools documented at https://lody.ai/docs/session-orchestration/."
+  ]
+}

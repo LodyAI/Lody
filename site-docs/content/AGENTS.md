@@ -16,7 +16,9 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   `(getting-started)/`, `(core-concepts)/`, `(guides)/`, `(workspace-tools)/`, and `(reference)/`.
   Keep all locale trees and every folder's `meta.json` in sync. Parenthesized group names are intentional:
   they provide physical/sidebar hierarchy without changing established docs URLs. Retired/consolidated slugs
-  must be added to `RETIRED_DOC_SLUG_REDIRECTS` in `site-docs/scripts/finalize-prerender-html.mjs`.
+  must be added to `RETIRED_DOC_SLUG_REDIRECTS` in `site-docs/scripts/finalize-prerender-html.mjs`, except slugs
+  that collide with web-app routes (for example `/docs/today`, which matches `/:workspaceName/today` and therefore
+  uses `today-notes` without a `/docs/today` redirect).
 - `content/docs/{en,zh,zh-hant,ja,ko,es,fr,ru}/compare/` is crawler-only SEO: real `/docs/compare/…`
   URLs, omitted from the root and Features `meta.json` `pages` arrays so the
   folder does not appear in the docs sidebar. Do not add `compare` to those
@@ -43,4 +45,7 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   docs page needs both.
 - A docs page with an MDX `## FAQ` / `## 常见问题` section emits FAQPage JSON-LD
   automatically. Do not duplicate that FAQ copy in a second catalog.
-- Blog frontmatter drives the RSS feeds and `llms.txt`; drafts are skipped.
+- Top-level team posts feed RSS. Keep tutorials in the separate Guides tab.
+  Use `blog/<locale>/guides/` for new articles and `(guides)/` to move a published
+  article without changing its URL. Preserve both in the sitemap and English
+  `llms.txt`. Both collections exclude drafts.

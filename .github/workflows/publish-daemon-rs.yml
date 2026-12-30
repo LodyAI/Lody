@@ -134,7 +134,7 @@ jobs:
           LODY_AUTH_SITE_URL: ${{ vars.LODY_AUTH_SITE_URL }}
           LODY_SERVER_URL: ${{ vars.LODY_SERVER_URL || vars.SERVER_URL }}
         run: node apps/cli/rust-daemon-release.mjs build
-      - name: Build and stage lody-app-server (--features connected)
+      - name: Build and stage lody-app-server (--features connected,embedded-js)
         id: build-app-server
         continue-on-error: true
         timeout-minutes: 25
@@ -145,6 +145,7 @@ jobs:
           CARGO_PROFILE_RELEASE_DEBUG: '0'
           CARGO_PROFILE_RELEASE_STRIP: debuginfo
           APP_SERVER_TARGET: ${{ matrix.app_server_target }}
+          LODY_APP_SERVER_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           node apps/electron/scripts/app-server-packaging.mjs build-stage \

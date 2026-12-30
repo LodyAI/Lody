@@ -1,6 +1,6 @@
 import type { TFunction } from 'i18next';
 
-export type ToolVerbStatus = 'running' | 'done';
+export type ToolVerbStatus = 'pending_approval' | 'running' | 'done';
 
 type ToolVerbId =
   | 'read'
@@ -15,11 +15,12 @@ type ToolVerbId =
   | 'run';
 
 /**
- * The action a tool title opens with, as a verb with tense: in progress while
- * the tool runs ("Searching"), done once it has ("Searched"). Agents author
- * titles in English, so the opening English word picks the verb; the tense is
- * then shown in the product language. Each tense is its own key because many
- * languages do not form one from the other.
+ * The action a tool title opens with, as a verb with tense: pending approval
+ * while awaiting permission ("Wants to run"), in progress while the tool runs
+ * ("Searching"), done once it has ("Searched"). Agents author titles in
+ * English, so the opening English word picks the verb; the tense is then shown
+ * in the product language. Each tense is its own key because many languages do
+ * not form one from the other.
  */
 const TOOL_TITLE_VERBS: Record<string, ToolVerbId> = {
   Read: 'read',
@@ -40,42 +41,52 @@ const TOOL_TITLE_VERBS: Record<string, ToolVerbId> = {
 
 const TOOL_VERB_LABELS: Record<ToolVerbId, Record<ToolVerbStatus, (t: TFunction) => string>> = {
   read: {
+    pending_approval: (t) => t('sessions.toolVerb.wantsToRead', 'Wants to read'),
     running: (t) => t('sessions.toolVerb.reading', 'Reading'),
     done: (t) => t('sessions.toolVerb.read', 'Read'),
   },
   edit: {
+    pending_approval: (t) => t('sessions.toolVerb.wantsToEdit', 'Wants to edit'),
     running: (t) => t('sessions.toolVerb.editing', 'Editing'),
     done: (t) => t('sessions.toolVerb.edited', 'Edited'),
   },
   write: {
+    pending_approval: (t) => t('sessions.toolVerb.wantsToWrite', 'Wants to write'),
     running: (t) => t('sessions.toolVerb.writing', 'Writing'),
     done: (t) => t('sessions.toolVerb.wrote', 'Wrote'),
   },
   delete: {
+    pending_approval: (t) => t('sessions.toolVerb.wantsToDelete', 'Wants to delete'),
     running: (t) => t('sessions.toolVerb.deleting', 'Deleting'),
     done: (t) => t('sessions.toolVerb.deleted', 'Deleted'),
   },
   move: {
+    pending_approval: (t) => t('sessions.toolVerb.wantsToMove', 'Wants to move'),
     running: (t) => t('sessions.toolVerb.moving', 'Moving'),
     done: (t) => t('sessions.toolVerb.moved', 'Moved'),
   },
   search: {
+    pending_approval: (t) => t('sessions.toolVerb.wantsToSearch', 'Wants to search'),
     running: (t) => t('sessions.toolVerb.searching', 'Searching'),
     done: (t) => t('sessions.toolVerb.searched', 'Searched'),
   },
   find: {
+    pending_approval: (t) => t('sessions.toolVerb.wantsToFind', 'Wants to find'),
     running: (t) => t('sessions.toolVerb.finding', 'Finding'),
     done: (t) => t('sessions.toolVerb.found', 'Found'),
   },
   list: {
+    pending_approval: (t) => t('sessions.toolVerb.wantsToList', 'Wants to list'),
     running: (t) => t('sessions.toolVerb.listing', 'Listing'),
     done: (t) => t('sessions.toolVerb.listed', 'Listed'),
   },
   fetch: {
+    pending_approval: (t) => t('sessions.toolVerb.wantsToFetch', 'Wants to fetch'),
     running: (t) => t('sessions.toolVerb.fetching', 'Fetching'),
     done: (t) => t('sessions.toolVerb.fetched', 'Fetched'),
   },
   run: {
+    pending_approval: (t) => t('sessions.toolVerb.wantsToRun', 'Wants to run'),
     running: (t) => t('sessions.toolVerb.running', 'Running'),
     done: (t) => t('sessions.toolVerb.ran', 'Ran'),
   },

@@ -27,6 +27,11 @@ import {
 } from '@lody/shared';
 import { getAndroidEmulatorViewerSecretContext } from './rpc-secret';
 import { LoroStreamsRpcResponseSchema } from './rpc';
+import {
+  classifyJsonStreamReadFailure,
+  LORO_JSON_STREAM_START_OFFSET,
+  resetJsonStreamReadState,
+} from './stream-recovery';
 import { AgentConfigExchanges } from './agent-config-exchange';
 import {
   SorbetRemoteControlOperationSchema,
@@ -64,6 +69,8 @@ import type {
 import { remoteAutomationSecretEnvelopeSchema } from '@lody/shared/automations';
 import type {
   BugReportClientLog,
+  MachineMemoryRepoRequest,
+  MachineMemoryRepoResponse,
   MemoryProviderRequest,
   MemoryProviderResponse,
 } from '@lody/shared';
@@ -316,6 +323,9 @@ const redactRpcRequestForLog = (raw: unknown): unknown => {
   if (request.method === 'machine/agent-config') {
     return { method: request.method, params: '[REDACTED AGENT CONFIG]' };
   }
+  if (request.method === 'machine/memory-repo') {
+    return { method: request.method, params: '[REDACTED MEMORY REPO]' };
+  }
   if (
     (request.method !== 'machine/acp-authenticate' &&
       request.method !== 'machine/acp-capabilities-refresh') ||
@@ -563,6 +573,10 @@ type RpcServerDeps = {
     onAcpBinaryProgress?: (message: MachineAcpBinaryProgressMessage) => void;
   }) => Promise<MachineAcpBinaryInstallResponse>;
   memoryProvider?: (request: MemoryProviderRequest) => Promise<MemoryProviderResponse>;
+  memoryRepo?: (
+    request: MachineMemoryRepoRequest,
+    options?: { readonly signal?: AbortSignal }
+  ) => Promise<MachineMemoryRepoResponse>;
   listMachinePiExtensions?: (args: {
     configId?: AgentConfigId;
   }) => Promise<MachinePiExtensionsResponse>;
@@ -786,7 +800,9 @@ const isEncryptedOrdinaryHandlerMethod = (method: string, params: unknown): bool
 
 export class LoroStreamsMachineRpcServer {
   private readonly requestStreamId: string;
-  private readonly requestState: LoroJsonStreamState = { nextOffset: '-1' };
+  private readonly requestState: LoroJsonStreamState = {
+    nextOffset: LORO_JSON_STREAM_START_OFFSET,
+  };
   private readonly stopController = new AbortController();
   private readonly requestConcurrency: Semaphore;
   private readonly historyWriteConcurrency = new Semaphore(4);
@@ -1018,28 +1034,26 @@ export class LoroStreamsMachineRpcServer {
         }
 
         let failure: unknown = error;
-        if (error instanceof LoroStreamsGatewayError) {
-          if (error.status === 404) {
-            this.deps.logger.warn(
-              `[rpc-server:${this.deps.machineId}] request stream returned 404; recreating ${this.requestStreamId}`
+        const recovery =
+          error instanceof LoroStreamsGatewayError ? classifyJsonStreamReadFailure(error) : 'none';
+        if (recovery === 'recreate_and_reset') {
+          this.deps.logger.warn(
+            `[rpc-server:${this.deps.machineId}] request stream returned 404; recreating ${this.requestStreamId}`
+          );
+          try {
+            await this.streamClient.ensureJsonStream(
+              this.requestStreamId,
+              this.deps.retentionSeconds ?? LORO_STREAMS_RPC_RETENTION_SECONDS
             );
-            try {
-              await this.streamClient.ensureJsonStream(
-                this.requestStreamId,
-                this.deps.retentionSeconds ?? LORO_STREAMS_RPC_RETENTION_SECONDS
-              );
-              this.requestState.nextOffset = '-1';
-              this.requestState.cursor = undefined;
-              continue;
-            } catch (ensureError) {
-              // Retry like any other loop error; never let it end the listener.
-              failure = ensureError;
-            }
-          } else if (error.status === 410) {
-            this.requestState.nextOffset = '-1';
-            this.requestState.cursor = undefined;
+            resetJsonStreamReadState(this.requestState);
             continue;
+          } catch (ensureError) {
+            // Retry like any other loop error; never let it end the listener.
+            failure = ensureError;
           }
+        } else if (recovery === 'reset_offset') {
+          resetJsonStreamReadState(this.requestState);
+          continue;
         }
 
         const message = failure instanceof Error ? failure.message : String(failure);
@@ -1942,6 +1956,26 @@ export class LoroStreamsMachineRpcServer {
                 memories: [],
                 error: 'Memory providers are unavailable',
               };
+          await appendResultResponse(request.replyTo, request.id, request.method, response);
+          return;
+        }
+        case 'machine/memory-repo': {
+          const response: MachineMemoryRepoResponse =
+            request.params.workspaceId !== this.deps.workspaceId
+              ? {
+                  type: 'machine/memory-repo',
+                  ok: false,
+                  errorCode: 'access_denied',
+                  error: 'Memory repository workspace mismatch',
+                }
+              : this.deps.memoryRepo
+                ? await this.deps.memoryRepo(request.params, { signal })
+                : {
+                    type: 'machine/memory-repo',
+                    ok: false,
+                    errorCode: 'unavailable',
+                    error: 'Memory repository handler unavailable',
+                  };
           await appendResultResponse(request.replyTo, request.id, request.method, response);
           return;
         }
@@ -3101,6 +3135,7 @@ export class LoroStreamsMachineRpcServer {
       | MachineAcpBinaryProgressMessage
       | MachineBugReportResponse
       | MemoryProviderResponse
+      | MachineMemoryRepoResponse
       | MachinePiExtensionsResponse
       | SessionCancelResponse
       | LoroSessionLiveStatusRpcResponse

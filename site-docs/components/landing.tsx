@@ -29,12 +29,8 @@ import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
 import { LANDING_AGENTS, type LandingAgent } from './landing-agents.generated';
 import { LANDING_COPY, type FeatureCopy, type LandingCopy } from './landing-copy';
 import { PlatformIcon } from './platform-icon';
-import {
-  APP_STORE_URL,
-  APP_STORE_CN_URL,
-  ANDROID_APK,
-  GOOGLE_PLAY_URL,
-} from './landing-platform-download';
+import { APP_STORE_URL, APP_STORE_CN_URL, GOOGLE_PLAY_URL } from './landing-platform-download';
+import { stableAndroidRelease } from '../lib/stable-downloads';
 import { LandingDownloads } from './landing-hero-download';
 import { CopyCommand, FeatureExplorer, ThemedCapture } from './landing-interactions';
 import { scheduleAfterLoadIdle } from '@site/lib/after-first-paint';
@@ -389,6 +385,16 @@ function MobileApp({
   memphis: MemphisTheme;
 }) {
   const t = copy.mobileApp;
+  const [androidDownloadUrl, setAndroidDownloadUrl] = useState(stableAndroidRelease.read);
+  useEffect(() => {
+    let active = true;
+    void stableAndroidRelease.refresh().then((next) => {
+      if (active) setAndroidDownloadUrl(next);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
   return (
     <section className="landing-feature" id="mobile">
       <div className="landing-feature__copy">
@@ -418,7 +424,7 @@ function MobileApp({
               Google Play
             </span>
           </a>
-          <a className="landing-text-link landing-apk" href={ANDROID_APK}>
+          <a className="landing-text-link landing-apk" href={androidDownloadUrl} download>
             <Download size={15} aria-hidden="true" />
             {copy.labels.android}
           </a>
@@ -552,55 +558,34 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
     const { connection } = navigator as Navigator & {
       connection?: { saveData?: boolean; effectiveType?: string };
     };
-    if (!root || connection?.saveData || connection?.effectiveType?.includes('2g')) return;
+    if (!root || connection?.saveData || /2g|3g/.test(connection?.effectiveType ?? '')) return;
 
-    // Warm hidden tabs well before the gallery, without competing with the hero on phones.
+    // Keep hidden posters off the initial connection. Warm the gallery at idle
+    // when the visitor gets close, with the selected theme first.
     const gallery = root.querySelector('#workflow');
-    const warmGallery = () => {
-      const light = document.documentElement.classList.contains('light');
-      for (const theme of light ? ['light', 'dark'] : ['dark', 'light']) {
-        for (const image of gallery?.querySelectorAll<HTMLImageElement>(
-          `img[data-theme="${theme}"]`
-        ) ?? []) {
-          image.loading = 'eager';
-        }
-      }
-    };
-    const deferGallery =
-      gallery && matchMedia('(max-width: 768px)').matches && window.IntersectionObserver;
-    const observer = deferGallery
-      ? new IntersectionObserver(
-          ([entry], view) => {
-            if (!entry.isIntersecting) return;
-            view.disconnect();
-            warmGallery();
-          },
-          { rootMargin: '2200px 0px' }
-        )
-      : null;
-    if (gallery && observer) observer.observe(gallery);
-
-    // Keep native picture selection so phones only warm the matching phone image.
-    const cancel = scheduleAfterLoadIdle(() => {
-      if (!observer) warmGallery();
-      const light = document.documentElement.classList.contains('light');
-      const other = light ? 'dark' : 'light';
-      for (const image of root.querySelectorAll<HTMLImageElement>(
-        `picture[data-theme="${other}"] > img, img[data-theme="${other}"]`
-      )) {
-        if (gallery?.contains(image)) continue;
-        image.fetchPriority = 'low';
-        image.loading = 'eager';
-      }
-      if (matchMedia('(min-width: 1024px)').matches) {
-        const handset = new Image();
-        handset.fetchPriority = 'low';
-        handset.src = `/landing/handset-${language}${light ? '' : '-light'}.webp`;
-      }
-    });
+    if (!gallery || !window.IntersectionObserver) return;
+    let cancel: (() => void) | undefined;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (!entry.isIntersecting) return;
+        observer.disconnect();
+        cancel = scheduleAfterLoadIdle(() => {
+          const light = document.documentElement.classList.contains('light');
+          for (const theme of light ? ['light', 'dark'] : ['dark', 'light']) {
+            for (const image of gallery.querySelectorAll<HTMLImageElement>(
+              `img[data-theme="${theme}"]`
+            )) {
+              image.loading = 'eager';
+            }
+          }
+        });
+      },
+      { rootMargin: '1600px 0px' }
+    );
+    observer.observe(gallery);
     return () => {
-      observer?.disconnect();
-      cancel();
+      observer.disconnect();
+      cancel?.();
     };
   }, [language]);
 

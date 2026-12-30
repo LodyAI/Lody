@@ -6,9 +6,11 @@ function escapeRegExp(value: string): string {
 
 export class ReviewPage {
   private readonly sidePanel: Locator;
+  private readonly sidePanelTabList: Locator;
 
   constructor(private readonly page: Page) {
     this.sidePanel = page.locator('[data-lody-session-tab-region="side-panel"]');
+    this.sidePanelTabList = this.sidePanel.locator('[data-lody-side-panel-tab-list="true"]');
   }
 
   async openFilesPanel(): Promise<void> {
@@ -192,11 +194,13 @@ export class ReviewPage {
   }
 
   private allChangesTabs(): Locator {
-    return this.sidePanel.locator('[role="tab"]').filter({ hasText: /^(All Changes|全部变更)$/iu });
+    return this.sidePanelTabList
+      .locator('[role="tab"]')
+      .filter({ hasText: /^(All Changes|全部变更)$/iu });
   }
 
   private filesTabs(): Locator {
-    return this.sidePanel.locator('[role="tab"]').filter({ hasText: /^(Files|文件)$/iu });
+    return this.sidePanelTabList.locator('[role="tab"]').filter({ hasText: /^(Files|文件)$/iu });
   }
 
   private diffBlock(path: string): Locator {
@@ -204,7 +208,7 @@ export class ReviewPage {
   }
 
   private activeSidePanelTab(): Locator {
-    return this.sidePanel.locator('[role="tab"][aria-selected="true"]');
+    return this.sidePanelTabList.locator('[role="tab"][aria-selected="true"]');
   }
 
   private changeRow(path: string): Locator {

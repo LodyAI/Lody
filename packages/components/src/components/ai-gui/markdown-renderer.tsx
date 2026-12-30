@@ -1,4 +1,7 @@
-import { useSelectionStableValue } from '@/hooks/use-conversation-text-selection';
+import {
+  NativeTextSelectionHoldContext,
+  useSelectionStableValue,
+} from '@/hooks/use-conversation-text-selection';
 import { text as textScale } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space } from '@lody/ui/tokens/scales.stylex';
@@ -49,6 +52,7 @@ import {
   Check,
   Copy,
   ExternalLink,
+  GitPullRequestArrow,
   Globe,
   MessagesSquare,
   NotebookPen,
@@ -86,11 +90,12 @@ import {
   useExternalLinkContextMenu,
   type ExternalLinkContextMenuState,
 } from './external-link-browser-context';
-import { usePrLinkInterceptor } from './pr-link-context';
+import { usePrLinkInterceptor, usePrLinkPanelOpener } from './pr-link-context';
 import {
   parseAppActionLinkHref,
   parseSessionLinkHref,
   useAppActionLinkNavigator,
+  useExternalLinkHandler,
   useSessionLinkNavigator,
   useTodayLinkNavigator,
 } from './session-link-context';
@@ -144,6 +149,7 @@ import { getImageMimeTypeForPath } from '@/lib/image-file-preview';
 import { rehypeHeadingAnchors } from './markdown-heading-anchors';
 import { createMarkdownParseCache } from '@/lib/markdown-parse-cache';
 import { PrRemoteImage, PrRemoteImageContext } from './pr-remote-image';
+import type { UserMessageMarkdown } from './user-message-markdown';
 import {
   ZoomableImageViewer,
   useImageExportContextMenu,
@@ -232,11 +238,12 @@ const transformMdastChildren = (tree: unknown, transform: MdastChildTransformer)
 };
 
 const markdownStyles = stylex.create({
-  root: { maxWidth: 'none', color: conversation.reading },
+  root: { minWidth: 0, maxWidth: '100%', color: conversation.reading },
   paragraph: {
     marginTop: 0,
     marginBottom: { default: conversation.paragraphGap, ':has(+ ul)': space[2], ':last-child': 0 },
     textAlign: 'start',
+    textWrap: 'pretty',
     display: { default: 'block', ':is(li > p)': 'inline' },
     paddingInline: {
       default: conversation.railInset,
@@ -244,6 +251,8 @@ const markdownStyles = stylex.create({
     },
   },
   flushProse: { paddingInline: 0 },
+  userParagraph: { whiteSpace: 'pre-wrap' },
+  userPre: { overflowX: 'auto', maxWidth: '100%', whiteSpace: 'pre-wrap' },
   compactParagraph: { marginBottom: { default: space[1], ':last-child': 0 } },
   list: {
     marginBlock: { default: space[2], ':is(li > ul, li > ol)': space[1] },
@@ -316,6 +325,7 @@ const markdownStyles = stylex.create({
     fontWeight: 600,
     color: conversation.strong,
     fontSize: 'var(--markdown-body-font-size)',
+    textWrap: 'balance',
   },
   h1: {
     marginTop: { default: space[6], ':first-child': 0 },
@@ -347,13 +357,13 @@ const markdownStyles = stylex.create({
     color: colors.secondaryLabel,
   },
   inlineCode: {
-    borderRadius: radius.mini,
+    borderRadius: themeRadius.sm,
     backgroundColor: `color-mix(in srgb, ${colors.label} 6%, transparent)`,
-    paddingInline: space[1],
-    paddingBlock: '1px',
+    paddingInline: '3px',
+    paddingBlock: '0.5px',
     fontFamily: 'var(--font-mono)',
-    fontSize: 'var(--markdown-code-font-size)',
-    lineHeight: 'var(--markdown-code-line-height)',
+    fontSize: 'var(--markdown-inline-code-font-size)',
+    lineHeight: 'var(--markdown-inline-code-line-height)',
     color: 'inherit',
   },
   /** The chip a session link wears inside prose. Its own colour lives in the
@@ -627,6 +637,10 @@ const markdownDescendants = stylex.create({
       boxShadow: 'none !important',
     },
   },
+  userContent: {
+    whiteSpace: 'normal',
+    ':is(*) a[href]': { textDecorationLine: 'underline' },
+  },
 });
 
 type MarkdownFontSizeStyle = CSSProperties & {
@@ -638,6 +652,8 @@ type MarkdownFontSizeStyle = CSSProperties & {
   '--markdown-small-heading-line-height': string;
   '--markdown-code-font-size': string;
   '--markdown-code-line-height': string;
+  '--markdown-inline-code-font-size': string;
+  '--markdown-inline-code-line-height': string;
   '--markdown-caption-font-size': string;
   '--markdown-caption-line-height': string;
 };
@@ -662,6 +678,11 @@ function markdownFontSizeStyle(
     ),
     '--markdown-code-font-size': conversationTextToken(textScale.subheadlineSize, fontSize),
     '--markdown-code-line-height': conversationTextToken(textScale.subheadlineLeading, fontSize),
+    '--markdown-inline-code-font-size': conversationTextToken(textScale.footnoteSize, fontSize),
+    '--markdown-inline-code-line-height': conversationTextToken(
+      textScale.footnoteLeading,
+      fontSize
+    ),
     '--markdown-caption-font-size': conversationTextToken(textScale.captionSize, fontSize),
     '--markdown-caption-line-height': conversationTextToken(textScale.captionLeading, fontSize),
   };
@@ -681,9 +702,11 @@ type MarkdownExternalLinkProps = ComponentPropsWithoutRef<'a'> & {
 function MarkdownExternalLinkMenuItems({
   menu,
   selectedText,
+  openInPrPanel,
 }: {
   readonly menu: ExternalLinkContextMenuState;
   readonly selectedText: string;
+  readonly openInPrPanel: (() => void) | null;
 }) {
   const { t } = useTranslation();
   const { writeTextToClipboard } = useWindowClipboard();
@@ -701,6 +724,11 @@ function MarkdownExternalLinkMenuItems({
         <ContextMenu.GroupLabel title={menu.url} xstyle={markdownStyles.menuHostLabel}>
           <span {...stylex.props(markdownStyles.menuHostText)}>{menu.displayHost}</span>
         </ContextMenu.GroupLabel>
+        {openInPrPanel ? (
+          <ContextMenu.Item icon={GitPullRequestArrow} onClick={openInPrPanel}>
+            {t('sessions.prTab.openInPanel', 'Open in PR panel')}
+          </ContextMenu.Item>
+        ) : null}
         {menu.openInBuiltInBrowser ? (
           <ContextMenu.Item icon={Globe} onClick={menu.openInBuiltInBrowser}>
             {t('sessions.browser.openInBuiltInBrowser', 'Open in Lody Browser')}
@@ -760,6 +788,8 @@ function MarkdownExternalLinkInner({
   } | null;
 }) {
   const prHandler = usePrLinkInterceptor(href);
+  const prPanelOpener = usePrLinkPanelOpener(href);
+  const handleExternalLink = useExternalLinkHandler();
   const navigateSession = useSessionLinkNavigator();
   const readonly = useContext(SessionReadonlyContext);
   const inMessageSelection = useContext(MessageSelectionContext) !== null;
@@ -777,6 +807,13 @@ function MarkdownExternalLinkInner({
       event.preventDefault();
       navigateSession(sameWorkspaceSession);
       return;
+    }
+    if (handleExternalLink && href) {
+      const label = markdownLinkText(children).trim() || undefined;
+      if (handleExternalLink(href, label)) {
+        event.preventDefault();
+        return;
+      }
     }
     if (readonly || !prHandler) return;
     event.preventDefault();
@@ -800,7 +837,11 @@ function MarkdownExternalLinkInner({
     <ContextMenu.Root disabled={inMessageSelection}>
       <ContextMenu.Trigger onContextMenu={handleContextMenu} render={anchor} />
       <ContextMenu.Content minWidth={200} maxWidth={280}>
-        <MarkdownExternalLinkMenuItems menu={externalLinkMenu} selectedText={selectedText} />
+        <MarkdownExternalLinkMenuItems
+          menu={externalLinkMenu}
+          selectedText={selectedText}
+          openInPrPanel={!readonly ? prPanelOpener : null}
+        />
       </ContextMenu.Content>
     </ContextMenu.Root>
   );
@@ -1421,6 +1462,13 @@ const remarkMarkUnclosedFences = () => (tree: unknown, file: MarkdownFile) => {
   if (typeof tree === 'object' && tree !== null) walk(tree as MdastNode);
 };
 
+export const USER_MARKDOWN_REMARK_PLUGINS = [
+  remarkGfm,
+  remarkCjkFriendly,
+  remarkRepairMalformedGfmAutolinks,
+  remarkLinkifyPlainUrls,
+] satisfies StreamdownProps['remarkPlugins'];
+
 const MARKDOWN_REMARK_PLUGINS = [
   remarkGfm,
   remarkCjkFriendly,
@@ -1445,6 +1493,88 @@ const CACHED_INLINE_MATH_REMARK_PLUGINS = [
   createMarkdownParseCache(),
 ] satisfies StreamdownProps['remarkPlugins'];
 
+const STREAM_INLINE_CODE_TAG = 'lody-inline-code';
+const STREAM_CHAR_FADE_DURATION_MS = 180;
+
+type HastNodeLike = {
+  type?: string;
+  tagName?: string;
+  children?: unknown[];
+  data?: {
+    streamdown?: {
+      text?: string;
+      items?: ReadonlyArray<string | { birth?: number | null }>;
+    };
+  };
+};
+
+/**
+ * `@lobehub/streamdown`'s `rehypeStreamAnimated` skips `<code>` so fenced code
+ * blocks do not fade per character, which also caused inline `<code>` pills to
+ * snap in at full opacity ahead of preceding invisible/fading words. Rewriting
+ * non-`<pre>` inline `<code>` elements to a custom tag before
+ * `rehypeStreamAnimated` lets their text receive sequential births and lets
+ * `StreamingInlineCode` synchronize the pill's fade with its first character.
+ */
+const rehypeStreamInlineCode = () => (tree: unknown) => {
+  const walk = (node: unknown) => {
+    if (!node || typeof node !== 'object') return;
+    const current = node as HastNodeLike;
+    if (current.type === 'element') {
+      if (current.tagName === 'pre') return;
+      if (current.tagName === 'code') current.tagName = STREAM_INLINE_CODE_TAG;
+    }
+    if (!Array.isArray(current.children)) return;
+    for (const child of current.children) walk(child);
+  };
+  walk(tree);
+};
+
+function readFirstStreamBirth(node: unknown): number | null {
+  if (!node || typeof node !== 'object') return null;
+  const children = (node as HastNodeLike).children;
+  if (!Array.isArray(children)) return null;
+  for (const child of children) {
+    if (!child || typeof child !== 'object') continue;
+    const elem = child as HastNodeLike;
+    if (elem.tagName !== 'streamdown-tail') continue;
+    const data = elem.data?.streamdown;
+    if (!data) continue;
+    if (typeof data.text === 'string' && data.text.length > 0) return null;
+    if (!Array.isArray(data.items) || data.items.length === 0) continue;
+    for (const item of data.items) {
+      if (typeof item === 'string') return null;
+      if (item.birth === null) return null;
+      if (typeof item.birth === 'number') return item.birth;
+    }
+  }
+  return null;
+}
+
+function StreamingInlineCode(props: MarkdownCodeProps) {
+  const { className, children, style: _style, node, ...rest } = props;
+  const firstBirth = readFirstStreamBirth(node);
+  const animationStyle = useMemo<CSSProperties | undefined>(() => {
+    if (firstBirth === null) return undefined;
+    const now = typeof performance === 'undefined' ? Date.now() : performance.now();
+    const elapsed = now - firstBirth;
+    return elapsed >= STREAM_CHAR_FADE_DURATION_MS
+      ? undefined
+      : { animationDelay: `${-elapsed}ms` };
+  }, [firstBirth]);
+  const animateClass = animationStyle ? 'stream-char' : undefined;
+  const base = stylex.props(markdownStyles.inlineCode);
+  return (
+    <code
+      {...rest}
+      className={cn(base.className, animateClass, className)}
+      style={animationStyle ? { ...base.style, ...animationStyle } : base.style}
+    >
+      {children}
+    </code>
+  );
+}
+
 const KATEX_REHYPE_PLUGIN = [
   rehypeKatex,
   { errorColor: 'var(--color-muted-foreground)' },
@@ -1456,6 +1586,17 @@ const ANCHORED_HTML_MARKDOWN_REHYPE_PLUGINS = [
   ...HTML_MARKDOWN_REHYPE_PLUGINS,
   rehypeHeadingAnchors,
 ];
+const STREAMING_REHYPE_PLUGINS_BY_BASE = new Map<
+  StreamdownProps['rehypePlugins'],
+  StreamdownProps['rehypePlugins']
+>(
+  [
+    MARKDOWN_REHYPE_PLUGINS,
+    HTML_MARKDOWN_REHYPE_PLUGINS,
+    ANCHORED_MARKDOWN_REHYPE_PLUGINS,
+    ANCHORED_HTML_MARKDOWN_REHYPE_PLUGINS,
+  ].map((base) => [base, [...base, rehypeStreamInlineCode]] as const)
+);
 
 const STREAMING_HANDOFF_DELAY_MS = 1000;
 
@@ -1751,6 +1892,7 @@ function AgentFileLinkCandidate({
   fileCard,
   inlineCode,
   sourcePath,
+  node,
   ...props
 }: {
   href: string;
@@ -1758,12 +1900,17 @@ function AgentFileLinkCandidate({
   fileCard: boolean;
   inlineCode?: string;
   sourcePath?: string;
+  node?: MarkdownCodeProps['node'];
 } & Omit<ComponentPropsWithoutRef<typeof AgentFileLink>, 'fileCard' | 'href' | 'children'>) {
   const { matched: liveMatched, valid } = useAgentFileLinkMatch(href);
   const matched = useSelectionStableValue(liveMatched);
   if (!matched) {
     if (inlineCode !== undefined)
-      return <code {...stylex.props(markdownStyles.inlineCode)}>{inlineCode}</code>;
+      return (
+        <StreamingInlineCode node={node}>
+          {inlineCode === href ? children : inlineCode}
+        </StreamingInlineCode>
+      );
     return <>{fileCard ? (sourcePath ?? href) : children}</>;
   }
   const link = (
@@ -1800,6 +1947,7 @@ const createMarkdownComponents = ({
   headingAnchors,
   compact,
   flush,
+  userMessage,
   partStyles,
   genuiScope,
 }: {
@@ -1815,6 +1963,7 @@ const createMarkdownComponents = ({
   headingAnchors: boolean;
   compact: boolean;
   flush: boolean;
+  userMessage: boolean;
   genuiScope?: string;
 }): Components => ({
   p: ({ children, className, node: _node, ...props }) => (
@@ -1824,7 +1973,8 @@ const createMarkdownComponents = ({
         stylex.props(
           markdownStyles.paragraph,
           compact && markdownStyles.compactParagraph,
-          flush && markdownStyles.flushProse
+          flush && markdownStyles.flushProse,
+          userMessage && markdownStyles.userParagraph
         ),
         className
       )}
@@ -1950,6 +2100,9 @@ const createMarkdownComponents = ({
       </code>
     );
   },
+  ...({
+    [STREAM_INLINE_CODE_TAG]: StreamingInlineCode,
+  } as Partial<Components>),
   table: (props) => <MarkdownTable {...props} />,
   a: function MarkdownLink(props: MarkdownLinkProps) {
     const fileIndex = useContext(AgentFileLinkIndexContext);
@@ -2011,6 +2164,7 @@ const createMarkdownComponents = ({
           partStyles={partStyles}
           inlineCode={typeof inlineCode === 'string' ? inlineCode : undefined}
           sourcePath={typeof sourcePath === 'string' ? sourcePath : undefined}
+          node={_node}
           onFilePathClick={onAgentFileLinkClick}
           copyAgentFileLabel={copyAgentFileLabel}
           openAgentFileLabel={openAgentFileLabel}
@@ -2316,6 +2470,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   partStyles,
   muted = false,
   allowImages = true,
+  userMarkdown,
 }: {
   partStyles?: MarkdownPartStyles;
   text: string;
@@ -2337,13 +2492,16 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   muted?: boolean;
   /** Keep images as alt text on surfaces that do not load message attachments. */
   allowImages?: boolean;
+  /** Render user prose without loading attachments or assistant-only blocks. */
+  userMarkdown?: UserMessageMarkdown;
 }) {
-  ({ text, size, allowHtml, isStreaming, searchBlockId } = useSelectionStableValue({
+  ({ text, size, allowHtml, isStreaming, searchBlockId, userMarkdown } = useSelectionStableValue({
     text,
     size,
     allowHtml,
     isStreaming,
     searchBlockId,
+    userMarkdown,
   }));
   const { t } = useTranslation();
   const readonly = useContext(SessionReadonlyContext);
@@ -2367,16 +2525,17 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   const canvasLabel = t('sessions.diagram.canvas', 'Zoom and pan diagram');
   const openDiagramLabel = t('sessions.diagramViewer.open', 'Open diagram');
   const inlineMathEnabled = useAtomValue(inlineMathEnabledAtom);
+  const isUserMessage = userMarkdown !== undefined;
   // Both scans below re-run over the whole accumulated answer on every streamed
   // delta. A substring test settles the common case before the line-anchored
   // pattern runs.
   const hasMermaidBlock = useMemo(
-    () => text.includes('mermaid') && MERMAID_FENCE_PATTERN.test(text),
-    [text]
+    () => !isUserMessage && text.includes('mermaid') && MERMAID_FENCE_PATTERN.test(text),
+    [isUserMessage, text]
   );
   const normalizedText = useMemo(
-    () => normalizeTexMathDelimiters(text, inlineMathEnabled),
-    [inlineMathEnabled, text]
+    () => userMarkdown?.source ?? normalizeTexMathDelimiters(text, inlineMathEnabled),
+    [inlineMathEnabled, text, userMarkdown]
   );
   const {
     blocks: mermaidBlocks,
@@ -2401,9 +2560,20 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
       headingAnchors,
       compact,
       flush,
+      userMessage: isUserMessage,
       partStyles,
       genuiScope,
     });
+    if (userMarkdown) {
+      return {
+        ...components,
+        span: userMarkdown.ChipSpan,
+        img: ({ alt }: MarkdownImageProps) => <span>{alt}</span>,
+        pre: ({ node: _node, ...props }) => (
+          <pre {...props} {...stylex.props(markdownStyles.userPre)} />
+        ),
+      } satisfies Components;
+    }
     return allowImages
       ? components
       : { ...components, img: ({ alt }: MarkdownImageProps) => <span>{alt}</span> };
@@ -2417,7 +2587,9 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
     headingAnchors,
     compact,
     flush,
+    isUserMessage,
     partStyles,
+    userMarkdown,
     genuiScope,
   ]);
 
@@ -2430,21 +2602,54 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
     : allowHtml
       ? HTML_MARKDOWN_REHYPE_PLUGINS
       : MARKDOWN_REHYPE_PLUGINS;
+  const streamingRehypePlugins =
+    STREAMING_REHYPE_PLUGINS_BY_BASE.get(rehypePlugins) ?? rehypePlugins;
   const normalizedSize = normalizeMarkdownRendererSize(size);
+  const isSelectionHeld = useContext(NativeTextSelectionHoldContext);
   // The engine keeps revealing its buffered tail after the stream ends. Staying
   // mounted briefly lets that reveal finish instead of jumping to the full text.
+  // Never unmount the streaming tree while the reader holds a native selection
+  // inside this block (e.g. selecting/quoting during the 1s post-stream handoff).
   const [streamingRendererActive, setStreamingRendererActive] = useState(isStreaming);
   if (isStreaming && !streamingRendererActive) {
     setStreamingRendererActive(true);
   }
   useEffect(() => {
-    if (isStreaming || !streamingRendererActive) return undefined;
-    const timeout = window.setTimeout(
-      () => setStreamingRendererActive(false),
-      STREAMING_HANDOFF_DELAY_MS
-    );
-    return () => window.clearTimeout(timeout);
-  }, [isStreaming, streamingRendererActive]);
+    if (isStreaming || !streamingRendererActive || isSelectionHeld) return undefined;
+    const hasSelectionInContainer = () => {
+      const container = containerRef.current;
+      const selection = container?.ownerDocument.getSelection();
+      return Boolean(
+        container &&
+        selection &&
+        !selection.isCollapsed &&
+        selection.rangeCount > 0 &&
+        selection.getRangeAt(0).intersectsNode(container)
+      );
+    };
+    let waitingForSelectionClear = false;
+    const doc = containerRef.current?.ownerDocument ?? ownerDocument;
+    const onSelectionChange = () => {
+      if (!waitingForSelectionClear || hasSelectionInContainer()) return;
+      waitingForSelectionClear = false;
+      doc?.removeEventListener('selectionchange', onSelectionChange);
+      setStreamingRendererActive(false);
+    };
+    const timeout = window.setTimeout(() => {
+      if (hasSelectionInContainer() && doc) {
+        waitingForSelectionClear = true;
+        doc.addEventListener('selectionchange', onSelectionChange);
+        return;
+      }
+      setStreamingRendererActive(false);
+    }, STREAMING_HANDOFF_DELAY_MS);
+    return () => {
+      window.clearTimeout(timeout);
+      if (waitingForSelectionClear) {
+        doc?.removeEventListener('selectionchange', onSelectionChange);
+      }
+    };
+  }, [isSelectionHeld, isStreaming, ownerDocument, streamingRendererActive]);
 
   // Search needs the complete current text in the same commit as its index.
   // The stream engine reveals buffered text asynchronously and can replace marks.
@@ -2454,13 +2659,15 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
     <Markdown
       components={components}
       remarkPlugins={
-        isStreaming || streamingRendererActive
-          ? remarkPlugins
-          : inlineMathEnabled
-            ? CACHED_INLINE_MATH_REMARK_PLUGINS
-            : CACHED_MARKDOWN_REMARK_PLUGINS
+        userMarkdown
+          ? USER_MARKDOWN_REMARK_PLUGINS
+          : isStreaming || streamingRendererActive
+            ? remarkPlugins
+            : inlineMathEnabled
+              ? CACHED_INLINE_MATH_REMARK_PLUGINS
+              : CACHED_MARKDOWN_REMARK_PLUGINS
       }
-      rehypePlugins={rehypePlugins}
+      rehypePlugins={userMarkdown ? [userMarkdown.rehypeChips] : rehypePlugins}
       urlTransform={markdownUrlTransform}
     >
       {normalizedText}
@@ -2614,6 +2821,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
           stylex.props(
             markdownStyles.root,
             markdownDescendants.content,
+            isUserMessage && markdownDescendants.userContent,
             (compact || muted) && markdownStyles.muted
           ),
           cn(MARKDOWN_DOM.rootClass, className)
@@ -2630,7 +2838,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
               remend={STREAMING_REMEND_OPTIONS}
               components={components}
               remarkPlugins={remarkPlugins}
-              rehypePlugins={rehypePlugins}
+              rehypePlugins={streamingRehypePlugins}
               urlTransform={markdownUrlTransform}
             />
           </Suspense>

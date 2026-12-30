@@ -203,8 +203,10 @@ impl CloudRegistrationTracker {
         );
     }
 
-    pub(super) fn record_presence_success(&self, workspace_id: &str, now_ms: u64) {
-        self.presence.lock().insert(
+    pub(super) fn record_presence_success(&self, workspace_id: &str, now_ms: u64) -> bool {
+        let mut guard = self.presence.lock();
+        let was_online = guard.get(workspace_id).is_some_and(|p| p.published);
+        guard.insert(
             workspace_id.to_string(),
             WorkspacePresenceState {
                 published: true,
@@ -214,6 +216,7 @@ impl CloudRegistrationTracker {
                 updated_at_ms: Some(now_ms),
             },
         );
+        !was_online
     }
 
     pub(super) fn record_presence_failure(
@@ -541,8 +544,9 @@ impl CloudCoordinator {
                 }
             }
             Err(err) => {
-                Err::<(), _>(err).log_warn_if_err("cloud_bridge.upsert_machine_registration");
-                Ok(InitialRegistrationVerdict::Registered)
+                // A failed encrypted bootstrap has no plaintext canUse fallback.
+                self.record_registration_failure(workspace_id, &err, true);
+                Err(err)
             }
         }
     }
@@ -600,34 +604,17 @@ impl CloudCoordinator {
             });
         }
 
-        let meta_url = link
-            .auth
-            .current()
-            .map(|snap| self.meta_url_for_workspace(&snap.gateway_base_url, workspace_id))
-            .unwrap_or_default();
-        let meta_entry =
-            self.register_room_entry(workspace_id, DataPlaneRoom::Meta, meta_url, true, false);
-        meta_entry.dirty.store(true, Ordering::SeqCst);
-        let meta_push_res = {
-            let _guard = meta_entry.lock.lock().await;
-            self.push_room_delta_locked(workspace_id, &DataPlaneRoom::Meta, &meta_entry, link)
-                .await
-        };
-        if let Err(err) = meta_push_res {
-            self.maybe_schedule_room_push_retry(
-                workspace_id,
-                &DataPlaneRoom::Meta,
-                &meta_entry,
-                link,
-                &err,
-            );
-        }
+        self.flush_room(workspace_id, DataPlaneRoom::Meta).await;
         self.ctx
             .local_push_sink
             .notify_room_updated(workspace_id, DataPlaneRoom::Meta);
 
         let should_spawn = self.registration.reserve_spawned_tasks(link.link_id);
-        if should_spawn {
+        // The ephemeral machine monitor speaks only the plaintext meta protocol.
+        // Encrypted hosts publish their own authenticated presence below.
+        if should_spawn
+            && self.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Plaintext
+        {
             let refresher: Arc<dyn WorkspaceTokenRefresher> =
                 Arc::clone(self) as Arc<dyn WorkspaceTokenRefresher>;
             self.monitor
@@ -833,8 +820,12 @@ impl CloudCoordinator {
 
     pub(super) fn record_presence_publish_success(&self, workspace_id: &str) {
         let now_ms = self.ctx.clock.now_epoch_ms().as_u64();
-        self.registration
+        let became_online = self
+            .registration
             .record_presence_success(workspace_id, now_ms);
+        if became_online && let Some(hook) = self.session.workspace_online_hook() {
+            hook(WorkspaceId(workspace_id.to_string()));
+        }
     }
 
     pub(super) fn record_presence_publish_failure(&self, workspace_id: &str, err: &PortError) {

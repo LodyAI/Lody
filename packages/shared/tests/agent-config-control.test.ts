@@ -8,7 +8,10 @@ import {
   toOwnerAgentConfigView,
 } from '../src/agent-config-control';
 import { machineFlockKeys, parseMachineFlockRow } from '../src/machine-flock';
-import { getReadableAcpCapabilityCacheEntryForRuntimeOverrides } from '../src/ai';
+import {
+  getBuiltinRuntimeOverrideSourceVersionSuffix,
+  getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
+} from '../src/ai';
 import type { AgentConfigId, AgentConfigMeta, MachineId } from '../src';
 
 const SECRET = 'synthetic-secret-value';
@@ -127,6 +130,74 @@ describe('published Agent rows', () => {
         getReadableAcpCapabilityCacheEntryForRuntimeOverrides(entry, undefined)?.models
       ).toHaveLength(1);
     }
+  });
+
+  it('invalidates projected Pi capability caches when piExtensions change without leaking local paths', () => {
+    const extA = { piExtensions: [`/Users/owner/${SECRET}/ext-a.ts`] };
+    const extB = { piExtensions: [`/Users/owner/${SECRET}/ext-b.ts`] };
+    const sourceVersionA = `builtin-pi:1.0.0${getBuiltinRuntimeOverrideSourceVersionSuffix(extA)}`;
+    const capRow = parseMachineFlockRow(machineFlockKeys.acpCapability(id), {
+      cliType: 'builtin',
+      agentType: 'pi',
+      cacheVersion: 14,
+      provenance: 'runtime',
+      sourceVersion: sourceVersionA,
+      modes: [],
+      models: [{ modelId: 'ext-a/model', name: 'Ext A Model' }],
+      fetchedAt: 1,
+    })!;
+    const cfgRowA = parseMachineFlockRow(machineFlockKeys.agentConfig(id), {
+      ...config,
+      cliType: 'builtin',
+      agentType: 'pi',
+      customAcp: undefined,
+      runtimeOverrides: extA,
+    })!;
+    const cfgRowB = parseMachineFlockRow(machineFlockKeys.agentConfig(id), {
+      ...config,
+      cliType: 'builtin',
+      agentType: 'pi',
+      customAcp: undefined,
+      runtimeOverrides: extB,
+    })!;
+    const cfgRowCleared = parseMachineFlockRow(machineFlockKeys.agentConfig(id), {
+      ...config,
+      cliType: 'builtin',
+      agentType: 'pi',
+      customAcp: undefined,
+    })!;
+
+    const projectedCap = projectMachineAgentRow(capRow)?.value as Parameters<
+      typeof getReadableAcpCapabilityCacheEntryForRuntimeOverrides
+    >[0];
+    const projectedCfgA = projectMachineAgentRow(cfgRowA)?.value as AgentConfigMeta;
+    const projectedCfgB = projectMachineAgentRow(cfgRowB)?.value as AgentConfigMeta;
+    const projectedCfgCleared = projectMachineAgentRow(cfgRowCleared)?.value as AgentConfigMeta;
+
+    expect(
+      JSON.stringify({ projectedCap, projectedCfgA, projectedCfgB, projectedCfgCleared })
+    ).not.toContain(SECRET);
+    expect(
+      getReadableAcpCapabilityCacheEntryForRuntimeOverrides(
+        projectedCap,
+        projectedCfgA.runtimeOverrides,
+        projectedCfgA.runtimeOverridesDigest
+      )?.models
+    ).toHaveLength(1);
+    expect(
+      getReadableAcpCapabilityCacheEntryForRuntimeOverrides(
+        projectedCap,
+        projectedCfgB.runtimeOverrides,
+        projectedCfgB.runtimeOverridesDigest
+      )
+    ).toBeUndefined();
+    expect(
+      getReadableAcpCapabilityCacheEntryForRuntimeOverrides(
+        projectedCap,
+        projectedCfgCleared.runtimeOverrides,
+        projectedCfgCleared.runtimeOverridesDigest
+      )
+    ).toBeUndefined();
   });
 
   it('does not publish private bookkeeping', () => {

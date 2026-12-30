@@ -113,6 +113,32 @@ describe('compileSurface', () => {
     expect(program.diagnostics.length).toBeGreaterThan(0);
   });
 
+  it('reports unclosed directives as diagnostics instead of throwing and mounts safely', () => {
+    const program = compileSurface('{@state const [a, setA] = useState(1)');
+    expect(program.declarations).toEqual([]);
+    expect(program.derived).toEqual([]);
+    expect(program.intervals).toEqual([]);
+    expect(program.view).toEqual({ kind: 'text', parts: [] });
+    expect(program.diagnostics).toHaveLength(1);
+    expect(program.diagnostics[0].phase).toBe('directives');
+
+    const surface = createSurface('unclosed', program);
+    expect(surface.diagnostics).toHaveLength(1);
+    expect(surface.diagnostics[0].phase).toBe('directives');
+    expect(surfaceScope(surface)).toEqual({});
+  });
+
+  it('mounts legacy SurfaceProgram shapes without optional derived/intervals fields', () => {
+    const legacyProgram = {
+      declarations: [],
+      view: { kind: 'text', parts: [] },
+      diagnostics: [{ phase: 'directives', message: 'unclosed' }],
+    } as unknown as import('../src/index.js').SurfaceProgram;
+    const surface = createSurface('legacy', legacyProgram);
+    expect(surface.diagnostics).toEqual([{ phase: 'directives', message: 'unclosed' }]);
+    expect(surfaceScope(surface)).toEqual({});
+  });
+
   it('preserves standard JSX inline spaces around {expr} while dropping inter-tag indentation', () => {
     const program = compileSurface(
       '<Card>\n  <Text>Count: {n} items</Text>\n  <Text>{first} {last}</Text>\n</Card>'

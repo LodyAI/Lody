@@ -38,7 +38,8 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   GitLab switches are device preferences scoped by user, workspace and machine.
   The page stacks every source (each machine, then GitHub
   owners) as a `CompactSection` of ruled project rows. Clicking a project opens
-  a nested project window (header, page tabs) — never inline the editor beside the list.
+  an in-pane drill-down view (`SettingsPageBreadcrumb` and page tabs) — never
+  inline the editor beside the list and never stack a dialog over the Settings modal.
   Mobile keeps the previous stacked list. Local-project deletion reuses
   `useRemoveLocalProject` directly, without a confirmation overlay.
   Follow the parent removal contract.
@@ -151,5 +152,8 @@ component details.
   in personal Account settings; invoice details reuse `BillingInvoiceDetails`.
 
 - Billing telemetry: never infer payment from returns; exclude URLs, codes and raw errors.
+
+- Checkout referral offers: parse and resolve through `checkout-offer.ts` and
+  `useCheckoutReferralOffer` ([invariants](README.md#checkout-referral-offers)).
 
 - GitHub installation: follow [authorization/recovery](README.md#github-installation).

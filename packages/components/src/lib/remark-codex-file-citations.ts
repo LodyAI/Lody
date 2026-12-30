@@ -1,3 +1,4 @@
+import { stripLeadingSlashWindowsDrivePath } from '@lody/shared';
 import { isMarkdownAgentFileHref } from './markdown-agent-file-link';
 
 type MdastNode = {
@@ -20,7 +21,8 @@ export const remarkCodexFileCitations = () => (tree: unknown) => {
       const attributes = [...match[1]!.matchAll(/([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/gu)];
       const paths = attributes.filter((attribute) => attribute[1] === 'path');
       if (paths.length !== 1) continue;
-      const path = (paths[0]![2] ?? paths[0]![3] ?? '').trim();
+      const rawPath = (paths[0]![2] ?? paths[0]![3] ?? '').trim();
+      const path = stripLeadingSlashWindowsDrivePath(rawPath);
       if (!path || /[\r\n]/u.test(path) || path.includes(String.fromCharCode(0))) continue;
       // Encode literal filename punctuation before the existing href boundary decodes it.
       const windowsDrivePath = /^[a-z]:[\\/]/iu.test(path);

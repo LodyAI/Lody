@@ -327,6 +327,12 @@ const styles = stylex.create({
     lineHeight: text.captionLeading,
     marginTop: 1,
   },
+  tweakActions: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1],
+    flexShrink: 0,
+  },
   tweakUnsupported: {
     color: colors.warning,
   },
@@ -570,6 +576,8 @@ export type SessionAutomationTweakRowProps = {
   icon: LucideIcon;
   title: string;
   description?: string;
+  /** Optional hover-details trigger rendered beside the switch. */
+  trailingAccessory?: ReactNode;
   checked: boolean;
   disabled?: boolean;
   unsupported?: boolean;
@@ -582,6 +590,7 @@ export function SessionAutomationTweakRow({
   icon: Icon,
   title,
   description,
+  trailingAccessory,
   checked,
   disabled,
   unsupported,
@@ -601,12 +610,15 @@ export function SessionAutomationTweakRow({
           </span>
         ) : null}
       </span>
-      <Switch
-        checked={checked}
-        disabled={disabled}
-        onCheckedChange={onCheckedChange}
-        aria-label={title}
-      />
+      <span {...stylex.props(styles.tweakActions)}>
+        {trailingAccessory}
+        <Switch
+          checked={checked}
+          disabled={disabled}
+          onCheckedChange={onCheckedChange}
+          aria-label={title}
+        />
+      </span>
     </div>
   );
 }
@@ -708,7 +720,10 @@ export function SessionContinuationNote({
       }}
       triggerDataAttributes={{ 'data-session-continuation-trigger': '' }}
       popoverBody={
-        nextCheck || view.checkedAt !== undefined || view.expiresAt !== undefined || view.lastError ? (
+        nextCheck ||
+        view.checkedAt !== undefined ||
+        view.expiresAt !== undefined ||
+        view.lastError ? (
           <div {...stylex.props(styles.rows)}>
             {view.lastError ? (
               <SessionAutomationNoteRow
@@ -716,7 +731,9 @@ export function SessionContinuationNote({
                 label={t('sessions.continuation.lastError', '失败原因')}
                 value={
                   <span title={view.lastError}>
-                    {view.lastError.length > 96 ? view.lastError.slice(0, 96) + '…' : view.lastError}
+                    {view.lastError.length > 96
+                      ? view.lastError.slice(0, 96) + '…'
+                      : view.lastError}
                   </span>
                 }
               />

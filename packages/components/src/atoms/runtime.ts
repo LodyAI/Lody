@@ -24,6 +24,8 @@ import type {
 } from '@lody/shared';
 import type { FileDownloadRequest, FileDownloadResponse } from '@lody/shared';
 import type {
+  MachineMemoryRepoRequest,
+  MachineMemoryRepoResponse,
   MemoryProviderRequest,
   MemoryProviderResponse,
   ProjectProbeLocalMemberResult,
@@ -159,7 +161,10 @@ export type SessionDocStore = {
    * after it. Present on remote documents, whose `setState` only schedules the
    * commit; use `commitSessionState`, which also covers a local replica.
    */
-  commitState?: (updater: SessionDocUpdater) => Promise<{ frontiers: unknown }>;
+  commitState?: (
+    updater: SessionDocUpdater,
+    options?: { optimistic?: boolean }
+  ) => Promise<{ frontiers: unknown }>;
   subscribe: (listener: (state: SessionDocState) => void) => () => void;
   /** Windowed read access to the session's turns; see `lib/conversation-view`. */
   readonly history: ConversationView;
@@ -866,6 +871,34 @@ export type WorkspaceRuntime = {
           Extract<import('@lody/shared').LocalMachineRpcRequest, { method: 'sorbet/models-list' }>,
           'method' | 'params'
         >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/provider-endpoints-list' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/provider-endpoints-set' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/provider-endpoints-reset' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/local-providers-probe' }
+          >,
+          'method' | 'params'
+        >
   ) => Promise<import('@lody/shared/local-machine-rpc').SorbetProvidersResult>;
   /** Machine-wide Sorbet Host settings; machine-scoped, no configId. */
   requestLocalSorbetHostSettings: (
@@ -938,6 +971,10 @@ export type WorkspaceRuntime = {
     machineId: MachineId,
     request: MemoryProviderRequest
   ) => Promise<MemoryProviderResponse>;
+  requestMemoryRepo: (
+    machineId: MachineId,
+    request: MachineMemoryRepoRequest
+  ) => Promise<MachineMemoryRepoResponse>;
   requestMachineAgentConfig: (
     machineId: MachineId,
     operation: import('@lody/shared').AgentConfigControlOperation

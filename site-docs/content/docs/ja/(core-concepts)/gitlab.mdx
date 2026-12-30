@@ -122,7 +122,7 @@ lody git-host list --probe
 - **レビューとマージ操作：** MR タブやセッションバーから、コメント・返信・ディスカッションの解決 / 未解決化、**Approve / Unapprove**、**Ready for review**、**Merge / Squash / Rebase**、**Close / Reopen**、ソースブランチ削除を行えます。
 - **手動クローン不要の管理下 Worktree：** New Chat で有効化した GitLab リポジトリとベースブランチを選ぶだけで、Lody が共有のベアリポジトリとセッションごとの独立 [Worktree](/ja/docs/worktrees) を管理します。`.git/config` にトークンを書き込まず、Git 操作ごとにホスト限定の認証情報と社内 CA 証明書を供給します。
 - **自動 MR バッジとサーバー互換性：** Open / Draft / Merged / Closed の MR バッジがサイドバーとセッションヘッダーで常時同期され、古いバージョンや権限制限のあるセルフホスト GitLab サーバーにも自動で適合します。
-- **GitLab Auto Delivery：** GitLab MR セッションでセッション単位の [Auto Delivery](/ja/docs/automations) を有効にすると、ドラフト MR の作成・Ready 化、失敗した CI パイプラインの修復、コンフリクト解消、マージ完了までを自動化できます。
+- **GitLab Auto Delivery：** GitLab MR セッションでセッション単位の [Auto Delivery](/ja/docs/automations/) を有効にすると、ドラフト MR の作成・Ready 化、失敗した CI パイプラインの修復、コンフリクト解消、**GitLab Merge Trains** の追跡（トレイン失敗・タイムアウト・マージエラー・コンフリクトの修復を含む）、マージ完了までを自動化できます。CI が未構成のリポジトリにも対応しています（チェックが 0 件の場合、60 秒の確認後に自動で進行）。
 
 ## よくある質問
 

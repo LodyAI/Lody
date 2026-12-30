@@ -79,6 +79,15 @@ export function createFileSearchClient(
       }
       flush();
     },
+    cancel() {
+      if (disposed) return;
+      revision += 1;
+      pending = undefined;
+      if (running && !cancelRequested) {
+        cancelRequested = true;
+        post({ type: 'cancel' });
+      }
+    },
     dispose,
   };
 }

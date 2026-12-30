@@ -378,6 +378,7 @@ jobs:
           gh release create "$TAG" \
             "${TAG_FLAG[@]}" \
             --draft \
+            --prerelease \
             --title "lody-mobile-uniffi ${TAG}" \
             --notes-file "$NOTES_FILE" \
             "${ARCHIVE_DIR}/lody-mobile-uniffi-ios-${TAG}.tar.gz" \
@@ -404,4 +405,4 @@ jobs:
             assert.ok(byName.has("manifest.json"), "Missing uploaded manifest.json");
           ' "${ARCHIVE_DIR}/manifest.json" "$RUNNER_TEMP/release-assets.json"
 
-          gh release edit "$TAG" --draft=false
+          gh release edit "$TAG" --draft=false --prerelease --latest=false

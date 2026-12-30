@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { toastManager } from '../src/lib/toast';
 import { useVisibleSessionMetas } from '../src/hooks/use-visible-session-metas';
 import { act, Profiler, useState, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -18,7 +19,7 @@ import {
   type PlatformProvider,
 } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 import {
   createTourStore,
@@ -49,6 +50,7 @@ import {
   getLodyMachinePresenceKey,
   getLodySessionPresenceKey,
   getMachineRoomId,
+  SESSION_HISTORY_PROTOCOL_VERSION,
   getAgentConfigRoomId,
   getServerNow,
   type LodyPresenceInstanceId,
@@ -63,7 +65,8 @@ import {
 } from '@lody/shared';
 import { createDirectWorkspaceWriter } from '../src/providers/workspace-writer-impl';
 import type { MobileHomeScreenProps } from '../src/components/mobile/mobile-home-screen';
-import type { ChatLandingViewProps } from '../src/components/chat/chat-landing-view';
+import * as landingView from '../src/components/chat/chat-landing-view';
+import { composerIn } from './composer-test-utils';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import { AuthenticatedConvexContext } from '../src/hooks/use-authenticated-convex';
 import { StableSessionContext } from '../src/hooks/useStableSession';
@@ -78,6 +81,7 @@ import {
 } from '../src/atoms/chat-landing-draft';
 import { chatLandingSessionStateAtomFamily } from '../src/atoms/local-storage-cache';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
+import { createPendingSessionSends } from '../src/lib/session-pending-sends';
 import {
   readChatLandingDefaults,
   writeChatLandingDefaults,
@@ -148,7 +152,7 @@ vi.mock('../src/providers/convex-provider', async (original) => ({
 }));
 // The view leaf is replaced by its controlled contract: the prompt, submit and Cancel.
 vi.mock('../src/components/chat/chat-landing-view', () => ({
-  ChatLandingView: (props: ChatLandingViewProps) => (
+  ChatLandingView: (props: landingView.ChatLandingViewProps) => (
     <div data-layout={props.layout ?? 'page'}>
       {props.topSelector}
       <textarea
@@ -268,7 +272,7 @@ async function renderLanding(
   configure?: (store: ReturnType<typeof createTourStore>) => void,
   surface: 'chat' | 'archive' | 'sidebar' = 'chat',
   landing: ReactNode = <ChatLanding workspaceSlug={TOUR_WORKSPACE_SLUG} />,
-  e2eeRuntime?: E2eeWorkspaceRuntime
+  e2eeRuntime?: Partial<E2eeWorkspaceRuntime>
 ) {
   const store = createTourStore(DEFAULT_TOUR_IDENTITY);
   store.set(runtimeAtom, {
@@ -276,7 +280,6 @@ async function renderLanding(
     contentMode: 'e2ee',
     accountId: TOUR_USER_ID,
     setEagerSyncVisibleSessionIds: () => {},
-    clearEagerSyncVisibleSessionIds: () => {},
   });
   store.set(workspaceContentModeAtom, {
     accountId: TOUR_USER_ID,
@@ -480,7 +483,7 @@ it.each(['Archive', 'Restore', 'Delete', 'Pin'])(
   }
 );
 
-it('desktop archive leaves history-only sessions and children intact when permanent delete is invoked', async () => {
+it('desktop archive offers no permanent delete for a history-only session of another member', async () => {
   const repo = await LoroRepo.create({});
   const meta = {
     id: 'archived-private' as SessionId,
@@ -511,12 +514,7 @@ it('desktop archive leaves history-only sessions and children intact when perman
       });
     }, 'archive');
     expect(container.textContent).toContain('Synthetic archived history');
-    const remove = container.querySelector<HTMLButtonElement>(
-      'button[aria-label="Delete permanently"]'
-    );
-    expect(remove).not.toBeNull();
-    await act(async () => remove!.click());
-    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="Delete permanently"]')).toBeNull();
     for (const original of [meta, child])
       expect((await repo.getDocMeta(getSessionRoomId(original.id)))?.meta).toEqual(original);
   } finally {
@@ -600,7 +598,7 @@ it('desktop sidebar renders an expanded local-project section without initializa
   expect(container.textContent).toContain(DEFAULT_TOUR_IDENTITY.projectName);
 });
 
-it('desktop sidebar Mark all as read enables and clears unread local-project, woken-snooze, and open child-tab rows in Status view while preserving out-of-scope rows', async () => {
+it('desktop sidebar Mark all as read enables and clears unread local-project and open child-tab rows in Status view while leaving woken-snooze and out-of-scope rows untouched', async () => {
   const repo = await LoroRepo.create({});
   const nowMs = getServerNow();
   const localUnread: SessionMeta = {
@@ -703,11 +701,15 @@ it('desktop sidebar Mark all as read enables and clears unread local-project, wo
       });
     }, 'sidebar');
 
-    for (const id of [localUnread.id, parentReadWithChildUnread.id, wokenSnooze.id]) {
+    for (const id of [localUnread.id, parentReadWithChildUnread.id]) {
       const row = container.querySelector(`[data-sidebar-updated-id="${id}"]`);
       expect(row).not.toBeNull();
       expect(row?.querySelector('[data-session-row-indicator]')).not.toBeNull();
     }
+    const wokenRow = container.querySelector(`[data-sidebar-updated-id="${wokenSnooze.id}"]`);
+    expect(wokenRow).not.toBeNull();
+    expect(wokenRow?.querySelector('[data-session-row-indicator]')).toBeNull();
+    expect(wokenRow?.querySelector('[data-session-woken]')).not.toBeNull();
 
     const trigger = container.querySelector<HTMLElement>('button[aria-label="Filter sidebar"]');
     expect(trigger).not.toBeNull();
@@ -735,7 +737,7 @@ it('desktop sidebar Mark all as read enables and clears unread local-project, wo
         lastReadAt: openUnreadChildTab.lastMessageAt,
       });
       expect((await repo.getDocMeta(getSessionRoomId(wokenSnooze.id)))?.meta).toMatchObject({
-        lastReadAt: wokenSnooze.snoozedUntil,
+        lastReadAt: wokenSnooze.lastMessageAt,
       });
     });
     expect(
@@ -759,6 +761,11 @@ it('desktop sidebar Mark all as read enables and clears unread local-project, wo
       const row = container.querySelector(`[data-sidebar-updated-id="${id}"]`);
       expect(row?.querySelector('[data-session-row-indicator]')).toBeNull();
     }
+    expect(
+      container
+        .querySelector(`[data-sidebar-updated-id="${wokenSnooze.id}"]`)
+        ?.querySelector('[data-session-woken]')
+    ).not.toBeNull();
 
     await act(async () => {
       trigger?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
@@ -1114,7 +1121,7 @@ it('a setup-target draft in the local context selects a project on the configure
         agentType: 'sorbet',
       },
     });
-    const withoutProjects = (id: string) => ({
+    const withoutProjects = (id: MachineId) => ({
       ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
       id,
       ownerUserId: TOUR_USER_ID,
@@ -1174,11 +1181,11 @@ const RESERVED_ID = 'today-convert-reserved' as SessionId;
 async function renderEmbeddedLanding(
   appendSessionTurn: WorkspaceWriter['appendSessionTurn'],
   seed?: (store: ReturnType<typeof createTourStore>) => void,
-  host?: (accepted: SessionId[]) => ReactNode
+  host?: (accepted: SessionId[]) => ReactNode,
+  e2eeRuntime?: Partial<E2eeWorkspaceRuntime>
 ) {
   const repo = await LoroRepo.create({});
   const accepted: SessionId[] = [];
-  const pending: boolean[] = [];
   const rendered = await renderLanding(
     (store) => {
       store.set(runtimeAtom, {
@@ -1228,10 +1235,10 @@ async function renderEmbeddedLanding(
         embedding={{
           surface: 'today-convert',
           onSessionAccepted: ({ sessionId }) => accepted.push(sessionId),
-          onPendingChange: (next) => pending.push(next),
         }}
       />
-    )
+    ),
+    e2eeRuntime
   );
   const send = async () => {
     const button = document.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')!;
@@ -1246,8 +1253,113 @@ async function renderEmbeddedLanding(
       'page-reserved'
     );
   };
-  return { ...rendered, repo, accepted, pending, send, expectPageDraftUntouched };
+  return { ...rendered, repo, accepted, send, expectPageDraftUntouched };
 }
+
+it.each(['click', 'Enter'])(
+  'keeps the private draft editable until reservation and sends only on a new %s',
+  async (action) => {
+    const realView = await vi.importActual<typeof landingView>(
+      '../src/components/chat/chat-landing-view'
+    );
+    const view = vi
+      .spyOn(landingView, 'ChatLandingView')
+      .mockImplementation(realView.ChatLandingView);
+    onTestFinished(() => view.mockRestore());
+    const reservation = Promise.withResolvers<string>();
+    const privateId = 'ps1_reserved' as SessionId;
+    const protocolCapabilities = {
+      e2eePrivateSessions: 1,
+      e2eeRoostStreams: 1,
+      sessionInputDispatch: 1,
+      sessionHistory: SESSION_HISTORY_PROTOCOL_VERSION,
+    };
+    const turns: { sessionId: string; prompt?: string }[] = [];
+    const recordTurn: WorkspaceWriter['appendSessionTurn'] = async (sessionId, entry) => {
+      turns.push({ sessionId, prompt: entry.inputConfig?.prompt });
+    };
+    const landing = await renderEmbeddedLanding(
+      recordTurn,
+      (store) => {
+        store.set(runtimeInitializingAtom, false);
+        store.set(runtimeAtom, {
+          ...store.get(runtimeAtom)!,
+          pendingSends: createPendingSessionSends({
+            prepare: async (send) => send,
+            write: ({ sessionId, entry }) => recordTurn(sessionId, entry),
+            deliver: async () => {},
+          }),
+          requestLocalProjectBranches: async (machineId, localProjectId) => ({
+            type: 'local-project/list-branches_response',
+            machineId,
+            localProjectId,
+            workspaceId: TOUR_WORKSPACE_ID,
+            success: true,
+            result: { git: false },
+            observedAtMs: 1,
+          }),
+        });
+        store.set(machineMetaCacheAtom, {
+          [getMachineRoomId(TOUR_MACHINE_ID)]: {
+            ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+            ownerUserId: TOUR_USER_ID,
+            protocolCapabilities,
+          },
+        });
+        store.set(chatLandingSessionStateAtomFamily(PAGE_DRAFT_KEY), {
+          prompt: '',
+          pastedTextDrafts: [],
+          mentionRanges: [],
+        });
+        writeChatLandingDefaults(TOUR_WORKSPACE_ID, {
+          contextType: 'local',
+          machineId: TOUR_MACHINE_ID,
+          agentId: TOUR_AGENT_CONFIG_ID,
+          localProjectId: TOUR_LOCAL_PROJECT_ID,
+        });
+      },
+      () => <ChatLanding workspaceSlug={TOUR_WORKSPACE_SLUG} />,
+      { preparePrivateConversation: () => reservation.promise }
+    );
+    onTestFinished(() => landing.repo.destroy());
+    await landing.repo.upsertDocMeta(getMachineRoomId(TOUR_MACHINE_ID), { protocolCapabilities });
+    const toggle = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Start a private chat'
+    )!;
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(toggle.disabled).toBe(true);
+    const input = composerIn(container);
+    expect(input.disabled).toBe(false);
+    input.edit('Hello privately');
+    const send = container.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')!;
+    expect(send.disabled).toBe(true);
+    const pressEnter = () => {
+      const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+      input.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+    };
+    await act(async () => {
+      send.click();
+      pressEnter();
+    });
+    expect(input.value).toBe('Hello privately');
+    expect(turns).toEqual([]);
+    await act(async () => reservation.resolve(privateId));
+    expect(landing.store.get(chatLandingDraftSessionIdAtomFamily(PAGE_DRAFT_KEY))).toBe(privateId);
+    expect(turns).toEqual([]);
+    expect(input.value).toBe('Hello privately');
+    expect(send.disabled).toBe(false);
+    await act(async () => (action === 'click' ? send.click() : pressEnter()));
+    expect(turns).toEqual([{ sessionId: privateId, prompt: 'Hello privately' }]);
+    expect((await landing.repo.getDocMeta(getSessionRoomId(privateId)))?.meta).toMatchObject({
+      historyBackend: 'roost',
+      machineId: TOUR_MACHINE_ID,
+      project: { kind: 'local', localProjectId: TOUR_LOCAL_PROJECT_ID },
+    });
+    expect(landing.store.get(chatLandingSessionStateAtomFamily(PAGE_DRAFT_KEY)).prompt).toBe('');
+  }
+);
 
 it('an embedded landing hands the accepted session to its host instead of navigating', async () => {
   const turns: SessionId[] = [];
@@ -1270,8 +1382,6 @@ it('an embedded landing hands the accepted session to its host instead of naviga
       title: 'Ship the outline',
     });
     expect(landing.router.state.location.pathname).toBe('/chat');
-    expect(landing.pending).toContain(true);
-    expect(landing.pending.at(-1)).toBe(false);
     expect(landing.store.get(chatLandingSessionStateAtomFamily(SURFACE_DRAFT_KEY)).prompt).toBe('');
     landing.expectPageDraftUntouched();
   } finally {
@@ -1393,7 +1503,7 @@ it('unmounting an embedded landing releases its attachments and draft, not the p
   }
 });
 
-it('the Convert-to-task dialog seeds its draft, holds while sending and closes on acceptance', async () => {
+it('the Convert-to-task dialog seeds its draft, closes on Start task and hands over the accepted session', async () => {
   let releaseWrite!: () => void;
   const written: SessionId[] = [];
   const openChanges: boolean[] = [];
@@ -1443,11 +1553,9 @@ it('the Convert-to-task dialog seeds its draft, holds while sending and closes o
 
     await landing.send();
     expect(written).toHaveLength(1);
-    await escape(false);
-    expect(cancel.disabled).toBe(true);
-    // Even a Cancel that reaches the host mid-send cannot release the draft.
-    await act(async () => cancel.click());
-    expect(openChanges).toEqual([]);
+    // The write has not answered, and the dialog has already asked to close.
+    expect(landing.accepted).toEqual([]);
+    expect(openChanges).toEqual([false]);
 
     await act(async () => releaseWrite());
     expect(landing.accepted).toEqual(written);
@@ -1455,6 +1563,55 @@ it('the Convert-to-task dialog seeds its draft, holds while sending and closes o
     expect(landing.router.state.location.pathname).toBe('/chat');
     landing.expectPageDraftUntouched();
   } finally {
+    await landing.repo.destroy();
+  }
+});
+
+it('a task whose dialog is gone retries with the same input and leaves the next draft alone', async () => {
+  const attempts: SessionId[] = [];
+  let fail = true;
+  const reported = vi.spyOn(toastManager, 'add');
+  function Host({ accepted }: { accepted: SessionId[] }) {
+    const [open, setOpen] = useState(true);
+    return open ? (
+      <TodayConvertDialog
+        open
+        prompt="Plan the launch"
+        onAccepted={(sessionId) => accepted.push(sessionId)}
+        onOpenChange={setOpen}
+      />
+    ) : null;
+  }
+  const landing = await renderEmbeddedLanding(
+    async (sessionId) => {
+      attempts.push(sessionId as SessionId);
+      if (fail) throw new Error('Workspace storage unavailable');
+    },
+    undefined,
+    (accepted) => <Host accepted={accepted} />
+  );
+  try {
+    await landing.send();
+    expect(document.querySelector('[data-testid="today-convert-dialog"]')).toBeNull();
+    expect(landing.accepted).toEqual([]);
+    const failure = reported.mock.lastCall![0];
+    expect(failure.description).toBe('Workspace storage unavailable');
+
+    const draft = chatLandingSessionStateAtomFamily(SURFACE_DRAFT_KEY);
+    await act(async () =>
+      landing.store.set(draft, (previous) => ({ ...previous, prompt: 'the next node' }))
+    );
+    fail = false;
+    await act(async () => failure.actionProps!.onClick!({} as React.MouseEvent<HTMLButtonElement>));
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]).toBe(attempts[0]);
+    expect(landing.accepted).toEqual([attempts[0]]);
+    expect((await landing.repo.getDocMeta(getSessionRoomId(attempts[0]!)))?.meta).toMatchObject({
+      title: 'Plan the launch',
+    });
+    expect(landing.store.get(draft).prompt).toBe('the next node');
+  } finally {
+    reported.mockRestore();
     await landing.repo.destroy();
   }
 });

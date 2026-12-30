@@ -138,23 +138,47 @@ export interface EvaluateOptions {
   globals?: Record<string, unknown>;
 }
 
-const SAFE_INTL = Object.freeze({
-  NumberFormat: Intl.NumberFormat,
-  DateTimeFormat: Intl.DateTimeFormat,
-  RelativeTimeFormat: Intl.RelativeTimeFormat,
-  Collator: Intl.Collator,
-});
+const SAFE_URL_SEARCH_PARAMS =
+  typeof globalThis.URLSearchParams === 'function' ? globalThis.URLSearchParams : undefined;
+
+const SAFE_INTL_OBJECT =
+  typeof globalThis.Intl === 'object' && globalThis.Intl !== null ? globalThis.Intl : undefined;
+
+const SAFE_INTL = SAFE_INTL_OBJECT
+  ? Object.freeze({
+      ...(typeof SAFE_INTL_OBJECT.NumberFormat === 'function'
+        ? { NumberFormat: SAFE_INTL_OBJECT.NumberFormat }
+        : {}),
+      ...(typeof SAFE_INTL_OBJECT.DateTimeFormat === 'function'
+        ? { DateTimeFormat: SAFE_INTL_OBJECT.DateTimeFormat }
+        : {}),
+      ...(typeof SAFE_INTL_OBJECT.RelativeTimeFormat === 'function'
+        ? { RelativeTimeFormat: SAFE_INTL_OBJECT.RelativeTimeFormat }
+        : {}),
+      ...(typeof SAFE_INTL_OBJECT.Collator === 'function'
+        ? { Collator: SAFE_INTL_OBJECT.Collator }
+        : {}),
+    })
+  : undefined;
 
 const ALLOWED_CONSTRUCTORS: WeakSet<Function> = new WeakSet([
   Date,
   RegExp,
   Map,
   Set,
-  URLSearchParams,
-  Intl.NumberFormat,
-  Intl.DateTimeFormat,
-  Intl.RelativeTimeFormat,
-  Intl.Collator,
+  ...(SAFE_URL_SEARCH_PARAMS ? [SAFE_URL_SEARCH_PARAMS] : []),
+  ...(SAFE_INTL_OBJECT && typeof SAFE_INTL_OBJECT.NumberFormat === 'function'
+    ? [SAFE_INTL_OBJECT.NumberFormat]
+    : []),
+  ...(SAFE_INTL_OBJECT && typeof SAFE_INTL_OBJECT.DateTimeFormat === 'function'
+    ? [SAFE_INTL_OBJECT.DateTimeFormat]
+    : []),
+  ...(SAFE_INTL_OBJECT && typeof SAFE_INTL_OBJECT.RelativeTimeFormat === 'function'
+    ? [SAFE_INTL_OBJECT.RelativeTimeFormat]
+    : []),
+  ...(SAFE_INTL_OBJECT && typeof SAFE_INTL_OBJECT.Collator === 'function'
+    ? [SAFE_INTL_OBJECT.Collator]
+    : []),
 ]);
 
 /** The safe global surface: pure, ambient values only. */
@@ -169,8 +193,8 @@ const SAFE_GLOBALS: Record<string, unknown> = Object.freeze({
   RegExp,
   Map,
   Set,
-  URLSearchParams,
-  Intl: SAFE_INTL,
+  ...(SAFE_URL_SEARCH_PARAMS ? { URLSearchParams: SAFE_URL_SEARCH_PARAMS } : {}),
+  ...(SAFE_INTL ? { Intl: SAFE_INTL } : {}),
   Object: Object.freeze({
     keys: Object.keys,
     values: Object.values,

@@ -518,22 +518,46 @@ fn pebble_node_to_rust_to_node_sqlite_roundtrip_is_lossless_and_schema_strict() 
             ])
         );
 
-        // Historical Node delegated operation is readable from Rust.
-        let node_op = store
-            .get_delegated_result_by_operation(&ws, "op_node_hist_1")
-            .expect("read historical node op")
-            .expect("op_node_hist_1 present");
-        assert!(node_op.succeeded);
-        assert_eq!(node_op.child_session_id.0, "child_node_1");
-        assert_eq!(
-            node_op.summary_preview,
-            "Node historical delegated completion"
+        // Node already handed this result to its session: Rust must not deliver it again.
+        let undelivered = store
+            .list_delegated_results(&ws, None, 100)
+            .expect("read node operations");
+        assert!(
+            undelivered
+                .iter()
+                .all(|r| r.operation_id != "op_node_hist_1")
         );
 
         // Exercise `inbox_sessions` pause toggle (table created by Node with `last_chain_depth`).
         store
             .set_inbox_paused(&ws, &sid, true)
             .expect("pause Node-created inbox_sessions");
+        // A human turn completed from synced history, without an Inbox
+        // batch. Recording it cannot resume or consume Node's queued work.
+        let synced = TurnId("synced".into());
+        store
+            .record_completed_human_input(&ws, &sid, &synced, &uid)
+            .unwrap();
+        assert!(store.is_input_ended(&ws, &sid, &synced).unwrap());
+        let db = Connection::open(layout.operations_db()).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_release BEFORE INSERT ON inbox_releases
+             BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;",
+        )
+        .unwrap();
+        let no_receipt = TurnId("no-receipt".into());
+        assert!(
+            store
+                .record_completed_human_input(&ws, &sid, &no_receipt, &uid)
+                .is_err()
+        );
+        assert!(store.is_input_ended(&ws, &sid, &no_receipt).unwrap());
+        db.execute_batch("DROP TRIGGER reject_release").unwrap();
+        assert!(
+            !store
+                .is_input_ended(&ws, &SessionId("other".into()), &synced)
+                .unwrap()
+        );
         assert!(
             store
                 .claim_next_runnable(&ws, &sid)
@@ -610,6 +634,9 @@ fn pebble_node_to_rust_to_node_sqlite_roundtrip_is_lossless_and_schema_strict() 
                 .withdraw_pending_inbox_input(&ws, &sid, &TurnId("t_rust_withdraw".to_string()))
                 .expect("withdraw t_rust_withdraw")
         );
+        store
+            .record_completed_human_input(&ws, &sid, &TurnId("t_rust_withdraw".into()), &uid)
+            .unwrap();
 
         let claimed_settle = store
             .claim_next_runnable(&ws, &sid)
@@ -783,6 +810,17 @@ fn pebble_node_to_rust_to_node_sqlite_roundtrip_is_lossless_and_schema_strict() 
         )
         .expect("inbox_releases row");
     assert_eq!(release_outcome, "finished");
+    let synced_releases: Vec<String> = conn
+        .prepare(
+            "SELECT execution_id FROM inbox_releases
+             WHERE workspace_id=?1 AND session_id=?2 AND user_id=?3 AND outcome='normal'",
+        )
+        .unwrap()
+        .query_map(params![&ws.0, &sid.0, &uid.0], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(synced_releases, ["assistant-synced"]);
 
     let intent_state: String = conn
         .query_row(

@@ -11,6 +11,7 @@
     "composite": true,
     "experimentalDecorators": true,
     "jsx": "react-jsx",
+    "resolveJsonModule": true,
     "noImplicitReturns": false,
     "types": ["node"],
     "paths": {
@@ -35,6 +36,7 @@
       "@/queries/*": ["../../packages/components/src/queries/*"],
       "@/atoms": ["../../packages/components/src/atoms"],
       "@/atoms/*": ["../../packages/components/src/atoms/*"],
+      "@/assets/*": ["../../packages/components/src/assets/*"],
       "@/i18n": ["../../packages/components/src/i18n"],
       "@/theme-provider": ["../../packages/components/src/theme-provider"],
       "@renderer/*": ["./src/renderer/src/*"]

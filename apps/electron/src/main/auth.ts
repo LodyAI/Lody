@@ -1,18 +1,24 @@
 import { createAuthClient } from 'better-auth/client'
 import { electronClient } from '@better-auth/electron/client'
 import { organizationClient } from 'better-auth/client/plugins'
-import { convexClient, crossDomainClient } from '@convex-dev/better-auth/client/plugins'
-import { app, net, safeStorage } from 'electron'
+import { convexClient } from '@convex-dev/better-auth/client/plugins'
+import { app, net, safeStorage, session, type Session } from 'electron'
 import Conf from 'conf'
 import { Buffer } from 'node:buffer'
 import { join, resolve } from 'node:path'
 import {
+  ELECTRON_AUTH_COOKIE_KEY,
+  LEGACY_CROSS_DOMAIN_COOKIE_KEY,
+  LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY,
   backupAuthStorageFile,
+  createElectronAuthStorageWithLegacyMigration,
   createRecoveringAuthStorage,
   openAuthStorageBackend,
   makeOfflineAuthIdentityCache
 } from './auth-storage'
-import { isLocalPlatform, desktopInstallationProfile } from './platform'
+import { isLocalPlatform, desktopInstallationProfile, mainPlatformKind } from './platform'
+import { resolveSelfhost, selfhostVerifier } from './e2e-selfhost'
+import { readFileSync } from 'node:fs'
 import { createDesktopAuthFetch } from './auth-fetch'
 
 const DEV_PLAINTEXT_AUTH_STORAGE_ENV = 'LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE'
@@ -149,44 +155,100 @@ export const offlineAuthIdentity = makeOfflineAuthIdentityCache({
   delete: (key) => confStore.delete(key)
 })
 
-const authStorage = createRecoveringAuthStorage(
+const authStorageBackend = {
+  path: authStoragePath,
+  get: (key: string) => confStore.get(key, null),
+  set: (key: string, value: unknown) => confStore.set(key, value),
+  delete: (key: string) => confStore.delete(key)
+}
+
+const authStorageCipher = {
+  isReady: () => app.isReady(),
+  isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
+  decryptString: (encrypted: Buffer) => safeStorage.decryptString(encrypted),
+  encryptString: (plainText: string) => safeStorage.encryptString(plainText)
+}
+
+const recoveringAuthStorage = createRecoveringAuthStorage(authStorageBackend, {
+  encryptedKeys: [ELECTRON_AUTH_COOKIE_KEY, 'better-auth.local_cache'],
+  cipher: authStorageCipher,
+  backup: (path) => backupAuthStorageFile(path),
+  onRecovered: ({ key, backupPath, error }) => {
+    console.warn(
+      `[Auth] Dropped undecryptable ${key} from ${authStoragePath} (backup: ${backupPath ?? 'failed'}); sign in again.`,
+      error
+    )
+  }
+})
+
+const authStorage = createElectronAuthStorageWithLegacyMigration(
+  recoveringAuthStorage,
+  authStorageBackend,
   {
-    path: authStoragePath,
-    get: (key) => confStore.get(key, null),
-    set: (key, value) => confStore.set(key, value),
-    delete: (key) => confStore.delete(key)
-  },
-  {
-    encryptedKeys: ['better-auth.cookie', 'better-auth.local_cache'],
-    cipher: {
-      isReady: () => app.isReady(),
-      isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
-      decryptString: (encrypted) => safeStorage.decryptString(encrypted)
-    },
-    backup: (path) => backupAuthStorageFile(path),
-    onRecovered: ({ key, backupPath, error }) => {
-      console.warn(
-        `[Auth] Dropped undecryptable ${key} from ${authStoragePath} (backup: ${backupPath ?? 'failed'}); sign in again.`,
-        error
-      )
-    }
+    cipher: authStorageCipher,
+    matchesOfflineIdentity: (token) => offlineAuthIdentity.read(token) !== null
   }
 )
+
+// Electron replaces the Better Auth plugin's native Origin with "null" on
+// Chromium POST. Give the unpackaged loopback login its own main-only session.
+// Never change requests made by a renderer or a hosted authentication service.
+let selfhostLogin: Session | undefined
+function fetchDesktopAuth(input: string | Request, init?: RequestInit): Promise<Response> {
+  const local = resolveSelfhost(mainPlatformKind, app.isPackaged, process.env)
+  const url = typeof input === 'string' ? input : input.url
+  if (
+    !local ||
+    url !== local.VITE_CONVEX_SITE_URL + '/api/auth/sign-in/email' ||
+    init?.method?.toUpperCase() !== 'POST'
+  ) {
+    return net.fetch(input, init)
+  }
+  if (!selfhostLogin) {
+    const ses = session.fromPartition('selfhost-email-login')
+    const ca = process.env.LODY_E2E_CA_CERT
+    if (ca) ses.setCertificateVerifyProc(selfhostVerifier(local, readFileSync(ca, 'utf8')))
+    ses.webRequest.onBeforeSendHeaders({ urls: [url] }, (details, callback) => {
+      if (details.url !== url || details.method !== 'POST' || details.webContentsId != null) {
+        callback({ cancel: true })
+        return
+      }
+      const headers = details.requestHeaders
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === 'origin') delete headers[key]
+      }
+      headers.Origin = desktopInstallationProfile.desktopProtocol + ':/'
+      callback({ requestHeaders: headers })
+    })
+    selfhostLogin = ses
+  }
+  return selfhostLogin.fetch(input, { ...init, mode: 'no-cors', redirect: 'error' })
+}
 
 export const authClient = createAuthClient({
   baseURL: authBaseURL,
   fetchOptions: {
     customFetchImpl: createDesktopAuthFetch({
       whenReady: () => app.whenReady(),
-      fetch: (input, init) => net.fetch(input, init)
-    })
+      fetch: fetchDesktopAuth
+    }),
+    plugins: [
+      {
+        id: 'lody-legacy-auth-cleanup',
+        name: 'Lody legacy auth cleanup',
+        init(url, options) {
+          if (url.endsWith('/sign-out')) {
+            confStore.delete(LEGACY_CROSS_DOMAIN_COOKIE_KEY)
+            confStore.delete(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY)
+          }
+          return { url, options }
+        }
+      }
+    ]
   },
   plugins: [
     organizationClient(),
     convexClient(),
-    crossDomainClient({
-      storage: authStorage
-    }),
     electronClient({
       signInURL: `${import.meta.env.VITE_SITE_URL || 'https://lody.ai'}/login`,
       protocol: {

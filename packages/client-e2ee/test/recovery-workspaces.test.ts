@@ -26,7 +26,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-it('advances a partial key restore pin to ready while reporting partialEpochKey and allowing later key completion', async () => {
+it('offers a partly restored workspace again until a later restore brings its newest key', async () => {
   const f = await load();
   await f.commitStagedEpoch({ publish: false });
   const first = await f.portRestore();
@@ -44,19 +44,20 @@ it('advances a partial key restore pin to ready while reporting partialEpochKey 
     expect.arrayContaining(first.restored.outcome === 'restored' ? [...first.restored.results] : [])
   );
   expect(await f.pinPhase('A')).toBe('ready');
-  expect((await f.portPlan()).uncovered).toEqual([]);
-  expect((await f.portPlan()).covered.map((row) => row.id)).toEqual(['A', 'B', 'C']);
-  expect(await f.openStatus('A')).toMatchObject({ hasCurrentKey: false });
+  expect((await f.portPlan()).uncovered.map((row) => row.id)).toEqual(['A', 'B', 'C']);
+  const partial = await f.openStatus('A');
+  expect(partial).toMatchObject({ hasCurrentKey: false });
 
   f.publishStagedEpoch();
-  const second = await f.execute()(
-    f.controller().restore({ file: new Uint8Array(f.fileBytes()) }, ['A', 'B', 'C'])
-  );
-  expect(second).toEqual(
-    ['A', 'B', 'C'].map((id) => ({ workspaceId: id, name: id, outcome: 'Committed' }))
-  );
+  const second = await f.portRestore();
+  expect(second.restored).toEqual({
+    outcome: 'restored',
+    results: ['A', 'B', 'C'].map((id) => ({ workspaceId: id, name: id, outcome: 'Committed' })),
+  });
   expect(await f.pinPhase('A')).toBe('ready');
   expect((await f.portPlan()).uncovered).toEqual([]);
+  expect((await f.portPlan()).covered.map((row) => row.id)).toEqual(['A', 'B', 'C']);
+  expect(signingKey(await f.openStatus('A'))).toBe(signingKey(partial));
   expect(await f.openStatus('A')).toMatchObject({ hasCurrentKey: true });
 }, 60_000);
 
@@ -86,6 +87,9 @@ it('restores a revoked device as a replacement identity instead of reusing its r
     .devices.map((row) => row.id);
   expect(devices).toContain((after as { signingPublicKey: string }).signingPublicKey);
   expect(devices).not.toContain(revoked[0]);
+  // Only the replacement's key is left here; the other workspaces keep theirs.
+  expect(await f.protectionKeys('A')).toBe(1);
+  expect(await f.protectionKeys('B')).toBe(1);
 }, 60_000);
 
 const signingKey = (status: Awaited<ReturnType<Fixture['openStatus']>>) =>
@@ -151,6 +155,8 @@ it('replaces a partially restored identity that is revoked before its restore fi
   expect(after).toMatchObject({ hasCurrentKey: true });
   expect(signingKey(after)).not.toBe(revoked);
   expect(await f.pinPhase('A')).toBe('ready');
+  // The restore itself found the signed revocation, so it also removed the old key.
+  expect(await f.protectionKeys('A')).toBe(1);
 }, 60_000);
 
 it('retires a revoked pending ordinary pin during recovery instead of failing with conflict', async () => {

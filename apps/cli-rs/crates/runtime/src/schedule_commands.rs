@@ -1,7 +1,7 @@
 use crate::DaemonRuntime;
 use crate::ts_schedule_sync_gate::{
-    TsWorkspaceExecutionGate, evaluate_ts_workspace_gate, is_ts_schedule_doc_synced_for_runtime,
-    verify_connected_schedule_member_access,
+    TsWorkspaceExecutionGate, evaluate_ts_workspace_gate, handle_schedule_room_changed,
+    is_ts_schedule_doc_synced_for_runtime, verify_connected_schedule_member_access,
 };
 use lody_app::AppResponse;
 use lody_kernel::{KernelScheduleTrigger, validate_trigger};
@@ -97,26 +97,74 @@ async fn verify_target_member_access(
 }
 
 impl DaemonRuntime {
-    fn notify_schedule_change(&self, workspace_id: &WorkspaceId) {
-        if let Some(wake) = self
-            .workspaces
-            .read()
-            .get(workspace_id)
-            .and_then(|m| m.supervisor_wake().cloned())
+    /// A mobile acceptance uploads two rooms. The next turn can overtake either
+    /// watch, so catch up a missing record before the repository validates the edit.
+    pub(crate) async fn catch_up_schedule_for_edit(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+    ) -> PortResult<()> {
+        let Some(remote) = self.remote_sync_handle_cloned() else {
+            return Ok(());
+        };
+        if lody_ports::names_local_workspace(&workspace_id.0)
+            || self
+                .deps
+                .schedule_repo
+                .get_schedule(workspace_id, schedule_id)?
+                .is_some()
+            || self.is_schedule_tombstoned_in_registry(workspace_id, schedule_id)
         {
-            wake.notify_one();
+            return Ok(());
         }
+        let Some(dp) = self
+            .data_plane_slot
+            .read()
+            .clone()
+            .or_else(|| self.data_plane.clone())
+        else {
+            return Ok(());
+        };
+        let ws = workspace_id.clone();
+        let id = schedule_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            // The session read hook only follows session-* documents. Use the
+            // engine's one-shot pull for both the registry and the definition.
+            let pull = |room| {
+                remote.sync_bundle_room_for_read_blocking(
+                    &ws.0,
+                    room,
+                    crate::remote_read_sync::REMOTE_READ_SYNC_TIMEOUT_MS,
+                )
+            };
+            let registry = DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:sr", ws.0),
+            };
+            pull(registry.clone())?;
+            if dp
+                .flock_get_value(&ws, &registry, &["tombstone", &id])?
+                .is_none()
+                && dp
+                    .flock_get_value(&ws, &registry, &["schedule", &id])?
+                    .is_some()
+            {
+                pull(DataPlaneRoom::Doc {
+                    doc_id: format!("schedule-{id}"),
+                })?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?
     }
 
     fn notify_schedule_rooms_updated(&self, workspace_id: &WorkspaceId, schedule_id: &str) {
-        self.notify_schedule_change(workspace_id);
+        let registry = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:sr", workspace_id.0),
+        };
+        handle_schedule_room_changed(self, workspace_id, &registry);
         if let Some(sink) = self.push_sink_slot.read().clone() {
-            sink.notify_room_updated(
-                &workspace_id.0,
-                DataPlaneRoom::FlockDoc {
-                    flock_doc_id: format!("{}:sr", workspace_id.0),
-                },
-            );
+            sink.notify_room_updated(&workspace_id.0, registry);
             sink.notify_room_updated(
                 &workspace_id.0,
                 DataPlaneRoom::Doc {
@@ -362,7 +410,7 @@ impl DaemonRuntime {
                 "Schedule was deleted",
             ));
         }
-        let now_ms = i64::try_from(self.deps.clock.now_epoch_ms().as_u64()).unwrap_or(0);
+        let now_ms = i64::try_from(self.deps.clock.now_server_epoch_ms().as_u64()).unwrap_or(0);
         let alarm_guard = if crate::ts_schedule_cloud_wake::schedule_exists_in_store(
             self,
             &workspace_id,
@@ -481,7 +529,7 @@ impl DaemonRuntime {
             &valid_sched,
             &draft,
         )?;
-        let now_ms = i64::try_from(self.deps.clock.now_epoch_ms().as_u64()).unwrap_or(0);
+        let now_ms = i64::try_from(self.deps.clock.now_server_epoch_ms().as_u64()).unwrap_or(0);
         let alarm_guard = crate::ts_schedule_cloud_wake::prepare_cloud_edit_alarm(
             self,
             &workspace_id,
@@ -629,7 +677,7 @@ impl DaemonRuntime {
                 ));
             }
         }
-        let now_ms = i64::try_from(self.deps.clock.now_epoch_ms().as_u64()).unwrap_or(0);
+        let now_ms = i64::try_from(self.deps.clock.now_server_epoch_ms().as_u64()).unwrap_or(0);
         let alarm_guard = crate::ts_schedule_cloud_wake::prepare_cloud_resume_alarm(
             self,
             &workspace_id,

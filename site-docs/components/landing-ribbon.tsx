@@ -1,22 +1,11 @@
 import { useEffect, useRef } from 'react';
 import { scheduleAfterLoadIdle } from '@site/lib/after-first-paint';
-import { canAnimateWater } from '@site/lib/site-effects';
+import { canAnimateWebGL, isDataSaverEnabled } from '@site/lib/site-effects';
 
 // Subpages use only a translucent CSS light.
 function animateGlint(host: HTMLElement) {
   const light = host.querySelector<HTMLElement>('.site-water-glint');
-  if (!light?.animate) return;
-  const { connection, deviceMemory } = navigator as Navigator & {
-    connection?: { saveData?: boolean; effectiveType?: string };
-    deviceMemory?: number;
-  };
-  if (
-    connection?.saveData ||
-    connection?.effectiveType?.includes('2g') ||
-    (deviceMemory && deviceMemory <= 4) ||
-    navigator.hardwareConcurrency <= 4
-  )
-    return;
+  if (!light?.animate || isDataSaverEnabled()) return;
 
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
   const touch = matchMedia('(any-pointer: coarse), (hover: none)').matches;
@@ -61,14 +50,13 @@ export function LightRibbon({ hero = false }: { hero?: boolean }) {
     const host = ribbon.current;
     if (!host) return;
     if (!hero) return animateGlint(host);
-    if (!canAnimateWater()) return;
-
     let cancelled = false;
     let dispose: (() => void) | undefined;
     const cancel = scheduleAfterLoadIdle(() => {
+      if (!canAnimateWebGL()) return;
       void import('./landing-light')
         .then(({ mountLight }) => {
-          if (!cancelled) dispose = mountLight(host);
+          if (!cancelled && canAnimateWebGL()) dispose = mountLight(host);
         })
         .catch(() => {
           // The CSS light remains if the renderer cannot load or start.

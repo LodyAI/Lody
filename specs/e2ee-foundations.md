@@ -413,9 +413,8 @@ signature instead of a device signature
 ([proposal §5](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#5-device-signatures)):
 the sealed plaintext becomes `[policy, signerKeyBundle, compositeSignature]` in a
 content v1 frame, the frame keeps its outer device signature, which the hosted backend
-checks without decrypting, and the plaintext limit grows by 7,168 bytes to 269,312 bytes
-to fit the bundle and signature (269,487 bytes for the whole frame) while the policy's own
-256 KiB CBOR limit stays unchanged.
+checks without decrypting, and neither the policy nor the frame has a format size
+limit; the hosted backend bounds the frame it accepts.
 Within a generation, server CAS orders immutable originals and checks current
 ledger generation plus full head status/scope/position in the same transaction.
 Old pending requests cannot cross removal, even when numeric positions match.
@@ -453,8 +452,9 @@ clock uncertainty requires revalidation; unrelated content/local work stays usab
 The machine-sharing host performs these reads, caches and execution checks for the CLI;
 product enablement remains separate.
 
-The Node CLI enforces the machine-sharing and execution-freshness rules in this section. These
-guarantees do not cover the optional Rust daemon yet; the rules remain its requirement. See the [proposed sharing decision](../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md).
+The Node CLI enforces the machine-sharing and execution-freshness rules in this section. The
+optional Rust daemon enforces the execution-freshness limits; the other guarantees do not cover
+it yet, and the rules remain its requirement. See the [proposed sharing decision](../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md).
 
 **Derived work (owner approved 2026-11-24).** On 2026-10-31 the owner chose to restore
 work that a shared member's turn derives through the machine (child Sessions, chat,
@@ -494,7 +494,7 @@ never wait on network under a global account lock. Restart discards this grant
 and requires online authenticated revalidation before new remote execution.
 Use the greater wall/monotonic elapsed time, as specified in the outage decision;
 suspend or a wall-clock correction alone does not invalidate the live cache.
-The Node CLI implements this window; it does not cover the optional Rust daemon yet.
+The Node CLI and the optional Rust daemon implement this window.
 Retained verified-history checkpoints, ledger checkpoint records and journal
 timestamps cannot restore execution freshness.
 Offline documents/editing and retained results remain available; expired freshness

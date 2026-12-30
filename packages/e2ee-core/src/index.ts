@@ -20,6 +20,8 @@
  * @module
  */
 export { E2eeWorkflows } from './workflows';
+/** Opt-in private conversation keys, device deliveries and locally installed reading keys. */
+export * as PrivateSessions from './internal/private-session';
 export { EngineKeyringSync, type EngineKeyringReport } from './internal/keys/engine-keyring';
 
 // Ledger

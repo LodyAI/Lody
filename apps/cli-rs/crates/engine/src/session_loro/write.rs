@@ -32,6 +32,8 @@ pub(crate) fn append_user_turn_to_loro_history(
     items: Option<&[Value]>,
     input_config: &Value,
     timestamp: &str,
+    e2ee_intent: Option<&str>,
+    derived_from: Option<&Value>,
 ) -> PortResult<(bool, String)> {
     if let Some(existing_map) = find_history_entry_map(history, turn_id) {
         let existing = loro_to_json(&existing_map.get_deep_value());
@@ -70,6 +72,13 @@ pub(crate) fn append_user_turn_to_loro_history(
     }
     map.insert("inputConfig", json_to_loro_value(input_config))
         .map_err(map_loro_err)?;
+    if let Some(intent) = e2ee_intent.filter(|s| !s.is_empty()) {
+        map.insert("e2eeIntent", intent).map_err(map_loro_err)?;
+    }
+    if let Some(derived) = derived_from.filter(|v| v.is_object()) {
+        map.insert("derivedFrom", json_to_loro_value(derived))
+            .map_err(map_loro_err)?;
+    }
     map.insert_container("fileDiff", LoroList::new())
         .map_err(map_loro_err)?;
     if let Some(items) = items {
@@ -92,6 +101,8 @@ pub(crate) fn user_turn_entry(
     items: Option<&[Value]>,
     input_config: &Value,
     timestamp: &str,
+    e2ee_intent: Option<&str>,
+    derived_from: Option<&Value>,
 ) -> Value {
     let mut entry = json!({
         "id": turn_id,
@@ -108,6 +119,12 @@ pub(crate) fn user_turn_entry(
     }
     if let Some(author) = author.filter(|v| v.is_object()) {
         entry["author"] = author.clone();
+    }
+    if let Some(intent) = e2ee_intent.filter(|s| !s.is_empty()) {
+        entry["e2eeIntent"] = json!(intent);
+    }
+    if let Some(derived) = derived_from.filter(|v| v.is_object()) {
+        entry["derivedFrom"] = derived.clone();
     }
     if let Some(items) = items {
         entry["items"] = Value::Array(items.to_vec());
@@ -130,6 +147,8 @@ pub(crate) fn append_user_turn_to_roost_locked(
     items: Option<&[Value]>,
     input_config: &Value,
     timestamp: &str,
+    e2ee_intent: Option<&str>,
+    derived_from: Option<&Value>,
     doc_guard: &parking_lot::MutexGuard<'_, ()>,
 ) -> PortResult<String> {
     retry_roost_locked_write(
@@ -163,6 +182,8 @@ pub(crate) fn append_user_turn_to_roost_locked(
                 items,
                 input_config,
                 timestamp,
+                e2ee_intent,
+                derived_from,
             );
             roost_append_raw_entry_locked(hub, workspace_id, session_id, &entry, doc_guard)?;
             Ok(status.to_string())
@@ -341,9 +362,9 @@ pub(crate) fn commit_mq_enqueue_only(
     Ok(res)
 }
 
-/// Remove a not-yet-promoted queued automation entry from `mq` under `session_doc_lock`.
-/// Returns `Ok(Some("withdrawn"))` if removed before promotion, or `Ok(None)` if already
-/// promoted/active/missing.
+/// Remove a not-yet-promoted queued entry from `mq` under `session_doc_lock`.
+/// Only a committed removal returns `withdrawn`. The human path distinguishes
+/// an already started turn or another author from a missing draft.
 pub(crate) fn commit_mq_withdraw_only(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -351,6 +372,7 @@ pub(crate) fn commit_mq_withdraw_only(
     is_roost: bool,
     operation_id: &str,
     turn_id: &str,
+    user_draft: Option<(&str, &str)>,
 ) -> PortResult<Option<String>> {
     let target_turn_id = turn_id.trim();
     let target_op_id = operation_id.trim();
@@ -368,14 +390,14 @@ pub(crate) fn commit_mq_withdraw_only(
                     && entry.get("id").and_then(Value::as_str) == Some(target_turn_id)
             })
     {
-        return Ok(None);
+        return Ok(user_draft.map(|_| "already_started".to_owned()));
     }
     let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;
     let meta = loro_to_json(&doc.get_map("meta").get_deep_value());
     if !target_turn_id.is_empty()
         && meta.get("processingUserMsgId").and_then(Value::as_str) == Some(target_turn_id)
     {
-        return Ok(None);
+        return Ok(user_draft.map(|_| "already_started".to_owned()));
     }
     if !target_op_id.is_empty()
         && matches!(
@@ -386,13 +408,13 @@ pub(crate) fn commit_mq_withdraw_only(
             Some("promoted" | "history_accepted" | "activation_published" | "queue_consumed")
         )
     {
-        return Ok(None);
+        return Ok(user_draft.map(|_| "already_started".to_owned()));
     }
     if !is_roost
         && !target_turn_id.is_empty()
         && find_history_entry_map(&doc.get_list("history"), target_turn_id).is_some()
     {
-        return Ok(None);
+        return Ok(user_draft.map(|_| "already_started".to_owned()));
     }
 
     let before_vv = doc.oplog_vv();
@@ -400,13 +422,22 @@ pub(crate) fn commit_mq_withdraw_only(
     let mut matching_indices = Vec::new();
     for idx in 0..mq.len() {
         let existing_val = match mq.get(idx) {
-            Some(ValueOrContainer::Container(c)) => match c.into_map() {
-                Ok(m) => loro_to_json(&m.get_deep_value()),
-                Err(_) => continue,
-            },
-            Some(ValueOrContainer::Value(v)) => loro_to_json(&v),
-            None => continue,
+            Some(ValueOrContainer::Container(c)) => {
+                if user_draft.is_some_and(|(cid, _)| cid != c.id().to_string()) {
+                    continue;
+                }
+                let Ok(map) = c.into_map() else { continue };
+                loro_to_json(&map.get_deep_value())
+            }
+            Some(ValueOrContainer::Value(v)) if user_draft.is_none() => loro_to_json(&v),
+            _ => continue,
         };
+        if let Some((_, uid)) = user_draft
+            && (existing_val["userId"].as_str() != Some(uid)
+                || (!existing_val["author"].is_null() && existing_val["author"]["kind"] != "human"))
+        {
+            return Ok(Some("not_owner".to_string()));
+        }
         let same_turn = !target_turn_id.is_empty()
             && existing_val.get("userTurnId").and_then(Value::as_str) == Some(target_turn_id);
         let same_op = !target_op_id.is_empty()

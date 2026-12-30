@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { usePlatform } from '@lody/platform/react';
 import { Switch } from '@lody/ui/switch';
 import {
+  botModeBetaEnabledAtom,
   cloudMachinesBetaEnabledAtom,
   developerModeEnabledAtom,
   internalExtensionsBetaEnabledAtom,
@@ -43,6 +44,7 @@ export function BetaFeaturesSection() {
   const [internalExtensions, setInternalExtensions] = useAtom(internalExtensionsBetaEnabledAtom);
   const developerModeEnabled = useAtomValue(developerModeEnabledAtom);
   const [lodyAgentEnabled, setLodyAgentEnabled] = useAtom(lodyAgentBetaEnabledAtom);
+  const [botModeEnabled, setBotModeEnabled] = useAtom(botModeBetaEnabledAtom);
   const [inboxBetaEnabled, setInboxBetaEnabled] = useAtom(inboxBetaEnabledAtom);
   const [e2eeCreationEnabled, setE2eeCreationEnabled] = useAtom(e2eeWorkspaceCreationEnabledAtom);
 
@@ -90,6 +92,21 @@ export function BetaFeaturesSection() {
             onClick={() => openSettings('lody-agent')}
           />
         ) : null}
+      </div>
+      <div>
+        <CompactRow
+          label={t('settings.beta.bot', 'Bot')}
+          info={t(
+            'settings.beta.botHelper',
+            'Standalone personal assistant, Bot Memory, and floating Inbox across all your machines and projects.'
+          )}
+        >
+          <Switch
+            checked={botModeEnabled}
+            onCheckedChange={setBotModeEnabled}
+            aria-label={t('settings.beta.bot', 'Bot')}
+          />
+        </CompactRow>
       </div>
       {e2eeWorkspacesAvailable ? (
         <CompactRow

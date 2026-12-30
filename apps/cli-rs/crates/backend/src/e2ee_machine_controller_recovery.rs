@@ -8,9 +8,9 @@ use super::store::{
 use super::{
     ACTIVATION_FILE, CONTROLLER_INDEX_FILE, CUSTODY_SUBDIR_NAME, ControllerIndexDisk,
     E2EE_DIR_NAME, E2eeMachineLifecycleController, IncompatibleWorkspaceRecord, ManagedWorkspace,
-    MembershipId, PREPARED_DIR_NAME, PersistedWorkspaceIndexEntry, VerifiedWorkspaceLedgerSnapshot,
-    derive_mount_state_from_snapshot, open_device_credential, open_device_secrets,
-    open_installed_epoch, wipe_reason_to_str,
+    MembershipId, PREPARED_DIR_NAME, PairingProof, PersistedWorkspaceIndexEntry,
+    VerifiedWorkspaceLedgerSnapshot, derive_mount_state_from_snapshot, open_device_credential,
+    open_device_secrets, open_installed_epoch, wipe_reason_to_str,
 };
 use crate::cloud_link::SecretString;
 use crate::e2ee_machine_backend::{E2eeDeviceAccessArgs, MachineSharingReadResult};
@@ -21,8 +21,9 @@ use lody_core::e2ee::encrypted_attachment::{
     AttachmentContext, EncryptedAttachmentKind, EncryptedAttachmentManifest,
 };
 use lody_core::e2ee::machine_custody::{MachineKekCustody, WrappedKekBlob as CoreWrappedKekBlob};
+use lody_core::e2ee::private_session::{BRANCH_ENVELOPE_BYTES, MachineBranch, PairScope};
 use lody_core::e2ee::retained_binding::{
-    RetainedModeVerdict, classify_retained_e2ee_mode, identity_directory,
+    RetainedModeVerdict, classify_retained_e2ee_mode, identity_directory, remote_bootstrap_path,
 };
 use lody_core::{
     MachineSharingReadHeadReply, MachineSharingScope, MachineSharingV4, RpcSecretPublicKeyV2,
@@ -47,6 +48,19 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 impl E2eeMachineLifecycleController {
+    pub(super) fn record_authority_confirmed(&self, workspace_id: &str, mono_ms: u64) {
+        self.last_authority_confirmed_mono
+            .lock()
+            .insert(workspace_id.to_string(), mono_ms);
+    }
+
+    pub(super) fn read_authority_confirmed(&self, workspace_id: &str) -> Option<u64> {
+        self.last_authority_confirmed_mono
+            .lock()
+            .get(workspace_id)
+            .copied()
+    }
+
     /// Restores persisted activated E2EE workspaces across daemon restarts.
     ///
     /// Executes [`Self::resume_pending_wipes`] first (Red Line 5), scans on-disk
@@ -54,14 +68,26 @@ impl E2eeMachineLifecycleController {
     /// (failing closed without ever downgrading to plaintext), and unlocks valid
     /// custody containers to re-push keyrings into `E2eeKeyringBridgePort`.
     pub async fn restore_persisted_workspaces(&self) -> PortResult<Vec<String>> {
+        self.restore_selected_workspaces(None).await
+    }
+
+    /// Restore only the explicitly selected account/workspace on a headless machine.
+    pub async fn restore_selected_workspaces(
+        &self,
+        selected: Option<(&str, &str)>,
+    ) -> PortResult<Vec<String>> {
         self.resume_pending_wipes().await?;
 
-        self.scan_legacy_or_corrupt_directories().await;
-
         let index = self.read_controller_index();
+        self.scan_legacy_or_corrupt_directories(&index).await;
+
         let mut restored = Vec::new();
         for (ws_id, entry) in index.workspaces {
-            if !entry.activated {
+            if !entry.activated
+                || selected.is_some_and(|(account, workspace)| {
+                    account != entry.account_id || workspace != ws_id
+                })
+            {
                 continue;
             }
             let ws_lock = self.workspace_lock(&ws_id);
@@ -79,7 +105,7 @@ impl E2eeMachineLifecycleController {
         Ok(restored)
     }
 
-    async fn scan_legacy_or_corrupt_directories(&self) {
+    async fn scan_legacy_or_corrupt_directories(&self, index: &ControllerIndexDisk) {
         let e2ee_dir = self.cfg.data_dir.join(E2EE_DIR_NAME);
         if !e2ee_dir.is_dir() {
             return;
@@ -110,7 +136,12 @@ impl E2eeMachineLifecycleController {
                 if ws_path.join("removed.json").is_file() {
                     continue;
                 }
-                if let Some(detail) = detect_legacy_or_corrupt_ws_dir(&ws_path) {
+                let indexed = index.workspaces.get(&ws_id).is_some_and(|entry| {
+                    entry.activated
+                        && entry.workspace_id == ws_id
+                        && acc.file_name() == sha256_hex(&entry.account_id).as_str()
+                });
+                if let Some(detail) = detect_legacy_or_corrupt_ws_dir(&ws_path, indexed) {
                     self.record_incompatible_workspace(
                         &ws_id,
                         acc_prefix.clone(),
@@ -204,7 +235,7 @@ impl E2eeMachineLifecycleController {
             }
         }
 
-        if let Some(detail) = detect_legacy_or_corrupt_ws_dir(&id_dir) {
+        if let Some(detail) = detect_legacy_or_corrupt_ws_dir(&id_dir, true) {
             self.record_incompatible_workspace(
                 ws_id,
                 acc_prefix,
@@ -305,12 +336,17 @@ impl E2eeMachineLifecycleController {
             .await;
             return Ok(false);
         };
-        if container.wiped || container.device_id != expected_device_id {
+        if container.wiped
+            || container.device_id != expected_device_id
+            || entry.workspace_id != ws_id
+            || container.member_id != membership_id
+            || entry.user_id_hex != hex::encode(container.user_id)
+        {
             self.record_incompatible_workspace(
                 ws_id,
                 acc_prefix,
                 "local_data_incompatible",
-                "custody container device mismatch or wiped".to_string(),
+                "custody container identity mismatch or wiped".to_string(),
                 false,
             )
             .await;
@@ -340,6 +376,64 @@ impl E2eeMachineLifecycleController {
             }
         };
 
+        // Older indexes have no source. Any existing routing record must verify
+        // as remote. Only its absence permits the original Rust local receipt.
+        let pairing_proof = entry.pairing_proof.unwrap_or_else(|| {
+            match remote_bootstrap_path(&id_dir).symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => PairingProof::Local {
+                    alongside_ts: false,
+                },
+                _ => PairingProof::Remote,
+            }
+        });
+        if let PairingProof::Local { alongside_ts } = pairing_proof {
+            if let Err(err) = super::pairing::verify_local_activation(
+                &id_dir.join(super::activation_file(alongside_ts)),
+                &entry.account_id,
+                ws_id,
+                &self.cfg.machine_id,
+                &expected_device_id,
+                &genesis_hash,
+            ) {
+                self.record_incompatible_workspace(
+                    ws_id,
+                    acc_prefix,
+                    "local_data_incompatible",
+                    err.to_string(),
+                    false,
+                )
+                .await;
+                return Ok(false);
+            }
+        } else {
+            let verified = unsealed
+                .ledger_view
+                .as_ref()
+                .and_then(|view| view.historical_device_signing_key(&expected_device_id))
+                .and_then(|pk| {
+                    let bytes = fs::read(remote_bootstrap_path(&id_dir)).ok()?;
+                    let value = serde_json::from_slice(&bytes).ok()?;
+                    super::MachineBootstrapV2::verify_from_json_value(value, pk).ok()
+                });
+            if !verified.is_some_and(|boot| {
+                boot.data.device_id == expected_device_id
+                    && boot.data.machine_id == self.cfg.machine_id
+                    && boot.data.account_id == entry.account_id
+                    && boot.data.workspace_id == ws_id
+                    && boot.data.genesis_hash == genesis_hash
+            }) {
+                self.record_incompatible_workspace(
+                    ws_id,
+                    acc_prefix,
+                    "local_data_incompatible",
+                    "missing or mismatched Rust machine bootstrap".to_string(),
+                    false,
+                )
+                .await;
+                return Ok(false);
+            }
+        }
+
         let cred_hex = hex::encode(*unsealed.device_credential);
         let (runtime, e2ee_backend, _) = self.build_workspace_runtime(
             &entry.account_id,
@@ -368,7 +462,11 @@ impl E2eeMachineLifecycleController {
             .await;
             return Ok(false);
         }
-        if let Err(err) = runtime.unlock().await {
+        // `unlock` opens the keys even when it reports an upgrade halt. The workspace is mounted
+        // halted below, and the periodic sync clears the halt once this version supports the ledger.
+        if let Err(err) = runtime.unlock().await
+            && !matches!(err, RuntimeError::UpgradeRequired { .. })
+        {
             self.forget_workspace_at_rest_key(ws_id);
             self.record_incompatible_workspace(
                 ws_id,
@@ -388,45 +486,6 @@ impl E2eeMachineLifecycleController {
 
         match runtime.sync_keyring().await {
             Ok(()) => {}
-            Err(RuntimeError::UpgradeRequired { .. }) => {
-                let p384_key =
-                    derive_device_p384_key(&unsealed.signature_seed, &ProtocolProfile::lody_v1());
-                let p384_scalar = *p384_key.private_scalar();
-                let slot = Arc::new(parking_lot::Mutex::new(ManagedWorkspace {
-                    workspace_id: ws_id.to_string(),
-                    account_id: entry.account_id.clone(),
-                    genesis_hash,
-                    membership_id,
-                    device_id: container.device_id,
-                    mount_state: E2eeWorkspaceMountState::UpgradeRequired {
-                        genesis_hash,
-                        required_version: 2,
-                    },
-                    runtime: Arc::clone(&runtime),
-                    e2ee_backend,
-                    custody,
-                    store,
-                    device_credential: unsealed.device_credential,
-                    transport_seed: unsealed.transport_seed,
-                    encryption_seed: unsealed.encryption_seed,
-                    signature_seed: unsealed.signature_seed,
-                    p384_private_scalar: Zeroizing::new(p384_scalar),
-                    epoch_keys: BTreeMap::new(),
-                    cached_ledger_view: unsealed.ledger_view,
-                    signing_public_key_hex: signing_pk_hex,
-                    write_grace_deadline_ms: None,
-                    installed_epochs: Vec::new(),
-                }));
-                if let Err(err) = self.handle_upgrade_halt(&slot, &runtime).await {
-                    lody_telemetry::tracing::debug!(
-                        workspace_id = ws_id,
-                        detail = %err,
-                        "restore handle_upgrade_halt failed"
-                    );
-                }
-                self.workspaces.write().insert(ws_id.to_string(), slot);
-                return Ok(true);
-            }
             Err(RuntimeError::PendingWipe { reason }) => {
                 self.cfg
                     .wipe_fence
@@ -466,6 +525,8 @@ impl E2eeMachineLifecycleController {
         let p384_scalar = *p384_key.private_scalar();
 
         let managed = ManagedWorkspace {
+            pairing_proof,
+            private_rooms: BTreeMap::new(),
             workspace_id: ws_id.to_string(),
             account_id: entry.account_id.clone(),
             genesis_hash,
@@ -597,14 +658,15 @@ impl E2eeMachineLifecycleController {
         account_hash: &str,
         workspace_id: &str,
     ) -> Option<String> {
-        let act_path = self
+        let dir = self
             .cfg
             .data_dir
             .join(E2EE_DIR_NAME)
             .join(account_hash)
-            .join(workspace_id)
-            .join(ACTIVATION_FILE);
-        let bytes = fs::read(act_path).ok()?;
+            .join(workspace_id);
+        let bytes = fs::read(dir.join(super::RUST_ACTIVATION_FILE))
+            .or_else(|_| fs::read(dir.join(ACTIVATION_FILE)))
+            .ok()?;
         let val: Value = serde_json::from_slice(&bytes).ok()?;
         val.get("accountId")
             .and_then(Value::as_str)
@@ -842,6 +904,142 @@ impl E2eeMachineLifecycleController {
         Ok(guard.epoch_keys.get(&epoch).cloned())
     }
 
+    /// Load one owner's branch on demand. The cache stores only a signed
+    /// envelope under the existing custody wipe boundary. No workspace permit
+    /// is held over the network, and normal Streams operations never call this.
+    pub async fn load_private_branch(
+        &self,
+        workspace_id: &str,
+        scope: PairScope,
+    ) -> PortResult<Option<MachineBranch>> {
+        let unavailable = || PortError::capability_unavailable("private branch unavailable");
+        let slot = self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .cloned()
+            .ok_or_else(unavailable)?;
+        let account = {
+            let guard = slot.lock();
+            if guard.mount_state.is_fail_closed()
+                || guard.device_id != scope.machine
+                || guard.genesis_hash != scope.genesis
+            {
+                return Err(unavailable());
+            }
+            guard.account_id.clone()
+        };
+        let dir = identity_directory(&self.cfg.data_dir, &account, workspace_id)?
+            .join(CUSTODY_SUBDIR_NAME);
+        let digest = Sha256::new()
+            .chain_update(scope.genesis)
+            .chain_update(scope.member)
+            .chain_update(scope.version)
+            .chain_update(scope.machine)
+            .finalize();
+        let path = dir.join(format!("private-{}.bin", hex::encode(digest)));
+        let open = |frame: &[u8], retained| {
+            let sender = frame
+                .get(1..33)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(unavailable)?;
+            self.receive_private_branch(workspace_id, scope, sender, frame, retained)
+        };
+        // Reauthenticate cached bytes on every cold open. A corrupt copy is
+        // repairable by fetching the same immutable slot, never by changing scope.
+        if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+            && fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.is_file() && m.len() == BRANCH_ENVELOPE_BYTES as u64)
+            && let Ok(bytes) = fs::read(&path)
+            && let Ok(branch) = open(&bytes, true)
+        {
+            return Ok(Some(branch));
+        }
+        let access = self.device_access_for_workspace(workspace_id)?;
+        let Some(original) = self
+            .machine_backend
+            .private_branch_original(&access, &scope.member, &scope.version)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let ws_lock = self.workspace_lock(workspace_id);
+        let _gate = ws_lock.lock().await;
+        if !self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .is_some_and(|s| Arc::ptr_eq(s, &slot))
+        {
+            return Err(unavailable());
+        }
+        let branch = open(&original, false)?;
+        // Cache failure costs another fetch after restart. It never invalidates
+        // the signed envelope or blocks a currently usable writer.
+        atomic_write_private_file(&path, &original).log_debug_if_err("private_branch.cache");
+        Ok(Some(branch))
+    }
+
+    /// Open a signed private-session branch with the mounted machine identity.
+    /// Read the retained ledger outside the slot lock and never expose its encryption seed.
+    fn receive_private_branch(
+        &self,
+        workspace_id: &str,
+        scope: PairScope,
+        sender: &[u8; 32],
+        envelope: &[u8],
+        retained: bool,
+    ) -> PortResult<MachineBranch> {
+        let unavailable =
+            || PortError::capability_unavailable("private machine identity unavailable");
+        let slot = self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .cloned()
+            .ok_or_else(unavailable)?;
+        let snapshot = self
+            .verified_ledger_snapshot_sync(workspace_id)?
+            .ok_or_else(unavailable)?;
+        let view = snapshot.ledger_view.as_ref().ok_or_else(unavailable)?;
+        let local = snapshot.device_id.ok_or_else(unavailable)?;
+        let seed = {
+            let guard = slot.lock();
+            if guard.mount_state.is_fail_closed()
+                || guard.device_id != local
+                || guard.genesis_hash != scope.genesis
+            {
+                return Err(unavailable());
+            }
+            guard.encryption_seed.clone()
+        };
+        let open = if retained {
+            MachineBranch::reopen
+        } else {
+            MachineBranch::receive
+        };
+        let branch = open(view, scope, sender, &local, &seed, envelope)
+            .map_err(|_| PortError::new(PortErrorKind::Forbidden, "private branch rejected"))?;
+        let current = self
+            .verified_ledger_snapshot_sync(workspace_id)?
+            .ok_or_else(unavailable)?;
+        let latest = current.ledger_view.as_ref().ok_or_else(unavailable)?;
+        if !self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .is_some_and(|s| Arc::ptr_eq(s, &slot))
+            || current.device_id != Some(local)
+            || current.mount_state.is_fail_closed()
+            || view.require_continuation(latest).is_err()
+            || (!retained && !latest.content_permissions(sender).0)
+            || latest.active_device(&local).is_none()
+        {
+            return Err(unavailable());
+        }
+        Ok(branch)
+    }
+
     /// Returns the admitted local device ID for `workspace_id`, if mounted.
     #[must_use]
     pub fn workspace_device_id(&self, workspace_id: &str) -> Option<DeviceId> {
@@ -1005,7 +1203,10 @@ impl E2eeMachineLifecycleController {
         }
     }
 
-    fn device_access_for_workspace(&self, workspace_id: &str) -> PortResult<E2eeDeviceAccessArgs> {
+    pub(super) fn device_access_for_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> PortResult<E2eeDeviceAccessArgs> {
         let slot = self
             .workspaces
             .read()
@@ -1260,7 +1461,7 @@ async fn unseal_container_materials(
     })
 }
 
-fn restore_ledger_view_from_cbor(checkpoint_cbor: &[u8]) -> Result<LedgerView, String> {
+pub(super) fn restore_ledger_view_from_cbor(checkpoint_cbor: &[u8]) -> Result<LedgerView, String> {
     let ckpt = LedgerCheckpointPayload::decode(checkpoint_cbor)
         .map_err(|err| format!("decode ledger checkpoint: {err}"))?;
     let expected =
@@ -1285,23 +1486,38 @@ fn decode_fixed_hex<const N: usize>(raw: &str) -> Result<[u8; N], String> {
     <[u8; N]>::try_from(bytes).map_err(|_| format!("expected {N} bytes"))
 }
 
-fn detect_legacy_or_corrupt_ws_dir(ws_dir: &Path) -> Option<String> {
-    if let Some(os_marker) = ws_dir.to_str().map(|p| format!("{p}.require-os"))
-        && Path::new(&os_marker).exists()
-    {
+pub(super) fn requires_os_custody(ws_dir: &Path) -> bool {
+    let mut marker = ws_dir.as_os_str().to_owned();
+    marker.push(".require-os");
+    Path::new(&marker).try_exists().unwrap_or(true)
+}
+
+pub(super) fn has_ts_device(ws_dir: &Path) -> std::io::Result<bool> {
+    let entries = match fs::read_dir(ws_dir.join(CUSTODY_SUBDIR_NAME)) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        if entry?
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".machine.device")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn detect_legacy_or_corrupt_ws_dir(ws_dir: &Path, indexed: bool) -> Option<String> {
+    if requires_os_custody(ws_dir) {
         return Some("legacy TS E2EE '.require-os' marker detected".to_string());
     }
-    let custody_dir = ws_dir.join(CUSTODY_SUBDIR_NAME);
-    if custody_dir.is_dir()
-        && let Ok(entries) = fs::read_dir(&custody_dir)
-    {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str()
-                && name.ends_with(".machine.device")
-            {
-                return Some("legacy TS '*.machine.device' custody layout detected".to_string());
-            }
-        }
+    // A TS original is never a Rust credential. An indexed Rust runtime can
+    // coexist with it, subject to full restore and device signature checks.
+    if !indexed && has_ts_device(ws_dir).unwrap_or(true) {
+        return Some("legacy TS '*.machine.device' custody layout detected".to_string());
     }
     if ws_dir.join("binding.json").exists()
         && !ws_dir.join(RUNTIME_STATE_FILE).exists()
@@ -1341,7 +1557,7 @@ impl E2eeMachineLifecycleController {
         membership_id: MembershipId,
         user_id: [u8; 32],
         device_id: DeviceId,
-        activated: bool,
+        pairing_proof: PairingProof,
     ) -> PortResult<()> {
         let mut idx = self.read_controller_index();
         idx.workspaces.insert(
@@ -1355,7 +1571,8 @@ impl E2eeMachineLifecycleController {
                 device_id_hex: hex::encode(device_id),
                 active_pairing_session_hex: None,
                 superseded_sessions_hex: Vec::new(),
-                activated,
+                pairing_proof: Some(pairing_proof),
+                activated: true,
             },
         );
         let dir = self.cfg.data_dir.join(E2EE_DIR_NAME);

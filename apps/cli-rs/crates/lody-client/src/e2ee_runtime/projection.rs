@@ -13,9 +13,8 @@ use crate::util::{
     require_str,
 };
 use lody_core::{
-    RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS, RPC_SECRET_PUBLIC_KEY_V2_TYPE, RpcSecretPublicKeyV2,
-    RpcSecretRecipientV2, agent_config_exchange_context, encrypt_rpc_secret_v2,
-    encrypt_rpc_secret_v2_with_max_chars,
+    RPC_SECRET_PUBLIC_KEY_V2_TYPE, RpcSecretPublicKeyV2, RpcSecretRecipientV2,
+    agent_config_exchange_context, encrypt_rpc_secret_v2,
 };
 use lody_mobile_projection::{E2eeStateEvent, E2eeWorkspaceStateKind};
 use lody_ports::{
@@ -83,42 +82,75 @@ pub(super) fn clean_device_label(raw: &str) -> Option<String> {
     (!final_trimmed.is_empty()).then(|| final_trimmed.to_string())
 }
 
+const DEVICE_NOTES_PULL_COOLDOWN_MS: u64 = 30_000;
+
 async fn load_device_notes(
     engine: &LoroE2eeRuntimeEngine,
     workspace_id: &WorkspaceId,
     mode: &WorkspaceSecurityMode,
+    caller: &'static str,
 ) -> BTreeMap<String, DecryptedDeviceNote> {
     if !matches!(mode, WorkspaceSecurityMode::Encrypted { .. }) {
         return BTreeMap::new();
     }
+    let start_ms = engine.clock.now_epoch_ms().as_i64();
+    let now_u64 = u64::try_from(start_ms.max(0)).unwrap_or(0);
     // Unlock and ledger verification precede registration of the new process's
     // grant. Never pull device notes with a stale persisted remote at startup.
     let online = engine.has_content_remote(workspace_id);
+    let should_pull = if !online {
+        false
+    } else if caller == "write_note" {
+        engine
+            .device_notes_last_pull_ms
+            .write()
+            .insert(workspace_id.clone(), now_u64);
+        true
+    } else {
+        let mut last_pulls = engine.device_notes_last_pull_ms.write();
+        let due = last_pulls
+            .get(workspace_id)
+            .is_none_or(|&prev| now_u64.saturating_sub(prev) >= DEVICE_NOTES_PULL_COOLDOWN_MS);
+        if due {
+            last_pulls.insert(workspace_id.clone(), now_u64);
+        }
+        due
+    };
     let Ok(ns) = open_guarded_namespace(
         &engine.repo_client,
         workspace_id,
         mode,
-        online.then(|| crate::rooms::DEFAULT_REMOTE_ID.to_string()),
+        should_pull.then(|| crate::rooms::DEFAULT_REMOTE_ID.to_string()),
     ) else {
         return BTreeMap::new();
     };
     let flock = ns.flock(device_notes_flock_id(workspace_id));
-    let read_mode = if online {
+    let read_mode = if should_pull {
         ReadMode::PullOnce
     } else {
         ReadMode::LocalOnly
     };
+    let read_mode_label = if should_pull {
+        "pull_once"
+    } else {
+        "local_only"
+    };
+    let mut fallback_local_only = false;
     let rows = match flock.scan(FlockScanQuery::default(), read_mode).await {
         Ok(rows) => rows,
-        Err(_) if online => match flock
-            .scan(FlockScanQuery::default(), ReadMode::LocalOnly)
-            .await
-        {
-            Ok(rows) => rows,
-            Err(_) => return BTreeMap::new(),
-        },
+        Err(_) if should_pull => {
+            fallback_local_only = true;
+            match flock
+                .scan(FlockScanQuery::default(), ReadMode::LocalOnly)
+                .await
+            {
+                Ok(rows) => rows,
+                Err(_) => return BTreeMap::new(),
+            }
+        }
         Err(_) => return BTreeMap::new(),
     };
+    let raw_rows = rows.len();
 
     let mut notes: BTreeMap<String, DecryptedDeviceNote> = BTreeMap::new();
     for entry in rows {
@@ -165,6 +197,26 @@ async fn load_device_notes(
             cur.label_by = Some("device");
         }
     }
+    let duration_ms = u64::try_from(
+        engine
+            .clock
+            .now_epoch_ms()
+            .as_i64()
+            .saturating_sub(start_ms)
+            .max(0),
+    )
+    .unwrap_or(0);
+    lody_telemetry::tracing::debug!(
+        workspace_id = %workspace_id.0,
+        caller,
+        online,
+        read_mode = read_mode_label,
+        fallback_local_only,
+        raw_rows,
+        parsed_notes = notes.len(),
+        duration_ms,
+        "e2ee device notes loaded"
+    );
     notes
 }
 
@@ -194,6 +246,74 @@ pub(super) fn safety_number_from_hex(hex_str: &str) -> Option<String> {
         return None;
     }
     Some(format_safety_number_from_bytes(&bytes))
+}
+
+pub(super) async fn verified_encrypted_member_role(
+    engine: &LoroE2eeRuntimeEngine,
+    workspace_id: &WorkspaceId,
+) -> Option<crate::e2ee::VerifiedWorkspaceRole> {
+    let mode = engine.workspace_security_mode(workspace_id);
+    let pinned_gid = match &mode {
+        WorkspaceSecurityMode::Encrypted { genesis_hash } => {
+            decode_hex_32(genesis_hash, "genesis_hash").ok()?
+        }
+        _ => return None,
+    };
+
+    let (runtime_opt, entry_revoked_reason) = {
+        let guard = engine.workspaces.read();
+        match guard.get(workspace_id) {
+            Some(WorkspaceE2eeSlot::Encrypted(slot)) => {
+                (Some(Arc::clone(&slot.runtime)), slot.revoked_reason)
+            }
+            _ => (None, None),
+        }
+    };
+    if entry_revoked_reason.is_some() {
+        return None;
+    }
+
+    let rt = match runtime_opt {
+        Some(rt) => rt,
+        None => engine
+            .resolve_runtime_for_command(workspace_id, Some(pinned_gid))
+            .await
+            .ok()?,
+    };
+
+    let snap = rt.status_snapshot().await.ok()?;
+    if snap.locked
+        || !snap.can_seal_writes
+        || snap.upgrade_required.is_some()
+        || snap.pending_wipe.is_some()
+        || snap.wiped_reason.is_some()
+        || engine.local_data_incompatible(workspace_id, &snap)
+    {
+        return None;
+    }
+
+    if let Some(ref sc) = snap.scope
+        && let Ok(Some(stored)) = engine.store.load(sc).await
+        && (stored.safety_flags.effective_wipe_reason().is_some()
+            || stored.upgrade_required
+            || !stored.safety_flags.upgrade_halts.is_empty())
+    {
+        return None;
+    }
+
+    let ledger_snap = rt.inspect_verified_ledger().await.ok()?;
+    if !snap.installed_epochs.contains(&ledger_snap.epoch) {
+        return None;
+    }
+    let device_id = rt.device_id().await?;
+    let own_device = ledger_snap.devices.get(&device_id)?;
+    let member = ledger_snap.members.get(&own_device.membership_id)?;
+    Some(match member.role {
+        Role::Owner => crate::e2ee::VerifiedWorkspaceRole::Owner,
+        Role::Admin => crate::e2ee::VerifiedWorkspaceRole::Admin,
+        Role::Member => crate::e2ee::VerifiedWorkspaceRole::Member,
+        Role::Guest => crate::e2ee::VerifiedWorkspaceRole::Guest,
+    })
 }
 
 async fn sample_runtime_and_project(
@@ -426,12 +546,14 @@ async fn sample_runtime_and_project(
         rt.inspect_verified_ledger().await.ok()
     };
 
+    let mut has_custody = false;
     let mut persisted_ckpt: Option<LedgerCheckpointPayload> = None;
     let mut pending_rotations: Vec<u32> = Vec::new();
     if snap.persisted_revision.is_some()
         && let Some(ref sc) = snap.scope
         && let Ok(Some(stored)) = engine.store.load(sc).await
     {
+        has_custody = !stored.custody_blob.is_empty();
         pending_rotations = stored
             .safety_flags
             .staged_candidates
@@ -450,7 +572,7 @@ async fn sample_runtime_and_project(
     }
 
     let initialized = !local_data_incompatible
-        && (snap.persisted_revision.is_some()
+        && (has_custody
             || (!snap.locked && (ledger_snap.is_some() || !snap.installed_epochs.is_empty()))
             || persisted_ckpt.is_some());
     let effective_revoked = snap.wiped_reason.or(entry_revoked_reason);
@@ -465,7 +587,7 @@ async fn sample_runtime_and_project(
     let ledger_epoch = ledger_snap.as_ref().map(|s| s.epoch).or(snap.active_epoch);
     let awaiting_keys = ledger_epoch.is_some_and(|e| !snap.installed_epochs.contains(&e));
     let sealing_held = !snap.can_seal_writes;
-    let receiving_held = local_data_incompatible
+    let receiving_held = !initialized
         || snap.locked
         || snap.pending_wipe.is_some()
         || effective_revoked.is_some()
@@ -475,7 +597,7 @@ async fn sample_runtime_and_project(
         "pending_wipe"
     } else if effective_revoked.is_some() {
         "revoked"
-    } else if has_pending_pairing && (snap.locked || local_data_incompatible) {
+    } else if has_pending_pairing && (snap.locked || !initialized) {
         "awaiting_approval"
     } else if snap.upgrade_required.is_some() {
         "upgrade_required"
@@ -633,7 +755,7 @@ async fn sample_runtime_and_project(
     };
 
     let notes = if !receiving_held && initialized {
-        load_device_notes(engine, workspace_id, &mode).await
+        load_device_notes(engine, workspace_id, &mode, "project_state").await
     } else {
         BTreeMap::new()
     };
@@ -762,6 +884,7 @@ async fn sample_runtime_and_project(
         "inWriteGrace": snap.write_grace_deadline_ms.is_some() && snap.can_seal_writes,
         "graceRemainingMs": grace_remaining_ms,
         "writeGraceDeadlineMs": snap.write_grace_deadline_ms,
+        "supportsRevokedReset": true,
         "persistedRevision": snap.persisted_revision,
         "genesisHash": genesis_hash,
         "deviceId": device_id,
@@ -1047,7 +1170,7 @@ impl LoroE2eeRuntimeEngine {
         if matches!(verified_enc, VerifiedNamespaceEncryption::Encrypted { .. }) {
             drop(self.seal_outbound_bytes(workspace_id, &[]).await?);
         }
-        let existing = load_device_notes(self, workspace_id, &mode).await;
+        let existing = load_device_notes(self, workspace_id, &mode, "write_note").await;
 
         let op: FlockOp = match by {
             "approver" => {
@@ -1093,7 +1216,7 @@ impl LoroE2eeRuntimeEngine {
                 .has_content_remote(workspace_id)
                 .then(|| crate::rooms::DEFAULT_REMOTE_ID.to_string()),
             VerifiedNamespaceEncryption::Plaintext => self
-                .control_backend
+                .control_backend()
                 .profile()
                 .typed_streams_sync_url()?
                 .map(|_| crate::rooms::DEFAULT_REMOTE_ID.to_string()),
@@ -1140,7 +1263,7 @@ impl LoroE2eeRuntimeEngine {
 
     fn ensure_v2_peer_supported(&self, payload: &Value) -> PortResult<()> {
         if !self
-            .control_backend
+            .control_backend()
             .profile()
             .discovery
             .capabilities
@@ -1313,7 +1436,7 @@ impl LoroE2eeRuntimeEngine {
 
         if let Some(block) = resolve_agent_block(
             is_owner,
-            self.control_backend
+            self.control_backend()
                 .profile()
                 .discovery
                 .capabilities
@@ -1446,12 +1569,7 @@ impl LoroE2eeRuntimeEngine {
             serde_json::to_string(operation)
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
         );
-        let op_envelope = encrypt_rpc_secret_v2_with_max_chars(
-            &op_key,
-            &op_json,
-            &op_context,
-            RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-        )?;
+        let op_envelope = encrypt_rpc_secret_v2(&op_key, &op_json, &op_context)?;
 
         let mut recipient = RpcSecretRecipientV2::generate()?;
         let res = remote_rpc
@@ -1510,11 +1628,7 @@ impl LoroE2eeRuntimeEngine {
             &prepare_reply.responder_device_id,
             &exchange_id,
         )?;
-        let opened = recipient.decrypt_with_max_chars(
-            &outcome_env,
-            &out_context,
-            RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-        );
+        let opened = recipient.decrypt(&outcome_env, &out_context);
         recipient.dispose();
         let outcome_str = opened?;
         let outcome: Value = serde_json::from_str(&outcome_str).map_err(|e| {

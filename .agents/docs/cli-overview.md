@@ -56,8 +56,12 @@ The CLI's own `version` comes from `@/pkg` because each build composition aliase
 manifest that actually gets published (`apps/cli/package.json` for both explicit cloud and
 default local builds). A
 relative `../package.json` import bakes the stale OSS version into the published bundle — that is
-what made `lody@0.82.1 --version` print `0.76.0`. The package `name` stays `lody` in every
-composition.
+what made `lody@0.82.1 --version` print `0.76.0`. For Nightly desktop builds
+(`LODY_RELEASE_CHANNEL=nightly` in `apps/cli/vite.config.ts`), `resolveNightlyBuildProfile`
+(`apps/electron/nightly-version.mjs`) overrides `@/pkg`'s `version` to `LODY_NIGHTLY_VERSION` and
+emits `lody-desktop-build.json`, so embedded CLI bundles built from `main` report the Nightly
+release version instead of the frozen `apps/cli/package.json` version. The package `name` stays
+`lody` in every composition.
 
 ## PR status reconciler
 

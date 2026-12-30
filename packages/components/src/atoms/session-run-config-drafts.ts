@@ -5,9 +5,11 @@ import {
   EMPTY_ACP_SESSION_USER_CONFIG_EDITS,
   hasAcpSessionConfigEditTableEntries,
   resolvePreferenceModelId,
+  retainUnlistedModelPin,
   type AcpSessionConfigEdit,
   type AcpSessionConfigEditCodec,
   type AcpSessionConfigEditModelContext,
+  type AcpSessionConfigEditTable,
   type AcpSessionConfigPreferences,
   type AcpSessionUserConfigEdits,
 } from '@/lib/acp-session-config-selection';
@@ -22,13 +24,7 @@ export type SessionRunConfigDraftScope = {
 type Field<T> = { readonly value: T };
 export type SessionRunConfigDraft = {
   readonly scope: SessionRunConfigDraftScope;
-  readonly mode?: Field<string | null>;
-  readonly model?: Field<string | null>;
-  readonly configOptions: Readonly<Record<string, Field<AcpConfigOptionValue>>>;
-  readonly modelConfigOptions?: Readonly<
-    Record<string, Readonly<Record<string, Field<AcpConfigOptionValue>>>>
-  >;
-};
+} & AcpSessionConfigEditTable<Field<AcpConfigOptionValue>>;
 export type SessionRunConfigDraftLease = {
   readonly scope: SessionRunConfigDraftScope;
   readonly lifetime: object;
@@ -140,6 +136,7 @@ export const editSessionRunConfigDraftAtom = atom(
       ...(updatedTable.mode ? { mode: updatedTable.mode } : {}),
       ...(updatedTable.model ? { model: updatedTable.model } : {}),
       configOptions: updatedTable.configOptions,
+      ...(updatedTable.unlistedModelPin ? { unlistedModelPin: updatedTable.unlistedModelPin } : {}),
       ...(updatedTable.modelConfigOptions
         ? { modelConfigOptions: updatedTable.modelConfigOptions }
         : {}),
@@ -171,6 +168,7 @@ export const readSessionRunConfigDraftEdits = (
     configOptions: Object.fromEntries(
       Object.entries(draft.configOptions).map(([id, field]) => [id, field.value])
     ),
+    ...(draft.unlistedModelPin ? { unlistedModelPin: draft.unlistedModelPin } : {}),
     ...(modelConfigOptions && Object.keys(modelConfigOptions).length > 0
       ? { modelConfigOptions }
       : {}),
@@ -248,11 +246,17 @@ export function captureSessionRunConfigDraftAcceptance(
       )
         return drafts;
       const next = new Map(drafts);
+      const unlistedModelPin = retainUnlistedModelPin(
+        current.unlistedModelPin,
+        { model: remainingModel, configOptions: remainingConfig },
+        (field) => field.value
+      );
       const updatedDraft: SessionRunConfigDraft = {
         scope: current.scope,
         ...(remainingMode ? { mode: remainingMode } : {}),
         ...(remainingModel ? { model: remainingModel } : {}),
         configOptions: remainingConfig,
+        ...(unlistedModelPin ? { unlistedModelPin } : {}),
         ...(remainingModelConfig ? { modelConfigOptions: remainingModelConfig } : {}),
       };
       if (!hasAcpSessionConfigEditTableEntries(updatedDraft)) next.delete(key);

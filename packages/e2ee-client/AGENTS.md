@@ -42,10 +42,11 @@ and [platform rules](../platform/AGENTS.md) before changing these boundaries.
   or `e2ee_member_removed`. Messages, codes and transport, JWT or parse failures never
   do. Opens and admitted operations refuse such a device; ledger reads stay usable, and
   a confirmed self-revocation still reports success.
-- A revoked device keeps its identity until replaced. A new personal offer prepares a
-  replacement identity. Account pairing prepares one only when a view verified from the
-  pinned genesis (complete history or checkpoint join) classifies the current identity as lost; its offer
-  session derives from the replaced key, so the revoked key is never reused.
+- A revoked device keeps its identity until replaced; activation deletes its KEK only
+  on verified loss. New personal offers prepare a replacement; account pairing does only
+  when a view verified from the pinned genesis (complete history or checkpoint join) shows
+  that identity lost; its offer session derives from the replaced key, so revoked keys
+  are never reused.
 - Each remote round under a serial permit is bounded (`boundedBy`, injectable sleep):
   at the deadline it is interrupted, releases the permit and fails as `network`. Its
   outcome is unknown: retained originals and journals stay, and the retry resends or
@@ -107,11 +108,11 @@ and [platform rules](../platform/AGENTS.md) before changing these boundaries.
   or, for an email invitation, from its genesis alone (`first-use`).
   The retained join reports `joined` once that approval original exists, so a reopened
   join page shows it joined before its confirming claim; the hint grants nothing.
-- A new invitation after an ended join first retires the old request through the relay;
-  only `cancelled` writes the terminal receipt that settles it. The old credential is
-  pinned to that membership, so the new one gets a replacement identity, activated only
-  after its own verified admission. An admitted or still-live join keeps refusing.
-  Its applicant may cancel it only before admission.
+- A new invitation after an unapproved join first retires the old request through the relay.
+  Only `cancelled` writes the terminal receipt. Applicants can cancel only before admission.
+  An approved join blocks another invitation until confirmed member removal. Preserve its
+  originals. The credential pins one membership, so activate a replacement identity only
+  after verifying its own admission.
 - Automatic pairing approval signs only the ticked workspaces of a request the host
   verified under the entered 128-bit code; the relay never carries that code, and a
   wrong code ends nothing. Under an approver-shown code, scanning

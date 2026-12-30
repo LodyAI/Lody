@@ -16,6 +16,12 @@
   `unreadMessageAt` watermark (`shouldAlertUserForActiveTurn` gates in-turn upload
   timestamps), and end-of-turn `settleIfLatest` never runs a second unserialized
   `upsertDocMeta` that could lower `settledAt` or clobber a newer `snoozedUntil`.
+- Recognize a Bot watchdog by its matching queue receipt, never prompt text.
+  Freeze its assistant ID before release. Only a successful, unmixed wake with a
+  finished private reply skips both terminal alerts and new unread. Still sync
+  Live Activity. Cards, attachments, notices, failures, interruptions and uncertain
+  reads retain alerts. Check late chunks against their enqueue-time input inside
+  the serialized activity write. Never infer visibility from an empty preview.
 - Execution freezes one terminal fact after resource/Inbox settlement and the final
   Stop check. Release the prompt slot before awaiting `onTurnOutcome`; the existing Host
   work drain owns delivery through shutdown, independently of Inbox launch. Never retry the callback
@@ -75,7 +81,8 @@
   `TurnOutcomeFact.assistantTurnId` freezes the actual output entry before release;
   `MessageHandler.buildNotificationPresentation` reads that one entry for the excerpt,
   never the latest reply or the original delegated input. Missing/unreadable output
-  preserves existing context. Raw tool inputs/errors are not separately attached.
+  preserves existing context. Bot excerpts come only from explicit chat bubbles.
+  Raw tool inputs/errors are not separately attached.
 - Scheduled prepared user turns use ordinary result policy; do not special-case
   `SessionMeta.scheduleId` or parse prompt text to choose whether to notify.
 - Public `notifySessionCompleted` cloud/IPC names remain compatibility boundaries.

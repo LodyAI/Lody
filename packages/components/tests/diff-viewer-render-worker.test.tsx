@@ -14,6 +14,7 @@ const workerMocks = vi.hoisted(() => {
   const pool = { kind: 'shared-diff-render-worker' };
   return {
     pool,
+    resolvedTheme: 'dark' as 'light' | 'dark',
     configurePool: vi.fn(() => Promise.resolve()),
     createPool: vi.fn(() => pool),
     parse:
@@ -70,7 +71,7 @@ vi.mock('../src/hooks/use-mobile', () => ({
 
 vi.mock('../src/theme-provider', () => ({
   useActiveVSCodeDiffThemeName: () => undefined,
-  useResolvedTheme: () => 'dark',
+  useResolvedTheme: () => workerMocks.resolvedTheme,
 }));
 
 import { DiffViewer } from '../src/ui/diff-viewer/diff-viewer';
@@ -84,6 +85,7 @@ describe('DiffViewer render worker routing', () => {
   let root: Root;
 
   beforeEach(() => {
+    workerMocks.resolvedTheme = 'dark';
     workerMocks.configurePool.mockClear();
     workerMocks.createPool.mockClear();
     workerMocks.createPool.mockReturnValue(workerMocks.pool);
@@ -225,6 +227,31 @@ describe('DiffViewer render worker routing', () => {
       )
     );
     expect(container.querySelector('[data-testid="file-diff"]')?.textContent).toBe(second);
+  });
+
+  it('strengthens deleted-line and word-diff red contrast in dark mode while preserving light mode tints', async () => {
+    const props = { path: 'contrast.ts', oldText: 'old\n', newText: 'new\n', showHeader: false };
+
+    workerMocks.resolvedTheme = 'dark';
+    await act(async () => root.render(createElement(DiffViewer, props)));
+    const darkHost = container.querySelector<HTMLElement>('.lody-pierre-diff')!;
+    expect(darkHost.style.getPropertyValue('--diffs-bg-deletion-override')).toContain('20%');
+    expect(darkHost.style.getPropertyValue('--diffs-bg-deletion-number-override')).toContain('28%');
+    expect(darkHost.style.getPropertyValue('--diffs-bg-deletion-emphasis-override')).toContain(
+      '40%'
+    );
+    expect(darkHost.style.getPropertyValue('--diffs-bg-addition-override')).toContain('12%');
+
+    workerMocks.resolvedTheme = 'light';
+    await act(async () => root.render(createElement(DiffViewer, { ...props, path: 'light.ts' })));
+    const lightHost = container.querySelector<HTMLElement>('.lody-pierre-diff')!;
+    expect(lightHost.style.getPropertyValue('--diffs-bg-deletion-override')).toContain('12%');
+    expect(lightHost.style.getPropertyValue('--diffs-bg-deletion-number-override')).toContain(
+      '18%'
+    );
+    expect(lightHost.style.getPropertyValue('--diffs-bg-deletion-emphasis-override')).toContain(
+      '28%'
+    );
   });
 });
 

@@ -1,6 +1,7 @@
 import {
   getLoroSessionHistoryStreamId,
   getSessionRoomId,
+  parseSessionNotification,
   SessionHistoryChangesSchema,
   SessionStatusFactory,
   type SessionId,
@@ -15,6 +16,7 @@ import { LoroRepo } from 'loro-repo';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { SessionDocument } from '../src/lib/loro/doc';
+import { handleACPUpdateMessage } from '../src/lib/acp/history';
 import { createSessionBackend } from '../src/session/session-backend';
 import { RoostStreamsSyncLegacy } from '../src/session/roost-streams-sync';
 import { RoostDispatchIndex } from '../src/session/roost-dispatch-index';
@@ -22,7 +24,7 @@ import { readGoalProjection } from '../src/session/roost-goal-projection';
 import { RoostHistoryGeneration } from '../src/session/roost-history-generation';
 import { RoostHistoryHead } from '../src/session/roost-history-head';
 import { encodeRoostContent } from '../src/session/roost-history-port';
-import { loadRoostOwnerSeedLegacy } from '../src/session/roost-writer-identity';
+import { loadRoostOwnerLegacy } from '../src/session/roost-writer-identity';
 import { getDefaultLogger } from '../src/utils/logger';
 import {
   coldHistoryHandlerFixture,
@@ -123,6 +125,80 @@ describe('Production Roost history semantics (projections, patches and goals)', 
       allowFirstAppend.resolve();
       await Promise.all([first.close(), resumed.close()]);
     }
+  });
+
+  it('summarizes successful child commands without losing diagnostics for a parent with the same tool id', async () => {
+    const { doc, backend } = await nativeFixture();
+    await backend.appendHistoryTurn(nativeAssistant('turn'));
+    const run = (payload: object) => ({
+      sessionUpdate: 'subagent_event',
+      event: { version: 1, sessionId: 'root', runId: 'child', ...payload },
+    });
+    const start = (command: string) => ({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'shell',
+      title: command,
+      kind: 'execute',
+      status: 'in_progress',
+      rawInput: { command },
+      _meta: { lody: { toolName: 'exec_command' } },
+    });
+    const updates = [
+      start('pnpm test'),
+      run({
+        type: 'snapshot',
+        snapshot: {
+          state: 'running',
+          parentRunId: null,
+          support: { stream: ['tool'], progress: false, cancel: false, outputRead: 'none' },
+        },
+      }),
+      run({ type: 'output', nativeTurnId: 'nested', update: start('git status') }),
+      run({
+        type: 'output',
+        nativeTurnId: 'nested',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'shell',
+          status: 'completed',
+          rawOutput: { exit_code: 0, aggregated_output: 'unneeded output' },
+        },
+      }),
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'shell',
+        status: 'failed',
+        rawOutput: { exit_code: 1, aggregated_output: 'test failed' },
+      },
+    ];
+    await handleACPUpdateMessage(
+      doc,
+      updates.map((update) => parseSessionNotification({ sessionId: 'root', update })),
+      { backend, targetAssistantEntryId: 'turn', operationIds: updates.map((_, i) => `op-${i}`) }
+    );
+    const read = await backend.readTurn('turn');
+    if (read.state !== 'ready') throw new Error('Missing turn');
+    expect(read.turn.items).toMatchObject([
+      {
+        title: 'pnpm test',
+        status: 'failed',
+        content: [{ command: 'pnpm test' }, { output: 'test failed', exitStatus: { exitCode: 1 } }],
+      },
+      {
+        type: 'subagent_task',
+        run: {
+          items: [
+            {
+              toolCallId: 'shell',
+              title: 'git status',
+              status: 'completed',
+              nativeTurnId: 'nested',
+            },
+          ],
+        },
+      },
+    ]);
+    expect(read.turn.items).not.toHaveProperty('1.run.items.0.content');
   });
 
   it('keeps retained projections isolated and refreshes peer corrections before a local patch', async () => {
@@ -764,11 +840,11 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     });
     const updates = async () => {
       const dbPath = join(nativeDirectory, 'history.db');
-      const seed = await loadRoostOwnerSeedLegacy(dbPath);
+      const { ownerId: owner } = await loadRoostOwnerLegacy(dbPath);
       const reader = new RoostNativeClient({
         dbPath,
-        seed,
-        allowedOwners: [Identity.fromSeed(seed).owner()],
+        owner,
+        allowedOwners: [owner],
         maxQueuedRequests: 32,
         maxQueuedBytes: 8 * 1024 * 1024,
       });
@@ -974,10 +1050,10 @@ describe('Production Roost history semantics (projections, patches and goals)', 
 
   it('allows concurrent readers to follow an atomic generation and fences the old writer', async () => {
     const seed = new Uint8Array(32).fill(39);
-    const owner = Identity.fromSeed(seed).owner();
+    const owner = Identity.fromLegacySeed(seed).owner();
     const client = new RoostNativeClient({
       dbPath: join(nativeDirectory, 'generation.db'),
-      seed,
+      owner: Identity.fromLegacySeed(seed).owner(),
       allowedOwners: [owner],
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
@@ -1017,11 +1093,10 @@ describe('Production Roost history semantics (projections, patches and goals)', 
 
   it('copies opaque stored values into an empty target without validating them as newly authored items', async () => {
     const id = `opaque-${nextOrdinal()}` as SessionId;
-    const seed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
-    const owner = Identity.fromSeed(seed).owner();
+    const { ownerId: owner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
     const client = new RoostNativeClient({
       dbPath: join(nativeDirectory, 'history.db'),
-      seed,
+      owner,
       allowedOwners: [owner],
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
@@ -1323,11 +1398,11 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     } finally {
       full.mockRestore();
     }
-    const seed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
+    const { ownerId: owner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
     const client = new RoostNativeClient({
       dbPath: join(nativeDirectory, 'history.db'),
-      seed,
-      allowedOwners: [Identity.fromSeed(seed).owner()],
+      owner,
+      allowedOwners: [owner],
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
     });
@@ -1357,19 +1432,19 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     const sessionId = `native-init-race-${nextOrdinal()}` as SessionId;
     const canonicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
     const foreignSeed = new Uint8Array(32).fill(77);
-    const foreignOwner = Identity.fromSeed(foreignSeed).owner();
-    const ownerSeed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
+    const foreignOwner = Identity.fromLegacySeed(foreignSeed).owner();
+    const { ownerId: localOwner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
 
     const foreignClient = new RoostNativeClient({
       dbPath: join(nativeDirectory, `foreign-${sessionId}.db`),
-      seed: foreignSeed,
+      owner: Identity.fromLegacySeed(foreignSeed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
     });
     const importerClient = new RoostNativeClient({
       dbPath: join(nativeDirectory, 'history.db'),
-      seed: ownerSeed,
+      owner: localOwner,
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,

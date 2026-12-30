@@ -3,8 +3,8 @@ use crate::handshake::{
     ClientRole, METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_INITIALIZED_LEGACY,
 };
 use lody_ports::{
-    EpochMs, LocalProjectId, MachineId, PortError, PortErrorKind, PortResult, SessionId, TurnId,
-    WorkspaceId, WorkspaceSecurityMode,
+    E2eeAction, LocalProjectId, MachineId, PortError, PortErrorKind, PortResult, SessionId, TurnId,
+    WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,7 +18,6 @@ pub const METHOD_HOST_AUTH_TOKEN: &str = "host/auth-token";
 pub const METHOD_HOST_PREEMPTED: &str = "host/preempted";
 
 /// `DesktopHost` control-plane methods.
-pub const METHOD_PROFILE_SWITCH: &str = "profile/switch";
 pub const METHOD_DAEMON_START: &str = "daemon/start";
 pub const METHOD_DAEMON_STOP: &str = "daemon/stop";
 pub const METHOD_DAEMON_STATUS: &str = "daemon/status";
@@ -29,14 +28,7 @@ pub const METHOD_RUNNER_MINT_TOKEN: &str = "runner/mint-token";
 
 /// `UiClient` methods and notifications.
 pub const METHOD_CLIENT_EXECUTE: &str = "client/execute";
-pub const METHOD_CLIENT_SUBSCRIBE_EVENTS: &str = "client/subscribe-events";
-pub const METHOD_CLIENT_UNSUBSCRIBE_EVENTS: &str = "client/unsubscribe-events";
-pub const METHOD_CLIENT_EVENT: &str = "client/event";
-pub const METHOD_DOC_BRIDGE_OPEN: &str = "doc-bridge/open";
-pub const METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE: &str = "doc-bridge/apply-local-update";
-pub const METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES: &str = "doc-bridge/subscribe-updates";
-pub const METHOD_DOC_BRIDGE_CLOSE: &str = "doc-bridge/close";
-pub const METHOD_DOC_BRIDGE_NEEDS_RESYNC: &str = "doc-bridge/needs-resync";
+pub const METHOD_DESKTOP_WORKSPACE_EVENT: &str = "desktop-workspace/event";
 
 /// `AgentRunner` methods.
 pub const METHOD_MACHINE_RPC: &str = "machine/rpc";
@@ -125,14 +117,6 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         summary: "Handshake step 3: confirm readiness and unlock role-scoped RPC dispatch.",
     },
     MethodDescriptor {
-        method: METHOD_PROFILE_SWITCH,
-        direction: MethodDirection::ClientToServerRequest,
-        allowed_roles: &[ClientRole::DesktopHost],
-        params_type: "ProfileSwitchParams",
-        result_type: Some("ProfileSwitchResult"),
-        summary: "Switch active server profile (DesktopHost only).",
-    },
-    MethodDescriptor {
         method: METHOD_DAEMON_START,
         direction: MethodDirection::ClientToServerRequest,
         allowed_roles: &[ClientRole::DesktopHost],
@@ -199,54 +183,6 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         params_type: "ClientExecuteParams",
         result_type: Some("ClientExecuteResult"),
         summary: "Execute a zero-key LodyClientPort command (UiClient only).",
-    },
-    MethodDescriptor {
-        method: METHOD_CLIENT_SUBSCRIBE_EVENTS,
-        direction: MethodDirection::ClientToServerRequest,
-        allowed_roles: &[ClientRole::UiClient],
-        params_type: "ClientSubscribeEventsParams",
-        result_type: Some("ClientSubscribeEventsResult"),
-        summary: "Subscribe to ordered ClientEvent notifications (UiClient only).",
-    },
-    MethodDescriptor {
-        method: METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
-        direction: MethodDirection::ClientToServerRequest,
-        allowed_roles: &[ClientRole::UiClient],
-        params_type: "ClientUnsubscribeEventsParams",
-        result_type: Some("ClientUnsubscribeEventsResult"),
-        summary: "Unsubscribe from ClientEvent notifications (UiClient only).",
-    },
-    MethodDescriptor {
-        method: METHOD_DOC_BRIDGE_OPEN,
-        direction: MethodDirection::ClientToServerRequest,
-        allowed_roles: &[ClientRole::UiClient],
-        params_type: "DocBridgeOpenParams",
-        result_type: Some("DocBridgeOpenResult"),
-        summary: "Open an external CRDT document and emit DocOpenSnapshot Binary frame (UiClient only).",
-    },
-    MethodDescriptor {
-        method: METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE,
-        direction: MethodDirection::ClientToServerRequest,
-        allowed_roles: &[ClientRole::UiClient],
-        params_type: "DocBridgeApplyLocalUpdateParams",
-        result_type: Some("DocBridgeApplyLocalUpdateResult"),
-        summary: "Acknowledge/register local document update metadata (raw bytes use WireFrameKind::DocLocalUpdate).",
-    },
-    MethodDescriptor {
-        method: METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES,
-        direction: MethodDirection::ClientToServerRequest,
-        allowed_roles: &[ClientRole::UiClient],
-        params_type: "DocBridgeSubscribeParams",
-        result_type: Some("DocBridgeSubscribeResult"),
-        summary: "Subscribe to DocRemoteUpdate Binary frames for doc_id (UiClient only).",
-    },
-    MethodDescriptor {
-        method: METHOD_DOC_BRIDGE_CLOSE,
-        direction: MethodDirection::ClientToServerRequest,
-        allowed_roles: &[ClientRole::UiClient],
-        params_type: "DocBridgeCloseParams",
-        result_type: Some("DocBridgeCloseResult"),
-        summary: "Close an active external CRDT document bridge subscription (UiClient only).",
     },
     MethodDescriptor {
         method: METHOD_MACHINE_RPC,
@@ -369,20 +305,12 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         summary: "Server->DesktopHost graceful eviction notice when a higher-epoch DesktopHost connects.",
     },
     MethodDescriptor {
-        method: METHOD_CLIENT_EVENT,
+        method: METHOD_DESKTOP_WORKSPACE_EVENT,
         direction: MethodDirection::ServerToClientNotification,
         allowed_roles: &[ClientRole::UiClient],
-        params_type: "ClientEventDto",
+        params_type: "DesktopWorkspaceEventDto",
         result_type: None,
-        summary: "Server->UiClient ordered ClientEvent push notification.",
-    },
-    MethodDescriptor {
-        method: METHOD_DOC_BRIDGE_NEEDS_RESYNC,
-        direction: MethodDirection::ServerToClientNotification,
-        allowed_roles: &[ClientRole::UiClient],
-        params_type: "DocBridgeNeedsResyncNotification",
-        result_type: None,
-        summary: "Server->UiClient notice that a doc-bridge subscription lagged and must reopen snapshot.",
+        summary: "Server->UiClient push for an observation or E2EE status change.",
     },
 ];
 
@@ -525,31 +453,6 @@ pub struct HostPreemptedNotification {
 // ============================================================================
 // DesktopHost control-plane payloads
 // ============================================================================
-
-/// `profile/switch` request parameters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProfileSwitchParams {
-    pub server_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_origin: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub discovery_json: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_workspace_id: Option<WorkspaceId>,
-    #[serde(default)]
-    pub read_only_offline: bool,
-}
-
-/// `profile/switch` result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProfileSwitchResult {
-    pub server_id: String,
-    pub scoped_data_dir: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_workspace_id: Option<WorkspaceId>,
-}
 
 /// `daemon/start` request parameters.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -868,201 +771,12 @@ pub struct ClientExecuteResult {
     pub reply: ClientReplyDto,
 }
 
-/// `client/subscribe-events` parameters.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientSubscribeEventsParams {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub since_seq: Option<u64>,
-    #[serde(default)]
-    pub filter_categories: Vec<String>,
-}
-
-/// `client/subscribe-events` result.
+/// `desktop-workspace/event` body: one push for an observation or E2EE state update.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ClientSubscribeEventsResult {
-    pub subscribed: bool,
-    pub current_seq: u64,
-}
-
-/// `client/unsubscribe-events` parameters.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientUnsubscribeEventsParams {}
-
-/// `client/unsubscribe-events` result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientUnsubscribeEventsResult {
-    pub unsubscribed: bool,
-}
-
-/// Catalog mutation event DTO pushed to `UiClient`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum CatalogEventDto {
-    WorkspaceAttached {
-        workspace_id: WorkspaceId,
-        security_mode: WorkspaceSecurityMode,
-    },
-    WorkspaceDetached {
-        workspace_id: WorkspaceId,
-    },
-    SessionListUpdated {
-        workspace_id: WorkspaceId,
-    },
-}
-
-/// Session-scoped runtime/history event DTO pushed to `UiClient`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SessionEventDto {
-    ActivityChanged {
-        workspace_id: WorkspaceId,
-        session_id: SessionId,
-        state: String,
-    },
-    HistoryAppended {
-        workspace_id: WorkspaceId,
-        session_id: SessionId,
-        revision: u64,
-    },
-}
-
-/// Non-secret E2EE status transition DTO pushed to `UiClient`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum E2eeStateDto {
-    Locked {
-        workspace_id: WorkspaceId,
-    },
-    Unlocked {
-        workspace_id: WorkspaceId,
-        genesis_hash: String,
-    },
-    PinRejected {
-        workspace_id: WorkspaceId,
-        reason: String,
-    },
-}
-
-/// Client lifecycle status DTO pushed to `UiClient`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum ClientStatusDto {
-    Stopped,
-    Starting,
-    Ready {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        active_workspace: Option<WorkspaceId>,
-    },
-    Degraded {
-        reason: String,
-    },
-}
-
-/// Typed body of a [`ClientEventDto`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "category", rename_all = "snake_case")]
-pub enum ClientEventKindDto {
-    Catalog(CatalogEventDto),
-    Session(SessionEventDto),
-    E2ee(E2eeStateDto),
-    Status(ClientStatusDto),
-    NeedsResync {
-        skipped_messages: u64,
-        reason: String,
-    },
-}
-
-/// Ordered event envelope pushed over `client/event` notifications.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientEventDto {
-    pub seq: u64,
-    pub timestamp_ms: EpochMs,
-    pub kind: ClientEventKindDto,
-}
-
-/// `doc-bridge/open` parameters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocBridgeOpenParams {
-    pub workspace_id: WorkspaceId,
-    pub doc_id: String,
-}
-
-/// `doc-bridge/open` result; raw bytes follow on 18-byte wire frame (`DocOpenSnapshot`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocBridgeOpenResult {
-    pub workspace_id: WorkspaceId,
-    pub doc_id: String,
-    pub snapshot_bytes: usize,
-    pub wire_frame_kind: WireFrameKind,
-}
-
-/// `doc-bridge/apply-local-update` metadata parameters (raw bytes travel on 18-byte wire frame `DocLocalUpdate`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocBridgeApplyLocalUpdateParams {
-    pub workspace_id: WorkspaceId,
-    pub doc_id: String,
-    pub expected_bytes: usize,
-}
-
-/// `doc-bridge/apply-local-update` / `DocLocalUpdate` acknowledgement result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocBridgeApplyLocalUpdateResult {
-    pub workspace_id: WorkspaceId,
-    pub doc_id: String,
-    pub applied_bytes: usize,
-}
-
-/// `doc-bridge/subscribe-updates` parameters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocBridgeSubscribeParams {
-    pub workspace_id: WorkspaceId,
-    pub doc_id: String,
-}
-
-/// `doc-bridge/subscribe-updates` result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocBridgeSubscribeResult {
-    pub workspace_id: WorkspaceId,
-    pub doc_id: String,
-    pub subscribed: bool,
-}
-
-/// `doc-bridge/close` parameters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocBridgeCloseParams {
-    pub workspace_id: WorkspaceId,
-    pub doc_id: String,
-}
-
-/// `doc-bridge/close` result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocBridgeCloseResult {
-    pub workspace_id: WorkspaceId,
-    pub doc_id: String,
-    pub closed: bool,
-}
-
-/// `doc-bridge/needs-resync` notification pushed when a doc update subscription lags.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocBridgeNeedsResyncNotification {
-    pub workspace_id: WorkspaceId,
-    pub doc_id: String,
-    pub skipped_messages: u64,
-    pub reason: String,
+pub struct DesktopWorkspaceEventDto {
+    pub channel: String,
+    pub payload: Value,
 }
 
 // ============================================================================
@@ -1327,36 +1041,6 @@ pub fn authorize_role_method(role: ClientRole, raw_method: &str) -> PortResult<(
 /// Key-exporting (`export_notification_keys`), key-custody (`read_kek`, `unwrap_kek`, `wrap_kek`,
 /// `export_private_key`), and any unknown E2EE actions are strictly forbidden on `UiClient`.
 pub const UI_CLIENT_ALLOWED_E2EE_ACTIONS: &[&str] = &[
-    "pin_security_mode",
-    "status",
-    "get_state",
-    "create_group",
-    "sync_ledger",
-    "sync_envelopes",
-    "pair_initiate",
-    "pair_approve",
-    "pair_complete",
-    "pair_list_pending",
-    "pair_withdraw",
-    "pair_decline",
-    "invite_member",
-    "admit_member",
-    "rotate_epoch",
-    "resume_pending_rotations",
-    "revoke_device",
-    "remove_member",
-    "list_devices",
-    "write_device_note",
-    "rpc_secret_send",
-    "agent_config",
-    "vault_create",
-    "vault_unlock",
-    "vault_add_slot",
-    "vault_remove_slot",
-    "lock",
-    "unlock",
-    "complete_pending_wipe",
-    "security_code",
     "desktop_prepare_creation",
     "desktop_record_created",
     "desktop_open",
@@ -1369,6 +1053,7 @@ pub const UI_CLIENT_ALLOWED_E2EE_ACTIONS: &[&str] = &[
     "desktop_ledger_view",
     "desktop_reset_identity",
     "desktop_content_streams_token",
+    "desktop_private",
     "desktop_seal",
     "desktop_open_content",
     "desktop_prepare_dispatch",
@@ -1479,6 +1164,7 @@ pub const DESKTOP_HOST_ALLOWED_E2EE_ACTIONS: &[&str] = &[
     "desktop_ledger_view",
     "desktop_reset_identity",
     "desktop_content_streams_token",
+    "desktop_private",
     "desktop_seal",
     "desktop_open_content",
     "desktop_prepare_dispatch",
@@ -1543,17 +1229,6 @@ pub const DESKTOP_HOST_ALLOWED_E2EE_ACTIONS: &[&str] = &[
     "desktop_cancel_remote_machine_pairing",
 ];
 
-/// Explicit allowlist of read/presence `machine` actions permitted for `UiClient`.
-pub const UI_CLIENT_ALLOWED_MACHINE_ACTIONS: &[&str] = &[
-    "register",
-    "verify_access",
-    "read_agent_configs",
-    "read_acp_capabilities",
-    "list_state",
-    "read_presence",
-    "set_presence",
-];
-
 /// Explicit allowlist of `machine/rpc` sub-methods permitted for `AgentRunner`.
 pub const AGENT_RUNNER_ALLOWED_MACHINE_RPC_METHODS: &[&str] = &[
     "machine/ping",
@@ -1564,20 +1239,243 @@ pub const AGENT_RUNNER_ALLOWED_MACHINE_RPC_METHODS: &[&str] = &[
     "session/steer",
 ];
 
+/// Exhaustively classifies whether `role` is permitted to invoke `action`.
+pub const fn is_e2ee_action_allowed_for_role(role: ClientRole, action: E2eeAction) -> bool {
+    match role {
+        ClientRole::UiClient => match action {
+            E2eeAction::DesktopPrepareCreation
+            | E2eeAction::DesktopRecordCreated
+            | E2eeAction::DesktopOpen
+            | E2eeAction::DesktopClose
+            | E2eeAction::DesktopStatus
+            | E2eeAction::DesktopRefresh
+            | E2eeAction::DesktopReadIdentity
+            | E2eeAction::DesktopUpgradeHalt
+            | E2eeAction::DesktopIngestLedgerRecords
+            | E2eeAction::DesktopLedgerView
+            | E2eeAction::DesktopResetIdentity
+            | E2eeAction::DesktopContentStreamsToken
+            | E2eeAction::DesktopPrivate
+            | E2eeAction::DesktopSeal
+            | E2eeAction::DesktopOpenContent
+            | E2eeAction::DesktopPrepareDispatch
+            | E2eeAction::DesktopAcceptDispatchResponse
+            | E2eeAction::DesktopPrepareFeatureRpc
+            | E2eeAction::DesktopAcceptFeatureRpcResponse
+            | E2eeAction::DesktopSignPermissionResponse
+            | E2eeAction::DesktopSignScheduleDeclaration
+            | E2eeAction::DesktopSignForkClaimResolution
+            | E2eeAction::DesktopPrepareLocalAgent
+            | E2eeAction::DesktopAdmitLocalAgent
+            | E2eeAction::DesktopResetLocalAgent
+            | E2eeAction::DesktopRequestAccountPairing
+            | E2eeAction::DesktopAccountPairingRequest
+            | E2eeAction::DesktopCancelAccountPairing
+            | E2eeAction::DesktopAccountPairingCode
+            | E2eeAction::DesktopInspectAccountPairing
+            | E2eeAction::DesktopApproveAccountPairing
+            | E2eeAction::DesktopDeclineAccountPairing
+            | E2eeAction::DesktopManagementState
+            | E2eeAction::DesktopUpdateKeys
+            | E2eeAction::DesktopRevokeDevice
+            | E2eeAction::DesktopRevokeDeviceAndRotate
+            | E2eeAction::DesktopCreateMemberInvitation
+            | E2eeAction::DesktopRevokeMemberInvitation
+            | E2eeAction::DesktopPrepareMemberJoin
+            | E2eeAction::DesktopClaimMemberJoin
+            | E2eeAction::DesktopPendingMemberJoin
+            | E2eeAction::DesktopCancelPendingMemberJoin
+            | E2eeAction::DesktopMemberJoinRequests
+            | E2eeAction::DesktopApproveMemberJoin
+            | E2eeAction::DesktopRejectMemberJoin
+            | E2eeAction::DesktopMemberKeyDeliveries
+            | E2eeAction::DesktopRetryMemberKeyDelivery
+            | E2eeAction::DesktopRemoveMember
+            | E2eeAction::DesktopSetMemberRole
+            | E2eeAction::DesktopTransferOwnership
+            | E2eeAction::DesktopRecoveryReplacementPlan
+            | E2eeAction::DesktopRecentAccountSecurityEvents
+            | E2eeAction::DesktopRecoveryPasskeyAvailable
+            | E2eeAction::DesktopRecoveryPasskeyDefaultLabel
+            | E2eeAction::DesktopCreateRecoveryVault
+            | E2eeAction::DesktopSaveRecoveryVaultFile
+            | E2eeAction::DesktopSetRecoveryPassword
+            | E2eeAction::DesktopRemoveRecoveryPassword
+            | E2eeAction::DesktopSetupWorkspaceRecovery
+            | E2eeAction::DesktopSetupRecoveryForWorkspaces
+            | E2eeAction::DesktopListRecoveryPasskeys
+            | E2eeAction::DesktopAddRecoveryPasskey
+            | E2eeAction::DesktopRemoveRecoveryPasskey
+            | E2eeAction::DesktopBeginRecoveryReplacement
+            | E2eeAction::DesktopReplaceRecoveryVault
+            | E2eeAction::DesktopContinueRecoveryReplacement
+            | E2eeAction::DesktopAbandonRecoveryReplacement
+            | E2eeAction::DesktopInspectRecoveryFile
+            | E2eeAction::DesktopRestoreFromRecoveryFile
+            | E2eeAction::DesktopReadMachineSharing
+            | E2eeAction::DesktopUpdateMachineSharing
+            | E2eeAction::DesktopBeginRemoteMachinePairing
+            | E2eeAction::DesktopInspectRemoteMachinePairing
+            | E2eeAction::DesktopApproveRemoteMachinePairing
+            | E2eeAction::DesktopCancelRemoteMachinePairing => true,
+            E2eeAction::PinSecurityMode
+            | E2eeAction::Status
+            | E2eeAction::GetState
+            | E2eeAction::CreateGroup
+            | E2eeAction::SyncLedger
+            | E2eeAction::SyncEnvelopes
+            | E2eeAction::PairInitiate
+            | E2eeAction::PairApprove
+            | E2eeAction::PairComplete
+            | E2eeAction::PairListPending
+            | E2eeAction::PairWithdraw
+            | E2eeAction::PairDecline
+            | E2eeAction::InviteMember
+            | E2eeAction::AdmitMember
+            | E2eeAction::RotateEpoch
+            | E2eeAction::ResumePendingRotations
+            | E2eeAction::RevokeDevice
+            | E2eeAction::RemoveMember
+            | E2eeAction::ListDevices
+            | E2eeAction::WriteDeviceNote
+            | E2eeAction::ExportNotificationKeys
+            | E2eeAction::RpcSecretSend
+            | E2eeAction::AgentConfig
+            | E2eeAction::VaultCreate
+            | E2eeAction::VaultUnlock
+            | E2eeAction::VaultAddSlot
+            | E2eeAction::VaultRemoveSlot
+            | E2eeAction::RewrapKek
+            | E2eeAction::Lock
+            | E2eeAction::Unlock
+            | E2eeAction::CompletePendingWipe
+            | E2eeAction::ResetRevokedIdentity
+            | E2eeAction::SecurityCode => false,
+        },
+        ClientRole::DesktopHost => match action {
+            E2eeAction::PinSecurityMode
+            | E2eeAction::Status
+            | E2eeAction::GetState
+            | E2eeAction::CreateGroup
+            | E2eeAction::SyncLedger
+            | E2eeAction::SyncEnvelopes
+            | E2eeAction::PairInitiate
+            | E2eeAction::PairApprove
+            | E2eeAction::PairComplete
+            | E2eeAction::PairListPending
+            | E2eeAction::PairWithdraw
+            | E2eeAction::PairDecline
+            | E2eeAction::InviteMember
+            | E2eeAction::AdmitMember
+            | E2eeAction::RotateEpoch
+            | E2eeAction::ResumePendingRotations
+            | E2eeAction::RevokeDevice
+            | E2eeAction::RemoveMember
+            | E2eeAction::ListDevices
+            | E2eeAction::WriteDeviceNote
+            | E2eeAction::ExportNotificationKeys
+            | E2eeAction::RpcSecretSend
+            | E2eeAction::AgentConfig
+            | E2eeAction::VaultCreate
+            | E2eeAction::VaultUnlock
+            | E2eeAction::VaultAddSlot
+            | E2eeAction::VaultRemoveSlot
+            | E2eeAction::RewrapKek
+            | E2eeAction::Lock
+            | E2eeAction::Unlock
+            | E2eeAction::CompletePendingWipe
+            | E2eeAction::SecurityCode
+            | E2eeAction::DesktopPrepareCreation
+            | E2eeAction::DesktopRecordCreated
+            | E2eeAction::DesktopOpen
+            | E2eeAction::DesktopClose
+            | E2eeAction::DesktopStatus
+            | E2eeAction::DesktopRefresh
+            | E2eeAction::DesktopReadIdentity
+            | E2eeAction::DesktopUpgradeHalt
+            | E2eeAction::DesktopIngestLedgerRecords
+            | E2eeAction::DesktopLedgerView
+            | E2eeAction::DesktopResetIdentity
+            | E2eeAction::DesktopContentStreamsToken
+            | E2eeAction::DesktopPrivate
+            | E2eeAction::DesktopSeal
+            | E2eeAction::DesktopOpenContent
+            | E2eeAction::DesktopPrepareDispatch
+            | E2eeAction::DesktopAcceptDispatchResponse
+            | E2eeAction::DesktopPrepareFeatureRpc
+            | E2eeAction::DesktopAcceptFeatureRpcResponse
+            | E2eeAction::DesktopSignPermissionResponse
+            | E2eeAction::DesktopSignScheduleDeclaration
+            | E2eeAction::DesktopSignForkClaimResolution
+            | E2eeAction::DesktopPrepareLocalAgent
+            | E2eeAction::DesktopAdmitLocalAgent
+            | E2eeAction::DesktopResetLocalAgent
+            | E2eeAction::DesktopRequestAccountPairing
+            | E2eeAction::DesktopAccountPairingRequest
+            | E2eeAction::DesktopCancelAccountPairing
+            | E2eeAction::DesktopAccountPairingCode
+            | E2eeAction::DesktopInspectAccountPairing
+            | E2eeAction::DesktopApproveAccountPairing
+            | E2eeAction::DesktopDeclineAccountPairing
+            | E2eeAction::DesktopManagementState
+            | E2eeAction::DesktopUpdateKeys
+            | E2eeAction::DesktopRevokeDevice
+            | E2eeAction::DesktopRevokeDeviceAndRotate
+            | E2eeAction::DesktopCreateMemberInvitation
+            | E2eeAction::DesktopRevokeMemberInvitation
+            | E2eeAction::DesktopPrepareMemberJoin
+            | E2eeAction::DesktopClaimMemberJoin
+            | E2eeAction::DesktopPendingMemberJoin
+            | E2eeAction::DesktopCancelPendingMemberJoin
+            | E2eeAction::DesktopMemberJoinRequests
+            | E2eeAction::DesktopApproveMemberJoin
+            | E2eeAction::DesktopRejectMemberJoin
+            | E2eeAction::DesktopMemberKeyDeliveries
+            | E2eeAction::DesktopRetryMemberKeyDelivery
+            | E2eeAction::DesktopRemoveMember
+            | E2eeAction::DesktopSetMemberRole
+            | E2eeAction::DesktopTransferOwnership
+            | E2eeAction::DesktopRecoveryReplacementPlan
+            | E2eeAction::DesktopRecentAccountSecurityEvents
+            | E2eeAction::DesktopRecoveryPasskeyAvailable
+            | E2eeAction::DesktopRecoveryPasskeyDefaultLabel
+            | E2eeAction::DesktopCreateRecoveryVault
+            | E2eeAction::DesktopSaveRecoveryVaultFile
+            | E2eeAction::DesktopSetRecoveryPassword
+            | E2eeAction::DesktopRemoveRecoveryPassword
+            | E2eeAction::DesktopSetupWorkspaceRecovery
+            | E2eeAction::DesktopSetupRecoveryForWorkspaces
+            | E2eeAction::DesktopListRecoveryPasskeys
+            | E2eeAction::DesktopAddRecoveryPasskey
+            | E2eeAction::DesktopRemoveRecoveryPasskey
+            | E2eeAction::DesktopBeginRecoveryReplacement
+            | E2eeAction::DesktopReplaceRecoveryVault
+            | E2eeAction::DesktopContinueRecoveryReplacement
+            | E2eeAction::DesktopAbandonRecoveryReplacement
+            | E2eeAction::DesktopInspectRecoveryFile
+            | E2eeAction::DesktopRestoreFromRecoveryFile
+            | E2eeAction::DesktopReadMachineSharing
+            | E2eeAction::DesktopUpdateMachineSharing
+            | E2eeAction::DesktopBeginRemoteMachinePairing
+            | E2eeAction::DesktopInspectRemoteMachinePairing
+            | E2eeAction::DesktopApproveRemoteMachinePairing
+            | E2eeAction::DesktopCancelRemoteMachinePairing => true,
+            E2eeAction::ResetRevokedIdentity => false,
+        },
+        ClientRole::AgentRunner => false,
+    }
+}
+
 /// Enforces role-based E2EE action allowlisting (`export_notification_keys` is `DesktopHost`-only).
 pub fn authorize_e2ee_action(role: ClientRole, action: &str) -> PortResult<()> {
-    let normalized = action.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
+    if action.trim().is_empty() {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
             "e2ee action must not be empty",
         ));
     }
-    let allowed = match role {
-        ClientRole::DesktopHost => DESKTOP_HOST_ALLOWED_E2EE_ACTIONS.contains(&normalized.as_str()),
-        ClientRole::UiClient => UI_CLIENT_ALLOWED_E2EE_ACTIONS.contains(&normalized.as_str()),
-        ClientRole::AgentRunner => false,
-    };
+    let allowed = E2eeAction::parse_wire(action)
+        .is_some_and(|parsed| is_e2ee_action_allowed_for_role(role, parsed));
     if !allowed {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
@@ -1600,48 +1498,19 @@ pub fn authorize_ui_client_command(command: &ClientCommandDto) -> PortResult<()>
         ClientCommandDto::E2ee { action, .. } => {
             authorize_e2ee_action(ClientRole::UiClient, action)
         }
-        ClientCommandDto::Machine { action, .. } => {
-            let normalized = action.trim().to_ascii_lowercase();
-            if normalized.is_empty() {
-                return Err(PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "machine action must not be empty",
-                ));
-            }
-            if !UI_CLIENT_ALLOWED_MACHINE_ACTIONS.contains(&normalized.as_str()) {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    format!(
-                        "UiClient is zero-key and forbidden from non-allowlisted machine action '{action}'"
-                    ),
-                ));
-            }
-            Ok(())
-        }
         ClientCommandDto::Extended {
             namespace, action, ..
         } => {
-            let ns = namespace.trim().to_ascii_lowercase();
-            if matches!(
-                ns.as_str(),
-                "e2ee_local_only"
-                    | "custody"
-                    | "host"
-                    | "mcp"
-                    | "runner"
-                    | "daemon"
-                    | "server"
-                    | "profile"
-                    | "agentsubsystem"
-            ) {
-                return Err(PortError::new(
+            if namespace == "desktopWorkspace" {
+                Ok(())
+            } else {
+                Err(PortError::new(
                     PortErrorKind::Forbidden,
                     format!(
                         "UiClient is forbidden from extended namespace '{namespace}' action '{action}'"
                     ),
-                ));
+                ))
             }
-            Ok(())
         }
         ClientCommandDto::Auth { .. }
         | ClientCommandDto::Workspace { .. }
@@ -1649,7 +1518,11 @@ pub fn authorize_ui_client_command(command: &ClientCommandDto) -> PortResult<()>
         | ClientCommandDto::History { .. }
         | ClientCommandDto::Project { .. }
         | ClientCommandDto::Schedule { .. }
-        | ClientCommandDto::Automation { .. } => Ok(()),
+        | ClientCommandDto::Automation { .. }
+        | ClientCommandDto::Machine { .. } => Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "UiClient is forbidden from non-desktop client/execute domain",
+        )),
     }
 }
 
@@ -1684,7 +1557,6 @@ pub fn authorize_wire_frame(role: ClientRole, kind: WireFrameKind) -> PortResult
         | (_, WireFrameKind::Ping)
         | (_, WireFrameKind::Pong)
         | (_, WireFrameKind::Close) => Ok(()),
-        (ClientRole::UiClient, WireFrameKind::DocLocalUpdate) => Ok(()),
         (
             ClientRole::UiClient | ClientRole::DesktopHost,
             WireFrameKind::EncryptedAttachmentChunk,

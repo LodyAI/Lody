@@ -19,15 +19,21 @@ const typography = stylex.create({
   table: {
     fontSize: `var(--markdown-code-font-size, ${textScale.subheadlineSize})`,
     lineHeight: `var(--markdown-code-line-height, ${textScale.subheadlineLeading})`,
+    fontVariantNumeric: 'tabular-nums',
   },
   frame: {
     position: 'relative',
     marginBlock: themeSpace[3],
     width: 'fit-content',
+    minWidth: 0,
     maxWidth: '100%',
   },
   scroller: {
+    display: 'block',
+    minWidth: 0,
+    maxWidth: '100%',
     overflowX: 'auto',
+    WebkitOverflowScrolling: 'touch',
     borderRadius: themeRadius.lg,
     borderWidth: '1px',
     borderStyle: 'solid',

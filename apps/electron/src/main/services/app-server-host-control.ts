@@ -13,27 +13,12 @@ import {
   METHOD_DAEMON_START,
   METHOD_DAEMON_STATUS,
   METHOD_DAEMON_STOP,
-  METHOD_PROFILE_SWITCH,
   METHOD_SERVER_SHUTDOWN,
   METHOD_UI_MINT_TOKEN,
   type InitializeResult,
   type JsonRpcError
-} from '../../shared/app-server-wire'
+} from '@lody/shared/app-server-wire'
 import type { BridgeSocket } from '../app-server-bridge'
-
-export interface ProfileSwitchParams {
-  serverId: string
-  serverOrigin?: string
-  discoveryJson?: string
-  initialWorkspaceId?: string
-  readOnlyOffline?: boolean
-}
-
-export interface ProfileSwitchResult {
-  serverId: string
-  scopedDataDir: string
-  activeWorkspaceId?: string
-}
 
 export interface DaemonStartParams {
   workspaceId?: string
@@ -377,10 +362,6 @@ export class AppServerHostControl {
 
   async mintUiToken(params: UiMintTokenParams = {}): Promise<UiMintTokenResult> {
     return this.request<UiMintTokenResult>(METHOD_UI_MINT_TOKEN, params)
-  }
-
-  async switchProfile(params: ProfileSwitchParams): Promise<ProfileSwitchResult> {
-    return this.request<ProfileSwitchResult>(METHOD_PROFILE_SWITCH, params)
   }
 
   async startDaemon(params: DaemonStartParams = {}): Promise<DaemonStatusResult> {

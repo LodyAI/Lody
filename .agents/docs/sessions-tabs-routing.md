@@ -99,22 +99,41 @@ this page is the full text of the rules summarised there.
     users skip. Adding or restoring tabs and releasing the freeze return directly
     to flex. See the [browser-width decision](../notes/implemented/architecture/2026-09-21-browser-owned-tab-widths.md)
     for DOM capture and ResizeObserver update ordering.
-    **One canvas, and the ACTIVE tab is the heaviest thing in the row.**
+    **One canvas, and the ACTIVE tab is the brightest, lightly raised surface in the row.**
     `--background` runs unbroken from this bar down through the message list and
     out to the frame; tabs sit ON that canvas and must not break it (do not give
-    the bar row its own strip color). The active and inactive pills are two
-    `color-mix` tints of `--foreground` (8% and 3.5%, `tabPillStyles` in
-    `../shared/tab-pill-strip.tsx`), shared with `session-side-panel-tab-bar.tsx`.
-    Keep that weight order: among
-    siblings in a row the eye scores chrome as selected, so anything that gives
-    inactive tabs MORE chrome than the active one reads inverted (tried it — the
-    active tab then looks like a static heading). A `solo` tab spans the row and
-    therefore drops the fill; a full-width pill would paint the whole bar.
+    the bar row its own strip color). Shared `tabPillStyles` (`../shared/tab-pill-strip.tsx`,
+    shared with `session-side-panel-tab-bar.tsx`) uses `@lody/ui`'s tray-key
+    material so the active tab is always brighter and lightly lifted above
+    recessed inactive tabs in both light and dark modes: `colors.trayRaised` +
+    `sheen.raised` + `shadow.raised` for the active pill (pure white over the
+    light canvas; `hsl(0 0% 21%)` with top catchlight over the dark canvas), and
+    flat borderless `colors.trayBackground` + dimmed text for inactive tabs
+    (stepping up to a 9% foreground tint on hover). `AdaptiveTabStripItem` keeps
+    `paddingBlock: '2px'` and sets `overflow: 'visible'` + `zIndex: 1` on the
+    resting active item so `shadow.raised` is never clipped while inactive and
+    entering items stay clipped. A `solo` tab spans the row and therefore drops
+    the fill; a full-width pill would paint the whole bar.
+    Tab selection and solo transitions are instantaneous: `tabPillStyles.{active,inactive,solo}`
+    pins `transitionProperty: 'none'` and tab surface styles (`SessionTabBar`,
+    `SessionSidePanelTabBar`, `TabPillStrip`, and split-group pills) must never
+    declare CSS transitions on `background-color`, `box-shadow`, or `color`
+    (closing a second tab or switching from a multi-tab session to a solo session
+    otherwise stretches the raised pill across the full bar while it fades out).
+    Both `AdaptiveTabStrip` and `SessionSidePanelTabBar` require a `scopeKey`
+    prop that internally remounts their stateful strip (`key={scopeKey}`), while
+    keeping outer toolbar slots (`leftSlot`, `rightSlot`, `moreSlot`, `endSlot`)
+    stable: `SessionTabBar` passes `scopeKey={parentSession.id}`, keys the parent
+    `AdaptiveTabStripItem` by `parentSession.id`, and scopes inline rename state
+    to `parentSession.id`; `session-detail.tsx` passes `scopeKey={activeSession.id}`
+    to `SessionSidePanelTabBar` so Framer Motion's `LayoutGroup` never springs
+    tabs across sessions. `scripts/check-session-tab-transitions.mjs` enforces
+    these transition and scope-key boundaries in `pnpm check:quick`.
     **Keep the surface ladder ordered — canvas → inactive → active — and MEASURE
     it (`getComputedStyle`), don't eyeball the token names.** Do NOT reach for
     `--tab-active` / `--tab-inactive`: `--tab-active` is `--background`, so the
     active tab would vanish into the canvas. Text hierarchy DOES resolve in both
-    themes — keep `--tab-*-foreground`.
+    themes — keep `themeColors.tab*Foreground`.
     Repo identity lives in the desktop-only `session-info-bar.tsx` glued above
     the composer (the "canonical cluster + fixed stage" bar detailed below; it
     replaced the header `PullRequestBadge` and the old `session-context-strip.tsx`)

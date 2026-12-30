@@ -96,19 +96,20 @@ describe('getAllowedSkillMentionDirs', () => {
     ]);
     const agent = { cliType: 'builtin', agentType: 'codex' } as const;
     const magpie = { ...agent, magpieGatewayUrl: 'http://127.0.0.1:3425' };
-    const allowed = getAllowedSkillMentionDirs(magpie);
     const ordinary = getAllowedSkillMentionDirs(agent);
     expect(selectSkillMentionCandidates(items, '', ordinary).map((item) => item.token)).toEqual([
       'personal',
     ]);
-    expect(selectSkillMentionCandidates(items, '', allowed).map((item) => item.token)).toEqual([
-      'magpie-skills',
-      'personal',
-    ]);
-    expect(selectSkillMentionCandidates(items, 'magpie', allowed)).toHaveLength(1);
-    expect(expandInText('$magpie-skills', items, allowed)).toBe(
-      `use /magpie-skills [Skill Path](${absolutePath})`
-    );
+    for (const binding of [magpie, { ...agent, accountKind: 'gateway' as const }]) {
+      const allowed = getAllowedSkillMentionDirs(binding);
+      expect(selectSkillMentionCandidates(items, '', allowed).map((item) => item.token)).toEqual([
+        'magpie-skills',
+        'personal',
+      ]);
+      expect(expandInText('$magpie-skills', items, allowed)).toBe(
+        `use /magpie-skills [Skill Path](${absolutePath})`
+      );
+    }
     for (const other of [agent, { ...magpie, agentType: 'pi' }]) {
       const dirs = getAllowedSkillMentionDirs(other);
       expect(selectSkillMentionCandidates(items, 'magpie', dirs)).toEqual([]);

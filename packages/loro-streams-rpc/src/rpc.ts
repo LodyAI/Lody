@@ -1,3 +1,13 @@
+import {
+  classifyJsonStreamReadFailure,
+  compareJsonStreamOffsets,
+  isInitialJsonStreamOffset,
+  isPositiveJsonStreamOffset,
+  isStreamTailBehindOffset,
+  LORO_JSON_STREAM_START_OFFSET,
+  resetJsonStreamReadState,
+  type LoroJsonStreamState,
+} from './stream-recovery';
 import { createStreamsAttribution, type StreamsHost } from '@lody/shared/streams-attribution';
 import {
   CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
@@ -86,8 +96,12 @@ import {
 } from '@lody/shared';
 import { BugReportClientLogSchema, type BugReportClientLog } from '@lody/shared';
 import {
+  MachineMemoryRepoRequestSchema,
+  MachineMemoryRepoResponseSchema,
   MemoryProviderRequestSchema,
   MemoryProviderResponseSchema,
+  type MachineMemoryRepoRequest,
+  type MachineMemoryRepoResponse,
   type MemoryProviderRequest,
   type MemoryProviderResponse,
 } from '@lody/shared';
@@ -308,6 +322,8 @@ export const LORO_STREAMS_RPC_RETENTION_SECONDS = 86400;
 // `liveIdleTimeoutMs` on `createLoroStreamsJsonStreamClient`.
 export const DEFAULT_LIVE_IDLE_TIMEOUT_MS = 120_000;
 export const DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS = 30_000;
+const LIVE_RECREATED_STREAM_HEAD_PROBE_MIN_INTERVAL_MS = 5_000;
+const LONG_POLL_RECREATED_STREAM_HEAD_PROBE_MIN_INTERVAL_MS = 30_000;
 
 // Wire-protocol error codes shared between server and clients. Treat as a
 // stable contract: clients pattern-match `code` to render localized messages
@@ -386,6 +402,7 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'machine/acp-binary-status',
   'machine/acp-binary-install',
   'machine/memory',
+  'machine/memory-repo',
   'machine/pi-extensions',
   'machine/bug-report',
   'code-collab/open-text',
@@ -678,6 +695,11 @@ export const LoroMachineAcpBinaryInstallRpcRequestSchema = BaseRpcRequestSchema.
 export const LoroMemoryProviderRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('machine/memory'),
   params: MemoryProviderRequestSchema,
+}).strict();
+
+export const LoroMemoryRepoRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('machine/memory-repo'),
+  params: MachineMemoryRepoRequestSchema,
 }).strict();
 
 export const LoroMachinePiExtensionsRpcRequestSchema = BaseRpcRequestSchema.extend({
@@ -1118,6 +1140,7 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroMachineAcpBinaryStatusRpcRequestSchema,
   LoroMachineAcpBinaryInstallRpcRequestSchema,
   LoroMemoryProviderRpcRequestSchema,
+  LoroMemoryRepoRpcRequestSchema,
   LoroMachinePiExtensionsRpcRequestSchema,
   LoroMachineBugReportRpcRequestSchema,
   LoroCodeCollabV2OpenTextRpcRequestSchema,
@@ -1306,10 +1329,7 @@ export class LoroStreamsGatewayError extends Error {
   }
 }
 
-export type LoroJsonStreamState = {
-  nextOffset?: string;
-  cursor?: string;
-};
+export type { LoroJsonStreamState };
 
 export type LoroJsonStreamBatch = {
   messages: unknown[];
@@ -1589,8 +1609,10 @@ export function createLoroStreamsJsonStreamClient(options: {
     { readonly streamId: string; readonly expiresAt: number }
   >();
   const inFlightEnsures = new Map<string, Promise<void>>();
+  const lastTailProbeByStream = new Map<string, number>();
 
   const evictEnsuredStream = (streamId: string): void => {
+    lastTailProbeByStream.delete(streamId);
     for (const [key, entry] of ensuredStreams) {
       if (entry.streamId === streamId) {
         ensuredStreams.delete(key);
@@ -1817,6 +1839,10 @@ export function createLoroStreamsJsonStreamClient(options: {
       let observedTransport: LoroStreamsLiveTransport | undefined;
       let deliveredBatch = false;
       let readError: unknown;
+      let observedOffset = state.nextOffset;
+      let sawDataSinceLastUpToDate = false;
+      const allowAutoCreate =
+        liveOptions?.autoCreate !== undefined && isInitialJsonStreamOffset(state.nextOffset);
 
       const watchdog = createLiveIdleWatchdog(
         options.liveIdleTimeoutMs ?? DEFAULT_LIVE_IDLE_TIMEOUT_MS,
@@ -1828,7 +1854,7 @@ export function createLoroStreamsJsonStreamClient(options: {
           offset: state.nextOffset ?? 'now',
           mode: liveMode,
           ...(webSocket ? { webSocket } : {}),
-          ...(liveOptions?.autoCreate !== undefined ? { autoCreate: liveOptions.autoCreate } : {}),
+          ...(allowAutoCreate ? { autoCreate: liveOptions.autoCreate } : {}),
           signal: watchdog.signal,
         })) {
           if (event.mode === 'ws') {
@@ -1842,12 +1868,93 @@ export function createLoroStreamsJsonStreamClient(options: {
             case 'data':
             case 'up_to_date':
             case 'eof': {
+              let effectiveNextOffset = event.nextOffset;
+              if (event.type === 'data') {
+                sawDataSinceLastUpToDate = true;
+                observedOffset = event.nextOffset;
+                lastTailProbeByStream.delete(streamId);
+              } else if (event.type === 'up_to_date') {
+                const priorOffset = observedOffset;
+                const offsetComparison =
+                  priorOffset !== undefined
+                    ? compareJsonStreamOffsets(event.nextOffset, priorOffset)
+                    : undefined;
+                const isEmptyPositiveUpToDate =
+                  !sawDataSinceLastUpToDate &&
+                  isPositiveJsonStreamOffset(priorOffset) &&
+                  offsetComparison !== undefined &&
+                  offsetComparison <= 0;
+                sawDataSinceLastUpToDate = false;
+                if (isEmptyPositiveUpToDate) {
+                  const minIntervalMs =
+                    event.mode === 'long-poll'
+                      ? LONG_POLL_RECREATED_STREAM_HEAD_PROBE_MIN_INTERVAL_MS
+                      : LIVE_RECREATED_STREAM_HEAD_PROBE_MIN_INTERVAL_MS;
+                  const nowMs = Date.now();
+                  const lastTailProbeAtMs = lastTailProbeByStream.get(streamId) ?? -Infinity;
+                  if (nowMs - lastTailProbeAtMs >= minIntervalMs) {
+                    if (
+                      lastTailProbeByStream.size >= ENSURED_STREAM_CACHE_LIMIT &&
+                      !lastTailProbeByStream.has(streamId)
+                    ) {
+                      const oldestStreamId = lastTailProbeByStream.keys().next().value;
+                      if (oldestStreamId !== undefined) {
+                        lastTailProbeByStream.delete(oldestStreamId);
+                      }
+                    }
+                    lastTailProbeByStream.delete(streamId);
+                    lastTailProbeByStream.set(streamId, nowMs);
+                    let headResult: Awaited<ReturnType<StreamsClient['head']>> | undefined;
+                    try {
+                      headResult = await streamClient.head({ signal: watchdog.signal });
+                    } catch (probeError) {
+                      if (watchdog.signal.aborted) throw probeError;
+                      headResult = undefined;
+                    }
+                    if (headResult && typeof headResult === 'object' && 'ok' in headResult) {
+                      if (!headResult.ok) {
+                        if (
+                          'status' in headResult.result &&
+                          (headResult.result.status === 404 || headResult.result.status === 410)
+                        ) {
+                          evictEnsuredStream(streamId);
+                          throw toLoroGatewayError(
+                            'read live updates from',
+                            streamId,
+                            headResult.result,
+                            {
+                              ...context,
+                              operation: 'json.live.head',
+                              method: 'HEAD',
+                            }
+                          );
+                        }
+                      } else if (
+                        isStreamTailBehindOffset(headResult.result.nextOffset, priorOffset!)
+                      ) {
+                        evictEnsuredStream(streamId);
+                        throw new LoroStreamsGatewayError(
+                          `Failed to read live updates from stream "${streamId}": stream tail offset ${headResult.result.nextOffset} is behind saved offset ${priorOffset} (status=410, code=offset_gone, operation=json.live.head, method=HEAD, url=${redactUrlForError(context.url)})`,
+                          410
+                        );
+                      }
+                    }
+                  }
+                }
+                effectiveNextOffset =
+                  offsetComparison !== undefined &&
+                  offsetComparison < 0 &&
+                  priorOffset !== undefined
+                    ? priorOffset
+                    : event.nextOffset;
+                observedOffset = effectiveNextOffset;
+              }
               const cursor = event.type === 'eof' ? undefined : event.cursor;
               // Other readers retain their existing intake semantics. A request
               // reader in particular must not replay partially dispatched writes.
               const commit = () => {
                 deliveredBatch = true;
-                state.nextOffset = event.nextOffset;
+                state.nextOffset = effectiveNextOffset;
                 state.cursor = cursor;
               };
               if (!liveOptions?.retryOwner) commit();
@@ -1855,7 +1962,7 @@ export function createLoroStreamsJsonStreamClient(options: {
                 ...(event.type === 'data'
                   ? parseJsonLivePayloadWithSizes(event.payload, streamId, 'live read')
                   : { messages: [] }),
-                nextOffset: event.nextOffset,
+                nextOffset: effectiveNextOffset,
                 cursor,
                 upToDate: event.type !== 'data',
               });
@@ -1865,6 +1972,7 @@ export function createLoroStreamsJsonStreamClient(options: {
             }
             case 'reconnecting':
             case 'reconnected':
+              sawDataSinceLastUpToDate = false;
               break;
             case 'error':
               if (
@@ -2241,6 +2349,7 @@ export type LoroMachineRpcResult =
   | MachineAcpBinaryInstallResponse
   | MachineAcpBinaryProgressMessage
   | MemoryProviderResponse
+  | MachineMemoryRepoResponse
   | MachinePiExtensionsResponse
   | MachineBugReportResponse
   | SorbetRemoteControlResponse
@@ -2440,6 +2549,15 @@ const toLegacyRpcErrorResponse = (
 
   if (method === 'machine/memory')
     return { type: 'machine/memory', status: 'error', memories: [], error: error.message };
+
+  if (method === 'machine/memory-repo') {
+    return {
+      type: 'machine/memory-repo',
+      ok: false,
+      errorCode: 'unavailable',
+      error: error.message,
+    };
+  }
 
   if (method === 'machine/pi-extensions') {
     return { success: false, error: error.message };
@@ -2861,6 +2979,10 @@ const parseRpcSuccessResult = async (
     const parsed = MemoryProviderResponseSchema.safeParse(response.result);
     return parsed.success ? parsed.data : null;
   }
+  if (response.method === 'machine/memory-repo') {
+    const parsed = MachineMemoryRepoResponseSchema.safeParse(response.result);
+    return parsed.success ? parsed.data : null;
+  }
   if (response.method === 'machine/pi-extensions') {
     const parsed = MachinePiExtensionsResponseSchema.safeParse(response.result);
     return parsed.success ? (parsed.data as MachinePiExtensionsResponse) : null;
@@ -3082,7 +3204,9 @@ const RESPONSE_PROBE_INTERVAL_MS = 10_000;
 
 export class LoroStreamsRpcResponseDispatcher {
   readonly responseStreamId: string;
-  private readonly responseState: LoroJsonStreamState = { nextOffset: '-1' };
+  private readonly responseState: LoroJsonStreamState = {
+    nextOffset: LORO_JSON_STREAM_START_OFFSET,
+  };
   private readonly pending = new Map<string, LoroStreamsRpcPendingRequest>();
   private readonly stopController = new AbortController();
   private readonly liveModePolicy: LoroStreamsLiveModePolicy | undefined;
@@ -3510,7 +3634,9 @@ export class LoroStreamsRpcResponseDispatcher {
         this.options.retentionSeconds ?? LORO_STREAMS_RPC_RETENTION_SECONDS
       );
       const useWsAutoCreate =
-        this.shouldPrecreateResponseStream && this.options.streamClient.webSocketEnabled === true;
+        this.shouldPrecreateResponseStream &&
+        this.options.streamClient.webSocketEnabled === true &&
+        isInitialJsonStreamOffset(this.responseState.nextOffset);
       try {
         if (this.shouldPrecreateResponseStream && !this.responseStreamEnsured && !useWsAutoCreate) {
           await this.options.streamClient.ensureJsonStream(
@@ -3537,6 +3663,7 @@ export class LoroStreamsRpcResponseDispatcher {
               batch.nextOffset !== undefined &&
               batch.nextOffset !== this.responseState.nextOffset
             ) {
+              this.responseStreamEnsured = true;
               this.responseState.nextOffset = batch.nextOffset;
               this.responseState.cursor = batch.cursor;
               committedPosition = position;
@@ -3568,19 +3695,19 @@ export class LoroStreamsRpcResponseDispatcher {
         if (readController.signal.aborted) continue;
 
         let failure: unknown = error;
-        if (
-          error instanceof LoroStreamsGatewayError &&
-          (error.status === 404 || error.status === 410)
-        ) {
+        const recovery =
+          error instanceof LoroStreamsGatewayError ? classifyJsonStreamReadFailure(error) : 'none';
+        if (recovery !== 'none') {
           try {
-            if (error.status === 404) {
+            if (recovery === 'recreate_and_reset') {
+              this.responseStreamEnsured = false;
               await this.options.streamClient.ensureJsonStream(
                 this.responseStreamId,
                 this.options.retentionSeconds ?? LORO_STREAMS_RPC_RETENTION_SECONDS
               );
+              this.responseStreamEnsured = true;
             }
-            this.responseState.nextOffset = '-1';
-            this.responseState.cursor = undefined;
+            resetJsonStreamReadState(this.responseState);
             committedPosition = 0;
             notifications = new WeakMap();
             if (!resetAttempted) {
@@ -4445,6 +4572,17 @@ export class LoroStreamsMachineRpcClient {
       timeoutMs: 60_000,
       params,
     })) as MemoryProviderResponse | null;
+  }
+
+  async requestMemoryRepo(
+    params: MachineMemoryRepoRequest,
+    options?: { readonly timeoutMs?: number }
+  ): Promise<MachineMemoryRepoResponse | null> {
+    return (await this.sendRequest({
+      method: 'machine/memory-repo',
+      timeoutMs: options?.timeoutMs ?? 60_000,
+      params,
+    })) as MachineMemoryRepoResponse | null;
   }
 
   async requestMachinePiExtensions(options: {
@@ -5491,6 +5629,7 @@ export class LoroStreamsMachineRpcClient {
           };
         }
       | { method: 'machine/memory'; timeoutMs: number; params: MemoryProviderRequest }
+      | { method: 'machine/memory-repo'; timeoutMs: number; params: MachineMemoryRepoRequest }
       | {
           method: 'machine/pi-extensions';
           timeoutMs: number;
@@ -6110,6 +6249,9 @@ export class LoroStreamsMachineRpcClient {
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'machine/memory':
+          request = { ...envelope, method: args.method, params: args.params };
+          break;
+        case 'machine/memory-repo':
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'machine/pi-extensions':

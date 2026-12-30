@@ -21,6 +21,7 @@ import { McpDefaultsRecovery } from './mcp-defaults-recovery';
 import { useLegacyWorkspaceMutation } from '@/hooks/use-legacy-workspace-query';
 import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
 import { E2eeLocalAgentApproval, localAgentRunsWorkspace } from '../e2ee-local-agent-approval';
+import { useIsMoveTarget } from '../local-workspaces/local-workspace-notices';
 import { E2eeRecoveryNotice } from '../e2ee-recovery-notice';
 import { E2eeAddPhoneNotice } from '../e2ee-add-phone-notice';
 import { E2eeNewDeviceNotice } from '../e2ee-new-device-notice';
@@ -162,6 +163,10 @@ import {
   SessionCreateBillingError,
   useSessionActions,
 } from '@/hooks/use-session-actions';
+import {
+  isSessionDeleteDeniedError,
+  useCanPermanentlyDeleteSession,
+} from '@/hooks/use-session-delete-guard';
 import { useChatLandingDefaults } from '@/hooks/use-chat-landing-defaults';
 import { useGitHubRepoBranches } from '@/hooks/use-github-repo-branches';
 import {
@@ -249,28 +254,29 @@ import {
   captureAgentRoleApplied,
   captureAgentRoleMentionsApplied,
 } from '@/lib/agent-role-analytics';
-import {
-  SESSION_ACP_CONFIG_USED_EVENT,
-  buildSessionCreateAcpAnalyticsProperties,
-} from '@/lib/session-create-analytics';
+import { buildSessionCreateAcpAnalyticsProperties } from '@/lib/session-create-analytics';
 import { toIntlLocale } from '@/lib/intl-locale';
 import {
   arePastedTextDraftsEqual,
   createPastedTextFile,
   getPastedTextCharacterCount,
-  getPastedTextDraftsAfterInsertion,
   insertPastedTextDraft,
   isPastedTextTooLarge,
   normalizePastedTextDraft,
   sanitizePastedTextDrafts,
   shouldCapturePastedTextDraft,
+  toPastedTextMentionMeta,
   type PastedTextDraft,
 } from '@/lib/pasted-text-draft';
+import type { CombinedMentionTextareaHandle } from '@/components/mentions/combined-mention-textarea';
 import { wrapPastedTextChipLabel } from '@/components/mentions/mention-chips';
 
 import { ErrorBoundary } from '@/components/error-boundary';
+import {
+  AnnualReviewCompactPillHost,
+  LandingCornerAccessoryHost,
+} from '@/components/annual-review/annual-review-prompt';
 import { ChatLandingView, type ChatLandingHintType } from './chat-landing-view';
-import { GitHubStarCardHost } from './github-star-card';
 import { HomeDashboardHost } from './home/home-dashboard-host';
 import {
   getSessionCreationNavigation,
@@ -385,8 +391,10 @@ const landingStyles = stylex.create({
     display: 'flex',
     width: '100%',
     minWidth: 0,
+    flexWrap: 'wrap',
     alignItems: 'center',
-    gap: themeSpace[2],
+    columnGap: themeSpace[2],
+    rowGap: themeSpace[1],
   },
   topSelectorRowEmbedded: { display: 'contents' },
   footerSlot: { display: 'contents' },
@@ -532,6 +540,7 @@ import {
 import {
   firstChatIntentAtom,
   draftAgentChoiceAtomFamily,
+  privateDraftAtomFamily,
   buildChatLandingDraftKey,
   buildChatLandingSurfaceDraftKey,
   chatLandingOpenRequestAtom,
@@ -576,6 +585,7 @@ import {
 import { getChatComposerPromptPlaceholderKey } from '@/lib/chat-composer-placeholder';
 import { selectPastedClipboardFiles, splitImageAndFileAttachments } from '@/lib/file-drop';
 import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
+import { canShowCodexResetForecast } from '@/lib/codex-reset-forecast';
 import { buildHomeWeekUsage, type HomeWeekUsageOption } from '@/lib/home-week-usage';
 import type { SessionContextType } from './context-switch';
 import {
@@ -644,6 +654,7 @@ import {
   DATE_BUCKET_YESTERDAY,
   NO_PROJECT_BUCKET_ID,
   PINNED_BUCKET_ID,
+  type MobileChatSectionProjectTarget,
 } from '@/components/mobile/mobile-chat-list';
 import { mobileStatusFieldsOf } from '@/components/mobile/mobile-status-view';
 import { useMobileStatusActions } from '@/components/mobile/use-mobile-status-actions';
@@ -715,6 +726,7 @@ import {
   buildChildSessionsByParent,
   getEffectiveSessionActivitySummary,
   getLatestPullRequestInfo,
+  planSidebarMarkAllRead,
   resolveSidebarLogicalParentRowId,
 } from '@/components/sessions/session-list-rows';
 import {
@@ -822,8 +834,12 @@ export type ChatLandingEmbedding = {
   surface: ChatLandingSurface;
   /** Replaces the page's navigation once `startSession` has accepted the first turn. */
   onSessionAccepted: (result: { sessionId: SessionId }) => void;
-  /** Reports a send in flight, so the host can refuse to close meanwhile. */
-  onPendingChange?: (pending: boolean) => void;
+  /**
+   * Called once the input is complete and only remote work is left. The host may
+   * unmount the landing here: the send goes on without it, still reports
+   * `onSessionAccepted`, and offers a failure as a toast that retries the same input.
+   */
+  onSubmitStarted?: () => void;
   /** The host's words for the submit button, which the dialog layout labels. */
   submitLabel?: string;
   /** Dismisses the host; the dialog layout shows Cancel only when given. */
@@ -1050,6 +1066,7 @@ function WorkspaceChatLanding({
   const nativeE2ee = e2eeWorkspacesPort?.runtime;
   const scanToJoin = useScanToJoinEntry();
   const { state: localCliState } = useElectronCliDaemon();
+  const isMoveTarget = useIsMoveTarget(runtime?.workspaceId ?? null);
   const workspaceRuntime = useAtomValue(runtimeAtom);
   const postHog = usePostHog();
   const multiWorkspaceAvailable = useAppCapability('multiWorkspace');
@@ -1107,7 +1124,7 @@ function WorkspaceChatLanding({
     controlConnectionState === 'idle' ||
     controlConnectionState === 'connecting' ||
     controlConnectionState === 'syncing';
-  const executorConfigs = useAtomValue(getRunnableAgentConfigsAtom);
+  const allExecutorConfigs = useAtomValue(getRunnableAgentConfigsAtom);
   const { workspaceId } = useResolvedWorkspaceScope();
   const legacyQueryStatus = useLegacyWorkspaceQueryStatus(workspaceId);
   const notificationQueryStatus = useLegacyWorkspaceQueryStatus(workspaceId, true);
@@ -1129,6 +1146,7 @@ function WorkspaceChatLanding({
     isLoading: visibleMachinesLoading,
   } = visibleMachineIndex;
   const visibleMachineIds = useMemo(() => Array.from(machines.keys()), [machines]);
+  const executorConfigs = allExecutorConfigs;
   const pendingLocalProjectRemovals = usePendingLocalProjectRemovals(visibleMachineIds);
   useLocalProjectRemovalResultNotifications(visibleMachineIds);
   const visibleLocalProjects = useVisibleLocalProjectsFromMachineIndex(visibleMachineIndex);
@@ -1407,12 +1425,16 @@ function WorkspaceChatLanding({
     startSession,
     requestSessionDispatch,
     setSessionPinned,
+    markSessionRead,
     archiveSession,
+    archiveSettledSessions,
+    archiveSessions,
     restoreSession,
-    deleteArchivedSession,
+    deleteArchivedSessions,
     runStatusViewCommand,
     setSessionParentConversation,
   } = useSessionActions();
+  const canDeleteSession = useCanPermanentlyDeleteSession();
   const openMobileDrawer = useSetAtom(setMobileDrawerOpenAtom);
   const setBugReportDialogOpen = useSetAtom(bugReportDialogOpenAtom);
   // Hidden sidebar and no pinned Today in front: this page owns the window's left edge.
@@ -1462,10 +1484,79 @@ function WorkspaceChatLanding({
   const chatLandingDraftKey = embedding
     ? buildChatLandingSurfaceDraftKey(chatLandingStateOwnerKey, embedding.surface, workspaceSlug)
     : buildChatLandingDraftKey(chatLandingStateOwnerKey, workspaceSlug);
+  const draftPromptStore = useStore();
   const [sessionState, setSessionState] = useAtom(
     chatLandingSessionStateAtomFamily(chatLandingDraftKey)
   );
-  const prompt = sessionState.prompt;
+  const [draftPrompt, setDraftPrompt] = useState(sessionState.prompt);
+  const currentDraftKeyRef = useRef(chatLandingDraftKey);
+  currentDraftKeyRef.current = chatLandingDraftKey;
+  const pendingPromptPersistRef = useRef<{ draftKey: string; value: string } | null>(null);
+  const promptPersistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSyncedStoragePromptRef = useRef({
+    draftKey: chatLandingDraftKey,
+    value: sessionState.prompt,
+  });
+  const cancelPendingPromptPersist = useCallback(() => {
+    if (promptPersistTimerRef.current !== null) {
+      clearTimeout(promptPersistTimerRef.current);
+      promptPersistTimerRef.current = null;
+    }
+    pendingPromptPersistRef.current = null;
+  }, []);
+  const [renderedPromptDraftKey, setRenderedPromptDraftKey] = useState(chatLandingDraftKey);
+  if (renderedPromptDraftKey !== chatLandingDraftKey) {
+    setRenderedPromptDraftKey(chatLandingDraftKey);
+    setDraftPrompt(sessionState.prompt);
+    lastSyncedStoragePromptRef.current = {
+      draftKey: chatLandingDraftKey,
+      value: sessionState.prompt,
+    };
+  } else if (
+    lastSyncedStoragePromptRef.current.draftKey === chatLandingDraftKey &&
+    lastSyncedStoragePromptRef.current.value !== sessionState.prompt
+  ) {
+    // Any storage change that differs from our last synced write is an external
+    // mutation (e.g. TodayConvertDialog or session mention append); adopt it and
+    // cancel any pending local debounce so it cannot overwrite the external edit.
+    cancelPendingPromptPersist();
+    lastSyncedStoragePromptRef.current = {
+      draftKey: chatLandingDraftKey,
+      value: sessionState.prompt,
+    };
+    if (draftPrompt !== sessionState.prompt) {
+      setDraftPrompt(sessionState.prompt);
+    }
+  }
+  const flushPendingPromptPersist = useCallback(() => {
+    if (promptPersistTimerRef.current !== null) {
+      clearTimeout(promptPersistTimerRef.current);
+      promptPersistTimerRef.current = null;
+    }
+    const pending = pendingPromptPersistRef.current;
+    if (!pending) return;
+    pendingPromptPersistRef.current = null;
+    if (pending.draftKey === currentDraftKeyRef.current) {
+      lastSyncedStoragePromptRef.current = { draftKey: pending.draftKey, value: pending.value };
+    }
+    draftPromptStore.set(chatLandingSessionStateAtomFamily(pending.draftKey), (prev) =>
+      prev.prompt === pending.value ? prev : { ...prev, prompt: pending.value }
+    );
+  }, [draftPromptStore]);
+  const takePendingPromptForCurrentDraft = useCallback((): string | null => {
+    const pending = pendingPromptPersistRef.current;
+    if (!pending || pending.draftKey !== chatLandingDraftKey) return null;
+    if (promptPersistTimerRef.current !== null) {
+      clearTimeout(promptPersistTimerRef.current);
+      promptPersistTimerRef.current = null;
+    }
+    pendingPromptPersistRef.current = null;
+    lastSyncedStoragePromptRef.current = { draftKey: pending.draftKey, value: pending.value };
+    return pending.value;
+  }, [chatLandingDraftKey]);
+  const prompt = draftPrompt;
+  const submittingRef = useRef(false);
+  const restoreFocusAfterSubmitRef = useRef(false);
   const pastedTextDrafts = useMemo(
     () => sanitizePastedTextDrafts(sessionState.pastedTextDrafts),
     [sessionState.pastedTextDrafts]
@@ -1485,17 +1576,24 @@ function WorkspaceChatLanding({
   const persistedMentionRanges = sessionState.mentionRanges;
   const handleMentionRangesChange = useCallback(
     (ranges: MentionRange[]) => {
+      if (submittingRef.current) return;
       // Stored with the prompt so a returning draft does not have to have its
       // mentions recognised again from the text — which only works once each
       // source has loaded, and not at all for one that never does.
       const persisted = toPersistedMentionRanges(ranges);
-      setSessionState((prev) =>
-        arePersistedMentionRangesEqual(prev.mentionRanges ?? [], persisted)
-          ? prev
-          : { ...prev, mentionRanges: persisted }
-      );
+      const pendingPrompt = takePendingPromptForCurrentDraft();
+      setSessionState((prev) => {
+        const nextPrompt = pendingPrompt ?? prev.prompt;
+        if (
+          prev.prompt === nextPrompt &&
+          arePersistedMentionRangesEqual(prev.mentionRanges ?? [], persisted)
+        ) {
+          return prev;
+        }
+        return { ...prev, prompt: nextPrompt, mentionRanges: persisted };
+      });
     },
-    [setSessionState]
+    [setSessionState, takePendingPromptForCurrentDraft]
   );
   const [composerStatus, setComposerStatus] = useState<{
     message: ReactNode;
@@ -1503,37 +1601,40 @@ function WorkspaceChatLanding({
   } | null>(null);
   const setPrompt = useCallback(
     (value: string) => {
-      setSessionState((prev) => ({ ...prev, prompt: value }));
+      setDraftPrompt(value);
       setComposerStatus(null);
+      pendingPromptPersistRef.current = { draftKey: chatLandingDraftKey, value };
+      if (promptPersistTimerRef.current !== null) {
+        clearTimeout(promptPersistTimerRef.current);
+      }
+      promptPersistTimerRef.current = setTimeout(() => {
+        promptPersistTimerRef.current = null;
+        flushPendingPromptPersist();
+      }, 300);
     },
-    [setSessionState]
+    [chatLandingDraftKey, flushPendingPromptPersist]
   );
   const setComposerError = useCallback((message: string) => {
     setComposerStatus({ message, tone: 'error' });
   }, []);
   const setPastedTextDrafts = useCallback(
     (drafts: PastedTextDraft[]) => {
+      const pendingPrompt = takePendingPromptForCurrentDraft();
       setSessionState((prev) => {
+        const nextPrompt = pendingPrompt ?? prev.prompt;
         const sanitizedDrafts = sanitizePastedTextDrafts(drafts);
         if (
+          prev.prompt === nextPrompt &&
           arePastedTextDraftsEqual(sanitizePastedTextDrafts(prev.pastedTextDrafts), sanitizedDrafts)
         ) {
           return prev;
         }
-        return { ...prev, pastedTextDrafts: sanitizedDrafts };
+        return { ...prev, prompt: nextPrompt, pastedTextDrafts: sanitizedDrafts };
       });
       setComposerStatus(null);
     },
-    [setSessionState]
+    [setSessionState, takePendingPromptForCurrentDraft]
   );
-  const clearPastedTextDrafts = useCallback(() => {
-    setSessionState((prev) => {
-      if (sanitizePastedTextDrafts(prev.pastedTextDrafts).length === 0) {
-        return prev;
-      }
-      return { ...prev, pastedTextDrafts: [] };
-    });
-  }, [setSessionState]);
 
   const [selectedMachineId, setSelectedMachineId] = useState<MachineId | null>(null);
 
@@ -1578,6 +1679,8 @@ function WorkspaceChatLanding({
   projectGroupPinnedMachineIdRef.current = projectGroupPinnedMachineId;
   // Workspace defaults restore independently of a one-draft target from setup.
   const [ordinaryAgent, setOrdinaryAgent] = useState<AgentSelection | null>(null);
+  const [reservingPrivate, setReservingPrivate] = useState(false);
+  const [privateDraft, setPrivateDraft] = useAtom(privateDraftAtomFamily(chatLandingDraftKey));
   const [draftChoice, setDraftChoice] = useAtom(draftAgentChoiceAtomFamily(chatLandingDraftKey));
   const draftAgent = draftChoice?.kind === 'setup' ? draftChoice.target : null;
   const selectedAgent = draftAgent ?? ordinaryAgent;
@@ -1594,11 +1697,20 @@ function WorkspaceChatLanding({
     [setDraftChoice]
   );
   const preparingPrompt = useRef<AbortController | null>(null);
-  useLayoutEffect(() => () => preparingPrompt.current?.abort(), [workspaceId]);
+  const sendDetached = useRef(false);
+  useLayoutEffect(
+    () => () => {
+      if (!sendDetached.current) preparingPrompt.current?.abort();
+    },
+    [workspaceId]
+  );
   const [submitting, setSubmitting] = useState(false);
-  useEffect(() => {
-    embeddingRef.current?.onPendingChange?.(submitting);
-  }, [embeddingRef, submitting]);
+  useLayoutEffect(() => {
+    if (!submitting && restoreFocusAfterSubmitRef.current) {
+      restoreFocusAfterSubmitRef.current = false;
+      promptTextareaRef.current?.focus({ preventScroll: true });
+    }
+  }, [submitting]);
   // The project selector always uses the machine-aware picker so multi-machine
   // workspaces can choose the target explicitly. Standalone Electron entry
   // points such as the sidebar and onboarding may still use the native dialog.
@@ -1695,6 +1807,7 @@ function WorkspaceChatLanding({
   const [debouncedBranchQuery, setDebouncedBranchQuery] = useState('');
 
   const promptTextareaRef = useRef<ComposerInputElement>(null);
+  const mentionActionsRef = useRef<CombinedMentionTextareaHandle | null>(null);
   // Scope root for the keyboard-nav controller (arrow roving over the desktop landing's
   // config + composer column). Mobile/touch keeps native focus behavior.
   const keyboardNavRef = useRef<HTMLDivElement>(null);
@@ -1739,8 +1852,6 @@ function WorkspaceChatLanding({
     },
     !isMobile && !isEmbedded
   );
-  const landingLoadStartMsRef = useRef(getPerformanceNowMs());
-  const fireLandingViewedOnce = useFireOncePerKey();
   const firePaywallShownOnce = useFireOncePerKey();
   const previousContextTypeRef = useRef(contextType);
   const preSelectionAppliedRef = useRef<string | null>(null);
@@ -1770,7 +1881,6 @@ function WorkspaceChatLanding({
     (McpSendAttentionRequest & { ids: McpServerId[] }) | null
   >(null);
   const mcpSelection = useSessionMcpSelection(undefined, {
-    agent: selectedConfig,
     disabled: submitting,
     defaultsTarget:
       contextType === 'local' && activeLocalProjectId
@@ -1956,6 +2066,7 @@ function WorkspaceChatLanding({
     sessionId: draftSessionId,
     ensureSessionId: ensureDraftSessionId,
     resetSessionId: resetDraftSessionId,
+    reserveSessionId: reservePrivateId,
   } = useChatLandingDraftSession(chatLandingDraftKey);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
   const {
@@ -2003,10 +2114,32 @@ function WorkspaceChatLanding({
   // The page keeps its draft across route unmounts; an embedded landing's
   // draft lives only as long as its host, so closing it releases previews,
   // uploads, the reserved id and the stored text.
+  useEffect(() => {
+    const onFocusOut = (event: FocusEvent) => {
+      if (event.target === promptTextareaRef.current) {
+        flushPendingPromptPersist();
+      }
+    };
+    const onPageHide = () => {
+      flushPendingPromptPersist();
+    };
+    document.addEventListener('focusout', onFocusOut);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('beforeunload', onPageHide);
+    return () => {
+      document.removeEventListener('focusout', onFocusOut);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('beforeunload', onPageHide);
+      flushPendingPromptPersist();
+    };
+  }, [chatLandingDraftKey, flushPendingPromptPersist]);
+
   const releaseEmbeddedDraftRef = useLatestRef(() => {
+    cancelPendingPromptPersist();
     clearPendingImages();
     clearPendingFiles();
     resetDraftSessionId();
+    setPrivateDraft(null);
     updateLandingRunConfigDraft({ type: 'clear-draft', draftKey: chatLandingDraftKey });
     setSessionState(RESET);
   });
@@ -2029,6 +2162,7 @@ function WorkspaceChatLanding({
       const selectionEnd = promptSelection?.end ?? null;
       const result = insertPastedTextDraft({
         currentValue,
+        drafts: pastedTextDrafts,
         pastedText: normalizedText,
         displayText: wrapPastedTextChipLabel(
           t('composer.pastedTextInlineLabel', '[Pasted {{charCount}} chars]', {
@@ -2048,26 +2182,48 @@ function WorkspaceChatLanding({
         Math.min(selectionEnd ?? result.draft.start, currentValue.length)
       );
 
+      if (
+        mentionActionsRef.current?.insertExternalMention({
+          text: result.draft.displayText,
+          id: result.draft.id,
+          at: result.draft.start,
+          replaceEnd: editEnd,
+          meta: toPastedTextMentionMeta(result.draft),
+        })
+      ) {
+        setComposerStatus(null);
+        return true;
+      }
+
+      cancelPendingPromptPersist();
+      setDraftPrompt(result.nextValue);
+      lastSyncedStoragePromptRef.current = {
+        draftKey: chatLandingDraftKey,
+        value: result.nextValue,
+      };
       setSessionState((prev) => ({
         ...prev,
         prompt: result.nextValue,
-        pastedTextDrafts: getPastedTextDraftsAfterInsertion({
-          drafts: prev.pastedTextDrafts ?? [],
-          draft: result.draft,
-          editStart: result.draft.start,
-          editEnd,
-        }),
+        pastedTextDrafts: result.nextDrafts,
       }));
       setComposerStatus(null);
 
       requestAnimationFrame(() => {
         promptTextareaRef.current?.focus();
-        setComposerSelection(promptTextareaRef.current, result.draft.end, result.draft.end);
+        setComposerSelection(promptTextareaRef.current, result.caret, result.caret);
       });
 
       return true;
     },
-    [numberFormatter, prompt, setSessionState, t]
+    [
+      cancelPendingPromptPersist,
+      chatLandingDraftKey,
+      numberFormatter,
+      pastedTextDrafts,
+      prompt,
+      setSessionState,
+      t,
+    ]
   );
 
   useEffect(() => {
@@ -2400,6 +2556,7 @@ function WorkspaceChatLanding({
         modeId: roleRunConfig.modeId ?? null,
         modelId: roleRunConfig.modelId ?? null,
         configOptionValues: roleRunConfig.configOptionValues,
+        preserveUnlistedModel: true,
       };
     }
     return selectedAgent ? (readAgentStartDefaults(selectedConfig) ?? {}) : {};
@@ -2432,20 +2589,25 @@ function WorkspaceChatLanding({
     runtimeOverrides: selectedConfig?.runtimeOverrides,
     machine: selectedMachine,
   });
-  const { modeOptions, modelOptions, configOptionSelectors } = selectorOptions;
+  const { modeOptions } = selectorOptions;
   const {
     selectedModeId,
     selectedModelId,
+    modelOptions,
     configOptionValues,
-    configOptionSelectors: resolvedConfigOptionSelectors,
+    configOptionSelectors,
   } = useResolvedAcpSessionConfigSelection(sessionConfigSelection, selectorOptions, {
     cliType: selectedConfig?.cliType,
     agentType: selectedConfig?.agentType,
   });
   const permissionDefault = useAgentPermissionDefault(selectedConfig?.id);
   const dispatchConfigOptionValues = useMemo(
-    () => filterAcpSessionConfigOptionValues(configOptionValues, resolvedConfigOptionSelectors),
-    [configOptionValues, resolvedConfigOptionSelectors]
+    () =>
+      filterAcpSessionConfigOptionValues(configOptionValues, configOptionSelectors, {
+        preserveUnlistedModel: selectorOptions.capabilityAuthority === 'authoritative',
+        preserveUnlistedPerModelValues: selectorOptions.capabilityAuthority === 'authoritative',
+      }),
+    [configOptionValues, configOptionSelectors, selectorOptions.capabilityAuthority]
   );
   const refreshQuota = useProviderQuotaRefresh(
     selectedMachine?.id,
@@ -2469,6 +2631,15 @@ function WorkspaceChatLanding({
     })
       ? selectedMachine?.raceLimits
       : undefined;
+  // The landing knows the picked provider's full config, so eligibility is
+  // decided here rather than from `cliType`/`agentType` further down.
+  const showCodexResetForecast =
+    !!selectedConfig &&
+    canShowCodexResetForecast({
+      cliType: selectedConfig.cliType,
+      agentType: selectedConfig.agentType,
+      config: selectedConfig,
+    });
   // A row on the new-chat page's "now" board opens its session, as a sidebar row does.
   const handleOpenHomeSession = useCallback(
     (sessionId: string) => {
@@ -2512,6 +2683,11 @@ function WorkspaceChatLanding({
                 name: config.name,
               },
               usage,
+              codexForecast: canShowCodexResetForecast({
+                cliType: config.cliType,
+                agentType: config.agentType,
+                config,
+              }),
             },
           ]
         : [];
@@ -3061,41 +3237,6 @@ function WorkspaceChatLanding({
     machines,
     pinnedProjectMachineId,
     selectedAgent,
-    workspaceId,
-  ]);
-
-  useEffect(() => {
-    // The page funnel counts page views; an embedded landing is not one.
-    if (isEmbedded) return;
-    if (!postHog || !userId || !workspaceId) return;
-    if (!fireLandingViewedOnce(`${userId}:${workspaceId}`)) return;
-    capturePostHogEvent(postHog, 'chat_landing/viewed', {
-      user_id: userId,
-      workspace_id: workspaceId,
-      context_type: contextType,
-      launch_mode: launchMode,
-      is_mobile: isMobile,
-      has_preselected_context: Boolean(preSelectedContext),
-      has_preselected_project: Boolean(preSelectedProject || preSelectedRepo),
-      github_repo_count: repositories?.length ?? null,
-      local_project_count: localProjectCount,
-      online_machine_count: onlineMachineCount,
-      ready_ms: getDurationSinceMs(landingLoadStartMsRef.current),
-    });
-  }, [
-    contextType,
-    fireLandingViewedOnce,
-    isEmbedded,
-    isMobile,
-    launchMode,
-    localProjectCount,
-    onlineMachineCount,
-    postHog,
-    preSelectedContext,
-    preSelectedProject,
-    preSelectedRepo,
-    repositories?.length,
-    userId,
     workspaceId,
   ]);
 
@@ -3830,9 +3971,10 @@ function WorkspaceChatLanding({
 
   const handleSubmit = async (
     withoutMcp = false,
-    mcpChoice: { acknowledged?: boolean; ids?: readonly McpServerId[] } = {}
+    mcpChoice: { acknowledged?: boolean; ids?: readonly McpServerId[]; sessionId?: SessionId } = {}
   ) => {
-    if (submitting || preparingPrompt.current) return;
+    if (submittingRef.current || submitting || reservingPrivate || preparingPrompt.current) return;
+    flushPendingPromptPersist();
     const submitStartedAtMs = getPerformanceNowMs();
     if (hasBlockingImages || hasBlockingFiles) {
       captureSessionInputBlocked('image_upload_in_progress');
@@ -3962,6 +4104,20 @@ function WorkspaceChatLanding({
     // failure_reason (spec §5.4) instead of a flat "unknown". Each phase sets
     // this immediately before the awaited call that owns it.
     let startFailureReason: SessionStartFailureReason = 'unknown';
+    let reservedSessionId = mcpChoice.sessionId;
+    const reportDetachedFailure = (description: string) =>
+      toast.error(t('chat.failed'), {
+        id: `embedded-start:${reservedSessionId}`,
+        description,
+        duration: 0,
+        action: {
+          label: t('common.retry', 'Retry'),
+          onClick: () => {
+            toast.dismiss(`embedded-start:${reservedSessionId}`);
+            void handleSubmit(withoutMcp, { ...mcpChoice, sessionId: reservedSessionId });
+          },
+        },
+      });
     const acpAnalyticsProperties = buildSessionCreateAcpAnalyticsProperties({
       cliType: selectedConfig?.cliType,
       agentType: selectedConfig?.agentType,
@@ -3970,10 +4126,77 @@ function WorkspaceChatLanding({
       configOptionValues,
       configOptionSelectors,
     });
-    const sessionIdForStart = draftSessionId ?? ensureDraftSessionId();
+    const inputEl = promptTextareaRef.current;
+    const restoreFocusOnFailure =
+      !usesMobileKeyboardAction &&
+      !sendDetached.current &&
+      Boolean(inputEl && inputEl.ownerDocument.activeElement === inputEl);
+    let focusRelinquished = false;
+    const relinquishFocus = () => {
+      focusRelinquished = true;
+    };
+    const onFocusIn = (event: FocusEvent) => {
+      if (event.target !== promptTextareaRef.current && event.target !== document.body) {
+        relinquishFocus();
+      }
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target !== promptTextareaRef.current) {
+        relinquishFocus();
+      }
+    };
+    let submissionAccepted = false;
+    submittingRef.current = true;
+    if (restoreFocusOnFailure) {
+      document.addEventListener('focusin', onFocusIn, true);
+      document.addEventListener('pointerdown', onPointerDown, true);
+      window.addEventListener('blur', relinquishFocus);
+    }
     try {
       setSubmitting(true);
       setComposerStatus(null);
+      let sessionIdForStart: SessionId;
+      if (privateDraft) {
+        if (
+          !isE2eeWorkspace ||
+          !nativeE2ee?.preparePrivateConversation ||
+          !machine?.protocolCapabilities?.e2eePrivateSessions
+        ) {
+          setComposerError(
+            t('privateChat.unavailable', 'Private chat is unavailable here. Your draft is saved.')
+          );
+          return;
+        }
+        if (draftSessionId?.startsWith('ps1_') && privateDraft === selectedAgent.machineId) {
+          sessionIdForStart = draftSessionId;
+        } else if (attachments.length) {
+          setComposerError(
+            t(
+              'privateChat.attachments',
+              'Remove attachments before switching chat privacy. Your draft is saved.'
+            )
+          );
+          return;
+        } else
+          try {
+            const id = await nativeE2ee.preparePrivateConversation(
+              workspaceId,
+              selectedAgent.machineId
+            );
+            if (!reservePrivateId(id as SessionId, selectedAgent.machineId, draftSessionId))
+              throw new Error('private_route_unavailable');
+            sessionIdForStart = id as SessionId;
+          } catch {
+            setComposerError(
+              t(
+                'privateChat.pending',
+                'Private keys are not ready. Your draft is saved. Retry when connected.'
+              )
+            );
+            return;
+          }
+      } else sessionIdForStart = mcpChoice.sessionId ?? draftSessionId ?? ensureDraftSessionId();
+      reservedSessionId = sessionIdForStart;
 
       let project: ProjectRef | undefined;
       let repoFullNameForMentions: string | undefined;
@@ -4070,7 +4293,13 @@ function WorkspaceChatLanding({
       }
 
       // A fork sent without a message has nothing else to be named after.
-      const draftTitle = deriveDraftSessionTitle(promptText || forkContext?.sourceTitle || '');
+      const draftTitle = privateDraft
+        ? undefined
+        : deriveDraftSessionTitle(promptText || forkContext?.sourceTitle || '');
+      if (embeddingRef.current?.onSubmitStarted && !sendDetached.current) {
+        sendDetached.current = true;
+        embeddingRef.current.onSubmitStarted();
+      }
       const controller = new AbortController();
       preparingPrompt.current = controller;
       let promptPayload: string;
@@ -4084,14 +4313,21 @@ function WorkspaceChatLanding({
           isCurrent: () =>
             !promptTextareaRef.current || getComposerText(promptTextareaRef.current) === prompt,
         });
-        if (!result || controller.signal.aborted) return;
+        if (controller.signal.aborted) return;
+        if (!result) {
+          if (sendDetached.current) reportDetachedFailure('');
+          return;
+        }
         promptPayload = result.prompt;
         inputBlocks = result.inputBlocks;
         promptText = extractPromptPreviewFromInputBlocks(inputBlocks);
         if (!inputBlocks.length && !attachments.length) return;
       } catch (error) {
-        if (!controller.signal.aborted)
-          setComposerError(error instanceof Error ? error.message : 'Plugin action failed');
+        if (!controller.signal.aborted) {
+          const message = error instanceof Error ? error.message : 'Plugin action failed';
+          if (sendDetached.current) reportDetachedFailure(message);
+          else setComposerError(message);
+        }
         return;
       } finally {
         preparingPrompt.current = null;
@@ -4181,18 +4417,32 @@ function WorkspaceChatLanding({
         setMobileCreatedSessionId(sessionId);
         setRestoreMobileProject(false);
       }
+      submissionAccepted = true;
       // Admission owns the snapshot now; later preference/navigation failures must not resend it.
-      setPrompt('');
-      clearPastedTextDrafts();
-      clearPendingImages();
-      clearPendingFiles();
-      resetDraftSessionId();
-      setDraftChoice(null);
-      updateLandingRunConfigDraft({
-        type: 'clear-draft',
-        draftKey: chatLandingDraftKey,
-        preserveRole: activeAgentRole != null,
-      });
+      // A detached send released its draft when its host closed; the surface may already
+      // hold the next one.
+      if (!sendDetached.current) {
+        cancelPendingPromptPersist();
+        setDraftPrompt('');
+        lastSyncedStoragePromptRef.current = { draftKey: chatLandingDraftKey, value: '' };
+        setSessionState((prev) =>
+          prev.prompt === '' &&
+          sanitizePastedTextDrafts(prev.pastedTextDrafts).length === 0 &&
+          (prev.mentionRanges?.length ?? 0) === 0
+            ? prev
+            : { prompt: '', pastedTextDrafts: [], mentionRanges: [] }
+        );
+        clearPendingImages();
+        clearPendingFiles();
+        resetDraftSessionId();
+        setPrivateDraft(null);
+        setDraftChoice(null);
+        updateLandingRunConfigDraft({
+          type: 'clear-draft',
+          draftKey: chatLandingDraftKey,
+          preserveRole: activeAgentRole != null,
+        });
+      }
       if (embeddingRef.current) {
         // The host's handoff runs once the turn is accepted; its failure is
         // not a start failure, so it must not reach the catch below.
@@ -4238,26 +4488,6 @@ function WorkspaceChatLanding({
           Date.now()
         )
       );
-      capturePostHogEvent(postHog, 'session/start_requested', {
-        user_id: userId,
-        workspace_id: workspaceId,
-        session_id: sessionId,
-        machine_id: selectedAgent.machineId,
-        agent_config_id: selectedAgent.agentId,
-        cli_type: selectedConfig.cliType,
-        agent_type: selectedConfig.agentType,
-        ...acpAnalyticsProperties,
-        repo_id_hash: hashAnalyticsId(repoFullNameForMentions),
-        project_kind: analyticsProjectKind,
-        local_project_id: selectedLocalProject?.localProjectId ?? null,
-        workdir_mode: contextType === 'local' ? effectiveWorkdirMode : null,
-        has_images: inputBlocks.some((block) => block.type === 'image'),
-        image_count: inputBlocks.filter((block) => block.type === 'image').length,
-        entrypoint: sessionEntrypoint,
-        launch_mode: launchMode,
-        submit_prepare_ms: getDurationSinceMs(submitStartedAtMs),
-        agent_role_used: activeAgentRole != null,
-      });
       if (activeAgentRole) {
         // The composer's Role picker only offers Roles bound to the machine the
         // chat starts on, so a new-chat Role is never cross-machine.
@@ -4270,19 +4500,6 @@ function WorkspaceChatLanding({
         spans: expandedPrompt.spans,
         roles: workspaceAgentRoles,
         executionMachineId: selectedAgent.machineId,
-      });
-      capturePostHogEvent(postHog, SESSION_ACP_CONFIG_USED_EVENT, {
-        user_id: userId,
-        workspace_id: workspaceId,
-        session_id: sessionId,
-        machine_id: selectedAgent.machineId,
-        agent_config_id: selectedAgent.agentId,
-        cli_type: selectedConfig.cliType,
-        agent_type: selectedConfig.agentType,
-        ...acpAnalyticsProperties,
-        project_kind: analyticsProjectKind,
-        entrypoint: sessionEntrypoint,
-        launch_mode: launchMode,
       });
 
       const dispatchStartedAtMs = getPerformanceNowMs();
@@ -4441,7 +4658,7 @@ function WorkspaceChatLanding({
               ? {}
               : {
                   action: {
-                    label: t('sessions.freeTurnLimitUpgrade'),
+                    label: t('billing.upgradeTitle'),
                     onClick: () => {
                       capturePaywallUpgradeClicked(postHog, 'free_session_limit');
                       openSettings('billing');
@@ -4454,9 +4671,24 @@ function WorkspaceChatLanding({
         const errMsg =
           formatAttachmentWorkspaceAccessError(error, t) ??
           (error instanceof Error ? error.message : String(error));
-        toast.error(t('chat.failed'), { description: errMsg });
+        if (sendDetached.current) reportDetachedFailure(errMsg);
+        else toast.error(t('chat.failed'), { description: errMsg });
       }
     } finally {
+      if (restoreFocusOnFailure) {
+        document.removeEventListener('focusin', onFocusIn, true);
+        document.removeEventListener('pointerdown', onPointerDown, true);
+        window.removeEventListener('blur', relinquishFocus);
+      }
+      if (
+        !submissionAccepted &&
+        restoreFocusOnFailure &&
+        !focusRelinquished &&
+        !sendDetached.current
+      ) {
+        restoreFocusAfterSubmitRef.current = true;
+      }
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -4630,6 +4862,14 @@ function WorkspaceChatLanding({
       activeGitLabRepo?.defaultBranch ??
       null)
     : currentBranch;
+  const effectiveBranchValueLabel = useMemo(() => {
+    if (!effectiveBranchValue) return undefined;
+    if (isGitLabBranchMode || contextType !== 'local') return effectiveBranchValue;
+    return getLocalProjectBranchLabel(effectiveBranchValue, {
+      local: t('chat.branchLocal'),
+      remote: t('chat.branchRemote'),
+    });
+  }, [contextType, effectiveBranchValue, isGitLabBranchMode, t]);
   const effectiveBranchOptions = useMemo(() => {
     if (!activeGitLabRepo) return branchOptions;
     const names =
@@ -4679,6 +4919,7 @@ function WorkspaceChatLanding({
       <BranchSelector
         key={branchSelectorKey}
         value={effectiveBranchValue}
+        valueLabel={effectiveBranchValueLabel}
         onChange={handleEffectiveBranchChange}
         options={effectiveBranchOptions}
         placeholder={t('chat.branchPlaceholder')}
@@ -4705,7 +4946,6 @@ function WorkspaceChatLanding({
         disableClientFilter={contextType === 'local' && Boolean(activeBranchQuery)}
         onReachEnd={onBranchListEnd}
         footer={branchListFooter}
-
         disabled={isBranchDisabled}
       />
     </span>
@@ -5334,7 +5574,7 @@ function WorkspaceChatLanding({
           }
         />
         {/* Embedded, the project label is the one that gives way first, but
-            never below its icon and a few characters. */}
+                never below its icon and a few characters. */}
         <div
           {...stylex.props(isEmbedded ? landingStyles.embeddedPinTarget : landingStyles.footerSlot)}
         >
@@ -5444,6 +5684,7 @@ function WorkspaceChatLanding({
             agentConfigId={selectedConfig?.id}
             modelId={selectedModelId}
             modelLabel={selectedModelLabel}
+            showCodexResetForecast={showCodexResetForecast}
             showRateLimitWithoutContext
             displayMode="compact"
           />
@@ -5463,6 +5704,7 @@ function WorkspaceChatLanding({
             agentConfigId={selectedConfig?.id}
             modelId={selectedModelId}
             modelLabel={selectedModelLabel}
+            showCodexResetForecast={showCodexResetForecast}
             showRateLimitWithoutContext
             displayMode="desktop-strip"
             stripLayoutBudget={desktopFooterBudget.budget}
@@ -6093,6 +6335,7 @@ function WorkspaceChatLanding({
           agentConfigId={selectedConfig?.id}
           modelId={selectedModelId}
           modelLabel={selectedModelLabel}
+          showCodexResetForecast={showCodexResetForecast}
           showRateLimitWithoutContext
           xstyle={landingStyles.usageTrigger}
         />
@@ -6180,6 +6423,7 @@ function WorkspaceChatLanding({
     source: mentionSource,
     skillAgent,
     promptValue: prompt,
+    botMentionScope: 'direct',
   });
   const promptPlaceholder = t(
     getChatComposerPromptPlaceholderKey({ mentionSource, availableCommands, skillAgent })
@@ -6204,6 +6448,7 @@ function WorkspaceChatLanding({
 
   const hasSendableContent = prompt.trim().length > 0 || hasUploadedImages || hasUploadedFiles;
   const submitDisabled =
+    reservingPrivate ||
     (selectedProjectGroupId !== null &&
       (projectGroupLaunchTarget?.kind !== 'ready' || projectGroupLacksLocalCopies)) ||
     getChatLandingSubmitDisabled({
@@ -6706,7 +6951,7 @@ function WorkspaceChatLanding({
       activityCache.set(session.id, activity);
       return activity;
     };
-    const rowCap = chatViewMode === 'status' && !mobileHomeShowArchived ? undefined : 200;
+    const rowCap = mobileHomeShowArchived ? 200 : undefined;
     return sourceSessions
       .filter((session) => {
         if (chatScope === 'my' && !isSessionInMyScope(session, myAccountId)) return false;
@@ -6794,6 +7039,11 @@ function WorkspaceChatLanding({
           orderKey: session.orderKey ?? null,
           ...mobileStatusFieldsOf(session),
           readOnly: activeReadOnlyIds.has(session.id) || archivedReadOnlyIds.has(session.id),
+          canPermanentDelete: canDeleteSession(session, null, {
+            hasMachineAccess: !(
+              activeReadOnlyIds.has(session.id) || archivedReadOnlyIds.has(session.id)
+            ),
+          }),
           machineId: session.machineId,
           /* Provenance for the list's opened-by tree. TWO fields, never
              merged: the precise opener drives navigation, the row id drives
@@ -7463,6 +7713,91 @@ function WorkspaceChatLanding({
     [setSessionPinned]
   );
   const archiveSessionWithConfirmation = useArchiveSessionWithConfirmation(archiveSession);
+  const mobileSessionById = useMemo(() => {
+    if (!isMobile) return new Map<string, (typeof visibleAllActiveSessions)[number]>();
+    const map = new Map<string, (typeof visibleAllActiveSessions)[number]>();
+    for (const session of visibleAllActiveSessions) {
+      map.set(session.id, session);
+    }
+    return map;
+  }, [isMobile, visibleAllActiveSessions]);
+  const handleMobileMarkSectionRead = useCallback(
+    (sessionIds: readonly string[]) => {
+      if (sessionIds.length === 0) return;
+      const chains = planSidebarMarkAllRead(
+        sessionIds.map((id) => ({ id })),
+        mobileSessionById,
+        mobileChildSessionsByParent,
+        getServerNow()
+      );
+      if (chains.length === 0) return;
+      for (const chain of chains) {
+        void (async () => {
+          for (const target of chain) {
+            try {
+              await markSessionRead(target.sessionId, target.lastMessageAt);
+            } catch (error: unknown) {
+              console.warn('[mobile] Failed to mark session read:', target.sessionId, error);
+            }
+          }
+        })();
+      }
+    },
+    [markSessionRead, mobileChildSessionsByParent, mobileSessionById]
+  );
+  const handleMobileArchiveSettled = useCallback(
+    (targets: { id: string; settledAt: number }[]) => {
+      if (targets.length === 0) return;
+      void archiveSettledSessions(
+        targets.map(({ id, settledAt }) => ({ id: id as SessionId, settledAt }))
+      )
+        .then(({ firstError }) => {
+          if (firstError) {
+            toast.error(firstError instanceof Error ? firstError.message : String(firstError));
+          }
+        })
+        .catch((error: unknown) => {
+          toast.error(error instanceof Error ? error.message : String(error));
+        });
+    },
+    [archiveSettledSessions]
+  );
+  const handleMobileArchiveProjectChats = useCallback(
+    (sessionIds: readonly string[]) => {
+      if (sessionIds.length === 0) return;
+      void archiveSessions(sessionIds.map((id) => id as SessionId))
+        .then(({ firstError }) => {
+          if (firstError) {
+            toast.error(firstError instanceof Error ? firstError.message : String(firstError));
+          }
+        })
+        .catch((error: unknown) => {
+          toast.error(error instanceof Error ? error.message : String(error));
+        });
+    },
+    [archiveSessions]
+  );
+  const handleMobileNewChatInProject = useCallback(
+    (target: MobileChatSectionProjectTarget) => {
+      if (target.kind === 'local') {
+        const entry = visibleLocalProjectMap.get(target.projectKey);
+        if (!entry) return;
+        handleMachineChange(entry.machineId);
+        handleDesktopProjectChange({
+          kind: 'local',
+          machineId: entry.machineId,
+          localProjectId: entry.project.id,
+        });
+      } else if (target.kind === 'github') {
+        handleDesktopProjectChange({ kind: 'github', repoFullName: target.repoFullName });
+      } else {
+        handleDesktopProjectChange({ kind: 'none' });
+      }
+      setRestoreMobileProject(false);
+      setMobileNewChatOpen(true);
+    },
+    [handleDesktopProjectChange, handleMachineChange, visibleLocalProjectMap]
+  );
   const handleMobileChatArchive = useCallback(
     (chatId: string) => {
       void archiveSessionWithConfirmation(chatId as SessionId).catch((error: unknown) =>
@@ -7502,18 +7837,18 @@ function WorkspaceChatLanding({
   /* Permanent delete from the mobile archive view's multi-select
      mode. Caller hands us the full id batch; we delete them in
      parallel via the same `deleteArchivedSession` the desktop archive
-     view uses. Returns a promise so the list UI can wait before
-     clearing its selection / exiting multi-select. */
+     view uses. The list closes its confirmation without waiting, so
+     this reports its own failure. */
   const handleMobileChatPermanentDelete = useCallback(
     async (chatIds: string[]) => {
       try {
-        await Promise.all(chatIds.map((id) => deleteArchivedSession(id as SessionId)));
+        await deleteArchivedSessions(chatIds as SessionId[]);
       } catch (error) {
         console.error('Failed to permanently delete session', error);
-        toast.error(t('archive.deleteFailed'));
+        toast.error(isSessionDeleteDeniedError(error) ? error.message : t('archive.deleteFailed'));
       }
     },
-    [deleteArchivedSession, t]
+    [deleteArchivedSessions, t]
   );
   /* --- Mobile project detail screen ------------------------------------
      The page is just a focused single-purpose conversation list now —
@@ -7785,6 +8120,11 @@ function WorkspaceChatLanding({
           orderKey: session.orderKey ?? null,
           ...mobileStatusFieldsOf(session),
           readOnly: activeReadOnlyIds.has(session.id) || archivedReadOnlyIds.has(session.id),
+          canPermanentDelete: canDeleteSession(session, null, {
+            hasMachineAccess: !(
+              activeReadOnlyIds.has(session.id) || archivedReadOnlyIds.has(session.id)
+            ),
+          }),
           machineId: session.machineId,
           /* See the home Chat-tab builder: precise opener for navigation, row
              id for nesting. An opener outside this project simply leaves the
@@ -8027,7 +8367,7 @@ function WorkspaceChatLanding({
       message={t(hidesBillingUi ? 'chat.sessionLimitNoticeMobile' : 'chat.sessionLimitNotice', {
         limit: FREE_SESSION_LIMIT_PER_WORKSPACE,
       })}
-      actionLabel={hidesBillingUi ? undefined : t('sessions.freeTurnLimitUpgrade')}
+      actionLabel={hidesBillingUi ? undefined : t('billing.upgradeTitle')}
       onUpgrade={() => {
         capturePaywallUpgradeClicked(postHog, 'free_session_limit');
         openSettings('billing');
@@ -8175,6 +8515,7 @@ function WorkspaceChatLanding({
         runtime={nativeE2ee}
         enabled
         localAgentRunning={localAgentRunsWorkspace(localCliState, runtime.workspaceId)}
+        askNow={isMoveTarget}
       />
     ) : null;
   const e2eeRecoveryNoticeNode =
@@ -8206,7 +8547,60 @@ function WorkspaceChatLanding({
   // Pi migration and the sharing review are page guidance; an embedded
   // landing keeps only the notices that concern the send itself.
   const landingSharingReviewNoticeNode = isEmbedded ? null : sharingReviewNoticeNode;
+  const togglePrivate = async () => {
+    if (imageItems.length || fileItems.length) {
+      setComposerError(
+        t(
+          'privateChat.attachments',
+          'Remove attachments before switching chat privacy. Your draft is saved.'
+        )
+      );
+      return;
+    }
+    resetDraftSessionId();
+    if (privateDraft) {
+      setPrivateDraft(null);
+      return;
+    }
+    if (!selectedAgent || !workspaceId || !nativeE2ee?.preparePrivateConversation) return;
+    setPrivateDraft(selectedAgent.machineId);
+    setReservingPrivate(true);
+    try {
+      const id = await nativeE2ee.preparePrivateConversation(workspaceId, selectedAgent.machineId);
+      if (!reservePrivateId(id as SessionId, selectedAgent.machineId))
+        throw new Error('private_route_unavailable');
+    } catch {
+      setComposerError(
+        t(
+          'privateChat.pending',
+          'Private keys are not ready. Your draft is saved. Retry when connected.'
+        )
+      );
+    } finally {
+      setReservingPrivate(false);
+    }
+  };
+  const privateOption =
+    privateDraft ||
+    (isE2eeWorkspace &&
+      nativeE2ee?.preparePrivateConversation &&
+      selectedMachine?.protocolCapabilities?.e2eePrivateSessions) ? (
+      <Button
+        type="button"
+        variant={privateDraft ? 'secondary' : 'ghost'}
+        size="small"
+        disabled={submitting || reservingPrivate}
+        aria-pressed={!!privateDraft}
+        onClick={() => void togglePrivate()}
+      >
+        <LockKeyhole {...stylex.props(composerSurface.glyph14)} aria-hidden="true" />
+        {privateDraft
+          ? t('privateChat.on', 'Private · You and this machine')
+          : t('privateChat.start', 'Start a private chat')}
+      </Button>
+    ) : null;
   const composerNoticeNode =
+    privateOption ||
     mcpSelection.defaultsFailed ||
     e2eeLocalAgentNode ||
     e2eeRecoveryNoticeNode ||
@@ -8230,6 +8624,7 @@ function WorkspaceChatLanding({
             disabled={submitting}
           />
         ) : null}
+        {privateOption}
         {/* Encrypted-workspace prompts are cards: keep them apart and off the composer's
             selectors. The stack collapses while every prompt is still deciding to show. */}
         {e2eeLocalAgentNode || e2eeRecoveryNoticeNode ? (
@@ -8538,6 +8933,7 @@ function WorkspaceChatLanding({
                   autoResize
                   xstyle={landingStyles.minHeightZero}
                   mentionSource={mentionSource}
+                  botMentionScope="direct"
                   availableCommands={availableCommands}
                   skillAgent={skillAgent}
                   promptId={embeddedSurface?.promptId ?? MOBILE_NEW_CHAT_PROMPT_ID}
@@ -8558,8 +8954,10 @@ function WorkspaceChatLanding({
                   focusOnContainerClick
                   pastedTextDrafts={submitting ? [] : pastedTextDrafts}
                   onPastedTextDraftsChange={submitting ? undefined : setPastedTextDrafts}
-                  onMentionRangesChange={handleMentionRangesChange}
+                  onMentionRangesChange={submitting ? undefined : handleMentionRangesChange}
+                  mentionActionsRef={mentionActionsRef}
                   persistedMentions={persistedMentionRanges}
+                  draftKey={chatLandingDraftKey}
                   imageItems={submitting ? [] : imageItems}
                   attachmentAddDisabled={submitting || (!canAddMoreImages && !canAddMoreFiles)}
                   onAttachmentAddClick={handleOpenAttachmentPicker}
@@ -8675,6 +9073,11 @@ function WorkspaceChatLanding({
           statusCommands={mobileStatusCommands}
           statusWritable={statusViewWritable}
           statusPreferable={statusViewPreferable}
+          onMarkSectionRead={handleMobileMarkSectionRead}
+          onArchiveSettled={handleMobileArchiveSettled}
+          onArchiveProjectChats={handleMobileArchiveProjectChats}
+          onNewChatInProject={handleMobileNewChatInProject}
+          canCreateChat={statusViewWritable}
           onConversationSetParent={handleMobileSetParentConversation}
           /* New-chat chip uses the same sheet the home page opens. The
              sheet reads the current project context from chat-landing
@@ -8999,6 +9402,11 @@ function WorkspaceChatLanding({
           chatStatusWritable={statusViewWritable}
           chatStatusPreferable={statusViewPreferable}
           chatScopeHiddenCounts={mobileScopeHiddenCounts}
+          onMarkSectionRead={handleMobileMarkSectionRead}
+          onArchiveSettled={handleMobileArchiveSettled}
+          onArchiveProjectChats={handleMobileArchiveProjectChats}
+          onNewChatInProject={handleMobileNewChatInProject}
+          canCreateChat={statusViewWritable}
           onChatArchive={handleMobileChatArchive}
           onChatSetParentConversation={handleMobileSetParentConversation}
           onChatAddToToday={
@@ -9147,10 +9555,24 @@ function WorkspaceChatLanding({
             layout={isEmbedded ? 'dialog' : 'page'}
             promptId={embeddedSurface?.promptId}
             navRootRef={keyboardNavRef}
+            botMentionScope="direct"
             mentionSource={mentionSource}
             availableCommands={availableCommands}
             skillAgent={skillAgent}
             title={title}
+            topNotice={
+              isEmbedded ? null : (
+                <ErrorBoundary name="ChatLandingAnnualReviewPill" variant="inline">
+                  <AnnualReviewCompactPillHost
+                    hasLandingHint={hintType != null}
+                    hasComposerNotice={composerNoticeNode != null}
+                    hasActiveDraft={
+                      prompt.trim().length > 0 || imageItems.length > 0 || fileItems.length > 0
+                    }
+                  />
+                </ErrorBoundary>
+              )
+            }
             ambient={
               <HomeDashboardHost
                 usageOptions={homeWeekUsageOptions}
@@ -9160,7 +9582,7 @@ function WorkspaceChatLanding({
             }
             cornerAccessory={
               isEmbedded ? null : (
-                <GitHubStarCardHost
+                <LandingCornerAccessoryHost
                   tone={tone}
                   hasLandingHint={hintType != null}
                   hasComposerNotice={composerNoticeNode != null}
@@ -9182,7 +9604,9 @@ function WorkspaceChatLanding({
             pastedTextDrafts={pastedTextDrafts}
             onPastedTextDraftsChange={setPastedTextDrafts}
             onMentionRangesChange={handleMentionRangesChange}
+            mentionActionsRef={mentionActionsRef}
             persistedMentions={persistedMentionRanges}
+            draftKey={chatLandingDraftKey}
             imageItems={imageItems}
             attachmentAddDisabled={submitting || (!canAddMoreImages && !canAddMoreFiles)}
             onAttachmentAddClick={handleOpenAttachmentPicker}

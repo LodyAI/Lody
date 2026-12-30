@@ -857,7 +857,9 @@ describe('MessageHandler image upload flow', () => {
   });
 
   it('gives the agent a forked conversation as text and other files as references', async () => {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-forked-conversation-'));
+    const tempDir = await fs.realpath(
+      await fs.mkdtemp(path.join(os.tmpdir(), 'lody-forked-conversation-'))
+    );
     vi.stubEnv('LODY_DATA_DIR', tempDir);
     const { handler, host } = createHarness();
     handlers.push(handler);

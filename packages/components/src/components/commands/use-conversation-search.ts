@@ -248,7 +248,15 @@ export function useConversationSearch({
   }, [available, open, workspaceId, trimmedQuery, order, debounceMs, cancelInFlight]);
 
   const loadMore = useCallback(() => {
-    if (!available || !open || !workspaceId || !trimmedQuery || !nextCursor || loading || loadingMore) {
+    if (
+      !available ||
+      !open ||
+      !workspaceId ||
+      !trimmedQuery ||
+      !nextCursor ||
+      loading ||
+      loadingMore
+    ) {
       return;
     }
     const requestId = nextQueryId();

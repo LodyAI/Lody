@@ -155,7 +155,8 @@ describe('CloudMachineCreateDialog', () => {
       }),
     });
     await submitForm();
-    expect(document.body.textContent).toContain('cloud capacity exhausted');
+    const alert = document.body.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain('cloud capacity exhausted');
     expect(document.body.textContent).not.toContain('Machine connected');
   });
 

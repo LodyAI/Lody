@@ -155,9 +155,13 @@ genesis 固定值、历史检查点和模式证据保留。不导入旧共享开
 
 ## 成员管理与本地终结清理
 
-原生成员管理通过既有 `host.manage` 和持久提交日志签署普通 SetRole 和 capability 1 的 RemoveMember。只有 `rotate` 恢复未提交的 candidate；独立命令先按原件核实结果未知的 CAS，再完整比较操作意图后报告成功。角色调整仅 Owner 可用；Owner/Admin 移除保持 epoch，复用设置里的密钥更新入口，rotationRequired 不阻塞发送。仅设备凭据确认的整成员移除触发自动清理：核对原生账号/设备/凭据，保留终结标记，停止并等待该工作区运行结束，再由账号协调器取得独占身份租约后删除原生数据。Renderer 的打开与清理共用原账号/工作区/创世/签名公钥实例定位：副本、游标和高水位另加窗口范围，待发送输入、锁与广播跨窗口按实例隔离。保留的公开定位记录供冷启动移除使用，不删除另一账号或重新加入设备的数据。CLI 正文位于 `e2ee/<account-hash>/<workspace>/content/<genesis>/<signing-key>`（即 32 字节 Ed25519 传输公钥的十六进制），共用拥有者的身份租约；close 在释放 custody 前等待身份核对和终结标记落盘，完整删除不加入父级 close 等待。CLI 先停止执行并等待结束，保留用户项目目录。租约繁忙或清理中断在下次打开相关工作区时重试；普通网络错误和单设备撤销保留数据。见[决定与限制](../notes/implemented/architecture/2026-10-28-e2ee-member-controls-and-local-removal.zh.md)。移除与换代是两条独立的账本命令（[独立移除](../notes/implemented/architecture/2026-10-27-e2ee-independent-member-removal.zh.md)），换代只在用户要求时执行（[手动换代](../notes/implemented/architecture/2026-10-27-e2ee-mvp-manual-rotation.zh.md)）。
+移除确认框依据当前运行时的 `ownerRemovalRotatesKey` 和已验证的操作者角色显示换钥方式。Owner 在 Rust App Server、Web 或 Capacitor 上移除成员时，确认框说明会同时自动更换工作区密钥（tag 8），确认后只调用 `removeMember`。TypeScript Electron 上的移除和各端 Admin 的移除都与换钥分开。若运行时支持 `updateKeys`，确认框提供默认勾选的换钥选项，仅在用户保留勾选且移除成功后调用。
+
+TypeScript Electron 成员管理通过既有 `host.manage` 和持久提交日志签署普通 SetRole 和 capability 1 的 RemoveMember。只有 `rotate` 恢复未提交的 candidate；独立命令先按原件核实结果未知的 CAS，再完整比较操作意图后报告成功。角色调整仅 Owner 可用；Owner/Admin 移除保持 epoch，复用设置里的密钥更新入口，rotationRequired 不阻塞发送。仅设备凭据确认的整成员移除触发自动清理：核对原生账号/设备/凭据，保留终结标记，停止并等待该工作区运行结束，再由账号协调器取得独占身份租约后删除原生数据。Renderer 的打开与清理共用原账号/工作区/创世/签名公钥实例定位：副本、游标和高水位另加窗口范围，待发送输入、锁与广播跨窗口按实例隔离。保留的公开定位记录供冷启动移除使用，不删除另一账号或重新加入设备的数据。CLI 正文位于 `e2ee/<account-hash>/<workspace>/content/<genesis>/<signing-key>`（即 32 字节 Ed25519 传输公钥的十六进制），共用拥有者的身份租约；close 在释放 custody 前等待身份核对和终结标记落盘，完整删除不加入父级 close 等待。CLI 先停止执行并等待结束，保留用户项目目录。租约繁忙或清理中断在下次打开相关工作区时重试；普通网络错误和单设备撤销保留数据。见[决定与限制](../notes/implemented/architecture/2026-10-28-e2ee-member-controls-and-local-removal.zh.md)。移除与换代是两条独立的账本命令（[独立移除](../notes/implemented/architecture/2026-10-27-e2ee-independent-member-removal.zh.md)），换代只在用户要求时执行（[手动换代](../notes/implemented/architecture/2026-10-27-e2ee-mvp-manual-rotation.zh.md)）。
 
 ## 自动申请个人设备配对
+
+切换引擎后，工作区创建者的设备上可能还保留着创世记录的哈希（pin），但新宿主报告 `missing-binding`。控制页会按需继续翻页，用签名历史核对 pin 和已保存的检查点。核对通过后才提供原有的配对流程。原 pin 继续保留，它本身不授予设备访问权限。
 
 支持自动配对的原生宿主，在未获批准的设备打开当前工作区时，为该工作区发起申请。新设备显示已有的 128 位配对码
 （28 个字符，电脑上另有二维码）。同一账号已有的个人设备要求输入、粘贴或扫描该码，并把申请方的设备名标为未验证；

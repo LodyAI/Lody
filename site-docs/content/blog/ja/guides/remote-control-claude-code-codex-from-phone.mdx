@@ -1,0 +1,273 @@
+---
+title: Claude Code・Codex をスマホ（iOS / Android）からリモート操作する 4 つの方法
+date: 2026-12-28
+description: Claude Code Remote Control、ChatGPT デスクトップ連携、SSH + tmux + Tailscale、Happy、Lody を比較。スマホからのエージェント状況確認、diff レビュー、安全な無人実行の権限設定まで整理します。
+image: /_docs-assets/mobile-remote/cover.jpg
+imageAlt: ノート PC とスマートフォンがつながり、スマホ画面にコードの差分とツール承認のチェックマークが表示されているイラスト。
+tag: ガイド
+---
+
+*最終確認: 2026 年 12 月。私たちは Lody を開発しているため、そのバイアスを差し引いて読んでください。*
+
+1 台のマシンで有料プランの Claude Code だけを使っているなら、`claude --rc`（実行中のセッションなら `/rc`）を叩いて Claude のモバイルアプリを開くだけで十分です。わざわざ別ツールを入れる必要はありません。Mac または Windows で Codex だけを使う場合も、ChatGPT デスクトップアプリの **Settings → Connections → Control this Mac or PC** でペアリングすれば、ChatGPT スマホアプリの Codex タブから操作できます。
+
+公式アプリだけで賄えなくなるのは、Claude Code と Codex を併用し始めたとき、API キー課金で動かしたいとき、あるいはヘッドレスの Linux サーバーにエージェントを常駐させたいときです。ここからは、Tailscale 越しの SSH + `tmux`、Happy のような OSS モバイルハーネス、または Lody のようなデスクトップ＋モバイル統合クライアントのどれを選ぶか、という話になります。
+
+### ざっくり比較
+
+| | ベンダー公式リモート | SSH + tmux + Tailscale | Happy (MIT) | Lody（アプリは Apache 2.0） |
+| --- | --- | --- | --- | --- |
+| **対応エージェント** | Claude アプリ → Claude Code / ChatGPT アプリ → Codex | CLI 全般 | Claude Code、Codex、Gemini など | Claude Code、Codex、Antigravity、[ACP エージェント](/ja/docs/ai-providers/) |
+| **ホスト OS** | Mac / Linux / Win（Claude）、Mac / Win デスクトップのみ（Codex） | Mac、Linux、WSL2 | Mac、Linux、Win | Mac、Linux、Win、ヘッドレス CLI |
+| **既存 TTY へのアタッチ** | Claude `/rc` のみ可 | 可（`tmux` 内） | 不可（`happy` ラッパー経由で起動） | 不可（Lody から開始、または CLI 履歴をインポート） |
+| **認証** | 有料 Claude.ai または ChatGPT プラン（API キー不可） | ホスト側の認証 | ホスト側のサブスクまたは API キー | Lody アカウント + ホスト側のサブスクまたは API キー |
+| **プライバシー / リレー** | Anthropic / OpenAI サーバー | WireGuard + SSH 直結 | E2EE（TweetNaCl、サーバー自前ホスト可） | ホスト型 TLS リレー（サーバー側で可読） |
+| **通知・ステータス** | ベンダーのプッシュ通知 | カスタムフックが必要 | モバイルプッシュ通知 | プッシュ通知、iOS ライブアクティビティ、Android 16 Live Updates |
+| **Diff 表示** | インラインブロック / ファイル差分 | 折り返しターミナル（約 48 列） | カラー表示のモバイル差分 | 行コメント付き Diff ビューアー |
+| **料金** | ベンダーのプラン込み | 無料（+ SSH アプリ代） | 無料 | Free（ワークスペース 2 つまで、ワークスペースあたり 200 セッション、ターン数無制限）または [Plus](/ja/price/)（月 $8〜10） |
+
+**目的別の読み飛ばし先:**
+- 1 台のマシンで有料プランの Claude Code のみ → **1 節**へ。
+- 第三者サーバーを一切挟みたくない / 既存の TTY に直接アタッチしたい → **2 節**へ。
+- Claude Code と Codex の両方を無料で使いたい、かつ E2EE や自前リレーが必要 → **4 節（Happy）**へ。
+- 複数マシンで両エージェントを回し、iOS ライブアクティビティや PR 連携の行コメントが欲しい（ホスト型 TLS リレーを許容できる）→ **4 節（Lody）**へ。
+
+この表にある選択肢はすべて自分のハードウェア上で動きます。未コミットの変更、ローカル DB、ローカル MCP サーバーがそのまま効く反面、ホストが起きている必要があります。バッテリー駆動の MacBook で蓋を閉じれば macOS はスリープし、ローカル実行も止まります。デスク機も Linux VPS もなく、ノート PC をバッグにしまったまま走らせたい場合は、Claude Code on the web や Codex Cloud を使ってください。
+
+## 1. ベンダー公式のリモート操作
+
+### Claude Code（`/rc` と `claude remote-control`）
+
+すでに立ち上げているターミナルセッションには `claude --rc` または `/rc` を使います。常駐ホスト上でスマホから新しい worktree を切りたい場合は、サーバーモードで起動します。
+
+```bash
+claude remote-control --spawn worktree --capacity 4 --name "dev-box"
+```
+
+スペースキーで QR コードを出し、Claude の iOS / Android アプリの **Code** タブか `claude.ai/code` から開きます。`w` キーで `same-dir` と `worktree` 分離を切り替えられます。通信はすべてアウトバウンド HTTPS なのでルーターのポート開放は不要です。MCP 経由で Telegram や Discord からセッションに声をかけられる **Claude Code Channels** も公式に用意されています。
+
+運用前に押さえておくべきハマりどころは 3 つあります。
+
+1. **API キー非対応。** Remote Control には `/login` による有料 `claude.ai` アカウントが必要です。シェルに `ANTHROPIC_API_KEY` が export されている場合は先に unset してください。Bedrock や Vertex 経由も非対応です。また、Team / Enterprise 組織では管理者側で Remote Control を有効化しないと出てこないことがあります。
+2. **ヘッドレス Linux では常駐管理が必要。** `/config` のトグルは新規起動時にデフォルトで `--rc` を付けるだけです。Linux サーバーでは SSH 切断やクラッシュに耐えるよう、`claude remote-control` をユーザー `systemd` ユニット（`~/.config/systemd/user/claude-rc.service`）として回します。
+
+```ini
+[Unit]
+Description=Claude Code Remote Control
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/claude remote-control --spawn worktree --capacity 4 --name dev-box
+WorkingDirectory=%h/code/my-repo
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+`systemctl --user enable --now claude-rc.service` と `loginctl enable-linger "$USER"` で有効化します。
+
+3. **アイドル時の切断。** デスクトップ側でプロンプト待ちのまま長時間放置すると、モバイル側のスレッド更新が止まることがあります。引っ張って再読み込みするか、サーバーを再起動するとだいたい直ります。
+
+### ChatGPT モバイルアプリ経由の Codex
+
+単体の Codex スマホアプリはありません。モバイル版 Codex は通常の ChatGPT iOS / Android アプリの中に組み込まれています。macOS または Windows のデスクトップアプリで **Settings → Connections → Control this Mac or PC** からペアリングし、同じ Plus / Pro / Business / Enterprise アカウントで QR コードを読み取れば、ローカルタスクをスマホから指示できます。
+
+ペアリング機能が macOS / Windows デスクトップアプリ側にあるため、ヘッドレス Linux サーバーは対象外です。ターミナルで先に開いた単体の `codex` CLI セッションにアタッチすることもできず、OpenAI API キー単体での利用にも対応していません。
+
+## 2. SSH + tmux + Tailscale
+
+会話ログを一切のサードパーティアプリサーバーに通したくないなら、Tailscale 越しの SSH + `tmux` が今でも基本解です。Windows の場合は WSL2 内で `tmux` を動かします。
+
+クライアントは iOS なら **Blink** または **Termius**、Android なら **Termux**（`openssh` + `mosh`）を入れます。ホスト側で `tailscale ssh` を有効にしておけば、SSH 秘密鍵をスマホに配る手間を省けます。
+
+`mosh` には 1 つ癖があり、ユーザー空間の `tailscale ssh` 相手だと SSH ブートストラップがよくハングします。電車での Wi-Fi ⇔ 5G 切り替えを `mosh` で乗り切りたいなら、Tailscale IP にバインドした通常の `sshd` を立てて UDP `60000-61000` を開け、`tmux new -A -s agents` にアタッチしてください。Tailscale が DERP 経由でリレーしても、通信は WireGuard と SSH の二重で暗号化されたままです。
+
+素の `tmux` はエージェントが完了したり入力待ちで止まったりしてもスマホに通知してくれないので、CLI のフックから `ntfy.sh` や Pushover を叩きます。`ntfy.sh` のトピックはデフォルト公開なので長いランダム名か認証トークンを使い、回線が詰まってもフックがハングしないよう必ず `--max-time 5` を付けます。
+
+Claude Code（`~/.claude/settings.json`）では、`Notification`（入力・承認待ち）と `Stop`（ターン完了）の両方を繋ぎます。
+
+```json
+{
+  "hooks": {
+    "Notification": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -s --max-time 5 -d 'Claude needs input' https://ntfy.sh/<random-topic>"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -s --max-time 5 -d 'Claude finished' https://ntfy.sh/<random-topic>"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Codex の `~/.codex/config.toml` でターン完了通知を飛ばすときは、`curl` を `sh -c` で包む必要があります。Codex は JSON イベントペイロードを末尾の位置引数として渡すため、`curl` を直呼びすると JSON 文字列を 2 つ目の URL と誤認して malformed URL エラーで落ちます。
+
+```toml
+notify = ["sh", "-c", "curl -s --max-time 5 -d 'Codex finished' https://ntfy.sh/<random-topic>"]
+```
+
+権限プロンプトで止まったときにも通知したい場合は、`~/.codex/config.toml` で `[features] hooks = true` を有効にし、`~/.codex/hooks.json` に `PermissionRequest` ハンドラーを追加します。
+
+```json
+{
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "matcher": "Bash|apply_patch|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -s --max-time 5 -d 'Codex waiting for approval' https://ntfy.sh/<random-topic>"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Codex は `~/.codex/hooks.json` のハッシュを検証しており、新規追加したフックを黙って実行しません。一度 Codex TUI を開いて `/hooks` を実行し、内容を確認して信頼（trust）させてください。
+
+私たち自身、自社モバイルアプリを作る前に何ヶ月も Blink + Mosh + `tmux` で運用していましたし、固まったコンテナを触るために SSH 自体は今でも残しています。ただ、48 列幅で折り返された diff をスマホ画面で追う作業、ファイルパスを勝手に書き換える iOS の予測変換、TUI がマウスキャプチャや代替スクリーンモードに入った瞬間に効かなくなるタッチスクロールバック（`Ctrl-b [` でも代替スクリーンの履歴は遡れない）には、だんだん限界を感じました。
+
+## 3. 安全な無人実行の権限設定（`--dangerously-skip-permissions` を使わない）
+
+`git diff` や `pnpm test` のたびに 20 秒おきにスマホが鳴るのは鬱陶しいです。かといって、`~/.ssh` や `~/.aws`、kubeconfig が入ったノート PC で `--dangerously-skip-permissions` やフルアクセスモードを回すのは無防備すぎます。
+
+OS 標準のサンドボックスと狭い許可リストを組み合わせれば、読み取り系の確認やテストは無人で通しつつ、認証情報やワークスペース外に触ろうとしたときだけ止める運用ができます。
+
+**Claude Code**（`~/.claude/settings.json`）では OS サンドボックスを有効にして認証情報のパスを拒否したうえで、`auto` 権限モード（定型的な編集・コマンドを自動承認する内蔵の安全性分類器）に切り替えるか、安全なテスト・git コマンドを明示的に許可します。
+
+```json
+{
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "filesystem": {
+      "denyRead": ["~/.ssh", "~/.aws", "~/.config/gcloud"]
+    }
+  },
+  "permissions": {
+    "allow": [
+      "Bash(git status)",
+      "Bash(git diff*)",
+      "Bash(pnpm test*)"
+    ]
+  }
+}
+```
+
+**Codex**（`~/.codex/config.toml`）では書き込みをワークスペース内に限定し、サンドボックス内のネットワークアクセスを切っておきます。
+
+```toml
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
+
+[sandbox_workspace_write]
+network_access = false
+```
+
+## 4. 専用モバイルクライアント: Happy、VibeTunnel、Lody
+
+### Happy（`slopus/happy`）
+
+Claude Code と Codex を 1 つのモバイルアプリにまとめつつ、ゼロ知識暗号化も譲れないなら、まず [Happy](https://happy.engineering)（MIT）を試してください。Lody と同じく、すでに動いている素のターミナルプロセスにはアタッチできません。`happy claude` や `happy codex`（またはデスクトップアプリ）経由でセッションを始め、QR コードでペアリングします。
+
+Happy はリレーへ送る前に端末上で TweetNaCl による暗号化をかけており、リレーを自前ホストしたい場合は `slopus/happy` モノレポにそのまま含まれている `happy-server` を使えます。カラー表示のモバイル diff、プッシュ通知、権限承認が無料で一通り揃います。
+
+その代わり機能範囲は意図的に絞られており、複数 worktree を束ねるデスクトップ＋モバイルのダッシュボード、iOS ライブアクティビティ、GitHub PR 連携の diff コメントといった領域は対象外です。
+
+### VibeTunnel と Omnara
+
+[VibeTunnel](https://github.com/amantus-ai/vibetunnel)（OSS）はネイティブアプリもクラウドリレーも挟まず、ローカル Mac のターミナルを LAN や Tailscale 越しに Safari / Chrome へ直接プロキシします。稼働中のシェルをブラウザから素早く覗けますが、生のターミナル折り返しのままでプッシュ通知はありません。ネイティブアプリにこだわらずブラウザ中心の指令画面が欲しい場合は [Omnara](https://github.com/omnara-ai/omnara) という選択肢もあります。
+
+### Lody
+
+Lody は macOS / Linux / Windows 上でローカルデーモンを動かし、手元の `claude` / `codex` バイナリを直接駆動して、構造化されたターンをネイティブの [iOS](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528)（Swift）および [Android](https://play.google.com/store/apps/details?id=ai.lody.android)（Kotlin / Compose）アプリへ流します。
+
+デスクを離れているときにスマホで大きなパッチを書くことはまずありません。本当にやりたいのは、並列で回しているブランチのどれが終わったかを一瞥し、エージェントが止まった質問に答え、diff の該当行にコメントを落として次のターンを回すことです。
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/mobile-remote/ios-live-activity-real.webp"
+    width="1600"
+    height="1100"
+    alt="左に 4 つの並列セッションを表示するロック画面の Lody ライブアクティビティ、右に 26 件のアクティブセッションを示すコンパクトな Dynamic Island ピルを並べた iPhone の実機スクリーンショット。"
+  />
+  <figcaption>
+    4 つの並列実行を追跡するロック画面のライブアクティビティ（左。開発者の中国語ロケール iPhone で撮影：`运行中`＝実行中、`已完成`＝完了）と、26 件のアクティブセッションを表示するコンパクトな Dynamic Island カウンター（右）。
+  </figcaption>
+</figure>
+
+iOS では稼働中のセッションが Dynamic Island とロック画面のライブアクティビティに常駐し、ホーム画面ウィジェットで進捗やプロバイダーの 5 時間・7 日間クォータ残量も追えます。Android 16 は Live Updates に対応し、Android 14 / 15 では標準通知にフォールバックします。ツール承認で止まったときは、通知をタップすれば承認前にコマンド全文と diff を確認できます。
+
+ブランチが終わったら、[Diff ビューアー](/ja/docs/diff-viewer/)で変更ファイルを見て行コメントをそのまま次のプロンプトに差し込んだり、**Sync to GitHub** で GitHub PR レビューへ反映したりできます。途中で [Claude の 5 時間制限](/ja/blog/guides/switch-claude-code-codex-antigravity/)に当たったときは、同じホスト上の Codex へスレッドを引き継ぐこともできます。複数の独立した Git ブランチを並列実行していて、Worktree ごとのポート・DB 分離フックや Conductor / T3 Code / Orca との比較を知りたい場合は、[スマホから操作できる Conductor 代替：Git ワークツリー並列実行ガイド](/ja/blog/guides/mobile-conductor-alternative/)をご覧ください。
+
+<div className="guide-media-grid">
+  <figure className="guide-media">
+    <img
+      src="/landing/continuation-en.webp"
+      width="680"
+      height="1479"
+      alt="fix/windows-startup ブランチ上で動作中の Codex セッション、テスト結果、コンテキスト使用率を表示する Lody iOS アプリの実機画面。"
+    />
+    <figcaption>iOS から fix/windows-startup ブランチ上の Codex セッションに続けて指示を出す画面。</figcaption>
+  </figure>
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/20260413-diff-comment.webp"
+      width="1440"
+      height="956"
+      alt="31 行目へのインラインコメントがエージェントのプロンプト入力欄に添付されている Lody Diff ビューアーの画面。"
+    />
+    <figcaption>Diff ビューアーで 31 行目に付けたインラインコメントを、そのまま次のプロンプトターンに添付する様子。</figcaption>
+  </figure>
+</div>
+
+現時点の Lody の制約も隠さず挙げておきます。
+- 生のシェルではないため、壊れたコンテナの復旧やホスト設定用に SSH は別途残す必要があります。
+- Happy と同じく、すでに起動済みの `claude` / `codex` TTY へ途中からライブ接続はできません。Lody 内で開始するか、既存の CLI 履歴を先にインポートします。
+- **同期プライバシー:** ソースのチェックアウト、API キー、OAuth トークンはホスト上に留まり、ユーザーデータでモデル学習は行いません（[プライバシーポリシー](/ja/privacy/)）。ただし、同期された会話ログとモバイルで取得した diff は TLS 経由で転送され、Lody のホストサーバー上に**サーバー側で可読な状態**で保存されます。同期バックエンドのセルフホストもまだ非対応です。セキュリティポリシー上サーバー可読リレーが一切 NG なら、Tailscale + SSH か `happy-server` 自前運用の Happy を選んでください。
+
+## Lody を試す場合のクイックセットアップ
+
+**macOS / Windows:** [Lody Desktop](/ja/download/) をインストールします（ローカルデーモン同梱）。**Settings → AI Providers** で手元の Claude Code / Codex を指定し、**Settings → Projects**（または `lody app .`）でリポジトリを追加します。過去の CLI スレッドを取り込みたい場合はプロジェクトの **Conversations** タブから **Sync** でインポートできます（[ドキュメント](/ja/docs/local-project/#既存のエージェント履歴を同期する)）。ホストのスリープ防止も忘れないでください。macOS の `caffeinate -i` は蓋が開いている間の*アイドル*スリープを防ぎますが、バッテリー駆動で蓋を閉じるとやはりスリープします（閉蓋運用の場合は電源＋外部ディスプレイのクラムシェルモード、Mac mini、または Linux マシンが必要です）。Windows は **システム → 電源とバッテリー** で電源接続時のスリープを **なし** に設定します。
+
+**ヘッドレス Linux:** **Settings → Machines → Add machine → Command line** で 30 分有効のペアリングトークンを発行し、一度 SSH で入って以下を実行します。
+
+```bash
+curl -fsSL 'https://api.lody.ai/install.sh' \
+  | sh -s -- --channel 'stable' --auth '<pairing-token>'
+loginctl enable-linger "$USER"
+```
+
+polkit に求められたら `loginctl` の前に `sudo` を付け、`lody daemon status` で稼働を確認します。スクリプトの中身を先に読みたい場合や `npm` で入れたい場合は [CLI インストール手順](/ja/docs/cli/#インストール)を参照してください。
+
+**スマホ:** [iOS](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) または [Android](https://play.google.com/store/apps/details?id=ai.lody.android) アプリ（署名済み APK は[ダウンロードページ](/ja/download/)にもあります）を入れ、**Settings → Preferences** でプッシュ通知を有効にします。[エージェントロール](/ja/docs/agent-roles/)を 1〜2 個保存しておくとワンタップで新規セッションを切れます。
+
+### オープンソースの範囲と料金
+
+Lody の Desktop・CLI・iOS・Android アプリは Apache 2.0 のオープンソースです。リポジトリにはクラウドアカウント不要・Free 枠のワークスペース数やセッション数上限なしのローカル専用 Desktop / CLI モードが含まれており、ホスト型バックエンドが必須になるのはスマホからのリモート同期だけです。ホスト型ワークスペースの Free ティアはワークスペース 2 つまで、ワークスペースあたり既存セッション最大 200 件、1 セッションあたりのターン数無制限、チームメンバー最大 3 名、モバイルアクセスを含みます（古いセッションを削除すれば 200 件の枠が空きます）。**Plus**（年払いで $8/シート/月、または月 $10）でこれらの上限が外れます（[料金](/ja/price/)）。
+
+## 関連ガイド
+
+- [スマホ対応の Conductor 代替ツールと並列 Git worktree](/ja/blog/guides/mobile-conductor-alternative/) — macOS・Windows・Linux・iOS・Android で並列 Git worktree を使うワークスペースを比較。
+- [DeepSeek Harness をデスクトップ・スマホ・共有ホストで使う](/ja/blog/guides/deepseek-harness-desktop-mobile-remote/) — DeepSeek Harness の導入、リモート接続、各種リモート操作手段の比較ガイド。
+- [Claude Code・Codex・Antigravity を切り替える](/ja/blog/guides/switch-claude-code-codex-antigravity/) — 利用上限に達したときも、同じ会話とリポジトリのまま別エージェントへ引き継ぐ手順。

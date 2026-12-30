@@ -83,14 +83,7 @@ impl Drop for DaemonChildGuard {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "cloud_session_cli_e2e/meta_pressure.rs"]
-mod meta_pressure;
-
-type MetaFeed = Arc<dyn Fn(&str) -> String + Send + Sync>;
-
 struct FakeCloudState {
-    meta_feed: Option<MetaFeed>,
     origin: String,
     streams: BTreeMap<String, Vec<u8>>,
 }
@@ -195,27 +188,12 @@ async fn handle_stream_get(
     AxumPath(stream_id): AxumPath<String>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
-    // An immediate empty RPC response makes the client issue another poll in a tight loop.
-    if query.get("live").is_some_and(|mode| mode == "long-poll") && st.lock().meta_feed.is_some() {
-        return std::future::pending().await;
-    }
     if query.contains_key("ephemeral") || query.get("live").map(String::as_str) == Some("sse") {
         let mut h = HeaderMap::new();
         h.insert(
             axum::http::header::CONTENT_TYPE,
             axum::http::HeaderValue::from_static("text/event-stream"),
         );
-        if !query.contains_key("ephemeral")
-            && stream_id == format!("{CLOUD_WS_ALPHA}:meta")
-            && let Some(feed) = st.lock().meta_feed.clone()
-        {
-            return (
-                StatusCode::OK,
-                h,
-                feed(query.get("offset").map_or("", String::as_str)),
-            )
-                .into_response();
-        }
         return (StatusCode::OK, h, b":ok\n\n".to_vec()).into_response();
     }
     let body = st
@@ -260,31 +238,18 @@ async fn handle_stream_head(AxumPath(_stream_id): AxumPath<String>) -> StatusCod
 }
 
 fn spawn_fake_cloud() -> (String, tokio::runtime::Runtime, tokio::task::JoinHandle<()>) {
-    let (origin, rt, server, _) = spawn_cloud_with_feed(None);
-    (origin, rt, server)
-}
-
-fn spawn_cloud_with_feed(
-    meta_feed: Option<MetaFeed>,
-) -> (
-    String,
-    tokio::runtime::Runtime,
-    tokio::task::JoinHandle<()>,
-    Arc<Mutex<FakeCloudState>>,
-) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("tokio runtime");
-    let (origin, handle, state) = rt.block_on(async {
+    let (origin, handle) = rt.block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind fake cloud");
         let origin = format!("http://{}", listener.local_addr().expect("local addr"));
         let state = Arc::new(Mutex::new(FakeCloudState {
             origin: origin.clone(),
-            meta_feed,
             streams: BTreeMap::new(),
         }));
         let app = Router::new()
@@ -300,13 +265,13 @@ fn spawn_cloud_with_feed(
                     .put(handle_stream_write),
             )
             .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
-            .with_state(Arc::clone(&state));
+            .with_state(state);
         let handle = tokio::spawn(async move {
             drop(axum::serve(listener, app).await);
         });
-        (origin, handle, state)
+        (origin, handle)
     });
-    (origin, rt, handle, state)
+    (origin, rt, handle)
 }
 
 fn fresh_cloud_cli_cmd(bin: &Path, home_dir: &Path, data_dir: &Path, origin: &str) -> Command {

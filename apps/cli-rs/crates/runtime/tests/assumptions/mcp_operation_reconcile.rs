@@ -1,4 +1,6 @@
 use super::*;
+use crate::support::StaticBackend;
+use crate::support::UserOneControlPlane;
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService as _, McpChatRequest, McpCreateRequest,
     McpOperationGetRequest, McpOrchestrationOutcome,
@@ -6,12 +8,11 @@ use lody_app::{
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
     AcceptOperationOutcome, AcceptOperationRequest, AcpInboundEvent, AuthMethodDescriptor,
-    BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ClockPort, ControlPlanePort,
-    DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalMachineRegistration,
-    LoroSessionDocMutation, MachineAccessCheck, MachineAccessDecision, OperationItemError,
-    OperationItemRecord, OperationItemStatus, OperationKind, OperationState, ProfileId,
-    RemoteMachinePresence, RemoteSyncHandle, RoomObserverGeneration, SequentialIdGenerator,
-    StoredOperationRecord, StreamsSyncToken, VirtualClock, WellKnownDiscoveryDocument,
+    BackendNetworkPolicy, BackendProfile, CapabilitySet, ClockPort, DataPlanePushSink,
+    DataPlaneRoom, DataPlaneSyncPort, LocalMachineRegistration, LoroSessionDocMutation,
+    OperationItemError, OperationItemRecord, OperationItemStatus, OperationKind, OperationState,
+    ProfileId, RemoteMachinePresence, RemoteSyncHandle, RoomObserverGeneration,
+    SequentialIdGenerator, StoredOperationRecord, VirtualClock, WellKnownDiscoveryDocument,
     build_operation_completion_value, format_iso_millis,
 };
 use serde_json::{Value, json};
@@ -70,10 +71,6 @@ impl ReconcileTestInbox {
 }
 
 impl InboxStorePort for ReconcileTestInbox {
-    fn store_name(&self) -> &'static str {
-        self.inner.store_name()
-    }
-
     fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
         self.inner.admit_turn(input)
     }
@@ -356,45 +353,86 @@ fn setup_reconcile_runtime() -> (
     Arc<ReconcileTestInbox>,
     Arc<VirtualClock>,
 ) {
+    setup_reconcile_runtime_with(Arc::new(FakeAcpLauncher {
+        cancel_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    }))
+}
+
+fn setup_reconcile_runtime_with(
+    acp: Arc<dyn AcpLauncherPort>,
+) -> (
+    DaemonRuntime,
+    Arc<LoroEngineHub>,
+    Arc<ReconcileTestInbox>,
+    Arc<VirtualClock>,
+) {
     let mid = MachineId("m-reconcile-1".to_string());
     let hub = LoroEngineHub::in_memory(mid.clone());
     let inbox = Arc::new(ReconcileTestInbox::default());
     let clock = Arc::new(VirtualClock::new(1_770_000_000_000));
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: PathBuf::from("/tmp/lody-reconcile-test"),
             shell_command: ("/bin/sh".to_string(), vec!["-c".to_string()]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(FakeAcpLauncher {
-                cancel_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            acp,
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
             clock: clock.clone(),
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
     )
     .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
     (runtime, hub, inbox, clock)
+}
+
+/// Finishes every prompt, so a session is idle again once its turn has run.
+struct FinishingAcpLauncher;
+struct FinishingAcpSession(Arc<dyn AcpEventSink>);
+
+impl AcpLauncherPort for FinishingAcpLauncher {
+    fn max_concurrent_starts(&self) -> usize {
+        4
+    }
+    fn launch_session(
+        &self,
+        _spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+    ) -> PortResult<Box<dyn AcpSessionPort>> {
+        Ok(Box::new(FinishingAcpSession(sink)))
+    }
+}
+
+impl AcpSessionPort for FinishingAcpSession {
+    fn acp_session_id(&self) -> &str {
+        "acp-finishing"
+    }
+    fn send_prompt(&self, _: &str) -> PortResult<()> {
+        let sink = Arc::clone(&self.0);
+        drop(tokio::spawn(async move {
+            sink.on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+                stop_reason: "end_turn".to_string(),
+            });
+        }));
+        Ok(())
+    }
+    fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+        Ok(SteerVerdict::Applied)
+    }
+    fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
+        Ok(())
+    }
+    fn cancel_turn(&self) -> PortResult<()> {
+        Ok(())
+    }
+    fn terminate(&self) -> PortResult<()> {
+        Ok(())
+    }
 }
 
 fn seed_session_meta(hub: &LoroEngineHub, ws: &WorkspaceId, sid: &str, backend: &str) {
@@ -1631,89 +1669,28 @@ async fn non_durable_input_strict_assistant_match_and_steer_no_successor() {
     );
 }
 
-struct ReconcileRemoteControlPlane;
-
-impl ControlPlanePort for ReconcileRemoteControlPlane {
-    fn verify_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-
-    fn verify_delegated_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-
-    fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
-        Ok(())
-    }
-
-    fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
-        Err(PortError::new(PortErrorKind::Unavailable, "unused"))
-    }
-
-    fn verify_session_history_read(
-        &self,
-        _: &WorkspaceId,
-        _: &MachineId,
-        _: &SessionId,
-        _: &str,
-    ) -> PortResult<bool> {
-        Ok(true)
-    }
-
-    fn has_authenticated_session(&self) -> Option<bool> {
-        Some(true)
-    }
-
-    fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
-        Ok(Some(UserId("user-1".to_string())))
-    }
-}
-
-struct ReconcileRemoteBackend {
-    profile: BackendProfile,
-    cp: ReconcileRemoteControlPlane,
-}
-
-impl ReconcileRemoteBackend {
-    fn new() -> Self {
-        Self {
-            profile: BackendProfile {
-                profile_id: ProfileId("prof-reconcile-remote".to_string()),
-                server_origin: "https://example.invalid".to_string(),
-                discovery: WellKnownDiscoveryDocument {
-                    schema_version: 1,
-                    instance_id: "inst-reconcile-remote".to_string(),
-                    control_api_url: "https://example.invalid/api".to_string(),
-                    auth_issuer_url: "https://example.invalid/auth".to_string(),
-                    site_origin: None,
-                    auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
-                    streams_sync_url: None,
-                    blob_service_url: None,
-                    artifact_mirror_url: None,
-                    preview_tunnel_url: None,
-                    iroh_relays: None,
-                    capabilities: CapabilitySet::default(),
-                },
-                network: BackendNetworkPolicy::default(),
+fn reconcile_remote_backend() -> StaticBackend<UserOneControlPlane> {
+    StaticBackend {
+        profile: BackendProfile {
+            profile_id: ProfileId("prof-reconcile-remote".to_string()),
+            server_origin: "https://example.invalid".to_string(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "inst-reconcile-remote".to_string(),
+                control_api_url: "https://example.invalid/api".to_string(),
+                auth_issuer_url: "https://example.invalid/auth".to_string(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::default(),
             },
-            cp: ReconcileRemoteControlPlane,
-        }
-    }
-}
-
-impl BackendPort for ReconcileRemoteBackend {
-    fn profile(&self) -> &BackendProfile {
-        &self.profile
-    }
-
-    fn control_plane(&self) -> &dyn ControlPlanePort {
-        &self.cp
+            network: BackendNetworkPolicy::default(),
+        },
+        control: Arc::new(UserOneControlPlane),
     }
 }
 
@@ -1866,35 +1843,22 @@ fn build_e2e_remote_runtime(
     let (launch_tx, launch_rx) = tokio::sync::watch::channel(0u64);
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: PathBuf::from("/tmp/lody-reconcile-e2e"),
             shell_command: ("/bin/sh".to_string(), vec!["-c".to_string()]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(caller_hub))),
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::clone(inbox) as Arc<dyn InboxStorePort>,
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(WatchingAcpLauncher {
                 launches: launch_tx,
                 cancel_calls: Arc::new(AtomicUsize::new(0)),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: Some(Arc::new(ReconcileRemoteBackend::new())),
+            backend: Some(Arc::new(reconcile_remote_backend())),
             clock,
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
     )
@@ -2028,11 +1992,15 @@ async fn remote_push_failure_preserves_retry_and_restart_without_settling_pendin
                 turn_id: TurnId("seed-turn-1".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "seed-parent".to_string(),
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "Activate parent".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -2425,35 +2393,22 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: PathBuf::from("/tmp/lody-reuse-test"),
             shell_command: ("/bin/sh".to_string(), vec!["-c".to_string()]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(MultiTurnAcpLauncher {
                 prompt_tx,
                 sinks: Arc::clone(&sinks),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: Some(Arc::new(ReconcileRemoteBackend::new())),
+            backend: Some(Arc::new(reconcile_remote_backend())),
             clock,
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(20),
     )
@@ -2536,11 +2491,15 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
                     turn_id: tid,
                     local_project_id: None,
                     base_branch: None,
+                    new_branch: None,
                     use_worktree: false,
                     adapter_id,
                     custom_acp: None,
                     mcp_server_ids: Vec::new(),
                     prompt: "Start parent".to_string(),
+                    title: None,
+                    mode_id: None,
+                    model_id: None,
                 },
             )
             .await
@@ -3271,11 +3230,15 @@ async fn mcp_create_and_chat_in_lock_reload_rejects_error_and_missing_without_us
                 turn_id: TurnId("seed-turn-1".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "seed-parent".to_string(),
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "Activate parent".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -3901,7 +3864,8 @@ async fn offline_remote_completion_signaled_in_meta_reconciles_and_wakes_parent_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_then_human_message_unpauses_and_delivers_pending_receipt_once() {
-    let (runtime, hub, inbox, clock) = setup_reconcile_runtime();
+    // Delivery waits for the human turn to end, so this agent has to end it.
+    let (runtime, hub, inbox, clock) = setup_reconcile_runtime_with(Arc::new(FinishingAcpLauncher));
     let ws = WorkspaceId("ws-inbox-human-resume".into());
     seed_session_meta(&hub, &ws, "sess-caller", "loro");
     seed_session_meta(&hub, &ws, "sess-never-paused", "loro");
@@ -4019,6 +3983,30 @@ async fn stop_then_human_message_unpauses_and_delivers_pending_receipt_once() {
         )
         .unwrap();
     assert_eq!(disp, "accepted");
+    // The message itself syncs in after the offer. The turn waits for it, and the
+    // receipt waits for the turn to end.
+    hub.mutate_loro_session_doc(
+        &ws,
+        "sess-caller",
+        false,
+        &LoroSessionDocMutation::AppendUserTurn {
+            turn_id: "human-turn-1".to_string(),
+            user_id: "user-1".to_string(),
+            author: None,
+            status: "pending".to_string(),
+            text: "please continue".to_string(),
+            items: None,
+            input_config: json!({ "prompt": "please continue" }),
+            timestamp: "2026-12-23T10:00:00.000Z".to_string(),
+        },
+    )
+    .unwrap();
+    runtime.notify_data_plane_room_changed(
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: "session-sess-caller".to_string(),
+        },
+    );
 
     // Pending receipt must now be delivered once after the human message unpauses the inbox.
     tokio::time::timeout(Duration::from_secs(5), inbox.receipt_delivered.notified())

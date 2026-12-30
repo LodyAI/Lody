@@ -725,9 +725,13 @@ fn selfhost_journey() {
     let rpc = host
         .remote_machine_rpc()
         .expect("production wires Streams RPC");
+    let viewer = env.ready["testAccount"]["userId"]
+        .as_str()
+        .expect("uid")
+        .to_string();
     let preview_status = |ws: &str, id: &str| {
         let (ws, target) = (WorkspaceId(ws.into()), MachineId(machine.clone()));
-        let params = json!({ "sessionId": sid });
+        let params = json!({ "sessionId": sid, "requestedByUserId": viewer });
         env.rt.block_on(rpc.send_feature_rpc(
             &ws,
             &target,

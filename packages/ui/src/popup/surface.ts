@@ -116,6 +116,7 @@ export const surface = stylex.create({
     lineHeight: text.subheadlineLeading,
     fontWeight: 600,
     letterSpacing: text.controlTracking,
+    textWrap: 'balance',
     color: popup.label,
   },
   /** What the heading is about, so the secondary label at the footnote step. */
@@ -124,6 +125,7 @@ export const surface = stylex.create({
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     fontWeight: 400,
+    textWrap: 'pretty',
     color: popup.description,
   },
   /**
@@ -377,16 +379,14 @@ export const surface = stylex.create({
     fontSize: popup.groupLabelSize,
     lineHeight: popup.groupLabelLeading,
     fontWeight: 500,
-    letterSpacing: '0.06em',
-    textTransform: 'uppercase',
     userSelect: 'none',
   },
-  /** The one place a line is allowed: between rows. */
+  /** The one place a line is allowed: between rows, inset to row content. */
   separator: {
     height: '1px',
     flexShrink: 0,
     marginBlock: popup.inset,
-    marginInline: `calc(-1 * ${popup.inset})`,
+    marginInline: popup.itemPaddingX,
     backgroundColor: popup.separator,
   },
   /**

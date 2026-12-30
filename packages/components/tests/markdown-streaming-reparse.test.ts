@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createStore, Provider } from 'jotai';
 
 import { inlineMathEnabledAtom } from '../src/atoms/settings';
+import { AgentFileLinkIndexContext } from '../src/components/ai-gui/agent-file-link-context';
 import { MarkdownRenderer } from '../src/components/ai-gui/markdown-renderer';
+import { NativeTextSelectionHoldContext } from '../src/hooks/use-conversation-text-selection';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n();
@@ -625,4 +627,98 @@ End of synthetic document.`,
       }
     }
   );
+
+  it('synchronizes streaming inline code pills (including unconfirmed file paths) with stream-char while leaving fenced code blocks un-animated', async () => {
+    const emptyFileIndex = {
+      has: () => false,
+      subscribe: () => () => undefined,
+      request: () => undefined,
+    };
+    const renderWithFileIndex = async (text: string) => {
+      await act(async () => {
+        root?.render(
+          withTestI18n(
+            createElement(
+              AgentFileLinkIndexContext.Provider,
+              { value: emptyFileIndex },
+              createElement(MarkdownRenderer, { text, isStreaming: true })
+            ),
+            testI18n
+          )
+        );
+      });
+    };
+
+    await renderWithFileIndex('Intro text');
+    await waitForElement('.streamdown-animated');
+
+    // Append > 120 chars on the active streaming paragraph so Streamdown flushes
+    // synchronously without RAF timers while still animating every new token.
+    const filler =
+      ' verifying synchronized character pacing across a long streamed paragraph so every new token arrives in one deterministic commit with ';
+    const paragraph = `Intro text${filler}\`pnpm test\` and \`src/unconfirmed.ts\` end.`;
+    await renderWithFileIndex(paragraph);
+
+    const inlineCodes = Array.from(container?.querySelectorAll('p code') ?? []);
+    expect(inlineCodes.map((el) => el.textContent)).toEqual(['pnpm test', 'src/unconfirmed.ts']);
+    for (const pill of inlineCodes) {
+      expect(pill.classList.contains('stream-char')).toBe(true);
+      expect(pill.querySelector('.stream-char')).not.toBeNull();
+    }
+
+    // Fenced code blocks streamed afterwards must stay un-animated.
+    const fencedChunk = ['', '```ts', `const fenced = ${"'x'".repeat(45)};`, '```'].join('\n');
+    await renderWithFileIndex(`${paragraph}\n${fencedChunk}`);
+
+    const fencedCode = container?.querySelector('pre code');
+    expect(fencedCode).not.toBeNull();
+    expect(fencedCode?.classList.contains('stream-char')).toBe(false);
+    expect(fencedCode?.querySelector('.stream-char')).toBeNull();
+  });
+
+  it('defers the 1s post-stream renderer handoff while a native selection hold is active', async () => {
+    const renderHeld = async (text: string, isStreaming: boolean, held: boolean) => {
+      await act(async () => {
+        root?.render(
+          withTestI18n(
+            createElement(
+              NativeTextSelectionHoldContext.Provider,
+              { value: held },
+              createElement(MarkdownRenderer, { text, isStreaming })
+            ),
+            testI18n
+          )
+        );
+      });
+    };
+
+    const content = 'Select this freshly completed paragraph without losing the DOM range.';
+    await renderHeld(content, true, false);
+    await waitForElement('.streamdown-animated');
+
+    vi.useFakeTimers();
+    try {
+      // Stream finishes, and the user immediately starts selecting during the 1s window.
+      await renderHeld(content, false, true);
+      const paragraphNode = container?.querySelector('p');
+      expect(paragraphNode).not.toBeNull();
+
+      await act(async () => {
+        vi.advanceTimersByTime(1500);
+      });
+      // Streaming tree stays mounted (same DOM node) while held.
+      expect(container?.querySelector('.streamdown-animated')).not.toBeNull();
+      expect(container?.querySelector('p')).toBe(paragraphNode);
+
+      // Once selection clears, the handoff completes cleanly after the delay.
+      await renderHeld(content, false, false);
+      await act(async () => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(container?.querySelector('.streamdown-animated')).toBeNull();
+      expect(container?.textContent).toContain(content);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

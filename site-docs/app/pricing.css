@@ -1,3 +1,23 @@
+/* Match the shared reset while the rest of the site CSS is still in flight. */
+:where(.site-page:has(> .pricing-page) *) {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border: 0 solid;
+}
+:where(.site-page:has(> .pricing-page) a) {
+  color: inherit;
+  text-decoration: inherit;
+}
+:where(.site-page:has(> .pricing-page) button) {
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+:where(.site-page:has(> .pricing-page) :is(img, svg)) {
+  display: block;
+}
+
 /* Keep prices and actions aligned across different languages and billing notes. */
 .pricing-page .site-heading {
   margin-bottom: 28px;
@@ -18,6 +38,7 @@
 }
 .pricing-toolbar-option {
   position: relative;
+  text-align: center;
   padding: 9px 16px;
   font-size: 14px;
   font-weight: 550;
@@ -26,10 +47,23 @@
   cursor: pointer;
   border-radius: 11px;
 }
+.pricing-toolbar-option input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.pricing-toolbar-option:has(:focus-visible) {
+  outline: 2px solid var(--page-focus);
+  outline-offset: 2px;
+}
 .pricing-toolbar-option:hover {
   color: hsl(var(--landing-ink));
 }
-.pricing-toolbar-option.is-active {
+.pricing-toolbar-option:has(:checked) {
   color: hsl(var(--landing-bg));
 }
 .pricing-toolbar-track {
@@ -41,14 +75,24 @@
   display: block;
   width: 50%;
   height: 100%;
+  transform: translateX(100%);
   border-radius: 11px;
   background: var(--page-focus);
   box-shadow:
     0 1px 4px #0002,
     inset 0 1px #ffffff0e;
 }
-.pricing-page[data-billing='yearly'] .pricing-toolbar-thumb {
-  transform: translateX(100%);
+.pricing-toolbar-shell:has([value='monthly']:checked) .pricing-toolbar-thumb {
+  transform: translateX(0);
+}
+.pricing-plans [data-cycle='monthly'] {
+  display: none;
+}
+.pricing-plans:has([value='monthly']:checked) [data-cycle='yearly'] {
+  display: none;
+}
+.pricing-plans:has([value='monthly']:checked) [data-cycle='monthly'] {
+  display: inline;
 }
 @media (prefers-reduced-motion: no-preference) {
   .pricing-toolbar-thumb {
@@ -58,8 +102,9 @@
 .pricing-toolbar-tag {
   margin-inline-start: 8px;
   font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
-.pricing-toolbar-option:not(.is-active) .pricing-toolbar-tag {
+.pricing-toolbar-option:not(:has(:checked)) .pricing-toolbar-tag {
   color: var(--page-focus);
 }
 .pricing-grid {
@@ -83,6 +128,7 @@
   font-weight: 560;
   line-height: 1.3;
   letter-spacing: -0.025em;
+  text-wrap: balance;
 }
 .pricing-plan-eyebrow {
   float: right;
@@ -101,6 +147,7 @@
 .pricing-promo-badge {
   display: block;
   font-weight: 550;
+  font-variant-numeric: tabular-nums;
 }
 .pricing-plan-desc,
 .pricing-price-note,
@@ -129,6 +176,14 @@
 .pricing-price-prefix {
   font-size: 46px;
 }
+.pricing-price-value {
+  --number-flow-mask-height: 12px;
+}
+/* Reserve the same space around the static digits as NumberFlow's mask. */
+span.pricing-price-value {
+  line-height: 1;
+  padding-block: var(--number-flow-mask-height);
+}
 .pricing-price-custom {
   font-size: 34px;
   overflow-wrap: anywhere;
@@ -145,6 +200,7 @@
 .pricing-price-note {
   padding-block: 8px 23px;
   font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 .pricing-card-cta-arrow,
 .pricing-card-check,
@@ -181,6 +237,8 @@
   margin: 24px auto 0;
   max-width: 740px;
   font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-wrap: pretty;
 }
 
 .pricing-included,
@@ -203,37 +261,60 @@
   margin-top: 14px;
   line-height: 1.65;
   color: hsl(var(--landing-ink-muted));
+  text-wrap: pretty;
+}
+:is(.pricing-plan-name, .pricing-price-custom, .pricing-section-heading h2):is(
+  :lang(zh),
+  :lang(ja),
+  :lang(ko)
+) {
+  letter-spacing: 0;
 }
 .pricing-feature-table-wrap {
   overflow-x: auto;
 }
 .pricing-feature-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
   font-size: 14px;
   line-height: 1.55;
+  font-variant-numeric: tabular-nums;
 }
-.pricing-feature-table-head,
-.pricing-feature-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1.72fr) repeat(3, minmax(0, 1fr));
-  align-items: center;
-  border-bottom: 1px solid var(--page-rule);
+.pricing-feature-col-name {
+  width: 36.4%;
+}
+.pricing-feature-col-plan {
+  width: 21.2%;
 }
 .pricing-feature-table-cell {
   padding: 16px;
   overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--page-rule);
+  vertical-align: middle;
 }
-.pricing-feature-table-head,
-.pricing-feature-section-title {
+th.pricing-feature-name {
+  text-align: left;
+  font-weight: 400;
+}
+.pricing-feature-table-head th {
   font-size: 16px;
   font-weight: 550;
+  background: var(--control-fill);
+}
+.pricing-feature-table-head th:first-child {
+  border-top-left-radius: 12px;
+}
+.pricing-feature-table-head th:last-child {
+  border-top-right-radius: 12px;
 }
 .pricing-feature-section-title {
+  text-align: left;
+  font-size: 16px;
+  font-weight: 550;
   padding: 36px 16px 13px;
   border-bottom: 1px solid var(--page-rule);
-}
-.pricing-feature-table-head {
-  background: var(--control-fill);
-  border-radius: 12px 12px 0 0;
 }
 .pricing-feature-plan,
 .pricing-feature-value {
@@ -294,6 +375,7 @@
   font-size: 16px;
   color: hsl(var(--landing-ink-muted));
   line-height: 1.75;
+  text-wrap: pretty;
 }
 
 @media (max-width: 915px) {
@@ -332,12 +414,14 @@
     font-size: 12px;
     line-height: 1.45;
   }
-  .pricing-feature-table-head {
+  .pricing-feature-table-head th {
     font-size: 12px;
   }
-  .pricing-feature-table-head,
-  .pricing-feature-row {
-    grid-template-columns: 1.6fr 1fr 1fr 1.25fr;
+  .pricing-feature-col-name {
+    width: 33%;
+  }
+  .pricing-feature-col-plan {
+    width: 22.33%;
   }
   .pricing-feature-table-cell {
     padding: 12px 4px;

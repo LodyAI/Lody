@@ -17,6 +17,7 @@ const isolatedFiles = new Set([
   // These suites replace process.env itself; Vitest retains the original object
   // for vi.stubEnv, so subsequent files must start with fresh worker state.
   'src/lib/today/today-service.test.ts',
+  'src/mcp/bot-manage.test.ts',
   'src/mcp/daemon-session-tools.test.ts',
   'src/session/roost-native-repo-adapter.test.ts',
   'tests/cli-platform.test.ts',

@@ -36,9 +36,11 @@ Pending local images use only scoped host previews. Published `r2` images retain
 
 Conversation Markdown/PNG exports use `usePlaintextCopy` before capture and
 repeat runtime admission and its source guard before output. Unknown cloud mode
-cannot authorize a copy; encrypted copies require a fresh explicit choice.
+cannot authorize a copy. Copying to the clipboard or saving a file never asks for
+confirmation, in encrypted workspaces too; only publishing to a server does
+([why](../../../.agents/notes/implemented/feature/2026-10-28-e2ee-share-plaintext-consent.md)).
 Cancellation retains selection and cannot remove a user destination.
-[Ownership](hooks/README.md#explicit-plaintext-copies).
+[Ownership](hooks/README.md#local-plaintext-copies).
 
 ## Lightweight hosted entries
 

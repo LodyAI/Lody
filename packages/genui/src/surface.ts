@@ -185,7 +185,19 @@ function repairImplicitStateDeclarations(
 }
 
 export function compileSurface(source: string): SurfaceProgram {
-  const { view: rawView, directives } = splitDirectives(source);
+  let rawView: string;
+  let directives: SurfaceDirective[];
+  try {
+    ({ view: rawView, directives } = splitDirectives(source));
+  } catch (error) {
+    return {
+      declarations: [],
+      derived: [],
+      intervals: [],
+      view: { kind: 'text', parts: [] },
+      diagnostics: [diagnosticOf(error, 'directives')],
+    };
+  }
   const { statements, view } = splitLeadingDeclarations(rawView, false);
   const { declarations, derived, intervals, diagnostics } = compileDirectivesAndPrelude(
     directives,
@@ -257,7 +269,7 @@ export function createSurface(
       index,
       decl,
     })),
-    ...program.derived.map((decl, index) => ({
+    ...(program.derived ?? []).map((decl, index) => ({
       kind: 'derived' as const,
       offset: decl.offset ?? Number.MAX_SAFE_INTEGER,
       index,
@@ -310,7 +322,7 @@ export function surfaceScope(
     if (!(declaration.setter in scope))
       scope[declaration.setter] = surface.state.makeSetter(declaration.name);
   }
-  for (const derived of surface.program.derived) {
+  for (const derived of surface.program.derived ?? []) {
     if (Object.hasOwn(scope, derived.name)) {
       diagnostics?.push({
         phase: 'directives',

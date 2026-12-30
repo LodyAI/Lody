@@ -8,12 +8,12 @@
 use crate::DaemonRuntime;
 use crate::app_service::git_hosts::store::GitHostStore;
 use crate::app_service::git_hosts::types::{
-    GitHostAuthMode, GitHostKind, GitHostTlsConfig, GitLabInstanceConfig,
-    normalize_git_host_base_url,
+    DEFAULT_GITLAB_BASE_URL, GitHostAuthMode, GitHostKind, GitHostTlsConfig, GitLabInstanceConfig,
+    derive_git_host_instance_id, normalize_git_host_base_url,
 };
 use crate::pr_poller_runner::{
-    PrPollPassSummary, inherit_parent_pull_requests, reconcile_session_pr_meta_with_key,
-    record_poll_failure_cooldown, target_storage_key,
+    PrPollPassSummary, PullRequestLiveSignals, inherit_parent_pull_requests,
+    reconcile_session_pr_meta_with_key, record_poll_failure_cooldown, target_storage_key,
 };
 use chrono::DateTime;
 use futures_util::stream::{self, StreamExt};
@@ -24,8 +24,8 @@ use lody_kernel::{
     try_consume_scope_token,
 };
 use lody_ports::{
-    AutomationReceiptState, AutomationWorkspaceScope, GithubPollError, MachinePrPollSessionMeta,
-    PrPollerScopeBucket, SessionRunStatus,
+    AutomationReceiptState, AutomationWorkspaceScope, GithubMergeQueueFailure, GithubPollError,
+    MachinePrPollSessionMeta, PrPollerScopeBucket, SessionRunStatus,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -40,10 +40,10 @@ use url::Url;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS: i64 = 10_000;
-const CREDENTIAL_RETRY_MS: i64 = 60_000;
+pub(crate) const CREDENTIAL_RETRY_MS: i64 = 60_000;
 const MAX_SAME_ORIGIN_REDIRECTS: usize = 5;
 const MAX_STATUS_IIDS_PER_BATCH: usize = 30;
-const MAX_HOST_CONCURRENCY: usize = 8;
+pub(crate) const MAX_HOST_CONCURRENCY: usize = 8;
 const MAX_PROJECT_ID_CACHE_ENTRIES: usize = 500;
 const PROJECT_ID_CACHE_TTL_MS: i64 = 10 * 60_000;
 const MAX_RECHECK_STATE_ENTRIES: usize = 500;
@@ -98,13 +98,27 @@ pub struct GitLabMrObservation {
     pub head_repository: Option<String>,
     pub updated_at_ms: i64,
     pub ci_state: Option<String>,
+    pub head_ci_state: Option<String>,
     pub merge_state: Option<String>,
     pub queued_for_merge: bool,
+    pub merge_queue_failure: Option<GithubMergeQueueFailure>,
 }
 
 #[derive(Debug, Clone)]
 pub enum GitLabBatchOutcome {
     Success(HashMap<u64, Option<GitLabMrObservation>>),
+    RateLimited {
+        retry_after_ms: Option<i64>,
+        message: String,
+    },
+    RepoNotFoundOrForbidden(String),
+    TokenInvalid(String),
+    NetworkError(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum GitLabDiscoveryOutcome {
+    Success(HashMap<String, Vec<GitLabMrObservation>>),
     RateLimited {
         retry_after_ms: Option<i64>,
         message: String,
@@ -310,6 +324,315 @@ impl GitLabMrPollerClient {
         }
         self.execute_batch_rest(instance, repo_path, token, status_iids, now_ms)
             .await
+    }
+
+    pub async fn execute_discovery_batch(
+        &self,
+        instance: &GitLabInstanceConfig,
+        repo_path: &str,
+        token: &str,
+        branches: &[String],
+        now_ms: i64,
+    ) -> GitLabDiscoveryOutcome {
+        if branches.is_empty() {
+            return GitLabDiscoveryOutcome::Success(HashMap::new());
+        }
+        let use_rest = self
+            .state
+            .lock()
+            .rest_fallback_instances
+            .contains(&instance.id);
+        if !use_rest {
+            match self
+                .execute_discovery_graphql(instance, repo_path, token, branches, now_ms, false)
+                .await
+            {
+                Ok(outcome) => return outcome,
+                Err(()) => {
+                    self.state
+                        .lock()
+                        .rest_fallback_instances
+                        .insert(instance.id.clone());
+                }
+            }
+        }
+        self.execute_discovery_rest(instance, repo_path, token, branches, now_ms)
+            .await
+    }
+
+    fn execute_discovery_graphql<'a>(
+        &'a self,
+        instance: &'a GitLabInstanceConfig,
+        repo_path: &'a str,
+        token: &'a str,
+        branches: &'a [String],
+        now_ms: i64,
+        retried_omit: bool,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<GitLabDiscoveryOutcome, ()>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let client = match self.client_for_instance(instance) {
+                Ok(c) => c,
+                Err(msg) => return Ok(GitLabDiscoveryOutcome::NetworkError(msg)),
+            };
+            let omit = self
+                .state
+                .lock()
+                .omitted_graphql_fields
+                .get(&instance.id)
+                .cloned()
+                .unwrap_or_default();
+            let mr_fields = build_mr_graphql_fields(&omit);
+            let open_limit = (branches.len() * 3).min(40);
+            let terminal_limit = (branches.len() * 2).min(20);
+            let query = format!(
+                "query LodyGitLabDiscover($fullPath: ID!, $discoveryBranches: [String!]) {{\n\
+                   project(fullPath: $fullPath) {{\n\
+                     id\n\
+                     fullPath\n\
+                     dOpen: mergeRequests(sourceBranches: $discoveryBranches, state: opened, first: {open_limit}, sort: UPDATED_DESC) {{ nodes {{ {mr_fields} }} }}\n\
+                     dMerged: mergeRequests(sourceBranches: $discoveryBranches, state: merged, first: {terminal_limit}, sort: UPDATED_DESC) {{ nodes {{ {mr_fields} }} }}\n\
+                     dClosed: mergeRequests(sourceBranches: $discoveryBranches, state: closed, first: {terminal_limit}, sort: UPDATED_DESC) {{ nodes {{ {mr_fields} }} }}\n\
+                   }}\n\
+                 }}"
+            );
+            let headers = match build_headers(token, true) {
+                Ok(h) => h,
+                Err(msg) => return Ok(GitLabDiscoveryOutcome::NetworkError(msg)),
+            };
+            let url = format!("{}/api/graphql", instance.base_url.trim_end_matches('/'));
+            let resp = match client
+                .post(&url)
+                .headers(headers)
+                .json(&json!({
+                    "query": query,
+                    "variables": {
+                        "fullPath": repo_path,
+                        "discoveryBranches": branches,
+                    }
+                }))
+                .timeout(self.timeout)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => return Ok(GitLabDiscoveryOutcome::NetworkError(err.to_string())),
+            };
+            let status = resp.status().as_u16();
+            let resp_headers = resp.headers().clone();
+            if !(200..300).contains(&status) {
+                return match classify_http_error(
+                    status,
+                    &resp_headers,
+                    "GraphQL",
+                    repo_path,
+                    now_ms,
+                ) {
+                    GraphQlOutcome::FallbackToRest => Err(()),
+                    GraphQlOutcome::Done(o) => Ok(batch_to_discovery_error(o)),
+                };
+            }
+            let body: Value = match resp.json().await {
+                Ok(val) => val,
+                Err(err) => {
+                    return Ok(GitLabDiscoveryOutcome::NetworkError(format!(
+                        "Invalid GitLab GraphQL JSON: {err}"
+                    )));
+                }
+            };
+            if let Some(errors) = body.get("errors").and_then(Value::as_array)
+                && !errors.is_empty()
+            {
+                let missing_optional = extract_missing_optional_fields(errors);
+                if !missing_optional.is_empty() && !retried_omit {
+                    {
+                        let mut guard = self.state.lock();
+                        let entry = guard
+                            .omitted_graphql_fields
+                            .entry(instance.id.clone())
+                            .or_default();
+                        for field in missing_optional {
+                            entry.insert(field);
+                        }
+                    }
+                    return self
+                        .execute_discovery_graphql(
+                            instance, repo_path, token, branches, now_ms, true,
+                        )
+                        .await;
+                }
+                if is_graphql_complexity_error(errors) || is_graphql_schema_incompatibility(errors)
+                {
+                    return Err(());
+                }
+                let first_msg = errors
+                    .first()
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("GitLab GraphQL error");
+                let lower = first_msg.to_ascii_lowercase();
+                if lower.contains("unauthorized")
+                    || lower.contains("invalid token")
+                    || lower.contains("not logged in")
+                {
+                    return Ok(GitLabDiscoveryOutcome::TokenInvalid(first_msg.to_owned()));
+                }
+                if body.pointer("/data/project").is_none_or(Value::is_null) {
+                    return Ok(GitLabDiscoveryOutcome::NetworkError(first_msg.to_owned()));
+                }
+            }
+            let Some(project) = body.pointer("/data/project").filter(|v| !v.is_null()) else {
+                return Ok(GitLabDiscoveryOutcome::RepoNotFoundOrForbidden(format!(
+                    "GitLab project not found or inaccessible: {repo_path}"
+                )));
+            };
+            if let Some(pid) = project.get("id") {
+                self.remember_project_id(&instance.id, repo_path, pid, now_ms);
+            }
+            let (Some(open_nodes), Some(merged_nodes), Some(closed_nodes)) = (
+                project.pointer("/dOpen/nodes").and_then(Value::as_array),
+                project.pointer("/dMerged/nodes").and_then(Value::as_array),
+                project.pointer("/dClosed/nodes").and_then(Value::as_array),
+            ) else {
+                return Ok(GitLabDiscoveryOutcome::NetworkError(
+                    "GitLab GraphQL discovery nodes missing".to_owned(),
+                ));
+            };
+            let expected_repo = repo_path.trim().trim_matches('/').to_ascii_lowercase();
+            let same_repo = |obs: &GitLabMrObservation| -> bool {
+                obs.head_repository
+                    .as_deref()
+                    .is_none_or(|hr| hr.eq_ignore_ascii_case(&expected_repo))
+            };
+            let mut open_by_branch: HashMap<String, Vec<GitLabMrObservation>> = HashMap::new();
+            for node in open_nodes {
+                if let Some(obs) = parse_graphql_mr_node(node)
+                    && same_repo(&obs)
+                {
+                    open_by_branch
+                        .entry(obs.head_ref_name.clone())
+                        .or_default()
+                        .push(obs);
+                }
+            }
+            let mut term_by_branch: HashMap<String, Vec<GitLabMrObservation>> = HashMap::new();
+            for node in merged_nodes.iter().chain(closed_nodes.iter()) {
+                if let Some(obs) = parse_graphql_mr_node(node)
+                    && same_repo(&obs)
+                {
+                    term_by_branch
+                        .entry(obs.head_ref_name.clone())
+                        .or_default()
+                        .push(obs);
+                }
+            }
+            let mut by_branch = HashMap::new();
+            for branch in branches {
+                let mut prs = Vec::new();
+                if let Some(mut open_list) = open_by_branch.remove(branch) {
+                    open_list.sort_by_key(|o| std::cmp::Reverse((o.updated_at_ms, o.iid)));
+                    if let Some(first) = open_list.into_iter().next() {
+                        prs.push(first);
+                    }
+                }
+                if let Some(mut term_list) = term_by_branch.remove(branch) {
+                    term_list.sort_by_key(|o| std::cmp::Reverse((o.updated_at_ms, o.iid)));
+                    if let Some(first) = term_list.into_iter().next()
+                        && prs.iter().all(|o| o.url != first.url)
+                    {
+                        prs.push(first);
+                    }
+                }
+                by_branch.insert(branch.clone(), prs);
+            }
+            Ok(GitLabDiscoveryOutcome::Success(by_branch))
+        })
+    }
+
+    async fn execute_discovery_rest(
+        &self,
+        instance: &GitLabInstanceConfig,
+        repo_path: &str,
+        token: &str,
+        branches: &[String],
+        now_ms: i64,
+    ) -> GitLabDiscoveryOutcome {
+        let client = match self.client_for_instance(instance) {
+            Ok(c) => c,
+            Err(msg) => return GitLabDiscoveryOutcome::NetworkError(msg),
+        };
+        let headers = match build_headers(token, false) {
+            Ok(h) => h,
+            Err(msg) => return GitLabDiscoveryOutcome::NetworkError(msg),
+        };
+        let base_api = format!(
+            "{}/merge_requests",
+            self.resolve_project_api_base(instance, repo_path, now_ms)
+        );
+        let mut by_branch = HashMap::new();
+        for branch in branches {
+            let encoded = encode_uri_component(branch);
+            let mut prs = Vec::new();
+            let mut seen = HashSet::new();
+            for (state, per_page) in [("opened", 1), ("all", 2)] {
+                let url = format!(
+                    "{base_api}?scope=all&state={state}&source_branch={encoded}&order_by=updated_at&sort=desc&per_page={per_page}"
+                );
+                let resp = match client
+                    .get(&url)
+                    .headers(headers.clone())
+                    .timeout(self.timeout)
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(err) => return GitLabDiscoveryOutcome::NetworkError(err.to_string()),
+                };
+                let status = resp.status().as_u16();
+                let resp_headers = resp.headers().clone();
+                if !(200..300).contains(&status) {
+                    return match classify_http_error(
+                        status,
+                        &resp_headers,
+                        "REST",
+                        repo_path,
+                        now_ms,
+                    ) {
+                        GraphQlOutcome::Done(o) => batch_to_discovery_error(o),
+                        GraphQlOutcome::FallbackToRest => GitLabDiscoveryOutcome::NetworkError(
+                            format!("GitLab REST HTTP {status}"),
+                        ),
+                    };
+                }
+                let items: Vec<Value> = match resp.json().await {
+                    Ok(Value::Array(arr)) => arr,
+                    Ok(_) => {
+                        return GitLabDiscoveryOutcome::NetworkError(
+                            "GitLab REST MR discovery response was not an array".to_owned(),
+                        );
+                    }
+                    Err(err) => {
+                        return GitLabDiscoveryOutcome::NetworkError(format!(
+                            "Invalid GitLab REST JSON: {err}"
+                        ));
+                    }
+                };
+                for item in &items {
+                    if let Some(pid) = item.get("project_id") {
+                        self.remember_project_id(&instance.id, repo_path, pid, now_ms);
+                    }
+                    if let Some(obs) = parse_rest_mr_item(item)
+                        && obs.head_ref_name == *branch
+                        && seen.insert(obs.url.clone())
+                    {
+                        prs.push(obs);
+                    }
+                }
+            }
+            by_branch.insert(branch.clone(), prs);
+        }
+        GitLabDiscoveryOutcome::Success(by_branch)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -870,15 +1193,28 @@ pub fn parse_gitlab_mr_url(
     })
 }
 
-fn resolve_gitlab_instance(
+pub(crate) fn resolve_gitlab_instance(
     base_url: &str,
     entries: &[GitLabInstanceConfig],
 ) -> Option<GitLabInstanceConfig> {
     let normalized = normalize_git_host_base_url(base_url)?;
-    entries
+    if let Some(inst) = entries
         .iter()
         .find(|inst| inst.base_url.eq_ignore_ascii_case(&normalized))
-        .cloned()
+    {
+        return Some(inst.clone());
+    }
+    let id = derive_git_host_instance_id(GitHostKind::Gitlab, &normalized)?;
+    Some(GitLabInstanceConfig {
+        id,
+        kind: GitHostKind::Gitlab,
+        display_name: (normalized == DEFAULT_GITLAB_BASE_URL).then(|| "GitLab".to_owned()),
+        base_url: normalized,
+        ssh_hosts: None,
+        auth_mode: GitHostAuthMode::Auto,
+        env_var: None,
+        tls: None,
+    })
 }
 
 fn build_mr_graphql_fields(omit: &HashSet<String>) -> String {
@@ -1160,6 +1496,34 @@ fn is_merged_results_or_train_pipeline(event_type: Option<&str>, ref_name: Optio
     false
 }
 
+fn is_merge_train_pipeline(event_type: Option<&str>, ref_name: Option<&str>) -> bool {
+    if let Some(ev) = event_type
+        && ev.trim().eq_ignore_ascii_case("merge_train")
+    {
+        return true;
+    }
+    if let Some(r) = ref_name {
+        let trimmed = r.trim().to_ascii_lowercase();
+        if let Some(rest) = trimmed.strip_prefix("refs/merge-requests/")
+            && let Some((num, suffix)) = rest.split_once('/')
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+            && suffix == "train"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_merge_error(raw: Option<&str>) -> Option<String> {
+    let collapsed = raw?.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(collapsed.chars().take(200).collect())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_mr_observation(
     iid: u64,
@@ -1172,9 +1536,10 @@ fn build_mr_observation(
     updated_at: &str,
     head_sha: Option<&str>,
     has_conflicts: Option<bool>,
-    auto_merge_enabled: bool,
+    auto_merge_enabled: Option<bool>,
     auto_merge_strategy: Option<&str>,
     merge_ongoing: bool,
+    merge_error: Option<&str>,
     merge_status: Option<&str>,
     detailed_merge_status: Option<&str>,
     pipeline_status: Option<&str>,
@@ -1236,22 +1601,59 @@ fn build_mr_observation(
     {
         merge_state = Some("b");
     }
+    let base_ci_state = ci_state;
+    let train_pipeline = is_merge_train_pipeline(pipeline_event_type, pipeline_ref);
+    let normalized_merge_error = normalize_merge_error(merge_error);
+    let mut merge_queue_failure = None;
+    if !is_terminal {
+        if normalized_merge_error
+            .as_deref()
+            .is_some_and(|msg| msg.to_ascii_lowercase().contains("conflict"))
+        {
+            merge_state = Some("d");
+        } else if (!pipeline_stale && ci_state == Some("f") && train_pipeline)
+            || (normalized_merge_error.is_some() && !matches!(merge_state, Some("d" | "b")))
+        {
+            ci_state = Some("f");
+            let commit_sha = (train_pipeline)
+                .then_some(pipeline_sha_trimmed)
+                .flatten()
+                .map(ToOwned::to_owned);
+            merge_queue_failure = Some(GithubMergeQueueFailure {
+                commit_sha,
+                reason: normalized_merge_error.clone(),
+            });
+        }
+    }
     let strategy_norm = auto_merge_strategy
         .map(str::trim)
         .unwrap_or("")
         .to_ascii_lowercase();
+    let is_merge_train_strategy =
+        strategy_norm == "merge_train" || strategy_norm.contains("merge_train");
     let queued_for_merge = status == "open"
         && (is_locked
             || merge_ongoing
-            || strategy_norm == "merge_train"
-            || (auto_merge_enabled
+            || ((auto_merge_enabled == Some(true)
+                || (is_merge_train_strategy && auto_merge_enabled != Some(false)))
                 && ci_state != Some("f")
-                && !matches!(merge_state, Some("d" | "b" | "h"))));
+                && !matches!(merge_state, Some("d" | "b" | "h"))
+                && normalized_merge_error.is_none()));
     let canonical_state = match status {
         "merged" => "merged",
         "closed" => "closed",
         _ => "open",
     };
+    let head_ci_state = merge_queue_failure
+        .is_some()
+        .then(|| {
+            if train_pipeline {
+                Some("p".to_owned())
+            } else {
+                base_ci_state.map(str::to_owned)
+            }
+        })
+        .flatten();
     Some(GitLabMrObservation {
         iid,
         url: url.to_owned(),
@@ -1264,8 +1666,10 @@ fn build_mr_observation(
         head_repository,
         updated_at_ms,
         ci_state: ci_state.map(str::to_owned),
+        head_ci_state,
         merge_state: merge_state.map(str::to_owned),
         queued_for_merge,
+        merge_queue_failure,
     })
 }
 
@@ -1291,13 +1695,12 @@ pub fn parse_graphql_mr_node(node: &Value) -> Option<GitLabMrObservation> {
         node.get("updatedAt").and_then(Value::as_str)?,
         node.get("diffHeadSha").and_then(Value::as_str),
         node.get("conflicts").and_then(Value::as_bool),
-        node.get("autoMergeEnabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        node.get("autoMergeEnabled").and_then(Value::as_bool),
         node.get("autoMergeStrategy").and_then(Value::as_str),
         node.get("mergeOngoing")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        node.get("mergeError").and_then(Value::as_str),
         node.get("mergeStatus").and_then(Value::as_str),
         node.get("detailedMergeStatus").and_then(Value::as_str),
         pipeline
@@ -1313,14 +1716,15 @@ pub fn parse_graphql_mr_node(node: &Value) -> Option<GitLabMrObservation> {
 
 pub fn parse_rest_mr_item(item: &Value) -> Option<GitLabMrObservation> {
     let pipeline = item.get("head_pipeline");
-    let auto_merge = item
-        .get("auto_merge_enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || item
-            .get("merge_when_pipeline_succeeds")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    let auto_merge = match (
+        item.get("auto_merge_enabled").and_then(Value::as_bool),
+        item.get("merge_when_pipeline_succeeds")
+            .and_then(Value::as_bool),
+    ) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
+    };
     build_mr_observation(
         value_to_iid(item.get("iid"))?,
         item.get("web_url").and_then(Value::as_str)?,
@@ -1337,6 +1741,7 @@ pub fn parse_rest_mr_item(item: &Value) -> Option<GitLabMrObservation> {
         auto_merge,
         None,
         false,
+        item.get("merge_error").and_then(Value::as_str),
         item.get("merge_status").and_then(Value::as_str),
         item.get("detailed_merge_status").and_then(Value::as_str),
         pipeline
@@ -1348,7 +1753,7 @@ pub fn parse_rest_mr_item(item: &Value) -> Option<GitLabMrObservation> {
     )
 }
 
-fn known_gitlab_instances(runtime: &DaemonRuntime) -> Vec<GitLabInstanceConfig> {
+pub(crate) fn known_gitlab_instances(runtime: &DaemonRuntime) -> Vec<GitLabInstanceConfig> {
     let Some(data_dir) = runtime.project_catalog_data_dir.clone() else {
         return Vec::new();
     };
@@ -1360,11 +1765,15 @@ fn known_gitlab_instances(runtime: &DaemonRuntime) -> Vec<GitLabInstanceConfig> 
         .collect()
 }
 
-fn gitlab_scope_key(instance_id: &str, workspace_id: &WorkspaceId, owner_user_id: &str) -> String {
+pub(crate) fn gitlab_scope_key(
+    instance_id: &str,
+    workspace_id: &WorkspaceId,
+    owner_user_id: &str,
+) -> String {
     format!("gitlab:{instance_id}:{}:{owner_user_id}", workspace_id.0)
 }
 
-fn gitlab_lane_key(scope_key: &str, repo_path: &str) -> String {
+pub(crate) fn gitlab_lane_key(scope_key: &str, repo_path: &str) -> String {
     format!("{scope_key}:{}", repo_path.to_ascii_lowercase())
 }
 
@@ -1431,9 +1840,6 @@ pub async fn collect_workspace_gitlab_mr_poll_targets(
     workspace_id: &WorkspaceId,
 ) -> Vec<GitLabMrTargetSpec> {
     let instances = known_gitlab_instances(runtime);
-    if instances.is_empty() {
-        return Vec::new();
-    }
     let auto_scope = AutomationWorkspaceScope {
         machine_id: runtime.deps.machine_id.clone(),
         workspace_id: workspace_id.clone(),
@@ -1504,6 +1910,10 @@ pub async fn collect_workspace_gitlab_mr_poll_targets(
                 linked_pull_requests: m.linked_pull_requests,
                 unlinked_pr_keys: Default::default(),
                 pr_link_raw_keys: Vec::new(),
+                discovery_branch: None,
+                local_project_id: None,
+                discovery_repos: Vec::new(),
+                last_message_at_ms: None,
             });
         }
     }
@@ -1542,7 +1952,27 @@ pub async fn collect_workspace_gitlab_mr_poll_targets(
     targets
 }
 
-fn batch_error_to_poll_error(outcome: &GitLabBatchOutcome) -> GithubPollError {
+fn batch_to_discovery_error(outcome: GitLabBatchOutcome) -> GitLabDiscoveryOutcome {
+    match outcome {
+        GitLabBatchOutcome::RateLimited {
+            retry_after_ms,
+            message,
+        } => GitLabDiscoveryOutcome::RateLimited {
+            retry_after_ms,
+            message,
+        },
+        GitLabBatchOutcome::RepoNotFoundOrForbidden(msg) => {
+            GitLabDiscoveryOutcome::RepoNotFoundOrForbidden(msg)
+        }
+        GitLabBatchOutcome::TokenInvalid(msg) => GitLabDiscoveryOutcome::TokenInvalid(msg),
+        GitLabBatchOutcome::NetworkError(msg) => GitLabDiscoveryOutcome::NetworkError(msg),
+        GitLabBatchOutcome::Success(_) => {
+            GitLabDiscoveryOutcome::NetworkError("unexpected success".to_owned())
+        }
+    }
+}
+
+pub(crate) fn batch_error_to_poll_error(outcome: &GitLabBatchOutcome) -> GithubPollError {
     match outcome {
         GitLabBatchOutcome::RateLimited {
             retry_after_ms,
@@ -1587,10 +2017,23 @@ pub async fn poll_gitlab_targets(
         return Ok(PrPollPassSummary::default());
     };
     let store = Arc::new(GitHostStore::new(data_dir, Arc::clone(&runtime.deps.clock)));
-    let instances: HashMap<String, GitLabInstanceConfig> = store
+    poll_gitlab_targets_with_store(runtime, store, targets, now_ms).await
+}
+
+async fn poll_gitlab_targets_with_store(
+    runtime: &DaemonRuntime,
+    store: Arc<GitHostStore>,
+    targets: &[GitLabMrTargetSpec],
+    now_ms: i64,
+) -> PortResult<PrPollPassSummary> {
+    let stored_instances: Vec<GitLabInstanceConfig> = store
         .list_entries(false)
         .into_iter()
-        .map(|e| (e.config.id.clone(), e.config))
+        .map(|e| e.config)
+        .collect();
+    let instances: HashMap<String, GitLabInstanceConfig> = stored_instances
+        .iter()
+        .map(|c| (c.id.clone(), c.clone()))
         .collect();
 
     let mut by_host: BTreeMap<String, Vec<GitLabMrTargetSpec>> = BTreeMap::new();
@@ -1605,7 +2048,12 @@ pub async fn poll_gitlab_targets(
         .map(|(instance_id, host_targets)| {
             let rt = runtime.clone();
             let store = Arc::clone(&store);
-            let instance = instances.get(&instance_id).cloned();
+            let instance = instances.get(&instance_id).cloned().or_else(|| {
+                host_targets
+                    .first()
+                    .and_then(|spec| resolve_gitlab_instance(&spec.base_url, &stored_instances))
+                    .filter(|inst| inst.id == instance_id)
+            });
             async move {
                 let Some(instance) = instance else {
                     return PrPollPassSummary::default();
@@ -1865,44 +2313,8 @@ async fn poll_gitlab_host(
                 spec.base_url, spec.repo_path, obs.iid
             );
             let mr_key = canonical_url.to_ascii_lowercase();
-            let checks = PrCheckStatus::from_compact_ci_state(obs.ci_state.as_deref()).as_str();
-            let mergeability = PrMergeability::from_compact_merge_state(
-                obs.queued_for_merge,
-                obs.merge_state.as_deref(),
-            )
-            .as_str();
-            let mut data = serde_json::Map::new();
-            data.insert("provider".to_owned(), json!("gitlab"));
-            data.insert("url".to_owned(), json!(obs.url));
-            data.insert("prUrl".to_owned(), json!(obs.url));
-            data.insert("repository".to_owned(), json!(spec.repo_path));
-            data.insert("repoFullName".to_owned(), json!(spec.repo_path));
-            data.insert("prNumber".to_owned(), json!(obs.iid));
-            data.insert("state".to_owned(), json!(obs.state));
-            data.insert("status".to_owned(), json!(obs.status));
-            data.insert("draft".to_owned(), json!(obs.draft));
-            data.insert("merged".to_owned(), json!(obs.merged));
-            data.insert("headSha".to_owned(), json!(obs.head_sha));
-            data.insert("branch".to_owned(), json!(obs.head_ref_name));
-            data.insert("headRepository".to_owned(), json!(obs.head_repository));
-            data.insert("updatedAt".to_owned(), json!(obs.updated_at_ms));
-            data.insert("providerUpdatedAt".to_owned(), json!(obs.updated_at_ms));
-            data.insert("checks".to_owned(), json!(checks));
-            data.insert("mergeability".to_owned(), json!(mergeability));
-            if let Some(ref ci) = obs.ci_state {
-                data.insert("ciState".to_owned(), json!(ci));
-            }
-            if let Some(ref ms) = obs.merge_state {
-                data.insert("mergeState".to_owned(), json!(ms));
-            }
-            if obs.queued_for_merge {
-                data.insert("queuedForMerge".to_owned(), json!(true));
-            }
-            let cp = json!({
-                "revision": format!("{}:{}:{}:{}:{}:{}", obs.status, obs.merged, obs.head_sha, obs.updated_at_ms, checks, mergeability),
-                "observedAt": now_ms,
-                "data": Value::Object(data),
-            });
+            let cp = build_gitlab_pr_checkpoint(&spec.repo_path, &obs, now_ms);
+            let checks_none = cp.pointer("/data/checks").and_then(Value::as_str) == Some("none");
             let auto_scope = AutomationWorkspaceScope {
                 machine_id: runtime.deps.machine_id.clone(),
                 workspace_id: spec.workspace_id.clone(),
@@ -1933,6 +2345,15 @@ async fn poll_gitlab_host(
                         .automation_store
                         .write_source_checkpoint(&auto_scope, &cp_id, &cp)
                         .log_warn_if_err("gitlab_mr_poller.write_mr_checkpoint");
+                    changed_any |= crate::automation_pr_events::maybe_emit_pr_status_event(
+                        &deps_w,
+                        &auto_scope,
+                        cp_sid,
+                        &spec_c.mr_url,
+                        prior.as_ref(),
+                        &cp,
+                        now_ms,
+                    );
                     if changed {
                         match deps_w.automation_store.invalidate_reads(
                             &auto_scope,
@@ -1955,6 +2376,11 @@ async fn poll_gitlab_host(
                     &canonical_url,
                     &obs.status,
                     obs.updated_at_ms,
+                    PullRequestLiveSignals {
+                        ci_state: obs.ci_state.as_deref(),
+                        merge_state: obs.merge_state.as_deref(),
+                        queued_for_merge: obs.queued_for_merge,
+                    },
                     |url| {
                         url.to_ascii_lowercase() == mr_key
                             || parse_gitlab_mr_url(
@@ -1986,10 +2412,30 @@ async fn poll_gitlab_host(
                                 && r.state == AutomationReceiptState::Waiting
                                 && r.evidence.as_ref().is_some_and(|ev| !ev.is_empty())
                         });
+                let delivery_wake = checks_none
+                    && deps_w
+                        .automation_store
+                        .list_enabled_policy_rules(&auto_scope, "auto-deliver")
+                        .unwrap_or_default()
+                        .into_iter()
+                        .any(|rule| {
+                            rule.pointer("/scope/sessionId")
+                                .and_then(Value::as_str)
+                                .is_some_and(|sid| {
+                                    spec_c
+                                        .checkpoint_session_ids
+                                        .iter()
+                                        .any(|target| target.0 == sid)
+                                })
+                        });
                 deps_w
                     .pr_poller_store
                     .write_target_last_success(&tk, now_ms)?;
-                Ok(changed_any || invalidated_any || meta_updated || has_waiting_receipt)
+                Ok(changed_any
+                    || invalidated_any
+                    || meta_updated
+                    || has_waiting_receipt
+                    || delivery_wake)
             })
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
@@ -2005,97 +2451,71 @@ async fn poll_gitlab_host(
     Ok(summary)
 }
 
-/// Per-workspace background runner state so slow or unreachable GitLab hosts
-/// never stall the workspace supervisor loop (remote sync, receipts, GitHub polling).
-#[derive(Default)]
-struct GitLabBgInner {
-    in_flight: bool,
-    next_due_at_ms: Option<i64>,
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct GitLabBgPoller {
-    inner: Arc<Mutex<GitLabBgInner>>,
-}
-
-struct InFlightResetGuard {
-    inner: Arc<Mutex<GitLabBgInner>>,
-    next_due_at_ms: Option<i64>,
-    wake_on_finish: Option<Arc<tokio::sync::Notify>>,
-}
-
-impl Drop for InFlightResetGuard {
-    fn drop(&mut self) {
-        {
-            let mut guard = self.inner.lock();
-            guard.in_flight = false;
-            guard.next_due_at_ms = self.next_due_at_ms;
-        }
-        if let Some(ref notify) = self.wake_on_finish {
-            notify.notify_one();
-        }
+pub(crate) fn build_gitlab_pr_checkpoint(
+    repo_path: &str,
+    obs: &GitLabMrObservation,
+    now_ms: i64,
+) -> Value {
+    let checks = if obs.merge_queue_failure.is_some() {
+        PrCheckStatus::Failed
+    } else {
+        PrCheckStatus::from_compact_ci_state(obs.ci_state.as_deref())
     }
-}
-
-impl GitLabBgPoller {
-    /// Starts at most one background GitLab pass inside `spawner` when due and
-    /// returns the next scheduled wake time for the supervisor loop.
-    pub(crate) fn maybe_start(
-        &self,
-        runtime: &DaemonRuntime,
-        workspace_id: &WorkspaceId,
-        spawner: &crate::TaskSpawner,
-        wake_notify: &Arc<tokio::sync::Notify>,
-        now_ms: i64,
-    ) -> Option<i64> {
-        {
-            let mut guard = self.inner.lock();
-            if guard.in_flight {
-                return None;
-            }
-            if let Some(due) = guard.next_due_at_ms
-                && due > now_ms
-            {
-                return Some(due);
-            }
-            guard.in_flight = true;
-            guard.next_due_at_ms = None;
-        }
-        let inner = Arc::clone(&self.inner);
-        let rt = runtime.clone();
-        let ws = workspace_id.clone();
-        let wake = Arc::clone(wake_notify);
-        let _handle = spawner.spawn_cooperative(move |cancel| async move {
-            let mut guard = InFlightResetGuard {
-                inner,
-                next_due_at_ms: None,
-                wake_on_finish: None,
-            };
-            let mr_targets = collect_workspace_gitlab_mr_poll_targets(&rt, &ws).await;
-            if cancel.is_cancelled() || mr_targets.is_empty() {
-                // Recheck on the attempt floor without waking immediately to avoid spinning.
-                guard.next_due_at_ms =
-                    Some(now_ms.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS));
-                return;
-            }
-            let poll_now = rt.deps.clock.now_epoch_ms().as_i64();
-            let next_due = match poll_gitlab_targets(&rt, &mr_targets, poll_now).await {
-                Ok(summary) => summary
-                    .next_due_at_ms
-                    .unwrap_or_else(|| poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS))
-                    .max(poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS)),
-                Err(err) => {
-                    Err::<(), _>(err).log_warn_if_err("gitlab_mr_poller.background_pass");
-                    poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS)
-                }
-            };
-            guard.next_due_at_ms = Some(next_due);
-            if !cancel.is_cancelled() {
-                guard.wake_on_finish = Some(wake);
-            }
-        });
-        None
+    .as_str();
+    let mergeability =
+        PrMergeability::from_compact_merge_state(obs.queued_for_merge, obs.merge_state.as_deref())
+            .as_str();
+    let mq_rev = match obs.merge_queue_failure.as_ref() {
+        Some(mq) => match mq.reason.as_deref().filter(|s| !s.is_empty()) {
+            Some(reason) => format!(
+                ":mqfail:{}:{reason}",
+                mq.commit_sha.as_deref().unwrap_or("")
+            ),
+            None => format!(":mqfail:{}", mq.commit_sha.as_deref().unwrap_or("")),
+        },
+        None => String::new(),
+    };
+    let mut data = serde_json::Map::new();
+    data.insert("provider".to_owned(), json!("gitlab"));
+    data.insert("url".to_owned(), json!(obs.url));
+    data.insert("prUrl".to_owned(), json!(obs.url));
+    data.insert("repository".to_owned(), json!(repo_path));
+    data.insert("repoFullName".to_owned(), json!(repo_path));
+    data.insert("prNumber".to_owned(), json!(obs.iid));
+    data.insert("state".to_owned(), json!(obs.state));
+    data.insert("status".to_owned(), json!(obs.status));
+    data.insert("draft".to_owned(), json!(obs.draft));
+    data.insert("merged".to_owned(), json!(obs.merged));
+    data.insert("headSha".to_owned(), json!(obs.head_sha));
+    data.insert("branch".to_owned(), json!(obs.head_ref_name));
+    data.insert("headRepository".to_owned(), json!(obs.head_repository));
+    data.insert("updatedAt".to_owned(), json!(obs.updated_at_ms));
+    data.insert("providerUpdatedAt".to_owned(), json!(obs.updated_at_ms));
+    data.insert("checks".to_owned(), json!(checks));
+    data.insert("mergeability".to_owned(), json!(mergeability));
+    if let Some(ref ci) = obs.ci_state {
+        data.insert("ciState".to_owned(), json!(ci));
     }
+    if let Some(ref ms) = obs.merge_state {
+        data.insert("mergeState".to_owned(), json!(ms));
+    }
+    if obs.queued_for_merge {
+        data.insert("queuedForMerge".to_owned(), json!(true));
+    }
+    if let Some(ref mq) = obs.merge_queue_failure
+        && let Ok(val) = serde_json::to_value(mq)
+    {
+        data.insert("mergeQueueFailure".to_owned(), val);
+        data.insert(
+            "headChecks".to_owned(),
+            json!(PrCheckStatus::from_compact_ci_state(obs.head_ci_state.as_deref()).as_str()),
+        );
+    }
+    json!({
+        "revision": format!("{}:{}:{}:{}:{}:{}{}", obs.status, obs.merged, obs.head_sha, obs.updated_at_ms, checks, mergeability, mq_rev),
+        "observedAt": now_ms,
+        "data": Value::Object(data),
+    })
 }
 
 #[cfg(test)]

@@ -11,6 +11,10 @@ import { remarkCjkEmphasis } from './lib/remark-cjk-emphasis';
 const docsSchema = frontmatterSchema.extend({
   title: z.string(),
   description: z.string().optional(),
+  date: z.union([z.string(), z.date()]).optional(),
+  updatedAt: z.union([z.string(), z.date()]).optional(),
+  dateModified: z.union([z.string(), z.date()]).optional(),
+  updated: z.union([z.string(), z.date()]).optional(),
 });
 
 const changelogSchema = z.object({
@@ -23,12 +27,18 @@ const changelogSchema = z.object({
 
 const blogSchema = z.object({
   title: z.string(),
+  seoTitle: z.string().optional(),
   date: z.union([z.string(), z.date()]).optional(),
+  updatedAt: z.union([z.string(), z.date()]).optional(),
+  dateModified: z.union([z.string(), z.date()]).optional(),
+  updated: z.union([z.string(), z.date()]).optional(),
   author: z.string().optional(),
   authorLink: z.string().optional(),
   description: z.string().optional(),
   image: z.string().optional(),
+  imageAlt: z.string().optional(),
   tag: z.string().optional(),
+  featured: z.boolean().optional(),
   draft: z.boolean().optional(),
 });
 

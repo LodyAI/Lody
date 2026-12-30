@@ -252,7 +252,7 @@ describe('AgentClient Kimi authentication and resume', () => {
         state,
         backgroundTaskCount,
       });
-    const observed: Array<'running' | 'background' | null> = [];
+    const observed: Array<'running' | 'requires_action' | 'background' | null> = [];
     const client = createClient('claude', (work) => observed.push(work));
     connectionMocks.initialize.mockResolvedValue({
       ...initializeResponse(),
@@ -266,17 +266,17 @@ describe('AgentClient Kimi authentication and resume', () => {
     await activity('running', 1);
     expect(client.getNativeWork()).toBe('running');
     await activity('requires_action', 0);
-    expect(client.getNativeWork()).toBe('running');
+    expect(client.getNativeWork()).toBe('requires_action');
     // A level for another ACP session never replaces this session's level.
     await activity('idle', 0, 'other-session');
-    expect(client.getNativeWork()).toBe('running');
+    expect(client.getNativeWork()).toBe('requires_action');
     await activity('idle', 0);
     expect(client.getNativeWork()).toBeNull();
-    expect(observed).toEqual(['background', 'running', null]);
+    expect(observed).toEqual(['background', 'running', 'requires_action', null]);
   });
 
   it('clears old native work when adopting a replacement ACP session', async () => {
-    const observed: Array<'running' | 'background' | null> = [];
+    const observed: Array<'running' | 'requires_action' | 'background' | null> = [];
     const client = createClient('claude', (work) => observed.push(work));
     connectionMocks.initialize.mockResolvedValue({
       ...initializeResponse(),

@@ -2,6 +2,7 @@ import { realpathSync } from 'node:fs';
 import { Command } from 'commander';
 import { isDaemonVersionDowngrade } from '@lody/shared';
 import { inspectLocalCliHost, type LocalCliHostMode } from '@lody/shared/node/local-cli-host-lease';
+import { detectRunningRustDaemon } from '@/lib/rust-daemon-detect';
 import { runCommandTextLegacy, startProcessLegacy } from '@lody/shared/node/process';
 import { toShared } from '@/platform/process-options';
 import { version } from '@/pkg';
@@ -372,6 +373,14 @@ const defaultPorts = (): UpgradePorts => ({
   managedServicePublished: () =>
     process.platform !== 'win32' && resolvePublishedManagedService(product()) !== null,
   inspectHost: async () => {
+    const rustDaemon = await detectRunningRustDaemon();
+    if (rustDaemon) {
+      return {
+        status: 'other',
+        mode: rustDaemon.kind === 'app-server' ? 'electron' : 'daemon',
+        pid: rustDaemon.pid ?? 0,
+      };
+    }
     const host = await inspectLocalCliHost();
     if (!host) return { status: 'none' };
     const record = readPidFileRecord();

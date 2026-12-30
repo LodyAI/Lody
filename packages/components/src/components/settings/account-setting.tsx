@@ -1,5 +1,7 @@
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { useLegacyWorkspaceMutation } from '@/hooks/use-legacy-workspace-query';
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
+import { useSeatInvitePreviewRefresh } from '@/hooks/use-seat-invite-preview-refresh';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
@@ -53,6 +55,7 @@ import { DeletedWorkspaceBilling } from './deleted-workspace-billing';
 import { AccountMachinesOverview } from './account-machines-overview';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { AccountActionError } from '@/lib/account-action-error';
+import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 
 const styles = stylex.create({
   empty: { margin: 0, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
@@ -134,7 +137,8 @@ function CloudAccountSettings({
   encryptedMembers: ((context: EncryptedMembersContext) => ReactNode) | undefined;
   workspaceSecuritySlot: ReactNode;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const billingLocale = i18n ? toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language) : undefined;
   const authClient = useAuthClient();
   const transferOwnership = useLegacyWorkspaceMutation(
     cloudOperations.auth.transferWorkspaceOwnership
@@ -172,7 +176,7 @@ function CloudAccountSettings({
   );
   // Admission accrues any additional seat fee; collection is deferred to the billing date.
   const refreshAdmissionBilling = useCloudAction(
-    cloudOperations.billing.purchaseWorkspaceMemberSeat
+    cloudOperations.billing.refreshWorkspaceSeatInvitePreview
   );
   const [seatPolicyRefreshKey, refreshSeatPolicy] = useState(0);
   const seatInvitePreview = useCloudQuery(
@@ -184,6 +188,10 @@ function CloudAccountSettings({
         }
       : 'skip'
   );
+  const { refreshSeatPreview, refreshingSeatPreview } = useSeatInvitePreviewRefresh({
+    workspaceId: activeOrganizationId && !encrypted ? activeOrganizationId : null,
+    preview: seatInvitePreview,
+  });
   useReferralPolicyRefresh(
     seatInvitePreview?.status === 'billed'
       ? (seatInvitePreview.policyNextChangeAt ?? seatInvitePreview.promoEndsAt)
@@ -196,8 +204,8 @@ function CloudAccountSettings({
     activeOrganizationId ? { workspaceId: activeOrganizationId } : 'skip'
   );
   const deleteBillingGuard = useMemo(
-    () => deriveWorkspaceDeleteBillingGuard(billingOverview, Date.now()),
-    [billingOverview]
+    () => deriveWorkspaceDeleteBillingGuard(billingOverview, Date.now(), billingLocale),
+    [billingOverview, billingLocale]
   );
 
   const sortedMembers = useMemo(() => {
@@ -350,19 +358,14 @@ function CloudAccountSettings({
         return result.data as Invitation;
       }
       if (result.error?.code === FREE_WORKSPACE_MEMBER_LIMIT_REACHED_CODE) {
+        // The invite dialog has closed; reopening it shows what the limit means.
         setMemberLimitReachedFromError(true);
-        return null;
+        throw new Error(t('workspace.invite.limitTitle'));
       }
-      if (result.error) {
-        throw new Error(result.error.message || 'Failed to create invitation');
-      }
-      return null;
+      throw new Error(t('workspace.invite.errorDescription'));
     } catch (error) {
       console.error('Failed to invite member:', error);
-      toast.error(t('workspace.invite.error'), {
-        description: t('workspace.invite.errorDescription'),
-      });
-      return null;
+      throw error;
     }
   };
 
@@ -686,41 +689,60 @@ function CloudAccountSettings({
     [authBaseUrl, sessionToken, t]
   );
 
+  /** The person kept working meanwhile; only a page of the workspace that is gone moves. */
+  const leaveRemovedWorkspace = (slug: string | undefined) => {
+    if (!slug) return;
+    clearPreferredWorkspaceSlugIfMatch(slug);
+    if (router.state.location.pathname.split('/')[1] === slug) void router.navigate({ to: '/' });
+  };
+
   const handleLeaveOrganization = async () => {
-    try {
-      const slug = activeOrganization?.slug;
-      if (activeOrganization) {
-        await leaveOrganization(activeOrganization.id);
+    const organization = activeOrganization;
+    if (!organization) return;
+    await runConfirmedAction(
+      t,
+      async () => {
+        try {
+          await leaveOrganization(organization.id);
+        } catch (error) {
+          console.error('Failed to leave workspace:', error);
+          throw new Error(t('common.tryAgain'));
+        }
+        leaveRemovedWorkspace(organization.slug);
+      },
+      {
+        pendingTitle: t('common.processing'),
+        failureTitle: t('common.error'),
+        offerRetry: false,
       }
-      if (slug) clearPreferredWorkspaceSlugIfMatch(slug);
-      void router.navigate({ to: '/' });
-    } catch (error) {
-      console.error('Failed to leave workspace:', error);
-      toast.error(t('common.error'), {
-        description: t('common.tryAgain'),
-      });
-    }
+    );
   };
 
   const handleDeleteOrganization = async () => {
-    try {
-      const slug = activeOrganization?.slug;
-      if (activeOrganization) {
-        await deleteOrganization(activeOrganization.id);
+    const organization = activeOrganization;
+    if (!organization) return;
+    await runConfirmedAction(
+      t,
+      async () => {
+        try {
+          await deleteOrganization(organization.id);
+        } catch (error) {
+          console.error('Failed to delete workspace:', error);
+          throw isE2eeActionTimeoutError(error)
+            ? new Error(t('e2ee.delete.timeout'))
+            : new Error(t('common.tryAgain'));
+        }
+        leaveRemovedWorkspace(organization.slug);
+      },
+      {
+        pendingTitle: t('common.processing'),
+        failureTitle: t('common.error'),
+        offerRetry: false,
       }
-      if (slug) clearPreferredWorkspaceSlugIfMatch(slug);
-      void router.navigate({ to: '/' });
-    } catch (error) {
-      console.error('Failed to delete workspace:', error);
-      toast.error(t('common.error'), {
-        description: isE2eeActionTimeoutError(error)
-          ? t('e2ee.delete.timeout')
-          : t('common.tryAgain'),
-      });
-    }
+    );
   };
 
-  const handleDeleteAccount = useCallback(async () => {
+  const deleteAccount = useCallback(async () => {
     try {
       // Each service checks ownership. A refused workspace must not block account deletion.
       const ownedOrgs = organizations ?? [];
@@ -753,12 +775,16 @@ function CloudAccountSettings({
       await signOut();
     } catch (error) {
       console.error('Failed to delete account:', error);
-      toast.error(t('common.error'), {
-        description: t('common.tryAgain'),
-      });
-      throw error;
+      throw new Error(t('common.tryAgain'));
     }
   }, [authClient, organizations, platform.e2eeWorkspaces, signOut, t]);
+  const handleDeleteAccount = useCallback(async () => {
+    await runConfirmedAction(t, deleteAccount, {
+      pendingTitle: t('common.processing'),
+      failureTitle: t('common.error'),
+      offerRetry: false,
+    });
+  }, [deleteAccount, t]);
 
   if (orgLoading) {
     return (
@@ -873,6 +899,8 @@ function CloudAccountSettings({
       memberLimitReached={memberLimitReachedFromError || memberLimitState?.canInvite === false}
       billingUiAvailable={billingUiAvailable}
       seatPreview={seatInvitePreview}
+      onRefreshSeatPreview={refreshSeatPreview}
+      refreshingSeatPreview={refreshingSeatPreview}
       onSignOut={() => {
         void signOut();
       }}

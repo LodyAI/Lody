@@ -11,7 +11,7 @@
 //!    `respondPermission` Loro path) return `PortErrorKind::Conflict` on 8-attempt exhaustion
 //!    while preserving `Stale` on missing permission item.
 //! 3. Cold & >40-turn Roost history consumers (`REQ-CONS-01..07`): `session_mcp_selection`,
-//!    30-turn free quota across all 3 RPCs (`checkTurnQuota`, `sendTurn`, `editSession(Send)`),
+//!    free-tier turn admission & checkout-pending quota across all 3 RPCs (`checkTurnQuota`, `sendTurn`, `editSession(Send)`),
 //!    `conversationMarkdown` (including `copy_boundary_missing`), `conversationShareMessages`
 //!    (unlocked E2EE/Guest allowed, locked/revoked/Unknown fail-closed), `forkSession` (with
 //!    `lody_mc_st_v1` patches), `create_proposed_schedule` (with `lody_mc_supp_v1` suppression),
@@ -19,33 +19,31 @@
 //! 4. Real-daemon `:meta`-vs-`:mf:` non-monotonic capability downgrade (`REQ-WRITE-12`) and
 //!    legacy `ClientCommand::Session` Roost rejection (`REQ-CONS-10`).
 
+mod support;
+
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use lody_client::e2ee::{ClientE2eeEngine, E2eeStateV2, VerifiedNamespaceEncryption};
-use lody_client::host_bridge::{ClientHostBridge, RemoteFeatureRpcReply, RemoteMachineRpcPort};
+use lody_client::e2ee::{ClientE2eeEngine, E2eeStateV2};
+use lody_client::host_bridge::{RemoteFeatureRpcReply, RemoteMachineRpcPort};
 use lody_client::{
     ClientCommand, ClientEventKind, ClientStartConfig, LodyClientPort, LodyClientRuntime,
     WorkspaceRolePolicy,
 };
-use lody_core::{
-    AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
-    ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
-};
+use lody_core::ServerProfile;
 use lody_mobile_projection::roost_history::RawRoostTurn;
 use lody_ports::{
-    MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind, PortResult,
-    SessionId, StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
+    MachineId, PortError, PortErrorKind, PortResult, SessionId, VirtualClock, WorkspaceId,
+    WorkspaceSecurityMode,
 };
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::loro_repo_types::{
-    ClientEnvelope, ClientRequest, DocNodeKind, DocRootContainerKind, DocSchema, FlockKey, FlockOp,
-    RoomKey, RoostBatchWrite, RoostIndexEntry, RoostQuery, WirePatternSeg, WireValue,
-    WritePrecondition, decode_json_body,
+    ClientEnvelope, ClientRequest, FlockOp, RoomKey, RoostBatchWrite, RoostIndexEntry, RoostQuery,
+    WireValue, WritePrecondition, decode_json_body,
 };
 use loro_repo_client::{
     ClientOptions, FramedStreamTransport, Namespace, NamespaceConfig, ReadMode, RepoClient,
@@ -53,9 +51,12 @@ use loro_repo_client::{
 };
 use loro_repo_engine::RepoEngine;
 use serde_json::{Value, json};
+use support::{
+    RpcHostBridge as TestHostBridge, TestBackend, encrypted_ns_config, flock_key, machine_flock_id,
+    make_temp_dir, schedule_registry_flock_id, session_doc_base as session_doc, session_doc_id,
+    session_roost_id, wire_val, workspace_flock_id,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn run_test<F: std::future::Future<Output = ()> + Send + 'static>(fut: F) {
     static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
@@ -72,143 +73,12 @@ fn run_test<F: std::future::Future<Output = ()> + Send + 'static>(fut: F) {
     });
 }
 
-fn make_temp_dir(label: &str) -> std::path::PathBuf {
-    let seq = DIR_SEQ.fetch_add(1, Ordering::SeqCst);
-    let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("lody-pr2-stage2-{label}-{pid}-{seq}"));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
-}
-
-fn wire_val(value: &Value) -> WireValue {
-    serde_json::from_value(value.clone()).expect("encode WireValue")
-}
-
-fn flock_key(parts: &[&str]) -> FlockKey {
-    parts.iter().map(|s| wire_val(&json!(s))).collect()
-}
-
-fn session_doc_id(sid: &SessionId) -> String {
-    format!("session-{}", sid.0)
-}
-
-fn session_roost_id(ws: &WorkspaceId, sid: &SessionId) -> String {
-    format!("{}:sh:{}", ws.0, sid.0)
-}
-
-fn machine_flock_id(ws: &WorkspaceId, mid: &str) -> String {
-    format!("{}:mf:{mid}", ws.0)
-}
-
-fn workspace_flock_id(ws: &WorkspaceId) -> String {
-    format!("{}:wf:workspace", ws.0)
-}
-
-fn schedule_registry_flock_id(ws: &WorkspaceId) -> String {
-    format!("{}:sr", ws.0)
-}
-
 fn schedule_doc_id(schedule_id: &str) -> String {
     format!("schedule-{schedule_id}")
 }
 
-fn encrypted_ns_config(ws: &WorkspaceId) -> NamespaceConfig {
-    VerifiedNamespaceEncryption::from_security_mode(
-        ws,
-        &WorkspaceSecurityMode::Encrypted {
-            genesis_hash: "aa".repeat(32),
-        },
-    )
-    .expect("encrypted namespace config")
-    .into_namespace_config(None)
-}
-
-fn session_doc(ns: &Namespace, sid: &SessionId) -> loro_repo_client::DocHandle {
-    let schema = DocSchema {
-        roots: BTreeMap::from([
-            ("session".to_string(), DocRootContainerKind::Map),
-            ("history".to_string(), DocRootContainerKind::List),
-            ("mq".to_string(), DocRootContainerKind::MovableList),
-            ("meta".to_string(), DocRootContainerKind::Map),
-            ("control".to_string(), DocRootContainerKind::Map),
-            ("humanInputReceipts".to_string(), DocRootContainerKind::Map),
-        ]),
-        rules: Vec::new(),
-        default_object: Some(DocNodeKind::Map),
-        default_array: Some(DocNodeKind::List),
-        default_string: Some(DocNodeKind::Value),
-        cid_patterns: vec![vec![WirePatternSeg::Key("mq".into()), WirePatternSeg::Any]],
-    };
-    let roots = schema.roots.clone();
-    ns.doc(session_doc_id(sid), Some(schema))
-        .with_root_containers(roots)
-}
-
 fn patch_doc_ops(ops: Value) -> loro_repo_client::loro_repo_types::WirePatch {
     serde_json::from_value(ops).expect("encode WirePatch")
-}
-
-struct TestBackend {
-    profile: ServerProfile,
-}
-
-#[async_trait]
-impl AuthAndAccessPort for TestBackend {
-    async fn verify_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-
-    async fn verify_delegated_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-
-    async fn register_machine(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _machine_id: &MachineId,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-
-    async fn current_user_id(&self) -> PortResult<Option<UserId>> {
-        Ok(Some(UserId("user-1".to_string())))
-    }
-}
-
-#[async_trait]
-impl StreamsTokenPort for TestBackend {
-    async fn mint_streams_sync_token(
-        &self,
-        _workspace_id: &WorkspaceId,
-    ) -> PortResult<StreamsSyncToken> {
-        Err(PortError::capability_unavailable("offline"))
-    }
-
-    async fn mint_streams_sync_token_with_host_auth(
-        &self,
-        workspace_id: &WorkspaceId,
-        _host_auth_token: &str,
-    ) -> PortResult<StreamsSyncToken> {
-        self.mint_streams_sync_token(workspace_id).await
-    }
-}
-
-impl LodyControlBackend for TestBackend {
-    fn profile(&self) -> &ServerProfile {
-        &self.profile
-    }
-    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
-        self
-    }
-    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
-        self
-    }
 }
 
 struct StubRpcPort {
@@ -290,32 +160,18 @@ impl RemoteMachineRpcPort for StubRpcPort {
     }
 }
 
-struct TestHostBridge {
-    rpc: Arc<StubRpcPort>,
-}
-
-#[async_trait]
-impl ClientHostBridge for TestHostBridge {
-    async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
-        Ok(Some("tok-test".to_string()))
-    }
-    fn remote_machine_rpc(&self) -> Option<&dyn RemoteMachineRpcPort> {
-        Some(self.rpc.as_ref())
-    }
-}
-
 struct ConfigurableE2eeEngine {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
     states: Mutex<BTreeMap<WorkspaceId, E2eeStateV2>>,
-    seed_b64: String,
+    owner_b64: String,
 }
 
 impl ConfigurableE2eeEngine {
-    fn new(seed: [u8; 32]) -> Self {
+    fn new(owner: [u8; 32]) -> Self {
         Self {
             modes: Mutex::new(BTreeMap::new()),
             states: Mutex::new(BTreeMap::new()),
-            seed_b64: STANDARD.encode(seed),
+            owner_b64: STANDARD.encode(owner),
         }
     }
 
@@ -387,8 +243,8 @@ impl ClientE2eeEngine for ConfigurableE2eeEngine {
 
     async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
         match method {
-            "lodyInternal/roostWriterSeed" => Ok(json!({
-                "seedB64": self.seed_b64,
+            "lodyInternal/roostWriterOwner" => Ok(json!({
+                "ownerB64": self.owner_b64,
             })),
             _ => Err(PortError::new(
                 PortErrorKind::CapabilityUnavailable,
@@ -460,25 +316,7 @@ fn guest_sealing_held_state(ws: &WorkspaceId) -> E2eeStateV2 {
 }
 
 fn test_profile() -> ServerProfile {
-    ServerProfile {
-        server_id: ServerId::official_cloud(),
-        server_origin: "https://api.lody.ai".to_string(),
-        discovery: WellKnownDiscoveryDoc {
-            schema_version: 1,
-            instance_id: "inst-stage2-test".to_string(),
-            control_api_url: "https://api.lody.ai/api".to_string(),
-            auth_issuer_url: "https://api.lody.ai".to_string(),
-            site_origin: None,
-            auth_methods: Vec::new(),
-            streams_sync_url: None,
-            blob_service_url: None,
-            artifact_mirror_url: None,
-            preview_tunnel_url: None,
-            iroh_relays: None,
-            capabilities: BackendCapabilities::local_only(),
-        },
-        network: BackendNetworkPolicy::default(),
-    }
+    support::test_profile("inst-stage2-test", None)
 }
 
 async fn start_real_engine_runtime(
@@ -642,7 +480,7 @@ async fn append_and_seal_turn(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
-    seed_b64: &str,
+    owner_b64: &str,
     create_key: &str,
     envelope: Value,
 ) -> (String, String) {
@@ -662,7 +500,7 @@ async fn append_and_seal_turn(
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: seed_b64.to_string(),
+                owner_b64: owner_b64.to_string(),
                 ..Default::default()
             },
         )
@@ -1789,9 +1627,9 @@ fn all_four_turns_cas_handlers_return_conflict_on_8_attempt_exhaustion() {
 fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
     run_test(async {
         let dir = make_temp_dir("cold-deep-consumers");
-        let seed = [0x33u8; 32];
-        let e2ee = Arc::new(ConfigurableE2eeEngine::new(seed));
-        let seed_b64 = e2ee.seed_b64.clone();
+        let owner = [0x33u8; 32];
+        let e2ee = Arc::new(ConfigurableE2eeEngine::new(owner));
+        let owner_b64 = e2ee.owner_b64.clone();
         let rpc = Arc::new(StubRpcPort::new());
         let (_engine, client, runtime) =
             start_real_engine_runtime(&dir, Arc::clone(&e2ee), Arc::clone(&rpc)).await;
@@ -1872,7 +1710,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
         &ns_plain,
         &ws_plain,
         &sid_sys,
-        &seed_b64,
+        &owner_b64,
         "sys-only",
         json!({
             "lodyHistory": { "version": "1", "kind": "message", "businessId": "sys-1", "segmentId": "primary" },
@@ -1999,7 +1837,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
         &ns,
         &ws,
         &sid_deep,
-        &seed_b64,
+        &owner_b64,
         "deep-u-1",
         make_user_primary_envelope(
             "u-1",
@@ -2018,7 +1856,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns,
             &ws,
             &sid_deep,
-            &seed_b64,
+            &owner_b64,
             "deep-a-1",
             make_assistant_primary_envelope("a-1", "u-1", "Assistant reply 1", false, None),
         )
@@ -2028,7 +1866,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
         &ns,
         &ws,
         &sid_deep,
-        &seed_b64,
+        &owner_b64,
         "deep-a-1-state",
         json!({
             "lodyHistory": {
@@ -2069,7 +1907,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
                 &ns,
                 &ws,
                 &sid_deep,
-                &seed_b64,
+                &owner_b64,
                 &format!("deep-{u_id}"),
                 make_user_primary_envelope(
                     &u_id,
@@ -2085,7 +1923,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
                     &ns,
                     &ws,
                     &sid_deep,
-                    &seed_b64,
+                    &owner_b64,
                     &format!("deep-{a_id}"),
                     make_assistant_primary_envelope(
                         &a_id,
@@ -2104,7 +1942,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
         &ns,
         &ws,
         &sid_deep,
-        &seed_b64,
+        &owner_b64,
         "deep-prop-sched",
         json!({
             "lodyHistory": { "version": "1", "kind": "message", "businessId": "e-prop", "segmentId": "primary" },
@@ -2133,7 +1971,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns,
             &ws,
             &sid_deep,
-            &seed_b64,
+            &owner_b64,
             "deep-u-suppressed",
             make_user_primary_envelope(
                 "u-suppressed",
@@ -2168,61 +2006,61 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             .await
             .expect("persist lody_mc_supp_v1");
 
-        // 1) `REQ-CONS-02`: Free-tier 30-turn quota on COLD >40-turn Roost session across ALL 3 RPCs!
+        // 1) `REQ-CONS-02`: Free-tier has no 30-turn cap on COLD >40-turn Roost session,
+        //    while `checkoutPending` still blocks all 3 RPCs with `workspace_payment_required`.
         let free_ent = json!({ "effectivePlanTier": "free", "checkoutPending": false });
         let paid_ent = json!({ "effectivePlanTier": "pro", "checkoutPending": false });
         let pending_ent = json!({ "effectivePlanTier": "pro", "checkoutPending": true });
 
         let q_free = runtime
-        .runtime_call(
-            Some(&ws),
-            "checkTurnQuota",
-            json!({ "workspaceId": ws.0, "sessionId": sid_deep.0, "billingEntitlement": free_ent }),
-        )
-        .await
-        .expect("checkTurnQuota(free)");
-        assert_eq!(q_free["state"], "not_sent");
-        assert_eq!(q_free["reason"], "free_session_turn_limit_reached");
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({ "workspaceId": ws.0, "sessionId": sid_deep.0, "billingEntitlement": free_ent }),
+            )
+            .await
+            .expect("checkTurnQuota(free)");
+        assert_eq!(q_free["state"], "allowed");
 
         let q_paid = runtime
-        .runtime_call(
-            Some(&ws),
-            "checkTurnQuota",
-            json!({ "workspaceId": ws.0, "sessionId": sid_deep.0, "billingEntitlement": paid_ent }),
-        )
-        .await
-        .expect("checkTurnQuota(pro)");
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({ "workspaceId": ws.0, "sessionId": sid_deep.0, "billingEntitlement": paid_ent }),
+            )
+            .await
+            .expect("checkTurnQuota(pro)");
         assert_eq!(q_paid["state"], "allowed");
 
         let q_checkout = runtime
-        .runtime_call(
-            Some(&ws),
-            "checkTurnQuota",
-            json!({ "workspaceId": ws.0, "sessionId": sid_deep.0, "billingEntitlement": pending_ent }),
-        )
-        .await
-        .expect("checkTurnQuota(checkoutPending)");
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({ "workspaceId": ws.0, "sessionId": sid_deep.0, "billingEntitlement": pending_ent }),
+            )
+            .await
+            .expect("checkTurnQuota(checkoutPending)");
         assert_eq!(q_checkout["state"], "not_sent");
         assert_eq!(q_checkout["reason"], "workspace_payment_required");
 
-        let s_free = runtime
+        let s_pending = runtime
             .runtime_call(
                 Some(&ws),
                 "sendTurn",
                 json!({
                     "workspaceId": ws.0,
                     "sessionId": sid_deep.0,
-                    "id": "u-over-quota",
-                    "text": "over quota",
-                    "billingEntitlement": free_ent,
+                    "id": "u-checkout-pending",
+                    "text": "checkout pending",
+                    "billingEntitlement": pending_ent,
                 }),
             )
             .await
-            .expect("sendTurn(free) must return structured NotSent");
-        assert_eq!(s_free["state"], "not_sent");
-        assert_eq!(s_free["reason"], "free_session_turn_limit_reached");
+            .expect("sendTurn(checkoutPending) must return structured NotSent");
+        assert_eq!(s_pending["state"], "not_sent");
+        assert_eq!(s_pending["reason"], "workspace_payment_required");
 
-        let e_free = runtime
+        let e_pending = runtime
             .runtime_call(
                 Some(&ws),
                 "editSession",
@@ -2233,13 +2071,13 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
                     "expectedUserTurnId": "u-30",
                     "userId": "user-1",
                     "text": "edited u-30",
-                    "billingEntitlement": free_ent,
+                    "billingEntitlement": pending_ent,
                 }),
             )
             .await
-            .expect("editSession(send, free) must enforce 30-turn quota");
-        assert_eq!(e_free["state"], "not_sent");
-        assert_eq!(e_free["reason"], "free_session_turn_limit_reached");
+            .expect("editSession(send, checkoutPending) must enforce workspace_payment_required");
+        assert_eq!(e_pending["state"], "not_sent");
+        assert_eq!(e_pending["reason"], "workspace_payment_required");
 
         // 2) `REQ-CONS-03`: Cold >40-turn `conversationMarkdown` (full + `throughMessageId` + `copy_boundary_missing`)
         //    & `conversationShareMessages` (unlocked encrypted Owner & Guest allowed; locked fails closed).
@@ -2485,7 +2323,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns,
             &ws,
             &sid_unedit,
-            &seed_b64,
+            &owner_b64,
             "unedit-a-unfinished",
             make_assistant_primary_envelope("a-unfinished", "u-0", "still working", false, None),
         )
@@ -2495,7 +2333,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns,
             &ws,
             &sid_unedit,
-            &seed_b64,
+            &owner_b64,
             &format!("unedit-sys-{n}"),
             json!({
                 "lodyHistory": { "version": "1", "kind": "message", "businessId": format!("sys-sep-{n}"), "segmentId": "primary" },
@@ -2509,7 +2347,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns,
             &ws,
             &sid_unedit,
-            &seed_b64,
+            &owner_b64,
             "unedit-u-last",
             make_user_primary_envelope("u-last", "cannot edit me", "handled", None, None),
         )
@@ -2558,7 +2396,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns_plain,
             &ws_plain,
             &sid_inherit,
-            &seed_b64,
+            &owner_b64,
             "inh-u-1",
             make_user_primary_envelope("u-inh-1", "Turn 1", "handled", Some(vec!["mcp-b"]), None),
         )
@@ -2567,7 +2405,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns_plain,
             &ws_plain,
             &sid_inherit,
-            &seed_b64,
+            &owner_b64,
             "inh-u-supp",
             make_user_primary_envelope(
                 "u-inh-supp",
@@ -2630,7 +2468,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
         );
 
         // 7) Open `sid_deep` (now HOT, bounded to 40-turn UI window) and verify `checkTurnQuota(free)`
-        //    STILL rejects at 30 billable user turns WITHOUT inflating the 40-turn UI window!
+        //    allows >30-turn Free sessions WITHOUT inflating the 40-turn UI window!
         let mut events_rx = runtime
             .subscribe_events()
             .await
@@ -2683,15 +2521,14 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             "60-turn Roost session must report historyHasMore=true on initial 40-turn window"
         );
         let q_hot_free = runtime
-        .runtime_call(
-            Some(&ws),
-            "checkTurnQuota",
-            json!({ "workspaceId": ws.0, "sessionId": sid_deep.0, "billingEntitlement": free_ent }),
-        )
-        .await
-        .expect("hot checkTurnQuota(free)");
-        assert_eq!(q_hot_free["state"], "not_sent");
-        assert_eq!(q_hot_free["reason"], "free_session_turn_limit_reached");
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({ "workspaceId": ws.0, "sessionId": sid_deep.0, "billingEntitlement": free_ent }),
+            )
+            .await
+            .expect("hot checkTurnQuota(free)");
+        assert_eq!(q_hot_free["state"], "allowed");
         runtime
             .runtime_call(
                 Some(&ws),
@@ -2707,6 +2544,138 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             "free-tier quota counting must NOT inflate the 40-turn UI window"
         );
         assert_eq!(snap_after["historyHasMore"], json!(true));
+
+        // 8) Regression: an existing Free plaintext Roost session already at 30 user turns can
+        //    keep sending turn 31 and turn 32, and can edit-and-resend on >30 turns, while
+        //    `checkoutPending` still blocks with `workspace_payment_required`.
+        let sid_free_over_30 = SessionId("55555555-5555-4555-8555-555555555555".to_string());
+        seed_roost_session_meta(&ns_plain, &sid_free_over_30, "m-1", "cfg-1").await;
+        for i in 1..=30u32 {
+            append_and_seal_turn(
+                &ns_plain,
+                &ws_plain,
+                &sid_free_over_30,
+                &owner_b64,
+                &format!("free-u-{i}"),
+                make_user_primary_envelope(
+                    &format!("u-free-{i}"),
+                    &format!("Free user turn {i}"),
+                    "handled",
+                    None,
+                    None,
+                ),
+            )
+            .await;
+            append_and_seal_turn(
+                &ns_plain,
+                &ws_plain,
+                &sid_free_over_30,
+                &owner_b64,
+                &format!("free-a-{i}"),
+                make_assistant_primary_envelope(
+                    &format!("a-free-{i}"),
+                    &format!("u-free-{i}"),
+                    &format!("Free reply {i}"),
+                    true,
+                    Some(&format!("acp-turn-{i}")),
+                ),
+            )
+            .await;
+        }
+
+        let q_free_30 = runtime
+            .runtime_call(
+                Some(&ws_plain),
+                "checkTurnQuota",
+                json!({
+                    "workspaceId": ws_plain.0,
+                    "sessionId": sid_free_over_30.0,
+                    "billingEntitlement": free_ent,
+                }),
+            )
+            .await
+            .expect("checkTurnQuota(free) at 30 turns");
+        assert_eq!(q_free_30["state"], "allowed");
+
+        let e_free_30 = runtime
+            .runtime_call(
+                Some(&ws_plain),
+                "editSession",
+                json!({
+                    "workspaceId": ws_plain.0,
+                    "action": "send",
+                    "sessionId": sid_free_over_30.0,
+                    "expectedUserTurnId": "u-free-30",
+                    "userId": "user-1",
+                    "text": "edited 30th turn on free plan",
+                    "billingEntitlement": free_ent,
+                }),
+            )
+            .await
+            .expect("editSession(send, free) at 30 turns must succeed");
+        assert!(
+            e_free_30["state"] == "accepted" || e_free_30["state"] == "uploaded",
+            "edit-and-resend at 30 turns on Free session must be accepted/uploaded, got {e_free_30}"
+        );
+
+        let s_free_31 = runtime
+            .runtime_call(
+                Some(&ws_plain),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws_plain.0,
+                    "sessionId": sid_free_over_30.0,
+                    "id": "u-free-31",
+                    "text": "31st turn on free plan",
+                    "billingEntitlement": free_ent,
+                }),
+            )
+            .await
+            .expect("sendTurn(free) at 30 existing user turns must succeed");
+        assert!(
+            s_free_31["state"] == "accepted"
+                || s_free_31["state"] == "uploaded"
+                || s_free_31["state"] == "queued",
+            "31st turn on Free session must be accepted/uploaded/queued, got {s_free_31}"
+        );
+
+        let s_free_32 = runtime
+            .runtime_call(
+                Some(&ws_plain),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws_plain.0,
+                    "sessionId": sid_free_over_30.0,
+                    "id": "u-free-32",
+                    "text": "32nd turn on free plan",
+                    "billingEntitlement": free_ent,
+                }),
+            )
+            .await
+            .expect("sendTurn(free) at >30 existing user turns must succeed");
+        assert!(
+            s_free_32["state"] == "accepted"
+                || s_free_32["state"] == "uploaded"
+                || s_free_32["state"] == "queued",
+            "32nd turn on Free session must be accepted/uploaded/queued, got {s_free_32}"
+        );
+
+        let s_free_pending = runtime
+            .runtime_call(
+                Some(&ws_plain),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws_plain.0,
+                    "sessionId": sid_free_over_30.0,
+                    "id": "u-free-pending",
+                    "text": "blocked by checkoutPending",
+                    "billingEntitlement": pending_ent,
+                }),
+            )
+            .await
+            .expect("sendTurn(checkoutPending) on >30 turn session");
+        assert_eq!(s_free_pending["state"], "not_sent");
+        assert_eq!(s_free_pending["reason"], "workspace_payment_required");
 
         drop(std::fs::remove_dir_all(&dir));
     });
@@ -2753,7 +2722,7 @@ fn machine_capability_downgrade_meta_vs_mf_and_legacy_commands_roost_rejection()
             &ns,
             &ws,
             &sid,
-            &e2ee.seed_b64,
+            &e2ee.owner_b64,
             "cap-u-1",
             make_user_primary_envelope("u-1", "hi", "handled", None, None),
         )
@@ -2762,7 +2731,7 @@ fn machine_capability_downgrade_meta_vs_mf_and_legacy_commands_roost_rejection()
             &ns,
             &ws,
             &sid,
-            &e2ee.seed_b64,
+            &e2ee.owner_b64,
             "cap-a-1",
             make_assistant_primary_envelope("a-1", "u-1", "reply", true, Some("acp-1")),
         )
@@ -2915,7 +2884,7 @@ fn machine_capability_downgrade_meta_vs_mf_and_legacy_commands_roost_rejection()
                 json!({
                     "requestId": "req-1",
                     "optionId": "allow",
-                    "writerSeedB64": e2ee.seed_b64,
+                    "ownerB64": e2ee.owner_b64,
                     "ownerHex": cap_owner_hex,
                     "assistantId": "a-1",
                 }),

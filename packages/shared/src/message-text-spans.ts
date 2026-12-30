@@ -39,6 +39,7 @@ export const MESSAGE_TEXT_SPAN_KINDS = [
   'session',
   'command',
   'agent_role',
+  'bot',
   'pasted_text',
   'message_quote',
   'attachment',

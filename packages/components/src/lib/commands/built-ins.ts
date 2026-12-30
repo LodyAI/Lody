@@ -1,7 +1,7 @@
 import { commands } from './registry';
 import { getCommandPaletteOpen, setCommandPaletteOpen } from './palette-state';
 import { getCommandKeybindings, type ShortcutCommandId } from './shortcuts';
-import type { CommandCategory } from './types';
+import type { CommandCategory, CommandPaletteVisibility } from './types';
 
 let registered = false;
 let disposers: Array<() => void> = [];
@@ -13,13 +13,13 @@ type BuiltInCommandDefinition = {
   /** English fallback used when the i18n key is missing. */
   title: string;
   category: CommandCategory;
+  paletteVisibility?: CommandPaletteVisibility;
 };
 
-// Placeholder registrations so EVERY shortcut shows up in the command palette / keyboard
-// settings even on screens where the real (mounted) command isn't active. `when: () => false`
-// keeps them non-executable; a mounted real command replaces the placeholder by id. Titles
-// carry a `titleKey` (not a pre-translated string) because this module registers outside
-// React and can't call `t()` — display surfaces translate via the key instead.
+// Experiments register their own shortcuts only while enabled.
+// Standard shortcuts stay in keyboard settings via non-executable placeholders
+// until a mounted command replaces them by id. Display surfaces translate each
+// `titleKey` because these placeholders are registered outside React.
 const UNAVAILABLE_COMMANDS: BuiltInCommandDefinition[] = [
   {
     id: 'nav.back',
@@ -176,6 +176,7 @@ const UNAVAILABLE_COMMANDS: BuiltInCommandDefinition[] = [
     titleKey: `commands.session.switchToVisible${slot}`,
     title: `Switch to Session ${slot}`,
     category: 'Navigation' as const,
+    paletteVisibility: 'searchOnly' as const,
   })),
   {
     id: 'session.cycleMode',
@@ -231,6 +232,8 @@ export function registerBuiltInCommands(): void {
       title: 'Open Command Palette',
       category: 'View',
       keybindings: getCommandKeybindings('palette.toggle'),
+      // Self-referential inside an already-open palette; stays visible in Keyboard Shortcuts settings.
+      paletteVisibility: 'never',
       // Reaching the palette must never depend on where the caret is.
       allowInTextInput: true,
       run: () => {
@@ -247,6 +250,7 @@ export function registerBuiltInCommands(): void {
         title: definition.title,
         category: definition.category,
         keybindings: getCommandKeybindings(definition.id),
+        paletteVisibility: definition.paletteVisibility,
         when: () => false,
         run: () => {},
       })

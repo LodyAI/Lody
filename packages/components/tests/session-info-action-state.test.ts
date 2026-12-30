@@ -3,6 +3,7 @@ import type { SessionMeta } from '@lody/shared';
 import { getSessionGitHubState } from '../src/lib/session-github-state';
 import {
   resolveSessionInfoBarAutoDeliveryAction,
+  resolveSessionInfoBarContext,
   resolveSessionInfoBarGitHubActionIds,
   shouldDisableSessionInfoBarGitHubActionForHydration,
 } from '../src/components/sessions/session-info-action-state';
@@ -67,6 +68,27 @@ describe('resolveSessionInfoBarGitHubActionIds', () => {
         prCiState: 'f',
       })
     ).toEqual(['commit-and-push', 'ready-for-review']);
+  });
+
+  it('holds ready-for-review while an open PR is still settling mergeability', () => {
+    const openPr = {
+      ...BASE_INPUT,
+      hasExistingPr: true,
+      prStatus: 'open' as const,
+      isReadySettling: true,
+    };
+
+    // Prevents collapsing to an empty action slot before prMergeState arrives.
+    expect(resolveSessionInfoBarGitHubActionIds(openPr)).toEqual(['ready-for-review']);
+    // Hands off immediately once mergeability or a repair action is available.
+    expect(resolveSessionInfoBarGitHubActionIds({ ...openPr, prMergeState: 'c' })).toEqual([
+      'merge',
+    ]);
+    expect(resolveSessionInfoBarGitHubActionIds({ ...openPr, prMergeState: 'd' })).toEqual([
+      'resolve-conflicts',
+    ]);
+    // Releases cleanly once settling ends.
+    expect(resolveSessionInfoBarGitHubActionIds({ ...openPr, isReadySettling: false })).toEqual([]);
   });
 
   it('ranks conflict repair, CI repair, and direct merge when the worktree is clean', () => {
@@ -345,6 +367,105 @@ describe('resolveSessionInfoBarAutoDeliveryAction', () => {
       available: false,
       active: false,
       disabledReason: 'machine-unreachable',
+    });
+  });
+});
+
+describe('resolveSessionInfoBarContext', () => {
+  it('projects GitHub, GitLab, and local folder contexts consistently', () => {
+    expect(
+      resolveSessionInfoBarContext({
+        isProjectRun: false,
+        repoFullName: 'loro-dev/lody',
+        isGitLabContext: false,
+        isWorktree: true,
+        workspacePath: '/tmp/wt/lody',
+        branchName: 'feat/child-tab-context',
+        changesDiffStat: { add: 12, del: 3, files: 2 },
+      })
+    ).toEqual({
+      projectName: 'loro-dev/lody',
+      branch: 'feat/child-tab-context',
+      workspaceLocation: { kind: 'github-worktree', path: '/tmp/wt/lody' },
+      diffStat: { add: 12, del: 3, files: 2 },
+    });
+
+    expect(
+      resolveSessionInfoBarContext({
+        isProjectRun: false,
+        repoFullName: 'group/service',
+        isGitLabContext: true,
+        isWorktree: true,
+        workspacePath: '/tmp/wt/service',
+        branchName: 'main',
+      })
+    ).toEqual({
+      projectName: 'group/service',
+      branch: 'main',
+      workspaceLocation: { kind: 'worktree', path: '/tmp/wt/service' },
+      diffStat: null,
+    });
+
+    expect(
+      resolveSessionInfoBarContext({
+        isProjectRun: false,
+        isGitLabContext: false,
+        isWorktree: false,
+        workspacePath: '/Users/dev/project',
+        localProjectName: 'my-local-app',
+        branchName: 'fix/local',
+      })
+    ).toEqual({
+      projectName: 'my-local-app',
+      branch: 'fix/local',
+      workspaceLocation: { kind: 'folder', path: '/Users/dev/project' },
+      diffStat: null,
+    });
+  });
+
+  it('projects selected multi-repo project members and suppresses copy path for in-place members', () => {
+    expect(
+      resolveSessionInfoBarContext({
+        isProjectRun: true,
+        selectedProjectMemberRow: {
+          id: 'm1',
+          path: 'packages/api',
+          branch: 'feat/api',
+          access: 'worktree',
+          repoFullName: 'loro-dev/api',
+          diff: { add: 8, del: 1, files: 1 },
+        } as never,
+        repoFullName: 'loro-dev/api',
+        isGitLabContext: false,
+        workspacePath: '/tmp/wt/root/',
+        changesDiffStat: { add: 99, del: 99 },
+      })
+    ).toEqual({
+      projectName: 'loro-dev/api',
+      branch: 'feat/api',
+      workspaceLocation: { kind: 'github-worktree', path: '/tmp/wt/root/packages/api' },
+      diffStat: { add: 8, del: 1, files: 1 },
+    });
+
+    expect(
+      resolveSessionInfoBarContext({
+        isProjectRun: true,
+        selectedProjectMemberRow: {
+          id: 'm2',
+          path: 'external/lib',
+          branch: 'main',
+          access: 'additional',
+          diff: null,
+        } as never,
+        repoFullName: null,
+        isGitLabContext: false,
+        workspacePath: '/tmp/wt/root',
+      })
+    ).toEqual({
+      projectName: 'external/lib',
+      branch: 'main',
+      workspaceLocation: { kind: 'folder', path: null },
+      diffStat: null,
     });
   });
 });

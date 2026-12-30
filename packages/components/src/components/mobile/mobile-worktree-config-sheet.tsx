@@ -43,16 +43,10 @@ const styles = stylex.create({
     flexShrink: 1,
     flexBasis: '0%',
     flexDirection: 'column',
-    gap: themeSpace[5],
+    gap: themeSpace[6],
     overflowY: 'auto',
     paddingInline: themeSpace[4],
     paddingTop: themeSpace[1],
-  },
-  /** The rule between the two editors. */
-  divider: {
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: 'hsl(var(--border) / 0.4)',
   },
 });
 
@@ -122,7 +116,6 @@ export function MobileWorktreeConfigSheet({
               errorMessage={setupError}
               onSave={onSetupSave}
             />
-            <div {...stylex.props(styles.divider)} />
             <WorktreeSetupEditor
               phase="cleanup"
               shell={shell}

@@ -14,6 +14,9 @@ PR: [#1477](https://github.com/LodyAI/Lody/pull/1477)
 签名密钥与人类归属、访问权限分开。旧 Nightly 钥匙串不迁移。独立同步历史的浏览器副本是后来加入的；
 单个写入者的登记与撤销没有实现。
 
+> 部分内容已被取代：自 [Roost 写入者不再签名](../../implemented/architecture/2026-12-22-roost-unsigned-writer-ids.zh.md)
+> 起，存储的 seed 不再用于签名，只用来推导公开的写入者 ID。下文的存储规则仍然有效；关于签名的描述针对线上格式 v1。
+
 ## 已实现的执行副本存储
 
 [身份服务](../../../../apps/cli/src/session/roost-writer-identity.ts)在
@@ -35,7 +38,7 @@ Agent 输出以及经 RPC 交给所属机器的输入都经过执行副本。历
 不登记云端身份，也不发起认证的产品云请求。
 
 这个有限持久化单元是原生 Effect 服务，通过 `acquireUseRelease` 拥有 SQLite 句柄。
-唯一 Promise facade 是 `loadRoostOwnerSeedLegacy`，在 owner pool 从 daemon runtime 接收服务后删除。
+唯一 Promise facade 是 `loadRoostOwnerLegacy`，在 owner pool 从 daemon runtime 接收服务后删除。
 SQLite 锁等待最多五秒；事务和句柄关闭同步完成，没有脱离 owner 的后台工作。
 更大的 Worker pool 和会话生命周期尚未迁移。
 

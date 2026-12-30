@@ -41,6 +41,7 @@ struct OpenDocEntry {
     updates_tx: broadcast::Sender<Vec<u8>>,
     forwarder_task: JoinHandle<()>,
     last_tx_id: Option<TxId>,
+    open_count: usize,
 }
 
 struct DocBridgeState {
@@ -420,6 +421,7 @@ impl LodyExternalDocBridge {
             let mut state = self.state.lock();
             if let Some(entry) = state.open_docs.get_mut(key) {
                 entry.last_tx_id = Some(raw.tx_id);
+                entry.open_count = entry.open_count.saturating_add(1);
             }
             return Ok(snapshot);
         }
@@ -460,6 +462,7 @@ impl LodyExternalDocBridge {
             raw_doc_id,
             key,
             pin_raw_target,
+            true,
             obs,
             Some(initial_tx_id),
             buffered_deltas,
@@ -474,6 +477,7 @@ impl LodyExternalDocBridge {
         raw_doc_id: &str,
         key: &str,
         pin_raw_target: bool,
+        increment_open_count: bool,
         mut obs: Observation<Observed<DocRawBaseline, DocUpdatesDelta>>,
         initial_tx_id: Option<TxId>,
         buffered_deltas: Vec<DocUpdatesDelta>,
@@ -482,6 +486,9 @@ impl LodyExternalDocBridge {
         if let Some(entry) = state.open_docs.get_mut(key) {
             if let Some(tx_id) = initial_tx_id {
                 entry.last_tx_id = Some(tx_id);
+            }
+            if increment_open_count {
+                entry.open_count = entry.open_count.saturating_add(1);
             }
             let rx = entry.updates_tx.subscribe();
             if pin_raw_target {
@@ -608,6 +615,7 @@ impl LodyExternalDocBridge {
                 updates_tx,
                 forwarder_task,
                 last_tx_id: initial_tx_id,
+                open_count: 1,
             },
         );
         if pin_raw_target {
@@ -639,6 +647,7 @@ impl LodyExternalDocBridge {
             raw_doc_id,
             key,
             pin_raw_target,
+            false,
             obs,
             None,
             Vec::new(),
@@ -678,18 +687,38 @@ impl ExternalDocBridgePort for LodyExternalDocBridge {
         }
         let entry = {
             let mut state = self.state.lock();
-            if let Some(removed) = state.open_docs.remove(trimmed) {
-                if state.raw_pins.get(&removed.raw_doc_id) == Some(&removed.workspace_id) {
-                    state.raw_pins.remove(&removed.raw_doc_id);
-                }
-                Some(removed)
-            } else if let Some(pinned_ws) = state.raw_pins.remove(trimmed) {
-                let key = scoped_key(&pinned_ws, trimmed);
-                state.open_docs.remove(&key)
-            } else if let Some(ws) = state.active_workspace.clone() {
-                let key = scoped_key(&ws, trimmed);
-                state.open_docs.remove(&key)
+            let key = if state.open_docs.contains_key(trimmed) {
+                Some(trimmed.to_string())
+            } else if let Some(pinned_ws) = state.raw_pins.get(trimmed) {
+                Some(scoped_key(pinned_ws, trimmed))
             } else {
+                state
+                    .active_workspace
+                    .as_ref()
+                    .map(|ws| scoped_key(ws, trimmed))
+            };
+            if let Some(key) = key {
+                let keep_open = if let Some(entry) = state.open_docs.get_mut(&key)
+                    && entry.open_count > 1
+                {
+                    entry.open_count -= 1;
+                    true
+                } else {
+                    false
+                };
+                if keep_open {
+                    None
+                } else if let Some(removed) = state.open_docs.remove(&key) {
+                    if state.raw_pins.get(&removed.raw_doc_id) == Some(&removed.workspace_id) {
+                        state.raw_pins.remove(&removed.raw_doc_id);
+                    }
+                    Some(removed)
+                } else {
+                    state.raw_pins.remove(trimmed);
+                    None
+                }
+            } else {
+                state.raw_pins.remove(trimmed);
                 None
             }
         };

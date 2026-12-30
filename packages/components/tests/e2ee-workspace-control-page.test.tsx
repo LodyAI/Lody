@@ -1,4 +1,5 @@
 import { ConvexError } from 'convex/values';
+import { toastManager } from '../src/lib/toast';
 import { WorkspaceOwnershipTransfer } from '../src/components/settings/workspace-ownership-transfer';
 import en from '../../../locales/en.json';
 import zhCN from '../../../locales/zh_CN.json';
@@ -450,6 +451,52 @@ describe('encrypted workspace control page reading', () => {
     expect(notice()).toBeNull();
   });
 
+  it('reports a refused removal as a toast once the members page was left', async () => {
+    const before = history(vector.anchor);
+    const target = ledgerOverview(before).members.find((m) => m.role !== 'owner')!;
+    let refuse!: (error: Error) => void;
+    const remove = () => new Promise<void>((_, reject) => (refuse = reject));
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    act(() =>
+      root!.render(
+        withTestI18n(
+          <E2eeWorkspaceControlPage
+            workspaceId="w"
+            presentation="members"
+            history={before}
+            loading={false}
+            failure={null}
+            memberManagement={{ actorRole: 'owner', remove, setRole: async () => {} }}
+            diagnostics={() => '{}'}
+            onRepairLocal={vi.fn()}
+            onResetProgress={vi.fn()}
+            onLoadMore={vi.fn()}
+            onRefresh={vi.fn()}
+            onBack={vi.fn()}
+          />,
+          testI18n
+        )
+      )
+    );
+    const press = (selector: string) =>
+      act(async () => document.querySelector<HTMLElement>(selector)!.click());
+    await press(`[data-testid="e2ee-member-manage"][data-membership-id="${target.membershipId}"]`);
+    await press('[data-testid="e2ee-member-remove"]');
+    await press('[data-testid="e2ee-member-remove-confirm"]');
+    const reported = vi.spyOn(toastManager, 'add');
+    try {
+      act(() => root!.unmount());
+      root = null;
+      await act(async () => refuse(new Error('offline')));
+      expect(reported).toHaveBeenCalledTimes(1);
+      expect(String(reported.mock.calls[0]![0].title)).toContain('e2ee.members.');
+    } finally {
+      reported.mockRestore();
+    }
+  });
+
   it('hides the rotate checkbox and skips a second rotate() call when removalRotatesKey is true', async () => {
     const before = history(vector.anchor);
     const target = ledgerOverview(before).members.find((m) => m.role !== 'owner')!;
@@ -496,6 +543,10 @@ describe('encrypted workspace control page reading', () => {
       (document.querySelector('[data-testid="e2ee-member-remove"]') as HTMLElement).click()
     );
     expect(document.querySelector('[data-testid="e2ee-member-remove-rotate"]')).toBeNull();
+    expect(
+      document.querySelector('[data-testid="e2ee-member-remove-dialog"]')?.textContent
+    ).toContain('e2ee.members.removeEffectRotate');
+    expect(remove).not.toHaveBeenCalled();
     await act(async () =>
       (
         document.querySelector('[data-testid="e2ee-member-remove-confirm"]') as HTMLButtonElement
@@ -822,8 +873,12 @@ describe.each([
         (button) => button.textContent === i18n.t('workspace.transfer.confirm')
       )!;
       expect(confirm.disabled).toBe(false);
+      const addToast = vi.spyOn(toastManager, 'add');
       await act(async () => confirm.click());
-      expect(document.querySelector('[role="alert"]')?.textContent).toBe(copy[key]);
+      const reported = addToast.mock.lastCall?.[0];
+      addToast.mockRestore();
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(reported?.title).toBe(copy[key]);
       await act(async () => root!.render(null));
 
       await act(async () =>
@@ -865,10 +920,8 @@ describe.each([
           ) as HTMLButtonElement
         ).click()
       );
-      expect(
-        document.querySelector('[data-testid="e2ee-member-transfer-dialog"]')?.textContent
-      ).toContain(copy[key]);
-      expect(document.querySelector('[data-testid="e2ee-member-transfer-confirm"]')).not.toBeNull();
+      expect(document.querySelector('[data-testid="e2ee-member-transfer-dialog"]')).toBeNull();
+      expect(container!.textContent).toContain(copy[key]);
     }
   );
 });
@@ -1262,5 +1315,103 @@ describe('distinct recoverable control failures and P2 recovery UX', () => {
     expect(container.querySelector('details code')?.textContent).toBe(
       'e2ee_audit_endpoint_conflict'
     );
+  });
+
+  it('shows omitted-range placeholder, accurate toggle count, and load action for sparse snapshot history', async () => {
+    const vector = ledgerVector;
+    const full = appendLedgerHistory(
+      null,
+      {
+        workspaceId: 'w',
+        genesisHash: vector.anchor,
+        checkpoint: { headHash: vector.records[10]!.hash, length: 11 },
+        startIndex: 0,
+        nextCursor: null,
+        recordsHex: vector.records.slice(0, 11).map((record) => record.hex),
+      },
+      { workspaceId: 'w', genesisHash: vector.anchor, localPin: vector.anchor }
+    );
+    const sparse = {
+      ...full,
+      records: [full.records[0]!, full.records[9]!, full.records[10]!],
+    };
+    const onLoadFullHistory = vi.fn();
+    render({
+      presentation: 'encryption',
+      history: sparse,
+      onLoadFullHistory,
+    });
+    const toggle = container!.querySelector('[data-testid="e2ee-history-toggle"]');
+    expect(toggle?.textContent).toContain('3 / 11');
+    const omitted = container!.querySelector('[data-testid="e2ee-history-omitted"]');
+    expect(omitted?.getAttribute('data-omitted-range')).toBe('2–9');
+    expect(omitted?.textContent).toContain('e2ee.control.omittedRecords');
+    const loadBtn = container!.querySelector<HTMLButtonElement>(
+      '[data-testid="e2ee-history-load-full"]'
+    );
+    expect(loadBtn).not.toBeNull();
+    act(() => {
+      loadBtn!.click();
+    });
+    expect(onLoadFullHistory).toHaveBeenCalledTimes(1);
+
+    // Once all records are present, no omitted row is rendered and toggle shows total.
+    render({
+      presentation: 'encryption',
+      history: full,
+    });
+    expect(container!.querySelector('[data-testid="e2ee-history-omitted"]')).toBeNull();
+    expect(container!.querySelector('[data-testid="e2ee-history-toggle"]')?.textContent).toContain(
+      '11'
+    );
+    expect(
+      container!.querySelector('[data-testid="e2ee-history-toggle"]')?.textContent
+    ).not.toContain('3 / 11');
+  });
+
+  it('passes verified full history to onVerified when E2eeLedgerAudit succeeds', async () => {
+    const vector = ledgerVector;
+    const full = appendLedgerHistory(
+      null,
+      {
+        workspaceId: 'w',
+        genesisHash: vector.anchor,
+        checkpoint: { headHash: vector.records[10]!.hash, length: 11 },
+        startIndex: 0,
+        nextCursor: null,
+        recordsHex: vector.records.slice(0, 11).map((record) => record.hex),
+      },
+      { workspaceId: 'w', genesisHash: vector.anchor, localPin: vector.anchor }
+    );
+    const onVerified = vi.fn();
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () =>
+      root!.render(
+        withTestI18n(
+          <E2eeLedgerAudit
+            workspaceId="w"
+            history={full}
+            read={async () => ({
+              workspaceId: 'w',
+              genesisHash: vector.anchor,
+              checkpoint: { headHash: vector.records[10]!.hash, length: 11 },
+              startIndex: 0,
+              nextCursor: null,
+              recordsHex: vector.records.slice(0, 11).map((record) => record.hex),
+            })}
+            onVerified={onVerified}
+          />,
+          testI18n
+        )
+      )
+    );
+    await act(async () => {
+      button('e2ee.audit.start')!.click();
+      await Promise.resolve();
+    });
+    expect(onVerified).toHaveBeenCalledTimes(1);
+    expect(onVerified.mock.calls[0]![0].records).toHaveLength(11);
   });
 });

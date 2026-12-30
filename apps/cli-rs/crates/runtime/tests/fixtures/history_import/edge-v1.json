@@ -1673,6 +1673,19 @@
        {
         "type": "content",
         "content": {
+         "type": "image",
+         "data": "",
+         "mimeType": "image/png",
+         "_meta": {
+          "lody": {
+           "imageOmitted": true
+          }
+         }
+        }
+       },
+       {
+        "type": "content",
+        "content": {
          "type": "audio",
          "data": "",
          "mimeType": "audio/wav"
@@ -1686,6 +1699,19 @@
           "uri": "",
           "blob": "",
           "mimeType": "text/plain"
+         }
+        }
+       },
+       {
+        "type": "content",
+        "content": {
+         "type": "image",
+         "data": "",
+         "mimeType": "image/png",
+         "_meta": {
+          "lody": {
+           "imageOmitted": true
+          }
          }
         }
        },

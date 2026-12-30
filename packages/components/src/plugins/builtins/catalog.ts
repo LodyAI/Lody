@@ -150,7 +150,7 @@ export function builtinClientCatalog(
     builtin(
       {
         id: 'instabox',
-        version: '0.1.1',
+        version: '0.1.2',
         title: 'InstaBox sandboxes',
         description:
           'Runs Sessions in an InstaBox cloud sandbox: creates the box, wakes it on demand and lets it suspend when idle.',
@@ -167,7 +167,7 @@ export function builtinClientCatalog(
             type: 'secret',
             label: 'Machine pairing token',
             description:
-              'One-time lody_pair_ token from Add machine, used the first time a sandbox boots.',
+              'Optional override. Leave empty to pair automatically with the current workspace.',
           },
           templateId: {
             type: 'string',

@@ -1,6 +1,7 @@
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
+  PROTOCOL_VERSION,
   connectEngine,
   connectSocketTransport,
   engineIsOlder,
@@ -528,8 +529,22 @@ export const REQUIRED_NATIVE_ENGINE_CAPABILITIES: readonly string[] = [
   ]),
 ];
 
+/** Whether the serving host speaks an earlier protocol, which this client cannot attach to. */
+async function speaksEarlierProtocol(dataDir: string): Promise<boolean> {
+  const raw = await readFile(join(dataDir, 'engine.json'), 'utf8').catch(() => '{}');
+  try {
+    const protocol = (JSON.parse(raw) as { protocol_version?: unknown }).protocol_version;
+    return typeof protocol === 'number' && protocol < PROTOCOL_VERSION;
+  } catch {
+    return false;
+  }
+}
+
 async function openTransport(dataDir: string) {
-  const endpoint = await readEngineEndpoint(dataDir);
+  const endpoint = await readEngineEndpoint(dataDir).catch(async (error: unknown) => {
+    if (await speaksEarlierProtocol(dataDir)) throw new OutdatedHostError(undefined);
+    throw error;
+  });
   if (!engineSatisfies(endpoint, REQUIRED_NATIVE_ENGINE_CAPABILITIES))
     throw new OutdatedHostError(endpoint.build);
   return connectSocketTransport(endpoint.socket);
@@ -1448,6 +1463,12 @@ export type NativeRoostV04Query =
       readonly limit: number;
     };
 
+/**
+ * Public ID of the writer whose turns a call may extend. An object, not bare bytes, so that a stored
+ * wire v1 seed cannot be passed by mistake: every frame publishes its owner.
+ */
+export type NativeRoostOwner = { readonly ownerId: Uint8Array };
+
 export type NativeRoostRepoClient = RepoClient & {
   roostRead(
     namespace: string,
@@ -1457,7 +1478,7 @@ export type NativeRoostRepoClient = RepoClient & {
   roostWriteBatch(
     namespace: string,
     room: RoomKey,
-    writerSeed: Uint8Array,
+    owner: NativeRoostOwner,
     writes: readonly NativeRoostBatchWrite[],
     options?: NativeRoostWriteBatchOptions
   ): Promise<NativeRoostWriteBatchResult>;

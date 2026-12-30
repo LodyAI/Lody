@@ -22,8 +22,8 @@ Roost 会话历史迁入工作区统一流，由 Web 浏览器、手机 WebView 
 - **逻辑追加分帧**：每次 Durable Streams 追加作为单个逻辑消息落盘，内含 `N >= 1` 个非空 Roost 线缆项，按 `@loro-dev/streams-crdt` 的 `encodeItems` 格式编码：大端 `u32` 长度前缀加原始项字节顺序拼接（`u32be(len) || item`）。拒绝空批次与零字节项。
 - **倒序读取**：读取端先通过 `readBackwardMessages()` 还原完整的逻辑消息边界，再执行 `decodeItems`（加密流先解密再 `decodeItems`），不再跨页拼接原始字节流。
 - **大小上限**（定义于 [`roost-stream-format.ts`](../packages/shared/src/roost-stream-format.ts)）：
-  - **协议读取上限**：`ROOST_STREAM_MAX_CONTENT_BYTES = 16 MiB`（`16,777,216` 字节），与 `@lody/e2ee-core` 的 `MAX_CONTENT_BYTES` 及 `@loro-dev/streams-crdt` 的 `DEFAULT_EXPLICIT_MAX_BATCH_PLAINTEXT_BYTES` 对齐。
-  - **写入端单批预算**：`ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES = 16 MiB - 4 KiB`（`16,773,120` 字节），预留 `ROOST_STREAM_MAX_SEAL_OVERHEAD_BYTES = 4096` 字节，确保加密后的线缆批次（`+190 B`）始终满足 `admitStreamsUpdateBatchEffect` 的 16 MiB 上限。
+  - **协议读取上限**：`ROOST_STREAM_MAX_CONTENT_BYTES = 16 MiB`（`16,777,216` 字节），与 `@loro-dev/streams-crdt` 的 `DEFAULT_EXPLICIT_MAX_BATCH_PLAINTEXT_BYTES` 对齐。
+  - **写入端单批预算**：`ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES = 16 MiB - 4 KiB`（`16,773,120` 字节），预留 `ROOST_STREAM_MAX_SEAL_OVERHEAD_BYTES = 4096` 字节，确保加密后的线缆批次（`+190 B`）始终不超过上述 16 MiB 上限。
 
 ## 加密线缆格式（`LSCE v2` + content-v1）
 
@@ -38,7 +38,7 @@ Roost 会话历史迁入工作区统一流，由 Web 浏览器、手机 WebView 
 
 ## 范围与验证边界
 
-- 本规范锁定明文与第二段 A（Stage 2A）加密 Roost 同步（`lody` / `lody-ec`、`@loro-dev/roost` `0.4.0` 与 `specs/native-engine-cloud-e2ee.zh.md` 第 7 节）共用的线缆与密码学契约。
+- 本规范锁定明文与第二段 A（Stage 2A）加密 Roost 同步（`lody` / `lody-ec`、Roost 线上格式 v1 与 v2 的条目，以及 `specs/native-engine-cloud-e2ee.zh.md` 第 7 节）共用的线缆与密码学契约。
 - 本次验证覆盖真实 `e2ee-core` 密码学实现、纯 Python 独立生成的合成测试向量，以及 `@loro-dev/streams-crdt/effect` `makeDurableStream` 的内存 HTTP 端到端测试；不含线上 Streams 服务端或 Rust 引擎的实机运行验证。
 
 ## 证据

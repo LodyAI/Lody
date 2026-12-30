@@ -11,7 +11,8 @@ struct Reply {
 }
 
 // Decode the required WorkspaceRepository fields, but never expose configuration
-// scripts, private metadata or arbitrary response fields through discovery.
+// scripts, private metadata or arbitrary response fields through discovery. Only
+// `worktree_script` returns a script, to the machine that is about to run it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Repository {
@@ -22,6 +23,10 @@ struct Repository {
     private: bool,
     full_name: String,
     default_branch: Option<String>,
+    #[serde(default)]
+    worktree_setup: Option<serde_json::Value>,
+    #[serde(default)]
+    worktree_cleanup: Option<serde_json::Value>,
 }
 
 async fn enabled_repositories(
@@ -127,6 +132,25 @@ pub(crate) async fn authorize_checkout(
     }))
 }
 
+pub(crate) async fn worktree_script(
+    client: &ConvexAsyncClient,
+    token: &str,
+    workspace: &WorkspaceId,
+    requester: &UserId,
+    repo: &str,
+    phase: &str,
+) -> PortResult<Option<serde_json::Value>> {
+    Ok(enabled_repositories(client, token, workspace, requester)
+        .await?
+        .into_iter()
+        .find(|row| row.full_name.eq_ignore_ascii_case(repo))
+        .and_then(|row| match phase {
+            "setup" => row.worktree_setup,
+            "cleanup" => row.worktree_cleanup,
+            _ => None,
+        }))
+}
+
 pub(crate) async fn list_github_repositories(
     client: &ConvexAsyncClient,
     token: &str,
@@ -153,4 +177,57 @@ pub(crate) async fn list_github_repositories(
             })
         })
         .collect()
+}
+
+pub(crate) async fn probe_github_branches(
+    client: &ConvexAsyncClient,
+    token: &str,
+    workspace: &WorkspaceId,
+    requester: &UserId,
+    repo: &str,
+    branches: &[&str],
+) -> PortResult<Vec<Option<bool>>> {
+    if !GithubRepository::valid_full_name(repo) {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Invalid GitHub repository",
+        ));
+    }
+    if branches.is_empty() {
+        return Ok(Vec::new());
+    }
+    let credential = authorize_checkout(client, token, workspace, requester, repo).await?;
+    let repo_name = credential.as_ref().map_or(repo, |c| c.repository.as_str());
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|_| PortError::new(PortErrorKind::Unavailable, "HTTP client unavailable"))?;
+
+    let mut results = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let encoded_branch = branch
+            .split('/')
+            .map(lody_ports::encode_uri_component)
+            .collect::<Vec<_>>()
+            .join("/");
+        let url = format!("https://api.github.com/repos/{repo_name}/branches/{encoded_branch}");
+        let mut req = http
+            .get(url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("User-Agent", "Lody-CLI");
+        if let Some(cred) = &credential {
+            req = req.header("Authorization", format!("Bearer {}", cred.token));
+        }
+        let verdict = match req.send().await {
+            Ok(resp) => match resp.status().as_u16() {
+                200 => Some(true),
+                404 => Some(false),
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        results.push(verdict);
+    }
+    Ok(results)
 }

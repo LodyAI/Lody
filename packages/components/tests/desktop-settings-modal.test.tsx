@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Provider, createStore, type Store } from 'jotai';
 
 import {
@@ -17,8 +17,14 @@ import {
   SettingsModalNav,
   SettingsPaneTitle,
 } from '../src/components/settings/desktop-settings-modal';
+import { preloadSettingsPanel } from '../src/components/settings/settings-code';
+import { SettingsPaneHeaderProvider } from '../src/components/settings/settings-page-header';
 import { SettingsSubpageRow } from '../src/components/settings/settings-subpage-row';
-import { ProjectSettingsView } from '../src/components/settings/project-settings';
+import {
+  ProjectSettingsView,
+  type ProjectSettingsSection,
+} from '../src/components/settings/project-settings';
+import type { LocalProjectId, MachineId } from '@lody/shared';
 import { AuthenticatedConvexContext } from '../src/hooks/use-authenticated-convex';
 import { ForceDesktopLayoutProvider } from '../src/hooks/use-mobile';
 import { StableSessionContext } from '../src/hooks/useStableSession';
@@ -59,6 +65,10 @@ describe('desktop settings navigation', () => {
   let root: Root | undefined;
   let container: HTMLDivElement | undefined;
   let store: Store;
+
+  beforeAll(async () => {
+    await Promise.all([preloadSettingsPanel('preferences'), preloadSettingsPanel('about')]);
+  }, 15_000);
 
   beforeEach(async () => {
     await initI18n('en');
@@ -192,7 +202,7 @@ describe('desktop settings navigation', () => {
     expect(container!.textContent).toBe('');
   });
 
-  it('offers the GitHub connection row on Projects only until GitHub repositories are listed', async () => {
+  it('does not duplicate the Git integrations row on Projects when empty and offers Manage GitHub connection once repositories are listed', async () => {
     const projects = (
       githubSections: Parameters<typeof ProjectSettingsView>[0]['githubSections']
     ) => (
@@ -207,7 +217,8 @@ describe('desktop settings navigation', () => {
       </ForceDesktopLayoutProvider>
     );
     await renderInPlatform(projects([]));
-    expect(container!.querySelector('[data-settings-subpage="github"]')).not.toBeNull();
+    expect(container!.querySelector('[data-settings-subpage="github"]')).toBeNull();
+    expect(container!.textContent).not.toContain('Git integrations');
 
     await act(async () => root?.unmount());
     container?.remove();
@@ -230,14 +241,198 @@ describe('desktop settings navigation', () => {
     expect(container!.textContent).toContain('Manage GitHub connection');
   });
 
+  it('drills into a project in-pane with breadcrumb and lead slots instead of stacking a dialog', async () => {
+    const sections: ProjectSettingsSection[] = [
+      {
+        machineId: 'machine-1' as MachineId,
+        machineName: 'MacBook Pro',
+        sharedWithTeam: false,
+        rows: [
+          {
+            key: 'machine-1:proj-1',
+            machineId: 'machine-1' as MachineId,
+            machineName: 'MacBook Pro',
+            shell: 'bash',
+            project: {
+              id: 'proj-1' as LocalProjectId,
+              name: 'Lody',
+              rootPath: '/Users/zoe/Workspaces/lody',
+            },
+            sharing: {
+              kind: 'toggleable',
+              sharedWithTeam: false,
+              machineSharedWithTeam: true,
+              isUpdating: false,
+            },
+            conversationCount: 3,
+            worktreeSetup: { scripts: {} },
+            isWorktreeSetupLoading: false,
+            isWorktreeSetupSaving: false,
+            worktreeSetupError: null,
+            worktreeCleanup: { scripts: {} },
+            isWorktreeCleanupLoading: false,
+            isWorktreeCleanupSaving: false,
+            worktreeCleanupError: null,
+            historyImports: [],
+          },
+        ],
+      },
+    ];
+
+    const breadcrumbHost = document.createElement('div');
+    const actionsHost = document.createElement('div');
+    const leadHost = document.createElement('p');
+    const paneHost = document.createElement('div');
+    let breadcrumbActive = false;
+
+    await renderInPlatform(
+      <SettingsPaneHeaderProvider
+        value={{
+          actions: actionsHost,
+          lead: leadHost,
+          pane: paneHost,
+          breadcrumb: breadcrumbHost,
+          parentLabel: 'Projects',
+          setBreadcrumbActive: (active) => {
+            breadcrumbActive = active;
+          },
+        }}
+      >
+        <ForceDesktopLayoutProvider>
+          <ProjectSettingsView
+            sections={sections}
+            githubSections={[]}
+            isLoading={false}
+            githubProjectsLoading={false}
+            onAddLocalProject={() => {}}
+          />
+        </ForceDesktopLayoutProvider>
+      </SettingsPaneHeaderProvider>
+    );
+
+    expect(breadcrumbActive).toBe(false);
+    expect(actionsHost.textContent).toContain('Add project');
+
+    const projectButton = Array.from(container!.querySelectorAll('button')).find((el) =>
+      el.textContent?.includes('Lody')
+    );
+    expect(projectButton).toBeDefined();
+
+    await act(async () => projectButton!.click());
+
+    // In-pane drill-down: zero stacked modal dialogs, breadcrumb & lead portaled into pane header.
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(breadcrumbActive).toBe(true);
+    expect(breadcrumbHost.textContent).toBe('ProjectsLody');
+    expect(leadHost.textContent).toContain('/Users/zoe/Workspaces/lody');
+    expect(leadHost.textContent).toContain('MacBook Pro');
+    expect(actionsHost.textContent).toBe('');
+    expect(container!.querySelector('h2')).toBeNull();
+    expect(container!.querySelector('[role="tablist"]')).not.toBeNull();
+
+    // Clicking the parent breadcrumb returns to the project list.
+    const backBreadcrumb = breadcrumbHost.querySelector('button');
+    expect(backBreadcrumb?.textContent).toBe('Projects');
+    await act(async () => backBreadcrumb!.click());
+
+    expect(breadcrumbActive).toBe(false);
+    expect(actionsHost.textContent).toContain('Add project');
+    expect(container!.textContent).toContain('MacBook Pro');
+  });
+
+  it('uses an inline Back button outside the Settings pane and avoids duplicate empty-state Add buttons', async () => {
+    const actionsHost = document.createElement('div');
+    await renderInPlatform(
+      <SettingsPaneHeaderProvider
+        value={{
+          actions: actionsHost,
+          lead: document.createElement('p'),
+          pane: document.createElement('div'),
+          breadcrumb: document.createElement('div'),
+          parentLabel: 'Projects',
+        }}
+      >
+        <ForceDesktopLayoutProvider>
+          <ProjectSettingsView
+            sections={[]}
+            githubSections={[]}
+            isLoading={false}
+            githubProjectsLoading={false}
+            onAddLocalProject={() => {}}
+          />
+        </ForceDesktopLayoutProvider>
+      </SettingsPaneHeaderProvider>
+    );
+
+    // Empty state carries the single Add project action; header actions stay empty.
+    expect(actionsHost.textContent).toBe('');
+    const addButtons = Array.from(container!.querySelectorAll('button')).filter((el) =>
+      el.textContent?.includes('Add project')
+    );
+    expect(addButtons).toHaveLength(1);
+
+    await act(async () => root?.unmount());
+    container?.remove();
+
+    await renderInPlatform(
+      <ForceDesktopLayoutProvider>
+        <ProjectSettingsView
+          sections={[]}
+          githubSections={[
+            {
+              owner: 'lody-dev',
+              rows: [
+                {
+                  key: 'github:lody-dev/lody',
+                  owner: 'lody-dev',
+                  name: 'lody',
+                  repoFullName: 'lody-dev/lody',
+                  private: true,
+                  worktreeSetup: { scripts: {} },
+                  isWorktreeSetupSaving: false,
+                  worktreeSetupError: null,
+                  worktreeCleanup: { scripts: {} },
+                  isWorktreeCleanupSaving: false,
+                  worktreeCleanupError: null,
+                },
+              ],
+            },
+          ]}
+          isLoading={false}
+          githubProjectsLoading={false}
+        />
+      </ForceDesktopLayoutProvider>
+    );
+
+    const repoButton = Array.from(container!.querySelectorAll('button')).find((el) =>
+      el.textContent?.includes('lody')
+    )!;
+    await act(async () => repoButton.click());
+
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    const backBtn = Array.from(container!.querySelectorAll('button')).find(
+      (el) => el.textContent === 'Projects'
+    );
+    expect(backBtn).toBeDefined();
+    expect(container!.querySelector('h2')?.textContent).toBe('lody');
+
+    await act(async () => backBtn!.click());
+    expect(container!.querySelector('h2')?.textContent).toBe('Projects');
+  });
+
   it('closes DesktopSettingsModal on browser popstate while staying open across initial mount', async () => {
     store.set(settingsDialogOpenAtom, true);
     store.set(settingsPluginTargetAtom, { pluginId: 'demo-plugin' });
-    const testPlatform = {
+    const unexpectedCloudCommand = async () => {
+      throw new Error('Navigating settings must not run a cloud command');
+    };
+    const testPlatform: PlatformProvider = {
       ...TEST_CLOUD_PLATFORM,
       cloudApi: {
-        ...TEST_CLOUD_PLATFORM.cloudApi!,
-        useQuery: () => undefined as never,
+        useQuery: () => undefined,
+        useOptionalAuthenticatedQuery: () => ({ data: undefined, error: null, retry: () => {} }),
+        useMutation: () => unexpectedCloudCommand,
+        useAction: () => unexpectedCloudCommand,
       },
     };
     container = document.createElement('div');
@@ -279,6 +474,21 @@ describe('desktop settings navigation', () => {
 
     expect(store.get(settingsDialogOpenAtom)).toBe(true);
     expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+
+    // Header lives inside the scroll viewport so it scrolls with page content,
+    // and switching tabs resets scrollTop so the next tab's header stays visible.
+    const viewport = document.body.querySelector<HTMLDivElement>('[data-scroll-area-viewport]');
+    expect(viewport).not.toBeNull();
+    expect(viewport!.querySelector('header')).not.toBeNull();
+    viewport!.scrollTop = 320;
+    expect(viewport!.scrollTop).toBe(320);
+
+    await act(async () => {
+      store.set(settingsActiveTabAtom, 'about');
+      await preloadSettingsPanel('about');
+    });
+    expect(viewport!.querySelector('[aria-label="Share app usage data"]')).not.toBeNull();
+    expect(viewport!.scrollTop).toBe(0);
 
     await act(async () => {
       window.dispatchEvent(new PopStateEvent('popstate'));

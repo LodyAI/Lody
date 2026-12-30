@@ -7,6 +7,7 @@ import {
   InstaboxAdoptInputSchema,
   InstaboxAwakeResultSchema,
   InstaboxEmptyInputSchema,
+  InstaboxInstallDaemonInputSchema,
   InstaboxInstallResultSchema,
   InstaboxProvisionInputSchema,
   InstaboxSandboxSchema,
@@ -213,19 +214,23 @@ function startDaemonCommand(config: InstaboxConfig): string {
   ].join('\n');
 }
 
-function bootstrapPayload(config: InstaboxConfig): {
+function bootstrapPayload(
+  config: InstaboxConfig,
+  overrideToken?: string
+): {
   cmd: string;
   envs?: Readonly<Record<string, string>>;
 } {
   if (config.bootstrapCommand) return { cmd: config.bootstrapCommand };
   const installer = new URL('/install.sh', DEFAULT_RUNTIME_ARTIFACTS_BASE_URL).href;
-  if (config.registrationToken) {
+  const token = overrideToken?.trim() || config.registrationToken;
+  if (token) {
     return {
       cmd:
         'curl -fsSL ' +
         shellQuote(installer) +
         ' | sh -s -- --channel \'stable\' --auth "$LODY_BOOTSTRAP_AUTH"',
-      envs: { LODY_BOOTSTRAP_AUTH: config.registrationToken },
+      envs: { LODY_BOOTSTRAP_AUTH: token },
     };
   }
   return {
@@ -239,31 +244,43 @@ function bootstrapPayload(config: InstaboxConfig): {
  * bootstrap is still running, reattaches to its log instead of spawning a second
  * concurrent install.
  */
-function detachedBootstrapCommand(innerCmd: string, waitSeconds: number): string {
-  const runner =
-    '( ' + innerCmd + ' ); rc=$?; printf "%s\\n" "$rc" > "$HOME/.lody/extension-bootstrap.exit"';
+function detachedBootstrapCommand(
+  innerCmd: string,
+  waitSeconds: number,
+  options: { attachOnly?: boolean } = {}
+): string {
   const lines = [
     'mkdir -p "$HOME/.lody"',
     'LOG="$HOME/.lody/extension-bootstrap.log"',
     'EXIT_FILE="$HOME/.lody/extension-bootstrap.exit"',
     'PID_FILE="$HOME/.lody/extension-bootstrap.pid"',
-    'if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then',
-    '  :',
-    'else',
-    '  rm -f "$EXIT_FILE"',
-    `  nohup bash -lc ${shellQuote(runner)} >"$LOG" 2>&1 </dev/null &`,
-    '  printf "%s\\n" "$!" > "$PID_FILE"',
-    'fi',
   ];
+  if (!options.attachOnly) {
+    const runner =
+      '( ' + innerCmd + ' ); rc=$?; printf "%s\\n" "$rc" > "$HOME/.lody/extension-bootstrap.exit"';
+    lines.push(
+      'if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then',
+      '  :',
+      'else',
+      '  rm -f "$EXIT_FILE"',
+      `  nohup bash -lc ${shellQuote(runner)} >"$LOG" 2>&1 </dev/null &`,
+      '  printf "%s\\n" "$!" > "$PID_FILE"',
+      'fi'
+    );
+  }
   if (waitSeconds > 0) {
     lines.push(
-      `i=0; while [ "$i" -lt ${waitSeconds} ] && [ ! -f "$EXIT_FILE" ]; do sleep 1; i=$((i + 1)); done`,
+      `i=0; while [ "$i" -lt ${waitSeconds} ] && [ ! -f "$EXIT_FILE" ] && [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; do sleep 1; i=$((i + 1)); done`,
       'if [ -f "$EXIT_FILE" ]; then',
       '  rc="$(cat "$EXIT_FILE" 2>/dev/null || echo 1)"',
       '  tail -c 2000 "$LOG" 2>/dev/null || true',
       '  exit "$rc"',
       'fi',
-      `printf '%s\\n' ${shellQuote(BOOTSTRAP_RUNNING_MARKER)}`,
+      'if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then',
+      `  printf '%s\\n' ${shellQuote(BOOTSTRAP_RUNNING_MARKER)}`,
+      '  tail -c 2000 "$LOG" 2>/dev/null || true',
+      '  exit 0',
+      'fi',
       'tail -c 2000 "$LOG" 2>/dev/null || true',
       'exit 0'
     );
@@ -401,7 +418,7 @@ export const instaboxMachine = defineMachinePlugin((machine) => {
       }
 
       if (machineState && isMachineReady(machineState)) {
-        const payload = bootstrapPayload(config);
+        const payload = bootstrapPayload(config, input.registrationToken);
         await client.exec(sandboxId, {
           cmd: detachedBootstrapCommand(payload.cmd, 0),
           timeoutSeconds: 15,
@@ -503,10 +520,10 @@ export const instaboxMachine = defineMachinePlugin((machine) => {
 
   machine.mutation(
     defineMutation('machine', INSTABOX_DESCRIPTOR_IDS.installDaemon, {
-      input: InstaboxEmptyInputSchema,
+      input: InstaboxInstallDaemonInputSchema,
       output: InstaboxInstallResultSchema,
     }),
-    async (ctx) => {
+    async (ctx, input) => {
       const config = readConfig(ctx.config);
       const client = clientFor(ctx);
       const sandboxId = await readSandboxId(ctx);
@@ -515,11 +532,12 @@ export const instaboxMachine = defineMachinePlugin((machine) => {
       if (!isMachineReady(current)) {
         throw new Error('Wake the sandbox before installing the daemon');
       }
-      const payload = bootstrapPayload(config);
+      const attachOnly = input.attachOnly === true;
+      const payload = bootstrapPayload(config, input.registrationToken);
       const result = await client.exec(sandboxId, {
-        cmd: detachedBootstrapCommand(payload.cmd, INSTALL_WAIT_SECONDS),
+        cmd: detachedBootstrapCommand(payload.cmd, INSTALL_WAIT_SECONDS, { attachOnly }),
         timeoutSeconds: INSTALL_WAIT_SECONDS + 10,
-        ...(payload.envs ? { envs: payload.envs } : {}),
+        ...(!attachOnly && payload.envs ? { envs: payload.envs } : {}),
       });
       const combined = (result.stdout ?? '') + (result.stderr ?? '');
       if (combined.startsWith(BOOTSTRAP_RUNNING_MARKER)) {

@@ -397,6 +397,26 @@ describe('GenuiSurface diagnostics reporting', () => {
     expect(reports).toHaveLength(0);
   });
 
+  it('renders an accessible GenuiErrorView with heading icon and diagnostic lines when no fallback is provided', async () => {
+    await act(async () => {
+      root?.render(
+        withTestI18n(
+          createElement(GenuiSurface, {
+            code: '<Card><Progres /></Card>',
+            surfaceId: 'genui@error-view',
+          }),
+          testI18n
+        )
+      );
+    });
+
+    const alert = container?.querySelector('[data-genui-error][role="alert"]');
+    expect(alert).not.toBeNull();
+    expect(alert?.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+    expect(alert?.textContent).toContain('This block could not be rendered.');
+    expect(alert?.textContent).toContain("catalog: unknown component 'Progres'");
+  });
+
   it('deduplicates a remounted broken surface through the queue', async () => {
     const queue = createGenuiDiagnosticsQueue();
     const code = '<Card><Progres /></Card>';
@@ -629,6 +649,7 @@ describe('createGenuiCapabilities and event-only guard', () => {
     const files: string[] = [];
     const sessions: Array<{ sessionId: string; workspaceId?: string }> = [];
     const todays: Array<{ workspaceId: string; userId: string; date: string; focus?: string }> = [];
+    const connectorSetups: Array<{ pluginId: string; mode: string; connectionId?: string }> = [];
     const downloads: Array<{ filename: string; content: string; mimeType: string }> = [];
     const toasts: Array<{ message: string; tone: string }> = [];
     let failCopy = false;
@@ -646,6 +667,7 @@ describe('createGenuiCapabilities and event-only guard', () => {
       openFile: (f) => void files.push(f),
       openSession: (s) => void sessions.push(s),
       openToday: (t) => void todays.push(t),
+      openConnectorSetup: (req) => void connectorSetups.push(req),
       downloadFile: (filename, content, mimeType) =>
         void downloads.push({ filename, content, mimeType }),
       showToast: (message, tone) => void toasts.push({ message, tone }),
@@ -697,6 +719,24 @@ describe('createGenuiCapabilities and event-only guard', () => {
       { workspaceId: 'ws-1', userId: 'user-1', date: '2026-12-20' },
       { workspaceId: 'ws-2', userId: 'user-2', date: '2026-12-21' },
       { workspaceId: 'ws-1', userId: 'user-3', date: '2026-12-22' },
+    ]);
+
+    caps.openConnectorSetup('discord');
+    caps.openConnectorSetup({ pluginId: 'feishu' });
+    caps.openConnectorSetup({ pluginId: 'discord', mode: 'pairing', connectionId: 'conn_1' });
+    caps.openConnectorSetup({
+      pluginId: 'discord',
+      mode: 'credentials',
+      botId: 'bot:specialist:u1:abc',
+    });
+    caps.openConnectorSetup({ pluginId: '../etc/passwd', mode: 'credentials' });
+    caps.openConnectorSetup({ pluginId: 'discord', mode: 'invalid_mode' });
+    caps.openConnectorSetup(null);
+    expect(connectorSetups).toEqual([
+      { pluginId: 'discord', mode: 'credentials' },
+      { pluginId: 'feishu', mode: 'credentials' },
+      { pluginId: 'discord', mode: 'pairing', connectionId: 'conn_1' },
+      { pluginId: 'discord', mode: 'credentials', botId: 'bot:specialist:u1:abc' },
     ]);
 
     caps.downloadText('../report:2026.csv', 'a,b\n1,2');
@@ -784,10 +824,7 @@ describe('createGenuiCapabilities and event-only guard', () => {
         createElement(
           GenuiStateContext.Provider,
           { value: tracker.record },
-          withTestI18n(
-            createElement(GenuiSurface, { code, surfaceId: 'msg-1/genui@42' }),
-            testI18n
-          )
+          withTestI18n(createElement(GenuiSurface, { code, surfaceId: 'msg-1/genui@42' }), testI18n)
         )
       );
     });
@@ -846,7 +883,9 @@ describe('createGenuiCapabilities and event-only guard', () => {
   <Text data-out>{v ? 'ON' : 'OFF'}:{text}</Text>
 </Column>`;
     await act(async () => {
-      root?.render(withTestI18n(createElement(GenuiSurface, { code, surfaceId: 'legacy-compat' }), testI18n));
+      root?.render(
+        withTestI18n(createElement(GenuiSurface, { code, surfaceId: 'legacy-compat' }), testI18n)
+      );
     });
     expect(container!.textContent).toContain('OFF:');
     const sw = container!.querySelector('button[role="switch"]') as HTMLButtonElement | null;

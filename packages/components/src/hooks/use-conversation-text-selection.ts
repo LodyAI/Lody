@@ -1,5 +1,6 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useLayoutEffect,
   useMemo,
@@ -79,6 +80,10 @@ export function useConversationTextSelection<T>({
   });
 
   const reconcile = useRef<(() => void) | undefined>(undefined);
+  const clearSelectionRef = useRef<(() => void) | undefined>(undefined);
+  const clearSelection = useCallback(() => {
+    clearSelectionRef.current?.();
+  }, []);
   useLayoutEffect(() => {
     if (!viewport) return undefined;
     const doc = viewport.ownerDocument;
@@ -199,7 +204,11 @@ export function useConversationTextSelection<T>({
       if (range) retainSelection(range);
       else if (!pointerDown) release();
     };
-    const onSelectionChange = () => flushSync(syncSelection);
+    const onSelectionChange = () => {
+      if (selectionRange() || (!pointerDown && retained.current.size > 0)) {
+        flushSync(syncSelection);
+      }
+    };
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target;
       if (!(target instanceof Element)) return;
@@ -211,23 +220,33 @@ export function useConversationTextSelection<T>({
         )
       ) {
         // An OS/context menu can leave the range live while focus changes.
-        if (!selectionRange()) flushSync(release);
+        if (!selectionRange() && retained.current.size > 0) flushSync(release);
         return;
       }
       pointerDown = true;
-      flushSync(() => {
-        if (!selectionRange()) release();
-        retain(index, index);
-      });
+      // Do not eagerly retain on pointerdown: plain clicks, scrolling, and
+      // horizontal code/table swipes would otherwise freeze streaming output and
+      // force synchronous flushSync commits on every touch/click. `selectstart`
+      // and `selectionchange` retain as soon as a real text selection starts.
+      if (!selectionRange() && retained.current.size > 0) {
+        flushSync(release);
+      }
     };
     const onPointerUp = () => {
       pointerDown = false;
-      flushSync(syncSelection);
+      if (selectionRange() || retained.current.size > 0) {
+        flushSync(syncSelection);
+      }
     };
     const onPointerCancel = () => {
       pointerDown = false;
-      // iOS can cancel the pointer as native long-press selection takes over.
-      // Keep the bounded armed turn until selectionchange or the next interaction.
+      // A touch gesture cancelled by native scrolling (including horizontal
+      // swipes inside nested code blocks or tables) has no selection range:
+      // release any armed hold so streaming prose and follow-output never freeze.
+      // If native long-press selection forms a range, `selectionchange` retains it.
+      if (!selectionRange() && retained.current.size > 0) {
+        flushSync(release);
+      }
     };
     const onSelectStart = (event: Event) => {
       const index = rowIndex(event.target instanceof Node ? event.target : null);
@@ -297,6 +316,10 @@ export function useConversationTextSelection<T>({
       }
     };
     reconcile.current = reconcileRetained;
+    clearSelectionRef.current = () => {
+      if (selectionRange()) doc.getSelection()?.removeAllRanges();
+      release();
+    };
     const unsubscribe = view?.subscribe((change) => {
       if (change.kind === 'structure') reconcileRetained();
     });
@@ -312,6 +335,7 @@ export function useConversationTextSelection<T>({
     return () => {
       disposed = true;
       reconcile.current = undefined;
+      clearSelectionRef.current = undefined;
       unsubscribe?.();
       doc.removeEventListener('pointerdown', onPointerDown, true);
       doc.removeEventListener('pointerup', onPointerUp, true);
@@ -329,7 +353,7 @@ export function useConversationTextSelection<T>({
   }, [view, rows]);
 
   if (!retained.current.size)
-    return { activeRef, keepMounted: [], holds: new Map<string, T>(), version };
+    return { activeRef, clearSelection, keepMounted: [], holds: new Map<string, T>(), version };
   for (const row of rows) {
     const turn = retained.current.get(row.turnId);
     if (turn && turn.snapshot === undefined && row.ready && !row.local)
@@ -340,5 +364,5 @@ export function useConversationTextSelection<T>({
     retained.current.has(row.turnId) ? [index + leadingRowCount] : []
   );
   const holds = new Map([...retained.current].map(([id, turn]) => [id, turn.snapshot]));
-  return { activeRef, keepMounted, holds, version };
+  return { activeRef, clearSelection, keepMounted, holds, version };
 }

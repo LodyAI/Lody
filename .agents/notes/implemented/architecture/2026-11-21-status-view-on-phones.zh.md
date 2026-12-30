@@ -65,6 +65,8 @@ type StatusViewRow = {
   idle: boolean; // 进行中或置顶、7 天以上无动态、不在运行也不在等待；只用于显示
   canManage: boolean; // 稍后 / 已完成 / 移回进行中 / 在进行中排序
   canPrefer: boolean; // pin、取消 pin、pin 位置
+  followsParent: boolean; // 位置由父对话决定：没有自己的稍后、pin、分组和顺序
+  placeholderParentId: string | null; // 「已完成」顶层行：它那条还没完成的父对话
 };
 ```
 
@@ -104,10 +106,10 @@ type StatusViewCommand =
 （`null` 表示清除字段），以及 pin 分组行的写入或删除。状态无法满足的命令（未知行、缺少权限、已过去
 的稍后时间）不规划任何写入，而不是只写一部分。移动命令给出落在哪一行前面，所以调用方的列表即使过期，
 也按规划方的顺序解析。规划沿用桌面规则：每次移动一个带 jitter 的键，为落点上方没有键的行补键，在
-进行中排序时为已到期的稍后条目落地真实的键，把行拖进进行中时一并恢复它的 opened-by 子对话，
+进行中排序时为已到期的稍后条目落地真实的键，位置由父对话决定的行不能单独放置，
 `settledAt = max(now, lastMessageAt)`，取消 pin 保留 `orderKey`。
 
-**测试样例** — `vectors/layout.json`（13 个用例）和 `vectors/commands.json`（38 个用例，固定的
+**测试样例** — `vectors/layout.json`（16 个用例）和 `vectors/commands.json`（49 个用例，固定的
 `nowMs` 和随机字节）在 `packages/shared` 里运行，在 `packages/components` 里针对桌面和手机 WebView
 的适配层运行，也在 iOS 和 Android 的 runtime 测试里运行。
 
@@ -146,7 +148,7 @@ type StatusViewCommand =
 结果也都有对应的菜单项和无障碍操作（上移、下移）。稍后打开一个面板，里面是四个预设和自定义日期时间；
 过去的时间会被拒绝。完成和稍后会给出撤销提示（只有手机有，桌面没有；撤销置顶行的完成会恢复置顶），子对话的询问与桌面一致。
 WebView 菜单还对任何置顶行提供「标记为已完成」，以及设为或更改父对话、脱离为独立对话；折叠的父对话显示被隐藏
-子对话的状态（等待授权 > 运行中 > 失败 > 未读，数量放在标签里）；嵌套的子对话行可以单独拖拽。在状态分组之外，
+子对话的状态（等待授权 > 运行中 > 失败 > 未读，数量放在标签里）；嵌套的子对话行始终跟随父对话。在状态分组之外，
 只有「已完成」区的行有长按菜单。分组用上移、下移调整顺序，而不是
 拖动标题。折叠状态和所选分组只保存在设备上；稍后和已完成默认折叠，已完成超过 20 行时折叠。
 
@@ -189,7 +191,7 @@ WebView 菜单还对任何置顶行提供「标记为已完成」，以及设为
 
 已验证：
 
-- 测试样例（13 个布局用例、38 个命令用例）在 `packages/shared` 里运行，在 `packages/components` 里
+- 测试样例（16 个布局用例、49 个命令用例）在 `packages/shared` 里运行，在 `packages/components` 里
   针对桌面和手机的适配层运行，也在 iOS 和 Android 的 runtime 测试里运行。
 - 桌面：进行中拖放的 Storybook 端到端测试
   （`packages/components/tests/e2e/sidebar-status-focus-drop.spec.ts`，写这篇笔记时 5 个用例；现在 7 个，

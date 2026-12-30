@@ -23,6 +23,7 @@ import {
   buildChatLandingDraftKey,
   buildChatLandingSurfaceDraftKey,
   chatLandingDraftSessionIdAtomFamily,
+  privateDraftAtomFamily,
   chatLandingPendingFilesAtomFamily,
   chatLandingPendingImagesAtomFamily,
 } from '../src/atoms/chat-landing-draft';
@@ -132,6 +133,7 @@ type Harness = {
   fileItems: ChatLandingFileDraftItem[];
   forkContext: ForkedConversationContext | undefined;
   sessionId: SessionId | null;
+  reserveSessionId: ReturnType<typeof useChatLandingDraftSession>['reserveSessionId'];
   prompt: string;
   setPrompt: (prompt: string) => void;
   addImages: (files: File[]) => void;
@@ -145,7 +147,7 @@ let harness: Harness | null = null;
 
 function DraftHarness({ draftKey }: { draftKey: string }) {
   const [sessionState, setSessionState] = useAtom(chatLandingSessionStateAtomFamily(draftKey));
-  const { sessionId, ensureSessionId } = useChatLandingDraftSession(draftKey);
+  const { sessionId, ensureSessionId, reserveSessionId } = useChatLandingDraftSession(draftKey);
   const imageDraft = useChatLandingImageDraft({
     draftKey,
     workspaceId: 'workspace-a' as WorkspaceId,
@@ -164,6 +166,7 @@ function DraftHarness({ draftKey }: { draftKey: string }) {
     ensureSessionId,
   });
   harness = {
+    reserveSessionId,
     attachments: [...imageDraft.attachments, ...fileDraft.attachments],
     imageItems: imageDraft.imageItems,
     fileItems: fileDraft.fileItems,
@@ -264,6 +267,26 @@ afterEach(async () => {
 });
 
 describe('chat landing draft persistence', () => {
+  it('retries a failed private send using the new machine and its matching reservation after a switch', () => {
+    const machine = privateDraftAtomFamily(WORKSPACE_A_KEY);
+    const a = 'ps1_a' as SessionId,
+      b = 'ps1_b' as SessionId;
+    store.set(machine, 'A');
+    mountLanding(WORKSPACE_A_KEY);
+    act(() => {
+      expect(readHarness().reserveSessionId(a, 'A')).toBe(true);
+    });
+    act(() => {
+      expect(readHarness().reserveSessionId(b, 'B', a)).toBe(true);
+    });
+    // The submit failed before clearing the draft. A late completion for A must not win.
+    unmountLanding();
+    mountLanding(WORKSPACE_A_KEY);
+    expect(readHarness().reserveSessionId(a, 'A', a)).toBe(false);
+    expect(store.get(machine)).toBe('B');
+    expect(readHarness().sessionId).toBe(b);
+  });
+
   it('persists prompt text separately for each workspace', () => {
     mountLanding(WORKSPACE_A_KEY);
     act(() => {

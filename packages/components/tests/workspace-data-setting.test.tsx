@@ -2,13 +2,15 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { I18nextProvider } from 'react-i18next';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { toastManager } from '../src/lib/toast';
 import {
   WorkspaceDataSettingContent,
   type WorkspaceBundleApi,
 } from '../src/components/settings/workspace-data-setting';
 import type { WorkspaceBundlePlan } from '@lody/shared/workspace-bundle-control';
 import { createTestI18n } from './test-i18n';
+import { initI18n } from '../src/i18n';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -140,6 +142,40 @@ describe('workspace data settings', () => {
     expect(byTestId('workspace-bundle-import-result')?.textContent).toContain('3');
   });
 
+  it('reports a refused import on the page, or as a toast once the page was left', async () => {
+    const reported = vi.spyOn(toastManager, 'add');
+    try {
+      let refuse!: () => void;
+      const api = () =>
+        fakeApi({
+          importWorkspace: () =>
+            new Promise((resolve) => {
+              refuse = () => resolve({ status: 'error', message: 'disk is full' });
+            }),
+        });
+      const start = async () => {
+        render(api());
+        await click('workspace-bundle-choose');
+        await click('workspace-bundle-confirm');
+      };
+      await start();
+      await act(async () => refuse());
+      expect(byTestId('workspace-bundle-error')?.textContent).toBe('disk is full');
+      expect(reported).not.toHaveBeenCalled();
+      act(() => root!.unmount());
+      host!.remove();
+
+      await start();
+      act(() => root!.unmount());
+      await act(async () => refuse());
+      expect(reported).toHaveBeenCalledWith(
+        expect.objectContaining({ description: 'disk is full' })
+      );
+    } finally {
+      reported.mockRestore();
+    }
+  });
+
   it('keeps nothing when the person cancels the review', async () => {
     render(
       fakeApi({ importWorkspace: async () => ({ status: 'error', message: 'should not run' }) })
@@ -163,6 +199,48 @@ describe('workspace data settings', () => {
     expect(byTestId('workspace-bundle-choose')).toBeNull();
     expect(byTestId('workspace-bundle-e2ee-note')?.textContent).toContain(
       'settings.workspaceData.e2eeUnavailable'
+    );
+  });
+
+  it('uses singular and plural phrasing for missing bundle gaps', async () => {
+    const i18n = await initI18n('en');
+    const renderWithGaps = async (gapsCount: number) => {
+      host?.remove();
+      host = document.createElement('div');
+      document.body.append(host);
+      root = createRoot(host);
+      const gaps = Array.from({ length: gapsCount }, (_, idx) => ({
+        id: `session-r-${idx}`,
+        kind: 'roost' as const,
+        reason: 'cannot read',
+      }));
+      await act(async () =>
+        root!.render(
+          createElement(
+            I18nextProvider,
+            { i18n },
+            createElement(WorkspaceDataSettingContent, {
+              workspaceId: 'ws_b',
+              workspaceName: 'Team',
+              canManage: true,
+              api: fakeApi({
+                previewImport: async () => ({
+                  status: 'planned',
+                  plan: { ...plan, gaps },
+                }),
+              }),
+            })
+          )
+        )
+      );
+      await click('workspace-bundle-choose');
+      return byTestId('workspace-bundle-review')?.textContent ?? '';
+    };
+
+    expect(await renderWithGaps(1)).toContain("1 item wasn't included when this bundle was made.");
+    await act(async () => root?.unmount());
+    expect(await renderWithGaps(2)).toContain(
+      "2 items weren't included when this bundle was made."
     );
   });
 });

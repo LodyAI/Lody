@@ -1,6 +1,6 @@
 ---
 title: 推薦工作流
-description: 打造高槓桿的 Lody 研發工作流：結合隔離 Worktree 平行處理、@Agent 角色組建 Agent Team、Prompt 快捷指令沉澱常用範本、Today 筆記、即時預覽、Automations 與原生行動端無縫協作。
+description: 結合隔離 Worktree 平行處理、@Agent 角色組建 Agent Team、Prompt 快捷指令沉澱常用範本、Today 筆記、即時預覽、Automations 與原生行動端無縫協作。
 ---
 
 # 推薦工作流
@@ -18,7 +18,7 @@ Lody 圍繞**平行、可審閱且可沉澱複用的 Agent 協作**設計：與�
 
 堅持**一個工作階段 = 一個聚焦改動**（單個 Bug 修復、一次重構或一個 PR/MR）。範圍清晰時，Agent 上下文更乾淨，你審閱 Diff 也更快。
 
-- **在 Today 中隨手捕捉：** 平時把想法、待辦與草稿記在 [Today 每日筆記](/zh-hant/docs/today)裡，準備執行時選取項目點擊**轉換為任務**——Lody 會將該節點及子節點預填進輸入框，傳送後替換為帶即時狀態的工作階段引用。
+- **在 Today 中隨手捕捉：** 平時把想法、待辦與草稿記在 [Today 每日筆記](/zh-hant/docs/today-notes)裡，準備執行時選取項目點擊**轉換為任務**——Lody 會將該節點及子節點預填進輸入框，傳送後替換為帶即時狀態的工作階段引用。
 - **用 Prompt 快捷指令一鍵起手：** 面對除錯、PR 梳理、發佈核查等高頻任務，直接在輸入框輸入 `/<slug>` 展開已儲存的 [Prompt 快捷指令](/zh-hant/docs/prompt-shortcuts)，內建的 `@角色`、`$技能` 與 `@檔案` 引用一步到位。
 
 </Step>
@@ -31,6 +31,8 @@ Lody 圍繞**平行、可審閱且可沉澱複用的 Agent 協作**設計：與�
 - **全面支援主流程式碼託管與本機儲存庫：** 同時支援 [GitHub](/zh-hant/docs/github)、[GitLab](/zh-hant/docs/gitlab) 與[本機專案](/zh-hant/docs/local-project)。
 - **自由混用不同 Agent：** 同一個工作區裡可以一邊用 Claude Code 做核心重構，一邊讓 Codex 補單元測試、Antigravity 調介面、Kimi Code 寫文件。
 - **用 `@角色` 組織 Agent Team 協作：** 當任務橫跨多個儲存庫或需要「實作 + 獨立審查 + 更新文件」協作時，只需在一個主對話中 `@fixer`、`@reviewer`、`@docs` 委派對應的 [Agent 角色](/zh-hant/docs/agent-roles)。子對話自動折疊在父對話下方、不刷未讀紅點，完成後自動向主對話投遞回執並喚醒推進（詳見[多 Agent 協作指南](/zh-hant/docs/agent-collaboration)）。
+
+需要各 Worktree 獨立連接埠／資料庫隔離腳本，以及與 Conductor、T3 Code、Orca 的對比？請參閱[支援手機控制的 Conductor 替代方案：用 Git Worktree 平行執行 Coding Agent](/zh-hant/blog/guides/mobile-conductor-alternative/)。
 
 <SessionListPreview locale="zh-hant" />
 
@@ -70,9 +72,9 @@ PR / MR 合入（或任務完成）後，在側邊欄將工作階段標記為已
 </Step>
 </Steps>
 
-## 四個越用越省力的進階習慣
+## 高效平行的四個實踐
 
-跑通日常閉環後，下面四個習慣能把 Lody 從「多分頁聊天工具」升級為可複用的團隊工程體系：
+跑通日常閉環後，下面四個實踐能幫你用更少的設定做更多的事：
 
 ### 1. 用 `@Agent 角色` 組建你的專屬 Agent Team
 
@@ -149,7 +151,7 @@ Lody 提供六種拆分、平行與交接方式，依場景選最輕量的一種
 
 ### 中途遇到模型額度上限怎麼辦？
 
-在[自動化設定](/zh-hant/docs/automations)中開啟**容量恢復後繼續**，Lody 會在額度恢復後自動續跑；也可以直接在輸入框執行設定裡中途切換同一台機器上的其他 Agent 繼續目前對話（詳見[工作階段](/zh-hant/docs/session)）。
+在[自動化設定](/zh-hant/docs/automations/)中開啟**容量恢復後繼續**，Lody 會在額度恢復後自動續跑；也可以直接在輸入框執行設定裡中途切換同一台機器上的其他 Agent 繼續目前對話（詳見[工作階段](/zh-hant/docs/session/)）。如需交接卡住對話的完整操作步驟，請參閱[Claude Code 觸發 5 小時限額了？直接切換到 Codex 或 Antigravity](/zh-hant/blog/guides/switch-claude-code-codex-antigravity/)。
 
 ## 下一步
 

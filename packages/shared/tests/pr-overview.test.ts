@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION,
+  GIT_HOST_CONTROL_LIST_PROTOCOL_VERSION,
   GIT_HOST_CONTROL_MR_PROTOCOL_VERSION,
   GIT_HOST_CONTROL_PROTOCOL_VERSION,
   GitHubAuthError,
@@ -12,6 +13,7 @@ import {
   filterPrOverviewItems,
   githubFetchRepoPullRequests,
   groupAndSortPrOverviewItems,
+  groupPrOverviewItemsByRecency,
   machineSupportsGitHostControl,
   mergeRemotePullRequests,
   pullRequestLifecycleField,
@@ -429,11 +431,7 @@ describe('filterPrOverviewItems, buildPrOverviewRepoOptions & groupAndSortPrOver
     const repoOptions = buildPrOverviewRepoOptions(items, [
       { provider: 'github', baseUrl: 'https://github.com', repoFullName: 'org/empty' },
     ]);
-    expect(repoOptions.map((r) => r.repoFullName)).toEqual([
-      'org/alpha',
-      'org/beta',
-      'org/empty',
-    ]);
+    expect(repoOptions.map((r) => r.repoFullName)).toEqual(['org/alpha', 'org/beta', 'org/empty']);
     expect(repoOptions[0]!.openCount).toBe(2);
     expect(repoOptions[0]!.attentionCount).toBe(2);
     expect(repoOptions[0]!.settledUnmergedCount).toBe(1);
@@ -674,22 +672,29 @@ describe('githubFetchRepoPullRequests', () => {
   });
 });
 
-describe('machine/git-host-control v3 protocol contracts', () => {
-  it('negotiates v3 capability for PR/MR listing while preserving v1 and v2 floors', () => {
+describe('machine/git-host-control v3/v4 protocol contracts', () => {
+  it('negotiates v3/v4 capabilities while preserving v1 and v2 floors', () => {
     expect(GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION).toBe(1);
     expect(GIT_HOST_CONTROL_MR_PROTOCOL_VERSION).toBe(2);
-    expect(GIT_HOST_CONTROL_PROTOCOL_VERSION).toBe(3);
+    expect(GIT_HOST_CONTROL_LIST_PROTOCOL_VERSION).toBe(3);
+    expect(GIT_HOST_CONTROL_PROTOCOL_VERSION).toBe(4);
 
     expect(requiredGitHostControlVersion('list')).toBe(1);
     expect(requiredGitHostControlVersion('mr-get-details')).toBe(2);
     expect(requiredGitHostControlVersion('list-github-prs')).toBe(3);
     expect(requiredGitHostControlVersion('list-gitlab-mrs')).toBe(3);
+    expect(requiredGitHostControlVersion('github-pr-get-details')).toBe(4);
+    expect(requiredGitHostControlVersion('github-pr-get-changes')).toBe(4);
+    expect(requiredGitHostControlVersion('github-pr-get-file-content')).toBe(4);
 
     const v2Machine = { protocolCapabilities: { gitHostControl: 2 } };
     const v3Machine = { protocolCapabilities: { gitHostControl: 3 } };
+    const v4Machine = { protocolCapabilities: { gitHostControl: 4 } };
     expect(machineSupportsGitHostControl(v2Machine, 2)).toBe(true);
     expect(machineSupportsGitHostControl(v2Machine, 3)).toBe(false);
     expect(machineSupportsGitHostControl(v3Machine, 3)).toBe(true);
+    expect(machineSupportsGitHostControl(v3Machine, 4)).toBe(false);
+    expect(machineSupportsGitHostControl(v4Machine, 4)).toBe(true);
   });
 
   it('validates list-github-prs and list-gitlab-mrs operations and strict result payloads', () => {
@@ -792,5 +797,76 @@ describe('machine/git-host-control v3 protocol contracts', () => {
         })
       ).toThrow();
     }
+  });
+
+  it('groups PR overview items into today, yesterday, this_week, and earlier recency buckets', () => {
+    const localNoon = new Date(2026, 11, 24, 12, 0, 0).getTime();
+    const todayMs = new Date(2026, 11, 24, 9, 30, 0).getTime();
+    const yesterdayMs = new Date(2026, 11, 23, 18, 0, 0).getTime();
+    const thisWeekMs = new Date(2026, 11, 20, 15, 0, 0).getTime();
+    const earlierMs = new Date(2026, 11, 10, 10, 0, 0).getTime();
+
+    const makeRemote = (
+      number: number,
+      updatedAtMs: number,
+      ci: 's' | 'f' = 's'
+    ): RemotePullRequestSummary => ({
+      key: `https://github.com/lodyai/lody/pull/${number}`,
+      provider: 'github',
+      baseUrl: 'https://github.com',
+      repoFullName: 'LodyAI/Lody',
+      repoKey: remoteRepoKey({
+        provider: 'github',
+        baseUrl: 'https://github.com',
+        repoPath: 'LodyAI/Lody',
+      }),
+      number,
+      url: `https://github.com/LodyAI/Lody/pull/${number}`,
+      title: `PR #${number}`,
+      status: 'open',
+      displayStatus: 'open',
+      ci,
+      merge: ci === 'f' ? 'd' : 'c',
+      updatedAtMs,
+    });
+
+    const items = mergeRemotePullRequests(
+      [],
+      [
+        makeRemote(1, earlierMs),
+        makeRemote(2, todayMs - 60_000, 'f'),
+        makeRemote(3, todayMs),
+        makeRemote(4, yesterdayMs),
+        makeRemote(5, thisWeekMs),
+      ]
+    );
+
+    const byUpdated = groupPrOverviewItemsByRecency(items, localNoon, 'updated');
+    expect(byUpdated.map((g) => [g.id, g.items.map((i) => i.number)])).toEqual([
+      ['today', [3, 2]],
+      ['yesterday', [4]],
+      ['this_week', [5]],
+      ['earlier', [1]],
+    ]);
+
+    const byAttention = groupPrOverviewItemsByRecency(items, localNoon, 'attention');
+    expect(byAttention.map((g) => [g.id, g.items.map((i) => i.number)])).toEqual([
+      ['today', [2, 3]],
+      ['yesterday', [4]],
+      ['this_week', [5]],
+      ['earlier', [1]],
+    ]);
+
+    // Calendar-day bucketing across DST transition dates (e.g. 23-hour spring-forward day).
+    const dstNextDayMorning = new Date(2026, 2, 9, 8, 0, 0).getTime();
+    const dstTransitionDay = new Date(2026, 2, 8, 12, 0, 0).getTime();
+    const dstGrouped = groupPrOverviewItemsByRecency(
+      mergeRemotePullRequests([], [makeRemote(6, dstTransitionDay)]),
+      dstNextDayMorning,
+      'updated'
+    );
+    expect(dstGrouped.map((g) => [g.id, g.items.map((i) => i.number)])).toEqual([
+      ['yesterday', [6]],
+    ]);
   });
 });

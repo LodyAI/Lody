@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use lody_ports::{PortError, PortResult};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -28,6 +29,26 @@ pub struct SorbetCustomProviderModel {
     pub name: Option<String>,
 }
 
+/// Authentication mode for a custom or local provider endpoint in Sorbet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SorbetCustomProviderAuthMode {
+    /// API key required before models are available.
+    ApiKey,
+    /// Works without a key; an optional API key may still be added.
+    Optional,
+    /// Keyless local endpoint; no API key login advertised.
+    None,
+}
+
+/// Grouping kind for a stored Sorbet endpoint definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SorbetCustomProviderKind {
+    Custom,
+    Local,
+}
+
 /// Input payload for creating a custom provider in Sorbet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +56,12 @@ pub struct SorbetCustomProviderInput {
     pub name: String,
     pub protocol: SorbetCustomProviderProtocol,
     pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<SorbetCustomProviderAuthMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<SorbetCustomProviderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
     pub models: Vec<SorbetCustomProviderModel>,
 }
 
@@ -45,6 +72,12 @@ pub struct SorbetCustomProviderEdit {
     pub name: String,
     pub protocol: SorbetCustomProviderProtocol,
     pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<SorbetCustomProviderAuthMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<SorbetCustomProviderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
 }
 
 /// Stored custom provider definition returned by Sorbet and store mirrors.
@@ -55,7 +88,61 @@ pub struct SorbetCustomProvider {
     pub name: String,
     pub protocol: SorbetCustomProviderProtocol,
     pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<SorbetCustomProviderAuthMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<SorbetCustomProviderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
     pub models: Vec<SorbetCustomProviderModel>,
+}
+
+/// Persisted or native endpoint configuration for an official Sorbet provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetProviderEndpointConfig {
+    pub api_type: String,
+    pub base_url: String,
+}
+
+/// Configurable official provider endpoint summary returned by Sorbet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetConfigurableProvider {
+    pub provider_id: String,
+    pub supported: Vec<String>,
+    pub required: bool,
+    pub current: Option<SorbetProviderEndpointConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_configuration: Option<SorbetProviderEndpointConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overridden: Option<bool>,
+}
+
+/// Protocol/baseUrl option advertised by a local gateway preset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetLocalGatewayProtocolOption {
+    pub protocol: SorbetCustomProviderProtocol,
+    pub base_url: String,
+}
+
+/// On-demand loopback probe outcome for one local runtime or gateway preset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SorbetLocalGatewayProbeResult {
+    pub preset_id: String,
+    pub name: String,
+    pub category: String,
+    pub default_protocol: SorbetCustomProviderProtocol,
+    pub default_base_url: String,
+    pub protocol_options: Vec<SorbetLocalGatewayProtocolOption>,
+    pub default_auth_mode: SorbetCustomProviderAuthMode,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovered_model_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_models: Option<Vec<String>>,
 }
 
 /// Non-secret summary of a credential stored in Sorbet.
@@ -181,9 +268,6 @@ pub struct SorbetHostSettings {
     pub default_child_model: Option<SorbetHostSettingsModelRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_feedback: Option<SorbetHarnessFeedback>,
-    /// Tool execution policy; Sorbet validates it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<serde_json::Value>,
 }
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -234,8 +318,6 @@ pub struct SorbetHostSettingsUpdate {
     pub default_child_model: Option<Option<SorbetHostSettingsModelRef>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_feedback: Option<SorbetHarnessFeedback>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<serde_json::Value>,
 }
 
 /// Closed set of 10 pure machine-level plaintext Sorbet management commands.
@@ -286,6 +368,26 @@ pub enum SorbetControlCommand {
         provider_id: Option<String>,
     },
 
+    /// Lists official Sorbet providers whose endpoints can be overridden.
+    #[serde(rename = "sorbet/provider-endpoints-list")]
+    ProviderEndpointsList,
+
+    /// Overrides the endpoint URL for an official Sorbet provider.
+    #[serde(rename = "sorbet/provider-endpoints-set", rename_all = "camelCase")]
+    ProviderEndpointsSet {
+        provider_id: String,
+        api_type: String,
+        base_url: String,
+    },
+
+    /// Resets an official Sorbet provider's endpoint back to its native default.
+    #[serde(rename = "sorbet/provider-endpoints-reset", rename_all = "camelCase")]
+    ProviderEndpointsReset { provider_id: String },
+
+    /// Probes loopback runtimes and local gateways on this machine on demand.
+    #[serde(rename = "sorbet/local-providers-probe")]
+    LocalProvidersProbe,
+
     /// Reads the machine-wide Sorbet host settings.
     #[serde(rename = "sorbet/host-settings-get", rename_all = "camelCase")]
     HostSettingsGet {
@@ -293,8 +395,6 @@ pub enum SorbetControlCommand {
         include_harness_feedback: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         include_locale: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        include_tools: bool,
     },
 
     /// Applies a merge patch to the machine-wide Sorbet host settings.
@@ -303,8 +403,30 @@ pub enum SorbetControlCommand {
         patch: SorbetHostSettingsUpdate,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         include_locale: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        include_tools: bool,
+    },
+
+    /// Scans the external and Pi plugins this machine can load.
+    #[serde(rename = "sorbet/plugins-scan", rename_all = "camelCase")]
+    PluginsScan {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skip_pi_preflight: Option<bool>,
+    },
+
+    /// Reads the machine-wide plugin configuration.
+    #[serde(rename = "sorbet/plugins-config-get")]
+    PluginsConfigGet,
+
+    /// Merges `patch` into the machine-wide plugin configuration. Sorbet owns its schema.
+    #[serde(rename = "sorbet/plugins-config-update")]
+    PluginsConfigUpdate { patch: Value },
+
+    /// Changes one plugin entry, machine-wide or for one workspace directory.
+    #[serde(rename = "sorbet/plugins-entry-configure")]
+    PluginsEntryConfigure {
+        #[serde(flatten)]
+        entry: serde_json::Map<String, Value>,
     },
 }
 
@@ -350,6 +472,26 @@ pub enum SorbetControlResult {
     #[serde(rename = "sorbet/models-list", rename_all = "camelCase")]
     ModelsList { models: Vec<SorbetAvailableModel> },
 
+    /// Result for [`SorbetControlCommand::ProviderEndpointsList`].
+    #[serde(rename = "sorbet/provider-endpoints-list", rename_all = "camelCase")]
+    ProviderEndpointsList {
+        endpoints: Vec<SorbetConfigurableProvider>,
+    },
+
+    /// Result for [`SorbetControlCommand::ProviderEndpointsSet`].
+    #[serde(rename = "sorbet/provider-endpoints-set")]
+    ProviderEndpointsSet,
+
+    /// Result for [`SorbetControlCommand::ProviderEndpointsReset`].
+    #[serde(rename = "sorbet/provider-endpoints-reset")]
+    ProviderEndpointsReset,
+
+    /// Result for [`SorbetControlCommand::LocalProvidersProbe`].
+    #[serde(rename = "sorbet/local-providers-probe", rename_all = "camelCase")]
+    LocalProvidersProbe {
+        results: Vec<SorbetLocalGatewayProbeResult>,
+    },
+
     /// Result for [`SorbetControlCommand::HostSettingsGet`].
     #[serde(rename = "sorbet/host-settings-get", rename_all = "camelCase")]
     HostSettingsGet { settings: SorbetHostSettings },
@@ -357,6 +499,22 @@ pub enum SorbetControlResult {
     /// Result for [`SorbetControlCommand::HostSettingsUpdate`].
     #[serde(rename = "sorbet/host-settings-update", rename_all = "camelCase")]
     HostSettingsUpdate { settings: SorbetHostSettings },
+
+    /// Result for [`SorbetControlCommand::PluginsScan`].
+    #[serde(rename = "sorbet/plugins-scan")]
+    PluginsScan { scan: Value },
+
+    /// Result for [`SorbetControlCommand::PluginsConfigGet`].
+    #[serde(rename = "sorbet/plugins-config-get")]
+    PluginsConfigGet { config: Value },
+
+    /// Result for [`SorbetControlCommand::PluginsConfigUpdate`].
+    #[serde(rename = "sorbet/plugins-config-update")]
+    PluginsConfigUpdate { config: Value },
+
+    /// Result for [`SorbetControlCommand::PluginsEntryConfigure`].
+    #[serde(rename = "sorbet/plugins-entry-configure")]
+    PluginsEntryConfigure { config: Value },
 }
 
 /// Non-secret machine-level snapshot of Sorbet's store for Flock mirroring.
@@ -539,6 +697,9 @@ mod tests {
                         name: provider.name,
                         protocol: provider.protocol,
                         base_url: provider.base_url,
+                        auth_mode: provider.auth_mode,
+                        kind: provider.kind,
+                        preset_id: provider.preset_id,
                         models: provider.models,
                     };
                     let snapshot = SorbetStoreMirror {
@@ -561,6 +722,9 @@ mod tests {
                         name: provider.name,
                         protocol: provider.protocol,
                         base_url: provider.base_url,
+                        auth_mode: provider.auth_mode,
+                        kind: provider.kind,
+                        preset_id: provider.preset_id,
                         models: Vec::new(),
                     },
                 }),
@@ -572,6 +736,22 @@ mod tests {
                 }
                 SorbetControlCommand::ModelsList { .. } => {
                     Ok(SorbetControlResult::ModelsList { models: Vec::new() })
+                }
+                SorbetControlCommand::ProviderEndpointsList => {
+                    Ok(SorbetControlResult::ProviderEndpointsList {
+                        endpoints: Vec::new(),
+                    })
+                }
+                SorbetControlCommand::ProviderEndpointsSet { .. } => {
+                    Ok(SorbetControlResult::ProviderEndpointsSet)
+                }
+                SorbetControlCommand::ProviderEndpointsReset { .. } => {
+                    Ok(SorbetControlResult::ProviderEndpointsReset)
+                }
+                SorbetControlCommand::LocalProvidersProbe => {
+                    Ok(SorbetControlResult::LocalProvidersProbe {
+                        results: Vec::new(),
+                    })
                 }
                 SorbetControlCommand::HostSettingsGet { .. } => {
                     Ok(SorbetControlResult::HostSettingsGet {
@@ -589,6 +769,22 @@ mod tests {
                         ..SorbetHostSettings::default()
                     };
                     Ok(SorbetControlResult::HostSettingsUpdate { settings })
+                }
+                SorbetControlCommand::PluginsScan { .. } => {
+                    Ok(SorbetControlResult::PluginsScan { scan: Value::Null })
+                }
+                SorbetControlCommand::PluginsConfigGet => {
+                    Ok(SorbetControlResult::PluginsConfigGet {
+                        config: Value::Null,
+                    })
+                }
+                SorbetControlCommand::PluginsConfigUpdate { patch } => {
+                    Ok(SorbetControlResult::PluginsConfigUpdate { config: patch })
+                }
+                SorbetControlCommand::PluginsEntryConfigure { entry } => {
+                    Ok(SorbetControlResult::PluginsEntryConfigure {
+                        config: Value::Object(entry),
+                    })
                 }
             }
         }
@@ -619,6 +815,9 @@ mod tests {
                     name: "Local Proxy".to_string(),
                     protocol: SorbetCustomProviderProtocol::OpenaiResponses,
                     base_url: "http://127.0.0.1:4000/v1".to_string(),
+                    auth_mode: Some(SorbetCustomProviderAuthMode::Optional),
+                    kind: Some(SorbetCustomProviderKind::Local),
+                    preset_id: Some("litellm".to_string()),
                     models: vec![SorbetCustomProviderModel {
                         id: "gpt-5".to_string(),
                         name: Some("GPT-5".to_string()),
@@ -631,6 +830,9 @@ mod tests {
                     name: "Updated Proxy".to_string(),
                     protocol: SorbetCustomProviderProtocol::AnthropicMessages,
                     base_url: "http://127.0.0.1:4001".to_string(),
+                    auth_mode: None,
+                    kind: None,
+                    preset_id: None,
                 },
             },
             SorbetControlCommand::ProvidersDelete {
@@ -640,10 +842,19 @@ mod tests {
                 provider_id: Some("custom-1".to_string()),
             },
             SorbetControlCommand::ModelsList { provider_id: None },
+            SorbetControlCommand::ProviderEndpointsList,
+            SorbetControlCommand::ProviderEndpointsSet {
+                provider_id: "anthropic".to_string(),
+                api_type: "anthropic".to_string(),
+                base_url: "http://127.0.0.1:3425".to_string(),
+            },
+            SorbetControlCommand::ProviderEndpointsReset {
+                provider_id: "anthropic".to_string(),
+            },
+            SorbetControlCommand::LocalProvidersProbe,
             SorbetControlCommand::HostSettingsGet {
                 include_harness_feedback: true,
                 include_locale: true,
-                include_tools: false,
             },
             SorbetControlCommand::HostSettingsUpdate {
                 patch: SorbetHostSettingsUpdate {
@@ -662,14 +873,26 @@ mod tests {
                     harness_feedback: Some(SorbetHarnessFeedback { enabled: false }),
                     locale: Some(None),
                     default_model: None,
-                    tools: Some(serde_json::json!({ "read": {} })),
                 },
                 include_locale: true,
-                include_tools: true,
+            },
+            SorbetControlCommand::PluginsScan {
+                workspace: Some("/work".to_string()),
+                skip_pi_preflight: Some(true),
+            },
+            SorbetControlCommand::PluginsConfigGet,
+            SorbetControlCommand::PluginsConfigUpdate {
+                patch: serde_json::json!({ "discovery": { "piUser": true } }),
+            },
+            SorbetControlCommand::PluginsEntryConfigure {
+                entry: serde_json::Map::from_iter([
+                    ("entryId".to_string(), Value::from("directory:lint")),
+                    ("enabled".to_string(), Value::Null),
+                ]),
             },
         ];
 
-        assert_eq!(commands.len(), 10);
+        assert_eq!(commands.len(), 18);
         for cmd in commands {
             let raw = serde_json::to_string(&cmd).expect("serialize command");
             assert!(
@@ -724,6 +947,9 @@ mod tests {
                     name: "Local".to_string(),
                     protocol: SorbetCustomProviderProtocol::OpenaiCompletions,
                     base_url: "http://127.0.0.1:8080/v1".to_string(),
+                    auth_mode: Some(SorbetCustomProviderAuthMode::None),
+                    kind: Some(SorbetCustomProviderKind::Local),
+                    preset_id: Some("llama-cpp".to_string()),
                     models: vec![],
                 },
             })
