@@ -148,7 +148,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     otherPlatforms: 'Other platforms',
     labels: {
       macArm: 'Download for macOS',
-      macIntel: 'Intel Mac',
       win: 'Download for Windows',
       linux: 'Download for Linux',
       ios: 'App Store',
@@ -227,7 +226,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     otherPlatforms: '其他平台',
     labels: {
       macArm: '下载 macOS 版',
-      macIntel: 'Intel Mac',
       win: '下载 Windows 版',
       linux: '下载 Linux 版',
       ios: '前往 App Store',
@@ -306,7 +304,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     otherPlatforms: '其他平台',
     labels: {
       macArm: '下載 macOS 版',
-      macIntel: 'Intel Mac',
       win: '下載 Windows 版',
       linux: '下載 Linux 版',
       ios: '前往 App Store',
@@ -387,7 +384,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     otherPlatforms: '他のプラットフォーム',
     labels: {
       macArm: 'macOS 版をダウンロード',
-      macIntel: 'Intel Mac',
       win: 'Windows 版をダウンロード',
       linux: 'Linux 版をダウンロード',
       ios: 'App Store',
@@ -467,7 +463,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     otherPlatforms: '다른 플랫폼',
     labels: {
       macArm: 'macOS용 다운로드',
-      macIntel: 'Intel Mac',
       win: 'Windows용 다운로드',
       linux: 'Linux용 다운로드',
       ios: 'App Store에서 받기',
@@ -567,7 +562,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     otherPlatforms: 'Otras plataformas',
     labels: {
       macArm: 'Descargar para macOS',
-      macIntel: 'Mac Intel',
       win: 'Descargar para Windows',
       linux: 'Descargar para Linux',
       ios: 'App Store',
@@ -664,7 +658,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     otherPlatforms: 'Autres plateformes',
     labels: {
       macArm: 'Télécharger pour macOS',
-      macIntel: 'Mac Intel',
       win: 'Télécharger pour Windows',
       linux: 'Télécharger pour Linux',
       ios: 'App Store',
@@ -753,7 +746,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     otherPlatforms: 'Другие платформы',
     labels: {
       macArm: 'Скачать для macOS',
-      macIntel: 'Intel Mac',
       win: 'Скачать для Windows',
       linux: 'Скачать для Linux',
       ios: 'App Store',

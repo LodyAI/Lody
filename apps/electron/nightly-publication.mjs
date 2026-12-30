@@ -7,7 +7,14 @@ export const NIGHTLY_METADATA_KEYS = [
   'nightly-linux.yml',
   'nightly-linux-arm64.yml',
   'arm64/appcast.xml',
-  'x64/appcast.xml',
+  'version.json'
+]
+// Frozen for installed Intel Macs, never written again. A transaction interrupted before macOS
+// Intel support ended still names it, so recovery must accept it.
+const RETIRED_METADATA_KEYS = ['x64/appcast.xml']
+const RECOVERABLE_METADATA_KEYS = [
+  ...NIGHTLY_METADATA_KEYS.slice(0, -1),
+  ...RETIRED_METADATA_KEYS,
   'version.json'
 ]
 export const NIGHTLY_JOURNAL_KEY = '_nightly-transaction.json'
@@ -38,8 +45,9 @@ function readJournal(bytes) {
   if (journal.schema !== 1) throw new Error('Unsupported Nightly transaction journal')
   validateStoredNightlyCandidate(journal.candidate)
   const keys = Object.keys(journal.entries).sort()
-  const expectedKeys = NIGHTLY_METADATA_KEYS.filter(
-    (key) => key !== 'nightly-linux-arm64.yml' || keys.includes(key)
+  const optionalKeys = ['nightly-linux-arm64.yml', ...RETIRED_METADATA_KEYS]
+  const expectedKeys = RECOVERABLE_METADATA_KEYS.filter(
+    (key) => !optionalKeys.includes(key) || keys.includes(key)
   )
   assert.deepEqual(keys, expectedKeys.sort())
   for (const key of keys) {
@@ -65,7 +73,7 @@ export async function recoverNightlyMetadata(store) {
   const bytes = await store.get(NIGHTLY_JOURNAL_KEY)
   if (bytes === null) return { state: 'clean' }
   const journal = readJournal(bytes)
-  const keys = NIGHTLY_METADATA_KEYS.filter((key) => Object.hasOwn(journal.entries, key))
+  const keys = RECOVERABLE_METADATA_KEYS.filter((key) => Object.hasOwn(journal.entries, key))
   const current = new Map()
   for (const key of keys) {
     const value = await store.get(key)

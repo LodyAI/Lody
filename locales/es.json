@@ -7799,6 +7799,7 @@
   "settings.machines.batchUpdate.unsupported.desktop": "Aplicación de escritorio; actualízala en esa máquina",
   "settings.machines.batchUpdate.unsupported.foreground": "Iniciada con lody start en una terminal; la actualización remota requiere el daemon en segundo plano",
   "settings.machines.batchUpdate.unsupported.install": "Esta instalación no se puede actualizar de forma remota (Windows, un espacio de trabajo cifrado o una instalación anterior de npm). Ejecuta en esa máquina:",
+  "settings.machines.batchUpdate.unsupported.intelMac": "Mac con Intel; las versiones nuevas requieren Apple Silicon",
   "settings.machines.batchUpdate.unsupported.unknown": "No se pudo verificar si esta máquina se puede actualizar de forma remota",
   "settings.machines.batchUpdate.unsupported.unreachable": "No se pudo contactar con esta máquina a través de la nube de Lody. Inténtalo de nuevo en un momento.",
   "settings.machines.batchUpdate.unsupported.unreachableRetrying": "No se pudo contactar con esta máquina a través de la nube de Lody; reintentando…",

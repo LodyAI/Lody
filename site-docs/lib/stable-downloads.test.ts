@@ -10,7 +10,6 @@ import {
   parseStableAndroidDownloadUrl,
   parseStableDesktopRelease,
   resolvePrimaryDownloadAction,
-  resolveSecondaryMacIntelHref,
   resolveStableDesktopDownloadUrl,
   resolveStableLinuxX64AppImageAlias,
   resolveStableLinuxX64DebAlias,
@@ -18,7 +17,6 @@ import {
 
 const labels = {
   macArm: 'Download for Mac',
-  macIntel: 'Intel Mac',
   win: 'Download for Windows',
   linux: 'Download for Linux',
   ios: 'Download for iOS',
@@ -29,7 +27,6 @@ const allPlatforms = { label: 'Download', href: '/download' };
 
 const desktopDownloads = {
   'Lody-latest-arm64.dmg': 'Lody-0.124.0-arm64.dmg',
-  'Lody-latest-x64.dmg': 'Lody-0.124.0-x64.dmg',
   'Lody-latest-x64-setup.exe': 'Lody-0.124.0-x64-setup.exe',
   'Lody-latest-x86_64.AppImage': 'Lody-0.124.0-x86_64.AppImage',
   'Lody-latest-amd64.deb': 'Lody-0.124.0-amd64.deb',
@@ -38,7 +35,7 @@ const desktopDownloads = {
 
 const androidVersionedUrl = `${MOBILE_ANDROID_DOWNLOAD_BASE}/lody-android-v0.124.0+220066996.apk`;
 
-void test('landing primary and secondary actions resolve to version-pinned immutable URLs when release metadata is loaded', () => {
+void test('landing primary actions resolve to version-pinned immutable URLs when release metadata is loaded', () => {
   assert.equal(
     resolvePrimaryDownloadAction({
       platform: 'mac-arm',
@@ -47,19 +44,6 @@ void test('landing primary and secondary actions resolve to version-pinned immut
       desktopDownloads,
     }).href,
     `${DOWNLOAD_BASE}/Lody-0.124.0-arm64.dmg`
-  );
-  assert.equal(
-    resolveSecondaryMacIntelHref(desktopDownloads),
-    `${DOWNLOAD_BASE}/Lody-0.124.0-x64.dmg`
-  );
-  assert.equal(
-    resolvePrimaryDownloadAction({
-      platform: 'mac-intel',
-      labels,
-      allPlatforms,
-      desktopDownloads,
-    }).href,
-    `${DOWNLOAD_BASE}/Lody-0.124.0-x64.dmg`
   );
   assert.equal(
     resolvePrimaryDownloadAction({
@@ -118,7 +102,6 @@ void test('landing and desktop resolvers fall back to stable latest aliases befo
     resolvePrimaryDownloadAction({ platform: 'mac-arm', labels, allPlatforms }).href,
     `${DOWNLOAD_BASE}/Lody-latest-arm64.dmg`
   );
-  assert.equal(resolveSecondaryMacIntelHref(), `${DOWNLOAD_BASE}/Lody-latest-x64.dmg`);
   assert.equal(
     resolvePrimaryDownloadAction({ platform: 'win', labels, allPlatforms }).href,
     `${DOWNLOAD_BASE}/Lody-latest-x64-setup.exe`

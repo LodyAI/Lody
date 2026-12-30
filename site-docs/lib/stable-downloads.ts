@@ -18,11 +18,10 @@ export const APP_STORE_URL =
 export const APP_STORE_CN_URL = 'https://apps.apple.com/cn/app/lody/id6761373528';
 export const GOOGLE_PLAY_URL = 'https://play.google.com/store/apps/details?id=ai.lody.android';
 
-export type PlatformKey = 'mac-arm' | 'mac-intel' | 'win' | 'linux' | 'ios' | 'android' | 'browser';
+export type PlatformKey = 'mac-arm' | 'win' | 'linux' | 'ios' | 'android' | 'browser';
 
 export type PlatformDownloadLabels = {
   macArm: string;
-  macIntel: string;
   win: string;
   linux: string;
   ios: string;
@@ -153,10 +152,6 @@ export function resolveStableLinuxX64DebAlias(
   return downloads?.['Lody-latest-x64.deb'] ? 'Lody-latest-x64.deb' : 'Lody-latest-amd64.deb';
 }
 
-export function resolveSecondaryMacIntelHref(desktopDownloads?: Record<string, string>): string {
-  return resolveStableDesktopDownloadUrl('Lody-latest-x64.dmg', desktopDownloads);
-}
-
 export function resolvePrimaryDownloadAction(input: {
   platform: PlatformKey | null;
   labels: PlatformDownloadLabels;
@@ -171,13 +166,6 @@ export function resolvePrimaryDownloadAction(input: {
         key,
         label: input.labels.macArm,
         href: resolveStableDesktopDownloadUrl('Lody-latest-arm64.dmg', input.desktopDownloads),
-        download: true,
-      };
-    case 'mac-intel':
-      return {
-        key,
-        label: input.labels.macIntel,
-        href: resolveStableDesktopDownloadUrl('Lody-latest-x64.dmg', input.desktopDownloads),
         download: true,
       };
     case 'win':
