@@ -21,6 +21,24 @@ Rust CLI (`lody`), execution daemon (`lodyd`), and black-box business conformanc
 - `crates/scripted-acp` (`lody-scripted-acp`) — Pure-Rust deterministic `ACP over stdio` agent double with explicit file barriers.
 - `crates/conformance` (`lody-conformance`) — Black-box business behavior harness for single-target runs, A/B baseline-vs-candidate comparison, and shared-directory handoff (`Node -> Rust -> Node`).
 
+## Lody Next
+
+The A1 experiment runs a conversation through the shared Rust SDK and service core. It has a separate typed entry in [`lody_app_protocol::next`](crates/lody-app-protocol/src/next.rs). Desktop still uses its v1 handshake, router and storage. See the [architecture proposal](../../.agents/notes/proposed/architecture/2026-12-30-lody-next-architecture.md) ([中文](../../.agents/notes/proposed/architecture/2026-12-30-lody-next-architecture.zh.md)).
+
+- [`lody-client-sdk`](crates/lody-client-sdk/src/lib.rs) owns per-window call IDs, displayed pages, UTF-8 patch application, acknowledgements, refresh and clearing. Install one connection per authenticated window generation. Retire the old channel before processing a new generation. A failed observation drops its projection. Draft retention depends on display rights, including revocation, independently of that read failure.
+- [`lody-app-service`](crates/lody-app-service/src/lib.rs) owns authorization checks, local subscriptions, flow control and [input recovery decisions](crates/lody-app-service/src/delivery.rs). Hosts supply verified authority and a bounded local history lease. A busy refresh waits for a host timer. An unconfirmed refresh waits for renewed evidence on the same scope. Forward `RefreshError::Invalidated` immediately to every holder of the scope, using reserved control capacity even when the data queue is full.
+- Only the test harness links both crates. It supplies synthetic users, grants, receipt evidence and a local page. Real persistence, deduplication, scheduled retries, remote sync, cloud custody and the Desktop transport are later integration work. The browser comparison grants no access to keys or live workspaces.
+
+From the repository root with workspace dependencies installed, the following commands cover the portable path. Install the matching `wasm-bindgen` CLI from the version in the service manifest and a Playwright Chromium build, or set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to a local Chromium executable.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo test --locked --manifest-path apps/cli-rs/Cargo.toml -p lody-app-protocol -p lody-client-sdk -p lody-app-service -p lody-arch-check
+node apps/cli-rs/scripts/check-next-parity.mjs
+```
+
+The same [example](crates/lody-app-service/examples/next_trace.rs) runs natively and as Wasm in offline Chromium. It checks each expected step before comparing the traces. A change to either side should also exercise failure followed by another independent request in the [history](crates/lody-app-service/tests/history.rs) or [delivery](crates/lody-app-service/src/delivery/tests.rs) suite.
+
 ## Agent session identity
 
 User ACP launches follow the [CLI session identity contract](../cli/README.md#agent-session-identity).

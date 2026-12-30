@@ -2595,6 +2595,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lody-app-service"
+version = "0.1.0"
+dependencies = [
+ "lody-app-protocol",
+ "lody-client-sdk",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "lody-arch-check"
 version = "0.1.0"
 dependencies = [
@@ -2668,6 +2678,13 @@ dependencies = [
  "tokio-util",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "lody-client-sdk"
+version = "0.1.0"
+dependencies = [
+ "lody-app-protocol",
 ]
 
 [[package]]

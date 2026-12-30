@@ -1,0 +1,324 @@
+#![forbid(unsafe_code)]
+#![no_std]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::panic,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::unreachable,
+        clippy::indexing_slicing,
+        clippy::panic_in_result_fn,
+        clippy::exit,
+        clippy::mem_forget
+    )
+)]
+
+//! Portable service decisions behind trusted host adapters.
+
+extern crate alloc;
+
+pub mod delivery;
+
+use alloc::{borrow::ToOwned, collections::VecDeque};
+
+use lody_app_protocol::next::{
+    Ack, AppendText, CONTROL_BYTES, Capabilities, Change, Changed, Error, Field, Invalidation,
+    Meta, Notice, Page, Patch, Push, Query, Refresh, Reply, Revision, ScopeId, Snapshot, Watch,
+    WatchId, check_size,
+};
+
+/// Verified facts supplied by the trusted connection host, never by the renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Allowed(ScopeId),
+    Unconfirmed,
+    Denied,
+}
+
+/// Decisions must use the authenticated principal and current generation.
+/// A host may use verified offline evidence without a network round-trip.
+pub trait Authority {
+    fn check(&self, query: &Query) -> Access;
+}
+
+/// Register locally before reading. The returned handle owns the registration.
+/// Adapters must neither wait for sync nor scan history in this call. They can
+/// return Busy while preparing a local window in their own execution context.
+pub trait LocalHistory {
+    type Lease: LocalWindow;
+    fn subscribe(&self, watch: &Watch) -> Result<Self::Lease, Error>;
+}
+
+/// Read one pinned local projection. Cursors are scoped by the host connection.
+/// Drop must release this registration without closing other owners' leases.
+pub trait LocalWindow {
+    fn snapshot(&self) -> Result<Page, Error>;
+}
+
+/// A single authorized subscription. It owns no executor, thread, lock or timer.
+/// Downstream scheduling calls `poll` only when the ordered transport can take
+/// the result. Failure to queue an emitted frame terminates this subscription.
+pub struct Observation<L> {
+    id: WatchId,
+    watch: Watch,
+    current: Snapshot,
+    lease: Option<L>,
+    seq: u32,
+    outstanding: VecDeque<(u32, Revision)>,
+    pending: bool,
+    dirty: bool,
+}
+
+/// A denial on a read has two effects. Send the control on the independent
+/// lane to every holder of this scope, then finish the call as Unauthorized.
+/// Keeping the control here avoids relying on a future poll of a closed lease.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RefreshError {
+    Failed(Error),
+    Invalidated(Invalidation),
+}
+
+fn authorize(access: Access) -> Result<ScopeId, Error> {
+    match access {
+        Access::Allowed(scope) => Ok(scope),
+        Access::Unconfirmed => Err(Error::Unconfirmed),
+        Access::Denied => Err(Error::Unauthorized),
+    }
+}
+
+/// One read cut. Queue the answer before polling changes for this ID.
+pub fn open<S: LocalHistory>(
+    authority: &impl Authority,
+    source: &S,
+    caps: Capabilities,
+    id: WatchId,
+    watch: Watch,
+) -> Result<(Observation<S::Lease>, Reply<Snapshot>), Error> {
+    watch.validate(caps)?;
+    let scope_id = authorize(authority.check(&watch.query))?;
+    let push = watch
+        .push
+        .filter(|_| caps.view_delta == Some(1))
+        .map(|p| Push {
+            frames: p.frames.min(2),
+            bytes: p.bytes,
+        });
+    let lease = source.subscribe(&watch)?;
+    let page = lease.snapshot()?;
+    let current = Snapshot {
+        scope_id,
+        push,
+        page,
+    };
+    current.validate(id.0, &watch.window)?;
+    if authorize(authority.check(&watch.query))? != scope_id {
+        return Err(Error::Unauthorized);
+    }
+    let reply = Reply {
+        id: id.0,
+        result: current.clone(),
+    };
+    let obs = Observation {
+        id,
+        watch,
+        current,
+        lease: Some(lease),
+        seq: 0,
+        outstanding: VecDeque::new(),
+        pending: false,
+        dirty: false,
+    };
+    Ok((obs, reply))
+}
+
+impl<L: LocalWindow> Observation<L> {
+    /// A burst while blocked occupies one bit per watch.
+    pub fn changed(&mut self) {
+        self.pending = self.lease.is_some();
+    }
+
+    /// Invalidate immediately, independently of whether any data credit is free.
+    pub fn close(&mut self) {
+        self.lease = None;
+        self.pending = false;
+        self.outstanding.clear();
+        self.current.page.items.clear();
+        self.current.page.info.before = None;
+        self.current.page.info.after = None;
+    }
+
+    fn recheck(&self, authority: &impl Authority) -> Result<(), Error> {
+        if self.lease.is_none() {
+            return Err(Error::Closed);
+        }
+        match authority.check(&self.watch.query) {
+            Access::Allowed(scope) if scope == self.current.scope_id => Ok(()),
+            Access::Unconfirmed => Err(Error::Unconfirmed),
+            _ => Err(Error::Unauthorized),
+        }
+    }
+
+    fn invalidate(&mut self) -> Invalidation {
+        self.close();
+        Invalidation {
+            scope_id: self.current.scope_id,
+        }
+    }
+
+    fn read_checked(&mut self, authority: &impl Authority) -> Result<Page, Error> {
+        let result = self.lease.as_ref().ok_or(Error::Closed)?.snapshot();
+        // Loss of authority wins even over a read failure at the same cut.
+        self.recheck(authority)?;
+        result
+    }
+
+    /// A failed check retires this scope before any data can leave. A temporary
+    /// lack of evidence stops delivery without pretending that access was revoked.
+    pub fn poll(&mut self, authority: &impl Authority) -> Result<Option<Notice>, Error> {
+        match self.poll_authorized(authority) {
+            Err(Error::Unauthorized) => Ok(Some(Notice::Invalidated(self.invalidate()))),
+            result => result,
+        }
+    }
+
+    fn poll_authorized(&mut self, authority: &impl Authority) -> Result<Option<Notice>, Error> {
+        self.recheck(authority)?;
+        let capacity = self.current.push.map_or(1, |p| usize::from(p.frames));
+        if !self.pending || self.dirty || self.outstanding.len() >= capacity {
+            return Ok(None);
+        }
+        let next_seq = self.seq.checked_add(1).ok_or(Error::Closed)?;
+        let mut delta = None;
+        if let Some(push) = self.current.push {
+            let next = self.read_checked(authority)?;
+            if next == self.current.page {
+                self.pending = false;
+                return Ok(None);
+            }
+            let replacement = Snapshot {
+                scope_id: self.current.scope_id,
+                push: Some(push),
+                page: next,
+            };
+            if replacement.validate(self.id.0, &self.watch.window).is_ok()
+                && let Some(patch) = append(&self.current.page, &replacement.page)
+            {
+                let revision = replacement.page.revision;
+                let frame = Notice::Changed(Changed {
+                    watch_id: self.id,
+                    seq: next_seq,
+                    change: Change::Patch { revision, patch },
+                });
+                if check_size(&frame, push.bytes).is_ok() {
+                    self.current = replacement;
+                    self.outstanding.push_back((next_seq, revision));
+                    delta = Some(frame);
+                }
+            }
+        }
+        self.pending = false;
+        self.seq = next_seq;
+        if let Some(frame) = delta {
+            return Ok(Some(frame));
+        }
+        self.dirty = true;
+        let hint = Notice::Changed(Changed {
+            watch_id: self.id,
+            seq: next_seq,
+            change: Change::Dirty,
+        });
+        check_size(&hint, CONTROL_BYTES)?;
+        Ok(Some(hint))
+    }
+
+    /// Prefix acknowledgement cannot jump a hint or release another watch's credit.
+    pub fn acknowledge(&mut self, ack: Ack) -> bool {
+        if self.id != ack.watch_id {
+            return false;
+        }
+        let Some(i) = self
+            .outstanding
+            .iter()
+            .position(|&(seq, rev)| (seq, rev) == (ack.seen_seq, ack.revision))
+        else {
+            return false;
+        };
+        self.outstanding.drain(..=i);
+        true
+    }
+
+    /// Reread the same window for a matching hint only. An unsuccessful read
+    /// leaves the hint outstanding. Invalidated grants can never reopen it.
+    pub fn refresh(
+        &mut self,
+        authority: &impl Authority,
+        id: u32,
+        req: Refresh,
+    ) -> Result<Reply<Snapshot>, RefreshError> {
+        self.refresh_authorized(authority, id, req)
+            .map_err(|reason| match reason {
+                Error::Unauthorized => RefreshError::Invalidated(self.invalidate()),
+                other => RefreshError::Failed(other),
+            })
+    }
+
+    fn refresh_authorized(
+        &mut self,
+        authority: &impl Authority,
+        id: u32,
+        req: Refresh,
+    ) -> Result<Reply<Snapshot>, Error> {
+        self.recheck(authority)?;
+        if !self.dirty
+            || req.watch_id != self.id
+            || req.seen_seq != self.seq
+            || req.if_revision != self.current.page.revision
+        {
+            return Err(Error::Stale);
+        }
+        let page = self.read_checked(authority)?;
+        let result = Snapshot {
+            scope_id: self.current.scope_id,
+            push: self.current.push,
+            page,
+        };
+        result.validate(id, &self.watch.window)?;
+        self.current = result.clone();
+        self.outstanding.clear();
+        self.pending = false;
+        self.dirty = false;
+        Ok(Reply { id, result })
+    }
+}
+
+/// The fast path is intentionally narrow. Reordering, rewrites and other
+/// changes require a fresh projection. Comparisons never escape the local page.
+fn append(before: &Page, after: &Page) -> Option<Patch> {
+    let (old, unchanged) = before.items.split_last()?;
+    let (new, prefix) = after.items.split_last()?;
+    if before.revision == after.revision
+        || unchanged != prefix
+        || old.id != new.id
+        || old.version == new.version
+    {
+        return None;
+    }
+    let text = new.body.strip_prefix(&old.body)?;
+    if text.is_empty() {
+        return None;
+    }
+    Some(Patch {
+        base: before.revision,
+        append_text: AppendText {
+            id: old.id.clone(),
+            field: Field::Body,
+            offset: u32::try_from(old.body.len()).ok()?,
+            text: text.to_owned(),
+        },
+        meta: Meta {
+            row_version: new.version,
+            info: after.info.clone(),
+        },
+    })
+}

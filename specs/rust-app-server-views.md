@@ -13,7 +13,7 @@ A workspace has 100,000 messages. A user follows an old quote from the sidebar, 
 | --- | --- | --- |
 | Position and traverse | Filter and order authorized data before paging. Indexed positions remain addressable after eviction. Transient scans declare their lookback | [§3](#3-lookup-filtering-and-pagination) |
 | Live changes | No gap between baseline and subscription. Append directly to a visible reply. A slow window retains only bounded deltas and a dirty flag | [§4](#4-watch-lifecycle) |
-| Small memory footprint | At most 32 MB peak per renderer, shared by pages, in-flight data, input, media and hidden views | [§5](#5-memory-budget-per-renderer) |
+| Small memory footprint | Currently at most 128 MB of Lody frontend memory per renderer at peak, shared by pages, in-flight data, input, media and hidden views | [§5](#5-memory-budget-per-renderer) |
 | Every frontend entry | Startup, search, recovery, export, diagnostics, plugins, reverse host calls and errors all support bounded reads | [§6](#6-query-catalog-and-definitions) |
 | Files and comparisons | Address roots, files, diff segments and versions. Verify complete saves even for a small edit | [§7](#7-code-collab-v3) |
 
@@ -150,18 +150,20 @@ Push only permitted projections. Exclude raw CRDT operations, private model even
 
 ### 5.1 Accounting boundary
 
-From cold start through shutdown, each renderer must stay within **32,000,000 bytes** at peak. Measure the renderer process on desktop and Web and the equivalent UI layer on native iOS and Android. All windows, views, plugin UI, dedicated workers and connections of one renderer share this budget, including memory retained while hidden. Evaluate separate renderers individually and also report their combined footprint.
+The current limit for Lody frontend allocations is **128 MB (128,000,000 bytes) per renderer** from cold start to shutdown. Revisit 32 MB during optimization. Use the rendering process as the boundary on Desktop and Web and the equivalent UI layer on native iOS and Android. Windows, connections, plugin UI and dedicated workers of the same renderer share this limit. Hidden but retained allocations still count. Evaluate each renderer separately and also report the combined footprint.
 
-Account separately for the OS, desktop main process, system compositor and Rust app-server. A dedicated Web worker running service code still counts toward the renderer under [Protocol §6.8.1](rust-app-server-protocol.md#681-admission-criteria-for-a-standalone-wasm-service). The personal service may run locally, in the same native process or on another authorized device. It owns Lody keys, encryption, decryption, signing and verification, document replicas, databases, plugin Services and decoding of original media. A remote Agent machine gains no decryption authority. The allocation below is illustrative. Reserve room for the measured renderer baseline, control and input completion before allocating the remainder to data and presentation. Report the mode as unsupported if minimum interaction cannot fit.
+Count allocations caused by Lody features, including startup code and UI. Report the fixed cost of Electron, the browser, OS and runtime, compositor-exclusive frames, the desktop main process and memory exclusive to a native Rust service separately. A dedicated worker hosting service code still counts under [Protocol §6.8.1](rust-app-server-protocol.md#681-admission-criteria-for-a-standalone-wasm-service). Lody cryptographic operations, document replicas, databases, plugin Services and decoding original media stay in the trusted personal service. Remote execution machines gain no decryption authority.
 
-| Use | Bytes | Costs to include |
-| --- | ---: | --- |
-| Renderer baseline | 16,000,000 | Runtime, loaded code, thread stacks, framework, base UI and font caches |
-| Connections | 2,000,000 | Renderer send and receive buffers, outstanding calls, encoding, parsing and bridge copies |
-| Data and input | 4,000,000 | Row models, strings, anchors, caches, edit slices, pending input and composition |
-| Presentation | 4,000,000 | Components, DOM or native views, layout, text, highlights, virtual list indexes and overlapping frames |
-| Media | 4,000,000 | Thumbnails, tiles, animation frames, conversion scratch and texture copies |
-| Control and headroom | 2,000,000 | Cancel, invalidate, revoke, stop, respond, close, finalize input, fragmentation and peak headroom |
+| Owner | Charged allocations |
+| --- | --- |
+| Lody client | Application code, loaded frameworks, SDK, dedicated workers and Wasm linear memory |
+| Connections | Renderer send and receive buffers, outstanding calls, encoding, parsing and bridge copies |
+| Data and input | Row models, strings, anchors, caches, edit slices, pending input and composition |
+| Presentation | Components, DOM or native views, layout, text, highlights, virtual list indexes and overlapping frames |
+| Media | Thumbnails, tiles, animation frames, conversion scratch and texture copies |
+| Control and headroom | Cancel, invalidate, revoke, stop, respond, close, finalize input, fragmentation and peak headroom |
+
+All categories share one budget. Reserve space for control and finishing input before data pages and presentation. Shed load under §5.2. If even minimum interaction cannot fit, stop only the affected view, retain recoverable input, record the overage and fail that scenario.
 
 ### 5.2 Message limits and flow control
 
@@ -180,7 +182,7 @@ Account separately for the OS, desktop main process, system compositor and Rust 
 
 Reserve space to finish editing and composition before accepting input. Pause new input when capacity runs out. Input remains charged after `accepted` until `saved` covers it or the user explicitly discards it. Stream large pastes with bounds. Commands use sealed input references and require complete validation before commit. During composition the service merges remote changes. The UI tracks only a revision and refresh flag.
 
-A short display lease bounds retention after disconnection. Display lock, suspension, expiry and revocation take precedence and require cleanup. [Protocol §6.6.2 Screen lock, application lock and revocation](rust-app-server-protocol.md#662-screen-lock-application-lock-and-revocation) governs host screen lock and original-device reconnection.
+On local disconnect retain displayed windows and input only within [Protocol §6.5](rust-app-server-protocol.md#65-offline-use-revocation-and-cleanup) and keep charging them. Cross-device displays clear immediately on disconnect. Apply [Protocol §6.6](rust-app-server-protocol.md#66-cross-device-display) to display lock, suspension, expiry and revocation.
 
 **Media and whole-object delivery**
 
@@ -194,9 +196,9 @@ Limit per-principal and global resources throughout. Rust separately limits memo
 
 ### 5.5 Measurement
 
-**Measure simultaneous peak usage**
+**Attribute first, then measure simultaneous peak use.** Record Lody allocations during startup, steady state, page changes and shutdown. Deduplicate live allocations at each instant, then take the maximum across the run. Include overlapping pages, decode scratch space and bridge copies. Count each shared allocation once and each independent copy separately. Avoid summing independent peaks.
 
-Measure total simultaneous usage on each platform during startup, steady state and concurrent operations. Take the peak over the full run. Include the JS heap, native allocations and attributable shared buffers, including old pages still live while loading new ones. Count a shared allocation once and independent copies separately. In a native process shared with Rust, subtract only memory demonstrably exclusive to the service at that instant. Charge unattributed memory to the renderer. Report the measurement method and breakdown. JS heap alone, growth above baseline or simulated quotas cannot establish compliance. Existing clients have yet to demonstrate this target.
+Compare against the same platform shell without Lody, matching build, windows, pixel ratio and scenario. Cross-check heap retainers, native allocation records, external buffers and worker counters, covering short peaks. Report attributed usage, an upper bound on potentially Lody-owned residuals, sampling gaps and process totals. Fail if the attributed peak exceeds the limit. Pass only with complete coverage and an upper bound within the limit. Otherwise report inconclusive. RSS, JS heap alone, subtracting independent peaks or Lody startup cost, and simulated quotas cannot establish compliance. Existing clients have yet to pass this measurement.
 
 ## 6. Query catalog and definitions
 
@@ -375,7 +377,7 @@ Reply `a7` is already visible. Each of “好” and “的” takes three UTF-8
 | Concurrency and revocation | Watch the tail and an old page in separate windows. Write during refresh and navigation. Invalidate before the initial result, at capacity and after closure. Revocation must still clear the screen behind a stalled data queue. Close while the open is queued and again in a separate run after transmission. Leave no orphan subscription. Terminate a watch during refresh. No retired data may reappear. The other permitted view still progresses. Never infer read state or handoff from acknowledgement | [§4](#4-watch-lifecycle) |
 | Ordered traversal | Compare tied and missing keys, cross-page children, direction changes, empty intermediate pages, oversized rows, concurrent changes and time boundaries against the full authorized snapshot. A complete traversal at every supported page budget must match item for item. Reject late results after navigation, expiry, filter change, revocation and closure. | [§3](#3-lookup-filtering-and-pagination) |
 | Cross-page operations | Jump to group 200 with one loaded group. A 101st process falling outside the sample cannot prove exit. A new approval in a collapsed child invalidates parent and badge. Check the distinct sets for mark-all-read and expanded-item deletion under account, time zone and filter changes. | [§6](#6-query-catalog-and-definitions) |
-| Renderer peak | In one renderer simultaneously scroll history, compose Chinese, page a 30,000-node outline, view a 16-megapixel image and read a large Diff. Exercise an initial response in flight alongside all allowed deltas, a move while the previous page remains, double buffering, frequent changes, slow channels, window churn, reconnect and prolonged reverse scrolling. Peak renderer memory must stay within 32 MB. Memory cannot grow with pages visited or allocate the full image, tree or both file bodies. Exhaust ordinary capacity and still stop, close and revoke. | [§5](#5-memory-budget-per-renderer) |
+| Renderer peak | In one renderer simultaneously scroll history, compose Chinese, page a 30,000-node outline, view a 16-megapixel image and read a large Diff. Exercise an initial response in flight alongside all allowed deltas, a move while the previous page remains, double buffering, frequent changes, slow channels, window churn, reconnect and prolonged reverse scrolling. Lody frontend allocations must stay within 128 MB at peak. Memory cannot grow with pages visited or allocate the full image, tree or both file bodies. Exhaust ordinary capacity and still stop, close and revoke. | [§5](#5-memory-budget-per-renderer) |
 | V3 reads and saves | Cross desktop and both native clients with local, ordinary remote and encrypted V3. Include old capabilities, missing roots, expired Turns, changed baselines, short reads, read-only operation and lost save replies. Check the server avoids reconstructing the entire comparison on every page. | [§7](#7-code-collab-v3) |
 
 ## A. Implementation gaps and references

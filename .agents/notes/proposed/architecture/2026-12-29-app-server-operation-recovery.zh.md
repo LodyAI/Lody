@@ -55,9 +55,9 @@ PR: [#5539](https://github.com/LodyAI/Lody/pull/5539)
 
 [Rust 目标说明](https://doc.rust-lang.org/rustc/platform-support/wasm32-unknown-unknown.html)和 [Tokio 运行时限制](https://docs.rs/tokio/1.54.1/tokio/#wasm-support)解释了为什么要拆开宿主依赖。锁定的[文档引擎](https://github.com/loro-dev/loro-repo/blob/6d397d237cf6383a42e46e953d5c03c14a646c96/rust/crates/loro-repo-engine/Cargo.toml#L20-L35)本身也依赖原生网络和存储，换掉命令行入口仍不够。
 
-[Worker 随时可能终止](https://developer.mozilla.org/en-US/docs/Web/API/Worker/terminate)。[网页信任边界](https://www.w3.org/TR/webcrypto/#security-considerations)也不会因编译语言改变。现有[个人保管](../../../../specs/e2ee/client-custody.zh.md)已说明同源代码的影响。因而将无特权 SDK 与独立宿主分开评审，不以一份能运行的 Wasm 文件推断密钥隔离或 32 MB 达标。
+[Worker 随时可能终止](https://developer.mozilla.org/en-US/docs/Web/API/Worker/terminate)。[网页信任边界](https://www.w3.org/TR/webcrypto/#security-considerations)也不会因编译语言改变。现有[个人保管](../../../../specs/e2ee/client-custody.zh.md)已说明同源代码的影响。因而将无特权 SDK 与独立宿主分开评审，不以一份能运行的 Wasm 文件推断密钥隔离或 128 MB 前端逻辑 达标。
 
-[现行恢复密码实现](../../../../apps/cli-rs/crates/lody-client/src/e2ee_runtime/recovery_core.rs#L789-L797)使用[默认参数](../../../../specs/e2ee/recovery-vault.zh.md#L362)。单次 64 MiB 已超出全页预算，故仍需可承载它的受信宿主。旧端还有[按请求保存的建库记录](../../../../packages/client-e2ee/src/creation.ts#L700-L715)，只枚举工作区会漏掉它。[浏览器写入锁](../../../../packages/e2ee-core/src/adapters/browser-custody/writer.ts#L91-L103)不可用时只说明未获锁，不能据此接管。
+[现行恢复密码实现](../../../../apps/cli-rs/crates/lody-client/src/e2ee_runtime/recovery_core.rs#L789-L797)使用[默认参数](../../../../specs/e2ee/recovery-vault.zh.md#L362)。单次占 64 MiB。即使放宽前端预算，也只能由能承载原参数的受信宿主处理。旧端还有[按请求保存的建库记录](../../../../packages/client-e2ee/src/creation.ts#L700-L715)，只枚举工作区会漏掉它。[浏览器写入锁](../../../../packages/e2ee-core/src/adapters/browser-custody/writer.ts#L91-L103)不可用时只说明未获锁，不能据此接管。
 
 ## 为什么让服务持有文档
 
@@ -110,4 +110,4 @@ PR: [#5539](https://github.com/LodyAI/Lody/pull/5539)
 
 临时决策模型用固定身份、有限步骤和抽象字节额度检验双向分页、变更提示、显示授权、配置继承、跨日交接、更新接手和 Diff 短读。模拟同一快照下的过滤、并列键、空页及长字段。另用合成例子检查切号后的目录刷新、旧代可读但不能再写、不同动作的选集、迟到的认证步骤、写入后只补卡片以及预演后换包。另一个临时模型检查至多 10 步的推送、确认、补读与重开，覆盖不推送和 1、2、4 条在途额度。另测授权失效先于初值、切号后迟到的确认、跨页插入、同文回显、慢界面跳帧和 UTF-8 尾段移动。模拟同一账号用相同参数重开时，仅凭查询标识会让旧结果覆盖新值，按每次监听区分回调后通过。模拟多跳排队时，关闭抢在建立之前会残留订阅。撤回未发请求或保持同一观察内的顺序可避免残留，撤权仍能绕过阻塞。模型不执行存储、网络或密码操作。已有[发送测试](../../../../packages/components/tests/session-accepted-inputs.test.ts)和[反向请求测试](../../../../apps/cli-rs/bins/lody-app-server/tests/app_server_e2e/reverse_rpc_dispatch.rs)也只覆盖各自的当前路径。
 
-这次没有验证实现延迟、Renderer 的 32 MB 峰值目标、真机系统密钥保管、平台安装许可或托管额度。实际成本包括服务侧的索引、持续同步、受保护的临时数据、文档峰值和编译隔离。若省去这些成本只能依赖客户端整包解密、在每页重扫全库或让插件处理原始密钥，就没有达到目标。
+这次没有验证实现延迟、Renderer 的 128 MB 前端逻辑峰值目标、真机系统密钥保管、平台安装许可或托管额度。实际成本包括服务侧的索引、持续同步、受保护的临时数据、文档峰值和编译隔离。若省去这些成本只能依赖客户端整包解密、在每页重扫全库或让插件处理原始密钥，就没有达到目标。

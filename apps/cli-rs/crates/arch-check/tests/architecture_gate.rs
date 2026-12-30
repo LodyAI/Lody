@@ -30,6 +30,7 @@ const DAEMON_CRATES: [&str; 8] = [
 
 const L3_ASSEMBLY_ROOTS: [&str; 3] = ["lody", "lody-app-server", "lody-mobile-uniffi"];
 const TEST_OR_CONFORMANCE_CRATES: [&str; 3] = ["lody-conformance", "lody-sim", "lody-arch-check"];
+const PORTABLE_APP_LAYERS: [&str; 2] = ["lody-client-sdk", "lody-app-service"];
 
 #[derive(Debug, Clone)]
 struct DepEdge {
@@ -234,6 +235,9 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
     allowed_internal.insert("lody-telemetry", BTreeSet::new());
     allowed_internal.insert("lody-wire", BTreeSet::from(["lody-ports"]));
     allowed_internal.insert("lody-app-protocol", BTreeSet::from(["lody-ports"]));
+    for layer in PORTABLE_APP_LAYERS {
+        allowed_internal.insert(layer, BTreeSet::from(["lody-app-protocol", "lody-ports"]));
+    }
     allowed_internal.insert("lody-mobile-projection", BTreeSet::new());
     allowed_internal.insert("lody-win-pipe-acl", BTreeSet::new());
     allowed_internal.insert(
@@ -352,8 +356,10 @@ fn validate_architecture_dag(model: &DagModel) -> Vec<String> {
                 }
             }
 
+            // The portable SDK and service take only contracts as production dependencies.
             if let Some(allowed) = allowed_internal.get(pkg_name.as_str())
-                && model.workspace_names.contains(dep_name)
+                && (model.workspace_names.contains(dep_name)
+                    || PORTABLE_APP_LAYERS.contains(&pkg_name.as_str()))
                 && !allowed.contains(dep_name)
             {
                 violations.push(format!(
@@ -509,6 +515,37 @@ fn validate_architecture_dag(model: &DagModel) -> Vec<String> {
             if forbidden {
                 violations.push(format!(
                     "rule 3c violation: lody-mobile-projection transitive tree must not contain {dep}"
+                ));
+            }
+        }
+    }
+
+    // Rule 3d: host adapters stay outside both sides of the portable protocol.
+    // Only follow normal edges. The integration harness can link both crates for tests.
+    for root in PORTABLE_APP_LAYERS.into_iter().chain(["lody-app-protocol"]) {
+        for dep in model.transitive_normal_closure(root) {
+            let name = dep.as_str();
+            if (model.workspace_names.contains(name)
+                && !matches!(name, "lody-app-protocol" | "lody-ports"))
+                || forbidden_io_deps.contains(name)
+                || name.starts_with("loro-")
+                || matches!(
+                    name,
+                    "loro"
+                        | "flock-rs"
+                        | "libsqlite3-sys"
+                        | "sqlite-wasm-rs"
+                        | "native-tls"
+                        | "openssl-sys"
+                        | "rustls"
+                        | "hyper"
+                        | "socket2"
+                        | "wasm-bindgen"
+                        | "web-sys"
+                )
+            {
+                violations.push(format!(
+                    "rule 3d violation: {root} transitive tree must not contain {dep}"
                 ));
             }
         }
@@ -1449,6 +1486,72 @@ fn negative_rule_3c_rejects_lody_mobile_projection_io_and_layer_violations() {
                 .any(|v| v.contains("rule 3c violation") && v.contains(forbidden_target)),
             "expected rule 3c rejection for lody-mobile-projection -> {forbidden_target}, got: {violations:?}"
         );
+    }
+}
+
+#[test]
+fn portable_app_layers_share_contracts_but_never_link_each_other_or_host_io() {
+    let edge = |target: &str| DepEdge {
+        target: target.to_string(),
+        optional: false,
+    };
+    let mut model = DagModel::default();
+    for layer in PORTABLE_APP_LAYERS {
+        model.workspace_names.insert(layer.to_string());
+        model
+            .normal_deps
+            .insert(layer.to_string(), vec![edge("lody-app-protocol")]);
+    }
+    model
+        .workspace_names
+        .insert("lody-app-protocol".to_string());
+    model.workspace_names.insert("lody-ports".to_string());
+    model
+        .normal_deps
+        .insert("lody-app-protocol".to_string(), vec![edge("lody-ports")]);
+    model.dev_deps.insert(
+        "lody-app-service".to_string(),
+        vec![edge("lody-client-sdk"), edge("wasm-bindgen")],
+    );
+    assert!(validate_architecture_dag(&model).is_empty());
+
+    for (source, target) in [
+        ("lody-client-sdk", "lody-app-service"),
+        ("lody-app-service", "lody-client-sdk"),
+        ("lody-client-sdk", "reqwest"),
+        ("lody-app-service", "loro-repo-engine"),
+    ] {
+        let mut linked = model.clone();
+        linked
+            .normal_deps
+            .entry(source.to_string())
+            .or_default()
+            .push(edge(target));
+        let violations = validate_architecture_dag(&linked);
+        assert!(
+            violations.contains(&format!(
+                "hexagonal boundary violation: {source} -> {target}"
+            )),
+            "{source} linked {target}: {violations:?}"
+        );
+    }
+
+    model
+        .normal_deps
+        .insert("lody-ports".to_string(), vec![edge("helper")]);
+    for target in ["tokio", "rusqlite", "loro-repo-engine", "web-sys"] {
+        model
+            .normal_deps
+            .insert("helper".to_string(), vec![edge(target)]);
+        let violations = validate_architecture_dag(&model);
+        for layer in PORTABLE_APP_LAYERS.into_iter().chain(["lody-app-protocol"]) {
+            assert!(
+                violations.contains(&format!(
+                    "rule 3d violation: {layer} transitive tree must not contain {target}"
+                )),
+                "{layer} linked {target} through the protocol: {violations:?}"
+            );
+        }
     }
 }
 

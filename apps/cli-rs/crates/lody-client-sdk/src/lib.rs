@@ -1,0 +1,438 @@
+#![forbid(unsafe_code)]
+#![no_std]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::panic,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::unreachable,
+        clippy::indexing_slicing,
+        clippy::panic_in_result_fn,
+        clippy::exit,
+        clippy::mem_forget
+    )
+)]
+
+//! Per-window client state for the experimental protocol.
+
+use core::cell::Cell;
+use lody_app_protocol::next::{
+    Ack, CONTROL_BYTES, Call, Capabilities, Change, Changed, Error, Invalidation, MESSAGE_BYTES,
+    Notice, Page, Patch, Refresh, Reply, Request, ScopeId, Snapshot, Submit, Watch, WatchId,
+    check_size,
+};
+
+/// One direction on a single authenticated connection. The host creates a fresh
+/// instance on reconnect and routes only events from that generation to it.
+pub struct Connection {
+    caps: Capabilities,
+    next: Cell<u32>,
+}
+
+impl Connection {
+    /// The renderer receives negotiated capabilities, never host credentials.
+    pub fn new(caps: Capabilities) -> Self {
+        Self {
+            caps,
+            next: Cell::new(1),
+        }
+    }
+
+    fn request(&self, request: Request) -> Result<Call, Error> {
+        let id = self.next.get();
+        let call = Call { id, request };
+        check_size(&call, MESSAGE_BYTES)?;
+        self.next.set(id.checked_add(1).ok_or(Error::Closed)?);
+        Ok(call)
+    }
+
+    /// Scope comes from the authorized attachment. Recording it before the
+    /// first reply lets the host invalidate an in-flight initial read.
+    pub fn observe(&self, scope: ScopeId, watch: Watch) -> Result<(View<'_>, Call), Error> {
+        watch.validate(self.caps)?;
+        let call = self.request(Request::Watch(watch.clone()))?;
+        let view = View {
+            connection: self,
+            scope,
+            id: WatchId(call.id),
+            watch,
+            baseline: None,
+            state: State::Waiting(call.id),
+            applied: 0,
+            acknowledged: 0,
+            retries: 0,
+        };
+        Ok((view, call))
+    }
+
+    /// Freeze a text intent with a separate wire ID. Only the service decides
+    /// whether recovery of an earlier acceptance is safe.
+    pub fn submit(&self, input: Submit) -> Result<Call, Error> {
+        input.validate(self.caps)?;
+        self.request(Request::Submit(input))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Waiting(u32),
+    Live,
+    Dirty(u32),
+    Refreshing { id: u32, seq: u32 },
+    Backoff { id: u32, seq: u32 },
+    Verifying { id: u32, seq: u32 },
+    Closed,
+    Revoked,
+}
+
+/// Only the current projection is owned here. New windows have independent
+/// sequence numbers, credits and lifecycle even when they show the same session.
+pub struct View<'a> {
+    connection: &'a Connection,
+    scope: ScopeId,
+    id: WatchId,
+    watch: Watch,
+    baseline: Option<Snapshot>,
+    state: State,
+    applied: u32,
+    acknowledged: u32,
+    retries: u8,
+}
+
+/// A hint never acknowledges a missing patch. Send exactly one refresh.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Update {
+    Applied,
+    Refresh,
+    Duplicate,
+}
+
+/// Read retries are scoped to the failed request. A timer alone cannot prove access.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Retry {
+    Backoff(u8),
+    AwaitAccess(ScopeId),
+}
+
+impl View<'_> {
+    pub fn id(&self) -> WatchId {
+        self.id
+    }
+    pub fn page(&self) -> Option<&Page> {
+        self.baseline.as_ref().map(|v| &v.page)
+    }
+
+    /// Validate the identity and bytes of the initial page or a refresh before
+    /// exposing it. A refresh supersedes the dirty hint and all earlier patches.
+    pub fn receive(&mut self, reply: Reply<Snapshot>) -> Result<(), Error> {
+        let (id, covered) = match self.state {
+            State::Waiting(id) => (id, 0),
+            State::Refreshing { id, seq } => (id, seq),
+            State::Closed | State::Revoked => return Err(Error::Closed),
+            _ => return Err(Error::Stale),
+        };
+        if reply.id != id {
+            return Err(Error::Stale);
+        }
+        let next = reply.result;
+        if next.scope_id != self.scope {
+            self.revoke();
+            return Err(Error::Unauthorized);
+        }
+        let allowed = match (self.watch.push, next.push) {
+            (_, None) => true,
+            (Some(req), Some(grant)) => {
+                self.connection.caps.view_delta == Some(1)
+                    && (1..=req.frames).contains(&grant.frames)
+                    && (1..=req.bytes).contains(&grant.bytes)
+            }
+            _ => false,
+        };
+        if !allowed || self.baseline.as_ref().is_some_and(|v| v.push != next.push) {
+            self.close();
+            return Err(Error::InvalidRequest);
+        }
+        if let Err(reason) = next.validate(id, &self.watch.window) {
+            self.close();
+            return Err(reason);
+        }
+        self.baseline = Some(next);
+        self.applied = covered;
+        self.acknowledged = covered;
+        self.state = State::Live;
+        Ok(())
+    }
+
+    /// Only contiguous changes can move the visible baseline. Any mismatch
+    /// retires this subscription so no partial application can be acknowledged.
+    pub fn change(&mut self, frame: Changed) -> Result<Update, Error> {
+        if frame.watch_id != self.id {
+            return Err(Error::Stale);
+        }
+        if matches!(self.state, State::Closed | State::Revoked) {
+            return Err(Error::Closed);
+        }
+        if frame.seq <= self.applied
+            || matches!(self.state,State::Dirty(n)|State::Refreshing{seq:n,..}|State::Backoff{seq:n,..}|State::Verifying{seq:n,..} if n==frame.seq)
+        {
+            return Ok(Update::Duplicate);
+        }
+        let result = self.apply(frame);
+        if result.is_err() {
+            self.close();
+        }
+        result
+    }
+
+    fn apply(&mut self, frame: Changed) -> Result<Update, Error> {
+        if self.state != State::Live || self.applied.checked_add(1) != Some(frame.seq) {
+            return Err(Error::Gap);
+        }
+        let current = self.baseline.as_mut().ok_or(Error::Gap)?;
+        let seq = frame.seq;
+        let limit = match frame.change {
+            Change::Dirty => CONTROL_BYTES,
+            Change::Patch { .. } => {
+                let push = current.push.ok_or(Error::Unsupported)?;
+                if seq.saturating_sub(self.acknowledged) > u32::from(push.frames) {
+                    return Err(Error::Gap);
+                }
+                push.bytes
+            }
+        };
+        let notice = Notice::Changed(frame);
+        check_size(&notice, limit)?;
+        let Notice::Changed(frame) = notice else {
+            return Err(Error::InvalidRequest);
+        };
+        match frame.change {
+            Change::Dirty => {
+                self.retries = 0;
+                self.state = State::Dirty(seq);
+                Ok(Update::Refresh)
+            }
+            Change::Patch { revision, patch } => {
+                let Patch {
+                    base,
+                    append_text,
+                    meta,
+                } = patch;
+                if base != current.page.revision || revision == base || append_text.text.is_empty()
+                {
+                    return Err(Error::Gap);
+                }
+                let row = current
+                    .page
+                    .items
+                    .iter_mut()
+                    .find(|m| m.id == append_text.id)
+                    .ok_or(Error::Gap)?;
+                if row.body.len() != append_text.offset as usize || row.version == meta.row_version
+                {
+                    return Err(Error::Gap);
+                }
+                row.body
+                    .try_reserve(append_text.text.len())
+                    .map_err(|_| Error::Busy)?;
+                row.body.push_str(&append_text.text);
+                row.version = meta.row_version;
+                current.page.info = meta.info;
+                current.page.revision = revision;
+                current.validate(self.id.0, &self.watch.window)?;
+                self.applied = seq;
+                Ok(Update::Applied)
+            }
+        }
+    }
+
+    /// Call when transient buffers have actually been released. Calling once
+    /// after several patches returns the newest continuously applied revision.
+    pub fn acknowledge(&mut self) -> Option<Ack> {
+        if self.state != State::Live || self.applied == self.acknowledged {
+            return None;
+        }
+        let revision = self.baseline.as_ref()?.page.revision;
+        self.acknowledged = self.applied;
+        Some(Ack {
+            watch_id: self.id,
+            seen_seq: self.applied,
+            revision,
+        })
+    }
+
+    /// Refreshing the exact hint covers earlier outstanding credit.
+    pub fn refresh(&mut self) -> Result<Call, Error> {
+        let State::Dirty(seq) = self.state else {
+            return Err(Error::Stale);
+        };
+        let if_revision = self.page().ok_or(Error::Closed)?.revision;
+        let call = self.connection.request(Request::Refresh(Refresh {
+            watch_id: self.id,
+            seen_seq: seq,
+            if_revision,
+        }))?;
+        self.state = State::Refreshing { id: call.id, seq };
+        Ok(call)
+    }
+
+    /// Settle an explicit failure only for the matching read. The host owns
+    /// timers and display deadlines. Unknown outcomes require a new watch.
+    pub fn read_failed(&mut self, failed_id: u32, reason: Error) -> Result<Retry, Error> {
+        let (id, seq) = match self.state {
+            State::Waiting(id) => (id, None),
+            State::Refreshing { id, seq } => (id, Some(seq)),
+            State::Closed | State::Revoked => return Err(Error::Closed),
+            _ => return Err(Error::Stale),
+        };
+        if id != failed_id {
+            return Err(Error::Stale);
+        }
+        if reason == Error::Unauthorized {
+            self.revoke();
+            return Err(reason);
+        }
+        let Some(seq) = seq else {
+            self.close();
+            return Err(reason);
+        };
+        if self.retries >= 2 || !matches!(reason, Error::Busy | Error::Unconfirmed) {
+            self.close();
+            return Err(reason);
+        }
+        self.retries = self.retries.saturating_add(1);
+        if reason == Error::Unconfirmed {
+            self.state = State::Verifying { id, seq };
+            return Ok(Retry::AwaitAccess(self.scope));
+        }
+        self.state = State::Backoff { id, seq };
+        Ok(Retry::Backoff(self.retries))
+    }
+
+    /// Only a new, independently verified decision for the same grant can
+    /// resume an unconfirmed refresh. Deadlines do not restart here.
+    pub fn access_confirmed(&mut self, failed_id: u32, scope: ScopeId) -> Result<Call, Error> {
+        let State::Verifying { id, seq } = self.state else {
+            return Err(Error::Stale);
+        };
+        if id != failed_id || scope != self.scope {
+            return Err(Error::Stale);
+        }
+        self.state = State::Dirty(seq);
+        self.refresh()
+    }
+
+    /// The timer belongs to one failed request. Cancellation, invalidation or
+    /// a late tick for another request can never restart this subscription.
+    pub fn retry_refresh(&mut self, failed_id: u32) -> Result<Call, Error> {
+        let State::Backoff { id, seq } = self.state else {
+            return Err(Error::Stale);
+        };
+        if id != failed_id {
+            return Err(Error::Stale);
+        }
+        self.state = State::Dirty(seq);
+        self.refresh()
+    }
+
+    /// Immediately drop sensitive data, even before an initial response arrives.
+    pub fn invalidate(&mut self, invalidation: Invalidation) {
+        if invalidation.scope_id == self.scope {
+            self.revoke();
+        }
+    }
+
+    fn revoke(&mut self) {
+        self.state = State::Revoked;
+        self.baseline = None;
+    }
+
+    /// Closing a read for a local fault never revokes the user's draft.
+    pub fn close(&mut self) {
+        if self.state != State::Revoked {
+            self.state = State::Closed;
+        }
+        self.baseline = None;
+    }
+}
+
+/// Host-verified display rights during loss of contact. The local variants
+/// require an independent invalidation path. Times use one monotonic clock.
+#[derive(Clone, Copy)]
+pub enum Retention {
+    LocalFolder,
+    LocalCloud { confirmed_ms: u64, expires_ms: u64 },
+    RemoteOrUnverified,
+}
+
+/// The UI owns its draft. Only independently identifiable unsent user text
+/// can survive simple expiry, masked until the same authorization is restored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftAction {
+    Keep,
+    Mask,
+    Clear,
+}
+
+/// A disconnected view cannot consume callbacks, submit edits or renew itself.
+pub struct Disconnected {
+    scope: ScopeId,
+    page: Option<Page>,
+    deadline: Option<u64>,
+    draft: DraftAction,
+}
+
+impl View<'_> {
+    /// Disconnect is terminal for this watch. Reconnect requires a fresh view.
+    pub fn disconnect(&mut self, retention: Retention) -> Disconnected {
+        let snapshot = self.baseline.take();
+        self.close();
+        let (deadline, draft) = match retention {
+            _ if self.state == State::Revoked => (None, DraftAction::Clear),
+            Retention::LocalFolder => (None, DraftAction::Keep),
+            Retention::LocalCloud {
+                confirmed_ms,
+                expires_ms,
+            } => (
+                Some(expires_ms.min(confirmed_ms.saturating_add(300_000))),
+                DraftAction::Keep,
+            ),
+            Retention::RemoteOrUnverified => (None, DraftAction::Clear),
+        };
+        Disconnected {
+            scope: self.scope,
+            page: snapshot
+                .filter(|_| draft == DraftAction::Keep)
+                .map(|s| s.page),
+            deadline,
+            draft,
+        }
+    }
+}
+
+impl Disconnected {
+    /// Schedule expiry even when the device is offline. The host must check
+    /// again before every draw or after resuming from suspension.
+    pub fn deadline(&self) -> Option<u64> {
+        self.deadline
+    }
+
+    /// No authorization clock can be renewed by a failed lookup.
+    pub fn display(&mut self, now_ms: u64) -> (Option<&Page>, DraftAction) {
+        if self.deadline.is_some_and(|at| now_ms >= at) {
+            self.page = None;
+            self.deadline = None;
+            self.draft = DraftAction::Mask;
+        }
+        (self.page.as_ref(), self.draft)
+    }
+
+    /// A definitive denial or lock prevails even after the timer expired.
+    pub fn invalidate(&mut self, event: Invalidation) {
+        if self.scope == event.scope_id {
+            self.page = None;
+            self.deadline = None;
+            self.draft = DraftAction::Clear;
+        }
+    }
+}

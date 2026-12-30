@@ -41,7 +41,7 @@ Ordinary remote Code Collab saves require encrypted parameters and explicit mach
 
 ## Pre-push checks and targeted testing
 
-- `.github/workflows/rust-lody-rs.yml` runs only fast static gates (`cargo fmt --check`, forbidden-dependency checks, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo test --locked -p lody-arch-check`) and deliberately omits the Rust test suite to stay fast.
+- [Rust CI](../../.github/workflows/rust-lody-rs.yml) checks formatting, dependencies, Clippy, architecture and the [Next conversation tests](README.md#lody-next). Keep SDK and service separate and inject external capabilities. Production paths in both crates must remain panic-free.
 - Before pushing any change under `apps/cli-rs/`, run the local static gates (`fmt`, `clippy -D warnings`, `lody-arch-check`) and targeted tests covering every modified crate and critical code path. Prefer `cargo nextest run --manifest-path apps/cli-rs/Cargo.toml --locked ...` when `cargo-nextest` is installed (falling back to `cargo test`) for fast parallel execution. Do not rely on CI to execute Rust unit or integration tests, and report the exact local checks and targeted tests run.
 - Keep local tests fast: seed large fixtures in batches rather than per-item commit loops, reuse cached workspace binaries (`--locked` + freshness stamp + cross-process lock) instead of repeatedly spawning `cargo build`, and use bounded waits or explicit signals rather than real sleeps or unbounded `yield_now` spins.
 

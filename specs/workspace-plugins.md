@@ -31,7 +31,7 @@ A package may provide a business Service, UI declarations, tool declarations and
 
 | Site | Installed parts | Authority |
 | --- | --- | --- |
-| User's app-server | Declarations, headless Service, optional tools and static resources. Install on the local service for desktop or mobile when colocated. The renderer loads plugin views on demand and counts their UI and data copies against its 32 MB budget | Intersection of user, workspace, display and current action grants. Authorized commands work without open pages |
+| User's app-server | Declarations, headless Service, optional tools and static resources. Install on the local service for desktop or mobile when colocated. The renderer loads plugin views on demand and counts their UI and data copies against its [frontend budget](rust-app-server-views.md#5-memory-budget-per-renderer) | Intersection of user, workspace, display and current action grants. Authorized commands work without open pages |
 | Execution machine | Install and enable independently under machine policy only when its Agent tools or background actions are needed | Intersection of machine, session, turn, actual user, plugin and specific tool grants. No borrowing personal device keys or directories |
 
 ### 2.2 Call path
