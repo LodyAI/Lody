@@ -17,6 +17,7 @@ mod history_ipc;
 pub mod host;
 pub mod ipc;
 mod local_workspaces_ipc;
+pub use local_workspaces_ipc::default_session_scope;
 mod machine_agent_config_ipc;
 mod machine_monitor_plane;
 mod machine_rpc_ipc;

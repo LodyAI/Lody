@@ -290,6 +290,8 @@ pub struct AppServerState {
     pub server_name: String,
     pub server_version: String,
     pub data_dir: PathBuf,
+    #[cfg(feature = "desktop-next")]
+    pub(crate) desktop_next_allowed: bool,
     pub tokens: Arc<TokenRegistry>,
     pub coordinator: Arc<DesktopHostCoordinator>,
     pub ports: Arc<AppServerPorts>,

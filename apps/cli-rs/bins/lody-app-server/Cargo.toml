@@ -16,6 +16,7 @@ harness = false
 
 [features]
 default = []
+desktop-next = ["dep:chrono", "dep:lody-app-service"]
 connected = ["dep:lody-backend", "dep:lody", "dep:reqwest", "dep:url", "lody/connected"]
 embedded-js = ["lody-agent/embedded-js"]
 dev-custody = ["lody-core/dev-custody", "lody-backend?/dev-custody", "lody?/dev-custody"]
@@ -23,6 +24,7 @@ dev-custody = ["lody-core/dev-custody", "lody-backend?/dev-custody", "lody?/dev-
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
+chrono = { workspace = true, optional = true }
 clap.workspace = true
 fd-lock.workspace = true
 hex.workspace = true
@@ -30,6 +32,7 @@ lody = { path = "../lody", optional = true }
 lody-agent.workspace = true
 lody-app.workspace = true
 lody-app-protocol.workspace = true
+lody-app-service = { workspace = true, optional = true }
 lody-backend = { workspace = true, optional = true }
 lody-client = { workspace = true, features = ["sqlite-store"] }
 lody-core.workspace = true

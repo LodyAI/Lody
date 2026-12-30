@@ -1658,6 +1658,7 @@ fn read_room_projection_with(
     room: &RoomKey,
     strict: bool,
 ) -> PortResult<RoomProjectionState> {
+    lody_telemetry::tracing::debug!("Roost full room projection");
     let mut before: Option<String> = None;
     let mut turn_ids: Vec<String> = Vec::new();
     let mut seen_turn_ids: HashSet<String> = HashSet::new();

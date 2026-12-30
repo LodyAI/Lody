@@ -5,11 +5,17 @@
 //! (`open_namespace`, `Namespace::roost`, `sync_rooms`), with no history replica in Electron Main
 //! or the renderer.
 
+#[path = "roost_cold.rs"]
+mod cold;
+#[path = "roost_next.rs"]
+mod next;
 #[path = "roost_projection.rs"]
 mod projection;
 #[cfg(test)]
 #[path = "roost_tests.rs"]
 mod tests;
+
+pub use next::{NextPrimary, NextRoostPage};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -292,6 +298,7 @@ async fn open_roost<'a>(
 impl OpenRoost<'_> {
     /// Brings the index up to the local turns. Every read of entries needs this first.
     async fn catch_up(&self) -> Result<(), RoostReadError> {
+        lody_telemetry::tracing::debug!("Desktop Roost index catch-up");
         ensure_client_roost_index_caught_up(&self.roost, self.encrypted).await?;
         Ok(())
     }

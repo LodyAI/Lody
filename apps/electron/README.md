@@ -6,6 +6,10 @@ The desktop pins Electron in `package.json` and requires macOS 13 or newer on Ma
 This runtime is compatible with the pinned DeepSeek Harness native loader;
 see the [runtime compatibility decision](../../.agents/notes/implemented/bug-fix/2026-10-10-dsh-electron-runtime.md).
 
+## Local Next experiment
+
+Use the [T1 Desktop runner](../cli-rs/README.md#t1-local-desktop) for the isolated local conversation experiment. It builds the Rust app server and the Wasm SDK before selecting the Next renderer. The ordinary local and cloud builds keep their existing entry points.
+
 ## Conversation links
 
 All versions generate `lody://session/<id>?workspace=<id>`. In-app links stay in

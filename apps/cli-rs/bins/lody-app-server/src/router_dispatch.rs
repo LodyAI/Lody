@@ -121,6 +121,8 @@ pub(crate) fn is_control_lane_request(method: &str, params: &Value) -> bool {
 
 /// Thread-safe per-connection desktop window registry serialized against teardown races.
 pub(crate) struct ConnectionSubscriptions {
+    #[cfg(feature = "desktop-next")]
+    next: crate::next::Connection,
     desktop_window: std::sync::OnceLock<Option<Arc<DesktopWindow>>>,
     closed: AtomicBool,
 }
@@ -128,6 +130,8 @@ pub(crate) struct ConnectionSubscriptions {
 impl ConnectionSubscriptions {
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(feature = "desktop-next")]
+            next: crate::next::Connection::default(),
             desktop_window: std::sync::OnceLock::new(),
             closed: AtomicBool::new(false),
         }
@@ -159,6 +163,8 @@ impl ConnectionSubscriptions {
     /// Closes any opened desktop window and prevents new ones from opening.
     pub(crate) fn abort_all(&self) {
         self.closed.store(true, Ordering::Release);
+        #[cfg(feature = "desktop-next")]
+        self.next.close();
         if let Some(Some(window)) = self.desktop_window.get() {
             window.close();
         }
@@ -985,6 +991,30 @@ impl ReadySessionContext {
         let window = self
             .desktop_window()
             .ok_or_else(|| PortError::capability_unavailable(DESKTOP_WORKSPACE_NAMESPACE))?;
+        #[cfg(feature = "desktop-next")]
+        if action.starts_with("next") {
+            if self.role != ClientRole::UiClient || !self.server.desktop_next_allowed {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "next requires an isolated local Desktop UiClient",
+                ));
+            }
+            let data = self
+                .subscriptions
+                .next
+                .dispatch(
+                    &self.server,
+                    window,
+                    self.desktop_event_sink(),
+                    action,
+                    payload,
+                )
+                .await;
+            return Ok(ClientReply::Json {
+                schema_version: 1,
+                data,
+            });
+        }
         if let Some(ws) = payload
             .get("workspaceId")
             .or_else(|| payload.get("workspace_id"))

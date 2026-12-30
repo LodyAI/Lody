@@ -1817,6 +1817,61 @@ pub(crate) async fn read_roost_event_cursor(roost: &RoostHandle) -> Result<u64, 
         .unwrap_or(0))
 }
 
+/// Strictly read-only O(1) readiness probe for the local plaintext MC index.
+///
+/// Checks only `lody_mc_meta_v1` and `RoostQuery::Changes`. Returns `Ok(true)`
+/// only when the meta header matches the current version, plaintext mode,
+/// `!rebuilding`, a non-zero generation, and the live event cursor. Never resets
+/// tables or runs catch-up.
+pub(crate) async fn next_index_ready(roost: &RoostHandle) -> Result<bool, RoostReadError> {
+    let raw_meta_opt = index_read_batch(roost, &[index_key(MC_IDX_META_TABLE, MC_IDX_META_KEY)])
+        .await?
+        .into_iter()
+        .next()
+        .flatten();
+    let Some(bytes) = raw_meta_opt else {
+        return Ok(false);
+    };
+    let Ok(meta) = serde_json::from_slice::<McIndexMeta>(&bytes) else {
+        return Ok(false);
+    };
+    if meta.version != MC_IDX_VERSION || meta.encrypted || meta.rebuilding || meta.generation == 0 {
+        return Ok(false);
+    }
+    Ok(meta.event_cursor == read_roost_event_cursor(roost).await?)
+}
+
+/// Point-reads suppression membership from `lody_mc_supp_v1` for the given physical
+/// `turn_ids` without scanning the table. Returned IDs are lowercased.
+pub(crate) async fn next_suppressed(
+    roost: &RoostHandle,
+    turn_ids: &[String],
+) -> Result<HashSet<String>, RoostReadError> {
+    let mut unique = Vec::new();
+    let mut seen = HashSet::new();
+    for tid in turn_ids {
+        let lower = tid.to_ascii_lowercase();
+        if !lower.is_empty() && seen.insert(lower.clone()) {
+            unique.push(lower);
+        }
+    }
+    if unique.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let keys: Vec<RoostIndexKey> = unique
+        .iter()
+        .map(|tid| index_key(MC_IDX_SUPP_TABLE, &supp_key(tid)))
+        .collect();
+    let vals = index_read_batch(roost, &keys).await?;
+    let mut suppressed = HashSet::new();
+    for (tid, val_opt) in unique.into_iter().zip(vals) {
+        if val_opt.is_some() {
+            suppressed.insert(tid);
+        }
+    }
+    Ok(suppressed)
+}
+
 // ---------------------------------------------------------------------------
 // `lody_mc_supp_v1` CRUD (NEVER cleared on derived index rebuild)
 // ---------------------------------------------------------------------------

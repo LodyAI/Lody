@@ -1,0 +1,395 @@
+import { METHOD_CLIENT_EXECUTE } from '@lody/shared/app-server-wire'
+import { AppServerBridgeClient, BridgePortClosedError } from '../app-server-bridge-client'
+import initialize, { NextClient } from './generated/lody_next_wasm.js'
+import moduleUrl from './generated/lody_next_wasm_bg.wasm?url&inline'
+import type { SessionGroup, SessionSort, SessionRowDetail, MessageRowDetail } from './helpers'
+
+export type Query =
+  | { kind: 'session'; workspaceId: string; sessionId: string }
+  | { kind: 'history'; workspaceId: string; sessionId: string; projection: 'messages' }
+  | {
+      kind: 'sessions'
+      workspaceId: string
+      filter: {
+        search: string
+        archived: boolean
+        projectId?: string
+        machineId?: string
+        status?: string
+      }
+      sort: SessionSort
+      group: SessionGroup
+    }
+export type Row = {
+  id: string
+  body: string
+  version: number
+  detail?: SessionRowDetail | MessageRowDetail | { kind: 'unavailable' }
+}
+export type Page = {
+  items: Row[]
+  revision: number
+  before: string | null
+  after: string | null
+  coverage: 'partial' | 'complete'
+}
+type Position = 'tail' | { before: string } | { after: string }
+type Call = { id: number }
+type View = { page: (page: Page) => void; error: (error: Error) => void }
+type Notice = { params?: { watchId?: number } }
+type Incoming = {
+  scopeId: number
+  workspaceId?: string
+  notice?: Notice
+  watchId?: number
+  error?: string
+}
+type Applied = { page?: Page; ack?: unknown; refresh?: Call; invalidated?: boolean }
+type Access = { scopeId: number; workspaceId: string; machineId: string; userId: string }
+const budget = 65536
+
+// The file:// renderer can load no code from the network. Vite includes the
+// bytes in this build only. Initialization is shared inside one window.
+let loading: Promise<unknown> | undefined
+function wasm() {
+  if (!loading) {
+    const binary = atob(moduleUrl.slice(moduleUrl.indexOf(',') + 1))
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+    loading = initialize({ module_or_path: bytes }).catch((error: unknown) => {
+      loading = undefined
+      throw error
+    })
+  }
+  return loading
+}
+
+function asError(reason: unknown): Error {
+  return reason instanceof Error ? reason : new Error(String(reason))
+}
+
+export type Client = Awaited<ReturnType<typeof connect>>
+
+export async function connect(onDisconnect: () => void) {
+  const ipc = window.ipc
+  const acquire = ipc?.acquireBridgePort
+  if (!acquire) throw new Error('Desktop bridge unavailable')
+  await wasm()
+  const bridge = new AppServerBridgeClient({ defaultRequestTimeoutMs: 15000 })
+  const views = new Map<number, View>()
+  let sdk: NextClient | undefined
+  let attached = false
+  let closed = false
+  let cancelPendingWait: ((error: Error) => void) | undefined
+  function dispose() {
+    if (closed) return
+    closed = true
+    views.clear()
+    const cancel = cancelPendingWait
+    cancelPendingWait = undefined
+    cancel?.(new BridgePortClosedError('closed'))
+    sdk?.free()
+    sdk = undefined
+    bridge.close()
+  }
+  function disconnect() {
+    if (closed) return
+    dispose()
+    if (attached) onDisconnect()
+  }
+  function waitOrCancel(ms: number): Promise<void> {
+    if (closed) return Promise.reject(new BridgePortClosedError('closed'))
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        cancelPendingWait = undefined
+        resolve()
+      }, ms)
+      cancelPendingWait = (error) => {
+        clearTimeout(timer)
+        cancelPendingWait = undefined
+        reject(error)
+      }
+    })
+  }
+  async function invoke<T>(action: string, payload: unknown) {
+    let result: { reply: { data: { value: T; error?: string } } }
+    try {
+      result = await bridge.request<{ reply: { data: { value: T; error?: string } } }>(
+        METHOD_CLIENT_EXECUTE,
+        {
+          command: {
+            domain: 'extended',
+            namespace: 'desktopWorkspace',
+            schema_version: 1,
+            action,
+            payload
+          }
+        }
+      )
+    } catch (error) {
+      if (error instanceof BridgePortClosedError) disconnect()
+      throw asError(error)
+    }
+    if (closed) throw new Error('closed')
+    const data = result.reply.data
+    if (data.error) throw new Error(data.error)
+    return data.value
+  }
+  let access: Access
+  try {
+    bridge.onFenceUpdated(disconnect)
+    bridge.onError(disconnect)
+    bridge.enablePortReissue(ipc.subscribeBridgePortReissue)
+    await bridge.connect(acquire, 8000)
+    await new Promise<void>((resolve, reject) => {
+      let started = false
+      let stopReady: (() => void) | undefined
+      const cleanup = (): void => {
+        clearTimeout(deadline)
+        cancelPendingWait = undefined
+      }
+      const deadline = setTimeout(() => {
+        cleanup()
+        stopReady?.()
+        reject(new Error('Bridge not ready'))
+      }, 10000)
+      cancelPendingWait = (error) => {
+        cleanup()
+        stopReady?.()
+        reject(error)
+      }
+      stopReady = bridge.onReady(() => {
+        if (started) {
+          disconnect()
+          return
+        }
+        started = true
+        cleanup()
+        resolve()
+      })
+      if (closed) {
+        cleanup()
+        stopReady()
+        reject(new BridgePortClosedError('closed'))
+      }
+    })
+    // The port may become ready before the local Agent has mounted its
+    // workspace. Retry this idempotent attach only, never a submission.
+    let grant: Access | undefined
+    for (const delay of [0, 100, 250, 500, 1000, 2000]) {
+      if (delay) await waitOrCancel(delay)
+      if (closed) throw new Error('closed')
+      try {
+        grant = await invoke<Access>('nextAttach', {})
+        break
+      } catch (error) {
+        if (asError(error).message !== 'busy') throw error
+      }
+    }
+    if (!grant) throw new Error('Workspace not ready')
+    access = grant
+    sdk = new NextClient(access.scopeId)
+    attached = true
+  } catch (error) {
+    dispose()
+    throw error
+  }
+  const { workspaceId, machineId } = access
+  function current(): NextClient {
+    if (!sdk || closed) throw new Error('closed')
+    return sdk
+  }
+  function failCall(id: number) {
+    if (closed || !sdk) return
+    sdk.fail(id)
+  }
+  const call = <T>(action: string, data: unknown) => invoke<T>(action, { workspaceId, data })
+  function close(id: number) {
+    if (!views.delete(id)) return
+    if (sdk && !closed) {
+      sdk.close(id)
+    }
+    if (!closed)
+      void invoke('nextClose', { workspaceId, watchId: id }).catch((error: unknown) => {
+        // Single-watch closed/busy/stale responses must not drop the whole window.
+        if (
+          error instanceof BridgePortClosedError ||
+          !['closed', 'stale', 'busy', 'unconfirmed'].includes(asError(error).message)
+        )
+          disconnect()
+      })
+  }
+  async function receive(request: Call): Promise<Page> {
+    try {
+      const reply = await call<{ id: number }>('nextCall', request)
+      if (closed || !sdk) throw new Error('closed')
+      if (reply.id !== request.id) throw new Error('stale')
+      return JSON.parse(current().receive(JSON.stringify(reply))) as Page
+    } catch (error) {
+      failCall(request.id)
+      throw asError(error)
+    }
+  }
+  async function publish(id: number, request: Call, cancelled?: () => boolean) {
+    const view = views.get(id)
+    if (!view || closed) return
+    const page = await receive(request)
+    if (closed || cancelled?.() || views.get(id) !== view) return
+    view.page(page)
+    if (closed || cancelled?.() || views.get(id) !== view) return
+    await invoke('nextReady', { workspaceId, watchId: id })
+  }
+  async function change(event: Incoming) {
+    if (closed || event.scopeId !== access.scopeId) return
+    if (event.workspaceId !== undefined && event.workspaceId !== access.workspaceId) return
+    const id = event.watchId ?? event.notice?.params?.watchId
+    const view = id === undefined ? undefined : views.get(id)
+    if (id !== undefined && !view && !event.notice) return
+    try {
+      if (event.error) throw new Error(event.error)
+      const applied = JSON.parse(current().notice(JSON.stringify(event.notice))) as Applied
+      if (applied.invalidated) {
+        disconnect()
+        return
+      }
+      if (id === undefined || !view || closed || views.get(id) !== view) return
+      if (applied.refresh) await publish(id, applied.refresh)
+      if (closed || views.get(id) !== view) return
+      if (applied.page) view.page(applied.page)
+      if (closed || views.get(id) !== view) return
+      if (applied.ack) await call('nextAck', applied.ack)
+    } catch (error) {
+      if (closed) return
+      if (error instanceof BridgePortClosedError) {
+        disconnect()
+        return
+      }
+      if (id !== undefined && view && views.get(id) === view) {
+        close(id)
+        view.error(asError(error))
+      } else if (id === undefined) {
+        disconnect()
+      }
+    }
+  }
+  bridge.onNotification(({ method, params }) => {
+    if (method !== 'desktop-workspace/event') return
+    const event = params as { channel?: string; payload?: Incoming }
+    if (event.channel === 'next' && event.payload) void change(event.payload).catch(disconnect)
+  })
+  return {
+    workspaceId,
+    machineId,
+    userId: access.userId,
+    dispose,
+    choices: (kind: 'project' | 'agent', after?: string) =>
+      call<{ items: { id: string; name: string }[]; next: string | null }>('nextChoices', {
+        kind,
+        after
+      }),
+    create: (title: string, projectId: string, agentConfigId: string) =>
+      call<string>('nextNew', { title, projectId, agentConfigId }),
+    // A view owns its pending open, retry timer and server lease. Reopening a
+    // read never replays an input. A cancelled open is released after its
+    // reply, so nextClose cannot race ahead of the server registering the id.
+    watch(query: Query, rows: number, page: View['page'], error: View['error']) {
+      let stopped = false
+      let release: (() => void) | undefined
+      let retry: ReturnType<typeof setTimeout> | undefined
+      let retries = 0
+      function open() {
+        if (closed || stopped) return
+        let request: Call
+        try {
+          request = JSON.parse(
+            current().watch(
+              JSON.stringify({
+                query,
+                window: { at: 'tail', rows, bytes: budget },
+                push: { frames: 1, bytes: budget }
+              })
+            )
+          ) as Call
+        } catch (reason) {
+          error(asError(reason))
+          return
+        }
+        const id = request.id
+        let ended = false
+        function failed(reason: unknown) {
+          if (ended) return
+          ended = true
+          close(id)
+          if (stopped || closed) return
+          const cause = asError(reason)
+          if (
+            retries < 2 &&
+            ['busy', 'unconfirmed', 'gap', 'stale'].includes(cause.message.toLowerCase())
+          ) {
+            retry = setTimeout(open, 100 * 4 ** retries++)
+          } else {
+            error(cause)
+          }
+        }
+        views.set(id, {
+          page: (value) => {
+            if (!stopped) page(value)
+          },
+          error: failed
+        })
+        void publish(id, request, () => stopped).then(() => {
+          if (stopped || closed || ended) close(id)
+          else release = () => close(id)
+        }, failed)
+      }
+      open()
+      return () => {
+        stopped = true
+        clearTimeout(retry)
+        release?.()
+      }
+    },
+    async read(query: Query, at: Position, rows: number) {
+      const request = JSON.parse(
+        current().read(JSON.stringify({ query, window: { at, rows, bytes: budget } }))
+      ) as Call
+      return receive(request)
+    },
+    async send(sessionId: string, inputId: string, text: string) {
+      let request: Call
+      try {
+        request = JSON.parse(
+          current().submit(
+            JSON.stringify({
+              target: { workspaceId, machineId, sessionId },
+              mode: 'send',
+              inputId,
+              text
+            })
+          )
+        ) as Call
+      } catch (reason) {
+        // The SDK rejected the frame before any IPC. Keep the draft editable
+        // without asking for a receipt that cannot exist.
+        return asError(reason).message === 'budgetTooSmall' ? 'tooLarge' : 'rejected'
+      }
+      try {
+        const reply = await call<{ id: number; result: string }>('nextCall', request)
+        if (closed || !sdk) throw new Error('closed')
+        if (reply.id !== request.id) throw new Error('stale')
+        return reply.result
+      } catch (error) {
+        failCall(request.id)
+        throw asError(error)
+      }
+    },
+    async stop(sessionId: string, turnId: string) {
+      const applied = await call<boolean>('nextStop', { sessionId, turnId })
+      if (!applied) throw new Error('stale')
+    },
+    lookup: (sessionId: string, inputId: string) =>
+      call<string>('nextLookup', { sessionId, inputId }),
+    body: (sessionId: string, id: string, version: number, offset: number) =>
+      call<{ text: string; more: boolean }>('nextBody', { sessionId, id, version, offset })
+  }
+}

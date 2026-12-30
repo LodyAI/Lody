@@ -3,6 +3,7 @@ import { execSync } from 'node:child_process'
 import fs from 'node:fs'
 import { resolve } from 'node:path'
 import { defineConfig } from 'electron-vite'
+import type { Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import wasm from 'vite-plugin-wasm'
 import stylex from '@stylexjs/unplugin'
@@ -52,6 +53,41 @@ const OSS_BUILD_ENV: Record<string, string> = {
   VITE_LODY_PLATFORM: 'local'
 }
 
+const NEXT_CSP_BUILD =
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' blob:; font-src 'self' data:;"
+const NEXT_CSP_SERVE =
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' blob: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; font-src 'self' data:;"
+
+function lodyNextEntryPlugin(isServe: boolean): Plugin {
+  return {
+    name: 'lody-next-entry',
+    transformIndexHtml: {
+      order: 'pre',
+      handler(html, context) {
+        if (context?.filename?.endsWith('/recovery.html') || context?.path === '/recovery.html') {
+          return html
+        }
+        if (!html.includes('src="/src/main.tsx"')) {
+          throw new Error('LODY_NEXT=1 expected /src/main.tsx in src/renderer/index.html')
+        }
+        const csp = isServe ? NEXT_CSP_SERVE : NEXT_CSP_BUILD
+        const nextHtml = html
+          .replace('src="/src/main.tsx"', 'src="/src/next/index.tsx"')
+          .replace('<!-- lody:boot-shell-head -->', '')
+          .replace('<!-- lody:boot-shell -->', '')
+          .replace(
+            /(<meta\b[^>]*\bhttp-equiv="Content-Security-Policy"[^>]*\bcontent=")[^"]*(")/i,
+            `$1${csp}$2`
+          )
+        if (!nextHtml.includes(csp)) {
+          throw new Error('LODY_NEXT=1 expected a Content-Security-Policy meta tag in index.html')
+        }
+        return nextHtml
+      }
+    }
+  }
+}
+
 function applyEnvToProcess(env: Record<string, string>): void {
   // Bun may pre-inject local .env values into process.env. Reset VITE_* first.
   for (const key of Object.keys(process.env)) {
@@ -76,8 +112,12 @@ function buildViteEnvDefine(env: Record<string, string>): Record<string, string>
 
 export default defineConfig((context) => {
   const platform = process.env.VITE_LODY_PLATFORM?.trim() || 'local'
+  const lodyNext = process.env.LODY_NEXT?.trim() === '1'
   if (!['local', 'cloud'].includes(platform))
     throw new Error(`Unsupported VITE_LODY_PLATFORM: ${platform}`)
+  if (lodyNext && platform !== 'local') {
+    throw new Error('LODY_NEXT=1 is only supported for local Electron builds')
+  }
   if (platform === 'cloud') return cloudConfig(context)
   const { mode } = context
   const buildMode = mode || OSS_BUILD_MODE
@@ -94,11 +134,23 @@ export default defineConfig((context) => {
   // VITE_* values from a developer shell or an untracked environment file.
   applyEnvToProcess(buildEnv)
 
+  const rendererDefine = {
+    ...viteEnvDefine,
+    __LODY_ELECTRON_RENDERER__: 'true',
+    __BUILD_DATE__: JSON.stringify(new Date().toISOString()),
+    __GIT_COMMIT__: JSON.stringify(getGitCommitHash()),
+    __APP_VERSION__: JSON.stringify(getAppVersion())
+  }
+
   return {
     main: {
       envDir: false,
       envPrefix: '__LodyPublicBuildOnlyPrefix__',
-      define: { ...viteEnvDefine, __LODY_E2E_CLOCK_BUILD__: 'false' },
+      define: {
+        ...viteEnvDefine,
+        __LODY_E2E_CLOCK_BUILD__: 'false',
+        __LODY_NEXT_BUILD__: JSON.stringify(lodyNext)
+      },
       build: {
         lib: {
           entry: {
@@ -135,13 +187,7 @@ export default defineConfig((context) => {
     renderer: {
       envDir: false,
       envPrefix: '__LodyPublicBuildOnlyPrefix__',
-      define: {
-        ...viteEnvDefine,
-        __LODY_ELECTRON_RENDERER__: 'true',
-        __BUILD_DATE__: JSON.stringify(new Date().toISOString()),
-        __GIT_COMMIT__: JSON.stringify(getGitCommitHash()),
-        __APP_VERSION__: JSON.stringify(getAppVersion())
-      },
+      define: rendererDefine,
       resolve: {
         // Monorepo + source-aliasing can cause multiple React copies (invalid hook call).
         // Force all React imports (including from workspace packages) to resolve to the renderer's React.
@@ -184,8 +230,12 @@ export default defineConfig((context) => {
           // avoid relaxing the main renderer's image policy.
           input: {
             index: resolve(__dirname, 'src/renderer/index.html'),
-            devbar: resolve(__dirname, 'src/renderer/devbar.html'),
-            prImage: resolve(__dirname, 'src/renderer/pr-image.html'),
+            ...(lodyNext
+              ? {}
+              : {
+                  devbar: resolve(__dirname, 'src/renderer/devbar.html'),
+                  prImage: resolve(__dirname, 'src/renderer/pr-image.html')
+                }),
             recovery: resolve(__dirname, 'src/renderer/recovery.html')
           },
           output: {
@@ -205,21 +255,23 @@ export default defineConfig((context) => {
           }
         }
       },
-      plugins: [
-        stylex.vite({
-          ...componentsStylexOptions,
-          cssInjectionTarget: (fileName: string) => /(^|\/)main(?:-[^/]+)?\.css$/.test(fileName)
-        }),
-        loroCrdtWasmUrlWorkaround(),
-        react(),
-        wasm(),
-        // The desktop app must work with no network, so the emoji picker's
-        // dataset ships in the bundle instead of being fetched from a CDN.
-        emojibaseAssetsPlugin(),
-        mermaidLazyBoundaryGuardPlugin(),
-        // Paints the window's first frame before the renderer bundle has run.
-        bootShellPlugin()
-      ]
+      plugins: lodyNext
+        ? [lodyNextEntryPlugin(context.command === 'serve'), react(), wasm()]
+        : [
+            stylex.vite({
+              ...componentsStylexOptions,
+              cssInjectionTarget: (fileName: string) => /(^|\/)main(?:-[^/]+)?\.css$/.test(fileName)
+            }),
+            loroCrdtWasmUrlWorkaround(),
+            react(),
+            wasm(),
+            // The desktop app must work with no network, so the emoji picker's
+            // dataset ships in the bundle instead of being fetched from a CDN.
+            emojibaseAssetsPlugin(),
+            mermaidLazyBoundaryGuardPlugin(),
+            // Paints the window's first frame before the renderer bundle has run.
+            bootShellPlugin()
+          ]
     }
   }
 })

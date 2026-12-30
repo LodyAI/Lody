@@ -6,3 +6,4 @@ out
 .eslintcache
 *.log*
 .sparkle-local
+src/renderer/src/next/generated

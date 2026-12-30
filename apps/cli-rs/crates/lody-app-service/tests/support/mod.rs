@@ -38,6 +38,7 @@ pub fn page(version: u32, text: &str) -> Page {
             id: TurnId("a7".into()),
             version: Revision(version),
             body: text.into(),
+            detail: None,
         }],
         info: PageInfo {
             before: None,
@@ -56,6 +57,7 @@ pub fn messages(count: u32) -> Page {
             id: TurnId(format!("m{n}")),
             version: Revision(1),
             body: format!("消息 {n}"),
+            detail: None,
         })
         .collect();
     db

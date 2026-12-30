@@ -1,7 +1,8 @@
 import { app } from 'electron'
-import { join } from 'node:path'
-import { mkdirSync } from 'node:fs'
-import { desktopInstallationProfile } from './platform'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { existsSync, mkdirSync, realpathSync } from 'node:fs'
+import { getInstallationProfile } from '@lody/shared/node/installation-profile'
+import { desktopInstallationProfile, isLocalPlatform } from './platform'
 import { installDesktopLog } from './desktop-log'
 import { enableRendererHangStacks } from './renderer-hang-diagnostics'
 import { registerLocalFileResourceScheme } from './services/local-file-resource-protocol'
@@ -26,7 +27,56 @@ if (
 
 // This module must be the first main entry import: auth/onboarding modules open
 // stores during module evaluation, before index.ts's own statements execute.
-if (desktopInstallationProfile.desktopUserDataName) {
+declare const __LODY_NEXT_BUILD__: boolean
+const isNextBuild = typeof __LODY_NEXT_BUILD__ !== 'undefined' && __LODY_NEXT_BUILD__ === true
+if (isNextBuild !== (process.env.LODY_NEXT?.trim() === '1')) {
+  throw new Error('The Electron build and launch environment must agree on LODY_NEXT=1')
+}
+
+if (isNextBuild) {
+  // Check before setting up logging or evaluating modules that open stores.
+  const data = process.env.LODY_DATA_DIR?.trim() ?? ''
+  const profile = process.env.LODY_ELECTRON_USER_DATA_DIR?.trim() ?? ''
+  if (app.isPackaged || !isLocalPlatform() || !isAbsolute(data) || !isAbsolute(profile)) {
+    throw new Error(
+      'LODY_NEXT=1 requires an unpackaged local build with separate LODY_DATA_DIR and LODY_ELECTRON_USER_DATA_DIR'
+    )
+  }
+  // Also resolve a newly created profile under an existing symlink.
+  function canonical(path: string): string {
+    let root = resolve(path)
+    const rest: string[] = []
+    while (!existsSync(root) && dirname(root) !== root) {
+      rest.push(basename(root))
+      root = dirname(root)
+    }
+    return join(realpathSync(root), ...rest.reverse())
+  }
+  const ordinary = (['local', 'cloud'] as const).flatMap((kind) => {
+    const install = getInstallationProfile(kind)
+    return [
+      canonical(join(app.getPath('home'), install.dataDirectoryName)),
+      canonical(join(app.getPath('appData'), install.desktopProductName))
+    ]
+  })
+  ordinary.push(canonical(join(app.getPath('appData'), 'Lody Nightly')))
+  function inside(path: string, root: string) {
+    const fromRoot = relative(root, path)
+    return fromRoot !== '..' && !fromRoot.startsWith('..' + sep) && !isAbsolute(fromRoot)
+  }
+  const overlap = (a: string, b: string) => inside(a, b) || inside(b, a)
+  const nextData = canonical(data)
+  const nextProfile = canonical(profile)
+  if (
+    overlap(nextData, nextProfile) ||
+    ordinary.some((dir) => overlap(nextData, dir) || overlap(nextProfile, dir))
+  ) {
+    throw new Error('LODY_NEXT=1 cannot share the regular Lody data or profile directories')
+  }
+  mkdirSync(profile, { recursive: true })
+  app.setPath('userData', profile)
+  app.setPath('sessionData', profile)
+} else if (desktopInstallationProfile.desktopUserDataName) {
   app.setName(desktopInstallationProfile.desktopProductName)
   const userData = join(app.getPath('appData'), desktopInstallationProfile.desktopUserDataName)
   mkdirSync(userData, { recursive: true })

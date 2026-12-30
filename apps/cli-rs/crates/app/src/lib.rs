@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod history_query;
+pub mod local_roost;
 pub mod machine_agent_config;
 pub mod mcp_catalog;
 pub mod mcp_extra_tools;

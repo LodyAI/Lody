@@ -155,6 +155,16 @@ pub(crate) struct LinkedTurnIds {
     pub visible: Vec<String>,
 }
 
+impl LinkedTurnIds {
+    /// A state already resolved from the primary's sorted state index.
+    pub(crate) fn single_state(id: String) -> Self {
+        Self {
+            states: vec![id.clone()],
+            visible: vec![id],
+        }
+    }
+}
+
 /// Looks up, for each primary in order, the turns that belong to it, without their bodies.
 pub(crate) async fn linked_turn_ids(
     roost: &RoostHandle,
@@ -198,6 +208,15 @@ pub(crate) async fn read_entry_turns(
     suppressed: &HashSet<String>,
 ) -> Result<Vec<RoostEntryTurns>, RoostReadError> {
     let linked = linked_turn_ids(roost, &primaries, suppressed).await?;
+    read_linked_entry_turns(roost, primaries, linked).await
+}
+
+/// Load an already resolved page without querying the links a second time.
+pub(crate) async fn read_linked_entry_turns(
+    roost: &RoostHandle,
+    primaries: Vec<RoostPrimary>,
+    linked: Vec<LinkedTurnIds>,
+) -> Result<Vec<RoostEntryTurns>, RoostReadError> {
     let fetch_ids: Vec<String> = primaries
         .iter()
         .zip(&linked)

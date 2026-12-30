@@ -16,6 +16,9 @@
 
 //! Per-window client state for the experimental protocol.
 
+extern crate alloc;
+
+use alloc::rc::Rc;
 use core::cell::Cell;
 use lody_app_protocol::next::{
     Ack, CONTROL_BYTES, Call, Capabilities, Change, Changed, Error, Invalidation, MESSAGE_BYTES,
@@ -23,11 +26,19 @@ use lody_app_protocol::next::{
     Watch, WatchId, Window, check_size,
 };
 
+fn next_call(next: &Cell<u32>, request: Request) -> Result<Call, Error> {
+    let id = next.get();
+    let call = Call { id, request };
+    check_size(&call, MESSAGE_BYTES)?;
+    next.set(id.checked_add(1).ok_or(Error::Closed)?);
+    Ok(call)
+}
+
 /// One direction on a single authenticated connection. The host creates a fresh
 /// instance on reconnect and routes only events from that generation to it.
 pub struct Connection {
     caps: Capabilities,
-    next: Cell<u32>,
+    next: Rc<Cell<u32>>,
 }
 
 impl Connection {
@@ -35,25 +46,22 @@ impl Connection {
     pub fn new(caps: Capabilities) -> Self {
         Self {
             caps,
-            next: Cell::new(1),
+            next: Rc::new(Cell::new(1)),
         }
     }
 
     fn request(&self, request: Request) -> Result<Call, Error> {
-        let id = self.next.get();
-        let call = Call { id, request };
-        check_size(&call, MESSAGE_BYTES)?;
-        self.next.set(id.checked_add(1).ok_or(Error::Closed)?);
-        Ok(call)
+        next_call(&self.next, request)
     }
 
     /// Scope comes from the authorized attachment. Recording it before the
     /// first reply lets the host invalidate an in-flight initial read.
-    pub fn observe(&self, scope: ScopeId, watch: Watch) -> Result<(View<'_>, Call), Error> {
+    pub fn observe(&self, scope: ScopeId, watch: Watch) -> Result<(View, Call), Error> {
         watch.validate(self.caps)?;
         let call = self.request(Request::Watch(watch.clone()))?;
         let view = View {
-            connection: self,
+            next: Rc::clone(&self.next),
+            view_delta: self.caps.view_delta,
             scope,
             id: WatchId(call.id),
             watch,
@@ -142,8 +150,9 @@ enum State {
 
 /// Only the current projection is owned here. New windows have independent
 /// sequence numbers, credits and lifecycle even when they show the same session.
-pub struct View<'a> {
-    connection: &'a Connection,
+pub struct View {
+    next: Rc<Cell<u32>>,
+    view_delta: Option<u8>,
     scope: ScopeId,
     id: WatchId,
     watch: Watch,
@@ -169,7 +178,7 @@ pub enum Retry {
     AwaitAccess(ScopeId),
 }
 
-impl View<'_> {
+impl View {
     pub fn id(&self) -> WatchId {
         self.id
     }
@@ -197,7 +206,7 @@ impl View<'_> {
         let allowed = match (self.watch.push, next.push) {
             (_, None) => true,
             (Some(req), Some(grant)) => {
-                self.connection.caps.view_delta == Some(1)
+                self.view_delta == Some(1)
                     && (1..=req.frames).contains(&grant.frames)
                     && (1..=req.bytes).contains(&grant.bytes)
             }
@@ -321,13 +330,14 @@ impl View<'_> {
             return Err(Error::Stale);
         };
         let if_revision = self.page().ok_or(Error::Closed)?.revision;
-        let call = self
-            .connection
-            .request(Request::Read(Read::Refresh(Refresh {
+        let call = next_call(
+            &self.next,
+            Request::Read(Read::Refresh(Refresh {
                 watch_id: self.id,
                 seen_seq: seq,
                 if_revision,
-            })))?;
+            })),
+        )?;
         self.state = State::Refreshing { id: call.id, seq };
         Ok(call)
     }
@@ -438,7 +448,7 @@ pub struct Disconnected {
     draft: DraftAction,
 }
 
-impl View<'_> {
+impl View {
     /// Disconnect is terminal for this watch. Reconnect requires a fresh view.
     pub fn disconnect(&mut self, retention: Retention) -> Disconnected {
         let snapshot = self.baseline.take();

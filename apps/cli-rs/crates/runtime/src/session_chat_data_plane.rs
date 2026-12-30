@@ -10,7 +10,9 @@ use lody_app::{
     AppResponse, ErrorCode, PortError, PortErrorKind, PortResult, SessionId, TurnId,
     VerifiedPrincipal, WorkspaceId,
 };
-use lody_ports::{DataPlaneRoom, LoroSessionDocMutation};
+use lody_ports::{
+    DataPlaneRoom, LoroMetaSessionInfo, LoroSessionDocMutation, MachineId, WorkspaceSecurityMode,
+};
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -26,6 +28,44 @@ pub(crate) enum SessionStorageKind {
     /// Data-plane session owned elsewhere, deleted, of unknown ownership, or whose meta read
     /// failed: never execute locally.
     NonLocal,
+}
+
+/// One admission attempt. Dropping it before commit abandons only this attempt.
+pub struct LocalRoostSubmission<'a> {
+    runtime: &'a DaemonRuntime,
+    workspace: &'a WorkspaceId,
+    session: &'a SessionId,
+    permit: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl LocalRoostSubmission<'_> {
+    pub async fn send(
+        self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        turn: &TurnId,
+        text: &str,
+    ) -> PortResult<AppResponse> {
+        if text.trim().is_empty() || turn.0.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "missing turn or text",
+            ));
+        }
+        self.runtime
+            .admit_chat_turn_via_data_plane(
+                caller,
+                self.workspace,
+                self.session,
+                turn,
+                text,
+                None,
+                None,
+                Vec::new(),
+                Some((machine, self.permit)),
+            )
+            .await
+    }
 }
 
 impl DaemonRuntime {
@@ -73,6 +113,111 @@ impl DaemonRuntime {
         SessionStorageKind::LocalDataPlane
     }
 
+    /// The Desktop has authenticated a particular owner and machine. Pin the
+    /// routing decision at admission so a changing catalog or missing data
+    /// plane can never silently send to a legacy inbox or another backend.
+    fn require_local_roost(
+        &self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        ws: &WorkspaceId,
+        meta: &LoroMetaSessionInfo,
+    ) -> PortResult<()> {
+        let owned = matches!(caller, VerifiedPrincipal::LocalHost{account_id:Some(uid),..}
+            if !uid.0.is_empty() && meta.owner_user_id.as_deref()==Some(uid.0.as_str()));
+        if !owned
+            || !lody_ports::is_local_workspace_id(&ws.0)
+            || meta.session_id.starts_with("ps1_")
+            || meta.is_deleted
+            || &self.deps.machine_id != machine
+            || meta.machine_id != machine.0
+            || meta.history_backend.as_deref() != Some("roost")
+            || self.deps.engine.read_workspace_security_mode(ws)?
+                != WorkspaceSecurityMode::Plaintext
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "local Roost session changed",
+            ));
+        }
+        // The compact daemon record omits privacy, import fences and legacy
+        // archive markers. Recheck the live row, never a renderer projection.
+        let fields = self
+            .data_plane
+            .as_ref()
+            .ok_or_else(|| PortError::capability_unavailable("local data plane"))?
+            .read_session_meta_fields_map(ws, &meta.session_id)?
+            .ok_or_else(|| PortError::with_code(ErrorCode::SessionNotFound, "session not found"))?;
+        if !lody_app::local_roost::visible(
+            &meta.session_id,
+            &fields,
+            meta.owner_user_id.as_deref().unwrap_or_default(),
+            &machine.0,
+        ) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "local Roost access changed",
+            ));
+        }
+        if meta.is_archived || lody_app::local_roost::archived(&fields) {
+            return Err(PortError::session_archived(&meta.session_id));
+        }
+        if self.loro_runner.is_none() {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "local runner unavailable",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Serialize receipt lookup through local publication, across windows.
+    pub async fn local_roost_submission<'a>(
+        &'a self,
+        workspace: &'a WorkspaceId,
+        session: &'a SessionId,
+    ) -> LocalRoostSubmission<'a> {
+        let permit = self
+            .roost_history
+            .reserve_submission(workspace, session)
+            .await;
+        LocalRoostSubmission {
+            runtime: self,
+            workspace,
+            session,
+            permit,
+        }
+    }
+
+    pub async fn stop_local_roost(
+        &self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        turn: &TurnId,
+    ) -> PortResult<bool> {
+        if turn.0.trim().is_empty() {
+            return Err(PortError::new(PortErrorKind::InvalidInput, "missing turn"));
+        }
+        let dp = self
+            .data_plane
+            .as_ref()
+            .ok_or_else(|| PortError::capability_unavailable("local data plane"))?;
+        let meta = dp
+            .read_session_meta_entry(ws, &sid.0)?
+            .ok_or_else(|| PortError::with_code(ErrorCode::SessionNotFound, "session not found"))?;
+        self.require_local_roost(caller, machine, ws, &meta)?;
+        let runner = self
+            .loro_runner
+            .as_ref()
+            .ok_or_else(|| PortError::capability_unavailable("local runner"))?;
+        let out = runner
+            .cancel_session_targeted(ws, &sid.0, Some(&turn.0), None, None, false)
+            .await?;
+        Ok(out.applied)
+    }
+
     /// Admits a human CLI `session chat` turn into the shared data plane (Roost/Loro) so the
     /// Loro session runner consumes it, mirroring the local path of `mcp_session_chat`.
     #[allow(clippy::too_many_arguments)]
@@ -86,6 +231,7 @@ impl DaemonRuntime {
         mode_id: Option<String>,
         model_id: Option<String>,
         mcp_server_ids: Vec<String>,
+        local_roost: Option<(&MachineId, tokio::sync::OwnedMutexGuard<()>)>,
     ) -> PortResult<AppResponse> {
         if !matches!(caller, VerifiedPrincipal::LocalHost { .. }) {
             return Err(PortError::new(
@@ -115,6 +261,9 @@ impl DaemonRuntime {
                 PortErrorKind::Forbidden,
                 "session no longer belongs to this runner",
             ));
+        }
+        if let Some((machine, _)) = &local_roost {
+            self.require_local_roost(caller, machine, workspace_id, &meta)?;
         }
         if meta.is_archived {
             return Err(PortError::session_archived(&session_id.0));
@@ -167,6 +316,11 @@ impl DaemonRuntime {
         let tid = turn_id.clone();
         let prompt_owned = prompt.to_string();
         let user_id = requester.0.clone();
+        // Dropping the IPC future cannot cancel an in-progress disk write.
+        // Carry the permit and all post-commit work into the same worker so
+        // the next lookup cannot run between the append and the Meta update.
+        let permit = local_roost.map(|(_, guard)| guard);
+        let runtime = self.clone();
         tokio::task::spawn_blocking(move || {
             dp_write.mutate_loro_session_doc(
                 &ws,
@@ -184,30 +338,34 @@ impl DaemonRuntime {
                     e2ee_intent,
                     derived_from: None,
                 },
-            )
+            )?;
+            let patch = BTreeMap::from([
+                ("latestUserMsgId".to_string(), json!(tid.0)),
+                ("lastMessageAt".to_string(), json!(now_ms)),
+                ("lastActivityAt".to_string(), json!(now_ms)),
+            ]);
+            let activity = dp_write.update_loro_session_meta_fields(&ws, &sid.0, &patch);
+            if permit.is_some() {
+                activity
+            } else {
+                ignore_unwired(activity)
+            }
+            .log_warn_if_err("runtime.admit_chat_turn_meta");
+
+            // A durable input must still wake its runner if publishing the
+            // activity hint fails. This receipt confirms only the append.
+            if is_roost {
+                runtime.roost_history.notify_external_change(&ws, &sid);
+            }
+            if let Some(runner) = &runtime.loro_runner {
+                runner.notify_room_changed(&ws, &DataPlaneRoom::Meta);
+                runner.schedule_session_drain(ws, sid.0);
+            }
+            drop(permit);
+            Ok::<_, PortError>(())
         })
         .await
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-
-        let mut meta_patch = BTreeMap::new();
-        meta_patch.insert("latestUserMsgId".to_string(), json!(turn_id.0.as_str()));
-        meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
-        meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
-        ignore_unwired(dp.update_loro_session_meta_fields(
-            workspace_id,
-            &session_id.0,
-            &meta_patch,
-        ))
-        .log_warn_if_err("runtime.admit_chat_turn_meta");
-
-        if is_roost {
-            self.roost_history
-                .notify_external_change(workspace_id, session_id);
-        }
-        if let Some(runner) = &self.loro_runner {
-            runner.notify_room_changed(workspace_id, &DataPlaneRoom::Meta);
-            runner.schedule_session_drain(workspace_id.clone(), session_id.0.clone());
-        }
 
         Ok(AppResponse::SessionAccepted {
             session_id: session_id.clone(),

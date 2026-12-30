@@ -1257,3 +1257,145 @@ async fn unretired_burned_primary_blocks_supp_drain_and_disp_preserves_deferred_
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn next_index_ready_is_read_only_and_checks_plaintext_meta_and_cursor() {
+    let state = Arc::new(Mutex::new(MockRoostState::new()));
+    let (client, srv) = spawn_mock_roost_server(Arc::clone(&state));
+    let ws = WorkspaceId("ws-next-ready".to_string());
+    let sid = SessionId("s-next-ready".to_string());
+    let ns = client.namespace(&ws.0, NamespaceConfig::default());
+    let roost = ns.roost(crate::rooms::session_roost_id(&ws, &sid));
+    let meta_key = (MC_IDX_META_TABLE.to_string(), MC_IDX_META_KEY.to_vec());
+
+    {
+        let mut st = state.lock();
+        // Prove neither `IndexScan` nor `Events` is ever issued by `next_index_ready`.
+        st.max_scan_limit = Some(0);
+        st.max_events_limit = Some(0);
+        st.push_turn(json!({ "turn_id": hex_tid(1) }));
+        st.push_turn(json!({ "turn_id": hex_tid(2) }));
+    }
+
+    assert!(!next_index_ready(&roost).await.expect("missing meta"));
+    assert!(state.lock().index_tables.is_empty());
+
+    let set_meta = |meta: McIndexMeta| {
+        let bytes = encode_json_bytes(&meta).expect("encode meta");
+        state
+            .lock()
+            .index_tables
+            .insert(meta_key.clone(), bytes.clone());
+        bytes
+    };
+
+    let valid = McIndexMeta {
+        version: MC_IDX_VERSION,
+        encrypted: false,
+        event_cursor: 2,
+        rebuilding: false,
+        generation: 7,
+    };
+    set_meta(valid.clone());
+    assert!(next_index_ready(&roost).await.expect("caught up"));
+
+    for bad in [
+        McIndexMeta {
+            event_cursor: 1,
+            ..valid.clone()
+        },
+        McIndexMeta {
+            event_cursor: 3,
+            ..valid.clone()
+        },
+        McIndexMeta {
+            rebuilding: true,
+            ..valid.clone()
+        },
+        McIndexMeta {
+            encrypted: true,
+            ..valid.clone()
+        },
+        McIndexMeta {
+            version: MC_IDX_VERSION + 1,
+            ..valid.clone()
+        },
+        McIndexMeta {
+            generation: 0,
+            ..valid
+        },
+    ] {
+        let expected = set_meta(bad);
+        assert!(!next_index_ready(&roost).await.expect("invalid meta"));
+        assert_eq!(
+            state.lock().index_tables.get(&meta_key),
+            Some(&expected),
+            "next_index_ready must never reset or catch up meta"
+        );
+    }
+
+    let corrupt = b"{not-json".to_vec();
+    state
+        .lock()
+        .index_tables
+        .insert(meta_key.clone(), corrupt.clone());
+    assert!(!next_index_ready(&roost).await.expect("corrupt meta"));
+    assert_eq!(state.lock().index_tables.get(&meta_key), Some(&corrupt));
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn next_suppressed_point_reads_without_scanning_supp_table() {
+    let state = Arc::new(Mutex::new(MockRoostState::new()));
+    let (client, srv) = spawn_mock_roost_server(Arc::clone(&state));
+    let ws = WorkspaceId("ws-next-supp".to_string());
+    let sid = SessionId("s-next-supp".to_string());
+    let ns = client.namespace(&ws.0, NamespaceConfig::default());
+    let roost = ns.roost(crate::rooms::session_roost_id(&ws, &sid));
+
+    let t1 = hex_tid(11);
+    let t2 = hex_tid(12);
+    let t_other = hex_tid(13);
+    for tid in [&t1, &t_other] {
+        upsert_unconfirmed_upload(
+            &roost,
+            &UnconfirmedUploadRecord {
+                physical_turn_id: tid.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("upsert supp");
+    }
+
+    // Any `IndexScan` or `Events` query fails loudly with `InvalidPatch`.
+    {
+        let mut st = state.lock();
+        st.max_scan_limit = Some(0);
+        st.max_events_limit = Some(0);
+    }
+
+    assert!(
+        next_suppressed(&roost, &[])
+            .await
+            .expect("empty input")
+            .is_empty()
+    );
+    assert!(
+        next_suppressed(&roost, &[String::new()])
+            .await
+            .expect("empty id")
+            .is_empty()
+    );
+
+    let result = next_suppressed(
+        &roost,
+        &[t1.to_ascii_uppercase(), t1.clone(), t2, String::new()],
+    )
+    .await
+    .expect("point lookup");
+    assert_eq!(result, HashSet::from([t1]));
+
+    srv.abort();
+}

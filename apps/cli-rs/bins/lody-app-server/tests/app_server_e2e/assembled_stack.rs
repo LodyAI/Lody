@@ -1861,3 +1861,581 @@ async fn ui_client_18b_pipe_drives_real_loro_e2ee_runtime_with_reverse_kek_rpc()
     server.shutdown().await;
     repo_task.abort();
 }
+
+#[cfg(feature = "desktop-next")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn next_roost_page_cold_and_hot_stay_bounded_without_full_scan() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use lody_app_server::{AppServerAssemblyConfig, build_assembled_server_state};
+    use lody_client::ClientCommand;
+    use lody_engine::LoroEngineHub;
+    use lody_env::HostEnv;
+    use lody_ports::{ClockPort, IdGeneratorPort, MachineIdentityPort, SessionId};
+    use lody_sqlite::{LocalMachineIdentityStore, MachineIdentityConfig};
+    use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
+    use loro_repo_client::loro_repo_types::{
+        ClientEnvelope, ClientRequest, KeyringSecretEnvelope, RoostBatchWrite, RoostQuery,
+        ServerMessage,
+    };
+    use loro_repo_client::{
+        ClientError, ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient,
+        RepoTransport, RoostWriteBatchOpts,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::duplex;
+
+    struct RecordingTransport {
+        inner: FramedStreamTransport<tokio::io::DuplexStream>,
+        reads: Arc<parking_lot::Mutex<Vec<RoostQuery>>>,
+        writes: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl RepoTransport for RecordingTransport {
+        async fn send_request(&self, env: &ClientEnvelope) -> Result<(), ClientError> {
+            match &env.request {
+                ClientRequest::RoostRead { query, .. } => self.reads.lock().push(query.clone()),
+                ClientRequest::RoostWriteBatch { .. }
+                | ClientRequest::RoostCompareAndWriteIndex { .. } => {
+                    self.writes.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            self.inner.send_request(env).await
+        }
+
+        async fn recv(&self) -> Result<Option<ServerMessage>, ClientError> {
+            self.inner.recv().await
+        }
+
+        async fn send_keyring_secret(
+            &self,
+            env: &KeyringSecretEnvelope,
+            secret: &[u8],
+        ) -> Result<(), ClientError> {
+            self.inner.send_keyring_secret(env, secret).await
+        }
+
+        async fn close(&self) -> Result<(), ClientError> {
+            self.inner.close().await
+        }
+    }
+
+    const TOTAL_TURNS: usize = 4096;
+    const PAGE_LIMIT: usize = 24;
+    const MAX_CANDIDATES: usize = 48;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("d");
+    let locks_dir = dir.path().join("locks");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&locks_dir).expect("mkdir locks");
+
+    let data_s = data_dir.to_string_lossy().into_owned();
+    let locks_s = locks_dir.to_string_lossy().into_owned();
+    let home_s = dir.path().to_string_lossy().into_owned();
+    let host_env = HostEnv::from_lookup(|key| match key {
+        lody_env::keys::LODY_DATA_DIR => Some(data_s.clone()),
+        lody_env::keys::LODY_LOCKS_DIR => Some(locks_s.clone()),
+        lody_env::keys::HOME => Some(home_s.clone()),
+        lody_env::keys::USER => Some("tester".to_string()),
+        lody_env::keys::LODY_PLATFORM => Some("local".to_string()),
+        lody_env::keys::LODY_MCP_HTTP_DISABLED => Some("1".to_string()),
+        _ => None,
+    })
+    .expect("host env");
+
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_767_225_600_000));
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+    let machine_id = LocalMachineIdentityStore::new(MachineIdentityConfig {
+        data_dir: data_dir.clone(),
+        is_default_data_dir: false,
+        namespace: host_env.platform.namespace().to_string(),
+        user_identity: host_env.user_identity.clone(),
+        state_anchor_dir: host_env.state_anchor_dir.clone(),
+        platform: HostEnv::os_platform_tag(),
+    })
+    .with_clock(Arc::clone(&clock))
+    .get_or_create_machine_id()
+    .expect("machine id");
+
+    let ws = WorkspaceId("lw_next_roost_bounded".to_string());
+    let sid = SessionId("sess-next-bounded".to_string());
+    let hub = LoroEngineHub::open_dir(&data_dir, machine_id.clone()).expect("open hub");
+
+    // Seed thousands of normal alternating user/assistant turns via bypass in-process client.
+    let seeder = hub.engine().connect_in_process(ClientOptions::default());
+    let ns = seeder.namespace(&ws.0, NamespaceConfig::default());
+    let doc_id = format!("session-{}", sid.0);
+    ns.meta()
+        .batch(
+            vec![
+                set_doc_meta_field(
+                    doc_id.clone(),
+                    "historyBackend",
+                    serde_json::from_value(json!("roost")).expect("wire roost"),
+                ),
+                set_doc_meta_field(
+                    doc_id.clone(),
+                    "machineId",
+                    serde_json::from_value(json!(machine_id.0)).expect("wire mid"),
+                ),
+                set_doc_meta_field(
+                    doc_id,
+                    "userId",
+                    serde_json::from_value(json!("local:owner")).expect("wire uid"),
+                ),
+            ],
+            None,
+        )
+        .await
+        .expect("seed session meta");
+
+    let roost = ns.roost(format!("{}:sh:{}", ws.0, sid.0));
+    let owner_b64 = STANDARD.encode([0x11u8; 32]);
+    for chunk_start in (0..TOTAL_TURNS).step_by(20) {
+        let chunk_end = (chunk_start + 20).min(TOTAL_TURNS);
+        let mut writes = Vec::with_capacity((chunk_end - chunk_start) * 2);
+        for i in chunk_start..chunk_end {
+            let biz = format!("msg-{i:04}");
+            let is_user = i % 2 == 0;
+            let mut content = json!({
+                "id": biz,
+                "role": if is_user { "user" } else { "assistant" },
+                "status": "handled",
+                "timestamp": format!("2026-01-01T{:02}:{:02}:00.000Z", (i / 60) % 24, i % 60),
+                "items": [{ "type": "text", "text": format!("turn-{i:04}") }],
+            });
+            if !is_user {
+                content["userTurnId"] = json!(format!("msg-{:04}", i - 1));
+            }
+            let key_b64 = STANDARD
+                .encode(serde_json::to_vec(&json!(["message", biz, "primary"])).expect("key json"));
+            let envelope = json!({
+                "lodyHistory": {
+                    "version": "1",
+                    "kind": "message",
+                    "businessId": biz,
+                    "segmentId": "primary",
+                },
+                "content": content,
+            });
+            writes.push(RoostBatchWrite::CreateOnce {
+                key_b64: key_b64.clone(),
+                parents: Vec::new(),
+                content_json: serde_json::to_string(&envelope).expect("envelope json"),
+            });
+            writes.push(RoostBatchWrite::SealOnce {
+                key_b64,
+                expected_next_seq: 1,
+            });
+        }
+        roost
+            .write_batch(
+                writes,
+                RoostWriteBatchOpts {
+                    owner_b64: owner_b64.clone(),
+                    ..RoostWriteBatchOpts::default()
+                },
+            )
+            .await
+            .expect("batch-seed roost turns");
+    }
+
+    let reads = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let (client_io, server_io) = duplex(256 * 1024);
+    let engine_for_stream = Arc::clone(hub.engine());
+    let stream_task = tokio::spawn(async move { engine_for_stream.serve_stream(server_io).await });
+    let repo_client = RepoClient::new(
+        Box::new(RecordingTransport {
+            inner: FramedStreamTransport::new(client_io),
+            reads: Arc::clone(&reads),
+            writes: Arc::clone(&writes),
+        }),
+        ClientOptions::default(),
+    );
+
+    let mut cfg = AppServerAssemblyConfig::new(
+        data_dir,
+        "host-next-roost-bounded".to_string(),
+        None,
+        clock,
+        ids,
+    );
+    cfg.initial_agent_subsystem_enabled = false;
+    cfg.desktop_host_managed = true;
+    cfg.daemon_config.desktop_host_managed = true;
+    cfg.daemon_config.use_storage_lease = false;
+    cfg.daemon_config.enable_local_ipc = false;
+    cfg.daemon_config.host_env = Some(host_env);
+    cfg.daemon_config.in_memory_hub = Some(Arc::clone(&hub));
+    cfg.repo_client = Some(repo_client);
+
+    let state = build_assembled_server_state(cfg)
+        .await
+        .expect("assembled server state");
+    state
+        .ports
+        .host_control
+        .start_daemon(
+            DaemonStartParams {
+                workspace_id: Some(ws.clone()),
+                read_only_offline: false,
+                ..Default::default()
+            },
+            1,
+        )
+        .await
+        .expect("start_daemon");
+    state
+        .ports
+        .client_port
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({ "mode": "plaintext" }),
+        })
+        .await
+        .expect("pin plaintext security mode");
+    let window = Arc::clone(&state.ports.client_port)
+        .open_desktop_window(Arc::new(|_| {}))
+        .expect("desktop window");
+
+    window
+        .execute("available", json!({"workspaceId":ws.0}))
+        .await
+        .expect("attach");
+    // Count work across the whole request. A loop that reads the entire stream in
+    // small batches must fail too. open_roost always probes a single header first
+    // to detect a halted or unavailable room, even when the index is ready.
+    let measured = |reverse: bool| {
+        let mut headers = 0;
+        let mut candidates = 0;
+        let mut keys = 0;
+        let mut index_headers = 0;
+        let mut bodies = 0;
+        for query in reads.lock().drain(..) {
+            match query {
+                RoostQuery::Headers { limit, .. } => headers += limit,
+                RoostQuery::IndexScan {
+                    table,
+                    reverse: direction,
+                    limit,
+                    ..
+                } => {
+                    assert_eq!(table, "lody_mc_turn_v1");
+                    assert_eq!(direction, reverse);
+                    candidates += limit;
+                }
+                RoostQuery::IndexRead { keys: requested } => {
+                    for key in requested {
+                        if key.table == "lody_mc_meta_v1" {
+                            index_headers += 1;
+                        } else {
+                            keys += 1;
+                        }
+                    }
+                }
+                RoostQuery::Turns { turn_ids } => bodies += turn_ids.len(),
+                RoostQuery::Changes => {}
+                other => panic!("unexpected query during bounded seek: {other:?}"),
+            }
+        }
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+        // next_index_ready point-reads the derived index header once,
+        // independently of the per-turn lookups (e.g. suppression).
+        assert_eq!(index_headers, 1);
+        (headers, candidates, keys, bodies)
+    };
+    let verify_cost = |indexed: bool, reverse: bool| {
+        let (headers, candidates, keys, bodies) = measured(reverse);
+        if indexed {
+            assert!(headers <= 1, "unexpected raw scan of {headers} headers");
+            assert!(
+                (1..=MAX_CANDIDATES).contains(&candidates),
+                "indexed candidates: {candidates}"
+            );
+        } else {
+            assert!(
+                (PAGE_LIMIT..=MAX_CANDIDATES + 1).contains(&headers),
+                "raw headers: {headers}"
+            );
+            assert_eq!(candidates, 0);
+        }
+        assert!(keys <= MAX_CANDIDATES * 8, "index point reads: {keys}");
+        assert!(
+            (PAGE_LIMIT..=MAX_CANDIDATES).contains(&bodies),
+            "fetched bodies: {bodies}"
+        );
+    };
+
+    reads.lock().clear();
+    writes.store(0, Ordering::SeqCst);
+    let cold = window
+        .next_roost_page(&ws, &sid, true, None, PAGE_LIMIT)
+        .await
+        .expect("cold tail");
+    assert!(cold.partial && cold.more);
+    assert!(cold.scanned <= MAX_CANDIDATES);
+    assert_eq!(cold.entries.len(), PAGE_LIMIT);
+    for (i, row) in cold.entries.iter().enumerate() {
+        assert_eq!(
+            row.entry.as_ref().expect("verified entry")["id"],
+            format!("msg-{:04}", TOTAL_TURNS - 1 - i)
+        );
+    }
+    verify_cost(false, true);
+
+    window
+        .next_roost_repair(&ws, &sid)
+        .await
+        .expect("repair derived index");
+    reads.lock().clear();
+    writes.store(0, Ordering::SeqCst);
+    let hot = window
+        .next_roost_page(&ws, &sid, true, None, PAGE_LIMIT)
+        .await
+        .expect("indexed tail");
+    assert!(!hot.partial && hot.more);
+    assert_eq!(hot.entries, cold.entries);
+    verify_cost(true, true);
+
+    let older = window
+        .next_roost_page(&ws, &sid, true, hot.continuation.as_deref(), PAGE_LIMIT)
+        .await
+        .expect("before");
+    assert_eq!(older.entries.len(), PAGE_LIMIT);
+    let anchor = older.entries.first().expect("newest on older page");
+    assert_eq!(
+        anchor.entry.as_ref().expect("verified entry")["id"],
+        format!("msg-{:04}", TOTAL_TURNS - PAGE_LIMIT - 1)
+    );
+    verify_cost(true, true);
+
+    let mut newer = window
+        .next_roost_page(&ws, &sid, false, Some(&anchor.key), PAGE_LIMIT)
+        .await
+        .expect("after");
+    newer.entries.reverse();
+    assert_eq!(newer.entries, cold.entries);
+    assert!(!newer.more);
+    verify_cost(true, false);
+
+    // Heavy state fan-out: one new primary followed by 530 independent valid `state:*`
+    // snapshots for that primary. Under a ready hot index, one tail read must still
+    // locate the newest message, apply the latest valid state, and fetch <= 512 bodies.
+    const HEAVY_STATE_COUNT: usize = 530;
+    let heavy_biz = format!("msg-{TOTAL_TURNS:04}");
+    let heavy_key_b64 = STANDARD
+        .encode(serde_json::to_vec(&json!(["message", heavy_biz, "primary"])).expect("key json"));
+    let heavy_envelope = json!({
+        "lodyHistory": {
+            "version": "1",
+            "kind": "message",
+            "businessId": heavy_biz,
+            "segmentId": "primary",
+        },
+        "content": {
+            "id": heavy_biz,
+            "role": "assistant",
+            "status": "handled",
+            "userTurnId": format!("msg-{:04}", TOTAL_TURNS - 2),
+            "timestamp": "2026-01-02T00:00:00.000Z",
+            "items": [{ "type": "text", "text": "heavy-base" }],
+        },
+    });
+    let heavy_created = roost
+        .write_batch(
+            vec![
+                RoostBatchWrite::CreateOnce {
+                    key_b64: heavy_key_b64.clone(),
+                    parents: Vec::new(),
+                    content_json: serde_json::to_string(&heavy_envelope)
+                        .expect("heavy envelope json"),
+                },
+                RoostBatchWrite::SealOnce {
+                    key_b64: heavy_key_b64,
+                    expected_next_seq: 1,
+                },
+            ],
+            RoostWriteBatchOpts {
+                owner_b64: owner_b64.clone(),
+                ..RoostWriteBatchOpts::default()
+            },
+        )
+        .await
+        .expect("seed heavy primary turn");
+    let heavy_primary_turn_id = heavy_created
+        .updates
+        .first()
+        .expect("heavy primary update")
+        .turn_id_hex
+        .to_ascii_lowercase();
+    let owner_hex = "11".repeat(32);
+    let append_states = async |start: usize, end: usize| {
+        for chunk_start in (start..end).step_by(20) {
+            let chunk_end = (chunk_start + 20).min(end);
+            let mut writes = Vec::with_capacity((chunk_end - chunk_start) * 2);
+            for s in chunk_start..chunk_end {
+                let segment_id = format!("state:{heavy_primary_turn_id}:{owner_hex}:{s:04}");
+                let key_b64 = STANDARD.encode(
+                    serde_json::to_vec(&json!(["message", heavy_biz, segment_id]))
+                        .expect("state key json"),
+                );
+                let envelope = json!({
+                    "lodyHistory": {
+                        "version": "1",
+                        "kind": "message",
+                        "businessId": heavy_biz,
+                        "segmentId": segment_id,
+                    },
+                    "content": {
+                        "format": "lody-message-state",
+                        "version": 1,
+                        // Later edits deliberately disagree with their physical link.
+                        "primaryTurnId": if s < HEAVY_STATE_COUNT {
+                            heavy_primary_turn_id.as_str()
+                        } else {
+                            "00000000000000000000000000000000"
+                        },
+                        "patches": [{
+                            "kind": "set",
+                            "path": [{ "key": "items" }, { "index": 0 }, { "key": "text" }],
+                            "contentJson": serde_json::to_string(&format!("heavy-state-{s:04}"))
+                                .expect("state text json"),
+                        }],
+                    },
+                });
+                writes.push(RoostBatchWrite::CreateOnce {
+                    key_b64: key_b64.clone(),
+                    parents: Vec::new(),
+                    content_json: serde_json::to_string(&envelope).expect("state envelope json"),
+                });
+                writes.push(RoostBatchWrite::SealOnce {
+                    key_b64,
+                    expected_next_seq: 1,
+                });
+            }
+            roost
+                .write_batch(
+                    writes,
+                    RoostWriteBatchOpts {
+                        owner_b64: owner_b64.clone(),
+                        ..RoostWriteBatchOpts::default()
+                    },
+                )
+                .await
+                .expect("batch-seed heavy state turns");
+        }
+    };
+    append_states(0, HEAVY_STATE_COUNT).await;
+
+    // Every record in the first cold budget is an edit to an older entry.
+    // Return a continuation rather than replaying events or claiming EOF.
+    reads.lock().clear();
+    writes.store(0, Ordering::SeqCst);
+    let dense = window
+        .next_roost_page(&ws, &sid, true, None, PAGE_LIMIT)
+        .await
+        .expect("cold tail of state-only range");
+    assert!(dense.partial && dense.more && dense.entries.is_empty());
+    assert!(dense.scanned <= 512);
+    let (headers, candidates, keys, bodies) = measured(true);
+    assert!(
+        headers <= 513 && candidates == 0 && keys <= 512 && bodies <= 512,
+        "dense cold page: headers={headers}, candidates={candidates}, keys={keys}, bodies={bodies}"
+    );
+    let cursor = dense.continuation.expect("must be able to resume");
+    let resumed = window
+        .next_roost_page(&ws, &sid, true, Some(&cursor), PAGE_LIMIT)
+        .await
+        .expect("explicit seek past state-only range");
+    let newest = resumed.entries.first().expect("recover the edited primary");
+    assert_eq!(newest.key, heavy_primary_turn_id);
+    assert_eq!(
+        newest.entry.as_ref().expect("verified entry")["items"][0]["text"],
+        format!("heavy-state-{:04}", HEAVY_STATE_COUNT - 1)
+    );
+
+    reads.lock().clear();
+    writes.store(0, Ordering::SeqCst);
+    let heavy_tail = window
+        .next_roost_page(&ws, &sid, true, None, PAGE_LIMIT)
+        .await
+        .expect("heavy hot tail");
+    assert!(heavy_tail.partial && heavy_tail.more);
+    assert_eq!(heavy_tail.entries.len(), 1);
+    let (headers, candidates, keys, bodies) = measured(true);
+    assert!(headers <= 1 && candidates <= 1024 && keys <= 1024);
+    assert_eq!(bodies, 2, "only the primary and its newest state");
+    let latest = heavy_tail
+        .entries
+        .first()
+        .expect("heavy hot tail must include the latest message");
+    assert_eq!(
+        latest.entry.as_ref().expect("verified entry")["id"],
+        heavy_biz
+    );
+    assert_eq!(latest.key, heavy_primary_turn_id);
+    assert_eq!(
+        latest.entry.as_ref().expect("verified entry")["items"][0]["text"],
+        format!("heavy-state-{:04}", HEAVY_STATE_COUNT - 1)
+    );
+
+    // With one damaged edit the latest *valid* state is still inside
+    // the budget. With hundreds more, show a gap and allow paging past it.
+    let read_hot = async || {
+        window.next_roost_repair(&ws, &sid).await.expect("repair");
+        reads.lock().clear();
+        writes.store(0, Ordering::SeqCst);
+        window
+            .next_roost_page(&ws, &sid, true, None, PAGE_LIMIT)
+            .await
+            .expect("hot tail")
+    };
+    append_states(HEAVY_STATE_COUNT, HEAVY_STATE_COUNT + 1).await;
+    let fallback = read_hot().await;
+    assert_eq!(fallback.entries.first(), Some(latest));
+    assert!(measured(true).3 <= 512);
+    append_states(HEAVY_STATE_COUNT + 1, HEAVY_STATE_COUNT + 512).await;
+    let edits = read_hot().await;
+    assert!(edits.partial && edits.more && edits.entries.is_empty());
+    let (headers, candidates, keys, bodies) = measured(true);
+    assert!(headers <= 1 && candidates <= 1024 && keys <= 1024 && bodies == 0);
+    let gap = window
+        .next_roost_page(
+            &ws,
+            &sid,
+            true,
+            Some(&edits.continuation.expect("past edits")),
+            PAGE_LIMIT,
+        )
+        .await
+        .expect("isolated unavailable row");
+    assert!(gap.partial && gap.more);
+    let unavailable = gap.entries.first().expect("keep position");
+    assert_eq!(unavailable.key, heavy_primary_turn_id);
+    assert!(unavailable.entry.is_none());
+    assert!(measured(true).3 <= 512);
+    let healthy = window
+        .next_roost_page(
+            &ws,
+            &sid,
+            true,
+            Some(&gap.continuation.expect("past unavailable row")),
+            PAGE_LIMIT,
+        )
+        .await
+        .expect("older healthy page");
+    assert_eq!(healthy.entries, cold.entries);
+    verify_cost(true, true);
+
+    drop(window);
+    state.agent_subsystem.shutdown().await;
+    state.shutdown_storage().await;
+    drop(state);
+    stream_task.abort();
+    drop(hub);
+}

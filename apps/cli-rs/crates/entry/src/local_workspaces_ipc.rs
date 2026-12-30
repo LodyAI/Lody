@@ -166,12 +166,34 @@ fn is_default_local_catalog_row(row: &Value) -> bool {
     is_local_workspace_id(id) && active && row.get("slug").and_then(Value::as_str) != Some(id)
 }
 
+/// Returns `Some(true)` if `workspace_id` is registered as an external folder workspace in
+/// `<data_dir>/local-workspaces.json`, `Some(false)` if absent or not listed, and `None`
+/// when the file exists but cannot be read or validated.
+fn is_registered_folder_workspace(data_dir: &Path, workspace_id: &str) -> Option<bool> {
+    let raw = match std::fs::read(data_dir.join("local-workspaces.json")) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+    let registry: Value = serde_json::from_slice(&raw).ok()?;
+    if let Some(version) = registry.get("version")
+        && version.as_u64() != Some(1)
+    {
+        return None;
+    }
+    let rows = registry.get("workspaces")?.as_array()?;
+    for row in rows {
+        let id = row.get("workspaceId")?.as_str()?;
+        if id == workspace_id {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// Resolve the data-directory workspace only. A cloud slug, a folder or an
 /// ambiguous default must never expand the scope of a local session lookup.
-pub(crate) fn default_session_scope(
-    data_dir: &Path,
-    machine_id: &str,
-) -> Option<(WorkspaceId, UserId)> {
+pub fn default_session_scope(data_dir: &Path, machine_id: &str) -> Option<(WorkspaceId, UserId)> {
     if machine_id.trim().is_empty() {
         return None;
     }
@@ -236,6 +258,9 @@ pub(crate) fn default_session_scope(
         selected = Some(id);
     }
     let selected_id = selected?;
+    if is_registered_folder_workspace(data_dir, selected_id) != Some(false) {
+        return None;
+    }
     if rows
         .iter()
         .filter(|row| row.get("workspaceId").and_then(Value::as_str) == Some(selected_id))
@@ -675,6 +700,63 @@ mod tests {
         let binding_dir = tmp.path().join("e2ee/acc/lw_current");
         fs::create_dir_all(&binding_dir).unwrap();
         fs::write(binding_dir.join("binding.json"), b"{}").unwrap();
+        assert_eq!(resolve(), None);
+        fs::remove_file(binding_dir.join("binding.json")).unwrap();
+
+        // Reject when the same workspace ID is registered in external folder registry
+        // (open or closed), or when local-workspaces.json is unreadable/malformed.
+        let folder_registry = tmp.path().join("local-workspaces.json");
+        fs::write(
+            &folder_registry,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "workspaces": [{ "workspaceId": "lw_other", "name": "Other", "directory": "/tmp/other" }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve(),
+            Some((
+                WorkspaceId("lw_current".into()),
+                UserId("local:owner".into())
+            ))
+        );
+        fs::write(
+            &folder_registry,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "workspaces": [{ "workspaceId": "lw_current", "name": "Folder", "directory": "/tmp/folder" }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resolve(), None);
+        fs::write(
+            &folder_registry,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "workspaces": [{ "workspaceId": "lw_current", "name": "Folder", "directory": "/tmp/folder", "closed": true }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resolve(), None);
+        fs::write(&folder_registry, b"{").unwrap();
+        assert_eq!(resolve(), None);
+        fs::write(&folder_registry, br#"{"version":2,"workspaces":[]}"#).unwrap();
+        assert_eq!(resolve(), None);
+        fs::remove_file(&folder_registry).unwrap();
+
+        // Reject when local-identity.json is missing, corrupt, or not a valid local:* identity.
+        let identity_path = tmp.path().join("local-identity.json");
+        fs::write(&identity_path, br#"{"userId":"usr_cloud"}"#).unwrap();
+        assert_eq!(resolve(), None);
+        fs::write(&identity_path, br#"{"userId":"local:   "}"#).unwrap();
+        assert_eq!(resolve(), None);
+        fs::write(&identity_path, b"{").unwrap();
+        assert_eq!(resolve(), None);
+        fs::remove_file(&identity_path).unwrap();
         assert_eq!(resolve(), None);
     }
 

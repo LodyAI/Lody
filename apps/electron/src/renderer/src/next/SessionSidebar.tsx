@@ -1,0 +1,311 @@
+import { useState, type RefObject } from 'react'
+import type { Client, Page, Row } from './client'
+import {
+  asSessionDetail,
+  groupSessionRows,
+  statusTone,
+  type SessionGroup,
+  type SessionSort
+} from './helpers'
+import { formatRelativeTime, type Copy } from './i18n'
+import { NewSession } from './NewSession'
+
+interface SessionSidebarProps {
+  client: Client | null
+  copy: Copy
+  searchRef: RefObject<HTMLInputElement | null>
+  search: string
+  archived: boolean
+  sort: SessionSort
+  group: SessionGroup
+  statusFilter: string
+  listPage: Page | null
+  listLoading: boolean
+  listError: string | null
+  onRetryList: () => void
+  selectedSessionId: string | null
+  onCreated: (sessionId: string) => void
+  onSearchChange: (value: string) => void
+  onArchivedToggle: () => void
+  onSortChange: (sort: SessionSort) => void
+  onGroupChange: (group: SessionGroup) => void
+  onStatusFilterChange: (status: string) => void
+  onSelectSession: (sessionId: string) => void
+  onStepList: (direction: 'prev' | 'next') => void
+  onNavigateList: (delta: -1 | 1) => void
+  onOpenSelected: () => void
+}
+
+export function SessionSidebar({
+  client,
+  copy,
+  searchRef,
+  search,
+  archived,
+  sort,
+  group,
+  statusFilter,
+  listPage,
+  listLoading,
+  listError,
+  onRetryList,
+  selectedSessionId,
+  onCreated,
+  onSearchChange,
+  onArchivedToggle,
+  onSortChange,
+  onGroupChange,
+  onStatusFilterChange,
+  onSelectSession,
+  onStepList,
+  onNavigateList,
+  onOpenSelected
+}: SessionSidebarProps) {
+  const [creatingOpen, setCreatingOpen] = useState(false)
+  // Position::Tail returns the list in reverse display order; reverse for newest / title A first.
+  const orderedRows: Row[] = listPage ? [...listPage.items].reverse() : []
+  const sections = groupSessionRows(orderedRows, group, copy)
+  const hasPrev = Boolean(listPage?.after)
+  const hasNext = Boolean(listPage?.before)
+  const showFooter = hasPrev || hasNext
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+    if (event.target instanceof HTMLElement && event.target.closest('.nx-new-form')) {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setCreatingOpen(false)
+      }
+      return
+    }
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      onNavigateList(1)
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      onNavigateList(-1)
+    } else if (event.key === 'Enter' && event.target === searchRef.current) {
+      event.preventDefault()
+      onOpenSelected()
+    } else if (event.key === 'Escape' && event.target === searchRef.current) {
+      if (search) {
+        event.preventDefault()
+        onSearchChange('')
+      } else {
+        searchRef.current?.blur()
+      }
+    }
+  }
+
+  return (
+    <aside className="nx-sidebar" onKeyDown={handleKeyDown}>
+      <div className="nx-sidebar-chrome nx-drag-region">
+        <span className="nx-brand">{copy.appName}</span>
+        <button
+          type="button"
+          data-testid="next-new-session"
+          className="nx-new-toggle nx-no-drag nx-focusable"
+          aria-expanded={creatingOpen}
+          aria-label={creatingOpen ? copy.closeNewSession : copy.newSession}
+          title={creatingOpen ? copy.closeNewSession : copy.newSession}
+          onClick={() => setCreatingOpen((open) => !open)}
+        >
+          {creatingOpen ? '×' : '+'}
+        </button>
+      </div>
+
+      {creatingOpen ? (
+        <NewSession
+          client={client}
+          copy={copy}
+          onCreated={onCreated}
+          onClose={() => setCreatingOpen(false)}
+        />
+      ) : null}
+
+      <div className="nx-sidebar-controls nx-no-drag">
+        <div className="nx-search-wrap">
+          <svg
+            className="nx-search-icon"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            aria-hidden="true"
+          >
+            <circle cx="7" cy="7" r="4.75" />
+            <path d="M10.6 10.6 14 14" strokeLinecap="round" />
+          </svg>
+          <input
+            ref={searchRef}
+            data-testid="next-search"
+            className="nx-search"
+            type="search"
+            value={search}
+            placeholder={copy.searchPlaceholder}
+            aria-label={copy.searchPlaceholder}
+            onChange={(event) => onSearchChange(event.target.value)}
+          />
+          {search ? (
+            <button
+              type="button"
+              className="nx-search-clear nx-focusable"
+              aria-label={copy.clearSearch}
+              onClick={() => {
+                onSearchChange('')
+                searchRef.current?.focus()
+              }}
+            >
+              ×
+            </button>
+          ) : null}
+        </div>
+
+        <div className="nx-filter-row">
+          <button
+            type="button"
+            data-testid="next-archived"
+            className="nx-chip-toggle nx-focusable"
+            aria-pressed={archived}
+            onClick={onArchivedToggle}
+          >
+            {archived ? copy.archived : copy.activeOnly}
+          </button>
+
+          <select
+            data-testid="next-sort"
+            className="nx-select nx-focusable"
+            aria-label={copy.sortLabel}
+            value={sort}
+            onChange={(event) => onSortChange(event.target.value as SessionSort)}
+          >
+            <option value="updated">{copy.sortUpdated}</option>
+            <option value="created">{copy.sortCreated}</option>
+            <option value="title">{copy.sortTitle}</option>
+          </select>
+
+          <select
+            data-testid="next-group"
+            className="nx-select nx-focusable"
+            aria-label={copy.groupLabel}
+            value={group}
+            onChange={(event) => onGroupChange(event.target.value as SessionGroup)}
+          >
+            <option value="none">{copy.groupNone}</option>
+            <option value="project">{copy.groupProject}</option>
+            <option value="status">{copy.groupStatus}</option>
+          </select>
+        </div>
+
+        <div className="nx-filter-row">
+          <select
+            className="nx-select nx-focusable"
+            data-testid="next-status-filter"
+            aria-label={copy.statusAll}
+            value={statusFilter}
+            onChange={(event) => onStatusFilterChange(event.target.value)}
+          >
+            <option value="">{copy.statusAll}</option>
+            <option value="running">{copy.statusRunning}</option>
+            <option value="idle">{copy.statusIdle}</option>
+            <option value="error">{copy.statusError}</option>
+          </select>
+        </div>
+      </div>
+
+      <div
+        data-testid="next-list"
+        className="nx-list nx-scroll nx-no-drag"
+        role="listbox"
+        aria-label={copy.appName}
+      >
+        {listError ? (
+          <div className="nx-list-empty">
+            {listError}
+            <button type="button" className="nx-btn-ghost nx-focusable" onClick={onRetryList}>
+              {copy.retry}
+            </button>
+          </div>
+        ) : null}
+        {orderedRows.length === 0 ? (
+          listError ? null : (
+            <div className="nx-list-empty">
+              {listLoading
+                ? copy.loadingMessages
+                : search.trim() || archived || statusFilter
+                  ? copy.noMatchingSessions
+                  : copy.noSessions}
+            </div>
+          )
+        ) : (
+          sections.map((section) => (
+            <div key={section.key}>
+              {group !== 'none' ? <div className="nx-group-label">{section.label}</div> : null}
+              {section.rows.map((row) => {
+                const detail = asSessionDetail(row)
+                const title = row.body.trim() || copy.untitledSession
+                const isSelected = row.id === selectedSessionId
+                const timeText = detail
+                  ? formatRelativeTime(
+                      sort === 'created' ? detail.createdAt : detail.updatedAt,
+                      copy
+                    )
+                  : ''
+                const projectText = detail?.projectName?.trim() || ''
+                return (
+                  <button
+                    key={row.id}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    data-testid="next-session"
+                    data-session-id={row.id}
+                    className="nx-session-item nx-focusable"
+                    onClick={() => onSelectSession(row.id)}
+                  >
+                    <div className="nx-session-top">
+                      <span
+                        className="nx-status-dot"
+                        data-tone={statusTone(detail?.status)}
+                        aria-hidden="true"
+                      />
+                      <span className="nx-session-title">{title}</span>
+                      {timeText ? <span className="nx-session-time">{timeText}</span> : null}
+                    </div>
+                    {projectText && group !== 'project' ? (
+                      <div className="nx-session-meta">
+                        <span className="nx-session-project">{projectText}</span>
+                      </div>
+                    ) : null}
+                  </button>
+                )
+              })}
+            </div>
+          ))
+        )}
+      </div>
+
+      {showFooter ? (
+        <div className="nx-sidebar-footer nx-no-drag">
+          <button
+            type="button"
+            className="nx-btn-ghost nx-focusable"
+            disabled={!hasPrev || listLoading}
+            data-testid="next-list-prev"
+            onClick={() => onStepList('prev')}
+          >
+            {copy.prevPage}
+          </button>
+          <button
+            type="button"
+            className="nx-btn-ghost nx-focusable"
+            disabled={!hasNext || listLoading}
+            data-testid="next-list-next"
+            onClick={() => onStepList('next')}
+          >
+            {copy.nextPage}
+          </button>
+        </div>
+      ) : null}
+    </aside>
+  )
+}

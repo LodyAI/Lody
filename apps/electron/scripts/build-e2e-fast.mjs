@@ -18,6 +18,20 @@ const electronViteEntry = path.join(
 
 const force = process.argv.includes('--force') || process.env.LODY_E2E_FORCE_BUILD === '1'
 const platform = process.env.VITE_LODY_PLATFORM?.trim() === 'cloud' ? 'cloud' : 'local'
+const lodyNext = process.env.LODY_NEXT?.trim() === '1'
+if (lodyNext && platform !== 'local') {
+  throw new Error('LODY_NEXT=1 is only supported for local E2E builds')
+}
+if (lodyNext) {
+  const bindings = path.join(electronDir, 'src/renderer/src/next/generated')
+  for (const name of ['lody_next_wasm.js', 'lody_next_wasm_bg.wasm']) {
+    if (!fs.existsSync(path.join(bindings, name))) {
+      throw new Error(
+        'Missing Next SDK. Run bash apps/cli-rs/scripts/check-next-desktop.sh from the repository root.'
+      )
+    }
+  }
+}
 const electronMode = platform === 'cloud' ? process.env.LODY_ENV || 'production' : 'oss'
 const cachePath = path.join(electronDir, '.cache', 'e2e-build-stamp.json')
 
@@ -153,8 +167,9 @@ function withMinHeapBudget(env, minMb) {
 
 const startedAt = Date.now()
 const previous = readCache()
-const cache = previous.platform === platform ? previous : {}
-const nextCache = { ...cache, platform }
+const cache =
+  previous.platform === platform && Boolean(previous.lodyNext) === lodyNext ? previous : {}
+const nextCache = { ...cache, platform, lodyNext }
 const timings = []
 
 const workspaceManifestInputs = [
@@ -295,7 +310,7 @@ const cloudViteEnv =
           .sort(([a], [b]) => a.localeCompare(b))
       )
     : {}
-const electronEnvKey = JSON.stringify({ platform, electronMode, cloudViteEnv })
+const electronEnvKey = JSON.stringify({ platform, electronMode, lodyNext, cloudViteEnv })
 const sharedConfigInputs = [
   ...workspaceManifestInputs,
   path.join(electronDir, 'package.json'),
@@ -332,32 +347,36 @@ const componentsViteConfigs = fs
     (name) => name === 'package.json' || name === 'stylex-options.ts' || name.startsWith('vite-')
   )
   .map((name) => path.join(ossRoot, 'packages/components', name))
-const rendererStamp = hashTree(
-  [
-    ...sharedConfigInputs,
-    ...componentsViteConfigs,
-    path.join(electronDir, 'src/renderer'),
-    path.join(ossRoot, 'locales'),
-    path.join(ossRoot, 'packages/components/src'),
-    path.join(ossRoot, 'packages/views/src'),
-    path.join(ossRoot, 'packages/views/package.json'),
-    path.join(ossRoot, 'packages/ui/src'),
-    path.join(ossRoot, 'packages/ui/stylex-options.ts'),
-    path.join(ossRoot, 'packages/shared/src'),
-    path.join(ossRoot, 'packages/platform/src'),
-    path.join(ossRoot, 'packages/configs'),
-    path.join(ossRoot, 'packages/cloud-api/src'),
-    path.join(ossRoot, 'packages/client-e2ee/src'),
-    path.join(ossRoot, 'packages/e2ee-core/src'),
-    path.join(ossRoot, 'packages/e2ee-client/src'),
-    path.join(ossRoot, 'packages/e2ee-machine-sharing/src'),
-    path.join(ossRoot, 'packages/genui/src'),
-    path.join(ossRoot, 'packages/code-review-helper/src'),
-    path.join(ossRoot, 'packages/iroh-native/src'),
-    path.join(ossRoot, 'packages/loro-streams-rpc/src')
-  ],
-  electronEnvKey
-)
+const rendererInputs = lodyNext
+  ? [
+      ...sharedConfigInputs,
+      path.join(electronDir, 'src/renderer'),
+      path.join(ossRoot, 'packages/shared/src')
+    ]
+  : [
+      ...sharedConfigInputs,
+      ...componentsViteConfigs,
+      path.join(electronDir, 'src/renderer'),
+      path.join(ossRoot, 'locales'),
+      path.join(ossRoot, 'packages/components/src'),
+      path.join(ossRoot, 'packages/views/src'),
+      path.join(ossRoot, 'packages/views/package.json'),
+      path.join(ossRoot, 'packages/ui/src'),
+      path.join(ossRoot, 'packages/ui/stylex-options.ts'),
+      path.join(ossRoot, 'packages/shared/src'),
+      path.join(ossRoot, 'packages/platform/src'),
+      path.join(ossRoot, 'packages/configs'),
+      path.join(ossRoot, 'packages/cloud-api/src'),
+      path.join(ossRoot, 'packages/client-e2ee/src'),
+      path.join(ossRoot, 'packages/e2ee-core/src'),
+      path.join(ossRoot, 'packages/e2ee-client/src'),
+      path.join(ossRoot, 'packages/e2ee-machine-sharing/src'),
+      path.join(ossRoot, 'packages/genui/src'),
+      path.join(ossRoot, 'packages/code-review-helper/src'),
+      path.join(ossRoot, 'packages/iroh-native/src'),
+      path.join(ossRoot, 'packages/loro-streams-rpc/src')
+    ]
+const rendererStamp = hashTree(rendererInputs, electronEnvKey)
 const mainPreloadReady =
   fs.existsSync(path.join(electronDir, 'out/main/index.js')) &&
   fs.existsSync(path.join(electronDir, 'out/preload/index.js'))
@@ -427,6 +446,7 @@ if (needMainPreload || needRenderer) {
           cwd: electronDir,
           env: {
             ...withMinHeapBudget(process.env, 8192),
+            LODY_NEXT: lodyNext ? '1' : '',
             LODY_E2E_ELECTRON_TARGETS: targets.join(',')
           }
         }

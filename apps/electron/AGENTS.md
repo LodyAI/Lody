@@ -147,6 +147,8 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
 
 ## Verification
 
+- [LODY_NEXT=1](../cli-rs/README.md#t1-local-desktop) requires isolated data and profile directories and a matching local app server. Never fall back to a legacy writer.
+
 - Claimed warm windows stay hidden until matching content readiness. Main owns the
   recovery deadline; do not cover a visible window with a blank surface. Restore
   background throttling after preparation and replenish the spare after show.

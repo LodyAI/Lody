@@ -1467,6 +1467,10 @@ fn f64_to_json_value(v: f64) -> PortResult<Value> {
         .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "non-finite number"))
 }
 
+#[path = "meta_next.rs"]
+mod meta_next;
+pub use meta_next::NextMeta;
+
 #[cfg(test)]
 pub(super) async fn commit_for_test(
     runtime: &Arc<LodyClientRuntime>,

@@ -72,6 +72,10 @@ import {
 } from './renderer-recovery'
 
 declare const __LODY_CLOUD_ENDPOINTS__: Readonly<Record<string, string>>
+declare const __LODY_NEXT_BUILD__: boolean
+
+const isNextBuild = (): boolean =>
+  typeof __LODY_NEXT_BUILD__ !== 'undefined' && __LODY_NEXT_BUILD__ === true
 
 let productWindowIcon = ''
 
@@ -190,7 +194,7 @@ function resolveMainRendererTarget(
   devbarEnabled = isDevbarRendererEnabled(),
   auxiliary = false
 ): ReloadTarget {
-  const rendererEntry = devbarRendererEntry(devbarEnabled, auxiliary)
+  const rendererEntry = isNextBuild() ? 'index.html' : devbarRendererEntry(devbarEnabled, auxiliary)
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
     // The dev server keeps index.html on plain history paths; only the Devbar
     // entry loads as <entry>.html#/<route> since it runs hash history on http.
@@ -471,7 +475,9 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
   const standardTarget = resolveMainRendererTarget(options.initialPath, false)
   const devbarTarget = resolveMainRendererTarget(options.initialPath, true)
   const recoveryTarget = resolveRecoveryTarget()
-  const trustedTargets = [standardTarget, devbarTarget, recoveryTarget]
+  const trustedTargets = isNextBuild()
+    ? [standardTarget, recoveryTarget]
+    : [standardTarget, devbarTarget, recoveryTarget]
   installNavigationGuard(window, trustedTargets)
   registerRendererHangDocument(window, (url) => isTrustedNavigation(url, trustedTargets))
   installTodayEmbedReferrer(window.webContents.session, desktopInstallationProfile.desktopAppId)

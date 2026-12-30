@@ -27,6 +27,9 @@ struct SessionRevisionState {
     revision: u64,
     log: SessionRevisionLog,
     writes: Arc<Mutex<()>>,
+    // A Desktop submission crosses an async receipt lookup and a blocking
+    // commit. Only that conversation waits, never the revision map.
+    submissions: Arc<tokio::sync::Mutex<()>>,
     last_observed: Option<Vec<(String, [u8; 32])>>,
     pending_external_reset: bool,
 }
@@ -85,6 +88,21 @@ impl RoostHistoryService {
 
     pub(crate) fn attach_dispatch_notifier(&self, notifier: DispatchNotifier) {
         *self.dispatch_notifier.write() = Some(notifier);
+    }
+
+    pub(crate) async fn reserve_submission(
+        &self,
+        ws: &WorkspaceId,
+        session: &SessionId,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let slot = self
+            .revisions
+            .lock()
+            .entry((ws.0.clone(), session.0.clone()))
+            .or_default()
+            .submissions
+            .clone();
+        slot.lock_owned().await
     }
 
     pub(crate) fn notify_external_change(

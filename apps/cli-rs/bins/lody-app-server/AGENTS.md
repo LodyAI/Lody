@@ -9,6 +9,8 @@ Root `AGENTS.md` and [`apps/cli-rs/AGENTS.md`](../../AGENTS.md) also apply.
 - Do not reintroduce retired `doc-bridge/*` RPCs, `Today` forwarding, `profile/switch`, or retired client-inbound binary frame kinds (`DocLocalUpdate`, `DocOpenSnapshot`, `DocRemoteUpdate`, `RpcJson`, `Ack`, `Ping`, `Pong`, and `Close`), which `router_dispatch.rs` rejects with `FORBIDDEN`.
 - Reject `host/*`, `e2ee/*`, `pairing/*`, `recovery/*`, key-custody, and key-exporting actions on `UiClient` through `is_app_server_ui_forbidden_method` and `authorize_e2ee_action`.
 
+- Keep the experimental `desktop-next` commands on the authenticated `UiClient` connection. Derive the local owner and machine from the active daemon, bind watches and cursors to that window, and release them when the connection closes. Never let the renderer choose a storage path or executable.
+
 ## `desktop_window()` fail-closed guarantee
 
 - Both `execute_authorized_ui_command` and `execute_desktop_workspace` in `src/router_dispatch.rs` require `self.desktop_window()` to return `Some(Arc<DesktopWindow>)` and must fail closed with `PortError::capability_unavailable("desktopWorkspace")` when it returns `None` (for example under `StubLodyClientPort` or after subscription teardown).

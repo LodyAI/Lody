@@ -91,6 +91,7 @@ pub mod sqlite_repo_maintenance;
 pub(crate) mod subagent_batcher;
 pub use plugin_worker::{DeclaredWorkflowGrantCheck, EncryptedPluginRootResolver};
 mod cloud_mounts;
+mod local_conversation;
 pub mod pr_poller_runner;
 mod project_group;
 mod project_ops;
@@ -1641,6 +1642,7 @@ impl DaemonRuntime {
                         mode_id,
                         model_id,
                         mcp_server_ids,
+                        None,
                     )
                     .await
                 }

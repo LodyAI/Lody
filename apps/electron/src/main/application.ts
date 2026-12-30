@@ -126,10 +126,14 @@ export function startApplication(
   executionHost: DesktopExecutionHost | undefined,
   selfhost: Selfhost | null
 ): void {
+  const nextBuild = process.env.LODY_NEXT?.trim() === '1'
   initNativeEngineSwitch()
   // Resolved flags reach the embedded daemon through its own launch env (`cli-service`), never this
   // process's: `app.relaunch()` inherits `process.env`, where a derived value would pin the engine.
   const appServerCutover = initAppServerCutoverSwitch()
+  if (nextBuild && !appServerCutover.enabled) {
+    throw new Error('LODY_NEXT=1 requires LODY_DESKTOP_APP_SERVER=1')
+  }
   const createShellRuntime = () =>
     makeApplicationRuntime(LoginShellCacheLive.pipe(Layer.provide(loginShellEnvLayer())), {
       recover: recoverLoginShellCacheShutdown,
@@ -469,7 +473,7 @@ export function startApplication(
       getMainWindow,
       openOrFocusMainWindow: () => openOrFocusMainWindow({ icon })
     })
-    const initialPath = getInitialDesktopPath()
+    const initialPath = nextBuild ? '/' : getInitialDesktopPath()
     const loginItemSettings = getAutoLaunchInvocationStatus()
     const hideWindowOnAutoLaunch = shouldHideMainWindowOnAutoLaunch({
       preferenceEnabled: getHideWindowOnAutoLaunchEnabled(),
@@ -524,6 +528,12 @@ export function startApplication(
         if (appServerRuntime.isHostControlActive) {
           await appServerRuntime.initializeWorkspaceAndAgent(() =>
             cliService.getCliAutoStartEnabled()
+          )
+          return
+        }
+        if (nextBuild) {
+          console.error(
+            '[Electron] LODY_NEXT=1 refused legacy CLI fallback; AppServer did not start'
           )
           return
         }

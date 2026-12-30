@@ -2555,6 +2555,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "chrono",
  "clap",
  "fd-lock",
  "flock-rs",
@@ -2563,6 +2564,7 @@ dependencies = [
  "lody-agent",
  "lody-app",
  "lody-app-protocol",
+ "lody-app-service",
  "lody-backend",
  "lody-client",
  "lody-core",
@@ -2861,6 +2863,17 @@ dependencies = [
  "tracing",
  "uniffi",
  "zeroize",
+]
+
+[[package]]
+name = "lody-next-wasm"
+version = "0.1.0"
+dependencies = [
+ "lody-app-protocol",
+ "lody-client-sdk",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]

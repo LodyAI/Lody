@@ -16,6 +16,8 @@ Root `AGENTS.md` and [`apps/cli-rs/AGENTS.md`](../../../../AGENTS.md) also apply
 - A window refreshes on a `sealingHeld` transition. Suppress repeated identical hints per window, and forget them on lock, loss, attachment changes or lag. Always forward access loss and preserve shared access invalidation.
 - A structural Roost observation may name affected business ids only for a complete, contiguous event interval, including edits to surviving turns. Uncertain coverage, suppression changes and supersession require a structural refresh without ids.
 
+- A Next history tail read must seek directly to the newest locally visible messages. Keep the work bounded across batches, including subscriptions and acknowledgements. Defer index catch-up to operations that need the full index and expose incomplete coverage explicitly.
+
 ## Single `E2eeAction` enum
 
 - Use `lody_ports::E2eeAction` as the single action enum across `lody-app-protocol` and `lody-client`.

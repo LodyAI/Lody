@@ -939,7 +939,7 @@ impl AgentSubsystemController {
         }
     }
 
-    fn active_machine_id(&self) -> Option<String> {
+    pub(crate) fn active_machine_id(&self) -> Option<String> {
         match &*self.state.read() {
             SubsystemState::Enabled(entry) => entry.machine_id.clone(),
             SubsystemState::Disabled
@@ -2356,6 +2356,12 @@ pub async fn build_assembled_server_state(
     })?;
 
     let mut daemon_config = config.daemon_config;
+    #[cfg(feature = "desktop-next")]
+    let desktop_next_allowed = config.desktop_host_managed
+        && daemon_config
+            .host_env
+            .as_ref()
+            .is_some_and(|env| crate::next::isolated_local_dir(env, &config.data_dir));
     // In DesktopHost-managed mode, completely ignore any persisted `server-profile.json` on disk
     // and derive every endpoint (site, auth issuer/JWT exchange, control API, streams) strictly
     // from Electron's trusted HostEnv overrides.
@@ -2739,6 +2745,8 @@ pub async fn build_assembled_server_state(
         server_name: "lody-app-server".to_string(),
         server_version: crate::APP_SERVER_VERSION.to_string(),
         data_dir: config.data_dir,
+        #[cfg(feature = "desktop-next")]
+        desktop_next_allowed,
         tokens,
         coordinator,
         ports,

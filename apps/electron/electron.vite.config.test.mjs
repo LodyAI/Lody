@@ -108,4 +108,51 @@ test('local main and preload bundle every workspace dependency', async () => {
       assert.ok(exclude.includes(name), `${name} must be bundled, not required at runtime`)
     }
   }
+  assert.equal(built.main.define.__LODY_NEXT_BUILD__, 'false')
+})
+
+test('LODY_NEXT=1 builds only the local Next renderer entry with wasm-safe CSP and refuses cloud', async (t) => {
+  const old = { ...process.env }
+  t.after(() => {
+    process.env = old
+  })
+  process.env.LODY_NEXT = '1'
+  delete process.env.VITE_LODY_PLATFORM
+  const built = await config('oss')
+  assert.equal(built.main.define.__LODY_NEXT_BUILD__, 'true')
+  assert.deepEqual(Object.keys(built.renderer.build.rollupOptions.input), ['index', 'recovery'])
+  const entryPlugin = built.renderer.plugins.find((p) => p?.name === 'lody-next-entry')
+  assert.ok(entryPlugin)
+  const sampleHtml =
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'self\';" /><!-- lody:boot-shell-head --><div id="root"><!-- lody:boot-shell --></div><script type="module" src="/src/main.tsx"></script>'
+  const transformed = entryPlugin.transformIndexHtml.handler(sampleHtml, {
+    path: '/index.html',
+    filename: '/tmp/src/renderer/index.html'
+  })
+  assert.ok(transformed.includes('src="/src/next/index.tsx"'))
+  assert.ok(transformed.includes("script-src 'self' 'wasm-unsafe-eval'"))
+  assert.ok(!transformed.includes("script-src 'self' 'unsafe-inline'"))
+  // The embedded SDK initializes from bytes. It must not require network
+  // requests or a data: exception under file://.
+  assert.ok(transformed.includes("connect-src 'self' blob:;"))
+  assert.throws(
+    () =>
+      entryPlugin.transformIndexHtml.handler('<script src="/src/main.tsx"></script>', {
+        path: '/index.html',
+        filename: '/tmp/src/renderer/index.html'
+      }),
+    /Content-Security-Policy/
+  )
+  assert.ok(!transformed.includes('boot-shell'))
+  assert.ok(!transformed.includes('https://'))
+  const recoveryHtml = '<script type="module" src="/src/recovery-entry.ts"></script>'
+  assert.equal(
+    entryPlugin.transformIndexHtml.handler(recoveryHtml, {
+      path: '/recovery.html',
+      filename: '/tmp/src/renderer/recovery.html'
+    }),
+    recoveryHtml
+  )
+  Object.assign(process.env, cloudEnv, { LODY_NEXT: '1' })
+  await assert.rejects(config('production'), /LODY_NEXT=1/)
 })

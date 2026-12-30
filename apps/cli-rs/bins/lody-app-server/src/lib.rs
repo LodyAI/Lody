@@ -14,6 +14,8 @@ pub mod diagnostics;
 #[cfg(test)]
 #[path = "mock_convex_server.rs"]
 mod mock_convex_server;
+#[cfg(feature = "desktop-next")]
+mod next;
 pub mod ports;
 pub mod queue;
 #[cfg(feature = "connected")]
@@ -169,6 +171,8 @@ pub fn build_server_state_with_data_dir_and_ports(
         server_name: "lody-app-server".to_string(),
         server_version: APP_SERVER_VERSION.to_string(),
         data_dir,
+        #[cfg(feature = "desktop-next")]
+        desktop_next_allowed: false,
         tokens,
         coordinator,
         ports,

@@ -12,7 +12,7 @@
     )
 )]
 
-//! Isolated Lody Next experiment. This module is never registered on v1 connections.
+//! Typed Lody Next calls. Only the opt-in local Desktop adapter carries them over its UI channel.
 
 pub use crate::ClientRole;
 pub use lody_ports::{MachineId, SessionId, TurnId, WorkspaceId};
@@ -116,7 +116,39 @@ pub struct Capabilities {
     pub view_delta: Option<u8>,
 }
 
-/// The A1 selector deliberately supports only a messages projection.
+/// Server-side session list filter. `search` and `archived` are always required.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionFilter {
+    pub search: String,
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+/// Stable ordering for session list views.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionSort {
+    Updated,
+    Created,
+    Title,
+}
+
+/// Grouping mode for session list views.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionGroup {
+    None,
+    Project,
+    Status,
+}
+
+/// Closed server-defined selectors, with no free-form expressions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -125,10 +157,21 @@ pub struct Capabilities {
     deny_unknown_fields
 )]
 pub enum Query {
+    /// One session header, independent of the current list filters and page.
+    Session {
+        workspace_id: WorkspaceId,
+        session_id: SessionId,
+    },
     History {
         workspace_id: WorkspaceId,
         session_id: SessionId,
         projection: Projection,
+    },
+    Sessions {
+        workspace_id: WorkspaceId,
+        filter: SessionFilter,
+        sort: SessionSort,
+        group: SessionGroup,
     },
 }
 
@@ -196,12 +239,46 @@ pub struct Watch {
     pub push: Option<Push>,
 }
 
+/// Optional structured metadata attached to a session row or history message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum RowDetail {
+    /// A visible position with no verified body at this revision.
+    Unavailable {},
+    Session {
+        machine_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_name: Option<String>,
+        updated_at: u64,
+        created_at: u64,
+        status: String,
+        archived: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_turn_id: Option<String>,
+    },
+    Message {
+        role: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        truncated: bool,
+    },
+}
+
 /// A1 only appends to complete text bodies starting at byte zero.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub id: TurnId,
     pub version: Revision,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<RowDetail>,
 }
 
 /// The backing index pins the snapshot for these rows and cursors.
@@ -416,13 +493,42 @@ impl Query {
         if !caps.history {
             return Err(Error::Unsupported);
         }
-        let Query::History {
-            workspace_id,
-            session_id,
-            ..
-        } = self;
-        if workspace_id.0.is_empty()
-            || session_id.0.is_empty()
+        let invalid_query = match self {
+            Query::Session {
+                workspace_id,
+                session_id,
+            } => {
+                workspace_id.0.trim().is_empty()
+                    || session_id.0.trim().is_empty()
+                    || window.rows != 1
+                    || window.at != Position::Tail
+            }
+            Query::History {
+                workspace_id,
+                session_id,
+                ..
+            } => workspace_id.0.trim().is_empty() || session_id.0.trim().is_empty(),
+            Query::Sessions {
+                workspace_id,
+                filter,
+                ..
+            } => {
+                workspace_id.0.trim().is_empty()
+                    || filter
+                        .project_id
+                        .as_deref()
+                        .is_some_and(|s| s.trim().is_empty())
+                    || filter
+                        .machine_id
+                        .as_deref()
+                        .is_some_and(|s| s.trim().is_empty())
+                    || filter
+                        .status
+                        .as_deref()
+                        .is_some_and(|s| s.trim().is_empty())
+            }
+        };
+        if invalid_query
             || !(1..=MAX_ROWS).contains(&window.rows)
             || !(1..=MESSAGE_BYTES).contains(&window.bytes)
             || matches!(&window.at, Position::Before(s) | Position::After(s) if s.trim().is_empty())

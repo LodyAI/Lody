@@ -312,6 +312,7 @@ fn append(before: &Page, after: &Page) -> Option<Patch> {
         || unchanged != prefix
         || old.id != new.id
         || old.version == new.version
+        || old.detail != new.detail
     {
         return None;
     }

@@ -24,6 +24,8 @@ mod search;
 mod test_support;
 pub(crate) mod visibility;
 
+pub use meta::NextMeta;
+pub use roost::{NextPrimary, NextRoostPage};
 pub use visibility::is_session_scoped_doc_id;
 
 use crate::runtime::LodyClientRuntime;
@@ -56,6 +58,7 @@ pub enum DesktopChannel {
     DocPaths,
     FileIndex,
     Roost,
+    Next,
     Ephemeral,
     Rpc,
     E2ee,
@@ -70,6 +73,7 @@ impl DesktopChannel {
             Self::DocPaths => "docPaths",
             Self::FileIndex => "fileIndex",
             Self::Roost => "roost",
+            Self::Next => "next",
             Self::Ephemeral => "ephemeral",
             Self::Rpc => "rpc",
             Self::E2ee => "e2ee",

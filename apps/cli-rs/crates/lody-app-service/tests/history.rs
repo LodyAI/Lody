@@ -10,11 +10,11 @@ use lody_client_sdk::{Connection, DraftAction, Retention, Retry, Update, View};
 use std::{cell::Cell, rc::Rc};
 use support::{CAPS, Fixture, Lease, SCOPE, messages, page, watch};
 
-fn attach<'a>(
-    client: &'a Connection,
+fn attach(
+    client: &Connection,
     store: &Fixture,
     request: Watch,
-) -> Result<(View<'a>, Observation<Lease>), Error> {
+) -> Result<(View, Observation<Lease>), Error> {
     let (mut view, call) = client.observe(SCOPE, request)?;
     let Request::Watch(params) = call.request else {
         return Err(Error::InvalidRequest);
@@ -481,6 +481,7 @@ fn last_page_never_needs_a_length_or_the_unread_prefix() -> Result<(), Error> {
                         id: TurnId(id.to_string()),
                         version: Revision(1),
                         body: "行".into(),
+                        detail: None,
                     },
                     before: Some(format!("older:{id}")),
                     after: (i > 0).then(|| format!("newer:{id}")),
@@ -741,5 +742,231 @@ fn empty_local_tail_can_wake_once_even_when_the_first_message_exceeds_budget() -
     assert!(view.page().is_none());
     let (other, _lease) = attach(&client, &store, watch())?;
     assert_eq!(other.page().ok_or(Error::Gap)?.items.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn sessions_query_and_row_detail_round_trip_and_reject_invalid_inputs() -> Result<(), Error> {
+    let base_filter = SessionFilter {
+        search: String::new(),
+        archived: false,
+        project_id: None,
+        machine_id: None,
+        status: None,
+    };
+    let sessions_req = |filter: SessionFilter, sort, group| PageRequest {
+        query: Query::Sessions {
+            workspace_id: WorkspaceId("lw_fixture".into()),
+            filter,
+            sort,
+            group,
+        },
+        window: Window::tail(30, 32_768),
+    };
+
+    for (sort, group) in [
+        (SessionSort::Updated, SessionGroup::None),
+        (SessionSort::Created, SessionGroup::Project),
+        (SessionSort::Title, SessionGroup::Status),
+    ] {
+        let req = sessions_req(base_filter.clone(), sort, group);
+        req.validate(CAPS)?;
+        let bytes = encode(&req, MESSAGE_BYTES)?;
+        assert_eq!(decode::<PageRequest>(&bytes, MESSAGE_BYTES)?, req);
+    }
+
+    let full_query = Query::Sessions {
+        workspace_id: WorkspaceId("lw_fixture".into()),
+        filter: SessionFilter {
+            search: "alpha".into(),
+            archived: true,
+            project_id: Some("p1".into()),
+            machine_id: Some("m1".into()),
+            status: Some("focus".into()),
+        },
+        sort: SessionSort::Title,
+        group: SessionGroup::Project,
+    };
+    let encoded_query: serde_json::Value =
+        decode(&encode(&full_query, MESSAGE_BYTES)?, MESSAGE_BYTES)?;
+    assert_eq!(encoded_query["kind"], "sessions");
+    assert_eq!(encoded_query["filter"]["projectId"], "p1");
+    assert_eq!(encoded_query["filter"]["machineId"], "m1");
+    assert_eq!(encoded_query["sort"], "title");
+    assert_eq!(encoded_query["group"], "project");
+
+    // Required keys and deny_unknown_fields fail closed for Sessions and RowDetail.
+    let missing_search = serde_json::json!({
+        "kind": "sessions",
+        "workspaceId": "lw_fixture",
+        "filter": {"archived": false},
+        "sort": "updated",
+        "group": "none"
+    });
+    assert_eq!(
+        decode::<Query>(&encode(&missing_search, MESSAGE_BYTES)?, MESSAGE_BYTES),
+        Err(Error::InvalidRequest)
+    );
+    let mut missing_archived = missing_search;
+    missing_archived["filter"] = serde_json::json!({"search": ""});
+    assert_eq!(
+        decode::<Query>(&encode(&missing_archived, MESSAGE_BYTES)?, MESSAGE_BYTES),
+        Err(Error::InvalidRequest)
+    );
+    let extra_filter_field = serde_json::json!({
+        "kind": "sessions",
+        "workspaceId": "lw_fixture",
+        "filter": {"search": "", "archived": false, "extra": true},
+        "sort": "updated",
+        "group": "none"
+    });
+    assert_eq!(
+        decode::<Query>(&encode(&extra_filter_field, MESSAGE_BYTES)?, MESSAGE_BYTES),
+        Err(Error::InvalidRequest)
+    );
+
+    // Invalid empty/whitespace query fields and unauthorized role are rejected.
+    let mut blank_ws = sessions_req(
+        base_filter.clone(),
+        SessionSort::Updated,
+        SessionGroup::None,
+    );
+    blank_ws.query = Query::Sessions {
+        workspace_id: WorkspaceId("   ".into()),
+        filter: base_filter.clone(),
+        sort: SessionSort::Updated,
+        group: SessionGroup::None,
+    };
+    assert_eq!(blank_ws.validate(CAPS), Err(Error::InvalidRequest));
+    let mut blank_hist = PageRequest {
+        query: Query::History {
+            workspace_id: WorkspaceId("lw_fixture".into()),
+            session_id: SessionId("  ".into()),
+            projection: Projection::Messages,
+        },
+        window: Window::tail(10, 4096),
+    };
+    assert_eq!(blank_hist.validate(CAPS), Err(Error::InvalidRequest));
+    blank_hist.query = Query::History {
+        workspace_id: WorkspaceId(" ".into()),
+        session_id: SessionId("s1".into()),
+        projection: Projection::Messages,
+    };
+    assert_eq!(blank_hist.validate(CAPS), Err(Error::InvalidRequest));
+
+    for bad_filter in [
+        SessionFilter {
+            project_id: Some(" ".into()),
+            ..base_filter.clone()
+        },
+        SessionFilter {
+            machine_id: Some("".into()),
+            ..base_filter.clone()
+        },
+        SessionFilter {
+            status: Some("\t".into()),
+            ..base_filter.clone()
+        },
+    ] {
+        let req = sessions_req(bad_filter, SessionSort::Updated, SessionGroup::None);
+        assert_eq!(req.validate(CAPS), Err(Error::InvalidRequest));
+    }
+    let valid_sessions = sessions_req(base_filter, SessionSort::Updated, SessionGroup::None);
+    assert_eq!(
+        valid_sessions.validate(Capabilities {
+            role: ClientRole::AgentRunner,
+            ..CAPS
+        }),
+        Err(Error::Unauthorized)
+    );
+
+    // Message omits absent detail on the wire and round-trips all RowDetail variants.
+    let plain = Message {
+        id: TurnId("m1".into()),
+        version: Revision(1),
+        body: "hi".into(),
+        detail: None,
+    };
+    let plain_json: serde_json::Value = decode(&encode(&plain, MESSAGE_BYTES)?, MESSAGE_BYTES)?;
+    assert!(plain_json.get("detail").is_none());
+    assert_eq!(
+        decode::<Message>(&encode(&plain, MESSAGE_BYTES)?, MESSAGE_BYTES)?,
+        plain
+    );
+
+    for detail in [
+        RowDetail::Unavailable {},
+        RowDetail::Session {
+            machine_id: "m1".into(),
+            project_id: Some("p1".into()),
+            project_name: Some("Lody".into()),
+            updated_at: 20,
+            created_at: 10,
+            status: "focus".into(),
+            archived: false,
+            active_turn_id: Some("t9".into()),
+        },
+        RowDetail::Message {
+            role: "assistant".into(),
+            turn_id: None,
+            truncated: true,
+        },
+    ] {
+        let row = Message {
+            detail: Some(detail),
+            ..plain.clone()
+        };
+        let bytes = encode(&row, MESSAGE_BYTES)?;
+        assert_eq!(decode::<Message>(&bytes, MESSAGE_BYTES)?, row);
+        let mut unknown: serde_json::Value = decode(&bytes, MESSAGE_BYTES)?;
+        unknown["detail"]["unexpected"] = true.into();
+        assert_eq!(
+            decode::<Message>(&encode(&unknown, MESSAGE_BYTES)?, MESSAGE_BYTES),
+            Err(Error::InvalidRequest)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn detail_change_forces_refresh_instead_of_append_patch() -> Result<(), Error> {
+    let store = Fixture::new();
+    let client = Connection::new(CAPS);
+    let with_detail = |version: u32, text: &str, truncated: bool| {
+        let mut p = page(version, text);
+        p.items[0].detail = Some(RowDetail::Message {
+            role: "assistant".into(),
+            turn_id: Some("t1".into()),
+            truncated,
+        });
+        p
+    };
+    store.set(with_detail(3, "好", false))?;
+    let (mut view, mut server) = attach(&client, &store, watch())?;
+
+    // Unchanged detail keeps the append fast path.
+    let appended = with_detail(4, "好的", false);
+    store.set(appended.clone())?;
+    let patch = next(&mut server, &store)?;
+    assert!(matches!(patch.change, Change::Patch { .. }));
+    assert_eq!(view.change(patch)?, Update::Applied);
+    assert_eq!(view.page(), Some(&appended));
+
+    // Changing detail on the same suffix append must fall back to Dirty + refresh.
+    let updated = with_detail(5, "好的。", true);
+    store.set(updated.clone())?;
+    let hint = next(&mut server, &store)?;
+    assert_eq!(hint.change, Change::Dirty);
+    assert_eq!(view.change(hint)?, Update::Refresh);
+    let call = view.refresh()?;
+    let Request::Read(Read::Refresh(req)) = call.request else {
+        return Err(Error::Gap);
+    };
+    view.receive(
+        server
+            .refresh(&store, call.id, req)
+            .map_err(|_| Error::Gap)?,
+    )?;
+    assert_eq!(view.page(), Some(&updated));
     Ok(())
 }
