@@ -9020,6 +9020,7 @@
   "harness.providers.disconnectAria": "Отключить {{name}}",
   "harness.providers.disconnect": "Отключить",
   "harness.endpoint.refreshFailed": "Не удалось обновить список моделей на этом устройстве.",
+  "harness.endpoint.removeFailed": "Не удалось удалить этот шлюз.",
   "harness.endpoint.connected": "Подключено",
   "harness.endpoint.showFewer": "Свернуть",
   "harness.endpoint.showMore": "ещё +{{count}}",

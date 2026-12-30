@@ -8876,6 +8876,7 @@
   "harness.providers.disconnectAria": "{{name}} を切断",
   "harness.providers.disconnect": "切断",
   "harness.endpoint.refreshFailed": "このマシンでモデル一覧を更新できませんでした。",
+  "harness.endpoint.removeFailed": "このゲートウェイを削除できませんでした。",
   "harness.endpoint.connected": "接続済み",
   "harness.endpoint.showFewer": "折りたたむ",
   "harness.endpoint.showMore": "+{{count}} 件",

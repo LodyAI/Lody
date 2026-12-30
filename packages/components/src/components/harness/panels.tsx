@@ -1453,10 +1453,16 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
               disabled={deleting || locked}
               onClick={() => {
                 setDeleting(true);
-                void sorbetActions.deleteEndpoint(custom.id).finally(() => {
-                  setDeleting(false);
-                  setConfirmDelete(false);
-                });
+                setError('');
+                void sorbetActions
+                  .deleteEndpoint(custom.id)
+                  .catch(() => {
+                    setError(t('harness.endpoint.removeFailed', 'Could not remove this endpoint.'));
+                  })
+                  .finally(() => {
+                    setDeleting(false);
+                    setConfirmDelete(false);
+                  });
               }}
             >
               {deleting ? <Spinner size={12} /> : null} {t('harness.endpoint.remove', 'Remove')}
