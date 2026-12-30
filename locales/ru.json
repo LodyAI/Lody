@@ -11272,5 +11272,12 @@
   "sessions.videoPreview.frameLocation": "Кадр {{time}}",
   "sessions.videoPreview.annotateFrame": "Аннотировать текущий кадр",
   "bot.coordinator.blockedStatus": "Ожидание ответа",
-  "bot.coordinator.sleepingStatus": "В режиме сна"
+  "bot.coordinator.sleepingStatus": "В режиме сна",
+  "inbox.bot.actionFailed": "Could not update this card",
+  "inbox.bot.domainOwned": "This card is handled in its own surface.",
+  "inbox.bot.notePlaceholder": "Add a note or answer…",
+  "inbox.bot.reply": "Reply",
+  "inbox.bot.snoozeHour": "Snooze 1 hour",
+  "inbox.bot.unsnooze": "Unsnooze",
+  "inbox.bot.dismiss": "Dismiss"
 }

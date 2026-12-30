@@ -11097,5 +11097,12 @@
   "sessions.videoPreview.frameLocation": "第 {{time}} 帧",
   "sessions.videoPreview.annotateFrame": "标注当前暂停帧",
   "bot.coordinator.blockedStatus": "等待回复",
-  "bot.coordinator.sleepingStatus": "休眠中"
+  "bot.coordinator.sleepingStatus": "休眠中",
+  "inbox.bot.actionFailed": "无法更新这张卡片",
+  "inbox.bot.domainOwned": "这张卡片需要在对应界面中处理。",
+  "inbox.bot.notePlaceholder": "添加备注或回答…",
+  "inbox.bot.reply": "回复",
+  "inbox.bot.snoozeHour": "延后 1 小时",
+  "inbox.bot.unsnooze": "取消延后",
+  "inbox.bot.dismiss": "忽略"
 }

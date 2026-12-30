@@ -6,6 +6,6 @@ export {
   resolveInboxItems,
   summarizeInboxItems,
 } from './model';
-export { useRegisterActiveBotInboxDecisions } from './sources/bot-inbox-source';
+
 export { WorkspaceInboxProvider } from './workspace-inbox-host';
 export type { InboxItem } from './types';

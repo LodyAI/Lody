@@ -11102,5 +11102,12 @@
   "sessions.videoPreview.frameLocation": "フレーム {{time}}",
   "sessions.videoPreview.annotateFrame": "一時停止中のフレームに注釈を付ける",
   "bot.coordinator.blockedStatus": "返信待ち",
-  "bot.coordinator.sleepingStatus": "スリープ中"
+  "bot.coordinator.sleepingStatus": "スリープ中",
+  "inbox.bot.actionFailed": "Could not update this card",
+  "inbox.bot.domainOwned": "This card is handled in its own surface.",
+  "inbox.bot.notePlaceholder": "Add a note or answer…",
+  "inbox.bot.reply": "Reply",
+  "inbox.bot.snoozeHour": "Snooze 1 hour",
+  "inbox.bot.unsnooze": "Unsnooze",
+  "inbox.bot.dismiss": "Dismiss"
 }

@@ -1,20 +1,24 @@
 import {
   applyBotAvatarsFlockEvents,
   applyBotCollabHistoryFlockEvents,
+  applyBotInboxCardFlockEvents,
   applyBotRequestsFlockEvents,
   applyBotWorkItemFlockEvents,
   getBotAvatarsFlockDocId,
+  getBotInboxFlockDocId,
   getBotRequestsFlockDocId,
   getBotStateFlockDocId,
   readAllBotRequestsByBotFromFlock,
   readBotAvatarsFromFlock,
   readBotCollabHistoryFromBotFlock,
+  readBotInboxCardsFromFlock,
   readBotWorkItemsFromBotFlock,
   type BotAvatarRow,
   type BotCollabRequestDoc,
   type BotFlockReadable,
   type BotFlockScanRow,
   type BotId,
+  type BotInboxCardDoc,
   type BotWorkItemDoc,
 } from '@lody/shared';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
@@ -167,6 +171,7 @@ export const EMPTY_BOT_REQUESTS_BY_BOT: Readonly<
   Record<string, Readonly<Record<string, BotCollabRequestDoc>>>
 > = Object.freeze({});
 export const EMPTY_BOT_AVATAR_ROWS: Readonly<Record<string, BotAvatarRow>> = Object.freeze({});
+export const EMPTY_BOT_INBOX_CARDS: Readonly<Record<string, BotInboxCardDoc>> = Object.freeze({});
 
 export const EMPTY_BOT_REQUESTS: Readonly<Record<string, BotCollabRequestDoc>> = Object.freeze({});
 
@@ -209,6 +214,15 @@ const avatarsRooms = createKeyedSharedFlockRoomRegistry<Readonly<Record<string, 
   applyEvents: applyBotAvatarsFlockEvents,
 });
 
+const inboxCardsRooms = createKeyedSharedFlockRoomRegistry<
+  Readonly<Record<string, BotInboxCardDoc>>
+>({
+  label: 'bot inbox flock',
+  empty: EMPTY_BOT_INBOX_CARDS,
+  read: readBotInboxCardsFromFlock,
+  applyEvents: applyBotInboxCardFlockEvents,
+});
+
 /**
  * One lazily opened Bot room, readable at any time. Subscribing is what opens it, and the
  * snapshot keeps its identity while its content is unchanged, so it can back
@@ -247,6 +261,26 @@ export const botRequestsRoom = (
     getSnapshot: () => collabRequestsRooms.peek(runtime, docId),
   };
 };
+
+export function peekBotInboxRoom(
+  runtime: WorkspaceRuntime | null,
+  userId: string | null | undefined
+): Readonly<Record<string, BotInboxCardDoc>> | null {
+  if (!runtime || !userId?.trim()) return null;
+  return inboxCardsRooms.peek(runtime, getBotInboxFlockDocId(runtime.workspaceId, userId));
+}
+
+export function acquireBotInboxRoom(
+  runtime: WorkspaceRuntime,
+  userId: string,
+  listener: (cards: Readonly<Record<string, BotInboxCardDoc>>) => void
+) {
+  const docId = getBotInboxFlockDocId(runtime.workspaceId, userId);
+  const release = inboxCardsRooms.subscribe(runtime, docId, () => {
+    listener(inboxCardsRooms.peek(runtime, docId));
+  });
+  return { snapshot: inboxCardsRooms.peek(runtime, docId), release };
+}
 
 export const botAvatarsRoom = (
   runtime: WorkspaceRuntime

@@ -11102,5 +11102,12 @@
   "sessions.videoPreview.frameLocation": "프레임 {{time}}",
   "sessions.videoPreview.annotateFrame": "일시 정지된 프레임에 주석 달기",
   "bot.coordinator.blockedStatus": "응답 대기 중",
-  "bot.coordinator.sleepingStatus": "대기 중"
+  "bot.coordinator.sleepingStatus": "대기 중",
+  "inbox.bot.actionFailed": "Could not update this card",
+  "inbox.bot.domainOwned": "This card is handled in its own surface.",
+  "inbox.bot.notePlaceholder": "Add a note or answer…",
+  "inbox.bot.reply": "Reply",
+  "inbox.bot.snoozeHour": "Snooze 1 hour",
+  "inbox.bot.unsnooze": "Unsnooze",
+  "inbox.bot.dismiss": "Dismiss"
 }

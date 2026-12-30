@@ -11101,5 +11101,12 @@
   "sessions.videoPreview.frameLocation": "Frame {{time}}",
   "sessions.videoPreview.annotateFrame": "Annotate paused frame",
   "bot.coordinator.blockedStatus": "Waiting for response",
-  "bot.coordinator.sleepingStatus": "Sleeping"
+  "bot.coordinator.sleepingStatus": "Sleeping",
+  "inbox.bot.actionFailed": "Could not update this card",
+  "inbox.bot.domainOwned": "This card is handled in its own surface.",
+  "inbox.bot.notePlaceholder": "Add a note or answer…",
+  "inbox.bot.reply": "Reply",
+  "inbox.bot.snoozeHour": "Snooze 1 hour",
+  "inbox.bot.unsnooze": "Unsnooze",
+  "inbox.bot.dismiss": "Dismiss"
 }
