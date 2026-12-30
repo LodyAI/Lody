@@ -9,7 +9,7 @@ Build jobs install only `lody...` from the root frozen
 workspace. Backend Worker tooling is not part of the daemon and must not run its
 platform-dependent postinstall scripts on the native Windows ARM64 builder.
 
-The six native platform jobs stage the complete cloud CLI, sign owned native code,
+The five native platform jobs (macOS arm64, Linux and Windows arm64/x64) stage the complete cloud CLI, sign owned native code,
 build the SEA (with optional Windows Authenticode signing), probe its extracted
 native modules, then generate SHA-256
 manifests. Official Node bytes stay unchanged and cacheable. All platform jobs must
@@ -105,7 +105,7 @@ unlimited duration/battery settings when task registration is available, and rem
 only its uniquely marked test task. This is native installer evidence, not cloud
 pairing, SSH-logout persistence, Agent, CDN or production update acceptance.
 
-Client publication waits for both public installer scripts and the six platform
+Client publication waits for both public installer scripts and the five platform
 bootstrap manifests/capsule/Node downloads to be available. Stable/next app-only
 releases may reuse an existing channel; historical recovery sources using npx do
 not acquire this dependency. A successful new daemon publisher additionally binds
@@ -139,8 +139,8 @@ security PR; existing native platform signing remains unchanged.
 
 ## Experimental Rust daemon
 
-`publish-daemon-rs.yml` publishes the single-file Rust `lody` for darwin and linux on arm64
-and x64 as distribution `lody-rs-daemon` (`runtimes/lody-rs-daemon/<version>/<platform>/lody.gz`),
+`publish-daemon-rs.yml` publishes the single-file Rust `lody` for macOS arm64 and Linux
+arm64/x64 as distribution `lody-rs-daemon` (`runtimes/lody-rs-daemon/<version>/<platform>/lody.gz`),
 nightly only. `rust-daemon-release.mjs build` compiles with no signing credential,
 `package` signs and notarizes on macOS (the helpers in `sea-signing.mjs` that the SEA build also
 uses) or checks the glibc floor on Linux, then freezes `lody.gz` and the strict `manifest.json`;

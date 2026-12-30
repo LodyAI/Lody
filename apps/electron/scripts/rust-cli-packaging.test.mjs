@@ -44,24 +44,17 @@ function writeBinaryFile(filePath, content = 'synthetic-rust-cli-binary', mode =
 }
 
 void test('resolveRustBuildTargets maps all CI Electron matrix targets and fails closed on unknown ones', () => {
-  assert.deepEqual(resolveRustBuildTargets({ target: 'mac', buildScript: 'build:mac:release' }), [
-    { platform: 'darwin', arch: 'arm64', triple: 'aarch64-apple-darwin' },
-    { platform: 'darwin', arch: 'x64', triple: 'x86_64-apple-darwin' }
-  ])
-  assert.deepEqual(
-    resolveRustBuildTargets({
-      target: 'mac',
-      buildScript: 'build:mac:staging',
-      hostArch: 'x64'
-    }),
-    [{ platform: 'darwin', arch: 'x64', triple: 'x86_64-apple-darwin' }]
-  )
+  for (const buildScript of ['build:mac:arm64:release', 'build:mac:staging'])
+    assert.deepEqual(resolveRustBuildTargets({ target: 'mac', buildScript }), [
+      { platform: 'darwin', arch: 'arm64', triple: 'aarch64-apple-darwin' }
+    ])
   assert.deepEqual(resolveRustBuildTargets({ target: 'mac-arm64' }), [
     { platform: 'darwin', arch: 'arm64', triple: 'aarch64-apple-darwin' }
   ])
-  assert.deepEqual(resolveRustBuildTargets({ target: 'mac-x64' }), [
-    { platform: 'darwin', arch: 'x64', triple: 'x86_64-apple-darwin' }
-  ])
+  assert.throws(
+    () => resolveRustBuildTargets({ target: 'mac-x64', buildScript: 'build:mac:x64:release' }),
+    /Unsupported Electron build target/
+  )
   assert.deepEqual(resolveRustBuildTargets({ target: 'win', buildScript: 'build:win:release' }), [
     { platform: 'win32', arch: 'x64', triple: 'x86_64-pc-windows-msvc' }
   ])

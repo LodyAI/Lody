@@ -2,12 +2,7 @@ import { Globe2, Laptop, Smartphone } from 'lucide-react';
 import type { PlatformKey } from './landing-platform-download';
 
 export function PlatformIcon({ platform }: { platform: PlatformKey | 'mac' }) {
-  if (
-    platform === 'mac' ||
-    platform === 'mac-arm' ||
-    platform === 'mac-intel' ||
-    platform === 'ios'
-  ) {
+  if (platform === 'mac' || platform === 'mac-arm' || platform === 'ios') {
     return (
       <svg aria-hidden="true" fill="currentColor" viewBox="0 0 24 24" width="20" height="20">
         <path
