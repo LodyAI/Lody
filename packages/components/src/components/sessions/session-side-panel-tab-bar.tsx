@@ -348,6 +348,8 @@ const styles = stylex.create({
     flex: 1,
     flexShrink: 1,
     minWidth: 0,
+    // Horizontal scrolling also clips vertically. Leave room for the active tab's shadow.
+    alignSelf: 'stretch',
     overflowX: 'auto',
     scrollbarWidth: 'none',
   },

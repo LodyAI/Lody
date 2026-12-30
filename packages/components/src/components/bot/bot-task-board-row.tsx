@@ -21,14 +21,22 @@ const styles = stylex.create({
     borderRadius: radius.large,
     cornerShape: corner.shape,
     backgroundColor: `color-mix(in oklab, ${colors.raisedBackground}, ${colors.trayRaised} 25%)`,
-    boxShadow: `0 0 0 1px color-mix(in oklab, ${colors.label} 11%, transparent), ${shadow.card}`,
+    boxShadow: {
+      default: shadow.card,
+      ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
+        `0 0 0 1px color-mix(in oklab, ${colors.label} 11%, transparent), ${shadow.card}`,
+    },
     overflow: 'hidden',
   },
   item: {
     minWidth: 0,
     borderTopWidth: { default: 1, ':first-child': 0 },
     borderTopStyle: 'solid',
-    borderTopColor: `color-mix(in oklab, ${colors.label} 13%, transparent)`,
+    borderTopColor: {
+      default: `color-mix(in oklab, ${colors.label} 6%, transparent)`,
+      ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
+        `color-mix(in oklab, ${colors.label} 13%, transparent)`,
+    },
   },
   // Every row is these two fixed lines; anything longer waits in the details.
   row: {
