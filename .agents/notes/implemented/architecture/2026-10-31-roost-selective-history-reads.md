@@ -41,9 +41,9 @@ Shared metadata readers expose identity, state, attribution, schedule markers an
 
 Renderer metadata reads reuse a complete admitted IndexedDB snapshot. A single read-only cursor projects cached turns individually, including metadata absent from older directory rows. Partial or stale snapshots continue through the owner query.
 
-The Native owner queue binds selection and hydration to a generation/event observation. Dispatch-index repair reads field pages; original-Create fingerprint recovery scans immutable creation bytes inside Native one record at a time.
+Native selection and hydration share a generation and event cursor. [Dispatch and inspection](2026-12-30-roost-turn-control-isolation.md) have separate checkpoints. Index reads and repairs run outside the writer queue and consumers revalidate their observation on reentry. Original Create fingerprint recovery scans immutable creation bytes inside Native one record at a time.
 
-Owner RPC negotiates `sessionHistoryInspection` v2. Metadata, latest-goal, limited transcript and replay queries run in the owner command queue and return their publication with the result. Replay returns the budgeted prompt and statistics. ID lookups use the existing single-turn request.
+Owner RPC negotiates `sessionHistoryInspection` v2. Metadata, latest-goal, limited transcript and replay queries run on the owner and return their publication with the result. Replay returns the budgeted prompt and statistics. ID lookups use the existing single-turn request.
 
 When backend disposal starts, replay and generic folds stop at a read boundary after any pending body read settles. They reject instead of returning partial history. The owner queue drains accepted writes before releasing its storage lease.
 
@@ -79,11 +79,11 @@ These are single-process synthetic measurements. Peak RSS includes setup and Nat
 
 ## Owner-query field reuse (2026-11-01)
 
-The shared inspection entry previously prepared the complete field index before choosing the query. Certified goal summaries and ordered replay do not need those fields. They now use the same per-session owner queue and stable Native observation directly; a missing goal summary retains authoritative discovery. Replay and generic folds visit logical members in order and hydrate one entry at a time, preserving the formatter, budget, paths and statistics.
+Goal summaries and ordered replay avoid the inspection index. Cold goal cache reads release the writer queue and revalidate before use. A cache miss requires authoritative discovery. Replay and generic folds visit logical members in order and hydrate one entry at a time, preserving the formatter, budget, paths and statistics.
 
 Transcript queries memoize item types, text-presence flags and image counts in a private index. Every touched record invalidates its memo, including text-only updates with otherwise identical metadata. The index token, cache epoch and exact event coverage distinguish current entries from writes made by older owners. Missing, malformed or unavailable cache entries use the existing field projection. Memoization stores no text and leaves the response shape unchanged.
 
-Sparse membership planning already holds a certified field projection. Unchanged physical members retain those fields; replacement members use their complete prepared values and new physical aliases. Reuse requires a contiguous Native-exclusive write interval, the matching activation revision/head and observation scope, and a final generation/cursor check. The index is rewritten during the structural operation; subsequent reads use that projection. An interrupted or externally changed projection is rebuilt from authoritative fields. Normal appends and streaming writes maintain the index incrementally, and valid persisted checkpoints survive reopening. When no valid projection exists, indexed queries rebuild and persist it through paged discovery across the history's fields; a failed rebuild fails that query.
+Sparse membership edits can invalidate a projection. An indexed query rebuilds missing fields through paged discovery and persists the result. Later queries can reuse the new checkpoint across reopen. Streaming writes and linear appends can update a known base incrementally. Failed repair fails the dependent query. Terminal writes use the bound records, and ACP flushes that need additional context consult authoritative members.
 
 The SDK page decoder separately reuses the same Turn's already-read authoritative header instead of exporting its full Create again for immutable parents. Its body/header comparison, stable read and bounded sealed-body cache remain in place. This is a TypeScript SDK implementation change; the Native API and stored format do not change.
 

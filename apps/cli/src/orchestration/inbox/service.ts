@@ -7,6 +7,7 @@ import {
   type InboxInput,
   type InboxRelease,
   type InboxScope,
+  type InboxStopInputs,
 } from './model';
 
 type Repository = {
@@ -30,7 +31,7 @@ type Repository = {
   pause(
     scope: InboxScope,
     executionId: string,
-    pendingIds?: readonly string[],
+    pendingIds?: InboxStopInputs,
     cancelId?: string
   ): Effect.Effect<boolean, unknown>;
   release(event: InboxRelease): Effect.Effect<void, unknown>;
@@ -102,7 +103,7 @@ export class OperationInbox extends Context.Service<
     pause(
       scope: InboxScope,
       executionId: string,
-      pendingIds?: readonly string[],
+      pendingIds?: InboxStopInputs | (() => InboxStopInputs),
       cancelId?: string
     ): Effect.Effect<boolean, unknown>;
     release(event: InboxRelease): Effect.Effect<void, unknown>;
@@ -163,7 +164,7 @@ export class OperationInbox extends Context.Service<
         const releases = new Map<string, InboxRelease>();
         const pauses = new Map<
           string,
-          { scope: InboxScope; id: string; ids?: readonly string[]; cancelId?: string }
+          { scope: InboxScope; id: string; ids?: InboxStopInputs; cancelId?: string }
         >();
         const settlements = new Map<
           string,
@@ -482,13 +483,17 @@ export class OperationInbox extends Context.Service<
           pause: Effect.fn('OperationInbox.pause')(function* (
             s: InboxScope,
             id: string,
-            ids?: readonly string[],
+            pending?: InboxStopInputs | (() => InboxStopInputs),
             cancelId?: string
           ) {
             return yield* withGate(
               s,
               Effect.gen(function* () {
                 const key = JSON.stringify([inboxScopeKey(s), cancelId ?? `legacy:${id}`]);
+                // Read the local publication set inside admission, at the same
+                // boundary as Stop. A failed write retries exactly this set.
+                const ids =
+                  pauses.get(key)?.ids ?? (typeof pending === 'function' ? pending() : pending);
                 const receipt = { scope: s, id, ids, cancelId };
                 pauses.set(key, receipt);
                 const paused = yield* Effect.suspend(() => repo.pause(s, id, ids, cancelId)).pipe(

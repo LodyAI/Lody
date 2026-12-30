@@ -48,10 +48,6 @@ const makeRecordingPorts = <T>(
         events.push(`inactive:${turnId}`);
         return { _tag: 'NotLive' } as const;
       }),
-    clearCancelRequestBestEffort: (sessionId) =>
-      Effect.sync(() => {
-        events.push(`clear:${sessionId}`);
-      }),
     ...overrides,
   };
   return { ports, events };
@@ -190,7 +186,7 @@ describe('TurnControl', () => {
         expect(result).toEqual({ success: true });
         expect(handleB.isCancelled).toBe(false);
         expect(handleB.phase).toBe('prompting');
-        expect(events).toEqual(['requested:turn-a', `clear:${sessionA}`]);
+        expect(events).toEqual(['requested:turn-a']);
       })
   );
 
@@ -231,7 +227,7 @@ describe('TurnControl', () => {
         expect(result).toEqual({ success: true });
         expect(handle.turnId).toBe('turn-b');
         expect(handle.isCancelled).toBe(false);
-        expect(events).toEqual(['requested:turn-a', `clear:${sessionA}`]);
+        expect(events).toEqual(['requested:turn-a']);
       })
   );
 
@@ -285,7 +281,7 @@ describe('TurnControl', () => {
                 turnId: 'turn-b',
               } as const;
             }
-            return { _tag: 'Proceed' } as const;
+            return { _tag: 'Reject', error: 'Conflicting execution for this Stop' } as const;
           }),
       });
 

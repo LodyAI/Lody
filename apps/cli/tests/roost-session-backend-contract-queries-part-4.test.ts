@@ -249,7 +249,7 @@ it.each(['indexRead', 'indexCompareWrite'])(
       if (
         command.method === method &&
         (command.keys ?? command.changes ?? []).some(
-          (row) => row.table === 'lody_transcript_visibility_v1'
+          (row) => row.table === 'lody_transcript_visibility_v2'
         )
       ) {
         injected = true;
@@ -281,7 +281,7 @@ it('reopening after an older writer ignores stale visibility', async () => {
   const original = RoostDispatchIndex.prototype.plan;
   RoostDispatchIndex.prototype.plan = async function (...args) {
     const plan = await original.apply(this, args);
-    plan.puts = plan.puts.filter((row) => row.table !== 'lody_transcript_visibility_v1');
+    plan.puts = plan.puts.filter((row) => row.table !== 'lody_transcript_visibility_v2');
     delete (plan as unknown as { nextVisibility?: unknown }).nextVisibility;
     return plan;
   };
@@ -539,9 +539,14 @@ it('retains state overlays while reusing the field projection after membership c
   );
   expect(rows[0]).toMatchObject({ id: 'retained-status', status: 'handled' });
   expect(rows[1]).toMatchObject({ id: 'retained-finish', finished: true, endedAt: 84 });
+  const rebuild = RoostDispatchIndex.prototype.rebuild;
   const rediscovery = vi
     .spyOn(RoostDispatchIndex.prototype, 'rebuild')
-    .mockRejectedValue(new Error('Repeated field discovery unavailable'));
+    .mockImplementation(function (this: RoostDispatchIndex, ...args) {
+      if (this.projection === 'inspection') throw new Error('Repeated field discovery unavailable');
+      return rebuild.apply(this, args);
+    });
+  expect(await readSessionHistoryMetadata(fixture.backend.history)).toEqual(rows);
   expect(await fixture.backend.readDispatchHistory(['retained-status'])).toEqual(
     expect.arrayContaining([
       expect.objectContaining({ id: 'retained-status', status: 'handled' }),

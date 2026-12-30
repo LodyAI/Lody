@@ -13,8 +13,9 @@ After a machine restart, a session could stay "busy" forever: its last assistant
 never finished, so the composer queued every message, Stop was hidden, and the daemon, seeing
 no pending work, never ran the queue. The fix makes one fact decide the user-visible state —
 whether the last assistant turn is finished — and makes the owning daemon responsible for
-finishing turns that no execution owns: Stop closes such a turn, and a dispatch that settles its
-input before the prompt closes the entry a crashed run left open. The daemon also stops acknowledging the queue signal while
+finishing turns that no execution owns. Stop and dispatch that settles input before the
+prompt can both trigger closure. A successful Inbox pause on an inactive Stop currently
+skips closure and can leave the reply open. The daemon also stops acknowledging the queue signal while
 rows remain. Sessions already stuck before this change still need one trigger (Stop or a queue
 edit), because idle sessions are not opened at startup.
 
@@ -41,10 +42,12 @@ pointers were consulted as well, and they disagreed:
   stoppable. Queue-versus-send already used the same criterion.
 - **The owning daemon closes dead turns.** `SessionExecutionService.closeDeadAssistantTurn`
   runs under the session rewrite lease and rechecks that no active, current or runtime turn
-  exists. It reads only the history tail directory, so Loro and Roost share it.
-  - Stop on that turn closes it unconditionally: an unsettled user input becomes `canceled`
-    (and its own dispatch pointers are retired) before the entry is force-finished, in the same
-    order as an ordinary Stop. Stop still does not run the queue.
+  exists.
+  It checks [bound Roost outcomes](../architecture/2026-12-30-roost-turn-control-isolation.md)
+  first, then reads the tail directory for orphan detection.
+  - Stop checks for a dead reply even after a successful Inbox pause. It preserves
+    a decided outcome, cancels a still-unsettled input and ends its reply without
+    running the queue.
   - The pre-prompt exits that settle the input without running it (Inbox blocked, input
     already ended) close that turn's entry at the failure point. Only a settled input
     (`handled`, `failed`, `canceled`) qualifies; a `processing` input still owes its

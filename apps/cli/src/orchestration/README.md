@@ -116,6 +116,24 @@ human execution eligibility and pauses automatic work. Fresh human or Agent-chat
 clears that pause and carries saved results, and a failed/unreleased execution cannot manufacture another wake. See the
 [contract](../../../../specs/session-orchestration.md#idempotent-message-consumption).
 
+#### Roost turn settlement
+
+For local Roost turns, `inbox_turn_history` binds the execution to each input,
+assistant and history generation. Submission and the first terminal decision are
+durable. Stop decides cancellation in the pause transaction. A later Stop still
+pauses pending work but preserves a decided result. Ambiguous transport failure
+stays `delivery_unknown`. Acknowledgement retires the decision once both records
+and any failure notice have settled. A release receipt remains diagnostic.
+
+`inbox_turn_control` retains the latest release target and the Stop observation
+boundary. Stop snapshots known inputs under Session admission. For an unfamiliar
+input, the caller checks membership at the saved cursor outside admission.
+SQLite rechecks the Stop ID before accepting it, even after fresh input has
+cleared the pause. The boundary describes history observed on this owner.
+See [Roost turn control](../../../../.agents/notes/implemented/architecture/2026-12-30-roost-turn-control-isolation.md).
+
+#### Stop compatibility
+
 New Stop producers negotiate Inbox v2 with the target machine before adding `cancelId`
 and `pauseInbox` or publishing a control-request marker. Without that capability they
 send the released cancel RPC fields and write the exact assistant Turn ID. The new

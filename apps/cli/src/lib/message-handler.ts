@@ -73,7 +73,6 @@ import {
 import { AndroidEmulatorService } from '@/android-emulator/service';
 import {
   readLatestUserId,
-  summarizeHistoryQuery,
   type PermissionRequestTarget,
   type SessionTurn,
 } from '@lody/shared/session-data';
@@ -344,6 +343,7 @@ import { getDefaultSessionWorkdir } from '../session/session';
 import { LoroDocumentManager, SessionDocument, subscribeSessionChanges } from './loro/doc';
 import {
   createSessionBackend,
+  readRecentTurnDirectory,
   readHistoryEntry,
   type SessionBackend,
 } from '@/session/session-backend';
@@ -474,6 +474,7 @@ import { resolveExpectedAcpCapabilitySourceVersion } from '@/agent/setting';
 import type { WorkspaceWatchCoordinatorApi } from './code-collab/workspace-watch-coordinator';
 import { appendIssuePrMentionsToPrompt } from '@/session/session-execution-helpers';
 import {
+  buildChatFailureNotice,
   SessionExecutionService,
   type SessionDispatchSource,
 } from '@/session/session-execution-service';
@@ -1664,7 +1665,14 @@ export class MessageHandler {
       const latestAssistant = await backend.readLatestTurn('assistant');
 
       let userId = latestAssistant?.userId;
-      if (!userId) {
+      if (!userId && backend.kind === 'roost') {
+        for await (const row of readRecentTurnDirectory(backend.history)) {
+          if (row.userId) {
+            userId = row.userId;
+            break;
+          }
+        }
+      } else if (!userId) {
         const history = await backend.readHistoryQuery();
         for (let i = history.length - 1; i >= 0; i--) {
           const entry = history[i];
@@ -2064,7 +2072,8 @@ export class MessageHandler {
       const backend = await this.getSessionBackend(sessionDoc);
       const meta = await backend.getMetaState();
       const legacyMeta = meta as SessionLegacyMetaFields | null | undefined;
-      const current = (await backend.readLatestGoal()) ?? legacyMeta?.latestGoal ?? null;
+      const current =
+        (await backend.readLatestGoal({ forWrite: true })) ?? legacyMeta?.latestGoal ?? null;
       // Skip both the history sweep and the meta write when the snapshot is
       // already cleared — `clearThreadGoalFromHistory` would otherwise scan
       // every entry to find no work to do.
@@ -2209,30 +2218,7 @@ export class MessageHandler {
     // Failure notices append to the history list; order them after the user
     // turn entry for RPC fast-path turns (no-op when no gate is pending).
     await this.awaitTurnHistoryGate(sessionDoc.sessionId);
-    type SessionHistoryItemInput = NonNullable<SessionHistoryInput['items']>[number];
-    const noticeItem: SessionHistoryItemInput = {
-      type: 'system_notice',
-      text: undefined,
-      name: 'chat_failed',
-      meta: {
-        reason,
-        ...(code ? { code } : {}),
-        message,
-        ...(meta?.resetAt ? { resetAt: meta.resetAt } : {}),
-        ...(meta?.resetAtEpochSeconds !== undefined
-          ? { resetAtEpochSeconds: meta.resetAtEpochSeconds }
-          : {}),
-      },
-    };
-    const systemNotice: SessionHistoryInput = {
-      id: `system-notice-${uuidV4()}`,
-      role: 'system',
-      timestamp: new Date().toISOString(),
-      read: undefined,
-      userId: undefined,
-      fileDiff: [],
-      items: [noticeItem],
-    };
+    const systemNotice = buildChatFailureNotice(reason, message, code, meta);
     const backend = await this.getSessionBackend(sessionDoc);
     await backend.appendHistoryTurn(systemNotice);
   }
@@ -7447,9 +7433,8 @@ export class MessageHandler {
     const session = this.sessionManager.getSession(sessionId);
     const modelInfo = session?.agentClient?.currentModel;
     const modelInfoForHistory = this.sanitizeModelInfoForHistory(modelInfo);
-    let sessionDoc: SessionDocument | undefined;
     try {
-      sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+      const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
       const backend = await this.getSessionBackend(sessionDoc);
       for (const group of groups) {
         for (const buffered of group.updates) {
@@ -7497,22 +7482,11 @@ export class MessageHandler {
       this.logger.error(
         `[${sessionId}] ACP model info: ${JSON.stringify(this.summarizeModelInfo(modelInfo))}`
       );
-      try {
-        const history = sessionDoc
-          ? await (await this.getSessionBackend(sessionDoc)).readHistoryQuery()
-          : undefined;
-        this.logger.error(
-          `[${sessionId}] ACP history diagnostics: ${
-            history ? JSON.stringify(summarizeHistoryQuery(history)) : 'no doc'
-          }`
-        );
-      } catch (diagnosticError) {
-        this.logger.error(
-          `[${sessionId}] Failed to collect ACP history diagnostics: ${formatErrorMessage(
-            diagnosticError
-          )}`
-        );
-      }
+      // Failure diagnostics run on the finalization path. A query here would
+      // wait for the same projection that may have caused the write failure.
+      this.logger.error(
+        `[${sessionId}] ACP flush retained ${unwritten.length} of ${queue.length} updates for retry`
+      );
       this.logger.error(
         `[${sessionId}] ACP flush error: ${formatErrorMessage(error, { includeStack: true })}`
       );

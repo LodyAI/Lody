@@ -107,8 +107,8 @@ export interface SessionHistoryReadPort {
     select: (rows: readonly HistoryQueryRow[]) => readonly number[],
     options?: { transcriptVisibility?: boolean }
   ): Promise<SessionHistoryInput[]>;
-  /** Read the latest goal from local history. */
-  readonly readLatestGoal: () => Promise<SessionGoalMessage | null>;
+  /** A write draining with the turn must not wait on optional projection I/O. */
+  readonly readLatestGoal: (options?: { forWrite: true }) => Promise<SessionGoalMessage | null>;
   readonly readLatestUserId?: () => Promise<string | undefined>;
   readDispatchHistory(includeTurnIds: readonly string[]): Promise<SessionDispatchEntry[]>;
   readDispatchSelection(
@@ -186,6 +186,14 @@ export interface SessionHistoryWritePort {
   dispose?(): void | Promise<void>;
 }
 
+export type TurnHistoryRepairResult =
+  | 'settled'
+  | 'missing-input'
+  | 'missing-reply'
+  | 'missing-pair'
+  | 'pending'
+  | 'superseded';
+
 /**
  * Logical history and delivery operations consumed by session orchestration.
  *
@@ -195,7 +203,51 @@ export interface SessionHistoryWritePort {
  * while projecting physical segments into the same logical history.
  */
 export interface SessionBackend
-  extends SessionControlPort, SessionHistoryReadPort, SessionHistoryWritePort {}
+  extends SessionControlPort, SessionHistoryReadPort, SessionHistoryWritePort {
+  /** An execution owner can repair its exact pair without discovering candidates. */
+  readonly turnSettlement?: {
+    readonly generation: string;
+    readonly boundary: { generation: string; cursor: string } | undefined;
+    membershipAt(
+      inputId: string,
+      boundary: { generation: string; cursor: string }
+    ): Promise<'prior' | 'later' | 'missing'>;
+    repair(decision: {
+      generation: string;
+      inputId: string;
+      assistantId: string;
+      status: 'handled' | 'failed' | 'canceled' | 'delivery_unknown';
+      endedAt: number;
+      cancellationReason?: 'user_stop' | 'machine_update';
+    }): Promise<TurnHistoryRepairResult>;
+    ensureFailureNotice(generation: string, notice: SessionHistoryInput): Promise<void>;
+  };
+}
+
+/**
+ * Finalization can still owe usage attribution and late tool evidence.
+ * Roost's cursor pages read primary membership without the derived indexes.
+ */
+export async function* readRecentTurnDirectory(
+  history: Pick<
+    SessionHistoryReader,
+    'count' | 'readDirectory' | 'readLatestDirectoryPage' | 'readOlderDirectoryPage'
+  >
+): AsyncGenerator<SessionDirectoryRow> {
+  const limit = 40;
+  if (history.readLatestDirectoryPage && history.readOlderDirectoryPage) {
+    let page = await history.readLatestDirectoryPage(limit);
+    for (;;) {
+      for (let i = page.rows.length - 1; i >= 0; i--) yield page.rows[i]!;
+      if (!page.hasMoreOlder || !page.cursor) return;
+      page = await history.readOlderDirectoryPage(page.cursor, limit);
+    }
+  }
+  for (let end = await history.count(); end > 0; end -= limit) {
+    const rows = await history.readDirectory(Math.max(0, end - limit), end);
+    for (let i = rows.length - 1; i >= 0; i--) yield rows[i]!;
+  }
+}
 
 /** Opaque source snapshot plus the logical rows needed to select a fork range. */
 export type SessionBackendForkSnapshot = {

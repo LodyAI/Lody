@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { MAX_PAGE_HEADERS } from '@loro-dev/roost';
 import type { IndexEntry, IndexPut, RoostNodeStream } from '@loro-dev/roost-node';
+import { reportRoostHistoryFailure } from './roost-history-diagnostics';
 import {
   pickDirectoryScalars,
   pickDirectoryInputConfig,
@@ -17,7 +19,7 @@ import {
 } from './session-dispatch-history';
 
 const utf8 = new TextEncoder();
-const visibilityTable = 'lody_transcript_visibility_v1';
+const visibilityTable = 'lody_transcript_visibility_v2';
 const transcriptItemSchema = z
   .object({
     type: z.unknown().optional(),
@@ -38,15 +40,25 @@ const coverageSchema = z
 type Coverage = z.infer<typeof coverageSchema>;
 const coverageKey = { table: visibilityTable, key: new Uint8Array() };
 const visibilityKey = (id: string) => ({ table: visibilityTable, key: utf8.encode(id) });
-const marker = { table: 'lody_dispatch_checkpoint_v1', key: new Uint8Array() };
-const rowsTable = 'lody_dispatch_rows_v1';
+export type RoostProjection = 'dispatch' | 'inspection';
+const projectionTables = {
+  dispatch: {
+    checkpoint: 'lody_dispatch_checkpoint_v1',
+    rows: 'lody_dispatch_rows_v1',
+    positions: 'lody_dispatch_positions_v1',
+  },
+  inspection: {
+    checkpoint: 'lody_history_inspection_checkpoint_v1',
+    rows: 'lody_history_inspection_rows_v1',
+    positions: 'lody_history_inspection_positions_v1',
+  },
+};
 const pendingTable = 'lody_dispatch_pending_v1';
 const completedTable = 'lody_dispatch_completed_v1';
-const positionsTable = 'lody_dispatch_positions_v1';
-const toolOwnersTable = 'lody_history_tool_owners_v1';
-const permissionOwnersTable = 'lody_history_permission_owners_v1';
-const outputOwnersTable = 'lody_history_output_owners_v1';
-const systemTurnsTable = 'lody_history_system_turns_v1';
+const toolOwnersTable = 'lody_history_tool_owners_v2';
+const permissionOwnersTable = 'lody_history_permission_owners_v2';
+const outputOwnersTable = 'lody_history_output_owners_v2';
+const systemTurnsTable = 'lody_history_system_turns_v2';
 const encode = (value: unknown) => utf8.encode(jsonStringifyRoostSafe(value));
 const decode = (bytes: Uint8Array) => JSON.parse(new TextDecoder().decode(bytes)) as unknown;
 const stale = () =>
@@ -172,8 +184,8 @@ const rowSchema = z
   .strict();
 const headerSchema = z
   .object({
-    version: z.literal(2),
-    inspectionVersion: z.union([z.literal(1), z.literal(2)]).optional(),
+    version: z.literal(3),
+    projection: z.enum(['dispatch', 'inspection']),
     token: z.string().uuid(),
     cursor: z.string().regex(/^(0|[1-9][0-9]*)$/),
     count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
@@ -185,7 +197,7 @@ export type RoostDispatchCheckpoint = { header: Header; bytes: Uint8Array };
 export type RoostDispatchUpdate = {
   before?: SessionDispatchEntry;
   after: SessionDispatchEntry;
-  inspection: RoostHistoryInspection;
+  inspection: () => RoostHistoryInspection;
   position?: number;
   segments?: RoostDispatchRow['segments'];
 };
@@ -196,11 +208,10 @@ type Plan = {
   changed: RoostDispatchRow[];
   nextVisibility?: Coverage;
 };
-const rowKey = (id: string) => ({ table: rowsTable, key: utf8.encode(id) });
-const positionKey = (position: number) => {
+const positionBytes = (position: number) => {
   const key = new Uint8Array(8);
   new DataView(key.buffer).setBigUint64(0, BigInt(position));
-  return { table: positionsTable, key };
+  return key;
 };
 const pendingKey = (row: RoostDispatchRow) => {
   const key = new Uint8Array(8 + utf8.encode(row.entry.id).length);
@@ -219,7 +230,7 @@ const hasCompletion = (entry: SessionDispatchEntry) =>
 const matchesPrefix = (bytes: Uint8Array, prefix: Uint8Array) =>
   prefix.every((byte, index) => bytes[index] === byte);
 const ownerKey = (id: string, row: RoostDispatchRow) =>
-  Buffer.concat([completionPrefix(id), positionKey(row.position).key, utf8.encode(row.entry.id)]);
+  Buffer.concat([completionPrefix(id), positionBytes(row.position), utf8.encode(row.entry.id)]);
 const inspectionRefs = (row: RoostDispatchRow): { table: string; key: Uint8Array }[] => [
   ...(row.inspection?.tools ?? []).flatMap((tool) => [
     { table: toolOwnersTable, key: ownerKey(tool.id, row) },
@@ -234,11 +245,13 @@ const inspectionRefs = (row: RoostDispatchRow): { table: string; key: Uint8Array
     ? [
         {
           table: systemTurnsTable,
-          key: Buffer.concat([positionKey(row.position).key, utf8.encode(row.entry.id)]),
+          key: Buffer.concat([positionBytes(row.position), utf8.encode(row.entry.id)]),
         },
       ]
     : []),
 ];
+
+const MAX_PENDING_PROJECTION_UPDATES = 8;
 
 /** Rebuildable local indexes. An exact event cursor certifies complete membership;
  * rows contain only scalar evidence and physical references, never message bodies. */
@@ -246,7 +259,87 @@ export class RoostDispatchIndex {
   private cached: RoostDispatchCheckpoint | undefined;
   private visibility: Coverage | undefined;
   private readonly rows = new Map<string, RoostDispatchRow>();
-  constructor(readonly host: RoostNodeStream) {}
+  private maintenance?: Promise<void>;
+  private outstanding = 0;
+
+  /** Bound the amount of optional work retained behind slow storage. Missing
+   * any delta leaves an old cursor, which forces the next reader to rebuild. */
+  private maintain(work: () => Promise<void>) {
+    if (this.outstanding >= MAX_PENDING_PROJECTION_UPDATES) return;
+    this.outstanding++;
+    const run = (this.maintenance ?? Promise.resolve()).then(() => {
+      this.signal?.throwIfAborted();
+      return work();
+    });
+    const next = run
+      .catch((error) => {
+        this.forget();
+        if (
+          !this.signal?.aborted &&
+          !(error instanceof Error && 'code' in error && error.code === 'stale')
+        )
+          reportRoostHistoryFailure(error, {
+            stage: 'write',
+            operation: `${this.projection} projection maintenance`,
+          });
+      })
+      .finally(() => {
+        if (this.maintenance === next) this.maintenance = undefined;
+        this.outstanding--;
+      });
+    this.maintenance = next;
+  }
+
+  warmEmpty(cursor: bigint, verify: () => Promise<void>) {
+    this.maintain(async () => {
+      if (cursor !== 0n && (await this.checkpoint(cursor, 0))) return;
+      await this.rebuild(cursor, 0, (async function* () {})(), verify);
+    });
+  }
+
+  advance(
+    from: bigint,
+    through: bigint,
+    count: number,
+    updates: readonly RoostDispatchUpdate[],
+    structuralFrom?: number
+  ) {
+    if (!this.cached && !this.maintenance) return;
+    this.maintain(async () => {
+      const base = this.current();
+      if (
+        !base ||
+        BigInt(base.header.cursor) < from ||
+        BigInt(base.header.cursor) >= through ||
+        (structuralFrom !== undefined && structuralFrom < base.header.count)
+      )
+        return;
+      const plan = await this.plan(base, through, count, updates);
+      const added = plan.changed.filter((row) => row.position >= base.header.count);
+      if (count !== base.header.count + added.length) throw stale();
+      await this.commit(plan);
+    });
+  }
+
+  pending(): Promise<void> | undefined {
+    return this.maintenance;
+  }
+  private readonly marker: { table: string; key: Uint8Array };
+  constructor(
+    readonly host: RoostNodeStream,
+    readonly projection: RoostProjection = 'dispatch',
+    private readonly signal?: AbortSignal,
+    private readonly stillCurrent?: () => boolean
+  ) {
+    this.marker = { table: projectionTables[projection].checkpoint, key: new Uint8Array() };
+  }
+  private readonly rowKey = (id: string) => ({
+    table: projectionTables[this.projection].rows,
+    key: utf8.encode(id),
+  });
+  private positionKey(position: number) {
+    return { table: projectionTables[this.projection].positions, key: positionBytes(position) };
+  }
 
   forget(): void {
     this.visibility = undefined;
@@ -257,26 +350,10 @@ export class RoostDispatchIndex {
     return this.cached;
   }
 
-  async checkpointAtCursor(cursor: bigint): Promise<RoostDispatchCheckpoint | undefined> {
-    const cursorText = cursor.toString();
-    if (this.cached?.header.cursor === cursorText) return this.cached;
-    const [bytes] = await this.host.readIndex([marker]);
-    if (!bytes) return undefined;
-    let value: unknown;
-    try {
-      value = decode(bytes);
-    } catch {
-      return undefined;
-    }
-    const parsed = headerSchema.safeParse(value);
-    if (!parsed.success || parsed.data.cursor !== cursorText) return undefined;
-    return { header: parsed.data, bytes };
-  }
-
   async checkpoint(cursor: bigint, count: number): Promise<RoostDispatchCheckpoint | undefined> {
     if (this.cached?.header.cursor === cursor.toString() && this.cached.header.count === count)
       return this.cached;
-    const [bytes] = await this.host.readIndex([marker]);
+    const [bytes] = await this.host.readIndex([this.marker], { signal: this.signal });
     if (!bytes) {
       this.forget();
       return undefined;
@@ -291,6 +368,7 @@ export class RoostDispatchIndex {
     const parsed = headerSchema.safeParse(value);
     if (
       !parsed.success ||
+      parsed.data.projection !== this.projection ||
       parsed.data.cursor !== cursor.toString() ||
       parsed.data.count !== count
     ) {
@@ -321,12 +399,12 @@ export class RoostDispatchIndex {
   ): Promise<RoostDispatchRow | undefined> {
     const cached = this.cached === checkpoint ? this.rows.get(id) : undefined;
     if (cached) return cached;
-    const [bytes] = await this.host.readIndex([rowKey(id)]);
+    const [bytes] = await this.host.readIndex([this.rowKey(id)], { signal: this.signal });
     if (!bytes) return undefined;
     const row = rowSchema.parse(decode(bytes));
     if (row.entry.id !== id || row.position >= checkpoint.header.count)
       throw new RoostDispatchIndexCorrupt('Roost dispatch row does not match its checkpoint');
-    return this.remember(row);
+    return this.cached === checkpoint ? this.remember(row) : row;
   }
 
   async range(
@@ -343,17 +421,23 @@ export class RoostDispatchIndex {
       to - from > 500
     )
       throw new RangeError('Roost indexed range must contain at most 500 logical rows');
-    const [markerBytes, ...positions] = await this.host.readIndex([
-      marker,
-      ...Array.from({ length: to - from }, (_, offset) => positionKey(from + offset)),
-    ]);
+    const [markerBytes, ...positions] = await this.host.readIndex(
+      [
+        this.marker,
+        ...Array.from({ length: to - from }, (_, offset) => this.positionKey(from + offset)),
+      ],
+      { signal: this.signal }
+    );
     if (!markerBytes || !Buffer.from(markerBytes).equals(Buffer.from(checkpoint.bytes)))
       throw stale();
     const ids = positions.map((bytes) => {
       if (!bytes) throw new RoostDispatchIndexCorrupt('Roost position mapping is missing');
       return z.string().parse(decode(bytes));
     });
-    const [currentMarker, ...values] = await this.host.readIndex([marker, ...ids.map(rowKey)]);
+    const [currentMarker, ...values] = await this.host.readIndex(
+      [this.marker, ...ids.map(this.rowKey)],
+      { signal: this.signal }
+    );
     if (!currentMarker || !Buffer.from(currentMarker).equals(Buffer.from(checkpoint.bytes)))
       throw stale();
     return values.map((bytes, offset) => {
@@ -361,25 +445,30 @@ export class RoostDispatchIndex {
       const row = rowSchema.parse(decode(bytes));
       if (row.entry.id !== ids[offset] || row.position !== from + offset)
         throw new RoostDispatchIndexCorrupt('Roost indexed range identity or position changed');
-      return this.remember(row);
+      return this.cached === checkpoint ? this.remember(row) : row;
     });
   }
 
   private puts(row: RoostDispatchRow, before?: RoostDispatchRow): IndexEntry[] {
     const puts: IndexEntry[] = [];
-    if (before && isDispatchCandidate(before.entry))
+    if (this.projection === 'dispatch' && before && isDispatchCandidate(before.entry))
       puts.push({ ...pendingKey(before), value: null });
-    if (before && hasCompletion(before.entry)) puts.push({ ...completionKey(before), value: null });
-    puts.push({ ...rowKey(row.entry.id), value: encode(row) });
+    if (this.projection === 'dispatch' && before && hasCompletion(before.entry))
+      puts.push({ ...completionKey(before), value: null });
+    puts.push({ ...this.rowKey(row.entry.id), value: encode(row) });
     if (!before || before.position !== row.position) {
-      if (before) puts.push({ ...positionKey(before.position), value: null });
-      puts.push({ ...positionKey(row.position), value: encode(row.entry.id) });
+      if (before) puts.push({ ...this.positionKey(before.position), value: null });
+      puts.push({ ...this.positionKey(row.position), value: encode(row.entry.id) });
     }
-    if (isDispatchCandidate(row.entry))
+    if (this.projection === 'dispatch' && isDispatchCandidate(row.entry))
       puts.push({ ...pendingKey(row), value: encode(row.entry.id) });
-    if (hasCompletion(row.entry)) puts.push({ ...completionKey(row), value: encode(row) });
-    if (before) for (const ref of inspectionRefs(before)) puts.push({ ...ref, value: null });
-    for (const ref of inspectionRefs(row)) puts.push({ ...ref, value: encode(row.entry.id) });
+    if (this.projection === 'dispatch' && hasCompletion(row.entry))
+      puts.push({ ...completionKey(row), value: encode(row) });
+    if (this.projection === 'inspection') {
+      if (!row.inspection) throw new RoostDispatchIndexCorrupt('Missing inspection row');
+      if (before) for (const ref of inspectionRefs(before)) puts.push({ ...ref, value: null });
+      for (const ref of inspectionRefs(row)) puts.push({ ...ref, value: encode(row.entry.id) });
+    }
     return [
       ...new Map(
         puts.map((put) => [`${put.table}:${Buffer.from(put.key).toString('hex')}`, put])
@@ -393,18 +482,53 @@ export class RoostDispatchIndex {
     count: number,
     updates: readonly RoostDispatchUpdate[]
   ): Promise<Plan> {
+    const rows = new Map<string, RoostDispatchRow>();
+    for (const update of updates) {
+      const previous = await this.row(update.after.id, base);
+      if (previous) rows.set(update.after.id, previous);
+    }
+    return this.buildPlan(base, through, count, updates, rows);
+  }
+
+  /** The body writer may only piggyback a bounded, entirely in-memory plan. */
+  cachedPlan(
+    cursor: bigint,
+    through: bigint,
+    count: number,
+    updates: readonly RoostDispatchUpdate[]
+  ): Plan | undefined {
+    const base = this.cached;
+    if (
+      !base ||
+      base.header.cursor !== cursor.toString() ||
+      base.header.count !== count ||
+      updates.length > MAX_PAGE_HEADERS ||
+      updates.some((update) => !this.rows.has(update.after.id))
+    )
+      return;
+    return this.buildPlan(base, through, count, updates, this.rows);
+  }
+
+  private buildPlan(
+    base: RoostDispatchCheckpoint,
+    through: bigint,
+    count: number,
+    updates: readonly RoostDispatchUpdate[],
+    rows: ReadonlyMap<string, RoostDispatchRow>
+  ): Plan {
     const changed: RoostDispatchRow[] = [];
     const puts: IndexEntry[] = [];
     for (const update of updates) {
-      puts.push({
-        ...visibilityKey(update.after.id),
-        value: encode(null),
-      });
-      const before = await this.row(update.after.id, base);
+      if (this.projection === 'inspection')
+        puts.push({
+          ...visibilityKey(update.after.id),
+          value: encode(null),
+        });
+      const before = rows.get(update.after.id);
       const row = rowSchema.parse({
         position: update.position ?? before?.position,
         entry: dispatchEntry(update.after),
-        inspection: update.inspection,
+        inspection: this.projection === 'inspection' ? update.inspection() : undefined,
         segments: update.segments ?? before?.segments,
       });
       if (!before && row.position < base.header.count) throw stale();
@@ -432,23 +556,30 @@ export class RoostDispatchIndex {
         ? { ...this.visibility, cursor: through.toString() }
         : undefined;
     if (nextVisibility) puts.push({ ...coverageKey, value: encode(nextVisibility) });
-    puts.push({ ...marker, value: next.bytes });
     // One identity can be touched several times by a command. The last put wins.
     const unique = new Map(
       puts.map((put) => [`${put.table}:${Buffer.from(put.key).toString('hex')}`, put])
     );
-    return { base, next, puts: [...unique.values()], changed, nextVisibility };
+    // Only the last batch may publish the new checkpoint.
+    const changes = [...unique.values(), { ...this.marker, value: next.bytes }];
+    return { base, next, puts: changes, changed, nextVisibility };
   }
 
   expected(plan: Plan): IndexEntry {
-    return { ...marker, value: plan.base.bytes };
+    return { ...this.marker, value: plan.base.bytes };
   }
-  derivedPuts(plan: Plan): IndexPut[] | undefined {
-    if (plan.puts.some((put) => put.value === null)) return undefined;
+  derivedPuts(plan: Plan, reserved: number): IndexPut[] | undefined {
+    // The atomic derived group shares one limit with the goal and published head.
+    // Leave the entire dispatch plan to publishCursor if it cannot fit.
+    if (
+      plan.puts.length + reserved > MAX_PAGE_HEADERS ||
+      plan.puts.some((put) => put.value === null)
+    )
+      return undefined;
     return plan.puts.flatMap((put) => (put.value === null ? [] : [{ ...put, value: put.value }]));
   }
   async validate(checkpoint: RoostDispatchCheckpoint): Promise<void> {
-    const [after] = await this.host.readIndex([marker]);
+    const [after] = await this.host.readIndex([this.marker], { signal: this.signal });
     if (!after || !Buffer.from(after).equals(Buffer.from(checkpoint.bytes))) throw stale();
   }
   accept(plan: Plan): void {
@@ -457,12 +588,37 @@ export class RoostDispatchIndex {
     for (const row of plan.changed) this.remember(row);
   }
   async commit(plan: Plan): Promise<void> {
-    if (!(await this.host.compareAndWriteIndex([this.expected(plan)], plan.puts))) throw stale();
+    // Index CAS allows one extra entry for the checkpoint.
+    if (plan.puts.length <= MAX_PAGE_HEADERS + 1) {
+      await this.writeGuarded(this.expected(plan), plan.puts);
+    } else {
+      this.forget();
+      const guarded = await this.beginBuild(this.expected(plan));
+      await guarded(plan.puts);
+    }
     this.accept(plan);
   }
 
-  /** Called under the owner's write queue. Publish the marker only after every
-   * bounded page and the final authoritative cursor have been verified. */
+  private async writeGuarded(expected: IndexEntry, changes: IndexEntry[]): Promise<void> {
+    this.signal?.throwIfAborted();
+    if (this.stillCurrent && !this.stillCurrent()) throw stale();
+    if (!(await this.host.compareAndWriteIndex([expected], changes, { signal: this.signal })))
+      throw stale();
+  }
+
+  private async beginBuild(expected: IndexEntry) {
+    const building = { ...this.marker, value: encode({ building: randomUUID() }) };
+    await this.writeGuarded(expected, [building]);
+    return async (changes: IndexEntry[]) => {
+      // A single message can expand to thousands of tool and permission owners.
+      for (let start = 0; start < changes.length; start += MAX_PAGE_HEADERS) {
+        await this.writeGuarded(building, changes.slice(start, start + MAX_PAGE_HEADERS));
+      }
+    };
+  }
+
+  /** Each family has its own build token. A partial build cannot certify either
+   * a reader or a competing builder. Only the final guarded write publishes. */
   async rebuild(
     cursor: bigint,
     count: number,
@@ -470,42 +626,40 @@ export class RoostDispatchIndex {
     verify: () => Promise<void>
   ): Promise<void> {
     this.forget();
-    const [previous] = await this.host.readIndex([marker]);
-    const building = encode({ building: randomUUID() });
-    if (
-      !(await this.host.compareAndWriteIndex(
-        [{ ...marker, value: previous ?? null }],
-        [{ ...marker, value: building }]
-      ))
-    )
-      throw stale();
-    const guarded = async (puts: IndexEntry[]) => {
-      if (!(await this.host.compareAndWriteIndex([{ ...marker, value: building }], puts)))
-        throw stale();
-    };
-    for (const table of [
-      visibilityTable,
-      rowsTable,
-      pendingTable,
-      completedTable,
-      positionsTable,
-      toolOwnersTable,
-      permissionOwnersTable,
-      outputOwnersTable,
-      systemTurnsTable,
-    ]) {
+    const [previous] = await this.host.readIndex([this.marker], { signal: this.signal });
+    // Even an empty warm-up can have been overtaken before it reads the marker.
+    if (count === 0 && previous) await verify();
+    const guarded = await this.beginBuild({ ...this.marker, value: previous ?? null });
+    const { rows, positions } = projectionTables[this.projection];
+    const secondary =
+      this.projection === 'dispatch'
+        ? [pendingTable, completedTable]
+        : [
+            visibilityTable,
+            toolOwnersTable,
+            permissionOwnersTable,
+            outputOwnersTable,
+            systemTurnsTable,
+          ];
+    for (const table of [rows, positions, ...secondary]) {
       for (;;) {
-        const old = await this.host.scanIndex(table, new Uint8Array(), 128n);
+        const old = await this.host.scanIndex(table, new Uint8Array(), 128n, {
+          signal: this.signal,
+        });
         if (!old.length) break;
         await guarded(old.map((row) => ({ table, key: row.key, value: null })));
       }
     }
     let seen = 0;
-    let inspected = true;
     for await (const page of pages) {
-      inspected &&= page.every((row) => row.inspection !== undefined);
       for (let start = 0; start < page.length; start += 32) {
-        const selected = page.slice(start, start + 32).map((row) => rowSchema.parse(row));
+        const selected = page
+          .slice(start, start + 32)
+          .map((row) =>
+            rowSchema.parse(
+              this.projection === 'dispatch' ? { ...row, inspection: undefined } : row
+            )
+          );
         await guarded(selected.flatMap((row) => this.puts(row)));
         seen += selected.length;
       }
@@ -513,14 +667,14 @@ export class RoostDispatchIndex {
     if (seen !== count) throw stale();
     await verify();
     const header: Header = {
-      version: 2,
-      ...(inspected ? { inspectionVersion: 2 as const } : {}),
+      version: 3,
+      projection: this.projection,
       token: randomUUID(),
       cursor: cursor.toString(),
       count,
     };
     const bytes = encode(header);
-    await guarded([{ ...marker, value: bytes }]);
+    await guarded([{ ...this.marker, value: bytes }]);
     this.cached = { header, bytes };
   }
 
@@ -532,11 +686,10 @@ export class RoostDispatchIndex {
     let coverage: Coverage | undefined;
     for (let from = 0; from < rows.length; from += 500) {
       const selected = rows.slice(from, from + 500);
-      const [current, rawCoverage, ...values] = await this.host.readIndex([
-        marker,
-        coverageKey,
-        ...selected.map((row) => visibilityKey(row.entry.id)),
-      ]);
+      const [current, rawCoverage, ...values] = await this.host.readIndex(
+        [this.marker, coverageKey, ...selected.map((row) => visibilityKey(row.entry.id))],
+        { signal: this.signal }
+      );
       if (!current || !Buffer.from(current).equals(Buffer.from(checkpoint.bytes))) throw stale();
       if (from === 0) {
         let value: unknown;
@@ -591,7 +744,11 @@ export class RoostDispatchIndex {
       }));
       changes.push({ ...coverageKey, value: encode(coverage) });
       if (
-        !(await this.host.compareAndWriteIndex([{ ...marker, value: checkpoint.bytes }], changes))
+        !(await this.host.compareAndWriteIndex(
+          [{ ...this.marker, value: checkpoint.bytes }],
+          changes,
+          { signal: this.signal }
+        ))
       )
         throw stale();
     }
@@ -622,13 +779,14 @@ export class RoostDispatchIndex {
       system: systemTurnsTable,
     }[kind];
     const prefix = kind === 'system' ? new Uint8Array() : completionPrefix(id);
-    let start = Buffer.concat([prefix, positionKey(from).key]);
+    let start = Buffer.concat([prefix, positionBytes(from)]);
     const rows: RoostDispatchRow[] = [];
     for (;;) {
       const page = await this.host.scanIndex(
         table,
         start,
-        BigInt(Math.min(128, limit - rows.length))
+        BigInt(Math.min(128, limit - rows.length)),
+        { signal: this.signal }
       );
       for (const ref of page) {
         if (!matchesPrefix(ref.key, prefix)) break;
@@ -665,7 +823,7 @@ export class RoostDispatchIndex {
     const pendingIds = new Set<string>();
     let start = new Uint8Array();
     for (;;) {
-      const page = await this.host.scanIndex(pendingTable, start, 128n);
+      const page = await this.host.scanIndex(pendingTable, start, 128n, { signal: this.signal });
       for (const row of page) {
         const id = z.string().parse(decode(row.value));
         ids.add(id);
@@ -681,7 +839,9 @@ export class RoostDispatchIndex {
         throw new RoostDispatchIndexCorrupt('Roost pending dispatch row is unavailable');
       if (row) entries.push(row);
       const prefix = completionPrefix(id);
-      const [completion] = await this.host.scanIndex(completedTable, prefix, 1n);
+      const [completion] = await this.host.scanIndex(completedTable, prefix, 1n, {
+        signal: this.signal,
+      });
       if (completion && matchesPrefix(completion.key, prefix)) {
         const completed = rowSchema.parse(decode(completion.value));
         if (

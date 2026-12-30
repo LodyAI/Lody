@@ -5612,6 +5612,42 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
   private destroyed = false;
   /** Backend bound during initialization; subscriptions must use this instance. */
   private sessionBackendInstance: SessionBackend | null = null;
+  // Inputs can be published before the Inbox accepts them. Preserve those
+  // identities across window eviction so Stop can fence them without joining a
+  // history read. The SQLite pause turns this observation into durable vetoes.
+  private readonly pendingRoostInputs = new Set<string>();
+
+  observeRoostInput(entry: { id: string; role: string; status?: string }): void {
+    if (entry.role !== 'user') return;
+    if (['pending', 'seen', 'prepared', 'pending_apply'].includes(entry.status ?? ''))
+      this.pendingRoostInputs.add(entry.id);
+    else this.pendingRoostInputs.delete(entry.id);
+  }
+
+  /** Only local control data is needed at the Stop admission boundary. */
+  stopInputIds(): string[] {
+    const ids = new Set(this.pendingRoostInputs);
+    const control = this.mirror?.getState();
+    // Human provenance is persisted before publication. It survives a cold
+    // reopen or a delayed body, and confers no authority to execute.
+    if (!this.sessionDataInstance) {
+      for (const id of Object.keys(control?.humanInputReceipts ?? {})) ids.add(id);
+    } else {
+      const list = this.handle?.doc.getList('history');
+      if (list)
+        for (const [id, position] of this.shallowUserTurns().indexById) {
+          const status = (list.get(position) as LoroMap).get('status');
+          if (
+            typeof status === 'string' &&
+            ['pending', 'seen', 'prepared', 'pending_apply'].includes(status)
+          )
+            ids.add(id);
+        }
+    }
+    for (const item of (control?.mq ?? []) as MessageQueueItem[])
+      ids.add(item.userTurnId?.trim() || `queued-${item.$cid}`);
+    return [...ids];
+  }
   /**
    * CRDT-neutral read/write seam over the same doc and the Mirror's one shared
    * writer. Business callers use this instead of raw history callbacks; Loro,
@@ -5672,6 +5708,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     initialState?: SessionDocInitialState,
     options: { historyBackend?: SessionHistoryBackendKind } = {}
   ): void {
+    this.pendingRoostInputs.clear();
     this.modelSummary?.dispose();
     this.modelSummary = null;
     this.historyAutoReadHandle?.dispose();

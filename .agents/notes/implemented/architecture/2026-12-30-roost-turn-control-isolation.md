@@ -1,0 +1,84 @@
+# Stopping and settling a turn during a Roost index failure
+
+Status: implemented
+Type: architecture
+Translation: current
+
+[中文](2026-12-30-roost-turn-control-isolation.zh.md)
+
+## Abstract
+
+A single assistant reply can generate thousands of tool lookup keys. An oversized
+or stalled rebuild used to block Stop and the writes that end a turn, leaving
+a running indicator even when the Agent never started. The execution owner and
+local Inbox now decide the outcome, and Roost settles the bound records by ID.
+This works while optional indexes are unavailable, provided local control storage,
+the authoritative records and their publication path still work.
+
+## Why the split matters
+
+[Scalar dispatch](2026-10-22-roost-dispatch-scalar-projection.md) avoids reading
+all bodies before every prompt. [Inspection](2026-10-31-roost-selective-history-reads.md)
+needs many more fields. When both shared one completion marker, an interrupted
+tool index build removed access to pending identities. Even point writes waited
+behind the same rebuild on the owner queue. Splitting a large write fixes the
+size error alone. A timeout on the reader still leaves its writer occupied.
+
+Each projection has its own tables and complete marker. Version 3 requires
+rebuilding an older marker from authoritative members. A unique build token
+guards clearing, population and final publication. Every batch counts physical
+keys, including its marker. Verified bounded updates can join the content write.
+Further index maintenance is bounded and asynchronous. Reads and rebuilds run
+outside the writer queue, rechecking generation and cursor before returning.
+A stale worker cannot certify a replacement build. A failed projection may delay
+its own queries and discovery of the next prompt.
+
+## Where Stop takes effect
+
+[Session admission](../../../../specs/session-orchestration.md#idempotent-message-consumption)
+orders Inbox Stop, fresh admission and transport submission. Stop snapshots
+known pending identities and the local history generation and cursor inside the
+gate. One SQLite transaction checks the execution, records the request ID,
+pauses the queue and invalidates earlier pending work. The Agent signal and
+[bounded cleanup](../bug-fix/2026-10-17-turn-release-survives-failure-handling.md)
+use the live handle. Mirroring draft state can follow. The watcher acknowledges
+only the applied marker and retries unconfirmed requests independently of dispatch.
+
+For a newly discovered identity the owner checks its primary creation against
+the saved cursor, including a retained generation when a branch changes. Admission
+rechecks the request ID. An earlier input stays canceled after a fresh one
+resumes the queue. An input never observed on this owner before Stop has no
+global ordering guarantee. Establishing that order would require evidence from
+the sending device.
+
+## Deciding once and repairing history
+
+The Inbox binds an execution to its input, assistant and history generation.
+Steer can move the visible pair while retaining the execution ID. Submission is
+recorded at the transport fence. The first decision fixes the terminal status
+and end time. Ambiguous transport failure records `delivery_unknown` and prevents
+automatic replay. A later Stop can still pause pending work. Diagnostic release
+receipts do not establish the outcome.
+
+After release, on a watcher wake or on restart, the owner retries terminal work
+under the rewrite lease without sending another prompt. It checks the generation,
+roles, input link and existing terminal evidence before patching missing fields.
+Only matching processing metadata retires. If one record arrives late, repair
+settles the other when authorized and retains the decision for the missing one.
+Failure notices have a stable ID for each binding. A lost acknowledgement
+preserves the detailed notice. A missing notice gets a generic explanation,
+keeping provider messages out of control storage. Once the pair and its claim
+have settled, a failed notice can retry while fresh input proceeds.
+
+A superseded binding cannot write into a replacement. With no decision,
+[interruption recovery](../../../../specs/interrupted-turn-continuation.md) still
+applies. An explicit Stop can settle the last interrupted binding and also checks
+for [orphan replies](../bug-fix/2026-10-26-dead-turns-and-orphaned-queue.md).
+
+[Native execution tests](../../../../apps/cli/tests/roost-session-backend-contract-queries-part-2.test.ts)
+hold checkpoint or rebuild operations open through completion, failure and Stop.
+They reopen partial results and exercise a reply with 2,230 tool calls.
+[Watcher tests](../../../../apps/cli/tests/session-dispatch-watcher.test.ts)
+keep dispatch blocked during a failed repair and its retry. The fixtures use
+a simulated Agent. They do not establish recovery from an unavailable database,
+a blocked Native request lane or a provider that ignores cancellation.

@@ -8,7 +8,6 @@ import {
   type SessionMeta,
   type SessionPlanEntry,
   type SessionQueuePromotionRecord,
-  type SessionGoalMessage,
   type SessionSteerOperationRecord,
 } from '@lody/shared';
 import { resolveSessionHistoryStatus } from '@lody/shared';
@@ -53,12 +52,13 @@ import type {
  */
 export type RoostSessionBackendServices = {
   readonly sessionData: RoostSessionData;
+  readonly turnSettlement?: SessionBackend['turnSettlement'];
   readonly readHistoryInspection?: SessionBackend['readHistoryInspection'];
   readonly readHistoryCatchup?: SessionBackend['readHistoryCatchup'];
   readonly readHistoryReplay?: SessionBackend['readHistoryReplay'];
   readonly readHistoryTranscript?: SessionBackend['readHistoryTranscript'];
   readonly readHistoryEntry?: SessionBackend['readHistoryEntry'];
-  readonly readLatestGoal?: () => Promise<SessionGoalMessage | null>;
+  readonly readLatestGoal?: SessionBackend['readLatestGoal'];
   readonly foldHistory?: <T>(
     create: () => T,
     visit: (state: T, entry: SessionHistoryInput) => void
@@ -133,6 +133,10 @@ export class RoostSessionBackend implements SessionBackend {
     return this.services.sessionData.history;
   }
 
+  get turnSettlement() {
+    return this.services.turnSettlement;
+  }
+
   get readHistoryInspection() {
     return this.services.readHistoryInspection;
   }
@@ -178,8 +182,8 @@ export class RoostSessionBackend implements SessionBackend {
     return this.services.readHistorySelection(select, options);
   }
 
-  readonly readLatestGoal = async (): Promise<SessionGoalMessage | null> => {
-    if (this.services.readLatestGoal) return this.services.readLatestGoal();
+  readonly readLatestGoal: SessionBackend['readLatestGoal'] = async (options) => {
+    if (this.services.readLatestGoal) return this.services.readLatestGoal(options);
     const history = await this.readHistorySelection((rows) => {
       for (let index = rows.length - 1; index >= 0; index--)
         if (

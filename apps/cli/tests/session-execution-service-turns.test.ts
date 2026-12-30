@@ -14,6 +14,7 @@ import {
   type MachineId,
   type SessionHistoryInput,
   type SessionId,
+  type SessionMeta,
   type SessionStatus,
   type WorkspaceId,
 } from '@lody/shared';
@@ -3792,9 +3793,6 @@ describe('SessionExecutionService', () => {
       lastHandledUserMsgId: 'turn-cancel-1',
       processingUserMsgId: undefined,
     });
-    expect(upsertDocMeta).toHaveBeenCalledWith('session-session-3', {
-      lastCanceledTurn: undefined,
-    });
   });
 
   it('keeps cancel successful when cancellation finalization side effects fail', async () => {
@@ -3892,7 +3890,14 @@ describe('SessionExecutionService', () => {
   });
 
   it('ignores a cancel request for a stale turn id', async () => {
-    const upsertDocMeta = vi.fn(async () => {});
+    const meta = {
+      latestUserMsgId: 'turn-running-2',
+      processingUserMsgId: 'turn-running-2',
+      lastCanceledTurn: 'cancel-request:new-stop',
+    };
+    const upsertDocMeta = async (_room: string, patch: Partial<SessionMeta>) => {
+      Object.assign(meta, patch);
+    };
     const sessionDoc = withHistoryPort({
       getHistory: vi.fn(() => []),
       setStatus: vi.fn(async () => {}),
@@ -3918,12 +3923,7 @@ describe('SessionExecutionService', () => {
       workspaceDocument: {
         repo: {
           upsertDocMeta,
-          getDocMeta: vi.fn(async () => ({
-            meta: {
-              latestUserMsgId: 'turn-running-2',
-              processingUserMsgId: 'turn-running-2',
-            },
-          })),
+          getDocMeta: async () => ({ meta }),
         },
         getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
         updateAcpCapabilities: vi.fn(async () => {}),
@@ -3948,9 +3948,7 @@ describe('SessionExecutionService', () => {
     expect(result).toEqual({ success: true });
     expect(session.agentClient.cancel).not.toHaveBeenCalled();
     expect(liveHandle.isCancelled).toBe(false);
-    expect(upsertDocMeta).toHaveBeenCalledWith('session-session-stale-cancel', {
-      lastCanceledTurn: undefined,
-    });
+    expect(meta.lastCanceledTurn).toBe('cancel-request:new-stop');
   });
 
   it('finalizes a stale unfinished compaction turn when no live runtime owns it', async () => {
@@ -4012,8 +4010,5 @@ describe('SessionExecutionService', () => {
     });
     expect(sessionDoc.updateHistory).toHaveBeenCalled();
     expect(sessionDoc.setStatus).toHaveBeenCalledWith(SessionStatusFactory.idle());
-    expect(upsertDocMeta).toHaveBeenCalledWith('session-session-stale-compaction', {
-      lastCanceledTurn: undefined,
-    });
   });
 });

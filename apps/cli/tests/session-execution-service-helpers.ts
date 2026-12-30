@@ -1,3 +1,4 @@
+import Database from 'better-sqlite3';
 import { nativeSessionCredentials } from '@/session/session-credentials';
 import type {
   PendingInputCancellationPolicy,
@@ -1585,17 +1586,40 @@ const createDeadlineHarness = (options: {
   };
 };
 
+export function readInboxPause(
+  storePath: string,
+  scope: { workspaceId: string; sessionId: string; userId: string }
+): number {
+  // Observe the durable pause from a second connection, including after reopen.
+  const db = new Database(storePath, { readonly: true, fileMustExist: true });
+  try {
+    const value = db
+      .prepare(
+        'SELECT paused FROM inbox_sessions WHERE workspace_id=? AND session_id=? AND user_id=?'
+      )
+      .pluck()
+      .get(scope.workspaceId, scope.sessionId, scope.userId);
+    if (value !== 0 && value !== 1) throw new Error('Missing Inbox session');
+    return value;
+  } finally {
+    db.close();
+  }
+}
+
 function inboxExecutionFixture(
   prompt: (blocks: ContentBlock[]) => Promise<unknown>,
   build?: (blocks: SessionInputBlock[]) => Promise<ContentBlock[]>,
   automaticFinished?: () => void,
   sessionId = 'inbox-session' as SessionId,
   encryptedExecution?: ReturnType<typeof makeEncryptedAgentExecution>,
-  automaticInputConfig?: SessionTurnInputConfig
+  automaticInputConfig?: SessionTurnInputConfig,
+  document?: { doc: SessionDocument; repo: import('loro-repo').LoroRepo; storePath?: string }
 ) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-inbox-execution-'));
   const now = () => Date.parse('2026-10-12T00:00:00Z');
-  const store = new LodyOperationStore(path.join(root, 'operations.sqlite3'), now);
+  const storePath = document?.storePath ?? path.join(root, 'operations.sqlite3');
+  const store = new LodyOperationStore(storePath, now);
+  const owner = document?.storePath ? 'replacement' : 'owner';
   let meta: Partial<SessionMeta> = {
     id: sessionId,
     machineId: 'machine-1',
@@ -1605,36 +1629,39 @@ function inboxExecutionFixture(
     agentConfigId: capabilityConfigId,
     isArchived: false,
   };
-  const repo = {
+  const repo = document?.repo ?? {
     flush: async () => {},
     getDocMeta: async () => ({ meta }),
     upsertDocMeta: async (_id: string, patch: Partial<SessionMeta>) => {
       meta = { ...meta, ...patch };
     },
   };
-  const doc = new SessionDocument(repo as never, sessionId, async () => {}, createSilentLogger());
+  const doc =
+    document?.doc ??
+    new SessionDocument(repo as never, sessionId, async () => {}, createSilentLogger());
   const config = {
     prompt: 'CURRENT_REQUEST',
     cliType: 'builtin' as const,
     agentType: 'codex',
     chainDepth: 0,
   };
-  composeTestSessionDoc(doc, {
-    history: [
-      {
-        id: 'human-input',
-        role: 'user',
-        userId: 'user-1',
-        timestamp: '2026-10-12T00:00:00Z',
-        status: 'pending',
-        read: false,
-        items: [{ type: 'text', text: 'CURRENT_REQUEST' }],
-        inputConfig: config,
-        finished: true,
-        fileDiff: [],
-      },
-    ],
-  });
+  if (!document)
+    composeTestSessionDoc(doc, {
+      history: [
+        {
+          id: 'human-input',
+          role: 'user',
+          userId: 'user-1',
+          timestamp: '2026-10-12T00:00:00Z',
+          status: 'pending',
+          read: false,
+          items: [{ type: 'text', text: 'CURRENT_REQUEST' }],
+          inputConfig: config,
+          finished: true,
+          fileDiff: [],
+        },
+      ],
+    });
   doc.waitUntilSynced = async () => {};
   let created = true;
   const client = {
@@ -1722,10 +1749,10 @@ function inboxExecutionFixture(
   });
   deps.workspaceDocument.sessions = new Map([[sessionId, doc]]);
   const service = new SessionExecutionService(deps);
-  store.inbox.activate('workspace-1', 'owner');
+  store.inbox.activate('workspace-1', owner);
   const bridge = operationInboxLegacy({
     workspaceId: 'workspace-1',
-    owner: 'owner',
+    owner,
     sql: store.inbox,
     ready: () => !!automaticFinished && !service.getExecutionSnapshot(sessionId).hasActiveTurn,
     admit: () => true,
@@ -1807,6 +1834,7 @@ function inboxExecutionFixture(
   return {
     service,
     store,
+    bridge,
     doc,
     session,
     client,
@@ -1821,7 +1849,7 @@ function inboxExecutionFixture(
     close,
     wake: () => bridge.wake(),
     now,
-    storePath: path.join(root, 'operations.sqlite3'),
+    storePath,
   };
 }
 

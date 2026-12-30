@@ -391,8 +391,16 @@ The latest unfinished assistant keeps Stop and queue controls available even aft
 live presence expires. The owning daemon checks for an execution under the rewrite
 lease in `SessionExecutionService.closeDeadAssistantTurn` before closing that entry.
 
-- Stop on that turn closes it: it cancels a still-unsettled user input, then force-finishes
-  the entry. Stop still does not run the queue.
+- On Stop the owner pauses eligible Inbox work and also checks the exact dead
+  reply. A recorded Roost outcome takes precedence over orphan detection. An
+  explicit Stop can cancel the last interrupted binding even outside the recent
+  history page. With no binding, the bounded tail check cancels an unsettled input
+  and force-finishes its orphan reply. Stop leaves queued drafts paused.
+- On release and subsequent wakes the owner retries missing terminal writes by
+  input and assistant ID under the rewrite lease, even while discovery is
+  blocked. A decided turn never needs another prompt. Repair preserves newer
+  pointers and already terminal history. A genuine process interruption without
+  a decision follows the continuation rules below.
 - A dispatch that settles its input before the prompt (interrupted Inbox input already ended)
   closes the entry a crashed run left open, at that failure point. A `processing` input is
   never closed this way: it still owes its crash-recovery run on the same entry. Dispatch
@@ -725,8 +733,8 @@ query fields rather than requiring unrelated body revisions to remain unchanged.
 Older owners retain the single-`readAll` compatibility path; v2 failures propagate
 without that fallback. Certified goals and recovery replay avoid preparing unrelated
 query fields; replay formats ordered members individually on the owner. Transcript
-queries reuse visibility flags for unchanged records. Sparse membership edits
-rebase existing fields only across a Native-certified local write interval. The [selected-history decision](../../../../.agents/notes/implemented/architecture/2026-10-31-roost-selective-history-reads.md)
+queries reuse visibility flags for unchanged records. A structural edit can invalidate a
+checkpoint. The next indexed query repairs it from coherent member pages. The [selected-history decision](../../../../.agents/notes/implemented/architecture/2026-10-31-roost-selective-history-reads.md)
 records the affected paths and memory measurements.
 
 Roost progress retains cursor, revision, count and change hints. Operation identities
@@ -735,19 +743,30 @@ unused operation ID. Publication order, per-action persistence and the existing
 control schema/readers are retained. See the
 [control storage investigation](../../../../.agents/notes/rejected/architecture/2026-10-23-roost-control-storage.md).
 
-Dispatch reads pending identities, requested turns and completion evidence from
-body-free indexes, then hydrates only the selected input. The complete marker
-must match the authoritative Native event cursor and history count; selection
-and body hydration share that observation. Loro captures its shallow directory
-and selected body synchronously. Missing or invalid Native indexes are repaired
-once from bounded coherent pages; valid persisted indexes do not scan old bodies
-on reopen. Explicit replay/export retain full history reads. See the
-[dispatch projection note](../../../../.agents/notes/implemented/architecture/2026-10-22-roost-dispatch-scalar-projection.md).
+Dispatch reads pending identities, requested turns and completion evidence, then
+hydrates the selected input. Loro takes a synchronous shallow snapshot. Roost
+keeps separate [dispatch](../../../../.agents/notes/implemented/architecture/2026-10-22-roost-dispatch-scalar-projection.md)
+and inspection indexes. Inspection owns tool, task, permission and transcript
+lookups. Each version-3 checkpoint certifies its own rows against the Native
+event cursor and logical count. A reader repairs a missing checkpoint from
+bounded member pages. A build token guards each physical batch, including the
+last batch that publishes the checkpoint. Batch limits count expanded key
+changes including markers. One message may contribute thousands of keys.
+
+Index reads and rebuilds release the writer queue. Consumers revalidate the
+generation and cursor on reentry. A write can include an already prepared,
+bounded dispatch update in its Native transaction. Further index maintenance
+is asynchronous and bounded. A missed update leaves an older cursor for the
+next reader to detect. Stop and terminal writes use the execution binding.
+When ACP finalization needs additional context, it reads authoritative members.
+This includes the goal snapshot for a pending goal clear. A stalled goal cache
+read cannot hold the finalization queue.
+See [turn control during index failure](../../../../.agents/notes/implemented/architecture/2026-12-30-roost-turn-control-isolation.md).
 
 Positional range reads use the same certified projection's position-to-business-ID
-mapping and hydrate only the selected rows' ordered physical segments. The version-2
-checkpoint certifies the mapping; its puts and rebuild completion share the existing
-index transaction. Before caching bodies, the reader rechecks the index marker,
+mapping and hydrate only the selected rows' ordered physical segments. The version-3
+checkpoint certifies the mapping only after all index writes succeed.
+Before caching bodies, the reader rechecks the index marker,
 event cursor and resolved history generation, including index-only activation.
 An absent or damaged projection retains existing page traversal and diagnostics;
 a range read never initiates a full index rebuild or fills a partial replica.
@@ -1123,10 +1142,11 @@ machines enforce the state after sync. See the [orchestration contract](../../..
 The independent Inbox supplies one batch reference beside an intact ordinary input.
 All visible turns share its admission, including existing goal turns with their own
 synthetic input identity; goal controls/configuration are otherwise preserved. Stop
-persists pause and cancels pre-Stop queued eligibility. Fresh human entry may retry
-retained physical cleanup, but cannot dispatch until proof of release. Runtime ownership
-lasts through durable release/settlement, so a Stop during final release can veto the
-automatic intent. Post-fence human-plus-batch input cannot use stale-ACP replay.
+persists pause and cancels pre-Stop queued eligibility. Unconfirmed release detaches
+the old Agent so fresh input can use a new ACP while bounded cleanup continues.
+Runtime ownership lasts through release and settlement, so a Stop during final
+release can veto the automatic intent. Post-fence human-plus-batch input cannot
+use stale-ACP replay.
 
 Human send authorization also lives in the Session control document's
 `humanInputReceipts` map. UI and non-delegated CLI entry points stamp it before
@@ -1143,9 +1163,12 @@ never await whole-Repo `flush()`. Stop writes `pauseInbox: undefined` (which
 while interrupt writes `pauseInbox: false` only when the target machine advertises
 `sessionCancelPolicy`; daemons lacking `sessionCancelPolicy` receive only the immediate interrupt RPC and never a raw `lastCanceledTurn` marker
 that could pause queued input. The watcher waits for matching control data and checks
-control arrivals on its separate cancellation chain. RPC uses the same ID, so a late
-fallback cannot pause fresh input again; a second click gets a new ID even for the
-same target turn.
+control arrivals on its separate cancellation chain. After success the watcher
+acknowledges that exact marker in `lastAppliedCancelRequest`, leaving a concurrent
+request intact. RPC uses the same ID, so a late fallback cannot pause fresh input
+again. A second click gets a new ID even for the same target. Unconfirmed Stops
+and failed terminal writes retry independently with delays from 250 ms to five
+seconds while the watcher owns the Session.
 
 Execution retains a terminate handle for every attached Session owner, including
 replacements within one turn, so bounded background cleanup can reach the old process

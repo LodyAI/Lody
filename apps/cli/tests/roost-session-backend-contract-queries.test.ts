@@ -23,6 +23,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createRoostHistoryCache } from '../../../packages/components/src/lib/roost-history-cache';
 import { createLocalRoostSessionDataFactory } from '../../../packages/components/src/lib/roost-session-bridge';
 import { AGENT_RECEIPTS_TABLE } from '../src/session/roost-content-patches';
+import { RoostDispatchIndex } from '../src/session/roost-dispatch-index';
 import { installRendererCache } from './roost-session-backend-contract-queries-helpers';
 import { RoostHistoryGeneration } from '../src/session/roost-history-generation';
 import { loadRoostOwnerLegacy } from '../src/session/roost-writer-identity';
@@ -44,6 +45,90 @@ import {
 
 registerRoostNativeBackendSuite();
 describe('Production Roost history semantics (replica sync and bounded stream)', () => {
+  it('drains a retried tool update and a goal before closing the real ACP turn with a stuck inspection', async () => {
+    const f = await coldHistoryHandlerFixture(1);
+    const sessionId = [...f.docs.keys()][0]!;
+    const host = f.handler as unknown as {
+      beginConversationTurn(id: SessionId, userTurnId: string): string;
+      enqueueACPUpdate(
+        id: SessionId,
+        notification: import('@lody/shared').AcpSessionNotification
+      ): void;
+      enqueueSessionNoticeHistoryPersist(id: SessionId, run: () => Promise<void>): void;
+      persistThreadGoalUpdate(
+        id: SessionId,
+        goal: import('@lody/shared').SessionGoalMessage
+      ): Promise<void>;
+      finalizeACPState(id: SessionId, turnId: string, reason: string): Promise<void>;
+    };
+    const held = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let read: Promise<unknown> | undefined;
+    try {
+      await f.ready(sessionId);
+      expect(
+        await f.rpc.writeSessionHistoryForRpc(sessionId, 'append', { entry: nativeUser('input') })
+      ).toMatchObject({ success: true });
+      const backend = await createSessionBackend(f.docs.get(sessionId)!);
+      const turnId = host.beginConversationTurn(sessionId, 'input');
+      await backend.appendHistoryTurn({ ...nativeAssistant(turnId), userTurnId: 'input' });
+      const checkpoint = RoostDispatchIndex.prototype.checkpoint;
+      vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockImplementation(async function (
+        this: RoostDispatchIndex,
+        ...args
+      ) {
+        held.resolve();
+        await release.promise;
+        return checkpoint.apply(this, args);
+      });
+      read = backend.readHistoryQuery();
+      await held.promise;
+      vi.spyOn(backend, 'applyAgentBatch').mockRejectedValueOnce(
+        new Error('Synthetic transient write failure')
+      );
+      host.enqueueACPUpdate(sessionId, {
+        sessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'finished-tool',
+          title: 'Synthetic tool',
+          status: 'completed',
+        },
+      });
+      host.enqueueSessionNoticeHistoryPersist(sessionId, () =>
+        host.persistThreadGoalUpdate(sessionId, {
+          type: 'goal',
+          threadId: 'thread',
+          objective: 'Finish the turn',
+          status: 'active',
+        })
+      );
+      await host.finalizeACPState(sessionId, turnId, 'end_turn');
+      const final = await backend.readTurn(turnId);
+      expect(final).toMatchObject({
+        state: 'ready',
+        turn: {
+          id: turnId,
+          finished: true,
+          endedAt: expect.any(Number),
+          items: expect.arrayContaining([
+            expect.objectContaining({
+              type: 'tool_call',
+              toolCallId: 'finished-tool',
+              status: 'completed',
+            }),
+            expect.objectContaining({ type: 'goal', threadId: 'thread', status: 'active' }),
+          ]),
+        },
+      });
+      if (final.state === 'ready') expect(final.turn.items).toHaveLength(2);
+    } finally {
+      release.resolve();
+      await read?.catch(() => {});
+      await f.close();
+    }
+  });
+
   it('delivers an accepted user turn through the ACP buffer and Native history to peer RPC reads', async () => {
     const fixture = await coldHistoryHandlerFixture(1);
     const sessionId = [...fixture.docs.keys()][0];
@@ -300,19 +385,26 @@ describe('Production Roost history semantics (replica sync and bounded stream)',
           clearTimer(timer);
         });
         const driveRecoveryUntil = async (completed: Promise<unknown>) => {
-          for (;;) {
-            const outcome = await Promise.race([
-              completed.then(() => 'completed' as const),
-              (recoveryTimers.size ? Promise.resolve() : timerReady.promise).then(
-                () => 'recovery' as const
-              ),
-            ]);
-            if (outcome === 'completed') return;
+          // Attach one completion listener for the whole drain. A new Promise.race
+          // per callback retains every losing reaction until the native reply.
+          let settled = false;
+          const finish = () => {
+            settled = true;
+            timerReady.resolve();
+          };
+          void completed.then(finish, finish);
+          while (!settled) {
+            if (!recoveryTimers.size) await timerReady.promise;
+            if (settled) break;
             timerReady = Promise.withResolvers<void>();
-            // Nested zero-delay timers can land at fake now + 1. Drive live
-            // callbacks, not requested delays, without expiring RPC deadlines.
-            recoveryTimers.values().next().value?.();
+            const run = recoveryTimers.values().next().value;
+            if (!run) continue;
+            // Let Native and IndexedDB deliver replies before the next retry.
+            // The fake clock stays frozen, including all RPC deadlines.
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            if (!settled) run();
           }
+          await completed;
         };
         for (const [index, peerDoc] of peerDocs.entries()) {
           const openSubscriptions = new Map<string, AbortController>();

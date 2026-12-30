@@ -9,7 +9,7 @@ PR: [#1919](https://github.com/LodyAI/Lody/pull/1919)
 
 ## 摘要
 
-机器重启后，会话可能永远停在"忙碌"：最后一条 assistant 记录一直没有结束，于是输入框把每条消息都放进队列、Stop 被隐藏，而 daemon 认为没有待办工作，从不处理队列。修复让一个事实决定用户可见的状态——最后一个 assistant turn 是否结束——并由负责该会话的 daemon 结束没有任何执行在负责的 turn：Stop 会结束它；在发出 prompt 之前就给输入定了结果的派发，会当场结束崩溃留下的那条记录。daemon 也不再在队列仍有消息时确认队列信号。本次修改之前已经卡住的会话仍需要一次触发（Stop 或编辑队列消息），因为空闲会话不会在启动时被打开。
+机器重启后，未结束的助手回复可能让会话一直显示忙碌，消息只能排队，Stop 按钮也被隐藏。现在界面根据最后一条助手回复是否结束判断忙碌状态，由负责该会话的 daemon 关闭无主回复。Stop 和发出请求前已确定输入结果的调度都能触发关闭，但无活跃执行时，Stop 成功暂停 Inbox 会跳过关闭，回复可能仍未结束。队列仍有消息时 daemon 不再确认队列信号。空闲会话不会在启动时打开，先前卡住的会话仍需通过 Stop 或编辑队列消息触发处理。
 
 ## 问题
 
@@ -22,8 +22,8 @@ PR: [#1919](https://github.com/LodyAI/Lody/pull/1919)
 ## 决定
 
 - **界面只用一个判断标准。** `canStopAgentEnabled` 为"最后一个 assistant turn 未结束，或存在可暂停的 goal"。在线状态不再决定 Stop，agent 已退出的 turn 依然可以 Stop。排队还是直接发送原本就使用同一标准。
-- **由负责会话的 daemon 结束无主 turn。** `SessionExecutionService.closeDeadAssistantTurn` 在会话改写租约下运行，并再次确认不存在 active、current 或 runtime turn。它只读取历史末尾的目录，因此 Loro 和 Roost 共用同一实现。
-  - 对该 turn 的 Stop 无条件结束它：尚未有结果的用户输入先变为 `canceled`（并退役指向它的派发指针），再强制结束记录，顺序与普通 Stop 相同。Stop 仍然不会运行队列。
+- **由负责会话的 daemon 结束无主 turn。** `SessionExecutionService.closeDeadAssistantTurn` 在会话改写租约下运行，并再次确认不存在 active、current 或 runtime turn。它先检查[已绑定的 Roost 结果](../architecture/2026-12-30-roost-turn-control-isolation.zh.md)，再读取历史尾部目录判断是否有无主回复。
+  - Stop 在成功暂停 Inbox 后仍会检查无主回复。它保留已确定的结果，取消尚无结果的输入并结束对应回复，队列保持暂停。
   - 不运行就给输入定结果的 prompt 前退出路径（Inbox 拦截、输入已结束）会在失败处当场结束该 turn 的记录。只有已有结果的输入（`handled`、`failed`、`canceled`）才符合条件；`processing` 输入仍欠一次崩溃恢复运行，该运行会重新打开同一条记录。
   - 队列消息转入历史后，再检查一次上一条助手记录，只自动关闭用户输入已有结果的记录。这样即使丢了结束事件，新消息发出后也不会留下旧的未结束记录。
 - **中断并发送。** 消息入队无法让卡住的请求返回。客户端把中断请求绑定到用户当时看到的那一轮，即使没有心跳或不支持引导也能操作。执行端保留消息的排队资格，释放该轮或关闭无主记录后主动重查队列。收到取消回执只说明请求已送达。强停后再无限等旧请求返回，会重新锁住会话。即使强停超时，也沿用[可用性决策](2026-10-29-inbox-no-durable-block.zh.md)，先解除旧实例的事件订阅，再让新实例执行。系统进程仍可能存活，此时界面会提示风险。

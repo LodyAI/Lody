@@ -27,7 +27,7 @@ wire protocol and durability settings are unchanged.
 The dispatch rows hold logical positions, business identities and ordered
 physical-segment references. Position-to-business-ID keys live in the same projection
 (`apps/cli/src/session/roost-dispatch-index.ts`), maintained by the existing atomic
-puts/checkpoint boundary. Checkpoint version 2 certifies that these keys exist; there is no old
+puts/checkpoint boundary. Checkpoint version 3 certifies that these keys exist; there is no old
 checkpoint reader. Rebuild clears and restores the position table together with
 the other projection tables before publishing its completion marker.
 
@@ -62,7 +62,7 @@ The same-checkpoint position mapping avoids an O(history) body walk. It does not
 replace bodies with lossy summaries, change seals or trust an unverified cache.
 The existing reader remains the fallback when a complete index is unavailable.
 No old body-format reader or migration was added. A position checkpoint older
-than version 2 is uncertified; existing dispatch repair rebuilds derived indexes
+than version 3 is uncertified; existing dispatch repair rebuilds derived indexes
 without deleting authoritative history.
 
 ### Fixed-prefix reads

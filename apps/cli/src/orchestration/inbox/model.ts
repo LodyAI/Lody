@@ -15,7 +15,30 @@ const INBOX_HISTORY_PREVIEW_BYTES = 64 * 1024;
 /** Inline context is a preview; batch_get reads the complete fixed membership. */
 export const INBOX_INLINE_MEMBERS = 50;
 export type InboxScope = { workspaceId: string; sessionId: string; userId: string };
+/** Stable, host-local identity of one visible reply. Steer changes input and
+ * reply together, while executionId remains the original execution. */
+export type InboxTurnBinding = {
+  sessionId: string;
+  executionId: string;
+  inputId: string;
+  assistantId: string;
+  generation: string;
+};
+export type InboxTurnDecision = InboxTurnBinding & {
+  status: 'handled' | 'failed' | 'canceled' | 'delivery_unknown';
+  endedAt: number;
+};
+export type InboxStopBoundary = { generation: string; cursor: string };
+export type InboxStopInputs =
+  | readonly string[]
+  | {
+      ids: readonly string[];
+      boundary: InboxStopBoundary;
+      targetTurnId?: string;
+    };
 export type InboxInput = InboxScope & {
+  /** Local primary membership at a specific durable Stop, never caller authority. */
+  stopObservation?: { cancelId: string | null; membership: 'prior' | 'later' | 'missing' };
   inputId: string;
   kind: 'human' | 'task' | 'automatic' | 'automation';
   config: SessionTurnInputConfig;

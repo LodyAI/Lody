@@ -195,6 +195,7 @@ type SessionReconcileOptions = {
   lifecycleGeneration?: number;
 };
 
+type ControlRetry = { attempt: number; fiber?: Fiber.Fiber<void, never> };
 type SessionCheckOptions = {
   /** Resolve after room/history probing, before a potentially long agent turn. */
   resolveAfterInitialProbe?: boolean;
@@ -452,7 +453,10 @@ export class SessionDispatchWatcher {
    * Per-session serialized promise chains for cancel checks.
    * Separate from `sessionCheckChains` so cancels are not blocked by long dispatches.
    */
-  private readonly cancelCheckChains = new Map<SessionId, Promise<void>>();
+  private readonly cancelCheckChains = new Map<
+    SessionId,
+    { started: boolean; work: Promise<void> }
+  >();
 
   /**
    * Tracks the last Stop marker processed per session (legacy markers are turn IDs).
@@ -460,6 +464,11 @@ export class SessionDispatchWatcher {
    * has a new request identity.
    */
   private readonly cancelSeenTurn = new Map<SessionId, string>();
+  private readonly controlRetries = {
+    cancel: new Map<SessionId, ControlRetry>(),
+    settlement: new Map<SessionId, ControlRetry>(),
+  };
+  private readonly historyChecks = new Map<SessionId, Promise<boolean>>();
 
   /**
    * User turns pushed via `session/dispatch-turn` RPC, keyed by userTurnId.
@@ -581,6 +590,9 @@ export class SessionDispatchWatcher {
     this.sessionInitialProbes.clear();
     this.sessionCheckChains.clear();
     this.cancelCheckChains.clear();
+    this.historyChecks.clear();
+    for (const kind of ['cancel', 'settlement'] as const)
+      for (const id of this.controlRetries[kind].keys()) this.clearControlRetry(id, kind);
     this.cancelSeenTurn.clear();
     this.rpcTurnStash.clear();
     this.turnSourceHints.clear();
@@ -656,6 +668,10 @@ export class SessionDispatchWatcher {
       options.lifecycleGeneration ??
       (this.lifecycleGeneration > 0 ? this.lifecycleGeneration : undefined);
     const existing = this.sessionCheckChains.get(sessionId);
+    // A previous dispatch can still be waiting on its projection. Repair
+    // known outcomes even if the next check is coalesced behind that wait.
+    if (existing && this.started && this.isLifecycleActive(lifecycleGeneration))
+      void this.checkTurnHistory(sessionId, lifecycleGeneration)?.catch(() => {});
     if (options.reuseExistingCheck === true && existing !== undefined) {
       const probes = this.sessionInitialProbes.get(sessionId);
       const activeProbe = [...(probes ?? [])].find((probe) => probe.started && !probe.settled);
@@ -1002,29 +1018,131 @@ export class SessionDispatchWatcher {
     return this.turnSourceHints.get(key) ?? 'crdt';
   }
 
+  private checkTurnHistory(
+    sessionId: SessionId,
+    generation?: number,
+    opened?: SessionDocumentHandle
+  ) {
+    const existing = this.historyChecks.get(sessionId);
+    if (existing) return existing;
+    const service = this.deps.executionService;
+    if (!service.hasPendingTurnHistory?.(sessionId)) {
+      this.clearControlRetry(sessionId, 'settlement');
+      return;
+    }
+    if (service.getExecutionSnapshot(sessionId).hasActiveTurn) return;
+    const check = async () => {
+      const doc = opened ?? (await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId));
+      if (!opened) {
+        const meta = await doc.getMetaState();
+        if (meta?.machineId !== this.deps.machineId || meta.isArchived) return 'unchanged' as const;
+      }
+      if (!this.isLifecycleActive(generation)) return 'unchanged' as const;
+      return service.repairTurnHistory(sessionId, doc);
+    };
+    const task = check()
+      .then(
+        (progress) => {
+          if (this.isLifecycleActive(generation)) {
+            if (progress === 'notice-pending' && generation !== undefined)
+              this.retryControl(sessionId, generation, 'settlement');
+            else this.clearControlRetry(sessionId, 'settlement');
+          }
+          return progress !== 'unchanged';
+        },
+        (error) => {
+          if (generation !== undefined && this.isLifecycleActive(generation)) {
+            this.deps.logger.warn(
+              `[${sessionId}] Turn history repair deferred: ${formatErrorMessage(error)}`
+            );
+            this.retryControl(sessionId, generation, 'settlement');
+          }
+          throw error;
+        }
+      )
+      .finally(() => {
+        if (this.historyChecks.get(sessionId) === task) this.historyChecks.delete(sessionId);
+      });
+    this.historyChecks.set(sessionId, task);
+    void this.clientLossTasks.track(task);
+    return task;
+  }
+
   /** Enqueue a cancel check (separate chain from dispatch — see class doc). */
   private enqueueCancelCheck(sessionId: SessionId, lifecycleGeneration?: number): Promise<void> {
-    const previous = this.cancelCheckChains.get(sessionId) ?? Promise.resolve();
-    const next = previous
-      .catch(() => {})
-      .then(async () => {
-        if (
-          lifecycleGeneration !== undefined &&
-          (!this.started || lifecycleGeneration !== this.lifecycleGeneration)
-        ) {
-          return;
-        }
-        await this.maybeHandleCancelRequest(sessionId, lifecycleGeneration);
-      })
-      .finally(() => {
-        if (this.cancelCheckChains.get(sessionId) === next) {
-          this.cancelCheckChains.delete(sessionId);
-        }
-      });
+    const previous = this.cancelCheckChains.get(sessionId);
+    // All mirror changes before the next check starts need one fresh marker read,
+    // even when an earlier Stop is still waiting for a durable acknowledgement.
+    if (previous && !previous.started) return previous.work;
+    const next = {
+      started: false,
+      work: (previous?.work ?? Promise.resolve())
+        .catch(() => {})
+        .then(async () => {
+          next.started = true;
+          if (
+            lifecycleGeneration !== undefined &&
+            (!this.started || lifecycleGeneration !== this.lifecycleGeneration)
+          ) {
+            return;
+          }
+          try {
+            await this.maybeHandleCancelRequest(sessionId, lifecycleGeneration);
+            this.clearControlRetry(sessionId, 'cancel');
+          } catch (error) {
+            if (!this.started || lifecycleGeneration !== this.lifecycleGeneration) return;
+            this.deps.logger.warn(
+              `[${sessionId}] Stop not confirmed: ${formatErrorMessage(error)}`
+            );
+            this.retryControl(sessionId, lifecycleGeneration, 'cancel');
+          }
+        })
+        .finally(() => {
+          if (this.cancelCheckChains.get(sessionId) === next) {
+            this.cancelCheckChains.delete(sessionId);
+          }
+        }),
+    };
     this.cancelCheckChains.set(sessionId, next);
-    void this.clientLossTasks.track(next);
-    void next.catch(() => undefined);
-    return next;
+    void this.clientLossTasks.track(next.work);
+    void next.work.catch(() => undefined);
+    return next.work;
+  }
+
+  private clearControlRetry(
+    sessionId: SessionId,
+    kind: keyof SessionDispatchWatcher['controlRetries']
+  ) {
+    const retries = this.controlRetries[kind];
+    const retry = retries.get(sessionId);
+    retries.delete(sessionId);
+    if (retry?.fiber) void Effect.runPromise(Fiber.interrupt(retry.fiber)).catch(() => {});
+  }
+
+  /** Control delivery must recover even if history dispatch never wakes again. */
+  private retryControl(
+    sessionId: SessionId,
+    generation: number,
+    kind: keyof SessionDispatchWatcher['controlRetries']
+  ) {
+    const retries = this.controlRetries[kind];
+    const retry = retries.get(sessionId) ?? { attempt: 0 };
+    if (retry.fiber) return;
+    const delay = Math.min(250 * 2 ** retry.attempt, 5000);
+    retry.attempt = Math.min(retry.attempt + 1, 5);
+    retries.set(sessionId, retry);
+    retry.fiber = Effect.runFork(
+      Effect.sleep(delay).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            if (retries.get(sessionId) !== retry) return;
+            retry.fiber = undefined;
+            if (kind === 'cancel') void this.enqueueCancelCheck(sessionId, generation);
+            else void this.enqueueSessionCheck(sessionId, { lifecycleGeneration: generation });
+          })
+        )
+      )
+    );
   }
 
   /** Scan known session existence in the background and reconcile sessions independently. */
@@ -1312,6 +1430,9 @@ export class SessionDispatchWatcher {
         watched?.unsubscribe();
         this.watchedSessions.delete(sessionId);
         this.cancelCheckChains.delete(sessionId);
+        this.historyChecks.delete(sessionId);
+        this.clearControlRetry(sessionId, 'cancel');
+        this.clearControlRetry(sessionId, 'settlement');
         this.cancelSeenTurn.delete(sessionId);
         // Absent metadata is "unknown", not "foreign": a freshly created
         // session's RPC turn can arrive before its meta syncs to this machine.
@@ -1405,12 +1526,18 @@ export class SessionDispatchWatcher {
    * historical room on startup.
    */
   private sessionNeedsActiveWatch(meta: SessionMeta): boolean {
+    if (
+      meta.historyBackend === 'roost' &&
+      this.deps.executionService.hasPendingTurnHistory?.(meta.id)
+    )
+      return true;
     return shouldWatchSession({
       meta,
       hasUnprocessedCancelRequest: Boolean(
         typeof meta.lastCanceledTurn === 'string' &&
         meta.lastCanceledTurn.length > 0 &&
-        meta.lastCanceledTurn !== this.cancelSeenTurn.get(meta.id)
+        meta.lastCanceledTurn !== this.cancelSeenTurn.get(meta.id) &&
+        meta.lastCanceledTurn !== meta.lastAppliedCancelRequest
       ),
       hasRpcTurnOffer: (this.rpcTurnStash.get(meta.id)?.size ?? 0) > 0,
       hasAccessRetry: this.accessFibers.has(meta.id),
@@ -1457,7 +1584,7 @@ export class SessionDispatchWatcher {
         outcome = 'stale-lifecycle';
         return;
       }
-      const meta = await traceAsync(
+      let meta = await traceAsync(
         this.deps.logger,
         'dispatch.read_meta',
         { sessionId },
@@ -1472,6 +1599,16 @@ export class SessionDispatchWatcher {
         return;
       }
 
+      if (
+        meta.machineId === this.deps.machineId &&
+        !meta.isArchived &&
+        (await this.checkTurnHistory(sessionId, lifecycleGeneration, sessionDoc))
+      ) {
+        ensureActive();
+        meta = await sessionDoc.getMetaState();
+        if (!meta) return;
+        ensureActive();
+      }
       await this.deps.reconcileLocalImages?.(sessionId, sessionDoc, meta.latestUserMsgId);
       ensureActive();
 
@@ -2246,8 +2383,8 @@ export class SessionDispatchWatcher {
     if (!isActive()) {
       return;
     }
-    this.cancelSeenTurn.set(sessionId, meta!.lastCanceledTurn!);
-    await this.deps.executionService.cancelSession(
+    const marker = meta!.lastCanceledTurn!;
+    const result = await this.deps.executionService.cancelSession(
       {
         type: 'session/cancel',
         sessionId,
@@ -2262,6 +2399,14 @@ export class SessionDispatchWatcher {
     if (!isActive()) {
       return;
     }
+    if (!result.success) throw new Error(result.error ?? 'Stop was not applied');
+    // Producers can replace the pointer during cancellation. Acknowledge the
+    // observed ID separately because Repo has no conditional metadata clear.
+    await this.deps.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(sessionId), {
+      lastAppliedCancelRequest: marker,
+    });
+    if (!isActive()) return;
+    this.cancelSeenTurn.set(sessionId, marker);
     await this.reconcileSessionWatch(sessionId, 'cancel-processed', {
       lifecycleGeneration,
     });

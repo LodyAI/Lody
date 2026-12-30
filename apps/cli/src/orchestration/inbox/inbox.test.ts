@@ -336,6 +336,79 @@ describe('durable Operation inbox', () => {
       expect(f.sql.prepare(fresh, 'owner')?.memberCount).toBe(1);
     }
   );
+  it('keeps Stop authority after a diagnostic outage and never reuses a submitted binding', () => {
+    const f = fixture();
+    f.start();
+    const executionId = 'execution-1';
+    const binding = {
+      sessionId: 'A',
+      inputId: f.input.inputId,
+      executionId,
+      assistantId: 'reply-one',
+      generation: 'stream',
+    };
+    f.sql.bindTurn('workspace', 'owner', binding, true);
+    expect(f.sql.withdraw(f.input, executionId)).toBe(false);
+    const db = new Database(f.filename);
+    try {
+      db.exec(
+        "CREATE TRIGGER fail_receipt BEFORE INSERT ON inbox_releases BEGIN SELECT RAISE(ABORT,'diagnostic offline'); END;"
+      );
+      f.sql.decideTurn('workspace', 'owner', { ...binding, status: 'handled', endedAt: 91 });
+      f.release();
+      expect(f.sql.executionRelease(f.input, executionId)).toBeUndefined();
+      expect(f.sql.pause(f.input, executionId, [], 'stop-at-release')).toBe(true);
+      expect(f.sql.accept({ ...f.input, kind: 'automation', inputId: 'blocked-during-stop' })).toBe(
+        false
+      );
+      expect(f.sql.pendingTurns('workspace', 'A')).toEqual([
+        { ...binding, status: 'handled', endedAt: 91 },
+      ]);
+      const fresh = { ...f.input, inputId: 'independent' };
+      expect(f.sql.accept(fresh)).toBe(true);
+      expect(f.sql.begin(fresh, 'next')).toBe(true);
+      expect(f.sql.pause(f.input, executionId, [], 'stale-stop')).toBe(false);
+      expect(f.sql.inputCanceled('workspace', 'A', fresh.inputId)).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+  it('invalidates a pending admission when Stop commits during its local history check', () => {
+    const f = fixture();
+    f.start();
+    const observed = { cancelId: null, membership: 'later' as const };
+    const boundary = { generation: 'stream', cursor: '23' };
+    expect(f.sql.pause(f.input, 'execution-1', { ids: [], boundary }, 'stop-1')).toBe(true);
+    const old = { ...f.input, inputId: 'old' };
+    expect(f.sql.accept({ ...old, stopObservation: observed })).toBe(false);
+    expect(f.sql.accept({ ...f.input, kind: 'automation', inputId: 'blocked-during-stop' })).toBe(
+      false
+    );
+    expect(
+      f.sql.accept({
+        ...f.input,
+        inputId: 'new',
+        stopObservation: { cancelId: 'stop-1', membership: 'later' },
+      })
+    ).toBe(true);
+    expect(
+      f.sql.pause(
+        f.input,
+        'execution-1',
+        { ids: [], boundary: { ...boundary, cursor: '42' } },
+        'stop-1'
+      )
+    ).toBe(true);
+    expect(f.sql.stopBoundary('workspace', 'A')).toEqual({ ...boundary, cancelId: 'stop-1' });
+    expect(
+      f.sql.accept({ ...old, stopObservation: { cancelId: 'stop-1', membership: 'prior' } })
+    ).toBe(false);
+    expect(f.sql.inputCanceled('workspace', 'A', 'old')).toBe(true);
+    expect(f.sql.accept({ ...f.input, kind: 'automation', inputId: 'allowed-after-resume' })).toBe(
+      true
+    );
+  });
+
   it('Stop still targets running execution after newer input is accepted', () => {
     const f = fixture();
     f.start();
@@ -703,7 +776,9 @@ describe('durable Operation inbox', () => {
             db.exec(
               "CREATE TRIGGER fail_pause BEFORE UPDATE OF paused ON inbox_sessions WHEN NEW.paused=1 BEGIN SELECT RAISE(ABORT,'pause write failed'); END;"
             );
-            const stopped = yield* Effect.exit(inbox.pause(f.input, 'exec'));
+            const published = ['waiting-for-sync'];
+            const stopped = yield* Effect.exit(inbox.pause(f.input, 'exec', () => [...published]));
+            published.push('new-human-after-failed-stop');
             expect(stopped._tag).toBe('Failure');
             const submission = yield* Effect.exit(
               inbox.submit(undefined, f.input, 'exec', () => received.push('unexpected'))
@@ -715,6 +790,7 @@ describe('durable Operation inbox', () => {
             yield* inbox.pause(f.input, 'exec', [], 'second-stop');
             const fresh = { ...f.input, inputId: 'new-human-after-failed-stop' };
             yield* inbox.accept(fresh);
+            expect(f.sql.inputCanceled('workspace', 'A', 'waiting-for-sync')).toBe(true);
             expect(f.sql.inputCanceled('workspace', 'A', f.input.inputId)).toBe(true);
             expect(f.sql.inputCanceled('workspace', 'A', fresh.inputId)).toBe(false);
             expect(yield* inbox.pause(f.input, 'exec')).toBe(true);

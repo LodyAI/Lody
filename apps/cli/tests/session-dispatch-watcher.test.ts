@@ -4,7 +4,11 @@ import { createAutomationWorkspaceLegacy } from '../src/automations/workspace-le
 import { configureSessionPolicies, internalPolicy } from '../src/automations/policies/session';
 import { canSubmitAutomationInput, recheckReceipt } from '../src/automations/actions/authorization';
 import { SessionAutomationAuthority } from '../src/session/session-automation-authority';
-import { capabilityConfigId, inboxExecutionFixture } from './session-execution-service-helpers';
+import {
+  capabilityConfigId,
+  inboxExecutionFixture,
+  readInboxPause,
+} from './session-execution-service-helpers';
 import type { Lody } from '../src/lib/lody';
 import type { AuthContext } from '../src/lib/command-runtime';
 import type { WorkspaceSummary } from '../src/lib/workspace';
@@ -39,6 +43,7 @@ import {
   getSessionCancelRequestMarker,
   getPendingUserTurnActivationId,
   hasPendingUserTurnActivation,
+  type MachineId,
   type MessageContent,
   type MessageQueueItem,
   type MessageQueueItemInput,
@@ -645,94 +650,104 @@ describe('SessionDispatchWatcher', () => {
     }
   });
 
-  it('processes pending user turns for an idle owned session', async () => {
-    const continueSession = vi.fn(async () => {});
-    const startSession = vi.fn(async () => {});
-    const cancelSession = vi.fn(async () => ({ success: true }));
-    const sessionId = 'session-1' as SessionId;
-    const roomId = `session-${sessionId}`;
+  it.each(['idle', 'notice-pending'] as const)(
+    'dispatches pending user turns for an owned session (%s)',
+    async (prior) => {
+      const sent = createDeferred();
+      const observed: string[] = [];
+      const continueSession = vi.fn(async () => {});
+      const startSession = vi.fn(async (request: { userTurnId: string }) => {
+        observed.push(request.userTurnId);
+        sent.resolve();
+      });
+      const cancelSession = vi.fn(async () => ({ success: true }));
+      const sessionId = 'session-1' as SessionId;
+      const roomId = `session-${sessionId}`;
 
-    const sessionDoc = withHistoryPort({
-      mirror: {
-        subscribe: vi.fn(() => vi.fn()),
-      },
-      getMetaState: vi.fn(async () => ({
-        id: sessionId,
-        machineId: 'machine-1',
-        userId: 'user-1',
-        createdAt: new Date().toISOString(),
-        cliType: 'builtin',
-        agentType: 'codex',
-        status: { type: 'idle' },
-        parentSessionId: 'parent-session-1',
-        latestUserMsgId: 'turn-1',
-      })),
-      getHistory: vi.fn(() => [createPendingUserTurn('turn-1', 'hello')]),
-      updateHistory: vi.fn(async () => {}),
-      setStatus: vi.fn(async () => {}),
-      waitForRemoteSync: vi.fn(async () => {}),
-    });
+      const sessionDoc = withHistoryPort({
+        mirror: {
+          subscribe: vi.fn(() => vi.fn()),
+        },
+        getMetaState: vi.fn(async () => ({
+          id: sessionId,
+          machineId: 'machine-1' as MachineId,
+          userId: 'user-1',
+          createdAt: new Date().toISOString(),
+          cliType: 'builtin',
+          agentType: 'codex',
+          status: { type: 'idle' },
+          parentSessionId: 'parent-session-1',
+          latestUserMsgId: 'turn-1',
+        })),
+        getHistory: vi.fn(() => [createPendingUserTurn('turn-1', 'hello')]),
+        updateHistory: vi.fn(async () => {}),
+        setStatus: vi.fn(async () => {}),
+        waitForRemoteSync: vi.fn(async () => {}),
+      });
 
-    const workspaceDocument = {
-      repo: {
-        getMeta: () => ({
-          scan: vi.fn(async () => [{ key: ['e', roomId], value: true }]),
-        }),
-        getDocMeta: vi.fn(async () => ({
-          meta: {
-            id: sessionId,
-            machineId: 'machine-1',
-            userId: 'user-1',
-            createdAt: new Date().toISOString(),
-            cliType: 'builtin',
-            agentType: 'codex',
-            status: { type: 'idle' },
-            parentSessionId: 'parent-session-1',
-            latestUserMsgId: 'turn-1',
+      const workspaceDocument = {
+        repo: {
+          getMeta: () => ({
+            scan: vi.fn(async () => [{ key: ['e', roomId], value: true }]),
+          }),
+          getDocMeta: vi.fn(async () => ({
+            meta: {
+              id: sessionId,
+              machineId: 'machine-1' as MachineId,
+              userId: 'user-1',
+              createdAt: new Date().toISOString(),
+              cliType: 'builtin',
+              agentType: 'codex',
+              status: { type: 'idle' },
+              parentSessionId: 'parent-session-1',
+              latestUserMsgId: 'turn-1',
+            },
+          })),
+          watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
+        },
+        getOrCreateSessionDoc: vi.fn(async () => withSessionData(sessionDoc)),
+        onMetaRoomSynced: vi.fn(() => vi.fn()),
+      } as unknown as LoroDocumentManager;
+
+      const watcher = createWatcher({
+        logger: createSilentLogger(),
+        machineId: 'machine-1' as MachineId,
+        workspaceId: 'workspace-1' as WorkspaceId,
+        workspaceDocument,
+        executionService: {
+          hasPendingTurnHistory: () => prior === 'notice-pending',
+          repairTurnHistory: async () => {
+            observed.push('notice-pending');
+            return 'notice-pending';
           },
-        })),
-        watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
-      },
-      getOrCreateSessionDoc: vi.fn(async () => withSessionData(sessionDoc)),
-      onMetaRoomSynced: vi.fn(() => vi.fn()),
-    } as unknown as LoroDocumentManager;
+          getExecutionSnapshot: vi.fn(() => ({
+            hasActiveTurn: false,
+            hasBlockingPendingCreate: false,
+            hasReusableSession: false,
+          })),
+          continueSession,
+          startSession,
+          cancelSession,
+        } as unknown as SessionExecutionService,
+        canUseMachine: createAllowMachineAccess(),
+      });
 
-    const watcher = createWatcher({
-      logger: createSilentLogger(),
-      machineId: 'machine-1',
-      workspaceId: 'workspace-1' as WorkspaceId,
-      workspaceDocument,
-      executionService: {
-        getExecutionSnapshot: vi.fn(() => ({
-          hasActiveTurn: false,
-          hasBlockingPendingCreate: false,
-          hasReusableSession: false,
-        })),
-        continueSession,
-        startSession,
-        cancelSession,
-      } as unknown as SessionExecutionService,
-      canUseMachine: createAllowMachineAccess(),
-    });
+      await watcher.start();
 
-    await watcher.start();
-
-    await vi.waitFor(
-      () => {
-        expect(startSession).toHaveBeenCalledTimes(1);
-      },
-      { timeout: 3_000 }
-    );
-    expect(startSession).toHaveBeenCalledWith(
-      expect.objectContaining({
-        type: 'session/create',
-        sessionId,
-        userTurnId: 'turn-1',
-        parentSessionId: 'parent-session-1',
-      }),
-      { dispatchSource: 'crdt' }
-    );
-  });
+      await sent.promise;
+      watcher.stop();
+      expect(observed).toEqual(prior === 'idle' ? ['turn-1'] : ['notice-pending', 'turn-1']);
+      expect(startSession).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'session/create',
+          sessionId,
+          userTurnId: 'turn-1',
+          parentSessionId: 'parent-session-1',
+        }),
+        { dispatchSource: 'crdt' }
+      );
+    }
+  );
 
   it('does not block pure chat dispatch on remote user profile lookup', async () => {
     const continueSession = vi.fn(async () => {});
@@ -4012,7 +4027,107 @@ describe('SessionDispatchWatcher', () => {
     }
   });
 
-  it('waits for Stop control data, deduplicates it after reopen, and honors a new Stop on the same turn', async () => {
+  it('retries a released turn independently while the same session dispatch check is stuck', async () => {
+    vi.useFakeTimers();
+    const root = mkdtempSync(join(tmpdir(), 'lody-recover-while-dispatching-'));
+    const store = new LodyOperationStore(join(root, 'operations.sqlite3'));
+    const sessionId = 'stuck-discovery' as SessionId;
+    const input = {
+      workspaceId: 'workspace-1',
+      sessionId,
+      userId: 'user-1',
+      inputId: 'u',
+      kind: 'human' as const,
+      config: { prompt: 'Synthetic input', chainDepth: 0 },
+    };
+    const binding = {
+      sessionId,
+      inputId: 'u',
+      executionId: 'run',
+      assistantId: 'a',
+      generation: 'main',
+    };
+    const meta = {
+      id: sessionId,
+      machineId: 'machine-1' as MachineId,
+      userId: input.userId,
+      isArchived: false,
+    };
+    const doc = { getMetaState: async () => meta };
+    const blocked = createDeferred();
+    const unblock = createDeferred();
+    const rejected = createDeferred();
+    const repaired = createDeferred();
+    const pending = () => store.inbox.pendingTurns(input.workspaceId, sessionId, 'owner');
+    let available = false;
+    const watcher = createWatcher({
+      logger: createSilentLogger(),
+      machineId: meta.machineId,
+      workspaceId: input.workspaceId as WorkspaceId,
+      workspaceDocument: {
+        repo: {
+          watch: () => ({ unsubscribe: () => {} }),
+          getMeta: () => ({ scan: async () => [] }),
+        },
+        getOrCreateSessionDoc: async () => doc,
+        onMetaRoomSynced: () => () => {},
+      } as unknown as LoroDocumentManager,
+      reconcileLocalImages: async () => {
+        blocked.resolve();
+        await unblock.promise;
+      },
+      executionService: {
+        getExecutionSnapshot: () => ({ hasActiveTurn: false }),
+        hasPendingTurnHistory: () => pending().length > 0,
+        repairTurnHistory: async () => {
+          if (!available) {
+            rejected.resolve();
+            throw new Error('cannot write turn yet');
+          }
+          for (const decision of pending())
+            store.inbox.acknowledgeTurn(input.workspaceId, 'owner', decision);
+          repaired.resolve();
+          return 'repaired';
+        },
+      } as unknown as SessionExecutionService,
+      canUseMachine: createAllowMachineAccess(),
+    });
+    try {
+      store.inbox.activate(input.workspaceId, 'owner');
+      await watcher.start();
+      const dispatch = watcher.enqueueSessionCheck(sessionId);
+      await blocked.promise;
+      store.inbox.accept(input);
+      store.inbox.begin(input, binding.executionId);
+      store.inbox.bindTurn(input.workspaceId, 'owner', binding, true);
+      const decision = store.inbox.decideTurn(input.workspaceId, 'owner', {
+        ...binding,
+        status: 'handled',
+        endedAt: 17,
+      });
+      store.inbox.release({ ...input, executionId: binding.executionId, outcome: 'normal' });
+      const wake = watcher.enqueueSessionCheck(sessionId);
+      await rejected.promise;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pending()).toEqual([decision]);
+      available = true;
+      await vi.advanceTimersByTimeAsync(250);
+      await repaired.promise;
+      expect(pending()).toEqual([]);
+      watcher.stop();
+      vi.useRealTimers();
+      unblock.resolve();
+      await Promise.all([dispatch, wake]);
+    } finally {
+      watcher.stop();
+      unblock.resolve();
+      store.close();
+      rmSync(root, { recursive: true, force: true });
+      vi.useRealTimers();
+    }
+  });
+
+  it('retries unconfirmed Stop control, deduplicates after reopen, and honors a new Stop on the same turn', async () => {
     vi.useFakeTimers();
     const root = mkdtempSync(join(tmpdir(), 'lody-cancel-control-'));
     const storePath = join(root, 'operations.sqlite3');
@@ -4025,13 +4140,14 @@ describe('SessionDispatchWatcher', () => {
       userId: 'user-1',
       inputId: 'human-one',
       kind: 'human' as const,
+      config: { prompt: 'Synthetic input', chainDepth: 0 },
     };
     store.inbox.activate(input.workspaceId, 'owner');
     store.inbox.accept(input);
     store.inbox.begin(input, 'assistant-one');
     let meta: SessionMeta = {
       id: sessionId,
-      machineId: 'machine-1',
+      machineId: 'machine-1' as MachineId,
       userId: 'user-1',
       createdAt: '2026-10-13T00:00:00.000Z',
       cliType: 'builtin',
@@ -4057,6 +4173,9 @@ describe('SessionDispatchWatcher', () => {
     let loro = composeTestSessionDoc(sessionDoc);
     let backend = await createSessionBackend(sessionDoc, meta);
     sessionDoc.getSessionBackend = () => backend;
+    const rejected = createDeferred();
+    const unconfirmed = createDeferred();
+    let attempt = 0;
     let completed = createDeferred();
     const workspaceDocument = {
       repo,
@@ -4070,6 +4189,14 @@ describe('SessionDispatchWatcher', () => {
         hasReusableSession: false,
       }),
       cancelSession: async (message: { turnId: string; cancelId?: string }) => {
+        if (++attempt === 1) {
+          rejected.resolve();
+          throw new Error('Stop control temporarily unavailable');
+        }
+        if (attempt === 2) {
+          unconfirmed.resolve();
+          return { success: false, error: 'Stop was not persisted' };
+        }
         const success = store.inbox.pause(input, message.turnId, [], message.cancelId);
         completed.resolve();
         return { success };
@@ -4077,7 +4204,7 @@ describe('SessionDispatchWatcher', () => {
     } as unknown as SessionExecutionService;
     let watcher = createWatcher({
       logger: createSilentLogger(),
-      machineId: 'machine-1',
+      machineId: 'machine-1' as MachineId,
       workspaceId: 'workspace-1' as WorkspaceId,
       workspaceDocument,
       executionService,
@@ -4096,17 +4223,27 @@ describe('SessionDispatchWatcher', () => {
     try {
       await watcher.start();
       await reconcile();
-      expect(store.inbox.state(input).paused).toBe(0);
+      expect(readInboxPause(storePath, input)).toBe(0);
       // Control-only arrival must reach the cancellation chain, without another meta event.
       sessionDoc.mirror!.setState((draft) => {
         draft.cancelRequest = { id: 'stop-one', turnId: 'assistant-one' };
       });
+      await rejected.promise;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(meta.lastAppliedCancelRequest).toBeUndefined();
+      expect(readInboxPause(storePath, input)).toBe(0);
+      await vi.advanceTimersByTimeAsync(250);
+      await unconfirmed.promise;
+      expect(readInboxPause(storePath, input)).toBe(0);
+      expect(meta.lastAppliedCancelRequest).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(500);
       await completed.promise;
-      expect(store.inbox.state(input).paused).toBe(1);
+      expect(readInboxPause(storePath, input)).toBe(1);
+      expect(meta.lastAppliedCancelRequest).toBe(getSessionCancelRequestMarker('stop-one'));
       store.inbox.release({ ...input, executionId: 'assistant-one', outcome: 'user_stop' });
       const fresh = { ...input, inputId: 'human-two' };
       expect(store.inbox.accept(fresh)).toBe(true);
-      expect(store.inbox.state(input).paused).toBe(0);
+      expect(readInboxPause(storePath, input)).toBe(0);
 
       watcher.stop();
       const snapshot = loro.export({ mode: 'snapshot' });
@@ -4128,7 +4265,7 @@ describe('SessionDispatchWatcher', () => {
       sessionDoc.getSessionBackend = () => backend;
       watcher = createWatcher({
         logger: createSilentLogger(),
-        machineId: 'machine-1',
+        machineId: 'machine-1' as MachineId,
         workspaceId: 'workspace-1' as WorkspaceId,
         workspaceDocument,
         executionService,
@@ -4137,18 +4274,18 @@ describe('SessionDispatchWatcher', () => {
       await watcher.start();
       await reconcile();
       // Replaying the durable side of the same Stop cannot cancel a fresh human input.
-      expect(store.inbox.state(input).paused).toBe(0);
+      expect(readInboxPause(storePath, input)).toBe(0);
       expect(store.inbox.inputCanceled(input.workspaceId, sessionId, fresh.inputId)).toBe(false);
 
       completed = createDeferred();
       meta = { ...meta, lastCanceledTurn: getSessionCancelRequestMarker('stop-two') };
       await reconcile();
-      expect(store.inbox.state(input).paused).toBe(0); // Old control payload is not this request.
+      expect(readInboxPause(storePath, input)).toBe(0); // Old control payload is not this request.
       sessionDoc.mirror!.setState((draft) => {
         draft.cancelRequest = { id: 'stop-two', turnId: 'assistant-one' };
       });
       await completed.promise;
-      expect(store.inbox.state(input).paused).toBe(1);
+      expect(readInboxPause(storePath, input)).toBe(1);
       expect(store.inbox.inputCanceled(input.workspaceId, sessionId, fresh.inputId)).toBe(true);
     } finally {
       watcher.stop();
@@ -4159,30 +4296,46 @@ describe('SessionDispatchWatcher', () => {
     }
   });
 
-  it('reacts to lastCanceledTurn metadata for an owned session', async () => {
+  it('acknowledges the exact Stop and drains a newer pointer during a burst of mirror changes', async () => {
     const continueSession = vi.fn(async () => {});
     const startSession = vi.fn(async () => {});
-    const cancelSession = vi.fn(async () => ({ success: true }));
+    const accepting = createDeferred();
+    const resume = createDeferred();
+    const retired = createDeferred();
+    const accepted: string[] = [];
+    const receipts: string[] = [];
+    const cancelSession = vi.fn(async (request: { turnId: string }) => {
+      if (request.turnId === 'assistant-turn-2') {
+        accepting.resolve();
+        await resume.promise;
+      }
+      accepted.push(request.turnId);
+      return { success: true };
+    });
     const sessionId = 'session-2' as SessionId;
     const roomId = `session-${sessionId}`;
     const subscriptions = new Set<() => void>();
+    let meta: SessionMeta = {
+      id: sessionId,
+      machineId: 'machine-1' as MachineId,
+      userId: 'user-1',
+      createdAt: new Date(0).toISOString(),
+      cliType: 'builtin',
+      agentType: 'codex',
+      status: { type: 'idle' },
+      lastCanceledTurn: 'assistant-turn-2',
+    };
     const sessionDoc = withHistoryPort({
       mirror: {
         subscribe: (listener: () => void) => {
           subscriptions.add(listener);
-          return () => subscriptions.delete(listener);
+          return () => {
+            subscriptions.delete(listener);
+            if (meta.lastAppliedCancelRequest === 'assistant-turn-3') retired.resolve();
+          };
         },
       },
-      getMetaState: vi.fn(async () => ({
-        id: sessionId,
-        machineId: 'machine-1',
-        userId: 'user-1',
-        createdAt: new Date().toISOString(),
-        cliType: 'builtin',
-        agentType: 'codex',
-        status: { type: 'idle' },
-        lastCanceledTurn: 'assistant-turn-2',
-      })),
+      getMetaState: async () => meta,
       getHistory: vi.fn(() => []),
       setStatus: vi.fn(async () => {}),
       waitForRemoteSync: vi.fn(async () => {}),
@@ -4190,21 +4343,14 @@ describe('SessionDispatchWatcher', () => {
 
     const workspaceDocument = {
       repo: {
+        upsertDocMeta: async (_id: string, patch: Partial<SessionMeta>) => {
+          meta = { ...meta, ...patch };
+          if (patch.lastAppliedCancelRequest) receipts.push(patch.lastAppliedCancelRequest);
+        },
         getMeta: () => ({
           scan: vi.fn(async () => [{ key: ['e', roomId], value: true }]),
         }),
-        getDocMeta: vi.fn(async () => ({
-          meta: {
-            id: sessionId,
-            machineId: 'machine-1',
-            userId: 'user-1',
-            createdAt: new Date().toISOString(),
-            cliType: 'builtin',
-            agentType: 'codex',
-            status: { type: 'idle' },
-            lastCanceledTurn: 'assistant-turn-2',
-          },
-        })),
+        getDocMeta: async () => ({ meta }),
         watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
       },
       getOrCreateSessionDoc: vi.fn(async () => withSessionData(sessionDoc)),
@@ -4213,7 +4359,7 @@ describe('SessionDispatchWatcher', () => {
 
     const watcher = createWatcher({
       logger: createSilentLogger(),
-      machineId: 'machine-1',
+      machineId: 'machine-1' as MachineId,
       workspaceId: 'workspace-1' as WorkspaceId,
       workspaceDocument,
       executionService: {
@@ -4229,21 +4375,28 @@ describe('SessionDispatchWatcher', () => {
       canUseMachine: createAllowMachineAccess(),
     });
 
-    await watcher.start();
-
-    await vi.waitFor(() => {
-      expect(cancelSession).toHaveBeenCalledTimes(1);
-    });
-    expect(cancelSession).toHaveBeenCalledWith(
-      expect.objectContaining({
-        type: 'session/cancel',
-        sessionId,
-        turnId: 'assistant-turn-2',
-      }),
-      { pendingInput: 'preserve', prePromptSession: 'discard' }
-    );
-    expect(subscriptions.size).toBe(0);
-    await watcher.stop();
+    const ready = watcher.start();
+    try {
+      await accepting.promise;
+      meta = { ...meta, lastCanceledTurn: 'assistant-turn-3' };
+      for (let i = 0; i < 100; i++) for (const notify of subscriptions) notify();
+      expect(meta.lastAppliedCancelRequest).toBeUndefined();
+      resume.resolve();
+      await ready;
+      await retired.promise;
+      expect(accepted).toEqual(['assistant-turn-2', 'assistant-turn-3']);
+      expect(receipts).toEqual(accepted);
+      expect(cancelSession).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'session/cancel', sessionId, turnId: 'assistant-turn-2' }),
+        { pendingInput: 'preserve', prePromptSession: 'discard' }
+      );
+      expect(meta.lastCanceledTurn).toBe('assistant-turn-3');
+      expect(meta.lastAppliedCancelRequest).toBe(meta.lastCanceledTurn);
+      expect(subscriptions.size).toBe(0);
+    } finally {
+      resume.resolve();
+      await watcher.stop();
+    }
   });
 
   it('handles cancel metadata without waiting for an in-flight dispatch to finish', async () => {
@@ -4286,6 +4439,9 @@ describe('SessionDispatchWatcher', () => {
         getMeta: () => ({
           scan: vi.fn(async () => [{ key: ['e', roomId], value: true }]),
         }),
+        upsertDocMeta: async (_id: string, patch: Partial<SessionMeta>) => {
+          meta = { ...meta, ...patch };
+        },
         getDocMeta: vi.fn(async () => ({ meta })),
         watch: vi.fn((callback: (event: { kind: 'doc-metadata'; docId: string }) => void) => {
           metadataCallback = callback as (event: { kind: 'doc-metadata'; docId: string }) => void;

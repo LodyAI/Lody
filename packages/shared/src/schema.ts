@@ -879,6 +879,8 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   queuePromotionLedger?: Record<string, SessionQueuePromotionRecord>;
   /** Stop request marker into the Session control doc; legacy values directly name the target turn. */
   lastCanceledTurn?: string;
+  /** Host acknowledgement of an exact cancel-request marker. Never clears a later request. */
+  lastAppliedCancelRequest?: string;
   /** Latest user history entry id that the machine has fully handled. */
   lastHandledUserMsgId?: string;
   /**

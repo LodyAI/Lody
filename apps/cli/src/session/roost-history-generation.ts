@@ -82,8 +82,20 @@ export class RoostHistoryGeneration {
     this.history = this.bind(this.raw);
   }
 
+  private scopeFor(streamId: string): string {
+    return createHash('sha256').update(this.owner).update(streamId).digest('hex');
+  }
+
   get observationScope(): string {
-    return createHash('sha256').update(this.owner).update(this.streamId).digest('hex');
+    return this.scopeFor(this.streamId);
+  }
+
+  /** Replacing history copies surviving business IDs into new physical turns.
+   * Only the resolved lineage can identify the stream observed by Stop. */
+  historyForScope(scope: string): NodeLodyHistory | undefined {
+    if (scope === this.observationScope) return this.history;
+    const index = this.chain.findIndex((stream) => this.scopeFor(stream) === scope);
+    return index < 0 ? undefined : this.ancestors[index];
   }
 
   get observationStream(): string {

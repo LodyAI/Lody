@@ -10,10 +10,12 @@ import { fromApplicationJson, NodeLodyHistory } from '@loro-dev/roost/lody-histo
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { MessageHandler } from '../src/lib/message-handler';
-import { RoostDispatchIndex } from '../src/session/roost-dispatch-index';
+import * as goalIndex from '../src/session/roost-goal-projection';
 import { RoostHistoryGeneration } from '../src/session/roost-history-generation';
 import { loadRoostOwnerLegacy } from '../src/session/roost-writer-identity';
+import { createSessionBackend } from '../src/session/session-backend';
 import {
+  coldHistoryHandlerFixture,
   invalidateGoalIndex,
   nativeAssistant,
   nativeDirectory,
@@ -25,6 +27,71 @@ import {
 
 registerRoostNativeBackendSuite();
 describe('Production Roost history semantics (projections, patches and goals)', () => {
+  it('clears a goal and closes the ACP turn while a cold goal index read is stalled, then refreshes it', async () => {
+    const live = await coldHistoryHandlerFixture(1);
+    const sessionId = [...live.docs.keys()][0]!;
+    const fixture = await nativeFixture(sessionId);
+    const host = live.handler as unknown as {
+      beginConversationTurn(id: typeof sessionId, userTurnId: string): string;
+      enqueueSessionNoticeHistoryPersist(id: typeof sessionId, run: () => Promise<void>): void;
+      persistThreadGoalClear(id: typeof sessionId, threadId: string): Promise<void>;
+      finalizeACPState(id: typeof sessionId, turnId: string, reason: string): Promise<void>;
+    };
+    const goal = {
+      type: 'goal' as const,
+      threadId: 'earlier',
+      objective: 'Keep',
+      status: 'active' as const,
+    };
+    await fixture.backend.appendHistoryTurn({ ...nativeAssistant('goal-source'), items: [goal] });
+    for (let i = 0; i < 45; i++)
+      await fixture.backend.appendHistoryTurn({ ...nativeUser(`old-${i}`), status: 'handled' });
+    await fixture.close();
+    await live.ready(sessionId);
+    expect(
+      await live.rpc.writeSessionHistoryForRpc(sessionId, 'append', {
+        entry: { ...nativeUser('input'), status: 'processing' },
+      })
+    ).toMatchObject({ success: true });
+    const backend = await createSessionBackend(live.docs.get(sessionId)!);
+    const reply = host.beginConversationTurn(sessionId, 'input');
+    await backend.appendHistoryTurn({ ...nativeAssistant(reply), userTurnId: 'input' });
+    const entered = Promise.withResolvers<void>(),
+      resume = Promise.withResolvers<void>();
+    const read = goalIndex.readGoalProjection;
+    const held = vi.spyOn(goalIndex, 'readGoalProjection').mockImplementation(async (...args) => {
+      const old = await read(...args);
+      entered.resolve();
+      await resume.promise;
+      return old;
+    });
+    const result = backend.readLatestGoal();
+    try {
+      await entered.promise;
+      host.enqueueSessionNoticeHistoryPersist(sessionId, () =>
+        host.persistThreadGoalClear(sessionId, goal.threadId)
+      );
+      await host.finalizeACPState(sessionId, reply, 'end_turn');
+      await backend.applyHistoryAction({ kind: 'user-status', turnId: 'input', status: 'handled' });
+      expect(await backend.readTurn('goal-source')).toMatchObject({
+        turn: { items: [{ ...goal, status: 'cleared' }] },
+      });
+      expect(await backend.readTurn(reply)).toMatchObject({ turn: { finished: true } });
+      expect(await backend.readTurn('input')).toMatchObject({ turn: { status: 'handled' } });
+      await backend.appendHistoryTurn({
+        ...nativeAssistant('new-goal'),
+        items: [{ ...goal, objective: 'Revised' }],
+      });
+      resume.resolve();
+      expect(await result).toMatchObject({ objective: 'Revised' });
+    } finally {
+      resume.resolve();
+      held.mockRestore();
+      await Promise.allSettled([result]);
+      await live.close();
+    }
+  });
+
   it('reads a persisted old goal without history bodies and returns an isolated goal', async () => {
     let fixture = await nativeFixture();
     const id = fixture.doc.sessionId;
@@ -258,22 +325,24 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     await invalidateGoalIndex(id);
     fixture = await nativeFixture(id);
     const peer = await nativeFixture(fixture.doc.sessionId);
-    const readPage = RoostDispatchIndex.prototype.range;
+    const readPage = NodeLodyHistory.prototype.readVisiblePrimaryPage;
     let changed = false;
-    vi.spyOn(RoostDispatchIndex.prototype, 'range').mockImplementation(async function (...args) {
-      const page = await readPage.apply(this, args);
-      if (!changed) {
-        changed = true;
-        await peer.backend.applyHistoryAction({
-          kind: 'upsert-turn',
-          turn: {
-            ...nativeAssistant('raced-goal'),
-            items: [{ ...goal, status: 'active' }],
-          } as never,
-        });
+    vi.spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaryPage').mockImplementation(
+      async function (this: NodeLodyHistory, ...args) {
+        const page = await readPage.apply(this, args);
+        if (!changed && page.entries.some((row) => row.primary.businessId === 'raced-goal')) {
+          changed = true;
+          await peer.backend.applyHistoryAction({
+            kind: 'upsert-turn',
+            turn: {
+              ...nativeAssistant('raced-goal'),
+              items: [{ ...goal, status: 'active' }],
+            } as never,
+          });
+        }
+        return page;
       }
-      return page;
-    });
+    );
     expect(await fixture.backend.readLatestGoal?.()).toEqual({ ...goal, status: 'active' });
     expect(changed).toBe(true);
     expect(await fixture.backend.readLatestGoal?.()).toEqual({ ...goal, status: 'active' });

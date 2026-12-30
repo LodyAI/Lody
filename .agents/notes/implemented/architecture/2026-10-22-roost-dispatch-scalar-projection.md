@@ -32,18 +32,24 @@ earlier write/projection optimizations did not remove.
   identities and completed assistant evidence. An exact event cursor and count
   certify a complete projection. The private row cache is bounded and public
   results are detached. A changed foreign checkpoint invalidates cached rows.
-- Ordinary content edits advance the projection in the existing certified Native
+- Certified content edits with a cached base advance the projection in the existing certified Native
   derived-index transaction, comparing the previous projection marker. Scalar
-  changes update only affected rows. A deletion or an uncertified batch leaves
-  the old marker unusable until guarded index publication; it is never accepted
-  merely because the content command returned successfully.
+  changes update only affected rows. Deletions, oversized updates and uncertified
+  batches leave the old marker unusable until guarded index publication.
+- [Inspection has its own checkpoint](2026-12-30-roost-turn-control-isolation.md).
+  One message can expand to thousands of tool and permission keys. Roost Node
+  0.5.0 accepts 1,000 derived puts including the goal and head, and 1,001 changes
+  per index compare-and-write. If the complete dispatch update cannot fit in the
+  content transaction, the owner publishes it separately after verifying the
+  write cursor. Multi-batch updates and repairs compare a unique build marker
+  on every batch. Only the final write can certify the new projection.
 - A confirmed linear append contributes its certified position and physical
   reference. Forks, generation replacement, foreign events and uncertain coverage
   refuse incremental advancement. Missing, interrupted or malformed indexes are
-  reconstructed from coherent bounded pages under the existing owner write queue,
-  with a final event-cursor check before publishing the complete marker. Repair
-  visits old bodies once; a valid persisted index does not. This is derived-cache
-  repair, not another message format or compatibility reader.
+  reconstructed from coherent bounded pages outside the owner write queue.
+  Publication verifies the event cursor and the build marker. Consumers check
+  the generation and cursor again on reentry. Repair reads historical members.
+  A valid persisted index avoids this scan. Body formats stay unchanged.
 - Dispatch preserves chronological last-copy ownership, prepared-input activation,
   legacy unread inputs, refused/applied steer distinctions, imported replay
   exclusion, permanent missing-history exclusions and terminal repair evidence.

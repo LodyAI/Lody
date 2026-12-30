@@ -23,7 +23,7 @@ Lody 原来的按位置读取会从头部向后解析中间历史；在 1,000 �
 
 dispatch 行保存逻辑位置、业务身份及有序物理片段引用。同一投影
 （`apps/cli/src/session/roost-dispatch-index.ts`）还保存“位置到业务 ID”的键，
-复用已有原子 puts/checkpoint 边界。checkpoint 版本 2 认证
+复用已有原子 puts/checkpoint 边界。checkpoint 版本 3 认证
 这些键已完整，不保留旧 checkpoint reader。重建与其他投影表一同清理、恢复位置表，
 完成后才发布标记。
 
@@ -49,7 +49,7 @@ owner，也不改变写入成功语义。
 
 相同 checkpoint 下的位置映射消除了随历史长度增长的正文遍历。它没有使用有损摘要、
 改变 seal 或信任未校验缓存。完整索引不可用时仍走现有分页读取。
-没有增加旧正文格式读取器或迁移。早于 version 2 的位置 checkpoint 不受认证；
+没有增加旧正文格式读取器或迁移。早于 version 3 的位置 checkpoint 不受认证；
 现有 dispatch 修复会重建派生索引，不删除权威历史。
 
 ### 固定前缀读页

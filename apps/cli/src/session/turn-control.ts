@@ -124,7 +124,6 @@ export interface CancelTurnPorts<T, E = never> {
     sessionId: SessionId,
     turnId: string
   ) => Effect.Effect<InactiveStopOutcome<T>, E>;
-  readonly clearCancelRequestBestEffort: (sessionId: SessionId) => Effect.Effect<void>;
 }
 
 const pendingInputForReason = (
@@ -336,6 +335,19 @@ export const cancelTurnWorkflow = Effect.fn('TurnControl.cancelTurn')(function* 
 
   yield* ports.onStopRequested(sessionId, turnId);
 
+  // The pause transaction already covered the immediate automatic continuation.
+  // Re-submitting its cancel ID for a different execution would conflict with
+  // that receipt. Never follow another successor or look up a replacement.
+  const signal = Effect.fnUntraced(function* (handle: TurnHandle<T>, target: string) {
+    if (handle !== registry.getExact(sessionId, target)) return { success: true } as const;
+    if (target !== turnId) yield* ports.onStopRequested(sessionId, target);
+    const verdict = yield* handle.stop(target, reason);
+    if (verdict._tag === 'Signaled') {
+      yield* ports.applyActiveStop(handle, verdict.phase, verdict.firstStop, reason);
+    }
+    return { success: true } as const;
+  });
+
   const initialHandle = registry.getExact(sessionId, turnId);
   if (initialHandle) {
     const prep = yield* ports.prepareActiveStop(initialHandle, turnId);
@@ -350,16 +362,9 @@ export const cancelTurnWorkflow = Effect.fn('TurnControl.cancelTurn')(function* 
         return { success: false, error: prep.error };
       }
       case 'RedirectToSuccessor':
-        return yield* cancelTurnWorkflow(registry, { ...request, turnId: prep.turnId }, ports);
-      case 'Proceed': {
-        const verdict = yield* initialHandle.stop(turnId, reason);
-        if (verdict._tag === 'Signaled') {
-          yield* ports.applyActiveStop(initialHandle, verdict.phase, verdict.firstStop, reason);
-          return { success: true };
-        }
-        yield* ports.clearCancelRequestBestEffort(sessionId);
-        return { success: true };
-      }
+        return yield* signal(prep.successor, prep.turnId);
+      case 'Proceed':
+        return yield* signal(initialHandle, turnId);
     }
   }
 
@@ -368,9 +373,8 @@ export const cancelTurnWorkflow = Effect.fn('TurnControl.cancelTurn')(function* 
     case 'Paused':
       return { success: true };
     case 'RedirectToSuccessor':
-      return yield* cancelTurnWorkflow(registry, { ...request, turnId: inactive.turnId }, ports);
+      return yield* signal(inactive.successor, inactive.turnId);
     case 'NotLive':
-      yield* ports.clearCancelRequestBestEffort(sessionId);
       return { success: true };
   }
 });

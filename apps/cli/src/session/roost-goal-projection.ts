@@ -57,9 +57,10 @@ export const projectChangedGoal = (
 export const readGoalProjection = async (
   host: RoostNodeStream,
   cursor: bigint,
-  count: number
+  count: number,
+  signal?: AbortSignal
 ): Promise<RoostGoalProjection | undefined> => {
-  const [bytes] = await host.readIndex([key]);
+  const [bytes] = await host.readIndex([key], { signal });
   if (!bytes) return undefined;
   try {
     const value = toApplicationJson(decodeJson(bytes));
@@ -96,9 +97,11 @@ export const goalProjectionPut = (cursor: bigint, latest: RoostGoalProjection): 
 export const writeGoalProjection = (
   host: RoostNodeStream,
   cursor: bigint,
-  latest: RoostGoalProjection
+  latest: RoostGoalProjection,
+  signal?: AbortSignal
 ) =>
   host.writeBatch([], {
+    signal,
     expectedEventCursor: cursor,
     // This projection adds no history event or command receipt. A failed CAS
     // leaves it absent/stale; the next guarded edit reads authoritative history.

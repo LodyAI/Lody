@@ -144,9 +144,6 @@ describe('SessionExecutionService', () => {
         processingUserMsgId: undefined,
       });
       expect(sessionDoc.setStatus).toHaveBeenCalledWith(SessionStatusFactory.idle());
-      expect(upsertDocMeta).toHaveBeenCalledWith('session-session-dead', {
-        lastCanceledTurn: undefined,
-      });
     });
 
     it('wakes the queue after an explicit interrupt closes an orphan', async () => {
@@ -292,9 +289,6 @@ describe('SessionExecutionService', () => {
         lastHandledUserMsgId: 'turn-running-1',
         processingUserMsgId: undefined,
       });
-      expect(upsertDocMeta).toHaveBeenCalledWith('session-session-queued-cancel', {
-        lastCanceledTurn: undefined,
-      });
     }
   );
 
@@ -411,7 +405,7 @@ describe('SessionExecutionService', () => {
 
   // #3339: a Stop whose pre-cancel awaits outlive turn A must never cancel an idle
   // ACP session, corrupt a newly started turn B, or fail on best-effort meta cleanup.
-  it.each(['without-inbox', 'with-inbox', 'clear-cancel-fails'] as const)(
+  it.each(['without-inbox', 'with-inbox'] as const)(
     'does not cancel an idle ACP or successor turn when turn A finishes during pre-cancel awaits (%s)',
     async (mode) => {
       const sessionId = `session-stale-await-${mode}` as SessionId;
@@ -419,8 +413,8 @@ describe('SessionExecutionService', () => {
       const finishPromptA = createDeferred<void>();
       const promptBStarted = createDeferred<void>();
       const finishPromptB = createDeferred<void>();
-      const queueReadEntered = createDeferred<void>();
-      const allowQueueRead = createDeferred<void>();
+      const pauseEntered = createDeferred<void>();
+      const allowPause = createDeferred<void>();
       let promptCalls = 0;
       let cancelCalls = 0;
 
@@ -439,15 +433,11 @@ describe('SessionExecutionService', () => {
         f.client.cancel = async () => {
           cancelCalls += 1;
         };
-        const originalGetQueue = f.doc.getMessageQueue.bind(f.doc);
-        let interceptQueue = true;
-        f.doc.getMessageQueue = async () => {
-          if (interceptQueue) {
-            interceptQueue = false;
-            queueReadEntered.resolve();
-            await allowQueueRead.promise;
-          }
-          return await originalGetQueue();
+        const pause = f.bridge.pause;
+        f.bridge.pause = async (...args) => {
+          pauseEntered.resolve();
+          await allowPause.promise;
+          return pause(...args);
         };
         try {
           await f.accept();
@@ -463,21 +453,21 @@ describe('SessionExecutionService', () => {
             turnId: turnAId,
             cancelId: 'stop-a',
           });
-          await queueReadEntered.promise;
+          await pauseEntered.promise;
 
           // Turn A finishes cleanly while cancelSession(A) awaits pendingInboxInputIds.
           finishPromptA.resolve();
           await turnA;
           expect(f.service.getExecutionSnapshot(f.message.sessionId).hasActiveTurn).toBe(false);
 
-          allowQueueRead.resolve();
+          allowPause.resolve();
           await expect(stopping).resolves.toEqual({ success: true });
           expect(cancelCalls).toBe(0);
           expect(f.service.getExecutionSnapshot(f.message.sessionId).hasActiveTurn).toBe(false);
         } finally {
           finishPromptA.resolve();
           finishPromptB.resolve();
-          allowQueueRead.resolve();
+          allowPause.resolve();
           await f.close();
         }
         return;
@@ -489,9 +479,6 @@ describe('SessionExecutionService', () => {
         { id: 'user-b', role: 'user', status: 'pending', items: [], timestamp: 't1' },
       ];
       const upsertDocMeta = vi.fn(async (_id: string, patch: Partial<SessionMeta>) => {
-        if (mode === 'clear-cancel-fails' && 'lastCanceledTurn' in patch) {
-          throw new Error('SQLITE_BUSY');
-        }
         meta = { ...meta, ...patch };
       });
       const sessionDoc = withHistoryPort({
@@ -509,8 +496,8 @@ describe('SessionExecutionService', () => {
         getMessageQueue: vi.fn(async () => {
           if (interceptQueue) {
             interceptQueue = false;
-            queueReadEntered.resolve();
-            await allowQueueRead.promise;
+            pauseEntered.resolve();
+            await allowPause.promise;
           }
           return [];
         }),
@@ -590,7 +577,7 @@ describe('SessionExecutionService', () => {
         workspaceId: 'workspace-1' as WorkspaceId,
         turnId: 'assistant:user-a',
       });
-      await queueReadEntered.promise;
+      await pauseEntered.promise;
 
       // Turn A finishes and Turn B starts on the reused ACP session while Stop(A) is suspended.
       finishPromptA.resolve();
@@ -609,8 +596,9 @@ describe('SessionExecutionService', () => {
         userEmail: 'user@example.com',
       });
       await promptBStarted.promise;
+      meta.lastCanceledTurn = 'cancel-request:new-stop';
 
-      allowQueueRead.resolve();
+      allowPause.resolve();
       await expect(stopping).resolves.toEqual({ success: true });
       expect(cancelCalls).toBe(0);
       expect(service.getExecutionSnapshot(sessionId)).toMatchObject({
@@ -618,9 +606,7 @@ describe('SessionExecutionService', () => {
         activeTurnId: 'assistant:user-b',
       });
       expect(history.find((entry) => entry.id === 'user-b')?.status).not.toBe('canceled');
-      if (mode === 'without-inbox') {
-        expect(meta.lastCanceledTurn).toBeUndefined();
-      }
+      expect(meta.lastCanceledTurn).toBe('cancel-request:new-stop');
 
       finishPromptB.resolve();
       await turnB;

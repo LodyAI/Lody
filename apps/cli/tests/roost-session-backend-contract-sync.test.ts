@@ -201,6 +201,39 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     expect(read.turn.items).not.toHaveProperty('1.run.items.0.content');
   });
 
+  it('finishes an unbound multi-chunk ACP flush without replaying the committed prefix during index failure', async () => {
+    const { backend } = await nativeFixture();
+    await backend.appendHistoryTurn(nativeUser('multi-u'));
+    await backend.appendHistoryTurn({ ...nativeAssistant('multi-a'), userTurnId: 'multi-u' });
+    vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockRejectedValue(
+      new Error('No inspection index')
+    );
+    const contents = Array.from({ length: 61 }, (_, i) => ({
+      type: 'text' as const,
+      text: `${i}.`,
+    }));
+    const input = { contents, operationIds: contents.map((c) => c.text) };
+    await backend.applyAgentBatch(input);
+    await backend.applyAgentBatch(input);
+    await backend.applyHistoryAction({ kind: 'finish-assistant', turnId: 'multi-a', endedAt: 708 });
+    const turn = await backend.readTurn('multi-a');
+    expect(turn).toMatchObject({ state: 'ready', turn: { finished: true, endedAt: 708 } });
+    if (turn.state === 'ready')
+      expect(
+        (turn.turn.items ?? [])
+          .flatMap((item) =>
+            item &&
+            typeof item === 'object' &&
+            'type' in item &&
+            item.type === 'text' &&
+            'text' in item
+              ? [item.text]
+              : []
+          )
+          .join('')
+      ).toBe(contents.map((c) => c.text).join(''));
+  });
+
   it('keeps retained projections isolated and refreshes peer corrections before a local patch', async () => {
     let fixture = await nativeFixture();
     const id = fixture.doc.sessionId;
@@ -1469,36 +1502,34 @@ describe('Production Roost history semantics (projections, patches and goals)', 
       const batch = await foreignStream.pullPendingBatch({ remoteId }, { partial: false });
       expect(batch?.items.length).toBeGreaterThanOrEqual(2);
 
-      const originalRebuild = RoostDispatchIndex.prototype.rebuild;
-      let injected = false;
+      // Empty-stream warming runs outside initialization. Hold its first
+      // snapshot explicitly while a second writer imports the foreign turn.
+      const warming = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const rebuild = RoostDispatchIndex.prototype.rebuild;
       const rebuildSpy = vi
         .spyOn(RoostDispatchIndex.prototype, 'rebuild')
-        .mockImplementation(
-          async function (this: RoostDispatchIndex, cursor, count, pages, verify) {
-            if (!injected) {
-              injected = true;
-              const imported = await importerClient
-                .stream(canonicalStreamId)
-                .importRemoteBatch({ remoteId }, { items: batch!.items, partial: false });
-              expect(imported.report.statuses.every((s) => s.kind !== 'rejected')).toBe(true);
-              await importerClient.stream(canonicalStreamId).writeBatch([], {
-                indexPuts: [
-                  {
-                    table: 'lody_streams_explicit_synced_v1',
-                    key: remoteId,
-                    value: new Uint8Array([1]),
-                  },
-                ],
-              });
-            }
-            return originalRebuild.call(this, cursor, count, pages, verify);
-          }
-        );
-
+        .mockImplementationOnce(async function (this: RoostDispatchIndex, ...args) {
+          warming.resolve();
+          await resume.promise;
+          return rebuild.apply(this, args);
+        });
       let fixture: Awaited<ReturnType<typeof nativeFixture>> | undefined;
       try {
         fixture = await nativeFixture(sessionId, false, undefined, undefined, workspaceId);
-        expect(injected).toBe(true);
+        await warming.promise;
+        const importer = importerClient.stream(canonicalStreamId);
+        const imported = await importer.importRemoteBatch(
+          { remoteId },
+          { items: batch!.items, partial: false }
+        );
+        expect(imported.report.statuses.every((s) => s.kind !== 'rejected')).toBe(true);
+        await importer.writeBatch([], {
+          indexPuts: [
+            { table: 'lody_streams_explicit_synced_v1', key: remoteId, value: new Uint8Array([1]) },
+          ],
+        });
+        resume.resolve();
         await fixture.backend.initialize({ skipAutoRead: false });
         const after = await fixture.backend.readHistory();
         expect(after).toHaveLength(1);
@@ -1507,6 +1538,7 @@ describe('Production Roost history semantics (projections, patches and goals)', 
         expect((after[0] as { status?: string }).status).toBe('seen');
         expect((after[0] as { read?: boolean }).read).toBe(true);
       } finally {
+        resume.resolve();
         rebuildSpy.mockRestore();
         await fixture?.close();
       }

@@ -114,6 +114,8 @@ import {
   type InboxBatch,
   type InboxInput,
   type InboxScope,
+  type InboxTurnBinding,
+  type InboxTurnDecision,
 } from '@/orchestration/inbox/model';
 import { sessionExecutionResource } from '@/orchestration/platform/session-resources';
 import { TURN_BUDGETS } from './turn-budgets';
@@ -517,10 +519,16 @@ type TurnInvocation = {
 
 type SessionStopFailurePhase = 'cancel' | 'timeout' | 'terminate';
 
+type TurnHistoryProgress = 'unchanged' | 'repaired' | 'notice-pending';
+
 type TurnRuntimeState = {
   readonly handle: TurnHandle<TurnRuntimeState>;
   pluginStopReason?: PluginStopReason;
   sessionId: SessionId;
+  readonly sessionDoc: SessionDocument;
+  historyPort?: SessionBackend['turnSettlement'];
+  historyBinding?: InboxTurnBinding;
+  historyDecision?: InboxTurnDecision;
   /** Logical chain tail exposed to Web, cancel, and optimistic steer validation. */
   readonly turnId: string;
   userTurnId?: string;
@@ -626,6 +634,55 @@ export type SessionExecutionSnapshot = {
    */
   releaseBlocked?: { reason: string };
 };
+
+/** A bound failure may outlive its writer. Keep the provider detail in
+ * history only, and derive the same notice ID from the durable binding. */
+export function buildChatFailureNotice(
+  reason: ChatFailedReason,
+  message?: string,
+  code?: ChatFailedCode,
+  meta?: { resetAt?: string; resetAtEpochSeconds?: number },
+  decision?: InboxTurnDecision
+): SessionHistoryInput {
+  const noticeId = decision
+    ? createHash('sha256')
+        .update(
+          JSON.stringify([
+            decision.generation,
+            decision.sessionId,
+            decision.executionId,
+            decision.inputId,
+            decision.assistantId,
+          ])
+        )
+        .digest('hex')
+    : randomUUID();
+  type SessionHistoryItemInput = NonNullable<SessionHistoryInput['items']>[number];
+  const noticeItem: SessionHistoryItemInput = {
+    type: 'system_notice',
+    text: undefined,
+    name: 'chat_failed',
+    meta: {
+      reason,
+      ...(code ? { code } : {}),
+      message,
+      ...(meta?.resetAt ? { resetAt: meta.resetAt } : {}),
+      ...(meta?.resetAtEpochSeconds !== undefined
+        ? { resetAtEpochSeconds: meta.resetAtEpochSeconds }
+        : {}),
+    },
+  };
+  return {
+    id: `system-notice-${noticeId}`,
+    ...(decision ? { userTurnId: decision.inputId } : {}),
+    role: 'system',
+    timestamp: (decision ? new Date(decision.endedAt) : new Date()).toISOString(),
+    read: undefined,
+    userId: undefined,
+    fileDiff: [],
+    items: [noticeItem],
+  };
+}
 
 const describeReleaseFailure = (failure: unknown): string =>
   Cause.isCause(failure)
@@ -1472,6 +1529,37 @@ export class SessionExecutionService {
     this.onInboxReleased = onReleased;
     this.notificationWork = notificationWork;
   }
+  private async acceptPublishedInput(
+    inbox: OperationInboxLegacy,
+    doc: SessionDocument,
+    input: InboxInput
+  ) {
+    const backend = await createSessionBackend(doc);
+    if (
+      !backend.turnSettlement ||
+      inbox.inputKind(input, input.inputId) ||
+      inbox.inputCanceled(input.workspaceId, input.sessionId, input.inputId)
+    )
+      return inbox.accept(input);
+    const boundary = inbox.stopBoundary(input.sessionId);
+    const membership = boundary
+      ? await backend.turnSettlement.membershipAt(input.inputId, boundary)
+      : 'later';
+    return inbox.accept({
+      ...input,
+      stopObservation: { cancelId: boundary?.cancelId ?? null, membership },
+    });
+  }
+  private stopInputs(
+    doc: SessionDocument,
+    targetTurnId: string,
+    port = doc.getSessionBackend?.()?.turnSettlement
+  ) {
+    const ids = doc.stopInputIds();
+    const boundary = port?.boundary;
+    return boundary ? { ids, boundary, targetTurnId } : ids;
+  }
+
   async acceptInboxHumanInput(args: {
     sessionId: SessionId;
     inputId: string;
@@ -1494,15 +1582,15 @@ export class SessionExecutionService {
           await this.abandonInboxInput(args.sessionId, args.inputId);
         return;
       }
+      await this.acceptPublishedInput(this.operationInbox, doc, {
+        workspaceId: this.deps.workspaceId,
+        sessionId: args.sessionId,
+        userId: args.userId,
+        inputId: args.inputId,
+        kind: 'human',
+        config: args.config,
+      });
     }
-    await this.operationInbox?.accept({
-      workspaceId: this.deps.workspaceId,
-      sessionId: args.sessionId,
-      userId: args.userId,
-      inputId: args.inputId,
-      kind: 'human',
-      config: args.config,
-    });
   }
   async abandonInboxInput(sessionId: SessionId, inputId: string): Promise<void> {
     await this.operationInbox?.abandonInput(this.deps.workspaceId, sessionId, inputId);
@@ -2866,7 +2954,10 @@ export class SessionExecutionService {
         Effect.runSync(runtime.handle.advanceTurn(nextTurnId));
         runtime.workspaceFinalizationDeadlineMs = undefined;
         runtime.userTurnId = options.userTurnId;
+        runtime.historyBinding = undefined;
+        runtime.historyDecision = undefined;
         try {
+          await this.bindTurnHistory(runtime, true);
           await this.deps.createAssistantEntryForTurn(
             options.sessionId,
             sessionDoc,
@@ -3636,13 +3727,14 @@ export class SessionExecutionService {
   private createTurnRuntime(
     options: Pick<
       VisibleSessionTurnOptions,
-      'sessionId' | 'session' | 'userTurnId' | 'invocation' | 'goalControl'
+      'sessionId' | 'sessionDoc' | 'session' | 'userTurnId' | 'invocation' | 'goalControl'
     > & { handle: TurnHandle<TurnRuntimeState> }
   ): TurnRuntimeState {
     const { handle } = options;
     return {
       handle,
       sessionId: options.sessionId,
+      sessionDoc: options.sessionDoc,
       get turnId() {
         return handle.turnId;
       },
@@ -3738,7 +3830,7 @@ export class SessionExecutionService {
   private registerTurnRuntime(
     options: Pick<
       VisibleSessionTurnOptions,
-      'sessionId' | 'session' | 'userTurnId' | 'invocation' | 'goalControl'
+      'sessionId' | 'sessionDoc' | 'session' | 'userTurnId' | 'invocation' | 'goalControl'
     > & { turnId: string }
   ): TurnRuntimeState | undefined {
     const handle = Effect.runSync(
@@ -4371,6 +4463,7 @@ export class SessionExecutionService {
     return Effect.gen(function* () {
       if (runtime) {
         runtime.cancelFinalized = true;
+        if (!runtime.interruptedByProcessEnd) self.decideTurnHistory(runtime, 'canceled');
         yield* runtime.handle.stopAnyTurn({ _tag: 'InternalAbort', pendingInput: 'preserve' });
         runtime.steerWaitController?.abort();
       }
@@ -4463,11 +4556,6 @@ export class SessionExecutionService {
         'Failed to set cancelled turn status to idle',
         self.tryPromise(() => options.sessionDoc.setStatus(SessionStatusFactory.idle()))
       );
-      yield* self.ignoreWithWarning(
-        options.sessionId,
-        'Failed to clear cancel request',
-        self.tryPromise(() => self.clearCancelRequest(options.sessionId))
-      );
 
       const sessionToDrain = options.session;
       if (sessionToDrain && !options.terminateSession) {
@@ -4539,14 +4627,14 @@ export class SessionExecutionService {
     runtime.prePromptFailureRecorded = true;
     const message = describeSessionStartFailure(runtime.startStage, formatReportedError(error));
     if (isGitExecutableNotFoundError(error)) {
-      await this.deps.recordChatFailure(
+      await this.recordTurnFailure(
         sessionDoc,
         'turn_pre_prompt_failed',
         message,
         GIT_EXECUTABLE_NOT_FOUND_CODE
       );
     } else {
-      await this.deps.recordChatFailure(sessionDoc, 'turn_pre_prompt_failed', message);
+      await this.recordTurnFailure(sessionDoc, 'turn_pre_prompt_failed', message);
     }
     this.deps.logger.debug(
       `[${sessionId}] Recorded pre-prompt failure notice for turn ${runtime.turnId}`
@@ -5313,7 +5401,6 @@ export class SessionExecutionService {
     }
     await options.sessionDoc.setStatus(SessionStatusFactory.idle());
     await this.markDispatchCancelled(options.sessionId, options.sessionDoc, options.userTurnId);
-    await this.clearCancelRequest(options.sessionId);
     return true;
   }
 
@@ -5349,7 +5436,14 @@ export class SessionExecutionService {
     const markFailedOnce = async () => {
       if (!options.userTurnId || markedFailed) return;
       markedFailed = true;
-      await this.markTurnFailed(options.sessionId, options.sessionDoc, options.userTurnId);
+      try {
+        await this.markTurnFailed(options.sessionId, options.sessionDoc, options.userTurnId);
+      } catch (error) {
+        if (!options.runtime.historyDecision) throw error;
+        this.deps.logger.warn(
+          `[${options.sessionId}] Failed turn needs history repair: ${formatErrorMessage(error)}`
+        );
+      }
     };
     try {
       await this.handleTurnError(options.sessionId, options.sessionDoc, options.error, {
@@ -5523,6 +5617,24 @@ export class SessionExecutionService {
     );
   }
 
+  private async recordTurnFailure(
+    ...args: Parameters<SessionExecutionServiceDeps['recordChatFailure']>
+  ) {
+    const [doc, reason, message, code, meta] = args;
+    const runtime = this.turnControl.get(doc.sessionId)?.data;
+    const decision = runtime?.historyDecision;
+    if (
+      !runtime?.historyPort ||
+      (decision?.status !== 'failed' && decision?.status !== 'delivery_unknown')
+    )
+      return this.deps.recordChatFailure(...args);
+    await this.deps.awaitTurnHistoryGate?.(doc.sessionId);
+    await runtime.historyPort.ensureFailureNotice(
+      decision.generation,
+      buildChatFailureNotice(reason, message, code, meta, decision)
+    );
+  }
+
   private async handleTurnError(
     sessionId: SessionId,
     sessionDoc: SessionDocument,
@@ -5544,11 +5656,11 @@ export class SessionExecutionService {
     ) => {
       try {
         if (code === undefined && meta === undefined) {
-          await this.deps.recordChatFailure(sessionDoc, reason, message);
+          await this.recordTurnFailure(sessionDoc, reason, message);
         } else if (meta === undefined) {
-          await this.deps.recordChatFailure(sessionDoc, reason, message, code);
+          await this.recordTurnFailure(sessionDoc, reason, message, code);
         } else {
-          await this.deps.recordChatFailure(sessionDoc, reason, message, code, meta);
+          await this.recordTurnFailure(sessionDoc, reason, message, code, meta);
         }
       } catch (noticeError) {
         this.deps.logger.warn(
@@ -5812,6 +5924,16 @@ export class SessionExecutionService {
 
   private async finalizeTurn(ctx: FinalizeTurnContext): Promise<void> {
     const { sessionId, sessionDoc, turnId } = ctx;
+    const runtime = this.getTurnRuntime(sessionId, turnId);
+    if (runtime)
+      this.decideTurnHistory(
+        runtime,
+        ctx.stopReason === 'cancelled'
+          ? 'canceled'
+          : ctx.producedOutput === false
+            ? 'failed'
+            : 'handled'
+      );
     const completedConfigId = ctx.session.getAgentIdentity?.()?.agentConfigId;
     if (completedConfigId) this.providerQuotaRefresh.invalidate(completedConfigId);
     await this.runTurnFinalizationStage(sessionId, turnId, 'finalizeACPState', () =>
@@ -6107,7 +6229,11 @@ export class SessionExecutionService {
             }
         : undefined;
     try {
-      if (inboxInput && inboxInput.kind !== 'automatic' && !(await inbox!.accept(inboxInput))) {
+      if (
+        inboxInput &&
+        inboxInput.kind !== 'automatic' &&
+        !(await this.acceptPublishedInput(inbox!, sessionDoc, inboxInput))
+      ) {
         releaseConflict();
         span.end({ outcome: 'inbox-paused' });
         return 'inbox-paused';
@@ -6432,9 +6558,12 @@ export class SessionExecutionService {
               if (cancelOptions?.terminateSession) {
                 runtime.terminateSessionOnCancel = true;
               }
-              const userTurnWasCancelled = yield* self.tryPromise(() =>
-                self.isUserTurnCancelled(sessionDoc, runtime.userTurnId)
-              );
+              const userTurnWasCancelled =
+                !runtime.cancelRequested &&
+                !runtime.historyDecision &&
+                (yield* self.tryPromise(() =>
+                  self.isUserTurnCancelled(sessionDoc, runtime.userTurnId)
+                ));
               if (!runtime.cancelRequested && !userTurnWasCancelled) {
                 // A completed create/restore fence must not override a later
                 // keep cancellation after a replacement has been prepared.
@@ -6466,6 +6595,8 @@ export class SessionExecutionService {
                 effectiveErrorContext = openOptions.unhandledErrorContext;
               }
               const wasOpened = assistantEntryOpened;
+              if (!wasOpened && assistantEntryParentTurnId === runtime.userTurnId)
+                yield* self.tryPromise(() => self.bindTurnHistory(runtime));
               yield* self.tryPromise(() =>
                 traceAsync(
                   self.deps.logger,
@@ -6749,6 +6880,8 @@ export class SessionExecutionService {
                               )
                                 throw new Error('AUTOMATION_NATIVE_COMPACT_UNAVAILABLE');
                             }
+                            if (runtime.historyBinding)
+                              self.operationInbox!.bindTurn(runtime.historyBinding, true);
                             runtime.promptStarted = true;
                             runtime.submissionOutcome = undefined;
                             const raw = agentClient.prompt(acpSessionId, promptBlocks, {
@@ -7037,6 +7170,15 @@ export class SessionExecutionService {
     errorContext: VisibleSessionTurnUnhandledErrorContext;
   }): Promise<string> {
     const { sessionId, sessionDoc, runtime, error, errorContext } = options;
+    // The provider has already returned and the exact pair has a durable
+    // verdict. A failure writing that verdict must not invent a failed chat.
+    if (runtime.historyDecision?.status === 'handled') {
+      runtime.notificationOutcome = { kind: 'succeeded' };
+      this.deps.logger.warn(
+        `[${sessionId}] Completed turn ${runtime.turnId} needs finalization: ${formatErrorMessage(error)}`
+      );
+      return 'completed';
+    }
     if (error instanceof SessionTurnExecutionDeferred) return 'execution-deferred';
     if (isSessionTurnClaimContended(error)) {
       return 'claim-contended';
@@ -7061,10 +7203,13 @@ export class SessionExecutionService {
       isSessionTurnCancelled(error) ||
       runtime.cancelFinalized ||
       runtime.cancelRequested ||
-      (await this.isUserTurnCancelled(sessionDoc, runtime.userTurnId))
+      (!runtime.historyBinding && (await this.isUserTurnCancelled(sessionDoc, runtime.userTurnId)))
     ) {
       const explicitlyCancelled =
-        runtime.cancelRequested || (await this.isUserTurnCancelled(sessionDoc, runtime.userTurnId));
+        runtime.cancelRequested ||
+        runtime.historyDecision?.status === 'canceled' ||
+        (!runtime.historyBinding &&
+          (await this.isUserTurnCancelled(sessionDoc, runtime.userTurnId)));
       runtime.notificationOutcome = explicitlyCancelled
         ? { kind: 'cancelled' }
         : { kind: 'unknown', code: 'execution_interrupted' };
@@ -7087,6 +7232,14 @@ export class SessionExecutionService {
             kind: 'failed',
             code: parsedError ? mapACPErrorToFailureReason(parsedError) : errorContext.code,
           };
+    // An explicit transport verdict cannot establish whether the prompt
+    // reached the provider. Preserve it through late Stop and history repair.
+    this.decideTurnHistory(
+      runtime,
+      runtime.promptStarted && submissionClassification.outcome?.status === 'transport_ambiguous'
+        ? 'delivery_unknown'
+        : 'failed'
+    );
     await this.handleVisibleTurnUnhandledError({
       sessionId,
       sessionDoc,
@@ -7314,6 +7467,20 @@ export class SessionExecutionService {
         }
         if (inboxInput || runtime.releaseFailure) {
           this.freeTurnSlot(runtime);
+          // A dispatch check may still be waiting on an unrelated projection.
+          // Verify/repair the pair independently, after releasing the live slot.
+          if (
+            runtime.historyBinding &&
+            !runtime.releaseFailure &&
+            !this.shutdownAbort.signal.aborted
+          ) {
+            void this.ownBookkeeping(
+              sessionId,
+              this.repairTurnHistory(sessionId, sessionDoc).finally(() =>
+                this.onInboxReleased?.(sessionId)
+              )
+            );
+          }
           if (inbox && outcome !== 'execution-deferred') {
             await inbox!
               .wake()
@@ -7660,7 +7827,11 @@ export class SessionExecutionService {
     )
       return undefined;
     // Stop can arrive while history/Inbox settlement is awaiting I/O.
-    if (runtime.cancelRequested && !runtime.initializationStalled)
+    if (
+      runtime.cancelRequested &&
+      !runtime.initializationStalled &&
+      (!runtime.historyDecision || runtime.historyDecision.status === 'canceled')
+    )
       runtime.notificationOutcome = { kind: 'cancelled' };
     else if (runtime.releaseFailure && runtime.notificationOutcome.kind !== 'cancelled')
       runtime.notificationOutcome = { kind: 'unknown', code: 'execution_release_failed' };
@@ -7732,7 +7903,7 @@ export class SessionExecutionService {
   private async setUserTurnStatus(
     backend: SessionBackend,
     userTurnId: string,
-    status: 'pending' | 'seen' | 'processing' | 'handled' | 'failed' | 'canceled',
+    status: 'pending' | 'seen' | 'processing' | InboxTurnDecision['status'],
     cancellationReason?: 'user_stop' | 'machine_update'
   ): Promise<boolean> {
     let matched = false;
@@ -7752,14 +7923,14 @@ export class SessionExecutionService {
   /** Per-session record of terminal turn statuses whose history entry was absent at write time. */
   private readonly terminalTurnStatusWithoutEntry = new Map<
     SessionId,
-    Map<string, 'handled' | 'failed' | 'canceled'>
+    Map<string, InboxTurnDecision['status']>
   >();
   private static readonly TERMINAL_TURN_RECORD_LIMIT = 16;
 
   private recordTerminalTurnWithoutEntry(
     sessionId: SessionId,
     userTurnId: string,
-    status: 'handled' | 'failed' | 'canceled'
+    status: InboxTurnDecision['status']
   ): void {
     let records = this.terminalTurnStatusWithoutEntry.get(sessionId);
     if (!records) {
@@ -7775,17 +7946,176 @@ export class SessionExecutionService {
     }
   }
 
+  private async bindTurnHistory(runtime: TurnRuntimeState, submitted = false) {
+    const inbox = this.operationInbox,
+      owner = runtime.inboxOwner,
+      inputId = runtime.userTurnId;
+    if (!inbox || !owner || !inputId || owner.input?.inputId !== inputId) return;
+    const backend = await createSessionBackend(runtime.sessionDoc);
+    if (!backend.turnSettlement) return;
+    const binding = {
+      sessionId: runtime.sessionId,
+      executionId: owner.id,
+      inputId,
+      assistantId: runtime.turnId,
+      generation: backend.turnSettlement.generation,
+    };
+    inbox.bindTurn(binding, submitted);
+    runtime.historyPort = backend.turnSettlement;
+    runtime.historyBinding = binding;
+  }
+
+  private decideTurnHistory(runtime: TurnRuntimeState, status: InboxTurnDecision['status']) {
+    const binding = runtime.historyBinding;
+    if (!binding || !this.operationInbox) return;
+    if (!runtime.historyDecision) {
+      try {
+        runtime.historyDecision = this.operationInbox.decideTurn({
+          ...binding,
+          status,
+          endedAt: getServerNow(),
+        });
+      } catch (error) {
+        // Loss of control storage cannot prevent the independent direct write
+        // or physical release. The caller must not infer a durable receipt.
+        this.deps.logger.error(
+          `[${runtime.sessionId}] Failed to persist turn outcome: ${formatErrorMessage(error)}`
+        );
+      }
+    }
+    return runtime.historyDecision;
+  }
+
+  hasPendingTurnHistory(sessionId: SessionId): boolean {
+    try {
+      return (this.operationInbox?.pendingTurns(sessionId).length ?? 0) > 0;
+    } catch {
+      // Keep the watch active. The owned repair reports and retries a failed read.
+      return true;
+    }
+  }
+
+  /** Repair history, never execution. The rewrite lease excludes a new local
+   * claimant while checking the executor pointer. Producers own latestUserMsgId. */
+  repairTurnHistory(sessionId: SessionId, doc: SessionDocument): Promise<TurnHistoryProgress> {
+    const existing = this.historyRepairs.get(sessionId);
+    if (existing) return existing;
+    const inbox = this.operationInbox;
+    if (!inbox || this.liveTurnId(sessionId) != null) return Promise.resolve('unchanged');
+    const work = this.settlePendingHistory(inbox, sessionId, doc).finally(() => {
+      if (this.historyRepairs.get(sessionId) === work) this.historyRepairs.delete(sessionId);
+    });
+    this.historyRepairs.set(sessionId, work);
+    return work;
+  }
+
+  private readonly historyRepairs = new Map<SessionId, Promise<TurnHistoryProgress>>();
+
+  private async settlePendingHistory(
+    inbox: OperationInboxLegacy,
+    sessionId: SessionId,
+    doc: SessionDocument
+  ): Promise<TurnHistoryProgress> {
+    const pending = inbox.pendingTurns(sessionId);
+    if (!pending.length) return 'unchanged';
+    const release = this.tryAcquireSessionRewriteConflictLease(sessionId);
+    if (!release) return 'unchanged';
+    let changed = false;
+    try {
+      const backend = await createSessionBackend(doc);
+      if (!backend.turnSettlement || this.operationInbox !== inbox) return 'unchanged';
+      let firstFailure: { cause: unknown } | undefined;
+      let noticePending = false;
+      for (const decision of pending) {
+        if (this.operationInbox !== inbox) break;
+        try {
+          const result = await backend.turnSettlement.repair({
+            ...decision,
+            cancellationReason:
+              decision.status === 'canceled'
+                ? this.getInboxInputCancellationReason(sessionId, decision.inputId)
+                : undefined,
+          });
+          if (result === 'pending') {
+            this.recordTerminalTurnWithoutEntry(sessionId, decision.inputId, decision.status);
+            continue;
+          }
+          if (result !== 'superseded') {
+            const meta = await doc.getMetaState();
+            // One patch retires the matching processing claim and running
+            // state. No second metadata read can interleave a new claim.
+            if (meta?.processingUserMsgId === decision.inputId && this.operationInbox === inbox) {
+              await this.upsertSessionMeta(sessionId, {
+                status: SessionStatusFactory.idle(),
+                processingUserMsgId: undefined,
+                lastHandledUserMsgId: decision.inputId,
+                ...(decision.status === 'failed' ? { lastFailedUserMsgId: decision.inputId } : {}),
+              });
+              changed = true;
+            }
+            if (result === 'missing-input' || result === 'missing-pair')
+              this.recordTerminalTurnWithoutEntry(sessionId, decision.inputId, decision.status);
+            else this.clearTerminalUserTurnStatusWithoutEntry(sessionId, decision.inputId);
+            if (result !== 'settled') continue;
+            if (decision.status === 'failed' || decision.status === 'delivery_unknown') {
+              const uncertain = decision.status === 'delivery_unknown';
+              try {
+                await backend.turnSettlement.ensureFailureNotice(
+                  decision.generation,
+                  buildChatFailureNotice(
+                    uncertain ? 'agent_disconnected' : 'acp_unknown_error',
+                    uncertain
+                      ? 'The connection ended before the agent confirmed delivery.'
+                      : 'Turn execution failed.',
+                    undefined,
+                    undefined,
+                    decision
+                  )
+                );
+              } catch (cause) {
+                // The pair and its processing claim have settled. Retain the
+                // receipt for retry without fencing the next independent input.
+                this.deps.logger.warn(
+                  `[${sessionId}] Failure notice deferred: ${formatErrorMessage(cause)}`
+                );
+                noticePending = true;
+                continue;
+              }
+            }
+          } else this.clearTerminalUserTurnStatusWithoutEntry(sessionId, decision.inputId);
+          inbox.acknowledgeTurn(decision);
+          changed = true;
+        } catch (error) {
+          this.recordTerminalTurnWithoutEntry(sessionId, decision.inputId, decision.status);
+          firstFailure ??= { cause: error };
+        }
+      }
+      if (firstFailure) throw firstFailure.cause;
+      if (noticePending) return 'notice-pending';
+      return changed ? 'repaired' : 'unchanged';
+    } finally {
+      release();
+    }
+  }
+
   private async setTerminalUserTurnStatus(
     sessionId: SessionId,
     sessionDoc: SessionDocument,
     userTurnId: string,
-    status: 'handled' | 'failed' | 'canceled'
-  ): Promise<void> {
+    status: InboxTurnDecision['status']
+  ): Promise<InboxTurnDecision['status']> {
+    const runtime = this.turnControl.get(sessionId)?.data;
+    if (
+      runtime?.historyBinding?.inputId === userTurnId &&
+      runtime.inboxOwner?.input?.inputId === userTurnId
+    ) {
+      status = this.decideTurnHistory(runtime, status)?.status ?? status;
+    }
     const meta = await this.getSessionMeta(sessionId);
     const backend = await createSessionBackend(sessionDoc, meta);
     if (meta?.steerTurnStatuses?.[userTurnId] === 'processing') {
       await this.setSteerHistoryStatus(sessionId, sessionDoc, userTurnId, status);
-      return;
+      return status;
     }
     const matched = await this.setUserTurnStatus(
       backend,
@@ -7799,6 +8129,7 @@ export class SessionExecutionService {
     if (!matched) {
       this.recordTerminalTurnWithoutEntry(sessionId, userTurnId, status);
     }
+    return status;
   }
 
   /**
@@ -7808,7 +8139,7 @@ export class SessionExecutionService {
   recordTerminalUserTurnStatusWithoutEntry(
     sessionId: SessionId,
     userTurnId: string,
-    status: 'handled' | 'failed' | 'canceled'
+    status: InboxTurnDecision['status']
   ): void {
     this.recordTerminalTurnWithoutEntry(sessionId, userTurnId, status);
   }
@@ -7817,7 +8148,7 @@ export class SessionExecutionService {
   getTerminalUserTurnStatusWithoutEntry(
     sessionId: SessionId,
     userTurnId: string
-  ): 'handled' | 'failed' | 'canceled' | undefined {
+  ): InboxTurnDecision['status'] | undefined {
     return this.terminalTurnStatusWithoutEntry.get(sessionId)?.get(userTurnId);
   }
 
@@ -8012,20 +8343,6 @@ export class SessionExecutionService {
     await this.upsertSessionMeta(sessionId, {
       processingUserMsgId: undefined,
     });
-  }
-
-  private async clearCancelRequest(sessionId: SessionId): Promise<void> {
-    await this.upsertSessionMeta(sessionId, {
-      lastCanceledTurn: undefined,
-    });
-  }
-
-  private clearCancelRequestBestEffort(sessionId: SessionId): Effect.Effect<void, never, never> {
-    return this.ignoreWithWarning(
-      sessionId,
-      'Failed to clear cancel request',
-      this.tryPromise(() => this.clearCancelRequest(sessionId))
-    );
   }
 
   private async getSessionHistoryQuery(sessionDoc: SessionDocument) {
@@ -8232,6 +8549,16 @@ export class SessionExecutionService {
       return false;
     }
     const backend = await this.getSessionBackend(sessionDoc, sessionDoc.sessionId);
+    // A registered turn already knows its input. Do not rediscover unrelated
+    // candidates (or wait for their projection to be rebuilt) on every fence.
+    if (backend.kind === 'roost') {
+      const input = await backend.readTurn(userTurnId);
+      if (input.state === 'invalid' || input.state === 'unavailable')
+        throw new Error('Cannot verify the current input');
+      return (
+        input.state === 'ready' && input.turn.role === 'user' && input.turn.status === 'canceled'
+      );
+    }
     const history = await backend.readDispatchHistory([userTurnId]);
     return history.some(
       (entry) => entry.id === userTurnId && entry.role === 'user' && entry.status === 'canceled'
@@ -8312,7 +8639,7 @@ export class SessionExecutionService {
         'recording it as a failed turn instead of a silent completion'
     );
     this.captureTurnFailed(options.sessionId, options.turnId, 'agent_no_output', false);
-    await this.deps.recordChatFailure(
+    await this.recordTurnFailure(
       options.sessionDoc,
       'agent_no_output',
       SILENT_TURN_FAILURE_MESSAGE
@@ -8327,10 +8654,15 @@ export class SessionExecutionService {
     sessionDoc: SessionDocument,
     userTurnId: string
   ): Promise<void> {
-    await this.setTerminalUserTurnStatus(sessionId, sessionDoc, userTurnId, 'failed');
+    const status = await this.setTerminalUserTurnStatus(
+      sessionId,
+      sessionDoc,
+      userTurnId,
+      'failed'
+    );
     await this.upsertSessionMeta(sessionId, {
       lastHandledUserMsgId: userTurnId,
-      lastFailedUserMsgId: userTurnId,
+      ...(status === 'failed' ? { lastFailedUserMsgId: userTurnId } : {}),
       processingUserMsgId: undefined,
     });
   }
@@ -10637,25 +10969,6 @@ export class SessionExecutionService {
     }
   }
 
-  private async pendingInboxInputIds(sessionId: SessionId): Promise<string[]> {
-    const doc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
-    const backend = await createSessionBackend(doc);
-    const [history, queued] = await Promise.all([
-      backend.readDispatchHistory([]),
-      backend.getMessageQueue(),
-    ]);
-    return [
-      ...history
-        .filter(
-          (e) =>
-            e.role === 'user' &&
-            ['pending', 'seen', 'prepared', 'pending_apply'].includes(e.status ?? '')
-        )
-        .map((e) => e.id),
-      ...queued.map((e) => e.userTurnId?.trim() || `queued-${e.$cid}`),
-    ];
-  }
-
   private async pauseQueuedDrafts(sessionId: SessionId): Promise<void> {
     // Stop must not wait for a document join or a stalled preparation read.
     // The renderer also pauses its drafts before publishing the durable Stop marker.
@@ -10700,6 +11013,17 @@ export class SessionExecutionService {
   ): Promise<boolean> {
     if (this.liveTurnId(sessionId) != null) return false;
     // The lease excludes turn starts; ownership is rechecked after the read.
+    if (this.hasPendingTurnHistory(sessionId)) {
+      const doc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
+      await this.repairTurnHistory(sessionId, doc);
+      if (
+        this.liveTurnId(sessionId) != null ||
+        this.operationInbox
+          ?.pendingTurns(sessionId)
+          .some((decision) => !options.turnId || decision.assistantId === options.turnId)
+      )
+        return false;
+    }
     const releaseConflict = this.tryAcquireSessionRewriteConflictLease(sessionId);
     if (!releaseConflict) return false;
     try {
@@ -10843,18 +11167,27 @@ export class SessionExecutionService {
                   sessionId,
                   userId: stoppedRuntime.invocation.requesterUserId,
                 };
-                const pendingIds = await this.pendingInboxInputIds(sessionId);
                 try {
                   const paused = await this.operationInbox.pause(
                     scope,
                     stoppedRuntime.inboxOwner?.id ?? targetTurnId,
-                    pendingIds,
+                    () =>
+                      this.stopInputs(
+                        stoppedRuntime.sessionDoc,
+                        targetTurnId,
+                        stoppedRuntime.historyPort
+                      ),
                     message.cancelId
                   );
                   if (!paused) {
+                    if (!stoppedRuntime.inboxOwner && this.turnControl.get(sessionId) === handle)
+                      return {
+                        _tag: 'FailSafeAbort',
+                        error: 'Stop could not be saved before execution registration.',
+                      };
                     return { _tag: 'Reject', error: 'Execution changed before Stop.' };
                   }
-                  await this.retainStoppedQueue(sessionId);
+                  void this.ownBookkeeping(sessionId, this.retainStoppedQueue(sessionId));
                   const successor = this.turnControl.get(sessionId);
                   if (
                     successor &&
@@ -10954,15 +11287,21 @@ export class SessionExecutionService {
                 targetTurnId
               );
               if (this.operationInbox && target && pauseInbox) {
-                const pendingIds = await this.pendingInboxInputIds(targetSessionId);
+                const doc =
+                  this.deps.workspaceDocument.sessions?.get(targetSessionId) ??
+                  (await this.deps.workspaceDocument.getOrCreateSessionDoc(targetSessionId));
+                const port = (await createSessionBackend(doc)).turnSettlement;
                 const paused = await this.operationInbox.pause(
                   target,
                   target.executionId,
-                  pendingIds,
+                  () => this.stopInputs(doc, targetTurnId, port),
                   message.cancelId
                 );
                 if (paused) {
-                  await this.retainStoppedQueue(targetSessionId);
+                  void this.ownBookkeeping(
+                    targetSessionId,
+                    this.retainStoppedQueue(targetSessionId)
+                  );
                   const successor = this.turnControl.get(targetSessionId);
                   if (
                     successor?.data.inboxOwner?.input?.inputId === `inbox:${target.executionId}`
@@ -10978,14 +11317,13 @@ export class SessionExecutionService {
               }
               // Stop always ends the turn the user sees: with no execution here, the
               // unfinished entry is closed instead of ignored.
-              const closedDeadTurn = pausedInbox
-                ? false
-                : await this.closeDeadAssistantTurn(targetSessionId, {
-                    turnId: targetTurnId,
-                    requireSettledUserTurn: false,
-                  });
+              const closedDeadTurn = await this.closeDeadAssistantTurn(targetSessionId, {
+                turnId: targetTurnId,
+                requireSettledUserTurn: false,
+              });
               if (closedDeadTurn) {
-                if (shouldPauseLegacyDrafts) await this.pauseQueuedDrafts(targetSessionId);
+                if (!pausedInbox && shouldPauseLegacyDrafts)
+                  await this.pauseQueuedDrafts(targetSessionId);
                 this.refreshCodeCollabSharedStateAfterTurn(targetSessionId);
               }
               const isStaleTargetedInterrupt =
@@ -11020,8 +11358,6 @@ export class SessionExecutionService {
               }
               return { _tag: 'NotLive' };
             }),
-          clearCancelRequestBestEffort: (targetSessionId) =>
-            this.clearCancelRequestBestEffort(targetSessionId),
         }
       )
     );

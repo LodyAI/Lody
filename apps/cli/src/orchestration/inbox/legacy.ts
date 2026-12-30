@@ -4,7 +4,15 @@ import { makeInboxQueries } from '../platform/inbox-queries';
 import { inboxRepositoryLayer, recoveryRepositoryLayer } from '../platform/inbox-repository';
 import { makeInboxCloseOwner } from './close-owner';
 import { makeExecutionOwner, type ExecutionResource } from './execution-owner';
-import type { InboxBatch, InboxInput, InboxRelease, InboxScope } from './model';
+import type {
+  InboxBatch,
+  InboxInput,
+  InboxRelease,
+  InboxScope,
+  InboxStopInputs,
+  InboxTurnDecision,
+  InboxTurnBinding,
+} from './model';
 import { InboxExecution, InboxRepository, OperationInbox } from './service';
 import type { InboxSqlite } from './sqlite';
 import { TURN_BUDGETS } from '@/session/turn-budgets';
@@ -71,6 +79,15 @@ export const operationInboxLegacy = (options: {
       if (Exit.isFailure(exit)) throw new Error(message, { cause: exit.cause });
     });
   return {
+    stopBoundary: (sessionId: string) => options.sql.stopBoundary(options.workspaceId, sessionId),
+    bindTurn: (binding: InboxTurnBinding, submitted = false) =>
+      options.sql.bindTurn(options.workspaceId, options.owner, binding, submitted),
+    decideTurn: (decision: InboxTurnDecision) =>
+      options.sql.decideTurn(options.workspaceId, options.owner, decision),
+    pendingTurns: (sessionId: string) =>
+      options.sql.pendingTurns(options.workspaceId, sessionId, options.owner),
+    acknowledgeTurn: (decision: InboxTurnDecision) =>
+      options.sql.acknowledgeTurn(options.workspaceId, options.owner, decision),
     executionRelease: (scope: InboxScope, executionId: string) =>
       options.sql.executionRelease(scope, executionId),
     /** Temporary resource-action bridge; the native Inbox remains the sole admission owner. */
@@ -151,7 +168,12 @@ export const operationInboxLegacy = (options: {
           i.accept(input, beforeAccept ? Effect.tryPromise(beforeAccept) : undefined)
         )
       ),
-    pause: (scope: InboxScope, id: string, ids?: readonly string[], cancelId?: string) =>
+    pause: (
+      scope: InboxScope,
+      id: string,
+      ids?: InboxStopInputs | (() => InboxStopInputs),
+      cancelId?: string
+    ) =>
       runtime.runPromise(Effect.flatMap(OperationInbox, (i) => i.pause(scope, id, ids, cancelId))),
     release: (event: InboxRelease) =>
       runtime.runPromise(Effect.flatMap(OperationInbox, (i) => i.release(event))),

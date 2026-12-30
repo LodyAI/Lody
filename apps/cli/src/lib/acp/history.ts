@@ -32,10 +32,11 @@ import type {
 import { V2_LEGACY_DIFFS_META_KEY } from '@/agent/drivers/v2/v2-legacy-compat';
 import type { Logger } from '@/utils/logger';
 import type { SessionDocument } from '@/lib/loro/doc';
-import type {
-  SessionBackend,
-  SessionHistoryReadPort,
-  SessionHistoryWritePort,
+import {
+  readRecentTurnDirectory,
+  type SessionBackend,
+  type SessionHistoryReadPort,
+  type SessionHistoryWritePort,
 } from '@/session/session-backend';
 import type { SessionPlanEntry } from '@lody/shared';
 import type { PermissionRequestTarget } from '@lody/shared/session-data';
@@ -53,6 +54,7 @@ type ACPHistoryCallbacksBackend = Pick<
   SessionHistoryReadPort,
   'readHistoryCount' | 'readHistoryDirectory' | 'readTurn'
 > &
+  Partial<Pick<SessionHistoryReadPort, 'history'>> &
   Pick<SessionHistoryWritePort, 'applyAgentBatch' | 'setPlan'>;
 
 /**
@@ -433,20 +435,15 @@ export const handleACPUpdateMessage = async (
       }
 
       if (evidenceRunKeys.size > 0) {
-        const total = backend
-          ? await backend.readHistoryCount()
-          : await doc.sessionData.history.count();
-        const PAGE_SIZE = 32;
-        for (let hi = total; hi > 0 && evidenceRunKeys.size > 0; hi = Math.max(0, hi - PAGE_SIZE)) {
-          const lo = Math.max(0, hi - PAGE_SIZE);
-          const directory = backend
-            ? await backend.readHistoryDirectory(lo, hi)
-            : await doc.sessionData.history.readDirectory(lo, hi);
-          for (let i = directory.length - 1; i >= 0 && evidenceRunKeys.size > 0; i--) {
-            const row = directory[i];
-            if (!row?.turnId || row.scalars?.role !== 'assistant') continue;
-            await inspectTurn(row.turnId);
-          }
+        const history = backend
+          ? (backend.history ?? {
+              count: () => backend.readHistoryCount(),
+              readDirectory: (from: number, to: number) => backend.readHistoryDirectory(from, to),
+            })
+          : doc.sessionData.history;
+        for await (const row of readRecentTurnDirectory(history)) {
+          if (row.turnId && row.scalars?.role === 'assistant') await inspectTurn(row.turnId);
+          if (!evidenceRunKeys.size) break;
         }
       }
     }

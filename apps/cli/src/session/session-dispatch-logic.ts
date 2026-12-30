@@ -262,7 +262,10 @@ export function resolveSessionCancelAction(
   if (typeof lastCanceledTurn !== 'string' || !lastCanceledTurn) {
     return { type: 'noop', reason: 'no-cancel-turn' };
   }
-  if (lastCanceledTurn === lastSeenCancelTurn) {
+  if (
+    lastCanceledTurn === lastSeenCancelTurn ||
+    lastCanceledTurn === meta.lastAppliedCancelRequest
+  ) {
     return { type: 'noop', reason: 'already-seen' };
   }
 
