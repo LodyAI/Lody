@@ -188,6 +188,75 @@ async function readSessionRows(page: Page): Promise<{ id: string; text: string }
   )
 }
 
+const ACTIVE_SESSION_COUNT = 60
+
+interface ListIndexEvent {
+  rebuild: boolean
+  examined: number
+  visited: number
+  changed: number
+  rows: number
+}
+
+interface HistoryAdvancedEvent {
+  events: number
+  from: number
+  to: number
+}
+
+function parseTraceFields(lines: string[], message: string): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = []
+  for (const line of lines) {
+    if (!line.includes(message)) continue
+    const parsed = JSON.parse(line) as { message?: unknown; fields?: unknown }
+    if (parsed.message === message && parsed.fields && typeof parsed.fields === 'object') {
+      out.push(parsed.fields as Record<string, unknown>)
+    }
+  }
+  return out
+}
+
+function expectInt(value: unknown, key: string, min = 0, max = Number.MAX_SAFE_INTEGER): number {
+  expect(typeof value, key).toBe('number')
+  expect(Number.isInteger(value), key).toBe(true)
+  expect(value as number, key).toBeGreaterThanOrEqual(min)
+  expect(value as number, key).toBeLessThanOrEqual(max)
+  return value as number
+}
+
+function readListIndexEvents(lines: string[]): ListIndexEvent[] {
+  return parseTraceFields(lines, 'Next session list index').map((fields) => {
+    expect(typeof fields.rebuild, 'rebuild').toBe('boolean')
+    return {
+      rebuild: fields.rebuild as boolean,
+      examined: expectInt(fields.examined, 'examined'),
+      visited: expectInt(fields.visited, 'visited'),
+      changed: expectInt(fields.changed, 'changed'),
+      rows: expectInt(fields.rows, 'rows')
+    }
+  })
+}
+
+function assertListIndexSlice(events: ListIndexEvent[], maxRebuilds: number): void {
+  expect(events.filter((e) => e.rebuild).length).toBeLessThanOrEqual(maxRebuilds)
+  for (const event of events) {
+    expect(event.rows).toBe(ACTIVE_SESSION_COUNT)
+    if (!event.rebuild) {
+      expect(event.examined).toBe(0)
+      expect(event.visited).toBeLessThan(event.rows)
+    }
+  }
+}
+
+function readHistoryAdvancedEvents(lines: string[]): HistoryAdvancedEvent[] {
+  return parseTraceFields(lines, 'Next history index advanced').map((fields) => {
+    const events = expectInt(fields.events, 'events', 1, 64)
+    const from = expectInt(fields.from, 'from')
+    const to = expectInt(fields.to, 'to', from + 1)
+    return { events, from, to }
+  })
+}
+
 async function countMessagesContaining(page: Page, needle: string): Promise<number> {
   return page
     .getByTestId('next-message')
@@ -345,7 +414,7 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
     const electronEnv = buildLocalEnv(homeDir, dataDir, {
       LODY_E2E_SHOW_WINDOW: '1',
       RUST_LOG:
-        'warn,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_engine::session_loro::roost=debug',
+        'warn,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug',
       LODY_DESKTOP_APP_SERVER: '1',
       LODY_CLI_RUNTIME: 'rust-strict',
       LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
@@ -486,7 +555,26 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
       return
     }
 
+    const waitForListEvent = async (
+      fromLine: number,
+      predicate: (event: ListIndexEvent) => boolean
+    ): Promise<ListIndexEvent[]> => {
+      let events: ListIndexEvent[] = []
+      await expect
+        .poll(
+          async () => {
+            events = readListIndexEvents((await trace()).slice(fromLine))
+            return events.some(predicate)
+          },
+          { timeout: 10000 }
+        )
+        .toBe(true)
+      return events
+    }
+
     // 2. Search, archive toggle, sort, and group controls.
+    await waitForListEvent(0, (e) => e.rebuild)
+    const traceBeforeControls = (await trace()).length
     const search = first.getByTestId('next-search')
     await search.fill(ARCHIVED_SESSION_TITLE)
     await expect
@@ -551,6 +639,7 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
 
     await expect(sessions).toHaveCount(40)
     await expect.poll(readSessionIds, { timeout: 15000 }).toEqual(expectedUpdatedFirstPage1)
+    const traceBeforePage = (await trace()).length
     await expect(first.getByTestId('next-list-prev')).toBeDisabled()
     await expect(first.getByTestId('next-list-next')).toBeEnabled()
     await first.getByTestId('next-list-next').click()
@@ -561,6 +650,11 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
     await first.getByTestId('next-list-prev').click()
     await expect(sessions).toHaveCount(40)
     await expect.poll(readSessionIds, { timeout: 15000 }).toEqual(expectedUpdatedFirstPage1)
+    const pageListEvents = await waitForListEvent(
+      traceBeforePage,
+      (e) => !e.rebuild && e.visited === 0 && e.examined === 0 && e.rows === ACTIVE_SESSION_COUNT
+    )
+    assertListIndexSlice(pageListEvents, 0)
 
     await sort.selectOption('title')
     await expect.poll(readSessionIds, { timeout: 15000 }).toEqual(expectedTitleAscPage1)
@@ -588,12 +682,39 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
       .toEqual(['next-session-56', 'next-session-55'])
     await statusFilter.selectOption('')
     await expect.poll(readSessionIds, { timeout: 15000 }).toEqual(expectedUpdatedFirstPage1)
+    const traceBeforeBeta = (await trace()).length
+    await search.fill('beta')
+    await expect
+      .poll(readSessionIds, { timeout: 15000 })
+      .toEqual(['next-session-54', 'next-session-53'])
+    await waitForListEvent(traceBeforeBeta, (e) => !e.rebuild && e.visited === 0 && e.rows === 2)
+    const traceBeforeNarrow = (await trace()).length
     await search.fill('beta-repo')
     await expect
       .poll(readSessionIds, { timeout: 15000 })
       .toEqual(['next-session-54', 'next-session-53'])
+    const narrowListEvents = await waitForListEvent(
+      traceBeforeNarrow,
+      (e) => !e.rebuild && e.visited === 0 && e.rows === 2 && e.examined <= 2
+    )
+    expect(narrowListEvents.every((e) => !e.rebuild && e.visited === 0 && e.examined <= 2)).toBe(
+      true
+    )
+    const traceBeforeRepeatDefault = (await trace()).length
     await search.fill('')
     await expect.poll(readSessionIds, { timeout: 15000 }).toEqual(expectedUpdatedFirstPage1)
+    const repeatDefaultEvents = await waitForListEvent(
+      traceBeforeRepeatDefault,
+      (e) => !e.rebuild && e.visited === 0 && e.examined === 0 && e.rows === ACTIVE_SESSION_COUNT
+    )
+    assertListIndexSlice(repeatDefaultEvents, 0)
+    const controlsListEvents = readListIndexEvents((await trace()).slice(traceBeforeControls))
+    for (const event of controlsListEvents) {
+      expect(event.rebuild).toBe(false)
+      expect(event.visited).toBe(0)
+      expect(event.changed).toBe(0)
+      expect(event.examined).toBeLessThanOrEqual(ACTIVE_SESSION_COUNT + 1)
+    }
     await sampleMemory('filter-sort', [['win-0', first]])
 
     // 3. Large history: windowed tail load, backward lazy-loading, forward step, jump to latest.
@@ -742,6 +863,12 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
     await expect(secondHistory.getByText(NEWEST_MARKER, { exact: false }).first()).toBeVisible({
       timeout: 20000
     })
+    // The second window shares the default-query list index instead of rebuilding it.
+    const secondOpenListEvents = await waitForListEvent(
+      traceBeforeSecond,
+      (e) => !e.rebuild && e.visited === 0 && e.examined === 0
+    )
+    assertListIndexSlice(secondOpenListEvents, 0)
     await sampleMemory('two-windows', [
       ['win-0', first],
       ['win-1', second]
@@ -782,6 +909,8 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
     expect(seeks.some((event) => !event.fields.partial && !event.fields.tail)).toBe(true)
     for (const event of seeks) expect(event.fields.scanned).toBeLessThanOrEqual(48)
     console.log('[next] idle history reads', seeks.length, 'first', seeks[0]?.fields)
+    expect(readHistoryAdvancedEvents(await trace())).toEqual([])
+    const traceBeforeLive = (await trace()).length
 
     // Drop the reply only. The real request must reach the real daemon and
     // the renderer must check the original input ID after reconnecting.
@@ -849,6 +978,15 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
       ['win-0', first],
       ['win-1', second]
     ])
+
+    // Under the shared default list query, single-session hold/release updates
+    // must advance the index incrementally without rebuilding or re-examining it.
+    const preReconnectListEvents = await waitForListEvent(
+      traceBeforeLive,
+      (e) => !e.rebuild && e.visited === 1 && e.examined === 0
+    )
+    assertListIndexSlice(preReconnectListEvents, 0)
+    const traceBeforeReconnect = (await trace()).length
 
     // 6. Kill utility bridge, wait for reconnect, assert no blind resend, and verify live traffic.
     // Record the transition before killing the bridge. A replacement PID
@@ -936,6 +1074,7 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
 
     // Both windows submit the same logical input after reconnecting. Only
     // the id source is pinned. The SDK, admission and Agent are unchanged.
+    const traceBeforePostReconnectTurns = (await trace()).length
     const afterDropToken = 'next-after-drop-' + randomUUID()
     const sharedId = randomUUID()
     const prompt = '[MARK:' + afterDropToken + ']'
@@ -1049,6 +1188,34 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
       ['win-0', first],
       ['win-1', second]
     ])
+
+    // After reconnecting, the shared index rebuilds at most once; subsequent
+    // single-session send, stop and reply turns must stay incremental.
+    await waitForListEvent(
+      traceBeforePostReconnectTurns,
+      (e) => !e.rebuild && e.visited === 1 && e.examined === 0
+    )
+    await expect
+      .poll(
+        async () =>
+          (await trace())
+            .slice(traceBeforeLive)
+            .some((line) => line.includes('Next history index advanced')),
+        { timeout: 10000 }
+      )
+      .toBe(true)
+    const allAfterLive = (await trace()).slice(traceBeforeLive)
+    const postReconnectListEvents = readListIndexEvents((await trace()).slice(traceBeforeReconnect))
+    assertListIndexSlice(postReconnectListEvents, 1)
+    const historyAdvancedEvents = readHistoryAdvancedEvents(allAfterLive)
+    expect(historyAdvancedEvents.length).toBeGreaterThan(0)
+    console.log('[next] incremental index', {
+      secondOpen: secondOpenListEvents.length,
+      preList: preReconnectListEvents.length,
+      postList: postReconnectListEvents.length,
+      postRebuilds: postReconnectListEvents.filter((e) => e.rebuild).length,
+      historyAdvanced: historyAdvancedEvents.length
+    })
 
     await first.screenshot({ path: test.info().outputPath('recovered.png') })
     await saveMeasurements()

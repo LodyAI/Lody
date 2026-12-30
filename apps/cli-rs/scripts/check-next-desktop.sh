@@ -46,7 +46,7 @@ wasm-bindgen \
   --target web
 
 export VITE_LODY_PLATFORM=local LODY_PLATFORM=local LODY_NEXT=1 LODY_DISABLE_SHELL_ENV=1
-export RUST_LOG='warn,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_engine::session_loro::roost=debug'
+export RUST_LOG='warn,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug'
 pnpm --dir "$PWD/../electron" run build:e2e
 
 export LODY_APP_SERVER_BIN="$target/debug/lody-app-server"
