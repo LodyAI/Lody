@@ -8872,6 +8872,7 @@
   "harness.providers.disconnectAria": "断开 {{name}}",
   "harness.providers.disconnect": "断开连接",
   "harness.endpoint.refreshFailed": "无法在当前设备上刷新模型列表。",
+  "harness.endpoint.removeFailed": "无法移除网关。",
   "harness.endpoint.connected": "已连接",
   "harness.endpoint.showFewer": "收起",
   "harness.endpoint.showMore": "还有 {{count}} 个",

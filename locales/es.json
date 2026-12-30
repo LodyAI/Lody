@@ -8876,6 +8876,7 @@
   "harness.providers.disconnectAria": "Desconectar {{name}}",
   "harness.providers.disconnect": "Desconectar",
   "harness.endpoint.refreshFailed": "No se pudieron actualizar los modelos en este equipo.",
+  "harness.endpoint.removeFailed": "No se pudo eliminar esta pasarela.",
   "harness.endpoint.connected": "Conectado",
   "harness.endpoint.showFewer": "Mostrar menos",
   "harness.endpoint.showMore": "+{{count}} más",

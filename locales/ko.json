@@ -8876,6 +8876,7 @@
   "harness.providers.disconnectAria": "{{name}} 연결 해제",
   "harness.providers.disconnect": "연결 해제",
   "harness.endpoint.refreshFailed": "이 기기에서 모델 목록을 새로고침하지 못했습니다.",
+  "harness.endpoint.removeFailed": "이 게이트웨이를 제거하지 못했습니다.",
   "harness.endpoint.connected": "연결됨",
   "harness.endpoint.showFewer": "간략히 보기",
   "harness.endpoint.showMore": "+{{count}}개 더보기",

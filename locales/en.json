@@ -8873,6 +8873,7 @@
   "harness.providers.disconnectAria": "Disconnect {{name}}",
   "harness.providers.disconnect": "Disconnect",
   "harness.endpoint.refreshFailed": "Could not refresh models on this machine.",
+  "harness.endpoint.removeFailed": "Could not remove this endpoint.",
   "harness.endpoint.connected": "Connected",
   "harness.endpoint.showFewer": "Show fewer",
   "harness.endpoint.showMore": "+{{count}} more",

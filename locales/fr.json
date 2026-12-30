@@ -8876,6 +8876,7 @@
   "harness.providers.disconnectAria": "Déconnecter {{name}}",
   "harness.providers.disconnect": "Déconnecter",
   "harness.endpoint.refreshFailed": "Impossible d’actualiser les modèles sur cette machine.",
+  "harness.endpoint.removeFailed": "Impossible de supprimer cette passerelle.",
   "harness.endpoint.connected": "Connecté",
   "harness.endpoint.showFewer": "Afficher moins",
   "harness.endpoint.showMore": "+{{count}} de plus",

@@ -8876,6 +8876,7 @@
   "harness.providers.disconnectAria": "中斷 {{name}}",
   "harness.providers.disconnect": "中斷連線",
   "harness.endpoint.refreshFailed": "無法在目前裝置上重新整理模型清單。",
+  "harness.endpoint.removeFailed": "無法移除閘道。",
   "harness.endpoint.connected": "已連線",
   "harness.endpoint.showFewer": "收合",
   "harness.endpoint.showMore": "還有 {{count}} 個",
