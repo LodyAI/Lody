@@ -293,6 +293,22 @@ export class DesktopLogin {
   }
 }
 
+/**
+ * Redacts `ElectronLoginState` for the isolated Next cloud renderer while
+ * preserving the strict `ElectronLoginStateSchema` shape. Tokens, session
+ * objects, raw error details, and any unexpected fields never leave main.
+ */
+export function redactNextCloudLoginState(state: ElectronLoginState): ElectronLoginState {
+  return {
+    revision: state.revision,
+    attemptId: state.attemptId,
+    phase: state.phase,
+    session: null,
+    error: state.error,
+    errorDetail: null
+  }
+}
+
 export function readDesktopLoginCallback(url: string, protocol = 'lody'): string | null {
   try {
     const parsed = new URL(url)

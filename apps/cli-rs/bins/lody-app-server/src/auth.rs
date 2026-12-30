@@ -518,6 +518,19 @@ impl DesktopHostCoordinator {
         params: Value,
         timeout: Option<Duration>,
     ) -> PortResult<Value> {
+        self.send_reverse_request_bound(method, params, timeout, None)
+            .await
+    }
+
+    /// Check the original host under the same lock which reserves its
+    /// waiter. A replacement host cannot receive an old pairing secret.
+    pub(crate) async fn send_reverse_request_bound(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+        expected_epoch: Option<u64>,
+    ) -> PortResult<Value> {
         let (tx, rx) = oneshot::channel();
         let (host, req_id, req) = {
             let guard = self.active_host.lock();
@@ -527,6 +540,12 @@ impl DesktopHostCoordinator {
                     "no active DesktopHost connected to handle host reverse request",
                 )
             })?;
+            if expected_epoch.is_some_and(|epoch| epoch != host.epoch) {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "original desktop host retired",
+                ));
+            }
             let seq = host.next_reverse_seq.fetch_add(1, Ordering::SeqCst);
             let req_id = RequestId::String(format!("srv-{}-{seq}", host.epoch));
             let req = JsonRpcRequest::new(req_id.clone(), method, Some(params));
@@ -542,8 +561,25 @@ impl DesktopHostCoordinator {
             req_id: Some(req_id.clone()),
         };
 
-        host.outbound_queue
-            .try_enqueue_json_request(WirePriority::P1, &req, true)?;
+        if expected_epoch.is_some() {
+            // A pairing prompt belongs to one live host. It must never
+            // survive a reconnect in the replay buffer.
+            let current = self.active_host.lock();
+            if !current
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &host))
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "original desktop host retired",
+                ));
+            }
+            host.outbound_queue
+                .try_enqueue_json_request(WirePriority::P1, &req, false)?;
+        } else {
+            host.outbound_queue
+                .try_enqueue_json_request(WirePriority::P1, &req, true)?;
+        }
 
         let response = match timeout {
             Some(limit) => match tokio::time::timeout(limit, rx).await {

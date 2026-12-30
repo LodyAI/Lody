@@ -1372,7 +1372,19 @@ pub(crate) async fn advance_next_index(
     roost: &RoostHandle,
     target: u64,
 ) -> Result<bool, RoostReadError> {
-    Ok(update_index(roost, false, Some(target)).await?.is_some())
+    advance_next_index_for_mode(roost, target, false).await
+}
+
+/// The caller passes the mode of the authenticated, attached Roost room.
+/// A metadata header for the opposite mode is never used or repaired here.
+pub(crate) async fn advance_next_index_for_mode(
+    roost: &RoostHandle,
+    target: u64,
+    encrypted: bool,
+) -> Result<bool, RoostReadError> {
+    Ok(update_index(roost, encrypted, Some(target))
+        .await?
+        .is_some())
 }
 
 pub(crate) async fn read_index_header(

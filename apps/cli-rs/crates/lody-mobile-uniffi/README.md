@@ -5,6 +5,31 @@ Android shells. Invariants live in [`apps/cli-rs/AGENTS.md`](../../AGENTS.md#mob
 and the module docs of `src/lib.rs`; this page lists API surfaces native
 sessions build on.
 
+## Next sessions on mobile
+
+Create one [`MobileNextSession`](src/next_session.rs) per scene from the active
+account, workspace and `next_generation()`. Invalidate that generation before
+switching credentials, deployment or membership. Call `release()` on scene
+teardown. Use a worker for `read_directory` and `read_history`. Redeem each ticket
+once on the originating scene within five seconds. History requires a listed
+session on a visible machine in a verified, owner-accessible plaintext
+workspace. It supports Roost pages only. Pass `None` for a fresh tail or the
+current page's `before` or `after` cursor. Call `close_history()` when leaving.
+
+For [input](src/next_input.rs), copy the displayed page's session ID, history
+ID, epoch, source revision and `page.revision` into `MobileNextInputTarget`.
+Call `input_state` on a worker. Enable `submit_input` or `stop_turn` only when
+the corresponding single-use ID is present. A stop applies only to the
+observed processing turn. Its acknowledgement still requires a fresh read
+to show the result. If a submit reply is missing or unknown, keep the draft
+and original input ID. Read a fresh tail in the same scene and use
+`input_receipt`. Never resend automatically. The scene retains the last 32
+attempt IDs in memory. Clear the view on lost authority. Native shells need
+matching generated bindings before enabling these operations.
+
+The [self-hosted test](tests/selfhost_e2e.rs) covers scene isolation, history
+navigation, receipt lookup after reopening, and interruption of a held turn.
+
 ## Machine presence after resume
 
 Run the opt-in regression from `apps/cli-rs` with `riverrun-sqlite` on `PATH`.

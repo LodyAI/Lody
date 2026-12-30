@@ -8,7 +8,20 @@ see the [runtime compatibility decision](../../.agents/notes/implemented/bug-fix
 
 ## Local Next experiment
 
-Use the [T1 Desktop runner](../cli-rs/README.md#t1-local-desktop) for the isolated local conversation experiment. It builds the Rust app server and the Wasm SDK before selecting the Next renderer. The ordinary local and cloud builds keep their existing entry points.
+Use the [Local Desktop runner](../cli-rs/README.md#local-desktop-desktop-next) for the isolated local conversation experiment. It builds the Rust app server and the Wasm SDK before selecting the Next renderer. Ordinary local and cloud builds keep their existing entry points.
+
+- **User-testable scope (partial, isolated local dir only)**: Wires queued-prompt editing (`QueuePanel` / `queue-edit.ts`), plain-text edit-and-resend (`App` + `ConversationPane` / `rewrite-api.ts`), scoped automation wait cancellation (`AutomationPanel` / `automation-api.ts`), and allowlisted diagnostics summaries (`ConnectionPanel` / `diagnostics-api.ts`) alongside the existing local conversation, files, diff, Git, terminal, and schedule panels. The spawning main process also wires optional `desktop-next-host-v1` lifecycle/Agent controls ([app-server-host-control.ts](src/main/services/app-server-host-control.ts), [next-runtime-lifecycle.ts](src/main/services/next-runtime-lifecycle.ts)).
+- **Limits**: Storage suspension applies only to local mode with Agent disabled, no active turns or shared sync/mirror/gateway services, no attached workspace, and no UI/runner observers; reconnecting to a suspended host runs `runtime/resume` before `daemon/start`. Network hints sample Electron's `net.online` snapshot on bind, product-window focus, and wake (not a continuous OS change subscription); memory trim triggers on explicit `render-process-gone`/`child-process-gone` `oom` or `memory-eviction` events (not general OS memory-pressure polling), and `trimmedBytes` reports `0`. Local Next rejects `nextCloud` and non-isolated profiles.
+- **Verify**: `bash apps/cli-rs/scripts/check-next-desktop.sh`, `LODY_APP_SERVER_BIN=/abs/path/to/lody-app-server tsx apps/cli-rs/parity-e2e/next-host-lifecycle.mts`, and `node apps/electron/scripts/run-tests.mjs` (covers `next-runtime-lifecycle`, `diagnostics-api`, `queue-edit`, `rewrite-api`, and `automation-api` unit tests).
+
+## Cloud Next experiment
+
+Enabled only when building with `VITE_LODY_PLATFORM=cloud` and `LODY_NEXT=1`; standard local and cloud builds keep `__LODY_NEXT_BUILD__` and `__LODY_NEXT_CLOUD_BUILD__` off. Common uses: account directory, plaintext/encrypted Roost history viewing, personal device pairing, and cloud text send/create with explicit receipt lookup.
+
+- **Strict action separation**: `authorizeUiClientRpc` in [app-server-bridge.ts](src/main/app-server-bridge.ts) allows **only** `nextCloud` in Cloud Next builds (all local `next*` actions are rejected; no local paths or mixed local/cloud actions) and rejects `nextCloud` in Local Next builds. Credentials stay in main/Rust; renderers see only projected views and opaque IDs.
+- **Pairing and limits**: `host/next-personal-pairing` runs solely in [next-personal-pairing.ts](src/main/services/next-personal-pairing.ts), parented to the caller window; secrets and codes never reach renderers, clipboards, args, or logs, and `scan` stays disabled without a trusted main entry. UI never auto-retries and excludes governance, checkout/billing mutations, and local-path flows; account change, close, or reload cancels active work.
+- **Verify** (loopback fixture only): `bash apps/cli-rs/scripts/check-next-cloud.sh` and `node --test apps/electron/src/main/services/next-personal-pairing.test.mjs apps/electron/src/renderer/src/next/cloud-*.test.mjs`.
+- **Links**: [electron.vite.config.ts](electron.vite.config.ts) · [CloudEntry.tsx](src/renderer/src/next/CloudEntry.tsx) · [desktop-next-cloud.spec.ts](e2e/desktop-next-cloud.spec.ts) · [Rust Cloud Desktop](../cli-rs/README.md#cloud-desktop-connected).
 
 ## Conversation links
 

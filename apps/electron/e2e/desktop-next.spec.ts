@@ -49,6 +49,7 @@ import { verifyNextInbox } from './next-inbox'
 import { verifyNextServices } from './next-services'
 import { verifyNextFiles } from './next-files'
 import { verifyNextProjectDialog } from './next-project-dialog'
+import { verifyNextQueueEdit } from './next-queue-edit'
 
 const execFileAsync = promisify(execFile)
 const executablePath = require('electron') as string
@@ -132,15 +133,14 @@ function buildLocalEnv(
   }
 }
 
-function readSeedRepoDir(seedStdout: string): string {
+function readSeedField(seedStdout: string, field: 'repoDir' | 'automationWaitId'): string {
   const start = seedStdout.indexOf('{')
   const end = seedStdout.lastIndexOf('}')
   if (start >= 0 && end > start) {
     try {
-      const parsed = JSON.parse(seedStdout.slice(start, end + 1)) as { repoDir?: unknown }
-      if (typeof parsed.repoDir === 'string' && parsed.repoDir.length > 0) {
-        return parsed.repoDir
-      }
+      const parsed = JSON.parse(seedStdout.slice(start, end + 1)) as Record<string, unknown>
+      const value = parsed[field]
+      if (typeof value === 'string') return value
     } catch {
       // Fall through to empty string.
     }
@@ -485,7 +485,10 @@ async function runDesktop(
         tsResolveHook,
         nextSeedScript,
         dataDir,
-        ...(fixture === 'seeded' || fixture === 'manage' || fixture === 's3' || toolsFixture
+        ...(fixture === 'seeded' ||
+        fixture === 'manage' ||
+        fixture === 's3' ||
+        (toolsFixture && fixture !== 'prefs')
           ? []
           : ['--' + fixture])
       ],
@@ -580,7 +583,7 @@ async function runDesktop(
     await waitForConnection(first, 30000)
     if (fixture === 'blank') {
       await first.getByTestId('next-new-session').click()
-      await verifyNextProvider(first, app, readSeedRepoDir(seedResult.stdout))
+      await verifyNextProvider(first, app, readSeedField(seedResult.stdout, 'repoDir'))
       await saveMeasurements()
       expect(pageErrors).toEqual([])
       expect(reactErrors).toEqual([])
@@ -601,6 +604,18 @@ async function runDesktop(
         await panel.getByTestId('next-connection-refresh').click()
         await expect(panel.getByTestId('next-workspace-meta')).toHaveText(/Ready|就绪/)
         await expect(panel.getByTestId('next-local-agent')).toHaveText(/Running|运行中/)
+        // The local service already recorded this window's own handshake.
+        const toggle = panel.getByTestId('next-diagnostics-toggle')
+        await toggle.click()
+        const diagnostics = panel.getByTestId('next-diagnostics-panel')
+        await expect(diagnostics.getByTestId('next-diagnostics-windows')).toHaveText(/^[1-9]\d*$/)
+        await expect(diagnostics.getByTestId('next-diagnostics-count')).toHaveText(/^[1-9]\d*$/)
+        await expect(diagnostics).toContainText('handshake:connection_ready')
+        await panel.getByTestId('next-diagnostics-refresh').click()
+        await expect(diagnostics).toHaveAttribute('aria-busy', 'false')
+        await expect(diagnostics.getByTestId('next-diagnostics-error')).toHaveCount(0)
+        await toggle.click()
+        await expect(diagnostics).toHaveCount(0)
         await waitForConnection(first)
       } finally {
         await app.context().setOffline(false)
@@ -838,6 +853,15 @@ async function runDesktop(
         .toBe(true)
       await expect(first.getByTestId('next-stop')).toHaveCount(0, { timeout: 15000 })
 
+      // 4. Edit a queued draft (cancel, save, refresh) and verify Rust executes the edited text once.
+      await verifyNextQueueEdit({
+        page: first,
+        startHoldTurn,
+        readQueueMarkers,
+        readAcpEvents: () => readAcpEvents(tmpRoot),
+        countMessagesContaining: (needle) => countMessagesContaining(first, needle)
+      })
+
       await sampleMemory('s3-done', [['win-0', first]])
       await saveMeasurements()
       expect(pageErrors).toEqual([])
@@ -857,7 +881,7 @@ async function runDesktop(
         await waitForConnection(win, 30000)
         return win
       }
-      const repoDir = readSeedRepoDir(seedResult.stdout)
+      const repoDir = readSeedField(seedResult.stdout, 'repoDir')
       expect(repoDir, 'seed stdout must include repoDir').toBeTruthy()
       expect(existsSync(repoDir), `seeded repoDir must exist: ${repoDir}`).toBe(true)
 
@@ -917,7 +941,11 @@ async function runDesktop(
         await verifyNextPreferences(first)
         await verifyNextCatalog(first)
         await verifyNextInbox(first)
-        await verifyNextAutomation(first)
+        const waitId = readSeedField(seedResult.stdout, 'automationWaitId')
+        expect(waitId).toBeTruthy()
+        const other = await openSessionWindow(LARGE_SESSION_ID)
+        await expect(other.getByTestId('next-message').last()).toContainText(NEWEST_MARKER)
+        await verifyNextAutomation(first, other, waitId)
         await sampleMemory('prefs-done', [['win-0', first]])
         await saveMeasurements()
         expect(pageErrors).toEqual([])

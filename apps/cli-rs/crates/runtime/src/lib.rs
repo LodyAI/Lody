@@ -8,6 +8,8 @@ mod agent_switch_handover;
 mod app_service;
 mod attachment_backfill;
 mod attachments;
+mod automation_cancel;
+pub use automation_cancel::LocalWaitCancellation;
 pub(crate) mod automation_capacity;
 #[cfg(test)]
 #[path = "automation_capacity_tests.rs"]
@@ -225,7 +227,7 @@ use std::time::Duration;
 pub use task_scope::{ShutdownReport, TaskScope, TaskSpawner};
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
-use workspace::{DetachCompletionGuard, shutdown_drained_workspaces, spawn_workspace_supervisor};
+use workspace::{DetachCompletionGuard, shutdown_drained_workspaces};
 pub use workspace::{
     DetachDisposition, DrainedWorkspace, FleetWorkspaceTable, SupervisorResources, WorkspaceMount,
 };
@@ -899,45 +901,6 @@ impl DaemonRuntime {
                 workspace_id: workspace_id.clone(),
                 workspace_encrypted,
             });
-    }
-
-    pub(crate) fn ensure_workspace_supervisor(&self, workspace_id: &WorkspaceId) {
-        if self.deps.storage_lease_mode != StorageLeaseMode::OnlineHost
-            || tokio::runtime::Handle::try_current().is_err()
-            || self.root_cancel.is_cancelled()
-        {
-            return;
-        }
-        let mut guard = self.workspaces.write();
-        let Some(mount) = guard.get_mut(workspace_id) else {
-            return;
-        };
-        // The supervisor's first Meta scan opens the workspace namespace.
-        if matches!(mount.security_mode(), WorkspaceSecurityMode::Unknown)
-            || mount.supervisor_is_alive()
-        {
-            return;
-        }
-        let Some(resources) = mount.supervisor_resources() else {
-            return;
-        };
-        let abort = spawn_workspace_supervisor(self.clone(), workspace_id.clone(), resources);
-        mount.set_supervisor_abort(abort);
-    }
-
-    fn wake_workspace_supervisor(&self, workspace_id: &WorkspaceId) {
-        if self.workspaces.read().get(workspace_id).is_none() {
-            return;
-        }
-        self.ensure_workspace_supervisor(workspace_id);
-        let wake_opt = self
-            .workspaces
-            .read()
-            .get(workspace_id)
-            .and_then(|m| m.supervisor_wake().cloned());
-        if let Some(wake) = wake_opt {
-            wake.notify_one();
-        }
     }
 
     /// Runs once the cloud connection is attached: the state it needs may predate it.
@@ -1982,6 +1945,7 @@ impl DaemonRuntime {
                     machine_id: self.deps.machine_id.clone(),
                     workspace_id: workspace_id.clone(),
                 };
+                let owner_uid = principal_uid.clone();
                 let rt = self.clone();
                 let payload = tokio::task::spawn_blocking(move || -> PortResult<Value> {
                     let wait = rt.deps.automation_store.register_wait(
@@ -1995,7 +1959,7 @@ impl DaemonRuntime {
                 })
                 .await
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-                self.wake_workspace_supervisor(&workspace_id);
+                self.wake_automation(&workspace_id, &owner_uid).await;
                 Ok(AppResponse::AutomationResult { payload })
             }
             AppCommand::AutomationRun {
@@ -2029,6 +1993,7 @@ impl DaemonRuntime {
                     machine_id: self.deps.machine_id.clone(),
                     workspace_id: workspace_id.clone(),
                 };
+                let owner_uid = principal_uid.clone();
                 let rt = self.clone();
                 let payload = tokio::task::spawn_blocking(move || -> PortResult<Value> {
                     let wait = rt.deps.automation_store.register_run(
@@ -2042,7 +2007,7 @@ impl DaemonRuntime {
                 })
                 .await
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-                self.wake_workspace_supervisor(&workspace_id);
+                self.wake_automation(&workspace_id, &owner_uid).await;
                 Ok(AppResponse::AutomationResult { payload })
             }
             AppCommand::AutomationConfigure {
@@ -2066,6 +2031,7 @@ impl DaemonRuntime {
                     machine_id: self.deps.machine_id.clone(),
                     workspace_id: workspace_id.clone(),
                 };
+                let owner_uid = principal_uid.clone();
                 let payload = crate::delivery_runner::configure_session_settings_with_delivery(
                     self,
                     scope,
@@ -2075,7 +2041,7 @@ impl DaemonRuntime {
                     now_ms,
                 )
                 .await?;
-                self.wake_workspace_supervisor(&workspace_id);
+                self.wake_automation(&workspace_id, &owner_uid).await;
                 Ok(AppResponse::AutomationResult { payload })
             }
             AppCommand::AutomationCancel {
@@ -2483,6 +2449,15 @@ impl DaemonRuntime {
 
     /// Returns the number of currently active agent turns across SQLite actors and Loro runners.
     pub async fn active_agent_turns(&self) -> u32 {
+        self.count_agent_turns(false).await.unwrap_or(u32::MAX)
+    }
+
+    /// Lifecycle decisions must distinguish an idle actor from an unavailable one.
+    pub async fn checked_active_agent_turns(&self) -> PortResult<u32> {
+        self.count_agent_turns(true).await
+    }
+
+    async fn count_agent_turns(&self, require_all: bool) -> PortResult<u32> {
         let mut active_sessions = std::collections::BTreeSet::new();
         if let Some(runner) = &self.loro_runner {
             active_sessions.extend(runner.active_session_ids());
@@ -2490,13 +2465,16 @@ impl DaemonRuntime {
         let handles = self.workspaces.read().all_sessions();
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         for (sid, handle) in handles {
-            if let Ok((phase, live_out_of_turn)) = handle.inspect_status(now_ms).await
-                && (!matches!(phase, SessionPhase::Idle { .. }) || live_out_of_turn)
-            {
+            let (phase, live_out_of_turn) = match handle.inspect_status(now_ms).await {
+                Ok(status) => status,
+                Err(error) if require_all => return Err(error),
+                Err(_) => continue,
+            };
+            if !matches!(phase, SessionPhase::Idle { .. }) || live_out_of_turn {
                 active_sessions.insert(sid.0);
             }
         }
-        u32::try_from(active_sessions.len()).unwrap_or(u32::MAX)
+        Ok(u32::try_from(active_sessions.len()).unwrap_or(u32::MAX))
     }
 
     fn query_sync(&self, caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse> {

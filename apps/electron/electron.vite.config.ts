@@ -58,7 +58,8 @@ const NEXT_CSP_BUILD =
 const NEXT_CSP_SERVE =
   "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' blob: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; font-src 'self' data:;"
 
-function lodyNextEntryPlugin(isServe: boolean): Plugin {
+function lodyNextEntryPlugin(isServe: boolean, isCloud = false): Plugin {
+  const entrySrc = isCloud ? 'src="/src/next/CloudEntry.tsx"' : 'src="/src/next/index.tsx"'
   return {
     name: 'lody-next-entry',
     transformIndexHtml: {
@@ -72,7 +73,7 @@ function lodyNextEntryPlugin(isServe: boolean): Plugin {
         }
         const csp = isServe ? NEXT_CSP_SERVE : NEXT_CSP_BUILD
         const nextHtml = html
-          .replace('src="/src/main.tsx"', 'src="/src/next/index.tsx"')
+          .replace('src="/src/main.tsx"', entrySrc)
           .replace('<!-- lody:boot-shell-head -->', '')
           .replace('<!-- lody:boot-shell -->', '')
           .replace(
@@ -115,10 +116,39 @@ export default defineConfig((context) => {
   const lodyNext = process.env.LODY_NEXT?.trim() === '1'
   if (!['local', 'cloud'].includes(platform))
     throw new Error(`Unsupported VITE_LODY_PLATFORM: ${platform}`)
-  if (lodyNext && platform !== 'local') {
-    throw new Error('LODY_NEXT=1 is only supported for local Electron builds')
+  if (platform === 'cloud') {
+    const cloud = cloudConfig(context)
+    if (!lodyNext) return cloud
+    const nextDefines = {
+      __LODY_NEXT_BUILD__: JSON.stringify(true),
+      __LODY_NEXT_CLOUD_BUILD__: JSON.stringify(true)
+    }
+    return {
+      ...cloud,
+      main: {
+        ...cloud.main,
+        define: { ...cloud.main?.define, ...nextDefines }
+      },
+      preload: {
+        ...cloud.preload,
+        define: { ...cloud.preload?.define, ...nextDefines }
+      },
+      renderer: {
+        ...cloud.renderer,
+        build: {
+          ...cloud.renderer?.build,
+          rollupOptions: {
+            ...cloud.renderer?.build?.rollupOptions,
+            input: {
+              index: resolve(__dirname, 'src/renderer/index.html'),
+              recovery: resolve(__dirname, 'src/renderer/recovery.html')
+            }
+          }
+        },
+        plugins: [lodyNextEntryPlugin(context.command === 'serve', true), react(), wasm()]
+      }
+    }
   }
-  if (platform === 'cloud') return cloudConfig(context)
   const { mode } = context
   const buildMode = mode || OSS_BUILD_MODE
   if (buildMode !== OSS_BUILD_MODE) {
@@ -149,7 +179,8 @@ export default defineConfig((context) => {
       define: {
         ...viteEnvDefine,
         __LODY_E2E_CLOCK_BUILD__: 'false',
-        __LODY_NEXT_BUILD__: JSON.stringify(lodyNext)
+        __LODY_NEXT_BUILD__: JSON.stringify(lodyNext),
+        __LODY_NEXT_CLOUD_BUILD__: JSON.stringify(false)
       },
       build: {
         lib: {
@@ -177,7 +208,11 @@ export default defineConfig((context) => {
     preload: {
       envDir: false,
       envPrefix: '__LodyPublicBuildOnlyPrefix__',
-      define: { ...viteEnvDefine, __LODY_NEXT_BUILD__: JSON.stringify(lodyNext) },
+      define: {
+        ...viteEnvDefine,
+        __LODY_NEXT_BUILD__: JSON.stringify(lodyNext),
+        __LODY_NEXT_CLOUD_BUILD__: JSON.stringify(false)
+      },
       build: {
         externalizeDeps: {
           exclude: ['@lody/shared', ...electronWorkspaceDeps]

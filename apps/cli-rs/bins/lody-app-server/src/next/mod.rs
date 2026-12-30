@@ -1,8 +1,10 @@
-//! Experimental local Desktop adapter. The sandbox receives a projection of
-//! the verified owner workspace, never a repository handle or host privileges.
+//! Experimental Desktop adapters. The sandbox receives projections only,
+//! never a repository handle or host privileges.
 mod agents;
 mod attachments;
 mod blocks;
+#[cfg(feature = "connected")]
+pub(crate) mod cloud;
 mod composer;
 mod drafts;
 mod local_file;
@@ -15,6 +17,7 @@ mod assets;
 mod automation;
 mod branch;
 mod catalog;
+mod diagnostics;
 mod diff;
 mod doc;
 mod files;
@@ -33,9 +36,13 @@ mod provider;
 mod queue;
 mod relations;
 mod repository;
+mod rewrite;
 mod schedule;
 mod search;
 mod terminal;
+#[cfg(test)]
+#[path = "test_support.rs"]
+mod test_support;
 
 mod source;
 mod status;
@@ -97,6 +104,8 @@ pub(crate) fn isolated_local_dir(env: &lody_env::HostEnv, dir: &std::path::Path)
 pub(crate) struct Connection {
     host: OnceCell<Arc<Host>>,
     cancel: CancellationToken,
+    #[cfg(feature = "connected")]
+    cloud: cloud::Window,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,6 +160,8 @@ struct Host {
 impl Connection {
     pub(crate) fn close(&self) {
         self.cancel.cancel();
+        #[cfg(feature = "connected")]
+        self.cloud.clear();
         if let Some(host) = self.host.get() {
             host.release_views();
         }
@@ -511,8 +522,10 @@ impl Host {
             | Action::Inbox
             | Action::Proposals
             | Action::Automation
+            | Action::Diagnostics
             | Action::Assets
             | Action::Relations
+            | Action::Rewrite
             | Action::Doc
             | Action::Files => {
                 let request: Value = data(payload)?;
@@ -544,8 +557,10 @@ impl Host {
                     Action::Catalog => self.catalog(request).await,
                     Action::Search => self.search(request).await,
                     Action::Relations => Box::pin(self.relations(request)).await,
+                    Action::Rewrite => Box::pin(self.rewrite(request)).await,
                     Action::Assets => Box::pin(self.assets(request)).await,
                     Action::Automation => Box::pin(self.automation(request)).await,
+                    Action::Diagnostics => self.diagnostics(request),
                     Action::Proposals => Box::pin(self.proposals(request)).await,
                     Action::Inbox => self.inbox(request).await,
                     Action::Doc => self.doc(request).await,
@@ -646,7 +661,7 @@ impl Host {
                 let (text, more) = message::body_chunk(&row, &req.id, req.offset, req.version)?;
                 wire(json!({"text":text,"more":more}))
             }
-            Action::Attach | Action::Close => Err(Error::InvalidRequest),
+            Action::Cloud | Action::Attach | Action::Close => Err(Error::InvalidRequest),
         }
     }
 }

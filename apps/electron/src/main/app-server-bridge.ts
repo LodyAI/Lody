@@ -59,7 +59,36 @@ import {
 export { assertLocalPipeEndpoint }
 
 declare const __LODY_NEXT_BUILD__: boolean
+declare const __LODY_NEXT_CLOUD_BUILD__: boolean
 const nextBuild = typeof __LODY_NEXT_BUILD__ !== 'undefined' && __LODY_NEXT_BUILD__ === true
+const nextCloudBuild =
+  typeof __LODY_NEXT_CLOUD_BUILD__ !== 'undefined' && __LODY_NEXT_CLOUD_BUILD__ === true
+
+// The Rust directory and its window-bound readers own scope and session checks.
+const NEXT_CLOUD_NO_WORKSPACE_OPS = new Set<string>(['list', 'close', 'historyClose'])
+const NEXT_CLOUD_REQUIRED_WORKSPACE_OPS = new Set<string>([
+  'reconnect',
+  'open',
+  'sessions',
+  'history',
+  'historyWait',
+  'inputState',
+  'inputSubmit',
+  'inputReceipt',
+  'turnStop',
+  'createOptions',
+  'createSubmit',
+  'createReceipt',
+  'encryptedStatus',
+  'encryptedReceive',
+  'encryptedOpen',
+  'encryptedWait',
+  'pairStart',
+  'pairCheck',
+  'pairCancel',
+  'pairInspect'
+])
+const NEXT_CLOUD_OPTIONAL_WORKSPACE_OPS = new Set<string>(['status'])
 
 export const BRIDGE_PARENT_WATCHDOG_INTERVAL_MS = 5_000
 
@@ -405,7 +434,8 @@ export function authorizeUiClientRpc(
   method: string,
   params: unknown,
   scope: AppServerWindowScope,
-  isNextBuild: boolean = nextBuild
+  isNextBuild: boolean = nextBuild,
+  isNextCloudBuild: boolean = nextCloudBuild
 ): { ok: true; workspaceId?: string; docId?: string } | { ok: false; message: string } {
   const normalized = method.trim()
   const allowedMethods = isNextBuild ? NEXT_ALLOWED_UI_METHODS : LEGACY_ALLOWED_UI_METHODS
@@ -414,6 +444,7 @@ export function authorizeUiClientRpc(
   }
 
   let workspaceId: string | undefined
+  let allowEmptyWorkspaceScope = false
 
   if (normalized === METHOD_CLIENT_EXECUTE) {
     if (!isPlainObject(params) || !isPlainObject(params.command)) {
@@ -431,10 +462,25 @@ export function authorizeUiClientRpc(
           message: `Next UiClient is forbidden from client/execute domain '${cmd.domain}'`
         }
       }
-      if (!NEXT_ACTION_PATTERN.test(cmd.action)) {
-        return {
-          ok: false,
-          message: `Next UiClient is forbidden from non-next desktopWorkspace action '${cmd.action}'`
+      if (isNextCloudBuild) {
+        if (cmd.action !== 'nextCloud') {
+          return {
+            ok: false,
+            message: `Next cloud UiClient is forbidden from action '${cmd.action}'`
+          }
+        }
+      } else {
+        if (cmd.action === 'nextCloud') {
+          return {
+            ok: false,
+            message: 'Local Next UiClient is forbidden from invoking nextCloud'
+          }
+        }
+        if (!NEXT_ACTION_PATTERN.test(cmd.action)) {
+          return {
+            ok: false,
+            message: `Next UiClient is forbidden from non-next desktopWorkspace action '${cmd.action}'`
+          }
         }
       }
     } else if (cmd.domain === 'e2ee') {
@@ -458,7 +504,32 @@ export function authorizeUiClientRpc(
     if (!resolvedWorkspace.ok) {
       return { ok: false, message: resolvedWorkspace.message }
     }
-    if (
+    if (isNextBuild && isNextCloudBuild) {
+      const payloadObj = isPlainObject(cmd.payload) ? cmd.payload : undefined
+      const op = payloadObj?.op
+      if (!payloadObj || typeof op !== 'string') {
+        return { ok: false, message: 'nextCloud requires a payload object with op' }
+      }
+      const ws = resolvedWorkspace.workspaceId
+      if (NEXT_CLOUD_NO_WORKSPACE_OPS.has(op)) {
+        if (ws !== undefined) {
+          return { ok: false, message: `nextCloud op '${op}' does not accept workspaceId` }
+        }
+        allowEmptyWorkspaceScope = true
+      } else if (NEXT_CLOUD_REQUIRED_WORKSPACE_OPS.has(op)) {
+        if (!ws || ws.trim().length === 0) {
+          return { ok: false, message: `nextCloud op '${op}' requires payload.workspaceId` }
+        }
+      } else if (NEXT_CLOUD_OPTIONAL_WORKSPACE_OPS.has(op)) {
+        if (ws === undefined) {
+          allowEmptyWorkspaceScope = true
+        } else if (ws.trim().length === 0) {
+          return { ok: false, message: 'nextCloud status workspaceId must be non-empty' }
+        }
+      } else {
+        return { ok: false, message: `nextCloud op '${op}' is not allowed` }
+      }
+    } else if (
       isNextBuild &&
       cmd.action !== 'nextAttach' &&
       (!resolvedWorkspace.workspaceId || resolvedWorkspace.workspaceId.trim().length === 0)
@@ -541,7 +612,7 @@ export function authorizeUiClientRpc(
     }
   }
 
-  if (!isWorkspaceAuthorizedForScope(scope, workspaceId)) {
+  if (!allowEmptyWorkspaceScope && !isWorkspaceAuthorizedForScope(scope, workspaceId)) {
     return { ok: false, message: `Window scope forbids workspace '${workspaceId ?? '*'}'` }
   }
 
@@ -552,9 +623,11 @@ export function authorizeUiClientNotification(
   method: string,
   params: unknown,
   scope: AppServerWindowScope,
-  isNextBuild: boolean = nextBuild
+  isNextBuild: boolean = nextBuild,
+  isNextCloudBuild: boolean = nextCloudBuild
 ): boolean {
   if (isNextBuild) {
+    if (isNextCloudBuild) return false
     if (method !== METHOD_DESKTOP_WORKSPACE_EVENT) return false
     if (!isPlainObject(params) || params.channel !== 'next' || !isPlainObject(params.payload)) {
       return false
@@ -654,6 +727,7 @@ interface WindowBridgeContext {
   resolveDataPlaneEndpoint: () => { socketPath: string; token: string } | null
   isLocalAgentEnabled: () => boolean
   isNextBuild: boolean
+  isNextCloudBuild: boolean
   executeLocalProjectRead: (request: Record<string, unknown>) => Promise<unknown>
   getAccountEpoch: () => number
   getWorkspaceEpoch: () => number
@@ -1138,7 +1212,8 @@ class WindowBridgeConnection {
             parsed.method,
             parsed.params,
             this.scope,
-            this.ctx.isNextBuild
+            this.ctx.isNextBuild,
+            this.ctx.isNextCloudBuild
           )
         ) {
           return
@@ -1238,7 +1313,13 @@ class WindowBridgeConnection {
           msg.method === METHOD_LOCAL_PROJECT_READ ||
           msg.method === METHOD_LORO_IS_CONNECTED)
       ) {
-        const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope, this.ctx.isNextBuild)
+        const authz = authorizeUiClientRpc(
+          msg.method,
+          msg.params,
+          this.scope,
+          this.ctx.isNextBuild,
+          this.ctx.isNextCloudBuild
+        )
         if (!authz.ok) {
           this.postToWindowWithBackpressure({
             type: 'rpc-response',
@@ -1315,7 +1396,13 @@ class WindowBridgeConnection {
           msg.method === METHOD_TERMINAL_CLOSE ||
           msg.method === METHOD_TERMINAL_CLOSE_SESSION)
       ) {
-        const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope, this.ctx.isNextBuild)
+        const authz = authorizeUiClientRpc(
+          msg.method,
+          msg.params,
+          this.scope,
+          this.ctx.isNextBuild,
+          this.ctx.isNextCloudBuild
+        )
         if (!authz.ok) {
           this.postToWindowWithBackpressure({
             type: 'error',
@@ -1333,7 +1420,13 @@ class WindowBridgeConnection {
         msg.type === 'rpc-notification' &&
         (msg.method === METHOD_LORO_SUBSCRIBE || msg.method === METHOD_LORO_SEND)
       ) {
-        const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope, this.ctx.isNextBuild)
+        const authz = authorizeUiClientRpc(
+          msg.method,
+          msg.params,
+          this.scope,
+          this.ctx.isNextBuild,
+          this.ctx.isNextCloudBuild
+        )
         if (!authz.ok) {
           this.postToWindowWithBackpressure({
             type: 'error',
@@ -1363,7 +1456,13 @@ class WindowBridgeConnection {
       }
 
       if (msg.type === 'rpc-request') {
-        const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope, this.ctx.isNextBuild)
+        const authz = authorizeUiClientRpc(
+          msg.method,
+          msg.params,
+          this.scope,
+          this.ctx.isNextBuild,
+          this.ctx.isNextCloudBuild
+        )
         if (!authz.ok) {
           this.postToWindowWithBackpressure({
             type: 'rpc-response',
@@ -1417,7 +1516,13 @@ class WindowBridgeConnection {
       }
 
       if (msg.type === 'rpc-notification') {
-        const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope, this.ctx.isNextBuild)
+        const authz = authorizeUiClientRpc(
+          msg.method,
+          msg.params,
+          this.scope,
+          this.ctx.isNextBuild,
+          this.ctx.isNextCloudBuild
+        )
         if (!authz.ok) {
           this.postToWindowWithBackpressure({
             type: 'error',
@@ -1890,6 +1995,7 @@ export interface AppServerBridgeRuntimeOptions {
   maxWindowQueueBytes?: number
   maxWindowQueueMessages?: number
   isNextBuild?: boolean
+  isNextCloudBuild?: boolean
   exit?: (code: number) => void
 }
 
@@ -2082,6 +2188,7 @@ export function startAppServerBridgeRuntime(
     resolveDataPlaneEndpoint,
     isLocalAgentEnabled: () => localAgentEnabled,
     isNextBuild: options.isNextBuild ?? nextBuild,
+    isNextCloudBuild: options.isNextCloudBuild ?? nextCloudBuild,
     executeLocalProjectRead,
     getAccountEpoch: () => currentAccountEpoch,
     getWorkspaceEpoch: () => currentWorkspaceEpoch,

@@ -1,6 +1,7 @@
 //! Machine RPC over JSON Durable Streams. Repo's document transport cannot append
 //! JSON messages. Use the same engine, scoped grants and custody as its RepoClient.
 pub mod plain_reads;
+use crate::host_bridge::{EncryptedTurnAction, EncryptedTurnTarget};
 use crate::rooms::{LODY_E2EE_STREAMS_BUCKET_ID, LODY_STREAMS_BUCKET_ID};
 use crate::{ClientE2eeEngine, LoroE2eeRuntimeEngine, RemoteFeatureRpcReply, RemoteMachineRpcPort};
 use aes_gcm::{
@@ -142,6 +143,31 @@ struct Call<'a> {
     id: &'a str,
     params: Value,
     owner: Option<String>,
+}
+
+impl Call<'_> {
+    fn validate(&self) -> PortResult<()> {
+        if !FEATURE_METHODS.contains(&self.method) {
+            return Err(remote_error(Some("unsupported_method")));
+        }
+        let ws = &self.ws.0;
+        let mid = &self.mid.0;
+        if ws.is_empty()
+            || ws.len() > 128
+            || !ws
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || mid.trim().is_empty()
+            || mid.len() > 256
+            || mid.contains(['/', ':', '\0'])
+            || mid.contains("..")
+            || self.id.trim().is_empty()
+            || !self.params.is_object()
+        {
+            return Err(remote_error(Some("invalid_request")));
+        }
+        Ok(())
+    }
 }
 
 fn request_owner(method: &str, params: &mut Value) -> PortResult<Option<String>> {
@@ -299,6 +325,55 @@ pub(crate) fn response_batch(
     Ok(records)
 }
 
+/// Mints a short-lived plaintext Streams RPC grant using the embedding host's
+/// origin-bound personal auth token when available (so plaintext Desktop Next
+/// works with the local CLI agent disabled), falling back to backend-managed
+/// credentials only when the host supplies no token at all. Never retries or
+/// downgrades on failure, and never accepts the raw host token as a grant.
+async fn mint_plaintext_rpc_grant(
+    engine: &LoroE2eeRuntimeEngine,
+    ws: &WorkspaceId,
+) -> PortResult<lody_ports::StreamsSyncToken> {
+    let backend = engine.control_backend();
+    let server_id = backend.profile().server_id.clone();
+    let origin = backend.profile().server_origin.trim().to_owned();
+    let origin_opt = (!origin.is_empty()).then_some(origin.as_str());
+    let host_token = engine
+        .host_bridge
+        .current_auth_token_for_origin(&server_id, origin_opt)
+        .await?
+        .map(|s| Zeroizing::new(s.trim().to_owned()))
+        .filter(|s| !s.is_empty());
+    if !Arc::ptr_eq(&backend, &engine.control_backend())
+        || engine.workspace_security_mode(ws) != WorkspaceSecurityMode::Plaintext
+    {
+        return Err(rejected());
+    }
+    let grant = match host_token.as_deref() {
+        Some(ht) => {
+            backend
+                .streams_tokens()
+                .mint_streams_sync_token_with_host_auth(ws, ht)
+                .await?
+        }
+        None => backend.streams_tokens().mint_streams_sync_token(ws).await?,
+    };
+    if !Arc::ptr_eq(&backend, &engine.control_backend())
+        || engine.workspace_security_mode(ws) != WorkspaceSecurityMode::Plaintext
+    {
+        return Err(rejected());
+    }
+    let minted = Zeroizing::new(grant.token.trim().to_owned());
+    if minted.is_empty() || host_token.as_deref().map(String::as_str) == Some(minted.as_str()) {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "plaintext_rpc_token_unavailable",
+        ));
+    }
+    backend.observe_streams_grant(&format!("rpc:{}", ws.0), &grant);
+    Ok(grant)
+}
+
 impl StreamsRemoteMachineRpc {
     /// Uses the production engine's authenticated control backend and clock.
     pub fn new(engine: &Arc<LoroE2eeRuntimeEngine>, http: Arc<dyn RpcStreamsHttp>) -> Self {
@@ -335,18 +410,28 @@ impl StreamsRemoteMachineRpc {
         &self,
         call: Call<'_>,
         encrypted_only: bool,
+        personal: Option<&EncryptedTurnTarget<'_>>,
         append_started: &AtomicBool,
     ) -> PortResult<RemoteFeatureRpcReply> {
         let engine = self.engine.upgrade().ok_or_else(rejected)?;
         let ws = call.ws;
+        if let Some(target) = personal
+            && (target.workspace != ws
+                || target.machine != call.mid.0
+                || !target.current(engine.as_ref()))
+        {
+            return Err(rejected());
+        }
         let mode = engine.workspace_security_mode(ws);
+        if let Some(target) = personal
+            && !matches!(&mode, WorkspaceSecurityMode::Encrypted { genesis_hash }
+                if genesis_hash == &target.permit.genesis)
+        {
+            return Err(rejected());
+        }
         let (grant, bucket) = match &mode {
-            WorkspaceSecurityMode::Plaintext if !encrypted_only => (
-                engine
-                    .control_backend()
-                    .streams_tokens()
-                    .mint_streams_sync_token(ws)
-                    .await?,
+            WorkspaceSecurityMode::Plaintext if !encrypted_only && personal.is_none() => (
+                mint_plaintext_rpc_grant(&engine, ws).await?,
                 LODY_STREAMS_BUCKET_ID,
             ),
             WorkspaceSecurityMode::Encrypted { genesis_hash } => (
@@ -356,6 +441,9 @@ impl StreamsRemoteMachineRpc {
             _ => return Err(rejected()),
         };
         let now = engine.clock.now_epoch_ms().as_u64();
+        if personal.is_some_and(|target| !target.current(engine.as_ref())) {
+            return Err(rejected());
+        }
         let base = url::Url::parse(&grant.sync_url).map_err(|_| rejected())?;
         if grant.token.trim().is_empty()
             || grant.expires_at_epoch_ms <= now
@@ -380,6 +468,12 @@ impl StreamsRemoteMachineRpc {
         let mut crypto = None;
         let (req, res, frames) = if let WorkspaceSecurityMode::Encrypted { genesis_hash } = &mode {
             let sealed = EncryptedCall::prepare(&engine, &call, genesis_hash, now).await?;
+            if let Some(target) = personal
+                && (target.permit.genesis != *genesis_hash
+                    || target.permit.device != hex::encode(sealed.0.sender))
+            {
+                return Err(rejected());
+            }
             let req = format!("{}:e2ee-rpc:req:{}", ws.0, B64.encode(&call.mid.0));
             let res = format!("{}:e2ee-rpc:res:{}", ws.0, hex::encode(sealed.0.sender));
             crypto = Some(sealed.0);
@@ -418,7 +512,13 @@ impl StreamsRemoteMachineRpc {
                 return Err(rejected());
             }
             if let Some(c) = &crypto {
+                if let Some(target) = personal {
+                    target.verify(engine.as_ref()).await?;
+                }
                 c.recheck(&engine, ws).await?;
+            }
+            if personal.is_some_and(|target| !target.current(engine.as_ref())) {
+                return Err(rejected());
             }
             append_started.store(true, Ordering::Release);
             self.http
@@ -465,6 +565,9 @@ impl StreamsRemoteMachineRpc {
                         }
                     };
                     c.recheck(&engine, ws).await?;
+                    if let Some(target) = personal {
+                        target.verify(engine.as_ref()).await?;
+                    }
                     (hex::encode(c.peer), result)
                 } else {
                     if reply["id"] != call.id {
@@ -514,33 +617,78 @@ impl StreamsRemoteMachineRpc {
 
 #[async_trait]
 impl RemoteMachineRpcPort for StreamsRemoteMachineRpc {
+    async fn send_encrypted_turn(
+        &self,
+        target: &EncryptedTurnTarget<'_>,
+        action: EncryptedTurnAction<'_>,
+    ) -> PortResult<Option<RemoteFeatureRpcReply>> {
+        let request = crate::util::random_uuid_v4()?;
+        let machine = MachineId(target.machine.to_owned());
+        let (method, params) = match action {
+            EncryptedTurnAction::Dispatch {
+                id,
+                timestamp,
+                config,
+            } => (
+                "session/dispatch-turn",
+                json!({
+                    "sessionId":target.session.0,"userTurnId":id,"userId":target.account,
+                    "timestamp":timestamp,"inputConfig":config,
+                }),
+            ),
+            EncryptedTurnAction::Stop { id } => (
+                "session/cancel",
+                // The encrypted gateway already binds the caller to the
+                // signed frame. Its strict cancel DTO has no userId field.
+                json!({
+                    "sessionId":target.session.0,"turnId":id,
+                    "cancelId":request,"pauseInbox":false,
+                }),
+            ),
+        };
+        let call = Call {
+            ws: target.workspace,
+            mid: &machine,
+            id: &request,
+            method,
+            params,
+            owner: None,
+        };
+        call.validate()?;
+        let started = AtomicBool::new(false);
+        let timeout = self.deadline(method).min(Duration::from_secs(8));
+        match tokio::time::timeout(
+            timeout,
+            Box::pin(self.send(call, true, Some(target), &started)),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => Ok(Some(reply)),
+            _ if started.load(Ordering::Acquire) => Ok(None),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(remote_error(Some("rpc_pre_send_timeout"))),
+        }
+    }
+
     async fn send_feature_rpc(
         &self,
         ws: &WorkspaceId,
         mid: &MachineId,
         id: &str,
         method: &str,
-        mut params: Value,
+        params: Value,
         intent: Option<String>,
     ) -> PortResult<RemoteFeatureRpcReply> {
-        if !FEATURE_METHODS.contains(&method) {
-            return Err(remote_error(Some("unsupported_method")));
-        }
-        if ws.0.is_empty()
-            || ws.0.len() > 128
-            || !ws
-                .0
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            || mid.0.trim().is_empty()
-            || mid.0.len() > 256
-            || mid.0.contains(['/', ':', '\0'])
-            || mid.0.contains("..")
-            || id.trim().is_empty()
-            || !params.is_object()
-        {
-            return Err(remote_error(Some("invalid_request")));
-        }
+        let mut call = Call {
+            ws,
+            mid,
+            id,
+            method,
+            params,
+            owner: None,
+        };
+        call.validate()?;
+        let params = &mut call.params;
         // Turn control supplies a durable request id and the send queue calls
         // the assistant turn targetTurnId. Normalize only these known fields.
         if method == "session/cancel" {
@@ -556,19 +704,11 @@ impl RemoteMachineRpcPort for StreamsRemoteMachineRpc {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| remote_error(Some("invalid_request")))?;
             let engine = self.engine.upgrade().ok_or_else(rejected)?;
-            params = json!({"sessionId":params["sessionId"],"userTurnId":params["userTurnId"],
+            *params = json!({"sessionId":params["sessionId"],"userTurnId":params["userTurnId"],
                 "expectedTurnId":target,"userId":params["userId"],"inputConfig":params["inputConfig"],
                 "timestamp":engine.clock.now_iso_utc()});
         }
-        let owner = request_owner(method, &mut params)?;
-        let call = Call {
-            ws,
-            mid,
-            method,
-            id,
-            params,
-            owner,
-        };
+        call.owner = request_owner(method, params)?;
         let timeout = self.deadline(method);
         // An ordinary Streams v3 call needs a verified grant and proof signer. A
         // missing intent or a stale capability hint cannot authorize that lane.
@@ -576,7 +716,7 @@ impl RemoteMachineRpcPort for StreamsRemoteMachineRpc {
         let append_started = AtomicBool::new(false);
         match tokio::time::timeout(
             timeout,
-            Box::pin(self.send(call, encrypted_only, &append_started)),
+            Box::pin(self.send(call, encrypted_only, None, &append_started)),
         )
         .await
         {
@@ -2352,6 +2492,41 @@ mod tests {
             .verify_and_pin_mode(&ws, &WorkspaceSecurityMode::Plaintext)
             .expect("pin plaintext");
         let mid = MachineId("m-1".to_string());
+        // A previously observed encrypted turn must never use the ordinary
+        // transport, even when this workspace now has a valid plaintext pin.
+        let session = lody_ports::SessionId("s-1".to_owned());
+        let permit = crate::e2ee::DesktopPersonalRead {
+            generation: (0, 0),
+            genesis: "11".repeat(32),
+            device: "22".repeat(32),
+            membership: "33".repeat(16),
+            ledger_head: "44".repeat(32),
+            machines: std::collections::BTreeSet::from([mid.0.clone()]),
+        };
+        let target = EncryptedTurnTarget {
+            workspace: &ws,
+            session: &session,
+            machine: &mid.0,
+            account: "u-1",
+            reader: "closed",
+            permit: &permit,
+        };
+        let rpc = StreamsRemoteMachineRpc::new(
+            &engine,
+            Arc::new(FaultHttp(FaultMode::PostSendAppendFail)),
+        );
+        let config = json!({"prompt":"protected text"});
+        for action in [
+            EncryptedTurnAction::Dispatch {
+                id: "turn-1",
+                timestamp: "2026-01-01T00:00:00.000Z",
+                config: &config,
+            },
+            EncryptedTurnAction::Stop { id: "turn-1" },
+        ] {
+            let error = rpc.send_encrypted_turn(&target, action).await.unwrap_err();
+            assert_eq!(error.kind, PortErrorKind::Forbidden);
+        }
         let steer_params = json!({
             "sessionId": "s-1",
             "expectedTurnId": "asst-1",
@@ -2491,5 +2666,191 @@ mod tests {
         assert_eq!(locked_err.kind, PortErrorKind::Forbidden);
         assert_eq!(locked_err.message, "e2ee_workspace_locked");
         wire_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn plaintext_rpc_uses_host_auth_without_cli_fallback_or_token_echo() {
+        use crate::host_bridge::ClientHostBridge;
+        use lody_core::{
+            AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend,
+            ServerId, ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+        };
+        use lody_ports::{
+            MachineAccessCheck, MachineAccessDecision, StreamsSyncToken, UserId, VirtualClock,
+        };
+        use loro_e2ee::MemE2eeStore;
+        use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Clone, Copy)]
+        enum MintMode {
+            Ok,
+            FailUnauthorized,
+            EchoHostToken,
+        }
+        struct TrackingBackend {
+            mode: MintMode,
+            cli_calls: AtomicUsize,
+            host_calls: std::sync::Mutex<Vec<(String, String)>>,
+        }
+        #[async_trait]
+        impl AuthAndAccessPort for TrackingBackend {
+            async fn verify_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn verify_delegated_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+                Ok(())
+            }
+            async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+                Ok(None)
+            }
+        }
+        #[async_trait]
+        impl StreamsTokenPort for TrackingBackend {
+            async fn mint_streams_sync_token(
+                &self,
+                _: &WorkspaceId,
+            ) -> PortResult<StreamsSyncToken> {
+                self.cli_calls.fetch_add(1, Ordering::SeqCst);
+                Err(PortError::auth_revoked("cli token unavailable"))
+            }
+            async fn mint_streams_sync_token_with_host_auth(
+                &self,
+                ws: &WorkspaceId,
+                host_auth_token: &str,
+            ) -> PortResult<StreamsSyncToken> {
+                self.host_calls
+                    .lock()
+                    .expect("lock")
+                    .push((ws.0.clone(), host_auth_token.to_string()));
+                match self.mode {
+                    MintMode::FailUnauthorized => {
+                        Err(PortError::auth_revoked("host auth rejected"))
+                    }
+                    MintMode::EchoHostToken => Ok(StreamsSyncToken {
+                        token: host_auth_token.to_string(),
+                        sync_url: "http://127.0.0.1:9999".to_string(),
+                        shard_host_suffix: None,
+                        route_candidates: Vec::new(),
+                        expires_at_epoch_ms: 9_999_999_999_999,
+                    }),
+                    MintMode::Ok => Ok(StreamsSyncToken {
+                        token: "scoped-streams-grant".to_string(),
+                        sync_url: "http://127.0.0.1:9999".to_string(),
+                        shard_host_suffix: None,
+                        route_candidates: Vec::new(),
+                        expires_at_epoch_ms: 9_999_999_999_999,
+                    }),
+                }
+            }
+        }
+        impl LodyControlBackend for TrackingBackend {
+            fn profile(&self) -> &ServerProfile {
+                static PROFILE: std::sync::OnceLock<ServerProfile> = std::sync::OnceLock::new();
+                PROFILE.get_or_init(|| ServerProfile {
+                    server_id: ServerId::official_cloud(),
+                    server_origin: "https://api.lody.ai".to_string(),
+                    discovery: WellKnownDiscoveryDoc {
+                        schema_version: 1,
+                        instance_id: "inst-test".to_string(),
+                        control_api_url: "https://api.lody.ai/api".to_string(),
+                        auth_issuer_url: "https://api.lody.ai".to_string(),
+                        site_origin: None,
+                        auth_methods: Vec::new(),
+                        streams_sync_url: Some("http://127.0.0.1:9999".to_string()),
+                        blob_service_url: None,
+                        artifact_mirror_url: None,
+                        preview_tunnel_url: None,
+                        iroh_relays: None,
+                        capabilities: BackendCapabilities::local_only(),
+                    },
+                    network: BackendNetworkPolicy::default(),
+                })
+            }
+            fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+                self
+            }
+            fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+                self
+            }
+        }
+        struct OriginHostBridge {
+            seen_origins: std::sync::Mutex<Vec<Option<String>>>,
+        }
+        #[async_trait]
+        impl ClientHostBridge for OriginHostBridge {
+            async fn current_auth_token(&self, _: &ServerId) -> PortResult<Option<String>> {
+                panic!("must use origin-bound current_auth_token_for_origin")
+            }
+            async fn current_auth_token_for_origin(
+                &self,
+                _: &ServerId,
+                target_origin: Option<&str>,
+            ) -> PortResult<Option<String>> {
+                self.seen_origins
+                    .lock()
+                    .expect("lock")
+                    .push(target_origin.map(ToOwned::to_owned));
+                Ok(Some("  host-session-tok  ".to_string()))
+            }
+        }
+
+        let ws = WorkspaceId("ws-plain-host".to_string());
+        for (mode, expected_err) in [
+            (MintMode::Ok, None),
+            (
+                MintMode::FailUnauthorized,
+                Some(PortErrorKind::Unauthorized),
+            ),
+            (MintMode::EchoHostToken, Some(PortErrorKind::Forbidden)),
+        ] {
+            let (client_io, _server_io) = tokio::io::duplex(4096);
+            let repo_client = RepoClient::new(
+                Box::new(FramedStreamTransport::new(client_io)),
+                ClientOptions::default(),
+            );
+            let backend = Arc::new(TrackingBackend {
+                mode,
+                cli_calls: AtomicUsize::new(0),
+                host_calls: std::sync::Mutex::new(Vec::new()),
+            });
+            let bridge = Arc::new(OriginHostBridge {
+                seen_origins: std::sync::Mutex::new(Vec::new()),
+            });
+            let engine = Arc::new(LoroE2eeRuntimeEngine::new(
+                repo_client,
+                Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
+                Arc::clone(&bridge) as Arc<dyn ClientHostBridge>,
+                Arc::new(MemE2eeStore::default()),
+                Arc::new(VirtualClock::new(1_700_000_000_000)),
+            ));
+            engine
+                .verify_and_pin_mode(&ws, &WorkspaceSecurityMode::Plaintext)
+                .expect("pin plaintext");
+
+            let res = mint_plaintext_rpc_grant(&engine, &ws).await;
+            assert_eq!(backend.cli_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                *bridge.seen_origins.lock().expect("lock"),
+                vec![Some("https://api.lody.ai".to_string())]
+            );
+            assert_eq!(
+                *backend.host_calls.lock().expect("lock"),
+                vec![("ws-plain-host".to_string(), "host-session-tok".to_string())]
+            );
+            match expected_err {
+                None => assert_eq!(res.expect("grant").token, "scoped-streams-grant"),
+                Some(kind) => assert_eq!(res.unwrap_err().kind, kind),
+            }
+        }
     }
 }

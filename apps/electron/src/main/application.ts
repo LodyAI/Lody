@@ -23,6 +23,7 @@ import aquaIcon from '../../resources/app-icons/aqua.png?asset'
 import trayIcon from '../../build/icon-win-transparent.png?asset'
 import { createElectronAppIconService } from './services/app-icon-service'
 import { handleDeepLink, initializeAuthDeepLinks } from './deep-link'
+import { redactNextCloudLoginState } from './services/desktop-login'
 import type { DesktopLaunchEvent } from './services/desktop-launch-buffer'
 import { registerLodyProtocolClient } from './protocol-client'
 import { getDesktopCallbackProtocol } from './desktop-channel'
@@ -115,6 +116,7 @@ const DESKTOP_FILE_NAME = `${desktopInstallationProfile.desktopAppId}.desktop`
 const DEEP_LINK_DEBUG_PREFIX = '[electron-auth-debug]'
 const IS_E2E = !app.isPackaged && process.env.LODY_E2E === '1'
 declare const __LODY_DESKTOP_BUILD_JSON__: string | null
+declare const __LODY_NEXT_CLOUD_BUILD__: boolean
 
 type E2EBootDiagnostic = { stage: string; error?: string }
 type E2EGlobal = typeof globalThis & {
@@ -261,6 +263,8 @@ export function startApplication(
       isDefaultProtocolClient: app.isDefaultProtocolClient(LODY_PROTOCOL),
       protocol: LODY_PROTOCOL
     })
+    const nextCloudBuild =
+      typeof __LODY_NEXT_CLOUD_BUILD__ !== 'undefined' && __LODY_NEXT_CLOUD_BUILD__ === true
     const authService = new AuthService(
       (state) => {
         // Only redacted lifecycle data goes to diagnostics, never the session.
@@ -269,10 +273,11 @@ export function startApplication(
           phase: state.phase,
           error: state.error
         })
+        const outgoing = nextCloudBuild ? redactNextCloudLoginState(state) : state
         for (const window of productWindows) {
           if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
             try {
-              window.webContents.send('auth.loginState', state)
+              window.webContents.send('auth.loginState', outgoing)
             } catch {
               // A closing renderer cannot roll back the authoritative result.
               console.warn('[Auth] Login state delivery failed; snapshot remains available')
@@ -284,7 +289,8 @@ export function startApplication(
         void appServerRuntime
           .onAuthenticated(cliService)
           .catch(() => console.warn('[Auth] CLI restart failed'))
-      }
+      },
+      selfhost?.VITE_SITE_URL ? { siteOrigin: selfhost.VITE_SITE_URL } : undefined
     )
     const storageGuard = createElectronStorageGuard()
     const observeStorageFailure = observeCliStorageWriteFailures(storageGuard)

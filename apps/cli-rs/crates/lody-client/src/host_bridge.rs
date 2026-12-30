@@ -46,6 +46,67 @@ pub struct RemoteFeatureRpcReply {
     pub result: Value,
 }
 
+/// A desktop reader's original, verified target. Only the native workspace
+/// authorization path can issue this binding. It is never a wire parameter.
+pub struct EncryptedTurnTarget<'a> {
+    pub(crate) workspace: &'a WorkspaceId,
+    pub(crate) session: &'a lody_ports::SessionId,
+    pub(crate) machine: &'a str,
+    pub(crate) account: &'a str,
+    pub(crate) reader: &'a str,
+    pub(crate) permit: &'a crate::e2ee::DesktopPersonalRead,
+}
+
+impl EncryptedTurnTarget<'_> {
+    pub(crate) fn current(&self, engine: &dyn crate::ClientE2eeEngine) -> bool {
+        self.permit.machines.contains(self.machine)
+            && matches!(engine.workspace_security_mode(self.workspace),
+                lody_ports::WorkspaceSecurityMode::Encrypted { genesis_hash }
+                if genesis_hash == self.permit.genesis)
+            && engine.owns_desktop_reader(
+                self.workspace,
+                self.account,
+                self.reader,
+                self.permit.generation,
+            )
+    }
+
+    pub(crate) async fn verify(&self, engine: &dyn crate::ClientE2eeEngine) -> PortResult<()> {
+        if self.current(engine)
+            && engine
+                .desktop_personal_read(self.workspace, self.account, self.reader, false)
+                .await?
+                == *self.permit
+            && self.current(engine)
+        {
+            // Machine policy can be withdrawn without moving the ledger
+            // head. Reuse the native verified policy for this generation.
+            let policy = engine
+                .desktop_read_machine_sharing_cached(self.workspace, self.machine)
+                .await?;
+            if self.permit.owns_machine(self.machine, &policy) && self.current(engine) {
+                return Ok(());
+            }
+        }
+        Err(PortError::new(
+            lody_ports::PortErrorKind::Forbidden,
+            "e2ee_target_changed",
+        ))
+    }
+}
+
+/// The only machine actions available to an observed desktop conversation.
+pub enum EncryptedTurnAction<'a> {
+    Dispatch {
+        id: &'a str,
+        timestamp: &'a str,
+        config: &'a Value,
+    },
+    Stop {
+        id: &'a str,
+    },
+}
+
 /// Optional host transport for forwarding signed E2EE feature RPCs to a peer machine.
 #[async_trait]
 pub trait RemoteMachineRpcPort: Send + Sync {
@@ -59,6 +120,16 @@ pub trait RemoteMachineRpcPort: Send + Sync {
         params: Value,
         e2ee_intent: Option<String>,
     ) -> PortResult<RemoteFeatureRpcReply>;
+
+    /// No ordinary RPC fallback. None means that append may have started
+    /// without a verified response. An error means no append was attempted.
+    async fn send_encrypted_turn(
+        &self,
+        _target: &EncryptedTurnTarget<'_>,
+        _action: EncryptedTurnAction<'_>,
+    ) -> PortResult<Option<RemoteFeatureRpcReply>> {
+        Err(PortError::capability_unavailable("encrypted_turn"))
+    }
 }
 
 /// Platform-native KEK (Key Encryption Key) custody storage (Keychain / Keystore / Stronghold).

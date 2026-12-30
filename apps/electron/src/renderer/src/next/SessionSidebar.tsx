@@ -257,7 +257,15 @@ export function SessionSidebar({
           </div>
         ) : null}
         {orderedRows.length === 0 ? (
-          listError ? null : (
+          listError ? null : showFooter ? (
+            <div className="nx-list-empty">
+              {listLoading
+                ? copy.loadingMessages
+                : copy.send === '发送'
+                  ? '本页暂无可见会话，可继续翻页。'
+                  : 'No visible conversations on this page. Continue paging.'}
+            </div>
+          ) : (
             <div className="nx-list-empty">
               {listLoading
                 ? copy.loadingMessages

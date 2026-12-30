@@ -293,6 +293,10 @@ pub struct AppServerState {
     #[cfg(feature = "desktop-next")]
     pub(crate) desktop_next_allowed: bool,
     #[cfg(feature = "desktop-next")]
+    pub(crate) host_lifecycle: Option<crate::host_lifecycle::HostLifecycle>,
+    #[cfg(all(feature = "desktop-next", feature = "connected"))]
+    pub(crate) next_cloud: Option<Arc<crate::next::cloud::Directory>>,
+    #[cfg(feature = "desktop-next")]
     pub(crate) next_lists: crate::next::ListRegistry,
     #[cfg(feature = "desktop-next")]
     pub(crate) next_pending: Arc<crate::next::NextPendingStore>,
@@ -379,6 +383,8 @@ pub struct ConnectionSession {
     client_instance_id: Option<String>,
     pub(crate) runner_scope: Option<RunnerInvocationScope>,
     desktop_epoch: Option<u64>,
+    #[cfg(feature = "desktop-next")]
+    next_host: bool,
     doctor_readonly: bool,
     graceful_closed: Arc<AtomicBool>,
     pending_replay: Vec<ReplayedLogicalMessage>,
@@ -417,6 +423,8 @@ impl ConnectionSession {
             client_instance_id: None,
             runner_scope: None,
             desktop_epoch: None,
+            #[cfg(feature = "desktop-next")]
+            next_host: false,
             doctor_readonly: false,
             graceful_closed: Arc::new(AtomicBool::new(false)),
             pending_replay: Vec::new(),
@@ -602,6 +610,20 @@ impl ConnectionSession {
             work.reject_busy(limit);
             return;
         };
+        // A host closing its connection must not cancel a partially completed
+        // storage transition or tear down IPC cleanup mid-restart. Keep the
+        // same admission permit, but own the transition in the server scope.
+        #[cfg(feature = "desktop-next")]
+        if let PendingRequestWork::Rpc { method, ctx, .. } = &work
+            && ctx.role == ClientRole::DesktopHost
+            && lody_app_protocol::is_next_host_method(method)
+        {
+            self.server.shutdown.spawner().spawn(async move {
+                let _permit = permit;
+                work.execute().await;
+            });
+            return;
+        }
         let Some(scope) = self.conn_scope.as_ref() else {
             drop(permit);
             return;
@@ -818,6 +840,16 @@ impl ConnectionSession {
                         Arc::clone(&self.outbound),
                     );
                 self.host_preempted = Some(active.preempted.clone());
+                #[cfg(feature = "desktop-next")]
+                if self.next_host
+                    && let Some(lifecycle) = &self.server.host_lifecycle
+                {
+                    lifecycle.bind(epoch, &self.server.coordinator);
+                }
+                #[cfg(all(feature = "desktop-next", feature = "connected"))]
+                if let Some(directory) = &self.server.next_cloud {
+                    directory.bind_host(epoch, &active.preempted);
+                }
                 if let Some(notice) = preemption_notice {
                     self.server.diagnostics.record_event(
                         now_ms,
@@ -1020,6 +1052,29 @@ impl ConnectionSession {
             }
 
             let mut resumed = false;
+            #[cfg(feature = "desktop-next")]
+            if peer.role != ClientRole::DesktopHost
+                && let Some(lifecycle) = &self.server.host_lifecycle
+            {
+                match lifecycle.admit_observer() {
+                    Ok(lease) => {
+                        if self.subscriptions.lifecycle_user.set(lease).is_err() {
+                            return DispatchOutcome::Done(ConnectionDirective::CloseSilently);
+                        }
+                    }
+                    Err(err) => {
+                        return self.reject_port_error_p0(
+                            Some(peer.role),
+                            &req_id_str,
+                            METHOD_INITIALIZE,
+                            None,
+                            req_start_ms,
+                            req.id,
+                            &err,
+                        );
+                    }
+                }
+            }
             let mut replayed_frames_count = 0u32;
             let mut pending_replay = Vec::new();
             let mut effective_conn_id = self.connection_id.clone();
@@ -1104,6 +1159,19 @@ impl ConnectionSession {
                 self.server.coordinator.allocate_epoch()
             };
             let mut caps = vec![APP_PROTOCOL_NAME.to_string()];
+            #[cfg(feature = "desktop-next")]
+            let next_host = !is_doctor_readonly
+                && peer.role == ClientRole::DesktopHost
+                && self.supports_binary
+                && self.server.host_lifecycle.is_some()
+                && init_params
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == lody_app_protocol::NEXT_HOST_CAPABILITY);
+            #[cfg(feature = "desktop-next")]
+            if next_host {
+                caps.push(lody_app_protocol::NEXT_HOST_CAPABILITY.to_owned());
+            }
             if self.supports_binary {
                 caps.push("raw-pipe-v1".to_string());
                 caps.push("binary-frames".to_string());
@@ -1124,6 +1192,20 @@ impl ConnectionSession {
                 },
             ) {
                 Ok(mut result) => {
+                    #[cfg(feature = "desktop-next")]
+                    if !is_doctor_readonly
+                        && peer.role == ClientRole::DesktopHost
+                        && let Some(lifecycle) = &self.server.host_lifecycle
+                        && !lifecycle.select_mode(next_host)
+                    {
+                        return DispatchOutcome::Done(ConnectionDirective::CloseSilently);
+                    }
+                    #[cfg(feature = "desktop-next")]
+                    if next_host {
+                        self.next_host = true;
+                        result.server_instance_id =
+                            Some(self.server.agent_subsystem.server_instance_id().to_owned());
+                    }
                     result.resumed = resumed;
                     result.replayed_frames = replayed_frames_count;
                     if effective_conn_id != self.connection_id {

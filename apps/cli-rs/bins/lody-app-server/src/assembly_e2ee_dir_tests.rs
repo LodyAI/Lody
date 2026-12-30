@@ -388,7 +388,7 @@ async fn bearer_token_app_server_disable_agent_preserves_control_backend_token()
             r.json_body()
                 .and_then(|v| v.get("args")?.get("token")?.as_str().map(str::to_string))
         })
-        .last();
+        .next_back();
     assert_eq!(last_token.as_deref(), Some("startup-bearer-tok"));
 }
 

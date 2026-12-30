@@ -1,22 +1,28 @@
 import { ipcRenderer } from 'electron'
 import {
   IPC_PUSH_CHANNELS,
-  IPC_SEND_CHANNELS,
   NATIVE_WORKSPACE_META_IPC_ARGUMENT,
   isIpcPushChannel,
   isIpcSendChannel
 } from '@lody/shared/electron-ipc'
-import { isClientLossProbeChannel, isIpcInvokeChannel } from './ipc-invoke-policy'
+import {
+  isClientLossProbeChannel,
+  isIpcInvokeChannel,
+  isNextIpcInvokeChannel
+} from './ipc-invoke-policy'
 import { acquireBridgePortWithIpc, subscribeBridgePortReissue } from './app-server-bridge'
 
 const nativeWorkspaceMeta = process.argv.includes(NATIVE_WORKSPACE_META_IPC_ARGUMENT)
 
 declare const __LODY_NEXT_BUILD__: boolean
+declare const __LODY_NEXT_CLOUD_BUILD__: boolean
 const next = typeof __LODY_NEXT_BUILD__ !== 'undefined' && __LODY_NEXT_BUILD__ === true
+const nextCloud =
+  typeof __LODY_NEXT_CLOUD_BUILD__ !== 'undefined' && __LODY_NEXT_CLOUD_BUILD__ === true
 // Isolated-world event identity cannot be supplied by the renderer. A real
 // keyboard activation of a native button dispatches the same trusted click.
 let projectClick: WeakRef<MouseEvent> | undefined
-if (next && process.contextIsolated) {
+if (next && !nextCloud && process.contextIsolated) {
   window.addEventListener(
     'click',
     (event) => {
@@ -26,29 +32,75 @@ if (next && process.contextIsolated) {
   )
 }
 
+const NEXT_CLOUD_LOGIN_PHASES = new Set(['idle', 'waiting', 'exchanging', 'authenticated', 'error'])
+const NEXT_CLOUD_LOGIN_ERRORS = new Set([
+  'browser_open_failed',
+  'authorization_expired',
+  'exchange_failed',
+  'exchange_certificate_failed',
+  'exchange_rejected',
+  'exchange_timeout',
+  'secure_storage_unavailable',
+  'restart_required'
+])
+
+function projectNextCloudLoginState(
+  payload: unknown
+): { revision: number; phase: string; error: string | null } | null {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+    return null
+  }
+  const { revision, phase, error: rawError } = payload as Record<string, unknown>
+  if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) {
+    return null
+  }
+  if (typeof phase !== 'string' || !NEXT_CLOUD_LOGIN_PHASES.has(phase)) {
+    return null
+  }
+  let error: string | null = null
+  if (rawError !== null && rawError !== undefined) {
+    error =
+      typeof rawError === 'string' && NEXT_CLOUD_LOGIN_ERRORS.has(rawError)
+        ? rawError
+        : 'exchange_failed'
+  }
+  return { revision, phase, error }
+}
+
 const pendingDeepLinks: unknown[] = []
 const deepLinkHandlers = new Set<(payload: unknown) => void>()
 
-ipcRenderer.on(IPC_PUSH_CHANNELS.appDeepLink, (_event, url: unknown) => {
-  if (deepLinkHandlers.size === 0) {
-    pendingDeepLinks.push(url)
-    return
-  }
-  for (const handler of deepLinkHandlers) {
-    handler(url)
-  }
-})
+if (!next) {
+  ipcRenderer.on(IPC_PUSH_CHANNELS.appDeepLink, (_event, url: unknown) => {
+    if (deepLinkHandlers.size === 0) {
+      pendingDeepLinks.push(url)
+      return
+    }
+    for (const handler of deepLinkHandlers) {
+      handler(url)
+    }
+  })
+}
 
 export const ipcBridge = {
-  nativeWorkspaceMeta,
+  nativeWorkspaceMeta: next ? false : nativeWorkspaceMeta,
   invoke: async (channel: string, ...args: unknown[]) => {
     if (typeof channel !== 'string') throw new Error('Blocked IPC invoke')
-    if (channel === 'localProjects.chooseNextDirectory') {
-      const click = projectClick?.deref()
-      projectClick = undefined
-      if (!click || click.eventPhase === 0 || args.length !== 0) {
-        throw new Error('project_selection_unavailable')
+    if (next) {
+      if (!isNextIpcInvokeChannel(channel, nextCloud)) {
+        throw new Error(`Blocked IPC invoke: ${channel}`)
       }
+      if (channel === 'localProjects.chooseNextDirectory') {
+        const click = projectClick?.deref()
+        projectClick = undefined
+        if (!click || click.eventPhase === 0 || args.length !== 0) {
+          throw new Error('project_selection_unavailable')
+        }
+      }
+      return await ipcRenderer.invoke(channel, ...args)
+    }
+    if (channel === 'localProjects.chooseNextDirectory') {
+      throw new Error('project_selection_unavailable')
     }
     if (
       (channel.startsWith('nativeWorkspaceMeta.') && !nativeWorkspaceMeta) ||
@@ -59,6 +111,17 @@ export const ipcBridge = {
     return await ipcRenderer.invoke(channel, ...args)
   },
   on: (channel: string, listener: (payload: unknown) => void) => {
+    if (next) {
+      if (!nextCloud || channel !== IPC_PUSH_CHANNELS.authLoginState) {
+        throw new Error(`Blocked IPC on: ${channel}`)
+      }
+      const handler = (_event: unknown, payload: unknown) => {
+        const projected = projectNextCloudLoginState(payload)
+        if (projected) listener(projected)
+      }
+      ipcRenderer.on(channel, handler)
+      return () => ipcRenderer.removeListener(channel, handler)
+    }
     if (!isIpcPushChannel(channel)) {
       throw new Error(`Blocked IPC on: ${channel}`)
     }
@@ -77,11 +140,8 @@ export const ipcBridge = {
     return () => ipcRenderer.removeListener(channel, handler)
   },
   send: (channel: string, payload?: unknown) => {
-    if (
-      next &&
-      (channel === IPC_SEND_CHANNELS.loroSend || channel === IPC_SEND_CHANNELS.loroSubscribe)
-    ) {
-      throw new Error('Blocked IPC send')
+    if (next) {
+      throw new Error(`Blocked IPC send: ${channel}`)
     }
     if (!isIpcSendChannel(channel) && !isClientLossProbeChannel(channel)) {
       throw new Error(`Blocked IPC send: ${channel}`)

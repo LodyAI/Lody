@@ -6,6 +6,8 @@ import { pathToFileURL } from 'node:url'
 import { injectSelfhostCsp } from '../../renderer-csp'
 import type { Session } from 'electron'
 
+declare const __LODY_NEXT_CLOUD_BUILD__: boolean
+
 const ERR_CERT_AUTHORITY_INVALID = -202
 const SERVER_AUTH_OID = '1.3.6.1.5.5.7.3.1'
 
@@ -85,6 +87,9 @@ export function selfhostVerifier(
 export function installSelfhostSession(ses: Session, selfhost: Selfhost): void {
   const ca = process.env.LODY_E2E_CA_CERT
   if (ca) ses.setCertificateVerifyProc(selfhostVerifier(selfhost, readFileSync(ca, 'utf8')))
+  // Next communicates only through its host bridge. Keep its renderer CSP
+  // intact, including during loopback tests, and never load the legacy devbar.
+  if (typeof __LODY_NEXT_CLOUD_BUILD__ !== 'undefined' && __LODY_NEXT_CLOUD_BUILD__) return
   const entries = new Map(
     ['index.html', 'devbar.html'].map((name) => {
       const file = join(__dirname, '../renderer', name)

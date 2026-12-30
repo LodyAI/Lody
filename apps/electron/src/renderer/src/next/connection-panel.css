@@ -62,3 +62,70 @@
   margin-top: 10px;
   color: var(--nx-warning);
 }
+
+.nx-diag-wrap {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--nx-separator);
+}
+
+.nx-diag-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.nx-diag-panel {
+  margin-top: 8px;
+  padding: 8px;
+  border-radius: var(--nx-radius-sm);
+  background: var(--nx-bg-well);
+  font-size: 11.5px;
+}
+
+.nx-connection-panel .nx-diag-meta {
+  margin: 0;
+}
+
+.nx-diag-events {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  overflow-y: auto;
+}
+
+.nx-diag-event {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.nx-diag-time {
+  flex-shrink: 0;
+  font-family: var(--nx-mono);
+  font-size: 10.5px;
+  color: var(--nx-label-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.nx-diag-code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--nx-mono);
+  font-size: 10.5px;
+  color: var(--nx-label-2);
+}
+
+.nx-diag-muted {
+  margin-top: 6px;
+  color: var(--nx-label-3);
+}

@@ -1,7 +1,11 @@
 import { isTrustedProductRendererUrl } from './product-renderer-url.ts'
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isClientLossProbeChannel, isIpcInvokeChannel } from '../../preload/ipc-invoke-policy.ts'
+import {
+  isClientLossProbeChannel,
+  isIpcInvokeChannel,
+  isNextIpcInvokeChannel
+} from '../../preload/ipc-invoke-policy.ts'
 
 void test('invoke policy allows methods only within renderer-facing service groups', () => {
   assert.equal(isIpcInvokeChannel('auth.getSession'), true)
@@ -24,6 +28,38 @@ void test('invoke policy allows methods only within renderer-facing service grou
   assert.equal(isIpcInvokeChannel('lodyAuth:getSession'), false)
   assert.equal(isIpcInvokeChannel('unknown.getState'), false)
   assert.equal(isIpcInvokeChannel('cli.restart.extra'), false)
+  for (const channel of ['app.notifyRendererMounted', 'app.openWindow']) {
+    assert.equal(isNextIpcInvokeChannel(channel, false), true)
+    assert.equal(isNextIpcInvokeChannel(channel, true), true)
+  }
+  for (const channel of ['app.openExternalUrl', 'localProjects.chooseNextDirectory']) {
+    assert.equal(isNextIpcInvokeChannel(channel, false), true)
+    assert.equal(isNextIpcInvokeChannel(channel, true), false)
+  }
+  for (const channel of [
+    'auth.startLogin',
+    'auth.cancelLogin',
+    'auth.signOut',
+    'auth.getLoginState'
+  ]) {
+    assert.equal(isNextIpcInvokeChannel(channel, false), false)
+    assert.equal(isNextIpcInvokeChannel(channel, true), true)
+  }
+  for (const channel of [
+    'auth.getSession',
+    'auth.convexToken',
+    'auth.signInWithDevEmailPassword',
+    'cli.getState',
+    'e2ee.open',
+    'e2ee.seal',
+    'localProjects.selectDirectory',
+    'localProjects.control',
+    'machineRpc.send',
+    'app.requestRendererReload'
+  ]) {
+    assert.equal(isNextIpcInvokeChannel(channel, false), false)
+    assert.equal(isNextIpcInvokeChannel(channel, true), false)
+  }
 })
 
 void test('admits the E2E client-loss probe only with the argument main passes when it registered it', () => {
@@ -76,6 +112,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
         URL,
         __dirname: mainDirectory,
         __LODY_NEXT_BUILD__: env.LODY_NEXT === '1',
+        __LODY_NEXT_CLOUD_BUILD__: env.LODY_NEXT_CLOUD === '1',
         process: { env, platform },
         console,
         require: (id) => (Object.hasOwn(deps, id) ? deps[id] : require(id))
@@ -93,7 +130,8 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
   const senderGuard = await load('./assert-sender.ts', {
     electron,
     '../window-state': { productWindows },
-    './product-renderer-url': { isTrustedProductRendererUrl }
+    './product-renderer-url': { isTrustedProductRendererUrl },
+    '../../preload/ipc-invoke-policy': { isNextIpcInvokeChannel }
   })
   const service = await load('./product-window-ipc-service.ts', {
     'electron-ipc-decorator': decoratorExports,
@@ -160,9 +198,20 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     {
       electron,
       '../window-state': { productWindows },
-      './product-renderer-url': { isTrustedProductRendererUrl }
+      './product-renderer-url': { isTrustedProductRendererUrl },
+      '../../preload/ipc-invoke-policy': { isNextIpcInvokeChannel }
     },
     { LODY_NEXT: '1' }
+  )
+  const nextCloudGuard = await load(
+    './assert-sender.ts',
+    {
+      electron,
+      '../window-state': { productWindows },
+      './product-renderer-url': { isTrustedProductRendererUrl },
+      '../../preload/ipc-invoke-policy': { isNextIpcInvokeChannel }
+    },
+    { LODY_NEXT: '1', LODY_NEXT_CLOUD: '1' }
   )
   for (const channel of [
     'localProjects.selectDirectory',
@@ -171,10 +220,61 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
   ]) {
     senderGuard.assertProductWindowSender(primary, channel)
     assert.throws(() => nextGuard.assertProductWindowSender(primary, channel), /untrusted renderer/)
+    assert.throws(
+      () => nextCloudGuard.assertProductWindowSender(primary, channel),
+      /untrusted renderer/
+    )
+  }
+  for (const channel of [
+    'auth.getSession',
+    'auth.convexToken',
+    'auth.signInWithDevEmailPassword',
+    'cli.terminate',
+    'e2ee.open'
+  ]) {
+    assert.throws(() => nextGuard.assertProductWindowSender(primary, channel), /untrusted renderer/)
+    assert.throws(
+      () => nextCloudGuard.assertProductWindowSender(primary, channel),
+      /untrusted renderer/
+    )
+  }
+  for (const channel of ['app.notifyRendererMounted', 'app.openWindow']) {
+    nextGuard.assertProductWindowSender(primary, channel)
+    nextCloudGuard.assertProductWindowSender(primary, channel)
+  }
+  nextGuard.assertProductWindowSender(primary, 'app.openExternalUrl')
+  assert.throws(
+    () => nextCloudGuard.assertProductWindowSender(primary, 'app.openExternalUrl'),
+    /untrusted renderer/
+  )
+  for (const channel of [
+    'auth.startLogin',
+    'auth.cancelLogin',
+    'auth.signOut',
+    'auth.getLoginState'
+  ]) {
+    assert.throws(() => nextGuard.assertProductWindowSender(primary, channel), /untrusted renderer/)
+    nextCloudGuard.assertProductWindowSender(primary, channel)
   }
   const picker = 'localProjects.chooseNextDirectory'
   assert.throws(() => senderGuard.assertProductWindowSender(primary, picker), /untrusted renderer/)
+  assert.throws(
+    () => nextCloudGuard.assertProductWindowSender(primary, picker),
+    /untrusted renderer/
+  )
   nextGuard.assertProductWindowSender(primary, picker)
+  const unverifiedLocal = { sender: primary.sender, senderFrame: primary.senderFrame }
+  senderGuard.assertProductWindowSender(unverifiedLocal)
+  assert.throws(() => nextGuard.assertProductWindowSender(unverifiedLocal), /untrusted renderer/)
+  nextGuard.assertProductWindowSender(unverifiedLocal, 'app.openWindow')
+  nextGuard.assertProductWindowSender(unverifiedLocal)
+  const unverifiedCloud = { sender: primary.sender, senderFrame: primary.senderFrame }
+  assert.throws(
+    () => nextCloudGuard.assertProductWindowSender(unverifiedCloud),
+    /untrusted renderer/
+  )
+  nextCloudGuard.assertProductWindowSender(unverifiedCloud, 'auth.startLogin')
+  nextCloudGuard.assertProductWindowSender(unverifiedCloud)
   assert.throws(
     () =>
       nextGuard.assertProductWindowSender(
@@ -1220,7 +1320,8 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     {
       electron,
       '../window-state': { productWindows },
-      './product-renderer-url': { isTrustedProductRendererUrl }
+      './product-renderer-url': { isTrustedProductRendererUrl },
+      '../../preload/ipc-invoke-policy': { isNextIpcInvokeChannel }
     },
     { ELECTRON_RENDERER_URL: 'http://localhost:5173' }
   )
@@ -1237,7 +1338,8 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     {
       electron,
       '../window-state': { productWindows },
-      './product-renderer-url': { isTrustedProductRendererUrl }
+      './product-renderer-url': { isTrustedProductRendererUrl },
+      '../../preload/ipc-invoke-policy': { isNextIpcInvokeChannel }
     },
     {},
     'win32',
@@ -1268,6 +1370,7 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
   const policy = await import('../../preload/ipc-invoke-policy.ts')
   for (const [contextIsolated, nativeEnabled, cloud = false, next = false] of [
     [true, false, false, true],
+    [true, false, true, true],
     [true, false, true],
     [true, false],
     [true, true],
@@ -1276,6 +1379,7 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
   ]) {
     const exposed = {}
     const transmitted = []
+    const pushListeners = new Map()
     let click
     let selection = 'ab'.repeat(32)
     if (next)
@@ -1289,7 +1393,13 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
         }
       },
       ipcRenderer: {
-        on() {},
+        on(channel, handler) {
+          if (!pushListeners.has(channel)) pushListeners.set(channel, new Set())
+          pushListeners.get(channel).add(handler)
+        },
+        removeListener(channel, handler) {
+          pushListeners.get(channel)?.delete(handler)
+        },
         invoke: async (channel) => {
           transmitted.push(channel)
           if (channel === 'localProjects.chooseNextDirectory') return selection
@@ -1322,6 +1432,7 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
         {
           exports,
           __LODY_NEXT_BUILD__: next,
+          __LODY_NEXT_CLOUD_BUILD__: next && cloud,
           window: exposed,
           console,
           process: {
@@ -1382,14 +1493,20 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
       exposed.__LODY_WEB_UTILS__.getPathForFile({ name: 'dropped.txt' }),
       '/synthetic/dropped.txt'
     )
-    assert.equal(await exposed.ipc.invoke('cli.getState'), 'state')
     await assert.rejects(exposed.ipc.invoke('arbitrary.channel'), /Blocked IPC invoke/)
     assert.throws(() => exposed.ipc.send('arbitrary.channel'), /Blocked IPC send/)
-    assert.equal(exposed.ipc.nativeWorkspaceMeta, nativeEnabled)
+    assert.equal(exposed.ipc.nativeWorkspaceMeta, next ? false : nativeEnabled)
     const chooser = 'localProjects.chooseNextDirectory'
-    await assert.rejects(exposed.ipc.invoke(chooser), /project_selection_unavailable/)
     if (next) {
-      const { chooseProject } = await load('../../renderer/src/next/choose-project.ts', {})
+      for (const blocked of [
+        'cli.getState',
+        'auth.getSession',
+        'auth.convexToken',
+        'auth.signInWithDevEmailPassword',
+        'e2ee.seal'
+      ]) {
+        await assert.rejects(exposed.ipc.invoke(blocked), /Blocked IPC invoke/)
+      }
       assert.throws(
         () => exposed.ipc.send(shared.IPC_SEND_CHANNELS.loroSend, {}),
         /Blocked IPC send/
@@ -1398,6 +1515,95 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
         () => exposed.ipc.send(shared.IPC_SEND_CHANNELS.loroSubscribe),
         /Blocked IPC send/
       )
+      assert.throws(
+        () => exposed.ipc.on(shared.IPC_PUSH_CHANNELS.appDeepLink, () => {}),
+        /Blocked IPC on/
+      )
+      assert.throws(() => exposed.ipc.on('nativeWorkspaceMeta.roost', () => {}), /Blocked IPC on/)
+      assert.equal(await exposed.ipc.invoke('app.notifyRendererMounted'), 'state')
+      assert.equal(await exposed.ipc.invoke('app.openWindow'), 'state')
+      if (cloud) {
+        for (const allowed of [
+          'auth.startLogin',
+          'auth.cancelLogin',
+          'auth.signOut',
+          'auth.getLoginState'
+        ]) {
+          assert.equal(await exposed.ipc.invoke(allowed), 'state')
+        }
+        const received = []
+        const stop = exposed.ipc.on(shared.IPC_PUSH_CHANNELS.authLoginState, (payload) => {
+          received.push(payload)
+        })
+        const loginHandlers = [
+          ...(pushListeners.get(shared.IPC_PUSH_CHANNELS.authLoginState) ?? [])
+        ]
+        assert.equal(loginHandlers.length, 1)
+        const emitLogin = (payload) => {
+          for (const handler of pushListeners.get(shared.IPC_PUSH_CHANNELS.authLoginState) ?? []) {
+            handler({}, payload)
+          }
+        }
+        emitLogin({
+          revision: 3,
+          attemptId: 'att-secret',
+          phase: 'authenticated',
+          session: { token: 'bearer-secret', user: { id: 'u1' } },
+          error: null,
+          errorDetail: 'https://internal.example/callback?code=secret',
+          extra: 'must-drop'
+        })
+        emitLogin({
+          revision: 4,
+          phase: 'error',
+          error: 'raw-token-error-detail',
+          errorDetail: 'stack-secret'
+        })
+        emitLogin(null)
+        emitLogin({ revision: -1, phase: 'idle', error: null })
+        emitLogin({ revision: 5, phase: 'bogus', error: null })
+        emitLogin({ revision: 6, phase: 'error', error: 'exchange_timeout' })
+        // The preload executes in a separate VM context. Electron clones this event.
+        assert.deepEqual(structuredClone(received), [
+          { revision: 3, phase: 'authenticated', error: null },
+          { revision: 4, phase: 'error', error: 'exchange_failed' },
+          { revision: 6, phase: 'error', error: 'exchange_timeout' }
+        ])
+        for (const item of received) {
+          assert.deepEqual(Object.keys(item).sort(), ['error', 'phase', 'revision'])
+        }
+        stop()
+        assert.equal(pushListeners.get(shared.IPC_PUSH_CHANNELS.authLoginState)?.size ?? 0, 0)
+        emitLogin({ revision: 7, phase: 'idle', error: null })
+        assert.equal(received.length, 3)
+        await assert.rejects(exposed.ipc.invoke('app.openExternalUrl'), /Blocked IPC invoke/)
+        await assert.rejects(exposed.ipc.invoke(chooser), /Blocked IPC invoke/)
+        assert.equal(click, undefined)
+        assert.deepEqual(transmitted, [
+          'app.notifyRendererMounted',
+          'app.openWindow',
+          'auth.startLogin',
+          'auth.cancelLogin',
+          'auth.signOut',
+          'auth.getLoginState'
+        ])
+        continue
+      }
+      assert.throws(
+        () => exposed.ipc.on(shared.IPC_PUSH_CHANNELS.authLoginState, () => {}),
+        /Blocked IPC on/
+      )
+      assert.equal(await exposed.ipc.invoke('app.openExternalUrl'), 'state')
+      for (const blocked of [
+        'auth.startLogin',
+        'auth.cancelLogin',
+        'auth.signOut',
+        'auth.getLoginState'
+      ]) {
+        await assert.rejects(exposed.ipc.invoke(blocked), /Blocked IPC invoke/)
+      }
+      await assert.rejects(exposed.ipc.invoke(chooser), /project_selection_unavailable/)
+      const { chooseProject } = await load('../../renderer/src/next/choose-project.ts', {})
       const key = { isTrusted: true, button: 0, eventPhase: 3, detail: 0 }
       click({ ...key, isTrusted: false })
       await assert.rejects(exposed.ipc.invoke(chooser), /project_selection_unavailable/)
@@ -1405,7 +1611,8 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
       await assert.rejects(exposed.ipc.invoke(chooser), /project_selection_unavailable/)
       click(key)
       await assert.rejects(exposed.ipc.invoke(chooser, '/forged'), /project_selection_unavailable/)
-      assert.deepEqual(transmitted, ['cli.getState'])
+      const base = ['app.notifyRendererMounted', 'app.openWindow', 'app.openExternalUrl']
+      assert.deepEqual(transmitted, base)
       click(key)
       const result = await chooseProject(async (action, data) => {
         assert.equal(action, 'nextProjects')
@@ -1420,9 +1627,11 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
       selection = '/not/a/ticket'
       click(key)
       await assert.rejects(chooseProject(assert.fail), /project_selection_failed/)
-      assert.deepEqual(transmitted, ['cli.getState', chooser, chooser, chooser])
+      assert.deepEqual(transmitted, [...base, chooser, chooser, chooser])
       continue
     }
+    assert.equal(await exposed.ipc.invoke('cli.getState'), 'state')
+    await assert.rejects(exposed.ipc.invoke(chooser), /project_selection_unavailable/)
     if (nativeEnabled) {
       assert.equal(await exposed.ipc.invoke('nativeWorkspaceMeta.available'), 'state')
       assert.equal(await exposed.ipc.invoke('nativeWorkspaceMeta.roostSupported'), 'state')
@@ -1579,7 +1788,8 @@ void test('cloud and encrypted NativeWorkspaceMetaIpc enforces write guards, adm
   const senderGuard = await load('./assert-sender.ts', {
     electron,
     '../window-state': { productWindows },
-    './product-renderer-url': { isTrustedProductRendererUrl }
+    './product-renderer-url': { isTrustedProductRendererUrl },
+    '../../preload/ipc-invoke-policy': { isNextIpcInvokeChannel }
   })
   const service = await load('./product-window-ipc-service.ts', {
     'electron-ipc-decorator': decoratorExports,

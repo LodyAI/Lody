@@ -154,5 +154,28 @@ test('LODY_NEXT=1 builds only the local Next renderer entry with wasm-safe CSP a
     recoveryHtml
   )
   Object.assign(process.env, cloudEnv, { LODY_NEXT: '1' })
-  await assert.rejects(config('production'), /LODY_NEXT=1/)
+  const nextCloud = await config('production')
+  assert.equal(nextCloud.main.define.__LODY_NEXT_BUILD__, 'true')
+  assert.equal(nextCloud.main.define.__LODY_NEXT_CLOUD_BUILD__, 'true')
+  assert.equal(nextCloud.preload.define.__LODY_NEXT_CLOUD_BUILD__, 'true')
+  assert.equal(built.main.define.__LODY_NEXT_CLOUD_BUILD__, 'false')
+  assert.deepEqual(Object.keys(nextCloud.renderer.build.rollupOptions.input), ['index', 'recovery'])
+  const cloudEntryPlugin = nextCloud.renderer.plugins.find((p) => p?.name === 'lody-next-entry')
+  assert.ok(cloudEntryPlugin)
+  const cloudTransformed = cloudEntryPlugin.transformIndexHtml.handler(sampleHtml, {
+    path: '/index.html',
+    filename: '/tmp/src/renderer/index.html'
+  })
+  assert.ok(cloudTransformed.includes('src="/src/next/CloudEntry.tsx"'))
+  assert.ok(cloudTransformed.includes("script-src 'self' 'wasm-unsafe-eval'"))
+  assert.ok(cloudTransformed.includes("connect-src 'self' blob:;"))
+  assert.ok(!cloudTransformed.includes('boot-shell'))
+  assert.ok(!cloudTransformed.includes('https://'))
+  assert.equal(
+    cloudEntryPlugin.transformIndexHtml.handler(recoveryHtml, {
+      path: '/recovery.html',
+      filename: '/tmp/src/renderer/recovery.html'
+    }),
+    recoveryHtml
+  )
 })

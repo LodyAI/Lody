@@ -2,6 +2,7 @@ use super::*;
 use crate::ClientReply;
 use crate::e2ee::E2eeCloudRpcPort;
 use crate::e2ee_endpoints::E2eeConvexEndpoint;
+use crate::e2ee_runtime::{NextPairing, PairingEvent, PairingState, PairingStep};
 use crate::host_bridge::{ClientHostBridge, KekCustodyPort};
 use async_trait::async_trait;
 use lody_core::{
@@ -183,6 +184,13 @@ struct SharedPairingCloud {
     fail_next_fetch_envelopes: SyncMutex<Option<BackendError>>,
     fail_history: std::sync::atomic::AtomicBool,
     claim_gate: SyncMutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    withdraw_unsupported: std::sync::atomic::AtomicBool,
+    fail_withdraw: SyncMutex<Option<BackendError>>,
+    decline_override_status: SyncMutex<Option<AccountPairingStatus>>,
+    tamper_read_tag: std::sync::atomic::AtomicBool,
+    inject_claim_approval_before_decline: std::sync::atomic::AtomicBool,
+    inject_claim_approval_after_decline: std::sync::atomic::AtomicBool,
+    decline_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl SharedPairingCloud {
@@ -376,13 +384,56 @@ impl E2eeBackend for SharedPairingCloud {
         &self,
         lookup_id: &str,
     ) -> Result<Option<AccountPairingRequestRecord>, BackendError> {
-        Ok(self.pairing_requests.lock().get(lookup_id).cloned())
+        let mut rec = self.pairing_requests.lock().get(lookup_id).cloned();
+        if self
+            .tamper_read_tag
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && let Some(ref mut found) = rec
+        {
+            found.request_tag_hex = "00".repeat(32);
+        }
+        Ok(rec)
+    }
+
+    async fn pairing_withdraw(
+        &self,
+        lookup_id: &str,
+    ) -> Result<loro_e2ee::dto::AccountPairingWithdrawReply, BackendError> {
+        if let Some(err) = self.fail_withdraw.lock().take() {
+            return Err(err);
+        }
+        if self
+            .withdraw_unsupported
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(BackendError::Unsupported("e2eeAccountPairing:withdraw"));
+        }
+        let mut requests = self.pairing_requests.lock();
+        let record = requests
+            .get_mut(lookup_id)
+            .ok_or_else(|| BackendError::Protocol("missing".into()))?;
+        if record.summary.status == AccountPairingStatus::Pending {
+            record.summary.status = AccountPairingStatus::Withdrawn;
+            if let Some(claim) = self.pairing_claims.lock().get_mut(lookup_id) {
+                claim.status = AccountPairingStatus::Withdrawn;
+            }
+        }
+        Ok(loro_e2ee::dto::AccountPairingWithdrawReply {
+            status: record.summary.status,
+        })
     }
 
     async fn pairing_decline(
         &self,
         request_id: &str,
     ) -> Result<AccountPairingDeclineReply, BackendError> {
+        self.decline_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(override_status) = self.decline_override_status.lock().take() {
+            return Ok(AccountPairingDeclineReply {
+                status: override_status,
+            });
+        }
         let mut lookup = None;
         for (lid, rec) in self.pairing_requests.lock().iter_mut() {
             if rec.summary.request_id == request_id {
@@ -394,6 +445,17 @@ impl E2eeBackend for SharedPairingCloud {
             && let Some(claim) = self.pairing_claims.lock().get_mut(&lid)
         {
             claim.status = AccountPairingStatus::Declined;
+            if self
+                .inject_claim_approval_after_decline
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                claim.approvals.push(AccountPairingApprovalDto {
+                    approval_hex: "aa".to_string(),
+                    approval_tag_hex: "bb".to_string(),
+                    invitations: Vec::new(),
+                    published_at_ms: 1_700_000_000_000,
+                });
+            }
         }
         Ok(AccountPairingDeclineReply {
             status: AccountPairingStatus::Declined,
@@ -485,7 +547,20 @@ impl E2eeBackend for SharedPairingCloud {
             entered.notify_one();
             release.notified().await;
         }
-        Ok(self.pairing_claims.lock().get(lookup_id).cloned())
+        let mut reply = self.pairing_claims.lock().get(lookup_id).cloned();
+        if self
+            .inject_claim_approval_before_decline
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+            && let Some(ref mut found) = reply
+        {
+            found.approvals.push(AccountPairingApprovalDto {
+                approval_hex: "cc".to_string(),
+                approval_tag_hex: "dd".to_string(),
+                invitations: Vec::new(),
+                published_at_ms: 1_700_000_000_000,
+            });
+        }
+        Ok(reply)
     }
 }
 
@@ -828,6 +903,475 @@ async fn create_encrypted_workspace_on_device(
         .expect("open creator"),
     );
     genesis_hash
+}
+
+#[tokio::test]
+async fn next_personal_pairing_is_private_and_only_an_authenticated_approval_can_install() {
+    let account = "0123456789abcdefghjkmnpqrstvwxyz";
+    let ws = WorkspaceId("ws-next-pair-1".to_string());
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let cloud = Arc::new(SharedPairingCloud::default());
+    let (owner, owner_user, owner_dir, owner_task) =
+        build_device_engine("next-pair-a", account, cloud.clone(), clock.clone());
+    let (peer, peer_user, peer_dir, peer_task) =
+        build_device_engine("next-pair-b", account, cloud.clone(), clock.clone());
+    let genesis = create_encrypted_workspace_on_device(
+        &owner,
+        &cloud,
+        account,
+        &ws,
+        "next_pair_create_00001",
+    )
+    .await;
+    let new = || {
+        NextPairing::new(
+            &ServerId::official_cloud(),
+            account,
+            ws.clone(),
+            "Vault",
+            &genesis,
+        )
+        .unwrap()
+    };
+    let permit = owner
+        .desktop_personal_read(&ws, account, "trusted", true)
+        .await
+        .unwrap();
+    let trusted = || {
+        let session = new();
+        session.bind_approver("trusted", &permit).unwrap();
+        session
+    };
+    // A new request is never a replacement route for an existing personal device.
+    assert!(
+        owner
+            .desktop_personal_pairing(&new(), PairingStep::Start)
+            .await
+            .is_err()
+    );
+    let abandoned = new();
+    assert!(matches!(
+        peer.desktop_personal_pairing(&abandoned, PairingStep::Start)
+            .await
+            .unwrap(),
+        PairingEvent::Show { .. }
+    ));
+    *peer_user.account_id.lock() = Some("other-account".into());
+    assert!(
+        peer.desktop_personal_pairing(&abandoned, PairingStep::Check)
+            .await
+            .is_err()
+    );
+    *peer_user.account_id.lock() = Some(account.into());
+    assert!(
+        peer.desktop_personal_pairing(&abandoned, PairingStep::Check)
+            .await
+            .is_err()
+    );
+    assert!(peer.pinned_mode(&ws).is_none());
+    let pending = new();
+    let PairingEvent::Show {
+        code, verification, ..
+    } = peer
+        .desktop_personal_pairing(&pending, PairingStep::Start)
+        .await
+        .unwrap()
+    else {
+        panic!("host display required")
+    };
+    assert!(
+        peer.desktop_personal_pairing(&pending, PairingStep::Start)
+            .await
+            .is_err()
+    );
+    assert!(
+        exec_json(
+            &peer,
+            &WorkspaceId("__account__".into()),
+            "desktop_account_pairing_request",
+            json!({}),
+        )
+        .await
+        .unwrap()
+        .is_null()
+    );
+    assert!(matches!(
+        peer.desktop_personal_pairing(&pending, PairingStep::Check)
+            .await
+            .unwrap(),
+        PairingEvent::State(PairingState::Waiting)
+    ));
+    // An unrelated window's open reader cannot authorize an inspection.
+    assert!(
+        owner
+            .desktop_personal_pairing(&new(), PairingStep::Inspect(code.clone()))
+            .await
+            .is_err()
+    );
+    let stranger = new();
+    stranger.bind_approver("other", &permit).unwrap();
+    assert!(
+        owner
+            .desktop_personal_pairing(&stranger, PairingStep::Inspect(code.clone()))
+            .await
+            .is_err()
+    );
+    let inspection = trusted();
+    assert!(
+        owner
+            .desktop_personal_pairing(&inspection, PairingStep::Approve)
+            .await
+            .is_err()
+    );
+    let PairingEvent::Confirm {
+        verification: displayed,
+        ..
+    } = owner
+        .desktop_personal_pairing(&inspection, PairingStep::Inspect(code.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("host confirmation required")
+    };
+    assert_eq!(displayed, verification);
+    *owner_user.account_id.lock() = Some("other-account".into());
+    assert!(
+        owner
+            .desktop_personal_pairing(&inspection, PairingStep::Approve)
+            .await
+            .is_err()
+    );
+    *owner_user.account_id.lock() = Some(account.into());
+    assert!(
+        owner
+            .desktop_personal_pairing(&inspection, PairingStep::Approve)
+            .await
+            .is_err()
+    );
+    let second = trusted();
+    assert!(matches!(
+        owner
+            .desktop_personal_pairing(&second, PairingStep::Inspect(code.clone()))
+            .await
+            .unwrap(),
+        PairingEvent::Confirm { .. }
+    ));
+    assert!(matches!(
+        owner
+            .desktop_personal_pairing(&second, PairingStep::Approve)
+            .await
+            .unwrap(),
+        PairingEvent::State(PairingState::Approved)
+    ));
+    assert!(
+        owner
+            .desktop_personal_pairing(&second, PairingStep::Approve)
+            .await
+            .is_err()
+    );
+    assert!(
+        owner
+            .desktop_personal_pairing(&trusted(), PairingStep::Inspect(code))
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        peer.desktop_personal_pairing(&pending, PairingStep::Check)
+            .await
+            .unwrap(),
+        PairingEvent::State(PairingState::Joined)
+    ));
+    let opened = exec_json(
+        &peer,
+        &ws,
+        "desktop_open",
+        json!({"expectedAccountId":account}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(opened["hasCurrentKey"], true);
+    assert_eq!(opened["genesisHash"], genesis);
+    assert!(
+        peer.desktop_personal_pairing(&new(), PairingStep::Start)
+            .await
+            .is_err()
+    );
+    owner_task.abort();
+    peer_task.abort();
+    drop(std::fs::remove_dir_all(owner_dir));
+    drop(std::fs::remove_dir_all(peer_dir));
+}
+
+#[tokio::test]
+async fn next_personal_pairing_expiry_decline_and_withdrawal_never_install() {
+    let account = "0123456789abcdefghjkmnpqrstvwxyz";
+    let ws = WorkspaceId("ws-next-pair-2".into());
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let cloud = Arc::new(SharedPairingCloud::default());
+    let (owner, _, owner_dir, owner_task) =
+        build_device_engine("next-pair-c", account, cloud.clone(), clock.clone());
+    let (peer, _, peer_dir, peer_task) =
+        build_device_engine("next-pair-d", account, cloud.clone(), clock.clone());
+    let genesis = create_encrypted_workspace_on_device(
+        &owner,
+        &cloud,
+        account,
+        &ws,
+        "next_pair_create_00002",
+    )
+    .await;
+    let permit = owner
+        .desktop_personal_read(&ws, account, "trusted", true)
+        .await
+        .unwrap();
+    let new = || {
+        NextPairing::new(
+            &ServerId::official_cloud(),
+            account,
+            ws.clone(),
+            "Vault",
+            &genesis,
+        )
+        .unwrap()
+    };
+    for outcome in [
+        PairingState::Declined,
+        PairingState::Withdrawn,
+        PairingState::Expired,
+    ] {
+        let pending = new();
+        let PairingEvent::Show { code, .. } = peer
+            .desktop_personal_pairing(&pending, PairingStep::Start)
+            .await
+            .unwrap()
+        else {
+            panic!("host display required")
+        };
+        let inspection = new();
+        inspection.bind_approver("trusted", &permit).unwrap();
+        assert!(matches!(
+            owner
+                .desktop_personal_pairing(&inspection, PairingStep::Inspect(code.clone()))
+                .await
+                .unwrap(),
+            PairingEvent::Confirm { .. }
+        ));
+        match outcome {
+            PairingState::Declined => {
+                assert!(matches!(
+                    owner
+                        .desktop_personal_pairing(&inspection, PairingStep::Decline)
+                        .await
+                        .unwrap(),
+                    PairingEvent::State(PairingState::Declined)
+                ));
+            }
+            PairingState::Withdrawn => {
+                assert!(matches!(
+                    peer.desktop_personal_pairing(&pending, PairingStep::Withdraw)
+                        .await
+                        .unwrap(),
+                    PairingEvent::State(PairingState::Withdrawn)
+                ));
+            }
+            PairingState::Expired => clock.advance_ms(11 * 60_000),
+            _ => unreachable!(),
+        }
+        assert!(!matches!(
+            owner
+                .desktop_personal_pairing(&inspection, PairingStep::Approve)
+                .await,
+            Ok(PairingEvent::State(PairingState::Approved))
+        ));
+        let replay = new();
+        replay.bind_approver("trusted", &permit).unwrap();
+        assert!(
+            owner
+                .desktop_personal_pairing(&replay, PairingStep::Inspect(code))
+                .await
+                .is_err()
+        );
+        assert!(
+            matches!(peer.desktop_personal_pairing(&pending, PairingStep::Check).await.unwrap(),
+            PairingEvent::State(state) if state == outcome)
+        );
+        assert!(peer.pinned_mode(&ws).is_none());
+        assert!(!peer.is_workspace_unlocked(&ws));
+    }
+    owner_task.abort();
+    peer_task.abort();
+    drop(std::fs::remove_dir_all(owner_dir));
+    drop(std::fs::remove_dir_all(peer_dir));
+}
+
+#[tokio::test]
+async fn next_pairing_withdraw_unsupported_fallback_verifies_remote_and_refuses_ambiguity() {
+    let account = "0123456789abcdefghjkmnpqrstvwxyz";
+    let ws = WorkspaceId("ws-next-withdraw-fallback".to_string());
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let cloud = Arc::new(SharedPairingCloud::default());
+    cloud
+        .withdraw_unsupported
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (owner, _, owner_dir, owner_task) =
+        build_device_engine("next-wf-o", account, cloud.clone(), clock.clone());
+    let (peer, _, peer_dir, peer_task) =
+        build_device_engine("next-wf-p", account, cloud.clone(), clock.clone());
+    let genesis = create_encrypted_workspace_on_device(
+        &owner,
+        &cloud,
+        account,
+        &ws,
+        "next_pair_withdraw_0001",
+    )
+    .await;
+    let permit = owner
+        .desktop_personal_read(&ws, account, "trusted", true)
+        .await
+        .unwrap();
+    let new = || {
+        NextPairing::new(
+            &ServerId::official_cloud(),
+            account,
+            ws.clone(),
+            "Vault",
+            &genesis,
+        )
+        .unwrap()
+    };
+
+    // 1. Happy path: Unsupported -> verified read -> decline -> post-read proof -> Withdrawn.
+    let pending = new();
+    let PairingEvent::Show { code, .. } = peer
+        .desktop_personal_pairing(&pending, PairingStep::Start)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Show")
+    };
+    assert!(matches!(
+        peer.desktop_personal_pairing(&pending, PairingStep::Withdraw)
+            .await
+            .unwrap(),
+        PairingEvent::State(PairingState::Withdrawn)
+    ));
+    assert_eq!(
+        cloud
+            .decline_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert!(matches!(
+        peer.desktop_personal_pairing(&pending, PairingStep::Check)
+            .await
+            .unwrap(),
+        PairingEvent::State(PairingState::Withdrawn)
+    ));
+    let replay = new();
+    replay.bind_approver("trusted", &permit).unwrap();
+    assert!(
+        owner
+            .desktop_personal_pairing(&replay, PairingStep::Inspect(code))
+            .await
+            .is_err()
+    );
+    assert!(peer.pinned_mode(&ws).is_none());
+
+    // 2. Non-Unsupported error must NOT fall back to decline.
+    let pending2 = new();
+    let _ = peer
+        .desktop_personal_pairing(&pending2, PairingStep::Start)
+        .await
+        .unwrap();
+    cloud
+        .decline_calls
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    *cloud.fail_withdraw.lock() = Some(BackendError::Network("relay offline".into()));
+    assert!(
+        peer.desktop_personal_pairing(&pending2, PairingStep::Withdraw)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        cloud
+            .decline_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    // 3. Mismatched request_tag_hex on pairing_read must return Unknown without declining.
+    cloud
+        .tamper_read_tag
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        peer.desktop_personal_pairing(&pending2, PairingStep::Withdraw)
+            .await
+            .unwrap(),
+        PairingEvent::State(PairingState::Unknown)
+    ));
+    assert_eq!(
+        cloud
+            .decline_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    cloud
+        .tamper_read_tag
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // 4. Existing approval/delivery before decline must abort without calling decline.
+    cloud
+        .inject_claim_approval_before_decline
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        peer.desktop_personal_pairing(&pending2, PairingStep::Withdraw)
+            .await
+            .unwrap(),
+        PairingEvent::State(PairingState::Unknown)
+    ));
+    assert_eq!(
+        cloud
+            .decline_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    // 5. Non-Declined reply from pairing_decline must return Unknown.
+    *cloud.decline_override_status.lock() = Some(AccountPairingStatus::Pending);
+    assert!(matches!(
+        peer.desktop_personal_pairing(&pending2, PairingStep::Withdraw)
+            .await
+            .unwrap(),
+        PairingEvent::State(PairingState::Unknown)
+    ));
+    assert_eq!(
+        cloud
+            .decline_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // 6. Racing approval/delivery appearing after decline must return Unknown (not Withdrawn).
+    cloud
+        .inject_claim_approval_after_decline
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        peer.desktop_personal_pairing(&pending2, PairingStep::Withdraw)
+            .await
+            .unwrap(),
+        PairingEvent::State(PairingState::Unknown)
+    ));
+    assert_eq!(
+        cloud
+            .decline_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+
+    owner_task.abort();
+    peer_task.abort();
+    drop(std::fs::remove_dir_all(owner_dir));
+    drop(std::fs::remove_dir_all(peer_dir));
 }
 
 #[tokio::test]

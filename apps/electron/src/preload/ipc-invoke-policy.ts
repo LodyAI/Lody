@@ -127,6 +127,26 @@ export const CLIENT_LOSS_PROBE_POLICY = {
   channels: ['e2ee.inspectClientLoss', 'e2ee.clientLossEffects']
 } as const
 
+const NEXT_COMMON_INVOKE_CHANNELS = new Set<string>(['app.notifyRendererMounted', 'app.openWindow'])
+const NEXT_LOCAL_INVOKE_CHANNELS = new Set<string>([
+  'app.openExternalUrl',
+  'localProjects.chooseNextDirectory'
+])
+const NEXT_CLOUD_INVOKE_CHANNELS = new Set<string>([
+  'auth.startLogin',
+  'auth.cancelLogin',
+  'auth.signOut',
+  'auth.getLoginState'
+])
+
+/** Strict compile-time IPC invoke allowlist for Desktop Next builds. */
+export function isNextIpcInvokeChannel(channel: string, cloudBuild: boolean): boolean {
+  if (NEXT_COMMON_INVOKE_CHANNELS.has(channel)) return true
+  return cloudBuild
+    ? NEXT_CLOUD_INVOKE_CHANNELS.has(channel)
+    : NEXT_LOCAL_INVOKE_CHANNELS.has(channel)
+}
+
 /** E2E-only probe channels: admitted only when main passed its registration argument. */
 export function isClientLossProbeChannel(
   channel: string,

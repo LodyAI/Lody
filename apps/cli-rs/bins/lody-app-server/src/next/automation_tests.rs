@@ -63,13 +63,17 @@ fn project_wait_public_strips_scripts_commands_and_enforces_owner() {
         "reads": ["/Users/alice/.env"],
         "evidence": [{ "path": "/secret" }],
         "extraSecret": "hidden",
-        "continuation": { "id": "r_1", "state": "pending", "attempts": 1 }
+        "invocationId": "r_1",
+        "continuation": { "id": "r_1", "state": "accepted", "reason": "hidden" }
     });
 
     let safe = project_wait_public(&raw, &owner).expect("owned wait");
     assert_eq!(safe["id"], "w_1");
     assert_eq!(safe["reason"], "wait for build");
-    assert_eq!(safe["continuation"]["id"], "r_1");
+    assert_eq!(
+        safe["continuation"],
+        json!({ "id": "r_1", "state": "accepted" })
+    );
     for forbidden in [
         "program",
         "run",
@@ -95,6 +99,67 @@ fn project_wait_public_strips_scripts_commands_and_enforces_owner() {
 }
 
 #[test]
+fn completed_wait_is_discoverable_by_receipt_without_shipping_its_payload() {
+    use lody_ports::{
+        AutomationMatchResult, AutomationRegistrationInput, AutomationStorePort as _,
+        AutomationWaitCompletion, AutomationWorkspaceScope,
+    };
+    use lody_sqlite::{SqliteAutomationStore, SqliteDataLayout};
+
+    let dir = tempfile::tempdir().unwrap();
+    let owner = test_owner("lw_local", "local:alice", "desktop");
+    let store = SqliteAutomationStore::new(SqliteDataLayout::with_machine_id(
+        dir.path(),
+        &owner.machine.0,
+    ));
+    let scope = AutomationWorkspaceScope {
+        machine_id: owner.machine,
+        workspace_id: owner.ws,
+    };
+    let wait = store
+        .register_wait(
+            &scope,
+            &SessionId("s-1".into()),
+            &owner.user,
+            &AutomationRegistrationInput {
+                program: "async () => false".into(),
+                key: None,
+                interval_ms: 60_000,
+                reason: None,
+                expires_at: None,
+            },
+            100,
+        )
+        .unwrap();
+    let receipt = store
+        .finish_wait_matched(
+            &scope,
+            &AutomationWaitCompletion {
+                wait_id: wait.id.clone(),
+                reads: vec![],
+                evidence: vec![],
+                now_ms: 200,
+            },
+            &AutomationMatchResult {
+                resume_text: "private response".into(),
+                payload: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let page = store
+        .list_activities(&scope, Some(&owner.user), None, 1, None)
+        .unwrap();
+    let item = activity_summary(&page.items[0]);
+    assert_eq!(item["id"], receipt.id);
+    assert_eq!(item["waitId"], wait.id);
+    assert_eq!(item["sessionId"], "s-1");
+    assert_eq!(item["event"], "automation.condition.completed");
+    assert_eq!(item["intent"], "agent.invoke");
+    assert!(!item.to_string().contains("private response"));
+}
+
+#[test]
 fn maps_port_errors_without_leaking_internals() {
     assert_eq!(
         map_automation_error(PortError::new(PortErrorKind::Forbidden, "denied")),
@@ -112,4 +177,40 @@ fn maps_port_errors_without_leaking_internals() {
         map_automation_error(PortError::new(PortErrorKind::Unavailable, "down")),
         Error::Busy
     );
+    assert_eq!(
+        map_automation_error(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "no cas"
+        )),
+        Error::Unsupported
+    );
+}
+
+#[test]
+fn cancel_request_requires_cancellable_state_valid_ids_and_timestamp() {
+    for bad in [
+        json!({ "op": "cancel", "itemId": "w1", "sessionId": "s1", "expectedState": "matched", "expectedUpdatedAt": 1 }),
+        json!({ "op": "cancel", "itemId": "w1", "sessionId": "s1", "expectedState": "cancelled", "expectedUpdatedAt": 1 }),
+        json!({ "op": "cancel", "itemId": "w1", "sessionId": "s1", "expectedState": "waiting", "expectedUpdatedAt": -1 }),
+        json!({ "op": "cancel", "itemId": "w1", "sessionId": "s1", "expectedState": "waiting", "expectedUpdatedAt": 9_007_199_254_740_992_i64 }),
+        json!({ "op": "cancel", "itemId": "w1", "sessionId": "s1", "expectedState": "checking", "expectedUpdatedAt": 42, "expectedInvocationId": null }),
+        json!({ "op": "cancel", "itemId": "w1", "sessionId": "s1", "expectedState": "waiting", "expectedUpdatedAt": 42, "expectedInvocationId": "inv-1" }),
+        json!({ "op": "cancel", "itemId": "", "sessionId": "s1", "expectedState": "waiting", "expectedUpdatedAt": 1 }),
+        json!({ "op": "cancel", "itemId": "w1", "sessionId": " s1 ", "expectedState": "waiting", "expectedUpdatedAt": 1 }),
+        json!({ "op": "cancel", "itemId": "w1", "sessionId": "s1", "expectedState": "waiting", "expectedUpdatedAt": 1, "expectedInvocationId": " " }),
+        json!({ "op": "cancel", "itemId": "w1", "sessionId": "s1", "expectedState": "waiting", "expectedUpdatedAt": 1, "workspaceId": "lw_evil" }),
+    ] {
+        let parsed = serde_json::from_value::<AutomationRequest>(bad.clone());
+        let valid = parsed.ok().and_then(|req| validate_request(&req).ok());
+        assert!(valid.is_none(), "expected rejection for {bad}");
+    }
+
+    for ok in [
+        json!({ "op": "cancel", "itemId": "w1", "sessionId": "s1", "expectedState": "waiting", "expectedUpdatedAt": 0 }),
+        json!({ "op": "cancel", "itemId": "w1", "sessionId": "s1", "expectedState": "checking", "expectedUpdatedAt": 42 }),
+        json!({ "op": "cancel", "itemId": "w1", "sessionId": "s1", "expectedState": "matched", "expectedUpdatedAt": 42, "expectedInvocationId": "inv-1" }),
+    ] {
+        let parsed: AutomationRequest = serde_json::from_value(ok.clone()).expect("parse cancel");
+        assert_eq!(validate_request(&parsed), Ok(()), "expected ok for {ok}");
+    }
 }

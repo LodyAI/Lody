@@ -1611,6 +1611,11 @@ impl ConvexControlBackend {
         if !self.profile.supports(PlatformCapability::Billing) {
             return Err(PortError::capability_unavailable("billing"));
         }
+        if let Some(provider) = &self.auth_provider {
+            return self
+                .query_session_entitlement_reply(provider, workspace_id)
+                .await;
+        }
         let token = self.require_token()?;
         let val = self
             .current_convex()
@@ -1631,6 +1636,137 @@ impl ConvexControlBackend {
             )
         })
     }
+
+    async fn query_session_entitlement_reply(
+        &self,
+        provider: &Arc<dyn ConvexAuthProvider>,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<ConvexEntitlementReply> {
+        if workspace_id.0.trim().is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "workspaceId must not be empty",
+            ));
+        }
+        let url = self.profile.control_api_url()?.convex_rpc_url("query")?;
+        let convex = self.current_convex();
+        let path = "billing:getWorkspaceBillingEntitlement";
+        let args = json!({ "workspaceId": workspace_id.0 });
+        let (http, url, args) = (convex.http_client(), &url, &args);
+        let (val, used_sub) = with_convex_auth_retry(provider.as_ref(), |bearer| async move {
+            let token = bearer.ok_or_else(|| PortError::auth_revoked("missing account token"))?;
+            if token.trim().is_empty() {
+                return Err(PortError::auth_revoked("missing account token"));
+            }
+            let sub = parse_jwt_sub(&token);
+            let value = tokio::time::timeout(
+                Duration::from_secs(10),
+                post_convex_rpc(http, url, path, args, Some(&token)),
+            )
+            .await
+            .map_err(|_| {
+                PortError::new(
+                    PortErrorKind::Timeout,
+                    "workspace billing entitlement query timed out",
+                )
+            })??;
+            Ok((value, sub))
+        })
+        .await?;
+        if let Some(sub) = used_sub {
+            let current_sub = provider
+                .convex_bearer()
+                .await?
+                .as_deref()
+                .and_then(parse_jwt_sub);
+            if current_sub.as_deref() != Some(sub.as_str()) {
+                return Err(PortError::auth_revoked(
+                    "account changed during billing entitlement check",
+                ));
+            }
+        }
+        decode_session_entitlement_reply(&workspace_id.0, val)
+    }
+}
+
+fn decode_session_entitlement_reply(
+    expected_workspace_id: &str,
+    value: Value,
+) -> PortResult<ConvexEntitlementReply> {
+    if value.is_null() {
+        return Err(PortError::auth_revoked(
+            "workspace billing entitlement unavailable",
+        ));
+    }
+    let obj = value.as_object().ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::Internal,
+            "getWorkspaceBillingEntitlement decode: expected object",
+        )
+    })?;
+    if let Some(returned_ws) = obj.get("workspaceId")
+        && returned_ws.as_str() != Some(expected_workspace_id)
+    {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "workspace billing entitlement mismatch",
+        ));
+    }
+    if !obj
+        .get("planTier")
+        .and_then(Value::as_str)
+        .is_some_and(|tier| matches!(tier, "free" | "plus" | "enterprise"))
+    {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "getWorkspaceBillingEntitlement decode: invalid planTier",
+        ));
+    }
+    let effective_plan_tier = obj
+        .get("effectivePlanTier")
+        .and_then(Value::as_str)
+        .filter(|tier| matches!(*tier, "free" | "plus" | "enterprise"))
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Internal,
+                "getWorkspaceBillingEntitlement decode: invalid effectivePlanTier",
+            )
+        })?;
+    if !obj
+        .get("entitlementSource")
+        .and_then(Value::as_str)
+        .is_some_and(|src| matches!(src, "free" | "stripe" | "stripe_gift" | "enterprise"))
+    {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "getWorkspaceBillingEntitlement decode: invalid entitlementSource",
+        ));
+    }
+    let checkout_pending = obj
+        .get("checkoutPending")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Internal,
+                "getWorkspaceBillingEntitlement decode: invalid checkoutPending",
+            )
+        })?;
+    let promo_valid = match obj.get("promotionalEntitlementEndsAt") {
+        Some(Value::Null) => true,
+        Some(Value::Number(num)) => num.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0),
+        _ => false,
+    };
+    if !promo_valid {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "getWorkspaceBillingEntitlement decode: invalid promotionalEntitlementEndsAt",
+        ));
+    }
+    Ok(ConvexEntitlementReply {
+        valid: true,
+        checkout_pending,
+        effective_plan_tier: Some(effective_plan_tier.to_string()),
+    })
 }
 
 #[async_trait]

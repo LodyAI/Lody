@@ -53,6 +53,20 @@ export interface SafeWaitResponse {
   item: SafeWaitRecord
 }
 
+export interface SafeCancelResponse {
+  op: 'cancel'
+  item: SafeWaitRecord
+}
+
+export interface CancelWaitPayload {
+  op: 'cancel'
+  itemId: string
+  sessionId: string
+  expectedState: 'waiting' | 'checking' | 'matched' | 'failed'
+  expectedUpdatedAt: number
+  expectedInvocationId?: string
+}
+
 export interface SafeSettingEntry {
   key: string
   value: string
@@ -74,6 +88,7 @@ export interface AutomationApi {
   }) => Promise<ActivityPage>
   show: (itemId: string) => Promise<SafeWaitResponse>
   settings: (sessionId: string) => Promise<AutomationSettingsResponse>
+  cancel: (item: SafeWaitRecord) => Promise<SafeCancelResponse>
 }
 
 export const AUTOMATION_DEFAULT_LIMIT = 20
@@ -211,18 +226,19 @@ export function appendActivityItems(
   return merged.slice(0, Math.max(1, maxItems))
 }
 
-export function sanitizeWaitDetail(raw: unknown): SafeWaitResponse {
-  if (!raw || typeof raw !== 'object') throw new Error('unconfirmed')
-  const obj = raw as Record<string, unknown>
-  if (obj.op !== 'show' || !obj.item || typeof obj.item !== 'object') {
+function sanitizeWaitRecord(raw: unknown): SafeWaitRecord {
+  if (!raw || typeof raw !== 'object') {
     throw new Error('unconfirmed')
   }
-  const row = obj.item as Record<string, unknown>
+  const row = raw as Record<string, unknown>
   if (!isValidId(row.id)) throw new Error('unconfirmed')
 
-  // Allowlist only the safe fields defined by automation-contract.txt.
+  // Display strings can be trimmed. Never normalize identities used in a write.
   const item: SafeWaitRecord = { id: row.id }
-  const sessionId = sanitizeText(row.sessionId, MAX_SESSION_ID_BYTES)
+  const sessionId = row.sessionId
+  if (sessionId !== undefined && !isValidId(sessionId, MAX_SESSION_ID_BYTES)) {
+    throw new Error('unconfirmed')
+  }
   const workspaceId = sanitizeText(row.workspaceId, MAX_SESSION_ID_BYTES)
   const ownerUserId = sanitizeText(row.ownerUserId, MAX_SESSION_ID_BYTES)
   const ownerMachineId = sanitizeText(row.ownerMachineId, MAX_SESSION_ID_BYTES)
@@ -235,10 +251,18 @@ export function sanitizeWaitDetail(raw: unknown): SafeWaitResponse {
   const nextCheckAt = sanitizeNonNegInt(row.nextCheckAt)
   const checks = sanitizeNonNegInt(row.checks)
   const consecutiveErrors = sanitizeNonNegInt(row.consecutiveErrors)
-  const state = sanitizeSummaryValue(row.state, 64)
+  const state = isValidId(row.state, 64) ? row.state : undefined
   const lastError = sanitizeSummaryValue(row.lastError, MAX_TEXT_BYTES)
-  const invocationId = sanitizeText(row.invocationId, MAX_SESSION_ID_BYTES)
-  const continuation = sanitizeSummaryValue(row.continuation, 128)
+  const invocationId = row.invocationId
+  if (invocationId !== undefined && !isValidId(invocationId)) throw new Error('unconfirmed')
+  if (row.continuation !== undefined) {
+    if (!row.continuation || typeof row.continuation !== 'object') throw new Error('unconfirmed')
+    const receipt = row.continuation as Record<string, unknown>
+    if (!invocationId || receipt.id !== invocationId || !isValidId(receipt.state, 64)) {
+      throw new Error('unconfirmed')
+    }
+    item.continuation = receipt.state
+  }
 
   if (sessionId !== undefined) item.sessionId = sessionId
   if (workspaceId !== undefined) item.workspaceId = workspaceId
@@ -256,9 +280,98 @@ export function sanitizeWaitDetail(raw: unknown): SafeWaitResponse {
   if (state !== undefined) item.state = state
   if (lastError !== undefined) item.lastError = lastError
   if (invocationId !== undefined) item.invocationId = invocationId
-  if (continuation !== undefined) item.continuation = continuation
 
-  return { op: 'show', item }
+  return item
+}
+
+export function sanitizeWaitDetail(raw: unknown): SafeWaitResponse {
+  if (!raw || typeof raw !== 'object') throw new Error('unconfirmed')
+  const obj = raw as Record<string, unknown>
+  if (obj.op !== 'show') {
+    throw new Error('unconfirmed')
+  }
+  return { op: 'show', item: sanitizeWaitRecord(obj.item) }
+}
+
+export function waitPreconditionKey(item: SafeWaitRecord): string {
+  return JSON.stringify([
+    item.id,
+    item.sessionId ?? null,
+    item.state ?? null,
+    item.updatedAt ?? null,
+    item.invocationId ?? null
+  ])
+}
+
+type InspectedWait = SafeWaitRecord & {
+  sessionId: string
+  state: CancelWaitPayload['expectedState']
+  updatedAt: number
+}
+
+export function canCancelWait(item: SafeWaitRecord | null | undefined): item is InspectedWait {
+  if (!item) return false
+  if (!isValidId(item.id, AUTOMATION_MAX_ITEM_ID_BYTES)) return false
+  if (!isValidId(item.sessionId, AUTOMATION_MAX_ITEM_ID_BYTES)) return false
+  if (sanitizeNonNegInt(item.updatedAt) === undefined) return false
+  if (item.state === 'waiting' || item.state === 'checking') {
+    return item.invocationId === undefined && item.continuation === undefined
+  }
+  return (
+    (item.state === 'matched' || item.state === 'failed') &&
+    isValidId(item.invocationId) &&
+    (item.continuation === 'accepted' ||
+      item.continuation === 'waiting' ||
+      item.continuation === 'resolved' ||
+      item.continuation === 'blocked')
+  )
+}
+
+export function buildCancelWaitPayload(item: SafeWaitRecord): CancelWaitPayload {
+  if (!canCancelWait(item)) {
+    throw new Error('invalidRequest')
+  }
+  const payload: CancelWaitPayload = {
+    op: 'cancel',
+    itemId: item.id,
+    sessionId: item.sessionId,
+    expectedState: item.state,
+    expectedUpdatedAt: item.updatedAt
+  }
+  if (item.invocationId !== undefined) {
+    payload.expectedInvocationId = item.invocationId
+  }
+  return payload
+}
+
+export function sanitizeCancelResponse(
+  raw: unknown,
+  expected: CancelWaitPayload
+): SafeCancelResponse {
+  if (!raw || typeof raw !== 'object') throw new Error('unconfirmed')
+  const obj = raw as Record<string, unknown>
+  if (obj.op !== 'cancel') throw new Error('unconfirmed')
+  const item = sanitizeWaitRecord(obj.item)
+  if (
+    item.id !== expected.itemId ||
+    item.sessionId !== expected.sessionId ||
+    item.invocationId !== expected.expectedInvocationId
+  ) {
+    throw new Error('stale')
+  }
+  if (item.updatedAt === undefined) throw new Error('unconfirmed')
+  if (expected.expectedInvocationId !== undefined) {
+    if (
+      item.state !== expected.expectedState ||
+      item.updatedAt !== expected.expectedUpdatedAt ||
+      item.continuation !== 'cancelled'
+    ) {
+      throw new Error('unconfirmed')
+    }
+  } else if (item.state !== 'cancelled') {
+    throw new Error('unconfirmed')
+  }
+  return { op: 'cancel', item }
 }
 
 function formatSettingValue(raw: unknown): string {
@@ -332,7 +445,9 @@ export function automationApi(call: AutomationCall): AutomationApi {
 
     async show(itemId: string) {
       const valid = validateItemId(itemId)
-      return sanitizeWaitDetail(await call<unknown>({ op: 'show', itemId: valid }))
+      const response = sanitizeWaitDetail(await call<unknown>({ op: 'show', itemId: valid }))
+      if (response.item.id !== valid) throw new Error('stale')
+      return response
     },
 
     async settings(sessionId: string) {
@@ -340,6 +455,12 @@ export function automationApi(call: AutomationCall): AutomationApi {
         throw new Error('invalidRequest')
       }
       return sanitizeSettingsResponse(await call<unknown>({ op: 'settings', sessionId }), sessionId)
+    },
+
+    async cancel(item: SafeWaitRecord) {
+      const payload = buildCancelWaitPayload(item)
+      const res = await call<unknown>(payload)
+      return sanitizeCancelResponse(res, payload)
     }
   }
 }

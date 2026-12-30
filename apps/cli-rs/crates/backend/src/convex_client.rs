@@ -587,6 +587,82 @@ pub fn build_async_http_client(
     build_async_http_client_with_redirect(network, request_timeout, true)
 }
 
+/// Read the signed-in user's Better Auth organizations. The issuer comes from
+/// the trusted deployment, never from a workspace, redirect or UI request.
+pub struct HostOrganizations {
+    issuer: lody_core::AuthIssuerUrl,
+    http: reqwest::Client,
+}
+
+impl HostOrganizations {
+    pub fn new(profile: &lody_core::ServerProfile) -> PortResult<Self> {
+        if !profile.supports(lody_ports::PlatformCapability::CloudSync) {
+            return Err(PortError::capability_unavailable("cloudSync"));
+        }
+        Ok(Self {
+            issuer: profile.auth_issuer_url()?,
+            http: build_async_http_client_with_redirect(
+                &profile.network,
+                Some(Duration::from_secs(10)),
+                false,
+            )?,
+        })
+    }
+
+    /// The catalog is a discovery hint. The role and workspace security mode
+    /// are independently rechecked before admitting the selected workspace.
+    pub async fn list(&self, session: &str) -> PortResult<Value> {
+        const MAX_BYTES: usize = 4 * 1024 * 1024;
+        if session.trim().is_empty() || crate::convex_auth::is_three_segment_jwt(session) {
+            return Err(PortError::auth_revoked("expected a host session"));
+        }
+        let unavailable = || PortError::retryable("organization list unavailable", None);
+        let mut response = self
+            .http
+            .get(format!("{}/api/auth/organization/list", self.issuer))
+            .bearer_auth(session)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|_| unavailable())?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            return Err(PortError::auth_revoked("organization session expired"));
+        }
+        if !response.status().is_success() {
+            return Err(unavailable());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_BYTES {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "organization list too large",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| unavailable())
+    }
+
+    /// Use the same non-redirecting issuer and verify the session principal
+    /// before asking for the selected organization's role.
+    pub async fn role(
+        &self,
+        session: &str,
+        workspace: &lody_ports::WorkspaceId,
+        user: &lody_ports::UserId,
+    ) -> PortResult<Option<String>> {
+        crate::convex_auth::fetch_better_auth_organization_role(
+            &self.http,
+            &self.issuer,
+            session,
+            workspace,
+            user,
+        )
+        .await
+    }
+}
+
 pub(crate) fn build_async_http_client_with_redirect(
     network: &BackendNetworkPolicy,
     request_timeout: Option<Duration>,

@@ -621,6 +621,82 @@ async fn desktop_member_removal_rotates_keys_for_the_remaining_members() {
 }
 
 #[tokio::test]
+async fn next_personal_receive_requires_a_live_member_and_reopens_after_rotation() {
+    use crate::e2ee::DesktopPersonalState::{KeysPending, Ready};
+
+    let team = Team::new().await;
+    let bob = team.person(BOB);
+    let carol = team.person(CAROL);
+    let removed = team.join(&bob).await;
+    team.join(&carol).await;
+    let ws = &team.ws;
+    let gid = team.cloud.gid_for(&ws.0).unwrap();
+    let engine = &carol.engine;
+    let device = engine
+        .resolve_runtime_for_command(ws, None)
+        .await
+        .unwrap()
+        .device_id()
+        .await
+        .unwrap();
+    team.ok(&carol, "desktop_close", json!({})).await;
+    team.ok(&carol, "lock", json!({})).await;
+    team.ok(
+        &team.owner,
+        "desktop_remove_member",
+        json!({ "membershipId": removed }),
+    )
+    .await;
+    let sealed = team.seal(&team.owner, "new epoch").await;
+    let tip = team.cloud.sim.ledger_len(&gid);
+    // Temporarily withhold both authorized deliveries. A valid, pinned
+    // device is still unable to read until its current key is installed.
+    team.cloud.sim.drop_envelopes_for_epoch(&gid, &device, 1);
+    let publication = team.cloud.staged.lock().take().unwrap();
+    assert!(engine.desktop_personal_receive(ws, BOB).await.is_err());
+    assert!(!engine.has_open_desktop_reader(ws));
+    assert_eq!(
+        engine.desktop_personal_receive(ws, CAROL).await.unwrap(),
+        KeysPending
+    );
+    assert!(!engine.has_open_desktop_reader(ws));
+    assert_eq!(
+        engine.desktop_personal_state(ws, CAROL).await.unwrap(),
+        KeysPending
+    );
+
+    // Restoring the signed publication must not turn an ordinary open
+    // into an implicit receive, or grant the removed member a lease.
+    *team.cloud.staged.lock() = Some(publication);
+    assert!(bob.engine.desktop_personal_receive(ws, BOB).await.is_err());
+    assert!(
+        engine
+            .desktop_personal_read(ws, CAROL, "before", true)
+            .await
+            .is_err()
+    );
+    engine.release_desktop_reader(ws, "before");
+    assert_eq!(
+        engine.desktop_personal_receive(ws, CAROL).await.unwrap(),
+        Ready
+    );
+    assert!(!engine.has_open_desktop_reader(ws));
+    let proof = engine
+        .desktop_personal_read(ws, CAROL, "window", true)
+        .await
+        .unwrap();
+    assert_eq!(team.read(&carol, &sealed).await.unwrap(), "new epoch");
+    assert_eq!(
+        engine.desktop_personal_receive(ws, CAROL).await.unwrap(),
+        Ready
+    );
+    assert!(engine.owns_desktop_reader(ws, CAROL, "window", proof.generation));
+    engine.release_desktop_reader(ws, "window");
+    assert!(!engine.has_open_desktop_reader(ws));
+    assert_eq!(team.cloud.sim.ledger_len(&gid), tip);
+}
+
+#[tokio::test]
 async fn mobile_owner_recovers_committed_epochs_without_mailbox_across_restarts() {
     let team = Team::new().await;
     let publisher = team.person(OWNER);

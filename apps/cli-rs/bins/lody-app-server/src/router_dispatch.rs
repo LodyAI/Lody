@@ -92,6 +92,8 @@ pub(crate) enum DispatchLane {
 /// saturated business requests cannot starve shutdown or cancel operations.
 pub(crate) fn is_control_lane_request(method: &str, params: &Value) -> bool {
     match method {
+        #[cfg(feature = "desktop-next")]
+        method if lody_app_protocol::is_next_host_method(method) => true,
         METHOD_SERVER_SHUTDOWN | METHOD_DAEMON_STOP | METHOD_AGENT_SUBSYSTEM_DISABLE => true,
         METHOD_CLIENT_EXECUTE => {
             let Some(cmd) = params.get("command").and_then(Value::as_object) else {
@@ -143,6 +145,8 @@ pub(crate) fn is_control_lane_request(method: &str, params: &Value) -> bool {
 pub(crate) struct ConnectionSubscriptions {
     #[cfg(feature = "desktop-next")]
     next: crate::next::Connection,
+    #[cfg(feature = "desktop-next")]
+    pub(crate) lifecycle_user: std::sync::OnceLock<Arc<()>>,
     desktop_window: std::sync::OnceLock<Option<Arc<DesktopWindow>>>,
     closed: AtomicBool,
 }
@@ -152,6 +156,8 @@ impl ConnectionSubscriptions {
         Self {
             #[cfg(feature = "desktop-next")]
             next: crate::next::Connection::default(),
+            #[cfg(feature = "desktop-next")]
+            lifecycle_user: std::sync::OnceLock::new(),
             desktop_window: std::sync::OnceLock::new(),
             closed: AtomicBool::new(false),
         }
@@ -585,6 +591,56 @@ impl ReadySessionContext {
             self.finish_rpc::<Value>(call, RpcReplyPolicy::control_p0(""), Err(err));
             return;
         }
+        if lody_app_protocol::is_next_host_method(method) {
+            #[cfg(feature = "desktop-next")]
+            let result = match &self.server.host_lifecycle {
+                Some(lifecycle) => lifecycle.handle(&self.server, epoch, method, params).await,
+                None => Err(crate::host_lifecycle::forbidden()),
+            };
+            #[cfg(not(feature = "desktop-next"))]
+            let result = Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "managed Desktop Next host required",
+            ));
+            self.finish_rpc::<Value>(call, RpcReplyPolicy::control_p0("host control"), result);
+            return;
+        }
+        // The legacy client setup/teardown and account-change path also owns
+        // storage and must never run across a pause or an Agent restart.
+        #[cfg(feature = "desktop-next")]
+        let _transition = if let Some(lifecycle) = &self.server.host_lifecycle
+            && matches!(
+                method,
+                METHOD_DAEMON_START
+                    | METHOD_DAEMON_STOP
+                    | METHOD_AGENT_SUBSYSTEM_ENABLE
+                    | METHOD_AGENT_SUBSYSTEM_DISABLE
+            ) {
+            let guard = self.server.shutdown.lock_shutdown_transition().await;
+            let check = || {
+                self.server
+                    .coordinator
+                    .require_active_host(epoch, &self.connection_id)?;
+                if lifecycle.managed() {
+                    lifecycle.verify(&self.server, epoch)?;
+                    if matches!(
+                        method,
+                        METHOD_AGENT_SUBSYSTEM_ENABLE | METHOD_AGENT_SUBSYSTEM_DISABLE
+                    ) {
+                        return Err(crate::host_lifecycle::forbidden());
+                    }
+                    lifecycle.verify_running()?;
+                }
+                Ok(())
+            };
+            if let Err(err) = check() {
+                self.finish_rpc::<Value>(call, RpcReplyPolicy::control_p0(""), Err(err));
+                return;
+            }
+            Some(guard)
+        } else {
+            None
+        };
         match method {
             METHOD_DAEMON_START => {
                 self.handle_rpc(
@@ -643,6 +699,14 @@ impl ReadySessionContext {
                     return;
                 };
                 let _shutdown_guard = self.server.shutdown.lock_shutdown_transition().await;
+                if let Err(err) = self
+                    .server
+                    .coordinator
+                    .require_active_host(epoch, &self.connection_id)
+                {
+                    self.finish_rpc::<Value>(call, RpcReplyPolicy::control_p0(""), Err(err));
+                    return;
+                }
                 if !matches!(self.server.shutdown.phase(), ServerPhase::Serving) {
                     let ack = ServerShutdownResult {
                         disposition: ServerShutdownDisposition::Ack,
@@ -660,7 +724,13 @@ impl ReadySessionContext {
                         .enqueue_close(Some("server_shutdown".to_string()));
                     return;
                 }
-                let active_turns = self.server.agent_subsystem.active_agent_turns().await;
+                let active_turns = match self.shutdown_active_turns(epoch).await {
+                    Ok(turns) => turns,
+                    Err(err) => {
+                        self.finish_rpc::<Value>(call, RpcReplyPolicy::control_p0(""), Err(err));
+                        return;
+                    }
+                };
                 let now_ms = self.server.ports.clock.now_epoch_ms().as_i64();
                 let duration_ms = elapsed_ms(req_start_ms, now_ms);
                 if active_turns > 0 && !parsed.force {
@@ -862,6 +932,27 @@ impl ReadySessionContext {
         }
     }
 
+    async fn shutdown_active_turns(&self, epoch: u64) -> PortResult<u32> {
+        #[cfg(feature = "desktop-next")]
+        if let Some(lifecycle) = &self.server.host_lifecycle
+            && lifecycle.managed()
+        {
+            lifecycle.verify(&self.server, epoch)?;
+            let turns = self
+                .server
+                .agent_subsystem
+                .checked_active_agent_turns()
+                .await?;
+            lifecycle.verify(&self.server, epoch)?;
+            return Ok(turns);
+        }
+        let turns = self.server.agent_subsystem.active_agent_turns().await;
+        self.server
+            .coordinator
+            .require_active_host(epoch, &self.connection_id)?;
+        Ok(turns)
+    }
+
     async fn dispatch_ui_client(&self, call: RpcCall<'_>, params: Value, lane: DispatchLane) {
         match call.method {
             METHOD_CLIENT_EXECUTE => {
@@ -1005,6 +1096,26 @@ impl ReadySessionContext {
         #[cfg(not(feature = "desktop-next"))]
         if next.is_some() {
             return Err(PortError::capability_unavailable("desktop-next"));
+        }
+        #[cfg(all(feature = "desktop-next", feature = "connected"))]
+        if next == Some(DesktopNextAction::Cloud) {
+            let directory = self
+                .server
+                .next_cloud
+                .as_ref()
+                .filter(|_| self.role == ClientRole::UiClient)
+                .ok_or_else(|| {
+                    PortError::new(PortErrorKind::Forbidden, "connected Desktop UI required")
+                })?;
+            let data = self
+                .subscriptions
+                .next
+                .dispatch_cloud(directory, &window, &self.connection_id, payload)
+                .await;
+            return Ok(ClientReply::Json {
+                schema_version: 1,
+                data,
+            });
         }
         #[cfg(feature = "desktop-next")]
         if let Some(next) = next {

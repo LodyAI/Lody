@@ -165,6 +165,50 @@ pub enum LocalDraftChange {
     Send,
 }
 
+/// Window-facing edit commands. Server mints or derives `edit_token` and checks CAS fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalDraftEdit {
+    Start {
+        edit_token: String,
+        allow_replay: bool,
+    },
+    Save {
+        edit_token: String,
+        expected_started_at: u64,
+        expected_version: String,
+        text: String,
+    },
+    Cancel {
+        edit_token: String,
+        expected_started_at: u64,
+    },
+}
+
+/// CAS-protected queue draft edit operations under the session doc lock.
+#[derive(Clone, Copy)]
+pub enum LocalQueueEditOp<'a> {
+    Start {
+        cid: &'a str,
+        edit_token: &'a str,
+        allow_replay: bool,
+        now_ms: u64,
+    },
+    Save {
+        cid: &'a str,
+        edit_token: &'a str,
+        expected_started_at: u64,
+        expected_version: &'a str,
+        text: &'a str,
+        now_ms: u64,
+    },
+    Cancel {
+        cid: &'a str,
+        edit_token: &'a str,
+        expected_started_at: u64,
+        now_ms: u64,
+    },
+}
+
 /// Operations on an authenticated local human's draft. The queue container ID
 /// and user input ID must both match when changing a stored row.
 #[derive(Clone, Copy)]
@@ -2422,6 +2466,18 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _op: LocalQueueOp<'_>,
     ) -> PortResult<LocalQueueState> {
         Err(PortError::capability_unavailable("localRoostQueue"))
+    }
+
+    /// CAS-protected queue draft editing (`editStart`, `editSave`, `editCancel`).
+    fn local_roost_queue_edit(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _user_id: &str,
+        _input_id: &str,
+        _op: LocalQueueEditOp<'_>,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("localRoostQueueEdit"))
     }
 
     /// Conditionally applies a terminal status repair to a late user turn when current Meta

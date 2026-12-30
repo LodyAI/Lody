@@ -545,6 +545,256 @@ mod tests {
     }
 
     #[test]
+    fn mobile_next_scene_release_and_identity_changes_retire_only_their_own_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = open_mobile_lody_client_production(production_test_config(
+            dir.path(),
+            Some("ws-scene"),
+        ))
+        .unwrap();
+        let start = || {
+            client
+                .start(
+                    Box::new(MockAuthBridge { token: None }),
+                    None,
+                    None,
+                    Box::new(MockEventListener::default()),
+                )
+                .unwrap()
+        };
+        start();
+        client
+            .verify_plaintext_workspace("ws-scene".to_owned())
+            .unwrap();
+        let initial = client.next_generation().unwrap();
+        let open = |generation| {
+            Arc::clone(&client).next_session(
+                generation,
+                "mobile-u1".to_owned(),
+                "ws-scene".to_owned(),
+            )
+        };
+        assert!(matches!(
+            Arc::clone(&client).next_session(initial, "other".to_owned(), "ws-scene".to_owned()),
+            Err(MobileNextError::Unauthorized)
+        ));
+        assert!(matches!(
+            Arc::clone(&client).next_session(
+                initial,
+                "mobile-u1".to_owned(),
+                "ws-other".to_owned()
+            ),
+            Err(MobileNextError::Unauthorized)
+        ));
+        let first = open(initial).unwrap();
+        let second = open(initial).unwrap();
+        let retained = Arc::clone(&first);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let delayed = std::thread::spawn(move || {
+            rx.recv().unwrap();
+            retained.take_directory(1)
+        });
+        first.release();
+        first.release();
+        tx.send(()).unwrap();
+        assert_eq!(delayed.join().unwrap(), Err(MobileNextError::Closed));
+        assert_eq!(
+            second.read_directory(None, 0),
+            Err(MobileNextError::InvalidRequest)
+        );
+        assert_eq!(
+            second.read_directory(None, 41),
+            Err(MobileNextError::InvalidRequest)
+        );
+        assert_eq!(
+            second.read_directory(Some("invented".into()), 1),
+            Err(MobileNextError::Stale)
+        );
+        // The service is offline. A host-supplied user or plaintext pin
+        // cannot substitute for the live owner and visibility proof.
+        assert_eq!(
+            second.read_directory(None, 1),
+            Err(MobileNextError::Unsupported)
+        );
+        // Invalid history inputs and stale tickets fail without fabricating data.
+        assert_eq!(
+            second.read_history("bad/id".into(), None, 1),
+            Err(MobileNextError::InvalidRequest)
+        );
+        assert_eq!(
+            second.read_history("s1".into(), None, 0),
+            Err(MobileNextError::InvalidRequest)
+        );
+        assert_eq!(
+            second.read_history("s1".into(), None, 41),
+            Err(MobileNextError::InvalidRequest)
+        );
+        assert_eq!(second.take_history(1), Err(MobileNextError::Stale));
+        assert_eq!(
+            second.take_history(1u64 << 63 | 1),
+            Err(MobileNextError::Stale)
+        );
+        second.close_history();
+        client.trim_memory(0, 0).unwrap();
+        assert!(client.invalidate_next_sessions(initial).unwrap());
+        assert_eq!(second.take_directory(1), Err(MobileNextError::Closed));
+        assert_eq!(second.take_history(1), Err(MobileNextError::Closed));
+        assert!(matches!(open(initial), Err(MobileNextError::Stale)));
+        let next = client.next_generation().unwrap();
+        let fresh = open(next).unwrap();
+        assert!(!client.invalidate_next_sessions(initial).unwrap());
+        assert_eq!(
+            fresh.read_directory(None, 1),
+            Err(MobileNextError::Unsupported)
+        );
+        // Unshown session access fails closed with Unauthorized and retires the scene.
+        let unshown = open(next).unwrap();
+        assert_eq!(
+            unshown.read_history("unshown".into(), None, 1),
+            Err(MobileNextError::Unauthorized)
+        );
+        assert_eq!(unshown.take_history(1), Err(MobileNextError::Closed));
+        client.set_active(false).unwrap();
+        assert_eq!(fresh.take_directory(1), Err(MobileNextError::Closed));
+        assert_eq!(client.next_generation(), Err(MobileNextError::Closed));
+        client.set_active(true).unwrap();
+        let foreground = client.next_generation().unwrap();
+        let old = open(foreground).unwrap();
+        client.stop().unwrap();
+        start();
+        assert!(matches!(open(foreground), Err(MobileNextError::Stale)));
+        assert_eq!(old.take_directory(1), Err(MobileNextError::Closed));
+        client.stop().unwrap();
+    }
+
+    #[test]
+    fn mobile_next_busy_document_checkpoint_still_releases_keys_and_allows_explicit_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let client =
+            open_mobile_lody_client_production(production_test_config(dir.path(), None)).unwrap();
+        client
+            .start(
+                Box::new(MockAuthBridge { token: None }),
+                None,
+                None,
+                Box::new(MockEventListener::default()),
+            )
+            .unwrap();
+        let namespace = "ws-checkpoint";
+        drop(
+            client
+                .repo_engine
+                .execute(loro_repo_engine::ClientRequest::GetRemoteStatus {
+                    namespace: namespace.to_owned(),
+                    remote_id: None,
+                })
+                .unwrap(),
+        );
+        let database = dir
+            .path()
+            .join("repo/namespaces")
+            .join(format!("ns_{}.sqlite3", hex::encode(namespace)));
+        let writer = rusqlite::Connection::open_with_flags(
+            database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        writer.execute_batch(
+            "CREATE TABLE checkpoint_probe(n INTEGER); BEGIN IMMEDIATE; INSERT INTO checkpoint_probe VALUES (1);",
+        ).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join("repo/files.lock"))
+            .unwrap();
+
+        // The engine itself returns Ok(Suspended), but WAL truncation could
+        // not finish. It deliberately keeps the single-writer directory lock.
+        assert!(client.suspend(0).is_err());
+        assert_eq!(
+            client.repo_engine.lifecycle_state(),
+            loro_repo_engine::EngineLifecycleState::Suspended
+        );
+        assert!(client.production_plan.e2ee_store.is_suspended());
+        assert!(lock.try_lock().is_err());
+        assert!(matches!(
+            client.status(),
+            MobileClientStatus::Degraded { .. }
+        ));
+        assert!(!client.is_active());
+        assert_eq!(client.next_generation(), Err(MobileNextError::Closed));
+
+        writer.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
+        client.resume().unwrap();
+        assert!(client.is_active());
+        client.suspend(250).unwrap();
+        assert_eq!(client.status(), MobileClientStatus::Suspended);
+        lock.try_lock().unwrap();
+        lock.unlock().unwrap();
+        client.stop().unwrap();
+    }
+
+    #[test]
+    fn mobile_next_resume_reacquires_the_real_lock_and_rolls_back_a_failed_key_store_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = open_mobile_lody_client_production(production_test_config(
+            dir.path(),
+            Some("ws-suspend"),
+        ))
+        .unwrap();
+        client
+            .start(
+                Box::new(MockAuthBridge { token: None }),
+                None,
+                None,
+                Box::new(MockEventListener::default()),
+            )
+            .unwrap();
+        let gen1 = client.next_generation().unwrap();
+        let old = Arc::clone(&client)
+            .next_session(gen1, "mobile-u1".to_owned(), "ws-suspend".to_owned())
+            .unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join("repo/files.lock"))
+            .unwrap();
+        assert!(lock.try_lock().is_err());
+        client.suspend(0).unwrap();
+        assert_eq!(old.take_directory(1), Err(MobileNextError::Closed));
+        assert!(client.production_plan.e2ee_store.is_suspended());
+        lock.try_lock().expect("suspension must release files.lock");
+        assert!(client.resume().is_err());
+        assert!(!client.is_active());
+        assert_eq!(client.status(), MobileClientStatus::Suspended);
+        lock.unlock().unwrap();
+
+        // A directory cannot be opened as SQLite. No fixture from a real
+        // installation is used and the original store remains untouched.
+        let store = dir.path().join("e2ee.sqlite3");
+        let backup = dir.path().join("paused");
+        std::fs::rename(&store, &backup).unwrap();
+        std::fs::create_dir(&store).unwrap();
+        assert!(client.resume().is_err());
+        assert!(!client.is_active());
+        lock.try_lock()
+            .expect("failed key reopen releases the newly acquired writer lock");
+        lock.unlock().unwrap();
+        std::fs::remove_dir(&store).unwrap();
+        std::fs::rename(backup, store).unwrap();
+
+        client.resume().unwrap();
+        assert!(client.is_active());
+        assert!(!client.production_plan.e2ee_store.is_suspended());
+        assert!(lock.try_lock().is_err());
+        assert_ne!(client.next_generation().unwrap(), gen1);
+        assert_eq!(old.read_directory(None, 1), Err(MobileNextError::Closed));
+        client.stop().unwrap();
+        lock.try_lock().unwrap();
+    }
+
+    #[test]
     fn today_ops_enforce_plaintext_pin_and_reject_unverified_or_downgrade() {
         let dir = unique_temp_dir("today-gates");
         let client =
@@ -1388,5 +1638,406 @@ mod tests {
             client.stop().expect("stop");
             drop(std::fs::remove_dir_all(&dir));
         }
+    }
+}
+
+#[cfg(test)]
+mod mobile_next {
+    use crate::next::*;
+    use lody_app_protocol::next as wire;
+    use lody_client_sdk::window::WindowClient;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    const SCOPE: u32 = 7;
+    const CAPS: MobileNextCapabilities = MobileNextCapabilities {
+        history: true,
+        input_submit: true,
+        input_receipt: true,
+        turn_stop: true,
+        view_delta: Some(1),
+    };
+
+    // Exercise UniFFI's actual record and enum converters. Swift and Kotlin
+    // both consume this representation, including full-width unsigned fields.
+    fn through_ffi<T>(value: T) -> T
+    where
+        T: uniffi::Lower<crate::UniFfiTag> + uniffi::Lift<crate::UniFfiTag>,
+    {
+        let mut bytes = Vec::new();
+        <T as uniffi::Lower<crate::UniFfiTag>>::write(value, &mut bytes);
+        let mut cursor = bytes.as_slice();
+        let result = <T as uniffi::Lift<crate::UniFfiTag>>::try_read(&mut cursor).unwrap();
+        assert!(cursor.is_empty());
+        result
+    }
+
+    fn frame(input: &impl serde::Serialize) -> Vec<u8> {
+        wire::encode(input, wire::MESSAGE_BYTES).unwrap()
+    }
+
+    fn query() -> wire::Query {
+        wire::Query::History {
+            workspace_id: wire::WorkspaceId("lw_test".into()),
+            session_id: wire::SessionId("s1".into()),
+            projection: wire::Projection::Messages,
+        }
+    }
+
+    fn watch() -> wire::Watch {
+        wire::Watch {
+            query: query(),
+            window: wire::Window::tail(24, 32_768),
+            push: Some(wire::Push {
+                frames: 2,
+                bytes: 1_024,
+                replace: true,
+            }),
+        }
+    }
+
+    fn page() -> wire::Page {
+        wire::Page {
+            revision: wire::Revision(1),
+            items: ["好", "另"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, text)| wire::Message {
+                    id: wire::TurnId(format!("m{index}")),
+                    version: wire::Revision(1),
+                    body: text.to_owned(),
+                    detail: None,
+                })
+                .collect(),
+            info: wire::PageInfo {
+                before: Some("opaque-9007199254740993".to_owned()),
+                after: None,
+                consistency: wire::Consistency::Snapshot,
+                coverage: wire::Coverage::Partial,
+                sync: wire::Sync::CatchingUp,
+            },
+        }
+    }
+
+    fn reply(id: u32, scope: u32, page: wire::Page, push: bool) -> Vec<u8> {
+        frame(&wire::Reply {
+            id,
+            result: wire::Snapshot {
+                scope_id: wire::ScopeId(scope),
+                page,
+                push: if push { watch().push } else { None },
+            },
+        })
+    }
+
+    fn revoke(scope: u32) -> Vec<u8> {
+        frame(&wire::Notice::Invalidated(wire::Invalidation {
+            scope_id: wire::ScopeId(scope),
+        }))
+    }
+
+    #[test]
+    fn one_shot_cursors_and_unsigned_values_survive_native_conversion() {
+        let native = MobileNextClient::new(SCOPE, through_ffi(CAPS));
+        let mut sdk = WindowClient::new(
+            wire::ScopeId(SCOPE),
+            wire::Capabilities {
+                role: wire::ClientRole::UiClient,
+                history: true,
+                submit: true,
+                input_receipt: true,
+                turn_stop: true,
+                view_delta: Some(1),
+            },
+        );
+        let mut rows = page();
+        rows.revision = wire::Revision(u32::MAX);
+        rows.items[0].detail = Some(wire::RowDetail::Session {
+            machine_id: "machine".into(),
+            project_id: None,
+            project_name: None,
+            updated_at: u64::MAX,
+            created_at: 9_007_199_254_740_993,
+            status: "idle".into(),
+            archived: false,
+            active_turn_id: None,
+            is_pinned: true,
+            unread: false,
+        });
+        for at in [
+            wire::Position::Before("older".into()),
+            wire::Position::After("newer".into()),
+        ] {
+            let input = frame(&wire::PageRequest {
+                query: query(),
+                window: wire::Window {
+                    at,
+                    rows: 2,
+                    bytes: 4096,
+                },
+            });
+            let call = through_ffi(native.read(input.clone()).unwrap());
+            let expected = sdk.read(&input).unwrap();
+            assert_eq!(call.id, expected.id);
+            assert_eq!(call.frame, frame(&expected));
+            let body = reply(call.id, SCOPE, rows.clone(), false);
+            let rust_page = sdk.receive(Some(call.id), &body).unwrap();
+            let delivered = through_ffi(native.receive(call.id, body.clone()).unwrap());
+            assert_eq!(delivered, MobileNextPage::from(rust_page));
+            assert_eq!(delivered.revision, u32::MAX);
+            assert_eq!(
+                delivered.info.before.as_deref(),
+                Some("opaque-9007199254740993")
+            );
+            assert!(matches!(
+                delivered.items[0].detail,
+                Some(MobileNextDetail::Session {
+                    updated_at: u64::MAX,
+                    created_at: 9_007_199_254_740_993,
+                    ..
+                })
+            ));
+            assert_eq!(native.receive(call.id, body), Err(MobileNextError::Stale));
+        }
+    }
+
+    #[test]
+    fn cancellation_revocation_and_release_are_local_to_one_host_window() {
+        let a = MobileNextClient::new(SCOPE, CAPS);
+        let b = MobileNextClient::new(SCOPE + 1, CAPS);
+        let old = a.watch(frame(&watch())).unwrap();
+        let other = b.watch(frame(&watch())).unwrap();
+        assert_eq!(old.id, other.id);
+        assert_eq!(a.cancel(old.id).unwrap(), Some(old.id));
+        assert_eq!(a.cancel(old.id).unwrap(), None);
+        let next = a.watch(frame(&watch())).unwrap();
+        assert!(next.id > old.id);
+        assert_eq!(
+            a.receive(old.id, reply(old.id, SCOPE, page(), true)),
+            Err(MobileNextError::Stale)
+        );
+        assert_eq!(b.notice(revoke(SCOPE)).unwrap(), MobileNextNotice::Ignored);
+        assert_eq!(
+            a.notice(revoke(SCOPE)).unwrap(),
+            MobileNextNotice::Invalidated
+        );
+        assert_eq!(
+            a.receive(next.id, reply(next.id, SCOPE, page(), true)),
+            Err(MobileNextError::Closed)
+        );
+        let live = b
+            .receive(other.id, reply(other.id, SCOPE + 1, page(), true))
+            .unwrap();
+        assert_eq!(live.items[0].body, "好");
+        let retained = Arc::clone(&b);
+        std::thread::spawn(move || retained.release())
+            .join()
+            .unwrap();
+        b.release();
+        assert_eq!(b.watch(frame(&watch())), Err(MobileNextError::Closed));
+        assert_eq!(b.take(other.id), Err(MobileNextError::Closed));
+    }
+
+    fn notice(watch: u32, seq: u32, change: wire::Change) -> Vec<u8> {
+        frame(&wire::Notice::Changed(wire::Changed {
+            watch_id: wire::WatchId(watch),
+            seq,
+            change,
+        }))
+    }
+
+    fn patch(watch: u32, seq: u32, row: &str, offset: u32, suffix: &str) -> Vec<u8> {
+        notice(
+            watch,
+            seq,
+            wire::Change::Patch {
+                revision: wire::Revision(seq + 1),
+                patch: wire::Patch {
+                    base: wire::Revision(seq),
+                    append_text: wire::AppendText {
+                        id: wire::TurnId(row.into()),
+                        field: wire::Field::Body,
+                        offset,
+                        text: suffix.into(),
+                    },
+                    meta: wire::Meta {
+                        row_version: wire::Revision(seq + 1),
+                        info: page().info,
+                    },
+                },
+            },
+        )
+    }
+
+    #[test]
+    fn slow_subscriber_takes_one_utf8_suffix_per_changed_row_and_cancels_refresh() {
+        let client = MobileNextClient::new(SCOPE, CAPS);
+        let id = client.watch(frame(&watch())).unwrap().id;
+        client.receive(id, reply(id, SCOPE, page(), true)).unwrap();
+        for (seq, row, offset, text) in [(1, "m0", 3, "的"), (2, "m1", 3, "一"), (3, "m0", 6, "。")]
+        {
+            let update = patch(id, seq, row, offset, text);
+            let native = through_ffi(client.notice(update.clone()).unwrap());
+            let MobileNextNotice::Applied {
+                watch_id,
+                ack,
+                wake,
+            } = native
+            else {
+                panic!("expected applied notification");
+            };
+            assert_eq!(watch_id, id);
+            assert_eq!(wake, seq == 1);
+            assert_eq!(
+                ack,
+                frame(&wire::Notice::Ack(wire::Ack {
+                    watch_id: wire::WatchId(id),
+                    seen_seq: seq,
+                    revision: wire::Revision(seq + 1),
+                }))
+            );
+            assert_eq!(client.notice(update).unwrap(), MobileNextNotice::Ignored);
+        }
+        let update = through_ffi(client.take(id).unwrap().unwrap());
+        let MobileNextUpdate::Append {
+            base,
+            revision,
+            rows,
+            ..
+        } = update
+        else {
+            panic!("a text append copied an entire page");
+        };
+        assert_eq!((base, revision), (1, 4));
+        assert_eq!(
+            rows,
+            [
+                MobileNextAppend {
+                    id: "m0".into(),
+                    version: 4,
+                    offset: 3,
+                    text: "的。".into()
+                },
+                MobileNextAppend {
+                    id: "m1".into(),
+                    version: 3,
+                    offset: 3,
+                    text: "一".into()
+                },
+            ]
+        );
+        assert!(client.take(id).unwrap().is_none());
+        let dirty = client.notice(notice(id, 4, wire::Change::Dirty)).unwrap();
+        let MobileNextNotice::Refresh { call, .. } = dirty else {
+            panic!("expected refresh")
+        };
+        assert!(call.id > id);
+        assert_eq!(client.cancel(call.id).unwrap(), Some(id));
+        assert_eq!(
+            client.receive(call.id, reply(call.id, SCOPE, page(), true)),
+            Err(MobileNextError::Stale)
+        );
+        client.close_watch(id).unwrap();
+        assert_eq!(client.take(id), Err(MobileNextError::Stale));
+    }
+
+    #[test]
+    fn bad_frames_and_wrong_request_ids_cannot_take_another_result() {
+        let client = MobileNextClient::new(SCOPE, CAPS);
+        let first = client.watch(frame(&watch())).unwrap();
+        let second = client.watch(frame(&watch())).unwrap();
+        let bytes = reply(second.id, SCOPE, page(), true);
+        assert_eq!(
+            client.receive(first.id, bytes.clone()),
+            Err(MobileNextError::Stale)
+        );
+        let huge = vec![0; wire::MESSAGE_BYTES as usize + 1];
+        assert_eq!(
+            client.receive(second.id, huge.clone()),
+            Err(MobileNextError::BudgetTooSmall)
+        );
+        assert_eq!(client.notice(huge), Err(MobileNextError::BudgetTooSmall));
+        assert_eq!(
+            client.stop(vec![0; wire::CONTROL_BYTES as usize + 1]),
+            Err(MobileNextError::BudgetTooSmall)
+        );
+        assert_eq!(
+            client.watch(vec![0xff]),
+            Err(MobileNextError::InvalidRequest)
+        );
+        let overflow = frame(&json!({"id": 4_294_967_296u64, "result": null}));
+        assert_eq!(
+            client.receive(second.id, overflow),
+            Err(MobileNextError::InvalidRequest)
+        );
+        client.receive(second.id, bytes).unwrap();
+        let change = patch(second.id, 1, "m0", 3, "新");
+        client.notice(change).unwrap();
+        client.close_watch(first.id).unwrap();
+        client.close_watch(first.id).unwrap();
+        assert_eq!(
+            client.notice(revoke(SCOPE)).unwrap(),
+            MobileNextNotice::Invalidated
+        );
+        assert_eq!(client.take(second.id), Err(MobileNextError::Closed));
+    }
+
+    #[test]
+    fn cancel_only_releases_the_wait_and_reconciliation_uses_the_original_business_identity() {
+        let client = MobileNextClient::new(SCOPE, CAPS);
+        let target = json!({"workspaceId":"lw_test","sessionId":"s1","machineId":"m1"});
+        let key = json!({"target":target,"inputId":"input-1"});
+        let submit = frame(&json!({
+            "target":target,"inputId":"input-1","mode":"send","text":"message",
+            "quotes":[{"id":"quoted","text":"selected"}],
+        }));
+        let limited = MobileNextClient::new(
+            SCOPE,
+            MobileNextCapabilities {
+                input_receipt: false,
+                ..CAPS
+            },
+        );
+        assert_eq!(
+            limited.submit(submit.clone()),
+            Err(MobileNextError::Unsupported)
+        );
+        let sent = client.submit(submit).unwrap();
+        let decoded: wire::Call = wire::decode(&sent.frame, wire::MESSAGE_BYTES).unwrap();
+        let wire::Request::Submit(original) = decoded.request else {
+            panic!("expected submission")
+        };
+        assert_eq!(original.quotes[0].text, "selected");
+        assert_eq!(client.cancel(sent.id).unwrap(), None);
+        let receipt =
+            |id| frame(&json!({"id":id,"scopeId":SCOPE,"key":key,"result":"savedInOrder"}));
+        assert_eq!(
+            client.finish(sent.id, receipt(sent.id)),
+            Err(MobileNextError::Stale)
+        );
+        let lookup = client.lookup(frame(&key)).unwrap();
+        let query: wire::Call = wire::decode(&lookup.frame, wire::MESSAGE_BYTES).unwrap();
+        assert!(matches!(
+            query.request,
+            wire::Request::Read(wire::Read::Point(_))
+        ));
+        assert_eq!(
+            through_ffi(client.finish(lookup.id, receipt(lookup.id)).unwrap()),
+            MobileNextCompletion::SavedInOrder
+        );
+        let control = json!({"target":target,"expectedTurnId":"active"});
+        let stop = client.stop(frame(&control)).unwrap();
+        let wrong = frame(&json!({
+            "id":stop.id,"scopeId":SCOPE,"result":"applied",
+            "key":{"target":target,"expectedTurnId":"replacement"},
+        }));
+        assert_eq!(client.finish(stop.id, wrong), Err(MobileNextError::Stale));
+        let stop = client.stop(frame(&control)).unwrap();
+        let correct =
+            frame(&json!({"id":stop.id,"scopeId":SCOPE,"key":control,"result":"applied"}));
+        assert_eq!(
+            client.finish(stop.id, correct).unwrap(),
+            MobileNextCompletion::StopApplied
+        );
     }
 }

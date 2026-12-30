@@ -256,8 +256,10 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
     allowed_internal.insert(
         "lody-mobile-uniffi",
         BTreeSet::from([
+            "lody-app-protocol",
             "lody-backend",
             "lody-client",
+            "lody-client-sdk",
             "lody-core",
             "lody-mobile-projection",
             "lody-ports",

@@ -28,7 +28,13 @@ if (
 // This module must be the first main entry import: auth/onboarding modules open
 // stores during module evaluation, before index.ts's own statements execute.
 declare const __LODY_NEXT_BUILD__: boolean
+declare const __LODY_NEXT_CLOUD_BUILD__: boolean
 const isNextBuild = typeof __LODY_NEXT_BUILD__ !== 'undefined' && __LODY_NEXT_BUILD__ === true
+const isNextCloudBuild =
+  typeof __LODY_NEXT_CLOUD_BUILD__ !== 'undefined' && __LODY_NEXT_CLOUD_BUILD__ === true
+if (isNextCloudBuild && !isNextBuild) {
+  throw new Error('The Electron cloud Next build requires __LODY_NEXT_BUILD__')
+}
 if (isNextBuild !== (process.env.LODY_NEXT?.trim() === '1')) {
   throw new Error('The Electron build and launch environment must agree on LODY_NEXT=1')
 }
@@ -37,9 +43,10 @@ if (isNextBuild) {
   // Check before setting up logging or evaluating modules that open stores.
   const data = process.env.LODY_DATA_DIR?.trim() ?? ''
   const profile = process.env.LODY_ELECTRON_USER_DATA_DIR?.trim() ?? ''
-  if (app.isPackaged || !isLocalPlatform() || !isAbsolute(data) || !isAbsolute(profile)) {
+  const platformMatches = isNextCloudBuild ? !isLocalPlatform() : isLocalPlatform()
+  if (app.isPackaged || !platformMatches || !isAbsolute(data) || !isAbsolute(profile)) {
     throw new Error(
-      'LODY_NEXT=1 requires an unpackaged local build with separate LODY_DATA_DIR and LODY_ELECTRON_USER_DATA_DIR'
+      `LODY_NEXT=1 requires an unpackaged ${isNextCloudBuild ? 'cloud' : 'local'} build with separate LODY_DATA_DIR and LODY_ELECTRON_USER_DATA_DIR`
     )
   }
   // Also resolve a newly created profile under an existing symlink.

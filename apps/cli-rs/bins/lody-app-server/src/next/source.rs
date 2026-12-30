@@ -1,5 +1,9 @@
 //! Prepare one seek from a verified local snapshot. The portable service
 //! applies the encoded byte budget, including both opaque continuation tokens.
+#[cfg(feature = "connected")]
+#[path = "cloud_projection.rs"]
+pub(super) mod cloud_projection;
+
 use super::{Host, Owner, list, message, port};
 use lody_app_protocol::next::*;
 use lody_app_service::{Access, Authority, IndexedMessage, LocalHistory, LocalRead, LocalWindow};
@@ -217,7 +221,9 @@ impl ListIndex {
             return Err(Error::InvalidRequest);
         };
         let mut catalog = self.catalog.lock();
-        let (rebuild, visited, changed) = self.sync_locked(&mut catalog, meta, true)?;
+        // A cursor seek fails stale immediately when the delta log wraps instead
+        // of triggering an O(N) rebuild before rejecting the old anchor.
+        let (rebuild, visited, changed) = self.sync_locked(&mut catalog, meta, seek.is_none())?;
         let (view, examined) = catalog.select(filter, sort, group)?;
         let revision = view.revision;
         lody_telemetry::tracing::debug!(
@@ -975,6 +981,51 @@ mod tests {
             ),
             Err(Error::Stale)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_page_continuation_is_preserved_in_frame_snapshot() -> Result<(), Error> {
+        let cursors = Arc::new(Mutex::new(Cursors::default()));
+        let q = query("s1");
+        let anchor = Anchor::History {
+            key: K0.to_owned(),
+            include_sibling: false,
+        };
+        for (at, expect_before) in [
+            (Position::Tail, true),
+            (Position::After("resume".into()), false),
+        ] {
+            let src = Source {
+                frame: Arc::new(Mutex::new(Some(Frame {
+                    revision: 7,
+                    rows: Vec::new(),
+                    partial: true,
+                    continuation: Some(anchor.clone()),
+                }))),
+                cursors: Arc::clone(&cursors),
+            };
+            let req = PageRequest {
+                query: q.clone(),
+                window: Window {
+                    at,
+                    rows: 10,
+                    bytes: MESSAGE_BYTES,
+                },
+            };
+            let page = lody_app_service::read(&Allow, &src, super::super::CAPS, 1, &req)?
+                .result
+                .page;
+            assert!(page.items.is_empty());
+            assert_eq!(page.info.coverage, Coverage::Partial);
+            if expect_before {
+                assert!(page.info.before.is_some());
+                assert!(page.info.after.is_none());
+            } else {
+                assert!(page.info.after.is_some());
+                assert!(page.info.before.is_none());
+            }
+        }
         Ok(())
     }
 }

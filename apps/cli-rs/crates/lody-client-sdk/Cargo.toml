@@ -6,6 +6,10 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# UniFFI can call one window from several native threads.
+atomic-ids = []
+
 [dependencies]
 lody-app-protocol.workspace = true
 

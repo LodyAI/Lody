@@ -12,12 +12,14 @@ import { QueuePanel } from './QueuePanel'
 import { Attachments, type AttachmentsHandle, type AttachmentSubmitPayload } from './Attachments'
 import { extractPastedFiles } from './attachment-api'
 import { extractQuoteText, type Quote } from './quotes'
+import { findLastEditableUserRow, type PendingEditState } from './rewrite-api'
 import {
   getS3Copy,
   resolveComposeMode,
   type ActiveComposeChoice,
   type ComposeMode
 } from './send-mode'
+import { isNearBottom, shouldEnableBackToLatest } from './paging-state'
 
 export type { ComposeMode } from './send-mode'
 
@@ -75,6 +77,7 @@ interface ConversationPaneProps {
   hasOlder: boolean
   hasNewer: boolean
   isDetached: boolean
+  isPartialCoverage?: boolean
   scrollRevision: number
   draft: string
   draftError: string | null
@@ -82,11 +85,12 @@ interface ConversationPaneProps {
   quoteError: string | null
   composerRef: RefObject<HTMLTextAreaElement | null>
   pendingSend: PendingSendState | null
+  pendingEdit: PendingEditState | null
   clearedAttachmentInput?: { sessionId: string; inputId: string; token: number } | null
   stopping: boolean
   onReconnect: () => void
-  onLoadOlder: () => Promise<boolean>
-  onLoadNewer: () => Promise<boolean>
+  onLoadOlder: (anchor?: string) => Promise<boolean>
+  onLoadNewer: (anchor?: string) => Promise<boolean>
   onBackToLatest: () => void
   onJumpToMessage: (messageId: string) => Promise<boolean>
   onClearJumpError: () => void
@@ -104,6 +108,11 @@ interface ConversationPaneProps {
   onRestoreDraft: () => void
   onAllowNewInput: () => void
   onDismissPending: () => void
+  onStartEdit: (expectedUserTurnId: string, body: string) => void
+  onEditChange: (value: string) => void
+  onSubmitEdit: () => void
+  onCheckEdit: () => void
+  onCancelEdit: () => void
 }
 
 function roleLabel(role: string, copy: Copy): string {
@@ -129,6 +138,7 @@ export function ConversationPane({
   hasOlder,
   hasNewer,
   isDetached,
+  isPartialCoverage = false,
   scrollRevision,
   draft,
   draftError,
@@ -136,6 +146,7 @@ export function ConversationPane({
   quoteError,
   composerRef,
   pendingSend,
+  pendingEdit,
   clearedAttachmentInput,
   stopping,
   onReconnect,
@@ -157,7 +168,12 @@ export function ConversationPane({
   onCheckStatus,
   onRestoreDraft,
   onAllowNewInput,
-  onDismissPending
+  onDismissPending,
+  onStartEdit,
+  onEditChange,
+  onSubmitEdit,
+  onCheckEdit,
+  onCancelEdit
 }: ConversationPaneProps) {
   const scrollerRef = useRef<HTMLDivElement | null>(null)
   const jumpInputRef = useRef<HTMLInputElement | null>(null)
@@ -180,10 +196,29 @@ export function ConversationPane({
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null)
   const [copyErrorId, setCopyErrorId] = useState<string | null>(null)
   const [highlightedId, setHighlightedId] = useState<string | null>(null)
+  const [isScrolledUp, setIsScrolledUp] = useState(false)
   const s3 = getS3Copy(copy)
+  const isZh = copy.send === '发送'
   const sessionId = session?.id ?? null
   const sessionDetail = session ? asSessionDetail(session) : null
   const activeTurnId = sessionDetail?.activeTurnId?.trim() || null
+  const lastEditableUserRow =
+    client && typeof client.rewrite === 'function'
+      ? findLastEditableUserRow(messages, {
+          connected: connectionState === 'connected',
+          archived: Boolean(sessionDetail?.archived),
+          isDetached,
+          hasNewer
+        })
+      : null
+  const pendingEditRowVisible = Boolean(
+    pendingEdit &&
+    messages.some((row) => {
+      const detail = asMessageDetail(row)
+      const turnId = detail?.turnId?.trim() || row.id
+      return detail?.role === 'user' && turnId === pendingEdit.expectedUserTurnId
+    })
+  )
   const prevActiveTurnRef = useRef<string | null>(activeTurnId)
   const composeMode = resolveComposeMode(composeChoice, activeTurnId)
   const sendLabel =
@@ -242,6 +277,7 @@ export function ConversationPane({
       setCopiedMessageId(null)
       setCopyErrorId(null)
       setHighlightedId(null)
+      setIsScrolledUp(false)
     }
   }, [sessionId])
 
@@ -296,14 +332,15 @@ export function ConversationPane({
     // Buttons must reveal the requested page. Scroll paging keeps the visible row
     // fixed even when trimming the other end of the three-page window.
     const edge = older ? messages.at(0) : messages.at(-1)
+    const previous = captureFirstVisibleAnchor()
     anchorRef.current =
       button && edge
         ? { messageId: edge.id, offsetTop: older ? container.clientHeight - 60 : 0 }
-        : captureFirstVisibleAnchor()
+        : previous
     stickToBottomRef.current = false
     try {
-      const moved = await (older ? onLoadOlder() : onLoadNewer())
-      if (!moved) anchorRef.current = null
+      const moved = await (older ? onLoadOlder : onLoadNewer)(anchorRef.current?.messageId)
+      if (!moved && prevSessionIdRef.current === sessionId) anchorRef.current = previous
     } finally {
       lazyBusyRef.current = false
     }
@@ -312,7 +349,7 @@ export function ConversationPane({
   // Restore scroll anchor after prepending/appending pages, jump to anchor, or follow tail.
   useLayoutEffect(() => {
     const container = scrollerRef.current
-    if (!container) return
+    if (!container || (historyLoading && lazyBusyRef.current)) return
     if (
       jumpTarget &&
       jumpTarget.sessionId === sessionId &&
@@ -359,14 +396,15 @@ export function ConversationPane({
         }
       }
       lastScroll.current = container.scrollTop
-      anchorRef.current = null
+      anchorRef.current =
+        !stickToBottomRef.current && !isDetached ? captureFirstVisibleAnchor() : null
       return
     }
     if (stickToBottomRef.current && !isDetached) {
       container.scrollTop = container.scrollHeight
       lastScroll.current = container.scrollTop
     }
-  }, [isDetached, jumpTarget, messages, scrollRevision, sessionId])
+  }, [historyLoading, isDetached, jumpTarget, messages, scrollRevision, sessionId])
 
   const handleCopyMessageId = async (messageId: string) => {
     clearTimeout(copyTimerRef.current)
@@ -415,7 +453,16 @@ export function ConversationPane({
     const distanceFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight
     const delta = container.scrollTop - lastScroll.current
     lastScroll.current = container.scrollTop
-    stickToBottomRef.current = distanceFromBottom < 56
+    const nearBottom = isNearBottom(
+      container.scrollHeight,
+      container.scrollTop,
+      container.clientHeight
+    )
+    stickToBottomRef.current = nearBottom
+    setIsScrolledUp((prev) => (prev === !nearBottom ? prev : !nearBottom))
+    if (!lazyBusyRef.current) {
+      anchorRef.current = nearBottom ? null : captureFirstVisibleAnchor()
+    }
     if (delta < 0 && container.scrollTop < 120) void loadPage(true)
     if (delta > 0 && distanceFromBottom < 120) void loadPage(false)
   }
@@ -497,15 +544,28 @@ export function ConversationPane({
               type="button"
               data-testid="next-latest"
               className="nx-btn-ghost nx-focusable"
-              disabled={(!isDetached && !hasNewer) || connectionState !== 'connected'}
+              disabled={
+                !shouldEnableBackToLatest(
+                  isDetached,
+                  hasNewer,
+                  isScrolledUp,
+                  connectionState === 'connected'
+                )
+              }
               onClick={() => {
                 stickToBottomRef.current = true
                 anchorRef.current = null
+                setIsScrolledUp(false)
                 onBackToLatest()
               }}
             >
               {copy.backToLatest}
             </button>
+            {isPartialCoverage ? (
+              <span className="nx-message-tag" data-testid="next-history-partial">
+                {isZh ? '部分历史' : 'Partial history'}
+              </span>
+            ) : null}
             <button
               type="button"
               data-testid="next-jump-toggle"
@@ -601,19 +661,13 @@ export function ConversationPane({
               ) : null}
               {messages.length === 0 ? (
                 <div className="nx-center-state">
-                  {historyLoading ? (
-                    copy.loadingMessages
-                  ) : hasOlder || hasNewer ? (
-                    <button
-                      type="button"
-                      className="nx-btn-ghost nx-focusable"
-                      onClick={() => void loadPage(hasOlder, true)}
-                    >
-                      {hasOlder ? copy.loadOlder : copy.loadNewer}
-                    </button>
-                  ) : (
-                    copy.noMessages
-                  )}
+                  {historyLoading
+                    ? copy.loadingMessages
+                    : hasOlder || hasNewer
+                      ? isZh
+                        ? '此区间暂无可见消息，可继续翻页。'
+                        : 'No visible messages in this range. Continue paging.'
+                      : copy.noMessages}
                 </div>
               ) : (
                 messages.map((row) => {
@@ -637,6 +691,11 @@ export function ConversationPane({
                   const isHighlighted = highlightedId === row.id
                   const isCopied = copiedMessageId === row.id
                   const isCopyFailed = copyErrorId === row.id
+                  const rowTurnId = detail?.turnId?.trim() || row.id
+                  const isLastEditable = lastEditableUserRow?.rowId === row.id
+                  const isEditingThisRow = Boolean(
+                    pendingEdit && role === 'user' && rowTurnId === pendingEdit.expectedUserTurnId
+                  )
                   return (
                     <article
                       key={row.id}
@@ -697,7 +756,7 @@ export function ConversationPane({
                             Boolean(sessionDetail?.archived) ||
                             !displayBody.trim()
                           }
-                          aria-label={copy.send === '发送' ? '引用此消息' : 'Quote message'}
+                          aria-label={isZh ? '引用此消息' : 'Quote message'}
                           onClick={(event) => {
                             const bodyEl =
                               event.currentTarget
@@ -719,10 +778,161 @@ export function ConversationPane({
                             borderRadius: 4
                           }}
                         >
-                          {copy.send === '发送' ? '引用' : 'Quote'}
+                          {isZh ? '引用' : 'Quote'}
                         </button>
+                        {isLastEditable && !isEditingThisRow && lastEditableUserRow ? (
+                          <button
+                            type="button"
+                            data-testid="next-edit-message"
+                            className="nx-focusable"
+                            disabled={Boolean(pendingEdit)}
+                            aria-label={isZh ? '编辑并重发此消息' : 'Edit and resend message'}
+                            onClick={() =>
+                              onStartEdit(
+                                lastEditableUserRow.expectedUserTurnId,
+                                lastEditableUserRow.body
+                              )
+                            }
+                            style={{
+                              border: 0,
+                              background: 'transparent',
+                              color: 'var(--nx-label-3)',
+                              fontSize: 11,
+                              lineHeight: 1.2,
+                              paddingInline: 4,
+                              paddingBlock: 1,
+                              borderRadius: 4
+                            }}
+                          >
+                            {isZh ? '编辑' : 'Edit'}
+                          </button>
+                        ) : null}
                       </div>
-                      <div className="nx-message-body">{displayBody}</div>
+                      {isEditingThisRow && pendingEdit ? (
+                        <div
+                          data-testid="next-edit-form"
+                          style={{
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 6,
+                            padding: 8,
+                            borderRadius: 8,
+                            background: 'var(--nx-bg-well)',
+                            border: '1px solid var(--nx-separator)'
+                          }}
+                        >
+                          <textarea
+                            data-testid="next-edit-input"
+                            className="nx-input"
+                            rows={3}
+                            value={pendingEdit.prompt}
+                            disabled={
+                              !pendingEdit.replacementUserTurnId ||
+                              pendingEdit.phase === 'sending' ||
+                              pendingEdit.phase === 'unknown' ||
+                              Boolean(pendingEdit.checking)
+                            }
+                            aria-label={isZh ? '编辑最后一条消息' : 'Edit last message'}
+                            onChange={(event) => onEditChange(event.target.value)}
+                            onKeyDown={(event) => {
+                              if (
+                                event.key === 'Escape' &&
+                                pendingEdit.phase !== 'sending' &&
+                                pendingEdit.phase !== 'unknown'
+                              ) {
+                                event.preventDefault()
+                                onCancelEdit()
+                              } else if (
+                                (event.metaKey || event.ctrlKey) &&
+                                event.key === 'Enter' &&
+                                pendingEdit.phase !== 'sending' &&
+                                pendingEdit.phase !== 'unknown' &&
+                                connectionState === 'connected' &&
+                                !sessionDetail?.archived &&
+                                !isDetached &&
+                                !hasNewer &&
+                                pendingEdit.prompt.trim().length > 0
+                              ) {
+                                event.preventDefault()
+                                onSubmitEdit()
+                              }
+                            }}
+                          />
+                          {pendingEdit.error ? (
+                            <div
+                              data-testid="next-edit-error"
+                              role="status"
+                              className="nx-message-error"
+                            >
+                              {pendingEdit.error}
+                            </div>
+                          ) : null}
+                          <div
+                            style={{
+                              display: 'flex',
+                              flexWrap: 'wrap',
+                              justifyContent: 'flex-end',
+                              gap: 6
+                            }}
+                          >
+                            {pendingEdit.phase === 'unknown' &&
+                            pendingEdit.replacementUserTurnId ? (
+                              <button
+                                type="button"
+                                data-testid="next-edit-check"
+                                className="nx-btn-ghost nx-focusable"
+                                disabled={
+                                  Boolean(pendingEdit.checking) || connectionState !== 'connected'
+                                }
+                                onClick={onCheckEdit}
+                              >
+                                {pendingEdit.checking ? copy.checking : copy.checkStatus}
+                              </button>
+                            ) : null}
+                            <button
+                              type="button"
+                              data-testid="next-edit-cancel"
+                              className="nx-btn-ghost nx-focusable"
+                              disabled={pendingEdit.phase === 'sending'}
+                              onClick={onCancelEdit}
+                            >
+                              {pendingEdit.phase === 'unknown'
+                                ? copy.dismiss
+                                : isZh
+                                  ? '取消'
+                                  : 'Cancel'}
+                            </button>
+                            {pendingEdit.phase !== 'unknown' &&
+                            pendingEdit.replacementUserTurnId ? (
+                              <button
+                                type="button"
+                                data-testid="next-edit-submit"
+                                className="nx-send nx-focusable"
+                                disabled={
+                                  pendingEdit.phase === 'sending' ||
+                                  !isLastEditable ||
+                                  connectionState !== 'connected' ||
+                                  Boolean(sessionDetail?.archived) ||
+                                  isDetached ||
+                                  hasNewer ||
+                                  pendingEdit.prompt.trim().length === 0
+                                }
+                                onClick={onSubmitEdit}
+                              >
+                                {pendingEdit.phase === 'sending'
+                                  ? isZh
+                                    ? '发送中…'
+                                    : 'Sending…'
+                                  : isZh
+                                    ? '重新发送'
+                                    : 'Resend'}
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="nx-message-body">{displayBody}</div>
+                      )}
                       {client && sessionId && (
                         <MessageAssets
                           client={client}
@@ -789,6 +999,56 @@ export function ConversationPane({
           </div>
 
           <div className="nx-composer-dock nx-no-drag">
+            {pendingEdit && !pendingEditRowVisible ? (
+              <div
+                className="nx-banner"
+                data-testid="next-edit-recovery"
+                data-state={pendingEdit.phase}
+                data-tone={pendingEdit.phase === 'error' ? 'error' : 'warning'}
+              >
+                <span
+                  style={{
+                    minWidth: 0,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap'
+                  }}
+                  title={pendingEdit.prompt}
+                >
+                  {pendingEdit.error ||
+                    (pendingEdit.phase === 'sending'
+                      ? isZh
+                        ? '正在提交消息编辑…'
+                        : 'Submitting message edit…'
+                      : isZh
+                        ? `已保留未提交的消息编辑：${pendingEdit.prompt}`
+                        : `Preserved message edit: ${pendingEdit.prompt}`)}
+                </span>
+                <div className="nx-banner-actions">
+                  {pendingEdit.phase === 'unknown' && pendingEdit.replacementUserTurnId ? (
+                    <button
+                      type="button"
+                      className="nx-btn-ghost nx-focusable"
+                      disabled={Boolean(pendingEdit.checking) || connectionState !== 'connected'}
+                      data-testid="next-edit-check"
+                      onClick={onCheckEdit}
+                    >
+                      {pendingEdit.checking ? copy.checking : copy.checkStatus}
+                    </button>
+                  ) : null}
+                  {pendingEdit.phase !== 'sending' ? (
+                    <button
+                      type="button"
+                      className="nx-btn-ghost nx-focusable"
+                      data-testid="next-edit-cancel"
+                      onClick={onCancelEdit}
+                    >
+                      {copy.dismiss}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
             {pendingSend && pendingSend.phase !== 'sending' ? (
               <div
                 className="nx-banner"

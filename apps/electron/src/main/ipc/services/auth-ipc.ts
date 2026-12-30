@@ -7,12 +7,18 @@ import {
   ElectronDevEmailPasswordSignInInputSchema,
   type ElectronDevEmailPasswordSignInInput
 } from '@lody/shared/electron-ipc'
+import type { NextSignOutOwner } from '../../services/auth-service'
+import { redactNextCloudLoginState } from '../../services/desktop-login'
 import { assertProductWindowSender } from '../assert-sender'
 import { getIpcServiceDeps } from '../ipc-service-deps'
 import {
   dropAllWorkspaceConversationSearch,
   dropWorkspaceConversationSearch
 } from './native-workspace-meta-ipc'
+
+declare const __LODY_NEXT_CLOUD_BUILD__: boolean
+const isNextCloudBuild = () =>
+  typeof __LODY_NEXT_CLOUD_BUILD__ !== 'undefined' && __LODY_NEXT_CLOUD_BUILD__ === true
 
 function organizationIdFromPayload(payload: unknown): string | undefined {
   if (!payload || typeof payload !== 'object') return undefined
@@ -42,13 +48,32 @@ export class AuthIpc extends ProductWindowIpcService {
   @IpcMethod()
   async startLogin() {
     assertAuthSender()
-    await getIpcServiceDeps().authService.startLogin()
+    try {
+      const { authService, appServerRuntime } = getIpcServiceDeps()
+      if (isNextCloudBuild()) {
+        if (!appServerRuntime) throw new Error('login_start_failed')
+        await authService.startLogin(() => appServerRuntime.retireNextCloudAccount())
+      } else {
+        await authService.startLogin()
+      }
+    } catch (error) {
+      if (isNextCloudBuild()) throw new Error('login_start_failed')
+      throw error
+    }
+  }
+
+  @IpcMethod()
+  cancelLogin(revision: number) {
+    assertAuthSender()
+    if (!isNextCloudBuild()) throw new Error('login_cancel_unavailable')
+    getIpcServiceDeps().authService.cancelNextLogin(revision)
   }
 
   @IpcMethod()
   getLoginState() {
     assertAuthSender()
-    return getIpcServiceDeps().authService.login.getState()
+    const state = getIpcServiceDeps().authService.login.getState()
+    return isNextCloudBuild() ? redactNextCloudLoginState(state) : state
   }
 
   @IpcMethod()
@@ -59,23 +84,35 @@ export class AuthIpc extends ProductWindowIpcService {
   }
 
   @IpcMethod()
-  async signOut() {
+  async signOut(revision?: number) {
     assertAuthSender()
     const sender = getIpcContext().event.sender
-    for (const window of productWindows) {
-      if (window.webContents !== sender) window.destroy()
-    }
-    await dropAllWorkspaceConversationSearch().catch(() => {})
     const { appServerRuntime, authService, cliService } = getIpcServiceDeps()
-    await appServerRuntime?.prepareSignOut().catch(() => {})
-    try {
-      await closeDesktopE2eeAccount({ signOut: () => authService.signOut() })
-    } finally {
-      if (appServerRuntime?.isHostControlActive) {
-        await appServerRuntime.finishSignOut().catch(() => {})
-      } else {
-        await cliService.terminateAutoStart().catch(() => {})
+    const leave = async (owner?: NextSignOutOwner) => {
+      if (owner) {
+        if (!appServerRuntime) throw new Error('sign_out_failed')
+        await appServerRuntime.retireNextCloudAccount()
       }
+      for (const window of productWindows) {
+        if (window.webContents !== sender) window.destroy()
+      }
+      await dropAllWorkspaceConversationSearch().catch(() => {})
+      await appServerRuntime?.prepareSignOut(owner).catch(() => {})
+      try {
+        await closeDesktopE2eeAccount({ signOut: () => authService.signOut() })
+      } finally {
+        if (appServerRuntime?.isHostControlActive) {
+          await appServerRuntime.finishSignOut().catch(() => {})
+        } else {
+          await cliService.terminateAutoStart().catch(() => {})
+        }
+      }
+    }
+    if (!isNextCloudBuild()) return await leave()
+    try {
+      await authService.withNextSignOut(revision, leave)
+    } catch {
+      throw new Error('sign_out_failed')
     }
   }
 

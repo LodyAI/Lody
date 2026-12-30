@@ -4,6 +4,7 @@
 //! `e2eeMachineOffer(poll)` never auto-approves; `WorkspaceModePins` quarantines corrupt pins.
 
 mod at_rest;
+mod cloud_reader;
 mod custody;
 mod desktop_content_rpc;
 mod desktop_lifecycle;
@@ -12,6 +13,7 @@ mod desktop_machines;
 mod desktop_management;
 mod desktop_members;
 mod desktop_pairing;
+pub use desktop_pairing::{NextPairing, PairingEvent, PairingState, PairingStep};
 mod desktop_private;
 mod desktop_recovery;
 mod desktop_reset;
@@ -532,6 +534,50 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             .read()
             .get(workspace_id)
             .is_some_and(|m| !m.is_empty())
+    }
+
+    fn owns_desktop_reader(
+        &self,
+        ws: &WorkspaceId,
+        account: &str,
+        owner: &str,
+        generation: (u64, u64),
+    ) -> bool {
+        self.personal_reader_current(ws, account, owner, generation)
+    }
+
+    async fn desktop_personal_state(
+        &self,
+        ws: &WorkspaceId,
+        account: &str,
+    ) -> PortResult<crate::e2ee::DesktopPersonalState> {
+        Box::pin(self.retained_personal_state(ws, account)).await
+    }
+
+    async fn desktop_personal_receive(
+        &self,
+        ws: &WorkspaceId,
+        account: &str,
+    ) -> PortResult<crate::e2ee::DesktopPersonalState> {
+        Box::pin(self.receive_for_personal_device(ws, account)).await
+    }
+
+    async fn desktop_personal_pairing(
+        &self,
+        session: &NextPairing,
+        step: PairingStep,
+    ) -> PortResult<PairingEvent> {
+        Box::pin(session.run(self, step)).await
+    }
+
+    async fn desktop_personal_read(
+        &self,
+        ws: &WorkspaceId,
+        account: &str,
+        owner: &str,
+        open: bool,
+    ) -> PortResult<crate::e2ee::DesktopPersonalRead> {
+        Box::pin(self.verified_personal_read(ws, account, owner, open)).await
     }
 
     fn subscribe_desktop_readers_closed(

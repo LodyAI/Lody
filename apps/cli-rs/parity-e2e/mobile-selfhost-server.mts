@@ -8,6 +8,7 @@ import {
   createHmac,
   randomBytes,
   randomUUID,
+  timingSafeEqual,
 } from 'node:crypto';
 import {
   copyFileSync,
@@ -661,6 +662,139 @@ function applyCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
   );
 }
 
+const ELECTRON_AUTH_CODE_TTL_MS = 5 * 60 * 1000;
+const ELECTRON_AUTH_CODES_MAX = 128;
+const ELECTRON_AUTH_MAX_BODY_BYTES = 16 * 1024;
+const ELECTRON_PKCE_FIELD_MAX_BYTES = 512;
+const ELECTRON_BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+
+type StoredElectronAuthCode = {
+  code: string;
+  userId: string;
+  state: string;
+  codeChallenge: string;
+  expiresAt: number;
+  channel: 'stable' | 'nightly' | null;
+};
+
+type ElectronLoginParams = {
+  clientId: 'electron';
+  state: string;
+  codeChallenge: string;
+  codeChallengeMethod: 'S256';
+  channel: 'stable' | 'nightly' | null;
+};
+
+function resolveElectronCallbackProtocol(channel: 'stable' | 'nightly' | null): string {
+  if (channel === 'nightly') return 'ai.lody.nightly';
+  if (channel === 'stable') return 'ai.lody.stable';
+  return 'lody';
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  const left = Buffer.from(a, 'utf8');
+  const right = Buffer.from(b, 'utf8');
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
+function validateElectronLoginParams(
+  read: (key: string) => string | null
+): ElectronLoginParams | null {
+  const clientId = read('client_id');
+  const state = read('state');
+  const codeChallenge = read('code_challenge');
+  const method = read('code_challenge_method');
+  const rawChannel = read('desktop_channel');
+  if (clientId !== 'electron' || method !== 'S256') return null;
+  if (
+    !state ||
+    Buffer.byteLength(state, 'utf8') > ELECTRON_PKCE_FIELD_MAX_BYTES ||
+    !ELECTRON_BASE64URL_RE.test(state)
+  ) {
+    return null;
+  }
+  if (
+    !codeChallenge ||
+    Buffer.byteLength(codeChallenge, 'utf8') > ELECTRON_PKCE_FIELD_MAX_BYTES ||
+    !ELECTRON_BASE64URL_RE.test(codeChallenge)
+  ) {
+    return null;
+  }
+  let channel: 'stable' | 'nightly' | null = null;
+  if (rawChannel !== null && rawChannel !== '') {
+    if (rawChannel === 'stable' || rawChannel === 'nightly') {
+      channel = rawChannel;
+    } else {
+      return null;
+    }
+  }
+  return { clientId: 'electron', state, codeChallenge, codeChallengeMethod: 'S256', channel };
+}
+
+async function readBoundedRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer | null> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      return null;
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
+
+function sendHtml(res: ServerResponse, status: number, html: string): void {
+  const body = Buffer.from(html, 'utf8');
+  res.writeHead(status, {
+    'content-type': 'text/html; charset=utf-8',
+    'content-length': String(body.byteLength),
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
+    'x-content-type-options': 'nosniff',
+    'content-security-policy':
+      "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  });
+  res.end(body);
+}
+
+function renderElectronLoginHtml(params: ElectronLoginParams, errorMessage?: string): string {
+  const channelInput = params.channel
+    ? `<input type="hidden" name="desktop_channel" value="${escapeHtml(params.channel)}" />`
+    : '';
+  const errorHtml = errorMessage
+    ? `<p role="alert" data-testid="login-error">${escapeHtml(errorMessage)}</p>`
+    : '';
+  return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Lody Self-Host Sign In</title></head>
+<body>
+  <h1>Sign in to continue to Lody</h1>
+  ${errorHtml}
+  <form method="POST" action="/login" autocomplete="off">
+    <input type="hidden" name="client_id" value="${escapeHtml(params.clientId)}" />
+    <input type="hidden" name="state" value="${escapeHtml(params.state)}" />
+    <input type="hidden" name="code_challenge" value="${escapeHtml(params.codeChallenge)}" />
+    <input type="hidden" name="code_challenge_method" value="${escapeHtml(params.codeChallengeMethod)}" />
+    ${channelInput}
+    <label>Email <input type="email" name="email" required /></label>
+    <label>Password <input type="password" name="password" required /></label>
+    <button type="submit">Sign in</button>
+  </form>
+</body>
+</html>`;
+}
+
 async function readRequestBody(req: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
@@ -818,6 +952,29 @@ export async function startMobileSelfhostServer(
     const authUsers = new Map<string, StoredUser>();
     const authUsersByEmail = new Map<string, StoredUser>();
     const authSessions = new Map<string, StoredSession>();
+    const electronAuthCodes = new Map<string, StoredElectronAuthCode>();
+    const issueAuthSession = (user: StoredUser, res: ServerResponse) => {
+      const token = `ba_tok_${randomBytes(24).toString('hex')}`;
+      const nowIso = new Date().toISOString();
+      const userOrgs = getUserOrganizations(user.id);
+      const session: StoredSession = {
+        id: `ba_sess_${randomUUID()}`,
+        userId: user.id,
+        token,
+        activeOrganizationId: userOrgs[0]?.id ?? null,
+        expiresAt: new Date(Date.now() + SESSION_TTL_MS).toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      authSessions.set(token, session);
+      const cookieVal = `better-auth.session_token=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`;
+      if (!options.mirrorCrossDomainCookiesOnly) {
+        res.setHeader('Set-Cookie', cookieVal);
+      }
+      res.setHeader('Set-Better-Auth-Cookie', cookieVal);
+      const { password: _, ...safeUser } = user;
+      return { token, session, safeUser };
+    };
     const organizations = new Map<string, StoredOrg>();
     const cliTokens = new Map<string, { userId: string }>([[cliToken, { userId }]]);
     const cliApiKeysById = new Map<string, { apiKey: string; userId: string }>();
@@ -874,6 +1031,70 @@ export async function startMobileSelfhostServer(
     const files = new Map<string, StoredFile>();
     const multipartUploads = new Map<string, StoredMultipartUpload>();
     const accountPairings = new Map<string, StoredPairing>();
+    const accountPairingPublishLocks = new Map<string, Promise<unknown>>();
+    const withAccountPairingPublishLock = async <T,>(
+      lookupId: string,
+      fn: () => Promise<T>
+    ): Promise<T> => {
+      const prev = accountPairingPublishLocks.get(lookupId) ?? Promise.resolve();
+      let release: () => void = () => {};
+      const next = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const chained = prev.then(() => next);
+      accountPairingPublishLocks.set(lookupId, chained);
+      await prev;
+      try {
+        return await fn();
+      } finally {
+        release();
+        if (accountPairingPublishLocks.get(lookupId) === chained) {
+          accountPairingPublishLocks.delete(lookupId);
+        }
+      }
+    };
+    const existingDeliveredWorkspaces = (approval: E2eeAccountPairingApproval): string[] =>
+      approval.invitations
+        .filter((inv) => Boolean(inv.mailboxPreview))
+        .map((inv) => inv.workspaceId);
+    const isSameAccountPairingPublish = (
+      approval: E2eeAccountPairingApproval,
+      payload: E2eeAccountPairingRequests['publish'],
+      incoming: E2eeAccountPairingRequests['publish']['invitations']
+    ): boolean => {
+      if (
+        approval.approvalHex !== payload.approvalHex ||
+        approval.approvalTagHex !== payload.approvalTagHex ||
+        approval.invitations.length !== incoming.length
+      ) {
+        return false;
+      }
+      const normalize = (
+        rows: ReadonlyArray<{
+          workspaceId: string;
+          genesisHash: string;
+          admissionRecordHex?: string;
+        }>
+      ) =>
+        rows
+          .map((row) => `${row.workspaceId}\0${row.genesisHash}\0${row.admissionRecordHex ?? ''}`)
+          .sort();
+      const prevKeys = normalize(approval.invitations);
+      const nextKeys = normalize(incoming);
+      if (!prevKeys.every((key, idx) => key === nextKeys[idx])) return false;
+      for (const next of incoming) {
+        const prev = approval.invitations.find(
+          (row) =>
+            row.workspaceId === next.workspaceId &&
+            row.genesisHash === next.genesisHash &&
+            (row.admissionRecordHex ?? '') === (next.admissionRecordHex ?? '')
+        );
+        const prevFrame = prev?.mailboxPreview?.items[0]?.frameHex;
+        if (Boolean(prevFrame) !== Boolean(next.delivery)) return false;
+        if (prevFrame && next.delivery && prevFrame !== next.delivery.frameHex) return false;
+      }
+      return true;
+    };
     const machinePairings = new Map<
       string,
       {
@@ -2050,8 +2271,8 @@ export async function startMobileSelfhostServer(
           if (!caller) throw new Error('e2ee_unauthorized');
           const sub = path.slice('e2eeAccountPairing:'.length);
           const nowMs = Date.now();
-          const refreshExpiry = (entry: StoredPairing) => {
-            if (entry.status === 'pending' && nowMs >= entry.expiresAt) {
+          const refreshExpiry = (entry: StoredPairing, atMs = nowMs) => {
+            if (entry.status === 'pending' && atMs >= entry.expiresAt) {
               entry.status = 'expired';
             }
           };
@@ -2066,7 +2287,9 @@ export async function startMobileSelfhostServer(
 
           if (sub === 'submit') {
             const payload = input as unknown as E2eeAccountPairingRequests['submit'];
-            const existing = accountPairings.get(payload.lookupId);
+            const lookupId = String(payload.lookupId ?? '');
+            if (!lookupId) throw new Error('e2ee_invalid_input');
+            const existing = accountPairings.get(lookupId);
             if (existing) {
               if (existing.userId !== caller.id) throw new Error('e2ee_unauthorized');
               refreshExpiry(existing);
@@ -2080,7 +2303,7 @@ export async function startMobileSelfhostServer(
               approximateLocation: null,
               requestedAt: nowMs,
               expiresAt: Number(payload.expiresAt ?? nowMs + 300_000),
-              lookupId: String(payload.lookupId),
+              lookupId,
               requestHex: String(payload.requestHex ?? ''),
               requestTagHex: String(payload.requestTagHex ?? ''),
               workspaces: Array.isArray(payload.workspaces) ? payload.workspaces : [],
@@ -2119,65 +2342,143 @@ export async function startMobileSelfhostServer(
 
           if (sub === 'decline') {
             const reqId = String(input.requestId ?? '');
+            if (!reqId) throw new Error('e2ee_pairing_unavailable');
             const entry = [...accountPairings.values()].find(
               (item) => item.requestId === reqId && item.userId === caller.id
             );
             if (!entry) throw new Error('e2ee_pairing_unavailable');
+            refreshExpiry(entry);
+            if (entry.status === 'declined') {
+              return { status: 'declined' };
+            }
+            if (entry.status !== 'pending') {
+              throw new Error('e2ee_pairing_unavailable');
+            }
             entry.status = 'declined';
             return { status: 'declined' };
           }
 
           if (sub === 'publish') {
             const payload = input as unknown as E2eeAccountPairingRequests['publish'];
-            const entry = accountPairings.get(String(payload.lookupId ?? ''));
-            if (!entry || entry.userId !== caller.id) throw new Error('e2ee_pairing_unavailable');
-            refreshExpiry(entry);
-            if (entry.status === 'expired' || entry.status === 'declined') {
-              throw new Error('e2ee_pairing_unavailable');
+            const lookupId = String(payload.lookupId ?? '');
+            if (!lookupId) throw new Error('e2ee_pairing_unavailable');
+            if (typeof payload.approvalHex !== 'string' || !payload.approvalHex) {
+              throw new Error('e2ee_invalid_input');
             }
-            const deliveredWorkspaces: string[] = [];
-            const invitations: E2eeAccountPairingApproval['invitations'] = [];
-            for (const inv of payload.invitations ?? []) {
-              const { workspaceId, genesisHash, admissionRecordHex, delivery } = inv;
-              const invitation: (typeof invitations)[number] = { workspaceId, genesisHash };
-              if (admissionRecordHex) invitation.admissionRecordHex = admissionRecordHex;
-              if (delivery) {
-                const routing = envelopeRouting(Buffer.from(delivery.frameHex, 'hex'));
-                if (routing._tag === 'Failure' || routing.success.genesis !== genesisHash) {
-                  throw new Error('e2ee_invalid_envelope');
+            if (typeof payload.approvalTagHex !== 'string' || !payload.approvalTagHex) {
+              throw new Error('e2ee_invalid_input');
+            }
+            const incomingInvitations = Array.isArray(payload.invitations)
+              ? payload.invitations
+              : [];
+            return await withAccountPairingPublishLock(lookupId, async () => {
+              const entry = accountPairings.get(lookupId);
+              if (!entry || entry.userId !== caller.id) throw new Error('e2ee_pairing_unavailable');
+              refreshExpiry(entry, Date.now());
+              // Validate every invitation before any mailbox side effect or idempotent reply.
+              const validated: Array<{
+                inv: E2eeAccountPairingRequests['publish']['invitations'][number];
+                sender?: string;
+              }> = [];
+              for (const inv of incomingInvitations) {
+                const { workspaceId, genesisHash, delivery } = inv;
+                const org = organizations.get(workspaceId);
+                if (
+                  !org ||
+                  org.contentMode !== 'e2ee' ||
+                  !org.members.some((member) => member.userId === caller.id)
+                ) {
+                  throw new Error('e2ee_unauthorized');
                 }
-                const { sender } = routing.success;
-                const { slot, frameHex } = (await callFakeE2eeConvex(
-                  'mutation',
-                  'e2eeMailbox:put',
-                  {
-                    workspaceId,
-                    credential: inv.credential,
-                    cliToken: inv.cliToken,
-                    id: delivery.id,
-                    frameHex: delivery.frameHex,
-                    includeReceipt: true,
+                if (inv.cliToken !== undefined) {
+                  const tokenHit = cliTokens.get(inv.cliToken);
+                  if (!tokenHit || tokenHit.userId !== caller.id) {
+                    throw new Error('e2ee_unauthorized');
                   }
-                )) as E2eeMailboxPutReceipt;
-                invitation.mailboxPreview = {
-                  epoch: slot.epoch,
-                  items: [{ sender, frameHex }],
-                  next: null,
-                  slot,
-                };
-                deliveredWorkspaces.push(workspaceId);
+                }
+                if (org.genesisHash && genesisHash !== org.genesisHash) {
+                  throw new Error('e2ee_invalid_input');
+                }
+                const { device } = fakeE2eeCloud.identifyDevice(inv);
+                if (delivery) {
+                  if (!/^(?:[0-9a-fA-F]{2})+$/.test(delivery.frameHex)) {
+                    throw new Error('e2ee_invalid_envelope');
+                  }
+                  const routing = envelopeRouting(Buffer.from(delivery.frameHex, 'hex'));
+                  if (routing._tag === 'Failure' || routing.success.genesis !== genesisHash) {
+                    throw new Error('e2ee_invalid_envelope');
+                  }
+                  if (routing.success.sender !== device) {
+                    throw new Error('e2ee_unauthorized');
+                  }
+                  validated.push({ inv, sender: routing.success.sender });
+                } else {
+                  validated.push({ inv });
+                }
               }
-              invitations.push(invitation);
-            }
-            entry.status = 'approved';
-            entry.approvals.push({
-              approvalHex: payload.approvalHex,
-              approvalTagHex: payload.approvalTagHex,
-              invitations,
-              publishedAt: nowMs,
+              if (entry.status === 'approved') {
+                if (
+                  entry.approvals.length > 0 &&
+                  isSameAccountPairingPublish(entry.approvals[0]!, payload, incomingInvitations)
+                ) {
+                  return {
+                    status: 'published',
+                    deliveredWorkspaces: existingDeliveredWorkspaces(entry.approvals[0]!),
+                  };
+                }
+                throw new Error('e2ee_pairing_unavailable');
+              }
+              if (entry.status !== 'pending') {
+                throw new Error('e2ee_pairing_unavailable');
+              }
+              const deliveredWorkspaces: string[] = [];
+              const invitations: E2eeAccountPairingApproval['invitations'] = [];
+              for (const { inv, sender } of validated) {
+                const { workspaceId, genesisHash, admissionRecordHex, delivery } = inv;
+                const invitation: (typeof invitations)[number] = { workspaceId, genesisHash };
+                if (admissionRecordHex) invitation.admissionRecordHex = admissionRecordHex;
+                if (delivery && sender) {
+                  const { slot, frameHex } = (await callFakeE2eeConvex(
+                    'mutation',
+                    'e2eeMailbox:put',
+                    {
+                      workspaceId,
+                      credential: inv.credential,
+                      cliToken: inv.cliToken,
+                      id: delivery.id,
+                      frameHex: delivery.frameHex,
+                      includeReceipt: true,
+                    }
+                  )) as E2eeMailboxPutReceipt;
+                  invitation.mailboxPreview = {
+                    epoch: slot.epoch,
+                    items: [{ sender, frameHex }],
+                    next: null,
+                    slot,
+                  };
+                  deliveredWorkspaces.push(workspaceId);
+                }
+                invitations.push(invitation);
+              }
+              const current = accountPairings.get(lookupId);
+              if (current !== entry || current.userId !== caller.id) {
+                throw new Error('e2ee_pairing_unavailable');
+              }
+              const commitMs = Date.now();
+              refreshExpiry(current, commitMs);
+              if (current.status !== 'pending') {
+                throw new Error('e2ee_pairing_unavailable');
+              }
+              current.status = 'approved';
+              current.approvals.push({
+                approvalHex: payload.approvalHex,
+                approvalTagHex: payload.approvalTagHex,
+                invitations,
+                publishedAt: commitMs,
+              });
+              recordSecurityEvent(caller.id, 'account_pairing_published', commitMs);
+              return { status: 'published', deliveredWorkspaces };
             });
-            recordSecurityEvent(caller.id, 'account_pairing_published', nowMs);
-            return { status: 'published', deliveredWorkspaces };
           }
 
           if (sub === 'claim') {
@@ -2186,6 +2487,8 @@ export async function startMobileSelfhostServer(
             refreshExpiry(entry);
             return { status: entry.status, approvals: entry.approvals };
           }
+
+          throw new Error('e2ee_unknown_account_pairing_method');
         }
 
         if (path.startsWith('e2eeRecoveryVault:')) {
@@ -2655,6 +2958,7 @@ export async function startMobileSelfhostServer(
       files.clear();
       multipartUploads.clear();
       accountPairings.clear();
+      accountPairingPublishLocks.clear();
       machinePairings.clear();
       vaultsByAccount.clear();
       orgInvitations.clear();
@@ -2687,6 +2991,7 @@ export async function startMobileSelfhostServer(
           }
         }
       }
+      electronAuthCodes.clear();
 
       const baseUser = authUsers.get(userId)!;
       const e2eeOrgBefore = organizations.get(e2eeWorkspaceId);
@@ -3002,6 +3307,154 @@ export async function startMobileSelfhostServer(
           return;
         }
 
+        if (pathname === '/login' && method === 'GET') {
+          const params = validateElectronLoginParams((key) => url.searchParams.get(key));
+          if (!params) {
+            sendHtml(
+              res,
+              400,
+              '<!doctype html><html lang="en"><head><meta charset="utf-8" /></head><body><p>Invalid desktop login request.</p></body></html>'
+            );
+            return;
+          }
+          sendHtml(res, 200, renderElectronLoginHtml(params));
+          return;
+        }
+
+        if (pathname === '/login' && method === 'POST') {
+          const raw = await readBoundedRequestBody(req, ELECTRON_AUTH_MAX_BODY_BYTES);
+          if (!raw) {
+            sendHtml(
+              res,
+              413,
+              '<!doctype html><html lang="en"><head><meta charset="utf-8" /></head><body><p>Request too large.</p></body></html>'
+            );
+            return;
+          }
+          const form = new URLSearchParams(raw.toString('utf8'));
+          const params = validateElectronLoginParams((key) => form.get(key));
+          if (!params) {
+            sendHtml(
+              res,
+              400,
+              '<!doctype html><html lang="en"><head><meta charset="utf-8" /></head><body><p>Invalid desktop login request.</p></body></html>'
+            );
+            return;
+          }
+          const lookupEmail = String(form.get('email') ?? '')
+            .trim()
+            .toLowerCase();
+          const submittedPassword = String(form.get('password') ?? '');
+          const user = authUsersByEmail.get(lookupEmail);
+          if (!user || !constantTimeEqual(user.password, submittedPassword)) {
+            sendHtml(res, 401, renderElectronLoginHtml(params, 'Invalid email or password'));
+            return;
+          }
+          const now = Date.now();
+          for (const [k, entry] of electronAuthCodes) {
+            if (entry.expiresAt <= now) electronAuthCodes.delete(k);
+          }
+          if (electronAuthCodes.size >= ELECTRON_AUTH_CODES_MAX) {
+            sendHtml(
+              res,
+              429,
+              renderElectronLoginHtml(params, 'Too many pending login attempts')
+            );
+            return;
+          }
+          const code = `el_code_${randomBytes(24).toString('base64url')}`;
+          electronAuthCodes.set(code, {
+            code,
+            userId: user.id,
+            state: params.state,
+            codeChallenge: params.codeChallenge,
+            expiresAt: now + ELECTRON_AUTH_CODE_TTL_MS,
+            channel: params.channel,
+          });
+          issueAuthSession(user, res);
+          const payload = Buffer.from(
+            JSON.stringify({ identifier: code, state: params.state }),
+            'utf8'
+          ).toString('base64url');
+          const callbackUrl = `${resolveElectronCallbackProtocol(params.channel)}://auth/callback#token=${encodeURIComponent(payload)}`;
+          sendHtml(
+            res,
+            200,
+            `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Continue to Lody</title></head>
+<body>
+  <h1>Signed in</h1>
+  <p>Open the desktop app to finish signing in.</p>
+  <a data-testid="desktop-callback" href="${escapeHtml(callbackUrl)}">Open Lody</a>
+</body>
+</html>`
+          );
+          return;
+        }
+
+        if (pathname === '/api/auth/electron/token' && method === 'POST') {
+          const raw = await readBoundedRequestBody(req, ELECTRON_AUTH_MAX_BODY_BYTES);
+          if (!raw) {
+            sendJson(res, 413, { code: 'PAYLOAD_TOO_LARGE', message: 'Payload too large' });
+            return;
+          }
+          let body: { token?: unknown; state?: unknown; code_verifier?: unknown };
+          try {
+            body = JSON.parse(raw.toString('utf8') || '{}') as typeof body;
+          } catch {
+            sendJson(res, 400, { code: 'INVALID_JSON', message: 'Invalid JSON body' });
+            return;
+          }
+          const code = typeof body?.token === 'string' ? body.token : '';
+          const state = typeof body?.state === 'string' ? body.state : '';
+          const codeVerifier = typeof body?.code_verifier === 'string' ? body.code_verifier : '';
+          if (
+            !code ||
+            !state ||
+            !codeVerifier ||
+            Buffer.byteLength(code, 'utf8') > ELECTRON_PKCE_FIELD_MAX_BYTES ||
+            Buffer.byteLength(state, 'utf8') > ELECTRON_PKCE_FIELD_MAX_BYTES ||
+            Buffer.byteLength(codeVerifier, 'utf8') > ELECTRON_PKCE_FIELD_MAX_BYTES
+          ) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid token exchange body' });
+            return;
+          }
+          const entry = electronAuthCodes.get(code);
+          if (!entry) {
+            sendJson(res, 400, { code: 'INVALID_CODE', message: 'Authorization code is invalid' });
+            return;
+          }
+          // Single-use: consume before verification so failed attempts cannot replay.
+          electronAuthCodes.delete(code);
+          if (entry.expiresAt <= Date.now()) {
+            sendJson(res, 400, { code: 'EXPIRED_CODE', message: 'Authorization code expired' });
+            return;
+          }
+          const computedChallenge = createHash('sha256')
+            .update(codeVerifier, 'utf8')
+            .digest('base64url');
+          if (
+            !constantTimeEqual(state, entry.state) ||
+            !constantTimeEqual(computedChallenge, entry.codeChallenge)
+          ) {
+            sendJson(res, 400, { code: 'INVALID_CODE', message: 'PKCE verification failed' });
+            return;
+          }
+          const user = authUsers.get(entry.userId);
+          if (!user) {
+            sendJson(res, 401, { code: 'INVALID_USER', message: 'User not found' });
+            return;
+          }
+          const { token, session, safeUser } = issueAuthSession(user, res);
+          sendJson(res, 200, {
+            token,
+            user: safeUser,
+            session,
+          });
+          return;
+        }
+
         if (pathname === '/api/auth/sign-in/email' && method === 'POST') {
           const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
             email?: string;
@@ -3018,25 +3471,7 @@ export async function startMobileSelfhostServer(
             });
             return;
           }
-          const token = `ba_tok_${randomBytes(24).toString('hex')}`;
-          const nowIso = new Date().toISOString();
-          const userOrgs = getUserOrganizations(user.id);
-          const session: StoredSession = {
-            id: `ba_sess_${randomUUID()}`,
-            userId: user.id,
-            token,
-            activeOrganizationId: userOrgs[0]?.id ?? null,
-            expiresAt: new Date(Date.now() + SESSION_TTL_MS).toISOString(),
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          };
-          authSessions.set(token, session);
-          const cookieVal = `better-auth.session_token=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`;
-          if (!options.mirrorCrossDomainCookiesOnly) {
-            res.setHeader('Set-Cookie', cookieVal);
-          }
-          res.setHeader('Set-Better-Auth-Cookie', cookieVal);
-          const { password: _, ...safeUser } = user;
+          const { token, session, safeUser } = issueAuthSession(user, res);
           sendJson(res, 200, {
             redirect: false,
             token,

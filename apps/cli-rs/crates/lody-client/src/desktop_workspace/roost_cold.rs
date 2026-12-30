@@ -1,4 +1,4 @@
-//! Bounded, read-only cold first-screen tail read for authorized local plaintext
+//! Bounded, read-only cold first-screen tail read for authorized
 //! Roost sessions when no usable MC index exists (`LODY_NEXT=1`).
 //!
 //! Safety invariants and limits:
@@ -88,10 +88,11 @@ fn parse_headers_page(
 fn project_tail(
     turns: &mut [RawRoostTurn],
     suppressed: &HashSet<String>,
+    encrypted: bool,
 ) -> Vec<ProjectedRoostEntry> {
     turns.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
     let opts = RoostProjectionOptions {
-        encrypted: false,
+        encrypted,
         local_owner_hex: None,
         suppressed_turn_ids: suppressed.clone(),
         authoritative_primary_by_business_id: None,
@@ -100,7 +101,7 @@ fn project_tail(
 }
 
 /// Reads one bounded cold tail page (`reverse == true && boundary.is_none()`) from a
-/// local plaintext Roost stream. Returns newest-to-oldest entries, `scanned` equal to
+/// local Roost stream in its verified mode. Returns newest-to-oldest entries, `scanned` equal to
 /// all raw header rows fetched across rounds, `continuation` as the oldest raw 32-hex
 /// turn ID fetched, `partial: true`, and `revision` from `RoostQuery::Changes`.
 pub(super) async fn cold_page(
@@ -108,6 +109,7 @@ pub(super) async fn cold_page(
     reverse: bool,
     boundary: Option<&str>,
     limit: usize,
+    encrypted: bool,
 ) -> Result<NextRoostPage, RoostReadError> {
     if !reverse || boundary.is_some() {
         return Err(invalid_input("cold roost read supports the latest tail page only").into());
@@ -195,7 +197,7 @@ pub(super) async fn cold_page(
             }
         }
 
-        projected = project_tail(&mut collected_turns, &suppressed);
+        projected = project_tail(&mut collected_turns, &suppressed, encrypted);
         if projected.len() >= limit || !raw_has_more || scanned >= COLD_MAX_SCANNED {
             break;
         }
@@ -369,12 +371,16 @@ mod tests {
             ),
         ];
 
-        let projected = project_tail(&mut raw, &HashSet::from([t_supp]));
+        let suppressed = HashSet::from([t_supp]);
+        let projected = project_tail(&mut raw, &suppressed, false);
         let ids: Vec<String> = projected
             .iter()
             .filter_map(|p| p.entry["id"].as_str().map(ToOwned::to_owned))
             .collect();
         assert_eq!(ids, vec!["biz-asst", "leg-1", "leg-1-assistant"]);
         assert_eq!(projected[0].entry["items"][0]["text"], json!("patched"));
+        let protected = project_tail(&mut raw, &suppressed, true);
+        assert_eq!(protected.len(), 1);
+        assert_eq!(protected[0].entry["id"], "biz-asst");
     }
 }

@@ -20,7 +20,7 @@ import {
 import { detectLocale, getCopy } from './i18n'
 import { SessionSidebar } from './SessionSidebar'
 import { useDraft } from './useDraft'
-import type { ComposeMode } from './send-mode'
+import { isPermissionError, type ComposeMode } from './send-mode'
 import type { AttachmentSubmitPayload } from './Attachments'
 import {
   addQuote,
@@ -30,6 +30,25 @@ import {
   type Quote,
   type QuoteValidationError
 } from './quotes'
+import {
+  applyListPageError,
+  applyListPageStep,
+  clearHistoryCursorsOnError,
+  hasPartialCoverage,
+  readHistoryStep
+} from './paging-state'
+import {
+  MAX_REWRITE_ID_BYTES,
+  MAX_REWRITE_SESSION_ID_BYTES,
+  formatRewriteError,
+  formatRewriteValidationError,
+  parseRewriteErrorCode,
+  rewriteApi,
+  shouldDemoteRewriteToUnknown,
+  validRewriteId,
+  validateRewriteSubmit,
+  type PendingEditState
+} from './rewrite-api'
 
 const LIST_PAGE_ROWS = 40
 const HISTORY_PAGE_ROWS = 24
@@ -139,6 +158,11 @@ export function App() {
   const [pendingBySession, setPendingBySession] = useState<Record<string, PendingSendState>>({})
   const pendingBySessionRef = useRef<Record<string, PendingSendState>>({})
   pendingBySessionRef.current = pendingBySession
+  const [pendingEditBySession, setPendingEditBySession] = useState<
+    Record<string, PendingEditState>
+  >({})
+  const pendingEditBySessionRef = useRef<Record<string, PendingEditState>>({})
+  pendingEditBySessionRef.current = pendingEditBySession
   const [clearedAttachmentInput, setClearedAttachmentInput] = useState<{
     sessionId: string
     inputId: string
@@ -161,6 +185,9 @@ export function App() {
     ? (quoteErrorBySession[selectedSessionId] ?? null)
     : null
   const activePending = selectedSessionId ? (pendingBySession[selectedSessionId] ?? null) : null
+  const activePendingEdit = selectedSessionId
+    ? (pendingEditBySession[selectedSessionId] ?? null)
+    : null
   const { error: draftError, clearSent } = useDraft({
     client: clientRef.current,
     sessionId: selectedSession?.id ?? null,
@@ -181,6 +208,7 @@ export function App() {
   const messages = useMemo(() => flattenHistoryPages(historyPages), [historyPages])
   const hasOlder = Boolean(historyPages[0]?.before)
   const hasNewer = Boolean(historyPages[historyPages.length - 1]?.after)
+  const isPartialCoverage = hasPartialCoverage(historyPages)
 
   const pruneExpandedBodies = useCallback((pages: readonly Page[]) => {
     const prev = expandedBodiesRef.current
@@ -296,6 +324,7 @@ export function App() {
       if (reason === 'revoked') {
         previousOwner.current = null
         pendingBySessionRef.current = {}
+        pendingEditBySessionRef.current = {}
         quotesBySessionRef.current = {}
         setWorkspaceId(null)
         setSelectedSessionId(null)
@@ -303,9 +332,31 @@ export function App() {
         setQuotesBySession({})
         setQuoteErrorBySession({})
         setPendingBySession({})
+        setPendingEditBySession({})
         return
       }
       // Clear in-flight flags and preserve drafts/quotes so user can re-verify or start a new input after reconnecting.
+      setPendingEditBySession((prev) => {
+        let changed = false
+        const next: Record<string, PendingEditState> = {}
+        for (const [sid, entry] of Object.entries(prev)) {
+          if (entry.phase === 'sending') {
+            changed = true
+            next[sid] = {
+              ...entry,
+              phase: 'unknown',
+              checking: false,
+              error: formatRewriteError('unconfirmed', copy.send === '发送')
+            }
+          } else if (entry.checking) {
+            changed = true
+            next[sid] = { ...entry, checking: false }
+          } else {
+            next[sid] = entry
+          }
+        }
+        return changed ? next : prev
+      })
       const disconnectedDrafts: Array<[string, string]> = Object.entries(
         pendingBySessionRef.current
       )
@@ -381,11 +432,13 @@ export function App() {
         ])
         if (previousOwner.current !== owner) {
           previousOwner.current = owner
+          pendingEditBySessionRef.current = {}
           setSelectedSessionId(windowSession(nextClient.workspaceId))
           setDraftsBySession({})
           setQuotesBySession({})
           setQuoteErrorBySession({})
           setPendingBySession({})
+          setPendingEditBySession({})
         }
         setWorkspaceId(nextClient.workspaceId)
         setConnectionState('connected')
@@ -450,7 +503,10 @@ export function App() {
       listLoadingRef.current = false
       setListLoading(false)
       setListError(err?.message ?? null)
-      if (err) setListDetached(true)
+      if (err) {
+        if (isPermissionError(err)) setListPage(null)
+        setListDetached(true)
+      }
     }
     listUnsubRef.current = client.watch(
       listQuery,
@@ -497,31 +553,24 @@ export function App() {
         if (clientRef.current !== client || epoch !== listEpochRef.current || !mountedRef.current) {
           return
         }
-        // Avoid looping on a stalled empty cursor response.
-        if (
-          nextPage.items.length === 0 &&
-          ((direction === 'next' && nextPage.before === cursor) ||
-            (direction === 'prev' && nextPage.after === cursor))
-        ) {
-          setListPage({
-            ...listPage,
-            ...(direction === 'next' ? { before: null } : { after: null })
-          })
-          return
-        }
-        setListPage(nextPage)
-        // Return to live watch when reaching the newest page again.
-        if (nextPage.after === null) {
-          setListDetached(false)
-        }
+        const stepped = applyListPageStep(listPage, nextPage, direction, cursor)
+        setListPage(stepped.page)
+        setListDetached(stepped.detached)
+        if (stepped.stalled) setListError('gap')
       } catch (err) {
         if (clientRef.current !== client || epoch !== listEpochRef.current || !mountedRef.current) {
           return
         }
-        // The underlying list changed while we were browsing. Reopen the
-        // live page instead of keeping a cursor that can no longer succeed.
-        if (errorMessage(err) === 'stale') setListDetached(false)
-        else setListError(errorMessage(err))
+        // The underlying list changed while we were browsing. Clear expired
+        // cursors and reopen the live page instead of looping on a stale seek.
+        const handled = applyListPageError(err)
+        if (handled.resetToLive) {
+          setListPage({ ...listPage, before: null, after: null })
+          setListDetached(false)
+        } else {
+          if (isPermissionError(err)) setListPage(null)
+          setListError(handled.error)
+        }
       } finally {
         if (clientRef.current === client && epoch === listEpochRef.current && mountedRef.current) {
           listLoadingRef.current = false
@@ -557,7 +606,15 @@ export function App() {
       historyLoadingRef.current = false
       setHistoryLoading(false)
       setHistoryError(err?.message ?? null)
-      if (err) setHistoryDetached(true)
+      if (err) {
+        const handled = clearHistoryCursorsOnError(historyPagesRef.current, err)
+        if (handled.clearCursors) {
+          historyPagesRef.current = handled.pages
+          setHistoryPages(handled.pages)
+          pruneExpandedBodies(handled.pages)
+        }
+        setHistoryDetached(true)
+      }
     }
     historyUnsubRef.current = client.watch(
       historyQuery,
@@ -607,7 +664,7 @@ export function App() {
   )
 
   const stepHistory = useCallback(
-    async (older: boolean): Promise<boolean> => {
+    async (older: boolean, anchor?: string): Promise<boolean> => {
       const client = clientRef.current
       const pages = historyPagesRef.current
       const cursor = older ? pages[0]?.before : pages.at(-1)?.after
@@ -630,26 +687,34 @@ export function App() {
       setHistoryLoading(true)
       setHistoryError(null)
       try {
-        const page = await client.read(
-          historyQuery,
-          older ? { before: cursor } : { after: cursor },
-          HISTORY_PAGE_ROWS
+        const stepped = await readHistoryStep(
+          pages,
+          older,
+          cursor,
+          MAX_HISTORY_WINDOW_PAGES,
+          anchor,
+          current,
+          (position) => client.read(historyQuery, position, HISTORY_PAGE_ROWS)
         )
         if (!current()) return false
-        if (page.items.length === 0 && (older ? page.before : page.after) === cursor)
-          throw new Error('gap')
-        const retained = pages[0]?.revision === page.revision ? pages : []
-        const next = older
-          ? [page, ...retained].slice(0, MAX_HISTORY_WINDOW_PAGES)
-          : [...retained, page].slice(-MAX_HISTORY_WINDOW_PAGES)
-        historyPagesRef.current = next
-        setHistoryPages(next)
-        pruneExpandedBodies(next)
-        if (!older && page.after === null) setHistoryDetached(false)
-        setScrollRevision((n) => n + 1)
-        return true
+        if (!stepped.ok) throw new Error(stepped.error)
+        historyPagesRef.current = stepped.pages
+        setHistoryPages(stepped.pages)
+        pruneExpandedBodies(stepped.pages)
+        setHistoryDetached(stepped.detached)
+        if (!stepped.emptyContinuation) setScrollRevision((n) => n + 1)
+        return !stepped.emptyContinuation
       } catch (err) {
-        if (current()) setHistoryError(errorMessage(err))
+        if (current()) {
+          const handled = clearHistoryCursorsOnError(historyPagesRef.current, err)
+          if (handled.clearCursors) {
+            historyPagesRef.current = handled.pages
+            setHistoryPages(handled.pages)
+            pruneExpandedBodies(handled.pages)
+          }
+          setHistoryDetached(handled.detached)
+          setHistoryError(handled.error)
+        }
         return false
       } finally {
         if (current()) {
@@ -660,24 +725,28 @@ export function App() {
     },
     [historyQuery, selectedSessionId, stopHistoryWatch, pruneExpandedBodies]
   )
-  const loadOlder = useCallback(() => stepHistory(true), [stepHistory])
-  const loadNewer = useCallback(() => stepHistory(false), [stepHistory])
+  const loadOlder = useCallback((anchor?: string) => stepHistory(true, anchor), [stepHistory])
+  const loadNewer = useCallback((anchor?: string) => stepHistory(false, anchor), [stepHistory])
 
   const backToLatest = useCallback(() => {
     if (!selectedSessionId) return
     historyPageEpochRef.current += 1
-    stopHistoryWatch()
-    clearExpandedBodies()
-    historyLoadingRef.current = false
-    historyPagesRef.current = []
-    setHistoryPages([])
-    setHistoryError(null)
     setJumpLoading(false)
     setJumpError(null)
     setJumpTarget(null)
-    setHistoryDetached(false)
+    // An upward scroll can still have a live tail. Don't close that watch:
+    // setting an already-false detached flag would never subscribe again.
+    if (historyDetached) {
+      stopHistoryWatch()
+      clearExpandedBodies()
+      historyLoadingRef.current = false
+      historyPagesRef.current = []
+      setHistoryPages([])
+      setHistoryError(null)
+      setHistoryDetached(false)
+    }
     setScrollRevision((n) => n + 1)
-  }, [clearExpandedBodies, selectedSessionId, stopHistoryWatch])
+  }, [clearExpandedBodies, historyDetached, selectedSessionId, stopHistoryWatch])
 
   const jumpToMessage = useCallback(
     async (rawId: string): Promise<boolean> => {
@@ -1253,6 +1322,300 @@ export function App() {
     }
   }, [clearSent, copy.sendRejected, copy.sendStillUnknown, selectedSessionId])
 
+  const handleStartEdit = useCallback(
+    async (expectedUserTurnId: string, body: string) => {
+      const sid = selectedSessionId
+      const activeClient = clientRef.current
+      if (!activeClient || !sid || pendingEditBySessionRef.current[sid]) return
+      const preparing: PendingEditState = {
+        expectedUserTurnId,
+        replacementUserTurnId: null,
+        originalPrompt: body,
+        prompt: body,
+        phase: 'editing',
+        checking: true
+      }
+      setPendingEditBySession((prev) => ({ ...prev, [sid]: preparing }))
+      const finish = (result: PendingEditState) => {
+        if (!mountedRef.current || activeClient !== clientRef.current) return
+        setPendingEditBySession((prev) =>
+          prev[sid] === preparing ? { ...prev, [sid]: result } : prev
+        )
+      }
+      try {
+        const draft = await rewriteApi(activeClient.rewrite).prepareEdit(sid, expectedUserTurnId)
+        finish({
+          ...preparing,
+          originalPrompt: draft.prompt,
+          prompt: draft.prompt,
+          replacementUserTurnId: draft.replacementUserTurnId,
+          checking: false
+        })
+      } catch (error) {
+        const code = parseRewriteErrorCode(error)
+        const zh = copy.send === '发送'
+        finish({
+          ...preparing,
+          phase: 'error',
+          checking: false,
+          error: shouldDemoteRewriteToUnknown(code)
+            ? zh
+              ? '暂时无法读取原消息。'
+              : 'Could not load the original message.'
+            : formatRewriteError(code, zh)
+        })
+      }
+    },
+    [selectedSessionId, copy.send]
+  )
+
+  const handleEditChange = useCallback(
+    (value: string) => {
+      const sid = selectedSessionId
+      if (!sid) return
+      setPendingEditBySession((prev) => {
+        const current = prev[sid]
+        if (
+          !current?.replacementUserTurnId ||
+          (current.phase !== 'editing' && current.phase !== 'error')
+        ) {
+          return prev
+        }
+        return {
+          ...prev,
+          [sid]: {
+            ...current,
+            prompt: value,
+            phase: 'editing',
+            error: undefined
+          }
+        }
+      })
+    },
+    [selectedSessionId]
+  )
+
+  const handleCancelEdit = useCallback(() => {
+    const sid = selectedSessionId
+    if (!sid) return
+    setPendingEditBySession((prev) => {
+      const current = prev[sid]
+      if (!current || current.phase === 'sending') return prev
+      const next = { ...prev }
+      delete next[sid]
+      return next
+    })
+  }, [selectedSessionId])
+
+  const handleSubmitEdit = useCallback(async () => {
+    const activeClient = clientRef.current
+    const sid = selectedSessionId
+    const pending = sid ? pendingEditBySessionRef.current[sid] : undefined
+    const zh = copy.send === '发送'
+    if (
+      !activeClient ||
+      typeof activeClient.rewrite !== 'function' ||
+      !sid ||
+      !pending?.replacementUserTurnId ||
+      pending.checking ||
+      (pending.phase !== 'editing' && pending.phase !== 'error')
+    ) {
+      return
+    }
+    if (historyDetached || hasNewer) {
+      setPendingEditBySession((prev) => {
+        const current = prev[sid]
+        if (!current || current.expectedUserTurnId !== pending.expectedUserTurnId) return prev
+        return {
+          ...prev,
+          [sid]: { ...current, phase: 'error', error: formatRewriteError('stale', zh) }
+        }
+      })
+      return
+    }
+    if (
+      !validRewriteId(sid, MAX_REWRITE_SESSION_ID_BYTES) ||
+      !validRewriteId(pending.expectedUserTurnId, MAX_REWRITE_ID_BYTES)
+    ) {
+      setPendingEditBySession((prev) => {
+        const current = prev[sid]
+        if (!current || current.expectedUserTurnId !== pending.expectedUserTurnId) return prev
+        return {
+          ...prev,
+          [sid]: {
+            ...current,
+            phase: 'error',
+            error: formatRewriteValidationError('invalid_id', zh)
+          }
+        }
+      })
+      return
+    }
+    const validation = validateRewriteSubmit(pending.prompt, pending.originalPrompt)
+    if (validation) {
+      setPendingEditBySession((prev) => {
+        const current = prev[sid]
+        if (!current || current.expectedUserTurnId !== pending.expectedUserTurnId) return prev
+        return {
+          ...prev,
+          [sid]: { ...current, phase: 'error', error: formatRewriteValidationError(validation, zh) }
+        }
+      })
+      return
+    }
+    const cleanPrompt = pending.prompt.trim()
+    const expectedUserTurnId = pending.expectedUserTurnId
+    const replacementUserTurnId = pending.replacementUserTurnId
+    const sendingEntry: PendingEditState = {
+      ...pending,
+      prompt: cleanPrompt,
+      replacementUserTurnId,
+      phase: 'sending',
+      checking: false,
+      error: undefined
+    }
+    pendingEditBySessionRef.current = {
+      ...pendingEditBySessionRef.current,
+      [sid]: sendingEntry
+    }
+    setPendingEditBySession((prev) => {
+      const current = prev[sid]
+      if (
+        !current ||
+        current.expectedUserTurnId !== expectedUserTurnId ||
+        (current.phase !== 'editing' && current.phase !== 'error')
+      ) {
+        return prev
+      }
+      return {
+        ...prev,
+        [sid]: sendingEntry
+      }
+    })
+    try {
+      await rewriteApi(activeClient.rewrite).editAndResend({
+        sessionId: sid,
+        expectedUserTurnId,
+        replacementUserTurnId,
+        prompt: cleanPrompt
+      })
+      if (!mountedRef.current || clientRef.current !== activeClient) return
+      setPendingEditBySession((prev) => {
+        const current = prev[sid]
+        if (!current || current.replacementUserTurnId !== replacementUserTurnId) return prev
+        const next = { ...prev }
+        delete next[sid]
+        return next
+      })
+    } catch (err) {
+      if (!mountedRef.current || clientRef.current !== activeClient) return
+      const code = parseRewriteErrorCode(err)
+      const unknown = shouldDemoteRewriteToUnknown(code)
+      setPendingEditBySession((prev) => {
+        const current = prev[sid]
+        if (!current || current.replacementUserTurnId !== replacementUserTurnId) return prev
+        return {
+          ...prev,
+          [sid]: {
+            ...current,
+            phase: unknown ? 'unknown' : 'error',
+            checking: false,
+            replacementUserTurnId,
+            error: formatRewriteError(code, zh)
+          }
+        }
+      })
+    }
+  }, [copy.send, hasNewer, historyDetached, selectedSessionId])
+
+  const handleCheckEdit = useCallback(async () => {
+    const activeClient = clientRef.current
+    const sid = selectedSessionId
+    const pending = sid ? pendingEditBySessionRef.current[sid] : undefined
+    const zh = copy.send === '发送'
+    if (
+      !activeClient ||
+      typeof activeClient.rewrite !== 'function' ||
+      !sid ||
+      !pending ||
+      pending.phase !== 'unknown' ||
+      !pending.replacementUserTurnId ||
+      pending.checking
+    ) {
+      return
+    }
+    const targetReplacementId = pending.replacementUserTurnId
+    const expectedPrompt = pending.prompt.trim()
+    pendingEditBySessionRef.current = {
+      ...pendingEditBySessionRef.current,
+      [sid]: { ...pending, checking: true }
+    }
+    setPendingEditBySession((prev) => {
+      const current = prev[sid]
+      if (!current || current.replacementUserTurnId !== targetReplacementId) return prev
+      return { ...prev, [sid]: { ...current, checking: true } }
+    })
+    try {
+      const res = await rewriteApi(activeClient.rewrite).checkEdit({
+        sessionId: sid,
+        expectedUserTurnId: pending.expectedUserTurnId,
+        replacementUserTurnId: targetReplacementId,
+        expectedPrompt
+      })
+      if (!mountedRef.current || clientRef.current !== activeClient) return
+      setPendingEditBySession((prev) => {
+        const current = prev[sid]
+        if (!current || current.replacementUserTurnId !== targetReplacementId) return prev
+        if (res.present && res.matchesPrompt === true) {
+          const next = { ...prev }
+          delete next[sid]
+          return next
+        }
+        if (res.present && res.matchesPrompt === false) {
+          return {
+            ...prev,
+            [sid]: {
+              ...current,
+              phase: 'error',
+              checking: false,
+              replacementUserTurnId: null,
+              error: zh
+                ? '已有替换消息与本次编辑内容不一致。请关闭并查看最新记录。'
+                : 'The replacement has different content. Close this edit to review the latest messages.'
+            }
+          }
+        }
+        return {
+          ...prev,
+          [sid]: {
+            ...current,
+            phase: 'unknown',
+            checking: false,
+            error: zh
+              ? '暂未查到替换消息，稍后可以再次查询。'
+              : 'No replacement found yet. Check again later.'
+          }
+        }
+      })
+    } catch (err) {
+      if (!mountedRef.current || clientRef.current !== activeClient) return
+      const code = parseRewriteErrorCode(err)
+      setPendingEditBySession((prev) => {
+        const current = prev[sid]
+        if (!current || current.replacementUserTurnId !== targetReplacementId) return prev
+        return {
+          ...prev,
+          [sid]: {
+            ...current,
+            phase: 'unknown',
+            checking: false,
+            error: formatRewriteError(code, zh)
+          }
+        }
+      })
+    }
+  }, [copy.send, selectedSessionId])
+
   const handleStop = useCallback(
     async (turnId: string) => {
       const activeClient = clientRef.current
@@ -1400,6 +1763,7 @@ export function App() {
         hasOlder={hasOlder}
         hasNewer={hasNewer}
         isDetached={historyDetached}
+        isPartialCoverage={isPartialCoverage}
         scrollRevision={scrollRevision}
         draft={activeDraft}
         draftError={draftError}
@@ -1407,6 +1771,7 @@ export function App() {
         quoteError={activeQuoteError}
         composerRef={composerRef}
         pendingSend={activePending}
+        pendingEdit={activePendingEdit}
         clearedAttachmentInput={clearedAttachmentInput}
         stopping={stopping}
         onReconnect={() => {
@@ -1506,6 +1871,11 @@ export function App() {
             return next
           })
         }}
+        onStartEdit={handleStartEdit}
+        onEditChange={handleEditChange}
+        onSubmitEdit={() => void handleSubmitEdit()}
+        onCheckEdit={() => void handleCheckEdit()}
+        onCancelEdit={handleCancelEdit}
       />
     </div>
   )

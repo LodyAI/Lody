@@ -454,6 +454,90 @@ async fn preflight_send_turn(
     })
 }
 
+/// Narrow entry for the observed desktop target. Use the regular
+/// identity, capability, quota, MCP and hydration gates, but never enter the
+/// mobile queue, replay, guide or legacy history branches.
+pub(crate) async fn preflight_cloud_text(
+    ctx: &RoostSendTurnContext<'_>,
+    target: Option<&crate::host_bridge::EncryptedTurnTarget<'_>>,
+) -> PortResult<(Value, Option<String>)> {
+    let fields = ctx.meta_fields;
+    pregate_workspace_write(ctx.runtime, ctx.ws).await?;
+    let encrypted = target.is_some();
+    let authorized = match target {
+        Some(target) => target.matches(ctx) && target.current(ctx.runtime.e2ee_engine().as_ref()),
+        None => ctx.runtime.verified_plain_workspace(ctx.ws),
+    };
+    if !authorized
+        || !is_roost_session(fields)
+        || trimmed_str(fields.get("machineId")).as_deref() != Some(ctx.target_machine_id)
+        || trimmed_str(fields.get("userId")).as_deref() != Some(ctx.user_id)
+    {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "cloud_target_changed",
+        ));
+    }
+    let mut input = SendTurnParams {
+        session_id: ctx.sid.0.clone(),
+        machine_id: ctx.target_machine_id.to_owned(),
+        user_id: Some(ctx.user_id.to_owned()),
+        id: Some(ctx.turn_id.clone()),
+        text: ctx.composed_text.to_owned(),
+        model_id: trimmed_str(fields.get("modelId"))
+            .map(|value| lody_mobile_projection::ClearableString { value: Some(value) }),
+        mode_id: trimmed_str(fields.get("modeId")),
+        config_option_values: fields
+            .get("configOptionValues")
+            .and_then(Value::as_object)
+            .cloned(),
+        ..Default::default()
+    };
+    let checked = Box::pin(preflight_send_turn(
+        ctx.runtime,
+        ctx.ws,
+        ctx.ns,
+        ctx.sid,
+        ctx.session_coord,
+        true,
+        encrypted,
+        fields.clone(),
+        &mut input,
+        Some(&ctx.turn_id),
+        &ctx.turn_id,
+    ))
+    .await
+    .map_err(|err| match err {
+        SendTurnPreflightAbort::HardErr(err) => err,
+        SendTurnPreflightAbort::NotSentOrUnknown { .. } => {
+            PortError::new(PortErrorKind::Unavailable, "cloud_input_not_ready")
+        }
+    })?;
+    if checked.meta_fields != *fields
+        || checked.target_machine_id != ctx.target_machine_id
+        || checked.user_id != ctx.user_id
+        || checked.e2ee_intent.is_some() != encrypted
+        || checked.composed_text != ctx.composed_text
+        || !checked.attachments.is_empty()
+        || should_queue_roost_send_turn(
+            ctx.doc,
+            ReadMode::LocalOnly,
+            fields,
+            &ctx.turn_id,
+            false,
+            &checked.effective_roost,
+            &checked.roost_opts,
+        )
+        .await?
+    {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "cloud_input_changed",
+        ));
+    }
+    Ok((checked.input_config, checked.e2ee_intent))
+}
+
 pub(super) async fn handle_send_turn(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,

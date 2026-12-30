@@ -6,7 +6,10 @@ import {
   AUTOMATION_MAX_SETTINGS_ENTRIES,
   appendActivityItems,
   automationApi,
+  buildCancelWaitPayload,
+  canCancelWait,
   sanitizeActivityPage,
+  sanitizeCancelResponse,
   sanitizeSettingsResponse,
   sanitizeWaitDetail
 } from './automation-api.ts'
@@ -117,4 +120,121 @@ void test('automationApi omits optional keys and validates bounds', async () => 
   await assert.rejects(() => api.show('x'.repeat(129)), /invalidRequest/)
   await assert.rejects(() => api.show('bad\nid'), /invalidRequest/)
   await assert.rejects(() => api.settings(''), /invalidRequest/)
+})
+
+void test('cancel binds the inspected wait or its exact unsubmitted continuation', async () => {
+  const waiting = {
+    id: 'wait-1',
+    sessionId: 'sess-1',
+    state: 'waiting',
+    updatedAt: 1000
+  }
+  const matched = {
+    id: 'wait-2',
+    sessionId: 'sess-1',
+    state: 'matched',
+    updatedAt: 2000,
+    invocationId: 'inv-9',
+    continuation: 'accepted'
+  }
+  assert.equal(canCancelWait(waiting), true)
+  assert.equal(canCancelWait({ ...waiting, state: 'checking' }), true)
+  assert.equal(canCancelWait(matched), true)
+  assert.deepEqual(buildCancelWaitPayload(waiting), {
+    op: 'cancel',
+    itemId: 'wait-1',
+    sessionId: 'sess-1',
+    expectedState: 'waiting',
+    expectedUpdatedAt: 1000
+  })
+  assert.equal('expectedInvocationId' in buildCancelWaitPayload(waiting), false)
+  assert.deepEqual(buildCancelWaitPayload(matched), {
+    op: 'cancel',
+    itemId: 'wait-2',
+    sessionId: 'sess-1',
+    expectedState: 'matched',
+    expectedUpdatedAt: 2000,
+    expectedInvocationId: 'inv-9'
+  })
+
+  // Admitted work, terminal receipts and incomplete snapshots cannot be cancelled.
+  for (const invalid of [
+    { ...matched, continuation: 'running' },
+    { ...matched, continuation: 'submitting' },
+    { ...matched, continuation: 'queued' },
+    { ...matched, continuation: 'unknown' },
+    { ...matched, continuation: 'cancelled' },
+    { ...matched, continuation: undefined },
+    { ...matched, state: 'checking' },
+    { ...waiting, state: 'matched' },
+    { ...waiting, state: 'cancelled' },
+    { ...waiting, state: 'pending' },
+    { ...waiting, state: 'delivered' },
+    { ...waiting, sessionId: undefined },
+    { ...waiting, updatedAt: undefined },
+    { ...waiting, updatedAt: -1 },
+    { ...waiting, invocationId: '' },
+    { ...waiting, id: 'bad\nid' }
+  ]) {
+    assert.equal(canCancelWait(invalid), false)
+    assert.throws(() => buildCancelWaitPayload(invalid), /invalidRequest/)
+  }
+
+  const calls = []
+  const api = automationApi(async (data) => {
+    calls.push(data)
+    return {
+      op: 'cancel',
+      item: {
+        id: data.itemId,
+        sessionId: data.sessionId,
+        state: 'cancelled',
+        updatedAt: 3000,
+        program: 'drop-me',
+        run: { env: { SECRET: 'nope' } }
+      }
+    }
+  })
+  const cancelled = await api.cancel(waiting)
+  assert.equal(calls.length, 1)
+  assert.equal(cancelled.item.state, 'cancelled')
+  assert.equal('program' in cancelled.item, false)
+  assert.equal('run' in cancelled.item, false)
+
+  assert.throws(
+    () =>
+      sanitizeCancelResponse(
+        { op: 'cancel', item: { id: 'other', sessionId: 'sess-1', state: 'cancelled' } },
+        buildCancelWaitPayload(waiting)
+      ),
+    /stale/
+  )
+  assert.throws(
+    () =>
+      sanitizeCancelResponse(
+        { op: 'show', item: { id: 'wait-1', sessionId: 'sess-1', state: 'cancelled' } },
+        buildCancelWaitPayload(waiting)
+      ),
+    /unconfirmed/
+  )
+  assert.throws(
+    () => sanitizeCancelResponse({ op: 'cancel', item: waiting }, buildCancelWaitPayload(waiting)),
+    /unconfirmed/
+  )
+  const withdrawn = sanitizeCancelResponse(
+    { op: 'cancel', item: { ...matched, continuation: { id: 'inv-9', state: 'cancelled' } } },
+    buildCancelWaitPayload(matched)
+  )
+  assert.equal(withdrawn.item.state, 'matched')
+  assert.equal(withdrawn.item.continuation, 'cancelled')
+  for (const invalid of [
+    { ...matched, continuation: { id: 'inv-9', state: 'running' } },
+    { ...matched, continuation: { id: 'other', state: 'cancelled' } },
+    { ...waiting, sessionId: ' sess-1 ' },
+    { ...waiting, invocationId: '' }
+  ]) {
+    assert.throws(() =>
+      sanitizeCancelResponse({ op: 'cancel', item: invalid }, buildCancelWaitPayload(matched))
+    )
+  }
 })

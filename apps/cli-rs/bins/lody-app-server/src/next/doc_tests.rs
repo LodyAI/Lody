@@ -1,102 +1,13 @@
-//! Exercise the assembled runtime and real local store through two independent
-//! Next connections. All identities, dates and content belong to this fixture.
-
-use super::super::{AppServerState, Connection, DesktopNextAction, DesktopWindow};
-use crate::{AppServerAssemblyConfig, build_assembled_server_state};
-use lody_app_protocol::DaemonStartParams;
-use lody_env::{HostEnv, keys};
-use lody_ports::{SequentialIdGenerator, VirtualClock};
+use super::super::{
+    DesktopNextAction,
+    test_support::{Window, server},
+};
 use serde_json::{Value, json};
-use std::{fs, path::Path, sync::Arc};
-
-async fn server(home: &Path) -> Arc<AppServerState> {
-    let dir = home.join("d");
-    let env = HostEnv::from_lookup(|key| match key {
-        keys::HOME => Some(home.to_string_lossy().into_owned()),
-        keys::LODY_DATA_DIR => Some(dir.to_string_lossy().into_owned()),
-        keys::LODY_PLATFORM => Some("local".to_owned()),
-        keys::LODY_MCP_HTTP_DISABLED => Some("1".to_owned()),
-        keys::USER => Some("tester".to_owned()),
-        _ => None,
-    })
-    .expect("host env");
-    let mut cfg = AppServerAssemblyConfig::new(
-        dir.clone(),
-        "host-next-doc".to_owned(),
-        None,
-        Arc::new(VirtualClock::new(1_760_000_000_000)),
-        Arc::new(SequentialIdGenerator::new(1)),
-    );
-    cfg.desktop_host_managed = true;
-    cfg.daemon_config.desktop_host_managed = true;
-    cfg.daemon_config.host_env = Some(env);
-    cfg.daemon_config.enable_local_ipc = false;
-    let state = build_assembled_server_state(cfg).await.expect("assemble");
-    fs::write(
-        dir.join("local-identity.json"),
-        br#"{"userId":"local:owner"}"#,
-    )
-    .expect("owner");
-    fs::write(
-        dir.join("workspace-catalog.json"),
-        br#"{"workspaces":[{"workspaceId":"lw_docs","role":"owner","state":"active","slug":"local"}]}"#,
-    )
-    .expect("workspace");
-    state
-        .ports
-        .host_control
-        .start_daemon(DaemonStartParams::default(), 1)
-        .await
-        .expect("start client");
-    state
-}
-
-struct Window {
-    state: Arc<AppServerState>,
-    connection: Connection,
-    window: Arc<DesktopWindow>,
-    id: &'static str,
-}
+use std::{fs, sync::Arc};
 
 impl Window {
-    async fn attach(state: &Arc<AppServerState>, id: &'static str) -> Self {
-        let window = state
-            .ports
-            .client_port
-            .clone()
-            .open_desktop_window(Arc::new(|_| {}))
-            .expect("window");
-        let connection = Connection::default();
-        let reply = connection
-            .dispatch(
-                state,
-                window.clone(),
-                Arc::new(|_| {}),
-                DesktopNextAction::Attach,
-                json!({}),
-                id,
-            )
-            .await;
-        assert_eq!(reply["value"]["workspaceId"], "lw_docs", "{reply}");
-        Self {
-            state: state.clone(),
-            connection,
-            window,
-            id,
-        }
-    }
-
     async fn call(&self, data: Value) -> Value {
-        self.connection
-            .dispatch(
-                &self.state,
-                self.window.clone(),
-                Arc::new(|_| {}),
-                DesktopNextAction::Doc,
-                json!({ "workspaceId": "lw_docs", "data": data }),
-                self.id,
-            )
-            .await
+        self.request(DesktopNextAction::Doc, data).await
     }
 
     async fn ok(&self, data: Value) -> Value {
@@ -113,13 +24,6 @@ impl Window {
 
     async fn read(&self, handle: &Value) -> Value {
         self.ok(json!({"op":"read","handle":handle})).await
-    }
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        self.connection.close();
-        self.window.close();
     }
 }
 

@@ -365,7 +365,7 @@ impl DesktopAccessState {
         self.shared.subscribe()
     }
 
-    fn reconcile_account(&self, current_account: Option<&str>) {
+    pub(super) fn reconcile_account(&self, current_account: Option<&str>) {
         self.shared.reconcile_account(current_account);
     }
 
@@ -1867,13 +1867,35 @@ impl DesktopWindow {
             }
         };
 
+        Ok(Self::readable_with_visibility(
+            workspace_id,
+            sessions,
+            sessions_by_id,
+            opts,
+            member.as_deref(),
+            &account_id,
+            &vis,
+        ))
+    }
+
+    /// Evaluate a complete visibility set against a single Meta revision.
+    /// Connected Next supplies freshly fetched facts and does not fall back to disk.
+    pub(super) fn readable_with_visibility(
+        workspace_id: &WorkspaceId,
+        sessions: &[SessionMachineRecord],
+        sessions_by_id: &HashMap<String, SessionMachineRecord>,
+        opts: AccessCheckOptions,
+        member: Option<&str>,
+        account_id: &str,
+        vis: &ResolvedVisibility,
+    ) -> HashSet<String> {
         let mut allowed = HashSet::new();
         for session in sessions {
             let Some(id) = session.id.as_deref().filter(|s| !s.is_empty()) else {
                 continue;
             };
             if is_private_session(id) {
-                if member.is_some() && private_session_owner(id) == member.as_deref() {
+                if member.is_some() && private_session_owner(id) == member {
                     allowed.insert(id.to_owned());
                 }
                 continue;
@@ -1889,9 +1911,9 @@ impl DesktopWindow {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                if is_imported_into_workspace(session, Some(&workspace_id.0), Some(&account_id))
+                if is_imported_into_workspace(session, Some(&workspace_id.0), Some(account_id))
                     || owner.is_none()
-                    || owner == Some(account_id.as_str())
+                    || owner == Some(account_id)
                 {
                     allowed.insert(id.to_owned());
                 }
@@ -1902,7 +1924,7 @@ impl DesktopWindow {
                 &vis.visible_machine_ids,
                 &vis.visible_project_keys,
                 &SessionVisibilityOptions {
-                    current_user_id: Some(&account_id),
+                    current_user_id: Some(account_id),
                     owned_machine_ids: Some(&vis.owned_machine_ids),
                     open_local_project_machine_ids: Some(&vis.open_local_project_machine_ids),
                     read_shared_sessions: Some(&vis.read_shared_sessions),
@@ -1915,7 +1937,7 @@ impl DesktopWindow {
                 allowed.insert(id.to_owned());
             }
         }
-        Ok(allowed)
+        allowed
     }
 
     /// Fails unless the account's workspace role may write shared content.

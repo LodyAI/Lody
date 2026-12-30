@@ -3,6 +3,10 @@
 //! Secrets and pending requester keys stay in memory only (cleared on logout/switch);
 //! installed workspaces seal custody into `e2ee.sqlite3` via host KEK.
 
+#[path = "cloud_pairing.rs"]
+mod next;
+pub use next::{NextPairing, PairingEvent, PairingState, PairingStep};
+
 use super::LoroE2eeRuntimeEngine;
 use super::custody::{LedgerAppendMetadata, UnsealedWorkspaceCustody, append_signed_ledger_record};
 use super::desktop_lifecycle::AccountResolution;
@@ -104,6 +108,13 @@ struct ApprovalAttempt {
 enum AdmitWsError {
     Tampered(&'static str),
     Workspace { code: &'static str, detail: String },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelayRead {
+    Cached,
+    Refresh,
+    Live,
 }
 
 #[derive(Default)]
@@ -520,7 +531,11 @@ impl LoroE2eeRuntimeEngine {
         Ok(self.personal_custody_member_id(gid, acct).await?.is_some())
     }
 
-    async fn submit_active(&self, a: &ActiveRequest) -> PortResult<()> {
+    async fn submit_active(
+        &self,
+        a: &ActiveRequest,
+        state: &parking_lot::RwLock<DesktopAccountPairingState>,
+    ) -> PortResult<()> {
         let first = a.workspaces.first().ok_or_else(err_inv)?;
         let req = AccountPairingSubmitRequest {
             lookup_id: a.lookup_id.clone(),
@@ -544,7 +559,7 @@ impl LoroE2eeRuntimeEngine {
         let ws = WorkspaceId(first.hint.id.clone());
         if let Err(e) = self.control_adapter(&ws).pairing_submit(req).await {
             if is_pairing_used_err(&e) {
-                let mut st = self.desktop_account_pairing.write();
+                let mut st = state.write();
                 st.settled.insert(a.lookup_id.clone(), "cancelled");
                 if let Some(ref mut cur) = st.active
                     && cur.lookup_id == a.lookup_id
@@ -562,7 +577,21 @@ impl LoroE2eeRuntimeEngine {
         &self,
         payload: &Value,
     ) -> PortResult<Value> {
-        let acct = self.require_pairing_account().await?;
+        self.request_account_pairing(payload, None).await
+    }
+
+    async fn request_account_pairing(
+        &self,
+        payload: &Value,
+        next: Option<&NextPairing>,
+    ) -> PortResult<Value> {
+        let (acct, state) = match next {
+            Some(session) => (session.check(self).await?, &session.state),
+            None => (
+                self.require_pairing_account().await?,
+                &self.desktop_account_pairing,
+            ),
+        };
         let now = self.clock.now_epoch_ms().as_u64();
         let code_opt = payload.get("pairingString").and_then(Value::as_str);
         if payload
@@ -588,7 +617,7 @@ impl LoroE2eeRuntimeEngine {
         let incoming = parse_hints(payload);
 
         let reuse = {
-            let mut st = self.desktop_account_pairing.write();
+            let mut st = state.write();
             st.ensure_account(&acct);
             st.merge_hints(&incoming)?;
             st.expire_if_stale(now);
@@ -625,7 +654,7 @@ impl LoroE2eeRuntimeEngine {
             }
         };
         if let Some(existing) = reuse {
-            self.submit_active(&existing).await?;
+            self.submit_active(&existing, state).await?;
             return Ok(state_json(&existing));
         }
 
@@ -642,7 +671,7 @@ impl LoroE2eeRuntimeEngine {
         let keys = derive_pairing_keys(&secret);
         let lookup_id = hex::encode(keys.lookup_id);
         let candidates: Vec<WsHint> = {
-            let st = self.desktop_account_pairing.read();
+            let st = state.read();
             if let Some(&t) = st.settled.get(&lookup_id) {
                 return Err(err_settled(t));
             }
@@ -726,12 +755,15 @@ impl LoroE2eeRuntimeEngine {
             coverage_seen: false,
             terminal: None,
         };
+        if let Some(session) = next {
+            session.check(self).await?;
+        }
         {
-            let mut st = self.desktop_account_pairing.write();
+            let mut st = state.write();
             st.ensure_account(&acct);
             st.active = Some(active.clone());
         }
-        self.submit_active(&active).await?;
+        self.submit_active(&active, state).await?;
         Ok(state_json(&active))
     }
 
@@ -740,6 +772,7 @@ impl LoroE2eeRuntimeEngine {
         cloud: &Arc<dyn E2eeCloudRpcPort>,
         target: &PendingWs,
         admit_hash: &[u8; 32],
+        next: Option<&NextPairing>,
     ) -> bool {
         let Ok((recs, view, position)) =
             fetch_and_verify_ledger_with_position(self, cloud, &target.hint.id, target.gid).await
@@ -752,9 +785,18 @@ impl LoroE2eeRuntimeEngine {
             return false;
         }
         let ws = WorkspaceId(target.hint.id.clone());
+        if let Some(session) = next
+            && session.check_install(self, target).await.is_err()
+        {
+            return false;
+        }
         let proof =
             VerifiedPinProof::from_verified_ledger(ws.clone(), GenesisHash::from_bytes(target.gid));
-        if self.commit_verified_pin(proof).is_err() {
+        let pinned = match next {
+            Some(session) => self.commit_verified_pin_for_server(&session.server, proof),
+            None => self.commit_verified_pin(proof),
+        };
+        if pinned.is_err() {
             return false;
         }
         if self
@@ -793,11 +835,25 @@ impl LoroE2eeRuntimeEngine {
         &self,
         payload: &Value,
     ) -> PortResult<Value> {
-        let acct = self.require_pairing_account().await?;
+        self.poll_account_pairing(payload, None).await
+    }
+
+    async fn poll_account_pairing(
+        &self,
+        payload: &Value,
+        next: Option<&NextPairing>,
+    ) -> PortResult<Value> {
+        let (acct, state) = match next {
+            Some(session) => (session.check(self).await?, &session.state),
+            None => (
+                self.require_pairing_account().await?,
+                &self.desktop_account_pairing,
+            ),
+        };
         let now = self.clock.now_epoch_ms().as_u64();
         let incoming = parse_hints(payload);
         let mut active = {
-            let mut st = self.desktop_account_pairing.write();
+            let mut st = state.write();
             st.ensure_account(&acct);
             st.merge_hints(&incoming)?;
             st.expire_if_stale(now);
@@ -836,15 +892,14 @@ impl LoroE2eeRuntimeEngine {
             {
                 let term = if claim.status == AccountPairingStatus::Expired {
                     "expired"
+                } else if next.is_some() && claim.status == AccountPairingStatus::Withdrawn {
+                    "withdrawn"
                 } else {
                     "declined"
                 };
                 active.terminal = Some(term);
                 active.secret = None;
-                return Ok(self
-                    .desktop_account_pairing
-                    .write()
-                    .commit_poll(&acct, active));
+                return Ok(state.write().commit_poll(&acct, active));
             }
             let cloud = self.require_cloud_rpc()?;
             for dto in &claim.approvals {
@@ -896,7 +951,7 @@ impl LoroE2eeRuntimeEngine {
                     if let Some(target) = active.workspaces.iter().find(|w| w.gid == row.genesis)
                         && !active.joined.contains(&target.hint.id)
                         && self
-                            .install_approved_ws(&cloud, target, &row.admission_record_hash)
+                            .install_approved_ws(&cloud, target, &row.admission_record_hash, next)
                             .await
                     {
                         active.joined.insert(target.hint.id.clone());
@@ -916,10 +971,7 @@ impl LoroE2eeRuntimeEngine {
             active.terminal = Some("expired");
             active.secret = None;
         }
-        Ok(self
-            .desktop_account_pairing
-            .write()
-            .commit_poll(&acct, active))
+        Ok(state.write().commit_poll(&acct, active))
     }
 
     pub(super) async fn handle_desktop_cancel_account_pairing(
@@ -986,7 +1038,7 @@ impl LoroE2eeRuntimeEngine {
         &self,
         acct: &str,
         keys: &PairingKeys,
-        prefer_cached: bool,
+        read: RelayRead,
     ) -> PortResult<Option<(String, PairingRequestV2, AccountPairingRequestRecord)>> {
         let now = self.clock.now_epoch_ms().as_u64();
         let lid = hex::encode(keys.lookup_id);
@@ -999,7 +1051,7 @@ impl LoroE2eeRuntimeEngine {
             st.verified.retain(|_, (_, exp)| *exp > now);
             st.verified.get(&lid).map(|(r, _)| r.clone())
         };
-        let relayed = if prefer_cached && cached.is_some() {
+        let relayed = if read == RelayRead::Cached && cached.is_some() {
             cached.clone()
         } else {
             match self
@@ -1008,7 +1060,7 @@ impl LoroE2eeRuntimeEngine {
                 .await
             {
                 Ok(found) => found,
-                Err(_) if cached.is_some() => cached.clone(),
+                Err(_) if read != RelayRead::Live && cached.is_some() => cached.clone(),
                 Err(e) => return Err(map_backend_err(e)),
             }
         };
@@ -1094,7 +1146,10 @@ impl LoroE2eeRuntimeEngine {
             st.merge_hints(&hints)?;
         }
         let (keys, _) = parse_keys_from_payload(payload)?;
-        let Some((_, req, rel)) = self.authenticate_relayed(&acct, &keys, false).await? else {
+        let Some((_, req, rel)) = self
+            .authenticate_relayed(&acct, &keys, RelayRead::Refresh)
+            .await?
+        else {
             return Ok(Value::Null);
         };
         let (mut workspaces, mut unavailable) = (Vec::new(), Vec::new());
@@ -1170,6 +1225,7 @@ impl LoroE2eeRuntimeEngine {
         ws: &WorkspaceId,
         row: &PairingRequestRowV2,
         cloud: &Arc<dyn E2eeCloudRpcPort>,
+        next: Option<&NextPairing>,
     ) -> Result<Committed, AdmitWsError> {
         let ws_lock = self.desktop_workspace_lock(ws);
         let _guard = ws_lock.lock().await;
@@ -1251,6 +1307,12 @@ impl LoroE2eeRuntimeEngine {
                 machine_id: None,
                 replaces: None,
             };
+            if let Some(session) = next {
+                session
+                    .check(self)
+                    .await
+                    .map_err(|_| AdmitWsError::Tampered("pairing-changed"))?;
+            }
             let (rec, h, _) = append_signed_ledger_record(
                 cloud.as_ref(),
                 ws,
@@ -1333,7 +1395,18 @@ impl LoroE2eeRuntimeEngine {
         &self,
         payload: &Value,
     ) -> PortResult<Value> {
-        let acct = self.require_pairing_account().await?;
+        self.approve_account_pairing(payload, None).await
+    }
+
+    async fn approve_account_pairing(
+        &self,
+        payload: &Value,
+        next: Option<&NextPairing>,
+    ) -> PortResult<Value> {
+        let acct = match next {
+            Some(session) => session.check(self).await?,
+            None => self.require_pairing_account().await?,
+        };
         let now = self.clock.now_epoch_ms().as_u64();
         let (keys, lid) = parse_keys_from_payload(payload)?;
         let req_id = require_str(payload, "requestId")
@@ -1368,11 +1441,19 @@ impl LoroE2eeRuntimeEngine {
                 }
             }
         }
-        let Some((_, req, rel)) = self.authenticate_relayed(&acct, &keys, false).await? else {
+        let read = if next.is_some() {
+            RelayRead::Live
+        } else {
+            RelayRead::Refresh
+        };
+        let Some((_, req, rel)) = self.authenticate_relayed(&acct, &keys, read).await? else {
             return Err(err(PortErrorKind::Conflict, "pairing-expired"));
         };
         if rel.summary.request_id != req_id {
             return Err(err_inv());
+        }
+        if next.is_some() && rel.summary.status == AccountPairingStatus::Approved {
+            return Err(err_settled("approved"));
         }
         match rel.summary.status {
             AccountPairingStatus::Expired => return Err(err_settled("expired")),
@@ -1450,7 +1531,7 @@ impl LoroE2eeRuntimeEngine {
                 }
                 Err(_) => return Err(err(PortErrorKind::Forbidden, "pairing-tampered")),
             }
-            match Box::pin(self.admit_and_seal_ws(ws, row, &cloud)).await {
+            match Box::pin(self.admit_and_seal_ws(ws, row, &cloud, next)).await {
                 Ok(c) => committed.push(c),
                 Err(AdmitWsError::Tampered(reason)) => {
                     lody_telemetry::tracing::warn!(
@@ -1473,6 +1554,9 @@ impl LoroE2eeRuntimeEngine {
             }
         }
         if !committed.is_empty() {
+            if let Some(session) = next {
+                session.check(self).await?;
+            }
             committed.sort_by_key(|c| c.gid);
             let app = PairingApprovalV2 {
                 request_digest: pairing_request_digest(&req)
@@ -1594,7 +1678,10 @@ impl LoroE2eeRuntimeEngine {
                 .map_err(map_backend_err)?;
             return Ok(json!({ "ok": true }));
         }
-        let Some((lid, _, _)) = self.authenticate_relayed(&acct, &keys, true).await? else {
+        let Some((lid, _, _)) = self
+            .authenticate_relayed(&acct, &keys, RelayRead::Cached)
+            .await?
+        else {
             return Err(err(PortErrorKind::Conflict, "pairing-expired"));
         };
         self.desktop_account_pairing

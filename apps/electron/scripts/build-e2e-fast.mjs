@@ -19,10 +19,7 @@ const electronViteEntry = path.join(
 const force = process.argv.includes('--force') || process.env.LODY_E2E_FORCE_BUILD === '1'
 const platform = process.env.VITE_LODY_PLATFORM?.trim() === 'cloud' ? 'cloud' : 'local'
 const lodyNext = process.env.LODY_NEXT?.trim() === '1'
-if (lodyNext && platform !== 'local') {
-  throw new Error('LODY_NEXT=1 is only supported for local E2E builds')
-}
-if (lodyNext) {
+if (lodyNext && platform === 'local') {
   const bindings = path.join(electronDir, 'src/renderer/src/next/generated')
   for (const name of ['lody_next_wasm.js', 'lody_next_wasm_bg.wasm']) {
     if (!fs.existsSync(path.join(bindings, name))) {

@@ -2371,6 +2371,64 @@ async fn a_local_workspace_opens_unverified_and_never_gets_a_remote() {
         .await
         .expect("connect the cloud workspace");
     assert!(runtime.namespace_has_remote(&cloud));
+    assert!(!runtime.is_workspace_attached(&cloud));
+    let mut events = runtime.event_bus().subscribe();
+    assert!(
+        runtime
+            .connected_write_context(&local, "u-test")
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime
+            .connected_write_context(&cloud, "other")
+            .await
+            .is_err()
+    );
+    assert!(runtime.get_s2_workspace(&cloud).is_none());
+    let (_, catalog, session) = runtime
+        .connected_write_context(&cloud, "u-test")
+        .await
+        .unwrap();
+    let (_, next_catalog, next_session) = runtime
+        .connected_write_context(&cloud, "u-test")
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&catalog, &next_catalog));
+    assert!(Arc::ptr_eq(&session, &next_session));
+    assert!(session.is_remote_configured());
+    assert!(!runtime.is_workspace_attached(&cloud));
+    assert!(runtime.active_workspace().is_none());
+    runtime.set_workspace_read_only_for(&cloud, true);
+    assert!(
+        runtime
+            .connected_write_context(&cloud, "u-test")
+            .await
+            .is_err()
+    );
+    runtime.set_workspace_read_only_for(&cloud, false);
+    runtime.detach_workspace(&cloud).unwrap();
+    assert!(
+        runtime
+            .connected_write_context(&cloud, "u-test")
+            .await
+            .is_err()
+    );
+    assert!(runtime.get_s2_workspace(&cloud).is_none());
+    // The first write must not look like a workspace replacement to live
+    // windows. An actual detach must still invalidate those same windows.
+    loop {
+        match events.try_recv().expect("missing detach event").kind {
+            ClientEventKind::Catalog(CatalogEvent::WorkspaceAttached { .. }) => {
+                panic!("first input invalidated its own reader");
+            }
+            ClientEventKind::Catalog(CatalogEvent::WorkspaceDetached { workspace_id }) => {
+                assert_eq!(workspace_id, cloud);
+                break;
+            }
+            _ => {}
+        }
+    }
     assert_eq!(*remotes.lock(), vec![cloud.0]);
 
     drop(runtime.stop().await);

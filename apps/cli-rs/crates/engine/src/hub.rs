@@ -248,13 +248,13 @@ type ActiveV3Contexts = Mutex<
 >;
 pub struct LoroEngineHub {
     pub(crate) active_v3_contexts: ActiveV3Contexts,
-    engine: Arc<RepoEngine>,
+    pub(crate) engine: Arc<RepoEngine>,
     keyring: Arc<LodyKeyringProtector>,
     protector: Arc<HubContentProtector>,
     pub(crate) keyring_owners: crate::content_protector::OwnerStates,
     pub(crate) keyring_op_lock: Mutex<()>,
     at_rest_keys: Arc<AtRestKeyRegistry>,
-    data_dir: Option<PathBuf>,
+    pub(crate) data_dir: Option<PathBuf>,
     /// Workspaces whose files are in folders of their own.
     pub(crate) local_workspaces: Mutex<Vec<crate::local_workspaces::Entry>>,
     machine_id: MachineId,
@@ -287,8 +287,12 @@ pub struct LoroEngineHub {
     pub(crate) host_node_version: RwLock<Option<String>>,
     /// Workspaces/machines registered via `register_local_machine`, for capability republication.
     pub(crate) registered_machines: RwLock<BTreeSet<(WorkspaceId, String)>>,
+    /// Serializes `pause_storage`, `resume_storage`, and terminal `suspend_storage`.
+    /// Always acquired before `local_writer_lock`.
+    pub(crate) storage_lifecycle_lock: tokio::sync::Mutex<()>,
     /// Kept last so `RepoEngine` drops and releases `loro/files.lock` before releasing this lock.
-    local_writer_lock: tokio::sync::RwLock<Option<crate::local_writer_lock::LocalWriterLock>>,
+    pub(crate) local_writer_lock:
+        tokio::sync::RwLock<Option<crate::local_writer_lock::LocalWriterLock>>,
 }
 
 fn archive_machine_restore(root: &Path, ws: &WorkspaceId, bytes: &[u8]) -> std::io::Result<()> {
@@ -491,6 +495,7 @@ impl LoroEngineHub {
             clock: RwLock::new(None),
             host_node_version: RwLock::new(None),
             registered_machines: RwLock::new(BTreeSet::new()),
+            storage_lifecycle_lock: tokio::sync::Mutex::new(()),
             local_writer_lock: tokio::sync::RwLock::new(Some(local_writer_lock)),
         });
         hub.import_node_workspaces(data_dir);
@@ -544,6 +549,7 @@ impl LoroEngineHub {
             clock: RwLock::new(None),
             host_node_version: RwLock::new(None),
             registered_machines: RwLock::new(BTreeSet::new()),
+            storage_lifecycle_lock: tokio::sync::Mutex::new(()),
             local_writer_lock: tokio::sync::RwLock::new(None),
         })
     }
@@ -768,6 +774,15 @@ impl LoroEngineHub {
     /// Background owners can retain an Arc after storage has already been drained.
     pub async fn suspend_storage(&self) -> PortResult<()> {
         let options = SuspendOptions::default();
+        let _lifecycle =
+            tokio::time::timeout(options.drain_timeout, self.storage_lifecycle_lock.lock())
+                .await
+                .map_err(|_| {
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        "storage lifecycle transition in progress during shutdown",
+                    )
+                })?;
         // A queued writer closes admission to new file operations. Never block the
         // executor on a filesystem writer or unlock on timeout or incomplete drain.
         let mut writer =

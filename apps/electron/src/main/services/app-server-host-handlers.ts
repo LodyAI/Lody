@@ -8,10 +8,17 @@ import { JSONRPC_ERROR_CODES } from '@lody/shared/app-server-wire'
 import type { DesktopSafeStorage } from '../e2ee-custody.mjs'
 import { base64url, desktopPasskeyPort } from './e2ee-passkey-macos.mjs'
 import type { HostControlRequestHandler } from './app-server-host-control'
+import type { BrowserWindow } from 'electron'
 import type { AuthIdentitySource } from './app-server-runtime'
+import type { NextPersonalPairing } from './next-personal-pairing'
 import { NextProjectDialog } from './next-project-dialog'
 
 export { NextProjectDialog }
+
+export interface NextPersonalPairingBinding {
+  readonly handler: NextPersonalPairing
+  resolveOwner(connectionId: string): { owner: BrowserWindow; signal: AbortSignal } | null
+}
 
 export interface DesktopRecoveryFileDialogPort {
   showSaveDialog(options: {
@@ -50,6 +57,7 @@ interface HostOptions {
   passkeyPort?: E2eePasskeyPort
   recoveryFileDialog?: DesktopRecoveryFileDialogPort
   nextProjectDialog?: NextProjectDialog
+  nextPersonalPairing?: NextPersonalPairingBinding
   defaultPasskeyLabel?: () => string
 }
 
@@ -749,6 +757,36 @@ export function createHostRequestHandlers(
             const directory = await options.nextProjectDialog?.take(p.connectionId, p.ticket)
             if (!directory) invalid()
             return { directory }
+          })
+        }
+      : {}),
+    ...(options.nextPersonalPairing
+      ? {
+          'host/next-personal-pairing': guarded(async (params) => {
+            const connectionId =
+              params && typeof params === 'object' && !Array.isArray(params)
+                ? (params as { connectionId?: unknown }).connectionId
+                : undefined
+            if (typeof connectionId !== 'string' || connectionId.trim().length === 0) invalid()
+            const binding = options.nextPersonalPairing!.resolveOwner(connectionId)
+            if (!binding) invalid()
+            try {
+              return await options.nextPersonalPairing!.handler.handle(
+                params,
+                binding.owner,
+                binding.signal
+              )
+            } catch (error) {
+              // Emit only fixed non-secret error codes; never echo pairing material.
+              const code =
+                error instanceof Error && /^pairing_[a-z_]+$/u.test(error.message)
+                  ? error.message
+                  : 'pairing_unavailable'
+              throw new HostRequestError({
+                rpcCode: JSONRPC_ERROR_CODES.INVALID_REQUEST,
+                message: code
+              })
+            }
           })
         }
       : {}),

@@ -1435,6 +1435,20 @@ pub trait AutomationStorePort: Send + Sync {
         id: &str,
         now_ms: i64,
     ) -> PortResult<Option<Value>>;
+    /// Atomically cancels an existing wait inside one transaction only when
+    /// `id`, workspace, machine, owner, session, state, `updated_at`, and
+    /// `invocation_id` match `expected`. Never matches receipt IDs.
+    fn cancel_wait_if_matches(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _expected: &AutomationWaitRecord,
+        _now_ms: i64,
+    ) -> PortResult<Option<AutomationWaitRecord>> {
+        Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "conditional wait cancel unsupported",
+        ))
+    }
     fn get_receipt(
         &self,
         scope: &AutomationWorkspaceScope,

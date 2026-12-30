@@ -48,6 +48,7 @@ use super::{
 use crate::catalog_sync::WorkspaceCatalogCoordinator;
 use crate::e2ee_runtime::{ROOST_WRITER_OWNER, turn_execution_content};
 use crate::error::map_client_err;
+use crate::host_bridge::{EncryptedTurnAction, EncryptedTurnTarget};
 use crate::rooms::{json_from_wire_value, session_doc_id, session_roost_id};
 use crate::roost_index_client::{
     clear_room_unconfirmed_uploads_matching, ensure_client_roost_index_caught_up,
@@ -768,7 +769,7 @@ pub(crate) struct AtomicRoostWriteResult {
     pub replayed: bool,
 }
 
-async fn read_recorded_once_turn_id(
+pub(crate) async fn read_recorded_once_turn_id(
     roost: &RoostHandle,
     key_b64: &str,
 ) -> PortResult<Option<String>> {
@@ -1255,6 +1256,31 @@ pub(crate) struct RoostSendTurnContext<'a> {
     pub background_task_id: Option<&'a str>,
 }
 
+impl EncryptedTurnTarget<'_> {
+    pub(crate) fn matches(&self, ctx: &RoostSendTurnContext<'_>) -> bool {
+        self.workspace == ctx.ws
+            && self.session == ctx.sid
+            && self.account == ctx.user_id
+            && self.machine == ctx.target_machine_id
+    }
+
+    fn require_current(&self, ctx: &RoostSendTurnContext<'_>) -> PortResult<()> {
+        if !self.matches(ctx)
+            || !self.current(ctx.runtime.e2ee_engine().as_ref())
+            || ctx.runtime.read_only_offline()
+            || ctx.runtime.workspace_read_only_for(ctx.ws)
+            || ctx.runtime.is_workspace_receive_halted(ctx.ws)
+            || !ctx.runtime.workspace_remote_attached(ctx.ws)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_target_changed",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Returns `true` only when `cur_tid` projects as an active, non-terminal user turn in Roost
 /// (not `handled`/`canceled`/`cancelled`/`failed`/`delivery_unknown`, not an applied steer, and
 /// without an authoritative completed assistant reply). `cur_tid` must be the authoritative primary
@@ -1471,6 +1497,25 @@ pub(crate) async fn should_queue_roost_send_turn(
 pub(crate) async fn send_roost_direct_turn(
     ctx: RoostSendTurnContext<'_>,
 ) -> PortResult<SendTurnResult> {
+    send_bound_roost_turn(ctx, None).await
+}
+
+/// The history observation is required until the batch starts. The batch
+/// may itself retire that observation before its receipt is persisted.
+pub(crate) struct EncryptedSubmission<'a> {
+    pub target: &'a EncryptedTurnTarget<'a>,
+    pub writer: &'a str,
+    pub observed: &'a (dyn Fn() -> bool + Sync),
+    pub started: &'a mut bool,
+}
+
+/// A bound desktop command must remain on its authenticated encrypted
+/// target through activation. Once the local batch starts even a transport
+/// error is ambiguous. Only the original sealed turn may resolve it.
+pub(crate) async fn send_bound_roost_turn(
+    ctx: RoostSendTurnContext<'_>,
+    encrypted_input: Option<EncryptedSubmission<'_>>,
+) -> PortResult<SendTurnResult> {
     let (owner_b64, owner_hex) = load_roost_writer_identity(ctx.runtime).await?;
     let normalized_cfg =
         normalize_roost_input_config(ctx.input_config, ctx.composed_text, ctx.meta_fields);
@@ -1490,19 +1535,48 @@ pub(crate) async fn send_roost_direct_turn(
     });
     let envelope = build_lody_message_envelope(&ctx.turn_id, "primary", &roost_entry);
     let key_b64 = roost_binding_key_b64("message", &ctx.turn_id, "primary");
-    let write_res =
-        atomic_write_and_seal_roost_turn(ctx.ns, ctx.ws, ctx.sid, &owner_b64, &key_b64, &envelope)
-            .await?;
+    let roost = ctx.ns.roost(session_roost_id(ctx.ws, ctx.sid));
+    let parents = latest_sealed_parent(&roost).await;
+    let target = encrypted_input.as_ref().map(|input| input.target);
+    if let Some(input) = encrypted_input {
+        let target = input.target;
+        if ctx.e2ee_intent.is_none_or(str::is_empty) || normalized_cfg != *ctx.input_config {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_intent_missing",
+            ));
+        }
+        target.require_current(&ctx)?;
+        target.verify(ctx.runtime.e2ee_engine().as_ref()).await?;
+        super::roost_access::pregate_workspace_write(ctx.runtime, ctx.ws).await?;
+        let (_, fields) = load_session_meta_fields_cas(ctx.runtime, ctx.ws, ctx.sid).await?;
+        if fields != *ctx.meta_fields || owner_hex != input.writer || !(input.observed)() {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "cloud_input_changed",
+            ));
+        }
+        target.require_current(&ctx)?;
+        *input.started = true;
+    }
+    let write_res = atomic_write_and_seal_roost_turn_with_parents(
+        ctx.ns, ctx.ws, ctx.sid, &owner_b64, &key_b64, &envelope, parents,
+    )
+    .await?;
 
     // Immediately fence the sealed turn as uncertain before any secondary write so a post-seal
     // failure can never leak `NotSent` on retry (`INV-4`, `REQ-WRITE-08`).
     ctx.session_coord
         .mark_uncertain_input(ctx.sid, ctx.turn_id.clone());
+    if let Some(target) = target {
+        target.require_current(&ctx)?;
+    }
     let remote_configured = ctx.session_coord.is_remote_configured();
-    let encrypted = matches!(
-        ctx.runtime.e2ee_engine().workspace_security_mode(ctx.ws),
-        WorkspaceSecurityMode::Encrypted { .. }
-    );
+    let encrypted = target.is_some()
+        || matches!(
+            ctx.runtime.e2ee_engine().workspace_security_mode(ctx.ws),
+            WorkspaceSecurityMode::Encrypted { .. }
+        );
     let upload_tracker = RoostPendingUploadTracker::begin(
         ctx.runtime,
         ctx.ns,
@@ -1518,6 +1592,9 @@ pub(crate) async fn send_roost_direct_turn(
     .await?;
     // Persist `humanInputReceipts` strictly against local SQLite after seal (zero extra post-seal
     // network pull); finalize tracker and return `Unknown` cleanly on CAS error.
+    if let Some(target) = target {
+        target.require_current(&ctx)?;
+    }
     let receipt_doc = match persist_roost_control_receipt(
         ctx.doc,
         ReadMode::LocalOnly,
@@ -1596,6 +1673,10 @@ pub(crate) async fn send_roost_direct_turn(
         write_res.turn_id_hex.clone()
     };
 
+    if let Some(target) = target {
+        target.verify(ctx.runtime.e2ee_engine().as_ref()).await?;
+        target.require_current(&ctx)?;
+    }
     Box::pin(publish_roost_latest_user_msg_cas(
         ctx.runtime,
         ctx.ws,
@@ -1634,8 +1715,26 @@ pub(crate) async fn send_roost_direct_turn(
     ctx.session_coord
         .clear_uncertain_input(ctx.sid, &ctx.turn_id);
     let mut rpc_accepted = Some(false);
-    if !ctx.target_machine_id.is_empty()
-        && let Ok(reply) = best_effort_feature_rpc(
+    let activation = if let Some(target) = target {
+        target.require_current(&ctx)?;
+        match ctx.runtime.host_bridge_ref().remote_machine_rpc() {
+            Some(rpc) => rpc
+                .send_encrypted_turn(
+                    target,
+                    EncryptedTurnAction::Dispatch {
+                        id: &ctx.turn_id,
+                        timestamp: ctx.iso,
+                        config: &normalized_cfg,
+                    },
+                )
+                .await?
+                .map(|reply| reply.result),
+            None => return Err(PortError::capability_unavailable("encrypted_turn")),
+        }
+    } else if ctx.target_machine_id.is_empty() {
+        None
+    } else {
+        best_effort_feature_rpc(
             ctx.runtime,
             ctx.ws,
             ctx.target_machine_id,
@@ -1649,7 +1748,9 @@ pub(crate) async fn send_roost_direct_turn(
             }),
         )
         .await
-    {
+        .ok()
+    };
+    if let Some(reply) = activation {
         let accepted = reply.get("accepted").and_then(Value::as_bool) == Some(true);
         if accepted {
             ctx.session_coord

@@ -700,3 +700,46 @@ test('host/auth-token reuses getCachedBootstrapSession when available and bypass
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+void test('host/next-personal-pairing resolves exact owner connection and returns fixed non-secret error codes', async (t) => {
+  const options = { ...(await profile(t)), safeStorage: keychain() }
+  const seen = []
+  const fakeOwner = { id: 1 }
+  const ac = new AbortController()
+  const handlers = createHostRequestHandlers({
+    ...options,
+    nextPersonalPairing: {
+      resolveOwner: (connectionId) =>
+        connectionId === 'conn-win-1' ? { owner: fakeOwner, signal: ac.signal } : null,
+      handler: {
+        handle: async (params, owner, signal) => {
+          seen.push({ params, owner, signal })
+          if (params.attemptId === 'att-secret-err') {
+            throw new Error('leaked-pairing-secret-value')
+          }
+          if (params.attemptId === 'att-scan-unavail') {
+            throw new Error('pairing_scan_unavailable')
+          }
+          return { attemptId: params.attemptId, action: 'shown' }
+        }
+      }
+    }
+  })
+  const handler = handlers['host/next-personal-pairing']
+  assert.ok(handler)
+
+  await assert.rejects(() => handler({ connectionId: 'conn-unknown', attemptId: 'a1' }), /Invalid/)
+  const ok = await handler({ connectionId: 'conn-win-1', attemptId: 'att-ok' })
+  assert.deepEqual(ok, { attemptId: 'att-ok', action: 'shown' })
+  assert.equal(seen[0].owner, fakeOwner)
+  assert.equal(seen[0].signal, ac.signal)
+
+  await assert.rejects(
+    () => handler({ connectionId: 'conn-win-1', attemptId: 'att-scan-unavail' }),
+    (err) => err.message === 'pairing_scan_unavailable'
+  )
+  await assert.rejects(
+    () => handler({ connectionId: 'conn-win-1', attemptId: 'att-secret-err' }),
+    (err) => err.message === 'pairing_unavailable' && !err.message.includes('secret')
+  )
+})

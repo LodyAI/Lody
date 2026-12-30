@@ -8,7 +8,9 @@ use lody_ports::{
     DataPlaneRoom, DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn,
     LoroSessionDocMutation, MachineId, PortError, PortErrorKind, PortResult, SessionId, TurnId,
     WorkspaceId,
-    data_plane::{LocalDraftChange, LocalQueueOp, LocalQueueState},
+    data_plane::{
+        LocalDraftChange, LocalDraftEdit, LocalQueueEditOp, LocalQueueOp, LocalQueueState,
+    },
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
@@ -266,6 +268,20 @@ impl Session<'_> {
     fn op(&self, input: &str, op: LocalQueueOp<'_>) -> PortResult<LocalQueueState> {
         self.data
             .local_roost_queue_op(self.ws, &self.sid.0, self.uid, input, op)
+    }
+
+    fn queue_edited(&self, drain: bool) {
+        let now = self.daemon.deps.clock.now_epoch_ms().as_i64();
+        let patch = BTreeMap::from([("messageQueueUpdatedAt".to_string(), json!(now))]);
+        self.data
+            .update_loro_session_meta_fields(self.ws, &self.sid.0, &patch)
+            .log_warn_if_err("runtime.local_input_meta");
+        self.runner
+            .notify_room_changed(self.ws, &DataPlaneRoom::Meta);
+        if drain {
+            self.runner
+                .schedule_session_drain(self.ws.clone(), self.sid.0.clone());
+        }
     }
 
     fn changed(&self, queue: bool) {
@@ -615,6 +631,67 @@ impl LocalRoostSubmission<'_> {
             }
             s.changed(true);
             Ok(true)
+        })
+        .await
+    }
+
+    /// CAS-protected edit lock, save, and cancel for an owned local queue draft.
+    pub async fn edit_queue(
+        self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        input: TurnId,
+        cid: String,
+        edit: LocalDraftEdit,
+    ) -> PortResult<Value> {
+        self.write(caller, machine, move |s, _permit| {
+            let now_ms = s.daemon.deps.clock.now_epoch_ms().as_u64();
+            let is_start = matches!(edit, LocalDraftEdit::Start { .. });
+            let op = match &edit {
+                LocalDraftEdit::Start {
+                    edit_token,
+                    allow_replay,
+                } => LocalQueueEditOp::Start {
+                    cid: &cid,
+                    edit_token,
+                    allow_replay: *allow_replay,
+                    now_ms,
+                },
+                LocalDraftEdit::Save {
+                    edit_token,
+                    expected_started_at,
+                    expected_version,
+                    text,
+                } => LocalQueueEditOp::Save {
+                    cid: &cid,
+                    edit_token,
+                    expected_started_at: *expected_started_at,
+                    expected_version,
+                    text,
+                    now_ms,
+                },
+                LocalDraftEdit::Cancel {
+                    edit_token,
+                    expected_started_at,
+                } => LocalQueueEditOp::Cancel {
+                    cid: &cid,
+                    edit_token,
+                    expected_started_at: *expected_started_at,
+                    now_ms,
+                },
+            };
+            let result = s
+                .data
+                .local_roost_queue_edit(s.ws, &s.sid.0, s.uid, &input.0, op)?;
+            let replayed = result.get("replayed").and_then(Value::as_bool) == Some(true);
+            if !replayed {
+                // Only update messageQueueUpdatedAt (never lastActivityAt/lastMessageAt),
+                // and only schedule drain when unlocking a non-paused draft.
+                let drain =
+                    !is_start && result.get("paused").and_then(Value::as_bool) == Some(false);
+                s.queue_edited(drain);
+            }
+            Ok(result)
         })
         .await
     }

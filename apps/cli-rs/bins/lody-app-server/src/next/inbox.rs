@@ -1,4 +1,4 @@
-//! Bounded, owner-scoped inbox operations and automation inspection/cancel for
+//! Bounded, owner-scoped inbox operations and read-only automation inspection for
 //! Lody Next Desktop. Reuses the existing `DaemonRuntime` owners directly:
 //! never writes parallel storage, never pulls all rows to paginate in memory,
 //! never registers or executes new automations, and preserves unknown statuses.
@@ -84,9 +84,6 @@ enum InboxRequest {
     AutomationShow {
         item_id: String,
     },
-    AutomationCancel {
-        item_id: String,
-    },
     AutomationSettings {
         session_id: SessionId,
     },
@@ -115,9 +112,6 @@ enum ValidatedOp {
     AutomationShow {
         item_id: String,
     },
-    AutomationCancel {
-        item_id: String,
-    },
     AutomationSettings {
         session_id: SessionId,
     },
@@ -131,7 +125,6 @@ impl ValidatedOp {
             Self::OperationCancel { .. } => "operationCancel",
             Self::ActivitiesList { .. } => "activitiesList",
             Self::AutomationShow { .. } => "automationShow",
-            Self::AutomationCancel { .. } => "automationCancel",
             Self::AutomationSettings { .. } => "automationSettings",
         }
     }
@@ -143,15 +136,12 @@ impl ValidatedOp {
             | Self::OperationCancel { session_id, .. }
             | Self::AutomationSettings { session_id } => Some(session_id),
             Self::ActivitiesList { session_id, .. } => session_id.as_ref(),
-            Self::AutomationShow { .. } | Self::AutomationCancel { .. } => None,
+            Self::AutomationShow { .. } => None,
         }
     }
 
     const fn requires_writable(&self) -> bool {
-        matches!(
-            self,
-            Self::OperationCancel { .. } | Self::AutomationCancel { .. }
-        )
+        matches!(self, Self::OperationCancel { .. })
     }
 }
 
@@ -231,9 +221,6 @@ impl InboxRequest {
                 })
             }
             Self::AutomationShow { item_id } => Ok(ValidatedOp::AutomationShow {
-                item_id: validate_id(&item_id, MAX_ID_BYTES)?,
-            }),
-            Self::AutomationCancel { item_id } => Ok(ValidatedOp::AutomationCancel {
                 item_id: validate_id(&item_id, MAX_ID_BYTES)?,
             }),
             Self::AutomationSettings { session_id } => Ok(ValidatedOp::AutomationSettings {
@@ -478,7 +465,7 @@ fn project_automation_response(
                 .map(|arr| {
                     arr.iter()
                         .take(MAX_LIMIT)
-                        .map(|v| sanitize_value(v, 0))
+                        .map(super::automation::activity_summary)
                         .collect()
                 })
                 .unwrap_or_else(Vec::new);
@@ -500,14 +487,6 @@ fn project_automation_response(
             }
             Ok(Value::Object(out))
         }
-        "automationShow" => Ok(json!({
-            "op": op,
-            "item": sanitize_value(&payload, 0),
-        })),
-        "automationCancel" => Ok(json!({
-            "op": op,
-            "result": sanitize_value(&payload, 0),
-        })),
         "automationSettings" => Ok(json!({
             "op": op,
             "sessionId": sid.map(|s| s.0.as_str()).unwrap_or_default(),
@@ -565,17 +544,12 @@ fn build_query_or_command(ws: &WorkspaceId, op: &ValidatedOp) -> Result<Option<A
             limit: *limit,
             before: before.clone(),
         })),
-        ValidatedOp::AutomationShow { item_id } => Ok(Some(AppQuery::AutomationShow {
-            workspace_id: ws.clone(),
-            invoking_session_id: None,
-            item_id: item_id.clone(),
-        })),
         ValidatedOp::AutomationSettings { session_id } => Ok(Some(AppQuery::AutomationSettings {
             workspace_id: ws.clone(),
             invoking_session_id: None,
             target_session_id: Some(session_id.clone()),
         })),
-        ValidatedOp::OperationCancel { .. } | ValidatedOp::AutomationCancel { .. } => Ok(None),
+        ValidatedOp::OperationCancel { .. } | ValidatedOp::AutomationShow { .. } => Ok(None),
     }
 }
 
@@ -591,36 +565,26 @@ fn build_command(ws: &WorkspaceId, op: &ValidatedOp) -> Option<AppCommand> {
                 operation_id: operation_id.clone(),
             },
         }),
-        ValidatedOp::AutomationCancel { item_id } => Some(AppCommand::AutomationCancel {
-            workspace_id: ws.clone(),
-            invoking_session_id: None,
-            item_id: item_id.clone(),
-        }),
         _ => None,
     }
 }
 
-fn extract_returned_session_id(response: &AppResponse) -> Option<SessionId> {
-    let AppResponse::AutomationResult { payload } = response else {
-        return None;
-    };
-    payload
-        .get("sessionId")
-        .or_else(|| payload.get("targetSessionId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| SessionId(s.to_owned()))
-}
-
 impl Host {
-    /// Handles `nextInbox` reads and cancels against the daemon's real Inbox
-    /// and Automation owners on the authenticated local window.
+    /// Only an MCP operation owned by the invoking session can be cancelled here.
     pub(super) async fn inbox(&self, data: Value) -> Result<Value, Error> {
         if CAPS.role != ClientRole::UiClient {
             return Err(Error::Unauthorized);
         }
         let req: InboxRequest = parse(data)?;
         let op = req.validate()?;
+        if let ValidatedOp::AutomationShow { item_id } = &op {
+            // Use the same owner check, session visibility and field allowlist
+            // as nextAutomation. A wait may contain an executable program.
+            let detail =
+                Box::pin(self.automation(json!({ "op": "show", "itemId": item_id }))).await?;
+            let item = detail.get("item").ok_or(Error::Unconfirmed)?;
+            return wire(json!({ "op": op.name(), "item": item }));
+        }
         self.verify().await?;
         if let Some(sid) = op.target_session() {
             let meta = self.session(sid)?;
@@ -658,8 +622,6 @@ impl Host {
         self.verify().await?;
         if let Some(sid) = op.target_session() {
             self.session(sid)?;
-        } else if let Some(sid) = extract_returned_session_id(&response) {
-            self.session(&sid)?;
         }
 
         let out = match op.name() {

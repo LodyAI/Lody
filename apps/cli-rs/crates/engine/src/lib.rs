@@ -21,6 +21,7 @@ mod schedules_mutations;
 mod session_loro;
 mod session_read;
 mod sorbet_capabilities;
+pub mod storage_lifecycle;
 mod workspace_bundle;
 
 pub use at_rest::AtRestKeyRegistry;
@@ -32,3 +33,4 @@ pub use memory_budget::{
 pub use projects::FlockProjectStore;
 pub use repo_client::{ExecutionIntentAuthority, RepoEngineClient};
 pub use schedules::EngineScheduleRepo;
+pub use storage_lifecycle::{StorageLifecycleState, StoragePauseReport, SuspendMemoryBudget};

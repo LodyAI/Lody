@@ -767,6 +767,8 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
 /// Manages in-place enable/disable/status transitions of the `lody-daemon` subsystem
 /// (`Run local agent` switch) without interrupting `UiClient` sync or browsing.
 pub struct AgentSubsystemController {
+    #[cfg(feature = "desktop-next")]
+    server_instance_id: String,
     state: RwLock<SubsystemState>,
     factory: Option<Arc<dyn DaemonSubsystemFactory>>,
     transition_lock: AsyncMutex<()>,
@@ -881,6 +883,8 @@ impl AgentSubsystemController {
         };
         let (test_active_turns, _) = tokio::sync::watch::channel(0);
         Self {
+            #[cfg(feature = "desktop-next")]
+            server_instance_id: uuid::Uuid::new_v4().to_string(),
             state: RwLock::new(initial_state),
             factory: None,
             transition_lock: AsyncMutex::new(()),
@@ -894,6 +898,8 @@ impl AgentSubsystemController {
     pub fn with_factory(factory: Arc<dyn DaemonSubsystemFactory>) -> Self {
         let (test_active_turns, _) = tokio::sync::watch::channel(0);
         Self {
+            #[cfg(feature = "desktop-next")]
+            server_instance_id: uuid::Uuid::new_v4().to_string(),
             state: RwLock::new(SubsystemState::Disabled),
             factory: Some(factory),
             transition_lock: AsyncMutex::new(()),
@@ -1013,6 +1019,14 @@ impl AgentSubsystemController {
             ));
         }
         let _guard = self.transition_lock.lock().await;
+        self.enable_locked(None).await?;
+        self.status(epoch).await
+    }
+
+    async fn enable_locked(
+        &self,
+        post_start_check: Option<&(dyn Fn() -> PortResult<()> + Sync)>,
+    ) -> PortResult<()> {
         if self.is_closed() {
             *self.state.write() = SubsystemState::Closed;
             return Err(PortError::new(
@@ -1021,8 +1035,7 @@ impl AgentSubsystemController {
             ));
         }
         if self.is_enabled() {
-            let active_turns = self.active_agent_turns().await;
-            return self.status_snapshot(epoch, active_turns);
+            return Ok(());
         }
 
         *self.state.write() = SubsystemState::Enabling;
@@ -1044,6 +1057,24 @@ impl AgentSubsystemController {
                         PortErrorKind::Unavailable,
                         "agentSubsystem closed while starting daemon",
                     ));
+                }
+                if let Some(check) = post_start_check
+                    && let Err(err) = check()
+                {
+                    if let Some(started) = started_guard.take() {
+                        Self::shutdown_started_daemon(
+                            started,
+                            Duration::from_millis(DEFAULT_AGENT_SUBSYSTEM_DRAIN_MS),
+                        )
+                        .await;
+                    }
+                    let next = if self.is_closed() {
+                        SubsystemState::Closed
+                    } else {
+                        SubsystemState::Disabled
+                    };
+                    transition_guard.commit(next);
+                    return Err(err);
                 }
                 let machine_id = match started_guard.runtime_ref() {
                     Some(runtime) => runtime
@@ -1075,6 +1106,24 @@ impl AgentSubsystemController {
                         PortErrorKind::Unavailable,
                         "agentSubsystem closed while starting daemon",
                     ));
+                }
+                if let Some(check) = post_start_check
+                    && let Err(err) = check()
+                {
+                    if let Some(started) = started_guard.take() {
+                        Self::shutdown_started_daemon(
+                            started,
+                            Duration::from_millis(DEFAULT_AGENT_SUBSYSTEM_DRAIN_MS),
+                        )
+                        .await;
+                    }
+                    let next = if self.is_closed() {
+                        SubsystemState::Closed
+                    } else {
+                        SubsystemState::Disabled
+                    };
+                    transition_guard.commit(next);
+                    return Err(err);
                 }
                 let Some(StartedDaemonSubsystem {
                     runtime,
@@ -1142,8 +1191,7 @@ impl AgentSubsystemController {
         }
         // State is already committed to Enabled above; disarm the rollback guard.
         transition_guard.committed = true;
-        let active_turns = self.active_agent_turns().await;
-        self.status_snapshot(epoch, active_turns)
+        Ok(())
     }
 
     /// Disables and drains the local `lody-daemon` subsystem in-place without affecting `UiClient`.
@@ -1166,7 +1214,7 @@ impl AgentSubsystemController {
         self.status_snapshot(epoch, active_turns)
     }
 
-    async fn disable_locked(&self, mark_closed: bool, turn_drain_budget: Option<Duration>) {
+    async fn disable_locked(&self, mark_closed: bool, turn_drain_budget: Option<Duration>) -> bool {
         enum DisablingTransition {
             Active(Box<EnabledDaemon>),
             Closed,
@@ -1192,7 +1240,7 @@ impl AgentSubsystemController {
             }
         };
         let DisablingTransition::Active(entry) = transition else {
-            return;
+            return true;
         };
 
         let mut transition_guard = StateTransitionGuard::arm(self, false, mark_closed);
@@ -1217,9 +1265,11 @@ impl AgentSubsystemController {
         }
 
         let ipc_budget = Duration::from_millis(DEFAULT_AGENT_SUBSYSTEM_DRAIN_MS);
-        if let Some(ipc_handle) = entry.ipc_handle
-            && !ipc_handle.shutdown(ipc_budget).await
-        {
+        let ipc_retired = match entry.ipc_handle {
+            Some(ipc) => ipc.shutdown(ipc_budget).await,
+            None => true,
+        };
+        if !ipc_retired {
             lody_telemetry::tracing::debug!(
                 budget_ms = ipc_budget.as_millis() as u64,
                 "agentSubsystem IPC handle shutdown exceeded default drain budget"
@@ -1242,6 +1292,7 @@ impl AgentSubsystemController {
             SubsystemState::Disabled
         };
         transition_guard.commit(final_state);
+        ipc_retired
     }
 
     /// Queries the current `agentSubsystem` status.
@@ -2053,6 +2104,9 @@ pub struct AppServerAssemblyConfig {
     pub e2ee_verifier: Option<Arc<dyn LedgerVerifier>>,
     pub initial_agent_subsystem_enabled: bool,
     pub desktop_host_managed: bool,
+    /// A spawning host delivered the secret on its private stdin pipe.
+    #[cfg(feature = "desktop-next")]
+    pub spawned_desktop_host: bool,
     pub daemon_config: DaemonSubsystemConfig,
 }
 
@@ -2084,6 +2138,8 @@ impl AppServerAssemblyConfig {
             e2ee_verifier: None,
             initial_agent_subsystem_enabled: true,
             desktop_host_managed: false,
+            #[cfg(feature = "desktop-next")]
+            spawned_desktop_host: false,
             daemon_config,
         }
     }
@@ -2459,6 +2515,8 @@ pub async fn build_assembled_server_state(
     let host_bridge: Arc<dyn ClientHostBridge> = desktop_host_bridge.clone();
     // Unlock supplies legacy decryption keys before the owned hub opens a namespace.
     let at_rest_keys = AtRestKeyRing::new();
+    #[cfg(feature = "desktop-next")]
+    let mut owned_identity = None;
     let (repo_client, owned_in_process_repo_client, owned_engine_hub, shared_engine_hub) =
         match config.repo_client {
             Some(client) => (client, None, None, daemon_config.in_memory_hub.clone()),
@@ -2477,6 +2535,10 @@ pub async fn build_assembled_server_state(
                             })
                             .with_clock(Arc::clone(&config.clock));
                         let machine_id = identity_store.get_or_create_machine_id()?;
+                        #[cfg(feature = "desktop-next")]
+                        {
+                            owned_identity = Some(Arc::new(identity_store));
+                        }
                         // One-time full VACUUM (NONE -> INCREMENTAL) must run before opening
                         // LoroEngineHub because loro-repo-storage uses a 5 s busy_timeout and
                         // does not retry SQLITE_BUSY on commits.
@@ -2489,6 +2551,8 @@ pub async fn build_assembled_server_state(
                             machine_id,
                             migration_provider(Arc::clone(&at_rest_keys)),
                         )?;
+                        #[cfg(feature = "desktop-next")]
+                        hub.set_clock(Arc::clone(&config.clock));
                         daemon_config.in_memory_hub = Some(Arc::clone(&hub));
                         (Arc::clone(&hub), Some(hub))
                     }
@@ -2568,6 +2632,22 @@ pub async fn build_assembled_server_state(
     } else {
         None
     };
+    #[cfg(all(feature = "desktop-next", feature = "connected"))]
+    let next_cloud = crate::next::cloud::Directory::new(
+        config.desktop_host_managed
+            && connected_e2ee_profile.is_some()
+            && config.e2ee_cloud_rpc.is_none()
+            && resolved_bearer_token.is_none(),
+        daemon_config
+            .host_env
+            .as_ref()
+            .filter(|env| env.data_dir == config.data_dir),
+        Arc::clone(&coordinator),
+        Arc::clone(&desktop_host_bridge),
+        connected_convex_control.as_deref(),
+        host_rpc.clone(),
+        Arc::clone(&config.clock),
+    );
     #[cfg(feature = "connected")]
     if config.desktop_host_managed && daemon_config.convex_control.is_none() {
         daemon_config.convex_control = connected_convex_control.clone();
@@ -2607,11 +2687,13 @@ pub async fn build_assembled_server_state(
     if daemon_config.host_bridge.is_none() {
         daemon_config.host_bridge = Some(Arc::clone(&host_bridge));
     }
+    #[cfg(feature = "desktop-next")]
+    let mut owned_e2ee_store = None;
     let e2ee_store: Arc<dyn E2eeStore> = match config.e2ee_store {
         Some(store) => store,
         None => {
             let db_path = config.data_dir.join("e2ee.sqlite3");
-            Arc::new(SqliteE2eeStore::open(&db_path).map_err(|e| {
+            let store = Arc::new(SqliteE2eeStore::open(&db_path).map_err(|e| {
                 PortError::new(
                     PortErrorKind::Internal,
                     format!(
@@ -2619,7 +2701,12 @@ pub async fn build_assembled_server_state(
                         db_path.display()
                     ),
                 )
-            })?)
+            })?);
+            #[cfg(feature = "desktop-next")]
+            {
+                owned_e2ee_store = Some(Arc::clone(&store));
+            }
+            store
         }
     };
 
@@ -2697,6 +2784,33 @@ pub async fn build_assembled_server_state(
     }
     let runner_control: RunnerControlConfig =
         (Some(Arc::clone(&control_backend)), has_backend_profile);
+    #[cfg(feature = "desktop-next")]
+    let host_lifecycle = {
+        #[cfg(feature = "connected")]
+        let cloud = next_cloud.is_some();
+        #[cfg(not(feature = "connected"))]
+        let cloud = false;
+        let local = desktop_next_allowed && !has_backend_profile;
+        let eligible = config.spawned_desktop_host
+            && config.desktop_host_managed
+            && daemon_config.desktop_host_managed
+            && !config.initial_agent_subsystem_enabled
+            && storage_lease
+                .as_ref()
+                .is_some_and(|lease| lease.mode() == StorageLeaseMode::OnlineHost)
+            && (local || cloud);
+        owned_identity
+            .zip(owned_e2ee_store)
+            .filter(|_| eligible)
+            .map(|(identity, store)| {
+                crate::host_lifecycle::HostLifecycle::new(
+                    identity,
+                    store,
+                    Arc::downgrade(&client_runtime),
+                    local,
+                )
+            })
+    };
     let client_port: Arc<dyn LodyClientPort> = client_runtime;
     let host_control = Arc::new(
         DefaultHostControlPort::new(config.data_dir.clone(), Arc::clone(&client_port))
@@ -2750,6 +2864,10 @@ pub async fn build_assembled_server_state(
         #[cfg(feature = "desktop-next")]
         desktop_next_allowed,
         #[cfg(feature = "desktop-next")]
+        host_lifecycle,
+        #[cfg(all(feature = "desktop-next", feature = "connected"))]
+        next_cloud,
+        #[cfg(feature = "desktop-next")]
         next_lists: Default::default(),
         tokens,
         coordinator,
@@ -2767,6 +2885,10 @@ pub async fn build_assembled_server_state(
         storage_lease,
     }))
 }
+
+#[cfg(feature = "desktop-next")]
+#[path = "agent_control.rs"]
+pub(crate) mod agent_control;
 
 #[cfg(test)]
 #[path = "assembly_tests.rs"]

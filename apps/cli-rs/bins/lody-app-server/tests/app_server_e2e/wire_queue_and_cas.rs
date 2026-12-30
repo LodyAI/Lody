@@ -1618,6 +1618,11 @@ async fn i8_method_catalog_all_client_to_server_methods_dispatch_without_drift()
             let _ = session.handle_text(&frame).await;
             let resp = drain_last_rpc_json_response(&outbound);
             assert_eq!(resp.id, RequestId::Number(req_num));
+            if lody_app_protocol::is_next_host_method(desc.method) {
+                // This standalone server has no negotiated Desktop Next owner.
+                assert_eq!(resp.error.unwrap().code, error_codes::FORBIDDEN);
+                continue;
+            }
             if let Some(err) = resp.error {
                 assert_ne!(
                     err.code,

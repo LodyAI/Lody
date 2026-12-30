@@ -510,6 +510,12 @@ function withSessionTokenInResponse(response: unknown, sessionToken: string | nu
   }
 }
 
+export type NextSignOutOwner = {
+  readonly userId: string
+  readonly token: string
+  readonly generation: number
+}
+
 export type BootstrapSession = {
   token: string
   /**
@@ -526,8 +532,10 @@ export class AuthService {
 
   constructor(
     onLoginState: (state: ElectronLoginState) => void = () => {},
-    onAuthenticated: () => void = () => {}
+    onAuthenticated: () => void = () => {},
+    options?: { siteOrigin?: string }
   ) {
+    const loginSiteOrigin = options?.siteOrigin
     this.login = new DesktopLogin({
       channel: desktopInstallationProfile.releaseChannel === 'nightly' ? 'nightly' : 'stable',
       openBrowser: async (query) => {
@@ -540,7 +548,10 @@ export class AuthService {
             'safeStorage.isEncryptionAvailable() returned false'
           )
         }
-        const url = new URL('/login', import.meta.env.VITE_SITE_URL || 'https://lody.ai')
+        const url = new URL(
+          '/login',
+          loginSiteOrigin || import.meta.env.VITE_SITE_URL || 'https://lody.ai'
+        )
         url.search = new URLSearchParams(query).toString()
         await shell.openExternal(url.toString(), { activate: true })
       },
@@ -562,6 +573,7 @@ export class AuthService {
             user: record?.user
           })
           this.authGeneration += 1
+          if (this.nextTransition === 'browser') this.nextTransition = null
           this.rememberSessionToken(session.session.token)
           this.lastResolvedSessionResponse = session
           this.verifiedCookie = null
@@ -569,7 +581,12 @@ export class AuthService {
           this.notifyCachedSessionIdentity()
           return session
         }),
-      publish: onLoginState,
+      publish: (state) => {
+        if (this.nextTransition === 'browser' && state.phase === 'error') {
+          this.nextTransition = 'retired'
+        }
+        onLoginState(state)
+      },
       authenticated: () => onAuthenticated(),
       reportFailure: ({ attemptId, phase, error, detail, cause }) => {
         console.error(
@@ -584,13 +601,96 @@ export class AuthService {
     })
   }
 
-  async startLogin(): Promise<void> {
+  // Next Cloud leaves the old account fenced once the writer is retired.
+  // Only a fresh successful exchange can make an account usable again.
+  private nextTransition: 'preparing' | 'browser' | 'retired' | { cookie: string } | null = null
+
+  isAccountRetiring(): boolean {
+    return this.nextTransition !== null
+  }
+
+  private retireNextAccount(transition: NonNullable<AuthService['nextTransition']>): void {
+    if (this.nextTransition && !(this.nextTransition === 'retired' && transition === 'preparing')) {
+      throw new Error('account_transition_pending')
+    }
+    this.nextTransition = transition
+    this.authGeneration += 1
+    for (const entry of this.inFlightSessionRequests.values()) entry.controller.abort()
+    this.clearInFlightSessionRequests()
+  }
+
+  async startLogin(retire?: () => Promise<void>): Promise<void> {
     if (isLocalPlatform()) throw new Error('Cloud authentication is unavailable in local mode')
     if (this.login.getState().phase === 'exchanging') return
-    this.authGeneration += 1
-    this.verifiedCookie = null
+    if (retire && this.nextTransition !== 'browser') {
+      const previous = this.nextTransition
+      this.retireNextAccount('preparing')
+      try {
+        await retire()
+        this.lastResolvedSessionResponse = null
+        this.lastKnownSessionToken = null
+        this.nextTransition = 'browser'
+      } catch (error) {
+        this.nextTransition = previous
+        throw error
+      }
+    } else {
+      this.authGeneration += 1
+      this.verifiedCookie = null
+    }
     await this.login.start()
   }
+
+  cancelNextLogin(revision: number): void {
+    const login = this.login.getState()
+    if (
+      this.nextTransition !== 'browser' ||
+      login.phase !== 'waiting' ||
+      !Number.isSafeInteger(revision) ||
+      revision !== login.revision
+    ) {
+      throw new Error('login_changed')
+    }
+    this.nextTransition = 'retired'
+    this.login.cancel()
+  }
+
+  async withNextSignOut(
+    revision: number | undefined,
+    action: (owner: NextSignOutOwner) => Promise<void>
+  ): Promise<void> {
+    const { userId, token } = readSessionFromResponse(this.lastResolvedSessionResponse)
+    const cookie = readSessionTokenFromCookieHeader(getElectronAuthCookieHeader())
+    const login = this.login.getState()
+    if (
+      !Number.isSafeInteger(revision) ||
+      revision !== login.revision ||
+      login.phase === 'waiting' ||
+      login.phase === 'exchanging' ||
+      !userId ||
+      !token ||
+      !cookie ||
+      (cookie !== token && !cookie.startsWith(`${token}.`))
+    )
+      throw new Error('account_changed')
+    const generation = this.authGeneration
+    this.retireNextAccount({ cookie })
+    try {
+      await action({ userId, token, generation })
+    } finally {
+      this.nextTransition = null
+    }
+  }
+
+  private checkSignOutCookie(): void {
+    if (
+      this.nextTransition &&
+      typeof this.nextTransition === 'object' &&
+      readSessionTokenFromCookieHeader(getElectronAuthCookieHeader()) !== this.nextTransition.cookie
+    )
+      throw new Error('account_changed')
+  }
+
   // The desktop renderer holds the working Better Auth session token in its own
   // localStorage (lody_auth_token) and passes it as a bearer on every auth IPC.
   // The main process has no other handle on it: under @better-auth/electron the
@@ -655,6 +755,7 @@ export class AuthService {
     generation: number
     source: 'network' | 'offline' | null
   } {
+    if (this.nextTransition) return { userId: null, generation: this.authGeneration, source: null }
     const resolved = readSessionFromResponse(this.lastResolvedSessionResponse).userId
     if (resolved) return { userId: resolved, generation: this.authGeneration, source: 'network' }
     const supplied = readBearerTokenFromInput(options)
@@ -686,6 +787,7 @@ export class AuthService {
    * cached renderer bearer's identity when an unrecognized cookie is present.
    */
   getVerifiedSessionAccountId(): string | null {
+    if (this.nextTransition) return null
     const resolved = readSessionFromResponse(this.lastResolvedSessionResponse)
     if (resolved.token && resolved.userId) return resolved.userId
     try {
@@ -775,6 +877,7 @@ export class AuthService {
   }
 
   async signOut(): Promise<void> {
+    this.checkSignOutCookie()
     this.authGeneration += 1
     this.lastResolvedSessionResponse = null
     this.clearInFlightSessionRequests()
@@ -783,6 +886,7 @@ export class AuthService {
     this.login.cancel()
     await this.enqueueAuthOperation(async () => {
       try {
+        this.checkSignOutCookie()
         await authClient.signOut()
       } finally {
         this.lastKnownSessionToken = null
@@ -794,6 +898,7 @@ export class AuthService {
 
   async getSessionToken(options?: unknown, signal?: AbortSignal): Promise<string | null> {
     signal?.throwIfAborted()
+    if (this.nextTransition) return null
     const explicitBearerToken = readBearerTokenFromInput(options)
     if (explicitBearerToken) {
       // A renderer-supplied bearer (localStorage `lody_auth_token`) can be stale
@@ -827,6 +932,7 @@ export class AuthService {
 
   /** Only ordinary host requests may reuse a recent, verified session cookie. */
   getCachedBootstrapSession(): BootstrapSession | null {
+    if (this.nextTransition) return null
     const verified = this.verifiedCookie
     if (!verified || verified.generation !== this.authGeneration) return null
     const now = Date.now()
@@ -843,6 +949,7 @@ export class AuthService {
 
   async getBootstrapSession(signal?: AbortSignal): Promise<BootstrapSession | null> {
     signal?.throwIfAborted()
+    if (this.nextTransition) return null
     const generation = this.authGeneration
     try {
       // Through this.getSession() (not the raw client) so CLI bootstrap gets
@@ -862,6 +969,7 @@ export class AuthService {
     }
 
     signal?.throwIfAborted()
+    if (this.nextTransition) return null
     const cookieToken = readSessionTokenFromCookieHeader(getElectronAuthCookieHeader())
     if (cookieToken) {
       if (generation !== this.authGeneration) return null
@@ -982,6 +1090,7 @@ export class AuthService {
 
   async getSession(options?: unknown, signal?: AbortSignal) {
     signal?.throwIfAborted()
+    if (this.nextTransition) return SIGNED_OUT_RESPONSE
     const generation = this.authGeneration
     const parsedOptions = parseSessionQueryOptions(options)
     let cookieAtStart: string | null = null

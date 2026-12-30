@@ -22,14 +22,18 @@ handoff_cargo() {
 }
 
 probe=(test --locked -p lody-conformance --test conformance)
-artifacts=$(mktemp)
-trap 'rm -f "$artifacts"' EXIT
+bin_artifacts=$(mktemp)
+acp_artifacts=$(mktemp)
+trap 'rm -f "$bin_artifacts" "$acp_artifacts"' EXIT
 pnpm --dir ../cli run dev:build &
 node_build=$!
-handoff_cargo bin build --locked -p lody --message-format=json-render-diagnostics >"$artifacts" &
+handoff_cargo bin build --locked -p lody -p lody-app-server \
+  --features lody-app-server/desktop-next \
+  --message-format=json-render-diagnostics >"$bin_artifacts" &
 rust_build=$!
 (
-  handoff_cargo test build --locked -p lody-scripted-acp
+  handoff_cargo test build --locked -p lody-scripted-acp \
+    --message-format=json-render-diagnostics >"$acp_artifacts"
   handoff_cargo test "${probe[@]}" --no-run
 ) &
 test_build=$!
@@ -40,16 +44,25 @@ for pid in "$node_build" "$rust_build" "$test_build"; do
 done
 if ((failed)); then exit 1; fi
 
-export LODY_CONFORMANCE_BASELINE_BIN="node $PWD/../cli/dist-dev/index.js"
 # A configured host target can change the output path. Only run the
-# executable Cargo identified in this build, including on a cache hit.
-LODY_CONFORMANCE_CANDIDATE_BIN=$(node -e '
-  const bins = require("node:fs").readFileSync(0, "utf8").trim().split("\n")
-    .map(line => JSON.parse(line))
-    .filter(x => x.reason === "compiler-artifact" && x.target.name === "lody" && x.executable);
-  if (bins.length !== 1) throw Error("Expected one local CLI from Cargo");
-  console.log(bins[0].executable);
-' <"$artifacts")
+# executables Cargo identified in this build, including on a cache hit.
+cargo_bin() {
+  local target_name="$1" artifact_file="$2"
+  node -e '
+    const name = process.argv[1];
+    const bins = require("node:fs").readFileSync(0, "utf8").trim().split("\n")
+      .filter(Boolean)
+      .map(line => JSON.parse(line))
+      .filter(x => x.reason === "compiler-artifact" && x.target?.name === name && x.executable);
+    if (bins.length !== 1) throw Error(`Expected one ${name} binary from Cargo, got ${bins.length}`);
+    console.log(bins[0].executable);
+  ' "$target_name" <"$artifact_file"
+}
+
+export LODY_CONFORMANCE_BASELINE_BIN="node $PWD/../cli/dist-dev/index.js"
+LODY_CONFORMANCE_CANDIDATE_BIN=$(cargo_bin lody "$bin_artifacts")
+LODY_APP_SERVER_BIN=$(cargo_bin lody-app-server "$bin_artifacts")
+LODY_SCRIPTED_ACP_BIN=$(cargo_bin lody-scripted-acp "$acp_artifacts")
 export LODY_CONFORMANCE_CANDIDATE_BIN
 result=$(handoff_cargo test "${probe[@]}" rust_first_shared_data_dir_handoff -- --ignored --exact) || {
   echo "$result" >&2
@@ -57,3 +70,8 @@ result=$(handoff_cargo test "${probe[@]}" rust_first_shared_data_dir_handoff -- 
 }
 echo "$result"
 grep -q '^test result: ok. 1 passed' <<<"$result"
+
+LODY_PARITY_RUST_BIN="$LODY_CONFORMANCE_CANDIDATE_BIN" \
+LODY_APP_SERVER_BIN="$LODY_APP_SERVER_BIN" \
+LODY_SCRIPTED_ACP_BIN="$LODY_SCRIPTED_ACP_BIN" \
+  node --import ../electron/scripts/node-test-ts-resolve.mjs parity-e2e/next-legacy-downgrade.mts

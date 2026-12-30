@@ -1,5 +1,8 @@
 //! Bounded paging and change watching for local plaintext Roost conversations.
 
+#[path = "cloud_roost.rs"]
+mod cloud;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -220,6 +223,7 @@ async fn project_batch(
     primaries: Vec<RoostPrimary>,
     mut linked: Vec<LinkedTurnIds>,
     local_owner_hex: Option<String>,
+    encrypted: bool,
 ) -> Result<Vec<ProjectedRoostEntry>, RoostReadError> {
     let mut linked_ids = Vec::new();
     let mut linked_seen = HashSet::new();
@@ -240,7 +244,7 @@ async fn project_batch(
     }
     let raw_entries = read_linked_entry_turns(roost, primaries, linked).await?;
     let opts = RoostProjectionOptions {
-        encrypted: false,
+        encrypted,
         local_owner_hex,
         suppressed_turn_ids: linked_suppressed,
         authoritative_primary_by_business_id: None,
@@ -255,11 +259,18 @@ async fn hot_page(
     boundary: Option<&str>,
     limit: usize,
     revision: u64,
+    encrypted: bool,
 ) -> Result<NextRoostPage, RoostReadError> {
-    let local_owner_hex = load_roost_writer_identity(window.runtime())
-        .await
-        .ok()
-        .map(|(_, hex)| hex);
+    let local_owner_hex = if encrypted {
+        // The read-only encrypted view never creates a writer identity or
+        // overlays an unverified local draft.
+        None
+    } else {
+        load_roost_writer_identity(window.runtime())
+            .await
+            .ok()
+            .map(|(_, hex)| hex)
+    };
     let mut selection = PrimarySelection::default();
     let mut scan_cursor = boundary.map(str::to_owned);
     let mut selected: Vec<(String, McTurnIndex)> = Vec::with_capacity(limit);
@@ -374,6 +385,7 @@ async fn hot_page(
             vec![primary.clone()],
             vec![LinkedTurnIds::single_state(newest)],
             local_owner_hex.clone(),
+            encrypted,
         )
         .await?;
         if recent.iter().any(|p| p.latest_state_turn_id.is_some()) {
@@ -403,7 +415,7 @@ async fn hot_page(
     }
     let mut projected = match probe {
         Some(recent) => recent,
-        None => project_batch(roost, primaries, linked, local_owner_hex).await?,
+        None => project_batch(roost, primaries, linked, local_owner_hex, encrypted).await?,
     };
     if reverse {
         projected.reverse();
@@ -488,6 +500,7 @@ impl DesktopWindow {
                         boundary.as_deref(),
                         limit,
                         rev_before,
+                        false,
                     )
                     .await
                     .map(Some);
@@ -534,7 +547,7 @@ impl DesktopWindow {
                     if indexed.is_err() {
                         lody_telemetry::tracing::warn!("Next history index corrupt on tail seek");
                     }
-                    cold_page(&open.roost, reverse, boundary.as_deref(), limit)
+                    cold_page(&open.roost, reverse, boundary.as_deref(), limit, false)
                         .await
                         .map_err(map_read_err)?
                 }

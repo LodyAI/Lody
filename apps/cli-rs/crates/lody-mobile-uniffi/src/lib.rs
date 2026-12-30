@@ -13,6 +13,9 @@ mod android_tls;
 pub mod attachments_ffi;
 pub mod callbacks;
 pub mod command_json;
+mod lifecycle;
+pub mod next;
+mod next_session;
 mod prod_backend;
 mod system_clock;
 pub mod today;
@@ -27,6 +30,15 @@ pub use callbacks::{
 };
 pub use command_json::{
     MOBILE_JSON_SCHEMA_VERSION, MobileJsonCommandEnvelope, MobileJsonReplyEnvelope,
+};
+pub use next::{
+    MobileNextAppend, MobileNextCall, MobileNextCapabilities, MobileNextClient,
+    MobileNextCompletion, MobileNextCoverage, MobileNextDetail, MobileNextError, MobileNextNotice,
+    MobileNextPage, MobileNextPageInfo, MobileNextRow, MobileNextSync, MobileNextUpdate,
+};
+pub use next_session::{
+    MobileNextDirectory, MobileNextHistoryPage, MobileNextInputOutcome, MobileNextInputState,
+    MobileNextInputTarget, MobileNextSession,
 };
 pub use today::{
     MobileTodayAppendSessionResult, MobileTodayBreadcrumb, MobileTodayCommand,
@@ -62,7 +74,7 @@ use loro_e2ee::SqliteE2eeStore;
 use loro_repo_client::{ClientOptions, RepoClient};
 use loro_repo_engine::{
     AtRestKey, AtRestKeyProvider, ContentProtector, LodyKeyringProtector, OpenDirOptions,
-    RepoEngine, SuspendMemoryBudget, SuspendOptions,
+    RepoEngine, SuspendMemoryBudget,
 };
 use prod_backend::{MobileConvexControlBackend, build_production_e2ee_engine};
 use serde_json::{Value, json};
@@ -114,6 +126,9 @@ struct ProductionStoragePlan {
 enum FacadePhase {
     Starting,
     Running { active: bool },
+    // The two stores are draining, or a release could not be confirmed.
+    // A concurrent start must never publish Ready over this state.
+    StorageUnavailable,
     Suspended,
     Degraded { reason: String },
 }
@@ -160,6 +175,9 @@ impl MobileFacadeState {
                     active_workspace: active_workspace.map(|w| w.0.clone()),
                 },
                 FacadePhase::Suspended => MobileClientStatus::Suspended,
+                FacadePhase::StorageUnavailable => MobileClientStatus::Degraded {
+                    reason: "unavailable: storage release unconfirmed".to_owned(),
+                },
                 FacadePhase::Degraded { reason } => MobileClientStatus::Degraded {
                     reason: reason.clone(),
                 },
@@ -215,6 +233,7 @@ impl MobileFacadeState {
 
 struct ClientLifecycleState {
     facade: MobileFacadeState,
+    next: next_session::Sessions,
     active_workspace: Option<WorkspaceId>,
     next_seq: Arc<AtomicU64>,
     lifecycle_gen: u64,
@@ -226,6 +245,7 @@ impl ClientLifecycleState {
     fn new(initial_workspace_id: Option<WorkspaceId>) -> Self {
         Self {
             facade: MobileFacadeState::Stopped,
+            next: next_session::Sessions::default(),
             active_workspace: initial_workspace_id,
             next_seq: Arc::new(AtomicU64::new(1)),
             lifecycle_gen: 0,
@@ -826,6 +846,12 @@ impl MobileLodyClient {
                 "mobile client is still starting",
             )),
             MobileFacadeState::Started(StartedFacade {
+                phase: FacadePhase::StorageUnavailable,
+                ..
+            }) => Err(MobileClientError::unavailable(
+                "mobile storage release unconfirmed; resume or retry suspension",
+            )),
+            MobileFacadeState::Started(StartedFacade {
                 phase: FacadePhase::Suspended,
                 ..
             }) => Err(MobileClientError::conflict(
@@ -935,25 +961,8 @@ impl MobileLodyClient {
             };
 
             let prepare_res: Result<PreparedProductionStart, MobileClientError> = (|| {
-                if self.repo_engine.lifecycle_state()
-                    == loro_repo_engine::EngineLifecycleState::Suspended
-                {
-                    self.tokio_runtime
-                        .block_on(self.repo_engine.resume())
-                        .map_err(|err| {
-                            MobileClientError::unavailable(format!(
-                                "RepoEngine::resume failed: {err}"
-                            ))
-                        })?;
-                }
+                self.resume_storage()?;
                 let plan = &self.production_plan;
-                if plan.e2ee_store.is_suspended() {
-                    plan.e2ee_store.resume_storage().map_err(|err| {
-                        MobileClientError::unavailable(format!(
-                            "SqliteE2eeStore::resume failed: {err}"
-                        ))
-                    })?;
-                }
 
                 let host_bridge_dyn: Arc<dyn ClientHostBridge> =
                     Arc::clone(&host_bridge) as Arc<dyn ClientHostBridge>;
@@ -1263,7 +1272,7 @@ impl MobileLodyClient {
                         ));
                     }
                     MobileFacadeState::Started(StartedFacade {
-                        phase: FacadePhase::Suspended,
+                        phase: FacadePhase::Suspended | FacadePhase::StorageUnavailable,
                         ..
                     }) => None,
                     MobileFacadeState::Started(started) => {
@@ -1323,6 +1332,9 @@ impl MobileLodyClient {
                 ..
             }) => {
                 *is_active = active;
+                if !active {
+                    state.next.invalidate();
+                }
             }
             MobileFacadeState::Started(_) => {}
         }
@@ -1331,57 +1343,49 @@ impl MobileLodyClient {
 
     /// Suspends background synchronization and drains in-flight work on the underlying `RepoEngine`.
     pub fn suspend(&self, drain_timeout_ms: u64) -> Result<(), MobileClientError> {
+        // Keep one absolute deadline for both stores. An expiration signal
+        // with zero remaining budget still has to attempt both releases.
+        let deadline = self
+            .system_clock
+            .deadline_after(Duration::from_millis(drain_timeout_ms.min(60_000)));
         let lifecycle_guard = self
             .lifecycle_op_lock
             .lock()
             .map_err(|_| MobileClientError::internal("lifecycle lock poisoned"))?;
-        {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            if state.facade.is_stopped() {
-                return Err(MobileClientError::conflict(
-                    "mobile client is stopped; cannot suspend",
-                ));
-            }
-        }
-
-        let report = self
-            .block_on_runtime(self.repo_engine.suspend(SuspendOptions {
-                drain_timeout: Duration::from_millis(drain_timeout_ms),
-                retain: SuspendMemoryBudget::MOBILE_BACKGROUND,
-            }))?
-            .map_err(|err| {
-                MobileClientError::unavailable(format!("RepoEngine::suspend failed: {err}"))
-            })?;
-        tracing::debug!(
-            evicted_rooms = report.evicted_rooms,
-            all_storage_released = report.all_storage_released,
-            "suspended mobile RepoEngine"
-        );
-        let deadline = self
-            .system_clock
-            .deadline_after(Duration::from_millis(drain_timeout_ms.max(100)));
-        self.production_plan
-            .e2ee_store
-            .suspend_storage(deadline)
-            .map_err(|err| {
-                MobileClientError::unavailable(format!("SqliteE2eeStore::suspend failed: {err}"))
-            })?;
-
-        let should_emit = {
+        let already_suspended = {
             let mut state = self
                 .state
                 .lock()
                 .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            state.facade.transition_to_suspended()
+            let MobileFacadeState::Started(started) = &mut state.facade else {
+                return Err(MobileClientError::conflict(
+                    "mobile client is stopped; cannot suspend",
+                ));
+            };
+            // A failed resume may have partially reacquired locks. Ask both
+            // owners again even when the last published status was suspended.
+            let already_suspended = matches!(started.phase, FacadePhase::Suspended);
+            started.phase = FacadePhase::StorageUnavailable;
+            state.next.invalidate();
+            already_suspended
+        };
+
+        let release = self.release_storage(deadline, SuspendMemoryBudget::MOBILE_BACKGROUND);
+        let status = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
+            if release.is_ok() {
+                state.facade.transition_to_suspended();
+            }
+            state.facade.to_mobile_status(None)
         };
         drop(lifecycle_guard);
-        if should_emit {
-            self.emit_status_event(MobileClientStatus::Suspended)?;
+        if !already_suspended || release.is_err() {
+            self.emit_status_event(status)?;
         }
-        Ok(())
+        release
     }
 
     /// Resumes a suspended mobile client facade and its underlying `RepoEngine` back into `Ready`.
@@ -1401,18 +1405,7 @@ impl MobileLodyClient {
                 ));
             }
         }
-        self.block_on_runtime(self.repo_engine.resume())?
-            .map_err(|err| {
-                MobileClientError::unavailable(format!("RepoEngine::resume failed: {err}"))
-            })?;
-        if self.production_plan.e2ee_store.is_suspended() {
-            self.production_plan
-                .e2ee_store
-                .resume_storage()
-                .map_err(|err| {
-                    MobileClientError::unavailable(format!("SqliteE2eeStore::resume failed: {err}"))
-                })?;
-        }
+        self.resume_storage()?;
         let has_runtime = self.attached_client_runtime()?.is_some();
         let active_ws = self.resolved_active_workspace();
         let next_status = {
@@ -1457,7 +1450,7 @@ impl MobileLodyClient {
         max_bytes: u64,
     ) -> Result<MobileMemoryTrimResult, MobileClientError> {
         {
-            let state = self
+            let mut state = self
                 .state
                 .lock()
                 .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
@@ -1466,6 +1459,7 @@ impl MobileLodyClient {
                     "mobile client is stopped; cannot trim memory",
                 ));
             }
+            state.next.trim();
         }
         let evicted = self.repo_engine.trim_memory(SuspendMemoryBudget {
             max_rooms: max_rooms as usize,
@@ -1494,6 +1488,7 @@ impl MobileLodyClient {
                 .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
             state.lifecycle_gen = state.lifecycle_gen.saturating_add(1);
             state.stop_gen = state.stop_gen.saturating_add(1);
+            state.next.invalidate();
             if let Some(cancel_tx) = state.start_cancel.take() {
                 cancel_tx.send_replace(true);
             }
@@ -1511,15 +1506,15 @@ impl MobileLodyClient {
         {
             task.abort();
         }
-        let mut first_err: Option<MobileClientError> = None;
-        if let Some(runtime) = self.attached_client_runtime()? {
-            match self.block_on_runtime(runtime.stop()) {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) if first_err.is_none() => first_err = Some(err.into()),
-                Err(err) if first_err.is_none() => first_err = Some(err),
-                _ => {}
-            }
-        }
+        let mut first_err = match self.attached_client_runtime() {
+            Ok(Some(runtime)) => match self.block_on_runtime(runtime.stop()) {
+                Ok(Ok(())) => None,
+                Ok(Err(err)) => Some(MobileClientError::from(err)),
+                Err(err) => Some(err),
+            },
+            Ok(None) => None,
+            Err(err) => Some(err),
+        };
         if let Ok(mut guard) = self.client_runtime.write() {
             *guard = None;
         }
@@ -1545,48 +1540,11 @@ impl MobileLodyClient {
             );
         }
 
-        match self.block_on_runtime(self.repo_engine.suspend(SuspendOptions {
-            drain_timeout: Duration::from_millis(2_000),
-            retain: SuspendMemoryBudget::EVICT_ALL,
-        })) {
-            Ok(Ok(report)) => {
-                tracing::debug!(
-                    evicted_rooms = report.evicted_rooms,
-                    all_storage_released = report.all_storage_released,
-                    directory_lock_released = report.directory_lock_released,
-                    "suspended mobile RepoEngine during stop"
-                );
-                if !report.all_storage_released && first_err.is_none() {
-                    first_err = Some(MobileClientError::unavailable(format!(
-                        "RepoEngine::suspend during stop failed to release storage for namespaces: {:?}",
-                        report.failed_namespaces
-                    )));
-                }
-            }
-            Ok(Err(loro_repo_engine::RepoError::Suspended)) => {}
-            Ok(Err(err)) => {
-                if first_err.is_none() {
-                    first_err = Some(MobileClientError::unavailable(format!(
-                        "RepoEngine::suspend during stop failed: {err}"
-                    )));
-                }
-            }
-            Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
-        }
-        if !self.production_plan.e2ee_store.is_suspended()
-            && let Err(err) = self.production_plan.e2ee_store.suspend_storage(
-                self.system_clock
-                    .deadline_after(Duration::from_millis(2_000)),
-            )
-            && first_err.is_none()
-        {
-            first_err = Some(MobileClientError::unavailable(format!(
-                "SqliteE2eeStore::suspend during stop failed: {err}"
-            )));
+        if let Err(error) = self.release_storage(
+            self.system_clock.deadline_after(Duration::from_secs(2)),
+            SuspendMemoryBudget::EVICT_ALL,
+        ) {
+            first_err.get_or_insert(error);
         }
 
         drop(lifecycle_guard);
@@ -1609,6 +1567,23 @@ impl MobileLodyClient {
     pub fn execute_json(&self, command_json: String) -> Result<String, MobileClientError> {
         self.ensure_ready()?;
         let command = parse_command_envelope(&command_json)?;
+        if let ClientCommand::Workspace {
+            action,
+            workspace_id,
+            ..
+        } = &command
+        {
+            let current = self.resolved_active_workspace();
+            if (action == "set_active" && workspace_id != &current)
+                || (action == "detach" && (workspace_id.is_none() || workspace_id == &current))
+            {
+                self.state
+                    .lock()
+                    .map_err(|_| MobileClientError::internal("client state lock poisoned"))?
+                    .next
+                    .invalidate();
+            }
+        }
         let runtime_action = match &command {
             ClientCommand::Extended {
                 namespace, action, ..

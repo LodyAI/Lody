@@ -11,6 +11,8 @@ pub mod cli;
 #[cfg(feature = "connected")]
 mod connected_rpc;
 pub mod diagnostics;
+#[cfg(feature = "desktop-next")]
+mod host_lifecycle;
 #[cfg(test)]
 #[path = "mock_convex_server.rs"]
 mod mock_convex_server;
@@ -175,6 +177,10 @@ pub fn build_server_state_with_data_dir_and_ports(
         data_dir,
         #[cfg(feature = "desktop-next")]
         desktop_next_allowed: false,
+        #[cfg(feature = "desktop-next")]
+        host_lifecycle: None,
+        #[cfg(all(feature = "desktop-next", feature = "connected"))]
+        next_cloud: None,
         #[cfg(feature = "desktop-next")]
         next_lists: Default::default(),
         tokens,

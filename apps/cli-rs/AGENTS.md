@@ -35,15 +35,16 @@ Ordinary remote Code Collab saves require encrypted parameters and explicit mach
 - Do not call `.clone()` merely to bypass the borrow checker. Consider borrowing (`&T` / slices) or `Rc` / `Arc` first; cloning small values or keeping a clean boundary is fine when deliberate.
 - Document public traits, types, and non-obvious invariants with `///` rustdoc, and reserve inline comments for concise non-obvious "why" rationale per the root repository rules.
 - Treat 3,000 lines as the single-file complexity ceiling; once any file exceeds 3,000 lines, refactor and split its responsibilities into smaller modules.
-- Write tests only for explicit business or logical assumptions independent of implementation mechanics—such as assumed maximum bounds, mutual-exclusion invariants where two states or events must never co-occur, or network-independence assumptions—and omit routine capability tests.
+- Write tests only for explicit business or logical assumptions independent of implementation mechanics—such as maximum bounds, mutual-exclusion invariants, or network independence—and omit routine capability tests.
 - Conformance sandboxes drive targets through external process boundaries with isolated `LODY_DATA_DIR` and `HOME` directories, use explicit file barriers instead of sleeps, and terminate spawned processes before teardown completes.
 - `parity-e2e/mobile-selfhost-server.mts` is the single authoritative Tier-2 self-host backend for mobile and E2EE end-to-end tests; extend it (or the `fake-cloud.mts` / `fake-e2ee-cloud.mts` layers it composes) instead of adding another hand-written fake cloud or standalone journey runner.
+- The mobile UniFFI host may bind the portable Next protocol and client SDK. Keep daemon, agent and desktop dependencies out of its graph.
 - Mobile and E2EE client crates keep two test tiers: fast in-crate pure tests without servers or network, and `lody-mobile-uniffi/tests/selfhost_e2e.rs` against that backend; do not add mid-tier integration tests built on hand-written mock HTTP servers.
 
 ## Pre-push checks and targeted testing
 
 - [Rust CI](../../.github/workflows/rust-lody-rs.yml) checks formatting, dependencies, Clippy, architecture and the [Next conversation tests](README.md#lody-next). Keep SDK and service separate and inject external capabilities. Production paths in both crates must remain panic-free.
-- Before pushing any change under `apps/cli-rs/`, run the local static gates (`fmt`, `clippy -D warnings`, `lody-arch-check`) and targeted tests covering every modified crate and critical code path. Prefer `cargo nextest run --manifest-path apps/cli-rs/Cargo.toml --locked ...` when `cargo-nextest` is installed (falling back to `cargo test`) for fast parallel execution. Do not rely on CI to execute Rust unit or integration tests, and report the exact local checks and targeted tests run.
+- Before pushing under `apps/cli-rs/`, run local static gates (`fmt`, `clippy -D warnings`, `lody-arch-check`) and targeted tests for every modified crate and critical path. Prefer `cargo nextest run --manifest-path apps/cli-rs/Cargo.toml --locked ...` (falling back to `cargo test`). Do not rely on CI for Rust tests; report exact checks run.
 - Keep local tests fast: seed large fixtures in batches rather than per-item commit loops, reuse cached workspace binaries (`--locked` + freshness stamp + cross-process lock) instead of repeatedly spawning `cargo build`, and use bounded waits or explicit signals rather than real sleeps or unbounded `yield_now` spins.
 
 ## Mobile and E2EE client hard invariants

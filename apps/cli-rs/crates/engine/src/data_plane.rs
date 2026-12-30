@@ -2202,6 +2202,31 @@ impl DataPlaneSyncPort for LoroEngineHub {
         Ok(state)
     }
 
+    fn local_roost_queue_edit(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        user_id: &str,
+        input_id: &str,
+        op: lody_ports::data_plane::LocalQueueEditOp<'_>,
+    ) -> PortResult<Value> {
+        let result = crate::session_loro::local_queue::edit(
+            self,
+            workspace_id,
+            session_id,
+            user_id,
+            input_id,
+            op,
+        )?;
+        self.notify_push_sink(
+            &workspace_id.0,
+            DataPlaneRoom::Doc {
+                doc_id: format!("session-{session_id}"),
+            },
+        );
+        Ok(result)
+    }
+
     fn restore_machine_document(
         &self,
         workspace_id: &WorkspaceId,

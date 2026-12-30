@@ -3,11 +3,10 @@ import { expect, type Page } from '../../../e2e/node_modules/@playwright/test'
 const wait = { timeout: 15000 }
 
 /**
- * Verifies the read-only `nextAutomation` panel (activities, scope toggle,
- * isolated detail lookup failure, and session settings) without disturbing
- * the active message composer draft.
+ * Both windows inspect the same wait persisted by the fixture daemon. Only
+ * the first cancellation can commit. Re-read to resolve the stale snapshot.
  */
-export async function verifyNextAutomation(page: Page): Promise<void> {
+export async function verifyNextAutomation(page: Page, other: Page, waitId: string): Promise<void> {
   const composer = page.getByTestId('next-input')
   const originalDraft = await composer.inputValue()
 
@@ -76,9 +75,40 @@ export async function verifyNextAutomation(page: Page): Promise<void> {
   await expect(activities.getByTestId('next-automation-activities-notice')).toHaveCount(0)
   await expect(settings.getByTestId('next-automation-settings-notice')).toHaveCount(0)
 
-  // Manual refresh clears transient errors and keeps composer draft intact.
+  await other.getByTestId('next-tool-more').click()
+  await other.getByTestId('next-tool-automation').click()
+  const second = other.getByTestId('next-automation-panel')
+  for (const view of [panel, second]) {
+    await view.getByTestId('next-automation-show-id').fill(waitId)
+    await view.getByTestId('next-automation-show-submit').click()
+    await expect(view.getByTestId('next-automation-show-session')).toHaveText('next-large', wait)
+    await expect(view.getByTestId('next-automation-show-state')).toHaveText('waiting', wait)
+    await expect(view.getByTestId('next-automation-cancel')).toBeEnabled(wait)
+  }
+  await panel.getByTestId('next-automation-cancel').click()
+  await expect(panel.getByTestId('next-automation-cancel-notice')).toHaveAttribute(
+    'data-tone',
+    'ok',
+    wait
+  )
+  await expect(panel.getByTestId('next-automation-show-state')).toHaveText('cancelled')
+  await expect(panel.getByTestId('next-automation-cancel')).toHaveCount(0)
+  await second.getByTestId('next-automation-cancel').click()
+  await expect(second.getByTestId('next-automation-cancel-notice')).toHaveAttribute(
+    'data-tone',
+    'error',
+    wait
+  )
+  await expect(second.getByTestId('next-automation-cancel')).toBeDisabled()
+  await second.getByTestId('next-automation-cancel-refresh').click()
+  await expect(second.getByTestId('next-automation-show-state')).toHaveText('cancelled', wait)
+  await expect(second.getByTestId('next-automation-cancel')).toHaveCount(0)
+  await second.getByTestId('next-automation-close').click()
+
+  // Rereading the original ID must keep the persisted decision and composer.
   await panel.getByTestId('next-automation-refresh').click()
   await expect(panel.getByTestId('next-automation-refresh')).toBeEnabled(wait)
+  await expect(panel.getByTestId('next-automation-show-state')).toHaveText('cancelled', wait)
 
   await dialog.getByTestId('next-automation-close').click()
   await expect(dialog).toHaveCount(0, wait)

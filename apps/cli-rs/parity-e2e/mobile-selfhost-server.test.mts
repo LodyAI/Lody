@@ -2781,3 +2781,676 @@ test('GET /__state decodes zstd-compacted Riverrun snapshots, ignores missing st
     metaFlock.free?.();
   }
 });
+
+test('desktop browser /login PKCE handoff issues single-use codes and supports sign-out', async (t) => {
+  const server = await startMobileSelfhostServer({
+    port: 0,
+    httpOnly: true,
+    publicUrl: '',
+    startDaemon: false,
+    seedE2ee: false,
+  });
+  t.after(async () => {
+    await server.close();
+  });
+  const base = server.readyInfo.convexUrl;
+  const { email, password, userId } = server.readyInfo.testAccount;
+  const verifier = randomBytes(32).toString('base64url');
+  const challenge = createHash('sha256').update(verifier, 'utf8').digest('base64url');
+  const state = randomBytes(32).toString('base64url');
+
+  const badMethod = await undiciFetch(
+    `${base}/login?client_id=electron&desktop_channel=stable&state=${state}&code_challenge=${challenge}&code_challenge_method=plain`
+  );
+  assert.equal(badMethod.status, 400);
+
+  const badChannel = await undiciFetch(
+    `${base}/login?client_id=electron&desktop_channel=canary&state=${state}&code_challenge=${challenge}&code_challenge_method=S256`
+  );
+  assert.equal(badChannel.status, 400);
+
+  const formRes = await undiciFetch(
+    `${base}/login?client_id=electron&desktop_channel=stable&state=${state}&code_challenge=${challenge}&code_challenge_method=S256`
+  );
+  assert.equal(formRes.status, 200);
+  const formHtml = await formRes.text();
+  assert.match(formHtml, /<input[^>]*type="email"/);
+  assert.match(formHtml, /<input[^>]*type="password"/);
+  assert.match(formHtml, /<button[^>]*type="submit"/);
+  assert.doesNotMatch(formHtml, /<script/i);
+  assert.doesNotMatch(formHtml, /http-equiv="refresh"/i);
+
+  const submit = async (submittedPassword: string) =>
+    undiciFetch(`${base}/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: 'electron',
+        desktop_channel: 'stable',
+        state,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        email,
+        password: submittedPassword,
+      }).toString(),
+    });
+
+  const wrongPwRes = await submit('definitely-wrong-password');
+  assert.equal(wrongPwRes.status, 401);
+  const wrongPwHtml = await wrongPwRes.text();
+  assert.doesNotMatch(wrongPwHtml, /data-testid="desktop-callback"/);
+  assert.doesNotMatch(wrongPwHtml, /definitely-wrong-password/);
+
+  const okLoginRes = await submit(password);
+  assert.equal(okLoginRes.status, 200);
+  const okHtml = await okLoginRes.text();
+  assert.doesNotMatch(okHtml, /<script/i);
+  assert.doesNotMatch(okHtml, /http-equiv="refresh"/i);
+  assert.equal(okHtml.includes(password), false);
+  const match = /data-testid="desktop-callback"\s+href="([^"]+)"/.exec(okHtml);
+  assert.ok(match, 'expected desktop-callback anchor href');
+  const callbackUrl = new URL(match[1].replaceAll('&amp;', '&'));
+  assert.equal(callbackUrl.protocol, 'ai.lody.stable:');
+  assert.equal(callbackUrl.hostname, 'auth');
+  assert.equal(callbackUrl.pathname, '/callback');
+  const encodedToken = new URLSearchParams(callbackUrl.hash.slice(1)).get('token');
+  assert.ok(encodedToken);
+  const payload = JSON.parse(Buffer.from(encodedToken, 'base64url').toString('utf8')) as {
+    identifier: string;
+    state: string;
+  };
+  assert.equal(payload.state, state);
+
+  // Wrong verifier consumes the one-time code and cannot be retried.
+  const badVerifierRes = await undiciFetch(`${base}/api/auth/electron/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      token: payload.identifier,
+      state,
+      code_verifier: randomBytes(32).toString('base64url'),
+    }),
+  });
+  assert.equal(badVerifierRes.status, 400);
+  const replayAfterFailRes = await undiciFetch(`${base}/api/auth/electron/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: payload.identifier, state, code_verifier: verifier }),
+  });
+  assert.equal(replayAfterFailRes.status, 400);
+
+  // Fresh login exchanges once, issues session cookie, and rejects replay.
+  const secondLoginRes = await submit(password);
+  assert.equal(secondLoginRes.status, 200);
+  const secondHtml = await secondLoginRes.text();
+  const secondMatch = /data-testid="desktop-callback"\s+href="([^"]+)"/.exec(secondHtml);
+  assert.ok(secondMatch);
+  const secondEncoded = new URLSearchParams(
+    new URL(secondMatch[1].replaceAll('&amp;', '&')).hash.slice(1)
+  ).get('token');
+  const secondPayload = JSON.parse(Buffer.from(secondEncoded!, 'base64url').toString('utf8')) as {
+    identifier: string;
+  };
+  const exchangeRes = await undiciFetch(`${base}/api/auth/electron/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: secondPayload.identifier, state, code_verifier: verifier }),
+  });
+  assert.equal(exchangeRes.status, 200);
+  const exchanged = (await exchangeRes.json()) as {
+    token: string;
+    user: { id: string; password?: string };
+    session: { token: string; userId: string };
+  };
+  assert.equal(exchanged.user.id, userId);
+  assert.equal(exchanged.user.password, undefined);
+  assert.equal(exchanged.session.token, exchanged.token);
+  const betterAuthCookie = exchangeRes.headers.get('set-better-auth-cookie');
+  assert.ok(betterAuthCookie?.includes(`better-auth.session_token=${exchanged.token}`));
+
+  const replayRes = await undiciFetch(`${base}/api/auth/electron/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: secondPayload.identifier, state, code_verifier: verifier }),
+  });
+  assert.equal(replayRes.status, 400);
+
+  const cookieHeader = `better-auth.session_token=${exchanged.token}`;
+  const sessionBefore = await undiciFetch(`${base}/api/auth/get-session`, {
+    headers: { 'better-auth-cookie': cookieHeader },
+  });
+  assert.equal(sessionBefore.status, 200);
+  const beforeData = (await sessionBefore.json()) as { user: { id: string } } | null;
+  assert.equal(beforeData?.user.id, userId);
+
+  const signOutRes = await undiciFetch(`${base}/api/auth/sign-out`, {
+    method: 'POST',
+    headers: { 'better-auth-cookie': cookieHeader },
+  });
+  assert.equal(signOutRes.status, 200);
+
+  const sessionAfter = await undiciFetch(`${base}/api/auth/get-session`, {
+    headers: { 'better-auth-cookie': cookieHeader },
+  });
+  assert.equal(sessionAfter.status, 200);
+  assert.equal(await sessionAfter.json(), null);
+});
+
+test(
+  'e2eeAccountPairing:decline and publish enforce pending-only transitions, ownership, idempotency, and races',
+  { timeout: 60_000 },
+  async (t) => {
+    const server = await startMobileSelfhostServer({
+      splitOrigins: true,
+      startDaemon: false,
+      buildIfMissing: false,
+    });
+    const custodyRoot = mkdtempSync(join(tmpdir(), 'lody-selfhost-pairing-custody-'));
+    const ownerNode = await openTestCustody(join(custodyRoot, 'owner'));
+    const otherNode = await openTestCustody(join(custodyRoot, 'other'));
+    t.after(async () => {
+      await otherNode.close();
+      await ownerNode.close();
+      rmSync(custodyRoot, { recursive: true, force: true });
+      await server.close();
+    });
+
+    assert.ok(server.caCertPath);
+    const caPem = readFileSync(server.caCertPath);
+    const dispatcher = new Agent({ connect: { ca: caPem, rejectUnauthorized: true } });
+    t.after(() => dispatcher.close());
+
+    const { convexUrl, siteUrl, testAccount } = server.readyInfo;
+    const postJson = (url: string, body: unknown, bearer?: string) =>
+      undiciFetch(url, {
+        dispatcher,
+        method: 'POST',
+        body: JSON.stringify(body),
+        headers: {
+          'content-type': 'application/json',
+          ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
+        },
+      });
+    const getJson = (url: string, bearer?: string) =>
+      undiciFetch(url, {
+        dispatcher,
+        headers: bearer ? { authorization: `Bearer ${bearer}` } : {},
+      });
+    const convexRaw = async <T = unknown,>(
+      kind: 'query' | 'mutation' | 'action',
+      path: string,
+      args: Record<string, unknown>,
+      jwt?: string
+    ) => {
+      const res = await postJson(
+        `${convexUrl}/api/${kind}`,
+        { path, args: [args], format: 'convex_encoded_json' },
+        jwt
+      );
+      const payload = (await res.json()) as {
+        status?: string;
+        value?: T;
+        errorMessage?: string;
+        errorData?: { code?: string };
+      };
+      return { res, payload };
+    };
+    const convexOk = async <T = unknown,>(
+      kind: 'query' | 'mutation' | 'action',
+      path: string,
+      args: Record<string, unknown>,
+      jwt?: string
+    ): Promise<T> => {
+      const { res, payload } = await convexRaw<T>(kind, path, args, jwt);
+      assert.equal(res.status, 200, `${path} failed: ${payload.errorMessage}`);
+      assert.equal(payload.status, 'success', `${path} status: ${payload.errorMessage}`);
+      return payload.value as T;
+    };
+    const expectConvexError = async (
+      kind: 'query' | 'mutation' | 'action',
+      path: string,
+      args: Record<string, unknown>,
+      jwt: string,
+      code: string
+    ) => {
+      const { res, payload } = await convexRaw(kind, path, args, jwt);
+      assert.notEqual(res.status, 200, `${path} should fail with ${code}`);
+      assert.equal(payload.status, 'error');
+      assert.equal(payload.errorData?.code ?? payload.errorMessage, code);
+    };
+
+    const runTag = randomBytes(4).toString('hex');
+    const signInRes = await postJson(siteUrl + '/api/auth/sign-in/email', {
+      email: testAccount.email,
+      password: testAccount.password,
+    });
+    assert.equal(signInRes.status, 200);
+    const { token: ownerTok } = (await signInRes.json()) as { token: string };
+    const { token: ownerJwt } = (await (
+      await getJson(siteUrl + '/api/auth/convex/token', ownerTok)
+    ).json()) as { token: string };
+
+    const otherSignUpRes = await postJson(siteUrl + '/api/auth/sign-up/email', {
+      name: 'Other User',
+      email: `other-pair-${runTag}@lody.dev`,
+      password: 'Pass1234!',
+    });
+    assert.equal(otherSignUpRes.status, 200);
+    const otherUser = (await otherSignUpRes.json()) as {
+      token: string;
+      user: { id: string };
+    };
+    const { token: otherJwt } = (await (
+      await getJson(siteUrl + '/api/auth/convex/token', otherUser.token)
+    ).json()) as { token: string };
+
+    const createE2eeWs = async (
+      node: typeof ownerNode,
+      userId: string,
+      jwt: string,
+      slug: string
+    ) => {
+      const prepared = await Effect.runPromise(node.custody.prepareDevice());
+      const membershipId = expectOkResult(Bytes.membershipId(randomBytes(16)));
+      const acctId = expectOkResult(accountUserId(userId));
+      const initialKey = expectOkResult(Bytes.epochKey(randomBytes(32)));
+      const { genesis, record } = await Effect.runPromise(
+        signGenesisRecord({
+          signer: prepared.ledgerSigner,
+          initialKey,
+          membershipId,
+          userId: acctId,
+        })
+      );
+      const dev = await Effect.runPromise(node.custody.retainDevice(genesis, prepared));
+      const cred = await Effect.runPromise(
+        node.custody.prepareDeviceCredential(genesis, dev.deviceId)
+      );
+      const ws = await convexOk<{ workspaceId: string; genesisHash: string }>(
+        'action',
+        'e2eeWorkspaces:create',
+        {
+          developerMode: true as const,
+          name: slug,
+          slug,
+          accountId: userId,
+          requestId: `req-${slug}`,
+          genesisRecordHex: Buffer.from(record).toString('hex'),
+          deviceCredentialHash: cred.credentialHash,
+        },
+        jwt
+      );
+      return {
+        workspaceId: ws.workspaceId,
+        genesisHash: ws.genesisHash,
+        credential: cred.credential,
+      };
+    };
+
+    const ownerWs = await createE2eeWs(
+      ownerNode,
+      testAccount.userId,
+      ownerJwt,
+      `pair-owner-${runTag}`
+    );
+    const otherWs = await createE2eeWs(
+      otherNode,
+      otherUser.user.id,
+      otherJwt,
+      `pair-other-${runTag}`
+    );
+
+    const submitPairing = async (
+      jwt: string,
+      workspace: { workspaceId: string; genesisHash: string },
+      expiresAt = Date.now() + 180_000
+    ) => {
+      const keys = expectOkResult(derivePairingKeys(randomBytes(16)));
+      const lookupId = Buffer.from(keys.lookupId).toString('hex');
+      const req = {
+        account: testAccount.email,
+        lookupId: keys.lookupId,
+        direction: 'requester-shows' as const,
+        deviceName: 'Pairing Test Device',
+        expiresAt,
+        rows: [
+          {
+            genesis: Buffer.from(workspace.genesisHash, 'hex'),
+            possessionEvidence: randomBytes(16),
+            credentialHash: randomBytes(32),
+          },
+        ],
+      };
+      const reqHex = Buffer.from(expectOkResult(encodePairingRequest(req))).toString('hex');
+      const reqTagHex = Buffer.from(expectOkResult(pairingRequestTag(keys, req))).toString('hex');
+      const summary = await convexOk<{ requestId: string; status: string }>(
+        'mutation',
+        'e2eeAccountPairing:submit',
+        {
+          lookupId,
+          direction: 'requester-shows',
+          deviceName: 'Pairing Test Device',
+          expiresAt,
+          requestHex: reqHex,
+          requestTagHex: reqTagHex,
+          workspaces: [{ workspaceId: workspace.workspaceId, genesisHash: workspace.genesisHash }],
+        },
+        jwt
+      );
+      return { lookupId, requestId: summary.requestId, reqHex, reqTagHex, expiresAt };
+    };
+
+    // 1. Cross-user ownership checks and unsupported withdraw stays absent.
+    const owned = await submitPairing(ownerJwt, ownerWs);
+    await expectConvexError(
+      'mutation',
+      'e2eeAccountPairing:submit',
+      {
+        lookupId: owned.lookupId,
+        requestHex: owned.reqHex,
+        requestTagHex: owned.reqTagHex,
+        deviceName: 'Hijack',
+        expiresAt: owned.expiresAt,
+        workspaces: [],
+      },
+      otherJwt,
+      'e2ee_unauthorized'
+    );
+    assert.equal(
+      await convexOk('query', 'e2eeAccountPairing:read', { lookupId: owned.lookupId }, otherJwt),
+      null
+    );
+    assert.equal(
+      await convexOk('query', 'e2eeAccountPairing:claim', { lookupId: owned.lookupId }, otherJwt),
+      null
+    );
+    await expectConvexError(
+      'mutation',
+      'e2eeAccountPairing:decline',
+      { requestId: owned.requestId },
+      otherJwt,
+      'e2ee_pairing_unavailable'
+    );
+    await expectConvexError(
+      'mutation',
+      'e2eeAccountPairing:publish',
+      {
+        lookupId: owned.lookupId,
+        approvalHex: 'aa'.repeat(16),
+        approvalTagHex: 'bb'.repeat(16),
+        invitations: [otherWs],
+      },
+      otherJwt,
+      'e2ee_pairing_unavailable'
+    );
+    const withdrawRes = await convexRaw(
+      'mutation',
+      'e2eeAccountPairing:withdraw',
+      { lookupId: owned.lookupId },
+      ownerJwt
+    );
+    assert.notEqual(withdrawRes.res.status, 200);
+    assert.equal(withdrawRes.payload.status, 'error');
+    assert.equal(withdrawRes.payload.errorData?.code, 'e2ee_unknown_account_pairing_method');
+    assert.equal(
+      (
+        await convexOk<{ status: string }>(
+          'query',
+          'e2eeAccountPairing:claim',
+          { lookupId: owned.lookupId },
+          ownerJwt
+        )
+      ).status,
+      'pending'
+    );
+
+    // 2. publish rejects foreign workspace, bogus credential, mismatched genesis, and bad multi-inv batch atomically.
+    await expectConvexError(
+      'mutation',
+      'e2eeAccountPairing:publish',
+      {
+        lookupId: owned.lookupId,
+        approvalHex: '11'.repeat(16),
+        approvalTagHex: '22'.repeat(16),
+        invitations: [otherWs],
+      },
+      ownerJwt,
+      'e2ee_unauthorized'
+    );
+    await expectConvexError(
+      'mutation',
+      'e2eeAccountPairing:publish',
+      {
+        lookupId: owned.lookupId,
+        approvalHex: '11'.repeat(16),
+        approvalTagHex: '22'.repeat(16),
+        invitations: [{ ...ownerWs, credential: '00'.repeat(32) }],
+      },
+      ownerJwt,
+      'e2ee_unauthorized'
+    );
+    await expectConvexError(
+      'mutation',
+      'e2eeAccountPairing:publish',
+      {
+        lookupId: owned.lookupId,
+        approvalHex: '11'.repeat(16),
+        approvalTagHex: '22'.repeat(16),
+        invitations: [{ ...ownerWs, genesisHash: 'ff'.repeat(32) }],
+      },
+      ownerJwt,
+      'e2ee_invalid_input'
+    );
+    await expectConvexError(
+      'mutation',
+      'e2eeAccountPairing:publish',
+      {
+        lookupId: owned.lookupId,
+        approvalHex: '11'.repeat(16),
+        approvalTagHex: '22'.repeat(16),
+        invitations: [ownerWs, otherWs],
+      },
+      ownerJwt,
+      'e2ee_unauthorized'
+    );
+
+    // 3. Concurrent same-semantic publish is idempotent (single approval, single security event),
+    //    conflicting publish and subsequent decline cannot overwrite approved.
+    const approvalA = {
+      lookupId: owned.lookupId,
+      approvalHex: 'aa'.repeat(32),
+      approvalTagHex: 'bb'.repeat(32),
+      invitations: [ownerWs],
+    };
+    const sameBatch = await Promise.all([
+      convexOk<{ status: string }>('mutation', 'e2eeAccountPairing:publish', approvalA, ownerJwt),
+      convexOk<{ status: string }>('mutation', 'e2eeAccountPairing:publish', approvalA, ownerJwt),
+    ]);
+    assert.deepEqual(sameBatch, [
+      { status: 'published', deliveredWorkspaces: [] },
+      { status: 'published', deliveredWorkspaces: [] },
+    ]);
+    await expectConvexError(
+      'mutation',
+      'e2eeAccountPairing:publish',
+      {
+        lookupId: owned.lookupId,
+        approvalHex: 'cc'.repeat(32),
+        approvalTagHex: 'dd'.repeat(32),
+        invitations: [ownerWs],
+      },
+      ownerJwt,
+      'e2ee_pairing_unavailable'
+    );
+    await expectConvexError(
+      'mutation',
+      'e2eeAccountPairing:decline',
+      { requestId: owned.requestId },
+      ownerJwt,
+      'e2ee_pairing_unavailable'
+    );
+    const claimedApproved = await convexOk<{
+      status: string;
+      approvals: Array<{ approvalHex: string }>;
+    }>('query', 'e2eeAccountPairing:claim', { lookupId: owned.lookupId }, ownerJwt);
+    assert.equal(claimedApproved.status, 'approved');
+    assert.equal(claimedApproved.approvals.length, 1);
+    assert.equal(claimedApproved.approvals[0]?.approvalHex, 'aa'.repeat(32));
+    const secEvents = await convexOk<{ events: Array<{ kind: string }> }>(
+      'query',
+      'accountSecurityEvents:list',
+      { limit: 20 },
+      ownerJwt
+    );
+    assert.equal(
+      secEvents.events.filter((ev) => ev.kind === 'account_pairing_published').length,
+      1
+    );
+
+    // 4. Concurrent conflicting publishes allow exactly one winner.
+    const raced = await submitPairing(ownerJwt, ownerWs);
+    const raceResults = await Promise.allSettled([
+      convexOk(
+        'mutation',
+        'e2eeAccountPairing:publish',
+        {
+          lookupId: raced.lookupId,
+          approvalHex: '11'.repeat(32),
+          approvalTagHex: '22'.repeat(32),
+          invitations: [ownerWs],
+        },
+        ownerJwt
+      ),
+      convexOk(
+        'mutation',
+        'e2eeAccountPairing:publish',
+        {
+          lookupId: raced.lookupId,
+          approvalHex: '33'.repeat(32),
+          approvalTagHex: '44'.repeat(32),
+          invitations: [ownerWs],
+        },
+        ownerJwt
+      ),
+    ]);
+    assert.equal(raceResults.filter((r) => r.status === 'fulfilled').length, 1);
+    assert.equal(raceResults.filter((r) => r.status === 'rejected').length, 1);
+    const claimedRace = await convexOk<{ status: string; approvals: unknown[] }>(
+      'query',
+      'e2eeAccountPairing:claim',
+      { lookupId: raced.lookupId },
+      ownerJwt
+    );
+    assert.equal(claimedRace.status, 'approved');
+    assert.equal(claimedRace.approvals.length, 1);
+
+    // 5. Declined is idempotent and blocks subsequent publish.
+    const declined = await submitPairing(ownerJwt, ownerWs);
+    assert.deepEqual(
+      await convexOk(
+        'mutation',
+        'e2eeAccountPairing:decline',
+        { requestId: declined.requestId },
+        ownerJwt
+      ),
+      { status: 'declined' }
+    );
+    assert.deepEqual(
+      await convexOk(
+        'mutation',
+        'e2eeAccountPairing:decline',
+        { requestId: declined.requestId },
+        ownerJwt
+      ),
+      { status: 'declined' }
+    );
+    await expectConvexError(
+      'mutation',
+      'e2eeAccountPairing:publish',
+      {
+        lookupId: declined.lookupId,
+        approvalHex: '55'.repeat(32),
+        approvalTagHex: '66'.repeat(32),
+        invitations: [ownerWs],
+      },
+      ownerJwt,
+      'e2ee_pairing_unavailable'
+    );
+    assert.equal(
+      (
+        await convexOk<{ status: string }>(
+          'query',
+          'e2eeAccountPairing:claim',
+          { lookupId: declined.lookupId },
+          ownerJwt
+        )
+      ).status,
+      'declined'
+    );
+
+    // 6. Expired cannot be overwritten by decline or publish.
+    const expired = await submitPairing(ownerJwt, ownerWs, Date.now() - 1_000);
+    await expectConvexError(
+      'mutation',
+      'e2eeAccountPairing:decline',
+      { requestId: expired.requestId },
+      ownerJwt,
+      'e2ee_pairing_unavailable'
+    );
+    await expectConvexError(
+      'mutation',
+      'e2eeAccountPairing:publish',
+      {
+        lookupId: expired.lookupId,
+        approvalHex: '77'.repeat(32),
+        approvalTagHex: '88'.repeat(32),
+        invitations: [ownerWs],
+      },
+      ownerJwt,
+      'e2ee_pairing_unavailable'
+    );
+    assert.equal(
+      (
+        await convexOk<{ status: string }>(
+          'query',
+          'e2eeAccountPairing:claim',
+          { lookupId: expired.lookupId },
+          ownerJwt
+        )
+      ).status,
+      'expired'
+    );
+
+    // 7. Distinct lookupIds can still publish concurrently in a batch.
+    const batchOne = await submitPairing(ownerJwt, ownerWs);
+    const batchTwo = await submitPairing(ownerJwt, ownerWs);
+    const batchOut = await Promise.all([
+      convexOk(
+        'mutation',
+        'e2eeAccountPairing:publish',
+        {
+          lookupId: batchOne.lookupId,
+          approvalHex: '91'.repeat(32),
+          approvalTagHex: '92'.repeat(32),
+          invitations: [ownerWs],
+        },
+        ownerJwt
+      ),
+      convexOk(
+        'mutation',
+        'e2eeAccountPairing:publish',
+        {
+          lookupId: batchTwo.lookupId,
+          approvalHex: '93'.repeat(32),
+          approvalTagHex: '94'.repeat(32),
+          invitations: [ownerWs],
+        },
+        ownerJwt
+      ),
+    ]);
+    assert.deepEqual(batchOut, [
+      { status: 'published', deliveredWorkspaces: [] },
+      { status: 'published', deliveredWorkspaces: [] },
+    ]);
+  }
+);

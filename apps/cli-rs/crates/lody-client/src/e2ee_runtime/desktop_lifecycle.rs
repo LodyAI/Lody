@@ -1116,6 +1116,15 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         payload: &Value,
     ) -> PortResult<Value> {
+        self.open_desktop_lease(workspace_id, payload, None).await
+    }
+
+    pub(super) async fn open_desktop_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &Value,
+        read_generation: Option<(u64, u64)>,
+    ) -> PortResult<Value> {
         let start_ms = self.clock.now_epoch_ms().as_i64();
         validate_workspace_id(&workspace_id.0)?;
         let ws_lock = self.desktop_workspace_lock(workspace_id);
@@ -1211,6 +1220,25 @@ impl LoroE2eeRuntimeEngine {
             &acct_res,
         )?;
 
+        if let Some(generation) = read_generation {
+            let AccountResolution::Confirmed(ref account) = acct_res else {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_account_mismatch",
+                ));
+            };
+            let view = self.load_retained_ledger_view(gid).await?;
+            let retained = view.inspect_state();
+            let membership = Self::personal_membership(&retained, &container.device_id, account)?;
+            if retained.genesis != gid || membership != container.member_id {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_identity_mismatch",
+                ));
+            }
+            self.check_read_generation(workspace_id, generation)?;
+        }
+
         if let Some(obs) = observed
             && !stored.ledger_checkpoint_cbor.is_empty()
             && let Ok(ckpt) = LedgerCheckpointPayload::decode(&stored.ledger_checkpoint_cbor)
@@ -1232,13 +1260,18 @@ impl LoroE2eeRuntimeEngine {
         let unlock_start_ms = self.clock.now_epoch_ms().as_i64();
         if rt.is_locked().await || !self.is_workspace_unlocked(workspace_id) {
             did_unlock = true;
-            let guard = Box::pin(self.unlock_runtime_with_at_rest_key(workspace_id, &rt))
-                .await
-                .map_err(|e| {
-                    let mapped = map_desktop_runtime_err(&e);
-                    drop(self.handle_runtime_err(workspace_id, e));
-                    mapped
-                })?;
+            if let Some(generation) = read_generation {
+                self.check_read_runtime(workspace_id, generation, &rt)?;
+            }
+            let unlocked = Box::pin(self.unlock_runtime_with_at_rest_key(workspace_id, &rt)).await;
+            if let Some(generation) = read_generation {
+                self.check_read_runtime(workspace_id, generation, &rt)?;
+            }
+            let guard = unlocked.map_err(|e| {
+                let mapped = map_desktop_runtime_err(&e);
+                drop(self.handle_runtime_err(workspace_id, e));
+                mapped
+            })?;
             self.finish_workspace_unlock_with_guard(workspace_id, guard)
                 .await?;
             self.refresh_bound_account_id();
@@ -1268,6 +1301,9 @@ impl LoroE2eeRuntimeEngine {
                 }
                 AccountResolution::OfflineUnknown | AccountResolution::SignedOut => None,
             });
+        if let Some(generation) = read_generation {
+            self.check_read_runtime(workspace_id, generation, &rt)?;
+        }
         self.desktop_readers
             .write()
             .entry(workspace_id.clone())
@@ -1306,7 +1342,9 @@ impl LoroE2eeRuntimeEngine {
             active_epoch,
             "e2ee desktop_open completed"
         );
-        self.maybe_spawn_open_key_round(workspace_id, reader_account.as_deref(), &status);
+        if read_generation.is_none() {
+            self.maybe_spawn_open_key_round(workspace_id, reader_account.as_deref(), &status);
+        }
         Ok(status)
     }
 

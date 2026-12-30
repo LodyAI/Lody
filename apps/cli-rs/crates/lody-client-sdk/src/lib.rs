@@ -18,9 +18,17 @@
 
 extern crate alloc;
 
+pub mod window;
+
+#[cfg(not(feature = "atomic-ids"))]
 use alloc::rc::Rc;
+#[cfg(feature = "atomic-ids")]
+use alloc::sync::Arc;
+#[cfg(not(feature = "atomic-ids"))]
 use core::cell::Cell;
 use core::marker::PhantomData;
+#[cfg(feature = "atomic-ids")]
+use core::sync::atomic::{AtomicU32, Ordering};
 use lody_app_protocol::next::{
     Ack, CONTROL_BYTES, Call, Capabilities, Change, Changed, CommandReply, Error, InputKey,
     Invalidation, MESSAGE_BYTES, Notice, Page, PageRequest, Patch, PointQuery, PointRead, Read,
@@ -28,7 +36,13 @@ use lody_app_protocol::next::{
     WatchId, Window, check_size,
 };
 
-fn next_call(next: &Cell<u32>, request: Request) -> Result<Call, Error> {
+#[cfg(not(feature = "atomic-ids"))]
+type Sequence = Rc<Cell<u32>>;
+#[cfg(feature = "atomic-ids")]
+type Sequence = Arc<AtomicU32>;
+
+#[cfg(not(feature = "atomic-ids"))]
+fn next_call(next: &Sequence, request: Request) -> Result<Call, Error> {
     let id = next.get();
     let call = Call { id, request };
     check_size(&call, MESSAGE_BYTES)?;
@@ -36,11 +50,29 @@ fn next_call(next: &Cell<u32>, request: Request) -> Result<Call, Error> {
     Ok(call)
 }
 
+// Only the sequence is shared, never page data. Do not wrap at exhaustion
+// or reuse an ID when cancel/close retires a pending request.
+#[cfg(feature = "atomic-ids")]
+fn next_call(next: &Sequence, request: Request) -> Result<Call, Error> {
+    let mut call = Call {
+        id: next.load(Ordering::Relaxed),
+        request,
+    };
+    loop {
+        check_size(&call, MESSAGE_BYTES)?;
+        let after = call.id.checked_add(1).ok_or(Error::Closed)?;
+        match next.compare_exchange(call.id, after, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(call),
+            Err(current) => call.id = current,
+        }
+    }
+}
+
 /// One direction on a single authenticated connection. The host creates a fresh
 /// instance on reconnect and routes only events from that generation to it.
 pub struct Connection {
     caps: Capabilities,
-    next: Rc<Cell<u32>>,
+    next: Sequence,
 }
 
 impl Connection {
@@ -48,7 +80,10 @@ impl Connection {
     pub fn new(caps: Capabilities) -> Self {
         Self {
             caps,
+            #[cfg(not(feature = "atomic-ids"))]
             next: Rc::new(Cell::new(1)),
+            #[cfg(feature = "atomic-ids")]
+            next: Arc::new(AtomicU32::new(1)),
         }
     }
 
@@ -62,7 +97,7 @@ impl Connection {
         watch.validate(self.caps)?;
         let call = self.request(Request::Watch(watch.clone()))?;
         let view = View {
-            next: Rc::clone(&self.next),
+            next: Sequence::clone(&self.next),
             view_delta: self.caps.view_delta,
             scope,
             id: WatchId(call.id),
@@ -83,12 +118,7 @@ impl Connection {
         request.validate(self.caps)?;
         let window = request.window.clone();
         let call = self.request(Request::Read(Read::Page(request)))?;
-        let pending = PendingRead {
-            scope,
-            id: call.id,
-            window,
-            revoked: false,
-        };
+        let pending = PendingRead::in_process(scope, call.id, window)?;
         Ok((pending, call))
     }
 
@@ -191,6 +221,23 @@ pub struct PendingRead {
 }
 
 impl PendingRead {
+    /// Use the same reply checks for a host operation that already runs in
+    /// process. The host owns the unique request ID and authorizes its source.
+    /// This guard conveys no access to the source and never opens a transport.
+    pub fn in_process(scope: ScopeId, id: u32, window: Window) -> Result<Self, Error> {
+        if !(1..=lody_app_protocol::next::MAX_ROWS).contains(&window.rows)
+            || !(1..=MESSAGE_BYTES).contains(&window.bytes)
+        {
+            return Err(Error::InvalidRequest);
+        }
+        Ok(Self {
+            scope,
+            id,
+            window,
+            revoked: false,
+        })
+    }
+
     /// Immediately poison this in-flight read if its scope is invalidated.
     pub fn invalidate(&mut self, event: Invalidation) {
         if event.scope_id == self.scope {
@@ -234,7 +281,7 @@ enum State {
 /// Only the current projection is owned here. New windows have independent
 /// sequence numbers, credits and lifecycle even when they show the same session.
 pub struct View {
-    next: Rc<Cell<u32>>,
+    next: Sequence,
     view_delta: Option<u8>,
     scope: ScopeId,
     id: WatchId,

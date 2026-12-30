@@ -1,4 +1,4 @@
-use crate::{DaemonRuntime, ignore_unwired};
+use crate::{DaemonRuntime, ignore_unwired, workspace::spawn_workspace_supervisor};
 use lody_ports::{
     AutomationWorkspaceScope, PortErrorKind, PortResult, StorageLeaseMode, UserId, WorkspaceId,
     WorkspaceSecurityMode,
@@ -128,5 +128,96 @@ pub(crate) fn bootstrap_trusted_local_workspace_supervisor(
             Ok(false)
         }
         Err(err) => Err(err),
+    }
+}
+
+impl DaemonRuntime {
+    pub(crate) fn ensure_workspace_supervisor(&self, workspace_id: &WorkspaceId) {
+        if self.deps.storage_lease_mode != StorageLeaseMode::OnlineHost
+            || tokio::runtime::Handle::try_current().is_err()
+            || self.root_cancel.is_cancelled()
+        {
+            return;
+        }
+        let mut guard = self.workspaces.write();
+        let Some(mount) = guard.get_mut(workspace_id) else {
+            return;
+        };
+        // The supervisor's first Meta scan opens the workspace namespace.
+        if matches!(mount.security_mode(), WorkspaceSecurityMode::Unknown)
+            || mount.supervisor_is_alive()
+        {
+            return;
+        }
+        let Some(resources) = mount.supervisor_resources() else {
+            return;
+        };
+        let abort = spawn_workspace_supervisor(self.clone(), workspace_id.clone(), resources);
+        mount.set_supervisor_abort(abort);
+    }
+
+    pub(crate) fn wake_workspace_supervisor(&self, workspace_id: &WorkspaceId) {
+        if self.workspaces.read().get(workspace_id).is_none() {
+            return;
+        }
+        self.ensure_workspace_supervisor(workspace_id);
+        let wake_opt = self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .and_then(|m| m.supervisor_wake().cloned());
+        if let Some(wake) = wake_opt {
+            wake.notify_one();
+        }
+    }
+
+    /// Wakes an already-mounted workspace supervisor, or on-demand attaches a trusted
+    /// pure-local plaintext workspace when its first automation work is registered.
+    pub(crate) async fn wake_automation(&self, workspace_id: &WorkspaceId, owner_user_id: &UserId) {
+        {
+            let guard = self.workspaces.read();
+            if guard.get(workspace_id).is_some() {
+                drop(guard);
+                self.wake_workspace_supervisor(workspace_id);
+                return;
+            }
+            if guard.is_detaching(workspace_id) {
+                return;
+            }
+        }
+        if !lody_ports::is_local_workspace_id(&workspace_id.0) {
+            return;
+        }
+        let rt = self.clone();
+        let ws = workspace_id.clone();
+        let owner = owner_user_id.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            // Use the same machine-room and catalog proof as the local scheduler.
+            if crate::ts_schedule_sync_gate::verify_pure_local_ts_workspace_owner(&rt, &ws)
+                .as_deref()
+                != Some(owner.0.as_str())
+            {
+                return Ok(false);
+            }
+            bootstrap_trusted_local_workspace_supervisor(&rt, &ws, &owner)
+        })
+        .await;
+        match res {
+            Ok(Ok(true)) => self.wake_workspace_supervisor(workspace_id),
+            Ok(Ok(false)) => {}
+            Ok(Err(err)) => {
+                lody_telemetry::ResultObserveExt::log_warn_if_err(
+                    Err::<(), _>(err),
+                    "automation.bootstrap_local_supervisor",
+                );
+            }
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace_id.0,
+                    error = %err,
+                    "automation.bootstrap_local_supervisor join failed"
+                );
+            }
+        }
     }
 }

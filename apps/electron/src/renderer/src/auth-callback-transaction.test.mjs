@@ -7,7 +7,11 @@ import { memoryAdapter } from 'better-auth/adapters/memory'
 import { electron } from '@better-auth/electron'
 import { crossDomainClient } from '@convex-dev/better-auth/client/plugins'
 import { createDesktopAuthFetch } from '../../main/auth-fetch.ts'
-import { DesktopLogin, readDesktopLoginCallback } from '../../main/services/desktop-login.ts'
+import {
+  DesktopLogin,
+  readDesktopLoginCallback,
+  redactNextCloudLoginState
+} from '../../main/services/desktop-login.ts'
 import { createAuthQueryStore } from './auth-query-generation.ts'
 import { acquireAuthSessionStore } from '../../../../../packages/components/src/lib/auth-session-store.ts'
 import {
@@ -344,6 +348,36 @@ void test('a callback after process restart asks for a fresh login and validates
   assert.equal(readDesktopLoginCallback('lody://other/callback#token=abc'), null)
   assert.equal(readDesktopLoginCallback('lody://auth/callback/extra#token=abc'), null)
   assert.equal(readDesktopLoginCallback('lody://auth/callback?unexpected=1#token=abc'), null)
+})
+
+void test('redactNextCloudLoginState strips session, raw error details, and unknown fields', () => {
+  const raw = {
+    revision: 4,
+    attemptId: 'att-1',
+    phase: 'authenticated',
+    session,
+    error: 'exchange_failed',
+    errorDetail: 'HTTP 401 token=secret-value cookie=abc',
+    extraSecret: 'must-not-leak'
+  }
+  const redacted = redactNextCloudLoginState(raw)
+  assert.deepEqual(Object.keys(redacted).sort(), [
+    'attemptId',
+    'error',
+    'errorDetail',
+    'phase',
+    'revision',
+    'session'
+  ])
+  assert.deepEqual(redacted, {
+    revision: 4,
+    attemptId: 'att-1',
+    phase: 'authenticated',
+    session: null,
+    error: 'exchange_failed',
+    errorDetail: null
+  })
+  assert.equal(raw.session, session)
 })
 
 void test('desktop session query store exposes $store.atoms.session for shared external session consumers', async () => {

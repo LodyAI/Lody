@@ -14,6 +14,7 @@ pub const METHOD_HOST_KEK_WRAP: &str = "host/kek-wrap";
 pub const METHOD_HOST_KEK_UNWRAP: &str = "host/kek-unwrap";
 pub const METHOD_HOST_PASSKEY_ASSERT: &str = "host/passkey-assert";
 pub const METHOD_HOST_RECOVERY_FILE_DIALOG: &str = "host/recovery-file-dialog";
+pub const METHOD_HOST_NEXT_PERSONAL_PAIRING: &str = "host/next-personal-pairing";
 pub const METHOD_HOST_TAKE_PROJECT_DIRECTORY: &str = "host/take-project-directory";
 pub const METHOD_HOST_AUTH_TOKEN: &str = "host/auth-token";
 pub const METHOD_HOST_PREEMPTED: &str = "host/preempted";
@@ -26,6 +27,31 @@ pub const METHOD_DAEMON_DEBUG_SNAPSHOT: &str = "daemon/debug-snapshot";
 pub const METHOD_SERVER_SHUTDOWN: &str = "server/shutdown";
 pub const METHOD_UI_MINT_TOKEN: &str = "ui/mint-token";
 pub const METHOD_RUNNER_MINT_TOKEN: &str = "runner/mint-token";
+
+/// Negotiated only with the spawning Desktop Next host. Role checks still apply.
+pub const NEXT_HOST_CAPABILITY: &str = "desktop-next-host-v1";
+pub const METHOD_AGENT_STATUS: &str = "agent/status";
+pub const METHOD_AGENT_START: &str = "agent/start";
+pub const METHOD_AGENT_STOP: &str = "agent/stop";
+pub const METHOD_AGENT_RESTART: &str = "agent/restart";
+pub const METHOD_RUNTIME_NETWORK_CHANGED: &str = "runtime/networkChanged";
+pub const METHOD_RUNTIME_SUSPEND: &str = "runtime/suspend";
+pub const METHOD_RUNTIME_RESUME: &str = "runtime/resume";
+pub const METHOD_RUNTIME_TRIM_MEMORY: &str = "runtime/trimMemory";
+
+pub fn is_next_host_method(method: &str) -> bool {
+    matches!(
+        method,
+        METHOD_AGENT_STATUS
+            | METHOD_AGENT_START
+            | METHOD_AGENT_STOP
+            | METHOD_AGENT_RESTART
+            | METHOD_RUNTIME_NETWORK_CHANGED
+            | METHOD_RUNTIME_SUSPEND
+            | METHOD_RUNTIME_RESUME
+            | METHOD_RUNTIME_TRIM_MEMORY
+    )
+}
 
 /// `UiClient` methods and notifications.
 pub const METHOD_CLIENT_EXECUTE: &str = "client/execute";
@@ -59,6 +85,7 @@ pub const APP_SERVER_UI_FORBIDDEN_METHODS: &[&str] = &[
     METHOD_HOST_KEK_UNWRAP,
     METHOD_HOST_PASSKEY_ASSERT,
     METHOD_HOST_RECOVERY_FILE_DIALOG,
+    METHOD_HOST_NEXT_PERSONAL_PAIRING,
     METHOD_HOST_TAKE_PROJECT_DIRECTORY,
     METHOD_HOST_AUTH_TOKEN,
     METHOD_E2EE_READ_KEK,
@@ -117,6 +144,70 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         params_type: "InitializedNotification",
         result_type: None,
         summary: "Handshake step 3: confirm readiness and unlock role-scoped RPC dispatch.",
+    },
+    MethodDescriptor {
+        method: METHOD_AGENT_STATUS,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::DesktopHost],
+        params_type: "AgentStatusParams",
+        result_type: Some("AgentControlResult"),
+        summary: "Read the live state of the local Agent.",
+    },
+    MethodDescriptor {
+        method: METHOD_AGENT_START,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::DesktopHost],
+        params_type: "AgentStartParams",
+        result_type: Some("AgentControlResult"),
+        summary: "Start the local Agent for the current managed host.",
+    },
+    MethodDescriptor {
+        method: METHOD_AGENT_STOP,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::DesktopHost],
+        params_type: "AgentStopParams",
+        result_type: Some("AgentControlResult"),
+        summary: "Stop an idle local Agent.",
+    },
+    MethodDescriptor {
+        method: METHOD_AGENT_RESTART,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::DesktopHost],
+        params_type: "AgentStopParams",
+        result_type: Some("AgentControlResult"),
+        summary: "Restart an idle local Agent while the host intent remains current.",
+    },
+    MethodDescriptor {
+        method: METHOD_RUNTIME_NETWORK_CHANGED,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::DesktopHost],
+        params_type: "NetworkChangedParams",
+        result_type: Some("NetworkChangedResult"),
+        summary: "Record an ordered connectivity hint without changing authority.",
+    },
+    MethodDescriptor {
+        method: METHOD_RUNTIME_SUSPEND,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::DesktopHost],
+        params_type: "SuspendParams",
+        result_type: Some("SuspendResult"),
+        summary: "Pause idle storage within the host budget.",
+    },
+    MethodDescriptor {
+        method: METHOD_RUNTIME_RESUME,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::DesktopHost],
+        params_type: "ResumeParams",
+        result_type: Some("ResumeResult"),
+        summary: "Resume storage and verify local access and observations.",
+    },
+    MethodDescriptor {
+        method: METHOD_RUNTIME_TRIM_MEMORY,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::DesktopHost],
+        params_type: "TrimMemoryParams",
+        result_type: Some("TrimMemoryResult"),
+        summary: "Trim reloadable rooms while preserving writes.",
     },
     MethodDescriptor {
         method: METHOD_DAEMON_START,
@@ -291,6 +382,14 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         summary: "Server->DesktopHost reverse request to open a native save/open file dialog for a recovery file.",
     },
     MethodDescriptor {
+        method: METHOD_HOST_NEXT_PERSONAL_PAIRING,
+        direction: MethodDirection::ServerToClientRequest,
+        allowed_roles: &[ClientRole::DesktopHost],
+        params_type: "HostPersonalPairingParams",
+        result_type: Some("HostPersonalPairingResult"),
+        summary: "Show, scan or confirm a personal pairing on its originating desktop window.",
+    },
+    MethodDescriptor {
         method: METHOD_HOST_TAKE_PROJECT_DIRECTORY,
         direction: MethodDirection::ServerToClientRequest,
         allowed_roles: &[ClientRole::DesktopHost],
@@ -424,6 +523,68 @@ pub struct HostRecoveryFileDialogResult {
     pub canceled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
+}
+
+/// One native interaction. The originating connection is assigned by the
+/// app server. A host must never substitute a newly focused window.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPersonalPairingParams<'a> {
+    pub connection_id: &'a str,
+    pub attempt_id: &'a str,
+    pub workspace_id: &'a str,
+    pub workspace_name: &'a str,
+    pub expires_at: u64,
+    #[serde(flatten)]
+    pub prompt: HostPersonalPairingPrompt<'a>,
+}
+
+/// Pairing strings are for the local trusted host only. These payloads
+/// deliberately have no Debug implementation.
+#[derive(Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum HostPersonalPairingPrompt<'a> {
+    Show {
+        pairing_string: &'a str,
+        verification_code: &'a str,
+    },
+    Scan,
+    Confirm {
+        device_name: &'a str,
+        verification_code: &'a str,
+    },
+}
+
+/// The exact reverse call, attempt and interaction determine which reply
+/// is legal. A scanned code never doubles as consent.
+#[derive(Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum HostPersonalPairingResult {
+    Shown {
+        attempt_id: String,
+    },
+    Scanned {
+        attempt_id: String,
+        pairing_string: String,
+    },
+    Approve {
+        attempt_id: String,
+    },
+    Decline {
+        attempt_id: String,
+    },
+    Cancel {
+        attempt_id: String,
+    },
 }
 
 /// Only the server supplies the authenticated UiClient connection ID.

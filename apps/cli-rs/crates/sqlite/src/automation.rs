@@ -12,7 +12,11 @@ mod automation_maintenance;
 #[path = "automation_capacity.rs"]
 mod automation_capacity;
 
+#[path = "automation_cancel.rs"]
+mod automation_cancel;
+
 use crate::{SqliteDataLayout, map_sql_err, sha256_hex};
+use automation_cancel::cancel_receipt_tx;
 use lody_ports::{
     AutomationActivityCursor, AutomationActivityPage, AutomationMatchResult,
     AutomationReceiptPatch, AutomationReceiptRecord, AutomationReceiptState,
@@ -992,37 +996,6 @@ fn format_wait_failure_resume_text(wait: &AutomationWaitRecord, attempts: u32) -
     format!("This automation wait failed and will not run again. {run_prefix}{error_line}")
 }
 
-fn cancel_receipt_tx(
-    tx: &Transaction<'_>,
-    receipt: &mut AutomationReceiptRecord,
-    now_ms: i64,
-) -> PortResult<()> {
-    if receipt.state.is_terminal() {
-        return Ok(());
-    }
-    if matches!(
-        receipt.state,
-        AutomationReceiptState::Accepted
-            | AutomationReceiptState::Waiting
-            | AutomationReceiptState::Resolved
-            | AutomationReceiptState::Blocked
-    ) {
-        receipt.state = AutomationReceiptState::Cancelled;
-        receipt.reason = Some("cancelled_by_user".to_string());
-        receipt.retry_at = None;
-    } else {
-        receipt.state = AutomationReceiptState::Cancelling;
-        if receipt.reason.as_deref() != Some("guard:slot_superseded") {
-            receipt.reason = Some("user_cancel_requested".to_string());
-        }
-        receipt.retry_at = Some(now_ms);
-    }
-    receipt.updated_at = now_ms;
-    write_receipt_tx(tx, receipt)?;
-    disable_condition_rule_tx(tx, receipt, now_ms)?;
-    Ok(())
-}
-
 pub struct SqliteAutomationStore {
     layout: SqliteDataLayout,
     connections: Mutex<BTreeMap<String, Arc<Mutex<Connection>>>>,
@@ -1842,6 +1815,15 @@ impl AutomationStorePort for SqliteAutomationStore {
         cutoff_ms: i64,
     ) -> PortResult<usize> {
         automation_maintenance::prune_terminal_waits_impl(self, scope, cutoff_ms)
+    }
+
+    fn cancel_wait_if_matches(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        expected: &AutomationWaitRecord,
+        now_ms: i64,
+    ) -> PortResult<Option<AutomationWaitRecord>> {
+        automation_cancel::cancel_wait_if_matches(self, scope, expected, now_ms)
     }
 
     fn cancel_item(

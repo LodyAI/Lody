@@ -430,6 +430,194 @@ async fn setup_pr2_engine_with_workspace(
 }
 
 #[tokio::test]
+async fn next_personal_reader_reopens_retained_custody_and_isolates_leases_without_supply() {
+    use crate::e2ee::DesktopPersonalState;
+    use loro_e2ee::E2eeBackend;
+    let dir = make_temp_dir("next-reader");
+    let ws = WorkspaceId("ws-next".to_owned());
+    let account = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let request_id = "req_next_reader_001";
+    let backend = Arc::new(Pr2TestBackend {
+        profile: pr2_profile(),
+        account_id: account.into(),
+    });
+    let bridge = Arc::new(Pr2TestHostBridge {
+        kek: Arc::new(Pr2TestKekPort::default()),
+    });
+    let sim = Arc::new(loro_e2ee::SimControlCloud::default());
+    let cloud = Arc::new(Pr2CloudRpcStub::default());
+    let (repo, server) = spawn_pr2_repo_client();
+    let make_engine = || {
+        let engine = LoroE2eeRuntimeEngine::new(
+            repo.clone(),
+            backend.clone(),
+            bridge.clone(),
+            Arc::new(SqliteE2eeStore::open(dir.join("reader.sqlite3")).unwrap()),
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        )
+        .with_blind_backend(sim.clone())
+        .with_cloud_rpc(cloud.clone());
+        engine
+            .pins
+            .load_and_bind(&dir, ServerId::official_cloud().as_str())
+            .unwrap();
+        engine
+    };
+    let original = make_engine();
+    let ClientReply::Json { data, .. } = original.execute_e2ee_command(
+        &WorkspaceId("__account__".into()), "desktop_prepare_creation",
+        json!({"accountId":account,"name":"Next Reader","slug":"next-reader","requestId":request_id}),
+    ).await.expect("prepare the personal workspace") else { panic!("missing genesis") };
+    let genesis = data["genesisHashHex"].as_str().unwrap();
+    let gid: [u8; 32] = hex::decode(genesis).unwrap().try_into().unwrap();
+    sim.append_ledger_event(
+        &gid,
+        0,
+        hex::decode(data["genesisRecordHex"].as_str().unwrap()).unwrap(),
+    )
+    .await
+    .unwrap();
+    original
+        .execute_e2ee_command(
+            &ws,
+            "desktop_record_created",
+            json!({"workspaceId":ws.0,"genesisHash":genesis,"requestId":request_id}),
+        )
+        .await
+        .expect("bind the new workspace");
+    drop(original);
+    let engine = make_engine();
+    assert!(
+        engine
+            .desktop_personal_state(&ws, "other-account")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        engine.desktop_personal_state(&ws, account).await.unwrap(),
+        DesktopPersonalState::Locked
+    );
+    assert!(!engine.workspaces.read().contains_key(&ws));
+    assert!(!engine.is_workspace_unlocked(&ws));
+    assert!(
+        engine
+            .desktop_personal_read(&ws, "other-account", "one", true)
+            .await
+            .is_err()
+    );
+    assert!(!engine.has_open_desktop_reader(&ws));
+    let first = engine
+        .desktop_personal_read(&ws, account, "one", true)
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.desktop_personal_state(&ws, account).await.unwrap(),
+        DesktopPersonalState::Ready
+    );
+    let second = engine
+        .desktop_personal_read(&ws, account, "two", true)
+        .await
+        .unwrap();
+    assert!(first == second);
+    assert_eq!(first.genesis, genesis);
+    assert_eq!(first.ledger_head, genesis);
+    assert!(engine.owns_desktop_reader(&ws, account, "one", first.generation));
+    assert!(!engine.owns_desktop_reader(&ws, account, "forged", first.generation));
+    assert!(
+        engine
+            .desktop_personal_read(&ws, account, "forged", false)
+            .await
+            .is_err()
+    );
+    engine.release_desktop_reader(&ws, "one");
+    assert!(
+        engine
+            .desktop_personal_read(&ws, account, "one", false)
+            .await
+            .is_err()
+    );
+    assert!(
+        engine
+            .desktop_personal_read(&ws, account, "two", false)
+            .await
+            .unwrap()
+            == second
+    );
+    assert!(cloud.appended_records.lock().is_empty());
+    assert!(cloud.mailbox_puts.lock().is_empty());
+    let device: [u8; 32] = hex::decode(&second.device).unwrap().try_into().unwrap();
+    let mut ledger = engine
+        .load_retained_ledger_view(gid)
+        .await
+        .unwrap()
+        .inspect_state();
+    ledger.devices.get_mut(&device).unwrap().kind = DeviceKind::Machine;
+    assert!(LoroE2eeRuntimeEngine::personal_membership(&ledger, &device, account).is_err());
+    ledger.devices.remove(&device);
+    assert!(LoroE2eeRuntimeEngine::personal_membership(&ledger, &device, account).is_err());
+    engine.clear_runtime_secrets().await;
+    assert!(!engine.owns_desktop_reader(&ws, account, "two", second.generation));
+    assert!(
+        engine
+            .desktop_personal_read(&ws, account, "two", false)
+            .await
+            .is_err()
+    );
+    drop(engine);
+    // A native unwrap can finish after a reset. The old operation must not
+    // publish a lease or claim that the replacement workspace is unlocked.
+    let reopened = make_engine();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *bridge.kek.unwrap_gate.lock() = Some((entered.clone(), release.clone()));
+    let mut opening = Box::pin(reopened.desktop_personal_read(&ws, account, "late", true));
+    tokio::select! {
+        () = entered.notified() => {}
+        _ = &mut opening => panic!("open skipped the native unwrap"),
+    }
+    reopened.private_rings.lock().reset_workspace(&ws);
+    release.notify_one();
+    assert!(opening.await.is_err());
+    assert!(!reopened.has_open_desktop_reader(&ws));
+    assert!(!reopened.is_workspace_unlocked(&ws));
+    drop(reopened);
+    // A retained pending wipe wins over an otherwise valid device. Looking
+    // at its state or reconnecting must not acknowledge or reset that wipe.
+    let revoked = make_engine();
+    let scope = revoked.custody_scope(gid);
+    let mut row = revoked.store.load(&scope).await.unwrap().unwrap();
+    row.safety_flags.pending_wipe = Some(loro_e2ee::PendingWipe {
+        reason: loro_e2ee::WipeReason::DeviceRevoked,
+        detected_at_ms: 1,
+        ledger_position: 1,
+        ledger_head: gid,
+    });
+    let rev = revoked
+        .store
+        .save_atomic(&scope, Some(row.rev), &row)
+        .await
+        .unwrap();
+    assert_eq!(
+        revoked.desktop_personal_state(&ws, account).await.unwrap(),
+        DesktopPersonalState::AccessLost
+    );
+    assert!(
+        revoked
+            .desktop_personal_read(&ws, account, "revoked", true)
+            .await
+            .is_err()
+    );
+    assert!(!revoked.has_open_desktop_reader(&ws));
+    assert!(!revoked.is_workspace_unlocked(&ws));
+    let after = revoked.store.load(&scope).await.unwrap().unwrap();
+    assert_eq!(after.rev, rev);
+    assert!(after.safety_flags.pending_wipe.is_some());
+    drop(revoked);
+    server.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn e2ee_pr2_content_crypto_seal_open_and_streams_token() {
     let dir = make_temp_dir("content");
     let ws = WorkspaceId("ws-pr2-content".to_string());

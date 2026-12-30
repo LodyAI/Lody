@@ -5,6 +5,8 @@ import {
   AUTOMATION_MAX_ITEM_ID_BYTES,
   appendActivityItems,
   automationApi,
+  canCancelWait,
+  waitPreconditionKey,
   type ActivityCursor,
   type ActivityItem,
   type AutomationCall,
@@ -28,7 +30,6 @@ export interface AutomationPanelProps {
 const labels = {
   en: {
     title: 'Automation',
-    readOnly: 'Read-only view. Registered list, bots, triggers and logs are not available here.',
     close: 'Close',
     refresh: 'Refresh',
     activities: 'Recent activity',
@@ -39,9 +40,9 @@ const labels = {
     loadMore: 'Load more',
     cacheCapped: 'Showing latest 100 cached entries.',
     detailTitle: 'Wait detail',
-    detailPlaceholder: 'Enter wait / automation ID',
+    detailPlaceholder: 'Wait ID',
     lookup: 'Inspect',
-    detailEmpty: 'Enter an ID to view sanitized status fields.',
+    state: 'State',
     invalidId: 'Enter 1–128 non-empty characters without control chars.',
     settingsTitle: 'Session settings',
     selectSession: 'Select a session to inspect its settings.',
@@ -56,11 +57,19 @@ const labels = {
     nextCheck: 'Next check',
     expires: 'Expires',
     lastError: 'Last error',
-    continuation: 'Continuation'
+    continuation: 'Continuation',
+    session: 'Session',
+    invocation: 'Invocation',
+    cancelWait: 'Cancel wait',
+    cancelContinuation: 'Cancel pending continuation',
+    cancelling: 'Cancelling…',
+    cancelDone: 'Wait cancelled.',
+    continuationDone: 'Pending continuation cancelled.',
+    cancelFailedHint: 'Check the latest status before trying again.',
+    reinspect: 'Check status'
   },
   zh: {
     title: '自动化',
-    readOnly: '只读视图。已注册列表、Bot、触发器与运行日志暂不在此开放。',
     close: '关闭',
     refresh: '刷新',
     activities: '运行活动',
@@ -71,9 +80,9 @@ const labels = {
     loadMore: '加载更多',
     cacheCapped: '仅保留最近 100 条活动缓存。',
     detailTitle: '等待详情',
-    detailPlaceholder: '输入等待 / 自动化 ID',
+    detailPlaceholder: '等待 ID',
     lookup: '查看',
-    detailEmpty: '输入 ID 查看脱敏后的状态字段。',
+    state: '状态',
     invalidId: '请输入 1–128 字符且不含控制字符的 ID。',
     settingsTitle: '会话配置',
     selectSession: '请选择会话以查看自动化配置。',
@@ -88,7 +97,16 @@ const labels = {
     nextCheck: '下次检查',
     expires: '过期',
     lastError: '最近错误',
-    continuation: '续办'
+    continuation: '续办',
+    session: '会话',
+    invocation: '调用',
+    cancelWait: '取消等待',
+    cancelContinuation: '取消待发送的续跑',
+    cancelling: '取消中…',
+    cancelDone: '已取消原等待。',
+    continuationDone: '已取消待发送的续跑。',
+    cancelFailedHint: '请先核实最新状态再试。',
+    reinspect: '查看最新状态'
   }
 }
 
@@ -125,6 +143,10 @@ export function AutomationPanel({ client, sessionId, onClose }: AutomationPanelP
   const [detail, setDetail] = useState<SafeWaitRecord | null>(null)
   const [detailBusy, setDetailBusy] = useState(false)
   const [detailNotice, setDetailNotice] = useState<ToolNotice>(null)
+  const [cancelBusy, setCancelBusy] = useState(false)
+  const [cancelNotice, setCancelNotice] = useState<ToolNotice>(null)
+  const [blockedCancelKey, setBlockedCancelKey] = useState<string | null>(null)
+  const cancelInFlightRef = useRef(false)
 
   const [settings, setSettings] = useState<SafeSettingEntry[] | null>(null)
   const [settingsBusy, setSettingsBusy] = useState(false)
@@ -187,6 +209,10 @@ export function AutomationPanel({ client, sessionId, onClose }: AutomationPanelP
   const loadDetail = useCallback(
     async (targetId: string) => {
       const gen = ++detailGenRef.current
+      cancelInFlightRef.current = false
+      setCancelBusy(false)
+      setCancelNotice(null)
+      setBlockedCancelKey(null)
       setDetailBusy(true)
       setDetailNotice(null)
       try {
@@ -208,6 +234,52 @@ export function AutomationPanel({ client, sessionId, onClose }: AutomationPanelP
     [api, t.invalidId]
   )
 
+  const handleCancelWait = useCallback(
+    async (target: SafeWaitRecord) => {
+      if (cancelInFlightRef.current || detailBusy || !canCancelWait(target)) return
+      const key = waitPreconditionKey(target)
+      if (blockedCancelKey === key) return
+      const gen = ++detailGenRef.current
+      cancelInFlightRef.current = true
+      setCancelBusy(true)
+      setCancelNotice(null)
+      try {
+        const response = await api.cancel(target)
+        if (detailGenRef.current !== gen) return
+        setDetail(response.item)
+        setBlockedCancelKey(null)
+        setCancelNotice({
+          tone: 'ok',
+          text: target.invocationId ? t.continuationDone : t.cancelDone
+        })
+        void loadActivities()
+      } catch (error) {
+        if (detailGenRef.current !== gen) return
+        // Never auto-retry cancel. Lock this snapshot so the user must re-inspect first.
+        setBlockedCancelKey(key)
+        const base = toolError(error)?.text ?? ''
+        setCancelNotice({
+          tone: 'error',
+          text: base ? `${base} ${t.cancelFailedHint}` : t.cancelFailedHint
+        })
+      } finally {
+        if (detailGenRef.current === gen) {
+          cancelInFlightRef.current = false
+          setCancelBusy(false)
+        }
+      }
+    },
+    [
+      api,
+      blockedCancelKey,
+      detailBusy,
+      loadActivities,
+      t.cancelDone,
+      t.continuationDone,
+      t.cancelFailedHint
+    ]
+  )
+
   useEffect(() => {
     void loadActivities()
     return () => {
@@ -225,12 +297,14 @@ export function AutomationPanel({ client, sessionId, onClose }: AutomationPanelP
   useEffect(
     () => () => {
       detailGenRef.current += 1
+      cancelInFlightRef.current = false
     },
     []
   )
 
   const handleLookupSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (cancelInFlightRef.current || detailBusy) return
     void loadDetail(itemIdInput)
   }
 
@@ -252,7 +326,7 @@ export function AutomationPanel({ client, sessionId, onClose }: AutomationPanelP
           type="button"
           className="nx-btn-ghost nx-focusable"
           data-testid="next-automation-refresh"
-          disabled={activitiesBusy || settingsBusy || detailBusy}
+          disabled={activitiesBusy || settingsBusy || detailBusy || cancelBusy}
           onClick={handleRefreshAll}
         >
           {t.refresh}
@@ -266,8 +340,6 @@ export function AutomationPanel({ client, sessionId, onClose }: AutomationPanelP
           {t.close}
         </button>
       </header>
-
-      <p className="nx-tool-muted nxa-hint">{t.readOnly}</p>
 
       <section className="nxa-section" data-testid="next-automation-activities">
         <div className="nxa-section-head">
@@ -368,13 +440,19 @@ export function AutomationPanel({ client, sessionId, onClose }: AutomationPanelP
             aria-label={t.detailPlaceholder}
             maxLength={AUTOMATION_MAX_ITEM_ID_BYTES}
             value={itemIdInput}
-            onChange={(event) => setItemIdInput(event.target.value)}
+            disabled={cancelBusy || detailBusy}
+            onChange={(event) => {
+              setItemIdInput(event.target.value)
+              setDetail(null)
+              setDetailNotice(null)
+              setCancelNotice(null)
+            }}
           />
           <button
             type="submit"
             className="nx-btn-ghost nx-focusable"
             data-testid="next-automation-show-submit"
-            disabled={detailBusy}
+            disabled={detailBusy || cancelBusy}
           >
             {detailBusy ? t.loading : t.lookup}
           </button>
@@ -392,72 +470,134 @@ export function AutomationPanel({ client, sessionId, onClose }: AutomationPanelP
         ) : null}
 
         {detail ? (
-          <dl className="nxa-kv" data-testid="next-automation-show-card">
-            <dt>ID</dt>
-            <dd className="nxa-mono">{detail.id}</dd>
-            {detail.state ? (
-              <>
-                <dt>State</dt>
-                <dd>{detail.state}</dd>
-              </>
+          <>
+            <dl className="nxa-kv" data-testid="next-automation-show-card">
+              <dt>ID</dt>
+              <dd className="nxa-mono">{detail.id}</dd>
+              {detail.sessionId ? (
+                <>
+                  <dt>{t.session}</dt>
+                  <dd className="nxa-mono" data-testid="next-automation-show-session">
+                    {detail.sessionId}
+                  </dd>
+                </>
+              ) : null}
+              {detail.state ? (
+                <>
+                  <dt>{t.state}</dt>
+                  <dd data-testid="next-automation-show-state">{detail.state}</dd>
+                </>
+              ) : null}
+              {detail.invocationId ? (
+                <>
+                  <dt>{t.invocation}</dt>
+                  <dd className="nxa-mono">{detail.invocationId}</dd>
+                </>
+              ) : null}
+              {detail.updatedAt !== undefined ? (
+                <>
+                  <dt>{t.updated}</dt>
+                  <dd>{formatTime(detail.updatedAt)}</dd>
+                </>
+              ) : null}
+              {detail.key ? (
+                <>
+                  <dt>{t.key}</dt>
+                  <dd className="nxa-mono">{detail.key}</dd>
+                </>
+              ) : null}
+              {detail.reason ? (
+                <>
+                  <dt>{t.reason}</dt>
+                  <dd>{detail.reason}</dd>
+                </>
+              ) : null}
+              {detail.checks !== undefined ? (
+                <>
+                  <dt>{t.checks}</dt>
+                  <dd>{detail.checks}</dd>
+                </>
+              ) : null}
+              {detail.consecutiveErrors !== undefined ? (
+                <>
+                  <dt>{t.errors}</dt>
+                  <dd>{detail.consecutiveErrors}</dd>
+                </>
+              ) : null}
+              {detail.intervalMs !== undefined ? (
+                <>
+                  <dt>{t.interval}</dt>
+                  <dd>{detail.intervalMs} ms</dd>
+                </>
+              ) : null}
+              {detail.nextCheckAt ? (
+                <>
+                  <dt>{t.nextCheck}</dt>
+                  <dd>{formatTime(detail.nextCheckAt)}</dd>
+                </>
+              ) : null}
+              {detail.expiresAt ? (
+                <>
+                  <dt>{t.expires}</dt>
+                  <dd>{formatTime(detail.expiresAt)}</dd>
+                </>
+              ) : null}
+              {detail.continuation ? (
+                <>
+                  <dt>{t.continuation}</dt>
+                  <dd>{detail.continuation}</dd>
+                </>
+              ) : null}
+              {detail.lastError ? (
+                <>
+                  <dt>{t.lastError}</dt>
+                  <dd className="nxa-error-text">{detail.lastError}</dd>
+                </>
+              ) : null}
+            </dl>
+
+            {canCancelWait(detail) && (
+              <div className="nxa-actions">
+                <button
+                  type="button"
+                  className="nx-btn-stop nx-focusable"
+                  data-testid="next-automation-cancel"
+                  disabled={
+                    cancelBusy || detailBusy || blockedCancelKey === waitPreconditionKey(detail)
+                  }
+                  onClick={() => void handleCancelWait(detail)}
+                >
+                  {cancelBusy
+                    ? t.cancelling
+                    : detail.invocationId
+                      ? t.cancelContinuation
+                      : t.cancelWait}
+                </button>
+                {blockedCancelKey === waitPreconditionKey(detail) ? (
+                  <button
+                    type="button"
+                    className="nx-btn-ghost nx-focusable"
+                    data-testid="next-automation-cancel-refresh"
+                    disabled={detailBusy || cancelBusy}
+                    onClick={() => void loadDetail(detail.id)}
+                  >
+                    {t.reinspect}
+                  </button>
+                ) : null}
+              </div>
+            )}
+
+            {cancelNotice ? (
+              <div
+                className="nx-tool-notice"
+                data-tone={cancelNotice.tone}
+                role="alert"
+                data-testid="next-automation-cancel-notice"
+              >
+                {cancelNotice.text}
+              </div>
             ) : null}
-            {detail.key ? (
-              <>
-                <dt>{t.key}</dt>
-                <dd className="nxa-mono">{detail.key}</dd>
-              </>
-            ) : null}
-            {detail.reason ? (
-              <>
-                <dt>{t.reason}</dt>
-                <dd>{detail.reason}</dd>
-              </>
-            ) : null}
-            {detail.checks !== undefined ? (
-              <>
-                <dt>{t.checks}</dt>
-                <dd>{detail.checks}</dd>
-              </>
-            ) : null}
-            {detail.consecutiveErrors !== undefined ? (
-              <>
-                <dt>{t.errors}</dt>
-                <dd>{detail.consecutiveErrors}</dd>
-              </>
-            ) : null}
-            {detail.intervalMs !== undefined ? (
-              <>
-                <dt>{t.interval}</dt>
-                <dd>{detail.intervalMs} ms</dd>
-              </>
-            ) : null}
-            {detail.nextCheckAt ? (
-              <>
-                <dt>{t.nextCheck}</dt>
-                <dd>{formatTime(detail.nextCheckAt)}</dd>
-              </>
-            ) : null}
-            {detail.expiresAt ? (
-              <>
-                <dt>{t.expires}</dt>
-                <dd>{formatTime(detail.expiresAt)}</dd>
-              </>
-            ) : null}
-            {detail.continuation ? (
-              <>
-                <dt>{t.continuation}</dt>
-                <dd>{detail.continuation}</dd>
-              </>
-            ) : null}
-            {detail.lastError ? (
-              <>
-                <dt>{t.lastError}</dt>
-                <dd className="nxa-error-text">{detail.lastError}</dd>
-              </>
-            ) : null}
-          </dl>
-        ) : !detailNotice ? (
-          <span className="nx-tool-muted">{t.detailEmpty}</span>
+          </>
         ) : null}
       </section>
 

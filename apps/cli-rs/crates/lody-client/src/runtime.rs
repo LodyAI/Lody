@@ -1142,6 +1142,51 @@ impl LodyClientRuntime {
         }
     }
 
+    /// A desktop writer already has a connected, authorized workspace. Start
+    /// its write coordinators without reattaching the workspace, which would
+    /// invalidate every open window's authority during the first submission.
+    pub(crate) async fn connected_write_context(
+        &self,
+        ws: &WorkspaceId,
+        owner: &str,
+    ) -> PortResult<(
+        Namespace,
+        Arc<WorkspaceCatalogCoordinator>,
+        Arc<WorkspaceSessionCoordinator>,
+    )> {
+        let denied = || PortError::new(PortErrorKind::Forbidden, "cloud_write_scope_changed");
+        let backend = self.control_backend();
+        let mode = self.enforce_workspace_gate(ws).await?;
+        let user = backend.auth_and_access().current_user_id().await?;
+        if user.as_ref().map(|id| id.0.as_str()) != Some(owner)
+            || !Arc::ptr_eq(&backend, &self.control_backend())
+            || self.e2ee_engine.workspace_security_mode(ws) != mode
+            || !self.remote_configured_for(ws)
+            || self.workspace_read_only_for(ws)
+            || self.is_workspace_receive_halted(ws)
+        {
+            return Err(denied());
+        }
+        let ns = match &*self.state.lock() {
+            RuntimePhase::Running { workspaces, .. } => workspaces
+                .get(ws)
+                .filter(|w| w.connected && w.remote == WorkspaceRemoteState::Attached)
+                .and_then(|w| w.ns.as_ref())
+                .filter(|(pin, remote, ns)| {
+                    pin == &mode && remote.is_some() && !ns.is_receive_halted()
+                })
+                .map(|(_, _, ns)| ns.clone()),
+            RuntimePhase::Stopped => None,
+        }
+        .ok_or_else(denied)?;
+        let catalog = self.catalog_sync.attach_workspace(ws, ns.clone(), true);
+        catalog.set_scope_context(user.map(|id| id.0), self.workspace_read_only_for(ws));
+        let sessions =
+            self.session_sync
+                .ensure_workspace(ws, ns.clone(), Some(catalog.clone()), true);
+        Ok((ns, catalog, sessions))
+    }
+
     pub(crate) async fn ensure_s1_workspace(
         &self,
         workspace_id: &WorkspaceId,

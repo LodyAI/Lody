@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { z } from 'zod'
 import {
   assertLocalPipeEndpoint,
   parseAppServerEndpoint
@@ -19,6 +20,32 @@ import {
   type JsonRpcError
 } from '@lody/shared/app-server-wire'
 import type { BridgeSocket } from '../app-server-bridge'
+
+export const DESKTOP_NEXT_HOST_CAPABILITY = 'desktop-next-host-v1'
+export const METHOD_AGENT_START = 'agent/start'
+export const METHOD_AGENT_STOP = 'agent/stop'
+export const METHOD_AGENT_RESTART = 'agent/restart'
+export const METHOD_AGENT_STATUS = 'agent/status'
+export const MAX_AGENT_DRAIN_TIMEOUT_MS = 60_000
+
+interface NextHostBinding {
+  readonly serverInstanceId: string
+  readonly connectionEpoch: number
+}
+
+const NextAgentResponse = z.object({
+  serverInstanceId: z.string().min(1),
+  connectionEpoch: z.number().int().positive(),
+  seq: z.number().int().positive().optional(),
+  enabled: z.boolean(),
+  state: z.enum(['running', 'stopped']),
+  activeAgentTurns: z.number().int().nonnegative(),
+  machineId: z.string().min(1).optional(),
+  cloudSyncActive: z.boolean(),
+  connectedWorkspaces: z.array(z.object({ id: z.string(), name: z.string() })),
+  sorbetMirrorActive: z.boolean(),
+  e2eeGatewayActive: z.boolean()
+})
 
 export interface DaemonStartParams {
   workspaceId?: string
@@ -53,6 +80,8 @@ export interface DaemonStatusResult {
   machineId?: string
   cloudSyncActive?: boolean
   connectedWorkspaces?: DaemonConnectedWorkspace[]
+  sorbetMirrorActive?: boolean
+  e2eeGatewayActive?: boolean
 }
 
 export interface ServerShutdownParams {
@@ -94,6 +123,7 @@ export interface AppServerHostControlOptions {
   hostSecret: string
   clientInstanceId?: string
   requestTimeoutMs?: number
+  desktopNextManaged?: boolean
   createSocket?: (endpoint: string) => BridgeSocket
   onPreempted?: (notice: HostPreemptedNotification) => void
   onDisconnected?: (reason: string) => void
@@ -136,6 +166,7 @@ export class AppServerHostControl {
   private readonly hostSecret: string
   private readonly clientInstanceId: string
   private readonly requestTimeoutMs: number
+  private readonly desktopNextManaged: boolean
   private readonly createSocket?: (endpoint: string) => BridgeSocket
   private readonly onPreempted?: (notice: HostPreemptedNotification) => void
   private readonly onDisconnected?: (reason: string) => void
@@ -145,10 +176,17 @@ export class AppServerHostControl {
   private connection: AppServerPipeConnection | null = null
   private connectPromise: Promise<InitializeResult> | null = null
   private preemptedNotice: HostPreemptedNotification | null = null
+  private nextHostBinding: NextHostBinding | null = null
+  private lastNextHostBinding: NextHostBinding | null = null
+  private agentSeq = 0
   private closed = false
 
   readonly agentSubsystem = {
-    enable: async (params: DaemonStartParams = {}): Promise<DaemonStatusResult> => {
+    enable: async (
+      params: DaemonStartParams = {},
+      mayStart?: () => boolean
+    ): Promise<DaemonStatusResult> => {
+      if (this.desktopNextManaged) return this.nextAgent(METHOD_AGENT_START, params, mayStart)
       const daemon = await this.request<DaemonStatusResult>(METHOD_DAEMON_START, params)
       const agentParams = {
         ...(params.workspaceId !== undefined ? { workspaceId: params.workspaceId } : {}),
@@ -176,6 +214,10 @@ export class AppServerHostControl {
       }
     },
     disable: async (params: DaemonStopParams = {}): Promise<DaemonStopResult> => {
+      if (this.desktopNextManaged) {
+        const result = await this.nextAgent(METHOD_AGENT_STOP, params)
+        return { stopped: !result.running, message: result.state }
+      }
       const res = await this.request<{ enabled?: boolean; state?: string }>(
         'agentSubsystem/disable',
         params
@@ -185,7 +227,10 @@ export class AppServerHostControl {
         ...(typeof res.state === 'string' ? { message: res.state } : {})
       }
     },
+    restart: (params?: DaemonStopParams, mayStart?: () => boolean) =>
+      this.nextAgent(METHOD_AGENT_RESTART, params, mayStart),
     status: async (): Promise<DaemonStatusResult> => {
+      if (this.desktopNextManaged) return this.nextAgent(METHOD_AGENT_STATUS)
       const daemon = await this.request<DaemonStatusResult>(METHOD_DAEMON_STATUS, {})
       const agent = await this.request<{
         enabled: boolean
@@ -215,16 +260,20 @@ export class AppServerHostControl {
     },
     setEnabled: (
       enabled: boolean,
-      options?: DaemonStartParams & DaemonStopParams
+      options?: DaemonStartParams & DaemonStopParams,
+      mayStart?: () => boolean
     ): Promise<DaemonStatusResult | DaemonStopResult> =>
       enabled
-        ? this.agentSubsystem.enable({
-            ...(options?.workspaceId !== undefined ? { workspaceId: options.workspaceId } : {}),
-            ...(options?.readOnlyOffline !== undefined
-              ? { readOnlyOffline: options.readOnlyOffline }
-              : {}),
-            ...(options?.accountId !== undefined ? { accountId: options.accountId } : {})
-          })
+        ? this.agentSubsystem.enable(
+            {
+              ...(options?.workspaceId !== undefined ? { workspaceId: options.workspaceId } : {}),
+              ...(options?.readOnlyOffline !== undefined
+                ? { readOnlyOffline: options.readOnlyOffline }
+                : {}),
+              ...(options?.accountId !== undefined ? { accountId: options.accountId } : {})
+            },
+            mayStart
+          )
         : this.agentSubsystem.disable({
             ...(options?.drainTimeoutMs !== undefined
               ? { drainTimeoutMs: options.drainTimeoutMs }
@@ -239,6 +288,7 @@ export class AppServerHostControl {
     this.hostSecret = options.hostSecret
     this.clientInstanceId = options.clientInstanceId ?? `desktop-host-${randomUUID()}`
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000
+    this.desktopNextManaged = options.desktopNextManaged === true
     this.createSocket = options.createSocket
     this.onPreempted = options.onPreempted
     this.onDisconnected = options.onDisconnected
@@ -262,6 +312,79 @@ export class AppServerHostControl {
 
   get preemptedInfo(): HostPreemptedNotification | null {
     return this.preemptedNotice
+  }
+
+  get isNextHostNegotiated(): boolean {
+    return this.nextHostBinding !== null && this.isConnected
+  }
+
+  get serverInstanceId(): string | null {
+    return this.nextHostBinding?.serverInstanceId ?? null
+  }
+
+  get connectionEpoch(): number | null {
+    return this.nextHostBinding?.connectionEpoch ?? null
+  }
+
+  private async nextAgent(
+    method:
+      | typeof METHOD_AGENT_START
+      | typeof METHOD_AGENT_RESTART
+      | typeof METHOD_AGENT_STOP
+      | typeof METHOD_AGENT_STATUS,
+    params?: DaemonStartParams & DaemonStopParams,
+    mayStart?: () => boolean
+  ): Promise<DaemonStatusResult> {
+    const stopOrRestart = method === METHOD_AGENT_STOP || method === METHOD_AGENT_RESTART
+    const drainTimeoutMs = stopOrRestart ? params?.drainTimeoutMs : undefined
+    if (
+      drainTimeoutMs !== undefined &&
+      (!Number.isSafeInteger(drainTimeoutMs) ||
+        drainTimeoutMs < 0 ||
+        drainTimeoutMs > MAX_AGENT_DRAIN_TIMEOUT_MS)
+    ) {
+      throw new Error('desktop_next_agent_invalid_drain_timeout')
+    }
+    const binding = this.nextHostBinding
+    if (!binding || !this.isConnected) throw new Error('desktop_next_host_capability_missing')
+    const seq = method === METHOD_AGENT_STATUS ? undefined : ++this.agentSeq
+    const daemon = method === METHOD_AGENT_START ? await this.startDaemon(params) : undefined
+    if (daemon && (!daemon.running || daemon.connectionEpoch !== binding.connectionEpoch)) {
+      throw new Error('desktop_next_client_not_started')
+    }
+    // A stop may have arrived during daemon/start. Its newer sequence must win.
+    if (binding !== this.nextHostBinding || (seq !== undefined && seq !== this.agentSeq)) {
+      throw new Error('desktop_next_host_binding_changed')
+    }
+    if (
+      (method === METHOD_AGENT_START || method === METHOD_AGENT_RESTART) &&
+      mayStart &&
+      !mayStart()
+    ) {
+      return this.nextAgent(METHOD_AGENT_STATUS)
+    }
+    const result = NextAgentResponse.safeParse(
+      await this.request(method, {
+        ...binding,
+        ...(seq !== undefined ? { seq } : {}),
+        ...(drainTimeoutMs !== undefined ? { drainTimeoutMs } : {})
+      })
+    )
+    if (
+      !result.success ||
+      this.nextHostBinding !== binding ||
+      !this.isConnected ||
+      result.data.serverInstanceId !== binding.serverInstanceId ||
+      result.data.connectionEpoch !== binding.connectionEpoch ||
+      result.data.seq !== seq ||
+      (seq !== undefined && seq !== this.agentSeq) ||
+      result.data.enabled !== (result.data.state === 'running') ||
+      (method !== METHOD_AGENT_STATUS && result.data.enabled !== (method !== METHOD_AGENT_STOP))
+    ) {
+      throw new Error('desktop_next_agent_response_unconfirmed')
+    }
+    const { enabled, ...status } = result.data
+    return { ...daemon, ...status, running: enabled }
   }
 
   registerRequestHandler(method: string, handler: HostControlRequestHandler): () => void {
@@ -298,7 +421,9 @@ export class AppServerHostControl {
       role: 'desktop_host',
       token: this.hostSecret,
       clientInstanceId: this.clientInstanceId,
-      capabilities: ['wire_v1', 'host_control'],
+      capabilities: this.desktopNextManaged
+        ? ['wire_v1', 'host_control', DESKTOP_NEXT_HOST_CAPABILITY]
+        : ['wire_v1', 'host_control'],
       requestTimeoutMs: this.requestTimeoutMs,
       ...(customCreate ? { createSocket: () => customCreate(this.endpoint) as PipeSocketLike } : {})
     })
@@ -312,6 +437,12 @@ export class AppServerHostControl {
           throw new AppServerHostPreemptedError(this.preemptedNotice)
         }
         conn.onRequest(async (req) => {
+          if (this.desktopNextManaged && (conn !== this.connection || !this.isNextHostNegotiated)) {
+            throw new AppServerRpcError({
+              rpcCode: JSONRPC_ERROR_CODES.UNAVAILABLE,
+              message: 'Inactive DesktopHost connection'
+            })
+          }
           const direct = this.requestHandlers.get(req.method)
           if (direct) {
             return await direct(req.params)
@@ -326,6 +457,7 @@ export class AppServerHostControl {
         })
         conn.onNotification((note) => {
           if (
+            this.connection === conn &&
             note.method === 'host/preempted' &&
             typeof note.params === 'object' &&
             note.params !== null
@@ -335,6 +467,7 @@ export class AppServerHostControl {
             if (this.connection === conn) {
               this.connection = null
               this.connectPromise = null
+              this.nextHostBinding = null
             }
             void conn.close('host_preempted').catch(() => {})
             this.onPreempted?.(notice)
@@ -344,13 +477,45 @@ export class AppServerHostControl {
           if (this.connection === conn) {
             this.connection = null
             this.connectPromise = null
+            this.nextHostBinding = null
             if (!this.closed && !this.preemptedNotice) {
               this.onDisconnected?.('host_control_disconnected')
             }
           }
         })
         this.connection = conn
-        return conn.handshakeResult
+        const handshake = conn.handshakeResult
+        if (
+          this.desktopNextManaged &&
+          Array.isArray(handshake.capabilities) &&
+          handshake.capabilities.includes(DESKTOP_NEXT_HOST_CAPABILITY) &&
+          typeof handshake.serverInstanceId === 'string' &&
+          handshake.serverInstanceId.trim().length > 0 &&
+          handshake.role === 'desktop_host' &&
+          Number.isSafeInteger(handshake.connectionEpoch) &&
+          handshake.connectionEpoch > 0
+        ) {
+          const binding: NextHostBinding = {
+            serverInstanceId: handshake.serverInstanceId,
+            connectionEpoch: handshake.connectionEpoch
+          }
+          if (
+            this.lastNextHostBinding &&
+            (this.lastNextHostBinding.serverInstanceId !== binding.serverInstanceId ||
+              binding.connectionEpoch <= this.lastNextHostBinding.connectionEpoch)
+          ) {
+            this.connection = null
+            this.nextHostBinding = null
+            void conn.close('stale_desktop_host_binding').catch(() => {})
+            throw new Error('stale_desktop_host_binding')
+          }
+          this.agentSeq = 0
+          this.lastNextHostBinding = binding
+          this.nextHostBinding = binding
+        } else {
+          this.nextHostBinding = null
+        }
+        return handshake
       })
       .catch((error) => {
         this.connectPromise = null
@@ -381,10 +546,21 @@ export class AppServerHostControl {
     params?: unknown,
     options?: { timeoutMs?: number; signal?: AbortSignal }
   ): Promise<TResult> {
+    if (options?.signal?.aborted) {
+      throw options.signal.reason ?? new Error('Request aborted')
+    }
     if (this.preemptedNotice) {
       throw new AppServerHostPreemptedError(this.preemptedNotice)
     }
-    await this.connect()
+    if (this.desktopNextManaged) {
+      // Only coordinated recovery may create a new owner epoch, even for UI tokens.
+      if (!this.isNextHostNegotiated) throw new Error('desktop_next_host_capability_missing')
+    } else {
+      await this.connect()
+    }
+    if (options?.signal?.aborted) {
+      throw options.signal.reason ?? new Error('Request aborted')
+    }
     if (this.preemptedNotice) {
       throw new AppServerHostPreemptedError(this.preemptedNotice)
     }
@@ -410,6 +586,7 @@ export class AppServerHostControl {
     if (this.closed) return
     this.closed = true
     this.connectPromise = null
+    this.nextHostBinding = null
     const conn = this.connection
     this.connection = null
     if (conn) {

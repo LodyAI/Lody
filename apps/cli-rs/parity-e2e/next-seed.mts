@@ -2,7 +2,7 @@
 // Usage:
 //   LODY_PARITY_RUST_BIN=/path/to/lody \
 //   LODY_SCRIPTED_ACP_BIN=/path/to/lody-scripted-acp \
-//   node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--blank|--large]
+//   node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--blank|--large|--prefs]
 //
 // Starts the real Rust daemon in local-only mode, seeds:
 // - one local git project
@@ -12,7 +12,6 @@
 // - 60 additional Roost sessions ("Session 00" .. "Session 59", last one archived)
 // Then shuts the daemon down cleanly while preserving dataDir, homeDir, repoDir and event log.
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -22,22 +21,20 @@ import {
   startDaemon,
   waitUntil,
 } from './harness.mts';
-import { control, history } from './local-workspace-lib.mts';
+import { history } from './local-workspace-lib.mts';
+import {
+  buildTextEntry,
+  copyHistoryBatch,
+  requireExecutableEnv,
+  resolveOwnerUserId,
+  saveScriptedAgentConfig,
+  writeSessionMeta,
+} from './next-seed-helpers.mts';
 
 const LARGE_SESSION_ID = 'next-large';
 const LARGE_MESSAGE_COUNT = process.argv[3] === '--large' ? 10_000 : 1_000;
 const EXTRA_SESSION_COUNT = 60;
 const BASE_TIME_MS = Date.UTC(2026, 0, 1, 0, 0, 0);
-
-function requireExecutableEnv(name: string): string {
-  const value = process.env[name]?.trim();
-  if (!value) {
-    throw new Error(`${name} must be set to an executable binary path`);
-  }
-  const resolved = path.resolve(value);
-  fs.accessSync(resolved, fs.constants.X_OK);
-  return resolved;
-}
 
 function ensureEmptyOrMissingDir(dir: string): void {
   if (!fs.existsSync(dir)) {
@@ -58,131 +55,38 @@ function isoAt(ms: number): string {
   return new Date(ms).toISOString();
 }
 
-function buildTextEntry(
-  id: string,
-  role: 'user' | 'assistant',
-  text: string,
-  timestamp: string,
-  userId: string,
-  userTurnId?: string
-): Record<string, unknown> {
-  if (role === 'user') {
-    return {
-      id,
-      role,
-      userId,
-      timestamp,
-      status: 'handled',
-      inputConfig: { prompt: text },
-      finished: true,
-      fileDiff: [],
-      items: [{ type: 'text', text }],
-    };
-  }
-  return {
-    id,
-    role,
-    ...(userTurnId ? { userTurnId } : {}),
-    timestamp,
-    finished: true,
-    fileDiff: [],
-    items: [{ type: 'text', text }],
-  };
-}
-
-function isTransientPreparing(response: { status: number; json: any }): boolean {
-  const text = JSON.stringify(response.json ?? {}).toLowerCase();
-  return response.status === 503 || text.includes('prepar') || text.includes('not ready');
-}
-
-async function saveScriptedAgentConfig(
-  daemon: DaemonHandle,
-  scriptedBin: string,
-  eventLogPath: string
-): Promise<string> {
-  const agentConfigId = 'cfg-next-scripted-acp';
-  const config = {
-    id: agentConfigId,
-    machineId: daemon.machineId,
-    cliType: 'custom',
-    agentType: 'scripted-conformance',
-    name: 'Scripted ACP',
-    description: 'Local scripted ACP agent for T1 parity seeding',
-    env: {},
-    customAcp: {
-      command: scriptedBin,
-      args: [
-        '--event-log',
-        eventLogPath,
-        ...(process.env.LODY_SCRIPTED_NEXT_OPTIONS === '1' ? ['--behave', 'next-options'] : []),
-      ],
-    },
-  };
-  const operationId = crypto.randomUUID();
-  const deadline = Date.now() + 20_000;
-  while (true) {
-    const saved = await daemon.machineRpc({
+// Register a synthetic wait through the existing local control plane. Finish
+// the first check before shutdown so either UI window sees the same snapshot.
+async function seedAutomationWait(daemon: DaemonHandle): Promise<string> {
+  const request = (command: Record<string, unknown>) =>
+    daemon.controlPost('/automation-control', {
       workspaceId: daemon.workspaceId,
       machineId: daemon.machineId,
-      method: 'machine/agent-config',
-      params: {
-        action: 'save',
-        operationId,
-        expectedRevision: null,
-        config,
-      },
+      command,
     });
-    if (
-      saved.status === 200 &&
-      saved.json?.ok === true &&
-      saved.json?.result?.outcome?.ok === true
-    ) {
-      break;
-    }
-    if (!isTransientPreparing(saved) || Date.now() >= deadline) {
-      throw new Error(
-        `Failed to save scripted ACP AgentConfig ${agentConfigId} (status=${saved.status}): ${JSON.stringify(saved.json)}`
-      );
-    }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-
-  const dp = await daemon.connectDataPlane();
-  try {
-    const room = {
-      scope: 'flock-doc' as const,
-      flockDocId: `${daemon.workspaceId}:mf:${daemon.machineId}`,
-    };
-    await waitUntil(async () => {
-      const joined = await dp.join(daemon.workspaceId, 'next-seed-agent-reader', room);
-      const catalog = new Flock('next-seed-agent-reader');
-      if (joined.payload?.bundle) catalog.importJson(joined.payload.bundle);
-      return catalog.get(['agentConfig', agentConfigId])?.agentType === 'scripted-conformance';
-    }, 'scripted ACP AgentConfig visible in machine flock');
-  } finally {
-    dp.close();
-  }
-  return agentConfigId;
-}
-
-async function copyHistoryBatch(
-  daemon: DaemonHandle,
-  sessionId: string,
-  entries: Array<Record<string, unknown>>
-): Promise<void> {
-  const { status, final } = await daemon.sessionControl({
-    type: 'session/history-write',
-    machineId: daemon.machineId,
-    workspaceId: daemon.workspaceId,
-    sessionId,
-    operation: 'copy_history',
-    payload: { history: entries },
+  const registered = await request({
+    type: 'register',
+    sessionId: LARGE_SESSION_ID,
+    key: 'next-test-wait',
+    program: 'async () => false',
+    intervalMs: 86_400_000,
+    reason: 'Synthetic waiting condition',
   });
-  if (status !== 200 || final?.success !== true) {
-    throw new Error(
-      `copy_history failed for ${sessionId} (status=${status}): ${JSON.stringify(final)}`
+  assert.equal(registered.json?.ok, true, JSON.stringify(registered.json));
+  const id = registered.json.result.id;
+  assert.equal(typeof id, 'string');
+  await waitUntil(async () => {
+    const shown = await request({ type: 'show', id });
+    const wait = shown.json?.result;
+    return (
+      shown.json?.ok === true &&
+      wait?.state === 'waiting' &&
+      wait.checks > 0 &&
+      wait.consecutiveErrors === 0 &&
+      wait.nextCheckAt > wait.updatedAt
     );
-  }
+  }, 'first automation check settled');
+  return id;
 }
 
 async function main(): Promise<void> {
@@ -191,7 +95,7 @@ async function main(): Promise<void> {
   const rawDataDir = process.argv[2]?.trim();
   if (!rawDataDir) {
     throw new Error(
-      'Usage: node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--blank|--large]'
+      'Usage: node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--blank|--large|--prefs]'
     );
   }
   const rustBin = requireExecutableEnv('LODY_PARITY_RUST_BIN');
@@ -223,11 +127,7 @@ async function main(): Promise<void> {
 
   let cleanStop = false;
   try {
-    const listed = await control(daemon, { type: 'list' }).catch(() => null);
-    const userId =
-      typeof listed?.ownerUserId === 'string' && listed.ownerUserId.trim()
-        ? listed.ownerUserId.trim()
-        : daemon.userId;
+    const userId = await resolveOwnerUserId(daemon);
     const scoped = { ...daemon, userId } as DaemonHandle;
 
     if (isBlank) {
@@ -264,7 +164,12 @@ async function main(): Promise<void> {
       rootPath: repoDir,
     };
 
-    const agentConfigId = await saveScriptedAgentConfig(scoped, scriptedBin!, acpEventLog);
+    const agentConfigId = await saveScriptedAgentConfig(scoped, scriptedBin!, acpEventLog, {
+      agentConfigId: 'cfg-next-scripted-acp',
+      description: 'Local scripted ACP agent for T1 parity seeding',
+      extraArgs: process.env.LODY_SCRIPTED_NEXT_OPTIONS === '1' ? ['--behave', 'next-options'] : [],
+      peer: 'next-seed-agent-reader',
+    });
 
     if (mode === '--empty') {
       await scoped.stop({ preserveTmp: true });
@@ -275,13 +180,8 @@ async function main(): Promise<void> {
     const dp = await scoped.connectDataPlane();
     const metaPeer = 'next-seed-meta';
     const meta = new Flock(metaPeer);
-    const writeSessionMeta = (sessionId: string, fields: Record<string, unknown>) => {
-      const roomId = `session-${sessionId}`;
-      meta.set(['e', roomId], true);
-      for (const [key, value] of Object.entries(fields)) {
-        meta.set(['m', roomId, key], value);
-      }
-    };
+    const setSessionMeta = (sessionId: string, fields: Record<string, unknown>) =>
+      writeSessionMeta(meta, sessionId, fields);
 
     const extraSessionIds: string[] = [];
     try {
@@ -306,7 +206,7 @@ async function main(): Promise<void> {
           i === 57 ? BASE_TIME_MS + 58 * 60_000 + 45_000 : BASE_TIME_MS + i * 60_000 + 30_000
         );
         extraSessionIds.push(sessionId);
-        writeSessionMeta(sessionId, {
+        setSessionMeta(sessionId, {
           id: sessionId,
           machineId: scoped.machineId,
           userId: scoped.userId,
@@ -334,7 +234,7 @@ async function main(): Promise<void> {
         BASE_TIME_MS + EXTRA_SESSION_COUNT * 60_000 + LARGE_MESSAGE_COUNT * 1_000
       );
       const lastUserId = `msg-${String(LARGE_MESSAGE_COUNT - 2).padStart(4, '0')}`;
-      writeSessionMeta(LARGE_SESSION_ID, {
+      setSessionMeta(LARGE_SESSION_ID, {
         id: LARGE_SESSION_ID,
         machineId: scoped.machineId,
         userId: scoped.userId,
@@ -367,7 +267,7 @@ async function main(): Promise<void> {
         try {
           const joined = await reader.join(
             scoped.workspaceId,
-            `next-seed-meta-reader-${crypto.randomUUID().slice(0, 8)}`,
+            `next-seed-meta-reader-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
             { scope: 'meta' }
           );
           const check = new Flock('next-seed-meta-reader');
@@ -429,6 +329,7 @@ async function main(): Promise<void> {
       ]);
     }
 
+    const automationWaitId = mode === '--prefs' ? await seedAutomationWait(scoped) : undefined;
     await scoped.stop({ preserveTmp: true });
     cleanStop = true;
 
@@ -447,6 +348,7 @@ async function main(): Promise<void> {
           projectId,
           agentConfigId,
           largeSessionId: LARGE_SESSION_ID,
+          automationWaitId,
           largeMessageCount: LARGE_MESSAGE_COUNT,
           extraSessionCount: EXTRA_SESSION_COUNT,
           archivedSessionId: extraSessionIds.at(-1),

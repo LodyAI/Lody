@@ -33,6 +33,7 @@ const MAX_ANCHOR_ID_BYTES: usize = 512;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum DesktopNextAction {
     Attach,
+    Cloud,
     Call,
     Ready,
     Ack,
@@ -65,8 +66,10 @@ pub enum DesktopNextAction {
     Inbox,
     Proposals,
     Automation,
+    Diagnostics,
     Assets,
     Relations,
+    Rewrite,
     Doc,
     Choices,
     New,
@@ -1496,5 +1499,22 @@ mod tests {
         ] {
             assert_eq!(snapshot(bad_items).validate(1, &window), Err(Error::Stale));
         }
+    }
+
+    #[test]
+    fn desktop_next_action_classifies_rewrite_strictly() {
+        assert_eq!(
+            DesktopNextAction::classify("nextRewrite", 1),
+            Ok(Some(DesktopNextAction::Rewrite))
+        );
+        assert_eq!(
+            DesktopNextAction::classify("nextRewrite", 2),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(
+            DesktopNextAction::classify("nextRewriteExtra", 1),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(DesktopNextAction::classify("rewrite", 1), Ok(None));
     }
 }

@@ -9,6 +9,7 @@
 //! events keep the TypeScript shapes; bytes travel as `{ "$bytes": "<base64>" }`.
 
 mod access;
+mod cloud_next;
 mod docs;
 mod ephemeral;
 mod flock;
@@ -25,6 +26,7 @@ mod search;
 mod test_support;
 pub(crate) mod visibility;
 
+pub use cloud_next::{NextCloudHistory, NextCloudPage, NextCloudReader};
 pub use meta::NextMeta;
 pub use roost::{NextPrimary, NextRoostPage};
 pub use visibility::is_session_scoped_doc_id;

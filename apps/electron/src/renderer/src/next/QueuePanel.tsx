@@ -3,6 +3,8 @@ import type { Client } from './client'
 import type { ConnectionState } from './ConversationPane'
 import { errorMessage } from './helpers'
 import type { Copy } from './i18n'
+import { getQueueEditCopy } from './queue-edit'
+import { QueueEditForm, useQueueEdit } from './QueueEditForm'
 import {
   applyConfirmedMove,
   getS3Copy,
@@ -19,7 +21,7 @@ interface QueuePanelProps {
   archived: boolean
 }
 
-type ActionKind = 'withdraw' | 'send' | 'move'
+type ActionKind = 'withdraw' | 'send' | 'move' | 'editStart' | 'editSave' | 'editCancel'
 type ItemNotice = { tone: 'warning' | 'error'; text: string }
 
 function dedupeItems(items: QueueItem[]): QueueItem[] {
@@ -31,7 +33,7 @@ function dedupeItems(items: QueueItem[]): QueueItem[] {
   })
 }
 
-/** On-demand single-page queue viewer (no background polling). */
+/** On-demand single-page queue viewer with CAS-locked inline editing (no background polling). */
 export function QueuePanel({
   copy,
   client,
@@ -40,6 +42,7 @@ export function QueuePanel({
   archived
 }: QueuePanelProps) {
   const s3 = getS3Copy(copy)
+  const qe = getQueueEditCopy(copy)
   const [expanded, setExpanded] = useState(false)
   const [items, setItems] = useState<QueueItem[]>([])
   const [nextCursor, setNextCursor] = useState<string | null>(null)
@@ -55,42 +58,112 @@ export function QueuePanel({
   const epochRef = useRef(0)
   const clientRef = useRef(client)
   const sessionRef = useRef(sessionId)
+  const inFlightRef = useRef<Set<string>>(new Set())
+  const moveInFlightRef = useRef(false)
+  const listInFlightRef = useRef(false)
   clientRef.current = client
   sessionRef.current = sessionId
 
-  const clearState = useCallback((collapse: boolean, nextError: string | null = null) => {
-    epochRef.current += 1
-    if (collapse) setExpanded(false)
-    setItems([])
-    setNextCursor(null)
-    setIsPaged(false)
-    setHasLoaded(false)
-    setLoading(false)
-    setMoving(false)
-    setError(nextError)
-    setBusyById({})
-    setNotices({})
+  const setItemBusy = useCallback((qid: string, action: ActionKind | null) => {
+    setBusyById((prev) => {
+      if (action === null) {
+        if (!(qid in prev)) return prev
+        const next = { ...prev }
+        delete next[qid]
+        return next
+      }
+      return { ...prev, [qid]: action }
+    })
   }, [])
+
+  const setItemNotice = useCallback((qid: string, notice: ItemNotice | null) => {
+    setNotices((prev) => {
+      if (notice === null) {
+        if (!(qid in prev)) return prev
+        const next = { ...prev }
+        delete next[qid]
+        return next
+      }
+      return { ...prev, [qid]: notice }
+    })
+  }, [])
+
+  const clearRef = useRef<
+    (collapse: boolean, nextError?: string | null, dropDraft?: boolean, msg?: string) => void
+  >(() => undefined)
+
+  const editCtrl = useQueueEdit({
+    client,
+    sessionId,
+    connectionState,
+    archived,
+    qe,
+    mountedRef,
+    epochRef,
+    clientRef,
+    sessionRef,
+    inFlightRef,
+    setItemBusy,
+    setItemNotice,
+    updateItems: setItems,
+    onPermissionDenied: useCallback(
+      () => clearRef.current(false, s3.queueNoPermission, true),
+      [s3.queueNoPermission]
+    )
+  })
+
+  const clearState = useCallback(
+    (collapse: boolean, nextError: string | null = null, dropDraft = true, msg?: string) => {
+      epochRef.current += 1
+      editCtrl.clearEdit(dropDraft, msg)
+      inFlightRef.current.clear()
+      moveInFlightRef.current = false
+      listInFlightRef.current = false
+      if (collapse) setExpanded(false)
+      setItems([])
+      setNextCursor(null)
+      setIsPaged(false)
+      setHasLoaded(false)
+      setLoading(false)
+      setMoving(false)
+      setError(nextError)
+      setBusyById({})
+      setNotices({})
+    },
+    [editCtrl.clearEdit]
+  )
+  clearRef.current = clearState
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
       epochRef.current += 1
+      editCtrl.releaseLeaseBestEffort()
     }
-  }, [])
+  }, [editCtrl.releaseLeaseBestEffort])
 
   useEffect(() => {
-    clearState(true)
+    clearState(true, null, true)
   }, [clearState, client, sessionId])
 
   useEffect(() => {
-    if (connectionState !== 'connected') clearState(false)
-  }, [clearState, connectionState])
+    if (connectionState !== 'connected') {
+      clearState(false, null, false, qe.disconnectedDraft)
+    }
+  }, [clearState, connectionState, qe.disconnectedDraft])
 
   const loadPage = useCallback(
     async (after?: string) => {
-      if (!client || !sessionId || connectionState !== 'connected') return
+      if (
+        !client ||
+        !sessionId ||
+        connectionState !== 'connected' ||
+        listInFlightRef.current ||
+        editCtrl.editOpInFlightRef.current
+      ) {
+        return
+      }
       const reqClient = client
       const reqSession = sessionId
       const reqEpoch = ++epochRef.current
@@ -100,6 +173,9 @@ export function QueuePanel({
         sessionRef.current === reqSession &&
         epochRef.current === reqEpoch
 
+      listInFlightRef.current = true
+      inFlightRef.current.clear()
+      moveInFlightRef.current = false
       setLoading(true)
       setMoving(false)
       setBusyById({})
@@ -115,94 +191,120 @@ export function QueuePanel({
         setNextCursor(stalled ? null : page.next)
         setIsPaged(after !== undefined)
         setHasLoaded(true)
+        editCtrl.reconcileAfterListRefresh(unique)
       } catch (err) {
         if (!isCurrent()) return
-        if (isPermissionError(err)) {
-          clearState(false, s3.queueNoPermission)
-        } else {
-          setError(`${s3.queueLoadFailed} (${errorMessage(err)})`)
-        }
+        if (isPermissionError(err)) clearState(false, s3.queueNoPermission, true)
+        else setError(`${s3.queueLoadFailed} (${errorMessage(err)})`)
       } finally {
-        if (isCurrent()) setLoading(false)
+        if (isCurrent()) {
+          listInFlightRef.current = false
+          setLoading(false)
+        }
       }
     },
-    [clearState, client, connectionState, s3.queueLoadFailed, s3.queueNoPermission, sessionId]
+    [
+      clearState,
+      client,
+      connectionState,
+      editCtrl.editOpInFlightRef,
+      editCtrl.reconcileAfterListRefresh,
+      s3.queueLoadFailed,
+      s3.queueNoPermission,
+      sessionId
+    ]
   )
 
   const runAction = async (
     item: QueueItem,
-    action: ActionKind,
+    action: 'withdraw' | 'send' | 'move',
     exec: () => Promise<boolean>,
     onOk: () => void,
     text: { unconfirmed: string; unknown: string; failed: string }
   ) => {
+    const qid = item.queueItemId
     if (
       !client ||
       !sessionId ||
       archived ||
       item.editing ||
+      editCtrl.editRef.current?.queueItemId === qid ||
       connectionState !== 'connected' ||
-      busyById[item.queueItemId] ||
-      (action === 'move' && moving)
+      inFlightRef.current.has(qid) ||
+      (action === 'move' && moveInFlightRef.current)
     ) {
       return
     }
     const reqClient = client
     const reqSession = sessionId
     const reqEpoch = epochRef.current
-    const qid = item.queueItemId
     const isCurrent = () =>
       mountedRef.current &&
       clientRef.current === reqClient &&
       sessionRef.current === reqSession &&
       epochRef.current === reqEpoch
 
-    setBusyById((prev) => ({ ...prev, [qid]: action }))
-    if (action === 'move') setMoving(true)
-    setNotices((prev) => {
-      if (!(qid in prev)) return prev
-      const next = { ...prev }
-      delete next[qid]
-      return next
-    })
+    inFlightRef.current.add(qid)
+    if (action === 'move') {
+      moveInFlightRef.current = true
+      setMoving(true)
+    }
+    setItemBusy(qid, action)
+    setItemNotice(qid, null)
 
     try {
       const ok = await exec()
       if (!isCurrent()) return
-      if (ok) {
-        onOk()
-      } else {
-        setNotices((prev) => ({ ...prev, [qid]: { tone: 'warning', text: text.unconfirmed } }))
-      }
+      if (ok) onOk()
+      else setItemNotice(qid, { tone: 'warning', text: text.unconfirmed })
     } catch (err) {
       if (!isCurrent()) return
-      if (isPermissionError(err)) {
-        clearState(false, s3.queueNoPermission)
-      } else if (isUnknownOutcomeError(err)) {
-        setNotices((prev) => ({ ...prev, [qid]: { tone: 'warning', text: text.unknown } }))
-      } else {
-        setNotices((prev) => ({
-          ...prev,
-          [qid]: { tone: 'error', text: `${text.failed} (${errorMessage(err)})` }
-        }))
-      }
+      if (isPermissionError(err)) clearState(false, s3.queueNoPermission, true)
+      else if (isUnknownOutcomeError(err))
+        setItemNotice(qid, { tone: 'warning', text: text.unknown })
+      else setItemNotice(qid, { tone: 'error', text: `${text.failed} (${errorMessage(err)})` })
     } finally {
       if (isCurrent()) {
-        if (action === 'move') setMoving(false)
-        setBusyById((prev) => {
-          if (!(qid in prev)) return prev
-          const next = { ...prev }
-          delete next[qid]
-          return next
-        })
+        inFlightRef.current.delete(qid)
+        if (action === 'move') {
+          moveInFlightRef.current = false
+          setMoving(false)
+        }
+        setItemBusy(qid, null)
       }
     }
   }
 
   if (!client || !sessionId) return null
 
+  const { edit } = editCtrl
+  const connected = connectionState === 'connected'
+  const editBusyOnHeld = Boolean(edit && edit.lockState === 'held' && busyById[edit.queueItemId])
+  const detachedEdit =
+    edit && !items.some((row) => row.queueItemId === edit.queueItemId) ? edit : null
   const removeItem = (qid: string) =>
     setItems((prev) => prev.filter((row) => row.queueItemId !== qid))
+
+  const handleToggle = () => {
+    const next = !expanded
+    if (!next) editCtrl.clearEdit(false, qe.collapsedDraft)
+    setExpanded(next)
+    if (next && !hasLoaded && connected) void loadPage()
+  }
+
+  const renderEditForm = (session: NonNullable<typeof edit>) => (
+    <QueueEditForm
+      session={session}
+      busyAction={busyById[session.queueItemId]}
+      archived={archived}
+      connected={connected}
+      qe={qe}
+      onChange={editCtrl.setEditDraft}
+      onSave={() => void editCtrl.save()}
+      onCancel={() => void editCtrl.cancel()}
+      onDiscard={editCtrl.discardEdit}
+    />
+  )
 
   return (
     <div className="nx-queue-wrap">
@@ -212,12 +314,8 @@ export function QueuePanel({
           data-testid="next-queue-toggle"
           className="nx-chip-toggle nx-focusable"
           aria-pressed={expanded}
-          disabled={connectionState !== 'connected'}
-          onClick={() => {
-            const next = !expanded
-            setExpanded(next)
-            if (next && !hasLoaded && connectionState === 'connected') void loadPage()
-          }}
+          disabled={!connected}
+          onClick={handleToggle}
         >
           {s3.queueToggle}
           {hasLoaded && items.length > 0 ? ` (${items.length}${nextCursor ? '+' : ''})` : ''}
@@ -238,7 +336,7 @@ export function QueuePanel({
                   type="button"
                   data-testid="next-queue-first"
                   className="nx-btn-ghost nx-focusable"
-                  disabled={loading || connectionState !== 'connected'}
+                  disabled={loading || !connected || editBusyOnHeld}
                   onClick={() => void loadPage()}
                 >
                   {s3.queueFirst}
@@ -248,7 +346,7 @@ export function QueuePanel({
                 type="button"
                 data-testid="next-queue-refresh"
                 className="nx-btn-ghost nx-focusable"
-                disabled={loading || connectionState !== 'connected'}
+                disabled={loading || !connected || editBusyOnHeld}
                 onClick={() => void loadPage()}
               >
                 {s3.queueRefresh}
@@ -258,7 +356,7 @@ export function QueuePanel({
                   type="button"
                   data-testid="next-queue-more"
                   className="nx-btn-ghost nx-focusable"
-                  disabled={loading || connectionState !== 'connected'}
+                  disabled={loading || !connected || editBusyOnHeld}
                   onClick={() => void loadPage(nextCursor)}
                 >
                   {s3.queueMore}
@@ -273,24 +371,44 @@ export function QueuePanel({
             </div>
           ) : null}
 
+          {detachedEdit ? renderEditForm(detachedEdit) : null}
+
           {loading && items.length === 0 ? (
             <div className="nx-queue-empty">{s3.queueLoading}</div>
           ) : items.length === 0 ? (
-            error ? null : (
+            error || detachedEdit ? null : (
               <div className="nx-queue-empty">{s3.queueEmpty}</div>
             )
           ) : (
             <ul className="nx-queue-list">
               {items.map((item, idx) => {
                 const action = busyById[item.queueItemId]
+                const isLocalEditing = edit?.queueItemId === item.queueItemId
                 const disabled =
-                  Boolean(action) || archived || item.editing || connectionState !== 'connected'
+                  Boolean(action) || archived || item.editing || isLocalEditing || !connected
+                const editDisabled = Boolean(action) || archived || Boolean(edit) || !connected
                 const notice = notices[item.queueItemId]
                 const prev = items[idx - 1]
                 const afterNext = items[idx + 2]
                 const canMoveDown =
                   Boolean(afterNext) || (idx === items.length - 2 && nextCursor === null)
                 const canMoveEnd = idx < items.length - 1 || nextCursor !== null
+
+                const moveItem = (target: string | null) =>
+                  void runAction(
+                    item,
+                    'move',
+                    () => client.moveQueued(sessionId, item.queueItemId, item.inputId, target),
+                    () =>
+                      setItems((rows) =>
+                        applyConfirmedMove(rows, item.queueItemId, target, nextCursor !== null)
+                      ),
+                    {
+                      unconfirmed: s3.queueMoveUnconfirmed,
+                      unknown: s3.queueMoveUnknown,
+                      failed: s3.queueMoveFailed
+                    }
+                  )
 
                 return (
                   <li
@@ -300,185 +418,128 @@ export function QueuePanel({
                     data-queue-item-id={item.queueItemId}
                   >
                     <div className="nx-queue-item-main">
-                      <div className="nx-queue-item-text">{item.text}</div>
-                      <div className="nx-queue-tags">
-                        {item.paused ? (
-                          <span className="nx-queue-tag">{s3.queueTagPaused}</span>
-                        ) : null}
-                        {item.editing ? (
-                          <span className="nx-queue-tag" data-tone="warning">
-                            {s3.queueTagEditing}
-                          </span>
-                        ) : null}
-                        {item.truncated ? (
-                          <span className="nx-queue-tag" data-tone="warning">
-                            {s3.queueTagTruncated}
-                          </span>
-                        ) : null}
-                      </div>
+                      {isLocalEditing && edit ? (
+                        renderEditForm(edit)
+                      ) : (
+                        <>
+                          <div className="nx-queue-item-text">{item.text}</div>
+                          <div className="nx-queue-tags">
+                            {item.paused ? (
+                              <span className="nx-queue-tag">{s3.queueTagPaused}</span>
+                            ) : null}
+                            {item.editing ? (
+                              <span className="nx-queue-tag" data-tone="warning">
+                                {s3.queueTagEditing}
+                              </span>
+                            ) : null}
+                            {item.truncated ? (
+                              <span className="nx-queue-tag" data-tone="warning">
+                                {s3.queueTagTruncated}
+                              </span>
+                            ) : null}
+                          </div>
+                        </>
+                      )}
                       {notice ? (
                         <div className="nx-queue-item-notice" data-tone={notice.tone}>
                           {notice.text}
                         </div>
                       ) : null}
                     </div>
-                    <div className="nx-queue-item-actions">
-                      <button
-                        type="button"
-                        data-testid="next-queue-send-now"
-                        className="nx-btn-ghost nx-focusable"
-                        disabled={disabled}
-                        onClick={() =>
-                          void runAction(
-                            item,
-                            'send',
-                            () => client.sendQueued(sessionId, item.queueItemId, item.inputId),
-                            () => removeItem(item.queueItemId),
-                            {
-                              unconfirmed: s3.queueSendUnconfirmed,
-                              unknown: s3.queueSendUnknown,
-                              failed: s3.queueSendFailed
-                            }
-                          )
-                        }
-                      >
-                        {action === 'send' ? s3.queueSendingNow : s3.queueSendNow}
-                      </button>
-                      {prev ? (
+                    {isLocalEditing ? null : (
+                      <div className="nx-queue-item-actions">
                         <button
                           type="button"
-                          data-testid="next-queue-move-up"
+                          data-testid="next-queue-edit"
                           className="nx-btn-ghost nx-focusable"
-                          aria-label={s3.queueMoveUp}
-                          title={s3.queueMoveUp}
-                          disabled={disabled || moving}
+                          disabled={editDisabled}
+                          onClick={() => void editCtrl.start(item)}
+                        >
+                          {action === 'editStart' ? qe.editingStart : qe.edit}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="next-queue-send-now"
+                          className="nx-btn-ghost nx-focusable"
+                          disabled={disabled}
                           onClick={() =>
                             void runAction(
                               item,
-                              'move',
-                              () =>
-                                client.moveQueued(
-                                  sessionId,
-                                  item.queueItemId,
-                                  item.inputId,
-                                  prev.queueItemId
-                                ),
-                              () =>
-                                setItems((rows) =>
-                                  applyConfirmedMove(
-                                    rows,
-                                    item.queueItemId,
-                                    prev.queueItemId,
-                                    nextCursor !== null
-                                  )
-                                ),
+                              'send',
+                              () => client.sendQueued(sessionId, item.queueItemId, item.inputId),
+                              () => removeItem(item.queueItemId),
                               {
-                                unconfirmed: s3.queueMoveUnconfirmed,
-                                unknown: s3.queueMoveUnknown,
-                                failed: s3.queueMoveFailed
+                                unconfirmed: s3.queueSendUnconfirmed,
+                                unknown: s3.queueSendUnknown,
+                                failed: s3.queueSendFailed
                               }
                             )
                           }
                         >
-                          ↑
+                          {action === 'send' ? s3.queueSendingNow : s3.queueSendNow}
                         </button>
-                      ) : null}
-                      {canMoveDown ? (
+                        {prev ? (
+                          <button
+                            type="button"
+                            data-testid="next-queue-move-up"
+                            className="nx-btn-ghost nx-focusable"
+                            aria-label={s3.queueMoveUp}
+                            title={s3.queueMoveUp}
+                            disabled={disabled || moving}
+                            onClick={() => moveItem(prev.queueItemId)}
+                          >
+                            ↑
+                          </button>
+                        ) : null}
+                        {canMoveDown ? (
+                          <button
+                            type="button"
+                            data-testid="next-queue-move-down"
+                            className="nx-btn-ghost nx-focusable"
+                            aria-label={s3.queueMoveDown}
+                            title={s3.queueMoveDown}
+                            disabled={disabled || moving}
+                            onClick={() => moveItem(afterNext ? afterNext.queueItemId : null)}
+                          >
+                            ↓
+                          </button>
+                        ) : null}
+                        {canMoveEnd ? (
+                          <button
+                            type="button"
+                            data-testid="next-queue-move-end"
+                            className="nx-btn-ghost nx-focusable"
+                            aria-label={s3.queueMoveEnd}
+                            title={s3.queueMoveEnd}
+                            disabled={disabled || moving}
+                            onClick={() => moveItem(null)}
+                          >
+                            {s3.queueMoveEnd}
+                          </button>
+                        ) : null}
                         <button
                           type="button"
-                          data-testid="next-queue-move-down"
+                          data-testid="next-queue-withdraw"
                           className="nx-btn-ghost nx-focusable"
-                          aria-label={s3.queueMoveDown}
-                          title={s3.queueMoveDown}
-                          disabled={disabled || moving}
-                          onClick={() => {
-                            const target = afterNext ? afterNext.queueItemId : null
-                            void runAction(
-                              item,
-                              'move',
-                              () =>
-                                client.moveQueued(
-                                  sessionId,
-                                  item.queueItemId,
-                                  item.inputId,
-                                  target
-                                ),
-                              () =>
-                                setItems((rows) =>
-                                  applyConfirmedMove(
-                                    rows,
-                                    item.queueItemId,
-                                    target,
-                                    nextCursor !== null
-                                  )
-                                ),
-                              {
-                                unconfirmed: s3.queueMoveUnconfirmed,
-                                unknown: s3.queueMoveUnknown,
-                                failed: s3.queueMoveFailed
-                              }
-                            )
-                          }}
-                        >
-                          ↓
-                        </button>
-                      ) : null}
-                      {canMoveEnd ? (
-                        <button
-                          type="button"
-                          data-testid="next-queue-move-end"
-                          className="nx-btn-ghost nx-focusable"
-                          aria-label={s3.queueMoveEnd}
-                          title={s3.queueMoveEnd}
-                          disabled={disabled || moving}
+                          disabled={disabled}
                           onClick={() =>
                             void runAction(
                               item,
-                              'move',
-                              () =>
-                                client.moveQueued(sessionId, item.queueItemId, item.inputId, null),
-                              () =>
-                                setItems((rows) =>
-                                  applyConfirmedMove(
-                                    rows,
-                                    item.queueItemId,
-                                    null,
-                                    nextCursor !== null
-                                  )
-                                ),
+                              'withdraw',
+                              () => client.withdraw(sessionId, item.queueItemId, item.inputId),
+                              () => removeItem(item.queueItemId),
                               {
-                                unconfirmed: s3.queueMoveUnconfirmed,
-                                unknown: s3.queueMoveUnknown,
-                                failed: s3.queueMoveFailed
+                                unconfirmed: s3.queueWithdrawUnconfirmed,
+                                unknown: s3.queueWithdrawUnknown,
+                                failed: s3.queueWithdrawFailed
                               }
                             )
                           }
                         >
-                          {s3.queueMoveEnd}
+                          {action === 'withdraw' ? s3.queueWithdrawing : s3.queueWithdraw}
                         </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        data-testid="next-queue-withdraw"
-                        className="nx-btn-ghost nx-focusable"
-                        disabled={disabled}
-                        onClick={() =>
-                          void runAction(
-                            item,
-                            'withdraw',
-                            () => client.withdraw(sessionId, item.queueItemId, item.inputId),
-                            () => removeItem(item.queueItemId),
-                            {
-                              unconfirmed: s3.queueWithdrawUnconfirmed,
-                              unknown: s3.queueWithdrawUnknown,
-                              failed: s3.queueWithdrawFailed
-                            }
-                          )
-                        }
-                      >
-                        {action === 'withdraw' ? s3.queueWithdrawing : s3.queueWithdraw}
-                      </button>
-                    </div>
+                      </div>
+                    )}
                   </li>
                 )
               })}

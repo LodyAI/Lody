@@ -5,6 +5,17 @@ import moduleUrl from './generated/lody_next_wasm_bg.wasm?url&inline'
 import type { SessionGroup, SessionSort, SessionRowDetail, MessageRowDetail } from './helpers'
 import type { SessionAction, SessionActionResult } from './session-actions'
 import type { ComposeMode, QueueListPage } from './send-mode'
+import {
+  isValidQueueId,
+  isValidQueueVersion,
+  parseQueueEditCancelResult,
+  parseQueueEditSaveResult,
+  parseQueueEditStartResult,
+  validateQueueEditText,
+  type QueueEditCancelResult,
+  type QueueEditSaveResult,
+  type QueueEditStartResult
+} from './queue-edit'
 import { chooseProject } from './choose-project'
 import { providerApi } from './provider-api'
 import { projectsApi } from './projects-api'
@@ -21,6 +32,7 @@ import { pendingApi } from './pending-api'
 import { attachmentsApi, type AttachmentDescriptor } from './attachment-api'
 import { sanitizeQuotesForWire, type Quote } from './quotes'
 import type { ConnectionStatus } from './connection-status'
+import { fetchDiagnosticsSummary } from './diagnostics-api'
 
 export type Query =
   | { kind: 'session'; workspaceId: string; sessionId: string }
@@ -339,6 +351,7 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
     branch: <T>(data: unknown) => call<T>('nextBranch', data),
     organize: <T>(data: unknown) => call<T>('nextManage', data),
     search: <T>(data: unknown) => call<T>('nextSearch', data),
+    rewrite: <T>(data: unknown) => call<T>('nextRewrite', data),
     revoked: revoked.signal,
     dispose,
     projects: projectsApi(call),
@@ -356,6 +369,7 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
     pending: pendingApi(call),
     attachments: attachmentsApi(call),
     status: () => call<ConnectionStatus>('nextStatus', {}),
+    diagnostics: () => fetchDiagnosticsSummary(call),
     manage: (request: SessionAction) => call<SessionActionResult>('nextManage', request),
     queueList: (sessionId: string, after?: string) =>
       call<QueueListPage>('nextQueue', { sessionId, action: 'list', after }),
@@ -376,6 +390,91 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
         inputId,
         beforeQueueItemId
       }),
+    queueEditStart: async (
+      sessionId: string,
+      queueItemId: string,
+      inputId: string
+    ): Promise<QueueEditStartResult> => {
+      if (!isValidQueueId(sessionId) || !isValidQueueId(queueItemId) || !isValidQueueId(inputId)) {
+        throw new Error('invalidRequest')
+      }
+      const parsed = parseQueueEditStartResult(
+        await call<unknown>('nextQueue', {
+          sessionId,
+          action: 'editStart',
+          queueItemId,
+          inputId
+        }),
+        { queueItemId, inputId }
+      )
+      if (!parsed) throw new Error('unconfirmed')
+      return parsed
+    },
+    queueEditSave: async (
+      sessionId: string,
+      queueItemId: string,
+      inputId: string,
+      editToken: string,
+      expectedVersion: string,
+      text: string,
+      hasAttachments: boolean
+    ): Promise<QueueEditSaveResult> => {
+      if (
+        !isValidQueueId(sessionId) ||
+        !isValidQueueId(queueItemId) ||
+        !isValidQueueId(inputId) ||
+        !isValidQueueId(editToken) ||
+        !isValidQueueVersion(expectedVersion)
+      ) {
+        throw new Error('invalidRequest')
+      }
+      if (!validateQueueEditText(text, hasAttachments).ok) {
+        throw new Error('invalidRequest')
+      }
+      const parsed = parseQueueEditSaveResult(
+        await call<unknown>('nextQueue', {
+          sessionId,
+          action: 'editSave',
+          queueItemId,
+          inputId,
+          editToken,
+          expectedVersion,
+          text
+        }),
+        { queueItemId, inputId }
+      )
+      if (!parsed || parsed.text !== text || parsed.hasAttachments !== hasAttachments) {
+        throw new Error('unconfirmed')
+      }
+      return parsed
+    },
+    queueEditCancel: async (
+      sessionId: string,
+      queueItemId: string,
+      inputId: string,
+      editToken: string
+    ): Promise<QueueEditCancelResult> => {
+      if (
+        !isValidQueueId(sessionId) ||
+        !isValidQueueId(queueItemId) ||
+        !isValidQueueId(inputId) ||
+        !isValidQueueId(editToken)
+      ) {
+        throw new Error('invalidRequest')
+      }
+      const parsed = parseQueueEditCancelResult(
+        await call<unknown>('nextQueue', {
+          sessionId,
+          action: 'editCancel',
+          queueItemId,
+          inputId,
+          editToken
+        }),
+        { queueItemId, inputId }
+      )
+      if (!parsed) throw new Error('unconfirmed')
+      return parsed
+    },
     choices: (kind: 'project' | 'agent', after?: string) =>
       call<{ items: { id: string; name: string }[]; next: string | null }>('nextChoices', {
         kind,

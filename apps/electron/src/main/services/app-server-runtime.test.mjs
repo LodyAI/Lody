@@ -61,7 +61,8 @@ async function advanceFakeTimers(t, totalMs, stepMs = 5, roundsPerStep = 40) {
 
 function createElectronMock() {
   return {
-    app: new EventEmitter(),
+    app: Object.assign(new EventEmitter(), { isReady: () => true }),
+    net: {},
     ipcMain: new EventEmitter(),
     MessageChannelMain: class {},
     utilityProcess: { fork() {} }
@@ -134,21 +135,36 @@ async function loadRuntimeModules(options = {}) {
         isLocalPlatform: () => false,
         readLocalPlatformSnapshot: async () => null
       },
-      '../window-state': { productWindows: new Set() },
+      '../power-state-broadcast': {
+        subscribePowerLifecycle: options.subscribePowerLifecycle ?? (() => () => {})
+      },
+      './next-runtime-lifecycle': await import('./next-runtime-lifecycle.ts'),
+      '../window-state': { productWindows: options.productWindows ?? new Set() },
       './app-server-binary': await import('./app-server-binary.ts'),
       './app-server-bridge-manager': mgrExports,
       './app-server-discovery': discoveryExports,
       './app-server-host-control': hostControlMod,
+      './next-pairing-input': await import('./next-pairing-input.ts'),
+      './next-personal-pairing': await import('./next-personal-pairing.ts'),
       './native-encrypted-workspaces': {
         onNativeBridgeEpochEvent: () => () => {}
       },
       '../../shared/rust-e2ee-incompatibility':
         await import('../../shared/rust-e2ee-incompatibility.ts')
     },
-    { __LODY_NEXT_BUILD__: options.nextBuild === true }
+    {
+      __LODY_NEXT_BUILD__: options.nextBuild === true,
+      __LODY_NEXT_CLOUD_BUILD__: options.nextCloudBuild === true
+    }
   )
 
-  return { discovery: discoveryExports, runtime: runtimeExports, mgr: mgrExports, sharedPipe }
+  return {
+    discovery: discoveryExports,
+    runtime: runtimeExports,
+    mgr: mgrExports,
+    sharedPipe,
+    electronMock
+  }
 }
 
 async function createRuntimeHarness(t, options = {}) {
@@ -211,6 +227,16 @@ async function createRuntimeHarness(t, options = {}) {
         ? options.createHostControl(hostOpts, id)
         : {
             isConnected: true,
+            ...(hostOpts.desktopNextManaged
+              ? {
+                  isNextHostNegotiated: true,
+                  serverInstanceId: `srv-${id}`,
+                  connectionEpoch: id,
+                  request: async () => {
+                    throw new Error('unexpected lifecycle control')
+                  }
+                }
+              : {}),
             connect: async () => ({
               serverInstanceId: `srv-${id}`,
               connectionEpoch: id,
@@ -478,6 +504,196 @@ void test('AppServerRuntime is a zero-cost no-op when cutover switch is disabled
   await rt.createShutdownResource().close()
 })
 
+function nextOwnedServer(dataDir) {
+  const pid = 9110
+  const socket = join(dataDir, 'owned.sock')
+  return {
+    discoverEndpoint: () => ({ status: 'absent', dataDir }),
+    spawnAppServer: async () => ({ hostSecret: 'synthetic', pid, stop: async () => {} }),
+    waitForServerReady: async () => ({
+      status: 'ready',
+      source: 'metadata',
+      dataDir,
+      endpoint: 'unix://' + socket,
+      ipcPath: socket,
+      metadata: { pid, version: '0.121.0' }
+    })
+  }
+}
+
+void test('Next Cloud retires the previous daemon before browser login and pins explicit sign-out', async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'next-login-owner-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  const session = (id) => ({ session: { token: 'synthetic-' + id }, user: { id } })
+  let cookie = 'synthetic-a'
+  let browserState
+  let pendingRead
+  let writer = 'a'
+  const exchange = Promise.withResolvers()
+  const stale = Promise.withResolvers()
+  const source = await readFile(new URL('./auth-service.ts', import.meta.url), 'utf8')
+  const { AuthService } = transpileIntoRealm(
+    source.replaceAll('import.meta.env', '({})'),
+    {
+      electron: {
+        app: { isPackaged: false },
+        safeStorage: { isEncryptionAvailable: () => true },
+        shell: {
+          openExternal: async (url) => {
+            assert.equal(writer, null)
+            browserState = new URL(url).searchParams.get('state')
+          }
+        }
+      },
+      '../auth': {
+        offlineAuthIdentity: { read: () => null, remember() {}, clear() {} },
+        authClient: {
+          getCookie: () => (cookie ? 'better-auth.session_token=' + cookie : ''),
+          getSession: async () => pendingRead ?? { data: session(cookie.at(-1)) },
+          $fetch: async () => {
+            await exchange.promise
+            cookie = 'synthetic-b'
+            return session('b')
+          },
+          signOut: async () => {
+            cookie = null
+          }
+        }
+      },
+      '../posthog-error-reporting': {},
+      './desktop-login': await import('./desktop-login.ts'),
+      '../platform': {
+        desktopInstallationProfile: { releaseChannel: 'stable' },
+        isLocalPlatform: () => false
+      },
+      '../app-server-cutover-switch': { localWorkspacesAvailable: () => true },
+      '@lody/shared/electron-ipc': await import('@lody/shared/electron-ipc')
+    },
+    { URLSearchParams, console: { ...console, warn() {} } }
+  )
+  const auth = new AuthService()
+  t.after(() => auth.login.cancel())
+  await auth.getSession()
+  const firstRevision = auth.login.getState().revision
+  const revoked = []
+  const origin = 'https://auth.lody.example'
+  const h = await createRuntimeHarness(t, {
+    loaderOptions: { nextBuild: true, nextCloudBuild: true },
+    runtimeOptions: {
+      ...nextOwnedServer(dataDir),
+      authService: auth,
+      authSiteOrigin: origin,
+      isLocalPlatform: () => false,
+      getLocalAgentAutoStartEnabled: () => false,
+      fetchFn: async (url, options) => {
+        const id = options.headers.Authorization.at(-1)
+        if (url.endsWith('/revoke')) {
+          revoked.push([id, JSON.parse(options.body).keyId])
+          return Response.json({})
+        }
+        return Response.json({ apiKey: 'lody_cli_synthetic_' + id, apiKeyId: 'key-' + id })
+      }
+    }
+  })
+  assert.equal(await h.rt.start(), true)
+  const { host, opts } = h.hosts[0]
+  const request = (credentialKind = 'session') =>
+    opts.requestHandlers['host/auth-token']({
+      serverId: 'lody-cloud',
+      targetOrigin: origin,
+      credentialKind
+    })
+  const retire = () => h.rt.retireNextCloudAccount()
+  host.startDaemon = async ({ accountId }) => {
+    writer = accountId
+  }
+  host.agentSubsystem.setEnabled = async () => ({ stopped: true })
+  host.stopDaemon = async () => ({ stopped: false })
+  await assert.rejects(auth.startLogin(retire), /account_retirement_unconfirmed/)
+  assert.equal(browserState, undefined)
+  assert.equal((await request('cli_api_key')).userId, 'a')
+
+  const stop = Promise.withResolvers()
+  host.stopDaemon = async () => {
+    await stop.promise
+    writer = null
+    return { stopped: true }
+  }
+  pendingRead = stale.promise
+  const oldSession = auth.getBootstrapSession()
+  const starting = auth.startLogin(retire)
+  assert.equal(auth.getCachedSessionIdentity().userId, null)
+  assert.equal(h.bridge.fenceUpdates.at(-1).reason, 'account_retiring')
+  assert.equal(browserState, undefined)
+  assert.equal((await request()).token, undefined)
+  stop.resolve()
+  await starting
+  assert.ok(browserState)
+  assert.equal(auth.login.getState().phase, 'waiting')
+  await h.rt.ensureWorkspaceClientStarted('a')
+  assert.equal(writer, null)
+  assert.equal((await request('cli_api_key')).token, undefined)
+  const callback = () =>
+    Buffer.from(
+      JSON.stringify({
+        state: browserState,
+        identifier: 'synthetic-code'
+      })
+    ).toString('base64url')
+  const cancelled = callback()
+  const firstWait = auth.login.getState().revision
+  assert.throws(() => auth.cancelNextLogin(firstWait - 1), /login_changed/)
+  auth.cancelNextLogin(firstWait)
+  assert.equal(auth.login.getState().phase, 'idle')
+  assert.equal(writer, null)
+  assert.equal((await request()).token, undefined)
+  await auth.startLogin(retire)
+  await auth.login.complete(cancelled)
+  assert.equal(auth.login.getState().phase, 'waiting')
+  assert.throws(() => auth.cancelNextLogin(firstWait), /login_changed/)
+  const secondWait = auth.login.getState().revision
+  const complete = auth.login.complete(callback())
+  assert.equal(auth.login.getState().phase, 'exchanging')
+  assert.throws(() => auth.cancelNextLogin(secondWait), /login_changed/)
+  assert.equal(auth.getCachedSessionIdentity().userId, null)
+  await assert.rejects(auth.withNextSignOut(firstRevision, assert.fail))
+  pendingRead = null
+  exchange.resolve()
+  await complete
+  stale.resolve({ data: session('a') })
+  assert.equal(await oldSession, null)
+  await h.rt.ensureWorkspaceClientStarted()
+  assert.equal(writer, 'b')
+  assert.equal(auth.getCachedSessionIdentity().userId, 'b')
+  assert.equal((await request('cli_api_key')).userId, 'b')
+  assert.deepEqual(revoked, [])
+  await assert.rejects(auth.withNextSignOut(firstRevision, assert.fail), /account_changed/)
+
+  await auth.withNextSignOut(auth.login.getState().revision, async (owner) => {
+    await assert.rejects(auth.startLogin(retire), /account_transition_pending/)
+    await retire()
+    await h.rt.prepareSignOut(owner)
+    await auth.signOut()
+  })
+  assert.equal(writer, null)
+  assert.equal(cookie, null)
+  assert.deepEqual(revoked, [['b', 'key-b']])
+
+  // A valid callback may still arrive after a different process took ownership.
+  await auth.startLogin(retire)
+  opts.onPreempted({ reason: 'new_owner' })
+  await auth.login.complete(callback())
+  assert.equal(auth.login.getState().phase, 'authenticated')
+  assert.equal(h.rt.isHostControlActive, false)
+  await h.rt.onAuthenticated({
+    getCliAutoStartEnabled: () => true,
+    async restartAutoStart() {
+      writer = 'standalone'
+    }
+  })
+  assert.equal(writer, null)
+})
+
 void test('Next native project picks are tied to a single desktop host and live window connection', async (t) => {
   const dataDir = await mkdtemp(join(tmpdir(), 'next-picker-'))
   t.after(() => rm(dataDir, { recursive: true, force: true }))
@@ -487,16 +703,7 @@ void test('Next native project picks are tied to a single desktop host and live 
     loaderOptions: { nextBuild: true },
     runtimeOptions: {
       isLocalPlatform: () => true,
-      discoverEndpoint: () => ({
-        status: 'ready',
-        source: 'metadata',
-        endpoint: 'unix:///tmp/next-picker.sock',
-        ipcPath: '/tmp/next-picker.sock',
-        hostSecret: 'synthetic',
-        dataDir,
-        metadata: { version: '0.121.0' }
-      }),
-      probeEndpoint: async () => ({ status: 'listening' })
+      ...nextOwnedServer(dataDir)
     },
     createBridgeManager: () => ({
       isReady: true,
@@ -530,6 +737,135 @@ void test('Next native project picks are tied to a single desktop host and live 
   hosts[0].opts.onPreempted({ reason: 'test' })
   await assert.rejects(redeem({ ticket: beforePreemption, connectionId }))
   await assert.rejects(choose(), /project_selection_unavailable/)
+})
+
+void test('Next cloud build never enables native project picker even if platform check is local', async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'next-cloud-no-picker-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  const sender = { id: 1, isDestroyed: () => false }
+  const { rt, hosts } = await createRuntimeHarness(t, {
+    loaderOptions: { nextBuild: true, nextCloudBuild: true },
+    runtimeOptions: {
+      isLocalPlatform: () => true,
+      ...nextOwnedServer(dataDir)
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      windowConnectionId: (window) => (window === sender ? 'pipe-1' : undefined),
+      start: async () => {},
+      updateAccessFence: () => {},
+      shutdown: async () => {}
+    })
+  })
+  assert.equal(await rt.start(), true)
+  assert.equal('host/take-project-directory' in hosts[0].opts.requestHandlers, false)
+  await assert.rejects(
+    rt.chooseNextProjectDirectory(sender, () => true, assert.fail),
+    /project_selection_unavailable/
+  )
+})
+
+void test('Next cloud binds host/next-personal-pairing to exact window connection and aborts on fence/preemption', async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'next-cloud-pairing-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  const makeWin = () => {
+    const wc = Object.assign(new EventEmitter(), { isDestroyed: () => false })
+    return Object.assign(new EventEmitter(), { webContents: wc, isDestroyed: () => false })
+  }
+  const winA = makeWin()
+  const winB = makeWin()
+  const productWindows = new Set([winA, winB])
+  const connBySender = new Map([
+    [winA.webContents, 'conn-a'],
+    [winB.webContents, 'conn-b']
+  ])
+  const shown = []
+  let releasePending
+  const pendingGate = new Promise((resolve) => {
+    releasePending = resolve
+  })
+  const pendingDisconnect = Promise.withResolvers()
+  const { rt, hosts } = await createRuntimeHarness(t, {
+    loaderOptions: { nextBuild: true, nextCloudBuild: true, productWindows },
+    runtimeOptions: {
+      isLocalPlatform: () => false,
+      isPidAlive: () => true,
+      getLocalAgentAutoStartEnabled: () => false,
+      nextPersonalPairing: {
+        handle: async (params, owner, signal) => {
+          shown.push({ owner, signal, attemptId: params.attemptId })
+          if (params.attemptId === 'att-fence' || params.attemptId === 'att-disconnect') {
+            await (params.attemptId === 'att-fence' ? pendingGate : pendingDisconnect.promise)
+            return { attemptId: params.attemptId, action: signal.aborted ? 'cancel' : 'approve' }
+          }
+          return { attemptId: params.attemptId, action: 'shown' }
+        }
+      },
+      ...nextOwnedServer(dataDir)
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      windowConnectionId: (sender) => connBySender.get(sender),
+      start: async () => {},
+      updateAccessFence: () => {},
+      shutdown: async () => {}
+    })
+  })
+  assert.equal(await rt.start(), true)
+  const pair = hosts[0].opts.requestHandlers['host/next-personal-pairing']
+  assert.ok(pair)
+
+  // Targets exact owner window by connectionId (never focused window).
+  assert.deepEqual(await pair({ connectionId: 'conn-a', attemptId: 'att-a' }), {
+    attemptId: 'att-a',
+    action: 'shown'
+  })
+  assert.equal(shown[0].owner, winA)
+
+  // Ambiguous duplicate connectionId fails closed.
+  connBySender.set(winB.webContents, 'conn-a')
+  await assert.rejects(() => pair({ connectionId: 'conn-a', attemptId: 'att-ambig' }))
+  connBySender.set(winB.webContents, 'conn-b')
+
+  // Fence bump aborts in-flight pairing; subsequent pairing on same host gets a live signal.
+  const inflight = pair({ connectionId: 'conn-b', attemptId: 'att-fence' })
+  rt.bumpAccessFence('workspace', 'ws_change')
+  releasePending()
+  assert.deepEqual(await inflight, { attemptId: 'att-fence', action: 'cancel' })
+  assert.equal(shown[1].signal.aborted, true)
+  assert.deepEqual(await pair({ connectionId: 'conn-b', attemptId: 'att-after-fence' }), {
+    attemptId: 'att-after-fence',
+    action: 'shown'
+  })
+  assert.equal(shown[2].signal.aborted, false)
+
+  // Keep the same host object and UI connection. Only a newly negotiated epoch may pair.
+  const host = hosts[0].host
+  const outstanding = pair({ connectionId: 'conn-a', attemptId: 'att-disconnect' })
+  host.isConnected = false
+  host.isNextHostNegotiated = false
+  hosts[0].opts.onDisconnected('socket_lost')
+  assert.equal(shown[3].signal.aborted, true)
+  await assert.rejects(() => pair({ connectionId: 'conn-a', attemptId: 'att-offline' }))
+  host.connect = async () => {
+    host.isConnected = true
+    host.isNextHostNegotiated = true
+    host.connectionEpoch += 1
+    return { serverInstanceId: host.serverInstanceId, connectionEpoch: host.connectionEpoch }
+  }
+  assert.equal((await rt.retryBridgeRecovery()).ok, true)
+  assert.deepEqual(await pair({ connectionId: 'conn-a', attemptId: 'att-recovered' }), {
+    attemptId: 'att-recovered',
+    action: 'shown'
+  })
+  assert.equal(shown[4].owner, winA)
+  assert.equal(shown[4].signal.aborted, false)
+  pendingDisconnect.resolve()
+  assert.deepEqual(await outstanding, { attemptId: 'att-disconnect', action: 'cancel' })
+
+  // Host preemption permanently invalidates pairing on the old host.
+  hosts[0].opts.onPreempted({ reason: 'replaced' })
+  await assert.rejects(() => pair({ connectionId: 'conn-a', attemptId: 'att-stale-host' }))
 })
 
 void test('AppServerRuntime wires bridge manager, host control, monotonic access fences, and quit shutdown', async () => {
@@ -5267,4 +5603,1104 @@ void test('preparePortBroker is a no-op when Rust engine cutover is disabled', a
   })
   rt.preparePortBroker()
   assert.equal(subscribed, false)
+})
+
+function createLifecycleTestTimers() {
+  let nextId = 1
+  const pending = new Map()
+  return {
+    timers: {
+      setTimeout(fn, ms) {
+        const id = nextId++
+        pending.set(id, { fn, ms })
+        return { id }
+      },
+      clearTimeout(handle) {
+        pending.delete(handle.id)
+      }
+    },
+    flushAll() {
+      const items = [...pending.values()]
+      pending.clear()
+      for (const item of items) item.fn()
+    },
+    get pendingCount() {
+      return pending.size
+    }
+  }
+}
+
+void test('non-Next build never binds power lifecycle or sends runtime/* requests', async (t) => {
+  const requests = []
+  let powerSubscribed = false
+  const h = await createRuntimeHarness(t, {
+    loaderOptions: { nextBuild: false },
+    runtimeOptions: {
+      discoverEndpoint: () => ({
+        status: 'absent',
+        dataDir: '/tmp/lody-non-next-lc',
+        metadataPath: '/tmp/lody-non-next-lc/app-server.json'
+      }),
+      spawnAppServer: async () => ({
+        hostSecret: 'sec-non-next',
+        pid: 9101,
+        stop: async () => {}
+      }),
+      waitForServerReady: async () => ({
+        status: 'ready',
+        source: 'metadata',
+        dataDir: '/tmp/lody-non-next-lc',
+        endpoint: 'unix:///tmp/lody-non-next-lc/app-server.sock',
+        ipcPath: '/tmp/lody-non-next-lc/app-server.sock',
+        metadata: { pid: 9101, version: '0.121.0' }
+      }),
+      subscribePowerLifecycle: () => {
+        powerSubscribed = true
+        return () => {}
+      }
+    },
+    createHostControl: () => ({
+      isConnected: true,
+      connect: async () => ({
+        serverInstanceId: 'srv-non-next',
+        connectionEpoch: 1,
+        assignedConnectionId: 'c-1',
+        serverVersion: '0.121.0'
+      }),
+      agentSubsystem: {
+        status: async () => ({ running: true, state: 'running', connectionEpoch: 1, pid: 9101 }),
+        setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1, pid: 9101 })
+      },
+      mintUiToken: async () => ({ uiToken: 'tok-non-next' }),
+      request: async (method, params) => {
+        requests.push({ method, params })
+        return {}
+      },
+      close: () => {}
+    })
+  })
+
+  assert.equal(await h.rt.start(), true)
+  assert.equal(powerSubscribed, false)
+  assert.equal(h.electronMock.app.listenerCount('browser-window-focus'), 0)
+  assert.equal(h.electronMock.app.listenerCount('child-process-gone'), 0)
+  assert.equal(h.rt.getNextRuntimeLifecycleState(), null)
+  assert.equal(await h.rt.notifyNetworkChanged(false), null)
+  assert.equal(await h.rt.trimMemory({ targetBytes: 1024 }), null)
+  assert.deepEqual(requests, [])
+})
+
+void test('Next cannot take over or upgrade an older desktop discovered in the same profile', async (t) => {
+  const dataDir = '/tmp/lody-attached-next'
+  for (const uiToken of [undefined, 'synthetic-ui-token']) {
+    const h = await createRuntimeHarness(t, {
+      loaderOptions: { nextBuild: true },
+      runtimeOptions: {
+        discoverEndpoint: () => ({
+          status: 'ready',
+          source: 'metadata',
+          dataDir,
+          endpoint: 'unix:///tmp/lody-attached-next/app-server.sock',
+          ipcPath: '/tmp/lody-attached-next/app-server.sock',
+          hostSecret: 'not-our-child',
+          uiToken,
+          metadata: { pid: 8010, version: '0.110.0' }
+        }),
+        isPidAlive: () => true,
+        probeEndpoint: async () => ({ status: 'listening' }),
+        spawnAppServer: () => assert.fail('must leave the live profile alone')
+      }
+    })
+    assert.equal(await h.rt.start(), Boolean(uiToken))
+    assert.equal(h.rt.isHostControlActive, false)
+    assert.equal(h.rt.getNextRuntimeLifecycleState(), null)
+    assert.equal(await h.rt.setAgentSubsystemEnabled(false), null)
+    assert.equal(await h.rt.notifyNetworkChanged(false), null)
+    assert.equal(await h.rt.trimMemory({ maxRooms: 2 }), null)
+    if (uiToken) assert.equal(h.resolvedConfigs[0].uiToken, uiToken)
+    await h.rt.shutdown()
+    assert.equal(h.hosts.length, 0, 'authenticating would revoke the other desktop host')
+  }
+})
+
+void test('managed Next host wires power/network/trimMemory with active-turn guard and failure isolation', async (t) => {
+  const clock = createLifecycleTestTimers()
+  const requests = []
+  let agentRunning = true
+  let activeTurns = 0
+  let cloudSyncActive = false
+  let sorbetMirrorActive = false
+  let e2eeGatewayActive = false
+  let suspendBusyOnce = true
+  let wasRunning = true
+  let closeCalls = 0
+  let rejectNextTrim = false
+  let emitPower = null
+  let unsubscribed = false
+  const window = {}
+
+  const h = await createRuntimeHarness(t, {
+    loaderOptions: { nextBuild: true, productWindows: new Set([window]) },
+    runtimeOptions: {
+      discoverEndpoint: () => ({
+        status: 'absent',
+        dataDir: '/tmp/lody-managed-next',
+        metadataPath: '/tmp/lody-managed-next/app-server.json'
+      }),
+      spawnAppServer: async () => ({
+        hostSecret: 'sec-managed',
+        pid: 9201,
+        stop: async () => {}
+      }),
+      waitForServerReady: async () => ({
+        status: 'ready',
+        source: 'metadata',
+        dataDir: '/tmp/lody-managed-next',
+        endpoint: 'unix:///tmp/lody-managed-next/app-server.sock',
+        ipcPath: '/tmp/lody-managed-next/app-server.sock',
+        metadata: { pid: 9201, version: '0.121.0' }
+      }),
+      subscribePowerLifecycle: (listener) => {
+        emitPower = listener
+        return () => {
+          unsubscribed = true
+          emitPower = null
+        }
+      },
+      lifecycleTimers: clock.timers,
+      lifecycleNetworkDebounceMs: 100,
+      lifecycleSuspendBudgetMs: 2500
+    },
+    createHostControl: () => ({
+      isConnected: true,
+      isNextHostNegotiated: true,
+      serverInstanceId: 'srv-next-1',
+      connectionEpoch: 7,
+      connect: async () => ({
+        serverInstanceId: 'srv-next-1',
+        connectionEpoch: 7,
+        assignedConnectionId: 'c-7',
+        serverVersion: '0.121.0'
+      }),
+      agentSubsystem: {
+        status: async () => ({
+          running: agentRunning,
+          state: agentRunning ? 'running' : 'stopped',
+          connectionEpoch: 7,
+          activeAgentTurns: activeTurns,
+          cloudSyncActive,
+          sorbetMirrorActive,
+          e2eeGatewayActive,
+          connectedWorkspaces: [],
+          pid: 9201
+        }),
+        setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 7, pid: 9201 })
+      },
+      mintUiToken: async () => ({ uiToken: 'tok-next-1' }),
+      request: async (method, params) => {
+        requests.push({ method, params })
+        if (method === 'runtime/networkChanged') {
+          return {
+            instanceId: params.instanceId,
+            connectionEpoch: params.connectionEpoch,
+            version: params.version,
+            accepted: true
+          }
+        }
+        if (method === 'runtime/suspend') {
+          if (suspendBusyOnce) {
+            suspendBusyOnce = false
+            throw Object.assign(new Error('busy'), { code: -32004 })
+          }
+          return {
+            instanceId: params.instanceId,
+            connectionEpoch: params.connectionEpoch,
+            seq: params.seq,
+            suspended: true,
+            documentLockReleased: true,
+            encryptedLockReleased: true
+          }
+        }
+        if (method === 'runtime/resume') {
+          if (wasRunning) {
+            wasRunning = false
+            return { ...params, alreadyRunning: true }
+          }
+          return {
+            instanceId: params.instanceId,
+            connectionEpoch: params.connectionEpoch,
+            seq: params.seq,
+            resumed: true,
+            identityVerified: true,
+            permissionsVerified: true,
+            observationsVerified: true
+          }
+        }
+        if (method === 'runtime/trimMemory') {
+          if (rejectNextTrim) throw new Error('boom')
+          return {
+            instanceId: params.instanceId,
+            connectionEpoch: params.connectionEpoch,
+            seq: params.seq,
+            trimmedRooms: 3,
+            trimmedBytes: 4096,
+            pendingWritesPreserved: true
+          }
+        }
+        throw new Error(`unexpected ${method}`)
+      },
+      close: () => {
+        closeCalls += 1
+      }
+    })
+  })
+
+  const { app, net } = h.electronMock
+  net.online = false
+  assert.equal(await h.rt.start(), true)
+  assert.deepEqual(structuredClone(h.rt.getNextRuntimeLifecycleState()), {
+    instanceId: 'srv-next-1',
+    epoch: 7,
+    phase: 'running'
+  })
+
+  const flushHints = async () => {
+    clock.flushAll()
+    await flushMicrotasks(20)
+  }
+  await flushHints()
+  assert.deepEqual(structuredClone(requests), [
+    {
+      method: 'runtime/networkChanged',
+      params: { instanceId: 'srv-next-1', connectionEpoch: 7, version: 1, online: false }
+    }
+  ])
+  net.online = true
+  app.emit('browser-window-focus', {}, {})
+  await flushHints()
+  assert.equal(requests.length, 1)
+  app.emit('browser-window-focus', {}, window)
+  await flushHints()
+  assert.equal(requests.at(-1).params.version, 2)
+  assert.equal(requests.at(-1).params.online, true)
+  requests.length = 0
+
+  // lock-screen / unlock-screen must never pause the shared managed host.
+  emitPower({ kind: 'sleep', at: 10, raw: 'lock-screen' })
+  emitPower({ kind: 'wake', at: 20, sleptAt: 10, raw: 'unlock-screen' })
+  await flushMicrotasks()
+  assert.deepEqual(requests, [])
+
+  // Enabled Agent blocks suspend even with 0 turns.
+  emitPower({ kind: 'sleep', at: 25, raw: 'suspend' })
+  await flushMicrotasks()
+  assert.deepEqual(requests, [])
+
+  // Active turns, cloud sync, sorbet mirror, or e2ee gateway all block suspend.
+  agentRunning = false
+  activeTurns = 1
+  emitPower({ kind: 'sleep', at: 30, raw: 'suspend' })
+  await flushMicrotasks()
+  assert.deepEqual(requests, [])
+
+  activeTurns = 0
+  sorbetMirrorActive = true
+  emitPower({ kind: 'sleep', at: 32, raw: 'suspend' })
+  await flushMicrotasks()
+  assert.deepEqual(requests, [])
+
+  sorbetMirrorActive = false
+  e2eeGatewayActive = true
+  emitPower({ kind: 'sleep', at: 34, raw: 'suspend' })
+  await flushMicrotasks()
+  assert.deepEqual(requests, [])
+
+  // Busy (-32004) must never claim suspended or disconnect other connections.
+  e2eeGatewayActive = false
+  cloudSyncActive = false
+  emitPower({ kind: 'sleep', at: 36, raw: 'suspend' })
+  await flushMicrotasks()
+  assert.equal(requests.at(-1)?.method, 'runtime/suspend')
+  assert.equal(h.rt.getNextRuntimeLifecycleState()?.phase, 'unknown')
+  assert.equal(closeCalls, 0)
+
+  net.online = false
+  emitPower({ kind: 'wake', at: 37, raw: 'resume' })
+  await flushMicrotasks(20)
+  assert.equal(h.rt.getNextRuntimeLifecycleState()?.phase, 'running')
+  await flushHints()
+  assert.equal(requests.at(-1).params.version, 3)
+  assert.equal(requests.at(-1).params.online, false)
+
+  // With all shared resources idle, suspend confirms and wake resumes once.
+  emitPower({ kind: 'sleep', at: 40, raw: 'suspend' })
+  await flushMicrotasks()
+  assert.equal(requests.at(-1)?.method, 'runtime/suspend')
+  assert.equal(requests.at(-1)?.params.instanceId, 'srv-next-1')
+  assert.equal(requests.at(-1)?.params.connectionEpoch, 7)
+  assert.equal(requests.at(-1)?.params.budgetMs, 2500)
+  assert.equal(h.rt.getNextRuntimeLifecycleState()?.phase, 'suspended')
+
+  app.emit('child-process-gone', {}, { reason: 'oom' })
+  await flushMicrotasks()
+  assert.equal(requests.at(-1).method, 'runtime/suspend')
+
+  // If unlock-screen arrives while suspended (e.g. OS fired unlock before coalesced resume), resume runs.
+  emitPower({ kind: 'wake', at: 50, sleptAt: 40, raw: 'unlock-screen' })
+  await flushMicrotasks()
+  assert.equal(requests.at(-1)?.method, 'runtime/resume')
+  assert.equal(requests.at(-1)?.params.connectionEpoch, 7)
+  assert.equal(h.rt.getNextRuntimeLifecycleState()?.phase, 'running')
+
+  // Subsequent resume while already running sends no duplicate RPC.
+  const countBeforeDupResume = requests.length
+  emitPower({ kind: 'wake', at: 60, sleptAt: 40, raw: 'resume' })
+  await flushMicrotasks()
+  assert.equal(requests.length, countBeforeDupResume)
+
+  // Coalesced network hint sends strictly once with the latest value.
+  const net1 = h.rt.notifyNetworkChanged(false)
+  const net2 = h.rt.notifyNetworkChanged(true)
+  clock.flushAll()
+  const [res1, res2] = await Promise.all([net1, net2])
+  assert.equal(res1?.ok, true)
+  assert.equal(res2?.ok, true)
+  assert.equal(requests.at(-1)?.method, 'runtime/networkChanged')
+  assert.equal(requests.at(-1)?.params.connectionEpoch, 7)
+  assert.equal(requests.at(-1)?.params.online, true)
+  assert.equal(requests.at(-1)?.params.version, 4)
+
+  // Other crashes and ordinary process exits must not trigger cache eviction.
+  app.emit('render-process-gone', {}, {}, { reason: 'crashed' })
+  app.emit('child-process-gone', {}, { reason: 'clean-exit' })
+  await flushMicrotasks()
+  assert.equal(requests.at(-1).method, 'runtime/networkChanged')
+  for (const emit of [
+    () => app.emit('render-process-gone', {}, {}, { reason: 'oom' }),
+    () => app.emit('child-process-gone', {}, { reason: 'memory-eviction' })
+  ]) {
+    const before = requests.length
+    emit()
+    await flushMicrotasks()
+    assert.equal(requests.length, before + 1)
+    assert.equal(requests.at(-1).method, 'runtime/trimMemory')
+    assert.equal(requests.at(-1).params.connectionEpoch, 7)
+    assert.equal(h.rt.getNextRuntimeLifecycleState().phase, 'running')
+  }
+
+  // trimMemory succeeds, and transport failure is isolated without breaking runtime.
+  const trimOk = await h.rt.trimMemory({ targetBytes: 2048, maxRooms: 4 })
+  assert.equal(trimOk?.ok, true)
+  rejectNextTrim = true
+  const trimFail = await h.rt.trimMemory({ maxRooms: 1 })
+  assert.equal(trimFail?.ok, false)
+  assert.equal(trimFail?.reason, 'transport_error')
+  assert.equal(h.rt.getNextRuntimeLifecycleState()?.phase, 'running')
+
+  // Shutdown disposes lifecycle and unsubscribes power listener.
+  await h.rt.shutdown('test_done')
+  assert.equal(unsubscribed, true)
+  assert.equal(app.listenerCount('browser-window-focus'), 0)
+  assert.equal(app.listenerCount('render-process-gone'), 0)
+  assert.equal(app.listenerCount('child-process-gone'), 0)
+  assert.equal(h.rt.getNextRuntimeLifecycleState(), null)
+})
+
+void test('managed Next host disposes old lifecycle and rebinds on instance/epoch respawn', async (t) => {
+  const clock = createLifecycleTestTimers()
+  const requests = []
+  const aborted = []
+  let readyPid = 9301
+  let spawnSeq = 0
+  const alivePids = new Set()
+
+  const h = await createRuntimeHarness(t, {
+    loaderOptions: { nextBuild: true },
+    autoShutdown: false,
+    runtimeOptions: {
+      isPidAlive: (pid) => alivePids.has(pid),
+      discoverEndpoint: () => ({
+        status: 'absent',
+        dataDir: '/tmp/lody-respawn-next',
+        metadataPath: '/tmp/lody-respawn-next/app-server.json'
+      }),
+      spawnAppServer: async () => {
+        spawnSeq += 1
+        const pid = 9300 + spawnSeq
+        readyPid = pid
+        alivePids.add(pid)
+        return {
+          hostSecret: `sec-${spawnSeq}`,
+          pid,
+          stop: async () => {
+            alivePids.delete(pid)
+          }
+        }
+      },
+      waitForServerReady: async () => ({
+        status: 'ready',
+        source: 'metadata',
+        dataDir: '/tmp/lody-respawn-next',
+        endpoint: `unix:///tmp/lody-respawn-next/app-server-${spawnSeq}.sock`,
+        ipcPath: `/tmp/lody-respawn-next/app-server-${spawnSeq}.sock`,
+        metadata: { pid: readyPid, version: '0.121.0' }
+      }),
+      subscribePowerLifecycle: () => () => {},
+      lifecycleTimers: clock.timers,
+      lifecycleNetworkDebounceMs: 10
+    },
+    createHostControl: (hostOpts, id) => ({
+      isConnected: true,
+      isNextHostNegotiated: true,
+      serverInstanceId: `srv-respawn-${id}`,
+      connectionEpoch: id,
+      connect: async () => ({
+        serverInstanceId: `srv-respawn-${id}`,
+        connectionEpoch: id,
+        assignedConnectionId: `c-${id}`,
+        serverVersion: '0.121.0'
+      }),
+      agentSubsystem: {
+        status: async () => ({
+          running: true,
+          state: 'running',
+          connectionEpoch: id,
+          activeAgentTurns: 0,
+          pid: 9300 + id
+        }),
+        setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: id })
+      },
+      mintUiToken: async () => ({ uiToken: `tok-${id}` }),
+      request: (method, params, options) => {
+        requests.push({ id, method, params })
+        if (id === 1 && method === 'runtime/trimMemory') {
+          return new Promise((_resolve, reject) => {
+            options.signal.addEventListener(
+              'abort',
+              () => {
+                aborted.push({ id, method })
+                reject(new Error('aborted'))
+              },
+              { once: true }
+            )
+          })
+        }
+        return Promise.resolve({
+          instanceId: params.instanceId,
+          connectionEpoch: params.connectionEpoch,
+          seq: params.seq,
+          trimmedRooms: 1,
+          trimmedBytes: 128,
+          pendingWritesPreserved: true
+        })
+      },
+      close: () => {}
+    })
+  })
+
+  try {
+    assert.equal(await h.rt.start(), true)
+    assert.deepEqual(structuredClone(h.rt.getNextRuntimeLifecycleState()), {
+      instanceId: 'srv-respawn-1',
+      epoch: 1,
+      phase: 'running'
+    })
+
+    // Start an in-flight trimMemory on instance 1, then trigger host disconnect + respawn.
+    const inflight = h.rt.trimMemory({ maxRooms: 2 })
+    await flushMicrotasks()
+    alivePids.delete(9301)
+    h.hosts[0].opts.onDisconnected?.('socket_lost')
+    assert.equal(await inflight.then((r) => r?.reason), 'disposed')
+    assert.deepEqual(aborted, [{ id: 1, method: 'runtime/trimMemory' }])
+
+    // Wait for coordinated respawn to bind instance 2.
+    assert.equal((await h.rt.retryBridgeRecovery()).ok, true)
+    assert.deepEqual(structuredClone(h.rt.getNextRuntimeLifecycleState()), {
+      instanceId: 'srv-respawn-2',
+      epoch: 2,
+      phase: 'running'
+    })
+
+    const nextTrim = await h.rt.trimMemory({ maxRooms: 1 })
+    assert.equal(nextTrim?.ok, true)
+    assert.equal(requests.at(-1)?.id, 2)
+    assert.equal(requests.at(-1)?.params.instanceId, 'srv-respawn-2')
+    assert.equal(requests.at(-1)?.params.connectionEpoch, 2)
+  } finally {
+    await h.rt.shutdown('test_done')
+  }
+})
+
+void test('AppServerHostControl desktopNextManaged enforces capability handshake and agent/* contract', async (t) => {
+  const net = await import('node:net')
+  const {
+    APP_PROTOCOL_VERSION,
+    JSONRPC_VERSION,
+    METHOD_INITIALIZE,
+    METHOD_INITIALIZED,
+    METHOD_DAEMON_START,
+    METHOD_DAEMON_STATUS,
+    WireFrameReassembler,
+    WireFrameStreamDecoder,
+    encodeWireFrame,
+    encodeWireText,
+    splitIntoWireChunks
+  } = await import('@lody/shared/app-server-wire')
+
+  const dir = await mkdtemp(join(tmpdir(), 'lody-next-host-contract-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const sockPath = join(dir, 'host.sock')
+
+  let echoCap = false
+  let epoch = 10
+  let forceEpochZero = false
+  let seenInitCaps = []
+  const seenRpcs = []
+  const sockets = new Set()
+  let returnWrongSeq = false
+  let omitMirrorFlag = false
+
+  const server = net.createServer((sock) => {
+    let nextSeq = 1
+    sockets.add(sock)
+    sock.on('close', () => sockets.delete(sock))
+    const decoder = new WireFrameStreamDecoder()
+    const reassembler = new WireFrameReassembler()
+    const reply = (id, result) => {
+      const body = encodeWireText(JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, result }))
+      for (const frame of splitIntoWireChunks({
+        kind: 'rpc_json',
+        streamId: 0,
+        ackId: 0,
+        payload: body,
+        nextSeq: () => nextSeq++
+      })) {
+        sock.write(encodeWireFrame(frame))
+      }
+    }
+    sock.on('data', (chunk) => {
+      for (const frame of decoder.pushChunk(chunk)) {
+        const msg = reassembler.push(frame)
+        if (!msg || msg.kind !== 'rpc_json') continue
+        const req = JSON.parse(new TextDecoder().decode(msg.payload))
+        seenRpcs.push({ method: req.method, params: req.params })
+        if (req.method === METHOD_INITIALIZE) {
+          seenInitCaps = req.params.capabilities ?? []
+          epoch += 1
+          reply(req.id, {
+            protocolVersion: APP_PROTOCOL_VERSION,
+            serverName: 'lody-app-server',
+            serverVersion: '0.121.0',
+            role: 'desktop_host',
+            serverInstanceId: 'srv-next-cap',
+            connectionEpoch: forceEpochZero ? 0 : epoch,
+            assignedConnectionId: `conn-${epoch}`,
+            capabilities: echoCap ? ['wire_v1', 'desktop-next-host-v1'] : ['wire_v1']
+          })
+        } else if (req.method === METHOD_INITIALIZED) {
+          // notification
+        } else if (req.method === METHOD_DAEMON_START || req.method === METHOD_DAEMON_STATUS) {
+          reply(req.id, { running: true, state: 'running', connectionEpoch: epoch, pid: 9401 })
+        } else if (
+          req.method === 'agent/start' ||
+          req.method === 'agent/stop' ||
+          req.method === 'agent/restart' ||
+          req.method === 'agent/status'
+        ) {
+          const isStop = req.method === 'agent/stop'
+          reply(req.id, {
+            serverInstanceId: 'srv-next-cap',
+            connectionEpoch: epoch,
+            ...(req.method === 'agent/status'
+              ? {}
+              : { seq: returnWrongSeq ? req.params.seq + 99 : req.params.seq }),
+            enabled: !isStop,
+            state: isStop ? 'stopped' : 'running',
+            activeAgentTurns: 0,
+            machineId: 'm-1',
+            cloudSyncActive: !isStop,
+            connectedWorkspaces: [{ id: 'ws-1', name: 'One' }],
+            ...(omitMirrorFlag ? {} : { sorbetMirrorActive: false }),
+            e2eeGatewayActive: false
+          })
+        }
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  t.after(() => {
+    for (const s of sockets) s.destroy()
+    server.close()
+  })
+
+  // Without echoed capability, managed Next refuses agent/* and never falls back to agentSubsystem/*.
+  const unnegotiated = new AppServerHostControl({
+    endpoint: `unix://${sockPath}`,
+    hostSecret: 'sec-cap',
+    desktopNextManaged: true
+  })
+  await unnegotiated.connect()
+  assert.ok(seenInitCaps.includes('desktop-next-host-v1'))
+  assert.equal(unnegotiated.isNextHostNegotiated, false)
+  await assert.rejects(() => unnegotiated.mintUiToken(), /desktop_next_host_capability_missing/)
+  await assert.rejects(
+    () => unnegotiated.agentSubsystem.enable(),
+    /desktop_next_host_capability_missing/
+  )
+  assert.equal(
+    seenRpcs.some((r) => r.method.startsWith('agentSubsystem/')),
+    false
+  )
+  unnegotiated.close()
+
+  // With echoed capability, agent/* uses strict binding, monotonic per-epoch seq, and rejects bad params.
+  echoCap = true
+  seenRpcs.length = 0
+  const disconnected = Promise.withResolvers()
+  const host = new AppServerHostControl({
+    endpoint: `unix://${sockPath}`,
+    hostSecret: 'sec-cap',
+    onDisconnected: disconnected.resolve,
+    desktopNextManaged: true
+  })
+  t.after(() => host.close())
+  await host.connect()
+  const ep1 = host.connectionEpoch
+  assert.equal(host.isNextHostNegotiated, true)
+
+  await assert.rejects(
+    () => host.agentSubsystem.disable({ drainTimeoutMs: -1 }),
+    /desktop_next_agent_invalid_drain_timeout/
+  )
+  await assert.rejects(
+    () => host.agentSubsystem.restart({ drainTimeoutMs: 60_001 }),
+    /desktop_next_agent_invalid_drain_timeout/
+  )
+
+  // daemon/start retains workspaceId/readOnlyOffline/accountId; agent/start excludes all three.
+  const started = await host.agentSubsystem.enable({
+    workspaceId: 'ws-1',
+    readOnlyOffline: true,
+    accountId: 'acct-1'
+  })
+  assert.equal(started.running, true)
+  assert.equal(started.machineId, 'm-1')
+  assert.equal(started.sorbetMirrorActive, false)
+  assert.equal(started.e2eeGatewayActive, false)
+  assert.deepEqual(seenRpcs.find((r) => r.method === METHOD_DAEMON_START)?.params, {
+    workspaceId: 'ws-1',
+    readOnlyOffline: true,
+    accountId: 'acct-1'
+  })
+  assert.deepEqual(seenRpcs.find((r) => r.method === 'agent/start')?.params, {
+    serverInstanceId: 'srv-next-cap',
+    connectionEpoch: ep1,
+    seq: 1
+  })
+
+  const stopped = await host.agentSubsystem.disable({ drainTimeoutMs: 500 })
+  assert.equal(stopped.stopped, true)
+  assert.deepEqual(seenRpcs.find((r) => r.method === 'agent/stop')?.params, {
+    serverInstanceId: 'srv-next-cap',
+    connectionEpoch: ep1,
+    seq: 2,
+    drainTimeoutMs: 500
+  })
+
+  const restarted = await host.agentSubsystem.restart({ drainTimeoutMs: 250 })
+  assert.equal(restarted.running, true)
+  assert.deepEqual(seenRpcs.find((r) => r.method === 'agent/restart')?.params, {
+    serverInstanceId: 'srv-next-cap',
+    connectionEpoch: ep1,
+    seq: 3,
+    drainTimeoutMs: 250
+  })
+
+  const status = await host.agentSubsystem.status()
+  assert.equal(status.activeAgentTurns, 0)
+  assert.deepEqual(seenRpcs.find((r) => r.method === 'agent/status')?.params, {
+    serverInstanceId: 'srv-next-cap',
+    connectionEpoch: ep1
+  })
+
+  returnWrongSeq = true
+  await assert.rejects(
+    () => host.agentSubsystem.disable(),
+    /desktop_next_agent_response_unconfirmed/
+  )
+  returnWrongSeq = false
+
+  omitMirrorFlag = true
+  await assert.rejects(
+    () => host.agentSubsystem.status(),
+    /desktop_next_agent_response_unconfirmed/
+  )
+  omitMirrorFlag = false
+
+  // connectionEpoch: 0 must not negotiate desktop-next-host-v1.
+  forceEpochZero = true
+  const zeroHost = new AppServerHostControl({
+    endpoint: `unix://${sockPath}`,
+    hostSecret: 'sec-cap',
+    desktopNextManaged: true
+  })
+  t.after(() => zeroHost.close())
+  await zeroHost.connect()
+  assert.equal(zeroHost.isNextHostNegotiated, false)
+  zeroHost.close()
+  forceEpochZero = false
+
+  // The original control must reject an old epoch and accept a fresh epoch on the same PID.
+  for (const socket of sockets) socket.destroy()
+  await disconnected.promise
+  await assert.rejects(() => host.mintUiToken(), /desktop_next_host_capability_missing/)
+  epoch = ep1 - 1
+  await assert.rejects(() => host.connect(), /stale_desktop_host_binding/)
+  assert.equal(host.isNextHostNegotiated, false)
+  await host.connect()
+  assert.ok(host.connectionEpoch > ep1)
+  seenRpcs.length = 0
+  await host.agentSubsystem.enable()
+  assert.deepEqual(seenRpcs.find((r) => r.method === 'agent/start')?.params, {
+    serverInstanceId: 'srv-next-cap',
+    connectionEpoch: host.connectionEpoch,
+    seq: 1
+  })
+})
+
+void test('managed Next host refuses startup without the negotiated capability', async (t) => {
+  const requests = []
+  const h = await createRuntimeHarness(t, {
+    loaderOptions: { nextBuild: true },
+    runtimeOptions: {
+      discoverEndpoint: () => ({
+        status: 'absent',
+        dataDir: '/tmp/lody-unneg-next',
+        metadataPath: '/tmp/lody-unneg-next/app-server.json'
+      }),
+      spawnAppServer: async () => ({
+        hostSecret: 'sec-unneg',
+        pid: 9501,
+        stop: async () => {}
+      }),
+      waitForServerReady: async () => ({
+        status: 'ready',
+        source: 'metadata',
+        dataDir: '/tmp/lody-unneg-next',
+        endpoint: 'unix:///tmp/lody-unneg-next/app-server.sock',
+        ipcPath: '/tmp/lody-unneg-next/app-server.sock',
+        metadata: { pid: 9501, version: '0.121.0' }
+      })
+    },
+    createHostControl: () => ({
+      isConnected: true,
+      isNextHostNegotiated: false,
+      connect: async () => ({
+        serverInstanceId: 'srv-unneg',
+        connectionEpoch: 1,
+        assignedConnectionId: 'c-1',
+        serverVersion: '0.121.0'
+      }),
+      agentSubsystem: {
+        status: async () => ({ running: false, state: 'stopped', connectionEpoch: 1 }),
+        setEnabled: async () => ({ running: false, state: 'stopped', connectionEpoch: 1 })
+      },
+      mintUiToken: async () => ({ uiToken: 'tok-unneg' }),
+      request: async (method, params) => {
+        requests.push({ method, params })
+        return {}
+      },
+      close: () => {}
+    })
+  })
+
+  assert.equal(await h.rt.start(), false)
+  assert.equal(h.rt.isHostControlActive, false)
+  assert.equal(h.rt.getNextRuntimeLifecycleState(), null)
+  assert.equal(await h.rt.notifyNetworkChanged(false), null)
+  assert.equal(await h.rt.trimMemory({ maxRooms: 1 }), null)
+  assert.deepEqual(requests, [])
+})
+
+void test('agent/start and agent/restart stop immediately when preference closes and fence late results', async (t) => {
+  let autoStart = true
+  let currentIdentity = { userId: 'user-1', generation: 1 }
+  let resolveStart = null
+  let resolveRestart = null
+  let resolveStatus = null
+  const ops = []
+
+  const h = await createRuntimeHarness(t, {
+    loaderOptions: { nextBuild: true },
+    runtimeOptions: {
+      authService: {
+        getCachedSessionIdentity: () => currentIdentity,
+        subscribeCachedSessionIdentity: () => () => {}
+      },
+      discoverEndpoint: () => ({
+        status: 'absent',
+        dataDir: '/tmp/lody-pref-fence',
+        metadataPath: '/tmp/lody-pref-fence/app-server.json'
+      }),
+      spawnAppServer: async () => ({
+        hostSecret: 'sec-pref',
+        pid: 9601,
+        stop: async () => {}
+      }),
+      waitForServerReady: async () => ({
+        status: 'ready',
+        source: 'metadata',
+        dataDir: '/tmp/lody-pref-fence',
+        endpoint: 'unix:///tmp/lody-pref-fence/app-server.sock',
+        ipcPath: '/tmp/lody-pref-fence/app-server.sock',
+        metadata: { pid: 9601, version: '0.121.0' }
+      })
+    },
+    createHostControl: () => ({
+      isConnected: true,
+      isNextHostNegotiated: true,
+      serverInstanceId: 'srv-pref',
+      connectionEpoch: 5,
+      connect: async () => ({
+        serverInstanceId: 'srv-pref',
+        connectionEpoch: 5,
+        assignedConnectionId: 'c-5',
+        serverVersion: '0.121.0'
+      }),
+      agentSubsystem: {
+        status: () =>
+          new Promise((resolve) => {
+            ops.push('status')
+            resolveStatus = resolve
+          }),
+        restart: () =>
+          new Promise((resolve) => {
+            ops.push('restart')
+            resolveRestart = resolve
+          }),
+        setEnabled: (enabled) => {
+          ops.push(enabled ? 'start' : 'stop')
+          if (enabled) {
+            return new Promise((resolve) => {
+              resolveStart = resolve
+            })
+          }
+          return Promise.resolve({ stopped: true, message: 'stopped' })
+        }
+      },
+      mintUiToken: async () => ({ uiToken: 'tok-pref' }),
+      request: async () => ({}),
+      close: () => {}
+    })
+  })
+
+  assert.equal(await h.rt.start(), true)
+
+  // 1. Preference flips OFF while agent/start is in flight -> immediate stop.
+  const startP = h.rt.setAgentSubsystemEnabled(true, undefined, () => autoStart)
+  await flushMicrotasks()
+  autoStart = false
+  resolveStart({ running: true, state: 'running', connectionEpoch: 5, cloudSyncActive: true })
+  assert.equal(await startP, null)
+  assert.deepEqual(ops, ['start', 'stop'])
+  assert.equal(
+    h.rt.getAgentSubsystemCliState({ localAgentEnabled: false, preventSleepEnabled: false }).phase,
+    'stopped'
+  )
+
+  // 2. Preference flips OFF while agent/restart is in flight -> immediate stop.
+  ops.length = 0
+  autoStart = true
+  const restartP = h.rt.restartAgentSubsystem(() => autoStart)
+  await flushMicrotasks()
+  autoStart = false
+  resolveRestart({ running: true, state: 'running', connectionEpoch: 5, cloudSyncActive: true })
+  await restartP
+  assert.deepEqual(ops, ['restart', 'stop'])
+  assert.equal(
+    h.rt.getAgentSubsystemCliState({ localAgentEnabled: false, preventSleepEnabled: false }).phase,
+    'stopped'
+  )
+
+  // 3. Late agent/status result after user switch must not tamper with new user's state.
+  const statusP = h.rt.refreshAgentSubsystemStatus()
+  await flushMicrotasks()
+  currentIdentity = { userId: 'user-2', generation: 2 }
+  resolveStatus({ running: true, state: 'running', connectionEpoch: 5, machineId: 'old-user-m' })
+  await statusP
+  assert.equal(
+    h.rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: false }).phase,
+    'stopped'
+  )
+})
+
+void test('reconnecting to suspended negotiated host runs runtime/resume before daemon/start and stop supersedes queued start', async (t) => {
+  const clock = createLifecycleTestTimers()
+  const order = []
+  let emitPower = null
+  let connected = true
+  let epoch = 1
+  let resolveSlowStop = null
+  let stopped = false
+  let listening = true
+
+  const h = await createRuntimeHarness(t, {
+    loaderOptions: { nextBuild: true },
+    runtimeOptions: {
+      isPidAlive: () => !stopped,
+      probeEndpoint: async () => ({ status: listening ? 'listening' : 'not_listening' }),
+      discoverEndpoint: () => ({
+        status: 'absent',
+        dataDir: '/tmp/lody-resume-order',
+        metadataPath: '/tmp/lody-resume-order/app-server.json'
+      }),
+      spawnAppServer: async () => ({
+        hostSecret: 'sec-order',
+        pid: 9701,
+        stop: async () => {
+          stopped = true
+        }
+      }),
+      waitForServerReady: async () => ({
+        status: 'ready',
+        source: 'metadata',
+        dataDir: '/tmp/lody-resume-order',
+        endpoint: 'unix:///tmp/lody-resume-order/app-server.sock',
+        ipcPath: '/tmp/lody-resume-order/app-server.sock',
+        metadata: { pid: 9701, version: '0.121.0' }
+      }),
+      subscribePowerLifecycle: (listener) => {
+        emitPower = listener
+        return () => {
+          emitPower = null
+        }
+      },
+      lifecycleTimers: clock.timers
+    },
+    createHostControl: (hostOpts) => ({
+      get isConnected() {
+        return connected
+      },
+      isNextHostNegotiated: true,
+      get serverInstanceId() {
+        return 'srv-order'
+      },
+      get connectionEpoch() {
+        return epoch
+      },
+      connect: async () => {
+        if (!listening) throw new Error('ipc_unavailable')
+        connected = true
+        epoch += 1
+        return {
+          serverInstanceId: 'srv-order',
+          connectionEpoch: epoch,
+          assignedConnectionId: `c-${epoch}`,
+          serverVersion: '0.121.0'
+        }
+      },
+      startDaemon: async () => {
+        order.push('daemon/start')
+        return { running: true, state: 'running', connectionEpoch: epoch, pid: 9701 }
+      },
+      agentSubsystem: {
+        status: async () => ({
+          running: false,
+          state: 'stopped',
+          connectionEpoch: epoch,
+          activeAgentTurns: 0,
+          cloudSyncActive: false,
+          sorbetMirrorActive: false,
+          e2eeGatewayActive: false,
+          connectedWorkspaces: [],
+          pid: 9701
+        }),
+        setEnabled: (enabled) => {
+          order.push(enabled ? 'agent/start' : 'agent/stop')
+          if (!enabled && resolveSlowStop) {
+            const done = resolveSlowStop
+            resolveSlowStop = null
+            return new Promise((resolve) => done(resolve))
+          }
+          return Promise.resolve(
+            enabled
+              ? { running: true, state: 'running', connectionEpoch: epoch, cloudSyncActive: false }
+              : { stopped: true, message: 'stopped' }
+          )
+        }
+      },
+      mintUiToken: async () => ({ uiToken: 'tok-order' }),
+      request: async (method, params) => {
+        order.push(`${method}@${params.connectionEpoch}`)
+        if (method === 'runtime/suspend') {
+          return {
+            instanceId: params.instanceId,
+            connectionEpoch: params.connectionEpoch,
+            seq: params.seq,
+            suspended: true,
+            documentLockReleased: true,
+            encryptedLockReleased: true
+          }
+        }
+        if (method === 'runtime/resume') {
+          return {
+            instanceId: params.instanceId,
+            connectionEpoch: params.connectionEpoch,
+            seq: params.seq,
+            resumed: true,
+            identityVerified: true,
+            permissionsVerified: true,
+            observationsVerified: true
+          }
+        }
+        throw new Error(`unexpected ${method}`)
+      },
+      close: () => {},
+      _triggerDisconnect: () => {
+        connected = false
+        hostOpts.onDisconnected?.('socket_lost')
+      }
+    })
+  })
+
+  assert.equal(await h.rt.start(), true)
+  emitPower({ kind: 'sleep', at: 10, raw: 'suspend' })
+  await flushMicrotasks()
+  assert.equal(h.rt.getNextRuntimeLifecycleState()?.phase, 'suspended')
+
+  // Disconnect while suspended, then reconnect in-place to the same instanceId (new epoch).
+  order.length = 0
+  listening = false
+  h.hosts[0].host._triggerDisconnect()
+  assert.equal((await h.rt.retryBridgeRecovery()).ok, false)
+  assert.equal(stopped, false, 'an unavailable IPC endpoint does not prove the writer exited')
+  listening = true
+  assert.equal((await h.rt.retryBridgeRecovery()).ok, true)
+  const resumeIdx = order.indexOf(`runtime/resume@${epoch}`)
+  const daemonIdx = order.indexOf('daemon/start')
+  assert.ok(resumeIdx >= 0, `expected runtime/resume@${epoch} in ${JSON.stringify(order)}`)
+  assert.ok(
+    daemonIdx > resumeIdx,
+    `runtime/resume must precede daemon/start: ${JSON.stringify(order)}`
+  )
+
+  // Queued stop supersedes a queued start within the same epoch.
+  order.length = 0
+  let finishFirstStop = null
+  resolveSlowStop = (resolve) => {
+    finishFirstStop = () => resolve({ stopped: true, message: 'stopped' })
+  }
+  const firstStop = h.rt.setAgentSubsystemEnabled(false)
+  const queuedStart = h.rt.setAgentSubsystemEnabled(true)
+  const newerStop = h.rt.setAgentSubsystemEnabled(false)
+  await flushMicrotasks()
+  finishFirstStop()
+  await Promise.all([firstStop, queuedStart, newerStop])
+  assert.equal(await queuedStart, null)
+  assert.equal(order.includes('agent/start'), false)
+
+  h.hosts[0].opts.onPreempted({ reason: 'new_owner' })
+  await h.rt.shutdown('app_quit')
+  assert.equal(stopped, false, 'a superseded owner cannot terminate its former child')
 })

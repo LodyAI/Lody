@@ -2838,8 +2838,10 @@ dependencies = [
  "image",
  "jni 0.21.1",
  "jni 0.22.4",
+ "lody-app-protocol",
  "lody-backend",
  "lody-client",
+ "lody-client-sdk",
  "lody-core",
  "lody-engine",
  "lody-mobile-projection",
@@ -2862,6 +2864,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uniffi",
+ "uuid",
  "zeroize",
 ]
 

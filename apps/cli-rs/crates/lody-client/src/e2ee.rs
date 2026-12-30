@@ -266,6 +266,29 @@ pub struct DesktopEncryptedWorkspaceState {
     pub ledger_head_hex: Option<String>,
 }
 
+/// Local status only. A positive answer never confers authority to read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DesktopPersonalState {
+    MissingBinding,
+    AccessLost,
+    UpgradeRequired,
+    Locked,
+    KeysPending,
+    Ready,
+}
+
+/// In-process evidence from a verified personal reader. It cannot be created
+/// from a wire payload, serialized, or used as a key or Streams credential.
+#[derive(PartialEq, Eq)]
+pub struct DesktopPersonalRead {
+    pub(crate) generation: (u64, u64),
+    pub(crate) genesis: String,
+    pub(crate) device: String,
+    pub(crate) membership: String,
+    pub(crate) ledger_head: String,
+    pub(crate) machines: std::collections::BTreeSet<String>,
+}
+
 /// One session read grant in a verified machine sharing policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopEncryptedSessionGrant {
@@ -413,6 +436,61 @@ pub trait ClientE2eeEngine: Send + Sync {
     /// Returns whether `workspace_id` currently holds at least one open desktop reader lease.
     fn has_open_desktop_reader(&self, _workspace_id: &WorkspaceId) -> bool {
         true
+    }
+
+    /// Check one exact native lease. A different window's reader is insufficient.
+    fn owns_desktop_reader(
+        &self,
+        _ws: &WorkspaceId,
+        _account: &str,
+        _owner: &str,
+        _generation: (u64, u64),
+    ) -> bool {
+        false
+    }
+
+    /// Inspect retained personal custody without opening a reader or any room.
+    async fn desktop_personal_state(
+        &self,
+        _ws: &WorkspaceId,
+        _account: &str,
+    ) -> PortResult<DesktopPersonalState> {
+        Err(PortError::capability_unavailable("desktop_personal_state"))
+    }
+
+    /// Explicit receipt for the current admitted device. A mailbox read
+    /// may acknowledge delivery. Never called by status or content reads.
+    async fn desktop_personal_receive(
+        &self,
+        _ws: &WorkspaceId,
+        _account: &str,
+    ) -> PortResult<DesktopPersonalState> {
+        Err(PortError::capability_unavailable(
+            "desktop_personal_receive",
+        ))
+    }
+
+    /// The host holds the opaque pairing and owns all sensitive prompts.
+    async fn desktop_personal_pairing(
+        &self,
+        _session: &crate::e2ee_runtime::NextPairing,
+        _step: crate::e2ee_runtime::PairingStep,
+    ) -> PortResult<crate::e2ee_runtime::PairingEvent> {
+        Err(PortError::capability_unavailable(
+            "desktop_personal_pairing",
+        ))
+    }
+
+    /// Open or revalidate a retained personal device for a read-only window.
+    /// The caller holds the lease cleanup guard across the entire future.
+    async fn desktop_personal_read(
+        &self,
+        _ws: &WorkspaceId,
+        _account: &str,
+        _owner: &str,
+        _open: bool,
+    ) -> PortResult<DesktopPersonalRead> {
+        Err(PortError::capability_unavailable("desktop_personal_read"))
     }
 
     /// Subscribes to notifications emitted when the last desktop reader for a workspace closes.

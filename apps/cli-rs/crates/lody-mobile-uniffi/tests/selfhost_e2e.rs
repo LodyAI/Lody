@@ -12,9 +12,10 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use lody_mobile_uniffi::{
     MobileAuthBridge, MobileClientError, MobileClientEvent, MobileEventListener,
-    MobileKekCustodyBridge, MobileLodyClient, MobileProductionConfig, MobileTodayCommand,
-    MobileTodaySyncState, open_encrypted_attachment, open_mobile_lody_client_production,
-    open_mobile_lody_client_with_ca, seal_encrypted_attachment,
+    MobileKekCustodyBridge, MobileLodyClient, MobileNextError, MobileNextHistoryPage,
+    MobileNextInputOutcome, MobileNextInputState, MobileNextInputTarget, MobileNextSession,
+    MobileProductionConfig, MobileTodayCommand, MobileTodaySyncState, open_encrypted_attachment,
+    open_mobile_lody_client_production, open_mobile_lody_client_with_ca, seal_encrypted_attachment,
 };
 use lody_ports::{MachineId, PortErrorKind, WorkspaceId};
 use loro_e2ee::loro_e2ee_core::{
@@ -190,6 +191,175 @@ impl Events {
     fn len(&self) -> usize {
         self.log.lock().expect("log").len()
     }
+}
+
+fn input_target(page: &MobileNextHistoryPage) -> MobileNextInputTarget {
+    MobileNextInputTarget {
+        session_id: page.session_id.clone(),
+        history_id: page.history_id,
+        epoch: page.epoch,
+        source_revision: page.source_revision,
+        revision: page.page.revision,
+    }
+}
+
+// Only the displayed tail and its controls can be refreshed on a changing
+// observation. Never retry a write or send a cancellation to a newer turn.
+fn observe_input(
+    events: &Events,
+    scene: &MobileNextSession,
+    session: &str,
+    count: usize,
+    running: bool,
+) -> (MobileNextHistoryPage, MobileNextInputState) {
+    events.wait_for("Next history and matching input state", || {
+        let read = || -> Result<_, MobileNextError> {
+            let ticket = scene.read_history(session.to_owned(), None, 10)?;
+            let page = scene.take_history(ticket)?;
+            let state = scene.input_state(input_target(&page))?;
+            Ok((page, state))
+        };
+        match read() {
+            Ok((page, state)) => {
+                assert!(page.page.items.len() <= count, "duplicate input in history");
+                let available = if running {
+                    state.stop_id.is_some() && state.input_id.is_none()
+                } else {
+                    state.input_id.is_some()
+                        && state.stop_id.is_none()
+                        && page.page.items.len() == count
+                };
+                available.then_some((page, state))
+            }
+            Err(MobileNextError::Stale) => None,
+            Err(error) => panic!("Next input state unavailable: {error:?}"),
+        }
+    })
+}
+
+fn check_next_input(
+    events: &Events,
+    scene: &MobileNextSession,
+    peer: &MobileNextSession,
+    session: &str,
+    nonce: &str,
+) {
+    use MobileNextInputOutcome::{Accepted, Acknowledged, Unknown};
+    let (first, initial) = observe_input(events, scene, session, 2, false);
+    let target = input_target(&first);
+    let id = initial.input_id.unwrap();
+    let listed = peer.read_directory(None, 40).unwrap();
+    peer.take_directory(listed).unwrap();
+    let ticket = peer.read_history(session.to_owned(), None, 10).unwrap();
+    assert_eq!(
+        peer.input_state(target.clone()),
+        Err(MobileNextError::Stale)
+    );
+    let other = input_target(&peer.take_history(ticket).unwrap());
+    assert_ne!(
+        peer.input_state(other.clone()).unwrap().input_id.as_ref(),
+        Some(&id)
+    );
+    assert_eq!(
+        peer.submit_input(other, id.clone(), "wrong window".into()),
+        Err(MobileNextError::Stale)
+    );
+    let mut forged = target.clone();
+    forged.revision += 1;
+    assert_eq!(scene.input_state(forged), Err(MobileNextError::Stale));
+    let mut foreign = target.clone();
+    foreign.session_id = "00000000-0000-4000-8000-000000000000".to_owned();
+    assert_eq!(
+        scene.submit_input(foreign, id.clone(), "wrong session".into()),
+        Err(MobileNextError::Stale)
+    );
+    assert_eq!(
+        scene.submit_input(target.clone(), id.clone(), " ".into()),
+        Err(MobileNextError::InvalidRequest)
+    );
+    let reply = format!("answer-{nonce}");
+    let text = format!("question-{nonce} [SCRIPTED:REPLY:{reply}]");
+    let from = events.len();
+    assert!(matches!(
+        scene
+            .submit_input(target.clone(), id.clone(), text.clone())
+            .unwrap(),
+        Accepted | Unknown
+    ));
+    assert_eq!(
+        scene.submit_input(target.clone(), id.clone(), text.clone()),
+        Err(MobileNextError::Stale)
+    );
+    events.wait_event("assistant after Next send", from, |e| {
+        e.contains(&reply) && e.contains("assistant")
+    });
+    // Prove the original operation without the response or previous read handle.
+    scene.close_history();
+    assert_eq!(scene.input_state(target), Err(MobileNextError::Stale));
+    let (next, fresh) = observe_input(events, scene, session, 4, false);
+    let view = input_target(&next);
+    let (other, _) = observe_input(events, peer, session, 4, false);
+    assert_eq!(
+        peer.input_receipt(input_target(&other), id.clone()),
+        Err(MobileNextError::Stale)
+    );
+    peer.release();
+    assert_eq!(
+        scene.input_receipt(view.clone(), id.clone()).unwrap(),
+        Accepted
+    );
+    assert_eq!(next.page.items[2].id, id);
+    assert_eq!(next.page.items[2].body, text);
+    assert_eq!(next.page.items[3].body, reply);
+    assert_eq!(
+        scene.submit_input(view.clone(), id.clone(), "replay".into()),
+        Err(MobileNextError::Stale)
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let hold = format!("interrupt-{nonce} [SCRIPTED:HOLD:{}]", dir.path().display());
+    let second = fresh.input_id.unwrap();
+    assert_ne!(second, id);
+    let from = events.len();
+    assert!(matches!(
+        scene
+            .submit_input(view, second.clone(), hold.clone())
+            .unwrap(),
+        Accepted | Unknown
+    ));
+    events.wait_for("scripted agent entered held turn", || {
+        dir.path().join("entered").exists().then_some(())
+    });
+    let (live, active) = observe_input(events, scene, session, 6, true);
+    let running = input_target(&live);
+    let stop = active.stop_id.unwrap();
+    assert_eq!(
+        scene.stop_turn(running.clone(), id.clone()),
+        Err(MobileNextError::Stale)
+    );
+    assert_eq!(
+        scene.stop_turn(running.clone(), stop.clone()).unwrap(),
+        Acknowledged
+    );
+    assert_eq!(scene.stop_turn(running, stop), Err(MobileNextError::Stale));
+    events.wait_event("interrupted assistant", from, |e| {
+        e.contains("Hold started.")
+    });
+    let (last, _) = observe_input(events, scene, session, 6, false);
+    assert_eq!(
+        scene
+            .input_receipt(input_target(&last), second.clone())
+            .unwrap(),
+        Accepted
+    );
+    assert_eq!(
+        scene.input_receipt(input_target(&last), id).unwrap(),
+        Accepted
+    );
+    assert_eq!(last.page.items[4].id, second);
+    assert_eq!(last.page.items[4].body, hold);
+    assert_eq!(last.page.items[5].body, "Hold started.");
+    assert!(!dir.path().join("release").exists());
 }
 
 struct Listener(Arc<Events>);
@@ -613,6 +783,238 @@ fn selfhost_journey() {
     events.wait_event("scripted-acp reply echoing the nonce", from, |e| {
         e.contains(&format!("Echo: Mobile selfhost turn [{nonce}]")) && e.contains("assistant")
     });
+
+    // The native scene adapter shares this exact runtime, host login and
+    // machine-visibility authority. Only a worker ticket crosses dispatchers.
+    {
+        use lody_mobile_uniffi::MobileNextDetail;
+        // Keep the original document-backed session for the offline restart
+        // below. Next pages are Roost projections, so ask the same daemon for a
+        // separate session using its advertised history capability.
+        let legacy = sid;
+        let sid = "9cc187f0-3d7f-4bbb-841d-1d69c44ab48c";
+        let nonce = format!("next-{nonce}");
+        let created = call(
+            &client,
+            "createSession",
+            json!({
+                "workspaceId": ws, "sessionId": sid, "machineId": machine,
+                "agentConfigId": env.url("agentConfigId"), "title": "Next history",
+                "projectId": format!("{machine}:local:{}", env.url("localProjectId")),
+                "useWorktree": false, "preferRoost": true,
+                "prompt": format!("Mobile selfhost turn [{nonce}]"), "billingEntitlement": null,
+            }),
+        );
+        assert_eq!(created["state"], "created", "{created}");
+        let from = events.len();
+        call(&client, "openSession", json!({ "sessionId": sid }));
+        events.wait_event("scripted-acp reply in the Roost session", from, |e| {
+            e.contains(&format!("Echo: Mobile selfhost turn [{nonce}]")) && e.contains("assistant")
+        });
+        let generation = client.next_generation().unwrap();
+        let open = || {
+            Arc::clone(&client)
+                .next_session(
+                    generation,
+                    env.ready["testAccount"]["userId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    ws.clone(),
+                )
+                .unwrap()
+        };
+        let left = open();
+        let right = open();
+        let ticket = std::thread::scope(|scope| {
+            scope
+                .spawn(|| left.read_directory(None, 40))
+                .join()
+                .unwrap()
+                .unwrap()
+        });
+        let other = right.read_directory(None, 40).unwrap();
+        assert_eq!(right.take_directory(ticket), Err(MobileNextError::Stale));
+        left.release();
+        assert_eq!(left.take_directory(ticket), Err(MobileNextError::Closed));
+        let snapshot = right.take_directory(other).unwrap();
+        assert!(snapshot.page.items.iter().any(|row| row.id == sid));
+        assert!(snapshot.page.items.iter().any(|row| row.id == legacy));
+        assert_eq!(
+            right.read_history(legacy.to_owned(), None, 1),
+            Err(MobileNextError::Unsupported)
+        );
+        assert_eq!(right.take_directory(other), Err(MobileNextError::Stale));
+
+        // Real ordinary-cloud history paging (Tail / before / after), ticket
+        // isolation, cursor invalidation, and cross-scene/session refusal.
+        let peer = open();
+        let hist_ticket_1 = std::thread::scope(|scope| {
+            scope
+                .spawn(|| right.read_history(sid.to_owned(), None, 1))
+                .join()
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(
+            peer.take_history(hist_ticket_1),
+            Err(MobileNextError::Stale)
+        );
+        assert_eq!(
+            right.take_directory(hist_ticket_1),
+            Err(MobileNextError::Stale)
+        );
+        // `peer` has not delivered `sid` via `take_directory`; must refuse and close.
+        assert_eq!(
+            peer.read_history(sid.to_owned(), None, 1),
+            Err(MobileNextError::Unauthorized)
+        );
+        assert_eq!(
+            peer.read_history(sid.to_owned(), None, 1),
+            Err(MobileNextError::Closed)
+        );
+
+        let h1 = right.take_history(hist_ticket_1).unwrap();
+        assert_eq!(h1.session_id, sid);
+        assert!(h1.history_id > 0);
+        assert_eq!(h1.epoch, 1);
+        assert_eq!(
+            h1.page.items.len(),
+            1,
+            "expected a visible tail at revision {}, coverage {:?}, has older {}",
+            h1.source_revision,
+            h1.page.info.coverage,
+            h1.page.info.before.is_some()
+        );
+        assert!(
+            h1.page.items[0]
+                .body
+                .contains(&format!("Echo: Mobile selfhost turn [{nonce}]")),
+            "{:?}",
+            h1.page.items[0]
+        );
+        assert!(
+            matches!(
+                &h1.page.items[0].detail,
+                Some(MobileNextDetail::Message { role, .. }) if role == "assistant"
+            ),
+            "{:?}",
+            h1.page.items[0].detail
+        );
+        assert_eq!(
+            right.take_history(hist_ticket_1),
+            Err(MobileNextError::Stale)
+        );
+        assert_eq!(
+            right.read_history(sid.to_owned(), None, 0),
+            Err(MobileNextError::InvalidRequest)
+        );
+        assert_eq!(
+            right.read_history(sid.to_owned(), None, 41),
+            Err(MobileNextError::InvalidRequest)
+        );
+
+        let before_tok = h1
+            .page
+            .info
+            .before
+            .clone()
+            .expect("tail page must expose before cursor");
+        let hist_ticket_2 = right
+            .read_history(sid.to_owned(), Some(before_tok.clone()), 1)
+            .unwrap();
+        let h2 = right.take_history(hist_ticket_2).unwrap();
+        assert_eq!(h2.session_id, sid);
+        assert_eq!(h2.history_id, h1.history_id);
+        assert_eq!(h2.epoch, h1.epoch);
+        assert_eq!(h2.source_revision, h1.source_revision);
+        assert_eq!(h2.page.items.len(), 1);
+        assert_ne!(h2.page.items[0].id, h1.page.items[0].id);
+        assert!(
+            h2.page.items[0]
+                .body
+                .contains(&format!("Mobile selfhost turn [{nonce}]")),
+            "{:?}",
+            h2.page.items[0]
+        );
+        assert!(
+            matches!(
+                &h2.page.items[0].detail,
+                Some(MobileNextDetail::Message { role, .. }) if role == "user"
+            ),
+            "{:?}",
+            h2.page.items[0].detail
+        );
+        assert_eq!(
+            right.read_history(sid.to_owned(), Some(before_tok), 1),
+            Err(MobileNextError::Stale)
+        );
+
+        let after_tok = h2
+            .page
+            .info
+            .after
+            .clone()
+            .expect("older page must expose after cursor");
+        let hist_ticket_3 = right
+            .read_history(sid.to_owned(), Some(after_tok.clone()), 1)
+            .unwrap();
+        let h3 = right.take_history(hist_ticket_3).unwrap();
+        assert_eq!(h3.session_id, sid);
+        assert_eq!(h3.history_id, h1.history_id);
+        assert_eq!(h3.epoch, h1.epoch);
+        assert_eq!(h3.source_revision, h1.source_revision);
+        assert_eq!(h3.page.items.len(), 1);
+        assert_eq!(h3.page.items[0].id, h1.page.items[0].id);
+
+        // Reopening the tail starts a new observation, even when the last
+        // message has not changed. Cursors from the previous one cannot move it.
+        let old_before = h3.page.info.before.expect("last page has an older turn");
+        let refreshed = right.read_history(sid.to_owned(), None, 1).unwrap();
+        let h4 = right.take_history(refreshed).unwrap();
+        assert_ne!(h4.history_id, h3.history_id);
+        assert_eq!(h4.page.items, h3.page.items);
+        assert_eq!(
+            right.read_history(sid.to_owned(), Some(old_before), 1),
+            Err(MobileNextError::Stale)
+        );
+        let closed_hist = right.read_history(sid.to_owned(), None, 1).unwrap();
+        right.close_history();
+        assert_eq!(right.take_history(closed_hist), Err(MobileNextError::Stale));
+        assert_eq!(
+            right.read_history(sid.to_owned(), Some(after_tok), 1),
+            Err(MobileNextError::Stale)
+        );
+
+        let unshown = open();
+        assert_eq!(
+            unshown.read_history("00000000-0000-4000-8000-000000000000".to_owned(), None, 1),
+            Err(MobileNextError::Unauthorized)
+        );
+
+        check_next_input(&events, &right, &open(), sid, &nonce);
+        let evicted = right.read_directory(None, 1).unwrap();
+        let evicted_hist = right.read_history(sid.to_owned(), None, 1).unwrap();
+        client.trim_memory(4, 8 * 1024 * 1024).unwrap();
+        assert_eq!(right.take_directory(evicted), Err(MobileNextError::Stale));
+        assert_eq!(
+            right.take_history(evicted_hist),
+            Err(MobileNextError::Stale)
+        );
+        let late = right.read_directory(None, 1).unwrap();
+        let late_hist = right.read_history(sid.to_owned(), None, 1).unwrap();
+        let retiring = open();
+        let catalog = retiring.read_directory(None, 40).unwrap();
+        retiring.take_directory(catalog).unwrap();
+        let (page, state) = observe_input(&events, &retiring, sid, 6, false);
+        assert!(client.invalidate_next_sessions(generation).unwrap());
+        assert_eq!(
+            retiring.submit_input(input_target(&page), state.input_id.unwrap(), "late".into()),
+            Err(MobileNextError::Closed)
+        );
+        assert_eq!(right.take_directory(late), Err(MobileNextError::Closed));
+        assert_eq!(right.take_history(late_hist), Err(MobileNextError::Closed));
+    }
 
     let stats = || {
         env.send(env.http.get(format!("{site}/__audit/native-reads")))

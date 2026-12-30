@@ -1425,3 +1425,351 @@ async fn mint_encrypted_content_token_enforces_lody_ec_bucket_on_both_auth_paths
 
     server.abort();
 }
+
+struct SequenceAuthProvider {
+    tokens: parking_lot::Mutex<std::collections::VecDeque<Option<String>>>,
+    fallback: Option<String>,
+}
+
+#[async_trait]
+impl ConvexAuthProvider for SequenceAuthProvider {
+    async fn convex_bearer(&self) -> PortResult<Option<String>> {
+        let mut queue = self.tokens.lock();
+        Ok(queue.pop_front().unwrap_or_else(|| self.fallback.clone()))
+    }
+
+    fn invalidate(&self, _rejected: &str) -> bool {
+        false
+    }
+}
+
+fn test_jwt_for_sub(sub: &str) -> String {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
+    let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"{sub}"}}"#).as_bytes());
+    format!("{header}.{payload}.sig")
+}
+
+#[test]
+fn decode_session_entitlement_reply_fails_closed_on_malformed_and_mismatch() {
+    let valid_plus = decode_session_entitlement_reply(
+        "ws_1",
+        json!({
+            "planTier": "plus",
+            "effectivePlanTier": "plus",
+            "entitlementSource": "stripe",
+            "promotionalEntitlementEndsAt": null,
+            "checkoutPending": false
+        }),
+    )
+    .expect("valid plus");
+    assert!(valid_plus.valid);
+    assert!(!valid_plus.checkout_pending);
+    assert_eq!(valid_plus.effective_plan_tier.as_deref(), Some("plus"));
+
+    assert_eq!(
+        decode_session_entitlement_reply("ws_1", Value::Null)
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Unauthorized
+    );
+    assert_eq!(
+        decode_session_entitlement_reply(
+            "ws_1",
+            json!({
+                "workspaceId": "ws_other",
+                "planTier": "plus",
+                "effectivePlanTier": "plus",
+                "entitlementSource": "stripe",
+                "promotionalEntitlementEndsAt": null,
+                "checkoutPending": false
+            }),
+        )
+        .unwrap_err()
+        .kind,
+        PortErrorKind::Forbidden
+    );
+    for bad in [
+        json!("not-an-object"),
+        json!({
+            "planTier": "plus",
+            "effectivePlanTier": "plus",
+            "entitlementSource": "stripe",
+            "promotionalEntitlementEndsAt": null
+        }),
+        json!({
+            "planTier": "plus",
+            "effectivePlanTier": "plus",
+            "entitlementSource": "stripe",
+            "checkoutPending": false
+        }),
+        json!({
+            "planTier": "unknown",
+            "effectivePlanTier": "plus",
+            "entitlementSource": "stripe",
+            "promotionalEntitlementEndsAt": null,
+            "checkoutPending": false
+        }),
+        json!({
+            "planTier": "plus",
+            "effectivePlanTier": "unknown",
+            "entitlementSource": "stripe",
+            "promotionalEntitlementEndsAt": null,
+            "checkoutPending": false
+        }),
+        json!({
+            "planTier": "plus",
+            "effectivePlanTier": "plus",
+            "entitlementSource": "unknown",
+            "promotionalEntitlementEndsAt": null,
+            "checkoutPending": false
+        }),
+        json!({
+            "planTier": "plus",
+            "effectivePlanTier": "plus",
+            "entitlementSource": "stripe",
+            "promotionalEntitlementEndsAt": -1,
+            "checkoutPending": false
+        }),
+        json!({
+            "planTier": "plus",
+            "effectivePlanTier": "plus",
+            "entitlementSource": "stripe",
+            "promotionalEntitlementEndsAt": "2026-01-01",
+            "checkoutPending": false
+        }),
+    ] {
+        assert_eq!(
+            decode_session_entitlement_reply("ws_1", bad)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Internal
+        );
+    }
+}
+
+#[tokio::test]
+async fn session_billing_entitlement_uses_personal_rpc_without_cli_token() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let alice_jwt = test_jwt_for_sub("alice");
+    let bob_jwt = test_jwt_for_sub("bob");
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::<(
+        String,
+        Option<String>,
+        Value,
+    )>::new()));
+    let reply_override = Arc::new(parking_lot::Mutex::new((
+        StatusCode::OK,
+        json!({
+            "status": "success",
+            "value": {
+                "planTier": "plus",
+                "effectivePlanTier": "plus",
+                "entitlementSource": "stripe",
+                "promotionalEntitlementEndsAt": null,
+                "checkoutPending": false
+            }
+        }),
+    )));
+    let st = Arc::new(MockConvexState {
+        origin: origin.clone(),
+        expected_token: "unused-cli-token".to_string(),
+    });
+    let app = Router::new()
+        .route("/.well-known/lody-configuration", get(mock_well_known))
+        .route(
+            "/api/query",
+            post({
+                let seen = Arc::clone(&seen);
+                let reply_override = Arc::clone(&reply_override);
+                move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let seen = Arc::clone(&seen);
+                    let reply_override = Arc::clone(&reply_override);
+                    async move {
+                        let path = body
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        let args = body.get("args").cloned().unwrap_or(Value::Null);
+                        seen.lock().push((path, auth, args));
+                        let (status, payload) = reply_override.lock().clone();
+                        (status, Json(payload))
+                    }
+                }
+            }),
+        )
+        .with_state(st);
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let profile = discover_server_profile(&origin, BackendNetworkPolicy::default())
+        .await
+        .expect("discover profile");
+    let backend = ConvexControlBackend::from_profile(profile.clone(), None, clock.clone())
+        .expect("construct personal backend")
+        .with_auth_provider(Arc::new(SequenceAuthProvider {
+            tokens: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            fallback: Some(alice_jwt.clone()),
+        }));
+    let ent = backend.entitlement().expect("billing enabled");
+    let ws = WorkspaceId("ws_personal".to_string());
+
+    // Plus active
+    assert_eq!(
+        ent.workspace_entitlement(&ws).await.expect("plus active"),
+        EntitlementStatus::Active
+    );
+    assert!(
+        ent.allows_large_file_download(&ws)
+            .await
+            .expect("plus paid")
+    );
+
+    // Free effective tier (even if planTier says plus): active for send, false for paid gate
+    *reply_override.lock() = (
+        StatusCode::OK,
+        json!({
+            "status": "success",
+            "value": {
+                "planTier": "plus",
+                "effectivePlanTier": "free",
+                "entitlementSource": "free",
+                "promotionalEntitlementEndsAt": null,
+                "checkoutPending": false
+            }
+        }),
+    );
+    assert_eq!(
+        ent.workspace_entitlement(&ws).await.expect("free active"),
+        EntitlementStatus::Active
+    );
+    assert!(
+        !ent.allows_large_file_download(&ws)
+            .await
+            .expect("free not paid")
+    );
+
+    // Enterprise active
+    *reply_override.lock() = (
+        StatusCode::OK,
+        json!({
+            "status": "success",
+            "value": {
+                "planTier": "enterprise",
+                "effectivePlanTier": "enterprise",
+                "entitlementSource": "enterprise",
+                "promotionalEntitlementEndsAt": 1_800_000_000_000u64,
+                "checkoutPending": false
+            }
+        }),
+    );
+    assert_eq!(
+        ent.workspace_entitlement(&ws)
+            .await
+            .expect("enterprise active"),
+        EntitlementStatus::Active
+    );
+    assert!(
+        ent.allows_large_file_download(&ws)
+            .await
+            .expect("enterprise paid")
+    );
+
+    // checkoutPending blocks send and paid gate
+    *reply_override.lock() = (
+        StatusCode::OK,
+        json!({
+            "status": "success",
+            "value": {
+                "planTier": "plus",
+                "effectivePlanTier": "plus",
+                "entitlementSource": "stripe",
+                "promotionalEntitlementEndsAt": null,
+                "checkoutPending": true
+            }
+        }),
+    );
+    assert_eq!(
+        ent.workspace_entitlement(&ws)
+            .await
+            .expect("checkout pending"),
+        EntitlementStatus::GracePeriod {
+            remaining_secs: 0,
+            notice: "workspace checkout pending".to_string(),
+        }
+    );
+    assert!(
+        !ent.allows_large_file_download(&ws)
+            .await
+            .expect("checkout pending not paid")
+    );
+
+    // Null / unauthorized HTTP reply must fail closed
+    *reply_override.lock() = (
+        StatusCode::OK,
+        json!({ "status": "success", "value": null }),
+    );
+    assert_eq!(
+        ent.workspace_entitlement(&ws).await.unwrap_err().kind,
+        PortErrorKind::Unauthorized
+    );
+    *reply_override.lock() = (StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    assert!(ent.workspace_entitlement(&ws).await.is_err());
+
+    // Ensure every RPC used the personal session endpoint and bearer JWT, never CLI endpoint
+    let calls = seen.lock().clone();
+    assert!(!calls.is_empty());
+    for (path, auth, args) in calls {
+        assert_eq!(path, "billing:getWorkspaceBillingEntitlement");
+        assert_eq!(
+            auth.as_deref(),
+            Some(format!("Bearer {alice_jwt}").as_str())
+        );
+        assert_eq!(args, json!({ "workspaceId": "ws_personal" }));
+    }
+
+    // Account switch mid-request fails closed
+    *reply_override.lock() = (
+        StatusCode::OK,
+        json!({
+            "status": "success",
+            "value": {
+                "planTier": "plus",
+                "effectivePlanTier": "plus",
+                "entitlementSource": "stripe",
+                "promotionalEntitlementEndsAt": null,
+                "checkoutPending": false
+            }
+        }),
+    );
+    let switched = ConvexControlBackend::from_profile(profile, None, clock)
+        .expect("construct switched backend")
+        .with_auth_provider(Arc::new(SequenceAuthProvider {
+            tokens: parking_lot::Mutex::new(std::collections::VecDeque::from([
+                Some(alice_jwt),
+                Some(bob_jwt),
+            ])),
+            fallback: None,
+        }));
+    assert_eq!(
+        switched
+            .entitlement()
+            .expect("billing enabled")
+            .workspace_entitlement(&ws)
+            .await
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Unauthorized
+    );
+
+    server.abort();
+}

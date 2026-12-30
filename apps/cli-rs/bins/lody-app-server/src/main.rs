@@ -334,6 +334,10 @@ async fn run_command() -> ExitCode {
                 assembly_cfg.initial_agent_subsystem_enabled = false;
                 assembly_cfg.desktop_host_managed = true;
                 assembly_cfg.daemon_config.desktop_host_managed = true;
+                #[cfg(feature = "desktop-next")]
+                {
+                    assembly_cfg.spawned_desktop_host = host_secret_stdin;
+                }
             }
             let state = match build_assembled_server_state(assembly_cfg).await {
                 Ok(st) => st,

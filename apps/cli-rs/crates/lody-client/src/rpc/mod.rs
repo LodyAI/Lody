@@ -1,6 +1,7 @@
 //! Unified runtime JSON-RPC dispatch and domain modules (`catalog`, `session`, `turns`, `collab`, `settings`).
 
 mod catalog;
+pub(crate) mod cloud_create;
 mod collab;
 mod guide_steer;
 pub(crate) mod roost_access;
@@ -19,6 +20,7 @@ mod turns;
 pub(crate) mod turns_helpers;
 
 pub(crate) use crate::util::{decode_params, encode_result};
+pub(crate) use turns::preflight_cloud_text;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

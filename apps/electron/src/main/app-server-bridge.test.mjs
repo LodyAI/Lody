@@ -3168,3 +3168,149 @@ void test('next build restricts UiClient to closed next* actions and next events
     }
   ])
 })
+
+test('explicit Next cloud restricts UiClient to nextCloud, validates envelope, and local Next rejects nextCloud', () => {
+  const emptyScope = {
+    windowId: 1,
+    workspaceIds: [],
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  }
+  const cloudScope = {
+    windowId: 2,
+    workspaceIds: ['ws-allowed'],
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  }
+  const nextCmd = (action, payload = {}, extra = {}) => ({
+    command: {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      schema_version: 1,
+      action,
+      payload,
+      ...extra
+    }
+  })
+
+  // Directory/status/close ops allow omitted workspaceId even with an empty window scope.
+  for (const payload of [
+    { op: 'list' },
+    { op: 'status' },
+    { op: 'close', scopeId: 's-1' },
+    { op: 'historyClose', scopeId: 's-1', historyId: 'h1' }
+  ]) {
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_CLIENT_EXECUTE,
+        nextCmd('nextCloud', payload),
+        emptyScope,
+        true,
+        true
+      ).ok,
+      true,
+      `expected empty scope to allow ${JSON.stringify(payload)}`
+    )
+  }
+
+  // Workspace-scoped ops require matching authorized workspaceId.
+  for (const payload of [
+    { op: 'status', workspaceId: 'ws-allowed' },
+    { op: 'open', workspaceId: 'ws-allowed' },
+    { op: 'sessions', workspaceId: 'ws-allowed', scopeId: 's-1' },
+    { op: 'reconnect', workspaceId: 'ws-allowed' },
+    ...[
+      'history',
+      'historyWait',
+      'inputState',
+      'inputSubmit',
+      'inputReceipt',
+      'turnStop',
+      'createOptions',
+      'createSubmit',
+      'createReceipt',
+      'encryptedStatus',
+      'encryptedReceive',
+      'encryptedOpen',
+      'encryptedWait',
+      'pairStart',
+      'pairCheck',
+      'pairCancel',
+      'pairInspect'
+    ].map((op) => ({ op, workspaceId: 'ws-allowed', scopeId: 's-1' }))
+  ]) {
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_CLIENT_EXECUTE,
+        nextCmd('nextCloud', payload),
+        cloudScope,
+        true,
+        true
+      ).ok,
+      true,
+      `expected cloud scope to allow ${JSON.stringify(payload)}`
+    )
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_CLIENT_EXECUTE,
+        nextCmd('nextCloud', payload),
+        emptyScope,
+        true,
+        true
+      ).ok,
+      false,
+      `expected empty scope to reject ${JSON.stringify(payload)}`
+    )
+  }
+
+  // Rejects conflicts, wrong workspace, missing/extraneous workspaceId, unknown ops, and non-nextCloud actions.
+  const deniedCloud = [
+    nextCmd('nextCloud', { op: 'open', workspaceId: 'ws-other' }),
+    nextCmd('nextCloud', { op: 'status', workspaceId: 'ws-other' }),
+    nextCmd('nextCloud', { op: 'open' }),
+    nextCmd('nextCloud', { op: 'sessions', scopeId: 's-1' }),
+    nextCmd('nextCloud', { op: 'reconnect' }),
+    nextCmd('nextCloud', { op: 'list', workspaceId: 'ws-allowed' }),
+    nextCmd('nextCloud', { op: 'close', scopeId: 's-1', workspaceId: 'ws-allowed' }),
+    nextCmd('nextCloud', { op: 'open', workspaceId: 'ws-allowed' }, { workspaceId: 'ws-other' }),
+    nextCmd('nextCloud', { op: 'open', workspaceId: 'ws-allowed', workspace_id: 'ws-other' }),
+    nextCmd('nextCloud', { op: 'delete', workspaceId: 'ws-allowed' }),
+    nextCmd('nextCloud', null),
+    nextCmd('nextAttach', {}),
+    nextCmd('nextCall', { workspaceId: 'ws-allowed', data: {} }),
+    {
+      command: { domain: 'e2ee', action: 'desktop_status', workspace_id: 'ws-allowed', payload: {} }
+    }
+  ]
+  for (const params of deniedCloud) {
+    assert.equal(
+      authorizeUiClientRpc(METHOD_CLIENT_EXECUTE, params, cloudScope, true, true).ok,
+      false,
+      `expected Next cloud to reject ${JSON.stringify(params)}`
+    )
+  }
+
+  // Local Next strictly rejects nextCloud.
+  assert.equal(
+    authorizeUiClientRpc(
+      METHOD_CLIENT_EXECUTE,
+      nextCmd('nextCloud', { op: 'list' }),
+      { windowId: 3, workspaceIds: ['lw_1'], accountEpoch: 1, workspaceEpoch: 1 },
+      true,
+      false
+    ).ok,
+    false
+  )
+
+  // Next cloud drops push notifications.
+  assert.equal(
+    authorizeUiClientNotification(
+      METHOD_DESKTOP_WORKSPACE_EVENT,
+      { channel: 'next', payload: { workspaceId: 'ws-allowed', scopeId: 1 } },
+      cloudScope,
+      true,
+      true
+    ),
+    false
+  )
+})

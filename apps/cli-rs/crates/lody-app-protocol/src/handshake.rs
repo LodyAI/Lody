@@ -84,6 +84,9 @@ pub struct InitializeResult {
     pub protocol_version: u32,
     pub server_name: String,
     pub server_version: String,
+    /// Stable across reconnects to the same managed Desktop Next process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_instance_id: Option<String>,
     pub role: ClientRole,
     pub connection_epoch: u64,
     pub assigned_connection_id: String,
@@ -255,6 +258,7 @@ impl HandshakeState {
             protocol_version: APP_PROTOCOL_VERSION,
             server_name: info.server_name,
             server_version: info.server_version,
+            server_instance_id: None,
             role: req.role,
             connection_epoch: info.connection_epoch,
             assigned_connection_id: info.assigned_connection_id,

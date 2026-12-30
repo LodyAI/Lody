@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { automationApi } from './automation-api'
 import { detectLocale } from './i18n'
 import {
   INBOX_DEFAULT_LIMIT,
@@ -10,10 +11,13 @@ import {
   formatInboxTimestamp,
   inboxApi,
   isGuardMatch,
+  isLinkedWaitActivity,
   operationGuardKey,
   operationItems,
+  toSafeWaitRecord,
   type ActivityCursor,
   type AutomationRecord,
+  type LinkedWaitActivity,
   type OperationRecord,
   type OperationStateFilter
 } from './inbox-api'
@@ -31,7 +35,7 @@ type ScopeFilter = 'session' | 'all'
 type OpFilter = 'all' | OperationStateFilter
 type DetailView =
   | { kind: 'operation'; id: string; record: OperationRecord }
-  | { kind: 'automation'; id: string; record: AutomationRecord }
+  | { kind: 'automation'; id: string; record: AutomationRecord; activity: LinkedWaitActivity }
   | { kind: 'settings'; sessionId: string; settings: Record<string, unknown> }
 type PendingCancel =
   | { kind: 'operation'; id: string; guardKey: string }
@@ -157,6 +161,7 @@ export function InboxPanel({ client, sessionId, onClose, onChange }: PanelProps)
   const generation = useToolGeneration()
   const backButton = useRef<HTMLButtonElement>(null)
   const api = useMemo(() => inboxApi((data) => client.inbox(data)), [client])
+  const autoApi = useMemo(() => automationApi(client.automation), [client])
 
   const [tab, setTab] = useState<Tab>(sessionId ? 'operations' : 'activities')
   const [opFilter, setOpFilter] = useState<OpFilter>('all')
@@ -275,7 +280,7 @@ export function InboxPanel({ client, sessionId, onClose, onChange }: PanelProps)
     if (detail?.kind === 'operation') {
       void openOperation(detail.id)
     } else if (detail?.kind === 'automation') {
-      void openAutomation(detail.id)
+      void openAutomation(detail.activity)
     } else if (detail?.kind === 'settings') {
       void openSettings()
     } else if (tab === 'operations') {
@@ -306,17 +311,19 @@ export function InboxPanel({ client, sessionId, onClose, onChange }: PanelProps)
     }
   }
 
-  async function openAutomation(itemId: string) {
+  async function openAutomation(activity: LinkedWaitActivity) {
     const gen = ++generation.current
     setBusy(true)
     setPendingCancel(null)
     setNotice(null)
     try {
-      const res = await api.showAutomation(itemId)
+      const res = await api.showAutomation(activity)
       if (generation.current !== gen) return
-      setDetail({ kind: 'automation', id: itemId, record: res.item })
+      setDetail({ kind: 'automation', id: activity.waitId, activity, record: res.item })
     } catch (error) {
-      if (generation.current === gen) setNotice(toolError(error))
+      if (generation.current !== gen) return
+      setDetail(null)
+      setNotice(toolError(error))
     } finally {
       if (generation.current === gen) setBusy(false)
     }
@@ -377,10 +384,14 @@ export function InboxPanel({ client, sessionId, onClose, onChange }: PanelProps)
     }
   }
 
-  async function confirmCancelAutomation(record: AutomationRecord) {
-    if (busy || !pendingCancel || pendingCancel.kind !== 'automation') return
+  async function confirmCancelAutomation() {
+    if (busy || detail?.kind !== 'automation' || pendingCancel?.kind !== 'automation') return
+    const record = detail.record
     const currentKey = automationGuardKey(record)
+    const wait = toSafeWaitRecord(record)
     if (
+      !wait ||
+      pendingCancel.id !== detail.id ||
       !isGuardMatch(pendingCancel.guardKey, currentKey) ||
       !canCancelAutomation(record, Date.now())
     ) {
@@ -393,15 +404,11 @@ export function InboxPanel({ client, sessionId, onClose, onChange }: PanelProps)
     setPendingCancel(null)
     setNotice(null)
     try {
-      const res = await api.cancelAutomation(record, Date.now())
+      const res = await autoApi.cancel(wait)
       if (generation.current !== gen) return
       setNotice({ tone: 'ok', text: t.cancelled })
       onChange()
-      if (detail?.kind === 'automation' && detail.id === record.id) {
-        setDetail({ kind: 'automation', id: detail.id, record: res.result })
-      } else {
-        await loadActivities(scope, activitiesCursor, activitiesHistory)
-      }
+      setDetail({ ...detail, record: { ...res.item } })
     } catch (error) {
       if (generation.current !== gen) return
       const code = error instanceof Error ? error.message : ''
@@ -672,7 +679,6 @@ export function InboxPanel({ client, sessionId, onClose, onChange }: PanelProps)
                   </>
                 )}
               </dl>
-              <span className="nx-tool-muted">{t.readonlyNote}</span>
               {cancellable && !confirming && (
                 <div className="nx-tool-row">
                   <button
@@ -696,7 +702,7 @@ export function InboxPanel({ client, sessionId, onClose, onChange }: PanelProps)
                     className="nx-btn-stop nx-focusable"
                     data-testid="next-inbox-confirm-cancel"
                     disabled={busy}
-                    onClick={() => void confirmCancelAutomation(rec)}
+                    onClick={() => void confirmCancelAutomation()}
                   >
                     {t.confirmCancel}
                   </button>
@@ -919,12 +925,6 @@ export function InboxPanel({ client, sessionId, onClose, onChange }: PanelProps)
               {activities.map((item, idx) => {
                 const id = typeof item.id === 'string' ? item.id : ''
                 const stateText = formatInboxStatus(item.state ?? item.status)
-                const cancellable = canCancelAutomation(item)
-                const guardKey = automationGuardKey(item)
-                const confirming =
-                  pendingCancel?.kind === 'automation' &&
-                  pendingCancel.id === id &&
-                  isGuardMatch(pendingCancel.guardKey, guardKey)
                 const title =
                   (typeof item.reason === 'string' && item.reason) || id || t.unknownItem
                 return (
@@ -944,50 +944,20 @@ export function InboxPanel({ client, sessionId, onClose, onChange }: PanelProps)
                         ? ` · ${t.expires} ${formatInboxTimestamp(item.expiresAt)}`
                         : ''}
                     </div>
-                    {confirming ? (
-                      <div className="nx-inb-confirm" data-testid="next-inbox-confirm">
-                        <span>{t.confirmPrompt}</span>
-                        <button
-                          type="button"
-                          className="nx-btn-stop nx-focusable"
-                          data-testid="next-inbox-confirm-cancel"
-                          disabled={busy}
-                          onClick={() => void confirmCancelAutomation(item)}
-                        >
-                          {t.confirmCancel}
-                        </button>
+                    {isLinkedWaitActivity(
+                      item,
+                      scope === 'session' ? (sessionId ?? '') : undefined
+                    ) && (
+                      <div className="nx-tool-row">
                         <button
                           type="button"
                           className="nx-btn-ghost nx-focusable"
-                          onClick={() => setPendingCancel(null)}
+                          data-testid="next-inbox-details"
+                          disabled={busy}
+                          onClick={() => void openAutomation(item)}
                         >
-                          {t.keep}
+                          {t.details}
                         </button>
-                      </div>
-                    ) : (
-                      <div className="nx-tool-row">
-                        {id && (
-                          <button
-                            type="button"
-                            className="nx-btn-ghost nx-focusable"
-                            data-testid="next-inbox-details"
-                            disabled={busy}
-                            onClick={() => void openAutomation(id)}
-                          >
-                            {t.details}
-                          </button>
-                        )}
-                        {cancellable && (
-                          <button
-                            type="button"
-                            className="nx-btn-stop nx-focusable"
-                            data-testid="next-inbox-cancel"
-                            disabled={busy}
-                            onClick={() => setPendingCancel({ kind: 'automation', id, guardKey })}
-                          >
-                            {t.cancel}
-                          </button>
-                        )}
                       </div>
                     )}
                   </div>

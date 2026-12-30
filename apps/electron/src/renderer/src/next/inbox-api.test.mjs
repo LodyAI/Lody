@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { buildCancelWaitPayload } from './automation-api.ts'
 import {
   automationGuardKey,
   canCancelAutomation,
@@ -7,8 +8,10 @@ import {
   formatInboxStatus,
   inboxApi,
   isGuardMatch,
+  isLinkedWaitActivity,
   operationGuardKey,
-  operationItems
+  operationItems,
+  toSafeWaitRecord
 } from './inbox-api.ts'
 
 void test('operations list preserves unknown statuses, bounds pages and surfaces structured errors', async () => {
@@ -74,7 +77,7 @@ void test('validation rejects invalid ids, control chars, oversized cursors and 
     () => api.listActivities({ before: { updatedAt: Number.MAX_SAFE_INTEGER + 1, id: 'a-1' } }),
     /invalidRequest/
   )
-  await assert.rejects(() => api.showAutomation(''), /invalidRequest/)
+  await assert.rejects(() => api.showAutomation({ id: 'receipt' }), /invalidRequest/)
 })
 
 void test('cancel guards refuse expired, terminal and unknown states without issuing RPC', async () => {
@@ -95,15 +98,33 @@ void test('cancel guards refuse expired, terminal and unknown states without iss
   await assert.rejects(() => api.cancelOperation('s-1', finishedOp, now), /stale/)
   await assert.rejects(() => api.cancelOperation('s-1', unknownOp, now), /stale/)
 
-  const expiredAuto = { id: 'w-1', state: 'waiting', expiresAt: now }
-  const terminalAuto = { id: 'w-2', state: 'expired' }
-  const unknownAuto = { id: 'w-3', state: 'interrupted_v3' }
+  const expiredAuto = {
+    id: 'w-1',
+    sessionId: 's-1',
+    state: 'waiting',
+    updatedAt: 100,
+    expiresAt: now
+  }
+  const terminalAuto = { id: 'w-2', sessionId: 's-1', state: 'expired', updatedAt: 100 }
+  const unknownAuto = { id: 'w-3', sessionId: 's-1', state: 'interrupted_v3', updatedAt: 100 }
+  const missingSessionAuto = { id: 'w-4', state: 'waiting', updatedAt: 100 }
+  const missingUpdatedAuto = { id: 'w-5', sessionId: 's-1', state: 'waiting' }
+  const matchedNoInvAuto = { id: 'w-6', sessionId: 's-1', state: 'matched', updatedAt: 100 }
+  const validWait = {
+    id: 'w-7',
+    sessionId: 's-1',
+    state: 'waiting',
+    updatedAt: 100,
+    expiresAt: now + 60_000
+  }
   assert.equal(canCancelAutomation(expiredAuto, now), false)
   assert.equal(canCancelAutomation(terminalAuto, now), false)
   assert.equal(canCancelAutomation(unknownAuto, now), false)
-  await assert.rejects(() => api.cancelAutomation(expiredAuto, now), /stale/)
-  await assert.rejects(() => api.cancelAutomation(terminalAuto, now), /stale/)
-  await assert.rejects(() => api.cancelAutomation(unknownAuto, now), /stale/)
+  assert.equal(canCancelAutomation(missingSessionAuto, now), false)
+  assert.equal(canCancelAutomation(missingUpdatedAuto, now), false)
+  assert.equal(canCancelAutomation(matchedNoInvAuto, now), false)
+  assert.equal(canCancelAutomation(validWait, now), true)
+  assert.equal('cancelAutomation' in api, false)
   assert.equal(called, 0)
 })
 
@@ -111,26 +132,21 @@ void test('mismatched ids or op envelopes fail closed with unconfirmed and guard
   const api = inboxApi(async (data) => {
     if (data.op === 'operationGet')
       return { op: 'operationGet', ok: true, operation: { id: 'other' } }
-    if (data.op === 'automationShow') return { op: 'automationShow', item: { id: 'wrong' } }
-    if (data.op === 'automationCancel') return { op: 'automationCancel', result: { id: 'wrong' } }
     return { op: 'wrongOp' }
   })
 
   await assert.rejects(() => api.getOperation('s-1', 'op-1'), /unconfirmed/)
-  await assert.rejects(() => api.showAutomation('w-1'), /unconfirmed/)
-  await assert.rejects(
-    () => api.cancelAutomation({ id: 'w-1', state: 'waiting' }, 1000),
-    /unconfirmed/
-  )
   await assert.rejects(() => api.listActivities(), /unconfirmed/)
 
   const opA = { id: 'op-1', state: 'active', deadlineAt: '2030-01-01T00:00:00.000Z' }
   const opB = { id: 'op-1', state: 'finished', deadlineAt: '2030-01-01T00:00:00.000Z' }
   assert.equal(isGuardMatch(operationGuardKey(opA), operationGuardKey(opB)), false)
 
-  const autoA = { id: 'w-1', state: 'waiting', updatedAt: 100, expiresAt: 9000 }
-  const autoB = { id: 'w-1', state: 'waiting', updatedAt: 101, expiresAt: 9000 }
+  const autoA = { id: 'w-1', sessionId: 's-1', state: 'waiting', updatedAt: 100, expiresAt: 9000 }
+  const autoB = { id: 'w-1', sessionId: 's-1', state: 'waiting', updatedAt: 101, expiresAt: 9000 }
+  const autoC = { id: 'w-1', sessionId: 's-2', state: 'waiting', updatedAt: 100, expiresAt: 9000 }
   assert.equal(isGuardMatch(automationGuardKey(autoA), automationGuardKey(autoB)), false)
+  assert.equal(isGuardMatch(automationGuardKey(autoA), automationGuardKey(autoC)), false)
 })
 
 void test('activities pagination forwards bounded cursor and preserves unknown states', async () => {
@@ -150,4 +166,62 @@ void test('activities pagination forwards bounded cursor and preserves unknown s
   assert.deepEqual(calls, [
     { op: 'activitiesList', limit: 10, before: { updatedAt: 5000, id: 'w-9' } }
   ])
+})
+
+void test('an activity links to its own inspected wait and cannot itself be cancelled', async () => {
+  const activity = {
+    kind: 'action',
+    id: 'receipt-1',
+    waitId: 'wait-1',
+    sessionId: 's-1',
+    state: 'waiting',
+    updatedAt: 115
+  }
+  const detail = {
+    id: 'wait-1',
+    sessionId: 's-1',
+    state: 'matched',
+    updatedAt: 100,
+    invocationId: 'receipt-1',
+    continuation: { id: 'receipt-1', state: 'waiting' }
+  }
+  const api = inboxApi(async (query) => {
+    if (query.op === 'activitiesList') return { op: query.op, items: [activity] }
+    assert.deepEqual(query, { op: 'automationShow', itemId: 'wait-1' })
+    return { op: query.op, item: detail }
+  })
+  const [row] = (await api.listActivities({ sessionId: 's-1' })).items
+  assert.equal(isLinkedWaitActivity(row, 's-1'), true)
+  assert.equal(isLinkedWaitActivity(row, 'other'), false)
+  assert.equal(canCancelAutomation(row), false)
+  const { item } = await api.showAutomation(row)
+  assert.equal(canCancelAutomation(item), true)
+  assert.deepEqual(buildCancelWaitPayload(toSafeWaitRecord(item)), {
+    op: 'cancel',
+    itemId: 'wait-1',
+    sessionId: 's-1',
+    expectedState: 'matched',
+    expectedUpdatedAt: 100,
+    expectedInvocationId: 'receipt-1'
+  })
+  for (const invalid of [
+    { waitId: undefined },
+    { waitId: row.id },
+    { waitId: ' wait-1' },
+    { sessionId: undefined },
+    { kind: 'unknown' }
+  ]) {
+    await assert.rejects(() => api.showAutomation({ ...row, ...invalid }), /invalidRequest/)
+  }
+  for (const drift of [
+    { id: 'other' },
+    { sessionId: 'other' },
+    { updatedAt: undefined },
+    { invocationId: 'other', continuation: { id: 'other', state: 'waiting' } },
+    { continuation: { id: 'other', state: 'waiting' } },
+    { continuation: undefined }
+  ]) {
+    const changed = inboxApi(async () => ({ op: 'automationShow', item: { ...detail, ...drift } }))
+    await assert.rejects(() => changed.showAutomation(row), /unconfirmed/)
+  }
 })

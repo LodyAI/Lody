@@ -15,25 +15,12 @@
 
 //! Browser Wasm bridge over `lody-client-sdk` for the experimental T1 path.
 
-use std::collections::BTreeMap;
-
 use lody_app_protocol::next::{
-    Call, Capabilities, ClientRole, Error, InputKey, MESSAGE_BYTES, Notice, Page, PageRequest,
-    Reply, ScopeId, Snapshot, StopTurn, Submit, Watch, WatchId, decode,
+    Call, Capabilities, ClientRole, Error, MESSAGE_BYTES, Notice, Page, ScopeId, encode,
 };
-use lody_client_sdk::{Connection, PendingRead, PendingReceipt, PendingStop, Update, View};
+use lody_client_sdk::window::{Completion, Effect, WindowClient};
 use serde::Serialize;
 use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
-
-const MAX_WATCHES: usize = 16;
-const MAX_PENDING: usize = 32;
-
-enum Pending {
-    Watch(WatchId),
-    Read(PendingRead),
-    Receipt(PendingReceipt),
-    Stop(PendingStop),
-}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,284 +49,79 @@ impl NoticeOutcome<'_> {
     }
 }
 
-struct Client {
-    scope: ScopeId,
-    connection: Connection,
-    watches: BTreeMap<u32, View>,
-    pending: BTreeMap<u32, Pending>,
-    revoked: bool,
-}
+struct Client(WindowClient);
 
 impl Client {
     fn new(scope: ScopeId, caps: Capabilities) -> Self {
-        Self {
-            scope,
-            connection: Connection::new(caps),
-            watches: BTreeMap::new(),
-            pending: BTreeMap::new(),
-            revoked: false,
-        }
+        Self(WindowClient::new(scope, caps))
     }
 
     fn watch(&mut self, json: &str) -> Result<String, Error> {
-        if self.revoked {
-            return Err(Error::Closed);
-        }
-        if self.watches.len() >= MAX_WATCHES || self.pending.len() >= MAX_PENDING {
-            return Err(Error::Busy);
-        }
-        let watch: Watch = decode(json.as_bytes(), MESSAGE_BYTES)?;
-        let (view, call) = self.connection.observe(self.scope, watch)?;
-        let encoded = encode_json(&call)?;
-        let id = call.id;
-        self.watches.insert(id, view);
-        self.pending.insert(id, Pending::Watch(WatchId(id)));
-        Ok(encoded)
+        encode_json(&self.0.watch(json.as_bytes())?)
     }
 
     fn read(&mut self, json: &str) -> Result<String, Error> {
-        if self.revoked {
-            return Err(Error::Closed);
-        }
-        if self.pending.len() >= MAX_PENDING {
-            return Err(Error::Busy);
-        }
-        let request: PageRequest = decode(json.as_bytes(), MESSAGE_BYTES)?;
-        let (pending, call) = self.connection.read(self.scope, request)?;
-        let encoded = encode_json(&call)?;
-        self.pending.insert(call.id, Pending::Read(pending));
-        Ok(encoded)
-    }
-
-    fn track(&mut self, call: Call, entry: Pending) -> Result<String, Error> {
-        // Reserve one control slot even if ordinary requests fill the window.
-        let limit = MAX_PENDING + usize::from(matches!(entry, Pending::Stop(_)));
-        if self.pending.len() >= limit {
-            return Err(Error::Busy);
-        }
-        let encoded = encode_json(&call)?;
-        self.pending.insert(call.id, entry);
-        Ok(encoded)
+        encode_json(&self.0.read(json.as_bytes())?)
     }
 
     fn submit(&mut self, json: &str) -> Result<String, Error> {
-        if self.revoked {
-            return Err(Error::Closed);
-        }
-        let input: Submit = decode(json.as_bytes(), MESSAGE_BYTES)?;
-        let (pending, call) = self.connection.submit_tracked(self.scope, input)?;
-        self.track(call, Pending::Receipt(pending))
+        encode_json(&self.0.submit(json.as_bytes())?)
     }
 
     fn lookup(&mut self, json: &str) -> Result<String, Error> {
-        if self.revoked {
-            return Err(Error::Closed);
-        }
-        let key: InputKey = decode(json.as_bytes(), MESSAGE_BYTES)?;
-        let (pending, call) = self.connection.input_receipt(self.scope, key)?;
-        self.track(call, Pending::Receipt(pending))
+        encode_json(&self.0.lookup(json.as_bytes())?)
     }
 
     fn stop(&mut self, json: &str) -> Result<String, Error> {
-        if self.revoked {
-            return Err(Error::Closed);
-        }
-        let request: StopTurn = decode(json.as_bytes(), MESSAGE_BYTES)?;
-        let (pending, call) = self.connection.stop_turn(self.scope, request)?;
-        self.track(call, Pending::Stop(pending))
+        encode_json(&self.0.stop(json.as_bytes())?)
     }
 
     fn finish(&mut self, id: u32, json: &str) -> Result<String, Error> {
-        if self.revoked {
-            return Err(Error::Closed);
-        }
-        // The transport selects the original request. A misdirected response
-        // must not consume the pending entry named by an untrusted reply ID.
-        match self.pending.remove(&id) {
-            Some(Pending::Receipt(pending)) => {
-                encode_json(&pending.receive(decode(json.as_bytes(), MESSAGE_BYTES)?)?)
-            }
-            Some(Pending::Stop(pending)) => {
-                encode_json(&pending.receive(decode(json.as_bytes(), MESSAGE_BYTES)?)?)
-            }
-            Some(other) => {
-                self.pending.insert(id, other);
-                Err(Error::Stale)
-            }
-            None => Err(Error::Stale),
+        match self.0.finish(id, json.as_bytes())? {
+            Completion::Receipt(receipt) => encode_json(&receipt),
+            Completion::Stop(result) => encode_json(&result),
         }
     }
 
     fn receive(&mut self, json: &str) -> Result<String, Error> {
-        if self.revoked {
-            return Err(Error::Closed);
-        }
-        let reply: Reply<Snapshot> = decode(json.as_bytes(), MESSAGE_BYTES)?;
-        let Some(entry) = self.pending.remove(&reply.id) else {
-            return Err(Error::Stale);
-        };
-        match entry {
-            other @ (Pending::Receipt(_) | Pending::Stop(_)) => {
-                self.pending.insert(reply.id, other);
-                Err(Error::Stale)
-            }
-            Pending::Read(read) => {
-                let page = read.receive(reply)?;
-                encode_json(&page)
-            }
-            Pending::Watch(watch_id) => {
-                let result = match self.watches.get_mut(&watch_id.0) {
-                    Some(view) => view.receive(reply),
-                    None => return Err(Error::Stale),
-                };
-                if let Err(err) = result {
-                    self.drop_watch(watch_id.0);
-                    return Err(err);
-                }
-                let Some(page) = self.watches.get(&watch_id.0).and_then(View::page) else {
-                    self.drop_watch(watch_id.0);
-                    return Err(Error::Closed);
-                };
-                encode_json(page)
-            }
-        }
+        encode_json(&self.0.receive(None, json.as_bytes())?)
     }
 
     fn notice(&mut self, json: &str) -> Result<String, Error> {
-        let notice: Notice = decode(json.as_bytes(), MESSAGE_BYTES)?;
-        match notice {
-            Notice::Invalidated(event) => {
-                let matched = event.scope_id == self.scope;
-                if matched {
-                    self.revoked = true;
-                    for view in self.watches.values_mut() {
-                        view.invalidate(event);
-                    }
-                    self.watches.clear();
-                    for entry in self.pending.values_mut() {
-                        match entry {
-                            Pending::Read(read) => read.invalidate(event),
-                            Pending::Receipt(receipt) => receipt.invalidate(event),
-                            Pending::Stop(stop) => stop.invalidate(event),
-                            Pending::Watch(_) => {}
-                        }
-                    }
-                    self.pending.clear();
-                }
-                encode_json(&NoticeOutcome {
-                    invalidated: Some(matched),
-                    ..NoticeOutcome::empty()
-                })
+        let mut outcome = NoticeOutcome::empty();
+        match self.0.notice(json.as_bytes())? {
+            Effect::Duplicate => {}
+            Effect::Invalidated(matched) => outcome.invalidated = Some(matched),
+            Effect::Applied { ack, .. } => {
+                outcome.watch_id = Some(ack.watch_id.0);
+                outcome.page = Some(self.0.take_page(ack.watch_id.0)?);
+                outcome.ack = Some(Notice::Ack(ack));
             }
-            Notice::Changed(frame) => {
-                if self.revoked {
-                    return Err(Error::Closed);
-                }
-                let watch_id = frame.watch_id.0;
-                let update = match self.watches.get_mut(&watch_id) {
-                    Some(view) => view.change(frame),
-                    None => return Err(Error::Stale),
-                };
-                let update = match update {
-                    Ok(update) => update,
-                    Err(err) => {
-                        self.drop_watch(watch_id);
-                        return Err(err);
-                    }
-                };
-                match update {
-                    Update::Duplicate => encode_json(&NoticeOutcome::empty()),
-                    Update::Applied => {
-                        let Some(view) = self.watches.get_mut(&watch_id) else {
-                            return Err(Error::Stale);
-                        };
-                        let ack = view.acknowledge().map(Notice::Ack);
-                        let page = view.page();
-                        encode_json(&NoticeOutcome {
-                            watch_id: Some(watch_id),
-                            page,
-                            ack,
-                            refresh: None,
-                            invalidated: None,
-                        })
-                    }
-                    Update::Refresh => {
-                        if self.pending.len() >= MAX_PENDING {
-                            self.drop_watch(watch_id);
-                            return Err(Error::Busy);
-                        }
-                        let call = match self.watches.get_mut(&watch_id) {
-                            Some(view) => view.refresh(),
-                            None => return Err(Error::Stale),
-                        };
-                        let call = match call {
-                            Ok(call) => call,
-                            Err(err) => {
-                                self.drop_watch(watch_id);
-                                return Err(err);
-                            }
-                        };
-                        self.pending
-                            .insert(call.id, Pending::Watch(WatchId(watch_id)));
-                        encode_json(&NoticeOutcome {
-                            watch_id: Some(watch_id),
-                            page: None,
-                            ack: None,
-                            refresh: Some(call),
-                            invalidated: None,
-                        })
-                    }
-                }
+            Effect::Refresh { watch_id, call } => {
+                outcome.watch_id = Some(watch_id.0);
+                outcome.refresh = Some(call);
             }
-            Notice::Ack(_) => Err(Error::InvalidRequest),
         }
+        let result = encode_json(&outcome);
+        if result.is_err()
+            && let Some(id) = outcome.watch_id
+        {
+            self.0.close(id);
+        }
+        result
     }
 
     fn close(&mut self, watch_id: u32) {
-        self.drop_watch(watch_id);
+        self.0.close(watch_id);
     }
 
     fn fail(&mut self, id: u32) {
-        let Some(entry) = self.pending.remove(&id) else {
-            return;
-        };
-        if let Pending::Watch(watch_id) = entry {
-            let close = match self.watches.get_mut(&watch_id.0) {
-                Some(view) => view.read_failed(id, Error::Closed).is_err(),
-                None => false,
-            };
-            if close {
-                self.drop_watch(watch_id.0);
-            }
-        }
-    }
-
-    fn drop_watch(&mut self, watch_id: u32) {
-        if let Some(mut view) = self.watches.remove(&watch_id) {
-            view.close();
-        }
-        self.pending
-            .retain(|_, entry| !matches!(entry, Pending::Watch(w) if w.0 == watch_id));
-    }
-
-    fn clear(&mut self) {
-        self.revoked = true;
-        for view in self.watches.values_mut() {
-            view.close();
-        }
-        self.watches.clear();
-        self.pending.clear();
-    }
-}
-
-impl Drop for Client {
-    fn drop(&mut self) {
-        self.clear();
+        let _released = self.0.cancel(id);
     }
 }
 
 fn encode_json(value: &impl Serialize) -> Result<String, Error> {
-    serde_json::to_string(value).map_err(|_| Error::InvalidRequest)
+    String::from_utf8(encode(value, MESSAGE_BYTES)?).map_err(|_| Error::InvalidRequest)
 }
 
 fn error_code(err: Error) -> &'static str {
@@ -432,9 +214,11 @@ mod tests {
     use super::*;
     use lody_app_protocol::next::{
         AppendText, Change, Changed, Consistency, Coverage, Field, InputId, Invalidation,
-        MachineId, Message, Meta, PageInfo, Patch, Position, Projection, Push, Query, Read,
-        Request, Revision, SendMode, SessionId, Sync, Target, TurnId, Window, WorkspaceId,
+        MachineId, Message, Meta, PageInfo, PageRequest, Patch, Position, Projection, Push, Query,
+        Read, Reply, Request, Revision, SendMode, SessionId, Snapshot, Submit, Sync, Target,
+        TurnId, Watch, WatchId, Window, WorkspaceId,
     };
+    use lody_client_sdk::window::{MAX_PENDING, MAX_WATCHES};
 
     const SCOPE: ScopeId = ScopeId(7);
     const CAPS: Capabilities = Capabilities {
@@ -733,7 +517,7 @@ mod tests {
             window: Window::tail(4, 32_768),
         })
         .unwrap();
-        while client.pending.len() < MAX_PENDING {
+        for _ in MAX_WATCHES..MAX_PENDING {
             client.read(&read_json).unwrap();
         }
         assert_eq!(client.read(&read_json), Err(Error::Busy));
@@ -771,8 +555,11 @@ mod tests {
             client.receive(&snapshot_reply(call.id, ScopeId(999), None, 1, "bad")),
             Err(Error::Unauthorized)
         );
-        assert!(client.watches.is_empty());
-        assert!(client.pending.is_empty());
+        assert_eq!(client.0.take_page(call.id), Err(Error::Stale));
+        assert_eq!(
+            client.receive(&snapshot_reply(call.id, SCOPE, None, 1, "late")),
+            Err(Error::Stale)
+        );
 
         let call2: Call = serde_json::from_str(&client.watch(&watch_json("s2")).unwrap()).unwrap();
         client
@@ -785,8 +572,8 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(client.notice(&gap), Err(Error::Gap));
-        assert!(client.watches.is_empty());
-        assert!(client.pending.is_empty());
+        assert_eq!(client.0.take_page(call2.id), Err(Error::Stale));
+        assert_eq!(client.notice(&gap), Err(Error::Stale));
     }
 
     #[test]
@@ -836,6 +623,6 @@ mod tests {
         let legacy_call: Call = serde_json::from_str(&client.watch(&legacy).unwrap()).unwrap();
         let escalated = snapshot_reply(legacy_call.id, SCOPE, push, 1, "bad");
         assert_eq!(client.receive(&escalated), Err(Error::InvalidRequest));
-        assert!(!client.watches.contains_key(&legacy_call.id));
+        assert_eq!(client.0.take_page(legacy_call.id), Err(Error::Stale));
     }
 }

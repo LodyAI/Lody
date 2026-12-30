@@ -1,3 +1,5 @@
+import { canCancelWait, type SafeWaitRecord } from './automation-api'
+
 export type InboxCall = (data: unknown) => Promise<unknown>
 
 export type OperationStateFilter = 'active' | 'finished'
@@ -69,6 +71,7 @@ export interface ActivityCursor {
 
 export type AutomationRecord = Record<string, unknown> & {
   id?: string
+  waitId?: string
   sessionId?: string
   targetSessionId?: string
   state?: string
@@ -87,14 +90,16 @@ export interface ActivitiesListResult {
   nextCursor?: ActivityCursor
 }
 
+export type LinkedWaitActivity = AutomationRecord & {
+  kind: 'action'
+  id: string
+  waitId: string
+  sessionId: string
+}
+
 export interface AutomationShowResult {
   op: 'automationShow'
   item: AutomationRecord
-}
-
-export interface AutomationCancelResult {
-  op: 'automationCancel'
-  result: AutomationRecord
 }
 
 export interface AutomationSettingsResult {
@@ -112,7 +117,6 @@ const MAX_CURSOR_BYTES = 512
 const MAX_STATUS_BYTES = 64
 const MAX_ERROR_BYTES = 256
 const MAX_OP_ITEMS = 20
-const KNOWN_CANCELLABLE_AUTOMATION_STATES = new Set(['waiting', 'checking'])
 const encoder = new TextEncoder()
 
 function isControlCode(code: number): boolean {
@@ -219,18 +223,88 @@ export function canCancelOperation(op: OperationRecord, nowMs = Date.now()): boo
   return true
 }
 
-/**
- * Returns true only for known live, unexpired automation waits/runs with a valid ID.
- * Terminal and unknown stored states are never treated as cancellable.
- */
-export function canCancelAutomation(item: AutomationRecord, nowMs = Date.now()): boolean {
+/** A receipt can point to a wait, but its own ID is never a wait ID. */
+export function isLinkedWaitActivity(
+  item: AutomationRecord,
+  expectedSession?: string
+): item is LinkedWaitActivity {
+  if (item.kind !== 'action' || item.id === item.waitId) return false
+  if (expectedSession !== undefined && item.sessionId !== expectedSession) return false
   try {
-    validateInboxId(item.id, MAX_ID_BYTES)
+    validateInboxId(item.id)
+    validateInboxId(item.waitId)
+    validateInboxId(item.sessionId)
+    return true
   } catch {
     return false
   }
-  const state = typeof item.state === 'string' ? item.state : undefined
-  if (!state || !KNOWN_CANCELLABLE_AUTOMATION_STATES.has(state)) return false
+}
+
+/**
+ * Projects an inbox `AutomationRecord` into the strict `SafeWaitRecord` shape
+ * required by `nextAutomation` CAS cancellation. Returns `null` when any
+ * required identity or version field is missing or inconsistent.
+ */
+export function toSafeWaitRecord(item: AutomationRecord): SafeWaitRecord | null {
+  if (item.kind === 'action' || item.waitId !== undefined) return null
+  let id: string
+  let sessionId: string
+  try {
+    id = validateInboxId(item.id, MAX_ID_BYTES)
+    sessionId = validateInboxId(item.sessionId, MAX_ID_BYTES)
+  } catch {
+    return null
+  }
+  if (
+    typeof item.updatedAt !== 'number' ||
+    !Number.isSafeInteger(item.updatedAt) ||
+    item.updatedAt < 0
+  ) {
+    return null
+  }
+  const wait: SafeWaitRecord = { id, sessionId, updatedAt: item.updatedAt }
+  if (typeof item.state === 'string') wait.state = item.state
+  if (
+    typeof item.expiresAt === 'number' &&
+    Number.isSafeInteger(item.expiresAt) &&
+    item.expiresAt >= 0
+  ) {
+    wait.expiresAt = item.expiresAt
+  }
+  if (item.invocationId !== undefined) {
+    try {
+      wait.invocationId = validateInboxId(item.invocationId, MAX_ID_BYTES)
+    } catch {
+      return null
+    }
+  }
+  if (item.continuation !== undefined) {
+    if (typeof item.continuation === 'string') {
+      if (!wait.invocationId) return null
+      wait.continuation = item.continuation
+    } else if (isRecord(item.continuation)) {
+      if (
+        !wait.invocationId ||
+        item.continuation.id !== wait.invocationId ||
+        typeof item.continuation.state !== 'string'
+      ) {
+        return null
+      }
+      wait.continuation = item.continuation.state
+    } else {
+      return null
+    }
+  }
+  return wait
+}
+
+/**
+ * Returns true only for inspected, unexpired automation waits whose CAS fields
+ * qualify for `nextAutomation` cancellation (never bare `itemId` cancel).
+ */
+export function canCancelAutomation(item: AutomationRecord, nowMs = Date.now()): boolean {
+  const wait = toSafeWaitRecord(item)
+  if (!wait || !canCancelWait(wait)) return false
   const expiresMs = parseTimestampMs(item.expiresAt)
   if (expiresMs !== null && nowMs >= expiresMs) return false
   return true
@@ -241,11 +315,20 @@ export function operationGuardKey(op: OperationRecord): string {
 }
 
 export function automationGuardKey(item: AutomationRecord): string {
+  const contState =
+    typeof item.continuation === 'string'
+      ? item.continuation
+      : isRecord(item.continuation) && typeof item.continuation.state === 'string'
+        ? item.continuation.state
+        : ''
   return JSON.stringify([
     item.id ?? '',
+    item.sessionId ?? '',
     item.state ?? '',
     item.updatedAt ?? '',
-    item.expiresAt ?? ''
+    item.expiresAt ?? '',
+    item.invocationId ?? '',
+    contState
   ])
 }
 
@@ -406,26 +489,23 @@ export function inboxApi(call: InboxCall) {
       }
     },
 
-    async showAutomation(itemId: string): Promise<AutomationShowResult> {
-      const id = validateInboxId(itemId, MAX_ID_BYTES)
-      const res = await call({ op: 'automationShow', itemId: id })
+    async showAutomation(activity: AutomationRecord): Promise<AutomationShowResult> {
+      if (!isLinkedWaitActivity(activity)) throw new Error('invalidRequest')
+      const res = await call({ op: 'automationShow', itemId: activity.waitId })
       if (!isRecord(res) || res.op !== 'automationShow') throw new Error('unconfirmed')
       const item = normalizeAutomation(res.item)
-      if (item.id !== undefined && item.id !== id) throw new Error('unconfirmed')
+      const wait = toSafeWaitRecord(item)
+      if (
+        !wait ||
+        wait.id !== activity.waitId ||
+        wait.sessionId !== activity.sessionId ||
+        wait.invocationId !== activity.id ||
+        !isRecord(item.continuation) ||
+        !wait.continuation
+      ) {
+        throw new Error('unconfirmed')
+      }
       return { op: 'automationShow', item }
-    },
-
-    async cancelAutomation(
-      target: AutomationRecord,
-      nowMs = Date.now()
-    ): Promise<AutomationCancelResult> {
-      if (!canCancelAutomation(target, nowMs)) throw new Error('stale')
-      const id = validateInboxId(target.id, MAX_ID_BYTES)
-      const res = await call({ op: 'automationCancel', itemId: id })
-      if (!isRecord(res) || res.op !== 'automationCancel') throw new Error('unconfirmed')
-      const result = normalizeAutomation(res.result)
-      if (result.id !== undefined && result.id !== id) throw new Error('unconfirmed')
-      return { op: 'automationCancel', result }
     },
 
     async getAutomationSettings(sessionId: string): Promise<AutomationSettingsResult> {
