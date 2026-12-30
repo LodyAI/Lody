@@ -36,10 +36,11 @@ let methods = [
   span('  private tryPromise<T>(', '  private ignoreWithWarning('),
   span(
     '  private readonly terminalTurnStatusWithoutEntry =',
-    '  private async setTerminalUserTurnStatus('
+    '  /** Terminal status recorded for a turn'
   ),
   span('  clearTerminalUserTurnStatusWithoutEntry(', '  /**'),
   span('  private liveTurnId(', '  /**'),
+  span('  private async settleDispatch(', '  /**'),
   span('  async cancelSession(', '  async getMachineStatus('),
 ].join('\n');
 if (variant === 'index-stop') {
@@ -59,10 +60,6 @@ if (variant === 'index-repair') {
 if (variant === 'drop-busy') {
   methods = mutate(methods, "if (!release) return 'retry';", "if (!release) return 'unchanged';");
 }
-if (variant === 'clear-successor') {
-  methods = mutate(methods, 'meta?.processingUserMsgId === decision.inputId &&', '');
-}
-
 await build({
   stdin: {
     resolveDir: root,
@@ -74,6 +71,9 @@ await build({
       "import { getServerNow } from './packages/shared/src/time-sync';",
       "import { SessionStatusFactory } from './packages/shared/src/session-status-machine';",
       "import { formatErrorMessage } from './apps/cli/src/utils/format-error';",
+      "import { dispatchAuthority, terminalDispatchPatch } from './apps/cli/src/session/turn-settlement';",
+      "export { planInputSettlement } from './apps/cli/src/session/turn-settlement';",
+      "import { machineTurnInterruptionReason } from './apps/cli/src/session/machine-turn-admission';",
       "import { cancelTurnWorkflow } from './apps/cli/src/session/turn-control';",
       "export { makeTurnRegistry } from './apps/cli/src/session/turn-control';",
       "export { InboxSqlite } from './apps/cli/src/orchestration/inbox/sqlite';",
@@ -93,6 +93,22 @@ await build({
         builder.onResolve({ filter: /^@\/session\/turn-budgets$/ }, () => ({
           path: path.join(root, 'apps/cli/src/session/turn-budgets.ts'),
         }));
+        if (variant === 'overwrite-terminal' || variant === 'clear-successor') {
+          builder.onLoad({ filter: /\/turn-settlement\.ts$/ }, async ({ path }) => {
+            const rules = await fs.readFile(path, 'utf8');
+            return {
+              contents:
+                variant === 'overwrite-terminal'
+                  ? mutate(rules, 'if (isTerminalInputStatus(input.status))', 'if (false)')
+                  : mutate(
+                      rules,
+                      'if (hasOtherDispatchClaim(current, inputId)) return;',
+                      'if (hasOtherDispatchClaim(current, inputId)) return { processingUserMsgId: undefined };'
+                    ),
+              loader: 'ts',
+            };
+          });
+        }
         if (variant === 'replace-outcome') {
           builder.onLoad({ filter: /\/inbox\/sqlite\.ts$/ }, async ({ path }) => ({
             contents: mutate(
@@ -108,8 +124,13 @@ await build({
   ],
 });
 
-const { InboxSqlite, operationInboxLegacy, makeTurnRegistry, SessionExecutionService } =
-  await import(pathToFileURL(outfile).href);
+const {
+  InboxSqlite,
+  operationInboxLegacy,
+  makeTurnRegistry,
+  SessionExecutionService,
+  planInputSettlement,
+} = await import(pathToFileURL(outfile).href);
 const input = {
   workspaceId: 'w',
   sessionId: 's',
@@ -128,7 +149,7 @@ const logger = {
   },
 };
 let cases = 0;
-async function replay(status, order, newer) {
+async function replay(status, order, newer, prior) {
   const filename = path.join(scratch, String(cases) + '.sqlite');
   let db, sql, inbox;
   const reports = [];
@@ -162,7 +183,12 @@ async function replay(status, order, newer) {
           assert.fail('ProjectionIndependent: control waited for dispatch')
         ),
       ]);
-    let terminal;
+    const user = { id: 'A', role: 'user', status: prior ?? 'processing' };
+    const settleInput = async (decision) => {
+      const { action, result } = planInputSettlement(user, decision);
+      if (action) user.status = action.status;
+      return result;
+    };
     const notices = new Set();
     const meta = { processingUserMsgId: newer ? 'B' : 'A', status: { type: 'running' } };
     let leaseBusy = true;
@@ -178,6 +204,7 @@ async function replay(status, order, newer) {
         turnSettlement: {
           generation: 'g',
           boundary: { generation: 'g', cursor: '12' },
+          settleInput,
           async repair(decision) {
             assert.equal(decision.assistantId, 'reply-A');
             assert.equal(decision.inputId, 'A');
@@ -185,8 +212,7 @@ async function replay(status, order, newer) {
               fault = false;
               throw new Error('Injected write failure');
             }
-            terminal = decision.status;
-            return 'settled';
+            return { input: await settleInput(decision), replyPresent: true };
           },
           async ensureFailureNotice(_generation, notice) {
             notices.add(notice.id);
@@ -203,6 +229,7 @@ async function replay(status, order, newer) {
       pendingGoalTurnBySession: new Map(),
       deps: { workspaceId: 'w', logger },
       tryAcquireSessionRewriteConflictLease: () => (leaseBusy ? null : () => {}),
+      getSessionMeta: doc.getMetaState,
       upsertSessionMeta: async (_, patch) => Object.assign(meta, patch),
       withdrawNativeWorkCompletion() {},
       mirrorQueuePause: async () => {},
@@ -245,6 +272,24 @@ async function replay(status, order, newer) {
       [decision],
       'FirstOutcomeWins: Stop replaced callback'
     );
+    const effective = prior && prior !== 'processing' ? prior : expected;
+    const assertSettlement = () => {
+      assert.equal(user.status, effective, 'PreserveTerminal: primary verdict replaced');
+      assert.equal(
+        meta.processingUserMsgId,
+        newer ? 'B' : undefined,
+        'PreserveSuccessor: settled an unrelated input'
+      );
+      assert.equal(meta.lastHandledUserMsgId, newer ? undefined : 'A');
+      assert.equal(meta.lastFailedUserMsgId, !newer && effective === 'failed' ? 'A' : undefined);
+    };
+    // Without a live write the original recovery-only schedules still have
+    // to produce the terminal primary and retire the matching running claim.
+    if (prior) {
+      meta.status = { type: newer ? 'running' : 'idle' };
+      await independent(service.settleDispatch('s', doc, 'A', status));
+      assertSettlement();
+    }
     await owner.finish(
       expected === 'handled' ? 'normal' : expected === 'canceled' ? 'user_stop' : 'failed'
     );
@@ -275,14 +320,12 @@ async function replay(status, order, newer) {
       'EvidenceRetained: decision lost on reopen'
     );
     await independent(service.repairTurnHistory('s', doc));
-    assert.equal(terminal, expected);
-    assert.equal(
-      meta.processingUserMsgId,
-      newer ? 'B' : undefined,
-      'PreserveSuccessor: old repair cleared new claim'
-    );
+    assertSettlement();
     assert.equal(meta.status.type, newer ? 'running' : 'idle');
-    assert.equal(notices.size, ['failed', 'delivery_unknown'].includes(expected) ? 1 : 0);
+    assert.equal(
+      notices.size,
+      effective === expected && ['failed', 'delivery_unknown'].includes(expected) ? 1 : 0
+    );
     assert.deepEqual(inbox.pendingTurns('s'), []);
     assert.equal(sql.begin(input, 'replay', 'two'), false, 'Settled input restarted');
     assert.deepEqual(reports, []);
@@ -296,12 +339,21 @@ async function replay(status, order, newer) {
 try {
   for (const status of ['handled', 'failed', 'delivery_unknown'])
     for (const order of ['before', 'after', 'absent'])
-      for (const newer of [false, true]) await replay(status, order, newer);
+      for (const newer of [false, true])
+        for (const prior of [
+          undefined,
+          'processing',
+          'handled',
+          'failed',
+          'canceled',
+          'delivery_unknown',
+        ])
+          await replay(status, order, newer, prior);
   console.log(
     JSON.stringify({
       turnSettlement: { result: 'PASS', cases },
       limits:
-        'Production Stop, outcome and repair methods, TurnControl and native SQLite. The history, provider, metadata and lease ports are synthetic. No Agent or Roost daemon runs.',
+        'Production Stop, input and pointer rules, live and recovery methods, TurnControl and native SQLite. The history, provider, metadata and lease ports are synthetic. No Agent or Roost daemon runs.',
     })
   );
 } finally {

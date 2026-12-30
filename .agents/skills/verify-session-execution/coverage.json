@@ -1,6 +1,6 @@
 {
   "system": "Session Inbox admission, submission and continuation scheduling",
-  "syncCommit": "b7244ccbcbe04eedc05e231d84f208f47d3f435e",
+  "syncCommit": "d63d916094f29cd5f86bcfad985c71ba40730740",
   "sources": [
     {
       "path": "apps/cli/src/orchestration/inbox/service.ts",

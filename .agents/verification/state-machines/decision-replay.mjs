@@ -29,6 +29,7 @@ if(process.argv[4]==='unsafe-negative-ack') {
 }
 const routing=await read('packages/shared/src/loro-streams-routing.ts');
 const contents=[
+ "import { isTerminalInputStatus } from './apps/cli/src/session/turn-settlement';",
  span(schema,'const EMPTY_FENCE:', 'export function isScheduleImportFenced'),
  span(schema,'export const resolveSessionHistoryStatus =','export const isSessionHistoryDelivered ='),
  span(schema,'export function isMissingHistoryUserTurn','export type SessionLegacyMetaFields ='),

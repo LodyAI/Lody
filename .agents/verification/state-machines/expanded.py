@@ -11,6 +11,7 @@ def check_turn_mutations(java,jar,skill,out,results):
  for switch,prop,code in [('RequireIndexForStop','StopSettles',13),
                           ('RequireIndexForRepair','DecisionSettles',13),
                           ('ReplaceOutcome','FirstOutcomeWins',12),
+                          ('OverwriteTerminal','PreserveTerminal',12),
                           ('ClearNewer','PreserveSuccessor',12)]:
   broken=config.replace(switch+' = FALSE',switch+' = TRUE')
   if code==13:
@@ -83,7 +84,7 @@ def main():
   elif file=='decision-replay.mjs':
    base.require(data['cancelDecisions']=={'result':'PASS','cases':140} and data['payloadArrivalOrders']=={'result':'PASS','cases':30},'Delivery decision regression')
   else:
-   base.require(data['turnSettlement']=={'result':'PASS','cases':18},'Missing turn settlement schedules')
+   base.require(data['turnSettlement']=={'result':'PASS','cases':108},'Missing turn settlement schedules')
   if run.returncode: results[key]['result']='FAIL'
   print(key,'FAIL' if run.returncode else 'PASS',flush=True)
  mutations=[]
@@ -95,6 +96,7 @@ def main():
   ('turn-replay.mjs','index-repair','ProjectionIndependent'),
   ('turn-replay.mjs','drop-busy','RetryBusyLease'),
   ('turn-replay.mjs','replace-outcome','FirstOutcomeWins'),
+  ('turn-replay.mjs','overwrite-terminal','PreserveTerminal'),
   ('turn-replay.mjs','clear-successor','PreserveSuccessor')]:
   mutation=subprocess.run(['node',str(here/file),str(root),str(args.tools),variant],capture_output=True,text=True,timeout=60)
   (out/(variant+'.out')).write_text(mutation.stdout+mutation.stderr)
