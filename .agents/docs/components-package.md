@@ -554,6 +554,9 @@ and then persists the complete Project. The `projectFolderSelection` capability
 keeps older daemons on the existing-source path. GitHub-backed directories retain
 portable repository-member semantics.
 
+A local project's display name is its row's `name`. `LocalProjectNameField` edits it in
+desktop and mobile Web settings; emptying the field restores the folder name.
+
 Machine-local registrations carry optional `standaloneVisible` (legacy default:
 true). Lists use the standalone projection; member sources, repository-copy
 selection and session access use all accessible registrations. Explicit Add
