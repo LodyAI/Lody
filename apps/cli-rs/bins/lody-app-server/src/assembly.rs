@@ -1896,11 +1896,11 @@ mod assembly_local_adapters;
 #[cfg(all(test, feature = "connected"))]
 use assembly_local_adapters::DesktopHostCredentialReloader;
 pub use assembly_local_adapters::LocalAppServerControlBackend;
-#[cfg(all(test, feature = "connected"))]
-pub(crate) use assembly_local_adapters::resolve_embedded_remote_sync;
 use assembly_local_adapters::{
     AppServerControlBackendPortAdapter, EmbeddedDeferredRemoteSyncResolver, PersonalHubKeyringSync,
 };
+#[cfg(all(test, feature = "connected"))]
+pub(crate) use assembly_local_adapters::{EmbeddedRemoteSyncOutcome, resolve_embedded_remote_sync};
 #[cfg(feature = "connected")]
 use assembly_local_adapters::{
     ca_bundle_from_host_env, resolve_embedded_cloud_profile, sync_control_backend_credentials,

@@ -24,7 +24,7 @@ tag: 가이드
 | **프라이버시 / 릴레이** | Anthropic / OpenAI 서버 | 직접 WireGuard + SSH | E2EE (TweetNaCl, 릴레이 자체 호스팅 가능) | 호스팅 TLS 릴레이 (서버 판독 가능) |
 | **푸시 및 상태 표시** | 벤더 푸시 알림 | 별도 훅 구성 필요 | 모바일 푸시 | 푸시, iOS Live Activities, Android 16 Live Updates |
 | **Diff 검토** | 인라인 블록 / 파일 diff | 줄바꿈된 터미널 (~48컬럼) | 컬러 모바일 diff | 줄 단위 댓글을 지원하는 Diff 뷰어 |
-| **비용** | 벤더 요금제 포함 | 무료 (+ SSH 앱) | 무료 | 무료 (200세션, 세션당 사용자 프롬프트 30회) 또는 [Plus](/ko/price/) (월 $8–10) |
+| **비용** | 벤더 요금제 포함 | 무료 (+ SSH 앱) | 무료 | 무료 (워크스페이스 2개, 워크스페이스당 세션 200개, 무제한 턴) 또는 [Plus](/ko/price/) (월 $8–10) |
 
 **내 상황에 맞는 섹션으로 바로 가기:**
 - 한 대의 머신에서 유료 Claude Code만 사용 → **1번 섹션**
@@ -218,7 +218,7 @@ Lody는 macOS, Linux, Windows에서 로컬 데몬을 띄워 머신의 `claude`�
 
 iOS에서는 진행 중인 작업이 Dynamic Island와 잠금 화면 Live Activities에 고정되며, 세션 진행률과 프로바이더별 남은 5시간/7일 한도를 보여 주는 홈 화면 위젯도 제공합니다. Android 16에서는 Live Updates를 쓰고, Android 14·15에서는 일반 알림으로 동작합니다. 도구 승인이 필요해 세션이 멈추면 알림을 탭해 실행 명령과 diff 전체를 확인한 뒤 승인할 수 있습니다.
 
-브랜치 작업이 끝나면 [Diff 뷰어](/ko/docs/diff-viewer/)에서 변경된 파일을 훑어보고 줄 단위 댓글을 다음 프롬프트에 바로 붙이거나(**Sync to GitHub**로 GitHub PR 리뷰에도 올릴 수 있음), [Claude의 5시간 한도](/ko/blog/guides/switch-claude-code-codex-antigravity/)에 걸렸을 때 같은 호스트에서 스레드를 Claude Code에서 Codex로 넘길 수도 있습니다.
+브랜치 작업이 끝나면 [Diff 뷰어](/ko/docs/diff-viewer/)에서 변경된 파일을 훑어보고 줄 단위 댓글을 다음 프롬프트에 바로 붙이거나(**Sync to GitHub**로 GitHub PR 리뷰에도 올릴 수 있음), [Claude의 5시간 한도](/ko/blog/guides/switch-claude-code-codex-antigravity/)에 걸렸을 때 같은 호스트에서 스레드를 Claude Code에서 Codex로 넘길 수도 있습니다. 격리된 여러 Git 브랜치를 병렬로 실행하면서 워크트리별 포트·데이터베이스 훅이나 Conductor / T3 Code / Orca 비교를 확인하고 싶다면 [모바일로 제어하는 Conductor 대안: Git 워크트리 클로드 코드 병렬 실행 가이드](/ko/blog/guides/mobile-conductor-alternative/)를 참고하세요.
 
 <div className="guide-media-grid">
   <figure className="guide-media">
@@ -264,4 +264,4 @@ polkit이 권한을 요구하면 `loginctl` 앞에 `sudo`를 붙이고, `lody da
 
 ### 오픈 소스 범위와 요금제
 
-Lody의 데스크톱, CLI, iOS, Android 앱은 모두 Apache 2.0 오픈 소스입니다. 클라우드 계정이나 무료 티어 세션·턴 제한 없이 쓰는 로컬 전용 데스크톱/CLI 모드도 저장소에 포함되어 있으며, 현재 호스팅 백엔드가 필요한 건 원격 폰 동기화 부분입니다. 호스팅 워크스페이스의 무료(Free) 티어는 워크스페이스 2개, 워크스페이스당 기존 세션 최대 200개, 세션당 사용자 프롬프트 30회, 모바일 액세스를 제공합니다(오래된 세션을 삭제하면 200개 한도 내에서 슬롯이 다시 비워집니다). **Plus**(연간 결제 시 시트당 월 $8, 월 결제 시 월 $10)에서는 이 제한이 모두 풀립니다([요금제](/ko/price/)).
+Lody의 데스크톱, CLI, iOS, Android 앱은 모두 Apache 2.0 오픈 소스입니다. 클라우드 계정이나 무료 티어 워크스페이스·세션 제한 없이 쓰는 로컬 전용 데스크톱/CLI 모드도 저장소에 포함되어 있으며, 현재 호스팅 백엔드가 필요한 건 원격 폰 동기화 부분입니다. 호스팅 워크스페이스의 무료(Free) 티어는 워크스페이스 2개, 워크스페이스당 기존 세션 최대 200개, 세션당 무제한 턴, 팀 멤버 최대 3명, 모바일 앱 접근을 제공합니다(오래된 세션을 삭제하면 200개 한도 내에서 슬롯이 다시 비워집니다). **Plus**(연간 결제 시 시트당 월 $8, 월 결제 시 월 $10)에서는 이 제한이 모두 풀립니다([요금제](/ko/price/)).

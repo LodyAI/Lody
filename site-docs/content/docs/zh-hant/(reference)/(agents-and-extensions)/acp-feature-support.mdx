@@ -30,7 +30,7 @@ Lody 是一個 [Agent Client Protocol（ACP）](https://agentclientprotocol.com/
 - **背景任務 vs. 排程任務：** **Claude Code、Codex、Kimi Code 與 DeepSeek Harness** 宣告 **背景任務（background tasks）**；**Grok** 宣告 **排程任務（scheduled tasks）**。內建 Provider 均只宣告其中一種。詳見 [進階工作階段能力](/zh-hant/docs/claude-codex-capabilities#背景任務與後續建議)。
 - **子 Agent 控制（`◐`）：** **Claude Code** 與 **Codex** 僅回報子 Agent 生命週期事件，不提供清單、取消或輸出查詢；**Kimi Code、Pi、DeepSeek Harness、Dimcode 與 MiniMax Code** 宣告了完整的子 Agent 控制能力。
 - **Kimi Code 工作階段標題：** 僅在已安裝的 Kimi 引擎支援標題能力時由其宣告產生，否則由 Lody 自行產生標題。
-- **DeepSeek Harness 影像輸入（`◐`）：** 取決於所選模型——僅當目前模型宣告支援影像輸入時啟用。
+- **DeepSeek Harness 影像輸入（`◐`）：** 取決於所選模型——僅當目前模型宣告支援影像輸入時啟用。如需了解 DeepSeek Harness 的 ACP 行為以及在桌面端、手機端與共享主機上搭配 Claude Code 與 Codex 使用的完整指南，請參閱 [DeepSeek Harness 桌面端、手機端與共享主機指南](/zh-hant/blog/guides/deepseek-harness-desktop-mobile-remote/)。
 - **MCP 傳輸協議：** `stdio` MCP 屬於 ACP 通用基線，唯一例外是 **Dimcode**——它宣告支援 Streamable HTTP 與 SSE，但宣告不支援 `stdio` MCP。在 Lody 中設定自訂 MCP 的傳輸規則詳見 [MCP 伺服器](/zh-hant/docs/mcp)。
 - **相容代理與外部服務：** **Devin、Grok、MiniMax Code** 的標準 ACP 欄反映上游官方執行環境，Lody 擴充欄反映 Lody 相容代理補齊的能力；**Bub** 與 **Dimcode** 則直接實作其宣告的 Lody 擴充。
 

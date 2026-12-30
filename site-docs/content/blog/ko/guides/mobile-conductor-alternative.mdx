@@ -35,7 +35,7 @@ iOS나 Android 워크플로까지 함께 쓰는 환경이라면 아래 표를 �
 | **워크트리** | 워크스페이스별 | 작업별 | 스레드별 또는 제자리 작업 | GitHub/GitLab 자동 생성, 로컬 폴더 선택 활성화 |
 | **에이전트** | Claude Code, Codex, Antigravity, Cursor, OpenCode | Claude Code, Codex, OpenCode, Grok, Gemini CLI | Claude Code, Codex, Cursor, Copilot, Antigravity | Claude Code, Codex, Antigravity, [ACP 에이전트](/ko/docs/ai-providers/) |
 | **릴레이 / 프라이버시** | Meta / Conductor Cloud | 직접 연결 / 자체 관리 | 직접 LAN/Tailscale / T3 Connect는 Cloudflare Tunnels (비 E2EE) | 호스팅 TLS 릴레이 (서버 판독 가능, 모델 학습 미사용) |
-| **가격** | 로컬 Mac 무료 / Cloud & iOS 월 약 $50 | 무료 (BYOK) | 무료 (BYOK) | 무료 (200세션, 세션당 사용자 프롬프트 30회) 또는 [Plus](/ko/price/) (월 $8–10) |
+| **가격** | 로컬 Mac 무료 / Cloud & iOS 월 약 $50 | 무료 (BYOK) | 무료 (BYOK) | 무료 (워크스페이스 2개, 워크스페이스당 세션 200개, 무제한 턴) 또는 [Plus](/ko/price/) (월 $8–10) |
 
 ### T3 Code, Orca, Conductor, Lody 중 무엇을 고를까
 
@@ -55,7 +55,7 @@ Lody는 `~/.lody/repos/<repoId>/worktrees/<sessionId>` 아래에 평범한 로�
 
 호스팅 워크스페이스에서도 소스 트리, API 키, OAuth 토큰은 전부 내 머신에 남습니다. 모바일에서 언제든 기록을 불러올 수 있도록 동기화된 대화 기록과 모바일에서 연 diff는 TLS로 전송되어 Lody 서버에 서버 판독 가능 상태로 저장됩니다. 저희는 사용자 데이터로 모델을 학습하지 않으며, 워크스페이스나 계정 데이터는 언제든 삭제할 수 있습니다([개인정보 처리방침](/ko/privacy/)). 사내 보안 정책상 서버 판독 가능 릴레이 자체를 금지하고 있다면 Tailscale 기반 T3 Code나 Orca를 선택하세요.
 
-호스팅 무료(Free) 워크스페이스는 워크스페이스 2개, 워크스페이스당 기존 세션 최대 200개, 세션당 사용자 프롬프트 30회를 제공하며 모바일 액세스가 포함됩니다. 보관(Archive)은 워크트리 폴더를 정리하고 사이드바에서 숨기면서 기록은 유지하는 기능이라, 200개 한도에서 슬롯을 비우려면 오래된 세션을 **삭제(delete)**해야 합니다. Plus(연간 결제 시 시트당 월 $8, 월 결제 시 월 $10)에서는 두 제한이 모두 해제됩니다.
+호스팅 무료(Free) 워크스페이스는 워크스페이스 2개, 워크스페이스당 기존 세션 최대 200개, 세션당 무제한 턴, 팀 멤버 최대 3명, 모바일 앱 접근을 제공합니다. 보관(Archive)은 워크트리 폴더를 정리하고 사이드바에서 숨기면서 기록은 유지하는 기능이라, 200개 한도에서 슬롯을 비우려면 오래된 세션을 **삭제(delete)**해야 합니다. Plus(연간 결제 시 시트당 월 $8, 월 결제 시 월 $10)에서는 워크스페이스, 세션, 팀 멤버 수 제한이 모두 해제됩니다.
 
 ## iOS와 Android에서 병렬 워크트리 막힘 풀어 주기
 
@@ -78,6 +78,8 @@ iOS에서는 활성 워크트리가 Dynamic Island와 잠금 화면 Live Activit
 도구 승인이 필요해 에이전트가 멈추면 푸시 알림을 탭해 정확한 실행 명령과 diff를 확인하고 폰에서 바로 승인하거나 거절할 수 있습니다. 기차 안에서 폰 신호가 끊겨도 호스트 데몬의 로컬 작업은 계속 돌고, 대기 중이던 답장은 통신이 돌아오면 순서대로 전달됩니다. 반대로 턴 도중 호스트가 오프라인이 되면 데몬이 재연결될 때까지 실행이 일시 중지됩니다.
 
 모바일에서 **+ New**를 탭해 온라인 상태인 Mac, Windows, Linux 호스트 어디에든 새 워크트리를 띄울 수 있고, [Diff 뷰어](/ko/docs/diff-viewer/)에 인라인 댓글을 달거나, 같은 머신에서 [멈춘 스레드를 Claude Code에서 Codex로 넘길](/ko/blog/guides/switch-claude-code-codex-antigravity/) 수도 있습니다. 핸드오프 시 요청 요약과 최근 턴을 넘기면서 디스크의 미커밋 파일은 그대로 두므로, 깨진 테스트를 마저 고치는 용도로는 깔끔하게 작동합니다. 다만 파일 여러 개를 복잡하게 건드리는 대형 리팩터링 한가운데서 깊은 맥락까지 그대로 이어받기에는 한계가 있습니다.
+
+Claude Code `/rc`, ChatGPT 데스크톱 페어링, Tailscale 위의 SSH + `tmux`, Happy, 안전한 무인 권한 설정을 포함한 스마트폰 원격 제어 방식의 심층 비교는 [스마트폰(iOS 및 Android)에서 Claude Code와 Codex 원격 제어하기](/ko/blog/guides/remote-control-claude-code-codex-from-phone/)를 참고하세요.
 
 <div className="guide-media-grid">
   <figure className="guide-media">

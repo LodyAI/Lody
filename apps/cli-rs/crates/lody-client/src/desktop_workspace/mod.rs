@@ -517,6 +517,10 @@ impl Drop for DesktopWindow {
     }
 }
 
+fn elapsed_ms(start_ms: i64, end_ms: i64) -> u64 {
+    u64::try_from(end_ms.saturating_sub(start_ms).max(0)).unwrap_or(0)
+}
+
 fn params<T: DeserializeOwned>(payload: Value) -> PortResult<T> {
     serde_json::from_value(payload).map_err(|err| {
         PortError::from_source(

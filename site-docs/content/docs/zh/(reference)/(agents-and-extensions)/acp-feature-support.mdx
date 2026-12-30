@@ -30,7 +30,7 @@ Lody 是一个 [Agent Client Protocol（ACP）](https://agentclientprotocol.com/
 - **后台任务 vs. 定时任务：** **Claude Code、Codex、Kimi Code 与 DeepSeek Harness** 声明 **后台任务（background tasks）**；**Grok** 声明 **定时任务（scheduled tasks）**。内置 Provider 均只声明其中一种。详见 [高级会话能力](/zh/docs/claude-codex-capabilities#后台任务与后续建议)。
 - **子 Agent 控制（`◐`）：** **Claude Code** 与 **Codex** 仅上报子 Agent 生命周期事件，不提供列表、取消或输出查询；**Kimi Code、Pi、DeepSeek Harness、Dimcode 与 MiniMax Code** 声明了完整的子 Agent 控制能力。
 - **Kimi Code 会话标题：** 仅在已安装的 Kimi 引擎支持标题能力时由其声明生成，否则由 Lody 自行生成标题。
-- **DeepSeek Harness 图像输入（`◐`）：** 取决于所选模型——仅当当前模型声明支持图像输入时启用。
+- **DeepSeek Harness 图像输入（`◐`）：** 取决于所选模型——仅当当前模型声明支持图像输入时启用。想了解 DeepSeek Harness 在桌面端、手机端与共享主机上的 ACP 行为及其与 Claude Code、Codex 的差异，请看[DeepSeek Harness 桌面端、手机远程与团队共享](/zh/blog/guides/deepseek-harness-desktop-mobile-remote/)。
 - **MCP 传输协议：** `stdio` MCP 属于 ACP 通用基线，唯一例外是 **Dimcode**——它声明支持 Streamable HTTP 与 SSE，但声明不支持 `stdio` MCP。在 Lody 中配置自定义 MCP 的传输规则详见 [MCP 服务器](/zh/docs/mcp)。
 - **兼容代理与外部服务：** **Devin、Grok、MiniMax Code** 的标准 ACP 列反映上游官方运行时，Lody 扩展列反映 Lody 兼容代理补齐的能力；**Bub** 与 **Dimcode** 则直接实现其声明的 Lody 扩展。
 

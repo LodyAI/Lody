@@ -526,10 +526,7 @@ impl CloudCoordinator {
             refresh_cancels,
         } = receiver;
         if offset.is_none() {
-            let Ok(made) = client
-                .put(&stream)
-                .bearer_auth(token)
-                .header("Content-Type", "application/json")
+            let Ok(made) = crate::rpc_streams_http::json_stream_put(client, &stream, token)
                 .header("Stream-TTL", "86400")
                 .send()
                 .await

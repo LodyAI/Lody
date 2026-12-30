@@ -352,6 +352,7 @@ const view = () =>
     })
   );
 const retain = () => localStorage.setItem('remote-records', JSON.stringify(records.map(toHex)));
+const changeLastByte = (hex: string) => hex.slice(0, -2) + (hex.endsWith('00') ? '01' : '00');
 /** A synthetic device's scoped ledger signer from a fixed signature seed. */
 const ledgerSignerOf = (device: BrowserDevice, seed: number) =>
   makeDeviceKeySigner({
@@ -1649,8 +1650,7 @@ export async function invoke(action: string) {
             genuineCandidateHistory = localStorage.getItem('candidate-history');
             const pages = JSON.parse(genuineCandidateHistory!);
             const last: string = pages[0].recordsHex.at(-1);
-            pages[0].recordsHex[pages[0].recordsHex.length - 1] =
-              last.slice(0, -2) + (last.endsWith('00') ? '01' : '00');
+            pages[0].recordsHex[pages[0].recordsHex.length - 1] = changeLastByte(last);
             localStorage.setItem('candidate-history', JSON.stringify(pages));
             return true;
           }
@@ -1665,7 +1665,7 @@ export async function invoke(action: string) {
               action === 'accountPrepareWithStaleHistory' ? records.slice(0, -1) : [...records];
             const recordsHex = shown.map(toHex);
             if (action === 'accountPrepareWithForgedHistory')
-              recordsHex[recordsHex.length - 1] = recordsHex.at(-1)!.slice(0, -2) + 'ff';
+              recordsHex[recordsHex.length - 1] = changeLastByte(recordsHex.at(-1)!);
             return yield* host.prepareAccount({
               genesisRecordHex: offer.genesisRecordHex,
               membershipId: offer.membershipId,
