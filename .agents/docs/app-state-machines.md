@@ -1,6 +1,6 @@
 # Session Inbox 的状态机与故障隔离
 
-只为 Session Inbox 这一套系统建模：多端投递、输入接纳和提交、结果续跑、回复等待。产品代码已修复三条原先失败的路径，并把准备批次、诊断及同步适配器异常纳入隔离检查。这里描述已提交的修复；验证映射固定产品提交与精确源码哈希。
+Session Inbox 的模型覆盖多端投递、输入接纳和提交、结果续跑、回复等待，以及索引不可用时的停止和收尾。验证映射记录产品提交与源码哈希。
 
 ## 为什么选这个系统
 
@@ -17,7 +17,7 @@
 
 UI 目录也有更多修复，不能因为目录大就称其最易错。这里优先选择反复修复 **输入保留、重复消费、Stop、取消后释放、未知结果恢复和执行卡住** 的执行系统：它的错误能造成重复执行、输入丢失，或者让其他会话不能继续。选定的是本次最值得深入的高风险系统，不是统计上已证明缺陷率最高的模块。
 
-[统计脚本](../verification/state-machines/history.py) 按上述基准生成候选排名与代表性公开修复提交，输出到仓库外。仓库是 shallow checkout，但本地第一父链始于 8 月 7 日，早于本次窗口；不声称覆盖所有远程分支。重新统计：
+[统计脚本](../verification/state-machines/history.py) 按上述基准生成候选排名与代表性公开修复提交，输出到仓库外。原始统计使用的浅检出从 8 月 7 日开始，覆盖该时间窗口，未包含所有远程分支。重新统计：
 
 ```sh
 python3 .agents/verification/state-machines/history.py --revision 886ad65f0c80635063eade5add93171440af8647 --out /tmp/lody-session-selection.json
@@ -28,6 +28,7 @@ python3 .agents/verification/state-machines/history.py --revision 886ad65f0c8063
 | 状态 | 所有者 | 边界 |
 | --- | --- | --- |
 | 待执行输入、固定批次、消费与 Stop | 执行主机的 SQLite | 已准备不等于已提交；结果未知不能重放 |
+| 已绑定回复的终态与待补写记录 | 执行主机 SQLite 的 `inbox_turn_history` | 首次确定的结果保留到精确补写完成，旧结果不能清掉新一轮的处理标记 |
 | 未确认的 pause/release/settle 写入 | 原有 Effect scope 的 Map | 失败记录保留，独立记录继续尝试；显式恢复返回合并 Cause |
 | 调度唤醒与启动任务 | 合并唤醒 Queue、`running` Set | 扫描错误不能终止扫描器；启动异常必须释放其存活标记 |
 | 投递失败确认 | 主机串行 watcher 写入的每输入 ID 映射 | 新消息或下一次超时不能擦掉旧失败，生产者不清理恢复确认 |
@@ -45,6 +46,8 @@ Inbox 不在每个客户端各执行一份。其他设备通过正文同步、�
 
 [回复等待器](../../apps/cli/src/session/turn-history-gate.ts) 在写入前回调等待期间保留原始截止时间。到期立即放行等待者，但让存活中的回调继续补齐作者和模型。只有结束这一轮时才给回调发送取消信号，即使超时已放行也要取消。[MessageHandler](../../apps/cli/src/lib/message-handler.ts) 在异步读取后、实际写入前检查该信号，防止迟到回调重新打开已结束的回复条目。finalization 在写入结束标记之前就取消本次捕获的 gate，不等到清理轮次状态，避免结束后的迟到回调重新打开条目。已经发出的写入不被当作已取消；结果继续被观察。[回复状态图](../skills/verify-session-execution/gate-chart.mmd) 由 pstack 生成。
 
+[Roost 索引故障下的收尾](../notes/implemented/architecture/2026-12-30-roost-turn-control-isolation.zh.md)从已经绑定的输入和助手回复开始。Stop 和 Agent 回调都可以先到。如果 Stop 先到，Inbox 会在同一笔事务里暂停队列并把结果记为取消，随后通知正在执行的句柄。如果回调先到，Stop 会保留已确定的结果。执行端释放后按 ID 补写历史，只清理仍指向原输入的处理标记。模型允许一次写入失败，不要求可选索引恢复，也不要求 Agent 最终返回。进展依赖本地控制库可用、收到取消信号后能限时释放、同代原始记录存在且最终可写。
+
 ## 如何验证
 
 [覆盖映射](../skills/verify-session-execution/coverage.json) 与 [证明义务](../skills/verify-session-execution/requirements.md) 定义检查范围、源码哈希和假设；仓库不保存运行结果快照。
@@ -53,7 +56,8 @@ Inbox 不在每个客户端各执行一份。其他设备通过正文同步、�
 - 投递模型拆分两客户端的正文、RPC、凭据与激活到达，检查失败身份不复活，以及另一输入在永久分区下的进展。
 - 回复模型检查回调不返回时的限时放行、存活回调补齐元数据、结束后取消迟到写入；进展不假定用户最终按 Stop。
 - 真实 Effect/SQLite 回放包含局部写入失败、336 种 Stop/新输入/安全 epoch 交错、取消与投递选择。助手条目回放执行完整 MessageHandler 方法，检查超时后的作者、模型、关联输入和时间戳，以及结束后不重新打开条目。
-- 负对照故意恢复扫描阻塞、丢恢复记录、越过启动检查、失败身份复活、等待死锁、迟到写入或超时误取消；校验器必须抓住这些错误。
+- [收尾模型](../skills/verify-session-execution/TurnSettlement.tla)分别检查取消、终态补写和新一轮状态保护。18 组源码回放执行实际的 Stop、Inbox 和补写逻辑。首次写回失败后重新打开 SQLite，核对结果没有被覆盖，旧输入也不能再次启动。回放使用模拟历史端口，[原生回归测试](../../apps/cli/tests/roost-session-backend-contract-queries-part-2.test.ts)另行覆盖真实 Roost 索引阻塞。
+- 负对照故意让取消或补写等待索引，覆盖已确定的结果，清掉新一轮处理标记，或恢复扫描阻塞、丢恢复记录、越过启动检查、失败身份复活、等待死锁、迟到写入或超时误取消；校验器必须抓住这些错误。
 
 ```sh
 python3 .agents/verification/state-machines/check.py --out /tmp/lody-session-check-new

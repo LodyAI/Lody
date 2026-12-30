@@ -1,42 +1,42 @@
 {
-  "system": "Session Inbox delivery, admission, submission and continuation scheduling",
-  "syncCommit": "55c88e70277942af8b3ebdaf0a0f8897413c7889",
+  "system": "Session Inbox delivery, admission, submission, continuation scheduling and turn settlement",
+  "syncCommit": "8371016309066e489a2d25ce41044ed21df0e140",
   "sources": [
     {
       "path": "apps/cli/src/session/session-dispatch-logic.ts",
-      "sha256": "48d6b9e27c085e2fe8b33512d7d1270c16c2b815d81783cc3749663d9a76576d"
+      "sha256": "9a6320c709c826658bd05ffb4a616315048d3b7e992902cb87e0656217e46974"
     },
     {
       "path": "apps/cli/src/session/session-dispatch-watcher.ts",
-      "sha256": "ba73be54b0998d9684a3b6618cb6ce4beff8a3011174665ceafa15fae8c12724"
+      "sha256": "c8a9e4d4c105956549920d9043a63163017873e8e5d3303d536cf4519432e476"
     },
     {
       "path": "apps/cli/src/session/session-execution-service.ts",
-      "sha256": "25316b3f435f24c4fd377b9995beb3fbae1e440f5cc518d6ba581a7e6e91ea2f"
+      "sha256": "0746f9b454a947fe59cc8fd3983ec18b98ab333b42b4b01403b2840cf1e78c59"
     },
     {
       "path": "apps/cli/src/session/turn-history-gate.ts",
-      "sha256": "db498ba1105df41c821350ba492327f4390f7cd49d45348668f15994f4b600d6"
+      "sha256": "9d030886ac4471c164393d94bb763c0bc28a48950345b2f8352fd35ad7f9558b"
     },
     {
       "path": "apps/cli/src/lib/message-handler.ts",
-      "sha256": "cc6ea5508497ca78aedafb24c52d3a45114b0de3e3b9d882de3e83baa66b1803"
+      "sha256": "d56a9e97ac05dfa0503776d738202fabd449ca8f1a443b5b83c2f9d26c4fb968"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/sqlite.ts",
-      "sha256": "d3e86bbbdc8ddec51cd1b0e94870a2c48665f8dfe48f345248080d4719577ff0"
+      "sha256": "e6136a9811b6f2cf05e6ad04c6af83c87e90dd866d7fe4f96bf5f78897f8fc33"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/rules.ts",
-      "sha256": "94f9808eb526a78720eb599bca5148e86ed3555307fea8af0d85a7fbdf10164d"
+      "sha256": "ca61ad5779d6a650b0902e8ed6e1a0e483ba36ee2c4cf8fec2ee00e3d92dd0ed"
     },
     {
       "path": "packages/shared/src/schema.ts",
-      "sha256": "369f25e6035a456dc19e6ca67896d841ec18baecb6b25a96f9b231ba241011c2"
+      "sha256": "a018f71bace500516af7189a526144663e63167f2c240f5ad8ec7e7f4a9e2c8b"
     },
     {
       "path": "packages/shared/src/session-control-plane.ts",
-      "sha256": "806fbf40cea7ad80ff51613bd21fbc2e4aef82149f2fb5251b8d0d0942769a8c"
+      "sha256": "ab858d9a97d3b09609ff60ad86988b108962fe04ec6a77e69bf6b345f8bc6879"
     },
     {
       "path": "packages/shared/src/session-status-machine.ts",
@@ -48,39 +48,39 @@
     },
     {
       "path": "packages/shared/src/project.ts",
-      "sha256": "88da9f1216387c74d4b7b637d7b807032f92f92537b166369642947adc8e6438"
+      "sha256": "562deabd441f323662ff1fd55519c835917d656f18ba1495c83de77d648cc5b5"
     },
     {
       "path": "packages/shared/src/index.ts",
-      "sha256": "389b29c786eb655ce50d1606f6e78d3c208fb7d7485f40426740a8039f5962c9"
+      "sha256": "1043f4ff93a72ed6dc4fda33756bbb5c665729a0b78d55a4d64f063d6f21065e"
     },
     {
       "path": "packages/shared/src/repo-doc-meta.ts",
-      "sha256": "35988de9f1af551f228a440c1bc361ba1d3cc521e747670b35a6f20597c88b9c"
+      "sha256": "0cdc09d0b1bdda27e424d9ca93fd6396dc3fc431e7ef9bfc0a116336a3ec5185"
     },
     {
       "path": "apps/cli/src/utils/format-error.ts",
-      "sha256": "fa0105cfeb0c1c39e80df2cdbff65bec680847811a5646964de1ee34424fcf65"
+      "sha256": "9ea29134153dc6bd057de29b43d35e5ce858ddfa352eaeaae70dde80ca442be5"
     },
     {
       "path": "packages/components/src/lib/session-send-delivery.ts",
-      "sha256": "4a07b01b0dccf8456c480f071ab0d1d63e7e739fb98299b199c00f400812b3c1"
+      "sha256": "3c8f69e25f4895df21d019f2a7d7d693184008c0cc0ffac88d1ed7e92eec7e49"
     },
     {
       "path": "apps/cli/src/lib/prepared-session-input.ts",
-      "sha256": "5041160d376fb683fe1cef3a7150d8fde02c4bd1eaffa93924148f930a803ff4"
+      "sha256": "c5c47b76e00982b0e8394f1aa5786151066f04c0036a396e5bdf57a47baf6b33"
     },
     {
       "path": "apps/cli/src/session/session-edit-and-resend-service.ts",
-      "sha256": "fb84a75f348b882a1b2aa4560570a7c0b5fd232744eebadbf1be14d16f9f91a7"
+      "sha256": "b4216a4e613cca995933638c9a547aff1a938d51a8b71c9ae01644f700005490"
     },
     {
       "path": "apps/cli/src/commands/session.ts",
-      "sha256": "da3fd5803a5febf8921c3199b9001ab47316bffa575d81b43180aaf0f781151e"
+      "sha256": "a82da8dea87d495297a6ea90b70cb9d90c58bf00247fd6377235097cd13d16a2"
     },
     {
       "path": "apps/cli/src/automations/compat/quota-schedule.ts",
-      "sha256": "266fed93000403cda310db47e78327afc773b111367776ca8762875885ea1d24"
+      "sha256": "33b95e4d51f93971a6796916e2416c32c0352b70af8cea3185f815895f777341"
     },
     {
       "path": "packages/components/src/lib/undelivered-user-turn.ts",
@@ -88,11 +88,11 @@
     },
     {
       "path": "packages/components/src/components/ai-gui/view.tsx",
-      "sha256": "b37f1597265d431782b84d2f908c17b7a3169d4bb14e86a0509f2eecdc82337b"
+      "sha256": "78e39f4559110446e560810c68d8ede94545daecc3c298562c5ca5ad63b6702c"
     },
     {
       "path": "packages/shared/src/message-author.ts",
-      "sha256": "19d956f3709f9bd943feb935d5949bc33552b371472d4aa8f178267d67b78b90"
+      "sha256": "8e2bfb7a13f0f5dfd926a9a3aa8b7b7920f5a2badd5084fa803e868983953065"
     },
     {
       "path": "packages/shared/src/agent-brand.ts",
@@ -100,7 +100,7 @@
     },
     {
       "path": "apps/cli/src/orchestration/inbox/service.ts",
-      "sha256": "8eec4a37522b81a05c56cab7560112c87404f8ab5d0fbff9b99c232514a3aef3"
+      "sha256": "80bf03beab2118fd871c5d859bc067bbea66fb2dc7ce8f478bb94a3cfb5f588c"
     },
     {
       "path": "apps/cli/src/orchestration/storage-error.ts",
@@ -109,22 +109,103 @@
     {
       "path": "apps/cli/src/orchestration/platform/database.ts",
       "sha256": "716870d42c7ea9c4f532c114849c508e06fd3dc883734786d87a3dd7a8d14165"
+    },
+    {
+      "path": "apps/cli/src/orchestration/inbox/execution-owner.ts",
+      "sha256": "e1cf49ab28b31cdf2cb728e076bcb29af762e2ae9f15b062021c82a050f4a275"
+    },
+    {
+      "path": "apps/cli/src/orchestration/inbox/model.ts",
+      "sha256": "cb6f8a82a86afe388dea3050dc2adcd12366235c4983a6ee91407d4853cec1bb"
+    },
+    {
+      "path": "apps/cli/src/orchestration/inbox/admission-failure.ts",
+      "sha256": "24c654d09c99d5dcfedb1e2aaa64d5a026f2d23783034b0b57aaf71632e98904"
+    },
+    {
+      "path": "apps/cli/src/orchestration/platform/inbox-repository.ts",
+      "sha256": "335b00fdfda6607b3e2f39a6ed3abdb93f869abcc730b0bb76441b913d371ac7"
+    },
+    {
+      "path": "apps/cli/src/orchestration/output-preview.ts",
+      "sha256": "4b137fc319ad6ae5d924b89b840e0fb7bba966e1397c2206c0bd636f240ea6c3"
+    },
+    {
+      "path": "packages/shared/src/session-orchestration.ts",
+      "sha256": "309f5319a77ace65d09850c5229773ee59bb6fa09e620265e0eae34647b478fc"
+    },
+    {
+      "path": "packages/shared/src/session-failure.ts",
+      "sha256": "8962bf520662d9fcb5be69b2bab89fc60aad047392fd613c47f024b1884b4523"
+    },
+    {
+      "path": "packages/shared/src/token-estimate.ts",
+      "sha256": "820904038a51ae9759e74cabac68a00b6c948bb722154373f2e30ba189a37f35"
+    },
+    {
+      "path": "packages/shared/src/session-cancel-request.ts",
+      "sha256": "b57ec1738caa2a4a3ec6490c3357e366d70e70951f97db4289352502cc07e193"
+    },
+    {
+      "path": "packages/shared/src/loro-streams-routing.ts",
+      "sha256": "817409022b87159a6ff70fad6eec508ff174dafea75f26744ca22e4daacfb05e"
+    },
+    {
+      "path": "apps/cli/src/orchestration/inbox/legacy.ts",
+      "sha256": "93189d50daee8fe2ddbc4cd84bfe80f474b6ebd32dc23d477e89f0ef8fa9d3c5"
+    },
+    {
+      "path": "apps/cli/src/orchestration/inbox/close-owner.ts",
+      "sha256": "b8b0d2b345307eb8aa2a3cf229d151c414b73ae0835e81b15087b644a6e567d2"
+    },
+    {
+      "path": "apps/cli/src/orchestration/platform/inbox-queries.ts",
+      "sha256": "3724c9bb7eafeac7c16410339e06d1ea7549452dcc2557112fe857e77da9146d"
+    },
+    {
+      "path": "apps/cli/src/orchestration/platform/execution-members.ts",
+      "sha256": "f9c31fa4dd79904978cdf334f252209e8a95fbaec39cd5e2959499fb397c3080"
+    },
+    {
+      "path": "apps/cli/src/session/turn-budgets.ts",
+      "sha256": "b728e561062952b0333a4df885c2000411712b40b1b4c48f7fcba5446293fee7"
+    },
+    {
+      "path": "apps/cli/src/session/turn-control.ts",
+      "sha256": "6a38bb37038f725d11ef0d78777e9936a22b67fbc52b9917c523b15d804988aa"
+    },
+    {
+      "path": "apps/cli/src/session/session-backend.ts",
+      "sha256": "7f0d28f97a5a64950d5a4743df6e1aa25e59ec37b0e04ea90239c84bf63e54b1"
+    },
+    {
+      "path": "apps/cli/src/session/roost-node-session.ts",
+      "sha256": "31eb3619cf154c5362338e73ec1e2fe36078eaad192a08c77b93bb9a6143450b"
+    },
+    {
+      "path": "apps/cli/src/session/roost-dispatch-index.ts",
+      "sha256": "52b8b51efd3186d3878af0b714567c5df3c47253d241a1c3f7dd9a6aced224a5"
+    },
+    {
+      "path": "apps/cli/src/lib/loro/doc.ts",
+      "sha256": "9dc8e518efdd1ecb9f724217ae1364332166582df1758c063c25688d38730710"
     }
   ],
   "bounds": {
     "delivery": "Two concurrent clients each publish one immutable input ID. Body, RPC offer, user receipt and activation reach one authorized execution host in arbitrary order. Latest activation has a fixed LWW winner (ID 2); reversing both IDs is symmetric. Each arrival is represented once; duplicate packet idempotence is an abstraction, not a network implementation proof. At most two missing-history timeouts; no host migration of storage.",
     "sqlite": "All 336 orders of accept A < begin A < submit A < settle A < release A, interleaved with accept B, exact-target Stop, lease-safe epoch change. SQL transactions are real; the provider-start critical section is represented by consecutive synchronous canSubmit/fence. One preexisting result and one future result. Future new-ID input is admitted after each timeline.",
     "outputGate": "One RPC turn with waiting/opening/open phases, original deadline retained during callback, disposal, callback completion/hang, output, abort and stale-write attempt. Signal guard prevents late writes; raw already-issued work is not modeled as canceled. No global Wait. Metadata creation remains eligible after timeout while the turn is live.",
-    "busyScan": "Two pending records, one shared writer lock, native attempts per scan, deferred retry, eventual unlock, explicit admission and scope closure; no numeric duration in TLA. TestClock/native SQLite checks real delay/cancellation. The original single-call busy_timeout remains 5000 ms."
+    "busyScan": "Two pending records, one shared writer lock, native attempts per scan, deferred retry, eventual unlock, explicit admission and scope closure; no numeric duration in TLA. TestClock/native SQLite checks real delay/cancellation. The original single-call busy_timeout remains 5000 ms.",
+    "turnSettlement": "One bound input and assistant reply. A single Stop and one of three possible callbacks can arrive in either order or stay absent. The projection is ready, unavailable or permanently blocked. The durable decision survives release, at most one failed repair and a retry. A processing pointer can name the original input or a successor. Source cases close and reopen native SQLite with a new owner after the failed write."
   },
   "assumptions": [
     "Execution host handoff occurs only after the prior physical host lease/process-exit barrier. This barrier is assumed, not produced by tests.",
     "Fair delivery profiles assume enabled arrival and local processing steps eventually run. Permanent partition profile intentionally disables both payload sources for input 1; it checks input 2 progress, not impossible input 1 execution.",
     "Receipt presence is not cryptographic authorization; execution still requires existing verified signer, principal, access and durable admission. These are outside this model and never bypassed.",
     "Delivery and output are separate slices of the same system, not a proved full composition/refinement of the watcher, SQL, provider and frontend.",
-    "These slices describe an active workspace; daemon identity-restoration sealing/restart and cache GC remain outside the modeled lifecycle. The merged production changes retain the existing delivery selection, receipts and Stop/start fences."
+    "The turn model assumes usable control storage, an exact-ID history pair of the same generation, bounded owner teardown after Stop, and eventual progress of enabled local repair steps. It assumes neither a responding provider nor index recovery. Native process stalls, retired generations and never-arriving history are outside this liveness property."
   ],
-  "limits": "Finite slices, not a proof of full implementation composition. No actual Loro/Roost replication/reconnect, E2EE/revocation, host-lease producer, real provider, OS disk exhaustion or UI/device acceptance. Declarations and recovery/RPC-selection methods are compiled unchanged with actual policy helpers and synthetic document ports. The complete assistant-entry writer is also compiled unchanged; its tested existing-author branch uses a synthetic SQLite history port and a diagnostic span stub. This is a cancellation-fence witness, not full HistoryWriter acceptance. Host epochs assume an already-safe handoff. Per-ID receipts grow with failed identities; only the serialized host appends them. The default checks current finite temporal properties; source-only and safety-only cannot replace that result. Full workspace checks require dependencies absent from this nested checkout.",
+  "limits": "The finite models cover separate parts of the system. Source replays compile unchanged production declarations with synthetic document, notification, logging and provider ports. The message writer uses the existing-author branch with synthetic SQLite history. Turn settlement runs the real control workflow, Inbox and reply repair coordinator against a synthetic exact-ID history port and rewrite lease. The separate native Roost tests cover the implementation of that port. No end-to-end replication, E2EE authorization, host lease producer, OS disk exhaustion, provider execution, UI or device acceptance is proved.",
   "properties": {
     "ReceiptBeforeStart": "Receipt and usable payload precede modeled admission/start; does not validate signatures.",
     "PayloadBeforeStart": "Either synchronized history or full RPC payload is present.",
@@ -136,7 +217,13 @@
     "NoLateWrites": "Only disposal aborts later assistant-entry writes, including disposal after deadline already released waiters. Already-issued work is not canceled.",
     "DeadlineUnblocks": "The original deadline releases output even if the pre-open callback remains pending; no disposal fairness is assumed.",
     "LiveCallbackKeepsMetadata": "A completing callback on a still-live turn retains author/model metadata after the wait deadline.",
-    "NativeBusyWaitBound": "A shared SQLite writer lock incurs at most one native BUSY wait per scan pass. Explicit recovery also stops at its first shared BUSY, retaining untouched receipts."
+    "NativeBusyWaitBound": "A shared SQLite writer lock incurs at most one native BUSY wait per scan pass. Explicit recovery also stops at its first shared BUSY, retaining untouched receipts.",
+    "CancelAcknowledgement": "Only an applied or already seen request ID can suppress the matching Stop. A new request remains eligible after watcher restart.",
+    "FirstOutcomeWins": "A later callback or Stop cannot overwrite the first committed decision.",
+    "EvidenceRetained": "An acknowledged decision already has a terminal history record and no outstanding matching claim.",
+    "PreserveSuccessor": "Repair of an older binding must preserve the processing claim of a successor.",
+    "StopSettles": "A requested Stop is applied and the binding settles even without a provider reply or projection recovery.",
+    "DecisionSettles": "A recorded decision eventually reaches terminal history and releases its matching claim and receipt."
   },
   "actions": {
     "Body/Rpc/Receipt/Activation": "session-send-delivery.ts separate history/control/meta writes and dispatch-turn RPC; delivery order is abstracted, not real transport.",
@@ -146,7 +233,11 @@
     "HookCompletes": "Callback resolution/caught rejection releases only its own gate; the writer checks its abort signal after asynchronous reads and before openAssistantTurn.",
     "Dispose": "Aborts later callback steps even on an already-open gate, then releases waiters. Deadline only releases waiters.",
     "sqlitePermutations": "InboxSqlite accept, begin, prepare, canSubmit, fence, settle, release, pause and activate; no handwritten SQL implementation of those transitions.",
-    "BUSY/Retry": "service.ts typed storage failure propagation, coalesced scope-owned deferBusyScan and scan wake guard. No replay of transport and no admission fence."
+    "BUSY/Retry": "service.ts typed storage failure propagation, coalesced scope-owned deferBusyScan and scan wake guard. No replay of transport and no admission fence.",
+    "RequestStop/Pause/Signal": "resolveSessionCancelAction gates the request. SessionExecutionService.cancelSession enters OperationInbox.pause, InboxSqlite.pause fixes the first decision, and cancelTurnWorkflow signals the exact handle.",
+    "Reply": "SessionExecutionService.decideTurnHistory and InboxSqlite.decideTurn preserve the first committed status and end time. The callback may race Stop.",
+    "Release": "Execution owner finishWork and TurnControl.release retire local ownership. The model abstracts this interval and assumes an already-safe handoff on restart.",
+    "FailWrite/Repair/ClearClaim/Ack": "SessionExecutionService.settlePendingHistory retries turnSettlement.repair by generation and ID. It clears only matching processing metadata before InboxSqlite.acknowledgeTurn removes the exact decision. Roost projection reads stay outside this path."
   },
   "syncWorkingTree": false
 }

@@ -1,26 +1,26 @@
 {
   "system": "Session Inbox admission, submission and continuation scheduling",
-  "syncCommit": "55c88e70277942af8b3ebdaf0a0f8897413c7889",
+  "syncCommit": "8371016309066e489a2d25ce41044ed21df0e140",
   "sources": [
     {
       "path": "apps/cli/src/orchestration/inbox/service.ts",
-      "sha256": "8eec4a37522b81a05c56cab7560112c87404f8ab5d0fbff9b99c232514a3aef3"
+      "sha256": "80bf03beab2118fd871c5d859bc067bbea66fb2dc7ce8f478bb94a3cfb5f588c"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/sqlite.ts",
-      "sha256": "d3e86bbbdc8ddec51cd1b0e94870a2c48665f8dfe48f345248080d4719577ff0"
+      "sha256": "e6136a9811b6f2cf05e6ad04c6af83c87e90dd866d7fe4f96bf5f78897f8fc33"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/execution-owner.ts",
-      "sha256": "3cde37a98d40980efd96eec652c44d4ba7c18544842edff9e632016217ce767f"
+      "sha256": "e1cf49ab28b31cdf2cb728e076bcb29af762e2ae9f15b062021c82a050f4a275"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/model.ts",
-      "sha256": "e4fa92ac7a1dc39ec93a6680e50d51e719bdf5cc6f0d59d117577c0d4fd2e719"
+      "sha256": "cb6f8a82a86afe388dea3050dc2adcd12366235c4983a6ee91407d4853cec1bb"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/rules.ts",
-      "sha256": "94f9808eb526a78720eb599bca5148e86ed3555307fea8af0d85a7fbdf10164d"
+      "sha256": "ca61ad5779d6a650b0902e8ed6e1a0e483ba36ee2c4cf8fec2ee00e3d92dd0ed"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/admission-failure.ts",
@@ -28,7 +28,7 @@
     },
     {
       "path": "apps/cli/src/orchestration/platform/inbox-repository.ts",
-      "sha256": "9ac2c43ce4b0bc60cd0b87f029544c241a164c71f12f599043fc07dcc4d9c327"
+      "sha256": "335b00fdfda6607b3e2f39a6ed3abdb93f869abcc730b0bb76441b913d371ac7"
     },
     {
       "path": "apps/cli/src/orchestration/storage-error.ts",
@@ -36,19 +36,35 @@
     },
     {
       "path": "specs/session-orchestration.md",
-      "sha256": "f04df7f36be6c62bf8552f1f0b4fd1dc06d89be382f6b5467f68c870ec79a0ae"
+      "sha256": "0edb67a843a54e078d2e7861bf0dee2e7985722f4675fdc89cb163b730547250"
     },
     {
       "path": "pnpm-workspace.yaml",
-      "sha256": "d2a5e46040383bc0e67063b5091e01d1109491942465abca5ca476609db0e03a"
+      "sha256": "ad2621fc7a9e15753501ba11efd46c08cbf605dcc684d36eba0e1fbd1fa31eeb"
     },
     {
       "path": "pnpm-lock.yaml",
-      "sha256": "492cd8b9dfc5c4a22c9dd458ebc11d332399f7d2e54970754495108302792a53"
+      "sha256": "30d6539cd0bc66ea3ee98a9a86760fe774f24577227f40f4c6196034ed90b004"
     },
     {
       "path": "apps/cli/src/orchestration/platform/database.ts",
       "sha256": "716870d42c7ea9c4f532c114849c508e06fd3dc883734786d87a3dd7a8d14165"
+    },
+    {
+      "path": "apps/cli/src/orchestration/output-preview.ts",
+      "sha256": "4b137fc319ad6ae5d924b89b840e0fb7bba966e1397c2206c0bd636f240ea6c3"
+    },
+    {
+      "path": "packages/shared/src/session-orchestration.ts",
+      "sha256": "309f5319a77ace65d09850c5229773ee59bb6fa09e620265e0eae34647b478fc"
+    },
+    {
+      "path": "packages/shared/src/session-failure.ts",
+      "sha256": "8962bf520662d9fcb5be69b2bab89fc60aad047392fd613c47f024b1884b4523"
+    },
+    {
+      "path": "packages/shared/src/token-estimate.ts",
+      "sha256": "820904038a51ae9759e74cabac68a00b6c948bb722154373f2e30ba189a37f35"
     }
   ],
   "bounds": "Two sessions in one workspace/account; one already-submitted A batch with a retained settlement; one B automatic batch/result; one Stop of B; at most two B starts to detect replay. One scanner fiber, a coalesced wake bit, a running-worker latch and per-session admission. No quiesce, host owner handoff, fresh-input replacement or native Agent process.",
@@ -58,7 +74,7 @@
     "severity": "P1",
     "status": "fixed-at-verified-product-commit",
     "path": "apps/cli/src/orchestration/inbox/service.ts",
-    "line": 257,
+    "line": 348,
     "property": "HealthySessionProgress",
     "cause": "An unresolved A settlement aborts retrySettlements before scan reaches repo.pending; outer catch reports and returns to Queue.take. Every further wake retries A first and can abort again.",
     "originalLine": 224
@@ -71,13 +87,13 @@
     "RetryReceipts/EndFailedScan": "service retrySettlements attempts independent receipts, retains failed entries and combines causes; scan reports failure and continues to pending work. Legacy config restores the former scan-wide abort.",
     "ReadPending/PrepareBatch": "service.ts scan running.has check and repo.prepare; sqlite.ts prepare atomically fixes membership and intent",
     "LaunchWorker/BeginB": "service.ts running.add then forkIn; execution-owner.ts makeExecutionOwner and sqlite.ts begin",
-    "RejectWorker/EndWorker": "execution failure reporting and service.ts launch ensuring running.delete; native process life is outside this worker latch",
+    "RejectWorker/EndWorker": "service.ts clears running on launch exit. The model abstracts per-intent relaunch backoff into fair wake opportunities. The healthy worker in the progress profile accepts its launch.",
     "SubmitB": "service.ts submit per-session/global admission, canSubmit/fence then synchronous start callback; sqlite.ts fence CAS prepared->submitting",
     "SettleB/UnknownB": "execution-owner.ts finishWork observation plus sqlite.ts settle transaction; failed/ambiguous transport is not replay permission",
     "ReleaseB/ReleaseStoppedB": "sqlite.ts release transaction; no submission means no result consumption; service wakes after durable slot release",
-    "StopB": "service.ts pause under same admission; sqlite.ts pause cancels prior input and supersedes prepared batch without deleting results"
+    "StopB": "service.ts pause snapshots local input IDs under admission. sqlite.ts verifies the target and records Stop, cancels earlier unfinished inputs, and supersedes prepared work. TurnSettlement.tla covers the active decision separately."
   },
-  "abstractionNotes": "Original scheduling slice only. A is initialized in an already-submitted batch context. Repeated failed updates for the same A batch are represented by the latest retained Map entry, not one indivisible pair of writes. One B input/result only; admission and SQL fences are exact boundaries, not a claim that the whole surrounding async method is atomic. The worker latch is separate from durable active execution. No fresh-input/steer/config/host-handoff/native-process/whole-database-outage model.",
+  "abstractionNotes": "The scheduling slice starts with one submitted A batch. Its latest failed update stays in a Map. One B input and result exercise admission, SQL fences and the worker latch separately. The slice assumes an eligible automatic continuation with no narrowing, delegation depth limit, lease handoff or runtime change. The verification runs separate checks for handoff, fresh inputs and Stop races.",
   "expanded": {
     "coverage": "expanded-coverage.json",
     "requirements": "requirements.md",

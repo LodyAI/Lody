@@ -1,23 +1,39 @@
 #!/usr/bin/env python3
-"""Check the delivery/output/shared-writer slices of the single Session Inbox verification skill."""
+"""Check the delivery, output, shared writer and turn settlement slices of the single Session Inbox verification skill."""
 from pathlib import Path
 import argparse,hashlib,json,re,subprocess,sys,tempfile
 import check as base
-PROFILES=[('BusyScan','busy-scan'),('Delivery','delivery-safety'),('Delivery','delivery-progress'),('Delivery','delivery-partition'),('OutputGate','gate-current'),('OutputGate','gate-completing')]
+PROFILES=[('BusyScan','busy-scan'),('Delivery','delivery-safety'),('Delivery','delivery-progress'),('Delivery','delivery-partition'),('OutputGate','gate-current'),('OutputGate','gate-completing'),('TurnSettlement','turn-settlement')]
+
+def check_turn_mutations(java,jar,skill,out,results):
+ source=(skill/'TurnSettlement.tla').read_text().replace('MODULE TurnSettlement','MODULE Model',1)
+ config=(skill/'turn-settlement.cfg').read_text()
+ for switch,prop,code in [('RequireIndexForStop','StopSettles',13),
+                          ('RequireIndexForRepair','DecisionSettles',13),
+                          ('ReplaceOutcome','FirstOutcomeWins',12),
+                          ('ClearNewer','PreserveSuccessor',12)]:
+  broken=config.replace(switch+' = FALSE',switch+' = TRUE')
+  if code==13:
+   # Check the named temporal counterexample even when the mutant deadlocks.
+   broken=re.sub(r'(?m)^PROPERTIES .+$','PROPERTY '+prop+'\nCHECK_DEADLOCK FALSE',broken)
+  key='turn-mutant-'+switch
+  result=base.run_tlc(java,jar,source,broken,out/key)
+  failure='Temporal properties were violated' if code==13 else f'Invariant {prop} is violated'
+  base.require(result['exit']==code and failure in result['output'],'Turn mutation missed '+prop)
+  results[key]={'result':'CAUGHT','property':prop,'exit':code,'distinctStates':result['distinctStates']}
+
 def main():
  parser=argparse.ArgumentParser(description=__doc__)
  parser.add_argument('--root',type=Path,default=Path(__file__).resolve().parents[3])
- parser.add_argument('--tools',type=Path,default=Path('/tmp/lody-inbox-verification-tools'))
+ parser.add_argument('--tools',type=Path,default=base.default_tools())
  parser.add_argument('--out',type=Path)
  parser.add_argument('--source-only',action='store_true',help='Run real-source witnesses only; do not claim model verification.')
  parser.add_argument('--safety-only',action='store_true',help='Use TLC DFID at maximum depth 100, omit temporal properties, and report liveness as NOT RUN. Avoids TLC BFS local RMI.')
  args=parser.parse_args();root=args.root.resolve();here=Path(__file__).resolve().parent
  skill=root/'.agents/skills/verify-session-execution'
- coverage=json.loads((skill/'expanded-coverage.json').read_text())
- for entry in coverage['sources']:
-  file=root/entry['path'];assert hashlib.sha256(file.read_bytes()).hexdigest()==entry['sha256'],'Stale expanded mapping: '+entry['path']
+ coverage=base.checked_coverage(root,'expanded-coverage.json')
  out=args.out.resolve() if args.out else Path(tempfile.mkdtemp(prefix='lody-inbox-expanded-'))
- assert not out.is_relative_to(root),'Keep raw verification output outside repository'
+ base.require(not out.is_relative_to(root),'Keep raw verification output outside repository')
  if args.out:out.mkdir(parents=True,exist_ok=False)
  print('Artifacts:',out,flush=True);results={};blocked=[]
  if not args.source_only:
@@ -42,33 +58,53 @@ def main():
    if status=='BLOCKED':blocked.append(name)
    print(name,{k:results[name][k] for k in ('result','distinctStates','exit','temporalChecked')},flush=True)
  if not args.source_only and not args.safety_only:
-  for module,name,exit_code in [('Delivery','delivery-legacy-negative-ack',12),('OutputGate','gate-legacy',11),('OutputGate','gate-late-write-mutant',12),('OutputGate','gate-timeout-abort-mutant',12),('BusyScan','busy-scan-mutant',12)]:
+  for module,name,violation in [
+   ('Delivery','delivery-legacy-negative-ack','NoFailedReplay'),
+   ('OutputGate','gate-legacy','NoDeadlock'),
+   ('OutputGate','gate-late-write-mutant','NoLateWrites'),
+   ('OutputGate','gate-timeout-abort-mutant','LiveCallbackKeepsMetadata'),
+   ('BusyScan','busy-scan-mutant','NativeBusyWaitBound')]:
+   exit_code=11 if violation=='NoDeadlock' else 12
+   expected='Deadlock reached.' if exit_code==11 else f'Invariant {violation} is violated'
    source=(skill/(module+'.tla')).read_text().replace('---- MODULE '+module+' ----','---- MODULE Model ----',1)
    result=base.run_tlc(java,jar,source,(skill/(name+'.cfg')).read_text(),out/name)
-   assert result['exit']==exit_code,'Broken model behavior was not caught: '+name
+   base.require(result['exit']==exit_code and expected in result['output'],'Broken model behavior was not caught: '+name)
    results[name]={'result':'CAUGHT','exit':result['exit'],'distinctStates':result['distinctStates']}
- for file,variant in [('sync-replay.mjs','current'),('decision-replay.mjs','current')]:
+  check_turn_mutations(java,jar,skill,out,results)
+ for file in ('sync-replay.mjs','decision-replay.mjs','turn-replay.mjs'):
+  variant='current'
   run=subprocess.run(['node',str(here/file),str(root),str(args.tools),variant],capture_output=True,text=True,timeout=60)
   key=file.removesuffix('.mjs')+'-'+variant;(out/(key+'.out')).write_text(run.stdout+run.stderr)
   if run.returncode not in (0,1) or not run.stdout.strip().startswith('{'):
    results[key]={'result':'BLOCKED'};blocked.append(key);continue
   data=json.loads(run.stdout);results[key]=data
-  if 'sqliteTimelines' in data:
-   assert data['sqliteTimelines']['result']=='PASS' and data['sqliteTimelines']['timelines']==336,'SQL timeline regression'
-  else:assert data['cancelDecisions']['result']=='PASS' and data['payloadArrivalOrders']['result']=='PASS','Delivery decision regression'
+  if file=='sync-replay.mjs':
+   base.require(data['sqliteTimelines']['result']=='PASS' and data['sqliteTimelines']['timelines']==336,'SQL timeline regression')
+  elif file=='decision-replay.mjs':
+   base.require(data['cancelDecisions']=={'result':'PASS','cases':140} and data['payloadArrivalOrders']=={'result':'PASS','cases':30},'Delivery decision regression')
+  else:
+   base.require(data['turnSettlement']=={'result':'PASS','cases':18},'Missing turn settlement schedules')
+  if run.returncode: results[key]['result']='FAIL'
   print(key,'FAIL' if run.returncode else 'PASS',flush=True)
  mutations=[]
- for file,variant,property_name in [('decision-replay.mjs','unsafe-cancel','CancelRequestIdentity'),('decision-replay.mjs','unsafe-negative-ack','NoFailedReplay')]:
+ for file,variant,property_name in [
+  ('decision-replay.mjs','unsafe-cancel','CancelRequestIdentity'),
+  ('decision-replay.mjs','unsafe-ack','CancelAcknowledgement'),
+  ('decision-replay.mjs','unsafe-negative-ack','NoFailedReplay'),
+  ('turn-replay.mjs','index-stop','ProjectionIndependent'),
+  ('turn-replay.mjs','index-repair','ProjectionIndependent'),
+  ('turn-replay.mjs','replace-outcome','FirstOutcomeWins'),
+  ('turn-replay.mjs','clear-successor','PreserveSuccessor')]:
   mutation=subprocess.run(['node',str(here/file),str(root),str(args.tools),variant],capture_output=True,text=True,timeout=60)
   (out/(variant+'.out')).write_text(mutation.stdout+mutation.stderr)
-  assert mutation.returncode==1 and 'AssertionError' in mutation.stderr and property_name+':' in mutation.stderr,'Source mutation did not fail behaviorally: '+variant
-  mutations.append({'property':property_name,'result':'CAUGHT'})
+  base.require(mutation.returncode==1 and 'AssertionError' in mutation.stderr and property_name+':' in mutation.stderr,'Source mutation did not fail behaviorally: '+variant)
+  mutations.append({'variant':variant,'property':property_name,'result':'CAUGHT'})
  for variant,property_name,assertion in [('unsafe-gate','DisposeUnblocks/DeadlineUnblocks',None),('unsafe-late-write','NoLateWrites','NoLateWrites:'),('unsafe-timeout-abort','LiveCallbackKeepsMetadata','TimeoutMetadata:')]:
   mutation=subprocess.run(['node',str(here/'sync-replay.mjs'),str(root),str(args.tools),variant],capture_output=True,text=True,timeout=60)
   (out/(variant+'.out')).write_text(mutation.stdout+mutation.stderr)
   caught=('AssertionError' in mutation.stderr and assertion in mutation.stderr) if assertion else json.loads(mutation.stdout)['outputGate']['result']=='FAIL'
-  assert mutation.returncode==1 and caught,'Source mutation did not fail behaviorally: '+variant
-  mutations.append({'property':property_name,'result':'CAUGHT'})
+  base.require(mutation.returncode==1 and caught,'Source mutation did not fail behaviorally: '+variant)
+  mutations.append({'variant':variant,'property':property_name,'result':'CAUGHT'})
  results['sourceMutations']=mutations
  failures=[]
  if results.get('sync-replay-current',{}).get('outputGate',{}).get('result')=='FAIL':failures.append('OUTPUT_GATE_DISPOSE_DOES_NOT_RELEASE')
@@ -79,5 +115,5 @@ def main():
  return 2 if blocked else 1 if any_fail else 0
 if __name__=='__main__':
  try:sys.exit(main())
- except (OSError,ValueError,AssertionError,subprocess.SubprocessError) as error:
+ except (OSError,ValueError,RuntimeError,KeyError,subprocess.SubprocessError) as error:
   print('Expanded verification could not complete:',str(error),file=sys.stderr);sys.exit(2)

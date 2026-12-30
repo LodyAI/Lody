@@ -2,13 +2,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { createRequire } from 'node:module';
+import { sourceTools } from './source-tools.mjs';
 import { pathToFileURL } from 'node:url';
 const root=path.resolve(process.argv[2]);
 const tools=path.resolve(process.argv[3]??'/tmp/lody-inbox-verification-tools');
-const require=createRequire(path.join(tools,'package.json'));
-const {build}=require('esbuild');
-for(const [name,version] of Object.entries({effect:'4.0.2',zod:'4.3.6','better-sqlite3':'13.0.3',esbuild:'0.28.2'})){assert.equal(JSON.parse(await fs.readFile(path.join(tools,'node_modules',name,'package.json'),'utf8')).version,version,'Locked verifier dependency: '+name);}
+const { require, build } = await sourceTools(root, tools);
 const Database=require('better-sqlite3');
 const variant=process.argv[4]??'current';
 const scratch=await fs.mkdtemp(path.join(os.tmpdir(),'lody-inbox-sync-replay-'));
@@ -26,18 +24,18 @@ const writerModule=[
  "import {z} from 'zod';",
  `import {AGENT_BRAND_IDS} from ${JSON.stringify(path.join(root,'packages/shared/src/agent-brand.ts'))};`,
  `import {getServerNow} from ${JSON.stringify(path.join(root,'packages/shared/src/time-sync.ts'))};`,
- span(author,'const id =','const short ='),
+ span(author,'const id =','export const snapshotAgentRole ='),
+ span(author,'export const AgentMessageAuthorSchema =','const short ='),
+ span(author,'export const ExternalMessageAuthorSchema =','export function buildExternalMessageAuthor('),
  span(author,'export function readMessageAuthor(','\n/**'),
  'const startTraceSpan=()=>({end(){},fail(){}});',
- 'export class AssistantWriterSubject { constructor(backend){this.backend=backend;this.logger={debug(){}};} async getSessionBackend(){return await this.backend;}',
+ 'export class AssistantWriterSubject { constructor(backend){this.pluginTurnEvents={publish(){}};this.backend=backend;this.logger={debug(){}};} async getSessionBackend(){return await this.backend;}',
  writerBody,'}'
 ].join('\n');
 await build({stdin:{contents:[
  `export * from ${JSON.stringify(path.join(root,'apps/cli/src/orchestration/inbox/sqlite.ts'))};`,
  `export * from ${JSON.stringify(path.join(root,'apps/cli/src/session/turn-history-gate.ts'))};`,writerModule
-].join('\n'),resolveDir:root,loader:'ts'},outfile:subject,bundle:true,format:'esm',platform:'node',packages:'external',logLevel:'silent',plugins:[{name:'real-boundaries',setup(b){
- b.onResolve({filter:/^(effect|zod|better-sqlite3)$/},a=>({path:require.resolve(a.path),external:true}));
- b.onResolve({filter:/^@\/utils\/logger$/},()=>({path:'logger',namespace:'fixture'}));
+].join('\n'),resolveDir:root,loader:'ts'},outfile:subject,plugins:[{name:'real-boundaries',setup(b){
  b.onResolve({filter:/^@\/utils\/format-error$/},()=>({path:path.join(root,'apps/cli/src/utils/format-error.ts')}));
  b.onLoad({filter:/\/turn-history-gate\.ts$/},async a=>{
   let text=await fs.readFile(a.path,'utf8');
@@ -55,7 +53,6 @@ await build({stdin:{contents:[
   }
   return {contents:text,loader:'ts'};
  });
- b.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const getLogger=()=>({warn(){}});',loader:'js'}));
 }}]});
 const {InboxSqlite,TurnHistoryGate,AssistantWriterSubject}=await import(pathToFileURL(subject).href);
 const now='2026-11-09T00:00:00.000Z';

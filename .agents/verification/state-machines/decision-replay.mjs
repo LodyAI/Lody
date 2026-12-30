@@ -2,12 +2,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import {createRequire} from 'node:module';
+import { sourceTools } from './source-tools.mjs';
 import {pathToFileURL} from 'node:url';
 const root=path.resolve(process.argv[2]);const tools=path.resolve(process.argv[3]??'/tmp/lody-inbox-verification-tools');
-const require=createRequire(path.join(tools,'package.json'));const {build}=require('esbuild');
-for(const [name,version] of Object.entries({effect:'4.0.2',zod:'4.3.6','better-sqlite3':'13.0.3',esbuild:'0.28.2'})){assert.equal(JSON.parse(await fs.readFile(path.join(tools,'node_modules',name,'package.json'),'utf8')).version,version,'Locked verifier dependency: '+name);}
-
+const { build } = await sourceTools(root, tools);
 const read=p=>fs.readFile(path.join(root,p),'utf8');
 // Extract complete, unchanged declaration spans, rather than replacing shared
 // policy helpers. This avoids loading unrelated native/E2EE/UI modules through
@@ -15,8 +13,12 @@ const read=p=>fs.readFile(path.join(root,p),'utf8');
 function span(text,first,next){assert.equal(text.split(first).length,2,'unique source start: '+first);const start=text.indexOf(first),end=text.indexOf(next,start+first.length);assert.ok(end>start,'source end: '+next);return text.slice(start,end);}
 let logic=await read('apps/cli/src/session/session-dispatch-logic.ts');
 if(process.argv[4]==='unsafe-cancel'){const guard='getSessionCancelRequestMarker(cancelRequest.id) !== lastCanceledTurn';assert.equal(logic.split(guard).length,2);logic=logic.replace(guard,'false');}
+if (process.argv[4] === 'unsafe-ack') {
+ const guard='lastCanceledTurn === meta.lastAppliedCancelRequest';
+ assert.equal(logic.split(guard).length,2);
+ logic=logic.replace(guard,'false');
+}
 const schema=await read('packages/shared/src/schema.ts');
-const control=await read('packages/shared/src/session-control-plane.ts');
 const project=await read('packages/shared/src/project.ts');
 let watcher=await read('apps/cli/src/session/session-dispatch-watcher.ts');
 if(process.argv[4]==='unsafe-negative-ack') {
@@ -25,18 +27,19 @@ if(process.argv[4]==='unsafe-negative-ack') {
  assert.ok(start>=0&&end>start);
  watcher=watcher.slice(0,start)+watcher.slice(end+9);
 }
-const index=await read('packages/shared/src/index.ts');
+const routing=await read('packages/shared/src/loro-streams-routing.ts');
 const contents=[
+ span(schema,'const EMPTY_FENCE:', 'export function isScheduleImportFenced'),
  span(schema,'export const resolveSessionHistoryStatus =','export const isSessionHistoryDelivered ='),
  span(schema,'export function isMissingHistoryUserTurn','export type SessionLegacyMetaFields ='),
- span(control,"const CANCEL_REQUEST_PREFIX =",'// # Session control-plane Mirror'),
+ await read('packages/shared/src/session-cancel-request.ts'),
  span(project,'export function getLocalProjectHistoryProviderKey','/** Catalogs are account-scoped;'),
- span(logic,'export function findLastHistoryEntry','// ── Action types'),
- span(logic,'function getImportedAcpSourceAcpSessionId','// ── Dispatch decision'),
- span(logic,'export function resolveSessionCancelAction','// ── Turn finding'),
+ span(logic,'export function findLastHistoryEntry','export type DispatchAction'),
+ span(logic,'function getImportedAcpSourceAcpSessionId','export function resolveSessionDispatchAction'),
+ span(logic,'export function resolveSessionCancelAction','export function findNextDispatchableUserTurn'),
  span(logic,'export function findNextDispatchableUserTurn','export function resolveDispatchTurnInput'),
- span(index,'export const SESSION_DOC_PREFIX =','// Compatibility tombstone:'),
- span(index,'export const getSessionRoomId =','export const getMachineRoomId ='),
+ span(routing,'export const SESSION_DOC_PREFIX =','export const getSessionRoomId ='),
+ span(routing,'export const getSessionRoomId =','export const getMachineRoomId ='),
  await read('packages/shared/src/repo-doc-meta.ts'),
  `import {SessionStatusFactory} from ${JSON.stringify(path.join(root,'packages/shared/src/session-status-machine.ts'))};`,
  `import {formatErrorMessage} from ${JSON.stringify(path.join(root,'apps/cli/src/utils/format-error.ts'))};`,
@@ -46,21 +49,34 @@ const contents=[
  '}'
 ].join('\n');
 const scratch=await fs.mkdtemp(path.join(os.tmpdir(),'lody-inbox-decisions-'));const outfile=path.join(scratch,'subject.mjs');
-await build({stdin:{contents,resolveDir:root,loader:'ts'},outfile,bundle:true,format:'esm',platform:'node',packages:'external',logLevel:'silent'});
+await build({stdin:{contents,resolveDir:root,loader:'ts'},outfile});
 const m=await import(pathToFileURL(outfile).href);
 const meta={id:'s',machineId:'machine',status:{type:'idle'}};
 // Both replicas may deliver the metadata marker and control request in either
 // order. Mismatched request identities must not cancel the currently running turn.
 let cancelCases=0;
-for(const marker of [undefined,'cancel-request:c1','cancel-request:c2','legacy-turn'])
- for(const request of [undefined,{id:'c1',turnId:'A'},{id:'c2',turnId:'B'}])
-  for(const seen of [undefined,marker]){
-   const action=m.resolveSessionCancelAction({...meta,lastCanceledTurn:marker},seen,'machine',request);
-   const matching=marker&&marker!==seen&&(marker==='legacy-turn'||marker===`cancel-request:${request?.id}`);
-   assert.equal(action.type,matching?'cancel':'noop','CancelRequestIdentity: mismatched control payload must not cancel');
-   if(action.type==='cancel'&&marker!=='legacy-turn')assert.equal(action.turnId,request.turnId);
-   cancelCases++;
-  }
+const markers=[undefined, 'cancel-request:c1', 'cancel-request:c2', 'legacy-turn'];
+const requests=[undefined, {id:'c1', turnId:'A'}, {id:'c2', turnId:'B'},
+ {id:'c1', turnId:'A', pauseInbox:false}, {id:'c2', turnId:'B', pauseInbox:false}];
+for (const marker of markers)
+ for (const request of requests)
+  for (const seen of new Set([undefined, marker]))
+   for (const applied of markers) {
+    const action=m.resolveSessionCancelAction({
+     ...meta, lastCanceledTurn:marker, lastAppliedCancelRequest:applied,
+    },seen,'machine',request);
+    const legacy=marker==='legacy-turn';
+    const matches=marker && marker!==seen && marker!==applied &&
+     (legacy || marker==='cancel-request:'+request?.id);
+    assert.equal(action.type,matches?'cancel':'noop',marker && marker===applied
+     ? 'CancelAcknowledgement: a durable acknowledgement must survive a fresh watcher'
+     : 'CancelRequestIdentity: mismatched control payload must not cancel');
+    if (matches) {
+     assert.equal(action.turnId,legacy?marker:request.turnId);
+     assert.equal(action.policy,!legacy && request.pauseInbox===false?'interrupt':'stop');
+    }
+    cancelCases++;
+   }
 // Three independent documents/channels: metadata, user payload, receipt. We
 // check only pure dispatch eligibility here, not the external signer/lease gate.
 let payloadOrders=0;
@@ -74,7 +90,13 @@ for(const status of ['prepared','pending','handled','canceled','delivery_unknown
    if(event==='receipt')receipt=true;
    const candidate=m.findNextDispatchableUserTurn(history,current);
    if(!history.length||['handled','canceled','delivery_unknown'].includes(status))assert.equal(candidate,null);
-   if(status==='prepared'&&!current.latestUserMsgId)assert.equal(candidate,null);
+   if (history.length && status==='prepared') assert.equal(candidate?.id,current.latestUserMsgId);
+   if (history.length && status==='pending') {
+    assert.equal(candidate?.id,'A');
+    const imported={...current,importFence:{workspaceId:'w',turnIds:['A']}};
+    assert.equal(m.findNextDispatchableUserTurn(history,imported,'w'),null);
+    assert.equal(m.findNextDispatchableUserTurn(history,imported,'other')?.id,'A');
+   }
    // Receipt is intentionally not an argument of this helper. A candidate
    // is NOT an execution grant; source/native admission must still validate it.
    void receipt;

@@ -2,19 +2,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { createRequire } from 'node:module';
+import { sourceTools } from './source-tools.mjs';
 import { pathToFileURL } from 'node:url';
 
 const root = path.resolve(process.argv[2]);
 const tools = path.resolve(process.argv[3] ?? '/tmp/lody-inbox-verification-tools');
 const variant = process.argv[4] ?? 'current';
 const faultMode = process.argv[5] ?? 'trigger';
-const require = createRequire(path.join(tools, 'package.json'));
-for (const [name, version] of Object.entries({effect:'4.0.2',zod:'4.3.6','better-sqlite3':'13.0.3',esbuild:'0.28.2'})) {
-  const installed = JSON.parse(await fs.readFile(path.join(tools,'node_modules',name,'package.json'),'utf8'));
-  assert.equal(installed.version, version, 'Verifier dependency version mismatch: '+name);
-}
-const { build } = require('esbuild');
+const { require, build } = await sourceTools(root, tools);
 const Database = require('better-sqlite3');
 const { Effect, Layer, ManagedRuntime, Deferred, Exit } = await import(pathToFileURL(require.resolve('effect')).href);
 const { TestClock } = await import(pathToFileURL(require.resolve('effect/testing')).href);
@@ -28,11 +23,8 @@ function replaceOnce(text, before, after, label) {
 }
 await build({
   stdin:{contents:['inbox/service','inbox/sqlite','inbox/execution-owner','platform/inbox-repository'].map(s=>'export * from '+JSON.stringify(path.join(root,'apps/cli/src/orchestration',s+'.ts'))+';').join('\n'),resolveDir:root,loader:'ts'},
-  outfile,bundle:true,format:'esm',platform:'node',packages:'external',logLevel:'silent',
+  outfile,
   plugins:[{name:'verification-boundary',setup(builder){
-    builder.onResolve({filter:/^(effect|zod|better-sqlite3)$/},args=>({path:require.resolve(args.path),external:true}));
-    builder.onResolve({filter:/^@\/utils\/logger$/},()=>({path:'logger',namespace:'verification'}));
-    builder.onLoad({filter:/.*/,namespace:'verification'},()=>({contents:'export const getLogger = () => ({ warn() {} });',loader:'js'}));
     builder.onLoad({filter:/\/inbox\/(service|sqlite)\.ts$/},async args=>{
       let text=await fs.readFile(args.path,'utf8');
       if(args.path.endsWith('/service.ts')) {
