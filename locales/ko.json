@@ -3389,7 +3389,6 @@
   "sessions.messageQueue.failedCount": "{{count}}개 전송 안 됨",
   "sessions.messageQueue.preparingCount": "{{count}}개 준비 중",
   "sessions.messageQueue.dragToReorder": "드래그하여 순서 변경",
-  "sessions.messageQueue.editMessage": "대기 중인 메시지 편집",
   "sessions.messageQueue.guide": "이 메시지로 현재 응답 방향 조정",
   "sessions.messageQueue.guideAction": "방향 조정",
   "sessions.messageQueue.interruptAndSend": "진행 중인 응답을 중단하고 이 메시지 보내기",

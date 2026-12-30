@@ -3391,7 +3391,6 @@
   "sessions.messageQueue.failedCount": "Не отправлено: {{count}}",
   "sessions.messageQueue.preparingCount": "Подготовка: {{count}}",
   "sessions.messageQueue.dragToReorder": "Перетащите, чтобы изменить порядок",
-  "sessions.messageQueue.editMessage": "Редактировать сообщение в очереди",
   "sessions.messageQueue.guide": "Направить текущий ответ этим сообщением",
   "sessions.messageQueue.guideAction": "Направить",
   "sessions.messageQueue.interruptAndSend": "Прервать текущий ответ и отправить это сообщение",

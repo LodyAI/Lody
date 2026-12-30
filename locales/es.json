@@ -3389,7 +3389,6 @@
   "sessions.messageQueue.failedCount": "{{count}} sin enviar",
   "sessions.messageQueue.preparingCount": "{{count}} en preparación",
   "sessions.messageQueue.dragToReorder": "Arrastra para reordenar",
-  "sessions.messageQueue.editMessage": "Editar mensaje en cola",
   "sessions.messageQueue.guide": "Dirige la respuesta activa con este mensaje",
   "sessions.messageQueue.guideAction": "Dirigir",
   "sessions.messageQueue.interruptAndSend": "Interrumpe la respuesta activa y envía este mensaje",
