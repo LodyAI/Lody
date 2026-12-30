@@ -1,6 +1,6 @@
 {
   "system": "Session Inbox admission, submission and continuation scheduling",
-  "syncCommit": "8371016309066e489a2d25ce41044ed21df0e140",
+  "syncCommit": "b7244ccbcbe04eedc05e231d84f208f47d3f435e",
   "sources": [
     {
       "path": "apps/cli/src/orchestration/inbox/service.ts",
@@ -8,7 +8,7 @@
     },
     {
       "path": "apps/cli/src/orchestration/inbox/sqlite.ts",
-      "sha256": "e6136a9811b6f2cf05e6ad04c6af83c87e90dd866d7fe4f96bf5f78897f8fc33"
+      "sha256": "1e601a452bd48a27aba0f069945eca4b3ed765a850418d01c7bdbdaec0b0127a"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/execution-owner.ts",

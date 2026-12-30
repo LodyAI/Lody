@@ -1,18 +1,18 @@
 {
   "system": "Session Inbox delivery, admission, submission, continuation scheduling and turn settlement",
-  "syncCommit": "8371016309066e489a2d25ce41044ed21df0e140",
+  "syncCommit": "b7244ccbcbe04eedc05e231d84f208f47d3f435e",
   "sources": [
     {
       "path": "apps/cli/src/session/session-dispatch-logic.ts",
-      "sha256": "9a6320c709c826658bd05ffb4a616315048d3b7e992902cb87e0656217e46974"
+      "sha256": "0ea233a855b8fb2a90554a96ddcd8914892cf650ffeba9798b514e3cffa92ec2"
     },
     {
       "path": "apps/cli/src/session/session-dispatch-watcher.ts",
-      "sha256": "c8a9e4d4c105956549920d9043a63163017873e8e5d3303d536cf4519432e476"
+      "sha256": "d63b52aba44f166f60e87353602e79664cab06c286cda34f4d3abc668c3ca478"
     },
     {
       "path": "apps/cli/src/session/session-execution-service.ts",
-      "sha256": "0746f9b454a947fe59cc8fd3983ec18b98ab333b42b4b01403b2840cf1e78c59"
+      "sha256": "e7e035e19ea897d2b14e70785d61f5e1eff76ddf9f01fc053fab7fc27839d2fc"
     },
     {
       "path": "apps/cli/src/session/turn-history-gate.ts",
@@ -20,11 +20,11 @@
     },
     {
       "path": "apps/cli/src/lib/message-handler.ts",
-      "sha256": "d56a9e97ac05dfa0503776d738202fabd449ca8f1a443b5b83c2f9d26c4fb968"
+      "sha256": "64a653eb5cbd2bc20bb0d0fd043f3a852da17395f71115cfef7f34ab6862d6a6"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/sqlite.ts",
-      "sha256": "e6136a9811b6f2cf05e6ad04c6af83c87e90dd866d7fe4f96bf5f78897f8fc33"
+      "sha256": "1e601a452bd48a27aba0f069945eca4b3ed765a850418d01c7bdbdaec0b0127a"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/rules.ts",
@@ -176,11 +176,11 @@
     },
     {
       "path": "apps/cli/src/session/session-backend.ts",
-      "sha256": "7f0d28f97a5a64950d5a4743df6e1aa25e59ec37b0e04ea90239c84bf63e54b1"
+      "sha256": "61c8ba4e4f9056d5df0b6be1c96065d10cfc66b4dfd5a2fbabee28565c9d1915"
     },
     {
       "path": "apps/cli/src/session/roost-node-session.ts",
-      "sha256": "31eb3619cf154c5362338e73ec1e2fe36078eaad192a08c77b93bb9a6143450b"
+      "sha256": "d3d5d730a2aefbe6beb3df2f7945b1de5ac4fca8dd6ab0dffbb50ee2dc536bfd"
     },
     {
       "path": "apps/cli/src/session/roost-dispatch-index.ts",
@@ -189,6 +189,10 @@
     {
       "path": "apps/cli/src/lib/loro/doc.ts",
       "sha256": "9dc8e518efdd1ecb9f724217ae1364332166582df1758c063c25688d38730710"
+    },
+    {
+      "path": "packages/shared/src/in-flight-dedupe.ts",
+      "sha256": "e586876a880f666cf9fccf796d014209f49dbede2416169b7bf6045954f691aa"
     }
   ],
   "bounds": {
@@ -237,7 +241,7 @@
     "RequestStop/Pause/Signal": "resolveSessionCancelAction gates the request. SessionExecutionService.cancelSession enters OperationInbox.pause, InboxSqlite.pause fixes the first decision, and cancelTurnWorkflow signals the exact handle.",
     "Reply": "SessionExecutionService.decideTurnHistory and InboxSqlite.decideTurn preserve the first committed status and end time. The callback may race Stop.",
     "Release": "Execution owner finishWork and TurnControl.release retire local ownership. The model abstracts this interval and assumes an already-safe handoff on restart.",
-    "FailWrite/Repair/ClearClaim/Ack": "SessionExecutionService.settlePendingHistory retries turnSettlement.repair by generation and ID. It clears only matching processing metadata before InboxSqlite.acknowledgeTurn removes the exact decision. Roost projection reads stay outside this path."
+    "FailWrite/Repair/ClearClaim/Ack": "SessionExecutionService.settlePendingHistory requests a retry on a busy rewrite lease and runs turnSettlement.repair by generation and ID. The source replay checks contention. The model assumes eventual lease availability. It clears only matching processing metadata before InboxSqlite.acknowledgeTurn removes the exact decision. Roost projection reads stay outside this path."
   },
   "syncWorkingTree": false
 }

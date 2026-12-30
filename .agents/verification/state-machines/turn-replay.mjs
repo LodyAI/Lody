@@ -53,8 +53,11 @@ if (variant === 'index-repair') {
   methods = mutate(
     methods,
     'let noticePending = false;',
-    'let noticePending = false; await backend.readDispatchHistory([]);'
+    'let noticePending = false; await (await createSessionBackend(doc)).readDispatchHistory([]);'
   );
+}
+if (variant === 'drop-busy') {
+  methods = mutate(methods, "if (!release) return 'retry';", "if (!release) return 'unchanged';");
 }
 if (variant === 'clear-successor') {
   methods = mutate(methods, 'meta?.processingUserMsgId === decision.inputId &&', '');
@@ -67,6 +70,7 @@ await build({
     contents: [
       "import { createHash, randomUUID } from 'node:crypto';",
       "import { Effect } from 'effect';",
+      "import { InFlightDedupe } from './packages/shared/src/in-flight-dedupe';",
       "import { getServerNow } from './packages/shared/src/time-sync';",
       "import { SessionStatusFactory } from './packages/shared/src/session-status-machine';",
       "import { formatErrorMessage } from './apps/cli/src/utils/format-error';",
@@ -93,8 +97,8 @@ await build({
           builder.onLoad({ filter: /\/inbox\/sqlite\.ts$/ }, async ({ path }) => ({
             contents: mutate(
               await fs.readFile(path, 'utf8'),
-              'status=COALESCE(status,?)',
-              'status=?'
+              'status=COALESCE(status,@status)',
+              'status=@status'
             ),
             loader: 'ts',
           }));
@@ -161,6 +165,7 @@ async function replay(status, order, newer) {
     let terminal;
     const notices = new Set();
     const meta = { processingUserMsgId: newer ? 'B' : 'A', status: { type: 'running' } };
+    let leaseBusy = true;
     let fault = true;
     const doc = {
       stopInputIds: () => ['draft'],
@@ -197,10 +202,10 @@ async function replay(status, order, newer) {
       releasedTurnBySession: new Map(),
       pendingGoalTurnBySession: new Map(),
       deps: { workspaceId: 'w', logger },
-      tryAcquireSessionRewriteConflictLease: () => () => {},
+      tryAcquireSessionRewriteConflictLease: () => (leaseBusy ? null : () => {}),
       upsertSessionMeta: async (_, patch) => Object.assign(meta, patch),
       withdrawNativeWorkCompletion() {},
-      retainStoppedQueue: async () => {},
+      mirrorQueuePause: async () => {},
       ownBookkeeping() {},
       requestAgentCancelInBackground() {},
       drainCancelledPrompt: async () => {},
@@ -219,7 +224,7 @@ async function replay(status, order, newer) {
     const handle = await Effect.runPromise(registry.tryRegister('s', 'reply-A', () => runtime));
     await service.bindTurnHistory(runtime);
     await owner.submit(async () => {
-      inbox.bindTurn(runtime.historyBinding, true);
+      inbox.bindTurn(runtime.settlement.binding, true);
       runtime.promptStarted = true;
     });
     await Effect.runPromise(handle.setPhase('prompting'));
@@ -245,6 +250,13 @@ async function replay(status, order, newer) {
     );
     await Effect.runPromise(handle.release());
     assert.equal(sql.activeExecution('w', 's'), undefined);
+    assert.equal(
+      await independent(service.repairTurnHistory('s', doc)),
+      'retry',
+      'RetryBusyLease: a contended repair lost its wake'
+    );
+    assert.deepEqual(inbox.pendingTurns('s'), [decision]);
+    leaseBusy = false;
     await independent(
       assert.rejects(service.repairTurnHistory('s', doc), /Injected write failure/)
     );

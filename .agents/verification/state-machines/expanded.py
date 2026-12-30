@@ -93,6 +93,7 @@ def main():
   ('decision-replay.mjs','unsafe-negative-ack','NoFailedReplay'),
   ('turn-replay.mjs','index-stop','ProjectionIndependent'),
   ('turn-replay.mjs','index-repair','ProjectionIndependent'),
+  ('turn-replay.mjs','drop-busy','RetryBusyLease'),
   ('turn-replay.mjs','replace-outcome','FirstOutcomeWins'),
   ('turn-replay.mjs','clear-successor','PreserveSuccessor')]:
   mutation=subprocess.run(['node',str(here/file),str(root),str(args.tools),variant],capture_output=True,text=True,timeout=60)

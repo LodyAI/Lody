@@ -56,7 +56,7 @@ Inbox 不在每个客户端各执行一份。其他设备通过正文同步、�
 - 投递模型拆分两客户端的正文、RPC、凭据与激活到达，检查失败身份不复活，以及另一输入在永久分区下的进展。
 - 回复模型检查回调不返回时的限时放行、存活回调补齐元数据、结束后取消迟到写入；进展不假定用户最终按 Stop。
 - 真实 Effect/SQLite 回放包含局部写入失败、336 种 Stop/新输入/安全 epoch 交错、取消与投递选择。助手条目回放执行完整 MessageHandler 方法，检查超时后的作者、模型、关联输入和时间戳，以及结束后不重新打开条目。
-- [收尾模型](../skills/verify-session-execution/TurnSettlement.tla)分别检查取消、终态补写和新一轮状态保护。18 组源码回放执行实际的 Stop、Inbox 和补写逻辑。首次写回失败后重新打开 SQLite，核对结果没有被覆盖，旧输入也不能再次启动。回放使用模拟历史端口，[原生回归测试](../../apps/cli/tests/roost-session-backend-contract-queries-part-2.test.ts)另行覆盖真实 Roost 索引阻塞。
+- [收尾模型](../skills/verify-session-execution/TurnSettlement.tla)分别检查取消、终态补写和新一轮状态保护。18 组源码回放执行实际的 Stop、Inbox 和补写逻辑。先验证重写锁被占用时会要求重试，再让首次写回失败并重新打开 SQLite，核对结果没有被覆盖，旧输入也不能再次启动。回放使用模拟历史端口，[原生回归测试](../../apps/cli/tests/roost-session-backend-contract-queries-part-2.test.ts)另行覆盖真实 Roost 索引阻塞。
 - 负对照故意让取消或补写等待索引，覆盖已确定的结果，清掉新一轮处理标记，或恢复扫描阻塞、丢恢复记录、越过启动检查、失败身份复活、等待死锁、迟到写入或超时误取消；校验器必须抓住这些错误。
 
 ```sh
