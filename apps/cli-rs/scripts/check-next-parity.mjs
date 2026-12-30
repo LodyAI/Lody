@@ -10,10 +10,29 @@ const { chromium } = createRequire(new URL('../../../e2e/package.json', import.m
   '@playwright/test'
 );
 const cwd = resolve(import.meta.dirname, '..');
+const quick = process.argv.includes('--quick');
+const quickTargetDir = join(cwd, 'target', 'next-quick');
+const env = quick
+  ? {
+      ...process.env,
+      CARGO_TARGET_DIR: quickTargetDir,
+      CARGO_BUILD_BUILD_DIR: quickTargetDir,
+    }
+  : process.env;
+const cargoConfig = quick
+  ? [
+      '--config',
+      'profile.dev.package."*".opt-level=0',
+      '--config',
+      'profile.dev.debug="line-tables-only"',
+      '--config',
+      'profile.test.debug="line-tables-only"',
+    ]
+  : [];
 const example = ['--locked', '-p', 'lody-app-service', '--example', 'next_trace'];
 const target = 'wasm32-unknown-unknown';
-const run = (tool, args) =>
-  execFileSync(tool, args, { cwd, stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8' });
+const run = (tool, args, stdio = ['ignore', 'pipe', 'inherit']) =>
+  execFileSync(tool, args, { cwd, env, stdio, encoding: 'utf8' });
 
 async function browserTrace(dir) {
   const browser = await chromium.launch({
@@ -50,9 +69,26 @@ async function browserTrace(dir) {
   }
 }
 
-const native = JSON.parse(run('cargo', ['run', ...example]));
+if (quick) {
+  run(
+    'cargo',
+    [
+      ...cargoConfig,
+      'test',
+      '--locked',
+      '-p',
+      'lody-app-protocol',
+      '-p',
+      'lody-client-sdk',
+      '-p',
+      'lody-app-service',
+    ],
+    ['ignore', 'inherit', 'inherit']
+  );
+}
+const native = JSON.parse(run('cargo', [...cargoConfig, 'run', ...example]));
 if (!Array.isArray(native) || !native.length) throw new Error('Missing native trace steps');
-run('cargo', ['build', ...example, '--target', target]);
+run('cargo', [...cargoConfig, 'build', ...example, '--target', target]);
 const { target_directory } = JSON.parse(
   run('cargo', ['metadata', '--locked', '--no-deps', '--format-version', '1'])
 );

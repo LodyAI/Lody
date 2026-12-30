@@ -26,7 +26,8 @@ Rust CLI (`lody`), execution daemon (`lodyd`), and black-box business conformanc
 The A1 experiment runs a conversation through the shared Rust SDK and service core. It has a separate typed entry in [`lody_app_protocol::next`](crates/lody-app-protocol/src/next.rs). Desktop still uses its v1 handshake, router and storage. See the [architecture proposal](../../.agents/notes/proposed/architecture/2026-12-30-lody-next-architecture.md) ([中文](../../.agents/notes/proposed/architecture/2026-12-30-lody-next-architecture.zh.md)).
 
 - [`lody-client-sdk`](crates/lody-client-sdk/src/lib.rs) owns per-window call IDs, displayed pages, UTF-8 patch application, acknowledgements, refresh and clearing. Install one connection per authenticated window generation. Retire the old channel before processing a new generation. A failed observation drops its projection. Draft retention depends on display rights, including revocation, independently of that read failure.
-- [`lody-app-service`](crates/lody-app-service/src/lib.rs) owns authorization checks, local subscriptions, flow control and [input recovery decisions](crates/lody-app-service/src/delivery.rs). Hosts supply verified authority and a bounded local history lease. A busy refresh waits for a host timer. An unconfirmed refresh waits for renewed evidence on the same scope. Forward `RefreshError::Invalidated` immediately to every holder of the scope, using reserved control capacity even when the data queue is full.
+- [`lody-app-service`](crates/lody-app-service/src/lib.rs) owns authorization checks, local subscriptions, flow control and [input recovery decisions](crates/lody-app-service/src/delivery.rs). A busy refresh waits for a host timer. An unconfirmed refresh waits for renewed evidence on the same scope. Forward `RefreshError::Invalidated` immediately to every holder of the scope, using reserved control capacity even when the data queue is full.
+- Open a [history window](../../specs/rust-app-server-views.md#8-example-of-moving-a-watch-between-history-anchors) with `Window::tail(30, 32768)`. Use `Connection::observe` to follow it and `Connection::read` for one-shot pages. Keep the query and budgets when passing the returned `before` or `after` cursor. Invalidate pending reads along with watches. A [local adapter](crates/lody-app-service/src/history.rs) seeks the nearest visible row, validates the cursor against the pinned index and supplies a bounded iterator in scan order. The service returns display order without asking for a total.
 - Only the test harness links both crates. It supplies synthetic users, grants, receipt evidence and a local page. Real persistence, deduplication, scheduled retries, remote sync, cloud custody and the Desktop transport are later integration work. The browser comparison grants no access to keys or live workspaces.
 - The [A2 inventory](A2-INTEROP-INVENTORY.md) covers local data ownership, handoff and retry rules. Both local CLIs can read a running Rust daemon with `session history <id> --workspace local --limit 50 --json`. While `hasMore` is true, pass the returned `nextCursor` as `--cursor` to request older entries. The final page can be shorter than `total`. Keep the cursor scoped to its session. Use `--all` separately for bounded full reads.
 
@@ -37,6 +38,8 @@ rustup target add wasm32-unknown-unknown
 cargo test --locked --manifest-path apps/cli-rs/Cargo.toml -p lody-app-protocol -p lody-client-sdk -p lody-app-service -p lody-arch-check
 node apps/cli-rs/scripts/check-next-parity.mjs
 ```
+
+During iteration, `node apps/cli-rs/scripts/check-next-parity.mjs --quick` runs the protocol, SDK and service tests plus the same browser comparison with unoptimized dependencies and line tables. It reuses `apps/cli-rs/target/next-quick` inside this checkout. Keep Cargo target and build directories private to each worktree, even for identical package names. Share the compiler cache instead. Run the normal checks above for acceptance, including the architecture gate.
 
 The same [example](crates/lody-app-service/examples/next_trace.rs) runs natively and as Wasm in offline Chromium. It checks each expected step before comparing the traces. A change to either side should also exercise failure followed by another independent request in the [history](crates/lody-app-service/tests/history.rs) or [delivery](crates/lody-app-service/src/delivery/tests.rs) suite.
 
@@ -397,6 +400,8 @@ LODY_CONFORMANCE_CANDIDATE_BIN="apps/cli-rs/target/debug/lody" \
 ```
 
 ### Local history handoff
+
+For a fast Unix run, use `bash apps/cli-rs/scripts/check-next-handoff.sh` in a checkout without whitespace in its path. This rebuilds the Node CLI while Cargo prepares the local CLI and the test harness in separate worktree-local directories. It checks that the named scenario actually ran. Each Cargo process uses up to six jobs by default. On a large host, set `CARGO_BUILD_JOBS` to a per-process budget. The script disables dependency optimizations and debug info for this run.
 
 From the repository root, use absolute paths for both targets. The harness runs in temporary projects. This scenario starts Rust, checks both CLI pagers, opens the same data in Node, continues the conversation in Rust and checks all three turns in Node.
 
