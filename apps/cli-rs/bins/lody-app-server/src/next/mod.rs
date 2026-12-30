@@ -20,6 +20,7 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use self::source::Cursors;
+pub(crate) use self::source::ListRegistry;
 use crate::router::AppServerState;
 
 const CAPS: Capabilities = Capabilities {
@@ -61,7 +62,7 @@ pub(crate) struct Connection {
     cancel: CancellationToken,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Owner {
     ws: WorkspaceId,
     user: UserId,
@@ -101,14 +102,14 @@ struct Host {
     cancel: CancellationToken,
     watches: Mutex<HashMap<u32, watch::Handle>>,
     cursors: Arc<Mutex<Cursors>>,
-    list_index: Arc<Mutex<Option<source::ListIndex>>>,
+    list_index: Mutex<Option<Arc<source::ListIndex>>>,
 }
 
 impl Connection {
     pub(crate) fn close(&self) {
         self.cancel.cancel();
         if let Some(host) = self.host.get() {
-            host.watches.lock().clear();
+            host.release_views();
         }
     }
 
@@ -134,6 +135,7 @@ impl Connection {
                             .await
                             .map_err(port)?;
                         let meta = window.next_meta(&owner.ws).await.map_err(port)?;
+                        let lists = server.next_lists.acquire(&owner, &meta);
                         let host = Arc::new(Host {
                             scope: ScopeId(uuid::Uuid::new_v4().as_fields().0),
                             owner,
@@ -144,7 +146,7 @@ impl Connection {
                             cancel: self.cancel.child_token(),
                             watches: Mutex::default(),
                             cursors: Arc::default(),
-                            list_index: Arc::default(),
+                            list_index: Mutex::new(Some(lists)),
                         });
                         host.verify().await?;
                         Ok::<_, Error>(host)
@@ -274,12 +276,16 @@ impl Host {
         });
     }
 
+    fn release_views(&self) {
+        self.watches.lock().clear();
+        self.cursors.lock().clear();
+        self.list_index.lock().take();
+    }
+
     fn revoke(&self) {
         if !self.cancel.is_cancelled() {
             self.cancel.cancel();
-            self.watches.lock().clear();
-            self.cursors.lock().clear();
-            self.list_index.lock().take();
+            self.release_views();
             self.notify(Notice::Invalidated(Invalidation {
                 scope_id: self.scope,
             }));
@@ -301,15 +307,19 @@ impl Host {
     }
 
     fn session(&self, id: &SessionId) -> Result<serde_json::Map<String, Value>, Error> {
-        let meta = self
-            .meta
-            .session(&id.0)
-            .map_err(port)?
-            .ok_or(Error::Unauthorized)?;
+        self.session_header(id).map(|(_, m)| m)
+    }
+
+    fn session_header(
+        &self,
+        id: &SessionId,
+    ) -> Result<(u64, serde_json::Map<String, Value>), Error> {
+        let (revision, meta) = self.meta.session(&id.0).map_err(port)?;
+        let meta = meta.ok_or(Error::Unauthorized)?;
         if !list::visible(&id.0, &meta, &self.owner.user.0, &self.owner.machine.0) {
             return Err(Error::Unauthorized);
         }
-        Ok(meta)
+        Ok((revision, meta))
     }
 
     fn target(&self, sid: SessionId) -> Target {
@@ -395,8 +405,8 @@ impl Host {
                     // let the first watch or send race the shared projection. The outer
                     // deadline and cancellation bound this wait even on a failed source.
                     loop {
-                        let rev = self.meta.revision();
-                        if self.meta.session(&sid.0).map_err(port)?.is_some() {
+                        let (rev, session) = self.meta.session(&sid.0).map_err(port)?;
+                        if session.is_some() {
                             break;
                         }
                         self.meta.changed(rev).await.map_err(port)?;

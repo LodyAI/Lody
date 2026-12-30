@@ -173,6 +173,8 @@ pub fn build_server_state_with_data_dir_and_ports(
         data_dir,
         #[cfg(feature = "desktop-next")]
         desktop_next_allowed: false,
+        #[cfg(feature = "desktop-next")]
+        next_lists: Default::default(),
         tokens,
         coordinator,
         ports,

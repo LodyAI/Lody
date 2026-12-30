@@ -4,6 +4,9 @@ use chrono::DateTime;
 use lody_app_protocol::next::*;
 use serde_json::{Map, Value};
 use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::ops::Bound;
+use std::sync::Arc;
 
 const MAX_TITLE_BYTES: usize = 256;
 const MAX_ID_BYTES: usize = 128;
@@ -97,56 +100,114 @@ fn extract_project(meta: &Map<String, Value>) -> (Option<&str>, Option<&str>) {
     }
 }
 
-/// Projects a visible flat session Meta row into a protocol [`Message`], applying `filter`.
-/// Child sessions are excluded. Call [`visible`] first.
-pub(super) fn row(id: &str, obj: &Map<String, Value>, filter: &SessionFilter) -> Option<Message> {
-    if non_empty_str(obj, "parentSessionId").is_some()
-        || non_empty_str(obj, "parentConversationId").is_some()
-    {
-        return None;
+/// Keep a single bounded display row for all sorts and filters. Only rows
+/// whose labels were clipped need extra strings to preserve exact matching.
+#[derive(PartialEq, Eq)]
+pub(super) struct Candidate {
+    message: Arc<Message>,
+    full: Option<Box<Labels>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Labels {
+    title: String,
+    project_id: Option<String>,
+    project_name: Option<String>,
+    machine: String,
+}
+
+fn normalize(filter: &mut SessionFilter) {
+    let trimmed = |s: &Option<String>| {
+        s.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    filter.machine_id = trimmed(&filter.machine_id);
+    filter.project_id = trimmed(&filter.project_id);
+    filter.status = trimmed(&filter.status).map(|s| s.to_ascii_lowercase());
+    filter.search = filter.search.trim().to_lowercase();
+}
+
+impl Candidate {
+    /// Call only after owner/authority checks. Child sessions have their own
+    /// header, but do not appear in the top-level conversation list.
+    pub(super) fn new(id: &str, obj: &Map<String, Value>) -> Option<Self> {
+        if non_empty_str(obj, "parentSessionId").is_some()
+            || non_empty_str(obj, "parentConversationId").is_some()
+        {
+            return None;
+        }
+        let message = Arc::new(header(id, obj)?);
+        let machine = non_empty_str(obj, "machineId")?;
+        let title = non_empty_str(obj, "title").unwrap_or(id);
+        let (project_id, project_name) = extract_project(obj);
+        let clipped = title.len() > MAX_TITLE_BYTES
+            || machine.len() > MAX_ID_BYTES
+            || project_id.is_some_and(|id| id.len() > MAX_PROJECT_BYTES)
+            || project_name.is_some_and(|n| n.len() > MAX_PROJECT_BYTES);
+        let full = clipped.then(|| {
+            Box::new(Labels {
+                title: title.to_owned(),
+                project_id: project_id.map(str::to_owned),
+                project_name: project_name.map(str::to_owned),
+                machine: machine.to_owned(),
+            })
+        });
+        Some(Self { message, full })
     }
-    project(id, obj, filter)
+
+    pub(super) fn select(&self, filter: &SessionFilter) -> Option<Arc<Message>> {
+        let Some(RowDetail::Session {
+            machine_id,
+            project_id,
+            project_name,
+            status,
+            archived,
+            ..
+        }) = &self.message.detail
+        else {
+            return None;
+        };
+        let (title, machine, pid, name) = match &self.full {
+            Some(labels) => (
+                labels.title.as_str(),
+                labels.machine.as_str(),
+                labels.project_id.as_deref(),
+                labels.project_name.as_deref(),
+            ),
+            None => (
+                self.message.body.as_str(),
+                machine_id.as_str(),
+                project_id.as_deref(),
+                project_name.as_deref(),
+            ),
+        };
+        if *archived != filter.archived
+            || filter.machine_id.as_deref().is_some_and(|v| v != machine)
+            || filter.project_id.as_deref().is_some_and(|v| Some(v) != pid)
+            || filter
+                .status
+                .as_deref()
+                .is_some_and(|v| !v.eq_ignore_ascii_case(status))
+            || (!filter.search.is_empty()
+                && ![Some(title), pid, name]
+                    .into_iter()
+                    .flatten()
+                    .any(|label| label.to_lowercase().contains(&filter.search)))
+        {
+            return None;
+        }
+        Some(self.message.clone())
+    }
 }
 
 pub(super) fn header(id: &str, obj: &Map<String, Value>) -> Option<Message> {
-    project(
-        id,
-        obj,
-        &SessionFilter {
-            archived: archived(obj),
-            ..SessionFilter::default()
-        },
-    )
-}
-
-fn project(id: &str, obj: &Map<String, Value>, filter: &SessionFilter) -> Option<Message> {
     let machine_id = non_empty_str(obj, "machineId")?;
-    if let Some(req_mid) = filter
-        .machine_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && req_mid != machine_id
-    {
-        return None;
-    }
     let raw_status = status_str(obj.get("status"));
     let archived = archived(obj);
-    if archived != filter.archived {
-        return None;
-    }
-
     let (raw_project_id, raw_project_name) = extract_project(obj);
-    if let Some(req_pid) = filter
-        .project_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && raw_project_id != Some(req_pid)
-    {
-        return None;
-    }
-
+    let raw_title = non_empty_str(obj, "title").unwrap_or(id);
     let active_turn_raw = non_empty_str(obj, "processingUserMsgId");
     let status = if archived {
         "archived".to_string()
@@ -160,27 +221,6 @@ fn project(id: &str, obj: &Map<String, Value>, filter: &SessionFilter) -> Option
             Some(other) => truncate_utf8(other, MAX_STATUS_BYTES),
         }
     };
-    if let Some(req_status) = filter
-        .status
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && !status.eq_ignore_ascii_case(req_status)
-    {
-        return None;
-    }
-
-    let raw_title = non_empty_str(obj, "title").unwrap_or(id);
-    let needle = filter.search.trim().to_lowercase();
-    if !needle.is_empty() {
-        let title_hit = raw_title.to_lowercase().contains(&needle);
-        let project_name_hit = raw_project_name.is_some_and(|p| p.to_lowercase().contains(&needle));
-        let project_id_hit = raw_project_id.is_some_and(|p| p.to_lowercase().contains(&needle));
-        if !title_hit && !project_name_hit && !project_id_hit {
-            return None;
-        }
-    }
-
     let created_at = parse_timestamp_ms(obj.get("createdAt")).unwrap_or(0);
     let updated_at = parse_timestamp_ms(obj.get("lastMessageAt"))
         .or_else(|| parse_timestamp_ms(obj.get("updatedAt")))
@@ -270,10 +310,231 @@ pub(super) fn order(a: &Message, b: &Message, sort: SessionSort, group: SessionG
         .then_with(by_id)
 }
 
+struct OrderedEntry {
+    sort: SessionSort,
+    group: SessionGroup,
+    message: Arc<Message>,
+}
+
+impl PartialEq for OrderedEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for OrderedEntry {}
+
+impl PartialOrd for OrderedEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrderedEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // A tree always has one ordering. Keep Ord total even across trees.
+        (self.sort as u8, self.group as u8)
+            .cmp(&(other.sort as u8, other.group as u8))
+            .then_with(|| order(&self.message, &other.message, self.sort, self.group))
+    }
+}
+
+/// Incremental single-query ordered session set backed by `BTreeSet` + `HashMap`.
+///
+/// Updates run in O(log N) and share each [`Message`] via [`Arc`] between the set and index.
+pub(super) struct Ordered {
+    sort: SessionSort,
+    group: SessionGroup,
+    entries: BTreeSet<Arc<OrderedEntry>>,
+    by_id: HashMap<String, Arc<OrderedEntry>>,
+}
+
+impl Ordered {
+    pub(super) fn new(sort: SessionSort, group: SessionGroup) -> Self {
+        Self {
+            sort,
+            group,
+            entries: BTreeSet::new(),
+            by_id: HashMap::new(),
+        }
+    }
+
+    /// Inserts, replaces, or removes a row (`row.id.0` must equal `id`, as produced by [`Candidate`]).
+    ///
+    /// Returns `true` only when membership or the rendered [`Message`] changed.
+    pub(super) fn update(&mut self, id: &str, row: Option<Arc<Message>>) -> bool {
+        if self.by_id.get(id).map(|entry| &entry.message) == row.as_ref() {
+            return false;
+        }
+        // Even a payload-only change must replace the value at the old key.
+        if let Some(old) = self.by_id.remove(id) {
+            self.entries.remove(&old);
+        }
+        if let Some(message) = row {
+            let entry = Arc::new(OrderedEntry {
+                sort: self.sort,
+                group: self.group,
+                message,
+            });
+            self.entries.insert(entry.clone());
+            self.by_id.insert(id.to_owned(), entry);
+        }
+        true
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// The anchor is exclusive. Seek by stable id, never by ordinal position.
+    pub(super) fn page(
+        &self,
+        anchor: Option<&str>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Vec<(Message, bool, bool)>, Error> {
+        let edge = match anchor {
+            Some(id) => Bound::Excluded(self.by_id.get(id).ok_or(Error::Stale)?),
+            None => Bound::Unbounded,
+        };
+        let first = self.entries.first();
+        let last = self.entries.last();
+        let project = |entry: &Arc<OrderedEntry>| {
+            let older = last.is_some_and(|e| !Arc::ptr_eq(e, entry));
+            let newer = first.is_some_and(|e| !Arc::ptr_eq(e, entry));
+            ((*entry.message).clone(), older, newer)
+        };
+        Ok(if reverse {
+            self.entries
+                .range::<Arc<OrderedEntry>, _>((edge, Bound::Unbounded))
+                .take(limit)
+                .map(project)
+                .collect()
+        } else {
+            self.entries
+                .range::<Arc<OrderedEntry>, _>((Bound::Unbounded, edge))
+                .rev()
+                .take(limit)
+                .map(project)
+                .collect()
+        })
+    }
+}
+
+/// A single owner projection feeds a bounded working set of sorted views.
+/// Full Meta is visited only for the first snapshot or a gap in the ID log.
+#[derive(Default)]
+pub(super) struct Catalog {
+    pub(super) through: Option<u64>,
+    sessions: HashMap<String, Candidate>,
+    recent: VecDeque<View>,
+}
+
+pub(super) struct View {
+    filter: SessionFilter,
+    pub(super) rows: Ordered,
+    // A new Meta cut can leave this query unchanged. Preserve its cursors.
+    pub(super) revision: u64,
+}
+
+impl Catalog {
+    pub(super) fn advance(&mut self, cut: u64, changes: Vec<(String, Option<Candidate>)>) -> usize {
+        let mut changed = 0;
+        for (id, next) in changes {
+            if self.sessions.get(&id) == next.as_ref() {
+                continue;
+            }
+            for view in &mut self.recent {
+                let message = next
+                    .as_ref()
+                    .and_then(|session| session.select(&view.filter));
+                if view.rows.update(&id, message) {
+                    view.revision = cut;
+                }
+            }
+            if let Some(row) = next {
+                self.sessions.insert(id, row);
+            } else {
+                self.sessions.remove(&id);
+            }
+            changed += 1;
+        }
+        self.through = Some(cut);
+        changed
+    }
+
+    /// A new filter reads projected labels only. While typing a more specific
+    /// search, even this pass can start from the smallest covered result set.
+    pub(super) fn select(
+        &mut self,
+        mut filter: SessionFilter,
+        sort: SessionSort,
+        group: SessionGroup,
+    ) -> Result<(&View, usize), Error> {
+        const RECENT_QUERIES: usize = 8;
+        normalize(&mut filter);
+        let mut examined = 0usize;
+        let view = if let Some(i) = self
+            .recent
+            .iter()
+            .position(|v| v.filter == filter && v.rows.sort == sort && v.rows.group == group)
+        {
+            self.recent.remove(i).ok_or(Error::Busy)?
+        } else {
+            let mut rows = Ordered::new(sort, group);
+            let mut consider = |id: &str, candidate: &Candidate| {
+                examined += 1;
+                if let Some(message) = candidate.select(&filter) {
+                    rows.update(id, Some(message));
+                }
+            };
+            let narrower = self
+                .recent
+                .iter()
+                .filter(|v| {
+                    let other = &v.filter;
+                    other.archived == filter.archived
+                        && (other.machine_id.is_none() || other.machine_id == filter.machine_id)
+                        && (other.project_id.is_none() || other.project_id == filter.project_id)
+                        && (other.status.is_none() || other.status == filter.status)
+                        && filter.search.contains(&other.search)
+                })
+                .min_by_key(|v| v.rows.len());
+            if let Some(prior) = narrower {
+                for id in prior.rows.by_id.keys() {
+                    if let Some(candidate) = self.sessions.get(id) {
+                        consider(id, candidate);
+                    }
+                }
+            } else {
+                for (id, candidate) in &self.sessions {
+                    consider(id, candidate);
+                }
+            }
+            View {
+                filter,
+                rows,
+                revision: self.through.ok_or(Error::Busy)?,
+            }
+        };
+        self.recent.push_front(view);
+        self.recent.truncate(RECENT_QUERIES);
+        Ok((self.recent.front().ok_or(Error::Busy)?, examined))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn row(id: &str, obj: &Map<String, Value>, filter: &SessionFilter) -> Option<Message> {
+        let mut normalized = filter.clone();
+        normalize(&mut normalized);
+        Candidate::new(id, obj)?
+            .select(&normalized)
+            .map(|msg| (*msg).clone())
+    }
 
     fn base_meta() -> Map<String, Value> {
         json!({
@@ -454,5 +715,404 @@ mod tests {
         items.sort_by(|a, b| order(a, b, SessionSort::Updated, SessionGroup::Status));
         let ids: Vec<_> = items.iter().map(|m| m.id.0.as_str()).collect();
         assert_eq!(ids, vec!["s-d", "s-b", "s-a", "s-c"]);
+    }
+
+    fn session_meta(
+        title: &str,
+        proj: Option<&str>,
+        status: &str,
+        upd: i64,
+        crt: i64,
+        is_archived: bool,
+    ) -> Map<String, Value> {
+        let mut m = base_meta();
+        for (k, v) in [
+            ("title", json!(title)),
+            ("lastMessageAt", json!(upd)),
+            ("createdAt", json!(crt)),
+            ("isArchived", json!(is_archived)),
+            ("status", json!({ "type": status })),
+        ] {
+            m.insert(k.into(), v);
+        }
+        match proj {
+            Some(p) => {
+                m.insert(
+                    "project".into(),
+                    json!({ "kind": "local", "localProjectId": p, "name": p }),
+                );
+            }
+            None => {
+                m.remove("project");
+            }
+        }
+        m
+    }
+
+    fn walk_pages(idx: &Ordered, exp: &[Message], reverse: bool) -> Result<Vec<Message>, Error> {
+        let mut out = if reverse {
+            Vec::new()
+        } else {
+            exp.last().cloned().into_iter().collect()
+        };
+        let mut anchor = if reverse {
+            None
+        } else {
+            out.last().map(|m| m.id.0.clone())
+        };
+        while !reverse || out.len() <= exp.len() {
+            let chunk = idx.page(anchor.as_deref(), reverse, 2)?;
+            let Some(&(_, last_older, last_newer)) = chunk.last() else {
+                break;
+            };
+            for (msg, older, newer) in chunk {
+                let pos = if reverse {
+                    out.len()
+                } else {
+                    exp.len().checked_sub(out.len() + 1).ok_or(Error::Gap)?
+                };
+                assert_eq!((older, newer), (pos + 1 < exp.len(), pos > 0));
+                out.push(msg);
+            }
+            assert!(out.len() <= exp.len());
+            if !(if reverse { last_older } else { last_newer }) {
+                break;
+            }
+            anchor = out.last().map(|m| m.id.0.clone());
+        }
+        if !reverse {
+            out.reverse();
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn ordered_matches_full_sort_and_bidirectional_pages_across_mutations() -> Result<(), Error> {
+        use std::collections::BTreeMap;
+
+        let filter = SessionFilter {
+            search: "item".into(),
+            machine_id: Some("m-1".into()),
+            ..empty_filter()
+        };
+        let mut indexes: Vec<_> = [
+            (SessionSort::Updated, SessionGroup::None),
+            (SessionSort::Created, SessionGroup::None),
+            (SessionSort::Title, SessionGroup::None),
+            (SessionSort::Updated, SessionGroup::Project),
+            (SessionSort::Title, SessionGroup::Status),
+        ]
+        .into_iter()
+        .map(|(s, g)| (s, g, Ordered::new(s, g)))
+        .collect();
+        let mut metas = BTreeMap::new();
+
+        let apply = |metas: &mut BTreeMap<String, Map<String, Value>>,
+                     indexes: &mut [(SessionSort, SessionGroup, Ordered)],
+                     rows: &[(&str, Option<Map<String, Value>>)]| {
+            for (id, next) in rows {
+                let proj = next.as_ref().and_then(|m| row(id, m, &filter));
+                match next {
+                    Some(m) => {
+                        metas.insert((*id).into(), m.clone());
+                    }
+                    None => {
+                        metas.remove(*id);
+                    }
+                }
+                for (_, _, idx) in indexes.iter_mut() {
+                    let _changed = idx.update(id, proj.clone().map(Arc::new));
+                }
+            }
+        };
+        let check = |metas: &BTreeMap<String, Map<String, Value>>,
+                     indexes: &[(SessionSort, SessionGroup, Ordered)]|
+         -> Result<(), Error> {
+            for (sort, group, idx) in indexes {
+                let mut exp: Vec<_> = metas
+                    .iter()
+                    .filter_map(|(id, m)| row(id, m, &filter))
+                    .collect();
+                exp.sort_by(|a, b| order(a, b, *sort, *group));
+                assert_eq!(walk_pages(idx, &exp, true)?, exp);
+                if !exp.is_empty() {
+                    assert_eq!(walk_pages(idx, &exp, false)?, exp);
+                }
+            }
+            Ok(())
+        };
+
+        let seed = [
+            (
+                "s-c",
+                Some(session_meta("Item zebra", None, "idle", 100, 300, false)),
+            ),
+            (
+                "s-b",
+                Some(session_meta(
+                    "Item Beta",
+                    Some("alpha"),
+                    "running",
+                    200,
+                    100,
+                    false,
+                )),
+            ),
+            (
+                "s-a",
+                Some(session_meta(
+                    "item beta",
+                    Some("alpha"),
+                    "idle",
+                    200,
+                    100,
+                    false,
+                )),
+            ),
+            (
+                "s-d",
+                Some(session_meta(
+                    "Item Alpha",
+                    Some("zeta"),
+                    "waiting_permission",
+                    200,
+                    200,
+                    false,
+                )),
+            ),
+            (
+                "s-e",
+                Some(session_meta(
+                    "Item gamma",
+                    Some("zeta"),
+                    "error",
+                    50,
+                    200,
+                    false,
+                )),
+            ),
+            (
+                "s-miss",
+                Some(session_meta(
+                    "Other",
+                    Some("alpha"),
+                    "idle",
+                    999,
+                    999,
+                    false,
+                )),
+            ),
+        ];
+        apply(&mut metas, &mut indexes, &seed);
+        check(&metas, &indexes)?;
+
+        let resort = [
+            (
+                "s-c",
+                Some(session_meta(
+                    "Item aaron",
+                    Some("alpha"),
+                    "waiting_permission",
+                    400,
+                    300,
+                    false,
+                )),
+            ),
+            (
+                "s-d",
+                Some(session_meta("Item omega", None, "error", 10, 200, false)),
+            ),
+            (
+                "s-b",
+                Some(session_meta(
+                    "Item beta",
+                    Some("zeta"),
+                    "idle",
+                    200,
+                    100,
+                    false,
+                )),
+            ),
+        ];
+        apply(&mut metas, &mut indexes, &resort);
+        check(&metas, &indexes)?;
+
+        let remove = [
+            ("s-e", None),
+            (
+                "s-a",
+                Some(session_meta(
+                    "item beta",
+                    Some("alpha"),
+                    "idle",
+                    200,
+                    100,
+                    true,
+                )),
+            ),
+        ];
+        apply(&mut metas, &mut indexes, &remove);
+        check(&metas, &indexes)?;
+        for (_, _, idx) in &indexes {
+            assert!(idx.page(Some("s-e"), true, 2).is_err());
+            assert!(idx.page(Some("s-a"), false, 2).is_err());
+        }
+
+        let revive = [
+            (
+                "s-a",
+                Some(session_meta(
+                    "Item beta",
+                    Some("alpha"),
+                    "running",
+                    400,
+                    50,
+                    false,
+                )),
+            ),
+            (
+                "s-f",
+                Some(session_meta(
+                    "Item beta",
+                    Some("alpha"),
+                    "running",
+                    400,
+                    50,
+                    false,
+                )),
+            ),
+        ];
+        apply(&mut metas, &mut indexes, &revive);
+        check(&metas, &indexes)
+    }
+
+    #[test]
+    fn catalog_caches_narrows_and_advances_revisions_with_clipped_labels() -> Result<(), Error> {
+        let cand = |id: &str, title: &str, pid: &str, upd: i64| {
+            let m = session_meta(title, Some(pid), "idle", upd, 1_767_225_600_000, false);
+            (id.to_owned(), Candidate::new(id, &m))
+        };
+        let ids = |view: &View| -> Result<Vec<String>, Error> {
+            Ok(view
+                .rows
+                .page(None, true, 10)?
+                .into_iter()
+                .map(|(m, _, _)| m.id.0)
+                .collect())
+        };
+        let q = |catalog: &mut Catalog,
+                 f: &SessionFilter|
+         -> Result<(u64, usize, Vec<String>), Error> {
+            let (v, n) = catalog.select(f.clone(), SessionSort::Updated, SessionGroup::None)?;
+            Ok((v.revision, n, ids(v)?))
+        };
+
+        let long_title = format!("{} tail-needle", "x".repeat(MAX_TITLE_BYTES + 20));
+        let long_pid = "p".repeat(MAX_PROJECT_BYTES + 16);
+        let all_f = empty_filter();
+        let alpha_f = SessionFilter {
+            search: "  ALPHA ".into(),
+            ..empty_filter()
+        };
+        let narrow_f = SessionFilter {
+            search: "alpha two".into(),
+            ..empty_filter()
+        };
+        let tail_f = SessionFilter {
+            search: "TAIL-NEEDLE".into(),
+            ..empty_filter()
+        };
+        let proj_f = SessionFilter {
+            project_id: Some(long_pid.clone()),
+            ..empty_filter()
+        };
+
+        let mut catalog = Catalog::default();
+        assert_eq!(q(&mut catalog, &all_f).err(), Some(Error::Busy));
+
+        let seed = vec![
+            cand("s-1", "alpha one", "proj-a", 100),
+            cand("s-2", "alpha two", "proj-a", 200),
+            cand("s-3", "beta three", "proj-b", 300),
+            cand("s-4", &long_title, &long_pid, 400),
+            cand("s-5", "gamma five", "proj-c", 500),
+        ];
+        assert_eq!(catalog.advance(1, seed), 5);
+
+        let (rev, examined, all_ids) = q(&mut catalog, &all_f)?;
+        assert_eq!((rev, examined, all_ids.len()), (1, 5, 5));
+        assert_eq!(
+            q(&mut catalog, &alpha_f)?,
+            (1, 5, vec!["s-2".into(), "s-1".into()])
+        );
+        // Second window reading the same cached view examines zero candidates.
+        assert_eq!(
+            q(&mut catalog, &alpha_f)?,
+            (1, 0, vec!["s-2".into(), "s-1".into()])
+        );
+        // Narrower search scans only `alpha`'s 2 rows instead of all 5.
+        assert_eq!(q(&mut catalog, &narrow_f)?, (1, 2, vec!["s-2".into()]));
+        // Clipped title suffix and over-length project ID still match exactly.
+        assert_eq!(q(&mut catalog, &tail_f)?.2, vec!["s-4".to_string()]);
+        assert_eq!(q(&mut catalog, &proj_f)?.2, vec!["s-4".to_string()]);
+
+        // Identical projection keeps every cached view's revision unchanged.
+        assert_eq!(
+            catalog.advance(2, vec![cand("s-1", "alpha one", "proj-a", 100)]),
+            0
+        );
+        for f in [&all_f, &alpha_f, &narrow_f, &tail_f, &proj_f] {
+            let (rev, examined, _) = q(&mut catalog, f)?;
+            assert_eq!((rev, examined), (1, 0));
+        }
+        // Deleting a row filtered out of other views advances only `all`.
+        assert_eq!(catalog.advance(3, vec![("s-5".into(), None)]), 1);
+        assert_eq!(q(&mut catalog, &all_f)?.0, 3);
+        for f in [&alpha_f, &narrow_f, &tail_f, &proj_f] {
+            assert_eq!(q(&mut catalog, f)?.0, 1);
+        }
+        // Updating s-1 re-sorts `alpha`, adds it to `narrow`, and leaves unrelated views at rev 1.
+        assert_eq!(
+            catalog.advance(4, vec![cand("s-1", "alpha two updated", "proj-a", 600)]),
+            1
+        );
+        assert_eq!(
+            q(&mut catalog, &alpha_f)?,
+            (4, 0, vec!["s-1".into(), "s-2".into()])
+        );
+        assert_eq!(
+            q(&mut catalog, &narrow_f)?,
+            (4, 0, vec!["s-1".into(), "s-2".into()])
+        );
+        assert_eq!(q(&mut catalog, &tail_f)?.0, 1);
+        assert_eq!(q(&mut catalog, &proj_f)?.0, 1);
+
+        // Tightening several filters reuses the smallest covered set.
+        let scoped = SessionFilter {
+            project_id: Some(" proj-a ".into()),
+            status: Some(" RUNNING ".into()),
+            ..alpha_f.clone()
+        };
+        assert_eq!(q(&mut catalog, &scoped)?, (4, 2, vec![]));
+        let canonical = SessionFilter {
+            project_id: Some("proj-a".into()),
+            status: Some("running".into()),
+            ..alpha_f.clone()
+        };
+        assert_eq!(q(&mut catalog, &canonical)?, (4, 0, vec![]));
+
+        // Selecting 8 new queries evicts older views; re-fetching `alpha` rebuilds accurately.
+        for i in 0..8 {
+            let f = SessionFilter {
+                search: format!("miss-{i}"),
+                ..empty_filter()
+            };
+            assert!(q(&mut catalog, &f)?.2.is_empty());
+        }
+        assert_eq!(
+            q(&mut catalog, &alpha_f)?,
+            (4, 4, vec!["s-1".into(), "s-2".into()])
+        );
+        Ok(())
     }
 }

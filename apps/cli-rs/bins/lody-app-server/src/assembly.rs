@@ -2747,6 +2747,8 @@ pub async fn build_assembled_server_state(
         data_dir: config.data_dir,
         #[cfg(feature = "desktop-next")]
         desktop_next_allowed,
+        #[cfg(feature = "desktop-next")]
+        next_lists: Default::default(),
         tokens,
         coordinator,
         ports,

@@ -292,6 +292,8 @@ pub struct AppServerState {
     pub data_dir: PathBuf,
     #[cfg(feature = "desktop-next")]
     pub(crate) desktop_next_allowed: bool,
+    #[cfg(feature = "desktop-next")]
+    pub(crate) next_lists: crate::next::ListRegistry,
     pub tokens: Arc<TokenRegistry>,
     pub coordinator: Arc<DesktopHostCoordinator>,
     pub ports: Arc<AppServerPorts>,

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::e2ee::VerifiedNamespaceEncryption;
 use crate::error::map_client_err;
-use crate::rooms::{json_from_wire_value, wire_value_from_json};
+use crate::rooms::{SESSION_DOC_PREFIX, json_from_wire_value, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
 use lody_ports::{ClockPort, DataPlaneRoom, PortError, PortErrorKind, PortResult, WorkspaceId};
 use loro_repo_client::loro_repo_types::repo_meta::RepoMetaSnapshot;
@@ -33,6 +33,7 @@ const MAX_LEGACY_META_SCAN_ATTEMPTS: usize = 16;
 const DOC_BODY_PREFIXES: [&str; 3] = ["m", "f", "ld"];
 const MAX_PATCH_FIELDS: usize = 256;
 const MAX_PATCH_KEY_LEN: usize = 256;
+const MAX_NEXT_LOG_IDS: usize = 4096;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -787,6 +788,76 @@ struct SharedWorkspaceMeta {
     progress_tx: watch::Sender<u64>,
 }
 
+/// Only the last change to each session matters: readers take the current
+/// projection, never replay intermediate states. A long stream of edits to
+/// one session must not evict unrelated changes for a paused second window.
+#[derive(Default)]
+struct NextChangeLog {
+    base_revision: u64,
+    latest: HashMap<Arc<str>, u64>,
+    by_revision: BTreeSet<(u64, Arc<str>)>,
+}
+
+impl NextChangeLog {
+    fn new(current_revision: u64) -> Self {
+        Self {
+            base_revision: current_revision,
+            ..Self::default()
+        }
+    }
+
+    fn reset(&mut self, current_revision: u64) {
+        *self = Self::new(current_revision);
+    }
+
+    fn record(&mut self, revision: u64, doc_ids: &BTreeSet<String>) {
+        let sessions = doc_ids
+            .iter()
+            .filter(|doc| is_native_session_doc_id(doc))
+            .filter_map(|doc| doc.strip_prefix(SESSION_DOC_PREFIX));
+        for (index, id) in sessions.enumerate() {
+            if index == MAX_NEXT_LOG_IDS {
+                self.reset(revision);
+                return;
+            }
+            let key = if let Some((key, prior)) = self.latest.remove_entry(id) {
+                self.by_revision.remove(&(prior, key.clone()));
+                key
+            } else {
+                Arc::<str>::from(id)
+            };
+            self.latest.insert(key.clone(), revision);
+            self.by_revision.insert((revision, key));
+            if self.latest.len() > MAX_NEXT_LOG_IDS
+                && let Some((expired, key)) = self.by_revision.pop_first()
+            {
+                self.latest.remove(&key);
+                self.base_revision = expired;
+            }
+        }
+    }
+
+    fn since(&self, since: u64, current: u64) -> Option<impl Iterator<Item = &str>> {
+        (self.base_revision..=current).contains(&since).then(|| {
+            self.by_revision
+                .iter()
+                .rev()
+                .take_while(move |(rev, _)| *rev > since)
+                .map(|(_, id)| id.as_ref())
+        })
+    }
+
+    fn changed_since(&self, since: u64, current: u64, id: Option<&str>) -> bool {
+        if !(self.base_revision..=current).contains(&since) {
+            return true;
+        }
+        match id {
+            Some(id) => self.latest.get(id).is_some_and(|rev| *rev > since),
+            None => self.by_revision.last().is_some_and(|(rev, _)| *rev > since),
+        }
+    }
+}
+
 #[derive(Default)]
 struct SharedMetaState {
     projection: MetaProjection,
@@ -797,6 +868,23 @@ struct SharedMetaState {
     failed: Option<String>,
     next_sub_id: u64,
     subscribers: HashMap<u64, mpsc::UnboundedSender<Arc<Value>>>,
+    next_log: Weak<Mutex<NextChangeLog>>,
+}
+
+impl SharedMetaState {
+    fn advance_snapshot(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+        if let Some(log) = self.next_log.upgrade() {
+            log.lock().reset(self.revision);
+        }
+    }
+
+    fn advance_delta(&mut self, doc_ids: &BTreeSet<String>) {
+        self.revision = self.revision.saturating_add(1);
+        if let Some(log) = self.next_log.upgrade() {
+            log.lock().record(self.revision, doc_ids);
+        }
+    }
 }
 
 struct SubscriberGuard {
@@ -1094,7 +1182,7 @@ async fn observe_meta_once(
                     .count();
                 let mut st = shared.state.lock();
                 st.projection.apply_snapshot(&snap, legacy_docs);
-                st.revision = st.revision.saturating_add(1);
+                st.advance_snapshot();
                 st.snapshot_gen = st.snapshot_gen.saturating_add(1);
                 let was_initialized = st.initialized;
                 st.initialized = true;
@@ -1142,7 +1230,7 @@ async fn observe_meta_once(
                     if !doc_ids.is_empty() || !flock_ids.is_empty() {
                         let changed_docs = doc_ids.len();
                         let changed_flocks = flock_ids.len();
-                        st.revision = st.revision.saturating_add(1);
+                        st.advance_delta(&doc_ids);
                         let has_subscribers = !st.subscribers.is_empty();
                         if !has_subscribers {
                             for id in doc_ids {

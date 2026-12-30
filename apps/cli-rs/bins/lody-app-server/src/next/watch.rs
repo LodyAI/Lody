@@ -245,11 +245,21 @@ impl Task<'_> {
                 },
                 meta_change = self.host.meta.changed(*revision), if ready => {
                     meta_change.map_err(port)?;
-                    *revision = self.host.meta.revision();
+                    let target = match &self.request.query {
+                        Query::Session { session_id, .. }
+                        | Query::History { session_id, .. } => Some(session_id.0.as_str()),
+                        Query::Sessions { .. } => None,
+                    };
+                    let (next_rev, changed) = self
+                        .host
+                        .meta
+                        .session_changed_since(*revision, target)
+                        .map_err(port)?;
                     if self.host.check(&self.request.query) != Access::Allowed(self.host.scope) {
                         return Err(Error::Unauthorized);
                     }
-                    events.is_none()
+                    *revision = next_rev;
+                    changed && events.is_none()
                 },
                 event = async {
                     match events.as_mut() {

@@ -1,11 +1,14 @@
 //! Prepare one seek from a verified local snapshot. The portable service
 //! applies the encoded byte budget, including both opaque continuation tokens.
-use super::{Host, list, message, port};
+use super::{Host, Owner, list, message, port};
 use lody_app_protocol::next::*;
 use lody_app_service::{Access, Authority, IndexedMessage, LocalHistory, LocalRead, LocalWindow};
-use lody_client::desktop_workspace::NextRoostPage;
+use lody_client::desktop_workspace::{NextMeta, NextRoostPage};
 use parking_lot::Mutex;
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Weak},
+};
 
 /// Only the two edges that were actually delivered are kept. The connection
 /// owns these tokens. A different window, projection, direction or revision
@@ -23,7 +26,7 @@ struct Cursor {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Anchor {
-    List(usize),
+    List(String),
     History { key: String, include_sibling: bool },
 }
 
@@ -55,12 +58,125 @@ impl Cursors {
     }
 }
 
-/// One ordered set of *ids* per connection. Other filters and new Meta
-/// revisions replace it. Each page re-reads its rows and verifies the revision.
+/// The local Desktop server has one verified owner. Do not pin a window,
+/// repository or projection after its last connected reader has gone away.
+#[derive(Default)]
+pub(crate) struct ListRegistry(Mutex<Weak<ListIndex>>);
+
+impl ListRegistry {
+    pub(super) fn acquire(&self, owner: &Owner, meta: &NextMeta) -> Arc<ListIndex> {
+        let mut entry = self.0.lock();
+        if let Some(live) = entry.upgrade()
+            && live.owner == *owner
+            && live.source.same_source(meta)
+        {
+            return live;
+        }
+        let index = Arc::new(ListIndex {
+            owner: owner.clone(),
+            source: meta.clone(),
+            catalog: Mutex::default(),
+        });
+        *entry = Arc::downgrade(&index);
+        index
+    }
+}
+
 pub(super) struct ListIndex {
-    revision: u64,
-    query: Query,
-    ids: Arc<[String]>,
+    owner: Owner,
+    // Identity only. Use the caller's live handle for every read so closing
+    // the first window never cancels the other readers.
+    source: NextMeta,
+    catalog: Mutex<list::Catalog>,
+}
+
+impl ListIndex {
+    /// Runs on a blocking worker. Serialize only readers of this owner, never
+    /// hold the shared Meta lock while sorting, seeking or serializing a page.
+    fn page(
+        &self,
+        meta: &NextMeta,
+        query: Query,
+        seek: Option<(u64, Anchor)>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Frame, Error> {
+        let Query::Sessions {
+            filter,
+            sort,
+            group,
+            ..
+        } = query
+        else {
+            return Err(Error::InvalidRequest);
+        };
+        let project = |id: &str, m: &serde_json::Map<String, serde_json::Value>| {
+            if !list::visible(id, m, &self.owner.user.0, &self.owner.machine.0) {
+                return None;
+            }
+            list::Candidate::new(id, m)
+        };
+        let mut catalog = self.catalog.lock();
+        let mut batch = Vec::new();
+        let mut visited = 0usize;
+        let delta = match catalog.through {
+            Some(cut) => meta
+                .visit_since(cut, |id, m| {
+                    visited += 1;
+                    batch.push((id.to_owned(), m.and_then(|m| project(id, m))));
+                })
+                .map_err(port)?,
+            None => None,
+        };
+        let through = match delta {
+            Some(cut) => cut,
+            None => {
+                let cut = meta
+                    .visit(|id, m| {
+                        visited += 1;
+                        if let Some(session) = project(id, m) {
+                            batch.push((id.to_owned(), Some(session)));
+                        }
+                    })
+                    .map_err(port)?;
+                // Discard missed deletions only after a successful snapshot.
+                *catalog = list::Catalog::default();
+                cut
+            }
+        };
+        let changed = catalog.advance(through, batch);
+        let (view, examined) = catalog.select(filter, sort, group)?;
+        let revision = view.revision;
+        lody_telemetry::tracing::debug!(
+            rebuild = delta.is_none(),
+            visited,
+            changed,
+            examined,
+            rows = view.rows.len(),
+            "Next session list index"
+        );
+        let anchor = match &seek {
+            Some((rev, Anchor::List(id))) if *rev == revision => Some(id.as_str()),
+            None => None,
+            _ => return Err(Error::Stale),
+        };
+        let rows = view
+            .rows
+            .page(anchor, reverse, limit)?
+            .into_iter()
+            .map(|(message, older, newer)| Row {
+                before: older.then(|| Anchor::List(message.id.0.clone())),
+                after: newer.then(|| Anchor::List(message.id.0.clone())),
+                message,
+            })
+            .collect();
+        Ok(Frame {
+            revision,
+            rows,
+            partial: false,
+            continuation: None,
+        })
+    }
 }
 
 struct Row {
@@ -174,8 +290,7 @@ impl Host {
         let limit = usize::from(window.rows);
         let frame = match query {
             Query::Session { session_id, .. } => {
-                let revision = self.meta.revision();
-                let meta = self.session(session_id)?;
+                let (revision, meta) = self.session_header(session_id)?;
                 let message = list::header(&session_id.0, &meta).ok_or(Error::Unauthorized)?;
                 Frame {
                     revision,
@@ -188,105 +303,16 @@ impl Host {
                     continuation: None,
                 }
             }
-            Query::Sessions {
-                filter,
-                sort,
-                group,
-                ..
-            } => {
+            Query::Sessions { .. } => {
                 let meta = self.meta.clone();
-                let user = self.owner.user.clone();
-                let machine = self.owner.machine.clone();
-                let (filter, sort, group) = (filter.clone(), *sort, *group);
                 let query = query.clone();
-                let cache = self.list_index.clone();
+                let cache = self.list_index.lock().clone().ok_or(Error::Closed)?;
+                let cancel = self.cancel.clone();
                 tokio::task::spawn_blocking(move || {
-                    let current = meta.revision();
-                    let start = match seek {
-                        Some((rev, Anchor::List(index))) if rev == current => index,
-                        None => 0,
-                        _ => return Err(Error::Stale),
-                    };
-                    let cached = cache
-                        .lock()
-                        .as_ref()
-                        .filter(|idx| idx.revision == current && idx.query == query)
-                        .map(|idx| idx.ids.clone());
-                    let project = |id: &str, m: &serde_json::Map<String, serde_json::Value>| {
-                        if !list::visible(id, m, &user.0, &machine.0) {
-                            return None;
-                        }
-                        list::row(id, m, &filter)
-                    };
-                    let position = |step| {
-                        if reverse {
-                            start.checked_add(step)
-                        } else {
-                            start.checked_sub(step)
-                        }
-                    };
-                    let row = |i: usize, message: Message, count: usize| Row {
-                        message,
-                        before: (i + 1 < count).then_some(Anchor::List(i + 1)),
-                        after: i.checked_sub(1).map(Anchor::List),
-                    };
-                    if let Some(ids) = cached {
-                        let mut rows = Vec::with_capacity(limit);
-                        for i in (0..limit).map_while(position) {
-                            let Some(id) = ids.get(i) else { break };
-                            let Some(message) = meta
-                                .session(id)
-                                .map_err(port)?
-                                .as_ref()
-                                .and_then(|m| project(id, m))
-                            else {
-                                break;
-                            };
-                            rows.push(row(i, message, ids.len()));
-                        }
-                        if meta.revision() == current {
-                            return Ok(Frame {
-                                revision: current,
-                                rows,
-                                partial: false,
-                                continuation: None,
-                            });
-                        }
-                        if seek.is_some() {
-                            return Err(Error::Stale);
-                        }
+                    if cancel.is_cancelled() {
+                        return Err(Error::Closed);
                     }
-                    // Build from a single Meta cut. Keep only identifiers after
-                    // projection. A concurrent update during sort wakes the watch
-                    // again instead of invalidating the live first page.
-                    let mut entries = Vec::new();
-                    let revision = meta
-                        .visit(|id, m| {
-                            if let Some(message) = project(id, m) {
-                                entries.push(message);
-                            }
-                        })
-                        .map_err(port)?;
-                    if revision != current && seek.is_some() {
-                        return Err(Error::Stale);
-                    }
-                    entries.sort_unstable_by(|a, b| list::order(a, b, sort, group));
-                    let rows = (0..limit)
-                        .map_while(position)
-                        .map_while(|i| entries.get(i).map(|m| row(i, m.clone(), entries.len())))
-                        .collect();
-                    let ids = entries.into_iter().map(|m| m.id.0).collect();
-                    *cache.lock() = Some(ListIndex {
-                        revision,
-                        query,
-                        ids,
-                    });
-                    Ok(Frame {
-                        revision,
-                        rows,
-                        partial: false,
-                        continuation: None,
-                    })
+                    cache.page(&meta, query, seek, reverse, limit)
                 })
                 .await
                 .map_err(|_| Error::Busy)??
