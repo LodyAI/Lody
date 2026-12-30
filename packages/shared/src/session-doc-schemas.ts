@@ -263,6 +263,22 @@ const historyMessageItemSchema = schema
               (v.createdAt === undefined || typeof v.createdAt === 'number')
               ? true
               : 'Missing Bot message metadata';
+          case 'bot_question':
+            return typeof v.id === 'string' &&
+              Array.isArray(v.questions) &&
+              (v.body === undefined || typeof v.body === 'string') &&
+              (v.attachments === undefined || Array.isArray(v.attachments)) &&
+              (v.createdAt === undefined || typeof v.createdAt === 'number')
+              ? true
+              : 'Missing Bot question metadata';
+          case 'bot_question_settled':
+            return typeof v.questionId === 'string' &&
+              (v.status === 'answered' || v.status === 'skipped' || v.status === 'withdrawn') &&
+              typeof v.settledAt === 'number' &&
+              (v.answers === undefined || isRecord(v.answers)) &&
+              (v.note === undefined || typeof v.note === 'string')
+              ? true
+              : 'Missing Bot question settlement metadata';
           case 'bot_status':
             return typeof v.status === 'string' &&
               (v.updatedAt === undefined || typeof v.updatedAt === 'number')
@@ -537,6 +553,24 @@ const botWorkItemDocSchema = schema.LoroMap({
   updatedAt: schema.Number(),
 });
 
+const botQuestionDocSchema = schema.LoroMap(
+  {
+    v: schema.Number(),
+    id: schema.String(),
+    sessionId: schema.String(),
+    status: schema.String(),
+    questions: schema.Any({ defaultLoroText: false }),
+    attachments: schema.Any({ required: false, defaultLoroText: false }),
+    requestedByTurnId: schema.String({ required: false }),
+    createdAt: schema.Number(),
+    updatedAt: schema.Number(),
+    settledAt: schema.Number({ required: false }),
+    answers: schema.Any({ required: false, defaultLoroText: false }),
+    note: schema.String({ required: false }),
+  },
+  { required: false }
+);
+
 const botWorkItemsDocSchema = schema
   .LoroMap({}, { required: false })
   .catchall(botWorkItemDocSchema);
@@ -614,4 +648,6 @@ export const sessionDocSchema = schema({
   acpRuntimeConfig: sessionAcpRuntimeConfigDocSchema,
   /** Shared-member Specialist Bot session-local `WorkItem` map; owner WorkItems live in Workspace Flock. */
   workItems: botWorkItemsDocSchema,
+  /** Current/settled Bot inline question for this root session (one open at most). */
+  botQuestion: botQuestionDocSchema,
 });

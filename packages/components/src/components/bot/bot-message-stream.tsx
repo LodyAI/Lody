@@ -131,6 +131,7 @@ import {
 import { isBotAvatarStreamSeeded, seedBotAvatarStreamSnapshot } from './bot-avatar-mood';
 import { BotBubbleAvatar } from './bot-bubble-avatar';
 import { BotChildAttentionCards } from './bot-child-attention-cards';
+import { BotQuestionCard } from './bot-question-card';
 import { useBotConversation } from './bot-conversation';
 import {
   BotDispatchedSessionList,
@@ -1575,6 +1576,15 @@ const botEngineRowOf = (row: BotVirtualRow): EngineRow => {
             firstItemIndex: content.itemIndex,
             estimate: 120,
           };
+        case 'bot_question':
+          return {
+            ...base,
+            turnId,
+            itemIndex: content.itemIndex,
+            itemIdentity: content.entry.id,
+            firstItemIndex: content.itemIndex,
+            estimate: 160,
+          };
         case 'bot_notice':
           return {
             ...base,
@@ -2177,6 +2187,29 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
               />
             ) : content.kind === 'bot_card' ? (
               <BotProactiveCardRow messageId={row.item.message.id} entry={content.entry} />
+            ) : content.kind === 'bot_question' ? (
+              <BotQuestionCard
+                question={{
+                  v: 1,
+                  id: content.entry.id,
+                  sessionId,
+                  status: content.settled?.status ?? 'open',
+                  questions: content.entry.questions,
+                  ...(content.entry.attachments?.length
+                    ? { attachments: content.entry.attachments }
+                    : {}),
+                  createdAt:
+                    content.entry.createdAt ?? (Date.parse(row.item.message.timestamp) || 0),
+                  updatedAt:
+                    content.settled?.settledAt ??
+                    content.entry.createdAt ??
+                    (Date.parse(row.item.message.timestamp) || 0),
+                  ...(content.settled?.answers ? { answers: content.settled.answers } : {}),
+                  ...(content.settled?.note ? { note: content.settled.note } : {}),
+                  ...(content.settled ? { settledAt: content.settled.settledAt } : {}),
+                }}
+                sessionId={sessionId}
+              />
             ) : (
               renderBotSystemNotice({
                 notice: content.notice,

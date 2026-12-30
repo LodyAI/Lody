@@ -124,6 +124,20 @@ export type HistoryAction =
       bubbleId: string;
       actionId: string;
       resolution: import('../bot-actions').BotActionResolution;
+    }
+  | {
+      kind: 'bot-question-asked';
+      turnId?: string;
+      question: import('../bot-question').BotQuestionDoc;
+      body?: string;
+    }
+  | {
+      kind: 'bot-question-settled';
+      questionId: string;
+      status: 'answered' | 'skipped' | 'withdrawn';
+      answers?: Record<string, import('../bot-question').BotQuestionAnswerValue>;
+      note?: string;
+      settledAt: number;
     };
 
 /** Which actions can be committed by reading exactly one body. */
@@ -137,7 +151,9 @@ export function historyActionTarget(action: HistoryAction): string | undefined {
     action.kind === 'bot-output' ||
     action.kind === 'bot-action-resolved'
     ? action.turnId
-    : undefined;
+    : action.kind === 'bot-question-asked'
+      ? action.turnId
+      : undefined;
 }
 
 const REQUEUEABLE_USER_STATUSES: readonly (SessionTurnStatus | undefined)[] = [
@@ -404,6 +420,80 @@ export function applyHistoryAction(
           }
         }
       return { turns: history, matched };
+    }
+    case 'bot-question-asked': {
+      let entry: SessionEntry | undefined;
+      if (action.turnId) {
+        entry = history.find(
+          (t) =>
+            t.id === action.turnId &&
+            t.role === 'assistant' &&
+            t.finished !== true &&
+            typeof t.endedAt !== 'number'
+        );
+      } else {
+        for (let i = history.length - 1; i >= 0; i -= 1) {
+          const candidate = history[i];
+          if (
+            candidate &&
+            candidate.role === 'assistant' &&
+            candidate.finished !== true &&
+            typeof candidate.endedAt !== 'number'
+          ) {
+            entry = candidate;
+            break;
+          }
+        }
+      }
+      if (!entry) return { turns: history, matched: false };
+      if (
+        (entry.items ?? []).some(
+          (item) => item.type === 'bot_question' && item.id === action.question.id
+        )
+      ) {
+        return { turns: history, matched: true };
+      }
+      entry.items = [
+        ...(entry.items ?? []),
+        {
+          type: 'bot_question',
+          id: action.question.id,
+          ...(action.body ? { body: action.body } : {}),
+          questions: action.question.questions,
+          ...(action.question.attachments?.length
+            ? { attachments: action.question.attachments }
+            : {}),
+          createdAt: action.question.createdAt,
+        },
+      ];
+      return { turns: history, matched: true };
+    }
+    case 'bot-question-settled': {
+      const entry = history.find((t) =>
+        (t.items ?? []).some(
+          (item) => item.type === 'bot_question' && item.id === action.questionId
+        )
+      );
+      if (!entry) return { turns: history, matched: false };
+      if (
+        (entry.items ?? []).some(
+          (item) => item.type === 'bot_question_settled' && item.questionId === action.questionId
+        )
+      ) {
+        return { turns: history, matched: true };
+      }
+      entry.items = [
+        ...(entry.items ?? []),
+        {
+          type: 'bot_question_settled',
+          questionId: action.questionId,
+          status: action.status,
+          ...(action.answers ? { answers: action.answers } : {}),
+          ...(action.note ? { note: action.note } : {}),
+          settledAt: action.settledAt,
+        },
+      ];
+      return { turns: history, matched: true };
     }
     case 'bot-output': {
       let entry: SessionEntry | undefined;

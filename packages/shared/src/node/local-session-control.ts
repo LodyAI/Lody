@@ -577,7 +577,11 @@ export function isLocalSessionControlRequest(value: unknown): value is LocalSess
     );
   }
 
-  if (value.type === 'session/bot-triggers' || value.type === 'session/bot-inbox') {
+  if (
+    value.type === 'session/bot-triggers' ||
+    value.type === 'session/bot-inbox' ||
+    value.type === 'session/bot-question'
+  ) {
     return (
       typeof value.sessionId === 'string' &&
       typeof value.machineId === 'string' &&
@@ -998,6 +1002,15 @@ export function isLocalSessionControlResponse(
     );
   }
 
+  if (value.type === 'session/bot-question_response') {
+    return (
+      typeof value.sessionId === 'string' &&
+      typeof value.ok === 'boolean' &&
+      isOptionalString(value.error) &&
+      isOptionalString(value.questionId) &&
+      (typeof value.question === 'undefined' || isObjectRecord(value.question))
+    );
+  }
 
   if (value.type === 'machine/dsh-providers_response') {
     return (

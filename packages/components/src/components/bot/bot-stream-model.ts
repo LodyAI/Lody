@@ -219,6 +219,12 @@ export type BotAssistantRowContent =
       kind: 'bot_notice';
       notice: Extract<MessageContent, { type: 'system_notice' }>;
       itemIndex: number;
+    }
+  | {
+      kind: 'bot_question';
+      entry: Extract<MessageContent, { type: 'bot_question' }>;
+      settled?: Extract<MessageContent, { type: 'bot_question_settled' }>;
+      itemIndex: number;
     };
 
 type BotAssistantVirtualRow = {
@@ -549,6 +555,20 @@ export function buildBotVirtualRows({
             content: {
               kind: 'bot_notice',
               notice: entry,
+              itemIndex,
+            },
+          });
+        } else if (entry.type === 'bot_question') {
+          const settled = msg.items.find(
+            (candidate): candidate is Extract<MessageContent, { type: 'bot_question_settled' }> =>
+              candidate.type === 'bot_question_settled' && candidate.questionId === entry.id
+          );
+          coordinatorEntries.push({
+            key: `${msg.id}:question:${entry.id}:${itemIndex}`,
+            content: {
+              kind: 'bot_question',
+              entry,
+              ...(settled ? { settled } : {}),
               itemIndex,
             },
           });

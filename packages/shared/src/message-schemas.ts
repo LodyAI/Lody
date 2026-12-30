@@ -45,7 +45,12 @@ import {
   BOT_COLLAB_REQUEST_STATUSES,
   BotCollabAttachmentSchema,
 } from './bot-requests';
-import { BotInboxCardDocSchema, BotInboxHumanActionSchema } from './bot-inbox';
+import {
+  BotInboxAttachmentSchema,
+  BotInboxCardDocSchema,
+  BotInboxHumanActionSchema,
+} from './bot-inbox';
+import { BotQuestionHumanActionSchema, BotQuestionItemSchema } from './bot-question';
 import { BotExternalRefSchema } from './bot-work-items';
 import { AgentRoleSnapshotSchema } from './message-author';
 import {
@@ -2769,6 +2774,15 @@ export const LocalSessionControlRequestSchema = z.discriminatedUnion('type', [
       action: BotInboxHumanActionSchema,
     })
     .strict(),
+  z
+    .object({
+      type: z.literal('session/bot-question'),
+      machineId: MachineIdSchema,
+      workspaceId: WorkspaceIdSchema,
+      sessionId: SessionIdSchema,
+      action: BotQuestionHumanActionSchema,
+    })
+    .strict(),
 ]);
 
 export const SessionBotRequestsResponseSchema = z
@@ -2926,6 +2940,16 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
       error: z.string().optional(),
       cardId: z.string().optional(),
       card: BotInboxCardDocSchema.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('session/bot-question_response'),
+      sessionId: SessionIdSchema,
+      ok: z.boolean(),
+      error: z.string().optional(),
+      questionId: z.string().optional(),
+      question: z.unknown().optional(),
     })
     .strict(),
 ]);
@@ -4531,6 +4555,26 @@ export const NonSystemNoticeMessageContentSchema = z.discriminatedUnion('type', 
         .transform((entries) => normalizeBotActionResolutions(entries))
         .optional(),
       createdAt: z.number().finite().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('bot_question'),
+      id: SharedTrimmedNonEmptyStringSchema.max(128),
+      body: SharedStringSchema.max(64 * 1024).optional(),
+      questions: z.array(BotQuestionItemSchema).min(1).max(6),
+      attachments: z.array(BotInboxAttachmentSchema).max(6).optional(),
+      createdAt: z.number().finite().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('bot_question_settled'),
+      questionId: SharedTrimmedNonEmptyStringSchema.max(128),
+      status: z.enum(['answered', 'skipped', 'withdrawn']),
+      answers: z.record(z.string(), z.union([z.string(), z.array(z.string())])).optional(),
+      note: z.string().max(2000).optional(),
+      settledAt: z.number().finite(),
     })
     .strict(),
   z
