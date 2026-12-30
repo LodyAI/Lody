@@ -85,13 +85,15 @@ describe('notification presentation', () => {
       resolveNotificationPresentation({ bot: { version: 1 } }, [], {
         reply: { role: 'assistant', items },
       }).replyPreview;
-    const card = { type: 'bot_message', body: '', card: { title: 'Decision' } };
+    const card = { type: 'bot_message', id: 'choice', body: '', card: { title: 'Decision' } };
     const status = { type: 'text', text: 'Internal status' };
     expect(botPreview(card, status)).toBeUndefined();
     expect(
       botPreview(
-        { type: 'bot_message', body: 'Earlier progress' },
-        { type: 'bot_message', body: ' Ready\nfor review. ' },
+        { type: 'bot_message', id: 'first', body: 'Earlier progress' },
+        { type: 'bot_message', id: 'result', body: ' Ready\nfor review. ' },
+        { type: 'bot_message', id: '  ', body: 'Invalid bubble' },
+        { type: 'bot_message', body: 'No message ID' },
         card,
         status
       )

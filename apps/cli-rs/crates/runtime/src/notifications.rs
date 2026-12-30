@@ -70,19 +70,31 @@ fn is_unicode_format_char(ch: char) -> bool {
     )
 }
 
-/// Extracts the last non-empty top-level `text` item of an assistant history entry,
-/// truncated to 200 characters (matching TS `notificationReplyPreview`).
-pub(crate) fn notification_reply_preview(assistant_entry: &Value) -> Option<String> {
+/// Select the last visible body from this turn, matching TS `notificationReplyPreview`.
+fn notification_reply_preview(assistant_entry: &Value, is_bot: bool) -> Option<String> {
     if assistant_entry.get("role").and_then(Value::as_str) != Some("assistant") {
         return None;
     }
-    let items = assistant_entry.get("items").and_then(Value::as_array)?;
+    let items = assistant_entry.get("items")?.as_array()?;
+    let (kind, field) = if is_bot {
+        ("bot_message", "body")
+    } else {
+        ("text", "text")
+    };
     for item in items.iter().rev() {
-        if item.get("type").and_then(Value::as_str) != Some("text") {
+        if item.get("type").and_then(Value::as_str) != Some(kind) {
+            continue;
+        }
+        if is_bot
+            && item
+                .get("id")
+                .and_then(Value::as_str)
+                .is_none_or(|id| id.trim().is_empty())
+        {
             continue;
         }
         if let Some(preview) = notification_label(
-            item.get("text").and_then(Value::as_str),
+            item.get(field).and_then(Value::as_str),
             MAX_REPLY_PREVIEW_CHARS,
         ) {
             return Some(preview);
@@ -271,6 +283,7 @@ pub(crate) fn build_notification_presentation(
     assistant_entry: Option<&Value>,
     local_project_name: Option<&str>,
 ) -> NotificationPresentation {
+    let is_bot = meta.get("bot").is_some_and(|marker| !marker.is_null());
     let schedule_name = user_entry
         .and_then(|e| e.get("scheduleRun"))
         .and_then(Value::as_object)
@@ -310,7 +323,7 @@ pub(crate) fn build_notification_presentation(
         schedule_name,
         project_name,
         pull_request_number: resolve_pr_number_from_meta(meta),
-        reply_preview: assistant_entry.and_then(notification_reply_preview),
+        reply_preview: assistant_entry.and_then(|entry| notification_reply_preview(entry, is_bot)),
     }
 }
 
@@ -1148,6 +1161,28 @@ mod tests {
     };
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn bot_previews_only_include_explicit_replies() {
+        let bot = serde_json::Map::from_iter([("bot".into(), json!({"version": 1}))]);
+        let preview = |meta, entry| {
+            build_notification_presentation(meta, "turn", None, Some(entry), None).reply_preview
+        };
+        let silent = json!({"role":"assistant","items":[{"type":"text","text":"Private notes"}]});
+        assert_eq!(preview(&bot, &silent), None);
+
+        let mixed = json!({"role":"assistant","items":[
+            {"type":"bot_message","id":"first","body":"Checking"},
+            {"type":"bot_message","id":"last","body":"Ready\nfor review"},
+            {"type":"bot_message","id":"  ","body":"Invalid bubble"},
+            {"type":"text","text":"Ordinary assistant text"}
+        ]});
+        assert_eq!(preview(&bot, &mixed).as_deref(), Some("Ready for review"));
+        assert_eq!(
+            preview(&serde_json::Map::new(), &mixed).as_deref(),
+            Some("Ordinary assistant text")
+        );
+    }
 
     #[derive(Default)]
     struct RecordingNotifications {
