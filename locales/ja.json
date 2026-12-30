@@ -10135,7 +10135,7 @@
   "bot.specialist.visibilityPrivateHint": "既定では非公開。本人とメイン Bot のみ利用できます。",
   "bot.specialist.visibilityPrivateTitle": "非公開",
   "bot.specialist.visibilitySectionLabel": "利用範囲",
-  "bot.specialist.visibilityWorkspaceHint": "メンバーの「チーム共有 Bot」に表示されます。会話はメンバーごとに分離されます。",
+  "bot.specialist.visibilityWorkspaceHint": "メンバーの「チーム共有 Bot」に表示されます。チーム全員が同じ会話スレッドを共有します。",
   "bot.specialist.visibilityWorkspaceTitle": "チーム共有",
   "bot.specialist.wizard.optionalToolsLabel": "MCP と Skills（任意）",
   "bot.specialist.wizard.presetsLabel": "クイックテンプレート（任意）",

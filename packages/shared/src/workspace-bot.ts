@@ -409,6 +409,111 @@ export const serializeWorkspaceBotRow = (bot: WorkspaceBot): WorkspaceBot => {
   return normalized;
 };
 
+/** True when `bot` is an active workspace-shared Specialist Bot (Team Bot). */
+export const isSharedTeamBot = <
+  T extends Pick<WorkspaceBot, 'kind' | 'visibility' | 'isArchived'>,
+>(
+  bot: T | null | undefined
+): bot is T & { readonly kind: 'specialist'; readonly visibility: 'workspace' } =>
+  Boolean(
+    bot && bot.isArchived !== true && bot.kind === 'specialist' && bot.visibility === 'workspace'
+  );
+
+/**
+ * True when `meta` is the single shared interactive thread (`bot.activeSessionId`,
+ * non-background) of an active workspace-shared Team Bot.
+ */
+export const isSharedTeamBotThread = (
+  bot:
+    | Pick<WorkspaceBot, 'kind' | 'visibility' | 'isArchived' | 'activeSessionId'>
+    | null
+    | undefined,
+  meta: Pick<SessionMeta, 'id' | 'bot'> | null | undefined
+): boolean =>
+  Boolean(
+    meta &&
+    isSharedTeamBot(bot) &&
+    !isBotBackgroundContextSession(meta) &&
+    meta.id === bot.activeSessionId
+  );
+
+/** True when `bot` is an active Primary Bot owned by `userId`. */
+export const isOwnedActivePrimaryBot = <
+  T extends Pick<WorkspaceBot, 'kind' | 'ownerUserId' | 'isArchived'>,
+>(
+  bot: T | null | undefined,
+  userId: string | null | undefined
+): bot is T & { readonly kind: 'primary' } =>
+  Boolean(
+    bot &&
+    bot.isArchived !== true &&
+    bot.kind === 'primary' &&
+    userId &&
+    bot.ownerUserId === userId
+  );
+
+/**
+ * Resolves the `BotId` whose per-Bot state Flock holds WorkItems for `meta`,
+ * or `null` to fall back to legacy session-local `sessionWorkItems`.
+ *
+ * Every active Bot thread (including a shared Team Bot thread across all team
+ * members) and every owner-owned context maps to `{workspaceId}:bot:{botKey}`;
+ * only legacy non-active non-owner sessions or `botId`-less sessions return `null`.
+ */
+export const resolveBotWorkItemsFlockBotId = (
+  bot: Pick<WorkspaceBot, 'id' | 'ownerUserId' | 'activeSessionId'> | null | undefined,
+  meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined
+): BotId | null => {
+  if (!meta) return null;
+  if (bot) {
+    const isLegacyNonActiveMemberSession =
+      meta.id !== bot.activeSessionId && Boolean(meta.userId) && bot.ownerUserId !== meta.userId;
+    return isLegacyNonActiveMemberSession ? null : bot.id;
+  }
+  return readSessionBotId(meta);
+};
+
+/** Discriminated child-session visibility policy for a Bot coordinator surface. */
+export type BotChildSessionScope =
+  | { readonly kind: 'owner_only'; readonly ownerUserId: string | null | undefined }
+  | { readonly kind: 'team_shared' };
+
+/**
+ * Derives child-session visibility for a CLI coordinator session:
+ * - Active shared Team Bot threads include child sessions opened for any teammate.
+ * - All other Bot sessions stay restricted to `coordinatorMeta.userId`.
+ */
+export const resolveBotChildSessionScope = (
+  bot:
+    | Pick<WorkspaceBot, 'kind' | 'visibility' | 'isArchived' | 'activeSessionId'>
+    | null
+    | undefined,
+  coordinatorMeta: Pick<SessionMeta, 'id' | 'userId' | 'bot'>
+): BotChildSessionScope | null => {
+  if (isSharedTeamBotThread(bot, coordinatorMeta)) {
+    return { kind: 'team_shared' };
+  }
+  const ownerUserId = coordinatorMeta.userId?.trim();
+  return ownerUserId ? { kind: 'owner_only', ownerUserId } : null;
+};
+
+/**
+ * Derives child-session visibility for a UI Bot surface (Task Board, sidebar,
+ * Inbox) given the target Bot and current viewer.
+ */
+export const resolveBotChildSessionScopeForUser = (
+  bot: Pick<WorkspaceBot, 'kind' | 'visibility' | 'isArchived'> | null | undefined,
+  currentUserId: string | null | undefined
+): BotChildSessionScope =>
+  isSharedTeamBot(bot) ? { kind: 'team_shared' } : { kind: 'owner_only', ownerUserId: currentUserId };
+
+/** True when `child` falls within a coordinator's resolved child-session scope. */
+export const isChildSessionInBotScope = (
+  child: Pick<SessionMeta, 'userId'>,
+  scope: BotChildSessionScope
+): boolean =>
+  scope.kind === 'team_shared' || (Boolean(scope.ownerUserId) && child.userId === scope.ownerUserId);
+
 /** Whether `currentUserId` is allowed to discover and read this Bot in the workspace catalog. */
 export const canReadWorkspaceBot = (
   bot: Pick<WorkspaceBot, 'ownerUserId' | 'visibility' | 'isArchived'>,
@@ -433,7 +538,7 @@ export const canDirectChatWorkspaceBot = (
 ): boolean => {
   if (bot.isArchived === true) return false;
   if (currentUserId && bot.ownerUserId === currentUserId) return true;
-  return bot.kind === 'specialist' && bot.visibility === 'workspace';
+  return isSharedTeamBot(bot);
 };
 
 /** Only a Bot's owner may edit, reset, or archive it. */
@@ -563,13 +668,7 @@ export const listSharedSpecialistWorkspaceBots = (
 ): WorkspaceBot[] => {
   if (!currentUserId) return [];
   return bots
-    .filter(
-      (bot) =>
-        bot.isArchived !== true &&
-        bot.kind === 'specialist' &&
-        bot.visibility === 'workspace' &&
-        bot.ownerUserId !== currentUserId
-    )
+    .filter((bot) => isSharedTeamBot(bot) && bot.ownerUserId !== currentUserId)
     .sort((a, b) => a.createdAt - b.createdAt || a.name.localeCompare(b.name));
 };
 
@@ -583,8 +682,11 @@ type BotSessionAccessVerdict =
  * Authoritative visibility & ownership check for running a turn inside a Bot session.
  *
  * - Owners can always run turns in their non-archived Bots.
- * - Teammates may only run turns inside their OWN dedicated per-member chat session
- *   for another member's active `specialist` Bot whose `visibility === 'workspace'`.
+ * - Teammates may run turns in the shared active conversation thread
+ *   (`meta.id === bot.activeSessionId`) of another member's active `specialist`
+ *   Bot whose `visibility === 'workspace'`.
+ * - Background Bot contexts (`trigger`, `collab_request`, `channel`), colleague
+ *   Primary Bots, and non-active sessions stay owner-only.
  * - If the owner switches the Bot back to `private` or archives it, subsequent turns
  *   immediately evaluate to `{ allowed: false }`.
  */
@@ -612,99 +714,11 @@ export const canAccessBotSessionForUser = (
   if (bot.visibility !== 'workspace') {
     return { allowed: false, reason: 'bot_private' };
   }
-  if (bot.kind !== 'specialist') {
-    return { allowed: false, reason: 'bot_owner_only' };
-  }
-  if (meta.id === bot.activeSessionId) {
-    return { allowed: false, reason: 'bot_owner_only' };
-  }
-  if (isBotBackgroundContextSession(meta)) {
-    return { allowed: false, reason: 'bot_owner_only' };
-  }
-  if (!requesterUserId || !meta.userId || meta.userId !== requesterUserId) {
+  if (!requesterUserId || !isSharedTeamBotThread(bot, meta)) {
     return { allowed: false, reason: 'bot_owner_only' };
   }
   return { allowed: true };
 };
-
-const sessionActivityTimestamp = (
-  session: Pick<SessionMeta, 'lastMessageAt' | 'createdAt'>
-): number => {
-  if (typeof session.lastMessageAt === 'number' && Number.isFinite(session.lastMessageAt)) {
-    return session.lastMessageAt;
-  }
-  const created = session.createdAt ? Date.parse(session.createdAt) : 0;
-  return Number.isFinite(created) ? created : 0;
-};
-
-type BotMemberChatLookupBot = Pick<
-  WorkspaceBot,
-  'id' | 'ownerUserId' | 'activeSessionId' | 'machineId'
->;
-
-const isDedicatedBotMemberChatSession = (
-  session: SessionMeta,
-  bot: Pick<WorkspaceBot, 'id' | 'activeSessionId'>,
-  userId: string
-): boolean =>
-  !session.isArchived &&
-  session.id !== bot.activeSessionId &&
-  session.userId === userId &&
-  readSessionBotId(session) === bot.id &&
-  !isBotBackgroundContextSession(session);
-
-export interface BotMemberChatSessions<T extends SessionMeta> {
-  readonly active: T | null;
-  readonly stale: readonly T[];
-}
-
-/**
- * Single-pass resolution of a workspace member's chat sessions for `bot`:
- * - For the Bot's owner: `active` is `bot.activeSessionId` (when unarchived) and `stale` is empty.
- * - For another workspace member: `active` is the newest unarchived dedicated member chat on
- *   `bot.machineId`, while `stale` lists unarchived dedicated member chats pinned to previous hosts.
- */
-export const resolveBotMemberChatSessions = <T extends SessionMeta>(
-  sessions: readonly T[],
-  bot: BotMemberChatLookupBot,
-  userId: string | null | undefined
-): BotMemberChatSessions<T> => {
-  if (!userId) return { active: null, stale: [] };
-  if (bot.ownerUserId === userId) {
-    return {
-      active:
-        sessions.find((session) => !session.isArchived && session.id === bot.activeSessionId) ??
-        null,
-      stale: [],
-    };
-  }
-  let best: T | null = null;
-  let bestTs = -1;
-  const stale: T[] = [];
-  for (const session of sessions) {
-    if (!isDedicatedBotMemberChatSession(session, bot, userId)) continue;
-    if (session.machineId !== bot.machineId) {
-      stale.push(session);
-      continue;
-    }
-    const ts = sessionActivityTimestamp(session);
-    if (!best || ts > bestTs) {
-      best = session;
-      bestTs = ts;
-    }
-  }
-  return { active: best, stale };
-};
-
-/**
- * Resolves the active chat session for `userId` talking to `bot` on `bot.machineId`.
- * `machineId` is required so callers cannot silently omit host-machine filtering.
- */
-export const findBotMemberChatSession = <T extends SessionMeta>(
-  sessions: readonly T[],
-  bot: BotMemberChatLookupBot,
-  userId: string | null | undefined
-): T | null => resolveBotMemberChatSessions(sessions, bot, userId).active;
 
 /** Finds the active Bot currently backed by `sessionId` (if any). */
 export const findWorkspaceBotBySessionId = (

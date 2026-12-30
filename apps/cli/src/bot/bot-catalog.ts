@@ -25,6 +25,8 @@ import {
   readSessionBotKind,
   readWorkspaceBotFromFlock,
   readWorkspaceBotsFromFlock,
+  resolveBotChildSessionScope,
+  resolveBotWorkItemsFlockBotId,
   selectPrunableCollabRequestIds,
   selectPrunableGeneralWorkItemIds,
   selectPrunableTriggerWorkItemIds,
@@ -34,6 +36,7 @@ import {
   writeBotRequestToFlock,
   writeBotWorkItemToBotFlock,
   writeWorkspaceBotToFlock,
+  type BotChildSessionScope,
   type BotCollabRequestDoc,
   type BotFlockReadable,
   type BotFlockWritable,
@@ -269,9 +272,19 @@ export async function readVerifiedWorkspaceBotForSessionStrict(
         return { status: 'read_error', error: read.error };
     }
   }
-  const rawBot = await readWorkspaceBotForSession(repo, workspaceId, meta);
+  if (!workspaceId || typeof repo?.openFlockDoc !== 'function') {
+    return { status: 'read_error', error: new Error('Workspace Flock repository unavailable') };
+  }
+  let rawBot: WorkspaceBot | null;
+  try {
+    const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    rawBot = readWorkspaceBotForSessionFromFlock(handle.flock, meta);
+  } catch (error) {
+    reportIfWasmFault(error);
+    return { status: 'read_error', error };
+  }
   if (!rawBot) return { status: 'ok', bot: null };
-  const verified = workspaceId ? verifyWorkspaceBot(rawBot, workspaceId) : null;
+  const verified = verifyWorkspaceBot(rawBot, workspaceId);
   if (!verified) return { status: 'unverified' };
   return { status: 'ok', bot: verified };
 }
@@ -484,29 +497,68 @@ export async function readBotWorkItemsFromRepo(
 /**
  * Reads the effective WorkItem map for a Bot session.
  *
- * For a teammate chatting in their own per-member session of a shared
- * Specialist Bot, returns ONLY their session-local `SessionDoc.workItems` so
- * the owner's private WorkItems never leak. For the Bot's owner, returns
- * strictly the per-Bot state Flock WorkItems (`{workspaceId}:bot:{botKey}`).
- * Falls back to `sessionWorkItems` only when no `botId` can be resolved.
+ * Returns the Bot's shared per-Bot state Flock WorkItems
+ * (`{workspaceId}:bot:{botKey}`) for the Bot's active thread (including shared
+ * Team Bot threads used by all workspace members) and owner-owned contexts.
+ * Falls back to `sessionWorkItems` only when no `botId` can be resolved or for
+ * legacy non-active non-owner sessions.
  */
 export async function readMergedBotWorkItems(args: {
   repo: WorkspaceFlockRepoLike | null | undefined;
   workspaceId: WorkspaceId | null | undefined;
   meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined;
+  /** Optional pre-resolved Bot row to avoid re-opening Workspace Flock. */
+  bot?: WorkspaceBot | null;
   sessionWorkItems?: unknown;
 }): Promise<Record<string, BotWorkItemDoc>> {
   const readSessionItems = () => normalizeBotWorkItemsMap(args.sessionWorkItems);
   if (!args.meta) return readSessionItems();
-  const explicitBotId = readSessionBotId(args.meta);
-  const bot = await readWorkspaceBotForSession(args.repo, args.workspaceId, args.meta);
-  const isSharedMemberSession = Boolean(
-    bot && args.meta.userId && bot.ownerUserId !== args.meta.userId
-  );
-  if (isSharedMemberSession) return readSessionItems();
-  const botId = bot?.id ?? explicitBotId;
+  const bot =
+    args.bot !== undefined
+      ? args.bot
+      : await readWorkspaceBotForSession(args.repo, args.workspaceId, args.meta);
+  const botId = resolveBotWorkItemsFlockBotId(bot, args.meta);
   if (!botId) return readSessionItems();
   return await readBotWorkItemsFromRepo(args.repo, args.workspaceId, botId);
+}
+
+export interface BotCoordinatorWorkContext {
+  readonly bot: VerifiedWorkspaceBot | null;
+  readonly botId: BotId | null;
+  readonly workItems: Record<string, BotWorkItemDoc>;
+  readonly childScope: BotChildSessionScope | null;
+}
+
+/**
+ * Single-pass coordinator work context reader for Watchdog, `<project_facts_delta>`,
+ * and `bot.workItems` watches: resolves the verified `WorkspaceBot` once, derives
+ * its authoritative `BotChildSessionScope` (failing closed to `owner_only` when
+ * the Bot row is missing, unverified, or unreadable), and reads the matching
+ * WorkItems store.
+ */
+export async function readBotCoordinatorWorkContext(
+  manager: Pick<LoroDocumentManager, 'repo' | 'getOrCreateSessionDoc'>,
+  workspaceId: WorkspaceId,
+  coordinatorMeta: SessionMeta
+): Promise<BotCoordinatorWorkContext> {
+  const botRead = await readVerifiedWorkspaceBotForSessionStrict(
+    manager.repo,
+    workspaceId,
+    coordinatorMeta
+  );
+  const bot = botRead.status === 'ok' ? botRead.bot : null;
+  const botId = resolveBotWorkItemsFlockBotId(bot, coordinatorMeta);
+  const workItems = botId
+    ? await readBotWorkItemsFromRepo(manager.repo, workspaceId, botId)
+    : normalizeBotWorkItemsMap(
+        (await (await manager.getOrCreateSessionDoc(coordinatorMeta.id)).getDocState())?.workItems
+      );
+  return {
+    bot,
+    botId: bot?.id ?? readSessionBotId(coordinatorMeta),
+    workItems,
+    childScope: resolveBotChildSessionScope(bot, coordinatorMeta),
+  };
 }
 
 /** Reads the effective WorkItem map for a session from alive metadata and per-Bot state Flock. */
@@ -515,17 +567,14 @@ export async function readBotWorkItemsForSession(
   workspaceId: WorkspaceId,
   sessionId: SessionId
 ): Promise<Record<string, BotWorkItemDoc>> {
-  const [meta, doc] = await Promise.all([
-    getAliveDocMeta<SessionMeta>(manager, getSessionRoomId(sessionId)).catch(() => undefined),
-    manager.getOrCreateSessionDoc(sessionId),
-  ]);
-  const state = await doc.getDocState();
-  return await readMergedBotWorkItems({
-    repo: manager.repo,
-    workspaceId,
-    meta,
-    sessionWorkItems: state?.workItems,
-  });
+  const meta = await getAliveDocMeta<SessionMeta>(manager, getSessionRoomId(sessionId)).catch(
+    () => undefined
+  );
+  if (meta) {
+    return (await readBotCoordinatorWorkContext(manager, workspaceId, meta)).workItems;
+  }
+  const doc = await manager.getOrCreateSessionDoc(sessionId);
+  return normalizeBotWorkItemsMap((await doc.getDocState())?.workItems);
 }
 
 /**
