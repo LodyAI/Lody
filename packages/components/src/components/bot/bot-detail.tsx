@@ -99,7 +99,7 @@ import {
 } from './bot-chat-surface';
 import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
 import { resolveBotAgentConfig } from './bot-run-config';
-import { createBotSession, useResetBotConversation } from './bot-session-lifecycle';
+import { createBotSession } from './bot-session-lifecycle';
 import { readBotReplyDraft, writeBotReplyDraft } from './bot-composer-draft';
 import { BotConversationProvider } from './bot-conversation';
 import { formatExternalUrlTabLabel, OwnedUrlViewer, usePanelSessionMetas } from './bot-side-panel';
@@ -164,7 +164,7 @@ const styles = stylex.create({
     minWidth: 0,
     minHeight: 0,
     backgroundColor: colors.background,
-    borderInlineStartWidth: '0.5px',
+    borderInlineStartWidth: 'var(--lody-pane-divider-width, 0.5px)',
     borderInlineStartStyle: 'solid',
     borderInlineStartColor: colors.separator,
   },
@@ -378,7 +378,6 @@ export function BotDetail({ botId }: BotDetailProps) {
   const toggleMobileSidebar = useSetAtom(toggleMobileDrawerAtom);
   const { openSettings } = useOpenSettings();
   const { createSession, archiveSession, restoreSession } = useSessionActions();
-  const { resetBotConversation, creating: creatingFreshBotSession } = useResetBotConversation();
   const { allActiveSessions } = useVisibleSessionMetas();
   const { members } = useWorkspaceMembers();
   const currentUserId = useWorkspaceLocalAccountId();
@@ -1230,23 +1229,6 @@ export function BotDetail({ botId }: BotDetailProps) {
             : t('settings.tabs.bot', 'Assistant')
           : undefined
       }
-      onNewConversation={
-        bot
-          ? () => {
-              if (isOwner) {
-                void resetBotConversation(bot, { workspaceSlug });
-              } else {
-                void startOrResetMemberChatSession();
-              }
-            }
-          : undefined
-      }
-      newConversationLabel={t('bot.newConversation', 'New chat')}
-      newConversationTitle={t(
-        'bot.newConversationTooltip',
-        'Start a fresh underlying conversation for this assistant'
-      )}
-      creatingNewConversation={isOwner ? creatingFreshBotSession : creatingMemberSession}
       leftSlot={leftSlot}
       rightSlot={
         !isPanelOpen || overlayPanel ? (

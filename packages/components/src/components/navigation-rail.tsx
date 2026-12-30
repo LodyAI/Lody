@@ -1,7 +1,9 @@
 import * as stylex from '@stylexjs/stylex';
 import { Kbd } from '@lody/ui/kbd';
 import { Tooltip } from '@lody/ui/tooltip';
-import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { control, corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { CalendarDays, GitPullRequest, ListTodo, MessagesSquare, Search } from 'lucide-react';
+import { LodyBotIcon, LodyBotOutlineIcon } from './bot/bot-icon-svg';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { themeSpace } from '../style/theme-scale.stylex';
@@ -13,7 +15,7 @@ import { sidebar } from './sidebar.tokens.stylex';
 const DARK_SCOPE =
   ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
 
-export const NAVIGATION_RAIL_WIDTH = 58;
+export const NAVIGATION_RAIL_WIDTH = 60;
 
 /**
  * Shared chrome plane for the left navigation rail: quietly deeper than
@@ -30,10 +32,9 @@ export const navigationRailChromeStyles = stylex.create({
 });
 
 export type NavigationRailItem = {
-  readonly id: string;
+  readonly id: 'bot' | 'session' | 'today' | 'prs' | 'schedules' | 'search';
   readonly label: string;
   readonly shortcut?: string | null;
-  readonly icon: ReactNode;
   /** `current` is the page on screen; `source` is the list beside a page that has none. */
   readonly state?: 'current' | 'source';
   readonly badge?: number;
@@ -79,20 +80,74 @@ export function NavigationRail({
           {sections.map((item) => (
             <NavigationRailButton key={item.id} item={item} />
           ))}
-        </div>
-        {pages.length > 0 ? (
-          <>
-            <div role="separator" {...stylex.props(styles.divider)} />
-            <div {...stylex.props(styles.group)}>
-              {pages.map((item) => (
-                <div key={item.id}>{wrapPage(item.id, <NavigationRailButton item={item} />)}</div>
-              ))}
+          {pages.map((item) => (
+            <div key={item.id} {...stylex.props(styles.page)}>
+              {wrapPage(item.id, <NavigationRailButton item={item} />)}
             </div>
-          </>
-        ) : null}
+          ))}
+        </div>
         {footer ? <div {...stylex.props(styles.footer)}>{footer}</div> : null}
       </nav>
     </Tooltip.Provider>
+  );
+}
+
+const outlineIcons = {
+  bot: LodyBotOutlineIcon,
+  session: MessagesSquare,
+  today: CalendarDays,
+  prs: GitPullRequest,
+  schedules: ListTodo,
+  search: Search,
+};
+
+function RailIcon({ id, filled }: { id: NavigationRailItem['id']; filled: boolean }) {
+  const glyph = stylex.props(styles.glyph);
+  if (!filled || id === 'search') {
+    const Outline = outlineIcons[id];
+    return <Outline {...glyph} strokeWidth={1.6} aria-hidden="true" />;
+  }
+  if (id === 'bot') return <LodyBotIcon {...glyph} />;
+
+  // Keep the gaps between bubbles, calendar dates and open checkmark legible at rail size.
+  return (
+    <svg {...glyph} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      {id === 'session' && (
+        <path d="M1.5 4A2.5 2.5 0 0 1 4 1.5h8A2.5 2.5 0 0 1 14.5 4v5a2.5 2.5 0 0 1-2.5 2.5H6.25l-3.5 3.5A.75.75 0 0 1 1.5 14.5ZM16.5 8.5H20a2.5 2.5 0 0 1 2.5 2.5v10.5a.75.75 0 0 1-1.25.5l-3.5-3.5H12A2.5 2.5 0 0 1 9.5 16v-2.5H12A4.5 4.5 0 0 0 16.5 9Z" />
+      )}
+      {id === 'today' && (
+        <path
+          fillRule="evenodd"
+          d="M7 3.5V2a1 1 0 0 1 2 0v1.5h6V2a1 1 0 0 1 2 0v1.5h2A2.5 2.5 0 0 1 21.5 6v3h-19V6A2.5 2.5 0 0 1 5 3.5ZM2.5 11h19v9a2.5 2.5 0 0 1-2.5 2.5H5A2.5 2.5 0 0 1 2.5 20ZM7 13.5h2v2H7zM11 13.5h2v2h-2zM15 13.5h2v2h-2zM7 17.5h2v2H7zM11 17.5h2v2h-2zM15 17.5h2v2h-2z"
+        />
+      )}
+      {id === 'prs' && (
+        <>
+          <circle cx="6" cy="6" r="4" />
+          <circle cx="18" cy="18" r="4" />
+          <path
+            d="M6 9v12M13 6h3a2 2 0 0 1 2 2v7"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.5"
+            strokeLinecap="round"
+          />
+        </>
+      )}
+      {id === 'schedules' && (
+        <>
+          <rect x="2" y="4" width="8" height="8" rx="2" />
+          <path
+            d="m3 17 2 2 4-4M13 6h8m-8 6h8m-8 6h8"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </>
+      )}
+    </svg>
   );
 }
 
@@ -116,7 +171,7 @@ export function NavigationRailButton({ item }: { item: NavigationRailItem }) {
               item.state === 'source' && navigationRailButtonStyles.source
             )}
           >
-            {item.icon}
+            <RailIcon id={item.id} filled={item.state === 'current'} />
             {badge ? (
               <span data-nav-unread-badge="" {...stylex.props(styles.badge)}>
                 {badge > 99 ? '99+' : badge}
@@ -139,11 +194,11 @@ export const navigationRailButtonStyles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    width: themeSpace[10],
-    height: themeSpace[10],
+    width: control.large,
+    height: control.large,
     padding: 0,
     borderWidth: 0,
-    borderRadius: radius.medium,
+    borderRadius: radius.small,
     cornerShape: corner.shape,
     cursor: 'pointer',
     backgroundColor: {
@@ -163,9 +218,7 @@ export const navigationRailButtonStyles = stylex.create({
     transform: { default: 'none', ':active': 'scale(0.96)' },
   },
   current: {
-    backgroundColor: sidebar.selectedFill,
-    backgroundImage: sidebar.selectedImage,
-    color: sidebar.selectedText,
+    color: themeColors.sidebarPrimary,
   },
   source: {
     color: sidebar.rowText,
@@ -177,6 +230,7 @@ export const navigationRailButtonStyles = stylex.create({
 });
 
 const styles = stylex.create({
+  glyph: { width: themeSpace[5], height: themeSpace[5] },
   rail: {
     position: 'relative',
     display: 'flex',
@@ -190,23 +244,15 @@ const styles = stylex.create({
     userSelect: 'none',
   },
   top: { width: '100%', height: 10, flexShrink: 0 },
-  topInset: {
-    height: themeSpace[11],
-    marginBottom: space[1.5],
-  },
+  // The native buttons end at y=24. Keep 16px clear before the first action.
+  topInset: { height: themeSpace[10] },
   group: {
     display: 'flex',
     flexDirection: 'column',
     alignItems: 'center',
     gap: space[1.5],
   },
-  divider: {
-    width: themeSpace[5],
-    height: 1,
-    flexShrink: 0,
-    marginBlock: space[3],
-    backgroundColor: 'hsl(var(--sidebar-border) / 0.9)',
-  },
+  page: { display: 'flex' },
   footer: {
     marginTop: 'auto',
     display: 'flex',

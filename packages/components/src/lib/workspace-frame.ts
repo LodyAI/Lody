@@ -8,10 +8,11 @@
  * reaches the card edge; inset shadows on the card itself would paint under it.
  */
 export const WORKSPACE_FRAME_CSS = `
+.lody-workspace-card, .lody-boot-shell { --lody-frame-gutter: 5px; }
 .lody-workspace-card {
   box-sizing: border-box;
   position: relative;
-  margin: var(--lody-frame-gutter, 6px) var(--lody-frame-gutter, 6px) var(--lody-frame-gutter, 6px) var(--lody-frame-left, 0px);
+  margin: var(--lody-frame-gutter) var(--lody-frame-gutter) var(--lody-frame-gutter) var(--lody-frame-left, 0px);
   border-radius: var(--lody-frame-radius, 14px);
   background: var(--lody-frame-canvas, hsl(var(--background)));
   box-shadow: var(--lody-frame-shadow,
@@ -46,21 +47,21 @@ export const WORKSPACE_FRAME_CSS = `
   );
 }
 .lody-workspace-card[data-anchored="false"] {
-  margin-left: var(--lody-frame-gutter, 6px);
+  margin-left: var(--lody-frame-gutter);
 }
-/* Nested panes keep their canvas and scroll boundaries inside a shared rim. */
+/* The rail groups all panes in one rounded clip. Their fills define the edges. */
+[data-workspace-columns] {
+  --lody-frame-shadow: none;
+  --lody-pane-divider-width: 0px;
+  --lody-today-sash-right: -4px;
+}
 [data-workspace-columns] .lody-workspace-card {
   margin: 0;
   border-radius: 0;
   box-shadow: none;
 }
+[data-workspace-columns]::after,
 [data-workspace-columns] .lody-workspace-card::after {
   content: none;
-}
-[data-workspace-columns] [data-today-card] {
-  border-right: 1px solid hsl(var(--sidebar-border));
-}
-[data-workspace-columns] {
-  --lody-today-sash-right: -4px;
 }
 `;

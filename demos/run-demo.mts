@@ -1336,7 +1336,7 @@ async function seedPresetIntoCache(
           const workItemRows: Array<{ key: unknown[]; value: unknown }> = [];
           for (let wiIdx = 0; wiIdx < (botSpec.workItems?.length ?? 0); wiIdx += 1) {
             const wi = botSpec.workItems![wiIdx]!;
-            const wiCreatedMs = nowMs - (wiIdx + 1) * 1_800_000;
+            const wiUpdatedMs = nowMs - (wi.updatedMinutesAgo ?? (wiIdx + 1) * 30) * 60_000;
             workItemRows.push({
               key: ['workItem', wi.id],
               value: {
@@ -1347,8 +1347,8 @@ async function seedPresetIntoCache(
                 ...(wi.summary ? { summary: wi.summary } : {}),
                 ...(wi.progressNote ? { progressNote: wi.progressNote } : {}),
                 ...(wi.pendingAction ? { pendingAction: wi.pendingAction } : {}),
-                createdAt: wiCreatedMs,
-                updatedAt: wiCreatedMs + 30_000,
+                createdAt: wiUpdatedMs - 30_000,
+                updatedAt: wiUpdatedMs,
               },
             });
 
@@ -1375,7 +1375,7 @@ async function seedPresetIntoCache(
                   historyBackend: 'roost',
                   openedBySessionId: activeSessionId,
                   openedByBotId: botId,
-                  botWorkItemId: wi.id,
+                  workItemId: wi.id,
                   ...(childRepo?.localProjectId
                     ? {
                         project: {

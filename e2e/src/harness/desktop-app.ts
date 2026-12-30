@@ -302,7 +302,14 @@ export class DesktopApp {
 
   async openSettings(tabId?: string): Promise<Locator> {
     const settingsButton = this.page.getByRole('button', { name: /^(Settings|设置)$/u }).first();
-    await settingsButton.click();
+    const workspace = this.page.locator('[data-navigation-rail-item="workspace"]');
+    await settingsButton.or(workspace).first().waitFor({ state: 'visible' });
+    if (await workspace.isVisible()) {
+      await workspace.click();
+      await this.page.locator('[data-rail-workspace-settings]').click();
+    } else {
+      await settingsButton.click();
+    }
     const dialog = this.page
       .getByRole('dialog')
       .filter({ has: this.page.getByRole('navigation', { name: /^(Settings|设置)$/u }) });

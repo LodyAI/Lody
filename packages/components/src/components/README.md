@@ -187,13 +187,20 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   the [first-paint decision](../../../../.agents/notes/implemented/feature/2026-09-26-boot-shell-first-paint.md),
   and its [layout-handoff follow-up](../../../../.agents/notes/implemented/feature/2026-10-19-boot-shell-layout-handoff.md).
 
-- In desktop Bot mode, the fixed 58px navigation rail and the secondary list share
-  the default 300px navigation width. Search, Help and the workspace menu
-  replace the list footer and inline search. The workspace menu includes Archive
-  and Settings. Full-page destinations hide the list. On macOS the native
-  window buttons sit inside the rail with 4px gaps. The list, pinned Today,
-  main page and side panel share one rounded frame, inset 6px from the top,
-  right and bottom. Internal pane boundaries stay straight.
+- In desktop Bot mode, the fixed 60px navigation rail and the secondary list share
+  the default 300px navigation width. The frame owns the 34px toolbar so Back
+  and Forward stay put across pages and list transitions. The list toggle stays visible
+  in Bot and Sessions. The circled plus appears only with the list open and shares a menu across Bot and Sessions,
+  including New chat, Bot and provider setup, folder import on desktop, and
+  invitations and GitHub connections where supported. The bottom rail holds
+  Search, Help and the workspace switcher with Archive and Settings. The current
+  cloud workspace shows its plan and member count when available.
+  Full-page destinations hide the list. On macOS the native
+  window buttons sit inside the rail with 3px gaps and 6px side insets. Pinned Today leads the list and shares
+  its top row with the fixed navigation controls. The list then starts at its first item.
+  Pinned Today, the list,
+  main page and side panel share one rounded frame, inset 5px from the top,
+  right and bottom. Pane backgrounds meet directly without a rim or divider.
 - Without the rail, the sidebar footer contains Help (`?`), Archive, Settings, in that order. Help retains the
   documentation, GitHub repository, community, GitHub Issues feedback, and bug-report menu.
   Desktop Help opens to the right of its button with bottom edges aligned; mobile Help opens upward.

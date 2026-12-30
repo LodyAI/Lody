@@ -53,7 +53,7 @@ for (const theme of ['light', 'dark']) {
     await phase(page, 'workspace');
     const loading = await frame(page);
     expect(loading.x).toBe(280);
-    expect(loading.y).toBe(6);
+    expect(loading.y).toBe(5);
     expect(loading.radius).toBe('14px');
     expect(
       await page.evaluate(
@@ -144,7 +144,7 @@ test('collapsed, settings and mobile presentations do not reserve a sidebar colu
   await page.goto(STORY);
   await phase(page, 'workspace');
   await phase(page, 'Toggle sidebar');
-  expect((await frame(page)).x).toBe(6);
+  expect((await frame(page)).x).toBe(5);
   await phase(page, 'settings');
   expect((await frame(page)).x).toBe(0);
   expect((await frame(page)).radius).toBe('0px');
@@ -182,7 +182,7 @@ for (const mobile of [false, true]) {
         'data-sidebar',
         'hidden'
       );
-      expect((await frame(page)).x).toBe(mobile ? 0 : 6);
+      expect((await frame(page)).x).toBe(mobile ? 0 : 5);
       expect((await frame(page)).radius).toBe(mobile ? '0px' : '14px');
       if (!mobile) {
         await page.setViewportSize({ width: 600, height: 800 });

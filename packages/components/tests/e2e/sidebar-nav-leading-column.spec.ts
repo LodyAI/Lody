@@ -845,7 +845,7 @@ test('show more and show less rows match one-line session row height and title c
   }
 });
 
-test('desktop navigation keeps the rail and a single outer rim when the list closes', async ({
+test('desktop navigation keeps the rail and a borderless rounded frame when the list closes', async ({
   page,
 }) => {
   test.setTimeout(90_000);
@@ -855,16 +855,22 @@ test('desktop navigation keeps the rail and a single outer rim when the list clo
     const frame = page.locator('[data-workspace-columns]');
     const pane = frame.locator('[data-workspace-card]');
     await expect(rail).toBeVisible({ timeout: 60_000 });
-    await expect(rail).toHaveCSS('width', '58px');
-    await expect(rail.locator('[data-navigation-rail-item="bot"]')).toHaveCSS('width', '40px');
+    await expect(rail).toHaveCSS('width', '60px');
+    await expect(rail.getByRole('separator')).toHaveCount(0);
+    const bot = rail.locator('[data-navigation-rail-item="bot"]');
+    await expect(bot).toHaveCSS('width', '36px');
+    await expect(bot).toHaveCSS('height', '36px');
+    await expect(frame).toHaveCSS('box-shadow', 'none');
+    await expect(frame).toHaveCSS('border-width', '0px');
+    expect(await frame.evaluate((el) => getComputedStyle(el, '::after').content)).toBe('none');
     await expect(pane).toHaveCSS('border-radius', '0px');
     await expect(pane).toHaveCSS('box-shadow', 'none');
     const edge = await frame.boundingBox();
     const list = await rail.boundingBox();
     const content = await pane.boundingBox();
     expect(edge!.x).toBe(list!.x + list!.width);
-    expect(edge!.y).toBe(list!.y + 6);
-    expect(edge!.height).toBe(list!.height - 12);
+    expect(edge!.y).toBe(list!.y + 5);
+    expect(edge!.height).toBe(list!.height - 10);
     expect(content!.y).toBe(edge!.y);
     expect(content!.height).toBe(edge!.height);
     expect(content!.x > edge!.x).toBe(!state.includes('collapsed'));
@@ -873,17 +879,84 @@ test('desktop navigation keeps the rail and a single outer rim when the list clo
     ).toBeGreaterThan(0);
     const lights = page.locator('[data-story-window-button]');
     await expect(lights).toHaveCount(3);
+    const firstAction = (await bot.boundingBox())!;
+    expect(firstAction.y - list!.y).toBe(40);
+    const sessions = await rail.locator('[data-navigation-rail-item="session"]').boundingBox();
+    expect(sessions!.y - firstAction.y - firstAction.height).toBe(6);
     let lastEdge = list!.x;
     for (const light of await lights.all()) {
       const button = (await light.boundingBox())!;
-      expect(button.x - lastEdge).toBe(4);
+      expect(button.y - list!.y).toBe(10);
+      expect(button.x - lastEdge).toBe(lastEdge === list!.x ? 6 : 3);
       lastEdge = button.x + button.width;
     }
-    expect(edge!.x - lastEdge).toBe(4);
-    if (!state.includes('collapsed')) {
-      const title = (await frame.getByRole('heading', { level: 2 }).first().boundingBox())!;
-      const light = (await lights.first().boundingBox())!;
-      expect(title.y + title.height / 2).toBeCloseTo(light.y + light.height / 2, 0);
+    expect(edge!.x - lastEdge).toBe(6);
+    const toolbar = frame.locator('[data-rail-toolbar]');
+    for (const [index, name] of ['Back', 'Forward', 'Toggle Sidebar'].entries()) {
+      const control = toolbar.getByRole('button', { name, exact: true });
+      const box = (await control.boundingBox())!;
+      expect(box.x + box.width / 2).toBe(edge!.x + 22 + index * 30);
+      expect(box.y + box.height / 2).toBe(edge!.y + 17);
     }
+    if (!state.includes('collapsed')) {
+      await expect(
+        frame.locator('[data-rail-list]').getByRole('heading', { name: 'Sessions' })
+      ).toHaveCount(0);
+      await expect(
+        frame.locator('[data-rail-list]').getByRole('button', { name: 'New chat', exact: true })
+      ).toHaveCount(0);
+    }
+    await pane.hover();
+    await expect(toolbar.locator('[data-sidebar-toggle]')).toHaveCSS('opacity', '1');
+    // A later drag region wins in Electron even if Chromium can click the button.
+    const regions = await toolbar.locator('button').evaluateAll((buttons) =>
+      buttons.map((button) => {
+        const rect = button.getBoundingClientRect();
+        const x = rect.left + rect.width / 2;
+        const y = rect.top + rect.height / 2;
+        const frame = button.closest('[data-workspace-columns]')!;
+        let region = 'none';
+        for (const element of frame.querySelectorAll('*')) {
+          const area = getComputedStyle(element).getPropertyValue('-webkit-app-region');
+          if (area !== 'drag' && area !== 'no-drag') continue;
+          const box = element.getBoundingClientRect();
+          if (x >= box.left && x < box.right && y >= box.top && y < box.bottom) region = area;
+        }
+        return region;
+      })
+    );
+    const collapsed = state.includes('collapsed');
+    expect(regions).toEqual(Array(collapsed ? 3 : 4).fill('no-drag'));
+    const create = toolbar.locator('[data-rail-create]');
+    const menu = page.getByRole('menu');
+    if (collapsed) {
+      await expect(create).toHaveCount(0);
+    } else {
+      await create.click();
+      await expect(menu.getByRole('menuitem')).toHaveCount(6);
+      for (const name of [
+        'Invite members',
+        'New chat',
+        'Connect folder',
+        'Connect a GitHub repository',
+        'Create Bot',
+        'Add AI provider',
+      ]) {
+        await expect(menu.getByRole('menuitem', { name })).toBeVisible();
+      }
+      await page.keyboard.press('Escape');
+    }
+    await rail.locator('[data-navigation-rail-item="workspace"]').click();
+    await expect(menu.getByRole('menuitemradio')).toHaveCount(3);
+    await expect(menu.getByRole('menuitemradio', { checked: true })).toContainText(
+      'Plus Plan · 3 members'
+    );
+    for (const name of ['Create workspace', 'Invite members', 'Archive', 'Settings']) {
+      await expect(menu.getByRole('menuitem', { name })).toBeVisible();
+    }
+    await menu.getByRole('menuitemradio', { name: 'Acme Studio' }).click();
+    await expect(rail.locator('[data-navigation-rail-item="workspace"]')).toHaveAccessibleName(
+      'Acme Studio'
+    );
   }
 });

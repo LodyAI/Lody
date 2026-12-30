@@ -1,3 +1,4 @@
+import { Kbd } from '@lody/ui/kbd';
 import { PluginSidebar } from '../plugins/shell-surfaces';
 import { duration, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -19,6 +20,7 @@ import {
   forwardRef,
   memo,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -28,7 +30,9 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { useAtomValue, useStore } from 'jotai';
+import { useAtomValue, useSetAtom, useStore } from 'jotai';
+import { showNavigationSidebarAtom } from '@/atoms/layout-state';
+import { RailHeaderContext } from './workspace-frame';
 import { cn } from '@lody/views/lib/cn';
 import {
   BOOT_SHELL_SIDEBAR_WIDTH,
@@ -80,6 +84,11 @@ import {
   AppWindow,
   Archive,
   CircleHelp,
+  CirclePlus,
+  FolderPlus,
+  Cpu,
+  UserPlus,
+  SquarePen,
   BookOpen,
   Droplet,
   Bug,
@@ -93,7 +102,6 @@ import {
   ListX,
   ListFilter,
   MessageSquareMore,
-  MessagesSquare,
   Plus,
   Search,
   Settings,
@@ -101,7 +109,11 @@ import {
   Users,
 } from 'lucide-react';
 import { MynauiEditOne } from '@lody/ui';
-import { SidebarHistoryControls, useNavigationAvailability } from './sidebar-history-controls';
+import {
+  HistoryButtons,
+  SidebarHistoryControls,
+  useNavigationAvailability,
+} from './sidebar-history-controls';
 import {
   SessionList,
   type SessionListProps,
@@ -173,44 +185,19 @@ const shellStyles = stylex.create({
     alignItems: 'center',
     gap: 'calc(var(--spacing) * 1.5)',
   },
-  railHeading: {
+  railToolbar: {
     display: 'flex',
     alignItems: 'center',
-    gap: themeSpace[2],
-    minWidth: 0,
-    paddingInlineStart: '2px',
+    boxSizing: 'border-box',
+    gap: themeSpace[0.5],
+    paddingInline: space[2],
+    justifyContent: 'space-between',
+    pointerEvents: 'none',
   },
-  railTitle: {
-    margin: 0,
-    fontSize: text.headlineSize,
-    fontWeight: themeFontWeight.semibold,
-    overflow: 'hidden',
-    whiteSpace: 'nowrap',
-    textOverflow: 'ellipsis',
-  },
+  toolbarAction: { pointerEvents: 'auto' },
+
+  workspaceMenu: { width: 292 },
   railAvatar: { fontSize: text.captionSize, [avatarTokens.sizeMedium]: themeSpace[7] },
-  railWorkspaceTrigger: {
-    position: 'relative',
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: themeSpace[10],
-    height: themeSpace[10],
-    padding: 0,
-    borderWidth: 0,
-    borderRadius: radius.medium,
-    backgroundColor: {
-      default: 'transparent',
-      ':hover': themeColors.sidebarHover,
-      ':is([aria-expanded="true"])': themeColors.sidebarHover,
-    },
-    cursor: 'pointer',
-    outlineStyle: { default: 'none', '@media (forced-colors: active)': 'solid' },
-    boxShadow: { default: null, ':focus-visible': 'inset 0 0 0 2px hsl(var(--sidebar-ring))' },
-    transitionProperty: 'background-color, transform',
-    transitionDuration: '120ms',
-    transform: { default: 'none', ':active': 'scale(0.96)' },
-  },
   railWorkspaceActiveRing: {
     boxShadow: {
       default: 'inset 0 0 0 1.5px hsl(var(--primary) / 0.85)',
@@ -219,8 +206,8 @@ const shellStyles = stylex.create({
   },
   railStatusDot: {
     position: 'absolute',
-    right: 5,
-    bottom: 5,
+    right: 2,
+    bottom: 2,
     width: 7,
     height: 7,
     borderRadius: radius.full,
@@ -393,13 +380,12 @@ const shellStyles = stylex.create({
     justifyContent: 'space-between',
     gap: themeSpace[2],
   },
+  headerHidden: { display: 'none' },
   headerDesktop: { height: themeSpace[11], paddingInline: themeSpace[1.5] },
   headerDesktopRail: {
     boxSizing: 'border-box',
     height: themeSpace[11],
     flexShrink: 0,
-    paddingInlineStart: themeSpace[3],
-    paddingInlineEnd: themeSpace[2],
   },
   headerMobile: {
     paddingTop: 'calc(12px + var(--safe-area-top))',
@@ -427,7 +413,6 @@ const shellStyles = stylex.create({
   /** The navigation rows' column. */
   navColumn: { display: 'flex', flexDirection: 'column', gap: '1px' },
   navColumnDesktop: { paddingInline: themeSpace[1.5] },
-  navColumnDesktopRail: { marginTop: themeSpace[3] },
   navColumnMobile: {
     marginTop: themeSpace[2],
     paddingInlineStart: 'calc(12px + var(--safe-area-left))',
@@ -444,7 +429,7 @@ const shellStyles = stylex.create({
     isolation: 'isolate',
   },
   scrollColumnDesktop: { marginTop: themeSpace[3] },
-  botScrollColumn: { marginTop: themeSpace[2] },
+  railScrollColumn: { marginTop: themeSpace[1] },
   scrollColumnMobile: {
     marginTop: themeSpace[4],
     paddingBottom: 'calc(12px + env(safe-area-inset-bottom, 0px))',
@@ -562,6 +547,7 @@ const shellStyles = stylex.create({
   repoAge: { flexShrink: 0, color: themeColors.sidebarForegroundMuted },
   /** The pinned section's own column. */
   pinnedStack: { paddingTop: themeSpace[1] },
+  firstPinnedStack: { paddingTop: 0 },
   pinnedStackCollapsed: { paddingTop: themeSpace[1], paddingBottom: themeSpace[1] },
   pinnedStackOpen: { paddingTop: themeSpace[1], paddingBottom: themeSpace[3] },
   /** The floating content's own box. */
@@ -1015,6 +1001,10 @@ export interface LoroSidebarRail {
   /** Unread messages and tasks waiting for the user, over every Bot. */
   readonly botBadge: number;
   readonly botList: ReactNode;
+  readonly onCreateBot: () => void;
+  readonly onAddProvider: () => void;
+  readonly onConnectFolder?: () => void;
+  readonly onConnectGithub?: () => void;
 }
 
 /**
@@ -1651,6 +1641,8 @@ export const LoroSidebar = memo(function LoroSidebar({
       </ContextMenu.Root>
     );
   };
+  const toolbar = useContext(RailHeaderContext);
+  const showSidebar = useSetAtom(showNavigationSidebarAtom);
   const { canGoBack } = useNavigationAvailability();
   const mergedFilterLabels = useMemo(
     () => ({ ...defaultLabels.filter, ...(labels?.filter ?? {}) }),
@@ -2097,7 +2089,8 @@ export const LoroSidebar = memo(function LoroSidebar({
           stylex.props(shellStyles.groupLabelType).className
         )}
       >
-        {userEmail || workspaceName}
+        {userEmail ||
+          (workspaceSwitcherEnabled ? workspaceName : t('localWorkspace.menu.thisComputer'))}
       </Menu.GroupLabel>
       <Menu.Separator />
 
@@ -2290,6 +2283,14 @@ export const LoroSidebar = memo(function LoroSidebar({
             </>
           ) : null}
         </>
+      ) : includeArchiveAndSettings ? (
+        <>
+          <Menu.GroupLabel className={stylex.props(shellStyles.switcherMenuHeading).className}>
+            {workspaceName}
+            {userEmail ? <> · {t('localWorkspace.menu.thisComputer')}</> : null}
+          </Menu.GroupLabel>
+          <Menu.Separator />
+        </>
       ) : null}
 
       {includeArchiveAndSettings ? (
@@ -2383,10 +2384,9 @@ export const LoroSidebar = memo(function LoroSidebar({
     ...(onTodayClicked && !hiddenNavSet.has('today')
       ? [
           {
-            id: 'today',
+            id: 'today' as const,
             label: t('today.nav', 'Today'),
             shortcut: todayBinding ? formatKeyBinding(todayBinding) : null,
-            icon: <CalendarDays {...stylex.props(shellStyles.railGlyph)} strokeWidth={1.6} />,
             onClick: onTodayClicked,
           },
         ]
@@ -2394,10 +2394,9 @@ export const LoroSidebar = memo(function LoroSidebar({
     ...(onPullRequestsClicked && !hiddenNavSet.has('prs')
       ? [
           {
-            id: 'prs',
+            id: 'prs' as const,
             label: t('prs.nav', 'Pull Requests'),
             shortcut: prsBinding ? formatKeyBinding(prsBinding) : null,
-            icon: <GitPullRequest {...stylex.props(shellStyles.railGlyph)} strokeWidth={1.6} />,
             onClick: onPullRequestsClicked,
           },
         ]
@@ -2405,9 +2404,8 @@ export const LoroSidebar = memo(function LoroSidebar({
     ...(onSchedulesClicked && schedulesAllowed && !hiddenNavSet.has('schedules')
       ? [
           {
-            id: 'schedules',
+            id: 'schedules' as const,
             label: mergedLabels.schedules,
-            icon: <ListTodo {...stylex.props(shellStyles.railGlyph)} strokeWidth={1.6} />,
             onClick: onSchedulesClicked,
           },
         ]
@@ -2429,7 +2427,6 @@ export const LoroSidebar = memo(function LoroSidebar({
           id: 'search',
           label: t('common.search', 'Search'),
           shortcut: searchBinding ? formatKeyBinding(searchBinding) : null,
-          icon: <Search {...stylex.props(shellStyles.railGlyph)} strokeWidth={1.6} />,
           onClick: () => setCommandPaletteOpen(true),
         }}
       />
@@ -2479,7 +2476,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                     onPointerEnter={onSettingsIntent}
                     onFocus={onSettingsIntent}
                     {...stylex.props(
-                      shellStyles.railWorkspaceTrigger,
+                      navigationRailButtonStyles.button,
                       activeNav === 'archive' && shellStyles.railWorkspaceActiveRing
                     )}
                   >
@@ -2511,22 +2508,96 @@ export const LoroSidebar = memo(function LoroSidebar({
           align="end"
           side="right"
           sideOffset={8}
-          {...stylex.props(shellStyles.switcherMenu)}
+          {...stylex.props(shellStyles.workspaceMenu)}
         >
           {renderWorkspaceMenuItems({ includeArchiveAndSettings: true })}
         </Menu.Content>
       </Menu.Root>
     </>
   ) : null;
-  const renderRailHeading = (section: NonNullable<typeof rail>['section']) => (
-    <div {...stylex.props(shellStyles.railHeading)}>
-      <h2 {...stylex.props(shellStyles.railTitle)}>{sectionLabels[section]}</h2>
+  const createMenu =
+    rail && (!toolbar || toolbar.mode === 'list') ? (
+      <Menu.Root>
+        <Menu.Trigger
+          render={
+            <button
+              type="button"
+              data-rail-create=""
+              aria-label={t('common.create')}
+              className={cn(
+                stylex.props(sidebarSurface.iconButton, shellStyles.toolbarAction).className,
+                WINDOW_DRAG_EXEMPT_CLASS
+              )}
+            >
+              <CirclePlus size={18} strokeWidth={1.65} />
+            </button>
+          }
+        />
+        <Menu.Content side="bottom" align="start" sideOffset={4} minWidth={204}>
+          {workspaceCloudActionsEnabled && onInviteClicked ? (
+            <Menu.Item icon={UserPlus} onClick={onInviteClicked}>
+              {mergedLabels.inviteMembers}
+            </Menu.Item>
+          ) : null}
+          <Menu.Item
+            icon={SquarePen}
+            onClick={onHomeClicked}
+            endContent={newChatBinding ? <Kbd>{formatKeyBinding(newChatBinding)}</Kbd> : undefined}
+          >
+            {t('sidebar.home', 'New chat')}
+          </Menu.Item>
+          {rail.onConnectFolder || rail.onConnectGithub ? <Menu.Separator /> : null}
+          {rail.onConnectFolder ? (
+            <Menu.Item icon={FolderPlus} onClick={rail.onConnectFolder}>
+              {t('sidebar.rail.connectFolder')}
+            </Menu.Item>
+          ) : null}
+          {rail.onConnectGithub ? (
+            <Menu.Item icon={Github} onClick={rail.onConnectGithub}>
+              {t('onboarding.projects.connectGitHubTitle')}
+            </Menu.Item>
+          ) : null}
+          <Menu.Separator />
+          <Menu.Item icon={<LodyBotIcon size={16} />} onClick={rail.onCreateBot}>
+            {t('bot.specialist.createBtn')}
+          </Menu.Item>
+          <Menu.Item icon={Cpu} onClick={rail.onAddProvider}>
+            {t('sidebar.rail.addProvider')}
+          </Menu.Item>
+        </Menu.Content>
+      </Menu.Root>
+    ) : null;
+  const railToolbar = rail ? (
+    <div
+      data-rail-toolbar={toolbar?.mode ?? 'list'}
+      {...stylex.props(shellStyles.railToolbar, RAIL_HEADER_STYLE)}
+      style={{
+        width: toolbar
+          ? toolbar.mode === 'list' && !toolbar.todayFirst
+            ? sidebarWidth
+            : undefined
+          : '100%',
+      }}
+    >
+      <HistoryButtons
+        rail
+        onToggleSidebar={
+          toolbar?.mode === 'page'
+            ? undefined
+            : toolbar?.mode === 'collapsed'
+              ? showSidebar
+              : onRequestCollapse
+        }
+        className={cn(stylex.props(shellStyles.toolbarAction).className, WINDOW_DRAG_EXEMPT_CLASS)}
+      />
+      {createMenu}
     </div>
-  );
+  ) : null;
 
   const shellProps = stylex.props(shellStyles.shell, xstyle);
   return (
     <>
+      {toolbar && railToolbar ? createPortal(railToolbar, toolbar.host) : null}
       {rail
         ? createPortal(
             <NavigationRail
@@ -2535,7 +2606,6 @@ export const LoroSidebar = memo(function LoroSidebar({
                 {
                   id: 'bot',
                   label: sectionLabels.bot,
-                  icon: <LodyBotIcon {...stylex.props(shellStyles.railGlyph)} strokeWidth={1.6} />,
                   state: sectionState('bot'),
                   badge: rail.botBadge,
                   onClick: () => rail.onSectionClicked('bot'),
@@ -2543,9 +2613,6 @@ export const LoroSidebar = memo(function LoroSidebar({
                 {
                   id: 'session',
                   label: sectionLabels.session,
-                  icon: (
-                    <MessagesSquare {...stylex.props(shellStyles.railGlyph)} strokeWidth={1.6} />
-                  ),
                   state: sectionState('session'),
                   onClick: () => rail.onSectionClicked('session'),
                 },
@@ -2560,6 +2627,8 @@ export const LoroSidebar = memo(function LoroSidebar({
       <div
         // No overflow-hidden here: the resize sash extends past the right border
         // so its hit area straddles the edge; the inner content div clips instead.
+        data-rail-list={rail ? rail.section : undefined}
+        aria-label={rail ? sectionLabels[rail.section] : undefined}
         className={cn(shellProps.className, className)}
         onKeyDown={
           !isMobile && !showsBots && onFilterShortcut
@@ -2624,9 +2693,10 @@ export const LoroSidebar = memo(function LoroSidebar({
                   ? shellStyles.headerDesktopRail
                   : shellStyles.headerDesktop,
               !isMobile && macTrafficLightRowPadStyle,
-              rail && !overlay && !windowsCaptionRowPadStyle && RAIL_HEADER_STYLE,
               !isMobile && windowsCaptionRowPadStyle,
-              windowDrag && WINDOW_DRAG_HEADER_STYLE
+              rail && !overlay && RAIL_HEADER_STYLE,
+              windowDrag && WINDOW_DRAG_HEADER_STYLE,
+              toolbar?.todayFirst && shellStyles.headerHidden
             )}
           >
             {isMobile ? (
@@ -2635,7 +2705,9 @@ export const LoroSidebar = memo(function LoroSidebar({
                 <AuthRecoveryEntrySlot />
               </div>
             ) : rail ? (
-              renderRailHeading(rail.section)
+              toolbar ? null : (
+                railToolbar
+              )
             ) : isElectron ? (
               <span {...stylex.props(shellStyles.flexFill)} />
             ) : (
@@ -2647,7 +2719,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                 Lody
               </span>
             )}
-            {!isMobile ? (
+            {!isMobile && !rail ? (
               <SidebarHistoryControls
                 onToggleSidebar={onRequestCollapse}
                 className={cn(
@@ -2658,19 +2730,14 @@ export const LoroSidebar = memo(function LoroSidebar({
             ) : null}
           </div>
 
-          {showsBots ? null : (
+          {rail ? null : (
             <div
               className={cn(
                 // `gap-px` keeps navigation rows from painting as one fused block
                 // when both are selected-adjacent or hover-highlighted.
                 stylex.props(
                   shellStyles.navColumn,
-                  isMobile
-                    ? shellStyles.navColumnMobile
-                    : [
-                        shellStyles.navColumnDesktop,
-                        rail && !overlay && shellStyles.navColumnDesktopRail,
-                      ]
+                  isMobile ? shellStyles.navColumnMobile : shellStyles.navColumnDesktop
                 ).className
               )}
             >
@@ -2685,7 +2752,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                   shortcut={newChatBinding}
                 />
               )}
-              {!rail && onBotClicked && !hiddenNavSet.has('bot')
+              {onBotClicked && !hiddenNavSet.has('bot')
                 ? wrapNavItem(
                     'bot',
                     <NavButton
@@ -2704,7 +2771,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                     />
                   )
                 : null}
-              {!rail && onTodayClicked && !isMobile && !hiddenNavSet.has('today')
+              {onTodayClicked && !isMobile && !hiddenNavSet.has('today')
                 ? wrapNavItem(
                     'today',
                     <NavButton
@@ -2719,7 +2786,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                     />
                   )
                 : null}
-              {!rail && onPullRequestsClicked && !hiddenNavSet.has('prs')
+              {onPullRequestsClicked && !hiddenNavSet.has('prs')
                 ? wrapNavItem(
                     'prs',
                     <NavButton
@@ -2734,7 +2801,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                     />
                   )
                 : null}
-              {!rail && onSchedulesClicked && schedulesAllowed && !hiddenNavSet.has('schedules')
+              {onSchedulesClicked && schedulesAllowed && !hiddenNavSet.has('schedules')
                 ? wrapNavItem(
                     'schedules',
                     <NavButton
@@ -2746,19 +2813,17 @@ export const LoroSidebar = memo(function LoroSidebar({
                     />
                   )
                 : null}
-              {!rail
-                ? wrapNavItem(
-                    null,
-                    <NavButton
-                      active={false}
-                      isMobile={isMobile}
-                      label={t('common.search', 'Search')}
-                      icon={<Search {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
-                      onClick={() => setCommandPaletteOpen(true)}
-                      shortcut={searchBinding}
-                    />
-                  )
-                : null}
+              {wrapNavItem(
+                null,
+                <NavButton
+                  active={false}
+                  isMobile={isMobile}
+                  label={t('common.search', 'Search')}
+                  icon={<Search {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
+                  onClick={() => setCommandPaletteOpen(true)}
+                  shortcut={searchBinding}
+                />
+              )}
             </div>
           )}
 
@@ -2770,8 +2835,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                 shellStyles.scrollColumn,
                 isMobile
                   ? shellStyles.scrollColumnMobile
-                  : showsBots
-                    ? shellStyles.botScrollColumn
+                  : rail
+                    ? shellStyles.railScrollColumn
                     : shellStyles.scrollColumnDesktop
               ).className
             )}
@@ -2803,7 +2868,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                         stylex.props(
                           pinnedSectionCollapsed
                             ? shellStyles.pinnedStackCollapsed
-                            : shellStyles.pinnedStackOpen
+                            : shellStyles.pinnedStackOpen,
+                          rail && shellStyles.firstPinnedStack
                         ).className
                       }
                     >

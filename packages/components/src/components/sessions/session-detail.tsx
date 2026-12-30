@@ -959,7 +959,7 @@ const detailStyles = stylex.create({
       insetBlock: 0,
       left: 0,
       zIndex: 21,
-      width: '1px',
+      width: 'var(--lody-pane-divider-width, 1px)',
       pointerEvents: 'none',
       backgroundColor: 'hsl(var(--border) / 0.7)',
       transformOrigin: 'left',
@@ -9593,8 +9593,7 @@ const SessionDetail = ({
   });
 
   // White reading surface (not bg-sidebar): the file editor/monaco canvas is
-  // pure white, so a gray panel shell left a two-tone mismatch. Full-bleed
-  // panel with a left hairline against the conversation.
+  // pure white, so a gray panel shell left a two-tone mismatch.
   const desktopSecondaryPanel = (
     <div
       data-lody-session-tab-region="side-panel"

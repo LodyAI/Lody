@@ -137,6 +137,7 @@ export type DemoBotWorkItemSpec = {
   summary?: string;
   progressNote?: string;
   pendingAction?: string;
+  updatedMinutesAgo?: number;
   /** Child sessions opened by this Bot that belong to this work item. */
   childSessions?: Array<{
     key: string;

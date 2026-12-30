@@ -89,7 +89,7 @@ native-dependency, and OSS-composition rules stay in `apps/electron/AGENTS.md`.
   regions in native fullscreen. Windows caption buttons stay an OS overlay
   (`MAIN_WINDOW_TITLE_BAR_OVERLAY_HEIGHT`), measured by `--window-caption-*`:
   right-edge headers pad by its width, full-window overlays start below it.
-- Compact the native macOS buttons only while the 58px navigation rail is visible.
+- Compact the native macOS buttons only while the 60px navigation rail is visible.
 - The onboarding window must be native Light before its first renderer paint; normal product windows start from the committed theme ([main/AGENTS.md](main/AGENTS.md#startup-theme)).
   An automatic login launch may suppress the initial product window, but onboarding and deep-link launches must remain visible during normal product use. Unpackaged E2E windows are the exception: unless `LODY_E2E_SHOW_WINDOW=1`, they stay hidden (including across `focusMainWindow` / deep-link / warm-window / target presentation), suppress macOS Dock and app activation (`prohibited`), and always disable background throttling.
 - `sessionControl.send` streams intermediate responses on `sessionControl.response`

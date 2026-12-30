@@ -2,8 +2,7 @@ import { BOT_AVATAR_URL_MAX_CHARS } from '@lody/shared';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
-import { Spinner } from '@lody/ui/spinner';
-import { Laptop, SquarePen } from 'lucide-react';
+import { Laptop } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { cn } from '@/lib/utils';
 import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
@@ -245,7 +244,7 @@ const topBarStyles = stylex.create({
   name: {
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
-    fontWeight: 600,
+    fontWeight: 500,
     color: colors.label,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -265,7 +264,6 @@ const topBarStyles = stylex.create({
     flexShrink: 1,
   },
   machine: { display: { default: 'inline-flex', '@container bot-header (width < 380px)': 'none' } },
-  newChatLabel: { display: { default: 'inline', '@container bot-header (width < 420px)': 'none' } },
   machineLabel: {
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -276,32 +274,6 @@ const topBarStyles = stylex.create({
     alignItems: 'center',
     gap: space[1.5],
     flexShrink: 0,
-  },
-  newChatButton: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 5,
-    height: 28,
-    paddingInline: space[2],
-    borderWidth: 0,
-    borderRadius: radius.medium,
-    backgroundColor: {
-      default: 'transparent',
-      ':hover': colors.hoverFill,
-    },
-    color: {
-      default: colors.secondaryLabel,
-      ':hover': colors.label,
-    },
-    fontFamily: 'inherit',
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    fontWeight: 500,
-    whiteSpace: 'nowrap',
-    cursor: { default: 'pointer', ':disabled': 'default' },
-    opacity: { default: 1, ':disabled': 0.6 },
-    transitionProperty: 'background-color, color, border-color',
-    transitionDuration: '150ms',
   },
 });
 
@@ -351,10 +323,6 @@ export function BotSessionTopBar({
   machineName,
   onIdentityClick,
   identityTitle,
-  onNewConversation,
-  newConversationLabel,
-  newConversationTitle,
-  creatingNewConversation = false,
   leftSlot,
   rightSlot,
   xstyle,
@@ -365,10 +333,6 @@ export function BotSessionTopBar({
   machineName?: string | null;
   onIdentityClick?: () => void;
   identityTitle?: string;
-  onNewConversation?: () => void;
-  newConversationLabel?: string;
-  newConversationTitle?: string;
-  creatingNewConversation?: boolean;
   leftSlot?: ReactNode;
   rightSlot?: ReactNode;
   xstyle?: stylex.StyleXStyles;
@@ -441,28 +405,8 @@ export function BotSessionTopBar({
           </span>
         ) : null}
       </div>
-      {onNewConversation || rightSlot ? (
+      {rightSlot ? (
         <div className={cn(stylex.props(topBarStyles.right).className, WINDOW_DRAG_EXEMPT_CLASS)}>
-          {onNewConversation ? (
-            <button
-              type="button"
-              disabled={creatingNewConversation}
-              onClick={onNewConversation}
-              title={newConversationTitle ?? newConversationLabel}
-              aria-label={newConversationTitle ?? newConversationLabel ?? 'New conversation'}
-              data-bot-topbar-new-chat=""
-              {...stylex.props(topBarStyles.newChatButton)}
-            >
-              {creatingNewConversation ? (
-                <Spinner size="small" />
-              ) : (
-                <SquarePen size={14} aria-hidden="true" />
-              )}
-              {newConversationLabel ? (
-                <span {...stylex.props(topBarStyles.newChatLabel)}>{newConversationLabel}</span>
-              ) : null}
-            </button>
-          ) : null}
           {rightSlot}
         </div>
       ) : null}

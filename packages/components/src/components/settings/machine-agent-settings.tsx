@@ -1662,7 +1662,7 @@ function MachineAgentSettingsView({
     if (mode !== 'agents' || !actionIntent || actionIntent.action.tab !== 'agents') return;
     if (isLoading && machines.size === 0) return;
     const act = actionIntent.action;
-    if (!act.create && !act.configId) {
+    if (act.kind === 'settings' && !act.create && !act.configId) {
       setActionIntent(null);
       return;
     }
@@ -1683,6 +1683,17 @@ function MachineAgentSettingsView({
           access: effectiveAccessByMachineId.get(targetMachine.id),
         },
       }).canManageResources;
+    if (act.kind === 'add-provider') {
+      setActionIntent(null);
+      if (
+        resolvedSelectedMachine &&
+        canManageTargetMachine(resolvedSelectedMachine) &&
+        !providerUnavailableReason
+      ) {
+        openCreateDialog(resolvedSelectedMachine);
+      }
+      return;
+    }
     if (act.configId) {
       const config = allConfigs.find(
         (item) => item.id === act.configId && (!act.machineId || item.machineId === act.machineId)

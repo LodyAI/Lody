@@ -146,17 +146,13 @@ the original signed-definition and actual-start checks remain in the CLI.
 
 The [startup intent](../../specs/app-startup-landing.md) keeps destination selection
 and workspace readiness separate. Static BootShell and real `WorkspaceCard` share
-`lib/workspace-frame.ts`'s document-safe `WORKSPACE_FRAME_CSS`: a 4px shell rim and
-14px concentric radius, with the real card's values mapped to UI StyleX tokens. The
-card has no border; page content reaches the frame edge, so separation comes from a
-tight two-layer drop shadow on the shell ground plus a rim light over the card's
-outermost pixels. The rim is an `::after` overlay — inset shadows on the card itself
-would paint under the content that fills it — and follows the same overhead light as
-the rest of the material: stronger on the top edge, weaker on the sides, all alphas so
-custom themes need no per-theme values. Plain and mobile boot layouts suppress both
-shadow and rim (`--lody-frame-rim: 0`) since the card fills the window there.
-On macOS, frame-aware top rows compensate for the 4px origin so their controls retain
-the native traffic lights' y=23 centreline.
+`lib/workspace-frame.ts`'s document-safe `WORKSPACE_FRAME_CSS` with a 5px gutter
+and a 14px radius. The standard card has a drop shadow and an `::after`
+highlight above its content. Plain and mobile boot layouts suppress both.
+In desktop rail mode, `WorkspaceColumns` clips the list, pinned Today, page
+and docked panel together. Their backgrounds define the boundaries.
+Resize handles show feedback on hover, focus or drag. See the
+[window control positions](sessions-tabs-routing.md) for both macOS layouts.
 `DocumentStyle` renders mutable React style elements and retires the inline
 first-paint sheet in a layout effect after its replacement commits. A hoisted
 `style href` ignores later content changes, so it must not own these live styles.

@@ -23,7 +23,7 @@ export function useDesktopConversationHeaderStyle(): stylex.StyleXStyles {
     insideWorkspaceFrame: true,
     includeDesktopWeb: true,
   });
-  return rail && !windows ? RAIL_HEADER_STYLE : [styles.header, mac, windows];
+  return rail ? RAIL_HEADER_STYLE : [styles.header, mac, windows];
 }
 
 export type DesktopSessionDetailLayoutProps = {
@@ -360,8 +360,8 @@ export function DesktopSessionDetailLayout({
 
         <ResizableHandle
           disabled={!splitSidebarOpen}
-          // The seam is the side panel's own left hairline; the handle paints
-          // nothing at rest. Hover or keyboard focus reveals one small ink
+          // The handle paints nothing at rest, including in the borderless
+          // rail layout. Hover or keyboard focus reveals one small ink
           // block centred on the seam — focus is taller and darker than hover,
           // drag darkest — so the divider stays quiet until someone reaches
           // for it. The 12px hit-area margins (not a wide element) own the

@@ -77,10 +77,10 @@ export function applyResolvedWindowTheme(
   }
 }
 
-// Three 14pt buttons and four equal 4pt spaces fill the 58pt rail.
-// The shared frame starts 6pt down, so its 38pt header centres at y=25.
+// Three 14pt buttons, two 3pt gaps and 6pt side insets fill the 60pt rail.
+// Keep window controls above the content header, independent of the list state.
 export function getMacWindowButtonPosition(withRail: boolean) {
-  return withRail ? { x: 4, y: 18 } : { x: 16, y: 16 }
+  return withRail ? { x: 6, y: 10 } : { x: 16, y: 16 }
 }
 
 export function getBaseWindowChromeOptions(theme: ResolvedWindowTheme, platform: NodeJS.Platform) {

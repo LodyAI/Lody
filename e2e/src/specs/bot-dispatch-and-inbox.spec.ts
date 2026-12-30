@@ -293,7 +293,16 @@ test(
     await desktop.page.mouse.wheel(0, -1000);
     const firstBubbleText = firstBubble.getByText(FIRST_BUBBLE_TEXT);
     await expect(firstBubbleText).toBeInViewport({ ratio: 1, timeout: 10_000 });
+    const userMessage = conversation
+      .locator('[data-bot-user-message]')
+      .filter({ hasText: 'Prepare the canary release checklist.' });
+    const userCopy = userMessage.getByRole('button', { name: 'Copy message', exact: true });
+    await userMessage.locator('[data-user-message-bubble]').hover();
+    await expect(userCopy).toHaveCSS('opacity', '1');
+    await userCopy.hover();
+    await expect(userCopy).toHaveCSS('opacity', '1');
     await firstBubbleText.hover();
+    await expect(userCopy).toHaveCSS('opacity', '0');
     const firstReplyButton = firstBubble.locator('[data-coordinator-bubble-reply]');
     await expect(firstReplyButton).toBeInViewport({ ratio: 1, timeout: 5_000 });
     await firstReplyButton.click();
@@ -342,7 +351,9 @@ test(
     const workItemCard = reviewBucket.locator(`[data-project-task-card="${WORK_ITEM_ID}"]`);
     await expect(workItemCard).toBeVisible({ timeout: 15_000 });
     await expect(workItemCard).toContainText(WORK_ITEM_TITLE);
-    await workItemCard.getByRole('button', { name: 'Done', exact: true }).click();
+    await workItemCard.getByRole('button', { name: 'Review', exact: true }).click();
+    const workItemDetails = desktop.page.getByRole('dialog', { name: WORK_ITEM_TITLE });
+    await workItemDetails.getByRole('button', { name: 'Done', exact: true }).click();
     await expect(workItemCard).toHaveCount(0, { timeout: 10_000 });
 
     const childCard = reviewBucket
@@ -363,7 +374,10 @@ test(
     await expect(childTab).toHaveCount(1);
     await expect(childTab).toHaveAttribute('aria-selected', 'true');
     await desktop.page.getByRole('tab', { name: 'Tasks', exact: true }).click();
-    await childCard.getByRole('button', { name: 'Accept', exact: true }).click();
+    await childCard.getByRole('button', { name: 'Review', exact: true }).click();
+    const childDetails = desktop.page.getByRole('dialog', { name: CHILD_TASK_TITLE });
+    await expect(childDetails.locator('[data-bot-task-board-linked-conversations]')).toBeVisible();
+    await childDetails.getByRole('button', { name: 'Accept & archive chats', exact: true }).click();
     await expect(childCard).toHaveCount(0, { timeout: 15_000 });
 
     await desktop.deleteAgentConfig(seededAgent.id);

@@ -7,6 +7,7 @@ import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import { themeColors } from '../../style/theme-colors.stylex';
+import { themeRadius } from '../../style/theme-scale.stylex';
 import { sidebarSurface } from '../sidebar-surface';
 import { SIDEBAR_GROUP_LABEL_CLASS, SIDEBAR_ROW_TEXT_CLASS } from '../sidebar-row-shared';
 import type { BotTaskBoardBucket } from './bot-task-board-model';
@@ -279,7 +280,7 @@ function BotRow({
 }
 
 const styles = stylex.create({
-  root: { display: 'flex', flexDirection: 'column', gap: space[3] },
+  root: { display: 'flex', flexDirection: 'column', gap: space[2] },
   groupHeader: {
     display: 'flex',
     alignItems: 'center',
@@ -289,18 +290,18 @@ const styles = stylex.create({
     marginBottom: 2,
   },
   smallButton: { width: 22, height: 22 },
-  row: { display: 'flex', alignItems: 'center', borderRadius: radius.medium },
+  row: { display: 'flex', alignItems: 'center', borderRadius: themeRadius.md },
   main: {
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
     flexGrow: 1,
     minWidth: 0,
-    minHeight: 36,
-    paddingBlock: space[1.5],
+    minHeight: 30,
+    paddingBlock: space[1],
     paddingInline: space[2],
     borderWidth: 0,
-    borderRadius: radius.medium,
+    borderRadius: 'inherit',
     backgroundColor: 'transparent',
     color: 'inherit',
     textAlign: 'start',
@@ -388,8 +389,8 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
-    minHeight: 36,
-    paddingBlock: space[1.5],
+    minHeight: 30,
+    paddingBlock: space[1],
     borderWidth: 0,
     cursor: 'pointer',
     backgroundColor: 'transparent',

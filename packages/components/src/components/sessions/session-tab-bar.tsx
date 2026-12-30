@@ -1,7 +1,7 @@
 import { cn } from '@lody/views/lib/cn';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { space, radius } from '@lody/ui/tokens/scales.stylex';
+import { space, radius, text } from '@lody/ui/tokens/scales.stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { tabPillStyles } from '../shared/tab-pill-strip';
 import {
@@ -138,7 +138,8 @@ const styles = stylex.create({
     borderWidth: 0,
     borderRadius: radius.small,
     paddingInline: space[3],
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    fontWeight: 500,
     cursor: 'default',
   },
   tabIconSlot: {

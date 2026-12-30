@@ -1,4 +1,4 @@
-import { Suspense, memo, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Suspense, memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { useReducedMotion } from 'framer-motion';
 import { useLocation } from '@tanstack/react-router';
@@ -87,7 +87,12 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
   // A pinned Today column owns Today links and the history controls while
   // the list is hidden. Keep it present until the user unpins it.
   const todayColumnShown = !compact && todayPinned;
-  const TodayPinnedColumn = todayColumnShown ? getTodayPinnedColumnComponent() : null;
+  // Keep the lazy type for this pin even after the module resolves. Switching to
+  // the eager type on the next list toggle would remount the outline.
+  const TodayPinnedColumn = useMemo(
+    () => (todayColumnShown ? getTodayPinnedColumnComponent() : null),
+    [todayColumnShown]
+  );
   const clampedTodayColumnWidth = Math.min(
     Math.max(Math.round(todayColumnWidth), TODAY_COLUMN_MIN_WIDTH),
     TODAY_COLUMN_MAX_WIDTH
@@ -181,6 +186,16 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
       : null;
   const visibleSidebarWidth = fold ? fold.left - visibleRailWidth : sidebarSlideWidth;
 
+  const pinnedToday =
+    todayColumnShown && TodayPinnedColumn ? (
+      // Outside the pathname-keyed boundary: navigating the main area keeps Today mounted.
+      <ErrorBoundary key="today" name="TodayColumn" variant="section">
+        <Suspense fallback={<div style={{ width: clampedTodayColumnWidth, flexShrink: 0 }} />}>
+          <TodayPinnedColumn />
+        </Suspense>
+      </ErrorBoundary>
+    ) : null;
+
   return (
     <WorkspaceInboxProvider>
       {settingsRoute ? (
@@ -236,13 +251,17 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
               {...stylex.props(styles.rail, !railShown && styles.railHidden)}
             />
           ) : null}
-          <WorkspaceColumns shared={railShellActive}>
+          <WorkspaceColumns
+            shared={railShellActive}
+            todayFirst={railShellActive && todayColumnShown}
+            mode={fullPageRailRoute ? 'page' : effectiveSidebarVisible ? 'list' : 'collapsed'}
+          >
+            {railShellActive && pinnedToday}
             {!compact ? (
               <div
                 ref={sidebarRef}
                 {...stylex.props(
                   styles.sidebarColumn,
-                  railShellActive && styles.listDivider,
                   fullPageRailRoute && styles.sidebarColumnHidden
                 )}
                 style={
@@ -269,16 +288,7 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
                 />
               </div>
             ) : null}
-            {todayColumnShown && TodayPinnedColumn ? (
-              // Outside the pathname-keyed boundary: navigating the main area keeps Today mounted.
-              <ErrorBoundary name="TodayColumn" variant="section">
-                <Suspense
-                  fallback={<div style={{ width: clampedTodayColumnWidth, flexShrink: 0 }} />}
-                >
-                  <TodayPinnedColumn />
-                </Suspense>
-              </ErrorBoundary>
-            ) : null}
+            {!railShellActive && pinnedToday}
             <FocusScope
               ref={contentRef}
               id={WORKSPACE_FOCUS_SCOPES.content}
@@ -361,18 +371,6 @@ const styles = stylex.create({
     zIndex: 10,
     height: '100%',
     flexShrink: 0,
-  },
-  listDivider: {
-    '::after': {
-      content: '""',
-      position: 'absolute',
-      insetBlock: 0,
-      right: 0,
-      width: 1,
-      backgroundColor: 'hsl(var(--sidebar-border))',
-      pointerEvents: 'none',
-      zIndex: 21,
-    },
   },
   sidebarColumnHidden: {
     display: 'none',

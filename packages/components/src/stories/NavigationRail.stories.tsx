@@ -1,6 +1,4 @@
 import type { Meta, StoryObj } from '@storybook/react';
-import { CalendarDays, GitPullRequest, ListTodo, MessagesSquare } from 'lucide-react';
-import { LodyBotIcon } from '@/components/bot/bot-icon-svg';
 import { BotNavigationList, type BotNavigationItem } from '@/components/bot/bot-navigation-list';
 import { NavigationRail } from '@/components/navigation-rail';
 
@@ -38,29 +36,25 @@ function Scene({
           {
             id: 'bot',
             label: 'Bot',
-            icon: <LodyBotIcon width={18} height={18} strokeWidth={1.5} />,
             state: page ? 'source' : 'current',
             badge: 3,
           },
           {
             id: 'session',
             label: 'Sessions',
-            icon: <MessagesSquare size={18} strokeWidth={1.5} />,
           },
         ]}
         pages={[
           {
             id: 'today',
             label: 'Today',
-            icon: <CalendarDays size={18} strokeWidth={1.5} />,
             state: page ? 'current' : undefined,
           },
           {
             id: 'prs',
             label: 'Pull Requests',
-            icon: <GitPullRequest size={18} strokeWidth={1.5} />,
           },
-          { id: 'schedules', label: 'Schedules', icon: <ListTodo size={18} strokeWidth={1.5} /> },
+          { id: 'schedules', label: 'Schedules' },
         ]}
       />
       <div style={{ width: 280, padding: 8 }}>

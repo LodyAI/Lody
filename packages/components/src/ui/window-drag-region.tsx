@@ -15,7 +15,7 @@ const styles = stylex.create({
   drag: { WebkitAppRegion: 'drag' },
   exempt: { WebkitAppRegion: 'no-drag' },
   height: { height: themeSpace[11] },
-  railHeader: { height: 38, paddingTop: 0, paddingBottom: 0, flexShrink: 0 },
+  railHeader: { height: 34, paddingTop: 0, paddingBottom: 0, flexShrink: 0 },
   captionPad: { paddingRight: 'calc(var(--window-caption-inset-right) + 0.5rem)' },
   windowsBorder: { paddingBottom: '7px' },
   windowsPlain: { paddingBottom: themeSpace[2] },
@@ -32,7 +32,7 @@ const styles = stylex.create({
   absolute: { position: 'absolute' },
 });
 
-// The 6px frame inset plus half this row matches the rail's native y=25 centre.
+// The list and page controls share y=22, below the rail's window controls.
 export const RAIL_HEADER_STYLE: stylex.StyleXStyles = styles.railHeader;
 export const WINDOW_DRAG_REGION_HEIGHT_CLASS = stylex.props(styles.height).className;
 export const WINDOW_DRAG_REGION_CLASS = stylex.props(styles.drag).className;

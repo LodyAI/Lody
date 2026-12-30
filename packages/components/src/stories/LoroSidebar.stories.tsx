@@ -1007,17 +1007,22 @@ function CollapsedPage() {
 /** The navigation rail beside the list; the discs stand where macOS draws the window buttons. */
 function WithNavigationRail({ collapsed, ...args }: LoroSidebarProps & { collapsed?: boolean }) {
   const [container, setContainer] = useState<HTMLDivElement | null>(null);
+  const [workspaceId, setWorkspaceId] = useState(args.currentWorkspaceId);
+  const workspace = args.workspaces.find((ws) => ws.id === workspaceId);
   return (
     <div
       {...stylex.props(navigationRailChromeStyles.surface)}
       style={{ position: 'relative', display: 'flex', height: 640, width: 800 }}
     >
       <div ref={setContainer} style={{ height: '100%', width: NAVIGATION_RAIL_WIDTH }} />
-      <WorkspaceColumns shared>
+      <WorkspaceColumns shared mode={collapsed ? 'collapsed' : 'list'}>
         {container ? (
           <div style={{ display: collapsed ? 'none' : 'contents' }}>
             <LoroSidebar
               {...args}
+              currentWorkspaceId={workspaceId}
+              workspaceName={workspace?.name ?? args.workspaceName}
+              onWorkspaceSelected={setWorkspaceId}
               rail={{
                 container,
                 section: 'session',
@@ -1025,19 +1030,23 @@ function WithNavigationRail({ collapsed, ...args }: LoroSidebarProps & { collaps
                 onSectionClicked: () => {},
                 botBadge: 0,
                 botList: null,
+                onCreateBot: () => {},
+                onAddProvider: () => {},
+                onConnectFolder: () => {},
+                onConnectGithub: args.onLinkRepoClicked,
               }}
             />
           </div>
         ) : null}
         {collapsed ? <CollapsedPage /> : <WorkspaceCard>{null}</WorkspaceCard>}
       </WorkspaceColumns>
-      {[4, 22, 40].map((left) => (
+      {[6, 23, 40].map((left) => (
         <span
           key={left}
           data-story-window-button=""
           style={{
             position: 'absolute',
-            top: 18,
+            top: 10,
             left,
             zIndex: 20,
             width: 14,

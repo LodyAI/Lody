@@ -1,14 +1,13 @@
 import { control } from '@lody/ui/tokens/scales.stylex';
 import { themeSpace as appSpace } from '../style/theme-scale.stylex';
-import { type ReactNode, useSyncExternalStore } from 'react';
-import { useAtomValue } from 'jotai';
+import { type ReactNode, useContext, useSyncExternalStore } from 'react';
+import { RailHeaderContext } from './workspace-frame';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { Kbd } from '@lody/ui/kbd';
 import { Tooltip } from '@lody/ui/tooltip';
 import { cn } from '@lody/views/lib/cn';
-import { navigationRailBesidePageAtom, railFullPageActiveAtom } from '@/atoms/layout-state';
 import { commands, formatKeyBinding, type ShortcutCommandId } from '@/lib/commands';
 import { CuidaSidebarExpandOutline } from './icons/cuida-sidebar-expand-outline';
 import { sidebarSurface } from './sidebar-surface';
@@ -94,6 +93,7 @@ function SidebarHeaderIconButton({
   shortcut,
   onClick,
   className,
+  toggle = false,
   disabled = false,
   children,
 }: {
@@ -101,6 +101,7 @@ function SidebarHeaderIconButton({
   shortcut?: string | null;
   onClick?: () => void;
   className?: string;
+  toggle?: boolean;
   disabled?: boolean;
   children: ReactNode;
 }) {
@@ -108,6 +109,7 @@ function SidebarHeaderIconButton({
     <button
       type="button"
       aria-label={label}
+      data-sidebar-toggle={toggle ? '' : undefined}
       disabled={disabled}
       onClick={onClick}
       className={cn(
@@ -131,41 +133,49 @@ function SidebarHeaderIconButton({
   );
 }
 
-/**
- * Toggle Sidebar, Back and Forward. The sidebar header renders them; a page
- * header renders the same controls while the navigation sidebar is hidden, so
- * they never disappear with it. Callers inside a window drag region pass
- * `WINDOW_DRAG_EXEMPT_CLASS` through `className`.
- */
-export function SidebarHistoryControls({
+type HistoryProps = { onToggleSidebar?: () => void; className?: string };
+
+// Non-rail pages still own their controls. In the shared frame reserve only
+// their footprint so navigation stays put through transitions and lazy loads.
+export function SidebarHistoryControls(props: HistoryProps) {
+  const rail = useContext(RailHeaderContext);
+  if (!rail) return <HistoryButtons {...props} />;
+  return (
+    <span
+      aria-hidden
+      {...stylex.props(
+        navStyles.space,
+        rail.mode === 'collapsed' && navStyles.collapsedSpace,
+        rail.mode === 'page' && navStyles.pageSpace
+      )}
+    />
+  );
+}
+
+export function HistoryButtons({
   onToggleSidebar,
   className,
-}: {
-  onToggleSidebar?: () => void;
-  className?: string;
-}) {
+  rail = false,
+}: HistoryProps & { rail?: boolean }) {
   const { t } = useTranslation();
-  const railBesidePage = useAtomValue(navigationRailBesidePageAtom);
-  const railFullPageActive = useAtomValue(railFullPageActiveAtom);
-  const showToggleSidebar = Boolean(onToggleSidebar) && !(railBesidePage && railFullPageActive);
   const toggleShortcut = useCommandShortcutLabel('sidebar.toggle');
   const backShortcut = useCommandShortcutLabel('nav.back');
   const forwardShortcut = useCommandShortcutLabel('nav.forward');
   const { canGoBack, canGoForward } = useNavigationAvailability();
+  const toggle = onToggleSidebar ? (
+    <SidebarHeaderIconButton
+      toggle
+      label={t('commands.sidebar.toggle', 'Toggle Sidebar')}
+      shortcut={toggleShortcut}
+      onClick={() => onToggleSidebar()}
+    >
+      <CuidaSidebarExpandOutline {...stylex.props(themeStyles.glyph)} />
+    </SidebarHeaderIconButton>
+  ) : null;
   return (
     <Tooltip.Provider delay={400}>
       <div className={cn(stylex.props(navStyles.row).className, className)}>
-        {showToggleSidebar && onToggleSidebar ? (
-          <SidebarHeaderIconButton
-            label={t('commands.sidebar.toggle', 'Toggle Sidebar')}
-            shortcut={toggleShortcut}
-            onClick={() => onToggleSidebar()}
-            // Always visible: the collapse control is found where it
-            // was last seen, not revealed by hovering the header.
-          >
-            <CuidaSidebarExpandOutline {...stylex.props(themeStyles.glyph)} />
-          </SidebarHeaderIconButton>
-        ) : null}
+        {!rail && toggle}
         <SidebarHeaderIconButton
           disabled={!canGoBack}
           label={t('commands.nav.back', 'Back')}
@@ -188,6 +198,7 @@ export function SidebarHistoryControls({
         >
           <ChevronRight {...stylex.props(themeStyles.glyph)} strokeWidth={1.5} />
         </SidebarHeaderIconButton>
+        {rail && toggle}
       </div>
     </Tooltip.Provider>
   );
@@ -199,6 +210,10 @@ const themeStyles = stylex.create({
 });
 
 const navStyles = stylex.create({
+  // 28px controls, 2px gaps. Collapse drops Create, full pages also drop the toggle.
+  space: { display: 'block', flexShrink: 0, width: 118 },
+  collapsedSpace: { width: 88 },
+  pageSpace: { width: 58 },
   button: { outline: 'none' },
   disabled: { pointerEvents: 'none', cursor: 'default', opacity: control.disabledOpacity },
   row: { display: 'flex', flexShrink: 0, alignItems: 'center', gap: appSpace[0.5] },

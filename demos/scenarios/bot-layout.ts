@@ -55,11 +55,31 @@ export const botLayoutScenario: DemoScenario = {
       ],
       workItems: [
         {
+          id: 'wi-ios-offline-replay',
+          title: 'Replay offline edits on iOS 18',
+          stage: 'proposed',
+          updatedMinutesAgo: 3,
+          summary:
+            'Run the reconnect test on build 412 with 50 queued edits. Compare the replay log with the server revision after switching from Wi-Fi to LTE.',
+          pendingAction:
+            'Use the staging simulator for about 12 minutes. No production data is involved.',
+        },
+        {
+          id: 'wi-canary-threshold',
+          title: 'Choose a rollback threshold for v2.4',
+          stage: 'blocked',
+          updatedMinutesAgo: 16,
+          summary:
+            'EU canary latency peaked at 460 ms during the last deploy. The current alert threshold is 450 ms.',
+          pendingAction: 'Keep 450 ms or raise it to 500 ms for the first 15 minutes?',
+        },
+        {
           id: 'wi-auth-refresh-audit',
-          title: 'Verify auth single-flight refresh lock under burst 401s',
+          title: 'Verify parallel 401 retries · #418',
           stage: 'review',
-          summary: 'Added 30s expiry leeway and single-flight promise coalescing in relay-web.',
-          pendingAction: 'Ready for your final sign-off before merging #418',
+          updatedMinutesAgo: 22,
+          summary:
+            'All 10 requests recovered with one token refresh. The expiry boundary and failed refresh cases passed too.',
           childSessions: [
             {
               key: 'bot-child-auth-audit',
@@ -79,28 +99,88 @@ export const botLayoutScenario: DemoScenario = {
         },
         {
           id: 'wi-v24-release-notes',
-          title: 'Draft v2.4.0 release notes & rollback thresholds',
+          title: 'Draft the v2.4 release notes',
           stage: 'working',
-          summary: 'Collecting merged PRs across relay-web, relay-api, and relay-ios.',
-          progressNote: 'Scanning 18 commits since v2.3.9…',
+          updatedMinutesAgo: 2,
+          progressNote: 'Grouped 13 of 18 changes. Checking the iOS sync fixes against build 412.',
+        },
+        {
+          id: 'wi-shard-2',
+          title: 'Investigate the slow Linux CI shard',
+          stage: 'working',
+          updatedMinutesAgo: 8,
+          progressNote:
+            'Comparing the last ten CI runs. The checkout suite accounts for six of the nine extra minutes.',
+        },
+        {
+          id: 'wi-sync-memory',
+          title: 'Profile memory during a 10k-note import',
+          stage: 'working',
+          updatedMinutesAgo: 27,
+          progressNote: 'Two of three runs complete. Peak memory is down from 840 MB to 590 MB.',
+        },
+        {
+          id: 'wi-billing-dedup',
+          title: 'Review Stripe webhook deduplication',
+          stage: 'review',
+          updatedMinutesAgo: 6,
+          summary:
+            'All 14 billing tests passed. Replaying the invoice event twice now creates one receipt and sends one email.',
           childSessions: [
             {
-              key: 'bot-child-release-notes',
-              title: 'Draft v2.4.0 release notes',
+              key: 'bot-child-stripe-replay',
+              title: 'Replay duplicate invoice events',
               repoId: 'relay-api',
               agentId: 'demo-gemini',
-              createdAtOffsetHours: 0.8,
+              createdAtOffsetHours: 0.6,
               turns: [
                 {
-                  user: 'Summarize user-facing changes and rollback thresholds for v2.4.0.',
+                  user: 'Replay the same invoice twice in the billing sandbox.',
                   reply:
-                    'Drafted the release changelog covering auth refresh hardening, Stripe webhook dedupe, and iOS sync pill recovery.',
+                    'Two deliveries, one database row. The retry returned 200 without sending a second receipt.',
+                },
+              ],
+            },
+            {
+              key: 'bot-child-stripe-receipt',
+              title: 'Check the invoice timeline in Relay Web',
+              repoId: 'relay-web',
+              agentId: 'demo-claude',
+              createdAtOffsetHours: 0.3,
+              turns: [
+                {
+                  user: 'Check the billing page after the webhook retry.',
+                  reply:
+                    'The invoice timeline has one paid event and the receipt link opens correctly.',
                 },
               ],
             },
           ],
         },
         {
+          id: 'wi-eu-alerts',
+          title: 'Summarize EU connection spikes',
+          stage: 'review',
+          updatedMinutesAgo: 83,
+          summary:
+            'Two short spikes at 04:10 and 04:18 UTC matched the analytics backfill. No customer queries failed.',
+        },
+        {
+          id: 'wi-checksums',
+          title: 'Verify desktop download checksums',
+          stage: 'done',
+          updatedMinutesAgo: 144,
+          summary: 'The macOS, Windows and Linux artifacts match the release manifest.',
+        },
+        {
+          id: 'wi-ios-sync',
+          title: 'Retest the iOS sync indicator',
+          stage: 'done',
+          updatedMinutesAgo: 245,
+          summary: 'The offline indicator clears on reconnect in all five test runs.',
+        },
+        {
+          updatedMinutesAgo: 380,
           id: 'wi-stale-flags-cleanup',
           title: 'Audit stale feature flags before Q1 freeze',
           stage: 'done',
