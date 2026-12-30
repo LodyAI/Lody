@@ -15,7 +15,6 @@ import type {
 import type { SorbetHostSettings, SorbetHostSettingsUpdate } from '@lody/shared/local-machine-rpc';
 
 import { __agentConfigs } from '../src/atoms/agents';
-import { LodyAgentSpotlightDialog } from '../src/components/feature-spotlight';
 import { Harness } from '../src/components/harness';
 import { firstGrapheme } from '../src/components/harness/catalog';
 import { machineToDevice } from '../src/components/harness/machines';
@@ -1575,54 +1574,6 @@ describe('harness permissions and plugins pages', () => {
     expect(text).not.toContain('Sorbet');
   });
 
-  it('renders the Lody Agent spotlight stage interactively without mutating persisted harness storage', async () => {
-    await initI18n('zh_CN');
-    window.localStorage.removeItem('lody-harness-v1');
-    let opened = true;
-    let configured = 0;
-
-    await act(async () => {
-      root.render(
-        <MotionConfig reducedMotion="always">
-          <LodyAgentSpotlightDialog
-            open={opened}
-            onOpenChange={(next) => {
-              opened = next;
-            }}
-            onConfigure={() => {
-              configured += 1;
-            }}
-          />
-        </MotionConfig>
-      );
-    });
-
-    const dialog = document.body.querySelector('[data-lody-dialog-content]');
-    expect(dialog).not.toBeNull();
-    expect(dialog?.textContent).toContain('认识 Lody Agent');
-    expect(dialog?.textContent).not.toContain('·');
-
-    const modelsTab = Array.from(dialog?.querySelectorAll('button') ?? []).find(
-      (button) => button.textContent?.trim() === '模型'
-    );
-    await act(async () => {
-      modelsTab?.click();
-    });
-    expect(dialog?.textContent).toContain('主模型');
-    expect(dialog?.textContent).not.toContain('所有设备');
-    expect(dialog?.textContent).not.toContain('作用范围');
-    expect(window.localStorage.getItem('lody-harness-v1')).toBeNull();
-
-    const configureButton = Array.from(dialog?.querySelectorAll('button') ?? []).find(
-      (button) => button.textContent?.trim() === '开始配置'
-    );
-    await act(async () => {
-      configureButton?.click();
-    });
-    expect(configured).toBe(1);
-    expect(opened).toBe(false);
-  });
-
   it('hides File access, keeps Network on ask/smart, hides Network on Full access, and edits allowedDomains and approvalReviewer', async () => {
     await initI18n('en');
     machine.hostPatches.length = 0;
@@ -2011,60 +1962,6 @@ describe('harness permissions and plugins pages', () => {
       network: { mode: 'allowlist', allowLocalBinding: true },
     });
     expect(document.activeElement).toBe(networkRadios[0]);
-  });
-
-  it('exposes WCAG 2.2 Pause/Play control, tablist semantics, device aria-pressed, and keyboard OpenAI toggle in Spotlight', async () => {
-    await initI18n('en');
-    await act(async () => {
-      root.render(
-        <LodyAgentSpotlightDialog open={true} onOpenChange={() => {}} onConfigure={() => {}} />
-      );
-    });
-
-    const dialog = document.body.querySelector('[data-lody-dialog-content]')!;
-    const pauseBtn = dialog.querySelector<HTMLButtonElement>(
-      'button[aria-label="Pause preview"], button[aria-label="Play preview"]'
-    );
-    expect(pauseBtn).not.toBeNull();
-    const initialPressed = pauseBtn!.getAttribute('aria-pressed');
-    await act(async () => {
-      pauseBtn!.click();
-    });
-    expect(pauseBtn!.getAttribute('aria-pressed')).not.toBe(initialPressed);
-
-    // Keyboard sign-in AND disconnect on OpenAI row
-    const signInBtn = [...dialog.querySelectorAll('button')].find(
-      (b) => b.textContent?.trim() === 'Sign in'
-    )!;
-    await act(async () => {
-      signInBtn.click();
-    });
-    const disconnectBtn = [...dialog.querySelectorAll('button')].find(
-      (b) => b.textContent?.trim() === 'Disconnect'
-    );
-    expect(disconnectBtn).toBeDefined();
-    await act(async () => {
-      disconnectBtn!.click();
-    });
-    expect(
-      [...dialog.querySelectorAll('button')].some((b) => b.textContent?.trim() === 'Sign in')
-    ).toBe(true);
-
-    // Tablist ARIA roles & arrow key navigation
-    const tablist = dialog.querySelector('[role="tablist"][aria-label="Lody Agent"]');
-    expect(tablist).not.toBeNull();
-    const tabs = [...tablist!.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-    expect(tabs[0]?.getAttribute('aria-selected')).toBe('true');
-    await act(async () => {
-      tabs[0]!.dispatchEvent(
-        new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true })
-      );
-    });
-    // End selects Devices tab
-    expect(tabs.at(-1)?.getAttribute('aria-selected')).toBe('true');
-    const deviceButtons = [...dialog.querySelectorAll<HTMLButtonElement>('button[aria-pressed]')];
-    // Pause button + 2 device buttons
-    expect(deviceButtons.length).toBeGreaterThanOrEqual(3);
   });
 
   it('marks Harness with data-native-tab-scope, formats unnamed devices, and supports DeviceSwitcher keyboard menu navigation', async () => {

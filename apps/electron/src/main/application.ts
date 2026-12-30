@@ -477,6 +477,9 @@ export function startApplication(
       initialPath,
       hasInitialDeepLink: Boolean(extractDeepLinkFromArgv(process.argv))
     })
+    if (appServerCutover.enabled) {
+      appServerRuntime.preparePortBroker()
+    }
     recordE2EBootDiagnostic('opening-main-window')
     openMainWindow({ icon, initialPath, hideWindowOnAutoLaunch })
     recordE2EBootDiagnostic('main-window-opened')

@@ -14,7 +14,7 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
   so the next section pushes it out; project folders and repos pin below it through
   `SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS` ([Spec](../../../../specs/sidebar-section-scrolling.md)).
   A pinned header box is exactly `sidebar.sectionHeaderHeight` tall; spacing is margin. Project, repo and conversation rows
-  are 1em. A machine is identified by its Offline pill and hover card
+  are 1em. A machine is identified by its Offline pill and menu card
   (`sidebar-machine-card.tsx`); never show "offline" while its status is unknown.
 
 - Sidebar rows represent Sessions, never Tasks.

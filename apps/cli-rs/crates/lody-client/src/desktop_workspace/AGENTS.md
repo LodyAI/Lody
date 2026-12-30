@@ -13,6 +13,8 @@ Root `AGENTS.md` and [`apps/cli-rs/AGENTS.md`](../../../../AGENTS.md) also apply
 
 - `access.rs` is the sole authority for what the signed-in account may read and write in a workspace. It reads facts from the control plane for plaintext workspaces and from the verified ledger for encrypted workspaces, never from renderer payloads.
 - Treat workspace identifiers in request payloads as routing input only, and deny access whenever required facts are missing, unreadable, or unverified.
+- A window refreshes on a `sealingHeld` transition. Suppress repeated identical hints per window, and forget them on lock, loss, attachment changes or lag. Always forward access loss and preserve shared access invalidation.
+- A structural Roost observation may name affected business ids only for a complete, contiguous event interval, including edits to surviving turns. Uncertain coverage, suppression changes and supersession require a structural refresh without ids.
 
 ## Single `E2eeAction` enum
 

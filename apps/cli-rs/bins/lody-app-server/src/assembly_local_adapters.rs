@@ -406,12 +406,23 @@ async fn attach_e2ee_controller_to_bridge(
 }
 
 #[cfg(feature = "connected")]
+#[must_use]
+pub(crate) enum EmbeddedRemoteSyncOutcome {
+    Attached {
+        bridge: Arc<lody_backend::CloudSyncBridge>,
+        authenticated_user_id: Option<String>,
+    },
+    Unauthenticated,
+    Unavailable,
+}
+
+#[cfg(feature = "connected")]
 pub(crate) async fn resolve_embedded_remote_sync(
     config: &DaemonSubsystemConfig,
     machine_id: &str,
     e2ee_controller: Option<&Arc<E2eeMachineLifecycleController>>,
     remote_automation: Option<&crate::remote_automation_wiring::EmbeddedRemoteAutomationWiring>,
-) -> Option<(Arc<lody_backend::CloudSyncBridge>, Option<String>)> {
+) -> EmbeddedRemoteSyncOutcome {
     let host_env = config.host_env.as_ref();
     let ca_from_env = host_env.and_then(ca_bundle_from_host_env);
     let profile_with_ca = resolve_embedded_cloud_profile(config);
@@ -422,7 +433,7 @@ pub(crate) async fn resolve_embedded_remote_sync(
             .as_ref()
             .is_some_and(|p| p.supports(lody_ports::PlatformCapability::CloudSync));
     if !is_cloud_platform {
-        return None;
+        return EmbeddedRemoteSyncOutcome::Unauthenticated;
     }
 
     // When pinned to an explicit ServerProfile, keep CloudEnvConfig URL overrides empty so
@@ -466,7 +477,10 @@ pub(crate) async fn resolve_embedded_remote_sync(
                 );
                 let disk_token = lody_backend::load_server_bearer_token(&config.data_dir, profile);
                 attach_e2ee_controller_to_bridge(&bridge, e2ee_controller, disk_token).await;
-                return Some((bridge, None));
+                return EmbeddedRemoteSyncOutcome::Attached {
+                    bridge,
+                    authenticated_user_id: None,
+                };
             }
         } else if let Some(bridge) = lody_backend::CloudSyncBridge::from_env_with_ca(
             cloud_env.clone(),
@@ -475,11 +489,16 @@ pub(crate) async fn resolve_embedded_remote_sync(
         ) {
             crate::remote_automation_wiring::configure_embedded_bridge(&bridge, remote_automation);
             attach_e2ee_controller_to_bridge(&bridge, e2ee_controller, None).await;
-            return Some((bridge, None));
+            return EmbeddedRemoteSyncOutcome::Attached {
+                bridge,
+                authenticated_user_id: None,
+            };
         }
     }
 
-    let host_bridge = config.host_bridge.as_ref()?;
+    let Some(host_bridge) = config.host_bridge.as_ref() else {
+        return EmbeddedRemoteSyncOutcome::Unauthenticated;
+    };
     let server_id = profile_with_ca
         .as_ref()
         .map(|p| p.server_id.clone())
@@ -536,12 +555,14 @@ pub(crate) async fn resolve_embedded_remote_sync(
                     error = %err.message,
                     "embedded daemon failed to resolve cloud auth endpoints"
                 );
-                return None;
+                return EmbeddedRemoteSyncOutcome::Unavailable;
             }
         }
     };
 
-    let site_origin = lody_backend::canonical_http_origin(&endpoints.site_url)?;
+    let Some(site_origin) = lody_backend::canonical_http_origin(&endpoints.site_url) else {
+        return EmbeddedRemoteSyncOutcome::Unavailable;
+    };
     let machine_name = lody_entry::resolve_local_machine_name(machine_id);
 
     let mut force_refresh = false;
@@ -557,11 +578,11 @@ pub(crate) async fn resolve_embedded_remote_sync(
                     error = %err.message,
                     "embedded daemon skipped cloud sync bootstrap: host/auth-token unavailable"
                 );
-                return None;
+                return EmbeddedRemoteSyncOutcome::Unavailable;
             }
         }) else {
             sync_control_backend_credentials(config.convex_control.as_ref(), None);
-            return None;
+            return EmbeddedRemoteSyncOutcome::Unauthenticated;
         };
 
         let ep = endpoints.clone();
@@ -592,16 +613,16 @@ pub(crate) async fn resolve_embedded_remote_sync(
                 }
                 lody_telemetry::tracing::warn!(
                     error = %err.message,
-                    "embedded daemon DesktopHost CLI credential validation failed; continuing local-only"
+                    "embedded daemon DesktopHost CLI credential validation failed; continuing without cloud sync"
                 );
-                return None;
+                return EmbeddedRemoteSyncOutcome::Unavailable;
             }
             Err(join_err) => {
                 lody_telemetry::tracing::warn!(
                     error = %join_err,
-                    "embedded daemon CLI credential validation task panicked; continuing local-only"
+                    "embedded daemon CLI credential validation task panicked; continuing without cloud sync"
                 );
-                return None;
+                return EmbeddedRemoteSyncOutcome::Unavailable;
             }
         }
     };
@@ -619,11 +640,18 @@ pub(crate) async fn resolve_embedded_remote_sync(
                     error = %err.message,
                     "embedded daemon failed to construct profile cloud session config"
                 );
-                return None;
+                return EmbeddedRemoteSyncOutcome::Unavailable;
             }
         }
     } else {
-        lody_backend::CloudSessionConfig::from_env_and_credentials(&cloud_env, creds, ca_from_env)?
+        let Some(cfg) = lody_backend::CloudSessionConfig::from_env_and_credentials(
+            &cloud_env,
+            creds,
+            ca_from_env,
+        ) else {
+            return EmbeddedRemoteSyncOutcome::Unavailable;
+        };
+        cfg
     };
 
     let reloader: Arc<dyn lody_backend::InMemoryCredentialReloader> =
@@ -648,14 +676,17 @@ pub(crate) async fn resolve_embedded_remote_sync(
         Ok(bridge) => {
             crate::remote_automation_wiring::configure_embedded_bridge(&bridge, remote_automation);
             attach_e2ee_controller_to_bridge(&bridge, e2ee_controller, cli_token).await;
-            Some((bridge, confirmed_user_id))
+            EmbeddedRemoteSyncOutcome::Attached {
+                bridge,
+                authenticated_user_id: confirmed_user_id,
+            }
         }
         Err(err) => {
             lody_telemetry::tracing::warn!(
                 error = %err.message,
                 "embedded daemon failed to construct in-memory CloudSyncBridge"
             );
-            None
+            EmbeddedRemoteSyncOutcome::Unavailable
         }
     }
 }
@@ -664,8 +695,8 @@ pub(crate) async fn resolve_embedded_remote_sync(
 async fn resolve_embedded_remote_sync(
     _config: &DaemonSubsystemConfig,
     _machine_id: &str,
-) -> Option<(Arc<dyn lody_ports::RemoteSyncBridge>, Option<String>)> {
-    None
+) -> lody_entry::DeferredRemoteSyncOutcome {
+    lody_entry::DeferredRemoteSyncOutcome::Unauthenticated
 }
 
 pub(super) struct EmbeddedDeferredRemoteSyncResolver {
@@ -690,12 +721,7 @@ impl lody_entry::DeferredRemoteSyncResolver for EmbeddedDeferredRemoteSyncResolv
         &self,
         machine_id: String,
     ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = Option<(Arc<dyn lody_ports::RemoteSyncBridge>, Option<String>)>,
-                > + Send
-                + '_,
-        >,
+        Box<dyn std::future::Future<Output = lody_entry::DeferredRemoteSyncOutcome> + Send + '_>,
     > {
         Box::pin(async move {
             let cfg = DaemonSubsystemConfig {
@@ -725,14 +751,28 @@ impl lody_entry::DeferredRemoteSyncResolver for EmbeddedDeferredRemoteSyncResolv
             };
             #[cfg(feature = "connected")]
             {
-                let (bridge, user_id) = resolve_embedded_remote_sync(
+                match resolve_embedded_remote_sync(
                     &cfg,
                     &machine_id,
                     self.e2ee_controller.as_ref(),
                     self.remote_automation.as_deref(),
                 )
-                .await?;
-                Some((bridge.with_rooms(Arc::clone(&self.engine_rooms)), user_id))
+                .await
+                {
+                    EmbeddedRemoteSyncOutcome::Attached {
+                        bridge,
+                        authenticated_user_id,
+                    } => lody_entry::DeferredRemoteSyncOutcome::Attached {
+                        bridge: bridge.with_rooms(Arc::clone(&self.engine_rooms)),
+                        authenticated_user_id,
+                    },
+                    EmbeddedRemoteSyncOutcome::Unauthenticated => {
+                        lody_entry::DeferredRemoteSyncOutcome::Unauthenticated
+                    }
+                    EmbeddedRemoteSyncOutcome::Unavailable => {
+                        lody_entry::DeferredRemoteSyncOutcome::Unavailable
+                    }
+                }
             }
             #[cfg(not(feature = "connected"))]
             {

@@ -1279,11 +1279,13 @@ describe('SessionChatInputArea submission feedback', () => {
     await act(async () => {
       firstInput.edit('先让审核员对照实际尺寸检查一轮，不要直接合并');
     });
+    // Keystroke persistence is debounced (300ms) and flushes immediately on unmount.
+    expect(localStorage.getItem(key)).toBeNull();
+
+    await act(async () => root?.unmount());
     expect(localStorage.getItem(key)).toBe(
       JSON.stringify({ text: '先让审核员对照实际尺寸检查一轮，不要直接合并' })
     );
-
-    await act(async () => root?.unmount());
     root = null;
     container?.remove();
     container = null;
@@ -2877,5 +2879,143 @@ describe('SessionChatInputArea submission feedback', () => {
       },
       { type: 'text', text: 'Inspect this screenshot' },
     ]);
+  });
+
+  it('keeps a compact Stop action beside Send when drafting while busy and labels busy routes', async () => {
+    const onStop = vi.fn();
+    const sessionId = `busy-controls-${++nextSession}`;
+    const textarea = await renderComposer({
+      sessionId,
+      overrides: {
+        initialInputText: '',
+        isAgentBusy: true,
+        canStopAgent: true,
+        busySubmitRoute: 'queue',
+        canInvertBusySubmit: true,
+        onStop,
+      },
+    });
+    // Empty draft: primary action is Stop.
+    const emptyStop = container!.querySelector<HTMLButtonElement>('[data-testid="composer-stop"]')!;
+    expect(emptyStop).not.toBeNull();
+    expect(container!.querySelector('[data-testid="composer-send"]')).toBeNull();
+
+    // Typing a follow-up draft keeps Stop available alongside the route-labeled Send button.
+    await act(async () => {
+      textarea.edit('Follow-up question');
+    });
+    const compactStop = container!.querySelector<HTMLButtonElement>(
+      '[data-testid="composer-stop"]'
+    )!;
+    const queueSend = container!.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')!;
+    expect(compactStop).not.toBeNull();
+    expect(queueSend).not.toBeNull();
+    expect(queueSend.getAttribute('aria-label')).toBe('Queue message');
+    expect(queueSend.getAttribute('data-busy-route')).toBe('queue');
+
+    await act(async () => compactStop.click());
+    expect(onStop).toHaveBeenCalledTimes(1);
+
+    // Stopping feedback disables Stop and updates its accessible label.
+    await renderComposer({
+      sessionId,
+      overrides: {
+        initialInputText: '',
+        isAgentBusy: true,
+        canStopAgent: true,
+        isStoppingAgent: true,
+        busySubmitRoute: 'guide',
+        canInvertBusySubmit: true,
+        onStop,
+      },
+    });
+    const stoppingButton = container!.querySelector<HTMLButtonElement>(
+      '[data-testid="composer-stop"]'
+    )!;
+    expect(stoppingButton.disabled).toBe(true);
+    expect(stoppingButton.getAttribute('aria-busy')).toBe('true');
+    expect(stoppingButton.getAttribute('aria-label')).toBe('Stopping…');
+    expect(
+      container!.querySelector('[data-testid="composer-send"]')?.getAttribute('aria-label')
+    ).toBe('Steer response');
+  });
+
+  it('preserves comment and visual annotation references across composer unmount and remount', async () => {
+    const sessionId = `ref-cache-${++nextSession}`;
+    const composerRef = createRef<SessionChatInputAreaHandle>();
+    const submitted: SessionInputBlock[][] = [];
+    await renderComposer({
+      sessionId,
+      composerRef,
+      overrides: { initialInputText: '' },
+      onSendMessage: async (blocks) => {
+        submitted.push(blocks);
+        return true;
+      },
+    });
+    await act(async () => {
+      composerRef.current!.addCommentReference({
+        source: 'lody',
+        path: 'src/app.ts',
+        lineNumber: 10,
+        side: 'additions',
+        commentBody: 'check null',
+        authorName: 'Reviewer',
+      });
+      composerRef.current!.addVisualAnnotationReference({
+        source: 'visual_annotation',
+        commentId: 'ann-1',
+        body: 'Align button',
+        anchor: {
+          version: 1,
+          page: {
+            url: 'http://localhost:3000/',
+            pathname: '/',
+            viewport: { width: 1280, height: 800, scrollX: 0, scrollY: 0 },
+          },
+          click: {
+            clientX: 10,
+            clientY: 10,
+            pageX: 10,
+            pageY: 10,
+            viewportXRatio: 0.1,
+            viewportYRatio: 0.1,
+          },
+          target: {
+            tag: 'button',
+            selector: 'button.primary',
+            rectRatio: { x: 0.1, y: 0.1, width: 0.1, height: 0.05 },
+          },
+          context: { nearbyText: ['Align button'] },
+        },
+      });
+    });
+
+    // Simulate permission prompt temporarily unmounting the composer.
+    await act(async () => root?.unmount());
+    root = null;
+    container?.remove();
+    container = null;
+
+    await renderComposer({
+      sessionId,
+      overrides: { initialInputText: '' },
+      onSendMessage: async (blocks) => {
+        submitted.push(blocks);
+        return true;
+      },
+    });
+    const sendButton = container!.querySelector<HTMLButtonElement>(
+      '[data-testid="composer-send"]'
+    )!;
+    expect(sendButton.disabled).toBe(false);
+    await act(async () => sendButton.click());
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0]).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'comment_reference', path: 'src/app.ts', lineNumber: 10 }),
+        expect.objectContaining({ type: 'visual_annotation_reference', commentId: 'ann-1' }),
+      ])
+    );
   });
 });

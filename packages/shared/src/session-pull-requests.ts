@@ -226,17 +226,22 @@ export function resolveSessionPullRequestViews(
   });
 }
 
-type DescribedRepositoryScope = {
+export type DescribedRepositoryScope = {
   repoPath: string;
   baseUrl?: string;
 };
+
+const normalizeBaseUrlKey = (raw: string): string => raw.trim().replace(/\/+$/, '').toLowerCase();
 
 function matchesDescribedRepository(
   view: SessionPullRequestView,
   scope: DescribedRepositoryScope
 ): boolean {
   if (view.repoFullName?.toLowerCase() !== scope.repoPath.toLowerCase()) return false;
-  if (scope.baseUrl && (!view.baseUrl || view.baseUrl.toLowerCase() !== scope.baseUrl.toLowerCase())) {
+  if (
+    scope.baseUrl &&
+    (!view.baseUrl || normalizeBaseUrlKey(view.baseUrl) !== normalizeBaseUrlKey(scope.baseUrl))
+  ) {
     return false;
   }
   return true;
@@ -281,7 +286,7 @@ export function selectPrimarySessionPullRequest(
  */
 export function resolveSessionPrimaryPullRequest(
   meta: SessionPullRequestViewSource | null | undefined,
-  activeRepository?: string | null
+  activeRepository?: string | DescribedRepositoryScope | null
 ): SessionPullRequestView | null {
   const views = resolveSessionPullRequestViews(meta);
   return selectPrimarySessionPullRequest(
@@ -297,12 +302,18 @@ export function resolveSessionPrimaryPullRequest(
  */
 function resolveDescribedRepository(
   meta: SessionPullRequestViewSource | null | undefined,
-  activeRepository: string | null | undefined,
+  activeRepository: string | DescribedRepositoryScope | null | undefined,
   views: readonly SessionPullRequestView[]
 ): DescribedRepositoryScope | null | undefined {
   if (activeRepository !== undefined) {
-    const trimmed = activeRepository?.trim();
-    return trimmed ? { repoPath: trimmed } : null;
+    if (activeRepository === null) return null;
+    if (typeof activeRepository === 'string') {
+      const trimmed = activeRepository.trim();
+      return trimmed ? { repoPath: trimmed } : null;
+    }
+    const trimmed = activeRepository.repoPath.trim();
+    const baseUrl = activeRepository.baseUrl?.trim();
+    return trimmed ? { repoPath: trimmed, ...(baseUrl ? { baseUrl } : {}) } : null;
   }
   const remote = resolveProjectRemoteRepo(meta?.project);
   const scope: DescribedRepositoryScope | null = remote
@@ -321,7 +332,7 @@ function resolveDescribedRepository(
  */
 export function resolveSessionPullRequestHistory(
   meta: SessionPullRequestViewSource | null | undefined,
-  activeRepository?: string | null
+  activeRepository?: string | DescribedRepositoryScope | null
 ): SessionPullRequestView[] {
   const all = resolveSessionPullRequestViews(meta);
   const repository = resolveDescribedRepository(meta, activeRepository, all);

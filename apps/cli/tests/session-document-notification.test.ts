@@ -2,6 +2,8 @@ import { publishTurnCompletionLegacy } from '../src/session/turn-completion-lega
 import { resolveNotificationPresentation } from '@lody/shared/notifications';
 import { describe, expect, it, vi } from 'vitest';
 import { LoroRepo } from 'loro-repo';
+import { SqliteRepoStore } from 'loro-repo/storage/sqlite';
+import { isQuietBotWatchdogReply } from '../src/lib/notifications/turn-notification-audience';
 import { v4 as uuid } from 'uuid';
 import { getSessionRoomId, type SessionId } from '@lody/shared';
 import { SessionDocument } from '../src/lib/loro/doc';
@@ -93,6 +95,84 @@ describe('terminal notification projection', () => {
     }
   });
 
+  it.each(['private', 'missing', 'archived', 'deleted'] as const)(
+    'uses the original reply after document eviction and leaves closed sessions alone (%s)',
+    async (scenario) => {
+      const store = new SqliteRepoStore({ path: ':memory:' });
+      const repo = await LoroRepo.create({ storageAdapter: store.storage });
+      const id = uuid() as SessionId;
+      const room = getSessionRoomId(id);
+      const open = () => new SessionDocument(repo, id, (roomId) => repo.unloadDoc(roomId));
+      const released = open();
+      let current = released;
+      const deliveries: string[] = [];
+      try {
+        await released.initOffline();
+        const turn = {
+          id: 'reply',
+          role: 'assistant' as const,
+          finished: true,
+          timestamp: '2026-10-18T00:00:00Z',
+          items: [{ type: 'text', text: 'Recovered.' }],
+        };
+        await released.sessionData.commands.appendTurn(turn);
+        await released.sessionData.commands.appendTurn({
+          ...turn,
+          id: 'newer',
+          items: [{ type: 'bot_message', id: 'bubble', body: 'New reply' }],
+        });
+        await repo.upsertDocMeta(room, {
+          type: 'session',
+          bot: { version: 1 },
+          isArchived: scenario === 'archived',
+          lastMessageAt: 5,
+          unreadMessageAt: 3,
+        });
+        await released.persistScopedWrites();
+        await released.destroy({ preserveStatus: true });
+        if (scenario === 'deleted') await repo.deleteDoc(room);
+
+        await publishTurnCompletionLegacy({
+          sessionDoc: released,
+          workspaceDocument: {
+            repo,
+            getRemoteStreamsGeneration: () => undefined,
+            getOrCreateSessionDoc: async () => {
+              if (!current.isDestroyed) return current;
+              current = open();
+              await current.initOffline();
+              return current;
+            },
+          },
+          completedAt: 100,
+          signal: new AbortController().signal,
+          quietWhen: {
+            turnId: scenario === 'missing' ? 'absent' : turn.id,
+            matches: isQuietBotWatchdogReply,
+            onQuiet: () => deliveries.push('idle'),
+          },
+          notify: async () => {
+            deliveries.push('alert');
+          },
+        });
+        if (scenario === 'archived' || scenario === 'deleted') {
+          expect(current).toBe(released);
+          expect(deliveries).toEqual([]);
+        } else {
+          const quiet = scenario === 'private';
+          expect(deliveries).toEqual([quiet ? 'idle' : 'alert']);
+          expect(await current.getMetaState()).toMatchObject({
+            lastMessageAt: 100,
+            unreadMessageAt: quiet ? 3 : 100,
+          });
+        }
+      } finally {
+        await current.destroy({ preserveStatus: true });
+        await repo.destroy();
+      }
+    }
+  );
+
   it('does not turn an old remote receipt into local success after transport replacement', async () => {
     const repo = await LoroRepo.create({});
     const id = uuid() as SessionId;
@@ -171,7 +251,9 @@ describe('terminal notification projection', () => {
       };
       await session.publishTerminalNotification(second);
       expect((await session.getDocState())?.notification).toEqual(second);
-      expect((await session.getDocState())?.notification?.presentation?.replyPreview).toBeUndefined();
+      expect(
+        (await session.getDocState())?.notification?.presentation?.replyPreview
+      ).toBeUndefined();
       expect((await repo.getDocMeta(getSessionRoomId(id)))?.meta.notificationId).toBe(second.id);
       expect(await session.sessionData.history.readAll()).toEqual([]);
     } finally {

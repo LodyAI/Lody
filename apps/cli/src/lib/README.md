@@ -145,6 +145,10 @@ settles. A lost response does not authorize repeating an uncertain execution.
   RPC wiring, local project control, session file upload/send, and the turn cloud
   side-effect gate. Turn execution itself lives in
   `../session/session-execution-service.ts`.
+  Each ACP group owns its original turn target and the number of updates already
+  committed or explicitly rejected. If an attachment write fails after text was
+  committed, the retry keeps the uploaded file and skips that text. Filtering the
+  original queue preserves ordering across targets and ahead of new arrivals.
   Context occupancy writes to workspace metadata show the first valid value
   immediately, then at most once per 10 seconds when capacity changes or usage
   differs from the last queued value by at least `max(1024 tokens, 1% of capacity)`.
@@ -226,7 +230,7 @@ provides LocalProjects. See the [decision](../../../../.agents/notes/implemented
   separate configurations; legacy transcript identifiers remain stable.
 - `local-project-removal.ts` — local project deletion, session archiving, and optional
   Lody-created worktree cleanup.
-- `provider-setup-manager.ts` — durable builtin provider setup; managed runtimes are installed before verification, while user-installed Bub is only published after a successful live probe.
+- `provider-setup-manager.ts` — durable builtin provider setup; managed runtimes are verified only when already installed and otherwise published for download on first run, while user-installed Bub is only published after a successful live probe.
 
 ## Subdirectories
 

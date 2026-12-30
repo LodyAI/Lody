@@ -1318,4 +1318,62 @@ describe('composer edit of a queued message', () => {
       ],
     });
   });
+
+  it('marks paused queue drafts visually and renders Sending state for rows in pendingSendCids', async () => {
+    const pausedItem = { ...makeItem(), $cid: 'cid-paused', paused: true };
+    const secondItem = { ...makeItem(), $cid: 'cid-second', userTurnId: 'turn-1', task: 'Second' };
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await initI18n('en');
+      // All-paused queue switches header to Paused drafts and tags each paused row.
+      await act(async () => {
+        root.render(
+          createElement(MessageQueueDisplay, {
+            sessionId: 'session-test' as SessionId,
+            items: [pausedItem],
+            showSteerAction: true,
+            sendWhileIdle: true,
+            onRemove: () => undefined,
+            onReorder: () => undefined,
+            onEditStart: () => undefined,
+            onSteer: () => undefined,
+          })
+        );
+      });
+      expect(container.textContent).toContain('Paused drafts');
+      expect(container.textContent).toContain('1 paused');
+      expect(container.querySelector('[data-queue-paused-tag]')?.textContent).toBe('Paused');
+
+      // Mixed queue keeps Up next header, tags paused row, and shows Sending for pendingSendCids.
+      await act(async () => {
+        root.render(
+          createElement(MessageQueueDisplay, {
+            sessionId: 'session-test' as SessionId,
+            items: [pausedItem, secondItem],
+            showSteerAction: true,
+            nativeSteerAvailable: true,
+            sendWhileIdle: false,
+            pendingSendCids: new Set(['cid-second']),
+            onRemove: () => undefined,
+            onReorder: () => undefined,
+            onEditStart: () => undefined,
+            onSteer: () => undefined,
+          })
+        );
+      });
+      expect(container.textContent).toContain('Up next');
+      expect(container.querySelectorAll('[data-queue-paused-tag]')).toHaveLength(1);
+      const sendingButton = container.querySelector<HTMLButtonElement>(
+        '[data-message-queue-sending]'
+      );
+      expect(sendingButton).not.toBeNull();
+      expect(sendingButton?.disabled).toBe(true);
+      expect(sendingButton?.textContent).toContain('Sending…');
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
 });

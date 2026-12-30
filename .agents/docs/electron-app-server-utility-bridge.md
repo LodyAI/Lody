@@ -242,6 +242,15 @@ The renderer keeps the `nativeWorkspaceMeta.*` contract (`packages/shared/src/na
 - **Two encrypted writers.** The personal device and the machine each seal with their own signer, so encrypted workspaces work while the local Agent is off.
 - **Paths come from the engine.** A workspace database may live outside `<data_dir>/loro/namespaces/`, and several local workspaces may exist next to cloud ones.
 
+For a [live Roost append](../notes/implemented/bug-fix/2026-12-29-desktop-roost-message-latency.md),
+Rust sends affected message ids to the window. The renderer verifies the new
+suffix against its last row before retaining earlier bodies. For one new id,
+`roostReadPage` can return the two latest rows and the new body together.
+Rust includes only the requested tail body, up to 64 KiB. A missing, mismatched
+or concurrently edited body goes through the ordinary turn reader. A sealing hint asks
+the window to refresh, so the watcher sends it only on a state transition or
+resynchronization. The shared watcher still invalidates access independently.
+
 ---
 
 ## 9. Primary References

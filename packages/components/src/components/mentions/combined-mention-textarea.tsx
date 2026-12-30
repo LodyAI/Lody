@@ -449,7 +449,9 @@ function TwoLevelMentionMenu({
   React.useEffect(() => {
     if (fileTerm !== null) searchRemoteFiles?.(fileTerm);
   }, [fileTerm, searchRemoteFiles]);
-  const fileSearch = useMentionFileSearch(fileData.entry, fileTerm);
+  const fileSearch = useMentionFileSearch(fileData.entry, fileTerm, {
+    keepAlive: active && enableFileMentions,
+  });
   const searchedCategories = React.useMemo(
     () =>
       baseCategories.map((category) => {
@@ -1287,6 +1289,7 @@ export const CombinedMentionTextarea = React.forwardRef<
     const prevValueRef = React.useRef(value);
     const [hydrationKey, setHydrationKey] = React.useState(0);
     const [menuOpen, setMenuOpen] = React.useState(false);
+    const [slashHubOpen, setSlashHubOpen] = React.useState(false);
 
     // A draft swap, applied during render so the outgoing draft's ranges are
     // never painted over the incoming text — not even for one frame. Remounting
@@ -1298,6 +1301,7 @@ export const CombinedMentionTextarea = React.forwardRef<
       setInternalMentions([]);
       setHasLiveMentionSnapshot(false);
       setMenuOpen(false);
+      setSlashHubOpen(false);
       // The swap is not an edit, so it must not read as one: an incoming empty
       // draft would otherwise trip the cleared-input reset below and report the
       // *new* draft's ranges as emptied.
@@ -1584,6 +1588,7 @@ export const CombinedMentionTextarea = React.forwardRef<
           ref={composedInputRef as React.Ref<HTMLDivElement>}
           // See the data attribute note above — scopes the ⇧Tab mode cycle.
           data-lody-composer-input=""
+          aria-expanded={enableDesktopSlashHub && slashHubOpen ? true : undefined}
           value={value}
           containerClassName={containerClassName}
           containerXstyle={[fillHeight && styles.fillHeight, containerXstyle]}
@@ -1631,6 +1636,7 @@ export const CombinedMentionTextarea = React.forwardRef<
             onInsertCommandMention={handleInsertCommandMention}
             onInsertPreparedPrompt={handleInsertPreparedPrompt}
             onReplaceRange={handleReplaceRange}
+            onOpenChange={setSlashHubOpen}
             disabled={props.disabled || props.readOnly}
           />
         ) : null}

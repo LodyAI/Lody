@@ -394,7 +394,10 @@ export function createAppServerWorkspace(options: {
           return
         }
         if (method === 'open') {
-          emit('update', { observationId, update: { kind: 'snapshot', snapshot: reply } })
+          emit('update', {
+            observationId,
+            update: { kind: 'snapshot', snapshot: reply, by: 'live' }
+          })
         } else if (method === 'observeDocPaths') {
           emit('docPaths', { observationId, event: { kind: 'reset' } })
         } else if (method === 'observeEphemeral') {

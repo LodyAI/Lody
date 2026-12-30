@@ -20,11 +20,13 @@
          let attribute_requests = info.is_some();
          if let Some(info) = info {
              let mut headers = http::HeaderMap::new();
-@@ -2032,19 +2033,29 @@
+@@ -2032,19 +2033,30 @@
          resolve_latest_snapshot: bool,
      ) -> Result<reqwest::Response, StreamError> {
-         let started_at = tokio::time::Instant::now();
+-        let started_at = tokio::time::Instant::now();
 +        let mut request = request;
++        crate::pilot::wait_cold_start(request.url()).await;
++        let started_at = tokio::time::Instant::now();
 +        let next = if resolve_latest_snapshot {
 +            request.try_clone()
 +        } else {
@@ -77,7 +79,7 @@
                  tracing::warn!(
 --- a/src/ws/mux.rs
 +++ b/src/ws/mux.rs
-@@ -575,25 +575,50 @@
+@@ -575,25 +575,51 @@
          .timeout(timeout)
          .build()
          .map_err(|_| ())?;
@@ -91,6 +93,7 @@
 -    let status = response.status().as_u16();
 -    if status == 429 || (status >= 500 && status != 501) {
 -        return Err(());
++    crate::pilot::wait_cold_start_str(&probe_url).await;
 +    for attempt in 0..2 {
 +        let mut probe = url::Url::parse(&probe_url).map_err(|_| ())?;
 +        let route = crate::pilot::Route::start(&mut probe, false);
@@ -164,10 +167,17 @@
      id: u64,
      v1_1: bool,
      out: mpsc::UnboundedSender<Message>,
-@@ -1589,7 +1616,10 @@
+@@ -1589,7 +1616,17 @@
                  continue;
              }
              self.set_state(WsState::Connecting);
++            if self
++                .until(crate::pilot::wait_cold_start_str(&self.shared.ws_url))
++                .await
++                .is_none()
++            {
++                continue;
++            }
 +            let (endpoint, route) = crate::pilot::Route::socket(&self.shared.ws_url);
              let connect = connect_ws(
 +                endpoint,

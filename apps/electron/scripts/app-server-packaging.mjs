@@ -12,6 +12,7 @@ import {
   defaultStagedCliDir,
   normalizeTargetPlatform,
   parseBuildStageCliArgs,
+  resolveRustBuildTargets,
   resolveRustBinarySource,
   rustBinaryName
 } from './rust-binary-packaging-core.mjs'
@@ -185,30 +186,97 @@ export function stripAppServerBinary({ platform, binaryPath, spawn = spawnSync }
   return { stripped: true }
 }
 
+function stageStreamsPilotWorkspace({
+  repoRoot = defaultRepoRoot,
+  env = process.env,
+  spawn = spawnSync,
+  fsImpl = fs
+}) {
+  const flag = typeof env.LODY_STREAMS_PILOT === 'string' ? env.LODY_STREAMS_PILOT.trim() : ''
+  if (flag === '0' || flag.toLowerCase() === 'false') {
+    return null
+  }
+  const stageScript = path.join(repoRoot, 'scripts', 'streams-pilot', 'rust', 'stage.py')
+  if (!fsImpl.existsSync(stageScript)) {
+    return null
+  }
+  const cleanMode =
+    typeof env.LODY_STREAMS_PILOT_CLEAN === 'string' &&
+    ['1', 'true'].includes(env.LODY_STREAMS_PILOT_CLEAN.trim().toLowerCase())
+  const targetDir = env.CARGO_TARGET_DIR?.trim()
+    ? path.resolve(env.CARGO_TARGET_DIR.trim())
+    : path.join(repoRoot, 'apps', 'cli-rs', 'target')
+  const reusableOutDir = cleanMode ? null : path.join(targetDir, 'streams-pilot-stage', 'cli')
+  const args = reusableOutDir ? [stageScript, 'cli', '--out', reusableOutDir] : [stageScript, 'cli']
+  const result = spawn('python3', args, {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    env
+  })
+  if (result.error || result.status !== 0) {
+    throw new Error(
+      `[app-server] failed to stage streams-pilot workspace: ${result.error?.message ?? result.stderr ?? `exit ${String(result.status)}`}`
+    )
+  }
+  const stagedWorkspace = (result.stdout ?? '').trim()
+  if (!stagedWorkspace) {
+    throw new Error('[app-server] streams-pilot staging returned an empty workspace path')
+  }
+  return {
+    manifestPath: path.join(stagedWorkspace, 'Cargo.toml'),
+    cleanupDir: cleanMode ? path.dirname(path.dirname(stagedWorkspace)) : null
+  }
+}
+
 /**
  * Builds `lody-app-server` (`--features connected,embedded-js`) for the Electron matrix entry,
  * strips it, and stages it under `<stageDir>/<platform>-<arch>/lody-app-server`.
+ * When `scripts/streams-pilot/rust/stage.py` is present (and not disabled via
+ * `LODY_STREAMS_PILOT=0`), builds from the isolated grant-driven streams-pilot overlay so
+ * packaged Rust desktop builds match TS desktop's `/readyz` route probing and selection.
  * Matrix entries on a platform that does not ship it build nothing.
  */
 export function buildAndStageAppServerForMatrix(options) {
+  const repoRoot = options.repoRoot ?? defaultRepoRoot
+  const env = options.env ?? process.env
+  const spawn = options.spawn ?? spawnSync
+  const fsImpl = options.fsImpl ?? fs
+  const allTargets = resolveRustBuildTargets({
+    target: options.target,
+    buildScript: options.buildScript,
+    hostArch: process.arch
+  })
+  const hasPackagedTargets = allTargets.some((entry) =>
+    APP_SERVER_PACKAGING_PLATFORMS.includes(entry.platform)
+  )
   const appServerVersion = resolveAppServerVersion({
     version: options.version,
-    env: options.env,
-    repoRoot: options.repoRoot,
-    fsImpl: options.fsImpl
+    env,
+    repoRoot,
+    fsImpl
   })
-  return buildAndStageRustBinaryForMatrix({
-    ...options,
-    baseName: 'lody-app-server',
-    cargoPackage: 'lody-app-server',
-    features: 'connected,embedded-js',
-    logPrefix: 'app-server',
-    platforms: APP_SERVER_PACKAGING_PLATFORMS,
-    extraBuildEnv: appServerVersion ? { LODY_APP_SERVER_VERSION: appServerVersion } : {},
-    afterBuild: ({ entry, builtBinary, spawn: spawnFn }) => {
-      stripAppServerBinary({ platform: entry.platform, binaryPath: builtBinary, spawn: spawnFn })
+  const pilot = hasPackagedTargets
+    ? stageStreamsPilotWorkspace({ repoRoot, env, spawn, fsImpl })
+    : null
+  try {
+    return buildAndStageRustBinaryForMatrix({
+      ...options,
+      baseName: 'lody-app-server',
+      cargoPackage: 'lody-app-server',
+      features: 'connected,embedded-js',
+      logPrefix: 'app-server',
+      platforms: APP_SERVER_PACKAGING_PLATFORMS,
+      ...(pilot ? { manifestPath: pilot.manifestPath, locked: false } : {}),
+      extraBuildEnv: appServerVersion ? { LODY_APP_SERVER_VERSION: appServerVersion } : {},
+      afterBuild: ({ entry, builtBinary, spawn: spawnFn }) => {
+        stripAppServerBinary({ platform: entry.platform, binaryPath: builtBinary, spawn: spawnFn })
+      }
+    })
+  } finally {
+    if (pilot?.cleanupDir) {
+      fsImpl.rmSync(pilot.cleanupDir, { recursive: true, force: true })
     }
-  })
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

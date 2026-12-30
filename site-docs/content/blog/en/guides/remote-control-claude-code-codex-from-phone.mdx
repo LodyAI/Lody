@@ -24,7 +24,7 @@ Once you run both Claude Code and Codex, pay via API keys, or keep your agents o
 | **Privacy / relay** | Anthropic / OpenAI servers | Direct WireGuard + SSH | E2EE (TweetNaCl; self-hostable server) | Hosted TLS relay (server-readable) |
 | **Push & status** | Vendor push alerts | Needs custom hooks | Mobile push | Push, iOS Live Activities, Android 16 Live Updates |
 | **Diffs** | Inline blocks / file diffs | Wrapped terminal (~48 cols) | Colored mobile diffs | Diff viewer with line comments |
-| **Cost** | Included in vendor plan | Free (+ SSH app) | Free | Free (200 sessions, 30 user prompts/session) or [Plus](/price/) ($8–10/mo) |
+| **Cost** | Included in vendor plan | Free (+ SSH app) | Free | Free (2 workspaces, 200 sessions/workspace, unlimited turns) or [Plus](/price/) ($8–10/mo) |
 
 **Shortcut to the right section:**
 - Paid Claude Code only on one box → jump to **Section 1**.
@@ -218,7 +218,7 @@ When we're away from a desk, we're rarely writing big patches on a phone. Mostly
 
 On iOS, active runs stay in Dynamic Island and Lock Screen Live Activities, alongside Home Screen widgets for session progress and remaining 5h/7d provider quotas. Android 16 uses Live Updates; Android 14 and 15 fall back to standard notifications. If a session stops for tool approval, tapping the alert opens the full command and diff before you confirm.
 
-When a branch finishes, you can review changed files in the [diff viewer](/docs/diff-viewer/), attach line comments straight into the next prompt (or push them to GitHub PR reviews via **Sync to GitHub**), or hand the thread from Claude Code to Codex on the same host if you hit [Claude's 5-hour quota](/blog/guides/switch-claude-code-codex-antigravity/).
+When a branch finishes, you can review changed files in the [diff viewer](/docs/diff-viewer/), attach line comments straight into the next prompt (or push them to GitHub PR reviews via **Sync to GitHub**), or hand the thread from Claude Code to Codex on the same host if you hit [Claude's 5-hour quota](/blog/guides/switch-claude-code-codex-antigravity/). If you run several isolated Git branches in parallel and want per-worktree port/database hooks or a Conductor / T3 Code / Orca comparison, see [A mobile Conductor alternative for parallel Git worktrees](/blog/guides/mobile-conductor-alternative/).
 
 <div className="guide-media-grid">
   <figure className="guide-media">
@@ -264,4 +264,4 @@ Prepend `sudo` to `loginctl` if polkit asks for it, then check `lody daemon stat
 
 ### Open-source scope and pricing
 
-Lody's desktop, CLI, iOS, and Android apps are open source under Apache 2.0. The repo includes a local-only desktop/CLI mode with no cloud account and no Free-tier session/turn caps; remote phone sync is what requires the hosted backend today. On hosted workspaces, the Free tier gives you 2 workspaces, up to 200 existing sessions per workspace, 30 user prompts per session, and mobile access (deleting old sessions frees slots under the 200 cap). **Plus** ($8/seat/month billed yearly or $10/month) removes those limits ([Pricing](/price/)).
+Lody's desktop, CLI, iOS, and Android apps are open source under Apache 2.0. The repo includes a local-only desktop/CLI mode with no cloud account and no Free-tier workspace or session caps; remote phone sync is what requires the hosted backend today. On hosted workspaces, the Free tier gives you 2 workspaces, up to 200 existing sessions per workspace, unlimited turns per session, up to 3 team members, and mobile access (deleting old sessions frees slots under the 200 cap). **Plus** ($8/seat/month billed yearly or $10/month) removes those limits ([Pricing](/price/)).

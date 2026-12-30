@@ -1,5 +1,11 @@
 import { expect, test } from '../harness/fixtures.js';
-import { enableBotMode, globalInboxAlertTrigger, openBotRoute } from '../support/pages/bot-page.js';
+import {
+  botNavigationRow,
+  enableBotMode,
+  globalInboxAlertTrigger,
+  navigationSection,
+  openBotRoute,
+} from '../support/pages/bot-page.js';
 
 const COLLEAGUE_USER_ID = 'user-colleague-1';
 const COLLEAGUE_SPECIALIST_NAME = 'Release Helper';
@@ -52,12 +58,11 @@ test(
       skipMemory: true,
     });
 
+    await navigationSection(desktop.page, 'bot').click();
     const teamBotsSection = desktop.page.locator('[data-sidebar-shared-bots]');
     await expect(teamBotsSection).toBeVisible({ timeout: 10_000 });
     await expect(teamBotsSection).toContainText('Team Bots');
-    const sharedRow = teamBotsSection.locator(
-      `[data-sidebar-shared-bot-row="${colleagueSpecialist.id}"]`
-    );
+    const sharedRow = botNavigationRow(desktop.page, colleagueSpecialist.id);
     await expect(sharedRow).toBeVisible({ timeout: 10_000 });
     await expect(teamBotsSection.locator('[data-sidebar-edit-specialist-bot]')).toHaveCount(0);
 

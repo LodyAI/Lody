@@ -35,7 +35,7 @@ the reasoning behind those rules.
   work) and a hover preview; `conversation-outline-arrival-intent.ts` decides when
   a pointer heading for a tick counts as arrival.
 - `markdown-renderer.tsx` renders finished text with react-markdown and a
-  streaming turn with `@lobehub/streamdown`. Finished static text uses
+  streaming turn with `@lobehub/streamdown`. Finished assistant text uses
   `lib/markdown-parse-cache.ts` to reuse only the raw syntax tree across remounts.
   Each parser configuration retains at most 64 entries, 1,048,576 source characters
   and 8,192 AST nodes; an input above 131,072 characters is not retained. Each
@@ -49,6 +49,9 @@ the reasoning behind those rules.
   `lib/session-chat-search.ts`'s CommonMark/GFM text extraction, preserving literal
   punctuation in prose and code while removing parsed formatting delimiters.
   [Decision and synthetic acceptance evidence](../../../../../.agents/notes/implemented/bug-fix/2026-10-07-session-search-literal-punctuation.md).
+  User bubbles use `user-message-markdown.tsx` to protect send-time spans during
+  parsing and restore interactive chips with their attachment and quote targets.
+  Matched user messages show the original text so search offsets stay valid.
   Conversation paragraphs use start alignment during and after streaming; see
   [conversation Markdown alignment](../../../../../.agents/notes/implemented/simplification/2026-09-29-remove-cjk-markdown-justification.md).
   Rendering and search extraction share CJK-friendly emphasis parsing, so bold

@@ -204,6 +204,8 @@ impl lody_core::StreamsTokenPort for FakeBackend {
         Ok(lody_ports::StreamsSyncToken {
             token: self.plain_token.lock().clone(),
             sync_url: "https://streams.example".to_owned(),
+            shard_host_suffix: None,
+            route_candidates: Vec::new(),
             expires_at_epoch_ms: 1_760_000_600_000,
         })
     }
@@ -223,6 +225,8 @@ impl lody_core::StreamsTokenPort for FakeBackend {
         Ok(lody_ports::StreamsSyncToken {
             token,
             sync_url: String::new(),
+            shard_host_suffix: None,
+            route_candidates: Vec::new(),
             expires_at_epoch_ms: 1_760_000_600_000,
         })
     }

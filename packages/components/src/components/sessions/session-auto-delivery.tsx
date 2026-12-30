@@ -23,6 +23,8 @@ import { space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   formatPullRequestShortLabel,
   isAutoDeliveryMarkingPrReady,
+  parsePullRequestUrl,
+  type GitHostInstanceDescriptor,
   type GitHostKind,
   type SessionAutoDelivery,
 } from '@lody/shared';
@@ -621,7 +623,8 @@ function autoDeliveryBlockReasonLabel(blockReason: string, t: TFunction): string
 
 function autoDeliveryStallReasonLabel(
   status: Extract<SessionAutoDelivery, { state: 'stalled' }>,
-  t: TFunction
+  t: TFunction,
+  provider?: GitHostKind
 ): string {
   if (status.reason === 'request_blocked') {
     if (status.blockReason) {
@@ -636,16 +639,54 @@ function autoDeliveryStallReasonLabel(
       defaultValue: '请求被阻塞，暂无法下发',
     });
   }
-  return t(`sessions.autoDelivery.reason.${status.reason ?? 'request_failed'}`, {
+  const reason = status.reason ?? 'request_failed';
+  if (
+    provider === 'gitlab' &&
+    (reason === 'merge_blocked' ||
+      reason === 'merge_failed' ||
+      reason === 'pr_closed' ||
+      reason === 'pr_draft' ||
+      reason === 'pr_not_created' ||
+      reason === 'multiple_prs')
+  ) {
+    const mrKey = `sessions.autoDelivery.reason.${reason}_mr`;
+    const translated = t(mrKey, { defaultValue: '' });
+    if (translated) return translated;
+  }
+  return t(`sessions.autoDelivery.reason.${reason}`, {
     defaultValue: status.reason ?? '',
   });
 }
 
-export function autoDeliveryStatusLabel(status: SessionAutoDelivery, t: TFunction): string {
+function resolveAutoDeliveryProvider(
+  prUrl: string | undefined,
+  fallbackProvider: GitHostKind | undefined,
+  knownInstances?: readonly GitHostInstanceDescriptor[]
+): GitHostKind | undefined {
+  if (prUrl) {
+    const parsed = parsePullRequestUrl(prUrl, knownInstances)?.provider;
+    if (parsed === 'github' || parsed === 'gitlab') return parsed;
+  }
+  return fallbackProvider;
+}
+
+export function autoDeliveryStatusLabel(
+  status: SessionAutoDelivery,
+  t: TFunction,
+  provider?: GitHostKind,
+  knownInstances?: readonly GitHostInstanceDescriptor[]
+): string {
+  const effectiveProvider = resolveAutoDeliveryProvider(status.prUrl, provider, knownInstances);
+  const isGitLab = effectiveProvider === 'gitlab';
   switch (status.state) {
     case 'pr':
-      return isAutoDeliveryMarkingPrReady(status)
-        ? t('sessions.autoDelivery.state.markingReady', '正在将 PR 标记为可审阅')
+      if (isAutoDeliveryMarkingPrReady(status)) {
+        return isGitLab
+          ? t('sessions.autoDelivery.state.markingReadyMr', '正在将 MR 标记为可审阅')
+          : t('sessions.autoDelivery.state.markingReady', '正在将 PR 标记为可审阅');
+      }
+      return isGitLab
+        ? t('sessions.autoDelivery.state.mr', '等待创建 MR')
         : t('sessions.autoDelivery.state.pr', '等待创建 PR');
     case 'ci':
       return t('sessions.autoDelivery.state.ci', '等待 CI');
@@ -662,13 +703,13 @@ export function autoDeliveryStatusLabel(status: SessionAutoDelivery, t: TFunctio
     case 'merge':
       return t('sessions.autoDelivery.state.merge', '合入中');
     case 'ready':
-      return t('sessions.autoDelivery.state.ready', 'CI 已通过，等你合入');
+      return t('sessions.autoDelivery.state.ready', '已就绪，等你合入');
     case 'merged':
       return t('sessions.autoDelivery.state.merged', '已合入');
     case 'stalled':
       return t('sessions.autoDelivery.state.stalled', {
         defaultValue: '停住了，等你：{{reason}}',
-        reason: autoDeliveryStallReasonLabel(status, t),
+        reason: autoDeliveryStallReasonLabel(status, t, effectiveProvider),
       });
   }
 }
@@ -692,6 +733,8 @@ function autoDeliveryIcon(status: SessionAutoDelivery): LucideIcon {
  */
 export function SessionAutoDeliveryNote({
   status,
+  provider,
+  knownInstances,
   now,
   compact = false,
   options,
@@ -703,6 +746,8 @@ export function SessionAutoDeliveryNote({
   starting = false,
 }: {
   status: SessionAutoDelivery;
+  provider?: GitHostKind;
+  knownInstances?: readonly GitHostInstanceDescriptor[];
   /** Stable product clock; when provided, shows last update time in the popover. */
   now?: number;
   compact?: boolean;
@@ -718,6 +763,8 @@ export function SessionAutoDeliveryNote({
   starting?: boolean;
 }) {
   const { t } = useTranslation();
+  const effectiveProvider = resolveAutoDeliveryProvider(status.prUrl, provider, knownInstances);
+  const isGitLab = effectiveProvider === 'gitlab';
   const baseTitle = t('sessions.autoDelivery.title', 'Auto delivery');
   const title =
     status.prTotal && status.prTotal > 1
@@ -725,7 +772,7 @@ export function SessionAutoDeliveryNote({
       : baseTitle;
   const detail = starting
     ? t('sessions.autoDelivery.starting', 'Starting…')
-    : autoDeliveryStatusLabel(status, t);
+    : autoDeliveryStatusLabel(status, t, effectiveProvider, knownInstances);
   const merged = status.state === 'merged';
 
   if (status.state === 'stalled' && status.reason === 'stopped' && onResume) {
@@ -786,8 +833,12 @@ export function SessionAutoDeliveryNote({
             {status.prUrl ? (
               <SessionAutomationNoteRow
                 icon={GitPullRequestArrow}
-                label={t('sessions.autoDelivery.currentPr', 'Current PR')}
-                value={formatPullRequestShortLabel(status.prUrl)}
+                label={
+                  isGitLab
+                    ? t('sessions.autoDelivery.currentMr', 'Current MR')
+                    : t('sessions.autoDelivery.currentPr', 'Current PR')
+                }
+                value={formatPullRequestShortLabel(status.prUrl, knownInstances)}
               />
             ) : null}
             {blockReason ? (

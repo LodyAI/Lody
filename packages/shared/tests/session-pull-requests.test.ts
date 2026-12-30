@@ -509,4 +509,58 @@ describe('explicit session PR links', () => {
       }),
     ]);
   });
+
+  it('scopes primary and history by baseUrl and repoPath when two hosts share a repository path', () => {
+    const ghUrl = 'https://github.com/team/svc/pull/10';
+    const glUrl = 'https://git.corp.internal/gitlab/team/svc/-/merge_requests/20';
+    const meta = {
+      projectRun: {
+        members: {
+          gl: {
+            o: 0,
+            src: { kind: 'local', machineId: 'm1', localProjectId: 'svc-gl' },
+            remoteRepo: {
+              provider: 'gitlab',
+              baseUrl: 'https://git.corp.internal/gitlab',
+              repoPath: 'team/svc',
+            },
+          },
+          gh: {
+            o: 1,
+            src: { kind: 'github', repoFullName: 'team/svc' },
+          },
+        },
+      },
+      pullRequests: [
+        { url: glUrl, status: 'open' as const },
+        { url: ghUrl, status: 'open' as const },
+      ],
+    } as unknown as SessionMeta;
+
+    expect(
+      resolveSessionPrimaryPullRequest(meta, {
+        repoPath: 'team/svc',
+        baseUrl: 'https://git.corp.internal/gitlab/',
+      })?.url
+    ).toBe(glUrl);
+    expect(
+      resolveSessionPullRequestHistory(meta, {
+        repoPath: 'team/svc',
+        baseUrl: 'https://git.corp.internal/gitlab',
+      }).map((v) => v.url)
+    ).toEqual([glUrl]);
+
+    expect(
+      resolveSessionPrimaryPullRequest(meta, {
+        repoPath: 'team/svc',
+        baseUrl: 'https://github.com',
+      })?.url
+    ).toBe(ghUrl);
+    expect(
+      resolveSessionPullRequestHistory(meta, {
+        repoPath: 'team/svc',
+        baseUrl: 'https://github.com',
+      }).map((v) => v.url)
+    ).toEqual([ghUrl]);
+  });
 });

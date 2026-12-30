@@ -5,7 +5,6 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import minimaxPackageJson from '../../../../packages/acp-extension-minimax-code/package.json';
 import builtinAcpLaunchJson from '../../../../packages/shared/src/acp/builtin-acp-launch.json';
 
@@ -703,13 +702,10 @@ async function resolveBuiltinACPProcessLaunch(
     return {
       command: getCliNodeExecutable(),
       args: [resolveSorbetStdioEntry(), ...sorbetSpec.defaultArgs, ...(input.extraArgs ?? [])],
-      env: {
-        // Third-party state: the agent owns this store's format, atomicity and migration.
-        // Lody only passes the path, and only reaches it through the bounded credentials
-        // operations. Never parse, rewrite, export or preview it from Lody.
-        SORBET_DATA_DIR: join(getLodyDataDir(), 'sorbet'),
-        ...sorbetSpec.staticEnv,
-      },
+      // Sorbet owns its store: `SORBET_DATA_DIR`, then `~/.sorbet`. Lody never
+      // supplies a custom data directory and only reaches the store through
+      // bounded credentials operations; never parse, rewrite, export or preview it.
+      env: { ...sorbetSpec.staticEnv },
       capabilitySourceVersion: getAcpCapabilitySourceVersion(
         input,
         undefined,

@@ -144,6 +144,9 @@ function logCliDetectionResults(logger: Logger, availability: CliAvailability): 
   logger.debug(`claude: ${availability.claude || 'not found'}`);
   logger.debug(`codex: ${availability.codex || 'not found'}`);
   logger.debug(`deepseek: ${availability.deepseek || 'not found'}`);
+  logger.debug(`antigravity: ${availability.antigravity || 'not found'}`);
+  logger.debug(`devin: ${availability.devin || 'not found'}`);
+  logger.debug(`pi: ${availability.pi || 'not found'}`);
 }
 
 /**
@@ -154,7 +157,7 @@ export const startCommand = new Command('start')
   .option('--machine-name <name>', 'Machine name to register (defaults to hostname)')
   .option(
     '--cli-types <types...>',
-    'Specify CLI types to register: `kimi`, `grok`, `claude`, `codex`, or `deepseek`',
+    'Specify CLI types to register: `kimi`, `grok`, `claude`, `codex`, `deepseek`, `antigravity`, `devin`, or `pi`',
     (value, previous: string[]) => {
       if (!previous) {
         return [value as DefaultBuiltinAgentType];
@@ -321,6 +324,9 @@ export const startCommand = new Command('start')
       claude: checkClaude(),
       codex: checkCodex(),
       deepseek: hasBuiltinAgentCredentials('deepseek') && 'configured',
+      antigravity: hasBuiltinAgentCredentials('antigravity') && 'configured',
+      devin: hasBuiltinAgentCredentials('devin') && 'configured',
+      pi: hasBuiltinAgentCredentials('pi') && 'configured',
     };
     logger.debug(
       `[startup] CLI credential detection durationMs=${Date.now() - cliDetectionStartedAt}`
@@ -332,6 +338,9 @@ export const startCommand = new Command('start')
       claude_available: Boolean(cliAvailability.claude),
       codex_available: Boolean(cliAvailability.codex),
       deepseek_available: Boolean(cliAvailability.deepseek),
+      antigravity_available: Boolean(cliAvailability.antigravity),
+      devin_available: Boolean(cliAvailability.devin),
+      pi_available: Boolean(cliAvailability.pi),
     });
 
     // Electron can persist the browser session token before the host-managed
@@ -356,7 +365,7 @@ export const startCommand = new Command('start')
 
     if (cliSelection.invalid.length > 0) {
       logger.error(
-        `Unknown CLI types: ${cliSelection.invalid.join(', ')}. Supported values: kimi, grok, claude, codex, deepseek.`
+        `Unknown CLI types: ${cliSelection.invalid.join(', ')}. Supported values: kimi, grok, claude, codex, deepseek, antigravity, devin, pi.`
       );
       process.exit(1);
     }

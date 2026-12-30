@@ -79,10 +79,9 @@ import {
   sessionLiveStatusesAtom,
 } from '@/atoms/presence';
 import { hasBlockingOverlay, MODAL_ANCESTOR_SELECTOR } from '@/lib/blocking-overlay';
-import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
 import { isImeComposingNativeKeyboardEvent } from '@/lib/ime';
 import { openExternalUrl } from '@/lib/native-browser';
-import { isNativeAppShell } from '@/lib/native-platform';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { toast } from '@/lib/toast';
@@ -1268,9 +1267,8 @@ export function PrOverviewView() {
   const realOnlineMachineIds = useAtomValue(realOnlineMachineIdsAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const localCliStarting = useAtomValue(localCliStartingAtom);
-  const isElectronFullscreen = useElectronFullscreen();
-  const hasMacOSTitlebarInset =
-    !isMobile && !isNativeAppShell() && isMacOSElectronRenderer() && !isElectronFullscreen;
+  const macWindowControlsOverPage = useMacWindowControlsOverPage();
+  const hasMacOSTitlebarInset = !isMobile && macWindowControlsOverPage;
 
   const stableNow = useStableNow();
   const nowMs = stableNow.getTime();

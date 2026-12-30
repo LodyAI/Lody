@@ -658,16 +658,15 @@ impl E2eeStreamsRpcTransport {
         if self.ensured_streams.lock().contains(stream_url) {
             return Ok(false);
         }
-        let resp = self
-            .streams
-            .short_http_client()
-            .put(stream_url)
-            .bearer_auth(token)
-            .header(reqwest::header::CONTENT_TYPE, JSON_CONTENT_TYPE)
-            .header("Stream-TTL", E2EE_RPC_STREAM_TTL_SECS.to_string())
-            .send()
-            .await
-            .map_err(|e| classify_transport_error("e2ee-rpc ensure JSON stream PUT", e))?;
+        let resp = crate::rpc_streams_http::json_stream_put(
+            self.streams.short_http_client(),
+            stream_url,
+            token,
+        )
+        .header("Stream-TTL", E2EE_RPC_STREAM_TTL_SECS.to_string())
+        .send()
+        .await
+        .map_err(|e| classify_transport_error("e2ee-rpc ensure JSON stream PUT", e))?;
 
         let status = resp.status();
         if status.is_success() {
@@ -1781,10 +1780,15 @@ mod tests {
                         }
                     }
                 })
-                .put(|State(st): State<Arc<MockState>>| async move {
-                    st.puts.fetch_add(1, Ordering::SeqCst);
-                    StatusCode::CREATED
-                }),
+                .put(
+                    |State(st): State<Arc<MockState>>, headers: axum::http::HeaderMap| async move {
+                        if headers.get(header::CONTENT_LENGTH).is_none_or(|v| v != "0") {
+                            return StatusCode::LENGTH_REQUIRED;
+                        }
+                        st.puts.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::CREATED
+                    },
+                ),
             )
             .with_state(Arc::clone(&state));
 
@@ -1802,6 +1806,8 @@ mod tests {
                 token: LoroStreamsAuthToken {
                     token: "tok".to_string(),
                     gateway_base_url: origin,
+                    shard_host_suffix: None,
+                    route_candidates: Vec::new(),
                     expires_in_secs: 300,
                 },
             }),
@@ -1936,6 +1942,8 @@ mod tests {
                     token: LoroStreamsAuthToken {
                         token: "tok".to_string(),
                         gateway_base_url: origin,
+                        shard_host_suffix: None,
+                        route_candidates: Vec::new(),
                         expires_in_secs: 300,
                     },
                 }),
@@ -2081,6 +2089,8 @@ mod tests {
                     token: LoroStreamsAuthToken {
                         token: "tok".to_string(),
                         gateway_base_url: origin,
+                        shard_host_suffix: None,
+                        route_candidates: Vec::new(),
                         expires_in_secs: 300,
                     },
                 }),
@@ -2223,6 +2233,8 @@ mod tests {
                     token: LoroStreamsAuthToken {
                         token: "tok".to_string(),
                         gateway_base_url: origin,
+                        shard_host_suffix: None,
+                        route_candidates: Vec::new(),
                         expires_in_secs: 300,
                     },
                 }),
@@ -2377,6 +2389,8 @@ mod tests {
                 token: LoroStreamsAuthToken {
                     token: "tok".to_string(),
                     gateway_base_url: origin,
+                    shard_host_suffix: None,
+                    route_candidates: Vec::new(),
                     expires_in_secs: 300,
                 },
             }),
@@ -2476,6 +2490,8 @@ mod tests {
                     token: LoroStreamsAuthToken {
                         token: "tok".to_string(),
                         gateway_base_url: origin,
+                        shard_host_suffix: None,
+                        route_candidates: Vec::new(),
                         expires_in_secs: 300,
                     },
                 }),
@@ -2619,6 +2635,8 @@ mod tests {
                     token: LoroStreamsAuthToken {
                         token: "tok".to_string(),
                         gateway_base_url: origin,
+                        shard_host_suffix: None,
+                        route_candidates: Vec::new(),
                         expires_in_secs: 300,
                     },
                 }),

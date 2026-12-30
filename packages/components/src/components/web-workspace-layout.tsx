@@ -33,20 +33,27 @@ import {
   todayPinnedAtom,
 } from '@/atoms/sidebar-state';
 import { getTodayPinnedColumnComponent } from './today/today-pinned-column-code';
+import { botModeFeatureEnabledAtom } from '@/atoms/settings';
+import { navigationRailShownAtom } from '@/atoms/layout-state';
+import { useMacWindowControls } from '@/hooks/use-mac-window-controls';
+import { getNavigationRailWidth } from './navigation-rail';
 import { useVerticalDivision } from './mobile/use-vertical-division';
 
 const DesktopSidebarContent = memo(function DesktopSidebarContent({
   pathname,
   fitDivision,
+  railContainer,
 }: {
   pathname: string;
   fitDivision: boolean;
+  railContainer: HTMLElement | null;
 }) {
   return (
     <ErrorBoundary name="AppSidebar" variant="section" resetKeys={[pathname]}>
       <LoroAppSidebar
         pauseSidebarSourcesWhenHidden
         overlay={fitDivision}
+        railContainer={railContainer}
         xstyle={[styles.desktopSidebar, fitDivision && styles.fitDivision]}
       />
     </ErrorBoundary>
@@ -77,6 +84,12 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
   // opening frame, an exit Base UI never finishes. Open it only once they agree.
   const compactSynced = useAtomValue(compactDesktopLayoutAtom);
   const compactNavigationOpen = compact && compactSynced && sidebarVisible;
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
+  const [railContainer, setRailContainer] = useState<HTMLDivElement | null>(null);
+  const railShown = useAtomValue(navigationRailShownAtom);
+  const macWindowControls = useMacWindowControls();
+  // The list's own first row holds the window buttons; only without it must the rail.
+  const railWidth = railShown ? getNavigationRailWidth(macWindowControls && !sidebarVisible) : 0;
   const setSidebarCollapsed = useSetAtom(sidebarCollapsedAtom);
   const sidebarLastWidth = useAtomValue(sidebarLastWidthAtom);
   const shouldReduceMotion = useReducedMotion();
@@ -125,11 +138,11 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
   const fold =
     !compact &&
     division &&
-    division.left >= 240 &&
+    division.left - railWidth >= 240 &&
     division.viewportWidth - division.left - division.width >= 240
       ? division
       : null;
-  const visibleSidebarWidth = fold?.left ?? sidebarSlideWidth;
+  const visibleSidebarWidth = fold ? fold.left - railWidth : sidebarSlideWidth;
 
   return (
     <WorkspaceInboxProvider>
@@ -160,26 +173,56 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
               returnFocus={returnFocusRef}
             >
               <ErrorBoundary name="AppSidebar" variant="section" resetKeys={[pathname]}>
-                <LoroAppSidebar overlay xstyle={styles.overlaySidebar} />
+                {botModeEnabled ? (
+                  <div {...stylex.props(styles.compactNavigation)}>
+                    <div ref={setRailContainer} {...stylex.props(styles.rail)} />
+                    <LoroAppSidebar
+                      overlay
+                      railContainer={railContainer}
+                      xstyle={[styles.overlaySidebar, styles.compactList]}
+                    />
+                  </div>
+                ) : (
+                  <LoroAppSidebar overlay xstyle={styles.overlaySidebar} />
+                )}
               </ErrorBoundary>
             </CompactNavigationDialog>
           ) : (
-            <div
-              ref={sidebarRef}
-              {...stylex.props(styles.sidebarColumn)}
-              style={{
-                width: fold ? visibleSidebarWidth : undefined,
-                transform: `translateX(${sidebarVisible ? 0 : -visibleSidebarWidth}px)`,
-                marginRight: sidebarVisible ? (fold?.width ?? 0) : -visibleSidebarWidth,
-                transitionProperty: 'transform, margin-right',
-                transitionDuration: shouldReduceMotion ? '0ms' : '220ms',
-                transitionTimingFunction: 'cubic-bezier(0.32, 0.72, 0, 1)',
-              }}
-              aria-hidden={!sidebarVisible}
-              inert={!sidebarVisible}
-            >
-              <DesktopSidebarContent pathname={pathname} fitDivision={fold !== null} />
-            </div>
+            <>
+              {botModeEnabled ? (
+                <div
+                  ref={setRailContainer}
+                  hidden={!railShown}
+                  {...stylex.props(styles.rail, !railShown && styles.railHidden)}
+                  style={{
+                    width: railWidth,
+                    transitionProperty: 'width',
+                    transitionDuration: shouldReduceMotion ? '0ms' : '220ms',
+                    transitionTimingFunction: 'cubic-bezier(0.32, 0.72, 0, 1)',
+                  }}
+                />
+              ) : null}
+              <div
+                ref={sidebarRef}
+                {...stylex.props(styles.sidebarColumn)}
+                style={{
+                  width: fold ? visibleSidebarWidth : undefined,
+                  transform: `translateX(${sidebarVisible ? 0 : -visibleSidebarWidth}px)`,
+                  marginRight: sidebarVisible ? (fold?.width ?? 0) : -visibleSidebarWidth,
+                  transitionProperty: 'transform, margin-right',
+                  transitionDuration: shouldReduceMotion ? '0ms' : '220ms',
+                  transitionTimingFunction: 'cubic-bezier(0.32, 0.72, 0, 1)',
+                }}
+                aria-hidden={!sidebarVisible}
+                inert={!sidebarVisible}
+              >
+                <DesktopSidebarContent
+                  pathname={pathname}
+                  fitDivision={fold !== null}
+                  railContainer={railContainer}
+                />
+              </div>
+            </>
           )}
           {todayColumnShown && TodayPinnedColumn ? (
             // Outside the pathname-keyed boundary: navigating the main area keeps Today mounted.
@@ -199,7 +242,9 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
               // Capture before inert can blur the opener during the open commit.
               returnFocusRef.current = event.target;
             }}
-            style={fold && !sidebarVisible ? { marginLeft: fold.left + fold.width } : undefined}
+            style={
+              fold && !sidebarVisible ? { marginLeft: visibleSidebarWidth + fold.width } : undefined
+            }
             className={stylex.props(styles.content).className}
           >
             <WindowDragStrip />
@@ -226,6 +271,16 @@ const styles = stylex.create({
     transitionDuration: '150ms',
     transitionTimingFunction: 'var(--default-transition-timing-function)',
   },
+  /** Above the list, which slides out beneath it. */
+  rail: {
+    position: 'relative',
+    zIndex: 11,
+    flexShrink: 0,
+    height: '100%',
+  },
+  railHidden: { display: 'none' },
+  compactNavigation: { display: 'flex', width: '100%', height: '100%' },
+  compactList: { flexGrow: 1, minWidth: 0 },
   overlaySidebar: {
     height: '100%',
     borderRightWidth: '1px',

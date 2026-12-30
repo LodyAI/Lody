@@ -120,8 +120,7 @@ function resolvePrMergeButtonVariant({
     : 'secondary';
 }
 
-/** Primary half of the merge split button; exported so `ContextChipActions` can attach its own overflow menu. */
-export function PrMergeMainButton({
+function PrMergeMainButton({
   method,
   mode = 'merge',
   isMerging = false,

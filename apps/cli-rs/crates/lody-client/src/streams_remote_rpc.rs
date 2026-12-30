@@ -2164,6 +2164,8 @@ mod tests {
                 Ok(StreamsSyncToken {
                     token: "tok-1".to_string(),
                     sync_url: "http://127.0.0.1:9999".to_string(),
+                    shard_host_suffix: None,
+                    route_candidates: Vec::new(),
                     expires_at_epoch_ms: 9_999_999_999_999,
                 })
             }

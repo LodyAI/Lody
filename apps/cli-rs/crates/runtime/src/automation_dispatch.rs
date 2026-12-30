@@ -835,8 +835,17 @@ fn evaluate_cancelling_receipt_step(
             })
         };
 
+    let withdrawn_reason = if !slot_superseded
+        && receipt.reason.as_deref()
+            == Some(crate::delivery_runner::DELIVERY_RETUNE_PENDING_CANCEL_REASON)
+    {
+        Some(crate::delivery_runner::DELIVERY_RETUNE_WITHDRAWN_REASON.to_string())
+    } else {
+        receipt.reason.clone()
+    };
+
     let Some(ref tid) = receipt.turn_id else {
-        return Ok(make_patch(fallback_terminal, receipt.reason.clone(), None));
+        return Ok(make_patch(fallback_terminal, withdrawn_reason, None));
     };
 
     if matches!(
@@ -846,7 +855,7 @@ fn evaluate_cancelling_receipt_step(
             .withdraw_pending_inbox_input(&scope.workspace_id, target_sid, tid,),
         Ok(true)
     ) {
-        return Ok(make_patch(fallback_terminal, receipt.reason.clone(), None));
+        return Ok(make_patch(fallback_terminal, withdrawn_reason, None));
     }
 
     let withdraw_res = runtime.withdraw_loro_queued_continuation(
@@ -856,7 +865,7 @@ fn evaluate_cancelling_receipt_step(
         tid,
     );
     if matches!(withdraw_res, Ok(true)) {
-        return Ok(make_patch(fallback_terminal, receipt.reason.clone(), None));
+        return Ok(make_patch(fallback_terminal, withdrawn_reason, None));
     }
 
     let inbox_res = runtime
@@ -1017,7 +1026,15 @@ fn evaluate_cancelling_receipt_step(
                 Some(now_ms.saturating_add(SIGNING_RETRY_DELAY_MS)),
             ))
         }
-        Ok(None) => Ok(make_patch(fallback_terminal, receipt.reason.clone(), None)),
+        Ok(None) => Ok(make_patch(
+            fallback_terminal,
+            if allow_active_cancel {
+                withdrawn_reason
+            } else {
+                receipt.reason.clone()
+            },
+            None,
+        )),
     }
 }
 

@@ -493,8 +493,8 @@ test('a sent quote stays inside a narrow chat column in a wide window', async ({
 });
 
 // Short, mention-only, mixed chips, collapsed, long path, long English, long CJK,
-// an unbreakable URL, and mixed CJK/English/chips/URL — see `Chat/MessageTextChips`.
-const SENT_ROW_COUNT = 9;
+// an unbreakable URL, mixed CJK/English/chips/URL, and Markdown — see `Chat/MessageTextChips`.
+const SENT_ROW_COUNT = 10;
 for (const wide of [false, true]) {
   for (const [width, height] of [
     [360, 780],

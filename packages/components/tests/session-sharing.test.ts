@@ -406,3 +406,434 @@ it('contains a rejected live subscription and retries it before publishing grant
   expect(store.getSnapshot().views.get(machineId)?.readSharedSessionIds).toEqual(['root']);
   store.dispose();
 });
+
+function createSignal<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+describe('optimistic session access writes', () => {
+  it('overlays displayViews immediately without mutating authoritative views, preserves displayViews identity on confirm, and rolls back on failure', async () => {
+    let setGate = createSignal();
+    let settleSet!: (result: { status: 'saved' | 'pending' | 'conflict' | 'removed' }) => void;
+    let rejectSet!: (error: Error) => void;
+    let serverShared: string[] = [];
+    const port: SessionAccessPort = {
+      list: async () => [{ machineId, canManage: true, readSharedSessionIds: [...serverShared] }],
+      read: async () => ({ machineId, canManage: true, readSharedSessionIds: [...serverShared] }),
+      set: (input) =>
+        new Promise((resolve, reject) => {
+          settleSet = (result) => {
+            if (result.status === 'saved') {
+              serverShared = input.level === 'read' ? [input.sessionId] : [];
+            }
+            resolve(result);
+          };
+          rejectSet = reject;
+          setGate.resolve();
+        }),
+      subscribe: () => () => {},
+    };
+    const store = createSessionAccessStore(port, 'workspace');
+    await store.refresh();
+
+    const first = store.setReadAccess({ machineId, sessionId: 'root', level: 'read' });
+    const optimisticDisplayViews = store.getSnapshot().displayViews;
+    expect(optimisticDisplayViews.get(machineId)?.readSharedSessionIds).toEqual(['root']);
+    expect(store.getSnapshot().views.get(machineId)?.readSharedSessionIds).toEqual([]);
+
+    await setGate.promise;
+    settleSet({ status: 'saved' });
+    await first;
+    expect(store.getSnapshot().views.get(machineId)?.readSharedSessionIds).toEqual(['root']);
+    expect(store.getSnapshot().displayViews).toBe(optimisticDisplayViews);
+
+    // Failed write rolls displayViews back to authoritative views.
+    setGate = createSignal();
+    const failing = store.setReadAccess({ machineId, sessionId: 'root', level: null });
+    expect(store.getSnapshot().displayViews.get(machineId)?.readSharedSessionIds).toEqual([]);
+    await setGate.promise;
+    rejectSet(new Error('network down'));
+    await expect(failing).rejects.toThrow('network down');
+    expect(store.getSnapshot().displayViews.get(machineId)?.readSharedSessionIds).toEqual(['root']);
+    expect(store.getSnapshot().views.get(machineId)?.readSharedSessionIds).toEqual(['root']);
+
+    store.dispose();
+  });
+
+  it('serializes rapid toggles per machine, coalesces converged intent, and isolates member grants', async () => {
+    const writes: Array<{
+      sessionId: string;
+      level: 'read' | null;
+      audience: 'team' | { readonly userId: string } | undefined;
+    }> = [];
+    const resolvers: Array<() => void> = [];
+    let setGate = createSignal();
+    let teamIds: string[] = [];
+    let memberRows: Array<{ sessionId: string; userId: string }> = [];
+
+    const port: SessionAccessPort = {
+      list: async () => [
+        {
+          machineId,
+          canManage: true,
+          readSharedSessionIds: [...teamIds],
+          memberReadSharedSessions: [...memberRows],
+        },
+      ],
+      read: async () => ({
+        machineId,
+        canManage: true,
+        readSharedSessionIds: [...teamIds],
+        memberReadSharedSessions: [...memberRows],
+      }),
+      set: (input) =>
+        new Promise((resolve) => {
+          writes.push({
+            sessionId: input.sessionId,
+            level: input.level,
+            audience: input.audience,
+          });
+          resolvers.push(() => {
+            if (!input.audience || input.audience === 'team') {
+              teamIds = input.level === 'read' ? [input.sessionId] : [];
+            } else {
+              const userId = input.audience.userId;
+              memberRows = memberRows.filter(
+                (row) => row.sessionId !== input.sessionId || row.userId !== userId
+              );
+              if (input.level === 'read') memberRows.push({ sessionId: input.sessionId, userId });
+            }
+            resolve({ status: 'saved' });
+          });
+          setGate.resolve();
+        }),
+      subscribe: () => () => {},
+    };
+
+    const store = createSessionAccessStore(port, 'workspace');
+    await store.refresh();
+
+    // Toggle read -> null -> read while the first read is in flight, plus add a member.
+    const p1 = store.setReadAccess({ machineId, sessionId: 'root', level: 'read' });
+    const p2 = store.setReadAccess({ machineId, sessionId: 'root', level: null });
+    expect(store.getSnapshot().displayViews.get(machineId)?.readSharedSessionIds).toEqual([]);
+    const p3 = store.setReadAccess({ machineId, sessionId: 'root', level: 'read' });
+    const pMember = store.setReadAccess({
+      machineId,
+      sessionId: 'root',
+      level: 'read',
+      audience: { userId: 'carol' },
+    });
+
+    expect(store.getSnapshot().displayViews.get(machineId)?.readSharedSessionIds).toEqual(['root']);
+    expect(store.getSnapshot().displayViews.get(machineId)?.memberReadSharedSessions).toEqual([
+      { sessionId: 'root', userId: 'carol' },
+    ]);
+
+    await setGate.promise;
+    expect(writes).toEqual([{ sessionId: 'root', level: 'read', audience: 'team' }]);
+
+    // Completing write #1 converges p3 without a redundant second team write, then runs member write.
+    setGate = createSignal();
+    resolvers.shift()!();
+    await Promise.all([p1, p2, p3]);
+    await setGate.promise;
+    expect(writes).toEqual([
+      { sessionId: 'root', level: 'read', audience: 'team' },
+      { sessionId: 'root', level: 'read', audience: { userId: 'carol' } },
+    ]);
+
+    resolvers.shift()!();
+    await pMember;
+    expect(store.getSnapshot().views.get(machineId)).toMatchObject({
+      readSharedSessionIds: ['root'],
+      memberReadSharedSessions: [{ sessionId: 'root', userId: 'carol' }],
+    });
+
+    store.dispose();
+  });
+
+  it('retains E2EE requestId across pending outcomes and rejects conflicting intents', async () => {
+    const requestIds: string[] = [];
+    let status: 'pending' | 'saved' = 'pending';
+    const port: SessionAccessPort = {
+      list: async () => [
+        { machineId, canManage: true, readSharedSessionIds: [], generation: 'gen-1' },
+      ],
+      read: async () => ({
+        machineId,
+        canManage: true,
+        readSharedSessionIds: status === 'saved' ? ['root'] : [],
+        generation: 'gen-1',
+      }),
+      set: async (input) => {
+        requestIds.push(input.requestId);
+        return { status };
+      },
+      subscribe: () => () => {},
+    };
+
+    const store = createSessionAccessStore(port, 'workspace');
+    await store.refresh();
+
+    await expect(
+      store.setReadAccess({ machineId, sessionId: 'root', level: 'read' })
+    ).rejects.toThrow('sharing_pending');
+    await expect(
+      store.setReadAccess({ machineId, sessionId: 'root', level: null })
+    ).rejects.toThrow('sharing_conflict');
+    status = 'saved';
+    await store.setReadAccess({ machineId, sessionId: 'root', level: 'read' });
+    expect(requestIds).toHaveLength(2);
+    expect(requestIds[1]).toBe(requestIds[0]);
+
+    store.dispose();
+  });
+
+  it('skips server mutations entirely when rapid spam-clicks return to the server state before set starts', async () => {
+    let finishPreRead!: () => void;
+    const preReadEntered = createSignal();
+    let setCalls = 0;
+    const port: SessionAccessPort = {
+      list: async () => [{ machineId, canManage: true, readSharedSessionIds: [] }],
+      read: () =>
+        new Promise((resolve) => {
+          finishPreRead = () => resolve({ machineId, canManage: true, readSharedSessionIds: [] });
+          preReadEntered.resolve();
+        }),
+      set: async () => {
+        setCalls += 1;
+        return { status: 'saved' };
+      },
+      subscribe: () => () => {},
+    };
+
+    const store = createSessionAccessStore(port, 'workspace');
+    await store.refresh();
+
+    const promises: Promise<void>[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      promises.push(
+        store.setReadAccess({
+          machineId,
+          sessionId: 'root',
+          level: i % 2 === 0 ? 'read' : null,
+        })
+      );
+    }
+    expect(store.getSnapshot().displayViews.get(machineId)?.readSharedSessionIds).toEqual([]);
+
+    await preReadEntered.promise;
+    finishPreRead();
+    await Promise.all(promises);
+    expect(setCalls).toBe(0);
+    expect(store.getSnapshot().displayViews.get(machineId)?.readSharedSessionIds).toEqual([]);
+
+    store.dispose();
+  });
+
+  it('collapses 20 alternating spam-clicks during an in-flight write into at most two port.set calls', async () => {
+    const writes: Array<'read' | null> = [];
+    const resolvers: Array<() => void> = [];
+    let setGate = createSignal();
+    let serverShared: string[] = [];
+    const port: SessionAccessPort = {
+      list: async () => [{ machineId, canManage: true, readSharedSessionIds: [...serverShared] }],
+      read: async () => ({ machineId, canManage: true, readSharedSessionIds: [...serverShared] }),
+      set: (input) =>
+        new Promise((resolve) => {
+          writes.push(input.level);
+          resolvers.push(() => {
+            serverShared = input.level === 'read' ? [input.sessionId] : [];
+            resolve({ status: 'saved' });
+          });
+          setGate.resolve();
+        }),
+      subscribe: () => () => {},
+    };
+
+    const store = createSessionAccessStore(port, 'workspace');
+    await store.refresh();
+
+    const p0 = store.setReadAccess({ machineId, sessionId: 'root', level: 'read' });
+    await setGate.promise;
+    expect(writes).toEqual(['read']);
+
+    const rest: Promise<void>[] = [];
+    for (let i = 1; i <= 19; i += 1) {
+      rest.push(
+        store.setReadAccess({
+          machineId,
+          sessionId: 'root',
+          level: i % 2 === 0 ? 'read' : null,
+        })
+      );
+    }
+    expect(store.getSnapshot().displayViews.get(machineId)?.readSharedSessionIds).toEqual([]);
+
+    setGate = createSignal();
+    resolvers.shift()!();
+    await p0;
+    await setGate.promise;
+    expect(writes).toEqual(['read', null]);
+
+    resolvers.shift()!();
+    await Promise.all(rest);
+    expect(writes).toEqual(['read', null]);
+    expect(store.getSnapshot().views.get(machineId)?.readSharedSessionIds).toEqual([]);
+    expect(store.getSnapshot().displayViews.get(machineId)?.readSharedSessionIds).toEqual([]);
+
+    store.dispose();
+  });
+
+  it('rejects and rolls back an adopted newerDuringRead intent when execution fails', async () => {
+    let finishPreRead!: () => void;
+    const preReadEntered = createSignal();
+    const port: SessionAccessPort = {
+      list: async () => [{ machineId, canManage: true, readSharedSessionIds: ['root'] }],
+      read: () =>
+        new Promise((resolve) => {
+          finishPreRead = () =>
+            resolve({ machineId, canManage: false, readSharedSessionIds: ['root'] });
+          preReadEntered.resolve();
+        }),
+      set: async () => ({ status: 'saved' }),
+      subscribe: () => () => {},
+    };
+
+    const store = createSessionAccessStore(port, 'workspace');
+    await store.refresh();
+
+    // Click 1 starts pre-write read; Click 2 arrives before pre-read completes and gets adopted.
+    const p1 = store.setReadAccess({ machineId, sessionId: 'root', level: null });
+    await preReadEntered.promise;
+    const p2 = store.setReadAccess({ machineId, sessionId: 'root', level: 'read' });
+
+    // Pre-read returns canManage: false -> adopted p2 must reject and clear optimistic overlay.
+    finishPreRead();
+    await expect(p1).resolves.toBeUndefined();
+    await expect(p2).rejects.toThrow('session_access_not_owned');
+    expect(store.getSnapshot().displayViews.get(machineId)?.readSharedSessionIds).toEqual(['root']);
+
+    store.dispose();
+  });
+
+  it('keeps authoritative views synced to write #1 when a queued follow-up write fails', async () => {
+    let serverShared: string[] = [];
+    let setCalls = 0;
+    let setGate = createSignal();
+    let finishFirstSet!: () => void;
+    let rejectSecondSet!: (error: Error) => void;
+    const port: SessionAccessPort = {
+      list: async () => [{ machineId, canManage: true, readSharedSessionIds: [...serverShared] }],
+      read: async () => ({ machineId, canManage: true, readSharedSessionIds: [...serverShared] }),
+      set: (input) =>
+        new Promise((resolve, reject) => {
+          setCalls += 1;
+          if (setCalls === 1) {
+            finishFirstSet = () => {
+              serverShared = input.level === 'read' ? [input.sessionId] : [];
+              resolve({ status: 'saved' });
+            };
+          } else {
+            rejectSecondSet = reject;
+          }
+          setGate.resolve();
+        }),
+      subscribe: () => () => {},
+    };
+
+    const store = createSessionAccessStore(port, 'workspace');
+    await store.refresh();
+
+    const p1 = store.setReadAccess({ machineId, sessionId: 'root', level: 'read' });
+    await setGate.promise;
+    const p2 = store.setReadAccess({ machineId, sessionId: 'root', level: null });
+
+    setGate = createSignal();
+    finishFirstSet();
+    await p1;
+    await setGate.promise;
+
+    rejectSecondSet(new Error('offline'));
+    await expect(p2).rejects.toThrow('offline');
+    // Server saved write #1 ('read'); rollback must reflect ['root'], not stale [].
+    expect(store.getSnapshot().views.get(machineId)?.readSharedSessionIds).toEqual(['root']);
+    expect(store.getSnapshot().displayViews.get(machineId)?.readSharedSessionIds).toEqual(['root']);
+
+    store.dispose();
+  });
+
+  it('rejects an in-flight write when dispose() runs instead of falsely resolving it', async () => {
+    const setGate = createSignal();
+    let finishSet!: () => void;
+    const port: SessionAccessPort = {
+      list: async () => [{ machineId, canManage: true, readSharedSessionIds: [] }],
+      read: async () => ({ machineId, canManage: true, readSharedSessionIds: [] }),
+      set: () =>
+        new Promise((resolve) => {
+          finishSet = () => resolve({ status: 'saved' });
+          setGate.resolve();
+        }),
+      subscribe: () => () => {},
+    };
+
+    const store = createSessionAccessStore(port, 'workspace');
+    await store.refresh();
+
+    const inFlight = store.setReadAccess({ machineId, sessionId: 'root', level: 'read' });
+    await setGate.promise;
+    store.dispose();
+    await expect(inFlight).rejects.toThrow('session_access_superseded');
+    finishSet();
+  });
+
+  it('merges waiters for same-level coalesced calls so neither resolves before port.set settles', async () => {
+    const setGate = createSignal();
+    let rejectSet!: (error: Error) => void;
+    let firstReadDone!: () => void;
+    const firstReadEntered = createSignal();
+    const port: SessionAccessPort = {
+      list: async () => [{ machineId, canManage: true, readSharedSessionIds: [] }],
+      read: () =>
+        new Promise((resolve) => {
+          firstReadDone = () => resolve({ machineId, canManage: true, readSharedSessionIds: [] });
+          firstReadEntered.resolve();
+        }),
+      set: () =>
+        new Promise((_, reject) => {
+          rejectSet = reject;
+          setGate.resolve();
+        }),
+      subscribe: () => () => {},
+    };
+
+    const store = createSessionAccessStore(port, 'workspace');
+    await store.refresh();
+
+    const callerA = store.setReadAccess({ machineId, sessionId: 'root', level: 'read' });
+    await firstReadEntered.promise;
+    const callerB = store.setReadAccess({ machineId, sessionId: 'root', level: 'read' });
+
+    let callerASettledEarly = false;
+    void callerA.then(
+      () => {
+        callerASettledEarly = true;
+      },
+      () => {}
+    );
+    firstReadDone();
+    await setGate.promise;
+    expect(callerASettledEarly).toBe(false);
+
+    rejectSet(new Error('offline'));
+    await expect(callerA).rejects.toThrow('offline');
+    await expect(callerB).rejects.toThrow('offline');
+
+    store.dispose();
+  });
+});

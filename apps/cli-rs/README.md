@@ -38,6 +38,14 @@ unrelated queued or unconfirmed input stays outside that set. The mobile
 [self-host diagnostic](../mobile/ios/apps/ios/verification/e2e/README.md#webview-message-recovery)
 checks both histories against a real daemon and scripted ACP.
 
+## Notification previews
+
+For plaintext workspaces, the [notification dispatcher](crates/runtime/src/notifications.rs)
+reads only the completed assistant entry. In a Bot conversation the preview uses
+the last nonempty `bot_message` body. Ordinary conversations use top-level `text`.
+[Reply selection](../../.agents/notes/implemented/feature/2026-10-23-notification-reply-preview.md)
+is independent of notification eligibility.
+
 ## Code Collab v3
 
 Electron probes `code-collab/v3-context` over authenticated local IPC. The Rust
@@ -346,6 +354,21 @@ cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody --features connected
 cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody-app-server
 cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody-app-server --features connected
 ```
+
+### Encrypted Roost catch-up
+
+Run `cargo bench --locked --manifest-path apps/cli-rs/Cargo.toml -p lody-app-server --bench roost_decrypt`
+on an idle machine. This benchmark creates 2,000 Roost messages and seals each
+in a separate content-v1 envelope. The app-server hub already has the workspace
+key and has admitted the sender. The timed runs unpack, verify and decrypt the
+same envelopes through the serial and batched paths. Each run checks the
+plaintext bytes and order. The native keyring shares up to 12 worker threads
+across rooms. Private sessions still open both layers one envelope at a time.
+
+The separate empty-replica measurement includes the engine's pull from in-memory
+Streams and import into a fresh SQLite store. It also reports the total through
+reading all 2,000 messages. Neither measurement includes Electron or a network
+round trip. Local messages already in the store do not need a Streams decryption.
 
 ## Running conformance checks
 

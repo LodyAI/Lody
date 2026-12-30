@@ -298,10 +298,10 @@ behavior, code bases, file visibility and context transfer before dispatch.
 | Selection                                                   | Directory and code effect                                                                                                                                                                            |
 | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `useCurrentSessionAsParent=true`                            | A same-machine Tab shares the current workspace, including its existing worktree and uncommitted files. No `workContext` or nested Tab is allowed.                                                   |
-| `false`, `workContext.kind=local`, `worktree` omitted/false | Uses the registered project's original directory on the target machine. It does not select a session-owned worktree; an explicit branch can switch the original directory.                           |
-| `false`, `workContext.kind=local`, `worktree=true`          | Creates a separate worktree from the selected committed base; it does not copy uncommitted files.                                                                                                    |
-| `false`, `workContext.kind=github`                          | Creates a separate repository worktree on the target machine. Its base defaults to the repo default; an explicit non-`main`/`master` `branch` must exist on `origin` (otherwise `BRANCH_NOT_FOUND`). |
-| `false`, `workContext.kind=gitlab`                          | Creates a separate GitLab repository worktree on a target machine with `gitHostControl >= 2` and the host configured (`baseUrl` defaults to `https://gitlab.com`).                                   |
+| `false`, `workContext.kind=local`, `worktree` omitted/false | Uses the registered project's original directory on the target machine. It does not select a session-owned worktree; an explicit `branch` switches to an existing branch and `newBranch` creates a new branch. |
+| `false`, `workContext.kind=local`, `worktree=true`          | Creates a separate worktree from the selected existing committed base (`branch`); it does not copy uncommitted files. `newBranch` optionally names the new worktree branch. |
+| `false`, `workContext.kind=github`                          | Creates a separate repository worktree on the target machine. Its base defaults to the repo default; an explicit `branch` must exist on `origin` (validated pre-create with `BRANCH_NOT_FOUND`). `newBranch` optionally names the new branch created from that base. |
+| `false`, `workContext.kind=gitlab`                          | Creates a separate GitLab repository worktree on a target machine with `gitHostControl >= 2` and the host configured (`baseUrl` defaults to `https://gitlab.com`); an explicit `branch` must exist on `origin`, and `newBranch` optionally names the new branch. |
 | `false`, `workContext.kind=chat`                            | Uses a separate chat directory without a project.                                                                                                                                                    |
 
 Omitting `workContext` starts a plain chat for non-Role independent creation.
@@ -403,6 +403,12 @@ See [session relations](../../../../specs/session-relations.md).
   ([note](../../../../.agents/notes/implemented/bug-fix/2026-09-28-mcp-cross-machine-agent-role.md)).
 
 ## Chat configuration
+
+A single `lody_session_chat` can quote up to three messages. Each quote includes
+recorded authorship when available. Over 2,000 Unicode code points, Lody keeps
+the first and last 1,000 and marks the gap with its size and source reference.
+This retains closing constraints without silently presenting a partial quote as
+complete. Unreadable messages remain marked as unverified.
 
 - Chat follow-ups inherit omitted mode/model/options from the target's last model turn
   (else its last matching turn). Explicit fields and category options

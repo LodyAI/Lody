@@ -8,6 +8,7 @@ import { PlatformContext } from '@lody/platform/react';
 
 import {
   WORKSPACE_BOT_VERSION,
+  formatMessageQuote,
   getSessionRoomId,
   type BotId,
   type MachineId,
@@ -50,7 +51,11 @@ import { setDocMetaByRoomIdAtom } from '../src/atoms/doc-meta';
 import { runtimeAtom } from '../src/atoms/runtime';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import { buildChatStreamItems } from '../src/components/ai-gui/build-chat-stream-items';
-import { MessageRowView } from '../src/components/ai-gui/view';
+import {
+  QuoteSourceNavigatorProvider,
+  type QuoteSourceNavigationRequest,
+} from '../src/components/ai-gui/quote-source-context';
+import { MessageRowView, SessionChatActionContext } from '../src/components/ai-gui/view';
 import { ForceDesktopLayoutProvider } from '../src/hooks/use-mobile';
 import { useWorkspaceMembers } from '../src/hooks/use-workspace-members';
 import { useWorkspaceSenderProfile } from '../src/hooks/use-workspace-sender-profile';
@@ -126,6 +131,144 @@ describe('user message sender identity', () => {
     container = undefined;
     localStorage.clear();
   });
+
+  it('renders Markdown and clickable URLs in user message bubbles', async () => {
+    const text = [
+      'Read **bold text** and `src/file.ts`.',
+      '',
+      '- first item',
+      '- second item with [docs](https://docs.example.com) and https://example.org/path.',
+      'Issue #482 needs a fix.',
+    ].join(String.fromCharCode(10));
+    const mentionStart = text.indexOf('#482');
+    const markdownMessage = {
+      ...message,
+      items: [
+        {
+          type: 'text',
+          text,
+          spans: [
+            {
+              start: mentionStart,
+              end: mentionStart + '#482'.length,
+              kind: 'issue',
+              label: '#482',
+              target: '482',
+            },
+          ],
+        },
+      ],
+    } as unknown as SessionHistoryParsed;
+
+    await act(async () => {
+      root?.render(
+        createElement(
+          JotaiProvider,
+          null,
+          createElement(
+            ForceDesktopLayoutProvider,
+            null,
+            createElement(MessageRowView, {
+              message: markdownMessage,
+              sessionId,
+              user,
+              showSenderIdentity: true,
+            })
+          )
+        )
+      );
+    });
+
+    const bubble = container?.querySelector('[data-user-message-bubble]');
+    expect(bubble?.querySelector('strong')?.textContent).toBe('bold text');
+    expect(bubble?.querySelector('code')?.textContent).toBe('src/file.ts');
+    expect(bubble?.querySelectorAll('li')).toHaveLength(2);
+    expect(bubble?.querySelectorAll('a[href^="https://"]')).toHaveLength(2);
+    expect(bubble?.textContent).toContain('#482');
+    expect(bubble?.textContent).not.toContain(String.fromCharCode(0xe000));
+  });
+
+  it.each(['prose', 'link destination'])(
+    'keeps attachment previews and quote navigation when a chip appears in Markdown %s',
+    async (placement) => {
+      const attachment = '[File #1: draft.txt]';
+      const snapshot = '**Important** detail from earlier';
+      const quote = formatMessageQuote(snapshot);
+      const reference =
+        placement === 'prose' ? attachment : `[file](https://example.org/${attachment})`;
+      const text = `**Review** ${reference} and ${quote}`;
+      const start = text.indexOf(attachment);
+      const row: SessionHistoryParsed = {
+        ...message,
+        items: [
+          {
+            type: 'text',
+            text,
+            spans: [
+              {
+                start,
+                end: start + attachment.length,
+                kind: 'attachment',
+                label: 'draft.txt',
+                target: '0',
+              },
+              {
+                start: text.indexOf(quote),
+                end: text.length,
+                kind: 'message_quote',
+                label: '[Important detail from earlier]',
+                target: 'q-1',
+                quoteVersion: 1,
+              },
+            ],
+          },
+          {
+            type: 'file',
+            fileId: 'file-1',
+            fileName: 'draft.txt',
+            mimeType: 'text/plain',
+            sizeBytes: 30,
+            sha256: 'a'.repeat(64),
+            textPreview: true,
+          },
+        ],
+      };
+      let preview: { fileId: string; sessionId: SessionId } | undefined;
+      let navigation: QuoteSourceNavigationRequest | undefined;
+      await act(async () => {
+        root?.render(
+          <JotaiProvider>
+            <ForceDesktopLayoutProvider>
+              <SessionChatActionContext.Provider
+                value={{
+                  openFileAttachment: (file, id) => {
+                    preview = { fileId: file.fileId, sessionId: id };
+                    return true;
+                  },
+                }}
+              >
+                <QuoteSourceNavigatorProvider
+                  navigator={(request) => {
+                    navigation = request;
+                    return true;
+                  }}
+                >
+                  <MessageRowView message={row} sessionId={sessionId} user={user} />
+                </QuoteSourceNavigatorProvider>
+              </SessionChatActionContext.Provider>
+            </ForceDesktopLayoutProvider>
+          </JotaiProvider>
+        );
+      });
+
+      const bubble = container!.querySelector('[data-user-message-bubble]')!;
+      expect(Boolean(bubble.querySelector('strong'))).toBe(placement === 'prose');
+      await click(bubble.querySelector('[data-inline-attachment-index="0"]')!);
+      expect(preview).toEqual({ fileId: 'file-1', sessionId });
+      await click(bubble.querySelector('[data-message-quote-chip]')!);
+      expect(navigation).toEqual({ snapshot, fromMessageId: message.id });
+    }
+  );
 
   it('opens the desktop sender card from the avatar', async () => {
     const trigger = container?.querySelector<HTMLButtonElement>(

@@ -515,13 +515,22 @@ export function TodayTableView(props: {
   const [menuOpen, setMenuOpen] = useState(false);
   /** The edited cell's text: drawn hidden under the textarea so the cell sizes to it. */
   const [draft, setDraft] = useState('');
+  const [editId, setEditId] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
-  /** The textarea already wrote (Enter/Tab/Escape): its blur must not write again. */
-  const settled = useRef(false);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  /** Active cell edit session: commits at most once and lets stale blurs be ignored. */
+  const activeEdit = useRef<{ id: number; cell: TodayTableCell; settled: boolean } | null>(null);
+  const nextEditId = useRef(0);
   const editing = props.editing;
   const startRef = useRef<((at: TodayTableCell) => void) | null>(null);
   useEffect(() => {
-    const pending = editing?.takePendingCell?.();
+    if (!editing) {
+      activeEdit.current = null;
+      setTyping(false);
+      setCell(null);
+      return;
+    }
+    const pending = editing.takePendingCell?.();
     if (pending) startRef.current?.(pending);
   }, [editing]);
   if (!table) return <>{props.text}</>;
@@ -532,24 +541,40 @@ export function TodayTableView(props: {
   const rows = [table.header, ...table.rows];
   const cols = table.header.length;
 
+  const commitActive = () => {
+    const current = activeEdit.current;
+    if (!editing || !current || current.settled) return;
+    current.settled = true;
+    editing.commit(current.cell, inputRef.current?.value ?? draft, 'none');
+  };
   const startTyping = (at: TodayTableCell) => {
+    commitActive();
     editing?.begin();
-    settled.current = false;
+    const id = ++nextEditId.current;
+    activeEdit.current = { id, cell: at, settled: false };
+    setEditId(id);
     setDraft(rows[at.row]?.[at.col] ?? '');
     setCell(at);
     setTyping(true);
   };
   startRef.current = startTyping;
   const finish = (value: string, move: 'next' | 'previous' | 'none') => {
-    if (!editing || !cell) return;
-    settled.current = true;
-    const next = editing.commit(cell, value, move);
+    const current = activeEdit.current;
+    if (!editing || !current) return;
+    current.settled = true;
+    const next = editing.commit(current.cell, value, move);
     if (next) startTyping(next);
-    else setTyping(false);
+    else {
+      activeEdit.current = null;
+      setTyping(false);
+    }
   };
   const act = (edit: TodayTableEdit) => {
+    commitActive();
+    activeEdit.current = null;
     editing?.edit(edit);
     setMenuOpen(false);
+    setTyping(false);
     setCell(null);
   };
 
@@ -588,6 +613,7 @@ export function TodayTableView(props: {
               {draft.endsWith('\n') || draft === '' ? `${draft}\u200b` : draft}
             </span>
             <Textarea
+              ref={inputRef}
               appearance="bare"
               resize="none"
               autoFocus
@@ -608,19 +634,23 @@ export function TodayTableView(props: {
                   finish(target.value, event.shiftKey ? 'previous' : 'next');
                 } else if (event.key === 'Escape') {
                   event.preventDefault();
-                  settled.current = true;
+                  if (activeEdit.current) activeEdit.current.settled = true;
+                  activeEdit.current = null;
                   setTyping(false);
                   setCell(null);
                 }
               }}
               onBlur={(event) => {
+                const current = activeEdit.current;
+                if (!current || current.id !== editId) return;
                 const keep =
                   event.relatedTarget instanceof Node &&
                   scrollRef.current?.contains(event.relatedTarget);
-                if (!settled.current) {
-                  settled.current = true;
+                if (!current.settled) {
+                  current.settled = true;
                   editing?.commit(at, event.currentTarget.value, 'none');
                 }
+                activeEdit.current = null;
                 setTyping(false);
                 if (!keep) setCell(null);
               }}

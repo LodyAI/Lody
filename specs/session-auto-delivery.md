@@ -73,8 +73,11 @@ owner Session while the enablement, progress, and delivery target stay its own.
   the pull request's observed state ends only when a later observation changes that
   state, for example after a push or an approval; the limits above still apply.
 - A head that reports no check has not passed CI. Lody treats the repository as having
-  no CI only when a poll at least five minutes after that head was first seen still
-  reports no check.
+  no CI only when a poll at least one minute (60 seconds) after that head was first seen
+  still reports no check, and states in the merge request that no CI checks were reported.
+- GitHub Merge Queue and GitLab Merge Train check failures, timeouts, and merge errors
+  trigger repair (`fix_ci` or `resolve_conflicts`) instead of stalling as `merge_failed`,
+  tracked separately per queue/train failure commit while staying within the repair limit.
 - Lody never pushes local work. Local uncommitted or unpushed changes in the
   Session's workspace do not stop delivery, because they may come from submodule
   updates or belong to a different checkout than the linked pull request. Legacy

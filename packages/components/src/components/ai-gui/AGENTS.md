@@ -119,8 +119,8 @@ Ownership: [README.md](README.md).
   `mermaid-diagram-viewer.tsx` stays the only full-screen surface, reached from
   the block's action bar. Invariants:
   [mermaid-diagram-rendering.md](mermaid-diagram-rendering.md).
-- `chat_failed` and `agent_warning` share ONE always-open `AgentNoticeBanner`,
-  never a modal, and fold onto the emitting assistant row at RENDER time only —
+- `chat_failed` and `agent_warning` share ONE always-open `AgentNoticeBanner`
+  (`machineCondition`: one closed line), never a modal, and fold onto the emitting assistant row at RENDER time only —
   never into the `ConversationView` that copy/share/replay read. Extraction
   stays in `chat-failed-error-report.ts`. Invariants, tones, and capacity-retry
   consent: [agent-notices.md](agent-notices.md).

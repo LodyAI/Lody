@@ -426,6 +426,9 @@ export function buildAndStageRustBinaryForMatrix({
   features,
   logPrefix,
   platforms,
+  manifestPath,
+  locked = true,
+  targetDir,
   extraBuildEnv = {},
   afterBuild,
   repoRoot = defaultRepoRoot,
@@ -446,7 +449,12 @@ export function buildAndStageRustBinaryForMatrix({
   }
 
   const installedTargets = assertRustBuildToolchain({ targets, logPrefix, env, spawn })
-  const manifestPath = path.join(repoRoot, 'apps', 'cli-rs', 'Cargo.toml')
+  const defaultManifestPath = path.join(repoRoot, 'apps', 'cli-rs', 'Cargo.toml')
+  const resolvedManifestPath = manifestPath ?? defaultManifestPath
+  const defaultTargetDir = path.join(repoRoot, 'apps', 'cli-rs', 'target')
+  const resolvedTargetDir = env.CARGO_TARGET_DIR?.trim()
+    ? path.resolve(env.CARGO_TARGET_DIR.trim())
+    : (targetDir ?? defaultTargetDir)
   const staged = []
 
   for (const entry of targets) {
@@ -473,13 +481,22 @@ export function buildAndStageRustBinaryForMatrix({
       `[${logPrefix}] building ${baseName} (--features ${features}) for ${entry.platform}-${entry.arch} (${entry.triple})`
     )
     const linux = entry.platform === 'linux'
+    const buildEnv = {
+      ...env,
+      ...extraBuildEnv,
+      ...(resolvedManifestPath !== defaultManifestPath && !env.CARGO_TARGET_DIR?.trim()
+        ? { CARGO_TARGET_DIR: resolvedTargetDir }
+        : {}),
+      CARGO_NET_GIT_FETCH_WITH_CLI: env.CARGO_NET_GIT_FETCH_WITH_CLI || 'true',
+      GIT_TERMINAL_PROMPT: env.GIT_TERMINAL_PROMPT || '0'
+    }
     const build = spawn(
       'cargo',
       [
         linux ? 'zigbuild' : 'build',
         '--manifest-path',
-        manifestPath,
-        '--locked',
+        resolvedManifestPath,
+        ...(locked ? ['--locked'] : []),
         '--release',
         ...(cargoPackage ? ['-p', cargoPackage] : []),
         '--bin',
@@ -492,12 +509,7 @@ export function buildAndStageRustBinaryForMatrix({
       {
         cwd: repoRoot,
         stdio: 'inherit',
-        env: {
-          ...env,
-          ...extraBuildEnv,
-          CARGO_NET_GIT_FETCH_WITH_CLI: env.CARGO_NET_GIT_FETCH_WITH_CLI || 'true',
-          GIT_TERMINAL_PROMPT: env.GIT_TERMINAL_PROMPT || '0'
-        }
+        env: buildEnv
       }
     )
     if (build.error || build.status !== 0) {
@@ -507,15 +519,7 @@ export function buildAndStageRustBinaryForMatrix({
     }
 
     const binName = rustBinaryName(baseName, entry.platform)
-    const builtBinary = path.join(
-      repoRoot,
-      'apps',
-      'cli-rs',
-      'target',
-      entry.triple,
-      'release',
-      binName
-    )
+    const builtBinary = path.join(resolvedTargetDir, entry.triple, 'release', binName)
     if (!isNonEmptyRegularFile(builtBinary, fsImpl)) {
       throw new Error(`[${logPrefix}] expected built binary missing or empty: ${builtBinary}`)
     }

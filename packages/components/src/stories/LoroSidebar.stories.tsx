@@ -18,19 +18,22 @@ import todayDayStreamMeta, {
 const TodayDayStreamDemo = todayDayStreamMeta.component!;
 import { E2eeOfflineSummaryText } from '@/components/e2ee-offline-window';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
-import { useAtom } from 'jotai';
+import { createStore, Provider, useAtom } from 'jotai';
 import { FolderPlus } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import type {
   LoroSidebarChatScope,
   LoroSidebarNavKey,
   LoroSidebarOrganizeMode,
+  LoroSidebarProps,
 } from '@/components/loro-sidebar';
 import { LoroSidebar } from '@/components/loro-sidebar';
+import { getNavigationRailWidth } from '@/components/navigation-rail';
 import { SidebarUpdateBanner } from '@/components/sidebar-update-banner';
 import { SidebarFilterMenu } from '@/components/sidebar-filter-menu';
 import { WorkspaceCard } from '@/components/workspace-frame';
-import { sidebarLastWidthAtom } from '@/atoms/sidebar-state';
+import { sidebarCollapsedAtom, sidebarLastWidthAtom } from '@/atoms/sidebar-state';
+import { CollapsedSidebarShellFrame } from '@/components/sessions/collapsed-sidebar-shell-frame';
 import { DesktopSessionDetailLayout } from '@/components/sessions/desktop-session-detail-layout';
 import { LocalProjectItem } from '@/components/loro-app-sidebar';
 import {
@@ -981,6 +984,80 @@ export const ElectronMacOSCollapseToggle: Story = {
     // see `trafficLightPosition` in apps/electron/src/main/window.ts).
     isElectronMacOS: true,
   },
+};
+
+/** A page with the list collapsed, as the workspace layout frames it. */
+function CollapsedPage() {
+  const [store] = useState(() => {
+    const next = createStore();
+    next.set(sidebarCollapsedAtom, true);
+    return next;
+  });
+  return (
+    <Provider store={store}>
+      <div style={{ position: 'relative', display: 'flex', flex: 1, minWidth: 0 }}>
+        <WorkspaceCard>
+          <CollapsedSidebarShellFrame>{null}</CollapsedSidebarShellFrame>
+        </WorkspaceCard>
+      </div>
+    </Provider>
+  );
+}
+
+/** The navigation rail beside the list; the discs stand where macOS draws the window buttons. */
+function WithNavigationRail({ collapsed, ...args }: LoroSidebarProps & { collapsed?: boolean }) {
+  const [container, setContainer] = useState<HTMLDivElement | null>(null);
+  return (
+    <div style={{ position: 'relative', display: 'flex', height: 640, width: 360 }}>
+      <div
+        ref={setContainer}
+        style={{ height: '100%', width: getNavigationRailWidth(Boolean(collapsed)) }}
+      />
+      {container ? (
+        <div style={{ display: collapsed ? 'none' : 'contents' }}>
+          <LoroSidebar
+            {...args}
+            rail={{
+              container,
+              section: 'session',
+              sectionIsCurrent: true,
+              onSectionClicked: () => {},
+              botBadge: 0,
+              botList: null,
+            }}
+          />
+        </div>
+      ) : null}
+      {collapsed ? <CollapsedPage /> : null}
+      {[16, 39, 62].map((left) => (
+        <span
+          key={left}
+          data-story-window-button=""
+          style={{
+            position: 'absolute',
+            top: 16,
+            left,
+            zIndex: 20,
+            width: 14,
+            height: 14,
+            borderRadius: '50%',
+            background: 'hsl(var(--status-warning, 40 90% 55%))',
+          }}
+        />
+      ))}
+    </div>
+  );
+}
+
+/** The list collapsed: the page beside the rail starts clear of the window buttons. */
+export const NavigationRailCollapsedOnMacOS: Story = {
+  render: (args) => <WithNavigationRail {...args} collapsed />,
+  args: { ...Default.args!, isElectron: true, isElectronMacOS: true },
+};
+
+export const NavigationRailOnMacOS: Story = {
+  render: (args) => <WithNavigationRail {...args} />,
+  args: { ...Default.args!, isElectron: true, isElectronMacOS: true },
 };
 
 /**

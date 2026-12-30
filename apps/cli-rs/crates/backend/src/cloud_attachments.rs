@@ -1318,6 +1318,17 @@ impl lody_ports::BackendPort for CloudAttachmentBackendWrapper {
             .list_github_repositories(workspace, requester, query, limit)
     }
 
+    fn probe_github_branches(
+        &self,
+        workspace: &WorkspaceId,
+        requester: &lody_ports::UserId,
+        repo: &str,
+        branches: &[&str],
+    ) -> PortResult<Vec<Option<bool>>> {
+        self.inner
+            .probe_github_branches(workspace, requester, repo, branches)
+    }
+
     fn control_plane(&self) -> &dyn lody_ports::ControlPlanePort {
         self.inner.control_plane()
     }

@@ -25,7 +25,7 @@ use lody_kernel::{
     TurnSourceKind, TurnTerminalReason, WarmAgentHandle, step, turn_id_matches_target,
 };
 use lody_ports::{
-    AcpEventSink, AcpInboundEvent, AcpNativeActivity, AcpSessionPort, AcpSpawnSpec,
+    AcpEventSink, AcpFailure, AcpInboundEvent, AcpNativeActivity, AcpSessionPort, AcpSpawnSpec,
     AdmittedTurnInput, ClockPort, CustomCommandSpec, DataPlaneSyncPort, DiffCaptureScope,
     HistoryTurnRecord, InboxCategory, LocalProjectId, McpServerMount, PermissionDecision,
     PortError, PortErrorKind, PortResult, SessionId, SteerVerdict, SubmissionStage, TurnId,
@@ -574,10 +574,13 @@ impl AcpEventSink for ActorAcpSink {
             | AcpInboundEvent::SessionTitleUpdated { .. }
             | AcpInboundEvent::ContextWindowUsageUpdated { .. }
             | AcpInboundEvent::SessionUsageUpdated { .. }
+            | AcpInboundEvent::RateLimitsUpdated { .. } => None,
+            AcpInboundEvent::PromptAccepted
             | AcpInboundEvent::ImageGenerationBegin { .. }
             | AcpInboundEvent::ImageGenerationEnd { .. }
-            | AcpInboundEvent::InlineImageChunk { .. }
-            | AcpInboundEvent::RateLimitsUpdated { .. } => None,
+            | AcpInboundEvent::InlineImageChunk { .. } => {
+                Some(KernelEvent::AgentPromptAccepted { generation })
+            }
             AcpInboundEvent::SubagentEvent { event } => {
                 self.send_ordered(ActorEvent::SubagentEvent { event });
                 return;
@@ -630,6 +633,7 @@ pub struct SessionSpawnOptions {
     pub local_project_id: Option<LocalProjectId>,
     pub project_root: Option<PathBuf>,
     pub base_branch: Option<String>,
+    pub new_branch: Option<String>,
     pub use_worktree: bool,
     pub custom_acp: Option<CustomCommandSpec>,
     pub session_config: Option<lody_ports::AcpSessionStartupConfig>,
@@ -669,6 +673,7 @@ struct SessionActor {
     last_acp_archive_target: Option<(AcpSpawnSpec, String)>,
     prepare_abort: Option<AbortHandle>,
     worktree_lease: Option<WorktreeLease>,
+    direct_branch_applied: bool,
     active_turn: Arc<Mutex<Option<BufferedPortTurn>>>,
     history_sink: Arc<PortHistorySink>,
     pending_settlement_turn_id: Option<String>,
@@ -767,6 +772,7 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
         last_acp_archive_target: None,
         prepare_abort: None,
         worktree_lease: None,
+        direct_branch_applied: false,
         active_turn: Arc::clone(&active_turn),
         history_sink,
         pending_settlement_turn_id: None,
@@ -1146,6 +1152,11 @@ impl SessionActor {
         }
     }
 
+    fn can_retry_prompt(&self, generation: Generation, failure: Option<&AcpFailure>) -> bool {
+        !matches!(failure, Some(AcpFailure::SessionNotFound { .. }))
+            && matches!(&self.state.phase, SessionPhase::Running(r) if r.generation == generation && r.can_retry_stale_acp_before_events(self.state.workspace_encrypted))
+    }
+
     async fn handle_actor_event(&mut self, actor_ev: ActorEvent) {
         match actor_ev {
             ActorEvent::WakeInbox => {
@@ -1161,12 +1172,7 @@ impl SessionActor {
                 failure,
             } => {
                 self.last_acp_failure = failure.clone();
-                let can_retry = matches!(
-                    &self.state.phase,
-                    SessionPhase::Running(r)
-                        if r.generation == generation
-                            && r.can_retry_stale_acp_before_events(self.state.workspace_encrypted)
-                );
+                let can_retry = self.can_retry_prompt(generation, failure.as_ref());
                 let (_, events) = prompt_failure_kernel_events(
                     failure.as_ref(),
                     &message,
@@ -2430,10 +2436,7 @@ impl SessionActor {
                     if let Err(err) = slot.port.send_prompt(&prompt_text) {
                         slot.prompt_in_flight.store(false, Ordering::SeqCst);
                         self.last_acp_failure = err.acp_failure().cloned();
-                        let can_retry = matches!(
-                            &self.state.phase,
-                            SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(self.state.workspace_encrypted)
-                        );
+                        let can_retry = self.can_retry_prompt(generation, err.acp_failure());
                         let (_, events) = prompt_failure_kernel_events(
                             err.acp_failure(),
                             &err.message,
@@ -2700,16 +2703,59 @@ impl SessionActor {
                     .flatten()
                     .and_then(|meta| meta.branch_name)
             });
-            let lease = self.deps.worktree.acquire_or_restore_worktree(
+            let validated_new = self
+                .opts
+                .new_branch
+                .as_deref()
+                .map(lody_ports::GitBranchName::parse)
+                .transpose()?;
+            let lease = self.deps.worktree.acquire_worktree_with_mode(
                 pid,
                 root,
                 &self.opts.session_id,
-                self.opts.base_branch.as_deref(),
-                restore_branch_name.as_deref(),
+                lody_ports::WorktreeBranchMode::from_parts(
+                    self.opts.base_branch.as_deref(),
+                    restore_branch_name.as_deref(),
+                    validated_new.as_ref(),
+                ),
             )?;
             let path = lease.worktree_path.clone();
             self.worktree_lease = Some(lease);
             return Ok(path);
+        }
+        if !self.opts.use_worktree
+            && !self.direct_branch_applied
+            && let Some(root) = &self.opts.project_root
+        {
+            let validated_new = self
+                .opts
+                .new_branch
+                .as_deref()
+                .map(lody_ports::GitBranchName::parse)
+                .transpose()?;
+            let target = if let Some(ref name) = validated_new {
+                Some(lody_ports::DirectCheckoutTarget::NewBranch {
+                    name,
+                    base: self.opts.base_branch.as_deref(),
+                })
+            } else {
+                self.opts
+                    .base_branch
+                    .as_deref()
+                    .map(lody_ports::DirectCheckoutTarget::Existing)
+            };
+            if let Some(target) = target {
+                let outcome = self.deps.worktree.checkout_local_branch(root, target);
+                if !outcome.success {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        outcome
+                            .error
+                            .unwrap_or_else(|| "Failed to checkout branch".into()),
+                    ));
+                }
+                self.direct_branch_applied = true;
+            }
         }
         Ok(self
             .opts

@@ -81,6 +81,10 @@ struct ConvexE2eeContentTokenReply {
     expires_in: Option<u64>,
     #[serde(default)]
     expires_at: Option<u64>,
+    #[serde(default)]
+    shard_host_suffix: Option<String>,
+    #[serde(default)]
+    route_candidates: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1029,11 +1033,15 @@ impl StreamsTokenPort for ConvexControlBackend {
             .now_epoch_ms()
             .as_u64()
             .saturating_add(tok.expires_in_secs.saturating_mul(1_000));
-        Ok(StreamsSyncToken {
+        let grant = StreamsSyncToken {
             token: tok.token,
             sync_url,
             expires_at_epoch_ms,
-        })
+            shard_host_suffix: tok.shard_host_suffix,
+            route_candidates: tok.route_candidates,
+        };
+        self.observe_streams_grant(&format!("ws:{}", workspace_id.0), &grant);
+        Ok(grant)
     }
 
     async fn mint_streams_sync_token_with_host_auth(
@@ -1081,6 +1089,10 @@ impl StreamsTokenPort for ConvexControlBackend {
             #[serde(default = "default_host_streams_expires_in")]
             expires_in: u64,
             gateway_base_url: Option<String>,
+            #[serde(default)]
+            shard_host_suffix: Option<String>,
+            #[serde(default)]
+            route_candidates: Option<Vec<String>>,
         }
         fn default_host_streams_expires_in() -> u64 {
             3600
@@ -1099,11 +1111,21 @@ impl StreamsTokenPort for ConvexControlBackend {
             .now_epoch_ms()
             .as_u64()
             .saturating_add(parsed.expires_in.saturating_mul(1_000));
-        Ok(StreamsSyncToken {
+        let shard_host_suffix = parsed
+            .shard_host_suffix
+            .as_deref()
+            .and_then(lody_ports::normalize_streams_shard_host_suffix);
+        let route_candidates =
+            lody_ports::sanitize_streams_route_candidates(parsed.route_candidates);
+        let grant = StreamsSyncToken {
             token: parsed.token,
             sync_url,
             expires_at_epoch_ms,
-        })
+            shard_host_suffix,
+            route_candidates,
+        };
+        self.observe_streams_grant(&format!("ws:{}", workspace_id.0), &grant);
+        Ok(grant)
     }
 }
 
@@ -1175,11 +1197,21 @@ impl E2eeControlPort for ConvexControlBackend {
                 .as_u64()
                 .saturating_add(reply.expires_in.unwrap_or(3600).saturating_mul(1_000))
         });
-        Ok(StreamsSyncToken {
+        let shard_host_suffix = reply
+            .shard_host_suffix
+            .as_deref()
+            .and_then(lody_ports::normalize_streams_shard_host_suffix);
+        let route_candidates =
+            lody_ports::sanitize_streams_route_candidates(reply.route_candidates);
+        let grant = StreamsSyncToken {
             token: reply.token,
             sync_url,
             expires_at_epoch_ms,
-        })
+            shard_host_suffix,
+            route_candidates,
+        };
+        self.observe_streams_grant(&format!("e2ee:{}", workspace_id.0), &grant);
+        Ok(grant)
     }
 
     fn iroh_relays(&self) -> Option<&IrohRelaySet> {
@@ -2179,6 +2211,23 @@ impl BackendPort for ControlBackendPortAdapter {
             requester,
             query,
             limit,
+        ))
+    }
+
+    fn probe_github_branches(
+        &self,
+        workspace: &WorkspaceId,
+        requester: &UserId,
+        repo: &str,
+        branches: &[&str],
+    ) -> PortResult<Vec<Option<bool>>> {
+        let Some(control) = self.github.as_ref() else {
+            return Ok(vec![None; branches.len()]);
+        };
+        let convex = control.current_convex();
+        let token = control.require_token()?;
+        Self::run_sync(crate::github_catalog::probe_github_branches(
+            &convex, &token, workspace, requester, repo, branches,
         ))
     }
 

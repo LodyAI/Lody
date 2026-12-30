@@ -833,7 +833,13 @@ impl RuntimeSessionFork {
             let sid = SessionId(target.to_string());
             let base_for_wt = base.clone();
             tokio::task::spawn_blocking(move || {
-                wt.checkout_gitlab(checkout, &sid, base_for_wt.as_deref(), None)
+                wt.checkout_gitlab(
+                    checkout,
+                    &sid,
+                    lody_ports::WorktreeBranchMode::Auto {
+                        base: base_for_wt.as_deref(),
+                    },
+                )
             })
             .await
             .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.to_string()))?
@@ -846,14 +852,17 @@ impl RuntimeSessionFork {
                 crate::loro_workdir::authorize_github_checkout(deps, workspace_id, source, repo)
                     .await
                     .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.message()))?;
-            crate::loro_workdir::prepare_github_worktree_with_fork(
+            crate::loro_workdir::prepare_github_worktree(
                 Arc::clone(&deps.worktree),
-                SessionId(target.to_string()),
-                repo,
-                base.as_deref(),
-                None,
-                credential,
-                base.as_deref(),
+                crate::loro_workdir::GithubWorktreeRequest {
+                    session: SessionId(target.to_string()),
+                    repo,
+                    branch: base.as_deref(),
+                    restore: None,
+                    credential,
+                    local_fork_source: base.as_deref(),
+                    new_branch: None,
+                },
             )
             .await
             .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.message()))?

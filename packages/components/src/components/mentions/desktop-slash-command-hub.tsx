@@ -33,6 +33,7 @@ import {
   recordSlashHubUsage,
 } from '@/lib/slash-hub-usage';
 import { toast } from '@/lib/toast';
+import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { getTextDiff } from '@/ui/mention/mention-input-core';
 import {
   getComposerSelection,
@@ -544,6 +545,8 @@ export type DesktopSlashCommandHubProps = {
   ) => boolean;
   /** Route plain text span rewrites through the editor's single undo transaction. */
   onReplaceRange?: (start: number, end: number, text: string) => boolean;
+  /** Mirrors hub visibility so the composer input keeps `aria-expanded` in sync. */
+  onOpenChange?: (open: boolean) => void;
   disabled?: boolean;
 };
 
@@ -749,6 +752,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
     onInsertCommandMention,
     onInsertPreparedPrompt,
     onReplaceRange,
+    onOpenChange,
     disabled = false,
   },
   forwardedRef
@@ -965,6 +969,36 @@ export const DesktopSlashCommandHub = React.forwardRef<
   const highlightedIndex =
     hubState.status === 'open-selectable' ? hubState.highlighted.index : null;
   const highlightedItem = hubState.status === 'open-selectable' ? hubState.highlighted.item : null;
+
+  const onOpenChangeRef = React.useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+  const reportedOpenRef = React.useRef(false);
+
+  React.useLayoutEffect(() => {
+    if (reportedOpenRef.current !== open) {
+      reportedOpenRef.current = open;
+      onOpenChangeRef.current?.(open);
+    }
+    if (promptElement) {
+      if (open) {
+        promptElement.setAttribute('data-slash-hub-open', 'true');
+      } else {
+        promptElement.removeAttribute('data-slash-hub-open');
+      }
+    }
+    return () => {
+      promptElement?.removeAttribute('data-slash-hub-open');
+    };
+  }, [open, promptElement]);
+
+  React.useLayoutEffect(() => {
+    return () => {
+      if (reportedOpenRef.current) {
+        reportedOpenRef.current = false;
+        onOpenChangeRef.current?.(false);
+      }
+    };
+  }, []);
 
   React.useEffect(() => {
     if (hubState.status === 'closed') {
@@ -1499,17 +1533,35 @@ export const DesktopSlashCommandHub = React.forwardRef<
   React.useLayoutEffect(() => {
     if (!open) return undefined;
     measureFrame();
+    const frame =
+      promptElement?.closest<HTMLElement>('[data-mention-frame]') ??
+      promptElement?.parentElement ??
+      promptElement;
     const onRelayout = () => measureFrame();
+    const cleanupFrameObserver = frame
+      ? observeResizeOnAnimationFrame(frame, onRelayout)
+      : undefined;
     window.addEventListener('resize', onRelayout);
     window.addEventListener('scroll', onRelayout, true);
+    window.visualViewport?.addEventListener('resize', onRelayout);
+    window.visualViewport?.addEventListener('scroll', onRelayout);
     return () => {
+      cleanupFrameObserver?.();
       window.removeEventListener('resize', onRelayout);
       window.removeEventListener('scroll', onRelayout, true);
+      window.visualViewport?.removeEventListener('resize', onRelayout);
+      window.visualViewport?.removeEventListener('scroll', onRelayout);
     };
-  }, [measureFrame, open, view.items.length, effectiveScope]);
+  }, [measureFrame, open, promptElement, view.items.length, effectiveScope]);
 
   React.useEffect(() => {
     if (!open) return undefined;
+    const dismissWithoutTextEdit = () => {
+      setHighlightOverride(null);
+      setActiveScope(null);
+      setOpenedViaShortcut(false);
+      setDismissedTriggerKey(triggerKey);
+    };
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (!target) return;
@@ -1517,9 +1569,35 @@ export const DesktopSlashCommandHub = React.forwardRef<
       if (promptElement?.contains(target)) return;
       handleEscape();
     };
+    let effectActive = true;
+    const onFocusOut = (event: Event) => {
+      const nextTarget =
+        event instanceof FocusEvent && event.relatedTarget instanceof Node
+          ? event.relatedTarget
+          : null;
+      if (
+        nextTarget &&
+        (menuRef.current?.contains(nextTarget) || promptElement?.contains(nextTarget))
+      ) {
+        return;
+      }
+      queueMicrotask(() => {
+        if (!effectActive) return;
+        const active = promptElement?.ownerDocument?.activeElement;
+        if (active && (menuRef.current?.contains(active) || promptElement?.contains(active))) {
+          return;
+        }
+        dismissWithoutTextEdit();
+      });
+    };
     document.addEventListener('pointerdown', onPointerDown, true);
-    return () => document.removeEventListener('pointerdown', onPointerDown, true);
-  }, [handleEscape, open, promptElement]);
+    promptElement?.addEventListener('focusout', onFocusOut);
+    return () => {
+      effectActive = false;
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      promptElement?.removeEventListener('focusout', onFocusOut);
+    };
+  }, [handleEscape, open, promptElement, triggerKey]);
 
   const updateFadeMask = React.useCallback(() => {
     const el = scrollRef.current;

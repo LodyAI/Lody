@@ -3,14 +3,16 @@ use crate::assembly::{
     METHOD_AGENT_SUBSYSTEM_ENABLE, METHOD_AGENT_SUBSYSTEM_STATUS,
 };
 use crate::diagnostics::{
-    collect_recent_sync_logs, emit_rpc_error_diagnostic, port_error_class, port_error_data,
+    SLOW_RPC_WARN_MS, collect_recent_sync_logs, emit_rpc_error_diagnostic,
+    emit_rpc_error_diagnostic_with_op, emit_slow_rpc_diagnostic, port_error_class, port_error_data,
     rpc_protocol_error_class,
 };
 use crate::ports::{from_lody_client_reply, to_lody_client_command};
 use crate::queue::{OutboundMessageSpec, OutboundQueue};
 use crate::router::{AppServerState, ConnectionDirective, ServerPhase};
 use crate::router_helpers::{
-    authorize_app_server_ui_command, elapsed_ms, handle_forward_enqueue_err, is_priority_p0_command,
+    authorize_app_server_ui_command, elapsed_ms, extract_client_command_trace_meta,
+    handle_forward_enqueue_err, is_priority_p0_command,
 };
 use lody_app_protocol::{
     APP_PROTOCOL_VERSION, ClientExecuteParams, ClientExecuteResult, ClientRole,
@@ -29,6 +31,7 @@ use lody_client::desktop_workspace::{
 use lody_client::{ClientCommand, ClientReply};
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
 use lody_telemetry::ErrorClass;
+use lody_telemetry::tracing::Instrument;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -860,27 +863,48 @@ impl ReadySessionContext {
                     return;
                 }
                 let cmd = to_lody_client_command(parsed.command);
+                let (op_label, cmd_ws, cmd_session_id) = extract_client_command_trace_meta(&cmd);
+                let ws_eff = call.workspace_id.or(cmd_ws.as_deref());
                 let ok_priority = if is_priority_p0_command(&cmd) {
                     WirePriority::P0
                 } else {
                     WirePriority::P1
                 };
-                let result = match cmd {
-                    ClientCommand::Extended {
-                        namespace,
-                        action,
-                        payload,
-                        ..
-                    } if namespace == DESKTOP_WORKSPACE_NAMESPACE => {
-                        self.execute_desktop_workspace(&action, payload).await
+                let rpc_span = lody_telemetry::tracing::debug_span!(
+                    "lody.rpc",
+                    conn_id = %self.connection_id,
+                    role = self.role.as_str(),
+                    req_id = %call.req_id_str,
+                    method = call.method,
+                    op = %op_label,
+                    workspace_id = ws_eff.unwrap_or(""),
+                    session_id = cmd_session_id.as_deref().unwrap_or(""),
+                );
+                let result = async {
+                    match cmd {
+                        ClientCommand::Extended {
+                            namespace,
+                            action,
+                            payload,
+                            ..
+                        } if namespace == DESKTOP_WORKSPACE_NAMESPACE => {
+                            self.execute_desktop_workspace(&action, payload).await
+                        }
+                        cmd => self.execute_authorized_ui_command(cmd).await,
                     }
-                    cmd => self.execute_authorized_ui_command(cmd).await,
+                    .map(|reply| ClientExecuteResult {
+                        reply: from_lody_client_reply(reply),
+                    })
                 }
-                .map(|reply| ClientExecuteResult {
-                    reply: from_lody_client_reply(reply),
-                });
-                self.finish_rpc(
-                    call,
+                .instrument(rpc_span)
+                .await;
+                self.finish_rpc_with_op(
+                    RpcCall {
+                        workspace_id: ws_eff,
+                        ..call
+                    },
+                    Some(op_label.as_str()),
+                    cmd_session_id.as_deref(),
                     RpcReplyPolicy {
                         ok_priority,
                         err_p0_emergency: false,
@@ -1080,6 +1104,17 @@ impl ReadySessionContext {
         policy: RpcReplyPolicy,
         res: PortResult<T>,
     ) {
+        self.finish_rpc_with_op(call, None, None, policy, res);
+    }
+
+    pub(crate) fn finish_rpc_with_op<T: Serialize>(
+        &self,
+        call: RpcCall<'_>,
+        op: Option<&str>,
+        session_id: Option<&str>,
+        policy: RpcReplyPolicy,
+        res: PortResult<T>,
+    ) {
         match res {
             Ok(val) => {
                 if let Some(summary) = policy.info_summary {
@@ -1092,22 +1127,26 @@ impl ReadySessionContext {
                         summary,
                     );
                 } else {
-                    self.record_rpc_debug(
+                    self.record_rpc_debug_with_op(
                         self.role,
                         call.req_id_str,
                         call.method,
+                        op,
                         call.workspace_id,
+                        session_id,
                         call.start_ms,
                     );
                 }
                 self.send_ok_with_priority(policy.ok_priority, call.id, &val);
             }
             Err(err) => {
-                self.record_port_error(
+                self.record_port_error_with_op(
                     Some(self.role),
                     call.req_id_str,
                     call.method,
+                    op,
                     call.workspace_id,
+                    session_id,
                     call.start_ms,
                     &err,
                 );
@@ -1184,36 +1223,72 @@ impl ReadySessionContext {
         workspace_id: Option<&str>,
         start_ms: i64,
     ) {
+        self.record_rpc_debug_with_op(role, req_id, method, None, workspace_id, None, start_ms);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_rpc_debug_with_op(
+        &self,
+        role: ClientRole,
+        req_id: &str,
+        method: &str,
+        op: Option<&str>,
+        workspace_id: Option<&str>,
+        session_id: Option<&str>,
+        start_ms: i64,
+    ) {
         let now_ms = self.server.ports.clock.now_epoch_ms().as_i64();
         let duration_ms = elapsed_ms(start_ms, now_ms);
+        if duration_ms >= SLOW_RPC_WARN_MS {
+            emit_slow_rpc_diagnostic(
+                &self.server.diagnostics,
+                now_ms,
+                &self.connection_id,
+                role,
+                req_id,
+                method,
+                op,
+                workspace_id,
+                session_id,
+                duration_ms,
+            );
+            return;
+        }
         lody_telemetry::tracing::debug!(
             conn_id = %self.connection_id,
             role = role.as_str(),
             req_id = %req_id,
             method = %method,
+            op = op.unwrap_or(""),
             workspace_id = workspace_id.unwrap_or(""),
+            session_id = session_id.unwrap_or(""),
             duration_ms,
             "rpc completed"
         );
     }
 
-    fn record_port_error(
+    #[allow(clippy::too_many_arguments)]
+    fn record_port_error_with_op(
         &self,
         role: Option<ClientRole>,
         req_id: &str,
         method: &str,
+        op: Option<&str>,
         workspace_id: Option<&str>,
+        session_id: Option<&str>,
         start_ms: i64,
         err: &PortError,
     ) {
-        emit_rpc_error_diagnostic(
+        emit_rpc_error_diagnostic_with_op(
             &self.server.diagnostics,
             self.server.ports.clock.as_ref(),
             &self.connection_id,
             role,
             req_id,
             method,
+            op,
             workspace_id,
+            session_id,
             start_ms,
             port_error_class(err),
             err.code().app_rpc_code(),

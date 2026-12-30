@@ -61,7 +61,7 @@ export class ConversationScrollUpdateLoopError extends Error {
   }
 }
 /** A downward scroll that ends this close to the real bottom re-arms follow. */
-const REARM_DISTANCE_PX = 4;
+const REARM_DISTANCE_PX = 20;
 /** Scroll ranges remembered per scroll sequence (see {@link ScrollGesture}). */
 const MAX_GESTURE_BOTTOMS = 32;
 /** How long a send (or a smooth jump) takes to glide to its target. */
@@ -731,24 +731,24 @@ export class ScrollController {
     this.run('scroll-to-bottom', true);
   }
 
-  /** Put row `index` at the viewport's top edge (outline and search jumps). */
-  jumpToIndex(index: number, smooth = false): void {
+  /** Put row `index` at `screenY` from the viewport's top edge (outline and search jumps). */
+  jumpToIndex(index: number, smooth = false, screenY = 0): void {
     const row = this.rows[index];
-    if (row) this.jumpToRow(row.key, 0, smooth);
+    if (row) this.jumpToRow(row.key, 0, smooth, screenY);
   }
 
-  /** Put the point `offsetPx` into a row, or above it when negative, at the viewport's top edge. */
-  jumpToRow(rowKey: string, offsetPx: number, smooth = false): void {
+  /** Put the point `offsetPx` into a row, or above it when negative, at `screenY`. */
+  jumpToRow(rowKey: string, offsetPx: number, smooth = false, screenY = 0): void {
     if (this.disposed) return;
     const row = this.rows[this.geometry.indexOfKey(rowKey)];
     if (!row) return;
     this.cancelEntryAnchor();
     this.resetReaderInput();
     this.cancelGlide();
-    const settle: Intent = { kind: 'read', anchor: anchorOfRow(row, offsetPx), screenY: 0 };
+    const settle: Intent = { kind: 'read', anchor: anchorOfRow(row, offsetPx), screenY };
     this.setIntent(settle);
     if (smooth && !this.host.prefersReducedMotion()) {
-      this.startGlide(rowKey, -offsetPx, settle);
+      this.startGlide(rowKey, screenY - offsetPx, settle);
       return;
     }
     this.run('jump', true);

@@ -422,3 +422,108 @@ void test('the build stages a stripped connected+embedded-js lody-app-server wit
     rmSync(repo, { recursive: true, force: true })
   }
 })
+
+void test('when streams-pilot stage.py exists, build stages via deterministic target overlay for Cargo cache reuse and supports clean/opt-out modes', () => {
+  const repo = makeTempDir('lody-app-server-pilot-')
+  const reusableOutDir = path.join(repo, 'apps', 'cli-rs', 'target', 'streams-pilot-stage', 'cli')
+  const reusableWorkspace = path.join(reusableOutDir, 'apps', 'cli-rs')
+  mkdirSync(reusableWorkspace, { recursive: true })
+  const pilotRoot = makeTempDir('lody-pilot-staged-')
+  const cleanWorkspace = path.join(pilotRoot, 'apps', 'cli-rs')
+  mkdirSync(cleanWorkspace, { recursive: true })
+  try {
+    const stageScript = path.join(repo, 'scripts', 'streams-pilot', 'rust', 'stage.py')
+    mkdirSync(path.dirname(stageScript), { recursive: true })
+    writeFileSync(stageScript, '# synthetic stage script\n', 'utf8')
+
+    // Default mode stages into deterministic `<targetDir>/streams-pilot-stage/cli` and keeps it for incremental rebuilds.
+    const stageDir = path.join(repo, 'stage')
+    const base = fakeToolchain(repo)
+    const spawn = (command, args = [], options = {}) => {
+      if (command === 'python3') {
+        base.invoked.push([command, args, options])
+        return { status: 0, stdout: `${reusableWorkspace}\n`, stderr: '' }
+      }
+      return base.spawn(command, args, options)
+    }
+
+    const staged = buildAndStageAppServerForMatrix({
+      target: 'mac-arm64',
+      stageDir,
+      version: '0.113.1-nightly.12',
+      repoRoot: repo,
+      env: {},
+      spawn
+    })
+    assert.equal(staged.length, 1)
+    assert.equal(
+      existsSync(reusableOutDir),
+      true,
+      'deterministic streams-pilot stage dir inside target/ must be preserved for Cargo cache reuse'
+    )
+
+    const pythonCall = base.invoked.find(([command]) => command === 'python3')
+    assert.deepEqual(pythonCall?.slice(0, 2), [
+      'python3',
+      [stageScript, 'cli', '--out', reusableOutDir]
+    ])
+
+    const cargoBuild = base.invoked.find(
+      ([command, args]) => command === 'cargo' && args[0] === 'build'
+    )
+    assert.ok(cargoBuild)
+    const [, cargoArgs, cargoOpts] = cargoBuild
+    assert.equal(
+      cargoArgs[cargoArgs.indexOf('--manifest-path') + 1],
+      path.join(reusableWorkspace, 'Cargo.toml')
+    )
+    assert.equal(cargoArgs.includes('--locked'), false)
+    assert.equal(cargoOpts.env.CARGO_TARGET_DIR, path.join(repo, 'apps', 'cli-rs', 'target'))
+
+    // LODY_STREAMS_PILOT_CLEAN=1 stages into a throwaway temp dir and cleans it up.
+    const cleanBase = fakeToolchain(repo)
+    const cleanSpawn = (command, args = [], options = {}) => {
+      if (command === 'python3') {
+        cleanBase.invoked.push([command, args, options])
+        return { status: 0, stdout: `${cleanWorkspace}\n`, stderr: '' }
+      }
+      return cleanBase.spawn(command, args, options)
+    }
+    buildAndStageAppServerForMatrix({
+      target: 'mac-arm64',
+      stageDir: path.join(repo, 'stage-clean'),
+      version: '0.113.1-nightly.12',
+      repoRoot: repo,
+      env: { LODY_STREAMS_PILOT_CLEAN: '1' },
+      spawn: cleanSpawn
+    })
+    const cleanPythonCall = cleanBase.invoked.find(([command]) => command === 'python3')
+    assert.deepEqual(cleanPythonCall?.slice(0, 2), ['python3', [stageScript, 'cli']])
+    assert.equal(
+      existsSync(pilotRoot),
+      false,
+      'throwaway streams-pilot temp dir must be cleaned up when LODY_STREAMS_PILOT_CLEAN=1'
+    )
+
+    // LODY_STREAMS_PILOT=0 opts out and builds directly from the repository manifest with --locked.
+    const direct = fakeToolchain(repo)
+    buildAndStageAppServerForMatrix({
+      target: 'mac-arm64',
+      stageDir: path.join(repo, 'stage-direct'),
+      repoRoot: repo,
+      env: { LODY_STREAMS_PILOT: '0' },
+      spawn: direct.spawn
+    })
+    assert.equal(
+      direct.invoked.some(([command]) => command === 'python3'),
+      false
+    )
+    const directCargo = direct.invoked.find(
+      ([command, args]) => command === 'cargo' && args[0] === 'build'
+    )
+    assert.equal(directCargo[1].includes('--locked'), true)
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+    rmSync(pilotRoot, { recursive: true, force: true })
+  }
+})

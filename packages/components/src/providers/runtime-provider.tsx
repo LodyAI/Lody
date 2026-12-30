@@ -1110,21 +1110,25 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       clearFirstKeyPoll();
       refreshNative();
     });
+    let nativeSealingHeld = false;
     const unsubscribeSealingHeld = onIpcEvent('e2ee.sealingHeld', ({ workspaceId, held }) => {
       if (workspaceId !== effectiveWorkspaceId || disposed || retired) return;
       if (held) {
+        nativeSealingHeld = true;
         setKeyUpdateWorkspace(effectiveWorkspaceId);
         waitForKey('save');
         refreshNative();
         return;
       }
+      const wasHeld = nativeSealingHeld;
+      nativeSealingHeld = false;
       setKeyReceptionWait((previous) =>
         previous?.workspaceId === effectiveWorkspaceId && previous.phase === 'save'
           ? null
           : previous
       );
       setKeyUpdateWorkspace((previous) => (previous === effectiveWorkspaceId ? null : previous));
-      refreshNative();
+      if (wasHeld) refreshNative();
     });
     let encryptedAccess: ReturnType<typeof createE2eeContent> | null = null;
     const disposeRuntime = (): Promise<void> => {
@@ -1500,13 +1504,17 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
               onKeyUpdateRequired: (source) => {
                 if (disposed || retired) return;
                 if (source === 'seal-complete') {
+                  nativeSealingHeld = false;
                   setKeyReceptionWait((previous) =>
                     previous?.workspaceId === effectiveWorkspaceId ? null : previous
                   );
                   return;
                 }
                 setKeyUpdateWorkspace(effectiveWorkspaceId);
-                if (source === 'seal') waitForKey('save');
+                if (source === 'seal') {
+                  nativeSealingHeld = true;
+                  waitForKey('save');
+                }
               },
               onPhase: (phase) => {
                 if (disposed || retired) return;

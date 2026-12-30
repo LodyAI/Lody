@@ -168,6 +168,12 @@ export const parts = stylex.create({
     gap: '6px',
     marginInlineStart: 'auto',
   },
+  /**
+   * A select sitting in `provActions` beside another action. The field well
+   * fills its column (`width: 100%`) for stacked forms, which here would take
+   * the whole action cluster and wrap the button after it onto a second line.
+   */
+  provSelect: { width: 'auto' },
   provWait: {
     display: 'inline-flex',
     alignItems: 'center',

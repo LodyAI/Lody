@@ -912,58 +912,8 @@ pub(crate) async fn poll_github_targets_with_association(
             workspace_id: spec.workspace_id.clone(),
         };
         let effective_status = effective_pr_status(&pr_snap).to_string();
-        let checks = if pr_snap.merge_queue_failure.is_some() {
-            PrCheckStatus::Failed
-        } else {
-            PrCheckStatus::from_compact_ci_state(pr_snap.ci_state.as_deref())
-        }
-        .as_str();
-        let mergeability = PrMergeability::from_compact_merge_state(
-            pr_snap.queued_for_merge,
-            pr_snap.merge_state.as_deref(),
-        )
-        .as_str();
-        let mq_rev = match pr_snap.merge_queue_failure.as_ref() {
-            Some(mq) => format!(":mqfail:{}", mq.commit_sha.as_deref().unwrap_or("")),
-            None => String::new(),
-        };
-        let mut pr_data = serde_json::Map::new();
-        pr_data.insert("provider".to_string(), json!("github"));
-        pr_data.insert("url".to_string(), json!(pr_snap.url));
-        pr_data.insert("prUrl".to_string(), json!(pr_snap.url));
-        pr_data.insert("repository".to_string(), json!(pr_snap.repository));
-        pr_data.insert("repoFullName".to_string(), json!(pr_snap.repository));
-        pr_data.insert("prNumber".to_string(), json!(pr_snap.pr_number));
-        pr_data.insert("state".to_string(), json!(pr_snap.state));
-        pr_data.insert("status".to_string(), json!(effective_status));
-        pr_data.insert("draft".to_string(), json!(pr_snap.draft));
-        pr_data.insert("merged".to_string(), json!(pr_snap.merged));
-        pr_data.insert("headSha".to_string(), json!(pr_snap.head_sha));
-        pr_data.insert("branch".to_string(), json!(pr_snap.branch));
-        pr_data.insert("headRepository".to_string(), json!(pr_snap.head_repository));
-        pr_data.insert("updatedAt".to_string(), json!(pr_snap.updated_at_ms));
-        pr_data.insert(
-            "providerUpdatedAt".to_string(),
-            json!(pr_snap.updated_at_ms),
-        );
-        pr_data.insert("checks".to_string(), json!(checks));
-        pr_data.insert("mergeability".to_string(), json!(mergeability));
-        if let Some(ref ci) = pr_snap.ci_state {
-            pr_data.insert("ciState".to_string(), json!(ci));
-        }
-        if let Some(ref ms) = pr_snap.merge_state {
-            pr_data.insert("mergeState".to_string(), json!(ms));
-        }
-        if let Some(ref mq) = pr_snap.merge_queue_failure
-            && let Ok(val) = serde_json::to_value(mq)
-        {
-            pr_data.insert("mergeQueueFailure".to_string(), val);
-        }
-        let pr_cp = json!({
-            "revision": format!("{}:{}:{}:{}:{}:{}{}", effective_status, pr_snap.merged, pr_snap.head_sha, pr_snap.updated_at_ms, checks, mergeability, mq_rev),
-            "observedAt": now_ms,
-            "data": Value::Object(pr_data),
-        });
+        let pr_cp = build_github_pr_checkpoint(&pr_snap, now_ms);
+        let checks_none = pr_cp.pointer("/data/checks").and_then(Value::as_str) == Some("none");
 
         let same_repo_head = pr_snap
             .head_repository
@@ -1207,6 +1157,21 @@ pub(crate) async fn poll_github_targets_with_association(
                                 && r.evidence.as_ref().is_some_and(|ev| !ev.is_empty())
                         });
 
+                let delivery_wake = checks_none
+                    && deps
+                        .automation_store
+                        .list_enabled_policy_rules(&auto_scope, "auto-deliver")
+                        .unwrap_or_default()
+                        .into_iter()
+                        .any(|rule| {
+                            rule.pointer("/scope/sessionId")
+                                .and_then(Value::as_str)
+                                .is_some_and(|sid| {
+                                    spec_checkpoint_session_ids
+                                        .iter()
+                                        .any(|target| target.0 == sid)
+                                })
+                        });
                 if wf_transient_retry.is_none() {
                     deps.pr_poller_store.clear_repo_cooldown(&lane_c)?;
                     deps.pr_poller_store
@@ -1217,7 +1182,8 @@ pub(crate) async fn poll_github_targets_with_association(
                         || wf_changed
                         || invalidated_any
                         || meta_updated
-                        || has_waiting_receipt,
+                        || has_waiting_receipt
+                        || delivery_wake,
                     wf_transient_retry,
                     is_open_explicit_link,
                 ))
@@ -1467,6 +1433,79 @@ impl PrPollBgRunner {
         });
         None
     }
+}
+
+pub(crate) fn build_github_pr_checkpoint(snap: &GithubPullRequestSnapshot, now_ms: i64) -> Value {
+    let effective_status = effective_pr_status(snap);
+    let checks = if snap.merge_queue_failure.is_some() {
+        PrCheckStatus::Failed
+    } else if snap.ci_state_unknown && snap.ci_state.is_none() {
+        PrCheckStatus::Pending
+    } else {
+        PrCheckStatus::from_compact_ci_state(snap.ci_state.as_deref())
+    }
+    .as_str();
+    let mergeability = if snap.merge_state.as_deref() == Some("d") {
+        PrMergeability::Conflicts
+    } else if snap.queued_for_merge {
+        PrMergeability::Queued
+    } else if snap.merge_queue_enabled && snap.merge_state.as_deref() == Some("h") {
+        PrMergeability::Clean
+    } else {
+        PrMergeability::from_compact_merge_state(false, snap.merge_state.as_deref())
+    }
+    .as_str();
+    let mq_rev = match snap.merge_queue_failure.as_ref() {
+        Some(mq) => match mq.reason.as_deref().filter(|s| !s.is_empty()) {
+            Some(reason) => format!(
+                ":mqfail:{}:{reason}",
+                mq.commit_sha.as_deref().unwrap_or("")
+            ),
+            None => format!(":mqfail:{}", mq.commit_sha.as_deref().unwrap_or("")),
+        },
+        None => String::new(),
+    };
+    let mut pr_data = serde_json::Map::new();
+    pr_data.insert("provider".to_string(), json!("github"));
+    pr_data.insert("url".to_string(), json!(snap.url));
+    pr_data.insert("prUrl".to_string(), json!(snap.url));
+    pr_data.insert("repository".to_string(), json!(snap.repository));
+    pr_data.insert("repoFullName".to_string(), json!(snap.repository));
+    pr_data.insert("prNumber".to_string(), json!(snap.pr_number));
+    pr_data.insert("state".to_string(), json!(snap.state));
+    pr_data.insert("status".to_string(), json!(effective_status));
+    pr_data.insert("draft".to_string(), json!(snap.draft));
+    pr_data.insert("merged".to_string(), json!(snap.merged));
+    pr_data.insert("headSha".to_string(), json!(snap.head_sha));
+    pr_data.insert("branch".to_string(), json!(snap.branch));
+    pr_data.insert("headRepository".to_string(), json!(snap.head_repository));
+    pr_data.insert("updatedAt".to_string(), json!(snap.updated_at_ms));
+    pr_data.insert("providerUpdatedAt".to_string(), json!(snap.updated_at_ms));
+    pr_data.insert("checks".to_string(), json!(checks));
+    pr_data.insert("mergeability".to_string(), json!(mergeability));
+    if let Some(ref ci) = snap.ci_state {
+        pr_data.insert("ciState".to_string(), json!(ci));
+    }
+    if let Some(ref ms) = snap.merge_state {
+        pr_data.insert("mergeState".to_string(), json!(ms));
+    }
+    if snap.queued_for_merge {
+        pr_data.insert("queuedForMerge".to_string(), json!(true));
+    }
+    if let Some(ref mq) = snap.merge_queue_failure
+        && let Ok(val) = serde_json::to_value(mq)
+    {
+        pr_data.insert("mergeQueueFailure".to_string(), val);
+        pr_data.insert(
+            "headChecks".to_string(),
+            json!(PrCheckStatus::from_compact_ci_state(snap.head_ci_state.as_deref()).as_str()),
+        );
+    }
+    json!({
+        "revision": format!("{}:{}:{}:{}:{}:{}{}", effective_status, snap.merged, snap.head_sha, snap.updated_at_ms, checks, mergeability, mq_rev),
+        "observedAt": now_ms,
+        "data": Value::Object(pr_data),
+    })
 }
 
 #[cfg(test)]

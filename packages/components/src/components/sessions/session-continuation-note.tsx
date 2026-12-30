@@ -327,6 +327,12 @@ const styles = stylex.create({
     lineHeight: text.captionLeading,
     marginTop: 1,
   },
+  tweakActions: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1],
+    flexShrink: 0,
+  },
   tweakUnsupported: {
     color: colors.warning,
   },
@@ -570,6 +576,8 @@ export type SessionAutomationTweakRowProps = {
   icon: LucideIcon;
   title: string;
   description?: string;
+  /** Optional hover-details trigger rendered beside the switch. */
+  trailingAccessory?: ReactNode;
   checked: boolean;
   disabled?: boolean;
   unsupported?: boolean;
@@ -582,6 +590,7 @@ export function SessionAutomationTweakRow({
   icon: Icon,
   title,
   description,
+  trailingAccessory,
   checked,
   disabled,
   unsupported,
@@ -601,12 +610,15 @@ export function SessionAutomationTweakRow({
           </span>
         ) : null}
       </span>
-      <Switch
-        checked={checked}
-        disabled={disabled}
-        onCheckedChange={onCheckedChange}
-        aria-label={title}
-      />
+      <span {...stylex.props(styles.tweakActions)}>
+        {trailingAccessory}
+        <Switch
+          checked={checked}
+          disabled={disabled}
+          onCheckedChange={onCheckedChange}
+          aria-label={title}
+        />
+      </span>
     </div>
   );
 }

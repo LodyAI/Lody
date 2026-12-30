@@ -28,7 +28,11 @@ export type AutomationResult = z.infer<typeof automationResultSchema>;
 /** Terminal check failure facts reported to the registering Session; frozen at the failure. */
 export const automationFailureResultSchema = z
   .object({
-    resumeText: z.string().trim().min(1).max(32 * 1024),
+    resumeText: z
+      .string()
+      .trim()
+      .min(1)
+      .max(32 * 1024),
     failure: z
       .object({
         error: z.string().min(1).max(2000),
@@ -46,7 +50,7 @@ export type AutomationFailureResult = z.infer<typeof automationFailureResultSche
 export const automationRegistrationSchema = z
   .object({
     program: automationProgramSchema.describe(
-      'A JavaScript function expression `async ({ ctx }) => ...` observing state through ctx.read/ctx.fetch/ctx.exec. Return false to keep waiting, or { resumeText, payload? } to complete once. Time-triggered wake-ups do not belong here: use lody_schedule for periodic or delayed work. ctx.exec takes exactly one options object: ctx.exec({ command: \'gh\', args: [\'pr\', \'view\', \'12\'] }) — never positional arguments, never a shell command string; the wrong shape fails the wait.'
+      "A JavaScript function expression `async ({ ctx }) => ...` observing state through ctx.read/ctx.fetch/ctx.exec. Return false to keep waiting, or { resumeText, payload? } to complete once. Time-triggered wake-ups do not belong here: use lody_schedule for periodic or delayed work. ctx.exec takes exactly one options object: ctx.exec({ command: 'gh', args: ['pr', 'view', '12'] }) — never positional arguments, never a shell command string; the wrong shape fails the wait."
     ),
     key: z
       .string()
@@ -171,31 +175,106 @@ export const autoDeliverOptionsSchema = z
   .strict();
 export type AutoDeliverOptions = z.infer<typeof autoDeliverOptionsSchema>;
 
+export const COMPACT_WHEN_IDLE_DEFAULT_OPTIONS = {
+  contextTokens: 300_000,
+  cacheTtlMs: 600_000,
+  leadTimeMs: 60_000,
+} as const;
+
+/** Share of the detected context window used as the default idle-compaction threshold. */
+export const COMPACT_WHEN_IDLE_WINDOW_RATIO = 0.8;
+
+export const compactWhenIdleOptionsSchema = z
+  .object({
+    contextTokens: z
+      .number()
+      .int()
+      .positive()
+      .default(COMPACT_WHEN_IDLE_DEFAULT_OPTIONS.contextTokens),
+    cacheTtlMs: z
+      .number()
+      .int()
+      .min(60_000)
+      .max(24 * 60 * 60_000),
+    leadTimeMs: z.number().int().min(1000).default(COMPACT_WHEN_IDLE_DEFAULT_OPTIONS.leadTimeMs),
+  })
+  .strict()
+  .refine(
+    (value) => value.leadTimeMs < value.cacheTtlMs,
+    'Lead time must be shorter than estimated cache lifetime'
+  );
+export type CompactWhenIdleOptions = z.infer<typeof compactWhenIdleOptionsSchema>;
+
+/** Agent-owned prompt-cache facts reported on a finalized turn, with their observation time. */
+export const compactPromptCacheObservationSchema = z.object({
+  retention: z.enum(['none', 'short', 'long']).optional(),
+  ttlMs: z.number().positive().optional(),
+  warm: z.boolean(),
+  lastSettledAtUnixMs: z.number().positive().optional(),
+  expiresAtUnixMs: z.number().positive().optional(),
+  compactedSince: z.boolean(),
+  observedAt: z.number().int().nonnegative().optional(),
+});
+export type CompactPromptCacheObservation = z.infer<typeof compactPromptCacheObservationSchema>;
+
+/** Facts the Host detected for this Session's idle compaction, never part of a setting write. */
+export const compactWhenIdleDetectionSchema = z
+  .object({
+    context: z
+      .object({
+        used: z.number().nonnegative(),
+        size: z.number().positive(),
+      })
+      .strict()
+      .optional(),
+    promptCache: compactPromptCacheObservationSchema.optional(),
+    nativeCompact: z.enum(['supported', 'unavailable', 'unknown']).optional(),
+  })
+  .strict();
+export type CompactWhenIdleDetection = z.infer<typeof compactWhenIdleDetectionSchema>;
+
+/**
+ * Derive the per-Session starting config from what the Session reported. The
+ * 300k default remains the ceiling for large windows, while smaller windows use
+ * 80% of their own size so the threshold can actually be reached. A reported
+ * prompt-cache TTL replaces the 10-minute estimate.
+ */
+export function matchCompactWhenIdleSettings(
+  detection?: CompactWhenIdleDetection | null
+): CompactWhenIdleOptions {
+  const window = detection?.context?.size;
+  const contextTokens =
+    typeof window === 'number' && Number.isFinite(window) && window > 0
+      ? Math.max(
+          1,
+          Math.min(
+            COMPACT_WHEN_IDLE_DEFAULT_OPTIONS.contextTokens,
+            Math.floor(window * COMPACT_WHEN_IDLE_WINDOW_RATIO)
+          )
+        )
+      : COMPACT_WHEN_IDLE_DEFAULT_OPTIONS.contextTokens;
+  const promptCache = detection?.promptCache;
+  const reportedTtl =
+    promptCache &&
+    promptCache.retention !== 'none' &&
+    typeof promptCache.ttlMs === 'number' &&
+    Number.isFinite(promptCache.ttlMs)
+      ? Math.min(24 * 60 * 60_000, Math.max(60_000, Math.floor(promptCache.ttlMs)))
+      : undefined;
+  const cacheTtlMs = reportedTtl ?? COMPACT_WHEN_IDLE_DEFAULT_OPTIONS.cacheTtlMs;
+  const leadTimeMs = Math.min(
+    COMPACT_WHEN_IDLE_DEFAULT_OPTIONS.leadTimeMs,
+    Math.max(1_000, cacheTtlMs - 1_000)
+  );
+  return { contextTokens, cacheTtlMs, leadTimeMs };
+}
+
 /** Ordinary Session feature settings; event/action mapping remains internal. */
 export const automationSettingsSchema = z
   .object({
     recoverCapacity: z.boolean().optional(),
     archiveAfterMerge: z.boolean().optional(),
-    compactWhenIdle: z
-      .union([
-        z.literal(false),
-        z
-          .object({
-            contextTokens: z.number().int().positive().default(300_000),
-            cacheTtlMs: z
-              .number()
-              .int()
-              .min(60_000)
-              .max(24 * 60 * 60_000),
-            leadTimeMs: z.number().int().min(1000).default(60_000),
-          })
-          .strict()
-          .refine(
-            (value) => value.leadTimeMs < value.cacheTtlMs,
-            'Lead time must be shorter than estimated cache lifetime'
-          ),
-      ])
-      .optional(),
+    compactWhenIdle: z.union([z.literal(false), compactWhenIdleOptionsSchema]).optional(),
     /**
      * Auto delivery for this Session's current pull request. Off unless enabled;
      * it ends when that pull request is merged. The Host owns the steps and limits.
@@ -204,3 +283,9 @@ export const automationSettingsSchema = z
   })
   .strict();
 export type AutomationSettings = z.infer<typeof automationSettingsSchema>;
+
+/** A settings read adds the Host's read-only detection snapshot for this Session. */
+export const automationSettingsSnapshotSchema = automationSettingsSchema
+  .extend({ compactWhenIdleDetection: compactWhenIdleDetectionSchema.optional() })
+  .strict();
+export type AutomationSettingsSnapshot = z.infer<typeof automationSettingsSnapshotSchema>;

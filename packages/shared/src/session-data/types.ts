@@ -243,6 +243,11 @@ export interface SessionHistoryReader {
   waitForChanges?(checkpoint: string, signal: AbortSignal): Promise<void>;
   /** Latest bounded directory page for windowed-history backends. */
   readLatestDirectoryPage?(limit: number): Promise<SessionHistoryDirectoryPage>;
+  /** Latest two rows plus the requested new tail body when available, in one read. */
+  readAppend?(turnId: string): Promise<{
+    readonly page: SessionHistoryDirectoryPage;
+    readonly turn?: SessionTurn;
+  }>;
   /** Bounded page immediately older than `cursor`. */
   readOlderDirectoryPage?(cursor: string, limit: number): Promise<SessionHistoryDirectoryPage>;
   /** Oldest bounded directory page for forward pagination. */

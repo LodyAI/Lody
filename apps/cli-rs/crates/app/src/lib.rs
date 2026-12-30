@@ -247,6 +247,8 @@ pub enum AppCommand {
         turn_id: TurnId,
         local_project_id: Option<LocalProjectId>,
         base_branch: Option<String>,
+        #[serde(default)]
+        new_branch: Option<String>,
         use_worktree: bool,
         adapter_id: String,
         custom_acp: Option<CustomCommandSpec>,
