@@ -335,6 +335,7 @@ const styles = stylex.create({
     flexShrink: 0,
     alignItems: 'center',
   },
+  adaptiveViewport: { alignSelf: 'stretch' },
   adaptiveStrip: {
     height: '44px',
     maxHeight: '100%',
@@ -1094,7 +1095,8 @@ export const SessionTabBar = memo(function SessionTabBar({
         activeItemId={activeTabId}
         role="tablist"
         aria-label={t('sessions.tabs.label', 'Session tabs')}
-        // max-h-full keeps the strip inside a padded h-11 bar (macOS row pad).
+        // Resolve the strip's max-height against the actual available row height.
+        viewportClassName={stylex.props(styles.adaptiveViewport).className}
         className={stylex.props(styles.adaptiveStrip).className}
         // Match the 6px inter-tab gap on a filled first pill: paired with the
         // 28px tab centered in the 38px row (5px top inset), the top-left inset

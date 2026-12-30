@@ -844,3 +844,46 @@ test('show more and show less rows match one-line session row height and title c
     }
   }
 });
+
+test('desktop navigation keeps the rail and a single outer rim when the list closes', async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  for (const state of ['navigation-rail-on-mac-os', 'navigation-rail-collapsed-on-mac-os']) {
+    await page.goto(`/iframe.html?id=components-lodysidebar--${state}&viewMode=story`);
+    const rail = page.locator('[data-navigation-rail]');
+    const frame = page.locator('[data-workspace-columns]');
+    const pane = frame.locator('[data-workspace-card]');
+    await expect(rail).toBeVisible({ timeout: 60_000 });
+    await expect(rail).toHaveCSS('width', '58px');
+    await expect(rail.locator('[data-navigation-rail-item="bot"]')).toHaveCSS('width', '40px');
+    await expect(pane).toHaveCSS('border-radius', '0px');
+    await expect(pane).toHaveCSS('box-shadow', 'none');
+    const edge = await frame.boundingBox();
+    const list = await rail.boundingBox();
+    const content = await pane.boundingBox();
+    expect(edge!.x).toBe(list!.x + list!.width);
+    expect(edge!.y).toBe(list!.y + 6);
+    expect(edge!.height).toBe(list!.height - 12);
+    expect(content!.y).toBe(edge!.y);
+    expect(content!.height).toBe(edge!.height);
+    expect(content!.x > edge!.x).toBe(!state.includes('collapsed'));
+    expect(
+      await frame.evaluate((el) => parseFloat(getComputedStyle(el).borderTopLeftRadius))
+    ).toBeGreaterThan(0);
+    const lights = page.locator('[data-story-window-button]');
+    await expect(lights).toHaveCount(3);
+    let lastEdge = list!.x;
+    for (const light of await lights.all()) {
+      const button = (await light.boundingBox())!;
+      expect(button.x - lastEdge).toBe(4);
+      lastEdge = button.x + button.width;
+    }
+    expect(edge!.x - lastEdge).toBe(4);
+    if (!state.includes('collapsed')) {
+      const title = (await frame.getByRole('heading', { level: 2 }).first().boundingBox())!;
+      const light = (await lights.first().boundingBox())!;
+      expect(title.y + title.height / 2).toBeCloseTo(light.y + light.height / 2, 0);
+    }
+  }
+});

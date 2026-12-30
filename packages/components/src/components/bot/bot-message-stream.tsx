@@ -276,6 +276,8 @@ const triggerWakeStyles = stylex.create({
   },
 });
 
+const NARROW_REPLY = '@container bot-reply (width < 440px)';
+
 const styles = stylex.create({
   streamRoot: {
     position: 'relative',
@@ -482,6 +484,7 @@ const styles = stylex.create({
     transitionDuration: themeDuration[150],
     transitionTimingFunction: themeEasing.pro,
   },
+  desktopReply: { containerType: 'inline-size', containerName: 'bot-reply' },
   column: {
     display: 'flex',
     flexDirection: 'column',
@@ -528,6 +531,7 @@ const styles = stylex.create({
   },
   bubbleRow: {
     display: 'flex',
+    flexDirection: { default: 'row', [NARROW_REPLY]: 'column' },
     alignItems: 'flex-start',
     justifyContent: 'flex-start',
     width: '100%',
@@ -565,7 +569,7 @@ const styles = stylex.create({
       default: 0,
       '@media (min-width: 640px)': 101,
     },
-    paddingInlineStart: space[2],
+    paddingInlineStart: { default: space[2], [NARROW_REPLY]: 0 },
   },
   replyPillRow: {
     display: 'flex',
@@ -815,9 +819,9 @@ export function BotReplyBubble({
   };
   const handleInteractiveLeave = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.pointerType === 'touch') return;
-    const nextTarget = event.relatedTarget as Node | null;
+    const nextTarget = event.relatedTarget;
     if (
-      nextTarget &&
+      nextTarget instanceof Node &&
       (bubbleRef.current?.contains(nextTarget) || sideActionsRef.current?.contains(nextTarget))
     ) {
       return;
@@ -832,7 +836,7 @@ export function BotReplyBubble({
 
   return (
     <div
-      {...stylex.props(styles.column)}
+      {...stylex.props(styles.column, !isMobile && styles.desktopReply)}
       data-coordinator-reply-bubble=""
       data-coordinator-anchor-id={anchorId}
       onClick={

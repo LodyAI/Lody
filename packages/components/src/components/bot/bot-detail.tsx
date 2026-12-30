@@ -15,6 +15,7 @@ import {
   type SessionMeta,
   type SessionPullRequestView,
 } from '@lody/shared';
+import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { Button } from '@lody/ui/button';
 import { Drawer } from '@lody/ui/drawer';
 import { Spinner } from '@lody/ui/spinner';
@@ -49,7 +50,10 @@ import { toggleMobileDrawerAtom } from '@/atoms/ui';
 import { parseGitHubReferenceUrl } from '@/components/ai-gui/github-reference-link';
 import { PrLinkProvider } from '@/components/ai-gui/pr-link-context';
 import { MemoryRepoBrowser } from '@/components/memory/memory-repo-browser';
-import { DesktopSessionDetailLayout } from '@/components/sessions/desktop-session-detail-layout';
+import {
+  DesktopSessionDetailLayout,
+  useDesktopConversationHeaderStyle,
+} from '@/components/sessions/desktop-session-detail-layout';
 import { PrTabContainer } from '@/components/sessions/pr-tab-container';
 import {
   SessionChatInterface,
@@ -86,11 +90,7 @@ import { toast } from '@/lib/toast';
 import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
-import {
-  useMacTrafficLightRowPadStyle,
-  useWindowsCaptionPadStyle,
-  useWindowsCaptionRowPadStyle,
-} from '@/ui/window-drag-region';
+import { RAIL_HEADER_STYLE, useWindowsCaptionPadStyle } from '@/ui/window-drag-region';
 import { BotConversationLinks } from './bot-conversation-links';
 import {
   BotChatSurface,
@@ -147,8 +147,11 @@ const styles = stylex.create({
   conversationContainment: {
     contain: 'layout style',
   },
-  topBarHeight: {
-    height: 40,
+  mobileHeader: {
+    height: 44,
+    borderBottomWidth: 1,
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.separator,
   },
   topBarMacInset: {
     paddingInlineStart: 72,
@@ -165,10 +168,7 @@ const styles = stylex.create({
     borderInlineStartStyle: 'solid',
     borderInlineStartColor: colors.separator,
   },
-  sideTabBar: {
-    height: 40,
-    flexShrink: 0,
-  },
+  taskTabBar: { backgroundColor: colors.secondaryBackground },
   sidePanelBody: {
     position: 'relative',
     flex: 1,
@@ -467,18 +467,7 @@ export function BotDetail({ botId }: BotDetailProps) {
 
   const hasMacOSTitlebarInset = useMacWindowControlsOverPage();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
-  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
-  const windowsCaptionBorderedRowPadStyle = useWindowsCaptionRowPadStyle({ bottomBorder: true });
-  const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
-    insideWorkspaceFrame: true,
-    includeDesktopWeb: true,
-  });
-  const macTrafficLightBorderedRowPadStyle = useMacTrafficLightRowPadStyle({
-    bottomBorder: true,
-    insideWorkspaceFrame: true,
-    includeDesktopWeb: true,
-  });
-
+  const headerStyle = useDesktopConversationHeaderStyle();
   const botChatRef = useRef<BotChatSurfaceHandle | null>(null);
   const childChatRefsMap = useRef<Map<string, SessionChatInterfaceHandle | null>>(new Map());
   const pendingChildPrefillRef = useRef<Map<string, string>>(new Map());
@@ -486,7 +475,7 @@ export function BotDetail({ botId }: BotDetailProps) {
   const [toolbarContainer, setToolbarContainer] = useState<HTMLElement | null>(null);
   const [specialistSettingsOpen, setSpecialistSettingsOpen] = useState(false);
 
-  // Right side panel: each Bot keeps its own tabs. The mobile drawer always starts closed.
+  // Right side panel: each Bot keeps its own tabs. A narrow surface starts on chat.
   const panelKey = botSidePanelKey(currentWorkspaceId ?? '', bot?.id ?? botId);
   const storedPanel = useAtomValue(botSidePanelsAtom).get(panelKey);
   const {
@@ -505,13 +494,32 @@ export function BotDetail({ botId }: BotDetailProps) {
       updateStoredPanel({ key: panelKey, conversationId: botSessionId, update }),
     [botSessionId, panelKey, updateStoredPanel]
   );
-  const [isMobilePanelOpen, setIsMobilePanelOpen] = useState(false);
-  const isPanelOpen = isMobile ? isMobilePanelOpen : isDesktopPanelOpen;
+  // Measure the card after navigation, pinned Today and the window rim. A
+  // readable conversation (400px) and the 280px panel must both fit.
+  const [narrowCard, setNarrowCard] = useState(false);
+  const observeCard = useCallback((card: HTMLDivElement | null) => {
+    if (!card) return;
+    const measure = () => setNarrowCard(card.clientWidth < 680);
+    measure();
+    return observeResizeOnAnimationFrame(card, measure);
+  }, []);
+  const overlayPanel = isMobile || narrowCard;
+  const [overlayOpen, setOverlayOpen] = useState(false);
+  const isPanelOpen = overlayPanel ? overlayOpen : isDesktopPanelOpen;
+  const revealOverlay = useCallback(() => {
+    if (overlayPanel) setOverlayOpen(true);
+  }, [overlayPanel]);
   const setActivePanelTabId = useCallback(
     (activeTabId: string) => updatePanel((state) => ({ ...state, activeTabId, open: true })),
     [updatePanel]
   );
   const [panelRestoreSeq, setPanelRestoreSeq] = useState(0);
+  const [previousOverlay, setPreviousOverlay] = useState(overlayPanel);
+  if (previousOverlay !== overlayPanel) {
+    setPreviousOverlay(overlayPanel);
+    setOverlayOpen(false);
+    setPanelRestoreSeq((seq) => seq + 1);
+  }
   // Remembered tabs load when first shown, not all at once on entering the Bot.
   const [shownPanel, setShownPanel] = useState<{ key: string; tabIds: ReadonlySet<string> }>(
     () => ({ key: panelKey, tabIds: new Set([activePanelTabId]) })
@@ -519,7 +527,7 @@ export function BotDetail({ botId }: BotDetailProps) {
   if (shownPanel.key !== panelKey) {
     setShownPanel({ key: panelKey, tabIds: new Set([activePanelTabId]) });
     setPanelRestoreSeq((seq) => seq + 1);
-    setIsMobilePanelOpen(false);
+    setOverlayOpen(false);
   } else if (!shownPanel.tabIds.has(activePanelTabId)) {
     setShownPanel({ key: panelKey, tabIds: new Set([...shownPanel.tabIds, activePanelTabId]) });
   }
@@ -591,8 +599,9 @@ export function BotDetail({ botId }: BotDetailProps) {
         return;
       }
       updatePanel((state) => openBotPanelSession(state, id));
+      revealOverlay();
     },
-    [isMobile, router, updatePanel, workspaceSlug]
+    [isMobile, revealOverlay, router, updatePanel, workspaceSlug]
   );
 
   const handleNavigateFullSession = useCallback(
@@ -637,9 +646,9 @@ export function BotDetail({ botId }: BotDetailProps) {
   const handleOpenThread = useCallback(
     (threadRootId: string, previewHint?: string) => {
       updatePanel((state) => openBotPanelThread(state, threadRootId, previewHint));
-      setIsMobilePanelOpen(true);
+      revealOverlay();
     },
-    [updatePanel]
+    [revealOverlay, updatePanel]
   );
 
   const handleSendThreadReply = useCallback(
@@ -684,8 +693,11 @@ export function BotDetail({ botId }: BotDetailProps) {
   );
 
   const upsertViewerTab = useCallback(
-    (tab: BotViewerTab) => updatePanel((state) => openBotPanelViewer(state, tab)),
-    [updatePanel]
+    (tab: BotViewerTab) => {
+      updatePanel((state) => openBotPanelViewer(state, tab));
+      revealOverlay();
+    },
+    [revealOverlay, updatePanel]
   );
 
   const handleOpenOwnedPrTab = useCallback(
@@ -965,9 +977,9 @@ export function BotDetail({ botId }: BotDetailProps) {
   );
 
   const handleTogglePanel = useCallback(() => {
-    if (isMobile) setIsMobilePanelOpen((open) => !open);
+    if (overlayPanel) setOverlayOpen((open) => !open);
     else updatePanel((state) => ({ ...state, open: !state.open }));
-  }, [isMobile, updatePanel]);
+  }, [overlayPanel, updatePanel]);
 
   const handleRestoreBotSession = useCallback(async () => {
     if (!activeSession) return;
@@ -1102,10 +1114,8 @@ export function BotDetail({ botId }: BotDetailProps) {
           machineName={sessionMachine?.name ?? null}
           leftSlot={leftSlot}
           xstyle={[
-            styles.topBarHeight,
+            isMobile ? styles.mobileHeader : headerStyle,
             !isMobile && isLeftSidebarHidden && hasMacOSTitlebarInset && styles.topBarMacInset,
-            !isMobile && macTrafficLightRowPadStyle,
-            !isMobile && windowsCaptionRowPadStyle,
             !isMobile && windowsCaptionPadStyle,
           ]}
         />
@@ -1238,13 +1248,15 @@ export function BotDetail({ botId }: BotDetailProps) {
       )}
       creatingNewConversation={isOwner ? creatingFreshBotSession : creatingMemberSession}
       leftSlot={leftSlot}
-      rightSlot={<div ref={setToolbarContainer} {...stylex.props(styles.panelToolbarHost)} />}
+      rightSlot={
+        !isPanelOpen || overlayPanel ? (
+          <div ref={setToolbarContainer} {...stylex.props(styles.panelToolbarHost)} />
+        ) : undefined
+      }
       xstyle={[
-        styles.topBarHeight,
+        isMobile ? styles.mobileHeader : headerStyle,
         !isMobile && isLeftSidebarHidden && hasMacOSTitlebarInset && styles.topBarMacInset,
-        !isMobile && macTrafficLightRowPadStyle,
-        !isMobile && windowsCaptionRowPadStyle,
-        !isMobile && !isPanelOpen && windowsCaptionPadStyle,
+        !isMobile && (!isPanelOpen || narrowCard) && windowsCaptionPadStyle,
       ]}
     />
   );
@@ -1263,7 +1275,7 @@ export function BotDetail({ botId }: BotDetailProps) {
       onRestoreSession={handleRestoreBotSession}
       onThreadHostStateChange={setThreadHostState}
       toolbarContainer={toolbarContainer}
-      toolbarEndSlot={!isPanelOpen || isMobile ? panelToggleButton : null}
+      toolbarEndSlot={!isPanelOpen || overlayPanel ? panelToggleButton : null}
     />
   );
 
@@ -1460,7 +1472,7 @@ export function BotDetail({ botId }: BotDetailProps) {
 
   const isWideSideTab =
     activeThreadRootId !== null || activePanelSessionId !== null || activeViewerTab !== null;
-  const defaultSizes = isWideSideTab ? { main: 60, sidebar: 40 } : { main: 75, sidebar: 25 };
+  const defaultSizes = isWideSideTab ? { main: 58, sidebar: 42 } : { main: 66, sidebar: 34 };
 
   const desktopSecondaryPanel = (
     <div {...stylex.props(styles.sidePanelShell)}>
@@ -1487,12 +1499,11 @@ export function BotDetail({ botId }: BotDetailProps) {
             </Button>
           ) : undefined
         }
-        endSlot={panelToggleButton}
+        endSlot={narrowCard ? null : panelToggleButton}
         xstyle={[
-          styles.sideTabBar,
-          macTrafficLightBorderedRowPadStyle,
-          windowsCaptionBorderedRowPadStyle,
-          windowsCaptionPadStyle,
+          activePanelTabId === BOT_TASK_BOARD_PANEL_TAB_ID && styles.taskTabBar,
+          narrowCard ? RAIL_HEADER_STYLE : headerStyle,
+          !narrowCard && windowsCaptionPadStyle,
         ]}
       />
       <div {...stylex.props(styles.sidePanelBody)}>{renderPanelContent(isPanelOpen)}</div>
@@ -1543,7 +1554,7 @@ export function BotDetail({ botId }: BotDetailProps) {
             <div {...stylex.props(styles.mobileShell)}>
               {topBar}
               <div {...stylex.props(styles.mobileBody)}>{chatSurface}</div>
-              <Drawer.Root open={isPanelOpen} onOpenChange={setIsMobilePanelOpen}>
+              <Drawer.Root open={isPanelOpen} onOpenChange={setOverlayOpen}>
                 <Drawer.Content side="bottom" xstyle={styles.mobileDrawerContent}>
                   <div {...stylex.props(styles.mobileDrawerTabs)}>
                     <Button
@@ -1588,8 +1599,9 @@ export function BotDetail({ botId }: BotDetailProps) {
               </Drawer.Root>
             </div>
           ) : (
-            <div {...stylex.props(styles.rootFill)}>
+            <div ref={observeCard} {...stylex.props(styles.rootFill)}>
               <DesktopSessionDetailLayout
+                overlaySidebar={narrowCard}
                 defaultSizes={defaultSizes}
                 topBar={topBar}
                 chatSurfaces={chatSurface}

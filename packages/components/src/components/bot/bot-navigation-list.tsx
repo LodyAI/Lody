@@ -188,7 +188,7 @@ function BotRow({
           onClick={() => onSelectBot(item.id)}
           {...stylex.props(styles.main)}
         >
-          <BotSidebarAvatar avatarUrl={item.avatarUrl} active={active} size={28} />
+          <BotSidebarAvatar avatarUrl={item.avatarUrl} active={active} size={18} />
           <span {...stylex.props(styles.lines)}>
             <span {...stylex.props(styles.nameLine)}>
               <span {...withClass(SIDEBAR_ROW_TEXT_CLASS, styles.name)}>{item.name}</span>
@@ -196,18 +196,19 @@ function BotRow({
                 <span {...stylex.props(styles.owner)}>{item.ownerLabel}</span>
               ) : null}
             </span>
-            <span {...stylex.props(styles.summary)}>
-              {needsYou > 0 ? (
-                <span {...stylex.props(styles.needsYou)}>
-                  {t('bot.navigation.needsYou', '{{count}} waiting for you', { count: needsYou })}
-                </span>
-              ) : null}
-              {needsYou > 0 && working > 0 ? ' · ' : null}
-              {working > 0
-                ? t('bot.navigation.working', '{{count}} in progress', { count: working })
-                : null}
-              {needsYou + working === 0 ? t('bot.navigation.idle', 'Nothing in progress') : null}
-            </span>
+            {needsYou + working > 0 ? (
+              <span {...stylex.props(styles.summary)}>
+                {needsYou > 0 ? (
+                  <span {...stylex.props(styles.needsYou)}>
+                    {t('bot.navigation.needsYou', '{{count}} waiting for you', { count: needsYou })}
+                  </span>
+                ) : null}
+                {needsYou > 0 && working > 0 ? ' · ' : null}
+                {working > 0
+                  ? t('bot.navigation.working', '{{count}} in progress', { count: working })
+                  : null}
+              </span>
+            ) : null}
           </span>
           {item.badgeCount && item.badgeCount > 0 ? (
             <span data-bot-navigation-badge={item.id} {...stylex.props(styles.badge)}>
@@ -295,6 +296,7 @@ const styles = stylex.create({
     gap: space[2],
     flexGrow: 1,
     minWidth: 0,
+    minHeight: 36,
     paddingBlock: space[1.5],
     paddingInline: space[2],
     borderWidth: 0,
@@ -386,6 +388,7 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
+    minHeight: 36,
     paddingBlock: space[1.5],
     borderWidth: 0,
     cursor: 'pointer',

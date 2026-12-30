@@ -27,17 +27,17 @@ const styles = stylex.create({
     minWidth: 0,
   },
   // The page card's material and geometry (WorkspaceCard): a darker inset sheet
-  // with the same rim, radius and 4px window ground around it, so Today and the
+  // with the same rim, radius and 6px window ground around it, so Today and the
   // main page read as two pages rather than one fused panel.
   card: {
-    '--lody-frame-gutter': space[1],
+    '--lody-frame-gutter': space[1.5],
     '--lody-frame-radius': radius.large,
     display: 'flex',
     flexDirection: 'column',
     flex: 1,
     minWidth: 0,
   },
-  // An 8px hit area centred on the 4px of window ground between this card and
+  // An 8px hit area centred on the 6px of window ground between this card and
   // the main one. It paints nothing at rest; resting on it (after a short
   // delay, so a passing pointer does not flash it), dragging it or focusing it
   // from the keyboard draws a 2px accent line down the middle of the gap, clear
@@ -46,7 +46,7 @@ const styles = stylex.create({
     position: 'absolute',
     top: 0,
     bottom: 0,
-    right: -2,
+    right: 'var(--lody-today-sash-right, -1px)',
     width: 8,
     cursor: 'col-resize',
     // Above the toolbar's drag header (20): the sash resizes along its whole
@@ -74,7 +74,7 @@ const styles = stylex.create({
 
 /**
  * Today pinned next to the left sidebar, in its own page card beside the main
- * one (anchored to the sidebar like the main card, 4px of window ground
+ * one (anchored to the sidebar like the main card, 6px of window ground
  * between the two cards). It keeps its own member/date state and stays mounted while the main
  * area navigates. Behavior: specs/today-outline.md (Switch and entry).
  */

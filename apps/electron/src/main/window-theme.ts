@@ -77,15 +77,22 @@ export function applyResolvedWindowTheme(
   }
 }
 
+// Three 14pt buttons and four equal 4pt spaces fill the 58pt rail.
+// The shared frame starts 6pt down, so its 38pt header centres at y=25.
+export function getMacWindowButtonPosition(withRail: boolean) {
+  return withRail ? { x: 4, y: 18 } : { x: 16, y: 16 }
+}
+
 export function getBaseWindowChromeOptions(theme: ResolvedWindowTheme, platform: NodeJS.Platform) {
   return {
     show: false,
     backgroundColor: getMainWindowBackgroundColor(theme),
     autoHideMenuBar: true,
-    // Keep equal 16px window insets and the first light's 23px centre on the
-    // sidebar navigation icons' 23px centreline (15px start + 8px half-width).
     ...(platform === 'darwin'
-      ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 16, y: 16 } }
+      ? {
+          titleBarStyle: 'hiddenInset' as const,
+          trafficLightPosition: getMacWindowButtonPosition(false)
+        }
       : {}),
     // Windows: hide the native title bar and retain OS-drawn caption buttons
     // over a transparent background, with glyphs tinted to match the theme.

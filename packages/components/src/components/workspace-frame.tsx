@@ -6,6 +6,8 @@ import { WORKSPACE_FRAME_CSS } from '@/lib/workspace-frame';
 import { DocumentStyle } from './document-style';
 
 const styles = stylex.create({
+  contents: { display: 'contents' },
+  columns: { flexDirection: 'row' },
   /**
    * The content area is separated from the window ground by a thin rim rather than
    * floating in a wide gutter. The left edge still anchors directly to a visible
@@ -18,7 +20,7 @@ const styles = stylex.create({
     flex: 1,
     flexDirection: 'column',
     overflow: 'hidden',
-    '--lody-frame-gutter': space[1],
+    '--lody-frame-gutter': space[1.5],
     '--lody-frame-radius': radius.large,
   },
 });
@@ -49,5 +51,22 @@ export function WorkspaceCard({
         {children}
       </div>
     </>
+  );
+}
+
+/** Keep the React tree stable when entering Zen or compact mode. Only the desktop
+ * rail groups the list, pinned column and current page under one rim. */
+export function WorkspaceColumns({ shared, children }: { shared: boolean; children: ReactNode }) {
+  return (
+    <div
+      className={
+        shared
+          ? cn('lody-workspace-card', stylex.props(styles.card, styles.columns).className)
+          : stylex.props(styles.contents).className
+      }
+      data-workspace-columns={shared ? '' : undefined}
+    >
+      {children}
+    </div>
   );
 }

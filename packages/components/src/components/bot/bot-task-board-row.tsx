@@ -33,9 +33,13 @@ const styles = stylex.create({
   // Every row is these two fixed lines; anything longer waits in the details.
   row: {
     position: 'relative',
-    display: 'flex',
+    // Narrow cards give the entire first line to the title. Actions share
+    // the update line, keeping both lines and the full-row hit target.
+    display: { default: 'flex', [NARROW_BOARD]: 'grid' },
+    gridTemplateColumns: `${LEAD_WIDTH}px minmax(0, 1fr) auto`,
     alignItems: 'center',
-    gap: space[1.5],
+    columnGap: space[1.5],
+    rowGap: 2,
     minWidth: 0,
     paddingBlock: space[2],
     paddingInline: space[2],
@@ -61,13 +65,14 @@ const styles = stylex.create({
     backgroundColor: colors.tertiaryLabel,
   },
   main: {
-    display: 'flex',
+    display: { default: 'flex', [NARROW_BOARD]: 'contents' },
     flexDirection: 'column',
     gap: 2,
     flex: 1,
     minWidth: 0,
   },
   titleLine: {
+    gridColumn: '2 / -1',
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
@@ -75,18 +80,23 @@ const styles = stylex.create({
     minWidth: 0,
   },
   subLine: {
+    containerType: 'inline-size',
+    containerName: 'task-summary',
+    gridColumn: '2',
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
-    height: 22,
+    height: 24,
     minWidth: 0,
     overflowX: 'clip',
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
-  context: { display: 'inline-flex', flexShrink: 1, maxWidth: '45%', minWidth: 0 },
+  context: { display: 'inline-flex', flexShrink: 1, maxWidth: '100%', minWidth: 0 },
+  contextWithUpdate: { maxWidth: '45%' },
   update: {
+    display: { default: 'block', '@container task-summary (width < 60px)': 'none' },
     flex: 1,
     minWidth: 0,
     overflow: 'hidden',
@@ -144,6 +154,7 @@ const styles = stylex.create({
     marginInlineStart: 'auto',
   },
   controls: {
+    gridColumn: '3',
     position: 'relative',
     zIndex: 1,
     display: 'inline-flex',
@@ -291,6 +302,7 @@ export function BotTaskBoardListRow({
               <span
                 {...stylex.props(
                   styles.context,
+                  Boolean(update) && !expanded && !subEnd && styles.contextWithUpdate,
                   Boolean(update) && !expanded && !subEnd && styles.hiddenWhenNarrow
                 )}
               >

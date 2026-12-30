@@ -151,6 +151,8 @@ export function LodyBotMascot({ size = 84 }: { size?: number }) {
 
 const topBarStyles = stylex.create({
   bar: {
+    containerName: 'bot-header',
+    containerType: 'inline-size',
     position: 'relative',
     zIndex: 20,
     boxSizing: 'border-box',
@@ -160,10 +162,7 @@ const topBarStyles = stylex.create({
     gap: space[3],
     width: '100%',
     minWidth: 0,
-    paddingInline: space[3],
-    borderBottomWidth: 1,
-    borderBottomStyle: 'solid',
-    borderBottomColor: colors.separator,
+    paddingInline: space[4],
     backgroundColor: colors.background,
     flexShrink: 0,
   },
@@ -189,8 +188,9 @@ const topBarStyles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: 7,
+    height: 28,
     minWidth: 0,
-    paddingBlock: 3,
+    paddingBlock: 0,
     paddingInline: 6,
     marginInlineStart: -6,
     borderWidth: 0,
@@ -251,21 +251,21 @@ const topBarStyles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
   },
-  machinePill: {
+  metadata: {
     display: 'inline-flex',
     alignItems: 'center',
     gap: 5,
-    height: 22,
+    height: 24,
     maxWidth: 180,
-    paddingInline: 8,
-    borderRadius: radius.full,
-    backgroundColor: colors.wellBackground,
+
     color: colors.secondaryLabel,
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     minWidth: 0,
     flexShrink: 1,
   },
+  machine: { display: { default: 'inline-flex', '@container bot-header (width < 380px)': 'none' } },
+  newChatLabel: { display: { default: 'inline', '@container bot-header (width < 420px)': 'none' } },
   machineLabel: {
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -281,12 +281,10 @@ const topBarStyles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: 5,
-    height: 26,
-    paddingInline: 9,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    borderRadius: radius.full,
+    height: 28,
+    paddingInline: space[2],
+    borderWidth: 0,
+    borderRadius: radius.medium,
     backgroundColor: {
       default: 'transparent',
       ':hover': colors.hoverFill,
@@ -429,7 +427,7 @@ export function BotSessionTopBar({
         )}
         {ownerLabel ? (
           <span
-            {...stylex.props(topBarStyles.machinePill)}
+            {...stylex.props(topBarStyles.metadata)}
             title={ownerLabel}
             data-bot-topbar-owner=""
           >
@@ -437,7 +435,7 @@ export function BotSessionTopBar({
           </span>
         ) : null}
         {machineName ? (
-          <span {...stylex.props(topBarStyles.machinePill)} title={machineName}>
+          <span {...stylex.props(topBarStyles.metadata, topBarStyles.machine)} title={machineName}>
             <Laptop size={11} aria-hidden="true" />
             <span {...stylex.props(topBarStyles.machineLabel)}>{machineName}</span>
           </span>
@@ -458,9 +456,11 @@ export function BotSessionTopBar({
               {creatingNewConversation ? (
                 <Spinner size="small" />
               ) : (
-                <SquarePen size={12.5} aria-hidden="true" />
+                <SquarePen size={14} aria-hidden="true" />
               )}
-              {newConversationLabel ? <span>{newConversationLabel}</span> : null}
+              {newConversationLabel ? (
+                <span {...stylex.props(topBarStyles.newChatLabel)}>{newConversationLabel}</span>
+              ) : null}
             </button>
           ) : null}
           {rightSlot}

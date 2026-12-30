@@ -160,11 +160,7 @@ import {
 } from '@/components/terminal/terminal-controller';
 import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
 import { isElectronRenderer } from '@/lib/electron';
-import {
-  useMacTrafficLightRowPadStyle,
-  useWindowsCaptionPadStyle,
-  useWindowsCaptionRowPadStyle,
-} from '@/ui/window-drag-region';
+import { useWindowsCaptionPadStyle } from '@/ui/window-drag-region';
 import {
   getZenAwarePanelToggleState,
   mainPageAtWindowEdgeAtom,
@@ -465,7 +461,10 @@ import {
 import { useCodeCollabRequestedRole } from '@/hooks/use-code-collab-requested-role';
 import { resolveEffectiveCodeCollabWorkspaceId } from '@/lib/code-collab-workspace-id';
 import { LoadingPlaceholder } from '@/components/loading-placeholder';
-import { DesktopSessionDetailLayout } from './desktop-session-detail-layout';
+import {
+  DesktopSessionDetailLayout,
+  useDesktopConversationHeaderStyle,
+} from './desktop-session-detail-layout';
 import { TerminalDockHost } from '@/components/terminal-dock-host';
 import {
   resolveSessionDetailPresenceState,
@@ -1012,13 +1011,6 @@ const detailStyles = stylex.create({
     overflow: 'hidden',
   },
   sideTabBar: {
-    height: '44px',
-    borderBottomWidth: '1px',
-    borderBottomStyle: 'solid',
-    borderBottomColor: {
-      default: 'hsl(var(--border) / 0.5)',
-      [stylex.when.ancestor('[data-lody-action-active="true"]')]: 'hsl(var(--primary))',
-    },
     backgroundColor: 'hsl(var(--background))',
   },
   parentActiveScope: {
@@ -1026,9 +1018,6 @@ const detailStyles = stylex.create({
       default: null,
       [stylex.when.ancestor('[data-lody-action-active="true"]')]: 'inset 0 -1px 0 var(--primary)',
     },
-  },
-  topBarHeight: {
-    height: '44px',
   },
   topBarMacInset: {
     paddingInlineStart: '4.5rem',
@@ -1392,19 +1381,7 @@ const SessionDetail = ({
   const hasMacOSTitlebarInset = useMacWindowControlsOverPage();
   const { openSettings } = useOpenSettings();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
-  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
-  const windowsCaptionBorderedRowPadStyle = useWindowsCaptionRowPadStyle({
-    bottomBorder: true,
-  });
-  const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
-    insideWorkspaceFrame: true,
-    includeDesktopWeb: true,
-  });
-  const macTrafficLightBorderedRowPadStyle = useMacTrafficLightRowPadStyle({
-    bottomBorder: true,
-    insideWorkspaceFrame: true,
-    includeDesktopWeb: true,
-  });
+  const headerStyle = useDesktopConversationHeaderStyle();
   const [desktopToolbarContainer, setDesktopToolbarContainer] = useState<HTMLElement | null>(null);
   const chatRefsMap = useRef<
     Map<string, SessionChatInterfaceHandle | DraftSessionChatInterfaceHandle | null>
@@ -9233,16 +9210,9 @@ const SessionDetail = ({
       }
       rightSlot={desktopHeaderToolbar}
       xstyle={[
-        detailStyles.topBarHeight,
+        headerStyle,
         detailStyles.parentActiveScope,
         isLeftSidebarHidden && hasMacOSTitlebarInset && detailStyles.topBarMacInset,
-        // The macOS traffic lights sit over the LEFT sidebar (or, when it is
-        // collapsed, over the horizontally-cleared `pl-[4.5rem]` gap below),
-        // never over this top bar. The row begins below WorkspaceCard's thin
-        // top rim, so its frame-aware pad lifts controls onto the same y=23
-        // centreline without removing their visual clearance from the card.
-        macTrafficLightRowPadStyle,
-        windowsCaptionRowPadStyle,
         !isSidebarVisible && windowsCaptionPadStyle,
       ]}
     />
@@ -9667,11 +9637,8 @@ const SessionDetail = ({
         endSlot={sidebarToggleButton}
         xstyle={[
           detailStyles.sideTabBar,
-          // Right panel is never under the macOS traffic lights (top-left) —
-          // it must not reserve the titlebar inset the left sidebar needs. It
-          // still shares the traffic-light centerline with the main tab bar.
-          macTrafficLightBorderedRowPadStyle,
-          windowsCaptionBorderedRowPadStyle,
+          headerStyle,
+          detailStyles.parentActiveScope,
           windowsCaptionPadStyle,
         ]}
       />

@@ -1,12 +1,14 @@
 import { control } from '@lody/ui/tokens/scales.stylex';
 import { themeSpace as appSpace } from '../style/theme-scale.stylex';
 import { type ReactNode, useSyncExternalStore } from 'react';
+import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { Kbd } from '@lody/ui/kbd';
 import { Tooltip } from '@lody/ui/tooltip';
 import { cn } from '@lody/views/lib/cn';
+import { navigationRailBesidePageAtom, railFullPageActiveAtom } from '@/atoms/layout-state';
 import { commands, formatKeyBinding, type ShortcutCommandId } from '@/lib/commands';
 import { CuidaSidebarExpandOutline } from './icons/cuida-sidebar-expand-outline';
 import { sidebarSurface } from './sidebar-surface';
@@ -143,6 +145,9 @@ export function SidebarHistoryControls({
   className?: string;
 }) {
   const { t } = useTranslation();
+  const railBesidePage = useAtomValue(navigationRailBesidePageAtom);
+  const railFullPageActive = useAtomValue(railFullPageActiveAtom);
+  const showToggleSidebar = Boolean(onToggleSidebar) && !(railBesidePage && railFullPageActive);
   const toggleShortcut = useCommandShortcutLabel('sidebar.toggle');
   const backShortcut = useCommandShortcutLabel('nav.back');
   const forwardShortcut = useCommandShortcutLabel('nav.forward');
@@ -150,7 +155,7 @@ export function SidebarHistoryControls({
   return (
     <Tooltip.Provider delay={400}>
       <div className={cn(stylex.props(navStyles.row).className, className)}>
-        {onToggleSidebar ? (
+        {showToggleSidebar && onToggleSidebar ? (
           <SidebarHeaderIconButton
             label={t('commands.sidebar.toggle', 'Toggle Sidebar')}
             shortcut={toggleShortcut}

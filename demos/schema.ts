@@ -130,10 +130,44 @@ export type DemoScheduleSpec = {
   repoId?: string;
 };
 
+export type DemoBotWorkItemSpec = {
+  id: string;
+  title: string;
+  stage: 'proposed' | 'working' | 'blocked' | 'review' | 'done';
+  summary?: string;
+  progressNote?: string;
+  pendingAction?: string;
+  /** Child sessions opened by this Bot that belong to this work item. */
+  childSessions?: Array<{
+    key: string;
+    title: string;
+    repoId?: string;
+    agentId?: string;
+    createdAtOffsetHours?: number;
+    turns: DemoSessionTurn[];
+  }>;
+};
+
+export type DemoBotSpec = {
+  /** Stable key referenced by `initialPath: 'bot:<key>'`. */
+  key: string;
+  kind: 'primary' | 'specialist';
+  visibility?: 'private' | 'workspace';
+  name: string;
+  description?: string;
+  agentId: string;
+  /** Omit to own by the local demo user. */
+  ownerUserId?: string;
+  turns?: DemoSessionTurn[];
+  workItems?: DemoBotWorkItemSpec[];
+};
+
 export type DemoScenario = {
   id: string;
   name: string;
   description: string;
+  /** Pre-enable Developer mode + Bot mode beta in the demo window. */
+  enableBotMode?: boolean;
   /** Team members who collaborate and author turns across workspace sessions. */
   teamMembers?: DemoTeamMember[];
   /** Display name for the primary local connected machine. */
@@ -143,6 +177,7 @@ export type DemoScenario = {
   /**
    * Initial route on launch. Supports:
    * - `'session:<key>'` -> resolves to `/local/sessions/<seededSessionId>`
+   * - `'bot:<key>'` -> resolves to `/local/bots/<seededBotId>`
    * - Any path starting with `'/'` (e.g. `'/local/today'`, `'/local/schedules'`, `'/local/sessions'`)
    * Defaults to `'/'`.
    */
@@ -154,6 +189,7 @@ export type DemoScenario = {
   repos: DemoRepoSpec[];
   agents: DemoAgentSpec[];
   sessions: DemoSessionSpec[];
+  bots?: DemoBotSpec[];
   today?: DemoTodayEntry[];
   schedules?: DemoScheduleSpec[];
 };
