@@ -37,6 +37,7 @@ import {
   type SessionDispatchSelection,
   type SessionDispatchSelector,
 } from './session-dispatch-history';
+import { promoteStoredQueueItem } from './session-backend';
 import type {
   QueuePromotionInput,
   QueuePromotionResult,
@@ -427,74 +428,7 @@ export class RoostSessionBackend implements SessionBackend {
   }
 
   async promoteQueuedTurn(input: QueuePromotionInput): Promise<QueuePromotionResult> {
-    const { item, entry, operationId } = input;
-    if (operationId !== this.getQueueOperationId(item)) {
-      throw new Error(`Queue promotion operation does not match queue row ${item.$cid}`);
-    }
-    if (entry.role !== 'user' || entry.id.trim().length === 0 || entry.id !== entry.id.trim()) {
-      throw new Error('Queue promotion requires a user entry with a stable id');
-    }
-
-    const prior = await this.getQueuePromotionRecord(operationId);
-    let existing =
-      input.existingEntry?.role === 'user' && input.existingEntry.id === entry.id
-        ? input.existingEntry
-        : undefined;
-    if (!existing) {
-      const read = await this.readTurn(entry.id);
-      existing =
-        read.state === 'ready' && read.turn.role === 'user'
-          ? (read.turn as SessionHistoryInput)
-          : undefined;
-    }
-    const alreadyAccepted =
-      existing !== undefined ||
-      prior?.state === 'history_accepted' ||
-      prior?.state === 'activation_published' ||
-      prior?.state === 'queue_consumed';
-
-    if (!alreadyAccepted) {
-      let preparedReceiptError: unknown;
-      try {
-        await this.setQueuePromotionRecord(operationId, {
-          queueCid: item.$cid,
-          userTurnId: entry.id,
-          state: 'prepared',
-          updatedAt: Date.now(),
-        });
-      } catch (error) {
-        preparedReceiptError = error;
-      }
-      await this.appendHistoryTurn(entry);
-      if (preparedReceiptError) throw preparedReceiptError;
-      await this.setQueuePromotionRecord(operationId, {
-        queueCid: item.$cid,
-        userTurnId: entry.id,
-        state: 'history_accepted',
-        updatedAt: Date.now(),
-      });
-    }
-
-    await this.publishUserTurnActivation(entry.id);
-    await this.setQueuePromotionRecord(operationId, {
-      queueCid: item.$cid,
-      userTurnId: entry.id,
-      state: 'activation_published',
-      updatedAt: Date.now(),
-    });
-    await this.removeMessageQueueItem(item.$cid);
-    await this.setQueuePromotionRecord(operationId, {
-      queueCid: item.$cid,
-      userTurnId: entry.id,
-      state: 'queue_consumed',
-      updatedAt: Date.now(),
-    });
-
-    return {
-      status: alreadyAccepted ? 'already-applied' : 'applied',
-      operationId,
-      entry: existing ?? entry,
-    };
+    return promoteStoredQueueItem(this, input, () => this.appendHistoryTurn(input.entry));
   }
 
   getMessageQueue(): Promise<readonly MessageQueueItem[]> {
@@ -505,8 +439,8 @@ export class RoostSessionBackend implements SessionBackend {
     return this.sessionDoc.peekReadyMessageQueue();
   }
 
-  removeMessageQueueItem(cid: string): Promise<void> {
-    return this.sessionDoc.removeMessageQueueItem(cid);
+  removeMessageQueueItem(cid: string, expected?: MessageQueueItem): Promise<void> {
+    return this.sessionDoc.removeMessageQueueItem(cid, expected);
   }
 
   getMetaState(): Promise<SessionMeta | undefined> {

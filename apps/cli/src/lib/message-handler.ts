@@ -10738,6 +10738,10 @@ export class MessageHandler {
           error: result.error,
         };
       }
+      case 'session/queue-operation':
+        // This host only supports mq. Never reinterpret a versioned operation
+        // as dispatch, including after a downgrade.
+        throw new Error('method_unavailable');
       case 'session/dispatch-turn': {
         // Mirrors the Loro Streams Machine RPC path: normalize the opaque
         // transport-level input config, then offer the turn to the dispatch

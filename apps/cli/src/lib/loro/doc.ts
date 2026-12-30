@@ -24,7 +24,11 @@ import type { LodyRateLimitsCapability } from 'acp-extension-core';
 import { terminalNotificationSchema, type TerminalNotification } from '@lody/shared/notifications';
 import { createSessionAgentWrites, type SessionAgentWrites } from './session-agent-writes';
 import { WorkspaceCatalogSyncLegacy } from './workspace-catalog-sync-legacy';
-import { createSessionBackend, disposeSessionBackend } from '@/session/session-backend';
+import {
+  createSessionBackend,
+  disposeSessionBackend,
+  queueSourceFingerprint,
+} from '@/session/session-backend';
 import { getLoroSessionHistoryStreamId } from '@lody/shared';
 import { nativeNamespaceRemote, type NativeRoostRepoClient } from '@lody/shared/node/native-repo';
 import {
@@ -108,6 +112,7 @@ import {
   shouldRenewAcpCapabilityFetchTime,
   isAliveDocMetaRecord,
   isLoroRepoDocDeleted,
+  hasOwnedInputMarker,
   hasPendingUserTurnActivation,
   NEW_SESSION_HISTORY_BACKEND,
   LEGACY_SESSION_HISTORY_BACKEND,
@@ -6177,6 +6182,13 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     return {
       session: state.session,
       mq: state.mq as SessionDocMeta['mq'],
+      // These roots follow the owner independently of history. Observation
+      // never makes a versioned row executable by the legacy watcher.
+      inputQueue: state.inputQueue,
+      inputQueueHeads: state.inputQueueHeads,
+      inputQueueClaims: state.inputQueueClaims,
+      inputQueueReceipts: state.inputQueueReceipts,
+      inputQueueOffers: state.inputQueueOffers,
       humanInputReceipts: state.humanInputReceipts as SessionDocMeta['humanInputReceipts'],
       cancelRequest: state.cancelRequest as SessionDocMeta['cancelRequest'],
       forkOperation: state.forkOperation as SessionDocMeta['forkOperation'],
@@ -7071,17 +7083,29 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     return (this.mirror.getState().mq ?? []) as MessageQueueItem[];
   }
 
+  // A legacy copy can sync after a versioned claim, even before history.
+  // Keep the copy visible without dispatching or retiring it on host rollback.
+  private reservedQueueInput(item: MessageQueueItem, meta?: SessionMeta): boolean {
+    const id = item.userTurnId?.trim() || `queued-${item.$cid}`;
+    return this.hasOwnedInput(id, meta);
+  }
+
+  hasOwnedInput(id: string, meta?: SessionMeta): boolean {
+    if (hasOwnedInputMarker(meta, id)) return true;
+    const original = id.startsWith('queue-resend:') ? id.slice('queue-resend:'.length) : id;
+    return this.handle?.doc.getMap('inputQueueHeads').get(original) !== undefined;
+  }
+
   async peekReadyMessageQueue(): Promise<MessageQueueItem | null> {
     if (!this.mirror) {
       return null;
     }
 
+    if (!this.mirror.getState().mq?.length) return null;
+    const meta = await this.getMetaState();
+    if (!this.mirror || this.isDestroyed) return null;
     const queue = (this.mirror.getState().mq ?? []) as MessageQueueItem[];
-    if (queue.length === 0) {
-      return null;
-    }
-
-    const first = queue.find((item) => !item.paused);
+    const first = queue.find((item) => !item.paused && !this.reservedQueueInput(item, meta));
     if (first?.isEditing) {
       // The editing client may never get a chance to clear `isEditing` (hard close,
       // crash, killed tab). Treat `editingStartedAt` as a lease; once it expires we
@@ -7111,7 +7135,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
   async popMessageQueue(): Promise<MessageQueueItem | null> {
     const first = await this.peekReadyMessageQueue();
     if (!first) return null;
-    await this.removeMessageQueueItem(first.$cid);
+    await this.removeMessageQueueItem(first.$cid, first);
     return first;
   }
 
@@ -7220,13 +7244,24 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     return outcome;
   }
 
-  async removeMessageQueueItem(cid: string): Promise<void> {
-    if (!this.mirror) {
+  async removeMessageQueueItem(cid: string, expected?: MessageQueueItem): Promise<void> {
+    const meta = expected && (await this.getMetaState());
+    if (!this.mirror || this.isDestroyed) {
       throw new Error('SessionDocument not initialized');
     }
 
     this.mirror.setState((prev) => {
       const mq = (prev.mq ?? []) as MessageQueueItem[];
+      const current = expected && mq.find((item) => item.$cid === cid);
+      if (
+        current &&
+        (this.reservedQueueInput(current, meta) ||
+          current.isEditing !== expected.isEditing ||
+          current.editingStartedAt !== expected.editingStartedAt ||
+          queueSourceFingerprint(current) !== queueSourceFingerprint(expected))
+      ) {
+        throw new Error('Queue promotion revision changed');
+      }
       // @ts-ignore - mq is read-only in type but writable at runtime
       prev.mq = mq.filter((item: MessageQueueItem) => item.$cid !== cid);
       return prev;
