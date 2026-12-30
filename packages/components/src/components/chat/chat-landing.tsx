@@ -108,7 +108,7 @@ import {
 import * as stylex from '@stylexjs/stylex';
 import { Spinner } from '@lody/ui/spinner';
 import { Button } from '@lody/ui/button';
-import { SidebarHistoryControls } from '../sidebar-history-controls';
+import { CollapsedSidebarHistoryControls } from '../sidebar-history-controls';
 import { PiProviderMigrationCard } from './pi-provider-migration-card';
 
 import {
@@ -128,8 +128,6 @@ import {
   mobileKeyboardActionAtom,
   runtimeInitializingAtom,
   setMobileDrawerOpenAtom,
-  mainPageAtWindowEdgeAtom,
-  showNavigationSidebarAtom,
   userAtom,
   workspaceReposCacheAtomFamily,
 } from '@/atoms';
@@ -631,7 +629,7 @@ import {
   DesktopRunConfigMenu,
 } from '@/components/sessions/desktop-run-config-menu';
 import { SessionUsagePopover } from '@/components/sessions/session-usage-popover';
-import { useDesktopComposerFooterBudget } from '@/components/sessions/use-desktop-composer-footer-budget';
+import { DesktopComposerFooterStrip } from '@/components/sessions/desktop-composer-footer-strip';
 import {
   canOpenDesktopSlashHubForElement,
   openDesktopSlashHubForElement,
@@ -1442,9 +1440,6 @@ function WorkspaceChatLanding({
   const canDeleteSession = useCanPermanentlyDeleteSession();
   const openMobileDrawer = useSetAtom(setMobileDrawerOpenAtom);
   const setBugReportDialogOpen = useSetAtom(bugReportDialogOpenAtom);
-  // Hidden sidebar and no pinned Today in front: this page owns the window's left edge.
-  const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
-  const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
   const visibleLocalMachineId = useMemo(() => {
     const machineId = localProbeResult?.machineId as MachineId | undefined;
     return machineId && machines.has(machineId) ? machineId : null;
@@ -5614,7 +5609,6 @@ function WorkspaceChatLanding({
     </ErrorBoundary>
   );
 
-  const desktopFooterBudget = useDesktopComposerFooterBudget(!isMobile && !isEmbedded);
   const footerRunConfigControls = (
     <>
       <DesktopRunConfigMenu
@@ -5695,26 +5689,26 @@ function WorkspaceChatLanding({
           />
         </div>
       ) : (
-        <div ref={desktopFooterBudget.rowRef} {...stylex.props(landingStyles.footerDesktopRow)}>
-          <div
-            ref={desktopFooterBudget.controlsRef}
-            {...stylex.props(landingStyles.footerDesktopControls)}
-          >
-            {footerRunConfigControls}
-          </div>
-          <SessionUsagePopover
-            onRefreshQuota={refreshQuota}
-            rateLimits={selectedRateLimits}
-            agentType={selectedConfig?.agentType ?? ''}
-            agentConfigId={selectedConfig?.id}
-            modelId={selectedModelId}
-            modelLabel={selectedModelLabel}
-            showCodexResetForecast={showCodexResetForecast}
-            showRateLimitWithoutContext
-            displayMode="desktop-strip"
-            stripLayoutBudget={desktopFooterBudget.budget}
-          />
-        </div>
+        <DesktopComposerFooterStrip
+          enabled={!isMobile && !isEmbedded}
+          rowStyle={landingStyles.footerDesktopRow}
+          controlsStyle={landingStyles.footerDesktopControls}
+          controls={footerRunConfigControls}
+          renderUsage={(budget) => (
+            <SessionUsagePopover
+              onRefreshQuota={refreshQuota}
+              rateLimits={selectedRateLimits}
+              agentType={selectedConfig?.agentType ?? ''}
+              agentConfigId={selectedConfig?.id}
+              modelId={selectedModelId}
+              modelLabel={selectedModelLabel}
+              showCodexResetForecast={showCodexResetForecast}
+              showRateLimitWithoutContext
+              displayMode="desktop-strip"
+              stripLayoutBudget={budget}
+            />
+          )}
+        />
       )}
     </ErrorBoundary>
   );
@@ -9665,9 +9659,8 @@ function WorkspaceChatLanding({
             onGoToAgentSettings={handleGoToAgentSettings}
             onOpenMobileDrawer={() => openMobileDrawer(true)}
             leftSidebarExpandSlot={
-              !isMobile && isLeftSidebarHidden ? (
-                <SidebarHistoryControls
-                  onToggleSidebar={() => showNavigationSidebar()}
+              !isMobile ? (
+                <CollapsedSidebarHistoryControls
                   className={stylex.props(landingStyles.nonShrinking).className}
                 />
               ) : null

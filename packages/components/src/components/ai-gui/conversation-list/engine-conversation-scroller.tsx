@@ -30,6 +30,10 @@ import {
 import { recordSessionRenderTrace, shortTraceId } from '@/lib/session-render-trace';
 import { scrollDebug } from '@/hooks/scroll-debug-log';
 import { useIsMobile } from '@/hooks/use-mobile';
+import {
+  isSidebarLayoutTransitioning,
+  subscribeSidebarLayoutTransition,
+} from '@/lib/sidebar-layout-transition';
 import type { ConversationRowComponent, ConversationScrollerProps } from './types';
 import { compensateConversationScroll } from './scroll-compensation';
 
@@ -463,11 +467,24 @@ export function EngineConversationScroller({
     }
   }, []);
 
+  const pendingRowResizesRef = useRef<Map<string, number>>(new Map());
+  const pendingViewportResizeRef = useRef(false);
+
   // Row size changes that do not come from a commit (images, fonts, late
   // highlighting). Sizes our own commits cause are equal and ignored.
   useLayoutEffect(() => {
     if (typeof ResizeObserver === 'undefined') return undefined;
     const observer = new ResizeObserver((entries) => {
+      if (isSidebarLayoutTransitioning()) {
+        for (const entry of entries) {
+          const key = keyOfElement.current.get(entry.target);
+          if (!key) continue;
+          const height =
+            entry.borderBoxSize?.[0]?.blockSize ?? (entry.target as HTMLElement).offsetHeight;
+          pendingRowResizesRef.current.set(key, height);
+        }
+        return;
+      }
       const resized: Array<{ key: string; height: number }> = [];
       for (const entry of entries) {
         const key = keyOfElement.current.get(entry.target);
@@ -483,6 +500,7 @@ export function EngineConversationScroller({
     return () => {
       observer.disconnect();
       rowObserver.current = null;
+      pendingRowResizesRef.current.clear();
     };
   }, [controller]);
 
@@ -494,15 +512,43 @@ export function EngineConversationScroller({
     widthRef.current = previous.width;
     // A list mounted hidden has no width yet; showing it resizes the viewport.
     if (previous.width > 0) controller.setLayoutVersion(layoutVersion(previous.width));
-    const observer = new ResizeObserver(() => {
+    const applyViewportResize = () => {
       const next = { width: element.clientWidth, height: element.clientHeight };
       if (next.width === previous.width && next.height === previous.height) return;
       previous = next;
       widthRef.current = next.width;
+      pendingRowResizesRef.current.clear();
       controller.onViewportResized(layoutVersion(next.width));
+    };
+    const observer = new ResizeObserver(() => {
+      if (isSidebarLayoutTransitioning()) {
+        pendingViewportResizeRef.current = true;
+        return;
+      }
+      applyViewportResize();
     });
     observer.observe(element);
-    return () => observer.disconnect();
+    const unsubscribeTransition = subscribeSidebarLayoutTransition((transitioning) => {
+      if (transitioning) return;
+      if (pendingViewportResizeRef.current) {
+        pendingViewportResizeRef.current = false;
+        applyViewportResize();
+        return;
+      }
+      if (pendingRowResizesRef.current.size > 0) {
+        const resized = Array.from(pendingRowResizesRef.current, ([key, height]) => ({
+          key,
+          height,
+        }));
+        pendingRowResizesRef.current.clear();
+        controller.onRowsResized(resized);
+      }
+    });
+    return () => {
+      unsubscribeTransition();
+      observer.disconnect();
+      pendingViewportResizeRef.current = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [controller, scrollElement]);
 

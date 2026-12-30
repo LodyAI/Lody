@@ -270,7 +270,7 @@ import {
   sanitizeConfigOptionValues,
 } from '@/lib/recent-run-configs';
 import { SessionUsagePopover } from './session-usage-popover';
-import { useDesktopComposerFooterBudget } from './use-desktop-composer-footer-budget';
+import { DesktopComposerFooterStrip } from './desktop-composer-footer-strip';
 import type { MachineRateLimits } from '@/lib/session-usage';
 import {
   type ComposerInputElement,
@@ -3660,37 +3660,30 @@ export const SessionChatInputArea = memo(
       configOptionSelectors,
       configOptionValues,
     });
-    const desktopFooterBudget = useDesktopComposerFooterBudget(!isMobile);
     const footerSelectorNode = (
-      <div
-        ref={isMobile ? undefined : desktopFooterBudget.rowRef}
-        {...stylex.props(styles.footerSelectors)}
-      >
-        {/* Mobile: run-config button is w-full inside this flex-1 slot so the
-            model label can shrink. Desktop: two trigger buttons sit natural-
-            width with gap (fragment children of this flex row). */}
-        <div
-          ref={isMobile ? undefined : desktopFooterBudget.controlsRef}
-          {...stylex.props(isMobile ? styles.footerSelectorMobile : styles.footerSelectorDesktop)}
-        >
-          {mobileFooterSelectorNode ?? desktopFooterSelectorNode}
-        </div>
-        <SessionUsagePopover
-          onRefreshQuota={refreshQuota}
-          contextWindowUsage={session.contextWindowUsage}
-          rateLimits={rateLimits}
-          agentType={activeAgentType}
-          agentConfigId={activeAgentConfigId}
-          modelId={selectedModelId}
-          modelLabel={selectedModelLabel}
-          isContextCompacting={isContextCompacting}
-          showRateLimitWithoutContext
-          showCodexResetForecast={showCodexResetForecast}
-          displayMode={isMobile ? 'compact' : 'desktop-strip'}
-          stripLayoutBudget={isMobile ? undefined : desktopFooterBudget.budget}
-          xstyle={isMobile && styles.mobileUsage}
-        />
-      </div>
+      <DesktopComposerFooterStrip
+        enabled={!isMobile}
+        rowStyle={styles.footerSelectors}
+        controlsStyle={isMobile ? styles.footerSelectorMobile : styles.footerSelectorDesktop}
+        controls={mobileFooterSelectorNode ?? desktopFooterSelectorNode}
+        renderUsage={(budget) => (
+          <SessionUsagePopover
+            onRefreshQuota={refreshQuota}
+            contextWindowUsage={session.contextWindowUsage}
+            rateLimits={rateLimits}
+            agentType={activeAgentType}
+            agentConfigId={activeAgentConfigId}
+            modelId={selectedModelId}
+            modelLabel={selectedModelLabel}
+            isContextCompacting={isContextCompacting}
+            showRateLimitWithoutContext
+            showCodexResetForecast={showCodexResetForecast}
+            displayMode={isMobile ? 'compact' : 'desktop-strip'}
+            stripLayoutBudget={budget}
+            xstyle={isMobile && styles.mobileUsage}
+          />
+        )}
+      />
     );
     const bottomBarNode = null;
     const externalHistorySyncNode =
