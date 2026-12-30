@@ -577,4 +577,125 @@ describe('usePrDiffController file cache key and immutability', () => {
       container.remove();
     }
   });
+
+  it('does not collide on fileInFlightRef when switching to a cached PR with the same file path', async () => {
+    const queryClient = createTestQueryClient();
+    const baseSha1 = '1'.repeat(40);
+    const headSha1 = '2'.repeat(40);
+    const baseSha2 = '3'.repeat(40);
+    const headSha2 = '4'.repeat(40);
+    const file = makeFile({ path: 'src/app.ts' });
+
+    const pr1FileDeferred = Promise.withResolvers<{
+      status: 'ready';
+      oldText: string;
+      newText: string;
+    }>();
+    const loadFileContent = vi.fn(
+      async ({ headSha }: { file: GitHubPullRequestFile; baseSha: string; headSha: string }) => {
+        if (headSha === headSha1) {
+          return await pr1FileDeferred.promise;
+        }
+        return {
+          status: 'ready' as const,
+          oldText: 'pr2-old',
+          newText: 'pr2-new',
+        };
+      }
+    );
+
+    let latest: ReturnType<typeof usePrDiffController> | null = null;
+    function Probe({
+      scopeKey,
+      baseSha,
+      headSha,
+    }: {
+      scopeKey: string;
+      baseSha: string;
+      headSha: string;
+    }) {
+      latest = usePrDiffController({
+        enabled: true,
+        requestKey: scopeKey,
+        workspaceId: 'ws-switch',
+        userId: 'u-switch',
+        scopeKey,
+        baseRef: 'main',
+        baseSha,
+        headSha,
+        selection: { type: 'all' },
+        loadChanges: async () => ({ commits: [], files: [file], mergeBaseSha: baseSha }),
+        loadFileContent,
+      });
+      return null;
+    }
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      // Prime PR #2 changes in QueryClient (leaving its file content uncached).
+      await act(async () => {
+        root.render(
+          createElement(
+            QueryClientProvider,
+            { client: queryClient },
+            createElement(Probe, { scopeKey: 'pr-2', baseSha: baseSha2, headSha: headSha2 })
+          )
+        );
+      });
+      expect(latest?.state).toBe('ready');
+
+      // Switch to PR #1 and start loading src/app.ts (leave in flight).
+      await act(async () => {
+        root.render(
+          createElement(
+            QueryClientProvider,
+            { client: queryClient },
+            createElement(Probe, { scopeKey: 'pr-1', baseSha: baseSha1, headSha: headSha1 })
+          )
+        );
+      });
+      let pr1Load!: Promise<void>;
+      await act(async () => {
+        pr1Load = latest!.loadFile(file);
+        await Promise.resolve();
+      });
+
+      // Switch back to cached PR #2 while PR #1's src/app.ts request is still pending.
+      await act(async () => {
+        root.render(
+          createElement(
+            QueryClientProvider,
+            { client: queryClient },
+            createElement(Probe, { scopeKey: 'pr-2', baseSha: baseSha2, headSha: headSha2 })
+          )
+        );
+      });
+
+      // PR #2 must fetch its own src/app.ts rather than coalescing onto PR #1's in-flight promise.
+      await act(async () => {
+        await latest!.loadFile(file);
+      });
+      expect(latest?.contentByPath.get(file.path)).toEqual({
+        status: 'ready',
+        oldText: 'pr2-old',
+        newText: 'pr2-new',
+      });
+
+      // Resolving PR #1's stale request afterwards must not overwrite PR #2's diff.
+      await act(async () => {
+        pr1FileDeferred.resolve({ status: 'ready', oldText: 'pr1-old', newText: 'pr1-new' });
+        await pr1Load;
+      });
+      expect(latest?.contentByPath.get(file.path)).toEqual({
+        status: 'ready',
+        oldText: 'pr2-old',
+        newText: 'pr2-new',
+      });
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
 });

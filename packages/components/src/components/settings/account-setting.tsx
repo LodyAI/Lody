@@ -373,22 +373,34 @@ function CloudAccountSettings({
     cliApiKeysQuery.isFetching,
   ]);
 
-  const prevSessionTokenRef = useRef<string | null>(sessionToken);
+  const lastFetchTokenRef = useRef<string | null>(sessionToken);
+  const wasFetchingCliApiKeysRef = useRef(cliApiKeysQuery.isFetching);
   const refetchCliApiKeys = cliApiKeysQuery.refetch;
   useEffect(() => {
-    const previousToken = prevSessionTokenRef.current;
-    prevSessionTokenRef.current = sessionToken;
+    if (cliApiKeysQuery.isFetching && !wasFetchingCliApiKeysRef.current) {
+      lastFetchTokenRef.current = sessionToken;
+    }
+    wasFetchingCliApiKeysRef.current = cliApiKeysQuery.isFetching;
     if (
-      previousToken !== null &&
-      sessionToken !== null &&
-      previousToken !== sessionToken &&
+      !cliApiKeysQuery.isFetching &&
+      cliApiKeysQuery.isError &&
       currentUserId &&
       authBaseUrl &&
-      cliApiKeysQuery.isError
+      sessionToken !== null &&
+      lastFetchTokenRef.current !== null &&
+      lastFetchTokenRef.current !== sessionToken
     ) {
+      lastFetchTokenRef.current = sessionToken;
       void refetchCliApiKeys();
     }
-  }, [authBaseUrl, cliApiKeysQuery.isError, currentUserId, refetchCliApiKeys, sessionToken]);
+  }, [
+    authBaseUrl,
+    cliApiKeysQuery.isError,
+    cliApiKeysQuery.isFetching,
+    currentUserId,
+    refetchCliApiKeys,
+    sessionToken,
+  ]);
 
   const handleInviteMember = async (
     email: string,

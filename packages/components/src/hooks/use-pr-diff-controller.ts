@@ -263,6 +263,9 @@ export function usePrDiffController({
   mergeBaseShaRef.current = mergeBaseSha;
 
   useLayoutEffect(() => {
+    if (targetKeyRef.current !== fullTargetKey) {
+      fileInFlightRef.current.clear();
+    }
     targetKeyRef.current = fullTargetKey;
   }, [fullTargetKey]);
 
@@ -449,10 +452,11 @@ export function usePrDiffController({
         return;
       }
 
-      const inflight = fileInFlightRef.current.get(file.path);
+      const targetKey = fullTargetKey;
+      const inFlightKey = `${targetKey}:${effectiveBaseSha}:${effectiveHeadSha}:${file.path}:${file.status}:${file.previousPath ?? ''}`;
+      const inflight = fileInFlightRef.current.get(inFlightKey);
       if (inflight) return inflight;
 
-      const targetKey = fullTargetKey;
       writeEntry({ status: 'loading' });
 
       let work!: Promise<void>;
@@ -488,13 +492,13 @@ export function usePrDiffController({
           if (targetKeyRef.current !== targetKey) return;
           writeEntry({ status: 'unavailable', reason: 'error' });
         } finally {
-          if (fileInFlightRef.current.get(file.path) === work) {
-            fileInFlightRef.current.delete(file.path);
+          if (fileInFlightRef.current.get(inFlightKey) === work) {
+            fileInFlightRef.current.delete(inFlightKey);
           }
         }
       })();
 
-      fileInFlightRef.current.set(file.path, work);
+      fileInFlightRef.current.set(inFlightKey, work);
       await work;
     },
     [enabled, fullTargetKey]

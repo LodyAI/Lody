@@ -62,7 +62,9 @@ export function McpAuthenticationPanel({
     MCP_AUTHENTICATION_CALLBACK_PASTE_PROTOCOL_VERSION
   );
   const generation = useRef(0);
-  const ownedAttempt = useRef<string | undefined>(undefined);
+  const ownedAttempt = useRef<{ attemptId: string; server: WorkspaceMcpServerMeta } | undefined>(
+    undefined
+  );
   const currentServer = useRef(server);
   currentServer.current = server;
   const callbacks = useRef({ onStatus, onConnected });
@@ -126,29 +128,31 @@ export function McpAuthenticationPanel({
     return () => {
       // eslint-disable-next-line react-hooks/exhaustive-deps -- This is an RPC epoch counter, not a DOM ref.
       generation.current++;
-      const attemptId = ownedAttempt.current;
+      const attempt = ownedAttempt.current;
       ownedAttempt.current = undefined;
-      if (runtime && machineId && attemptId) {
-        void runtime
-          .requestLocalMcpAuthentication(machineId, {
-            requesterUserId: requesterUserId ?? '',
-            action: 'cancel',
-            server: currentServer.current,
-            attemptId,
-          })
-          .catch(() => {});
-        if (requesterUserId) {
+      if (runtime && machineId && attempt) {
+        const invalidate = () => {
+          if (!requesterUserId) return;
           void queryClient.invalidateQueries({
             queryKey: settingsMachineRpcKeys.mcpAuthStatus(
               workspaceId,
               machineId,
               requesterUserId,
-              currentServer.current.id,
-              mcpConnectionFingerprint(currentServer.current.connection)
+              attempt.server.id,
+              mcpConnectionFingerprint(attempt.server.connection)
             ),
             exact: true,
           });
-        }
+        };
+        void runtime
+          .requestLocalMcpAuthentication(machineId, {
+            requesterUserId: requesterUserId ?? '',
+            action: 'cancel',
+            server: attempt.server,
+            attemptId: attempt.attemptId,
+          })
+          .catch(() => {})
+          .finally(invalidate);
       }
     };
   }, [queryClient, runtime, workspaceId, machineId, requesterUserId, server.id, destination]);
@@ -226,7 +230,9 @@ export function McpAuthenticationPanel({
           });
         return;
       }
-      ownedAttempt.current = value.attemptId;
+      ownedAttempt.current = value.attemptId
+        ? { attemptId: value.attemptId, server: target }
+        : undefined;
       publish(target, value);
       if (value.authorizationUrl) {
         const url = new URL(value.authorizationUrl);
@@ -274,7 +280,7 @@ export function McpAuthenticationPanel({
     }
   };
   const complete = async () => {
-    const attemptId = status?.attemptId ?? ownedAttempt.current;
+    const attemptId = status?.attemptId ?? ownedAttempt.current?.attemptId;
     const pasted = callbackUrl.trim();
     if (!runtime || !machineId || !requesterUserId || !attemptId || !pasted) return;
     const current = generation.current;

@@ -1281,6 +1281,7 @@ export function MemoryRepoBrowser({
     async (overwrite = false) => {
       if (offline || (!canUseDirectCloud && !effectiveMachineId) || !selectedPath || saving) return;
       if (!overwrite && !dirty) return;
+      const scope = scopeKeyRef.current;
       const gen = ++fileGenRef.current;
       const fileQueryKey = getFileQueryKey(selectedPath);
       void queryClient?.cancelQueries({ queryKey: fileQueryKey, exact: true });
@@ -1296,6 +1297,16 @@ export function MemoryRepoBrowser({
           mode: 'replace',
           ...(!overwrite && loadedRevision !== null ? { expectedRevision: loadedRevision } : {}),
         });
+        const nextRevision = response.ok
+          ? (response.writeResult?.revision ?? response.revision ?? loadedRevision)
+          : null;
+        if (response.ok && nextRevision !== null && scopeKeyRef.current === scope) {
+          queryClient?.setQueryData<CachedMemoryFile>(fileQueryKey, {
+            path: selectedPath,
+            content: contentToSave,
+            revision: nextRevision,
+          });
+        }
         if (fileGenRef.current !== gen) return;
         setSaving(false);
         if (!response.ok) {
@@ -1308,15 +1319,7 @@ export function MemoryRepoBrowser({
         }
         setConflict(false);
         setLoadedContent(contentToSave);
-        const nextRevision = response.writeResult?.revision ?? response.revision ?? loadedRevision;
         setLoadedRevision(nextRevision);
-        if (nextRevision !== null) {
-          queryClient?.setQueryData<CachedMemoryFile>(fileQueryKey, {
-            path: selectedPath,
-            content: contentToSave,
-            revision: nextRevision,
-          });
-        }
         setNotice(t('memoryBrowser.saved', 'Saved'));
       } catch (saveError) {
         if (fileGenRef.current !== gen) return;

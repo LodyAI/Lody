@@ -360,7 +360,7 @@ export function useGitHubPrDetails({
   const requestedRepo = repoFullName?.trim() || null;
   const machineFallbackKey =
     enabled && fallbackMachineId && runtime && requestedRepo && prNumber && prNumber > 0
-      ? `${fallbackMachineId}:${requestedRepo.toLowerCase()}#${prNumber}`
+      ? `${workspaceId ?? ''}:${fallbackMachineId}:${requestedRepo.toLowerCase()}#${prNumber}`
       : null;
   const [requestedOwner, requestedRepoName] = splitRepoOwnerAndName(requestedRepo);
   const machineFallbackQueryKey = useMemo(
@@ -374,14 +374,19 @@ export function useGitHubPrDetails({
       ] as const,
     [fallbackMachineId, prNumber, requestedOwner, requestedRepoName, workspaceId]
   );
-  const [machineFallbackErrorKey, setMachineFallbackErrorKey] = useState<string | null>(null);
-  const cachedMachineFallback = machineFallbackKey
-    ? queryClient.getQueryData<MachineGhDetailsResult>(machineFallbackQueryKey)
+  const cachedMachineFallbackState = machineFallbackKey
+    ? queryClient.getQueryState<MachineGhDetailsResult>(machineFallbackQueryKey)
     : undefined;
+  const cachedMachineFallbackFailed = Boolean(
+    cachedMachineFallbackState &&
+    cachedMachineFallbackState.status === 'error' &&
+    cachedMachineFallbackState.fetchStatus === 'idle' &&
+    !cachedMachineFallbackState.data
+  );
   const deferPublicProbe = Boolean(
     machineFallbackKey &&
-    cachedMachineFallback?.status !== 'unavailable' &&
-    machineFallbackErrorKey !== machineFallbackKey
+    cachedMachineFallbackState?.data?.status !== 'unavailable' &&
+    !cachedMachineFallbackFailed
   );
 
   const identity = useGitHubPrIdentity({
@@ -446,12 +451,6 @@ export function useGitHubPrDetails({
     machineFallbackQuery.isError &&
     !machineFallbackQuery.isFetching &&
     !machineFallbackQuery.data;
-
-  useEffect(() => {
-    setMachineFallbackErrorKey(
-      machineFallbackFailedWithoutData && machineFallbackKey ? machineFallbackKey : null
-    );
-  }, [machineFallbackFailedWithoutData, machineFallbackKey]);
 
   const activeMachineFallback: MachineGhDetailsResult | null = machineFallbackKey
     ? (machineFallbackQuery.data ??
@@ -1840,6 +1839,7 @@ export function useGitHubPrDetails({
   const machineGhLoading =
     identityUnresolved &&
     Boolean(machineFallbackKey) &&
+    !data &&
     activeMachineFallback?.status !== 'unavailable' &&
     !machineGhReady;
   const resolvedReadSource: 'hosted' | 'machine-gh' | 'public' | undefined = machineGhReady

@@ -24,6 +24,8 @@ export type NavigationRailItem = {
   readonly state?: 'current' | 'source';
   readonly badge?: number;
   readonly onClick?: () => void;
+  readonly onPointerEnter?: () => void;
+  readonly onFocus?: () => void;
 };
 
 /**
@@ -89,6 +91,8 @@ function RailButton({ item }: { item: NavigationRailItem }) {
             data-navigation-rail-item={item.id}
             data-navigation-rail-state={item.state}
             onClick={item.onClick}
+            onPointerEnter={item.onPointerEnter}
+            onFocus={item.onFocus}
             {...stylex.props(
               styles.button,
               item.state === 'current' && styles.current,

@@ -450,4 +450,65 @@ describe('account settings', () => {
     expect(mocks.cliApiKeysSnapshots.at(-1)).toMatchObject([{ id: 'key-1', name: 'Laptop' }]);
     expect(toastError).toHaveBeenCalledTimes(2);
   });
+
+  it('retries CLI API keys when sessionToken rotates while an expired-token fetch is in flight', async () => {
+    vi.stubEnv('VITE_CONVEX_SITE_URL', 'https://auth.example.test');
+    vi.spyOn(toast, 'error').mockImplementation(() => '');
+    const inflightExpired = Promise.withResolvers<
+      { ok: true; records: unknown[] } | { ok: false; error: string }
+    >();
+    mocks.session.rawData = { session: { token: 'token-expired-1' } };
+    mocks.listWebCliApiKeys.mockImplementation(async ({ sessionToken }) => {
+      if (sessionToken === 'token-expired-1') {
+        return await inflightExpired.promise;
+      }
+      return {
+        ok: true,
+        records: [
+          {
+            id: 'key-recovered',
+            name: 'Recovered',
+            keyStart: 'lody_9999',
+            keyPreview: 'lody_9999...',
+            note: null,
+            source: 'manual',
+            createdAt: 2,
+            lastRequest: null,
+            expiresAt: null,
+            enabled: true,
+          },
+        ],
+      };
+    });
+
+    const queryClient = createLodyQueryClient();
+    const container = document.createElement('div');
+    root = createRoot(container);
+    const renderCurrent = async () => {
+      await act(async () =>
+        root!.render(
+          <QueryClientProvider client={queryClient}>
+            <PlatformContext.Provider value={stubCloudPlatform}>
+              <AccountSettingsComponent surface="account" />
+            </PlatformContext.Provider>
+          </QueryClientProvider>
+        )
+      );
+    };
+
+    await renderCurrent();
+    // Rotate token while the expired-token request is still pending.
+    mocks.session.rawData = { session: { token: 'token-fresh-2' } };
+    await renderCurrent();
+
+    // Now the stale request rejects; the hook must detect the rotated token and refetch.
+    await act(async () => {
+      inflightExpired.resolve({ ok: false, error: 'unauthorized' });
+      await inflightExpired.promise;
+    });
+
+    expect(mocks.cliApiKeysSnapshots.at(-1)).toMatchObject([
+      { id: 'key-recovered', name: 'Recovered' },
+    ]);
+  });
 });

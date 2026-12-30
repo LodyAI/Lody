@@ -270,6 +270,7 @@ export function useGitHubReviewComments({
         hasLoadedDataRef.current = false;
         setLoadedCacheKey(null);
         setThreads([]);
+        setError(null);
         setFetchedAt(null);
       }
     }
@@ -359,11 +360,12 @@ export function useGitHubReviewComments({
         ? 'loading'
         : 'idle';
   const effectiveFetchedAt = stateMatchesKey ? fetchedAt : (syncSwitchedEntry?.fetchedAt ?? null);
+  const effectiveError = stateMatchesKey ? error : null;
 
   return {
     threads: enabledWithInputs ? effectiveThreads : [],
     status: identity.error ? 'error' : effectiveStatus,
-    error: identity.error ?? error,
+    error: identity.error ?? effectiveError,
     fetchedAt: enabledWithInputs ? effectiveFetchedAt : null,
     refresh,
     runWithToken,

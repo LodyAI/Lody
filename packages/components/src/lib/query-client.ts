@@ -79,7 +79,9 @@ export const machineRpcKeys = {
  */
 export function useLodyQueryClient(): QueryClient {
   const existing = useContext(QueryClientContext);
-  const [fallbackClient] = useState(() => (existing ? null : createLodyQueryClient({ gcTime: 0 })));
+  const [fallbackClient] = useState(() =>
+    existing ? null : createLodyQueryClient({ gcTime: Infinity })
+  );
   useEffect(() => {
     if (!fallbackClient) return undefined;
     return () => {

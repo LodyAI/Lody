@@ -2266,6 +2266,8 @@ export const LoroSidebar = memo(function LoroSidebar({
             label: t('today.nav', 'Today'),
             icon: <CalendarDays {...stylex.props(shellStyles.glyph18)} strokeWidth={1.5} />,
             onClick: onTodayClicked,
+            onPointerEnter: preloadTodayRoute,
+            onFocus: preloadTodayRoute,
           },
         ]
       : []),
@@ -2276,6 +2278,8 @@ export const LoroSidebar = memo(function LoroSidebar({
             label: t('prs.nav', 'Pull Requests'),
             icon: <GitPullRequest {...stylex.props(shellStyles.glyph18)} strokeWidth={1.5} />,
             onClick: onPullRequestsClicked,
+            onPointerEnter: preloadPrsRoute,
+            onFocus: preloadPrsRoute,
           },
         ]
       : []),

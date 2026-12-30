@@ -572,13 +572,15 @@ describe('useRecoverableConvexQuery', () => {
       'github:getWorkspaceRepositories',
       'github:listWorkspaceReposWithStatus',
       'github:getPrCacheVersions',
-      'cloudMachines:listReadyForWorkspace',
       'inbox:listMine',
     ]) {
       expect(isRetainableAcrossRemount(allowed)).toBe(true);
     }
 
     for (const blocked of [
+      'cloudMachines:listReadyForWorkspace',
+      'usage:getWorkspaceUsageSummaryBundleFromCliToken',
+      'usage:getWorkspaceUsageTimelineFromCliToken',
       'machines:listVisibleMachines',
       'machines:listSessionAccess',
       'localProjects:listVisibleLocalProjects',

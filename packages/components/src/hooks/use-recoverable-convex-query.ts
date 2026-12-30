@@ -19,7 +19,6 @@ type QuerySnapshot = {
 const QUERY_RETRY_DELAYS_MS = [1_000, 2_000, 4_000] as const;
 const QUERY_HEALTHY_RESET_MS = 30_000;
 
-const RETAINABLE_QUERY_PREFIXES = ['usage:'] as const;
 const RETAINABLE_QUERY_NAMES = new Set([
   'feedback:listMine',
   'referrals:getOverview',
@@ -27,14 +26,16 @@ const RETAINABLE_QUERY_NAMES = new Set([
   'github:getWorkspaceRepositories',
   'github:listWorkspaceReposWithStatus',
   'github:getPrCacheVersions',
-  'cloudMachines:listReadyForWorkspace',
   'inbox:listMine',
+  'usage:getWorkspaceUsageCalendar',
+  'usage:getWorkspaceUsageDay',
+  'usage:getWorkspaceUsageSummary',
+  'usage:getWorkspaceUsageTimeline',
 ]);
 
 /** Fail-closed allowlist of non-sensitive UI read queries safe for remount SWR retention. */
 export function isRetainableAcrossRemount(queryName: string): boolean {
-  if (RETAINABLE_QUERY_NAMES.has(queryName)) return true;
-  return RETAINABLE_QUERY_PREFIXES.some((prefix) => queryName.startsWith(prefix));
+  return RETAINABLE_QUERY_NAMES.has(queryName);
 }
 
 type QuerySource = {

@@ -279,3 +279,61 @@ it('re-enters loading and stays in error when retrying an uncached fetch that fa
   expect(result.error?.message).toBe('second failure');
   expect(result.threads).toEqual([]);
 });
+
+it('does not leak PR A error onto PR B on the render frame of a PR switch', async () => {
+  remoteId = 707;
+  mocks.versions = { repositoryId: 707, repoFullName: 'org/new' };
+  mocks.fetchComments.mockRejectedValueOnce(new Error('pr-a-boom'));
+
+  let activePrNumber = 1;
+  const observedForPr2: Array<{ status: string; error: Error | null }> = [];
+  function SwitchProbe() {
+    const value = useGitHubReviewComments({
+      workspaceId: 'review-identity',
+      sessionId: 'session',
+      repoFullName: 'org/old',
+      prNumber: activePrNumber,
+    });
+    if (activePrNumber === 2) {
+      observedForPr2.push({ status: value.status, error: value.error });
+    }
+    useEffect(() => {
+      result = value;
+    });
+    return null;
+  }
+
+  await act(async () => {
+    root.render(
+      <TestOrdinaryWorkspaceProvider workspaceId="review-identity">
+        <SwitchProbe />
+      </TestOrdinaryWorkspaceProvider>
+    );
+  });
+  for (let i = 0; i < 10 && result.status !== 'error'; i += 1) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+  expect(result.error?.message).toBe('pr-a-boom');
+
+  const pr2Deferred = Promise.withResolvers<unknown[]>();
+  mocks.fetchComments.mockReturnValueOnce(pr2Deferred.promise);
+  activePrNumber = 2;
+  await act(async () => {
+    root.render(
+      <TestOrdinaryWorkspaceProvider workspaceId="review-identity">
+        <SwitchProbe />
+      </TestOrdinaryWorkspaceProvider>
+    );
+  });
+  expect(observedForPr2.length).toBeGreaterThan(0);
+  expect(observedForPr2.every((entry) => entry.error === null)).toBe(true);
+
+  await act(async () => {
+    pr2Deferred.resolve([]);
+    await pr2Deferred.promise;
+  });
+  expect(result.status).toBe('success');
+  expect(result.error).toBeNull();
+});

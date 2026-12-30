@@ -626,9 +626,9 @@ export function useMachineGitHosts(
       // only this panel's state is skipped once it has gone.
       if (!result.ok) return { ok: false as const, error: result.error };
       invalidateGitLabMachineCache(machineId);
-      if (activeRef.current) {
-        if (result.hosts) applyHosts(result.hosts);
-        if (result.host?.status === 'connected') onConnected?.(result.host.id);
+      if (result.hosts) applyHosts(result.hosts);
+      if (activeRef.current && result.host?.status === 'connected') {
+        onConnected?.(result.host.id);
       }
       return { ok: true as const };
     },
@@ -691,14 +691,17 @@ export function useMachineGitHosts(
           action: 'test',
           instanceId: host.id,
         });
-        if (!activeRef.current) return;
         if (!result.ok) {
-          toast.error(
-            result.error || tRef.current('settings.gitHosts.testFailed', 'Connection test failed.')
-          );
+          if (activeRef.current) {
+            toast.error(
+              result.error ||
+                tRef.current('settings.gitHosts.testFailed', 'Connection test failed.')
+            );
+          }
           return;
         }
         if (result.hosts) applyHosts(result.hosts);
+        if (!activeRef.current) return;
         if (result.testResult?.ok) {
           toast.success(
             tRef.current('settings.gitHosts.testSuccess', 'Connected to {{host}}', {
@@ -725,12 +728,13 @@ export function useMachineGitHosts(
           action: 'remove',
           instanceId: host.id,
         });
-        if (!activeRef.current) return;
         if (!result.ok) {
-          toast.error(
-            result.error ||
-              tRef.current('settings.gitHosts.removeFailed', 'Failed to remove Git host.')
-          );
+          if (activeRef.current) {
+            toast.error(
+              result.error ||
+                tRef.current('settings.gitHosts.removeFailed', 'Failed to remove Git host.')
+            );
+          }
           return;
         }
         invalidateGitLabMachineCache(machineId);
@@ -744,6 +748,7 @@ export function useMachineGitHosts(
               ? { discovered: previous.discovered.filter((item) => item.id !== host.id) }
               : previous
         );
+        if (!activeRef.current) return;
         void scanDiscovered(false);
         toast.success(
           tRef.current('settings.gitHosts.removed', 'Removed {{host}}', {

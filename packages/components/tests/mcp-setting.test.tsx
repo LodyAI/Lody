@@ -1818,3 +1818,151 @@ it('invalidates cached waiting auth status when closing the panel cancels the at
     vi.unstubAllGlobals();
   }
 });
+
+it('cancels the original server attempt and waits for cancel before invalidating when switching servers', async () => {
+  await initI18n('en');
+  catalog.openExternal.mockClear();
+  const serverA: WorkspaceMcpServerMeta = {
+    id: 'srv-a' as McpServerId,
+    name: 'Server A',
+    transport: 'http',
+    connection: {
+      transport: 'http',
+      url: 'https://mcp-a.example/mcp',
+      authentication: 'local',
+    },
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const serverB: WorkspaceMcpServerMeta = {
+    id: 'srv-b' as McpServerId,
+    name: 'Server B',
+    transport: 'http',
+    connection: {
+      transport: 'http',
+      url: 'https://mcp-b.example/mcp',
+      authentication: 'local',
+    },
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  catalog.servers = [serverA, serverB];
+
+  const cancelledTargets: string[] = [];
+  const statusWhileCancelPending: string[] = [];
+  let cancelDeferred: PromiseWithResolvers<void> | null = null;
+  let activeAttemptA: string | undefined;
+
+  catalog.requestLocalMcpAuthentication.mockImplementation(async (_machine, request) => {
+    if (request.action === 'authorize' && request.server.id === 'srv-a') {
+      activeAttemptA = 'attempt-a';
+      return {
+        type: 'mcp/authentication',
+        status: 'waiting',
+        hasCredentials: false,
+        attemptId: activeAttemptA,
+        authorizationUrl: 'https://issuer.example/authorize?state=a',
+      };
+    }
+    if (request.action === 'cancel') {
+      cancelledTargets.push(`${request.server.id}:${request.attemptId ?? ''}`);
+      cancelDeferred = Promise.withResolvers<void>();
+      await cancelDeferred.promise;
+      if (request.server.id === 'srv-a') {
+        activeAttemptA = undefined;
+      }
+      return {
+        type: 'mcp/authentication',
+        status: 'required',
+        hasCredentials: false,
+        reason: 'oauth_required',
+      };
+    }
+    if (request.action === 'status' && cancelDeferred && activeAttemptA) {
+      statusWhileCancelPending.push(request.server.id);
+    }
+    return request.server.id === 'srv-a' && activeAttemptA
+      ? {
+          type: 'mcp/authentication',
+          status: 'waiting',
+          hasCredentials: false,
+          attemptId: activeAttemptA,
+        }
+      : {
+          type: 'mcp/authentication',
+          status: 'required',
+          hasCredentials: false,
+          reason: 'oauth_required',
+        };
+  });
+
+  const store = createStore();
+  store.set(userAtom, { id: 'owner', email: 'owner@example.test', name: 'Owner' });
+  store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
+  const queryClient = createLodyQueryClient();
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  );
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const { McpAuthenticationPanel } =
+    await import('../src/components/settings/mcp-authentication-panel');
+  const runtime = {
+    workspaceId: 'ws-mcp',
+    requestLocalMcpAuthentication: catalog.requestLocalMcpAuthentication,
+    requestLocalMcpTools: catalog.requestLocalMcpTools,
+  } as unknown as WorkspaceRuntime;
+
+  const renderPanel = (server: WorkspaceMcpServerMeta) =>
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <Provider store={store}>
+          <McpAuthenticationPanel
+            runtime={runtime}
+            machineId={'local' as never}
+            requesterUserId="owner"
+            server={server}
+            onEnable={async (target) => target}
+            onStatus={() => {}}
+            onConnected={() => {}}
+          />
+        </Provider>
+      </QueryClientProvider>
+    );
+
+  try {
+    await act(async () => renderPanel(serverA));
+    const authorizeBtn = [...container.querySelectorAll('button')].find(
+      (b) => b.textContent === 'Authorize'
+    );
+    expect(authorizeBtn).toBeTruthy();
+    await act(async () => authorizeBtn!.click());
+
+    // Switching straight from Server A to Server B must cancel Server A (not B).
+    await act(async () => renderPanel(serverB));
+    expect(cancelledTargets).toEqual(['srv-a:attempt-a']);
+    // Server A's status must not be refetched ahead of cancel settlement.
+    expect(statusWhileCancelPending).not.toContain('srv-a');
+
+    // Finish cancel RPC and verify Server A's cached query was invalidated.
+    await act(async () => {
+      cancelDeferred!.resolve();
+      await cancelDeferred!.promise;
+    });
+    expect(activeAttemptA).toBeUndefined();
+
+    // Switching back to Server A refetches and shows `required`, never stale `waiting`.
+    await act(async () => renderPanel(serverA));
+    expect(container.textContent).not.toContain('Waiting for authorization in your browser');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
