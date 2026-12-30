@@ -304,15 +304,16 @@ async function exercisePermission(
             ? 'Approve implementation plan'
             : 'Run shell command'
       );
-      if (kind === 'plan') assert.equal(toolCall.kind, 'switch_mode');
+      if (kind === 'plan') {
+        assert.equal(toolCall.kind, 'switch_mode');
+        assert.equal(toolCall.rawInput.plan, 'Use Postgres');
+      }
       assert.equal(toolCall.permissionRequest.options[0].optionId, 'allow-once');
       if (kind === 'question')
         assert.equal(
           toolCall.permissionRequest._meta.claudeCode.askUserQuestion.questions[0].question,
           'Which database?'
         );
-      if (kind === 'plan')
-        assert.equal(toolCall.rawInput.plan, 'Use Postgres');
       const reply = {
         interactionId,
         turnId: ownerTurnId,
@@ -820,7 +821,8 @@ test('05.5 Switching configs of the same agent type hands off prior messages onc
         id: 'cfg-' + agent,
         name: 'Mock ' + agent,
         args: [adapter, agent, trace],
-      }))
+      })),
+      { mode: 'rpc' }
     );
 
     const sid = crypto.randomUUID();
