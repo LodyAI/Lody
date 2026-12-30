@@ -6813,6 +6813,8 @@
   "sessions.permission.position": "{{index}}/{{total}}",
   "sessions.permission.previous": "Previous request",
   "sessions.permission.next": "Next request",
+  "sessions.permission.unavailable": "Could not load the request from the agent.",
+  "sessions.permission.checking": "Waiting for the agent’s request…",
   "sessions.permission.stop": "Stop the agent",
   "sessions.permission.sendFailed": "Your answer didn't reach the agent. Try again.",
   "sessions.permission.connecting": "Connecting to the workspace…",

@@ -1,3 +1,4 @@
+import { usePendingInteractions } from '@/components/sessions/use-pending-interactions';
 import * as stylex from '@stylexjs/stylex';
 import {
   canManageWorkspaceBot,
@@ -561,14 +562,27 @@ export const BotChatSurface = memo(
     const permissionSessionHistory = sessionHistory as Parameters<
       typeof FloatingPermissionRequest
     >[0]['sessionHistory'];
-    const isAwaitingQuestion = hasPendingAskUserQuestion(
-      liveSessionStatus ?? undefined,
-      permissionSessionHistory
-    );
+    const interactions = usePendingInteractions({
+      runtime,
+      machineId: session.machineId,
+      sessionId: session.id,
+      userId: currentUserId,
+      supported:
+        !isArchivedSession && (sessionMachine?.protocolCapabilities?.pendingInteractions ?? 0) >= 1,
+      visible: isVisible,
+      connection: sessionMachineOnlineStatus,
+      status: liveSessionStatus?.type,
+      awaitingUserSince: session.awaitingUserSince,
+    });
+    const isAwaitingQuestion = interactions
+      ? interactions.pending.some((entry) => entry.askQuestionMeta !== null)
+      : hasPendingAskUserQuestion(liveSessionStatus ?? undefined, permissionSessionHistory);
     const shouldReplaceComposerWithPermission =
       !isArchivedSession &&
-      (hasPendingPermissionRequest(liveSessionStatus ?? undefined, permissionSessionHistory) ||
-        isAwaitingQuestion);
+      (interactions
+        ? interactions.pending.length > 0
+        : hasPendingPermissionRequest(liveSessionStatus ?? undefined, permissionSessionHistory) ||
+          isAwaitingQuestion);
 
     const pendingSenderUserId = currentUserId;
     const pendingSender = useWorkspaceSenderProfile({
@@ -872,16 +886,17 @@ export const BotChatSurface = memo(
       ]
     );
 
+    const stopTurnId = interactions?.pending[0]?.turnId ?? activeAssistantTurnId;
     const handleStop = useCallback(async () => {
-      if (!activeAssistantTurnId) return;
+      if (!stopTurnId) return;
       try {
-        await requestSessionCancel(session.id, activeAssistantTurnId);
+        await requestSessionCancel(session.id, stopTurnId);
       } catch (error) {
         toast.error(t('sessions.stopError', 'Failed to stop'), {
           description: getErrorMessage(error),
         });
       }
-    }, [activeAssistantTurnId, requestSessionCancel, session.id, t]);
+    }, [stopTurnId, requestSessionCancel, session.id, t]);
 
     const handleRemoveQueueItem = useCallback(
       async (itemId: string) => {
@@ -1047,7 +1062,10 @@ export const BotChatSurface = memo(
           )
         ) {
           toast.error(
-            t('bot.triggers.targetBotUnavailable', 'Target Bot is not available or not owned by you')
+            t(
+              'bot.triggers.targetBotUnavailable',
+              'Target Bot is not available or not owned by you'
+            )
           );
           return;
         }
@@ -1136,6 +1154,7 @@ export const BotChatSurface = memo(
                 liftAboveKeyboard={isMobile}
                 sessionId={session.id}
                 sessionStatus={liveSessionStatus ?? undefined}
+                interactions={interactions}
                 sessionHistory={permissionSessionHistory}
                 onStop={() => {
                   void handleStop();

@@ -76,6 +76,7 @@ mod accessors;
 mod cancel;
 mod github_cred;
 mod input_queue;
+mod interactions;
 mod pending_evidence;
 mod room_sync;
 mod roost_steer;

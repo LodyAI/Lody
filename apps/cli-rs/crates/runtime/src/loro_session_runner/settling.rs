@@ -562,22 +562,100 @@ impl LoroSessionRunner {
         let mut meta = meta;
         crate::actor::materialize_elicitation_deadline(meta.as_mut(), now_ms);
         let auto_resolve_at_ms = extract_auto_resolve_at_ms(&options, meta.as_ref(), now_ms);
+        let owner = PermissionOwner {
+            generation,
+            user_turn_id: turn_id.to_owned(),
+            assistant_id: assistant_id.to_owned(),
+        };
+        let prompt = PermissionPromptInput {
+            request_id: request_id.clone(),
+            tool_call_id: tool_call_id.clone(),
+            title: Some(title.clone()),
+            options: options.clone(),
+            meta,
+            now_ms,
+        };
+        // Older local clients may reply the instant the document changes.
+        // Serialize them with the entire publication, including the history write.
+        let gate = Arc::clone(&slot.lock().interaction_gate);
+        let mut publishing = Some(gate.lock().await);
+        // Commit the prompt first. Waiting is only advertised once the same
+        // instance can also be obtained from the live owner.
+        if !matches!(&slot.lock().state.phase, SessionPhase::Running(running) if running.generation == generation && !running.cancelling)
+        {
+            return;
+        }
+        if !sink.write_permission_prompt(assistant_id, &prompt).await {
+            let port = {
+                let guard = slot.lock();
+                if !matches!(&guard.state.phase, SessionPhase::Running(running) if running.generation == generation)
+                {
+                    return;
+                }
+                guard.warm.as_ref().map(|w| Arc::clone(&w.port))
+            };
+            if let Some(port) = port {
+                let decision = lody_ports::PermissionDecision {
+                    request_id,
+                    selected_option_id: None,
+                    cancelled: true,
+                    notes: None,
+                    meta: None,
+                };
+                if let Some(result) =
+                    tokio::task::spawn_blocking(move || port.reply_permission(&decision))
+                        .await
+                        .warn_on_err("interaction.cancel_join")
+                {
+                    result.warn_on_err("interaction.cancel_unpublished");
+                }
+            }
+            return;
+        }
+        let entry = sink.permission_entry(&owner).await;
+        let mut tool = entry
+            .as_ref()
+            .and_then(|row| row["items"].as_array())
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item["type"] == "tool_call" && item["toolCallId"] == tool_call_id)
+            })
+            .cloned()
+            .unwrap_or_else(|| {
+                json!({
+                    "type": "tool_call",
+                    "toolCallId": tool_call_id,
+                    "title": title,
+                    "status": "pending"
+                })
+            });
+        if let Some(fields) = tool.as_object_mut() {
+            fields.remove("rawOutput");
+        }
+        tool["permissionRequest"] = json!({"requestId":request_id,"options":options});
+        if let Some(meta) = prompt.meta {
+            tool["permissionRequest"]["_meta"] = meta;
+        }
+        let interaction = crate::session_history_sink::PendingInteraction {
+            interaction_id: self.deps.ids.next_uuid(),
+            turn_id: assistant_id.to_owned(),
+            created_at: now_ms,
+            tool_call: tool,
+        };
         let actions = {
             let mut guard = slot.lock();
-            if !matches!(&guard.state.phase, SessionPhase::Running(running) if running.generation == generation)
+            if !matches!(&guard.state.phase, SessionPhase::Running(running) if running.generation == generation && !running.cancelling)
             {
                 return;
             }
             guard.pending_perm_meta.insert(
                 request_id.clone(),
                 PendingPermMeta {
-                    owner: PermissionOwner {
-                        generation,
-                        user_turn_id: turn_id.to_owned(),
-                        assistant_id: assistant_id.to_owned(),
-                    },
+                    interaction,
+                    owner,
                     tool_call_id: tool_call_id.clone(),
-                    options: options.clone(),
+                    options,
                 },
             );
             self.step_locked(
@@ -603,19 +681,7 @@ impl LoroSessionRunner {
                 } => {
                     let notify_req_id = req_id.clone();
                     let notify_tcid = tcid.clone();
-                    sink.publish_permission_prompt(
-                        turn_id,
-                        assistant_id,
-                        PermissionPromptInput {
-                            request_id: req_id,
-                            tool_call_id: tcid,
-                            title: Some(title.clone()),
-                            options: options.clone(),
-                            meta: meta.clone(),
-                            now_ms,
-                        },
-                    )
-                    .await;
+                    sink.announce_permission(now_ms).await;
                     self.notifications.spawn_permission_requested(
                         workspace_id.clone(),
                         session_id.to_string(),
@@ -625,6 +691,7 @@ impl LoroSessionRunner {
                         notify_tcid,
                         Some(title.clone()),
                     );
+                    drop(publishing.take());
                     self.check_permission_replies(workspace_id, session_id)
                         .await;
                 }

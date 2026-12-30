@@ -91,6 +91,8 @@ export const E2EE_RPC_POLICIES = {
   'plugin/attachment-search': machineWrite,
   'plugin/attachment-resolve': machineWrite,
   'session/live-status': sessionRead,
+  'session/list-interactions': sessionRead,
+  'session/respond-interaction': sessionControl,
   'code-collab/open-diff-manifest': sessionRead,
   'code-collab/read-blob': sessionRead,
   'machine/status': machineRead,

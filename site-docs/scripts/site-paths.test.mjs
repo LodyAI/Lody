@@ -851,3 +851,95 @@ await test('robots.txt keeps user-facing private routes crawlable so search engi
     );
   }
 });
+
+await test('sitemap date generator derives deterministic published and updatedAt dates without fabricating on shallow clones', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const os = await import('node:os');
+  const { pathToFileURL } = await import('node:url');
+  const { generateSitemaps, readMdxFrontmatterLastmod } = await import('./generate-sitemap.mjs');
+
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'lody-dates-test-'));
+  const originRepo = path.join(tmpRoot, 'origin');
+  const shallowRepo = path.join(tmpRoot, 'shallow');
+  const git = (cwd, args, dateIso) =>
+    execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+        ...(dateIso ? { GIT_AUTHOR_DATE: dateIso, GIT_COMMITTER_DATE: dateIso } : {}),
+      },
+    });
+
+  try {
+    mkdirSync(path.join(originRepo, 'site-docs/content/docs/en'), { recursive: true });
+    mkdirSync(path.join(originRepo, 'site-docs/content/blog/en'), { recursive: true });
+    git(originRepo, ['init', '-b', 'main']);
+
+    const guideFile = path.join(originRepo, 'site-docs/content/blog/en/post.mdx');
+    const docFile = path.join(originRepo, 'site-docs/content/docs/en/index.mdx');
+    writeFileSync(docFile, '---\ntitle: Docs\ndescription: Docs\n---\n# Docs\n');
+    writeFileSync(
+      guideFile,
+      '---\ntitle: Post\ndate: 2026-02-01\nupdatedAt: 2026-02-15\ndescription: Post\n---\nBody\n'
+    );
+    git(originRepo, ['add', '.']);
+    git(originRepo, ['commit', '-m', 'init'], '2026-02-01T10:00:00Z');
+
+    writeFileSync(docFile, '---\ntitle: Docs\ndescription: Docs v2\n---\n# Docs v2\n');
+    git(originRepo, ['add', '.']);
+    git(originRepo, ['commit', '-m', 'update docs'], '2026-02-20T10:00:00Z');
+
+    assert.equal(readMdxFrontmatterLastmod(guideFile), '2026-02-15');
+
+    generateSitemaps(path.join(originRepo, 'site-docs'));
+    const fullGenerated = readFileSync(
+      path.join(originRepo, 'site-docs/lib/page-lastmod.generated.ts'),
+      'utf8'
+    );
+    assert.match(fullGenerated, /"\/docs": "2026-02-20"/u);
+    assert.match(fullGenerated, /pagePublished[\s\S]*"\/docs": "2026-02-01"/u);
+    assert.match(fullGenerated, /"\/blog\/post": "2026-02-15"/u);
+    assert.match(fullGenerated, /pagePublished[\s\S]*"\/blog\/post": "2026-02-01"/u);
+
+    git(tmpRoot, ['clone', '--depth=1', pathToFileURL(originRepo).href, shallowRepo]);
+    generateSitemaps(path.join(shallowRepo, 'site-docs'));
+    const shallowGenerated = readFileSync(
+      path.join(shallowRepo, 'site-docs/lib/page-lastmod.generated.ts'),
+      'utf8'
+    );
+    assert.doesNotMatch(shallowGenerated, /pagePublished[\s\S]*"\/docs":/u);
+    assert.match(shallowGenerated, /pagePublished[\s\S]*"\/blog\/post": "2026-02-01"/u);
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+await test('IndexNow submission helper collects canonical sitemap URLs and validates key format', async () => {
+  const { buildIndexNowPayloads, collectSitemapUrls } = await import('./submit-indexnow.mjs');
+  const urls = collectSitemapUrls(path.join(packageRoot, 'public'));
+  assert.ok(urls.length > 0);
+  assert.ok(urls.every((url) => url.startsWith('https://lody.ai/')));
+
+  const payloads = buildIndexNowPayloads({
+    host: 'lody.ai',
+    key: '0123456789abcdef0123456789abcdef',
+    keyLocation: 'https://lody.ai/0123456789abcdef0123456789abcdef.txt',
+    urls,
+  });
+  assert.equal(payloads.length, 1);
+  assert.equal(payloads[0].urlList.length, urls.length);
+  assert.throws(() =>
+    buildIndexNowPayloads({
+      host: 'lody.ai',
+      key: 'bad key!',
+      keyLocation: 'https://lody.ai/bad.txt',
+      urls,
+    })
+  );
+});

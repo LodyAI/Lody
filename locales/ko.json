@@ -6523,6 +6523,8 @@
   "sessions.permission.position": "{{index}}/{{total}}",
   "sessions.permission.previous": "이전 요청",
   "sessions.permission.next": "다음 요청",
+  "sessions.permission.unavailable": "에이전트의 요청을 불러올 수 없습니다.",
+  "sessions.permission.checking": "에이전트의 요청을 기다리는 중…",
   "sessions.permission.stop": "에이전트 중지",
   "sessions.permission.sendFailed": "응답이 에이전트에 전달되지 않았습니다. 다시 시도해 주세요.",
   "sessions.permission.connecting": "워크스페이스에 연결 중…",

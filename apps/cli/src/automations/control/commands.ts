@@ -2,6 +2,7 @@ import { Clock, Effect } from 'effect';
 import { randomUUID } from 'node:crypto';
 import {
   getSessionRoomId,
+  InteractionCommandSchema,
   LODY_MAX_CHAIN_DEPTH,
   normalizeSessionTurnInputConfig,
   type MachineId,
@@ -14,6 +15,7 @@ import {
   compactWhenIdleDetectionSchema,
   remoteAutomationIntentSchema,
   remoteAutomationOperationSchema,
+  sessionControlProofOperation,
   remoteAutomationProofSchema,
   type AutomationCausalOrigin,
   type AutomationCommand,
@@ -470,7 +472,7 @@ export function createAutomationController(deps: AutomationControlDeps) {
             runtimeNonce: remoteNonce,
             requestId: proof.requestId,
             responseKey: input.responseKey,
-            operation,
+            operation: sessionControlProofOperation(operation),
           }),
           requestToken: proof.requestToken,
         });
@@ -480,6 +482,13 @@ export function createAutomationController(deps: AutomationControlDeps) {
         if (consumedRemoteRequests.has(proof.requestId)) throw new Error('AUTOMATION_REQUEST_USED');
         consumedRemoteRequests.set(proof.requestId, verified.expiresAt);
         await sessionContext(input.sessionId, requester);
+        if (operation.type === 'interactions') {
+          const command = InteractionCommandSchema.parse(JSON.parse(operation.commandJson));
+          return {
+            type: 'interactions' as const,
+            result: await lody.sessionInteractions(input.sessionId as SessionId, command),
+          };
+        }
         if (operation.type === 'cancel') {
           const wait = ledger.wait(operation.id);
           if (!wait || wait.sessionId !== input.sessionId) throw new Error('AUTOMATION_NOT_FOUND');

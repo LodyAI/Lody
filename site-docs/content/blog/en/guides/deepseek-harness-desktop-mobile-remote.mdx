@@ -1,7 +1,7 @@
 ---
 title: "DeepSeek Harness on Desktop, Mobile, and Shared Hosts"
 date: 2026-12-28
-description: "Download the official DeepSeek Harness desktop app, connect your phone to dsh web with Tailscale and QR pairing, or compare ds-harness-remote, Liveshare, and Lody."
+description: "Install the DeepSeek Harness desktop app, pair your phone with Tailscale and QR codes, or compare ds-harness-remote, Liveshare, and Lody."
 image: /_docs-assets/deepseek-harness-remote/cover.jpg
 imageAlt: "Diagram of a workstation running DeepSeek Harness connected to a phone, a second computer, and a teammate."
 tag: Guide
@@ -327,3 +327,9 @@ Key differences vs. Claude Code and Codex over ACP (full matrix in [ACP Feature 
 - **Clients & local-only mode:** Desktop, CLI, iOS, and Android clients are Apache 2.0. Prebuilt desktop installers use hosted workspaces; building the `local` target from [LodyAI/Lody](https://github.com/LodyAI/Lody) runs locally with no cloud account and no session limits.
 - **Hosted sync privacy:** Multi-host pairing, mobile access, and live team sharing use hosted workspaces. In **standard hosted workspaces** (used in this guide), synced transcripts and diffs transit over TLS and sit server-readable on Lody's servers ([Privacy Policy](/privacy/)). Encrypted workspaces are separate and not auto-enabled by Plus ([Pricing](/price/)). The sync backend isn't self-hostable yet.
 - **Pricing:** Model API tokens are billed directly by your provider (BYOK). Hosted **Free** includes 2 workspaces, 200 sessions per workspace, unlimited turns, mobile access, and up to 3 members. **Plus** is $8/seat/month billed yearly ($10/seat/month monthly) and removes session and member caps; extra teammates on Plus are billed per seat ([Pricing](/price/)).
+
+## Related guides
+
+- [Remote Control Claude Code & Codex from Your Phone](/blog/guides/remote-control-claude-code-codex-from-phone/) — Compare official remote apps, SSH + tmux, Happy, and Lody for mobile diffs and approvals.
+- [Switch Between Claude Code, Codex & Antigravity](/blog/guides/switch-claude-code-codex-antigravity/) — Keep the same conversation and repo context when you hit a usage limit or want a second model.
+- [How to Orchestrate Any Coding Agent in Lody](/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/) — Coordinate multiple coding agents or parallel worktree workers from a single chat.

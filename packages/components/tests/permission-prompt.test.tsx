@@ -301,6 +301,46 @@ describe('PermissionPrompt', () => {
     input.remove();
   });
 
+  it('lets the user review the owner’s plan before history arrives and removes the extra copy when it does', async () => {
+    const plan = 'Migrate the database in two phases';
+    const request = makeRequest([ALLOW_ONCE, REJECT_ONCE], {
+      toolCall: { kind: 'switch_mode', title: 'Approve plan', content: [], rawInput: { plan } },
+    });
+    const show = (history: SessionDoc['history'] | undefined) =>
+      act(async () => {
+        root.render(
+          <FloatingPermissionRequest
+            sessionId={'session-test' as SessionId}
+            sessionStatus={{ type: 'requestPermission' }}
+            sessionHistory={history}
+            interactions={{
+              pending: [
+                {
+                  ...request,
+                  interactionId: 'pending-plan',
+                  turnId: 'turn-1',
+                  askQuestionMeta: null,
+                },
+              ],
+              waiting: true,
+              loading: false,
+              failed: false,
+              retry: vi.fn(),
+              respond: vi.fn(),
+            }}
+          />
+        );
+      });
+    await show(undefined);
+    expect(container.textContent).toContain(plan);
+    expect(optionButton('Yes')).toBeDefined();
+    await show([
+      { id: 'turn-1', role: 'assistant', items: [request.toolCall] },
+    ] as unknown as SessionDoc['history']);
+    expect(container.textContent).not.toContain(plan);
+    expect(optionButton('Yes')).toBeDefined();
+  });
+
   it('invokes onRespond when the user clicks an approval option', async () => {
     const onRespond = vi.fn();
     responseBoundary.respond.mockResolvedValue(undefined);

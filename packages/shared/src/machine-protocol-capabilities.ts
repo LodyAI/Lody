@@ -112,6 +112,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sessionCollaborationControl: 'sessionCollaborationControl',
   bugReportClientLog: 'bugReportClientLog',
   sessionLiveActivity: 'sessionLiveActivity',
+  pendingInteractions: 'pendingInteractions',
   machineDiskStatus: 'machineDiskStatus',
   managedDaemonUpdates: 'managedDaemonUpdates',
   sessionInputWithdraw: 'sessionInputWithdraw',
@@ -439,6 +440,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
     CODE_COLLAB_ON_DEMAND_QUERIES_PROTOCOL_VERSION,
   // `session/live-status` accepts `includeActivity` and may answer with `activity`.
   [MACHINE_PROTOCOL_CAPABILITIES.sessionLiveActivity]: 1,
+  [MACHINE_PROTOCOL_CAPABILITIES.pendingInteractions]: 1,
   // `machine/status` accepts `includeDisk` and may answer with `disk`.
   [MACHINE_PROTOCOL_CAPABILITIES.machineDiskStatus]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.managedDaemonUpdates]: 1,

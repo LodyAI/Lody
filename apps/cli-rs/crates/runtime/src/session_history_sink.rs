@@ -1,3 +1,4 @@
+mod interactions;
 mod recovery;
 mod steer;
 pub(crate) use recovery::reconcile_loro_session_startup_processing;
@@ -726,41 +727,9 @@ impl SessionHistorySink for LoroHistorySink {
         assistant_id: &str,
         req: PermissionPromptInput,
     ) {
-        let pr = match req.meta {
-            Some(m) => json!({ "requestId": req.request_id, "options": req.options, "_meta": m }),
-            None => json!({ "requestId": req.request_id, "options": req.options }),
-        };
-        if !self
-            .mutate_output_doc(
-                "publish_permission_prompt",
-                LoroSessionDocMutation::UpsertAssistantToolCall {
-                    assistant_id: assistant_id.to_string(),
-                    tool_call_id: req.tool_call_id,
-                    title: req.title,
-                    status: "pending".to_string(),
-                    kind: None,
-                    raw_input: None,
-                    raw_output: None,
-                    content: None,
-                    meta: None,
-                    locations: Vec::new(),
-                    tool_name: None,
-                    permission_request: Some(pr),
-                    now_ms: req.now_ms,
-                },
-            )
-            .await
-        {
-            return;
+        if self.write_permission_prompt(assistant_id, &req).await {
+            self.announce_permission(req.now_ms).await;
         }
-        let perm_status = json!({ "type": "requestPermission" });
-        let mut perm_meta = BTreeMap::new();
-        perm_meta.insert("status".to_string(), perm_status.clone());
-        perm_meta.insert("awaitingUserSince".to_string(), json!(req.now_ms));
-        self.update_meta(perm_meta).await;
-        self.push_presence(Some(perm_status));
-        self.notify_doc_room();
-        self.notify_meta_room();
     }
 
     async fn resolve_permission_outcome(
@@ -1690,79 +1659,6 @@ pub(crate) fn terminal_outcome_from_kernel(reason: &TurnTerminalReason) -> TurnT
     }
 }
 
-impl LoroHistorySink {
-    /// A room notification can race the initial prompt write. Both that notification
-    /// and the post-publish check read the same turn and only fully formed replies.
-    pub(crate) async fn permission_replies(
-        &self,
-        owner: &PermissionOwner,
-    ) -> Vec<(String, Value, PermissionDecision)> {
-        let dp = Arc::clone(&self.data_plane);
-        let ws = self.workspace_id.clone();
-        let sid = self.session_id.clone();
-        let is_roost = self.is_roost;
-        let assistant_id = owner.assistant_id.clone();
-        let read = tokio::task::spawn_blocking(move || {
-            if is_roost {
-                Ok(dp
-                    .roost_read_raw_entries(&ws, &sid)?
-                    .into_iter()
-                    .rev()
-                    .find(|entry| entry["id"] == assistant_id))
-            } else {
-                dp.read_loro_session_history_entry(&ws, &sid, &assistant_id)
-            }
-        })
-        .await;
-        let Some(Some(entry)) = read
-            .warn_on_err("loro_history_sink.permission_read_join")
-            .and_then(|res| res.warn_on_err("loro_history_sink.permission_read"))
-        else {
-            return Vec::new();
-        };
-        if entry["role"] != "assistant"
-            || entry["id"] != owner.assistant_id
-            || entry["userTurnId"] != owner.user_turn_id
-        {
-            return Vec::new();
-        }
-        entry["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|item| {
-                if item["type"] != "tool_call" {
-                    return None;
-                }
-                let tool_call_id = item["toolCallId"].as_str()?;
-                let request = &item["permissionRequest"];
-                let outcome = &request["outcome"];
-                let selected_option_id = match outcome["outcome"].as_str()? {
-                    "cancelled" => None,
-                    "selected" => Some(
-                        outcome["optionId"]
-                            .as_str()
-                            .filter(|id| !id.trim().is_empty())?
-                            .to_owned(),
-                    ),
-                    _ => return None,
-                };
-                Some((
-                    tool_call_id.to_owned(),
-                    item.clone(),
-                    PermissionDecision {
-                        request_id: request["requestId"].as_str()?.to_owned(),
-                        cancelled: selected_option_id.is_none(),
-                        selected_option_id,
-                        notes: None,
-                        meta: outcome.get("_meta").cloned(),
-                    },
-                ))
-            })
-            .collect()
-    }
-}
-
 pub(crate) fn resolve_explicit_turn_agent_config_id(
     turn: &LoroPendingUserTurn,
     meta: &LoroMetaSessionInfo,
@@ -2302,8 +2198,19 @@ pub(crate) struct PermissionOwner {
     pub assistant_id: String,
 }
 
+/// A request instance, distinct even when ACP recycles the tool and request ids.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingInteraction {
+    pub interaction_id: String,
+    pub turn_id: String,
+    pub created_at: u64,
+    pub tool_call: Value,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PendingPermMeta {
+    pub interaction: PendingInteraction,
     pub owner: PermissionOwner,
     pub tool_call_id: String,
     pub options: Vec<Value>,

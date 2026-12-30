@@ -526,6 +526,8 @@ async fn dispatch_local_machine_rpc_payload(
             }
         }
         "machine/status"
+        | "session/list-interactions"
+        | "session/respond-interaction"
         | "session/live-status"
         | "session/dispatch-turn"
         | "session/cancel"

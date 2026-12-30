@@ -1071,10 +1071,15 @@ fn mutate_roost_session_entries_locked(
                     let Some(obj) = found.as_object_mut() else {
                         return false;
                     };
-                    if obj.get("status").and_then(Value::as_str) != Some("pending_apply") {
+                    if obj.get("role").and_then(Value::as_str) != Some("user")
+                        || obj.get("status").and_then(Value::as_str) != Some("pending_apply")
+                    {
                         return false;
                     }
                     obj.insert("status".to_string(), json!(status));
+                    if status == "processing" {
+                        obj.insert("read".to_string(), json!(true));
+                    }
                     true
                 },
                 doc_guard,
@@ -1878,6 +1883,10 @@ pub(crate) fn mutate_loro_session_doc(
                 {
                     map.insert("status", status.as_str())
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                    if status == "processing" {
+                        map.insert("read", true)
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                    }
                 }
             }
         }

@@ -2949,6 +2949,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
 
   const {
     requestSessionAutomationControl,
+    requestSessionInteractions,
     requestSessionLiveStatus,
     requestSessionCancel,
     requestSessionQueueOperation,
@@ -8283,6 +8284,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     subscribeMachineAcpBinaryProgress,
     getMachineAcpBinaryProgress,
     requestSessionAutomationControl,
+    requestSessionInteractions,
     requestSessionLiveStatus,
     requestSessionCancel,
     requestSessionQueueOperation,

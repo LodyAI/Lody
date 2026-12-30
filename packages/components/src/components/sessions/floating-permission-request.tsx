@@ -1,3 +1,4 @@
+import { hasSeparatePlanItem, resolvePlanExitMarkdown } from '../ai-gui/plan-surface';
 import {
   useCallback,
   useEffect,
@@ -714,6 +715,7 @@ const QUESTION_KEYS: Record<PermissionQuestionKind, string> = {
 };
 
 export interface FloatingPermissionRequestProps {
+  interactions?: import('./use-pending-interactions').InteractionQueue;
   onRespond?: () => void;
   onResolved?: (
     requestId: string,
@@ -734,6 +736,7 @@ export interface FloatingPermissionRequestProps {
   autoFocus?: boolean;
 }
 
+const requestKey = (entry: PendingPermission) => entry.interactionId ?? entry.permission.requestId;
 type Sending = { requestId: string; optionId: string } | null;
 type SendError = { requestId: string; message: string } | null;
 
@@ -748,6 +751,7 @@ type SendError = { requestId: string; message: string } | null;
  * them, and answering one brings up the next in the same place.
  */
 export function FloatingPermissionRequest({
+  interactions,
   onRespond,
   onResolved,
   liftAboveKeyboard = false,
@@ -765,15 +769,16 @@ export function FloatingPermissionRequest({
   const [sendError, setSendError] = useState<SendError>(null);
 
   const pendingList = useMemo(() => {
+    if (interactions) return interactions.pending;
     if (!isSessionActiveForPendingRequests(sessionStatus)) return [];
     return findPendingPermissions(sessionHistory);
-  }, [sessionStatus, sessionHistory]);
+  }, [interactions, sessionStatus, sessionHistory]);
 
   useKeyboardAwareScrollIntoView(askQuestionScrollRef);
 
   const { current, position } = usePendingRequestQueue(
     pendingList,
-    (entry) => entry.permission.requestId
+    (entry) => entry.interactionId ?? entry.permission.requestId
   );
 
   const respond = useCallback(
@@ -784,13 +789,15 @@ export function FloatingPermissionRequest({
     ) => {
       if (!isReady || sending) return;
       onRespond?.();
-      setSending({ requestId: entry.permission.requestId, optionId });
+      setSending({ requestId: requestKey(entry), optionId });
       setSendError(null);
       try {
-        await respondToPermission(sessionId, entry.permission.requestId, outcome, {
-          turnId: entry.turnId,
-          prompt: extractPermissionResponsePrompt(entry.toolCall) ?? null,
-        });
+        if (interactions) await interactions.respond(entry, outcome);
+        else
+          await respondToPermission(sessionId, entry.permission.requestId, outcome, {
+            turnId: entry.turnId,
+            prompt: extractPermissionResponsePrompt(entry.toolCall) ?? null,
+          });
         onResolved?.(
           entry.permission.requestId,
           entry.askQuestionMeta !== null ? 'elicitation' : 'permission',
@@ -800,7 +807,7 @@ export function FloatingPermissionRequest({
       } catch (error) {
         console.error('Failed to respond to permission request:', error);
         setSendError({
-          requestId: entry.permission.requestId,
+          requestId: requestKey(entry),
           message: t(
             'sessions.permission.sendFailed',
             "Your answer didn't reach the agent. Try again."
@@ -810,12 +817,58 @@ export function FloatingPermissionRequest({
         setSending(null);
       }
     },
-    [isReady, onResolved, onRespond, respondToPermission, sending, sessionId, t]
+    [interactions, isReady, onResolved, onRespond, respondToPermission, sending, sessionId, t]
   );
 
-  if (!current) return null;
+  if (!current) {
+    if (!interactions?.waiting) return null;
+    return (
+      <div {...stylex.props(styles.permissionBody)}>
+        <ConversationColumn>
+          <div {...stylex.props(styles.questionHeaderStrip)} role="status">
+            {interactions.loading ? (
+              <Spinner size="small" />
+            ) : interactions.failed ? (
+              t('sessions.permission.unavailable', 'Could not load the request from the agent.')
+            ) : (
+              t('sessions.permission.checking', 'Waiting for the agent’s request…')
+            )}
+            <Button variant="ghost" size="small" onClick={interactions.retry}>
+              {t('common.retry', 'Retry')}
+            </Button>
+            {onStop ? (
+              <Button variant="ghost" size="small" disabled={isStopping} onClick={onStop}>
+                {t('sessions.permission.stop', 'Stop the agent')}
+              </Button>
+            ) : null}
+          </div>
+        </ConversationColumn>
+      </div>
+    );
+  }
 
-  const requestId = current.permission.requestId;
+  // The transcript normally renders the plan above the prompt. If that turn
+  // is still missing, the person must be able to review what they approve.
+  const plan =
+    current.interactionId && current.toolCall.kind === 'switch_mode'
+      ? resolvePlanExitMarkdown(current.toolCall)
+      : null;
+  const showPlan =
+    plan &&
+    !sessionHistory?.some((turn) => {
+      if (turn?.id !== current.turnId) return false;
+      const items = (turn.items ?? []) as MessageContent[];
+      return (
+        hasSeparatePlanItem(items) ||
+        items.some(
+          (item) =>
+            item.type === 'tool_call' &&
+            item.toolCallId === current.toolCall.toolCallId &&
+            resolvePlanExitMarkdown(item) === plan
+        )
+      );
+    });
+  const requestId = requestKey(current);
   const sendingOptionId = sending?.requestId === requestId ? sending.optionId : null;
   const error = sendError?.requestId === requestId ? sendError.message : null;
   const isCurrentQuestion = current.askQuestionMeta !== null;
@@ -859,10 +912,10 @@ export function FloatingPermissionRequest({
           {pendingList
             .filter((entry): entry is PendingAskUserQuestion => entry.askQuestionMeta !== null)
             .map((entry) => {
-              const isCurrent = entry.permission.requestId === requestId;
+              const isCurrent = requestKey(entry) === requestId;
               return (
                 <div
-                  key={`${sessionId}:${entry.permission.requestId}`}
+                  key={`${sessionId}:${entry.interactionId ?? entry.permission.requestId}`}
                   hidden={!isCurrent}
                   inert={!isCurrent}
                 >
@@ -870,11 +923,9 @@ export function FloatingPermissionRequest({
                     entry={entry}
                     isReady={isReady && isCurrent}
                     sendingOptionId={
-                      sending?.requestId === entry.permission.requestId ? sending.optionId : null
+                      sending?.requestId === requestKey(entry) ? sending.optionId : null
                     }
-                    error={
-                      sendError?.requestId === entry.permission.requestId ? sendError.message : null
-                    }
+                    error={sendError?.requestId === requestKey(entry) ? sendError.message : null}
                     onRespond={respond}
                   />
                 </div>
@@ -885,6 +936,16 @@ export function FloatingPermissionRequest({
       {!isCurrentQuestion ? (
         <div {...stylex.props(styles.permissionBody)}>
           <ConversationColumn>
+            {showPlan ? (
+              <div
+                {...stylex.props(styles.subject)}
+                tabIndex={0}
+                role="region"
+                aria-label={t('sessions.permission.subject', 'What the agent wants to do')}
+              >
+                <span {...stylex.props(styles.subjectBody)}>{plan}</span>
+              </div>
+            ) : null}
             <PermissionPrompt
               key={`${sessionId}:${requestId}`}
               toolCall={current.toolCall}

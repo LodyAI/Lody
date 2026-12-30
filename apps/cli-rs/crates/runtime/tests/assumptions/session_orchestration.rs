@@ -1396,6 +1396,7 @@ async fn successive_applied_steers_settle_every_input_in_both_histories() {
             let entries = rows();
             let entry = entries.iter().find(|row| row["id"] == id).unwrap();
             assert_eq!(entry["status"], "processing", "id={id}, roost={is_roost}");
+            assert_eq!(entry["read"], true, "id={id}, roost={is_roost}");
             assert_eq!(last_handled(), before, "completion before prompt end");
         }
         let mut changed = changes.0.subscribe();

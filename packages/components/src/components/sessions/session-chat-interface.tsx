@@ -1,3 +1,4 @@
+import { usePendingInteractions } from '@/components/sessions/use-pending-interactions';
 import { useGithubWorkspaceQuery, useGithubWorkspaceStatus } from '@/hooks/use-github-workspace';
 import { radius as sharedRadius, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { colors, colors as uiColors } from '@lody/ui/tokens/colors.stylex';
@@ -5310,10 +5311,23 @@ export const SessionChatInterface = memo(
       lastMessageAt: session.lastMessageAt,
       peekStore: peekSessionStore,
     });
+    const interactions = usePendingInteractions({
+      runtime,
+      machineId: session.machineId,
+      sessionId: session.id,
+      userId: currentUser?.id,
+      supported:
+        !isArchivedSession && (sessionMachine?.protocolCapabilities?.pendingInteractions ?? 0) >= 1,
+      visible: isVisible && !preparingWindow,
+      connection: sessionMachineOnlineStatus,
+      status: liveSessionStatus?.type,
+      awaitingUserSince: session.awaitingUserSince,
+    });
+    const interactionTurnId = interactions?.pending[0]?.turnId;
     const stopAction = useMemo(
       () =>
         resolveSessionStopAction({
-          activeAssistantTurnId,
+          activeAssistantTurnId: interactionTurnId ?? activeAssistantTurnId,
           isSessionActive,
           pausableGoal: isGoalActive && canPauseGoal ? latestGoal : null,
           history: sessionHistory,
@@ -5322,6 +5336,7 @@ export const SessionChatInterface = memo(
       [
         activeAssistantTurnId,
         canPauseGoal,
+        interactionTurnId,
         isGoalActive,
         isSessionActive,
         latestGoal,
@@ -5493,10 +5508,9 @@ export const SessionChatInterface = memo(
     const permissionSessionHistory = availableSessionTailHistory as unknown as Parameters<
       typeof FloatingPermissionRequest
     >[0]['sessionHistory'];
-    const isAwaitingQuestion = hasPendingAskUserQuestion(
-      liveSessionStatus ?? undefined,
-      permissionSessionHistory
-    );
+    const isAwaitingQuestion = interactions
+      ? interactions.pending.some((entry) => entry.askQuestionMeta !== null)
+      : hasPendingAskUserQuestion(liveSessionStatus ?? undefined, permissionSessionHistory);
     const agentActivityLabel = forkSurface.isWaitingForSend
       ? t('sessions.forkFinishing', 'Finishing fork…')
       : isStoppingAgent
@@ -8357,10 +8371,9 @@ export const SessionChatInterface = memo(
 
     const headerGitHubActions = headerActionsSlot !== undefined ? headerActionsSlot : prBadge;
 
-    const shouldReplaceComposerWithPermission = hasPendingPermissionRequest(
-      liveSessionStatus ?? undefined,
-      permissionSessionHistory
-    );
+    const shouldReplaceComposerWithPermission = interactions
+      ? interactions.pending.length > 0
+      : hasPendingPermissionRequest(liveSessionStatus ?? undefined, permissionSessionHistory);
     if (shouldReplaceComposerWithPermission && !prevReplaceComposerWithPermissionRef.current) {
       const active = typeof document !== 'undefined' ? document.activeElement : null;
       const wasComposerFocused =
@@ -9575,6 +9588,7 @@ export const SessionChatInterface = memo(
                         liftAboveKeyboard={isMobile}
                         sessionId={session.id}
                         sessionStatus={liveSessionStatus ?? undefined}
+                        interactions={interactions}
                         sessionHistory={permissionSessionHistory}
                         isStopping={isStoppingAgent}
                         autoFocus={!suppressPermissionAutoFocusRef.current}

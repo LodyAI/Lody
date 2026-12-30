@@ -327,3 +327,9 @@ Lody 透過 [`acp-extension-dsh`](https://github.com/LodyAI/acp-extension-dsh) �
 - **用戶端與純本機模式：** 桌面端、CLI、iOS 與 Android 用戶端採 Apache 2.0 授權。預建桌面安裝檔使用託管工作區；從 [LodyAI/Lody](https://github.com/LodyAI/Lody) 建置 `local` 目標即可純本機運作，免雲端帳號且無工作階段數上限。
 - **託管同步隱私：** 多主機配對、手機存取與即時團隊共享皆使用託管工作區。在**標準託管工作區**（本文採用）中，同步的對話紀錄與 Diff 經 TLS 傳輸，並以伺服器可讀形式存於 Lody 伺服器（見[隱私權政策](/zh-hant/privacy/)）。加密工作區為獨立項目，Plus 不會自動啟用（見[定價](/zh-hant/price/)）。同步後端目前尚未開放自架。
 - **費用：** 模型 API Token 由供應商直接計費（BYOK）。託管 **Free** 方案含 2 個工作區、每工作區 200 個工作階段、不限輪次、行動端存取與最多 3 位成員。**Plus** 為年繳 $8/席位/月（月繳 $10/席位/月），解除工作階段與成員數上限；Plus 上額外隊友按席位計費（見[定價](/zh-hant/price/)）。
+
+## 相關指南
+
+- [用手機遠端控制 Claude Code 與 Codex](/zh-hant/blog/guides/remote-control-claude-code-codex-from-phone/) — 比較官方遠端應用、SSH + tmux、Happy 與 Lody，掌握行動端審查 Diff 與核准流程。
+- [在 Claude Code、Codex 與 Antigravity 之間切換](/zh-hant/blog/guides/switch-claude-code-codex-antigravity/) — 遇到額度上限或想換模型時，在同一段對話與工作樹中無縫切換 Agent。
+- [如何在 Lody 中編排調度任意程式設計 Agent](/zh-hant/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/) — 在單一對話中指揮多個不同 Agent 或平行工作樹子工作階段協同推進任務。

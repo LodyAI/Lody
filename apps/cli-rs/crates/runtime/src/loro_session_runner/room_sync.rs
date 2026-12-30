@@ -684,6 +684,7 @@ impl LoroSessionRunner {
                     session_id,
                     &decision,
                     Some((&owner, &tool)),
+                    None,
                 )
                 .await;
             }
