@@ -448,8 +448,9 @@ pub(crate) fn parse_meta_session_info(
 
 mod meta_io;
 pub(crate) use meta_io::{
-    is_meta_doc_deleted, list_session_meta_fields, read_session_meta_entry,
-    read_session_meta_fields, update_loro_session_meta_fields, write_session_meta_entry,
+    create_session_meta_if_absent, is_meta_doc_deleted, list_session_meta_fields,
+    read_session_meta_entry, read_session_meta_fields, update_loro_session_meta_fields,
+    write_session_meta_entry,
 };
 
 pub(crate) use meta_scan::{
@@ -572,6 +573,7 @@ mod meta_scan;
 pub(crate) use meta_scan::LifecycleScans;
 pub(crate) use meta_scan::visit_active_sessions_once;
 pub(crate) mod command_history;
+pub(crate) mod local_queue;
 mod prepared_history;
 mod queue;
 mod subagent_events;

@@ -375,6 +375,7 @@ mod tests {
             push: Some(Push {
                 frames: 2,
                 bytes: 1_024,
+                replace: false,
             }),
         })
         .unwrap()
@@ -423,6 +424,7 @@ mod tests {
         let push = Some(Push {
             frames: 2,
             bytes: 1_024,
+            replace: false,
         });
         let call: Call = serde_json::from_str(&client.watch(&watch_json("s1")).unwrap()).unwrap();
         let watch_id = call.id;
@@ -535,6 +537,7 @@ mod tests {
             },
             input_id: InputId("i1".into()),
             text: "hi".into(),
+            attachments: Vec::new(),
             mode: SendMode::Send {},
         })
         .unwrap();
@@ -630,5 +633,55 @@ mod tests {
         assert_eq!(client.notice(&gap), Err(Error::Gap));
         assert!(client.watches.is_empty());
         assert!(client.pending.is_empty());
+    }
+
+    #[test]
+    fn replace_negotiation_ack_and_default_false_json() {
+        let mut client = Client::new(SCOPE);
+        let push = Some(Push {
+            frames: 1,
+            bytes: 1_024,
+            replace: true,
+        });
+        let watch = serde_json::to_string(&Watch {
+            query: query("s1"),
+            window: Window::tail(24, 32_768),
+            push,
+        })
+        .unwrap();
+        let call: Call = serde_json::from_str(&client.watch(&watch).unwrap()).unwrap();
+        let watch_id = call.id;
+        client
+            .receive(&snapshot_reply(watch_id, SCOPE, push, 1, "旧"))
+            .unwrap();
+
+        let replace = serde_json::to_string(&Notice::Changed(Changed {
+            watch_id: WatchId(watch_id),
+            seq: 1,
+            change: Change::Replace {
+                base: Revision(1),
+                page: page(2, "新页"),
+            },
+        }))
+        .unwrap();
+        let applied: serde_json::Value =
+            serde_json::from_str(&client.notice(&replace).unwrap()).unwrap();
+        assert_eq!(applied["watchId"], watch_id);
+        assert_eq!(applied["page"]["items"][0]["body"], "新页");
+        assert_eq!(applied["ack"]["method"], "view/ack");
+        assert_eq!(applied["ack"]["params"]["seenSeq"], 1);
+        assert_eq!(applied["ack"]["params"]["revision"], 2);
+
+        // Legacy Watch JSON omitting `replace` defaults to false and rejects Replace.
+        let legacy = serde_json::json!({
+            "query": query("s2"),
+            "window": { "at": "tail", "rows": 24, "bytes": 32_768 },
+            "push": { "frames": 1, "bytes": 1_024 }
+        })
+        .to_string();
+        let legacy_call: Call = serde_json::from_str(&client.watch(&legacy).unwrap()).unwrap();
+        let escalated = snapshot_reply(legacy_call.id, SCOPE, push, 1, "bad");
+        assert_eq!(client.receive(&escalated), Err(Error::InvalidRequest));
+        assert!(!client.watches.contains_key(&legacy_call.id));
     }
 }

@@ -4,7 +4,7 @@ import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync }
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { runInNewContext } from 'node:vm'
 import test from 'node:test'
@@ -102,47 +102,51 @@ async function loadRuntimeModules(options = {}) {
     '@lody/shared/node/app-server-discovery': sharedDiscovery,
     '../platform': { mainPlatformKind: 'cloud' }
   })
-  const runtimeExports = transpileIntoRealm(runtimeSource, {
-    electron: electronMock,
-    './app-server-host-handlers': await import('./app-server-host-handlers.ts'),
-    '@lody/shared/node/app-server-pipe': sharedPipe,
-    '@lody/shared/node/process': {
-      nodeProcessLive: { kill() {} },
-      runCommandTextLegacy:
-        options.runCommandTextLegacy ??
-        (async () => {
-          throw new Error('unexpected version probe')
+  const runtimeExports = transpileIntoRealm(
+    runtimeSource,
+    {
+      electron: electronMock,
+      './app-server-host-handlers': await import('./app-server-host-handlers.ts'),
+      '@lody/shared/node/app-server-pipe': sharedPipe,
+      '@lody/shared/node/process': {
+        nodeProcessLive: { kill() {} },
+        runCommandTextLegacy:
+          options.runCommandTextLegacy ??
+          (async () => {
+            throw new Error('unexpected version probe')
+          }),
+        startProcessLegacy:
+          options.startProcessLegacy ??
+          (() => {
+            throw new Error('unexpected spawn')
+          })
+      },
+      '@lody/shared/app-server-wire': wire,
+      '../app-server-cutover-switch': {
+        initAppServerCutoverSwitch: () => ({
+          enabled: false,
+          source: 'default'
         }),
-      startProcessLegacy:
-        options.startProcessLegacy ??
-        (() => {
-          throw new Error('unexpected spawn')
-        })
+        localWorkspacesAvailable: options.localWorkspacesAvailable ?? (() => false)
+      },
+      '../platform': {
+        desktopInstallationProfile: { releaseChannel: 'nightly' },
+        isLocalPlatform: () => false,
+        readLocalPlatformSnapshot: async () => null
+      },
+      '../window-state': { productWindows: new Set() },
+      './app-server-binary': await import('./app-server-binary.ts'),
+      './app-server-bridge-manager': mgrExports,
+      './app-server-discovery': discoveryExports,
+      './app-server-host-control': hostControlMod,
+      './native-encrypted-workspaces': {
+        onNativeBridgeEpochEvent: () => () => {}
+      },
+      '../../shared/rust-e2ee-incompatibility':
+        await import('../../shared/rust-e2ee-incompatibility.ts')
     },
-    '@lody/shared/app-server-wire': wire,
-    '../app-server-cutover-switch': {
-      initAppServerCutoverSwitch: () => ({
-        enabled: false,
-        source: 'default'
-      }),
-      localWorkspacesAvailable: options.localWorkspacesAvailable ?? (() => false)
-    },
-    '../platform': {
-      desktopInstallationProfile: { releaseChannel: 'nightly' },
-      isLocalPlatform: () => false,
-      readLocalPlatformSnapshot: async () => null
-    },
-    '../window-state': { productWindows: new Set() },
-    './app-server-binary': await import('./app-server-binary.ts'),
-    './app-server-bridge-manager': mgrExports,
-    './app-server-discovery': discoveryExports,
-    './app-server-host-control': hostControlMod,
-    './native-encrypted-workspaces': {
-      onNativeBridgeEpochEvent: () => () => {}
-    },
-    '../../shared/rust-e2ee-incompatibility':
-      await import('../../shared/rust-e2ee-incompatibility.ts')
-  })
+    { __LODY_NEXT_BUILD__: options.nextBuild === true }
+  )
 
   return { discovery: discoveryExports, runtime: runtimeExports, mgr: mgrExports, sharedPipe }
 }
@@ -472,6 +476,60 @@ void test('AppServerRuntime is a zero-cost no-op when cutover switch is disabled
   assert.equal(rt.isHostControlActive, false)
   assert.equal(await rt.setAgentSubsystemEnabled(true), null)
   await rt.createShutdownResource().close()
+})
+
+void test('Next native project picks are tied to a single desktop host and live window connection', async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'next-picker-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  const sender = { id: 1, isDestroyed: () => false }
+  let connectionId = 'pipe-1'
+  const { rt, hosts } = await createRuntimeHarness(t, {
+    loaderOptions: { nextBuild: true },
+    runtimeOptions: {
+      isLocalPlatform: () => true,
+      discoverEndpoint: () => ({
+        status: 'ready',
+        source: 'metadata',
+        endpoint: 'unix:///tmp/next-picker.sock',
+        ipcPath: '/tmp/next-picker.sock',
+        hostSecret: 'synthetic',
+        dataDir,
+        metadata: { version: '0.121.0' }
+      }),
+      probeEndpoint: async () => ({ status: 'listening' })
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      windowConnectionId: (window) => (window === sender ? connectionId : undefined),
+      start: async () => {},
+      updateAccessFence: () => {},
+      shutdown: async () => {}
+    })
+  })
+  assert.equal(await rt.start(), true)
+  const redeem = hosts[0].opts.requestHandlers['host/take-project-directory']
+  const choose = () =>
+    rt.chooseNextProjectDirectory(
+      sender,
+      () => true,
+      async () => ({ canceled: false, filePaths: [dataDir] })
+    )
+  await assert.rejects(
+    rt.chooseNextProjectDirectory({ ...sender }, () => true, assert.fail),
+    /project_selection_unavailable/
+  )
+  const ticket = await choose()
+  assert.equal((await redeem({ ticket, connectionId })).directory, await realpath(dataDir))
+  const old = await choose()
+  connectionId = 'pipe-2'
+  await assert.rejects(redeem({ ticket: old, connectionId: 'pipe-1' }))
+  const beforeFence = await choose()
+  rt.bumpAccessFence('workspace', 'workspace_closed')
+  await assert.rejects(redeem({ ticket: beforeFence, connectionId }))
+  const beforePreemption = await choose()
+  hosts[0].opts.onPreempted({ reason: 'test' })
+  await assert.rejects(redeem({ ticket: beforePreemption, connectionId }))
+  await assert.rejects(choose(), /project_selection_unavailable/)
 })
 
 void test('AppServerRuntime wires bridge manager, host control, monotonic access fences, and quit shutdown', async () => {

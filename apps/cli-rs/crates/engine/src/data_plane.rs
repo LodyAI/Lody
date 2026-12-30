@@ -16,7 +16,7 @@ use lody_ports::{
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector as LoroVersionVector};
-use loro_repo_engine::{ClientRequest, RoomKey, RpcResult};
+use loro_repo_engine::{ClientRequest, RepoError, RoomKey, RpcResult};
 use loro_repo_types::{FlockOp, FlockScanQuery, TxId, WritePrecondition};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -576,13 +576,26 @@ impl LoroEngineHub {
         room: &RoomKey,
     ) -> PortResult<LoroDoc> {
         self.ensure_room(workspace_id, room, BTreeMap::new())?;
-        let res = self
-            .engine()
-            .execute(ClientRequest::LoroExportRaw {
-                namespace: workspace_id.0.clone(),
-                room: room.clone(),
-            })
-            .map_err(map_v2_err)?;
+        self.read_doc_replica(workspace_id, room)?
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "document unavailable"))
+    }
+
+    /// Probing a local receipt or an empty queue must never create a room.
+    pub(crate) fn read_doc_replica(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+    ) -> PortResult<Option<LoroDoc>> {
+        if !self.has_namespace_loaded_or_on_disk(workspace_id) {
+            return Ok(None);
+        }
+        let res = match self.engine().execute(ClientRequest::LoroExportRaw {
+            namespace: workspace_id.0.clone(),
+            room: room.clone(),
+        }) {
+            Err(RepoError::RoomNotFound(_)) => return Ok(None),
+            other => other.map_err(map_v2_err)?,
+        };
         let RpcResult::RawBytes { bytes_b64, .. } = res else {
             return Err(PortError::new(
                 PortErrorKind::Internal,
@@ -599,7 +612,7 @@ impl LoroEngineHub {
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
             }
         }
-        Ok(doc)
+        Ok(Some(doc))
     }
 
     pub(crate) fn probe_flock_room_tx(
@@ -2043,6 +2056,25 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_loro::write_session_meta_entry(self, workspace_id, session_id, true, fields)
     }
 
+    fn create_loro_session_meta_if_absent(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        fields: &BTreeMap<String, Value>,
+    ) -> PortResult<Option<serde_json::Map<String, Value>>> {
+        let existing = crate::session_loro::create_session_meta_if_absent(
+            self,
+            workspace_id,
+            session_id,
+            fields,
+        )?;
+        if existing.is_none() {
+            let session_room = RoomKey::doc(format!("session-{session_id}"));
+            self.ensure_room(workspace_id, &session_room, BTreeMap::new())?;
+        }
+        Ok(existing)
+    }
+
     fn list_machine_agent_configs(
         &self,
         workspace_id: &WorkspaceId,
@@ -2131,6 +2163,43 @@ impl DataPlaneSyncPort for LoroEngineHub {
         session_id: &str,
     ) -> PortResult<Vec<Value>> {
         crate::session_loro::read_mq_entries(self, workspace_id, session_id)
+    }
+
+    fn local_roost_queue_page(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        user_id: &str,
+        after: Option<&str>,
+    ) -> PortResult<Value> {
+        crate::session_loro::local_queue::page(self, workspace_id, session_id, user_id, after)
+    }
+
+    fn local_roost_queue_op(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        user_id: &str,
+        input_id: &str,
+        op: lody_ports::data_plane::LocalQueueOp<'_>,
+    ) -> PortResult<lody_ports::data_plane::LocalQueueState> {
+        let state = crate::session_loro::local_queue::apply(
+            self,
+            workspace_id,
+            session_id,
+            user_id,
+            input_id,
+            op,
+        )?;
+        if state == lody_ports::data_plane::LocalQueueState::Changed {
+            self.notify_push_sink(
+                &workspace_id.0,
+                DataPlaneRoom::Doc {
+                    doc_id: format!("session-{session_id}"),
+                },
+            );
+        }
+        Ok(state)
     }
 
     fn restore_machine_document(

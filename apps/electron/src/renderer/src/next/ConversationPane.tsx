@@ -1,9 +1,25 @@
-import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react'
-import type { Row } from './client'
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import type { Client, Row } from './client'
+import { ConnectionPanel } from './ConnectionPanel'
+import type { ConnectionState } from './connection-status'
 import { asMessageDetail, asSessionDetail } from './helpers'
 import type { Copy } from './i18n'
+import { SettingsPanel } from './SettingsPanel'
+import { MessageBlocks } from './MessageBlocks'
+import { PendingPanel } from './PendingPanel'
+import { QueuePanel } from './QueuePanel'
+import { Attachments, type AttachmentsHandle, type AttachmentSubmitPayload } from './Attachments'
+import { extractPastedFiles } from './attachment-api'
+import {
+  getS3Copy,
+  resolveComposeMode,
+  type ActiveComposeChoice,
+  type ComposeMode
+} from './send-mode'
 
-export type ConnectionState = 'connecting' | 'connected' | 'disconnected'
+export type { ComposeMode } from './send-mode'
+
+export type { ConnectionState } from './connection-status'
 
 export interface PendingSendState {
   inputId: string
@@ -34,8 +50,15 @@ interface ScrollAnchor {
   offsetTop: number
 }
 
+export interface JumpTargetState {
+  sessionId: string
+  messageId: string
+  token: number
+}
+
 interface ConversationPaneProps {
   copy: Copy
+  client: Client | null
   connectionState: ConnectionState
   connectionError: string | null
   session: Row | null
@@ -43,23 +66,31 @@ interface ConversationPaneProps {
   expandedBodies: Record<string, ExpandedBodyState>
   historyLoading: boolean
   historyError: string | null
+  jumpLoading: boolean
+  jumpError: string | null
+  jumpTarget: JumpTargetState | null
   hasOlder: boolean
   hasNewer: boolean
   isDetached: boolean
   scrollRevision: number
   draft: string
+  draftError: string | null
   composerRef: RefObject<HTMLTextAreaElement | null>
   pendingSend: PendingSendState | null
+  clearedAttachmentInput?: { sessionId: string; inputId: string; token: number } | null
   stopping: boolean
   onReconnect: () => void
   onLoadOlder: () => Promise<boolean>
   onLoadNewer: () => Promise<boolean>
   onBackToLatest: () => void
+  onJumpToMessage: (messageId: string) => Promise<boolean>
+  onClearJumpError: () => void
   onLoadBodyMore: (row: Row) => void
   onLoadBodyPrevSlice: (row: Row) => void
   onCollapseBody: (messageId: string) => void
   onDraftChange: (value: string) => void
-  onSend: () => void
+  onSend: (mode: ComposeMode, prepared?: AttachmentSubmitPayload) => void
+  onLookupAttachment?: (inputId: string) => void
   onStop: (turnId: string) => void
   onCheckStatus: () => void
   onRestoreDraft: () => void
@@ -76,6 +107,7 @@ function roleLabel(role: string, copy: Copy): string {
 
 export function ConversationPane({
   copy,
+  client,
   connectionState,
   connectionError,
   session,
@@ -83,23 +115,31 @@ export function ConversationPane({
   expandedBodies,
   historyLoading,
   historyError,
+  jumpLoading,
+  jumpError,
+  jumpTarget,
   hasOlder,
   hasNewer,
   isDetached,
   scrollRevision,
   draft,
+  draftError,
   composerRef,
   pendingSend,
+  clearedAttachmentInput,
   stopping,
   onReconnect,
   onLoadOlder,
   onLoadNewer,
   onBackToLatest,
+  onJumpToMessage,
+  onClearJumpError,
   onLoadBodyMore,
   onLoadBodyPrevSlice,
   onCollapseBody,
   onDraftChange,
   onSend,
+  onLookupAttachment,
   onStop,
   onCheckStatus,
   onRestoreDraft,
@@ -107,30 +147,105 @@ export function ConversationPane({
   onDismissPending
 }: ConversationPaneProps) {
   const scrollerRef = useRef<HTMLDivElement | null>(null)
+  const jumpInputRef = useRef<HTMLInputElement | null>(null)
   const lastScroll = useRef(0)
   const stickToBottomRef = useRef(true)
   const anchorRef = useRef<ScrollAnchor | null>(null)
   const prevSessionIdRef = useRef<string | null>(null)
   const lazyBusyRef = useRef(false)
+  const mountedRef = useRef(true)
+  const handledJumpTokenRef = useRef(0)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const [composeChoice, setComposeChoice] = useState<ActiveComposeChoice>('queue')
+  const attachmentsRef = useRef<AttachmentsHandle | null>(null)
+  const [pastedFiles, setPastedFiles] = useState<File[]>([])
+  const [stagedAttachmentCount, setStagedAttachmentCount] = useState(0)
+  const [attachmentUploading, setAttachmentUploading] = useState(false)
+  const [jumpOpen, setJumpOpen] = useState(false)
+  const [jumpValue, setJumpValue] = useState('')
+  const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null)
+  const [copyErrorId, setCopyErrorId] = useState<string | null>(null)
+  const [highlightedId, setHighlightedId] = useState<string | null>(null)
+  const s3 = getS3Copy(copy)
   const sessionId = session?.id ?? null
   const sessionDetail = session ? asSessionDetail(session) : null
   const activeTurnId = sessionDetail?.activeTurnId?.trim() || null
+  const prevActiveTurnRef = useRef<string | null>(activeTurnId)
+  const composeMode = resolveComposeMode(composeChoice, activeTurnId)
+  const sendLabel =
+    composeMode.mode === 'queue'
+      ? s3.actionQueue
+      : composeMode.mode === 'steer'
+        ? s3.actionSteer
+        : composeMode.mode === 'interruptAndSend'
+          ? s3.actionInterrupt
+          : copy.send
   const canSend =
     connectionState === 'connected' &&
     Boolean(sessionId) &&
-    draft.trim().length > 0 &&
+    (draft.trim().length > 0 || stagedAttachmentCount > 0) &&
+    !attachmentUploading &&
+    !(stagedAttachmentCount > 0 && composeMode.mode === 'steer') &&
     pendingSend?.phase !== 'sending' &&
     (pendingSend?.phase !== 'unknown' || Boolean(pendingSend.allowNewInput)) &&
     !sessionDetail?.archived
 
-  // Reset scroll sticking when switching sessions.
+  const triggerSend = () => {
+    if (!canSend) return
+    const handle = attachmentsRef.current
+    if (handle?.hasStagedFiles()) {
+      void handle.uploadForSend(draft, composeMode).then((payload) => {
+        if (payload) onSend(payload.mode, payload)
+      })
+      return
+    }
+    onSend(composeMode)
+  }
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      clearTimeout(copyTimerRef.current)
+      clearTimeout(highlightTimerRef.current)
+    }
+  }, [])
+
+  // Reset scroll sticking, jump controls, and copy feedback when switching sessions.
   useEffect(() => {
     if (prevSessionIdRef.current !== sessionId) {
       prevSessionIdRef.current = sessionId
       stickToBottomRef.current = true
       anchorRef.current = null
+      clearTimeout(copyTimerRef.current)
+      clearTimeout(highlightTimerRef.current)
+      setComposeChoice('queue')
+      setPastedFiles([])
+      setStagedAttachmentCount(0)
+      setAttachmentUploading(false)
+      setJumpOpen(false)
+      setJumpValue('')
+      setCopiedMessageId(null)
+      setCopyErrorId(null)
+      setHighlightedId(null)
     }
   }, [sessionId])
+
+  useEffect(() => {
+    if (jumpOpen) {
+      jumpInputRef.current?.focus()
+      jumpInputRef.current?.select()
+    }
+  }, [jumpOpen])
+
+  // Never silently re-bind steer / interruptAndSend onto a newer active turn.
+  useEffect(() => {
+    if (prevActiveTurnRef.current !== activeTurnId) {
+      prevActiveTurnRef.current = activeTurnId
+      setComposeChoice('queue')
+    }
+  }, [activeTurnId])
 
   // Auto-resize composer textarea within bounded height.
   useEffect(() => {
@@ -181,10 +296,43 @@ export function ConversationPane({
     }
   }
 
-  // Restore scroll anchor after prepending/appending pages, or follow tail.
+  // Restore scroll anchor after prepending/appending pages, jump to anchor, or follow tail.
   useLayoutEffect(() => {
     const container = scrollerRef.current
     if (!container) return
+    if (
+      jumpTarget &&
+      jumpTarget.sessionId === sessionId &&
+      jumpTarget.token !== handledJumpTokenRef.current
+    ) {
+      const target = Array.from(container.querySelectorAll<HTMLElement>('[data-message-id]')).find(
+        (node) => node.dataset.messageId === jumpTarget.messageId
+      )
+      if (target) {
+        handledJumpTokenRef.current = jumpTarget.token
+        anchorRef.current = null
+        stickToBottomRef.current = false
+        const containerRect = container.getBoundingClientRect()
+        const targetRect = target.getBoundingClientRect()
+        const desiredOffset =
+          targetRect.height < container.clientHeight
+            ? (container.clientHeight - targetRect.height) / 2
+            : 16
+        const delta = targetRect.top - containerRect.top - desiredOffset
+        if (Math.abs(delta) > 0.5) {
+          container.scrollTop += delta
+        }
+        lastScroll.current = container.scrollTop
+        clearTimeout(highlightTimerRef.current)
+        setHighlightedId(jumpTarget.messageId)
+        highlightTimerRef.current = setTimeout(() => {
+          if (mountedRef.current) {
+            setHighlightedId((cur) => (cur === jumpTarget.messageId ? null : cur))
+          }
+        }, 2000)
+        return
+      }
+    }
     const anchor = anchorRef.current
     if (anchor) {
       const target = Array.from(container.querySelectorAll<HTMLElement>('[data-message-id]')).find(
@@ -205,7 +353,47 @@ export function ConversationPane({
       container.scrollTop = container.scrollHeight
       lastScroll.current = container.scrollTop
     }
-  }, [isDetached, messages, scrollRevision])
+  }, [isDetached, jumpTarget, messages, scrollRevision, sessionId])
+
+  const handleCopyMessageId = async (messageId: string) => {
+    clearTimeout(copyTimerRef.current)
+    const activeSession = sessionId
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('clipboard unavailable')
+      }
+      await navigator.clipboard.writeText(messageId)
+      if (!mountedRef.current || prevSessionIdRef.current !== activeSession) return
+      setCopyErrorId(null)
+      setCopiedMessageId(messageId)
+      copyTimerRef.current = setTimeout(() => {
+        if (mountedRef.current) {
+          setCopiedMessageId((cur) => (cur === messageId ? null : cur))
+        }
+      }, 1600)
+    } catch {
+      if (!mountedRef.current || prevSessionIdRef.current !== activeSession) return
+      setCopiedMessageId(null)
+      setCopyErrorId(messageId)
+      copyTimerRef.current = setTimeout(() => {
+        if (mountedRef.current) {
+          setCopyErrorId((cur) => (cur === messageId ? null : cur))
+        }
+      }, 2200)
+    }
+  }
+
+  const handleJumpSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const targetId = jumpValue.trim()
+    if (!targetId || connectionState !== 'connected') return
+    const activeSession = sessionId
+    const ok = await onJumpToMessage(targetId)
+    if (ok && mountedRef.current && prevSessionIdRef.current === activeSession) {
+      setJumpOpen(false)
+      setJumpValue('')
+    }
+  }
 
   // Track whether user stays near bottom for live streaming follow.
   const handleScroll = () => {
@@ -222,16 +410,9 @@ export function ConversationPane({
   const handleComposerKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault()
-      if (canSend) onSend()
+      triggerSend()
     }
   }
-
-  const connectionLabel =
-    connectionState === 'connected'
-      ? copy.connected
-      : connectionState === 'connecting'
-        ? copy.connecting
-        : copy.disconnected
 
   return (
     <main className="nx-main">
@@ -262,20 +443,13 @@ export function ConversationPane({
             </button>
           ) : null}
 
-          <div
-            data-testid="next-connection"
-            className="nx-connection"
-            data-state={connectionState}
-            title={connectionError ?? connectionLabel}
-          >
-            <span className="nx-connection-dot" aria-hidden="true" />
-            {connectionState !== 'connected' ? <span>{connectionLabel}</span> : null}
-            {connectionState === 'disconnected' ? (
-              <button type="button" className="nx-btn-ghost nx-focusable" onClick={onReconnect}>
-                {copy.reconnect}
-              </button>
-            ) : null}
-          </div>
+          <SettingsPanel />
+          <ConnectionPanel
+            client={client}
+            copy={copy}
+            connectionState={connectionState}
+            onReconnect={onReconnect}
+          />
         </div>
       </header>
 
@@ -287,7 +461,7 @@ export function ConversationPane({
         </div>
       ) : (
         <>
-          <div className="nx-history-bar nx-no-drag">
+          <div className="nx-history-bar nx-no-drag" style={{ flexWrap: 'wrap' }}>
             <button
               type="button"
               data-testid="next-older"
@@ -319,7 +493,86 @@ export function ConversationPane({
             >
               {copy.backToLatest}
             </button>
+            <button
+              type="button"
+              data-testid="next-jump-toggle"
+              className="nx-btn-ghost nx-focusable"
+              aria-expanded={jumpOpen}
+              disabled={connectionState !== 'connected'}
+              onClick={() => {
+                if (jumpOpen) onClearJumpError()
+                setJumpOpen((v) => !v)
+              }}
+            >
+              {copy.jumpMessage}
+            </button>
+            {jumpOpen ? (
+              <form
+                data-testid="next-jump-form"
+                onSubmit={(event) => void handleJumpSubmit(event)}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+              >
+                <input
+                  ref={jumpInputRef}
+                  type="text"
+                  data-testid="next-jump-input"
+                  value={jumpValue}
+                  placeholder={copy.jumpMessagePlaceholder}
+                  aria-label={copy.jumpMessagePlaceholder}
+                  disabled={connectionState !== 'connected'}
+                  onChange={(event) => {
+                    setJumpValue(event.target.value)
+                    if (jumpError) onClearJumpError()
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Escape') {
+                      event.preventDefault()
+                      setJumpOpen(false)
+                      onClearJumpError()
+                    }
+                  }}
+                  style={{
+                    width: 196,
+                    height: 26,
+                    paddingInline: 8,
+                    border: 0,
+                    borderRadius: 7,
+                    background: 'var(--nx-bg-well)',
+                    boxShadow: 'var(--nx-shadow-inset)',
+                    color: 'var(--nx-label)',
+                    fontFamily: 'var(--nx-mono)',
+                    fontSize: 11.5
+                  }}
+                />
+                <button
+                  type="submit"
+                  data-testid="next-jump-submit"
+                  className="nx-btn-ghost nx-focusable"
+                  disabled={jumpLoading || connectionState !== 'connected' || !jumpValue.trim()}
+                >
+                  {jumpLoading ? copy.jumpingMessage : copy.jumpMessageSubmit}
+                </button>
+              </form>
+            ) : null}
           </div>
+          {jumpError ? (
+            <div
+              role="status"
+              data-testid="next-jump-error"
+              className="nx-banner nx-no-drag"
+              data-tone="error"
+              style={{ marginBlockEnd: 0, maxWidth: 760, width: 'calc(100% - 48px)' }}
+            >
+              <span>{jumpError}</span>
+              <button
+                type="button"
+                className="nx-btn-ghost nx-focusable"
+                onClick={onClearJumpError}
+              >
+                {copy.dismiss}
+              </button>
+            </div>
+          ) : null}
 
           <div
             ref={scrollerRef}
@@ -368,21 +621,70 @@ export function ConversationPane({
                   const canLoadMore = expanded ? expanded.more : isTruncated
                   const hasPrevSlice = Boolean(expanded && expanded.prevSliceOffsets.length > 0)
                   const showBodyControls = isTruncated && (canLoadMore || expanded !== null)
+                  const isHighlighted = highlightedId === row.id
+                  const isCopied = copiedMessageId === row.id
+                  const isCopyFailed = copyErrorId === row.id
                   return (
                     <article
                       key={row.id}
                       data-testid="next-message"
                       data-message-id={row.id}
                       data-role={role}
+                      data-highlighted={isHighlighted ? 'true' : undefined}
                       className="nx-message"
+                      style={
+                        isHighlighted
+                          ? {
+                              outline: '1px solid var(--nx-accent)',
+                              outlineOffset: 6,
+                              borderRadius: 10
+                            }
+                          : undefined
+                      }
                     >
                       <div className="nx-message-head">
                         <span>{roleLabel(role, copy)}</span>
                         {isTruncated && canLoadMore ? (
                           <span className="nx-message-tag">{copy.truncated}</span>
                         ) : null}
+                        <button
+                          type="button"
+                          data-testid="next-copy-message-id"
+                          className="nx-focusable"
+                          title={row.id}
+                          aria-label={`${copy.copyMessageId}: ${row.id}`}
+                          onClick={() => void handleCopyMessageId(row.id)}
+                          style={{
+                            border: 0,
+                            background: 'transparent',
+                            color: isCopyFailed
+                              ? 'var(--nx-danger)'
+                              : isCopied
+                                ? 'var(--nx-success)'
+                                : 'var(--nx-label-3)',
+                            fontSize: 11,
+                            lineHeight: 1.2,
+                            paddingInline: 4,
+                            paddingBlock: 1,
+                            borderRadius: 4
+                          }}
+                        >
+                          {isCopyFailed
+                            ? copy.copyMessageIdFailed
+                            : isCopied
+                              ? copy.copiedMessageId
+                              : copy.copyMessageId}
+                        </button>
                       </div>
                       <div className="nx-message-body">{displayBody}</div>
+                      {client && sessionId && role === 'assistant' && (
+                        <MessageBlocks
+                          client={client}
+                          sessionId={sessionId}
+                          row={row}
+                          copy={copy}
+                        />
+                      )}
                       {showBodyControls ? (
                         <div className="nx-message-actions">
                           {hasPrevSlice ? (
@@ -496,6 +798,87 @@ export function ConversationPane({
               </div>
             ) : null}
 
+            {client && sessionId && (
+              <PendingPanel
+                key={sessionId}
+                client={client}
+                sessionId={sessionId}
+                copy={copy}
+                skipInputId={pendingSend?.inputId}
+              />
+            )}
+            <QueuePanel
+              copy={copy}
+              client={client}
+              sessionId={sessionId}
+              connectionState={connectionState}
+              archived={Boolean(sessionDetail?.archived)}
+            />
+
+            {activeTurnId && !sessionDetail?.archived ? (
+              <div
+                className="nx-send-modes"
+                data-testid="next-send-modes"
+                role="group"
+                aria-label={s3.modeLabel}
+              >
+                <button
+                  type="button"
+                  data-testid="next-mode-queue"
+                  className="nx-chip-toggle nx-focusable"
+                  aria-pressed={composeChoice === 'queue'}
+                  onClick={() => setComposeChoice('queue')}
+                >
+                  {s3.modeQueue}
+                </button>
+                <button
+                  type="button"
+                  data-testid="next-mode-steer"
+                  className="nx-chip-toggle nx-focusable"
+                  aria-pressed={composeChoice === 'steer'}
+                  title={s3.boundTurnTitle(activeTurnId)}
+                  onClick={() => setComposeChoice('steer')}
+                >
+                  {s3.modeSteer}
+                </button>
+                <button
+                  type="button"
+                  data-testid="next-mode-interrupt"
+                  className="nx-chip-toggle nx-focusable"
+                  aria-pressed={composeChoice === 'interruptAndSend'}
+                  title={s3.boundTurnTitle(activeTurnId)}
+                  onClick={() => setComposeChoice('interruptAndSend')}
+                >
+                  {s3.modeInterrupt}
+                </button>
+              </div>
+            ) : null}
+
+            {draftError && (
+              <div role="status" className="nx-banner" data-tone="error">
+                {copy.send === '发送'
+                  ? '此窗口暂时无法保存或恢复草稿。'
+                  : 'This window could not save or restore the draft.'}
+              </div>
+            )}
+            <Attachments
+              ref={attachmentsRef}
+              copy={copy}
+              api={client?.attachments ?? null}
+              sessionId={sessionId}
+              connected={connectionState === 'connected'}
+              archived={Boolean(sessionDetail?.archived)}
+              draftText={draft}
+              composeMode={composeMode}
+              pastedFiles={pastedFiles}
+              onPastedConsumed={() => setPastedFiles([])}
+              onStagedCountChange={setStagedAttachmentCount}
+              onUploadingChange={setAttachmentUploading}
+              clearedInputId={clearedAttachmentInput}
+              onReadySubmit={(payload) => onSend(payload.mode, payload)}
+              onLookupSubmitted={onLookupAttachment}
+            />
+
             <div className="nx-composer">
               <textarea
                 ref={composerRef}
@@ -507,6 +890,13 @@ export function ConversationPane({
                 aria-label={copy.composerPlaceholder}
                 disabled={connectionState !== 'connected'}
                 onChange={(event) => onDraftChange(event.target.value)}
+                onPaste={(event) => {
+                  const files = extractPastedFiles(event.clipboardData)
+                  if (files.length > 0) {
+                    event.preventDefault()
+                    setPastedFiles(files)
+                  }
+                }}
                 onKeyDown={handleComposerKeyDown}
               />
               <button
@@ -514,9 +904,14 @@ export function ConversationPane({
                 data-testid="next-send"
                 className="nx-send nx-focusable"
                 disabled={!canSend}
-                onClick={onSend}
+                title={
+                  'expectedTurnId' in composeMode
+                    ? s3.boundTurnTitle(composeMode.expectedTurnId)
+                    : undefined
+                }
+                onClick={triggerSend}
               >
-                {copy.send}
+                {sendLabel}
               </button>
             </div>
           </div>

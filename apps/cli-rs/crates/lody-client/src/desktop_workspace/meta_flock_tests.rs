@@ -1914,3 +1914,157 @@ async fn meta_projects_legacy_whole_row_fields_under_per_field_overrides() {
     assert_eq!(after_del["meta"]["title"], json!("Updated Title"));
     assert_eq!(after_del["meta"]["isArchived"], json!(true));
 }
+
+#[tokio::test]
+async fn meta_delta_deletes_session_doc_only_on_explicit_delete_or_purge() {
+    let h = TestHarness::start("ws-meta-del-guard").await;
+    let (win, mut rx) = h.window();
+
+    let meta_key = |doc: &str, field: &str| {
+        vec![
+            wire_value_from_json(&json!("m")).unwrap(),
+            wire_value_from_json(&json!(doc)).unwrap(),
+            wire_value_from_json(&json!(field)).unwrap(),
+        ]
+    };
+    let exists_key = |doc: &str| {
+        vec![
+            wire_value_from_json(&json!("e")).unwrap(),
+            wire_value_from_json(&json!(doc)).unwrap(),
+        ]
+    };
+
+    // Seed local doc rooms so DeleteRoom is observable via EngineState::rooms.
+    let seeded = [
+        "session-unknown-nosub",
+        "session-unknown-sub",
+        "session-explicit-del",
+        "session-explicit-purge",
+    ];
+    {
+        let mut st = h.engine.lock();
+        for doc in seeded {
+            st.rooms
+                .insert((h.ws.0.clone(), RoomKey::doc(doc)), RoomData::default());
+        }
+        // Give the purged session a live existence marker before deleting it.
+        let _ = st.apply_ops(
+            &h.ws.0,
+            &RoomKey::meta(),
+            &[FlockOp::Put {
+                key: exists_key("session-explicit-purge"),
+                value: wire_value_from_json(&json!(true)).unwrap(),
+            }],
+            UpdateOrigin::Remote,
+        );
+    }
+
+    // Open and release so the first batch runs with 0 subscribers.
+    win.execute(
+        "open",
+        json!({ "workspaceId": h.ws.0, "observationId": OBS_1 }),
+    )
+    .await
+    .unwrap();
+    let shared = meta::existing_shared_meta_for_test(&h.runtime, &h.ws).expect("shared meta");
+    win.execute("release", json!({ "observationId": OBS_1 }))
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(meta::subscriber_count_for_test(&shared), 0);
+
+    let rev0 = meta::revision_for_test(&shared);
+    let nosub_pushes = h
+        .engine
+        .lock()
+        .apply_ops(
+            &h.ws.0,
+            &RoomKey::meta(),
+            &[
+                FlockOp::Put {
+                    key: meta_key("session-unknown-nosub", "title"),
+                    value: wire_value_from_json(&json!("Out of order")).unwrap(),
+                },
+                FlockOp::Put {
+                    key: exists_key("session-explicit-del"),
+                    value: wire_value_from_json(&json!(false)).unwrap(),
+                },
+                FlockOp::Delete {
+                    key: exists_key("session-explicit-purge"),
+                },
+            ],
+            UpdateOrigin::Remote,
+        )
+        .2;
+    for msg in nosub_pushes {
+        drop(h.push_tx.send(msg));
+    }
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        meta::wait_revision_gt_for_test(&shared, rev0),
+    )
+    .await
+    .expect("zero-sub delta processed");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let both_removed = {
+                let st = h.engine.lock();
+                !st.rooms
+                    .contains_key(&(h.ws.0.clone(), RoomKey::doc("session-explicit-del")))
+                    && !st
+                        .rooms
+                        .contains_key(&(h.ws.0.clone(), RoomKey::doc("session-explicit-purge")))
+            };
+            if both_removed {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("explicit delete and purge must delete local rooms");
+    assert!(
+        h.engine
+            .lock()
+            .rooms
+            .contains_key(&(h.ws.0.clone(), RoomKey::doc("session-unknown-nosub"))),
+        "m-only delta with exists==None must not delete session doc (0 subscribers)"
+    );
+
+    // Re-subscribe and send an m-only delta with exists==None while 1 subscriber is attached.
+    win.execute(
+        "open",
+        json!({ "workspaceId": h.ws.0, "observationId": OBS_2 }),
+    )
+    .await
+    .unwrap();
+    let sub_pushes = h
+        .engine
+        .lock()
+        .apply_ops(
+            &h.ws.0,
+            &RoomKey::meta(),
+            &[FlockOp::Put {
+                key: meta_key("session-unknown-sub", "title"),
+                value: wire_value_from_json(&json!("Out of order sub")).unwrap(),
+            }],
+            UpdateOrigin::Remote,
+        )
+        .2;
+    for msg in sub_pushes {
+        drop(h.push_tx.send(msg));
+    }
+    let ev = recv_event(&mut rx).await;
+    assert_eq!(
+        ev.payload["update"]["changes"]["removedDocIds"],
+        json!(["session-unknown-sub"])
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        h.engine
+            .lock()
+            .rooms
+            .contains_key(&(h.ws.0.clone(), RoomKey::doc("session-unknown-sub"))),
+        "m-only delta with exists==None must not delete session doc (1 subscriber)"
+    );
+}

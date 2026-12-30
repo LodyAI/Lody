@@ -27,6 +27,7 @@ pub fn watch() -> Watch {
         push: Some(Push {
             frames: 2,
             bytes: 1024,
+            replace: false,
         }),
     }
 }
@@ -156,6 +157,12 @@ fn project(read: &LocalRead<'_>, db: &Page) -> Result<Page, Error> {
         Position::Tail => db.items.len().checked_sub(1),
         Position::Before(token) => boundary(token, "b")?.checked_sub(1),
         Position::After(token) => boundary(token, "a")?.checked_add(1),
+        Position::Anchor(target) => Some(
+            db.items
+                .iter()
+                .position(|m| &m.id == target)
+                .ok_or(Error::Stale)?,
+        ),
     };
     let indices = std::iter::successors(index, |i| {
         if read.reverse() {

@@ -4,6 +4,7 @@ import {
   ConversationPane,
   type ConnectionState,
   type ExpandedBodyState,
+  type JumpTargetState,
   type PendingSendState
 } from './ConversationPane'
 import {
@@ -18,6 +19,9 @@ import {
 } from './helpers'
 import { detectLocale, getCopy } from './i18n'
 import { SessionSidebar } from './SessionSidebar'
+import { useDraft } from './useDraft'
+import type { ComposeMode } from './send-mode'
+import type { AttachmentSubmitPayload } from './Attachments'
 
 const LIST_PAGE_ROWS = 40
 const HISTORY_PAGE_ROWS = 24
@@ -79,6 +83,7 @@ export function App() {
   const historyUnsubRef = useRef<(() => void) | null>(null)
   const listEpochRef = useRef(0)
   const historyPageEpochRef = useRef(0)
+  const jumpTokenRef = useRef(0)
   const bodyEpochRef = useRef(0)
   const historySessionRef = useRef<string | null>(null)
   const listLoadingRef = useRef(false)
@@ -93,6 +98,7 @@ export function App() {
   const [workspaceId, setWorkspaceId] = useState<string | null>(null)
   const [connectSeq, setConnectSeq] = useState(0)
   const attempts = useRef(0)
+  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
   const [search, setSearch] = useState('')
   const [archived, setArchived] = useState(false)
@@ -111,6 +117,9 @@ export function App() {
   const [historyDetached, setHistoryDetached] = useState(false)
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState<string | null>(null)
+  const [jumpLoading, setJumpLoading] = useState(false)
+  const [jumpError, setJumpError] = useState<string | null>(null)
+  const [jumpTarget, setJumpTarget] = useState<JumpTargetState | null>(null)
   const [scrollRevision, setScrollRevision] = useState(0)
   const [stopping, setStopping] = useState(false)
 
@@ -118,6 +127,12 @@ export function App() {
   const [pendingBySession, setPendingBySession] = useState<Record<string, PendingSendState>>({})
   const pendingBySessionRef = useRef<Record<string, PendingSendState>>({})
   pendingBySessionRef.current = pendingBySession
+  const [clearedAttachmentInput, setClearedAttachmentInput] = useState<{
+    sessionId: string
+    inputId: string
+    token: number
+  } | null>(null)
+  const clearedAttachmentTokenRef = useRef(0)
   const [expandedBodies, setExpandedBodies] = useState<Record<string, ExpandedBodyState>>({})
   const expandedBodiesRef = useRef<Record<string, ExpandedBodyState>>({})
   expandedBodiesRef.current = expandedBodies
@@ -128,6 +143,25 @@ export function App() {
   )
   const selectedSession = sessionHeader?.id === selectedSessionId ? sessionHeader : null
 
+  const activeDraft = selectedSessionId ? (draftsBySession[selectedSessionId] ?? '') : ''
+  const activePending = selectedSessionId ? (pendingBySession[selectedSessionId] ?? null) : null
+  const { error: draftError, clearSent } = useDraft({
+    client: clientRef.current,
+    sessionId: selectedSession?.id ?? null,
+    pending: activePending?.phase === 'sending' || activePending?.phase === 'unknown',
+    value: activeDraft,
+    setValue(sid, body) {
+      setDraftsBySession((prev) => (prev[sid] ? prev : { ...prev, [sid]: body }))
+    },
+    onStored(sid, body) {
+      setDraftsBySession((prev) => {
+        if (prev[sid] !== body) return prev
+        const next = { ...prev }
+        delete next[sid]
+        return next
+      })
+    }
+  })
   const messages = useMemo(() => flattenHistoryPages(historyPages), [historyPages])
   const hasOlder = Boolean(historyPages[0]?.before)
   const hasNewer = Boolean(historyPages[historyPages.length - 1]?.after)
@@ -192,6 +226,9 @@ export function App() {
         historyLoadingRef.current = false
         setHistoryLoading(false)
         setHistoryDetached(false)
+        setJumpLoading(false)
+        setJumpError(null)
+        setJumpTarget(null)
         setStopping(false)
         stopHistoryWatch()
         clearExpandedBodies()
@@ -213,7 +250,7 @@ export function App() {
     setConnectionState('connecting')
     setConnectionError(null)
 
-    const onDisconnect = () => {
+    const onDisconnect = (reason: 'lost' | 'revoked') => {
       if (cancelled || !mountedRef.current) return
       if (clientRef.current !== activeClient) return
       listEpochRef.current += 1
@@ -233,9 +270,22 @@ export function App() {
       setConnectionError(copy.disconnected)
       setListLoading(false)
       setHistoryLoading(false)
+      setJumpLoading(false)
+      setJumpError(null)
+      setJumpTarget(null)
       setStopping(false)
       listLoadingRef.current = false
       historyLoadingRef.current = false
+      expandedBodiesRef.current = {}
+      if (reason === 'revoked') {
+        previousOwner.current = null
+        pendingBySessionRef.current = {}
+        setWorkspaceId(null)
+        setSelectedSessionId(null)
+        setDraftsBySession({})
+        setPendingBySession({})
+        return
+      }
       // Clear in-flight flags and preserve drafts so user can re-verify or start a new input after reconnecting.
       const disconnectedDrafts: Array<[string, string]> = Object.entries(
         pendingBySessionRef.current
@@ -276,7 +326,6 @@ export function App() {
           return changed ? next : prev
         })
       }
-      expandedBodiesRef.current = {}
     }
 
     void connect(onDisconnect).then(
@@ -335,6 +384,7 @@ export function App() {
       },
       500 * 2 ** attempts.current
     )
+    reconnectTimer.current = handle
     return () => clearTimeout(handle)
   }, [connectionState])
 
@@ -509,6 +559,9 @@ export function App() {
       setHistoryDetached(false)
       setHistoryError(null)
       setHistoryLoading(false)
+      setJumpLoading(false)
+      setJumpError(null)
+      setJumpTarget(null)
       setStopping(false)
     },
     [clearExpandedBodies, orderedSessionRows, selectedSessionId, stopHistoryWatch]
@@ -531,6 +584,9 @@ export function App() {
       // to the same revision until the user returns to the latest messages.
       stopHistoryWatch()
       setHistoryDetached(true)
+      setJumpLoading(false)
+      setJumpError(null)
+      setJumpTarget(null)
       historyLoadingRef.current = true
       setHistoryLoading(true)
       setHistoryError(null)
@@ -577,9 +633,85 @@ export function App() {
     historyPagesRef.current = []
     setHistoryPages([])
     setHistoryError(null)
+    setJumpLoading(false)
+    setJumpError(null)
+    setJumpTarget(null)
     setHistoryDetached(false)
     setScrollRevision((n) => n + 1)
   }, [clearExpandedBodies, selectedSessionId, stopHistoryWatch])
+
+  const jumpToMessage = useCallback(
+    async (rawId: string): Promise<boolean> => {
+      const targetId = rawId.trim()
+      if (!targetId || utf8ByteLength(targetId) > 512) {
+        setJumpError(copy.jumpMessageInvalid)
+        return false
+      }
+      const client = clientRef.current
+      const sid = selectedSessionId
+      if (!client || !historyQuery || !sid) return false
+
+      const epoch = ++historyPageEpochRef.current
+      const current = () =>
+        clientRef.current === client &&
+        mountedRef.current &&
+        historyPageEpochRef.current === epoch &&
+        historySessionRef.current === sid
+
+      setJumpLoading(true)
+      setJumpError(null)
+      try {
+        const page = await client.read(historyQuery, { anchor: targetId }, HISTORY_PAGE_ROWS)
+        if (!current()) return false
+        if (!page.items.some((item) => item.id === targetId)) {
+          setJumpError(copy.jumpMessageNotFound)
+          return false
+        }
+        if (page.after !== null) {
+          stopHistoryWatch()
+        }
+        historyLoadingRef.current = false
+        setHistoryLoading(false)
+        historyPagesRef.current = [page]
+        setHistoryPages([page])
+        pruneExpandedBodies([page])
+        setHistoryError(null)
+        setHistoryDetached(page.after !== null)
+        const token = ++jumpTokenRef.current
+        setJumpTarget({ sessionId: sid, messageId: targetId, token })
+        setScrollRevision((n) => n + 1)
+        return true
+      } catch (err) {
+        if (!current()) return false
+        const code = errorMessage(err).toLowerCase()
+        if (code === 'stale' || code === 'gap') {
+          setJumpError(copy.jumpMessageStale)
+        } else if (code === 'invalidrequest' || code === 'notfound' || code === 'missing') {
+          setJumpError(copy.jumpMessageNotFound)
+        } else if (code === 'unauthorized') {
+          setJumpError(copy.jumpMessageUnauthorized)
+        } else {
+          setJumpError(`${copy.jumpMessageFailed} (${errorMessage(err)})`)
+        }
+        return false
+      } finally {
+        if (current()) {
+          setJumpLoading(false)
+        }
+      }
+    },
+    [
+      copy.jumpMessageFailed,
+      copy.jumpMessageInvalid,
+      copy.jumpMessageNotFound,
+      copy.jumpMessageStale,
+      copy.jumpMessageUnauthorized,
+      historyQuery,
+      pruneExpandedBodies,
+      selectedSessionId,
+      stopHistoryWatch
+    ]
+  )
 
   const handleLoadBodyMore = useCallback(
     async (row: Row) => {
@@ -766,41 +898,87 @@ export function App() {
     setExpandedBodies(next)
   }, [])
 
-  const handleSend = useCallback(async () => {
-    const activeClient = clientRef.current
-    const sid = selectedSessionId
-    if (!activeClient || !sid) return
-    const rawDraft = draftsBySession[sid] ?? ''
-    const text = rawDraft.trim()
-    if (!text) return
-    const existing = pendingBySessionRef.current[sid]
-    if (existing?.phase === 'sending') return
-    if (existing?.phase === 'unknown' && !existing.allowNewInput) return
+  const handleSend = useCallback(
+    async (mode: ComposeMode, prepared?: AttachmentSubmitPayload) => {
+      const activeClient = clientRef.current
+      const sid = selectedSessionId
+      if (!activeClient || !sid) return
+      const rawDraft = prepared ? prepared.text : (draftsBySession[sid] ?? '')
+      const text = rawDraft.trim()
+      const attachments = prepared?.attachments
+      if (!text && !(attachments && attachments.length > 0)) return
+      const existing = pendingBySessionRef.current[sid]
+      if (existing?.phase === 'sending') return
+      if (existing?.phase === 'unknown' && !existing.allowNewInput) return
 
-    if (historyDetached) backToLatest()
-    const inputId = createInputId()
-    const nextPending: PendingSendState = { inputId, text, phase: 'sending' }
-    pendingBySessionRef.current = { ...pendingBySessionRef.current, [sid]: nextPending }
-    setPendingBySession(pendingBySessionRef.current)
-    setDraftsBySession((prev) => ({ ...prev, [sid]: '' }))
+      if (historyDetached) backToLatest()
+      const inputId = prepared ? prepared.inputId : createInputId()
+      const sendMode = prepared ? prepared.mode : mode
+      const nextPending: PendingSendState = { inputId, text, phase: 'sending' }
+      pendingBySessionRef.current = { ...pendingBySessionRef.current, [sid]: nextPending }
+      setPendingBySession(pendingBySessionRef.current)
+      // Only clear composer draft when it matches what is being submitted.
+      setDraftsBySession((prev) => {
+        if (!prepared) return { ...prev, [sid]: '' }
+        return (prev[sid] ?? '').trim() === text ? { ...prev, [sid]: '' } : prev
+      })
 
-    const isStillCurrent = () =>
-      mountedRef.current &&
-      clientRef.current === activeClient &&
-      pendingBySessionRef.current[sid]?.inputId === inputId
+      const isStillCurrent = () =>
+        mountedRef.current &&
+        clientRef.current === activeClient &&
+        pendingBySessionRef.current[sid]?.inputId === inputId
 
-    try {
-      const receipt = await activeClient.send(sid, inputId, text)
-      if (!isStillCurrent()) return
-      if (isAcceptedReceipt(receipt)) {
-        setPendingBySession((prev) => {
-          if (prev[sid]?.inputId !== inputId) return prev
-          const next = { ...prev }
-          delete next[sid]
-          return next
-        })
-      } else if (receipt === 'rejected' || receipt === 'tooLarge') {
-        setDraftsBySession((prev) => (prev[sid] ? prev : { ...prev, [sid]: rawDraft }))
+      try {
+        const receipt = await activeClient.send(sid, inputId, text, sendMode, attachments)
+        if (!isStillCurrent()) return
+        if (isAcceptedReceipt(receipt)) {
+          if (text) clearSent(sid, rawDraft)
+          if (attachments && attachments.length > 0) {
+            setClearedAttachmentInput({
+              sessionId: sid,
+              inputId,
+              token: ++clearedAttachmentTokenRef.current
+            })
+          }
+          setPendingBySession((prev) => {
+            if (prev[sid]?.inputId !== inputId) return prev
+            const next = { ...prev }
+            delete next[sid]
+            return next
+          })
+        } else if (receipt === 'rejected' || receipt === 'tooLarge') {
+          if (rawDraft) {
+            setDraftsBySession((prev) => (prev[sid] ? prev : { ...prev, [sid]: rawDraft }))
+          }
+          setPendingBySession((prev) => {
+            if (prev[sid]?.inputId !== inputId) return prev
+            return {
+              ...prev,
+              [sid]: {
+                inputId,
+                text,
+                phase: 'rejected',
+                error: receipt === 'tooLarge' ? copy.messageTooLarge : copy.sendRejected
+              }
+            }
+          })
+        } else {
+          if (rawDraft) {
+            setDraftsBySession((prev) => (prev[sid] ? prev : { ...prev, [sid]: rawDraft }))
+          }
+          setPendingBySession((prev) => {
+            if (prev[sid]?.inputId !== inputId) return prev
+            return {
+              ...prev,
+              [sid]: { inputId, text, phase: 'unknown', error: copy.sendUnknown }
+            }
+          })
+        }
+      } catch (err) {
+        if (!isStillCurrent()) return
+        if (rawDraft) {
+          setDraftsBySession((prev) => (prev[sid] ? prev : { ...prev, [sid]: rawDraft }))
+        }
         setPendingBySession((prev) => {
           if (prev[sid]?.inputId !== inputId) return prev
           return {
@@ -808,46 +986,86 @@ export function App() {
             [sid]: {
               inputId,
               text,
-              phase: 'rejected',
-              error: receipt === 'tooLarge' ? copy.messageTooLarge : copy.sendRejected
+              phase: 'unknown',
+              error: `${copy.sendUnknown} (${errorMessage(err)})`
             }
           }
         })
-      } else {
-        setDraftsBySession((prev) => (prev[sid] ? prev : { ...prev, [sid]: rawDraft }))
+      }
+    },
+    [
+      backToLatest,
+      copy.sendRejected,
+      copy.messageTooLarge,
+      clearSent,
+      copy.sendUnknown,
+      draftsBySession,
+      historyDetached,
+      selectedSessionId
+    ]
+  )
+
+  const handleLookupAttachment = useCallback(
+    async (inputId: string) => {
+      const activeClient = clientRef.current
+      const sid = selectedSessionId
+      if (!activeClient || !sid || !inputId) return
+      const existing = pendingBySessionRef.current[sid]
+      if (existing?.phase === 'sending' || (existing?.inputId === inputId && existing.checking)) {
+        return
+      }
+      const seed: PendingSendState =
+        existing && existing.inputId === inputId
+          ? { ...existing, checking: true }
+          : { inputId, text: '', phase: 'unknown', checking: true }
+      pendingBySessionRef.current = { ...pendingBySessionRef.current, [sid]: seed }
+      setPendingBySession(pendingBySessionRef.current)
+      try {
+        const receipt = await activeClient.lookup(sid, inputId)
+        if (!mountedRef.current || clientRef.current !== activeClient) return
+        if (isAcceptedReceipt(receipt) && pendingBySessionRef.current[sid]?.inputId === inputId) {
+          setClearedAttachmentInput({
+            sessionId: sid,
+            inputId,
+            token: ++clearedAttachmentTokenRef.current
+          })
+        }
         setPendingBySession((prev) => {
-          if (prev[sid]?.inputId !== inputId) return prev
+          const current = prev[sid]
+          if (!current || current.inputId !== inputId) return prev
+          if (isAcceptedReceipt(receipt)) {
+            return { ...prev, [sid]: { ...current, phase: 'confirmed', checking: false } }
+          }
+          if (receipt === 'rejected') {
+            return {
+              ...prev,
+              [sid]: { ...current, phase: 'rejected', checking: false, error: copy.sendRejected }
+            }
+          }
           return {
             ...prev,
-            [sid]: { inputId, text, phase: 'unknown', error: copy.sendUnknown }
+            [sid]: { ...current, phase: 'unknown', checking: false, error: copy.sendStillUnknown }
+          }
+        })
+      } catch (err) {
+        if (!mountedRef.current || clientRef.current !== activeClient) return
+        setPendingBySession((prev) => {
+          const current = prev[sid]
+          if (!current || current.inputId !== inputId) return prev
+          return {
+            ...prev,
+            [sid]: {
+              ...current,
+              phase: 'unknown',
+              checking: false,
+              error: `${copy.sendStillUnknown} (${errorMessage(err)})`
+            }
           }
         })
       }
-    } catch (err) {
-      if (!isStillCurrent()) return
-      setDraftsBySession((prev) => (prev[sid] ? prev : { ...prev, [sid]: rawDraft }))
-      setPendingBySession((prev) => {
-        if (prev[sid]?.inputId !== inputId) return prev
-        return {
-          ...prev,
-          [sid]: {
-            inputId,
-            text,
-            phase: 'unknown',
-            error: `${copy.sendUnknown} (${errorMessage(err)})`
-          }
-        }
-      })
-    }
-  }, [
-    backToLatest,
-    copy.sendRejected,
-    copy.messageTooLarge,
-    copy.sendUnknown,
-    draftsBySession,
-    historyDetached,
-    selectedSessionId
-  ])
+    },
+    [copy.sendRejected, copy.sendStillUnknown, selectedSessionId]
+  )
 
   const handleCheckStatus = useCallback(async () => {
     const activeClient = clientRef.current
@@ -873,10 +1091,16 @@ export function App() {
         isAcceptedReceipt(receipt) &&
         pendingBySessionRef.current[sid]?.inputId === targetInputId
       ) {
+        if (pending.text) clearSent(sid, pending.text)
+        setClearedAttachmentInput({
+          sessionId: sid,
+          inputId: targetInputId,
+          token: ++clearedAttachmentTokenRef.current
+        })
         // Only discard the automatically restored copy. The user may have
         // started a different draft while the receipt query was in flight.
         setDraftsBySession((prev) =>
-          prev[sid]?.trim() === pending.text ? { ...prev, [sid]: '' } : prev
+          pending.text && prev[sid]?.trim() === pending.text ? { ...prev, [sid]: '' } : prev
         )
       }
       setPendingBySession((prev) => {
@@ -920,7 +1144,7 @@ export function App() {
         }
       })
     }
-  }, [copy.sendRejected, copy.sendStillUnknown, selectedSessionId])
+  }, [clearSent, copy.sendRejected, copy.sendStillUnknown, selectedSessionId])
 
   const handleStop = useCallback(
     async (turnId: string) => {
@@ -995,12 +1219,12 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
-  const activeDraft = selectedSessionId ? (draftsBySession[selectedSessionId] ?? '') : ''
-  const activePending = selectedSessionId ? (pendingBySession[selectedSessionId] ?? null) : null
-
   return (
     <div data-testid="next-shell" className="nx-shell">
       <SessionSidebar
+        onManaged={() => {
+          if (listDetached) resetListToTail()
+        }}
         client={clientRef.current}
         onCreated={(id) => {
           setSearch('')
@@ -1050,6 +1274,7 @@ export function App() {
       />
 
       <ConversationPane
+        client={clientRef.current}
         copy={copy}
         connectionState={connectionState}
         connectionError={connectionError}
@@ -1058,18 +1283,30 @@ export function App() {
         expandedBodies={expandedBodies}
         historyLoading={historyLoading}
         historyError={historyError}
+        jumpLoading={jumpLoading}
+        jumpError={jumpError}
+        jumpTarget={jumpTarget}
         hasOlder={hasOlder}
         hasNewer={hasNewer}
         isDetached={historyDetached}
         scrollRevision={scrollRevision}
         draft={activeDraft}
+        draftError={draftError}
         composerRef={composerRef}
         pendingSend={activePending}
+        clearedAttachmentInput={clearedAttachmentInput}
         stopping={stopping}
-        onReconnect={() => setConnectSeq((n) => n + 1)}
+        onReconnect={() => {
+          if (connectionState !== 'disconnected') return
+          clearTimeout(reconnectTimer.current)
+          attempts.current = 0
+          setConnectSeq((n) => n + 1)
+        }}
         onLoadOlder={loadOlder}
         onLoadNewer={loadNewer}
         onBackToLatest={backToLatest}
+        onJumpToMessage={jumpToMessage}
+        onClearJumpError={() => setJumpError(null)}
         onLoadBodyMore={(row) => void handleLoadBodyMore(row)}
         onLoadBodyPrevSlice={(row) => void handleLoadBodyPrevSlice(row)}
         onCollapseBody={handleCollapseBody}
@@ -1077,7 +1314,8 @@ export function App() {
           if (!selectedSessionId) return
           setDraftsBySession((prev) => ({ ...prev, [selectedSessionId]: value }))
         }}
-        onSend={() => void handleSend()}
+        onSend={(mode, prepared) => void handleSend(mode, prepared)}
+        onLookupAttachment={(inputId) => void handleLookupAttachment(inputId)}
         onStop={(turnId) => void handleStop(turnId)}
         onCheckStatus={() => void handleCheckStatus()}
         onRestoreDraft={() => {

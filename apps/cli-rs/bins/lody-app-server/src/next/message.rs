@@ -212,7 +212,11 @@ fn stream_visible_item(role: &str, item: &Value, sink: &mut BodyStream) {
                 sink.push_part(text);
             }
         }
-        "image" => stream_media_label("image", item.get("name"), sink),
+        "image" => stream_media_label(
+            "image",
+            item.get("fileName").or_else(|| item.get("name")),
+            sink,
+        ),
         "image_group" => {
             if let Some(images) = item.get("images").and_then(Value::as_array) {
                 for img in images {
@@ -220,7 +224,7 @@ fn stream_visible_item(role: &str, item: &Value, sink: &mut BodyStream) {
                 }
             }
         }
-        "file" => stream_media_label(
+        "file" | "local_attachment" => stream_media_label(
             "file",
             item.get("fileName").or_else(|| item.get("name")),
             sink,

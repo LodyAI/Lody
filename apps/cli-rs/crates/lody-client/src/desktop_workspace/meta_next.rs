@@ -25,6 +25,20 @@ pub struct NextMeta {
 }
 
 impl DesktopWindow {
+    /// Check an already open local workspace without connecting, switching the
+    /// active workspace, or reading credentials for a remote.
+    pub fn next_local_read_only(&self, ws: &WorkspaceId) -> PortResult<bool> {
+        let runtime = self.runtime();
+        if !lody_ports::is_local_workspace_id(&ws.0) || !runtime.verified_plain_workspace(ws) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "local workspace required",
+            ));
+        }
+        self.require_attached(ws)?;
+        Ok(runtime.read_only_offline() || runtime.workspace_read_only_for(ws))
+    }
+
     /// Acquires a shared [`NextMeta`] handle backed by the workspace's live Meta observation.
     pub async fn next_meta(self: &Arc<Self>, ws: &WorkspaceId) -> PortResult<NextMeta> {
         self.require_attached(ws)?;
@@ -70,6 +84,12 @@ impl NextMeta {
     /// Returns whether both handles observe the same shared workspace Meta source.
     pub fn same_source(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    /// Whether this window can still read its existing local projection.
+    pub fn is_ready(&self) -> bool {
+        let state = self.shared.state.lock();
+        state.initialized && check_open(&state, &self.cancel, &self.shared.cancel).is_ok()
     }
 
     /// Returns the current monotonic projection revision.

@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+mod local_input;
+
 /// Where a human CLI `session chat` / `session stop` turn must be routed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionStorageKind {
@@ -36,9 +38,19 @@ pub struct LocalRoostSubmission<'a> {
     workspace: &'a WorkspaceId,
     session: &'a SessionId,
     permit: tokio::sync::OwnedMutexGuard<()>,
+    frozen: Option<Value>,
+    blocks: Vec<Value>,
 }
 
 impl LocalRoostSubmission<'_> {
+    /// Only the trusted local service supplies these resolved values. A
+    /// renderer submits a manifest and cannot supply an execution config.
+    pub fn bind_local_input(mut self, config: Value, blocks: Vec<Value>) -> Self {
+        self.frozen = Some(config);
+        self.blocks = blocks;
+        self
+    }
+
     pub async fn send(
         self,
         caller: &VerifiedPrincipal,
@@ -46,7 +58,7 @@ impl LocalRoostSubmission<'_> {
         turn: &TurnId,
         text: &str,
     ) -> PortResult<AppResponse> {
-        if text.trim().is_empty() || turn.0.is_empty() {
+        if (text.trim().is_empty() && self.blocks.is_empty()) || turn.0.is_empty() {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 "missing turn or text",
@@ -62,7 +74,7 @@ impl LocalRoostSubmission<'_> {
                 None,
                 None,
                 Vec::new(),
-                Some((machine, self.permit)),
+                Some((machine, self)),
             )
             .await
     }
@@ -122,7 +134,7 @@ impl DaemonRuntime {
         machine: &MachineId,
         ws: &WorkspaceId,
         meta: &LoroMetaSessionInfo,
-    ) -> PortResult<()> {
+    ) -> PortResult<Value> {
         let owned = matches!(caller, VerifiedPrincipal::LocalHost{account_id:Some(uid),..}
             if !uid.0.is_empty() && meta.owner_user_id.as_deref()==Some(uid.0.as_str()));
         if !owned
@@ -168,7 +180,29 @@ impl DaemonRuntime {
                 "local runner unavailable",
             ));
         }
-        Ok(())
+        let mut config = json!({"cliType":meta.cli_type, "agentType":meta.agent_type});
+        if let Some(id) = meta
+            .agent_config_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        {
+            config["agentConfigId"] = json!(id);
+        }
+        for key in ["modelId", "modeId"] {
+            if let Some(id) = fields
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+            {
+                config[key] = json!(id);
+            }
+        }
+        if let Some(options) = fields.get("configOptionValues").and_then(Value::as_object)
+            && !options.is_empty()
+        {
+            config["configOptionValues"] = json!(options);
+        }
+        Ok(config)
     }
 
     /// Serialize receipt lookup through local publication, across windows.
@@ -186,6 +220,8 @@ impl DaemonRuntime {
             workspace,
             session,
             permit,
+            frozen: None,
+            blocks: Vec::new(),
         }
     }
 
@@ -200,22 +236,10 @@ impl DaemonRuntime {
         if turn.0.trim().is_empty() {
             return Err(PortError::new(PortErrorKind::InvalidInput, "missing turn"));
         }
-        let dp = self
-            .data_plane
-            .as_ref()
-            .ok_or_else(|| PortError::capability_unavailable("local data plane"))?;
-        let meta = dp
-            .read_session_meta_entry(ws, &sid.0)?
-            .ok_or_else(|| PortError::with_code(ErrorCode::SessionNotFound, "session not found"))?;
-        self.require_local_roost(caller, machine, ws, &meta)?;
-        let runner = self
-            .loro_runner
-            .as_ref()
-            .ok_or_else(|| PortError::capability_unavailable("local runner"))?;
-        let out = runner
-            .cancel_session_targeted(ws, &sid.0, Some(&turn.0), None, None, false)
-            .await?;
-        Ok(out.applied)
+        self.local_roost_submission(ws, sid)
+            .await
+            .stop(caller, machine, turn)
+            .await
     }
 
     /// Admits a human CLI `session chat` turn into the shared data plane (Roost/Loro) so the
@@ -231,7 +255,7 @@ impl DaemonRuntime {
         mode_id: Option<String>,
         model_id: Option<String>,
         mcp_server_ids: Vec<String>,
-        local_roost: Option<(&MachineId, tokio::sync::OwnedMutexGuard<()>)>,
+        local_roost: Option<(&MachineId, LocalRoostSubmission<'_>)>,
     ) -> PortResult<AppResponse> {
         if !matches!(caller, VerifiedPrincipal::LocalHost { .. }) {
             return Err(PortError::new(
@@ -262,13 +286,9 @@ impl DaemonRuntime {
                 "session no longer belongs to this runner",
             ));
         }
-        if let Some((machine, _)) = &local_roost {
-            self.require_local_roost(caller, machine, workspace_id, &meta)?;
-        }
         if meta.is_archived {
             return Err(PortError::session_archived(&session_id.0));
         }
-        self.tonbo_hold.mark_activity("user-turn");
         let is_roost = meta.history_backend.as_deref() == Some("roost");
         let now_ms = self.deps.clock.now_epoch_ms().as_i64();
         let timestamp = self.deps.clock.now_iso_utc();
@@ -294,8 +314,18 @@ impl DaemonRuntime {
                 Value::Array(mcp_server_ids.into_iter().map(Value::String).collect()),
             );
         }
-        let input_config = Value::Object(cfg);
+        let (input_config, items, permit) = match local_roost {
+            Some((machine, submission)) => {
+                let config = self.require_local_roost(caller, machine, workspace_id, &meta)?;
+                let config =
+                    local_input::bind(config, submission.frozen, prompt, submission.blocks)?;
+                let items = config.get("inputBlocks").and_then(Value::as_array).cloned();
+                (config, items, Some(submission.permit))
+            }
+            None => (Value::Object(cfg), None, None),
+        };
         let trust = self.e2ee_gateway.trust_port();
+        self.tonbo_hold.mark_activity("user-turn");
         let e2ee_intent = crate::machine_input_intent::maybe_sign_machine_turn_input(
             self.deps.engine.as_ref(),
             trust.as_ref(),
@@ -319,7 +349,6 @@ impl DaemonRuntime {
         // Dropping the IPC future cannot cancel an in-progress disk write.
         // Carry the permit and all post-commit work into the same worker so
         // the next lookup cannot run between the append and the Meta update.
-        let permit = local_roost.map(|(_, guard)| guard);
         let runtime = self.clone();
         tokio::task::spawn_blocking(move || {
             dp_write.mutate_loro_session_doc(
@@ -332,7 +361,7 @@ impl DaemonRuntime {
                     author: None,
                     status: "pending".to_string(),
                     text: prompt_owned,
-                    items: None,
+                    items,
                     input_config,
                     timestamp,
                     e2ee_intent,

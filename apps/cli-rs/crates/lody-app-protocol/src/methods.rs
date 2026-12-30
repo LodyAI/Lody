@@ -14,6 +14,7 @@ pub const METHOD_HOST_KEK_WRAP: &str = "host/kek-wrap";
 pub const METHOD_HOST_KEK_UNWRAP: &str = "host/kek-unwrap";
 pub const METHOD_HOST_PASSKEY_ASSERT: &str = "host/passkey-assert";
 pub const METHOD_HOST_RECOVERY_FILE_DIALOG: &str = "host/recovery-file-dialog";
+pub const METHOD_HOST_TAKE_PROJECT_DIRECTORY: &str = "host/take-project-directory";
 pub const METHOD_HOST_AUTH_TOKEN: &str = "host/auth-token";
 pub const METHOD_HOST_PREEMPTED: &str = "host/preempted";
 
@@ -58,6 +59,7 @@ pub const APP_SERVER_UI_FORBIDDEN_METHODS: &[&str] = &[
     METHOD_HOST_KEK_UNWRAP,
     METHOD_HOST_PASSKEY_ASSERT,
     METHOD_HOST_RECOVERY_FILE_DIALOG,
+    METHOD_HOST_TAKE_PROJECT_DIRECTORY,
     METHOD_HOST_AUTH_TOKEN,
     METHOD_E2EE_READ_KEK,
     METHOD_E2EE_UNWRAP_KEK,
@@ -289,6 +291,14 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         summary: "Server->DesktopHost reverse request to open a native save/open file dialog for a recovery file.",
     },
     MethodDescriptor {
+        method: METHOD_HOST_TAKE_PROJECT_DIRECTORY,
+        direction: MethodDirection::ServerToClientRequest,
+        allowed_roles: &[ClientRole::DesktopHost],
+        params_type: "HostTakeProjectDirectoryParams",
+        result_type: Some("HostTakeProjectDirectoryResult"),
+        summary: "Consume a single folder selection from the originating Desktop Next window.",
+    },
+    MethodDescriptor {
         method: METHOD_HOST_AUTH_TOKEN,
         direction: MethodDirection::ServerToClientRequest,
         allowed_roles: &[ClientRole::DesktopHost],
@@ -414,6 +424,21 @@ pub struct HostRecoveryFileDialogResult {
     pub canceled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
+}
+
+/// Only the server supplies the authenticated UiClient connection ID.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostTakeProjectDirectoryParams {
+    pub connection_id: String,
+    pub ticket: String,
+}
+
+/// Host-only response. This path must never be forwarded to the renderer.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostTakeProjectDirectoryResult {
+    pub directory: String,
 }
 
 /// `host/auth-token` (Server -> DesktopHost) parameters.

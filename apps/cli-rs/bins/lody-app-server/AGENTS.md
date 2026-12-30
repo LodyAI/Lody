@@ -10,6 +10,7 @@ Root `AGENTS.md` and [`apps/cli-rs/AGENTS.md`](../../AGENTS.md) also apply.
 - Reject `host/*`, `e2ee/*`, `pairing/*`, `recovery/*`, key-custody, and key-exporting actions on `UiClient` through `is_app_server_ui_forbidden_method` and `authorize_e2ee_action`.
 
 - Keep the experimental `desktop-next` commands on the authenticated `UiClient` connection. Derive the local owner and machine from the active daemon, bind watches and cursors to that window, and release them when the connection closes. Never let the renderer choose a storage path or executable.
+- For project registration, redeem a single-use native folder selection through `host/take-project-directory` with the server-assigned connection ID. Keep the selected path out of UI replies.
 - Share list indexes only across windows with the same owner and live Meta source. Recheck visibility for every changed session and rebuild from a fresh snapshot on a gap. Keep cursors local to the requesting window and query.
 
 ## `desktop_window()` fail-closed guarantee

@@ -81,7 +81,7 @@ fn validate_page_args(
     }
 }
 
-async fn authorize_local_plaintext_check(
+pub(super) async fn authorize_local_plaintext_check(
     window: &DesktopWindow,
     ws: &WorkspaceId,
     sid: &SessionId,
@@ -112,7 +112,7 @@ async fn authorize_local_plaintext_check(
     Ok(())
 }
 
-async fn authorize_local_session(
+pub(super) async fn authorize_local_session(
     window: &DesktopWindow,
     ws: &WorkspaceId,
     sid: &SessionId,

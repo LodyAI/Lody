@@ -1,4 +1,4 @@
-import { useState, type RefObject } from 'react'
+import { useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import type { Client, Page, Row } from './client'
 import {
   asSessionDetail,
@@ -9,6 +9,9 @@ import {
 } from './helpers'
 import { formatRelativeTime, type Copy } from './i18n'
 import { NewSession } from './NewSession'
+import { SessionActionError, SessionActions } from './SessionActions'
+import { projectSessionEdits, sessionActions, type SessionEdits } from './session-actions'
+import { WorkspaceTools } from './WorkspaceTools'
 
 interface SessionSidebarProps {
   client: Client | null
@@ -25,6 +28,7 @@ interface SessionSidebarProps {
   onRetryList: () => void
   selectedSessionId: string | null
   onCreated: (sessionId: string) => void
+  onManaged: (sessionId: string) => void
   onSearchChange: (value: string) => void
   onArchivedToggle: () => void
   onSortChange: (sort: SessionSort) => void
@@ -51,6 +55,7 @@ export function SessionSidebar({
   onRetryList,
   selectedSessionId,
   onCreated,
+  onManaged,
   onSearchChange,
   onArchivedToggle,
   onSortChange,
@@ -62,14 +67,37 @@ export function SessionSidebar({
   onOpenSelected
 }: SessionSidebarProps) {
   const [creatingOpen, setCreatingOpen] = useState(false)
+  const [edits, setEdits] = useState<SessionEdits>(() => new Map())
+  const actions = useRef<ReturnType<typeof sessionActions> | null>(null)
+  const managed = useRef(onManaged)
+  useLayoutEffect(() => {
+    managed.current = onManaged
+  }, [onManaged])
+  useLayoutEffect(() => {
+    setEdits(new Map())
+    if (!client) return
+    const active = sessionActions(client.manage, setEdits, (id) => managed.current(id))
+    actions.current = active
+    return () => {
+      active.dispose()
+      actions.current = null
+    }
+  }, [client])
+  useLayoutEffect(() => {
+    actions.current?.observed()
+  }, [listPage])
   // Position::Tail returns the list in reverse display order; reverse for newest / title A first.
-  const orderedRows: Row[] = listPage ? [...listPage.items].reverse() : []
+  const orderedRows: Row[] = projectSessionEdits(
+    listPage ? [...listPage.items].reverse() : [],
+    edits
+  )
   const sections = groupSessionRows(orderedRows, group, copy)
   const hasPrev = Boolean(listPage?.after)
   const hasNext = Boolean(listPage?.before)
   const showFooter = hasPrev || hasNext
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+    if (event.defaultPrevented) return
     if (event.target instanceof HTMLElement && event.target.closest('.nx-new-form')) {
       if (event.key === 'Escape') {
         event.preventDefault()
@@ -251,32 +279,69 @@ export function SessionSidebar({
                     )
                   : ''
                 const projectText = detail?.projectName?.trim() || ''
+                const edit = edits.get(row.id)
                 return (
-                  <button
-                    key={row.id}
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    data-testid="next-session"
-                    data-session-id={row.id}
-                    className="nx-session-item nx-focusable"
-                    onClick={() => onSelectSession(row.id)}
-                  >
-                    <div className="nx-session-top">
-                      <span
-                        className="nx-status-dot"
-                        data-tone={statusTone(detail?.status)}
-                        aria-hidden="true"
+                  <div key={row.id}>
+                    <SessionActions
+                      client={client}
+                      copy={copy}
+                      row={row}
+                      edit={edit}
+                      onAction={(command) => void actions.current?.apply(command)}
+                    >
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        data-testid="next-session"
+                        data-session-id={row.id}
+                        data-pinned={Boolean(detail?.isPinned)}
+                        data-unread={Boolean(detail?.unread)}
+                        className="nx-session-item nx-focusable"
+                        onClick={() => onSelectSession(row.id)}
+                      >
+                        <div className="nx-session-top">
+                          <span
+                            className="nx-status-dot"
+                            data-tone={statusTone(detail?.status)}
+                            aria-hidden="true"
+                          />
+                          <span className="nx-session-title">{title}</span>
+                          {detail?.isPinned ? (
+                            <svg
+                              width="12"
+                              height="12"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.3"
+                              viewBox="0 0 16 16"
+                              className="nx-pin-icon"
+                              aria-hidden="true"
+                            >
+                              <path
+                                d="M7 2h7v7l-1.5-1.5-3 3v2L3.5 6.5h2l3-3L7 2ZM6.5 9.5 2 14"
+                                strokeLinejoin="round"
+                              />
+                            </svg>
+                          ) : null}
+                          {timeText ? <span className="nx-session-time">{timeText}</span> : null}
+                        </div>
+                        {projectText && group !== 'project' ? (
+                          <div className="nx-session-meta">
+                            <span className="nx-session-project">{projectText}</span>
+                          </div>
+                        ) : null}
+                      </button>
+                    </SessionActions>
+                    {edit?.state === 'failed' ? (
+                      <SessionActionError
+                        copy={copy}
+                        edit={edit}
+                        retry={() => void actions.current?.apply(edit.command)}
+                        dismiss={() => actions.current?.dismiss(row.id)}
                       />
-                      <span className="nx-session-title">{title}</span>
-                      {timeText ? <span className="nx-session-time">{timeText}</span> : null}
-                    </div>
-                    {projectText && group !== 'project' ? (
-                      <div className="nx-session-meta">
-                        <span className="nx-session-project">{projectText}</span>
-                      </div>
                     ) : null}
-                  </button>
+                  </div>
                 )
               })}
             </div>
@@ -306,6 +371,15 @@ export function SessionSidebar({
           </button>
         </div>
       ) : null}
+
+      <WorkspaceTools
+        client={client}
+        sessionId={selectedSessionId}
+        copy={copy}
+        onChange={() => {
+          if (selectedSessionId) managed.current(selectedSessionId)
+        }}
+      />
     </aside>
   )
 }

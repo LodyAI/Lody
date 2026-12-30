@@ -221,6 +221,16 @@ pub(super) fn header(id: &str, obj: &Map<String, Value>) -> Option<Message> {
             Some(other) => truncate_utf8(other, MAX_STATUS_BYTES),
         }
     };
+    // An explicit null opts out of unread badges for quiet agent turns.
+    let unread = obj
+        .get("unreadMessageAt")
+        .or_else(|| obj.get("lastMessageAt"))
+        .and_then(Value::as_f64)
+        .is_some_and(|at| {
+            obj.get("lastReadAt")
+                .and_then(Value::as_f64)
+                .is_none_or(|read| at > read)
+        });
     let created_at = parse_timestamp_ms(obj.get("createdAt")).unwrap_or(0);
     let updated_at = parse_timestamp_ms(obj.get("lastMessageAt"))
         .or_else(|| parse_timestamp_ms(obj.get("updatedAt")))
@@ -245,6 +255,11 @@ pub(super) fn header(id: &str, obj: &Map<String, Value>) -> Option<Message> {
             created_at,
             status,
             archived,
+            is_pinned: obj
+                .get("isPinned")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            unread,
             active_turn_id: active_turn_raw.map(|t| truncate_utf8(t, MAX_ID_BYTES)),
         }),
     })
@@ -277,6 +292,7 @@ pub(super) fn order(a: &Message, b: &Message, sort: SessionSort, group: SessionG
             project_name: pa,
             updated_at: ua,
             created_at: ca,
+            is_pinned: pinned_a,
             ..
         }),
         Some(RowDetail::Session {
@@ -285,6 +301,7 @@ pub(super) fn order(a: &Message, b: &Message, sort: SessionSort, group: SessionG
             project_name: pb,
             updated_at: ub,
             created_at: cb,
+            is_pinned: pinned_b,
             ..
         }),
     ) = (&a.detail, &b.detail)
@@ -302,6 +319,7 @@ pub(super) fn order(a: &Message, b: &Message, sort: SessionSort, group: SessionG
         SessionGroup::Status => (status_rank(sa), sa).cmp(&(status_rank(sb), sb)),
     };
     grouping
+        .then_with(|| pinned_b.cmp(pinned_a))
         .then_with(|| match sort {
             SessionSort::Updated => ub.cmp(ua),
             SessionSort::Created => cb.cmp(ca),
@@ -632,6 +650,7 @@ mod tests {
             status,
             archived,
             active_turn_id,
+            ..
         }) = msg.detail
         else {
             panic!("expected session detail");
@@ -686,6 +705,8 @@ mod tests {
                     created_at: crt,
                     status: status.to_string(),
                     archived: status == "archived",
+                    is_pinned: false,
+                    unread: false,
                     active_turn_id: None,
                 }),
             };
@@ -1113,6 +1134,135 @@ mod tests {
             q(&mut catalog, &alpha_f)?,
             (4, 4, vec!["s-1".into(), "s-2".into()])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pin_stays_within_groups_and_unread_respects_quiet_turns_and_read_receipts()
+    -> Result<(), Error> {
+        let flags = |msg: &Message| match msg.detail {
+            Some(RowDetail::Session {
+                is_pinned, unread, ..
+            }) => (is_pinned, unread),
+            _ => panic!("expected session detail"),
+        };
+        let ids = |view: &View| -> Result<Vec<String>, Error> {
+            Ok(view
+                .rows
+                .page(None, true, 10)?
+                .into_iter()
+                .map(|(m, _, _)| m.id.0)
+                .collect())
+        };
+
+        let a1 = session_meta("A older", Some("alpha"), "idle", 100, 100, false);
+        let a2 = session_meta("A newer", Some("alpha"), "idle", 200, 200, false);
+        let r1 = session_meta("Running", Some("alpha"), "running", 50, 50, false);
+        let z1 = session_meta("Z newest", Some("zeta"), "idle", 300, 300, false);
+
+        let mut catalog = Catalog::default();
+        assert_eq!(
+            catalog.advance(
+                1,
+                vec![
+                    ("s-a1".into(), Candidate::new("s-a1", &a1)),
+                    ("s-a2".into(), Candidate::new("s-a2", &a2)),
+                    ("s-r1".into(), Candidate::new("s-r1", &r1)),
+                    ("s-z1".into(), Candidate::new("s-z1", &z1)),
+                ],
+            ),
+            4
+        );
+
+        let proj = (SessionSort::Updated, SessionGroup::Project);
+        let stat = (SessionSort::Updated, SessionGroup::Status);
+        assert_eq!(
+            ids(catalog.select(empty_filter(), proj.0, proj.1)?.0)?,
+            vec!["s-a2", "s-a1", "s-r1", "s-z1"]
+        );
+        assert_eq!(
+            ids(catalog.select(empty_filter(), stat.0, stat.1)?.0)?,
+            vec!["s-r1", "s-z1", "s-a2", "s-a1"]
+        );
+
+        // Pinning keeps each row inside its project/status group and moves it to the top of it.
+        let mut z1_pinned = z1.clone();
+        z1_pinned.insert("isPinned".into(), json!(true));
+        let mut a1_pinned = a1.clone();
+        a1_pinned.insert("isPinned".into(), json!(true));
+        assert_eq!(
+            catalog.advance(
+                2,
+                vec![
+                    ("s-z1".into(), Candidate::new("s-z1", &z1_pinned)),
+                    ("s-a1".into(), Candidate::new("s-a1", &a1_pinned)),
+                ],
+            ),
+            2
+        );
+        let (pv, _) = catalog.select(empty_filter(), proj.0, proj.1)?;
+        assert_eq!(pv.revision, 2);
+        assert_eq!(ids(pv)?, vec!["s-a1", "s-a2", "s-r1", "s-z1"]);
+        let pinned_z = pv
+            .rows
+            .page(None, true, 10)?
+            .into_iter()
+            .find(|(m, _, _)| m.id.0 == "s-z1")
+            .expect("s-z1")
+            .0;
+        assert!(flags(&pinned_z).0);
+        let (sv, _) = catalog.select(empty_filter(), stat.0, stat.1)?;
+        assert_eq!(sv.revision, 2);
+        assert_eq!(ids(sv)?, vec!["s-r1", "s-z1", "s-a1", "s-a2"]);
+
+        // Unpinning restores update order and advances the cached view revision.
+        assert_eq!(
+            catalog.advance(3, vec![("s-a1".into(), Candidate::new("s-a1", &a1))]),
+            1
+        );
+        let (pv, _) = catalog.select(empty_filter(), proj.0, proj.1)?;
+        assert_eq!(pv.revision, 3);
+        assert_eq!(ids(pv)?, vec!["s-a2", "s-a1", "s-r1", "s-z1"]);
+
+        // Explicit null unreadMessageAt suppresses unread badges for quiet turns.
+        let mut quiet = session_meta("Quiet", Some("alpha"), "idle", 2_000, 100, false);
+        quiet.insert("unreadMessageAt".into(), Value::Null);
+        quiet.insert("lastReadAt".into(), json!(1_000));
+        assert!(!flags(&row("s-q", &quiet, &empty_filter()).expect("quiet row")).1);
+
+        // Missing unreadMessageAt falls back to lastMessageAt until lastReadAt catches up.
+        let mut fallback = session_meta("Fallback", Some("alpha"), "idle", 2_000, 100, false);
+        fallback.remove("unreadMessageAt");
+        assert!(flags(&row("s-u", &fallback, &empty_filter()).expect("unread row")).1);
+        fallback.insert("lastReadAt".into(), json!(1_999));
+        assert_eq!(
+            catalog.advance(4, vec![("s-u".into(), Candidate::new("s-u", &fallback))]),
+            1
+        );
+        let read_check = |c: &mut Catalog| -> Result<bool, Error> {
+            let (v, _) = c.select(empty_filter(), proj.0, proj.1)?;
+            let row = v
+                .rows
+                .page(None, true, 10)?
+                .into_iter()
+                .find(|(m, _, _)| m.id.0 == "s-u")
+                .expect("s-u")
+                .0;
+            Ok(flags(&row).1)
+        };
+        assert!(read_check(&mut catalog)?);
+        fallback.insert("lastReadAt".into(), json!(2_000));
+        assert_eq!(
+            catalog.advance(5, vec![("s-u".into(), Candidate::new("s-u", &fallback))]),
+            1
+        );
+        assert!(!read_check(&mut catalog)?);
+
+        // Explicit unreadMessageAt newer than lastReadAt lights up and clears once read.
+        fallback.insert("unreadMessageAt".into(), json!(2_500));
+        assert!(flags(&row("s-u", &fallback, &empty_filter()).expect("re-unread row")).1);
+        fallback.insert("lastReadAt".into(), json!(2_500));
+        assert!(!flags(&row("s-u", &fallback, &empty_filter()).expect("cleared row")).1);
         Ok(())
     }
 }

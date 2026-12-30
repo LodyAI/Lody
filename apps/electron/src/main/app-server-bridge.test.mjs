@@ -34,6 +34,7 @@ import {
 import { LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION } from '@lody/shared/local-loro-data-plane'
 import {
   UI_CLIENT_ALLOWED_E2EE_ACTIONS,
+  authorizeUiClientNotification,
   authorizeUiClientRpc,
   isWorkspaceAuthorizedForScope,
   startAppServerBridgeRuntime
@@ -478,7 +479,10 @@ void test('app-server-bridge drives real socket.pause/resume and single drain li
     })
   )
   try {
-    await parentPort.waitForMessage((m) => m.type === 'bridge:window-ready' && m.windowId === 10)
+    const ready = await parentPort.waitForMessage(
+      (m) => m.type === 'bridge:window-ready' && m.windowId === 10
+    )
+    assert.equal(ready.assignedConnectionId, 'c-1')
 
     let serverSeq = 2
     for (let i = 0; i < 16; i += 1) {
@@ -2887,4 +2891,280 @@ void test('non-JSON payloads (BigInt and cyclic objects) fail locally in AppServ
   })
   assert.equal(okReply.echoMethod, METHOD_CLIENT_EXECUTE)
   assert.equal(appServer.receivedRpcs.filter((r) => r.method === METHOD_CLIENT_EXECUTE).length, 1)
+})
+
+void test('next build restricts UiClient to closed next* actions and next events while preserving handshake and nextAttach', async (t) => {
+  const localScope = {
+    accountId: 'acc-1',
+    workspaceIds: [LOCAL_WORKSPACES_SCOPE],
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  }
+  const emptyScope = { ...localScope, workspaceIds: [] }
+  const nextCmd = (action, payload = {}, extra = {}) => ({
+    command: {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      schema_version: 1,
+      action,
+      payload,
+      ...extra
+    }
+  })
+
+  // nextAttach is allowed without workspaceId for a non-empty scope, denied for an empty scope.
+  assert.deepEqual(
+    authorizeUiClientRpc(METHOD_CLIENT_EXECUTE, nextCmd('nextAttach'), localScope, true),
+    { ok: true, workspaceId: undefined }
+  )
+  assert.equal(
+    authorizeUiClientRpc(METHOD_CLIENT_EXECUTE, nextCmd('nextAttach'), emptyScope, true).ok,
+    false
+  )
+
+  // Closed next* prefix permits dispatched next actions without a per-action allowlist.
+  for (const action of ['nextCall', 'nextManage', 'nextDrafts', 'nextBlocks', 'nextClose']) {
+    assert.deepEqual(
+      authorizeUiClientRpc(
+        METHOD_CLIENT_EXECUTE,
+        nextCmd(action, { workspaceId: 'lw_1' }),
+        localScope,
+        true
+      ),
+      { ok: true, workspaceId: 'lw_1' }
+    )
+    assert.equal(
+      authorizeUiClientRpc(METHOD_CLIENT_EXECUTE, nextCmd(action, {}), localScope, true).ok,
+      false,
+      `expected ${action} without workspaceId to be rejected`
+    )
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_CLIENT_EXECUTE,
+        nextCmd(action, { workspaceId: 'ws-cloud' }),
+        localScope,
+        true
+      ).ok,
+      false,
+      `expected ${action} outside scope to be rejected`
+    )
+  }
+
+  // Reject legacy desktopWorkspace, malformed next names, e2ee, other domains, and non-execute methods.
+  for (const action of [
+    'available',
+    'roostReadTurns',
+    'ping',
+    'next',
+    'NextAttach',
+    ' nextAttach',
+    'next_foo',
+    'next-foo'
+  ]) {
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_CLIENT_EXECUTE,
+        nextCmd(action, { workspaceId: 'lw_1' }),
+        localScope,
+        true
+      ).ok,
+      false,
+      `expected next build to reject action '${action}'`
+    )
+  }
+  assert.equal(
+    authorizeUiClientRpc(
+      METHOD_CLIENT_EXECUTE,
+      { command: { domain: 'e2ee', action: 'desktop_status', workspace_id: 'lw_1', payload: {} } },
+      localScope,
+      true
+    ).ok,
+    false
+  )
+  assert.equal(
+    authorizeUiClientRpc(
+      METHOD_CLIENT_EXECUTE,
+      {
+        command: {
+          domain: 'extended',
+          namespace: 'today',
+          action: 'nextOpen',
+          payload: { workspaceId: 'lw_1' }
+        }
+      },
+      localScope,
+      true
+    ).ok,
+    false
+  )
+  for (const [method, params] of [
+    ['terminal/list', { sessionId: 's1' }],
+    ['local-project/read', { request: { type: 'local-project/list-dir', workspaceId: 'lw_1' } }],
+    ['loro/is-connected', undefined],
+    ['loro/subscribe', undefined],
+    ['loro/send', { type: 'sync', workspaceId: 'lw_1' }],
+    [METHOD_INITIALIZE, {}]
+  ]) {
+    assert.equal(
+      authorizeUiClientRpc(method, params, localScope, true).ok,
+      false,
+      `expected next build to reject method '${method}'`
+    )
+  }
+
+  // Normal build retains legacy behavior.
+  assert.equal(
+    authorizeUiClientRpc(
+      METHOD_CLIENT_EXECUTE,
+      nextCmd('available', { workspaceId: 'lw_1' }),
+      localScope,
+      false
+    ).ok,
+    true
+  )
+  assert.equal(
+    authorizeUiClientRpc(
+      METHOD_CLIENT_EXECUTE,
+      { command: { domain: 'e2ee', action: 'desktop_status', workspace_id: 'lw_1', payload: {} } },
+      localScope,
+      false
+    ).ok,
+    true
+  )
+  assert.equal(
+    authorizeUiClientRpc(
+      'local-project/read',
+      { request: { type: 'local-project/list-dir', workspaceId: 'lw_1' } },
+      localScope,
+      false
+    ).ok,
+    true
+  )
+
+  // Notification filter permits only desktop-workspace/event channel 'next' for authorized workspaces.
+  assert.equal(
+    authorizeUiClientNotification(
+      METHOD_DESKTOP_WORKSPACE_EVENT,
+      { channel: 'next', payload: { workspaceId: 'lw_1', scopeId: 1, notice: {} } },
+      localScope,
+      true
+    ),
+    true
+  )
+  for (const [method, params] of [
+    [METHOD_DESKTOP_WORKSPACE_EVENT, { channel: 'e2ee', payload: { workspaceId: 'lw_1' } }],
+    [METHOD_DESKTOP_WORKSPACE_EVENT, { channel: 'doc', payload: { workspaceId: 'lw_1' } }],
+    [METHOD_DESKTOP_WORKSPACE_EVENT, { channel: 'flock', payload: { workspaceId: 'lw_1' } }],
+    [METHOD_DESKTOP_WORKSPACE_EVENT, { workspaceId: 'lw_1', kind: 'meta_changed' }],
+    [METHOD_DESKTOP_WORKSPACE_EVENT, { channel: 'next', payload: { scopeId: 1 } }],
+    [METHOD_DESKTOP_WORKSPACE_EVENT, { channel: 'next', payload: { workspaceId: 'ws-cloud' } }],
+    ['loro/event', { workspaceId: 'lw_1' }],
+    ['terminal/event', { type: 'output' }]
+  ]) {
+    assert.equal(
+      authorizeUiClientNotification(method, params, localScope, true),
+      false,
+      `expected next build to drop notification ${method} ${JSON.stringify(params)}`
+    )
+  }
+
+  // End-to-end runtime check: handshake still succeeds, only next* RPCs and next events pass.
+  const server = makeFakeUdsServer()
+  await server.start()
+  t.after(() => server.close())
+
+  const parentPort = new MockParentPort()
+  const runtime = startAppServerBridgeRuntime({ parentPort, isNextBuild: true })
+  t.after(() => runtime.shutdown('test_cleanup'))
+
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ipc-ready')
+  parentPort.deliver({
+    type: 'bridge:configure',
+    endpoint: server.sockPath,
+    uiToken: 'ui-next-token',
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  })
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ready')
+
+  const pair = new MockPortPair()
+  const client = new AppServerBridgeClient()
+  t.after(() => client.close('test_done'))
+  const notes = []
+  client.onNotification((ev) => notes.push(ev))
+  client.attachPort(pair.port1)
+  const ready = new Promise((resolve) => client.onReady(resolve))
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 901,
+      scope: localScope
+    },
+    [pair.port2]
+  )
+  await ready
+  const sock = server.getSockets()[0]
+  assert.ok(sock)
+
+  const attachReply = await client.request(METHOD_CLIENT_EXECUTE, nextCmd('nextAttach'))
+  assert.equal(attachReply.echoMethod, METHOD_CLIENT_EXECUTE)
+  const callReply = await client.request(
+    METHOD_CLIENT_EXECUTE,
+    nextCmd('nextCall', { workspaceId: 'lw_1', data: {} })
+  )
+  assert.equal(callReply.echoMethod, METHOD_CLIENT_EXECUTE)
+
+  await assert.rejects(
+    client.request(METHOD_CLIENT_EXECUTE, nextCmd('available', { workspaceId: 'lw_1' })),
+    (err) => err.code === -32002
+  )
+  await assert.rejects(
+    client.request(METHOD_CLIENT_EXECUTE, {
+      command: { domain: 'e2ee', action: 'desktop_status', workspace_id: 'lw_1', payload: {} }
+    }),
+    (err) => err.code === -32002
+  )
+  await assert.rejects(
+    client.request('local-project/read', {
+      request: { type: 'local-project/list-dir', workspaceId: 'lw_1' }
+    }),
+    (err) => err.code === -32002
+  )
+
+  assert.deepEqual(
+    server.receivedRpcs
+      .filter((r) => r.method === METHOD_CLIENT_EXECUTE)
+      .map((r) => r.params.command.action),
+    ['nextAttach', 'nextCall']
+  )
+
+  server.sendNotification(sock, METHOD_DESKTOP_WORKSPACE_EVENT, {
+    channel: 'e2ee',
+    payload: { workspaceId: 'lw_1', secret: 'denied' }
+  })
+  server.sendNotification(sock, METHOD_DESKTOP_WORKSPACE_EVENT, {
+    channel: 'next',
+    payload: { workspaceId: 'ws-cloud', scopeId: 1 }
+  })
+  server.sendNotification(sock, METHOD_DESKTOP_WORKSPACE_EVENT, {
+    channel: 'next',
+    payload: { workspaceId: 'lw_1', scopeId: 1, notice: { method: 'view/changed' } }
+  })
+
+  const waitUntil = async (pred) => {
+    const deadline = Date.now() + 2000
+    while (!pred() && Date.now() < deadline) {
+      await new Promise((r) => setImmediate(r))
+    }
+  }
+  await waitUntil(() => notes.length >= 1)
+  assert.deepEqual(notes, [
+    {
+      method: METHOD_DESKTOP_WORKSPACE_EVENT,
+      params: {
+        channel: 'next',
+        payload: { workspaceId: 'lw_1', scopeId: 1, notice: { method: 'view/changed' } }
+      }
+    }
+  ])
 })

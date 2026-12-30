@@ -1,3 +1,5 @@
+import { checkNextWorkspaceTools } from './next-workspace-tools'
+import { checkNextSettings } from './next-settings'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -24,6 +26,13 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import { verifyAgentSettings } from './next-agents'
+import { verifyAttachments } from './next-attachments'
+import { verifyNewSessionDraft } from './next-composer'
+import { verifyNextProvider } from './next-provider'
+import { exerciseDrafts } from './next-drafts'
+import { verifyNextFiles } from './next-files'
+import { verifyNextProjectDialog } from './next-project-dialog'
 
 const execFileAsync = promisify(execFile)
 const executablePath = require('electron') as string
@@ -45,6 +54,8 @@ const LARGE_SESSION_ID = 'next-large'
 const LARGE_HISTORY_TITLE = 'Large history'
 const ARCHIVED_SESSION_TITLE = 'Session 59'
 const SEARCH_SESSION_TITLE = 'Session 05'
+const MANAGE_SESSION_ID = 'next-session-58'
+const MANAGE_SESSION_TITLE = 'Session 58'
 const OLDEST_MARKER = 'history-0000'
 const NEWEST_MARKER = 'history-0999'
 
@@ -103,6 +114,22 @@ function buildLocalEnv(
     LODY_SCRIPTED_ACP_BIN: scriptedAcpBin,
     ...extra
   }
+}
+
+function readSeedRepoDir(seedStdout: string): string {
+  const start = seedStdout.indexOf('{')
+  const end = seedStdout.lastIndexOf('}')
+  if (start >= 0 && end > start) {
+    try {
+      const parsed = JSON.parse(seedStdout.slice(start, end + 1)) as { repoDir?: unknown }
+      if (typeof parsed.repoDir === 'string' && parsed.repoDir.length > 0) {
+        return parsed.repoDir
+      }
+    } catch {
+      // Fall through to empty string.
+    }
+  }
+  return ''
 }
 
 function readWorkspaceIdFromText(text: string): string {
@@ -272,8 +299,37 @@ test('desktop next: local seeded history, list controls, two windows, streaming 
   runDesktop('seeded'))
 test('desktop next: cold open seeks the last page of 10,000 messages without replay', async () =>
   runDesktop('large'))
+test('desktop next: rename, archive and unarchive persist across windows and restart', async () =>
+  runDesktop('manage'))
+test('desktop next: queue, refresh, reorder, withdraw, stop, steer and interrupt-and-send', async () =>
+  runDesktop('s3'))
+test('desktop next: per-window drafts, project dialog and local files workflow', async () =>
+  runDesktop('tools'))
 
-async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
+test('desktop next: first-run directory selection and bundled provider setup', async () =>
+  runDesktop('blank'))
+
+type AcpEvent = {
+  pid: number
+  event: string
+  session_id?: string
+  mode?: string
+  marker?: string
+  outcome?: string
+  stop_reason?: string
+}
+
+async function readAcpEvents(tmpRoot: string): Promise<AcpEvent[]> {
+  const raw = await readFile(join(tmpRoot, 'data-aux', 'scripted-acp-events.jsonl'), 'utf8')
+  return raw
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as AcpEvent)
+}
+
+async function runDesktop(
+  fixture: 'empty' | 'seeded' | 'large' | 'manage' | 's3' | 'tools' | 'blank'
+) {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'lody-next-e2e-'))
   const dataDir = join(tmpRoot, 'data')
   const homeDir = join(tmpRoot, 'home')
@@ -379,7 +435,11 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
     await mkdir(homeDir, { recursive: true })
     await mkdir(profileDir, { recursive: true })
 
-    const seedEnv = buildLocalEnv(homeDir, dataDir, {})
+    const seedEnv = buildLocalEnv(
+      homeDir,
+      dataDir,
+      fixture === 'seeded' ? { LODY_SCRIPTED_NEXT_OPTIONS: '1' } : {}
+    )
     const seedResult = await execFileAsync(
       process.execPath,
       [
@@ -387,7 +447,9 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
         tsResolveHook,
         nextSeedScript,
         dataDir,
-        ...(fixture === 'seeded' ? [] : ['--' + fixture])
+        ...(fixture === 'seeded' || fixture === 'manage' || fixture === 's3' || fixture === 'tools'
+          ? []
+          : ['--' + fixture])
       ],
       {
         cwd: repoRoot,
@@ -424,59 +486,94 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
       LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE: '1'
     })
 
-    app = await _electron.launch({
-      executablePath,
-      cwd: electronDir,
-      env: electronEnv,
-      args: [
-        ...(process.platform === 'linux' && (process.env.CI || process.getuid?.() === 0)
-          ? ['--no-sandbox', '--disable-dev-shm-usage']
-          : []),
-        join(electronDir, 'out/main/index.js'),
-        '--user-data-dir=' + profileDir,
-        '--lang=en-US',
-        '--disable-background-networking',
-        '--no-proxy-server',
-        '--use-mock-keychain',
-        '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'
-      ]
-    })
+    const launchDesktopApp = async (): Promise<ElectronApplication> => {
+      const launched = await _electron.launch({
+        executablePath,
+        cwd: electronDir,
+        env: electronEnv,
+        args: [
+          ...(process.platform === 'linux' && (process.env.CI || process.getuid?.() === 0)
+            ? ['--no-sandbox', '--disable-dev-shm-usage']
+            : []),
+          join(electronDir, 'out/main/index.js'),
+          '--user-data-dir=' + profileDir,
+          '--lang=en-US',
+          '--disable-background-networking',
+          '--no-proxy-server',
+          '--use-mock-keychain',
+          '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'
+        ]
+      })
+      const ctx = launched.context()
+      ctx.on('weberror', (err) => {
+        pageErrors.push(err.error().message)
+      })
+      ctx.on('console', (msg) => {
+        const text = msg.text()
+        if (
+          msg.type() === 'error' &&
+          /react error|react-dom|react\.dev\/errors|error occurred in the </i.test(text)
+        ) {
+          reactErrors.push(text)
+        }
+        void appendFile(consoleLogPath, `[${msg.type()}] ${text}\n`)
+      })
+      return launched
+    }
+    const attachWindowGuards = (page: Page) => {
+      page.on('pageerror', (error) => console.log('Next window error:', error.message))
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') console.log('Next window error:', msg.text().slice(0, 300))
+      })
+      page.on('dialog', (dialog) => {
+        const action = dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()
+        void action.catch(() => undefined)
+      })
+    }
 
-    const ctx = app.context()
-    ctx.on('weberror', (err) => {
-      pageErrors.push(err.error().message)
-    })
-    ctx.on('console', (msg) => {
-      const text = msg.text()
-      if (
-        msg.type() === 'error' &&
-        /react error|react-dom|react\.dev\/errors|error occurred in the </i.test(text)
-      ) {
-        reactErrors.push(text)
-      }
-      void appendFile(consoleLogPath, `[${msg.type()}] ${text}\n`)
-    })
-
+    app = await launchDesktopApp()
     const first = await app.firstWindow()
     await monitorWindow('win-0', first)
-    first.on('pageerror', (error) => console.log('Next window error:', error.message))
-    first.on('console', (msg) => {
-      if (msg.type() === 'error') console.log('Next window error:', msg.text().slice(0, 300))
-    })
-    first.on('dialog', (dialog) => {
-      const action = dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()
-      void action.catch(() => undefined)
-    })
+    attachWindowGuards(first)
 
     // 1. Initial screen & connection readiness.
     await expect(first.getByTestId('next-shell')).toBeVisible({ timeout: 30000 })
     await expect(first.getByTestId('next-list')).toBeVisible({ timeout: 30000 })
     await waitForConnection(first, 30000)
+    if (fixture === 'blank') {
+      await first.getByTestId('next-new-session').click()
+      await verifyNextProvider(first, app, readSeedRepoDir(seedResult.stdout))
+      await saveMeasurements()
+      expect(pageErrors).toEqual([])
+      expect(reactErrors).toEqual([])
+      return
+    }
     if (fixture === 'empty') {
+      // Chromium's network hint and the local service are independent. A
+      // fresh status read over the real bridge must still work while offline.
+      await first.getByTestId('next-connection-toggle').click()
+      const panel = first.getByTestId('next-connection-panel')
+      await expect(panel.getByTestId('next-workspace-access')).toHaveText(/Owner|所有者/)
+      await expect(panel.getByTestId('next-workspace-permissions')).toHaveText(
+        /Read and write|可读写/
+      )
+      await app.context().setOffline(true)
+      try {
+        await expect(panel.getByTestId('next-device-network')).toHaveText(/Offline|离线/)
+        await panel.getByTestId('next-connection-refresh').click()
+        await expect(panel.getByTestId('next-workspace-meta')).toHaveText(/Ready|就绪/)
+        await expect(panel.getByTestId('next-local-agent')).toHaveText(/Running|运行中/)
+        await waitForConnection(first)
+      } finally {
+        await app.context().setOffline(false)
+      }
+      await first.keyboard.press('Escape')
+      await expect(panel).toBeHidden()
       await expect(first.getByTestId('next-session')).toHaveCount(0)
       await first.getByTestId('next-new-session').click()
       await first.getByTestId('next-new-title').fill('First conversation')
       await expect(first.getByTestId('next-new-project')).toBeEnabled()
+      await verifyNewSessionDraft(first)
       await first.getByTestId('next-new-project').selectOption({ label: 'sample-repo' })
       await expect(first.getByTestId('next-new-agent')).toBeEnabled()
       await first.getByTestId('next-new-agent').selectOption('cfg-next-scripted-acp')
@@ -493,6 +590,10 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
       await expect(first.getByTestId('next-receipt')).toHaveAttribute('data-state', 'rejected')
       await expect(first.getByTestId('next-input')).toHaveValue(oversized)
       await expect(first.getByTestId('next-message')).toHaveCount(0)
+      // A delayed creation acknowledgement must keep the auto-selected
+      // conversation and its draft live after composer cleanup.
+      await expect(first.getByTestId('next-new-title')).toHaveCount(0)
+      await expect(first.getByTestId('next-input')).toHaveValue(oversized)
       const prompt = '[MARK:first-' + randomUUID() + ']'
       await first.getByTestId('next-input').fill(prompt)
       await first.getByTestId('next-send').click()
@@ -500,8 +601,397 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
         timeout: 25000
       })
       await expect(first.getByTestId('next-message')).toHaveCount(2)
+      await verifyAttachments(first, tmpRoot)
       await sampleMemory('first-conversation', [['win-0', first]])
       await first.screenshot({ path: test.info().outputPath('created.png') })
+      await saveMeasurements()
+      expect(pageErrors).toEqual([])
+      expect(reactErrors).toEqual([])
+      return
+    }
+    if (fixture === 's3') {
+      const readQueueMarkers = async () =>
+        first.getByTestId('next-queue-item').evaluateAll((nodes) =>
+          nodes.map((node) => {
+            const match = (node.textContent ?? '').match(/\[MARK:([^\]]+)\]/)
+            return {
+              id: node.getAttribute('data-queue-item-id') ?? '',
+              marker: match ? match[1]! : ''
+            }
+          })
+        )
+      const startHoldTurn = async (tag: string) => {
+        const barrier = join(tmpRoot, `s3-${tag}-` + randomUUID())
+        const marker = `s3-${tag}-` + randomUUID()
+        await first.getByTestId('next-input').fill(`[MARK:${marker}] [SCRIPTED:HOLD:${barrier}]`)
+        await first.getByTestId('next-send').click()
+        await expect.poll(() => existsSync(join(barrier, 'entered')), { timeout: 30000 }).toBe(true)
+        const acpSessionId = (await readFile(join(barrier, 'entered'), 'utf8')).trim()
+        expect(acpSessionId.length).toBeGreaterThan(0)
+        await expect(first.getByTestId('next-send-modes')).toBeVisible({ timeout: 15000 })
+        await expect(first.getByTestId('next-stop')).toBeEnabled({ timeout: 15000 })
+        return { barrier, marker, acpSessionId }
+      }
+      const waitCancelled = async (acpSessionId: string, marker: string, since: number) => {
+        await expect
+          .poll(
+            async () => {
+              const events = (await readAcpEvents(tmpRoot)).slice(since)
+              const cancelled = events.some(
+                (row) => row.event === 'session-cancel' && row.session_id === acpSessionId
+              )
+              const ended = events.filter(
+                (row) => row.event === 'prompt-end' && row.marker === marker
+              )
+              return cancelled && ended.length === 1 && ended[0]?.stop_reason === 'cancelled'
+            },
+            { timeout: 25000 }
+          )
+          .toBe(true)
+      }
+
+      await expect(first.getByTestId('next-message').last()).toContainText(NEWEST_MARKER, {
+        timeout: 20000
+      })
+      await expect(first.getByTestId('next-queue-toggle')).toBeVisible({ timeout: 15000 })
+
+      // 1. Hold turn 1, enqueue two inputs, refresh, reorder, withdraw both, then stop.
+      const hold1 = await startHoldTurn('hold1')
+      await expect(first.getByTestId('next-mode-queue')).toHaveAttribute('aria-pressed', 'true')
+      const q1Token = 's3-q1-' + randomUUID()
+      const q2Token = 's3-q2-' + randomUUID()
+      for (const token of [q1Token, q2Token]) {
+        await first.getByTestId('next-input').fill(`[MARK:${token}]`)
+        await first.getByTestId('next-send').click()
+        await expect(first.getByTestId('next-input')).toHaveValue('', { timeout: 15000 })
+      }
+      await first.getByTestId('next-queue-toggle').click()
+      await expect(first.getByTestId('next-queue-panel')).toBeVisible({ timeout: 15000 })
+      await first.getByTestId('next-queue-refresh').click()
+      await expect
+        .poll(async () => (await readQueueMarkers()).map((r) => r.marker), {
+          timeout: 15000
+        })
+        .toEqual([q1Token, q2Token])
+
+      const q2Row = first.getByTestId('next-queue-item').filter({ hasText: q2Token })
+      await expect(q2Row.getByTestId('next-queue-move-up')).toBeEnabled({ timeout: 15000 })
+      await q2Row.getByTestId('next-queue-move-up').click()
+      await expect
+        .poll(async () => (await readQueueMarkers()).map((r) => r.marker), {
+          timeout: 15000
+        })
+        .toEqual([q2Token, q1Token])
+      await first.getByTestId('next-queue-refresh').click()
+      await expect
+        .poll(async () => (await readQueueMarkers()).map((r) => r.marker), {
+          timeout: 15000
+        })
+        .toEqual([q2Token, q1Token])
+
+      await first
+        .getByTestId('next-queue-item')
+        .filter({ hasText: q1Token })
+        .getByTestId('next-queue-withdraw')
+        .click()
+      await expect
+        .poll(async () => (await readQueueMarkers()).map((r) => r.marker), {
+          timeout: 15000
+        })
+        .toEqual([q2Token])
+      await first.getByTestId('next-queue-refresh').click()
+      await expect
+        .poll(async () => (await readQueueMarkers()).map((r) => r.marker), {
+          timeout: 15000
+        })
+        .toEqual([q2Token])
+
+      await first
+        .getByTestId('next-queue-item')
+        .filter({ hasText: q2Token })
+        .getByTestId('next-queue-withdraw')
+        .click()
+      await expect(first.getByTestId('next-queue-item')).toHaveCount(0, { timeout: 15000 })
+      await first.getByTestId('next-queue-refresh').click()
+      await expect(first.getByTestId('next-queue-item')).toHaveCount(0, { timeout: 15000 })
+
+      const eventsBeforeStop1 = (await readAcpEvents(tmpRoot)).length
+      await first.getByTestId('next-stop').click()
+      await expect(first.getByTestId('next-stop')).toHaveCount(0, { timeout: 25000 })
+      await waitCancelled(hold1.acpSessionId, hold1.marker, eventsBeforeStop1)
+      expect(existsSync(join(hold1.barrier, 'release'))).toBe(false)
+      const afterStop1Events = await readAcpEvents(tmpRoot)
+      for (const token of [q1Token, q2Token]) {
+        expect(
+          afterStop1Events.filter((row) => row.event === 'prompt-start' && row.marker === token)
+        ).toHaveLength(0)
+        expect(await countMessagesContaining(first, token)).toBe(0)
+      }
+
+      // 2. Steer into active turn 2 without starting a second turn.
+      const hold2 = await startHoldTurn('hold2')
+      const steerToken = 's3-steer-' + randomUUID()
+      await first.getByTestId('next-mode-steer').click()
+      await expect(first.getByTestId('next-mode-steer')).toHaveAttribute('aria-pressed', 'true')
+      await first.getByTestId('next-input').fill(`[MARK:${steerToken}]`)
+      await first.getByTestId('next-send').click()
+      await expect
+        .poll(
+          async () =>
+            (await readAcpEvents(tmpRoot)).some(
+              (row) =>
+                row.event === 'session-steer' &&
+                row.marker === steerToken &&
+                row.outcome === 'injected'
+            ),
+          { timeout: 25000 }
+        )
+        .toBe(true)
+      await expect(
+        first
+          .getByTestId('next-history')
+          .getByText(`Steered: [MARK:${steerToken}]`, { exact: false })
+      ).toBeVisible({ timeout: 20000 })
+      expect(
+        (await readAcpEvents(tmpRoot)).filter(
+          (row) => row.event === 'prompt-start' && row.marker === steerToken
+        )
+      ).toHaveLength(0)
+      const releaseToken2 = 's3-rel-' + randomUUID()
+      await writeFile(join(hold2.barrier, 'release'), releaseToken2)
+      await expect(
+        first
+          .getByTestId('next-history')
+          .getByText(`Hold released: ${releaseToken2}`, { exact: false })
+      ).toBeVisible({ timeout: 25000 })
+      await expect(first.getByTestId('next-stop')).toHaveCount(0, { timeout: 15000 })
+
+      // 3. Interrupt-and-send cancels turn 3 and executes the replacement turn once.
+      const hold3 = await startHoldTurn('hold3')
+      const interruptToken = 's3-int-' + randomUUID()
+      const eventsBeforeInterrupt = (await readAcpEvents(tmpRoot)).length
+      await first.getByTestId('next-mode-interrupt').click()
+      await expect(first.getByTestId('next-mode-interrupt')).toHaveAttribute('aria-pressed', 'true')
+      await first.getByTestId('next-input').fill(`[MARK:${interruptToken}]`)
+      await first.getByTestId('next-send').click()
+      await waitCancelled(hold3.acpSessionId, hold3.marker, eventsBeforeInterrupt)
+      expect(existsSync(join(hold3.barrier, 'release'))).toBe(false)
+      await expect(
+        first
+          .locator('[data-testid="next-message"][data-role="assistant"]')
+          .filter({ hasText: `Echo: [MARK:${interruptToken}]` })
+          .first()
+      ).toBeVisible({ timeout: 25000 })
+      await expect
+        .poll(
+          async () => {
+            const events = await readAcpEvents(tmpRoot)
+            const starts = events.filter(
+              (row) => row.event === 'prompt-start' && row.marker === interruptToken
+            )
+            const ends = events.filter(
+              (row) => row.event === 'prompt-end' && row.marker === interruptToken
+            )
+            return starts.length === 1 && ends.length === 1 && ends[0]?.stop_reason === 'end_turn'
+          },
+          { timeout: 25000 }
+        )
+        .toBe(true)
+      await expect(first.getByTestId('next-stop')).toHaveCount(0, { timeout: 15000 })
+
+      await sampleMemory('s3-done', [['win-0', first]])
+      await saveMeasurements()
+      expect(pageErrors).toEqual([])
+      expect(reactErrors).toEqual([])
+      return
+    }
+    if (fixture === 'tools') {
+      const openSessionWindow = async (sessionId: string): Promise<Page> => {
+        const openingWin = app!.waitForEvent('window')
+        await first.evaluate(
+          (target) => Reflect.get(window, 'ipc').invoke('app.openWindow', target),
+          { workspace: workspaceId || 'local', sessionId }
+        )
+        const win = await openingWin
+        attachWindowGuards(win)
+        await expect(win.getByTestId('next-shell')).toBeVisible({ timeout: 30000 })
+        await waitForConnection(win, 30000)
+        return win
+      }
+      const repoDir = readSeedRepoDir(seedResult.stdout)
+      expect(repoDir, 'seed stdout must include repoDir').toBeTruthy()
+      expect(existsSync(repoDir), `seeded repoDir must exist: ${repoDir}`).toBe(true)
+
+      await expect(first.getByTestId('next-session')).toHaveCount(40, { timeout: 30000 })
+      await expect(first.getByTestId('next-message').last()).toContainText(NEWEST_MARKER, {
+        timeout: 15000
+      })
+
+      // 1. Per-window in-memory draft retention and discard on close.
+      const secondary = await openSessionWindow(LARGE_SESSION_ID)
+      await sampleMemory('tools-draft-open', [['win-draft', secondary]])
+      const fresh = await exerciseDrafts(secondary, openSessionWindow)
+      await sampleMemory('tools-draft-fresh', [['win-draft-fresh', fresh]])
+      await fresh.close()
+
+      // 2. Native project chooser cancel/add/duplicate/missing-path safety.
+      const projectsTrigger = first.getByTestId('next-tool-projects')
+      const toolDialog = first.getByTestId('next-workspace-tool')
+      await projectsTrigger.click()
+      await expect(toolDialog).toBeVisible({ timeout: 15000 })
+      await expect(toolDialog).toHaveAttribute('data-tool', 'projects')
+      try {
+        await verifyNextProjectDialog(first, app, tmpRoot)
+      } finally {
+        await first.keyboard.press('Escape').catch(() => {})
+      }
+      await expect(toolDialog).toHaveCount(0, { timeout: 5000 })
+      await expect
+        .poll(() => projectsTrigger.evaluate((el) => document.activeElement === el))
+        .toBe(true)
+
+      // 3. Local file browsing, pagination, search, save, conflict, guard and >100 KiB edit.
+      await verifyNextFiles(first, repoDir)
+      await sampleMemory('tools-done', [['win-0', first]])
+      await first.screenshot({ path: test.info().outputPath('tools.png') })
+      await saveMeasurements()
+      expect(pageErrors).toEqual([])
+      expect(reactErrors).toEqual([])
+      return
+    }
+    if (fixture === 'manage') {
+      const sessionRow = (page: Page) =>
+        page.locator(`[data-testid="next-session"][data-session-id="${MANAGE_SESSION_ID}"]`)
+      const sessionActions = (page: Page) =>
+        page.locator(`[data-testid="next-session-actions"][data-session-id="${MANAGE_SESSION_ID}"]`)
+      const readIds = async (page: Page) => (await readSessionRows(page)).map((row) => row.id)
+      const openSessionWindow = async (host: Page, label: string): Promise<Page> => {
+        const openingWin = app!.waitForEvent('window')
+        await host.evaluate(
+          (target) => Reflect.get(window, 'ipc').invoke('app.openWindow', target),
+          { workspace: workspaceId || 'local', sessionId: MANAGE_SESSION_ID }
+        )
+        const win = await openingWin
+        attachWindowGuards(win)
+        await monitorWindow(label, win)
+        await expect(win.getByTestId('next-shell')).toBeVisible({ timeout: 30000 })
+        await waitForConnection(win, 30000)
+        return win
+      }
+      const renamedTitle = `Renamed session ${randomUUID().slice(0, 8)}`
+      await expect(first.getByTestId('next-session')).toHaveCount(40, { timeout: 30000 })
+      const initialOrder = await readIds(first)
+      const nonPinnedOrder = initialOrder.filter((id) => id !== MANAGE_SESSION_ID)
+      expect(initialOrder).toContain(MANAGE_SESSION_ID)
+      expect(initialOrder[0]).not.toBe(MANAGE_SESSION_ID)
+      await expect(sessionRow(first)).toContainText(MANAGE_SESSION_TITLE)
+      await expect(sessionRow(first)).toHaveAttribute('data-pinned', 'false')
+      await expect(sessionRow(first)).toHaveAttribute('data-unread', /^(true|false)$/)
+      await sessionRow(first).click()
+      await expect(
+        first.getByRole('heading', { level: 1, name: MANAGE_SESSION_TITLE })
+      ).toBeVisible({ timeout: 15000 })
+
+      const second = await openSessionWindow(first, 'win-1')
+      await expect(
+        second.getByRole('heading', { level: 1, name: MANAGE_SESSION_TITLE })
+      ).toBeVisible({ timeout: 15000 })
+      await expect(sessionRow(second)).toHaveAttribute('data-pinned', 'false')
+
+      // Pin in window 1: pinned row moves first while non-pinned relative order stays intact.
+      await sessionActions(first).click()
+      await first.getByTestId('next-session-pin').click()
+      const pinnedOrder = [MANAGE_SESSION_ID, ...nonPinnedOrder]
+      for (const page of [first, second]) {
+        await expect(sessionRow(page)).toHaveAttribute('data-pinned', 'true', { timeout: 15000 })
+        await expect.poll(() => readIds(page), { timeout: 15000 }).toEqual(pinnedOrder)
+      }
+
+      // Rename in window 1 and verify both windows update without duplicating list rows.
+      await sessionActions(first).click()
+      await first.getByTestId('next-session-rename').click()
+      await first.getByTestId('next-session-rename-input').fill(renamedTitle)
+      await first.getByTestId('next-session-rename-save').click()
+      for (const page of [first, second]) {
+        await expect(page.getByRole('heading', { level: 1, name: renamedTitle })).toBeVisible({
+          timeout: 15000
+        })
+        await expect(sessionRow(page)).toContainText(renamedTitle, { timeout: 15000 })
+        await expect(sessionRow(page)).toHaveAttribute('data-pinned', 'true')
+        await expect(page.getByTestId('next-session')).toHaveCount(40)
+      }
+
+      // Archive in window 1 and verify it moves from active to archived in both windows.
+      await sessionActions(first).click()
+      await first.getByTestId('next-session-archive').click()
+      for (const page of [first, second]) {
+        await expect(sessionRow(page)).toHaveCount(0, { timeout: 15000 })
+        await page.getByTestId('next-archived').click()
+        await expect(sessionRow(page)).toContainText(renamedTitle, { timeout: 15000 })
+        await page.getByTestId('next-archived').click()
+        await expect(sessionRow(page)).toHaveCount(0, { timeout: 15000 })
+      }
+      await sampleMemory('manage-archived', [
+        ['win-0', first],
+        ['win-1', second]
+      ])
+
+      // Restart against the same dataDir/profileDir and verify rename + pin + archive persisted.
+      watched.length = 0
+      await sampling
+      for (const cdp of cdpSessions.values()) {
+        await cdp.detach().catch(() => {})
+      }
+      cdpSessions.clear()
+      await closeDesktopApp(app)
+      app = undefined
+
+      app = await launchDesktopApp()
+      const restarted = await app.firstWindow()
+      attachWindowGuards(restarted)
+      await monitorWindow('win-0-restarted', restarted)
+      await expect(restarted.getByTestId('next-shell')).toBeVisible({ timeout: 30000 })
+      await waitForConnection(restarted, 30000)
+      await expect(restarted.getByTestId('next-session')).toHaveCount(40, { timeout: 30000 })
+      await expect(sessionRow(restarted)).toHaveCount(0)
+
+      await restarted.getByTestId('next-archived').click()
+      await expect(sessionRow(restarted)).toContainText(renamedTitle, { timeout: 15000 })
+      await expect(sessionRow(restarted)).toHaveAttribute('data-pinned', 'true')
+
+      // Restore after restart and confirm both windows see it pinned first, then unpin.
+      await sessionActions(restarted).click()
+      await restarted.getByTestId('next-session-restore').click()
+      await expect(sessionRow(restarted)).toHaveCount(0, { timeout: 15000 })
+      await restarted.getByTestId('next-archived').click()
+      await expect(sessionRow(restarted)).toContainText(renamedTitle, { timeout: 15000 })
+      await expect(sessionRow(restarted)).toHaveAttribute('data-pinned', 'true')
+      await expect(restarted.getByTestId('next-session')).toHaveCount(40)
+      await expect.poll(() => readIds(restarted), { timeout: 15000 }).toEqual(pinnedOrder)
+
+      const restartedSecond = await openSessionWindow(restarted, 'win-1-restarted')
+      await expect(
+        restartedSecond.getByRole('heading', { level: 1, name: renamedTitle })
+      ).toBeVisible({ timeout: 15000 })
+      await expect(sessionRow(restartedSecond)).toContainText(renamedTitle, { timeout: 15000 })
+      await expect(sessionRow(restartedSecond)).toHaveAttribute('data-pinned', 'true')
+      await expect.poll(() => readIds(restartedSecond), { timeout: 15000 }).toEqual(pinnedOrder)
+
+      await sessionActions(restarted).click()
+      await restarted.getByTestId('next-session-unpin').click()
+      for (const page of [restarted, restartedSecond]) {
+        await expect(sessionRow(page)).toHaveAttribute('data-pinned', 'false', { timeout: 15000 })
+        await expect
+          .poll(async () => (await readIds(page)).filter((id) => id !== MANAGE_SESSION_ID), {
+            timeout: 15000
+          })
+          .toEqual(nonPinnedOrder)
+      }
+      await sampleMemory('manage-unarchived', [
+        ['win-0-restarted', restarted],
+        ['win-1-restarted', restartedSecond]
+      ])
+      await restarted.screenshot({ path: test.info().outputPath('managed.png') })
       await saveMeasurements()
       expect(pageErrors).toEqual([])
       expect(reactErrors).toEqual([])
@@ -874,6 +1364,9 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
       ['win-1', second]
     ])
 
+    await checkNextSettings(first, second)
+    await checkNextWorkspaceTools(first)
+
     // Independent page windows and drafts on the same history.
     await Promise.all(
       [first, second].map(async (page, i) => {
@@ -889,6 +1382,28 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
     await expect(second.getByTestId('next-message').first()).toContainText('history-0976')
     await expect(first.getByTestId('next-input')).toHaveValue('draft-0')
     await expect(second.getByTestId('next-input')).toHaveValue('draft-1')
+
+    // Direct seek uses the same history view. Move both ways from an interior
+    // message, including the boundary immediately before the located page.
+    const messages = first.getByTestId('next-message')
+    await first.getByTestId('next-jump-toggle').click()
+    const jump = first.getByTestId('next-jump-input')
+    await jump.fill('msg-missing')
+    await first.getByTestId('next-jump-submit').click()
+    await expect(first.getByTestId('next-jump-error')).toBeVisible()
+    await expect(messages.last()).toContainText(NEWEST_MARKER)
+    await jump.fill('msg-0500')
+    await first.getByTestId('next-jump-submit').click()
+    await expect(messages.last()).toContainText('history-0500')
+    await expect(messages.first()).toContainText('history-0477')
+    await first.getByTestId('next-older').click()
+    await expect(messages.first()).toContainText('history-0453')
+    await first.getByTestId('next-newer').click()
+    await expect(messages.last()).toContainText('history-0524')
+    await expect(second.getByTestId('next-message').last()).toContainText(NEWEST_MARKER)
+    await first.getByTestId('next-latest').click()
+    await expect(messages.last()).toContainText(NEWEST_MARKER)
+    await expect(first.getByTestId('next-input')).toHaveValue('draft-0')
 
     // Opening and paging an idle view must never invoke daemon full-room
     // history projection. A later Agent run is a different operation.
@@ -992,15 +1507,21 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
     // Record the transition before killing the bridge. A replacement PID
     // alone could leave either old "connected" label on screen.
     for (const page of [first, second]) {
-      await page.getByTestId('next-connection').evaluate((el) => {
+      await page.getByTestId('next-connection').evaluate((el, manual) => {
         const observer = new MutationObserver(() => {
           if (el.getAttribute('data-state') === 'disconnected') {
             el.setAttribute('data-saw-disconnect', 'yes')
             observer.disconnect()
+            // Reconnect one window manually while the other uses backoff.
+            if (manual) {
+              const button = el.querySelector<HTMLButtonElement>('[data-testid="next-reconnect"]')
+              if (!button) throw new Error('Missing reconnect button')
+              button.click()
+            }
           }
         })
         observer.observe(el, { attributes: true, attributeFilter: ['data-state'] })
-      })
+      }, page === first)
     }
     const bridgePidBefore = await app.evaluate(({ app }) => {
       const helper = app.getAppMetrics().find((item) => item.name?.includes('app-server-bridge'))
@@ -1045,29 +1566,12 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
         .toBe(1)
     }
 
-    type AcpEvent = {
-      pid: number
-      event: string
-      session_id?: string
-      mode?: string
-      marker?: string
-      outcome?: string
-      stop_reason?: string
-    }
-    const readAcpEvents = async (): Promise<AcpEvent[]> => {
-      const raw = await readFile(join(tmpRoot, 'data-aux', 'scripted-acp-events.jsonl'), 'utf8')
-      return raw
-        .split('\n')
-        .filter(Boolean)
-        .map((line) => JSON.parse(line) as AcpEvent)
-    }
-
     await expect(second.getByTestId('next-input')).toHaveValue('draft-1')
     await expect(first.getByTestId('next-receipt')).toHaveAttribute('data-state', 'unknown')
     await first.getByTestId('next-check-receipt').click()
     await expect(first.getByTestId('next-receipt')).toHaveAttribute('data-state', 'confirmed')
     await expect(first.getByTestId('next-input')).toHaveValue('')
-    const executions = (await readAcpEvents()).filter(
+    const executions = (await readAcpEvents(tmpRoot)).filter(
       (row) => row.event === 'prompt-start' && row.marker === holdToken
     )
     expect(executions).toHaveLength(1)
@@ -1106,7 +1610,7 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
       await expect(page.getByTestId('next-receipt')).toHaveCount(0)
     }
     expect(
-      (await readAcpEvents()).filter(
+      (await readAcpEvents(tmpRoot)).filter(
         (row) => row.event === 'prompt-start' && row.marker === afterDropToken
       )
     ).toHaveLength(1)
@@ -1124,14 +1628,14 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
     await expect.poll(() => existsSync(join(stopBarrier, 'entered')), { timeout: 30000 }).toBe(true)
     const stopAcpSessionId = (await readFile(join(stopBarrier, 'entered'), 'utf8')).trim()
     expect(stopAcpSessionId.length).toBeGreaterThan(0)
-    const eventsBeforeStop = (await readAcpEvents()).length
+    const eventsBeforeStop = (await readAcpEvents(tmpRoot)).length
     await expect(first.getByTestId('next-stop')).toBeEnabled({ timeout: 15000 })
     await first.getByTestId('next-stop').click()
     await expect(first.getByTestId('next-stop')).toHaveCount(0, { timeout: 25000 })
     await expect
       .poll(
         async () => {
-          const afterStop = (await readAcpEvents()).slice(eventsBeforeStop)
+          const afterStop = (await readAcpEvents(tmpRoot)).slice(eventsBeforeStop)
           const cancelled = afterStop.some(
             (row) => row.event === 'session-cancel' && row.session_id === stopAcpSessionId
           )
@@ -1143,7 +1647,7 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
         { timeout: 25000 }
       )
       .toBe(true)
-    const stopEvents = await readAcpEvents()
+    const stopEvents = await readAcpEvents(tmpRoot)
     expect(
       stopEvents.filter((row) => row.event === 'prompt-start' && row.marker === stopToken)
     ).toHaveLength(1)
@@ -1171,7 +1675,7 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
     await expect
       .poll(
         async () => {
-          const events = await readAcpEvents()
+          const events = await readAcpEvents(tmpRoot)
           const starts = events.filter(
             (row) => row.event === 'prompt-start' && row.marker === postStopToken
           )
@@ -1218,6 +1722,7 @@ async function runDesktop(fixture: 'empty' | 'seeded' | 'large') {
     })
 
     await first.screenshot({ path: test.info().outputPath('recovered.png') })
+    await verifyAgentSettings(first, second)
     await saveMeasurements()
     expect(pageErrors).toEqual([])
     expect(reactErrors).toEqual([])

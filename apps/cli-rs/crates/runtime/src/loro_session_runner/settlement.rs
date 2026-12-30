@@ -163,6 +163,38 @@ impl LoroSessionRunner {
         })
     }
 
+    /// The Desktop displays processingUserMsgId. Capture its assistant while
+    /// holding the same slot lock, before any follow-up can be admitted.
+    pub(crate) fn observed_assistant(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+        expected: &str,
+    ) -> Option<(String, String)> {
+        self.existing_targets(ws, sid)
+            .into_iter()
+            .find_map(|(_, slot)| {
+                let guard = slot.lock();
+                if guard.ownership_lost || guard.stopping || guard.turn_cancel.is_cancelled() {
+                    return None;
+                }
+                let active = match &guard.state.phase {
+                    SessionPhase::Preparing { invocation, .. } => &invocation.turn_id,
+                    SessionPhase::Running(running) if !running.cancelling => {
+                        &running.invocation.turn_id
+                    }
+                    _ => return None,
+                };
+                let assistant = guard.active_assistant_id.as_ref()?;
+                // Applied steers replace the kernel invocation. The assistant
+                // and the original processingUserMsgId still denote this run.
+                (expected == active
+                    || expected == assistant
+                    || guard.in_flight_turn_id.as_deref() == Some(expected))
+                .then(|| (assistant.clone(), active.clone()))
+            })
+    }
+
     pub(crate) fn observed_active_turn_id(&self, ws: &WorkspaceId, sid: &str) -> Option<String> {
         self.existing_targets(ws, sid)
             .into_iter()

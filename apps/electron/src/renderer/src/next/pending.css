@@ -1,0 +1,88 @@
+.nx-pending {
+  max-width: 760px;
+  width: 100%;
+  margin-inline: auto;
+  margin-block-end: 8px;
+  padding-inline: 12px;
+  padding-block: 7px;
+  border-radius: 10px;
+  background: var(--nx-warning-bg);
+  border: 1px solid hsl(43 96% 56% / 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.nx-pending-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.nx-pending-row,
+.nx-pending-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  min-width: 0;
+}
+
+.nx-pending-row[data-tone='warning'] {
+  color: var(--nx-warning);
+}
+
+.nx-pending-row[data-tone='ok'] {
+  color: var(--nx-success);
+}
+
+.nx-pending-row[data-tone='error'],
+.nx-pending-error {
+  color: var(--nx-danger);
+}
+
+.nx-pending-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.nx-pending-id {
+  font-family: var(--nx-mono);
+  font-size: 11px;
+  padding-inline: 5px;
+  padding-block: 1px;
+  border-radius: 4px;
+  background: hsl(0 0% 0% / 0.24);
+  color: var(--nx-label-2);
+  flex-shrink: 0;
+}
+
+.nx-pending-note {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nx-pending-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.nx-pending-danger {
+  color: var(--nx-danger);
+}
+
+.nx-pending-danger:hover:not(:disabled) {
+  background: var(--nx-danger-bg);
+}
+
+.nx-pending-more {
+  display: flex;
+  justify-content: flex-end;
+}

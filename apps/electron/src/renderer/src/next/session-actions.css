@@ -1,0 +1,109 @@
+.nx-action-row {
+  position: relative;
+}
+
+.nx-action-row .nx-session-top {
+  width: 100%;
+}
+
+.nx-session-item[data-unread='true'] .nx-session-title {
+  font-weight: 650;
+}
+
+.nx-session-item[data-unread='true'] .nx-status-dot[data-tone='idle'] {
+  background: var(--nx-accent);
+}
+
+.nx-pin-icon {
+  flex-shrink: 0;
+  color: var(--nx-label-2);
+}
+
+.nx-session-more {
+  position: absolute;
+  inset-inline-end: 6px;
+  top: 5px;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+  color: var(--nx-label-2);
+  opacity: 0;
+}
+
+.nx-action-row:is(:hover, :focus-within) .nx-session-item {
+  padding-inline-end: 38px;
+}
+
+.nx-action-row:is(:hover, :focus-within) .nx-session-time {
+  display: none;
+}
+
+.nx-action-row:is(:hover, :focus-within) .nx-session-more:enabled {
+  opacity: 1;
+}
+
+.nx-session-more:hover,
+.nx-session-more[aria-expanded='true'],
+.nx-action-menu button:enabled:is(:hover, :focus-visible) {
+  color: var(--nx-label);
+  background: var(--nx-selected);
+}
+
+.nx-action-panel {
+  position: fixed;
+  z-index: 12;
+  padding: 4px;
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-bg-raised);
+  color: var(--nx-label);
+  box-shadow:
+    var(--nx-shadow-raised),
+    0 6px 20px var(--nx-bg-well);
+  font-size: 12.5px;
+}
+
+.nx-action-menu {
+  display: grid;
+  min-width: 136px;
+}
+
+.nx-action-menu button {
+  padding: 6px 10px;
+  text-align: start;
+  color: var(--nx-label);
+  background: transparent;
+  border: none;
+  border-radius: var(--nx-radius-sm);
+}
+
+.nx-action-menu button:focus-visible {
+  outline: 1px solid var(--nx-accent);
+  outline-offset: -1px;
+}
+
+.nx-rename-form {
+  display: grid;
+  gap: 6px;
+  width: min(232px, 76vw);
+  padding: 4px;
+}
+
+.nx-action-error {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  padding: 4px 8px;
+  border-radius: var(--nx-radius-sm);
+  background: var(--nx-danger-bg);
+  color: var(--nx-danger);
+  font-size: 11.5px;
+}
+
+.nx-action-error span {
+  flex: 1;
+}

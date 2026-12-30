@@ -24,6 +24,8 @@ pub const MESSAGE_BYTES: u32 = 65_536;
 pub const CONTROL_BYTES: u32 = 4_096;
 /// Bound local reads and materialized windows.
 pub const MAX_ROWS: u16 = 128;
+/// Bound `Position::Anchor` turn identifiers in UTF-8 bytes.
+const MAX_ANCHOR_ID_BYTES: usize = 512;
 
 /// Generation of a verified scope. This ID never grants access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,7 +49,7 @@ pub struct Target {
     pub machine_id: MachineId,
 }
 
-/// A steer targets the turn observed when composing.
+/// Send modes; targeted modes require the turn observed when composing.
 ///
 /// ```compile_fail
 /// use lody_app_protocol::next::{SessionId, SendMode};
@@ -62,19 +64,41 @@ pub struct Target {
     deny_unknown_fields
 )]
 pub enum SendMode {
-    // An empty struct variant rejects unsupported write options. A unit
-    // variant would silently discard fields such as an expected turn.
+    // Empty struct variants reject unsupported write options. Unit
+    // variants would silently discard fields such as an expected turn.
     Send {},
     Steer { expected_turn_id: TurnId },
+    InterruptAndSend { expected_turn_id: TurnId },
+    Queue {},
 }
 
-/// Frozen text intent. The authenticated caller comes from the host.
+/// The host binds the bytes to their position under one frozen input ID.
+/// A client cannot supply paths, storage references, or content digests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AttachmentKind {
+    Image,
+    File,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Attachment {
+    pub kind: AttachmentKind,
+    pub file_name: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+}
+
+/// Frozen intent. The authenticated caller comes from the host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Submit {
     pub target: Target,
     pub input_id: InputId,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     #[serde(flatten)]
     pub mode: SendMode,
 }
@@ -192,6 +216,8 @@ pub enum Position {
     Before(String),
     /// Take the closest newer messages, excluding the boundary.
     After(String),
+    /// One-shot `Query::History` seek ending at the specified message ID.
+    Anchor(TurnId),
 }
 
 /// Limits apply even when an adapter returns more rows or bytes.
@@ -228,6 +254,11 @@ pub struct PageRequest {
 pub struct Push {
     pub frames: u16,
     pub bytes: u32,
+    /// Permit `Change::Replace` only when both `watch.push.replace` and the
+    /// snapshot's actual `push.replace` are `true`, within window, in-flight
+    /// frame, and byte budgets. Prefer `Change::Patch`; otherwise emit `Dirty`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace: bool,
 }
 
 /// Parameters for `view/watch` on one authorized connection.
@@ -262,6 +293,10 @@ pub enum RowDetail {
         archived: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_turn_id: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_pinned: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unread: bool,
     },
     Message {
         role: String,
@@ -372,11 +407,14 @@ pub struct Patch {
     pub meta: Meta,
 }
 
-/// A change can advance a known page or require a single fresh read.
+/// A change can advance a known page, replace it when both sides opted in
+/// and budgets allow, or require a single fresh read. Prefer `Patch`; fall
+/// back to `Dirty` when over budget or for stale observations.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "camelCase")]
+#[serde(tag = "state", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Change {
     Patch { revision: Revision, patch: Patch },
+    Replace { base: Revision, page: Page },
     Dirty,
 }
 
@@ -463,7 +501,7 @@ pub struct Reply<T> {
 }
 
 impl Submit {
-    /// Check the frozen text envelope. A real host must separately authorize
+    /// Check the frozen envelope. A real host must separately authorize
     /// the caller, exact target, expected turn and all durable effects.
     pub fn validate(&self, caps: Capabilities) -> Result<(), Error> {
         if caps.role != ClientRole::UiClient {
@@ -473,13 +511,45 @@ impl Submit {
             return Err(Error::Unsupported);
         }
         if self.input_id.0.is_empty()
-            || self.text.is_empty()
+            || (self.text.trim().is_empty() && self.attachments.is_empty())
             || self.target.session_id.0.is_empty()
             || self.target.workspace_id.0.is_empty()
             || self.target.machine_id.0.is_empty()
-            || matches!(&self.mode,SendMode::Steer{expected_turn_id} if expected_turn_id.0.is_empty())
+            || matches!(
+                &self.mode,
+                SendMode::Steer { expected_turn_id }
+                    | SendMode::InterruptAndSend { expected_turn_id }
+                    if expected_turn_id.0.trim().is_empty()
+            )
         {
             return Err(Error::InvalidRequest);
+        }
+        if self.attachments.len() > lody_ports::SESSION_FILE_MAX_COUNT {
+            return Err(Error::InvalidRequest);
+        }
+        if !self.attachments.is_empty() && matches!(self.mode, SendMode::Steer { .. }) {
+            return Err(Error::Unsupported);
+        }
+        let mut remaining = lody_ports::SESSION_FILE_MAX_SIZE_BYTES;
+        for part in &self.attachments {
+            if part.file_name.trim().is_empty()
+                || part.file_name.len() > 255
+                || part.file_name.contains(['/', '\\'])
+                || part.file_name.chars().any(char::is_control)
+                || matches!(part.file_name.as_str(), "." | "..")
+                || part.mime_type.len() > 128
+                || !part.mime_type.contains('/')
+                || !part.mime_type.bytes().all(|b| b.is_ascii_graphic())
+                || (part.kind == AttachmentKind::Image
+                    && (part.size_bytes == 0
+                        || part.size_bytes > lody_ports::SESSION_IMAGE_MAX_SIZE_BYTES
+                        || !part.mime_type.starts_with("image/")))
+            {
+                return Err(Error::InvalidRequest);
+            }
+            remaining = remaining
+                .checked_sub(part.size_bytes)
+                .ok_or(Error::InvalidRequest)?;
         }
         Ok(())
     }
@@ -528,10 +598,21 @@ impl Query {
                         .is_some_and(|s| s.trim().is_empty())
             }
         };
+        let invalid_position = match &window.at {
+            Position::Tail => false,
+            Position::Before(s) | Position::After(s) => s.trim().is_empty(),
+            Position::Anchor(TurnId(s)) => {
+                !matches!(self, Query::History { .. })
+                    || s.is_empty()
+                    || s.len() > MAX_ANCHOR_ID_BYTES
+                    || s.trim() != s
+                    || s.contains('\0')
+            }
+        };
         if invalid_query
             || !(1..=MAX_ROWS).contains(&window.rows)
             || !(1..=MESSAGE_BYTES).contains(&window.bytes)
-            || matches!(&window.at, Position::Before(s) | Position::After(s) if s.trim().is_empty())
+            || invalid_position
         {
             return Err(Error::InvalidRequest);
         }
@@ -550,9 +631,10 @@ impl Watch {
     /// Validate wire limits before reserving storage or reading local data.
     pub fn validate(&self, caps: Capabilities) -> Result<(), Error> {
         self.query.validate_window(&self.window, caps)?;
-        if self
-            .push
-            .is_some_and(|v| v.frames == 0 || !(1..=MESSAGE_BYTES).contains(&v.bytes))
+        if self.window.at != Position::Tail
+            || self
+                .push
+                .is_some_and(|v| v.frames == 0 || !(1..=MESSAGE_BYTES).contains(&v.bytes))
         {
             return Err(Error::InvalidRequest);
         }
@@ -560,29 +642,37 @@ impl Watch {
     }
 }
 
+fn validate_page(page: &Page, window: &Window) -> Result<(), Error> {
+    if page.items.len() > usize::from(window.rows) {
+        return Err(Error::BudgetTooSmall);
+    }
+    let before = page.info.before.as_deref();
+    let after = page.info.after.as_deref();
+    if before.into_iter().chain(after).any(|s| s.trim().is_empty()) {
+        return Err(Error::Gap);
+    }
+    match &window.at {
+        Position::Tail if after.is_some() => return Err(Error::Gap),
+        Position::Before(token) if before == Some(token) => return Err(Error::Gap),
+        Position::After(token) if after == Some(token) => return Err(Error::Gap),
+        Position::Anchor(target) if page.items.last().map(|m| &m.id) != Some(target) => {
+            return Err(Error::Stale);
+        }
+        _ => {}
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for row in &page.items {
+        if row.id.0.is_empty() || !ids.insert(&row.id) {
+            return Err(Error::InvalidRequest);
+        }
+    }
+    Ok(())
+}
+
 impl Snapshot {
     /// A first page or refresh must fit alongside its actual reply envelope.
     pub fn validate(&self, id: u32, window: &Window) -> Result<(), Error> {
-        if self.page.items.len() > usize::from(window.rows) {
-            return Err(Error::BudgetTooSmall);
-        }
-        let before = self.page.info.before.as_deref();
-        let after = self.page.info.after.as_deref();
-        if before.into_iter().chain(after).any(|s| s.trim().is_empty())
-            || match &window.at {
-                Position::Tail => after.is_some(),
-                Position::Before(token) => before == Some(token),
-                Position::After(token) => after == Some(token),
-            }
-        {
-            return Err(Error::Gap);
-        }
-        let mut ids = std::collections::BTreeSet::new();
-        for row in &self.page.items {
-            if row.id.0.is_empty() || !ids.insert(&row.id) {
-                return Err(Error::InvalidRequest);
-            }
-        }
+        validate_page(&self.page, window)?;
         check_size(&Reply { id, result: self }, window.bytes)
     }
 }
@@ -654,4 +744,407 @@ pub fn decode<'a, T: Deserialize<'a>>(input: &'a [u8], limit: u32) -> Result<T, 
         return Err(Error::BudgetTooSmall);
     }
     serde_json::from_slice(input).map_err(|_| Error::InvalidRequest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_page(
+        revision: u32,
+        items: Vec<Message>,
+        before: Option<&str>,
+        after: Option<&str>,
+    ) -> Page {
+        Page {
+            revision: Revision(revision),
+            items,
+            info: PageInfo {
+                before: before.map(str::to_string),
+                after: after.map(str::to_string),
+                consistency: Consistency::Snapshot,
+                coverage: Coverage::Complete,
+                sync: Sync::Local,
+            },
+        }
+    }
+
+    fn sample_message(id: &str, body: &str) -> Message {
+        Message {
+            id: TurnId(id.to_string()),
+            version: Revision(1),
+            body: body.to_string(),
+            detail: None,
+        }
+    }
+
+    fn sample_submit(mode: SendMode) -> Submit {
+        Submit {
+            target: Target {
+                workspace_id: WorkspaceId("ws-1".to_string()),
+                session_id: SessionId("s-1".to_string()),
+                machine_id: MachineId("m-1".to_string()),
+            },
+            input_id: InputId("in-1".to_string()),
+            text: "hello".to_string(),
+            attachments: Vec::new(),
+            mode,
+        }
+    }
+
+    fn submit_caps() -> Capabilities {
+        Capabilities {
+            role: ClientRole::UiClient,
+            history: true,
+            submit: true,
+            view_delta: None,
+        }
+    }
+
+    #[test]
+    fn next_media_accepts_attachment_only_but_never_steer_paths_or_client_hashes() {
+        let mut request = sample_submit(SendMode::Queue {});
+        request.text.clear();
+        request.attachments.push(Attachment {
+            kind: AttachmentKind::File,
+            file_name: "文件.txt".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 50,
+        });
+        assert_eq!(request.validate(submit_caps()), Ok(()));
+        for field in ["path", "machineId", "sha256"] {
+            let mut raw = serde_json::to_value(&request).unwrap();
+            raw["attachments"][0][field] = serde_json::json!("not trusted");
+            assert!(serde_json::from_value::<Submit>(raw).is_err());
+        }
+        request.mode = SendMode::Steer {
+            expected_turn_id: TurnId("active".into()),
+        };
+        assert_eq!(request.validate(submit_caps()), Err(Error::Unsupported));
+        request.mode = SendMode::Send {};
+        request.attachments[0].size_bytes = lody_ports::SESSION_FILE_MAX_SIZE_BYTES;
+        request.attachments.push(Attachment {
+            kind: AttachmentKind::Image,
+            file_name: "last.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 1,
+        });
+        assert_eq!(request.validate(submit_caps()), Err(Error::InvalidRequest));
+    }
+
+    #[test]
+    fn push_replace_defaults_false_and_rejects_unknown_fields() {
+        let legacy: Push = decode(br#"{"frames":2,"bytes":1024}"#, MESSAGE_BYTES).unwrap();
+        assert_eq!(
+            legacy,
+            Push {
+                frames: 2,
+                bytes: 1024,
+                replace: false,
+            }
+        );
+
+        let encoded_legacy = encode(&legacy, MESSAGE_BYTES).unwrap();
+        let legacy_json: serde_json::Value = serde_json::from_slice(&encoded_legacy).unwrap();
+        assert!(legacy_json.get("replace").is_none());
+
+        let opt_in = Push {
+            frames: 2,
+            bytes: 1024,
+            replace: true,
+        };
+        let encoded_opt_in = encode(&opt_in, MESSAGE_BYTES).unwrap();
+        let opt_in_json: serde_json::Value = serde_json::from_slice(&encoded_opt_in).unwrap();
+        assert_eq!(opt_in_json.get("replace"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            decode::<Push>(&encoded_opt_in, MESSAGE_BYTES).unwrap(),
+            opt_in
+        );
+
+        assert_eq!(
+            decode::<Push>(
+                br#"{"frames":2,"bytes":1024,"replace":"yes"}"#,
+                MESSAGE_BYTES
+            ),
+            Err(Error::InvalidRequest)
+        );
+        assert_eq!(
+            decode::<Push>(br#"{"frames":2,"bytes":1024,"extra":true}"#, MESSAGE_BYTES),
+            Err(Error::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn change_replace_round_trips_and_rejects_malformed_json() {
+        let page = sample_page(2, vec![sample_message("t1", "hi")], Some("c0"), None);
+        let changed = Changed {
+            watch_id: WatchId(1),
+            seq: 2,
+            change: Change::Replace {
+                base: Revision(1),
+                page,
+            },
+        };
+        let notice = Notice::Changed(changed);
+        let encoded = encode(&notice, MESSAGE_BYTES).unwrap();
+        assert_eq!(decode::<Notice>(&encoded, MESSAGE_BYTES).unwrap(), notice);
+
+        let value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(value["params"]["state"], serde_json::json!("replace"));
+        assert_eq!(value["params"]["base"], serde_json::json!(1));
+
+        let missing_base = br#"{"watchId":1,"seq":2,"state":"replace","page":{"revision":2,"items":[],"before":null,"after":null,"consistency":"snapshot","coverage":"complete","sync":"local"}}"#;
+        assert_eq!(
+            decode::<Changed>(missing_base, MESSAGE_BYTES),
+            Err(Error::InvalidRequest)
+        );
+        let missing_page = br#"{"watchId":1,"seq":2,"state":"replace","base":1}"#;
+        assert_eq!(
+            decode::<Changed>(missing_page, MESSAGE_BYTES),
+            Err(Error::InvalidRequest)
+        );
+        let unknown_field = br#"{"watchId":1,"seq":2,"state":"replace","base":1,"page":{"revision":2,"items":[],"before":null,"after":null,"consistency":"snapshot","coverage":"complete","sync":"local"},"extra":1}"#;
+        assert_eq!(
+            decode::<Changed>(unknown_field, MESSAGE_BYTES),
+            Err(Error::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn send_mode_variants_round_trip_and_reject_blank_targets_or_extra_fields() {
+        let caps = submit_caps();
+        for (mode, tag) in [
+            (SendMode::Send {}, "send"),
+            (SendMode::Queue {}, "queue"),
+            (
+                SendMode::Steer {
+                    expected_turn_id: TurnId("t1".to_string()),
+                },
+                "steer",
+            ),
+            (
+                SendMode::InterruptAndSend {
+                    expected_turn_id: TurnId("t2".to_string()),
+                },
+                "interruptAndSend",
+            ),
+        ] {
+            let submit = sample_submit(mode);
+            assert_eq!(submit.validate(caps), Ok(()));
+            let call = Call {
+                id: 7,
+                request: Request::Submit(submit),
+            };
+            let encoded = encode(&call, MESSAGE_BYTES).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(value["params"]["mode"], serde_json::json!(tag));
+            assert_eq!(decode::<Call>(&encoded, MESSAGE_BYTES).unwrap(), call);
+        }
+
+        for blank in ["", "   ", "\t\n"] {
+            assert_eq!(
+                sample_submit(SendMode::Steer {
+                    expected_turn_id: TurnId(blank.to_string()),
+                })
+                .validate(caps),
+                Err(Error::InvalidRequest)
+            );
+            assert_eq!(
+                sample_submit(SendMode::InterruptAndSend {
+                    expected_turn_id: TurnId(blank.to_string()),
+                })
+                .validate(caps),
+                Err(Error::InvalidRequest)
+            );
+        }
+
+        for raw in [
+            br#"{"target":{"workspaceId":"ws-1","sessionId":"s-1","machineId":"m-1"},"inputId":"in-1","text":"hi","mode":"queue","expectedTurnId":"t1"}"#.as_slice(),
+            br#"{"target":{"workspaceId":"ws-1","sessionId":"s-1","machineId":"m-1"},"inputId":"in-1","text":"hi","mode":"send","expectedTurnId":"t1"}"#.as_slice(),
+            br#"{"target":{"workspaceId":"ws-1","sessionId":"s-1","machineId":"m-1"},"inputId":"in-1","text":"hi","mode":"interruptAndSend"}"#.as_slice(),
+            br#"{"target":{"workspaceId":"ws-1","sessionId":"s-1","machineId":"m-1"},"inputId":"in-1","text":"hi","mode":"interruptAndSend","expectedTurnId":"t1","extra":1}"#.as_slice(),
+            br#"{"target":{"workspaceId":"ws-1","sessionId":"s-1","machineId":"m-1"},"inputId":"in-1","text":"hi","mode":"interrupt_and_send","expectedTurnId":"t1"}"#.as_slice(),
+        ] {
+            assert_eq!(decode::<Submit>(raw, MESSAGE_BYTES), Err(Error::InvalidRequest));
+        }
+    }
+
+    #[test]
+    fn row_detail_session_flags_default_false_skip_when_false_and_reject_invalid() {
+        let legacy: RowDetail = decode(
+            br#"{"kind":"session","machineId":"m-1","updatedAt":2,"createdAt":1,"status":"idle","archived":false}"#,
+            MESSAGE_BYTES,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy,
+            RowDetail::Session {
+                machine_id: "m-1".to_string(),
+                project_id: None,
+                project_name: None,
+                updated_at: 2,
+                created_at: 1,
+                status: "idle".to_string(),
+                archived: false,
+                active_turn_id: None,
+                is_pinned: false,
+                unread: false,
+            }
+        );
+
+        let encoded_legacy = encode(&legacy, MESSAGE_BYTES).unwrap();
+        let legacy_json: serde_json::Value = serde_json::from_slice(&encoded_legacy).unwrap();
+        assert!(legacy_json.get("isPinned").is_none());
+        assert!(legacy_json.get("unread").is_none());
+
+        let flagged = RowDetail::Session {
+            machine_id: "m-1".to_string(),
+            project_id: None,
+            project_name: None,
+            updated_at: 2,
+            created_at: 1,
+            status: "idle".to_string(),
+            archived: false,
+            active_turn_id: None,
+            is_pinned: true,
+            unread: true,
+        };
+        let encoded_flagged = encode(&flagged, MESSAGE_BYTES).unwrap();
+        let flagged_json: serde_json::Value = serde_json::from_slice(&encoded_flagged).unwrap();
+        assert_eq!(flagged_json.get("isPinned"), Some(&serde_json::json!(true)));
+        assert_eq!(flagged_json.get("unread"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            decode::<RowDetail>(&encoded_flagged, MESSAGE_BYTES).unwrap(),
+            flagged
+        );
+
+        for raw in [
+            br#"{"kind":"session","machineId":"m-1","updatedAt":2,"createdAt":1,"status":"idle","archived":false,"isPinned":"yes"}"#.as_slice(),
+            br#"{"kind":"session","machineId":"m-1","updatedAt":2,"createdAt":1,"status":"idle","archived":false,"unread":1}"#.as_slice(),
+            br#"{"kind":"session","machineId":"m-1","updatedAt":2,"createdAt":1,"status":"idle","archived":false,"is_pinned":true}"#.as_slice(),
+        ] {
+            assert_eq!(
+                decode::<RowDetail>(raw, MESSAGE_BYTES),
+                Err(Error::InvalidRequest)
+            );
+        }
+    }
+
+    #[test]
+    fn position_anchor_round_trips_and_validates_bounds_and_replies() {
+        let caps = submit_caps();
+        let history = Query::History {
+            workspace_id: WorkspaceId("ws-1".to_string()),
+            session_id: SessionId("s-1".to_string()),
+            projection: Projection::Messages,
+        };
+        let anchor = Position::Anchor(TurnId("t1".to_string()));
+        let encoded = encode(&anchor, MESSAGE_BYTES).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&encoded).unwrap(),
+            serde_json::json!({ "anchor": "t1" })
+        );
+        assert_eq!(decode::<Position>(&encoded, MESSAGE_BYTES).unwrap(), anchor);
+
+        let window = Window {
+            at: anchor.clone(),
+            rows: 4,
+            bytes: MESSAGE_BYTES,
+        };
+        assert_eq!(
+            PageRequest {
+                query: history.clone(),
+                window: window.clone(),
+            }
+            .validate(caps),
+            Ok(())
+        );
+        assert_eq!(
+            Watch {
+                query: history.clone(),
+                window: window.clone(),
+                push: None,
+            }
+            .validate(caps),
+            Err(Error::InvalidRequest)
+        );
+        assert_eq!(
+            Watch {
+                query: history.clone(),
+                window: Window {
+                    at: Position::Before("c0".to_string()),
+                    ..window.clone()
+                },
+                push: None,
+            }
+            .validate(caps),
+            Err(Error::InvalidRequest)
+        );
+        for non_history in [
+            Query::Session {
+                workspace_id: WorkspaceId("ws-1".to_string()),
+                session_id: SessionId("s-1".to_string()),
+            },
+            Query::Sessions {
+                workspace_id: WorkspaceId("ws-1".to_string()),
+                filter: SessionFilter::default(),
+                sort: SessionSort::Updated,
+                group: SessionGroup::None,
+            },
+        ] {
+            assert_eq!(
+                PageRequest {
+                    query: non_history,
+                    window: window.clone(),
+                }
+                .validate(caps),
+                Err(Error::InvalidRequest)
+            );
+        }
+
+        let max_id = "a".repeat(MAX_ANCHOR_ID_BYTES);
+        assert_eq!(
+            PageRequest {
+                query: history.clone(),
+                window: Window {
+                    at: Position::Anchor(TurnId(max_id)),
+                    ..window.clone()
+                },
+            }
+            .validate(caps),
+            Ok(())
+        );
+        let over_id = "a".repeat(MAX_ANCHOR_ID_BYTES + 1);
+        for bad in ["", " t1", "t1 ", "t\x001", over_id.as_str()] {
+            assert_eq!(
+                PageRequest {
+                    query: history.clone(),
+                    window: Window {
+                        at: Position::Anchor(TurnId(bad.to_string())),
+                        ..window.clone()
+                    },
+                }
+                .validate(caps),
+                Err(Error::InvalidRequest)
+            );
+        }
+
+        let snapshot = |items| Snapshot {
+            scope_id: ScopeId(1),
+            push: None,
+            page: sample_page(1, items, Some("b0"), Some("a1")),
+        };
+        assert_eq!(
+            snapshot(vec![sample_message("t0", "a"), sample_message("t1", "b")])
+                .validate(1, &window),
+            Ok(())
+        );
+        for bad_items in [
+            vec![],
+            vec![sample_message("t0", "a")],
+            vec![sample_message("t1", "b"), sample_message("t2", "c")],
+        ] {
+            assert_eq!(snapshot(bad_items).validate(1, &window), Err(Error::Stale));
+        }
+    }
 }

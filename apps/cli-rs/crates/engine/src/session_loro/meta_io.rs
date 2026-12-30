@@ -1,4 +1,4 @@
-use crate::hub::{LoroEngineHub, flock_key, value_to_wire, wire_to_value};
+use crate::hub::{LoroEngineHub, flock_key, flock_key_strings, value_to_wire, wire_to_value};
 use crate::session_loro::{meta_scan, parse_meta_session_info};
 use lody_ports::{LoroMetaSessionInfo, PortError, PortErrorKind, PortResult, WorkspaceId};
 use loro_repo_engine::{ClientRequest, RoomKey, RpcResult};
@@ -10,6 +10,10 @@ const META_SESSION_CONDITIONAL_RETRIES: usize = 8;
 const META_EXISTENCE_READ_BUDGET: FlockReadBudget = FlockReadBudget {
     max_rows: 16,
     max_bytes: 16 * 1024,
+};
+const META_CREATE_READ_BUDGET: FlockReadBudget = FlockReadBudget {
+    max_rows: 128,
+    max_bytes: 64 * 1024,
 };
 
 /// Tri-state session metadata fields where JSON `null` has distinct semantics from an
@@ -48,6 +52,129 @@ fn live_bool_from_read_many(results: &[Vec<FlockStateEntry>]) -> PortResult<Opti
         return Ok(None);
     };
     Ok(wire_to_value(&entry.value)?.as_bool())
+}
+
+fn decode_meta_rows(
+    rows: &[FlockStateEntry],
+) -> PortResult<(bool, bool, serde_json::Map<String, Value>)> {
+    let mut has_live = false;
+    let mut has_deleted = false;
+    let mut legacy = Vec::new();
+    let mut per_field = Vec::new();
+    for entry in rows {
+        if entry.deleted {
+            has_deleted = true;
+            continue;
+        }
+        has_live = true;
+        let key = flock_key_strings(&entry.key);
+        let value = wire_to_value(&entry.value)?;
+        if key.len() == 2 {
+            if let Some(obj) = value.as_object() {
+                legacy.push(obj.clone());
+            }
+        } else if let Some(field) = key.get(2) {
+            per_field.push((field.clone(), value));
+        }
+    }
+    let mut fields = serde_json::Map::new();
+    for obj in legacy {
+        for (k, v) in obj {
+            fields.insert(k, v);
+        }
+    }
+    for (k, v) in per_field {
+        fields.insert(k, v);
+    }
+    Ok((has_live, has_deleted, fields))
+}
+
+/// Atomically creates `e[session-<id>] = true` and `fields` only when both
+/// `e` and `m` for this session are strictly absent. Returns `Ok(None)` when
+/// newly created, `Ok(Some(existing_fields))` without mutating when `e == true`,
+/// `SessionDeleted` when `e == false` or tombstoned, and `Conflict` for partial
+/// or corrupt existing data.
+pub(crate) fn create_session_meta_if_absent(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    fields: &BTreeMap<String, Value>,
+) -> PortResult<Option<serde_json::Map<String, Value>>> {
+    let meta_room = RoomKey::meta();
+    hub.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
+    let room_id = format!("session-{session_id}");
+    let selectors = vec![
+        FlockReadSelector::Key {
+            key: flock_key(&["e", &room_id]),
+        },
+        FlockReadSelector::Prefix {
+            prefix: flock_key(&["m", &room_id]),
+        },
+    ];
+    for attempt in 0..META_SESSION_CONDITIONAL_RETRIES {
+        let RpcResult::FlockReadMany {
+            results, read_set, ..
+        } = hub.execute(ClientRequest::FlockReadMany {
+            namespace: workspace_id.0.clone(),
+            room: meta_room.clone(),
+            selectors: selectors.clone(),
+            budget: META_CREATE_READ_BUDGET,
+        })?
+        else {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "unexpected rpc result for flock_read_many on session meta create",
+            ));
+        };
+        let e_rows = results.first().map(Vec::as_slice).unwrap_or(&[]);
+        let m_rows = results.get(1).map(Vec::as_slice).unwrap_or(&[]);
+        let (has_live_m, has_deleted_m, existing_fields) = decode_meta_rows(m_rows)?;
+        if let Some(entry) = e_rows.iter().find(|row| !row.deleted) {
+            return match wire_to_value(&entry.value)?.as_bool() {
+                Some(true) => Ok(Some(existing_fields)),
+                Some(false) => Err(PortError::session_deleted(session_id)),
+                None => Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    format!("session '{session_id}' has non-boolean meta existence marker"),
+                )),
+            };
+        }
+        if e_rows.iter().any(|row| row.deleted) {
+            return Err(PortError::session_deleted(session_id));
+        }
+        if has_live_m || has_deleted_m {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("session '{session_id}' already has metadata without existence marker"),
+            ));
+        }
+        let mut ops = Vec::with_capacity(fields.len() + 1);
+        ops.push(FlockOp::Put {
+            key: flock_key(&["e", &room_id]),
+            value: value_to_wire(&json!(true))?,
+        });
+        ops.extend(build_session_meta_field_ops(&room_id, fields)?);
+        match hub.execute(ClientRequest::FlockBatchConditional {
+            namespace: workspace_id.0.clone(),
+            room: meta_room.clone(),
+            ops,
+            read_set,
+            writer: None,
+        }) {
+            Ok(_) => return Ok(None),
+            Err(err)
+                if err.kind == PortErrorKind::Conflict
+                    && attempt + 1 < META_SESSION_CONDITIONAL_RETRIES =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        format!("session '{session_id}' meta create conflicted after bounded conditional retries"),
+    ))
 }
 
 pub(crate) fn read_session_meta_fields(

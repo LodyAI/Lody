@@ -157,6 +157,52 @@ pub struct QueuedDraftItem {
     pub signature_hex: Option<String>,
 }
 
+/// The only edits exposed to a window. Commands never carry replacement content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalDraftChange {
+    Withdraw,
+    Move { before: Option<String> },
+    Send,
+}
+
+/// Operations on an authenticated local human's draft. The queue container ID
+/// and user input ID must both match when changing a stored row.
+#[derive(Clone, Copy)]
+pub enum LocalQueueOp<'a> {
+    Lookup {
+        expected: Option<&'a Value>,
+    },
+    Enqueue {
+        item: &'a Value,
+        first: bool,
+    },
+    LinkSteer {
+        assistant_id: &'a str,
+    },
+    PauseAfterStop,
+    Withdraw {
+        cid: &'a str,
+    },
+    Move {
+        cid: &'a str,
+        before: Option<&'a str>,
+    },
+    Send {
+        cid: &'a str,
+        timestamp: &'a str,
+        resumed_id: &'a str,
+    },
+}
+
+/// A retained human receipt alone never proves the message reached history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalQueueState {
+    Missing,
+    Receipt,
+    Queued,
+    Changed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HistoryBlock {
@@ -2244,6 +2290,23 @@ pub trait DataPlaneSyncPort: Send + Sync {
         self.update_loro_session_meta_fields(workspace_id, session_id, fields)
     }
 
+    /// Atomically creates session Meta only when both `e[session-<id>]` and
+    /// `m[session-<id>]` are strictly absent. Returns `Ok(None)` when newly
+    /// created, `Ok(Some(existing_fields))` without mutating when `e == true`,
+    /// `SessionDeleted` when `e == false` or tombstoned, and `Conflict` for
+    /// corrupt or partial existing data.
+    fn create_loro_session_meta_if_absent(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _fields: &std::collections::BTreeMap<String, Value>,
+    ) -> PortResult<Option<serde_json::Map<String, Value>>> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "conditional session meta creation is not supported by this data plane",
+        ))
+    }
+
     fn list_machine_agent_configs(
         &self,
         _workspace_id: &WorkspaceId,
@@ -2283,6 +2346,29 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _session_id: &str,
     ) -> PortResult<Vec<Value>> {
         Ok(Vec::new())
+    }
+
+    /// Project just one page of human drafts without exposing stored configuration.
+    fn local_roost_queue_page(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _user_id: &str,
+        _after: Option<&str>,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("localRoostQueue"))
+    }
+
+    /// Serialize the lookup or edit with the runner's promotion of a queue row.
+    fn local_roost_queue_op(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _user_id: &str,
+        _input_id: &str,
+        _op: LocalQueueOp<'_>,
+    ) -> PortResult<LocalQueueState> {
+        Err(PortError::capability_unavailable("localRoostQueue"))
     }
 
     /// Conditionally applies a terminal status repair to a late user turn when current Meta

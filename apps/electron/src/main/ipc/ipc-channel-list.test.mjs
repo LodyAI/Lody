@@ -75,6 +75,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
         exports,
         URL,
         __dirname: mainDirectory,
+        __LODY_NEXT_BUILD__: env.LODY_NEXT === '1',
         process: { env, platform },
         console,
         require: (id) => (Object.hasOwn(deps, id) ? deps[id] : require(id))
@@ -154,6 +155,37 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
   })
   const primary = window()
   const auxiliary = window()
+  const nextGuard = await load(
+    './assert-sender.ts',
+    {
+      electron,
+      '../window-state': { productWindows },
+      './product-renderer-url': { isTrustedProductRendererUrl }
+    },
+    { LODY_NEXT: '1' }
+  )
+  for (const channel of [
+    'localProjects.selectDirectory',
+    'localProjects.control',
+    'machineRpc.send'
+  ]) {
+    senderGuard.assertProductWindowSender(primary, channel)
+    assert.throws(() => nextGuard.assertProductWindowSender(primary, channel), /untrusted renderer/)
+  }
+  const picker = 'localProjects.chooseNextDirectory'
+  assert.throws(() => senderGuard.assertProductWindowSender(primary, picker), /untrusted renderer/)
+  nextGuard.assertProductWindowSender(primary, picker)
+  assert.throws(
+    () =>
+      nextGuard.assertProductWindowSender(
+        {
+          sender: primary.sender,
+          senderFrame: auxiliary.senderFrame
+        },
+        picker
+      ),
+    /untrusted renderer/
+  )
   const unknown = window()
   productWindows.delete(windows.get(unknown.sender))
   const view = { mainFrame: { url: 'https://example.com' } }
@@ -1234,7 +1266,8 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
   const ts = require('typescript')
   const shared = await import('@lody/shared/electron-ipc')
   const policy = await import('../../preload/ipc-invoke-policy.ts')
-  for (const [contextIsolated, nativeEnabled, cloud = false] of [
+  for (const [contextIsolated, nativeEnabled, cloud = false, next = false] of [
+    [true, false, false, true],
     [true, false, true],
     [true, false],
     [true, true],
@@ -1243,6 +1276,12 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
   ]) {
     const exposed = {}
     const transmitted = []
+    let click
+    let selection = 'ab'.repeat(32)
+    if (next)
+      exposed.addEventListener = (event, fn) => {
+        if (event === 'click') click = fn
+      }
     const electron = {
       contextBridge: {
         exposeInMainWorld: (key, value) => {
@@ -1253,6 +1292,7 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
         on() {},
         invoke: async (channel) => {
           transmitted.push(channel)
+          if (channel === 'localProjects.chooseNextDirectory') return selection
           return 'state'
         },
         send: (channel) => {
@@ -1281,6 +1321,7 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
         ).outputText,
         {
           exports,
+          __LODY_NEXT_BUILD__: next,
           window: exposed,
           console,
           process: {
@@ -1345,6 +1386,43 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
     await assert.rejects(exposed.ipc.invoke('arbitrary.channel'), /Blocked IPC invoke/)
     assert.throws(() => exposed.ipc.send('arbitrary.channel'), /Blocked IPC send/)
     assert.equal(exposed.ipc.nativeWorkspaceMeta, nativeEnabled)
+    const chooser = 'localProjects.chooseNextDirectory'
+    await assert.rejects(exposed.ipc.invoke(chooser), /project_selection_unavailable/)
+    if (next) {
+      const { chooseProject } = await load('../../renderer/src/next/choose-project.ts', {})
+      assert.throws(
+        () => exposed.ipc.send(shared.IPC_SEND_CHANNELS.loroSend, {}),
+        /Blocked IPC send/
+      )
+      assert.throws(
+        () => exposed.ipc.send(shared.IPC_SEND_CHANNELS.loroSubscribe),
+        /Blocked IPC send/
+      )
+      const key = { isTrusted: true, button: 0, eventPhase: 3, detail: 0 }
+      click({ ...key, isTrusted: false })
+      await assert.rejects(exposed.ipc.invoke(chooser), /project_selection_unavailable/)
+      click({ ...key, eventPhase: 0 })
+      await assert.rejects(exposed.ipc.invoke(chooser), /project_selection_unavailable/)
+      click(key)
+      await assert.rejects(exposed.ipc.invoke(chooser, '/forged'), /project_selection_unavailable/)
+      assert.deepEqual(transmitted, ['cli.getState'])
+      click(key)
+      const result = await chooseProject(async (action, data) => {
+        assert.equal(action, 'nextProjects')
+        assert.deepEqual({ ...data }, { action: 'addFromDialog', ticket: selection })
+        return { projectId: 'existing-id' }
+      })
+      assert.equal(result, 'existing-id')
+      await assert.rejects(exposed.ipc.invoke(chooser), /project_selection_unavailable/)
+      selection = null
+      click(key)
+      assert.equal(await chooseProject(assert.fail), null)
+      selection = '/not/a/ticket'
+      click(key)
+      await assert.rejects(chooseProject(assert.fail), /project_selection_failed/)
+      assert.deepEqual(transmitted, ['cli.getState', chooser, chooser, chooser])
+      continue
+    }
     if (nativeEnabled) {
       assert.equal(await exposed.ipc.invoke('nativeWorkspaceMeta.available'), 'state')
       assert.equal(await exposed.ipc.invoke('nativeWorkspaceMeta.roostSupported'), 'state')

@@ -294,6 +294,8 @@ pub struct AppServerState {
     pub(crate) desktop_next_allowed: bool,
     #[cfg(feature = "desktop-next")]
     pub(crate) next_lists: crate::next::ListRegistry,
+    #[cfg(feature = "desktop-next")]
+    pub(crate) next_pending: Arc<crate::next::NextPendingStore>,
     pub tokens: Arc<TokenRegistry>,
     pub coordinator: Arc<DesktopHostCoordinator>,
     pub ports: Arc<AppServerPorts>,

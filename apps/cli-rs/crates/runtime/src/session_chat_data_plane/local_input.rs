@@ -1,0 +1,1102 @@
+//! Local Desktop input uses the ordinary daemon's queue, history and steer
+//! owner. A lost reply can be reconciled by ID, never by offering text again.
+
+use super::{DaemonRuntime, LocalRoostSubmission};
+use crate::loro_session_runner::{LoroSessionRunner, OfferAuthority};
+use lody_app::VerifiedPrincipal;
+use lody_ports::{
+    DataPlaneRoom, DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn,
+    LoroSessionDocMutation, MachineId, PortError, PortErrorKind, PortResult, SessionId, TurnId,
+    WorkspaceId,
+    data_plane::{LocalDraftChange, LocalQueueOp, LocalQueueState},
+};
+use lody_telemetry::ResultObserveExt as _;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, sync::Arc};
+use tokio::sync::oneshot;
+
+fn unconfirmed() -> PortError {
+    PortError::new(PortErrorKind::Internal, "local input outcome unavailable")
+}
+
+struct Session<'a> {
+    daemon: &'a DaemonRuntime,
+    runner: &'a LoroSessionRunner,
+    data: Arc<dyn DataPlaneSyncPort>,
+    ws: &'a WorkspaceId,
+    sid: &'a SessionId,
+    uid: &'a str,
+    meta: LoroMetaSessionInfo,
+    config: Value,
+}
+
+pub(super) fn bind(
+    mut config: Value,
+    frozen: Option<Value>,
+    text: &str,
+    mut blocks: Vec<Value>,
+) -> PortResult<Value> {
+    if frozen.is_some_and(|captured| captured != config) {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "local run settings changed",
+        ));
+    }
+    config["prompt"] = json!(text);
+    if !blocks.is_empty() {
+        if !text.trim().is_empty() {
+            blocks.insert(0, json!({"type":"text","text":text}));
+        }
+        config["inputBlocks"] = Value::Array(blocks);
+    }
+    Ok(config)
+}
+
+impl DaemonRuntime {
+    fn local_input_session<'a>(
+        &'a self,
+        caller: &'a VerifiedPrincipal,
+        machine: &MachineId,
+        ws: &'a WorkspaceId,
+        sid: &'a SessionId,
+    ) -> PortResult<Session<'a>> {
+        if self.root_cancel.is_cancelled() {
+            return Err(PortError::capability_unavailable("local runner"));
+        }
+        let (uid, data) = self.authorize_local_roost(caller, machine, ws)?;
+        let meta = data
+            .read_session_meta_entry(ws, &sid.0)?
+            .filter(|meta| meta.session_id == sid.0)
+            .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "session unavailable"))?;
+        let config = self.require_local_roost(caller, machine, ws, &meta)?;
+        let runner = self
+            .loro_runner
+            .as_ref()
+            .ok_or_else(|| PortError::capability_unavailable("local runner"))?;
+        Ok(Session {
+            daemon: self,
+            runner,
+            data,
+            ws,
+            sid,
+            uid,
+            meta,
+            config,
+        })
+    }
+
+    /// Read the same verified model, mode and options used by admission.
+    pub fn local_roost_input_config(
+        &self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        with_media: bool,
+    ) -> PortResult<Value> {
+        let session = self.local_input_session(caller, machine, ws, sid)?;
+        if with_media {
+            let machine_doc = format!("machine-{}", machine.0);
+            let owner = session.data.flock_get_value(
+                ws,
+                &DataPlaneRoom::Meta,
+                &["m", &machine_doc, "ownerUserId"],
+            )?;
+            if owner.as_ref().and_then(Value::as_str) != Some(session.uid) {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "local machine owner changed",
+                ));
+            }
+        }
+        Ok(session.config)
+    }
+
+    /// Only the verified local human's drafts are visible.
+    pub fn local_roost_queue_page(
+        &self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        after: Option<&str>,
+    ) -> PortResult<Value> {
+        let s = self.local_input_session(caller, machine, ws, sid)?;
+        s.data.local_roost_queue_page(ws, &sid.0, s.uid, after)
+    }
+
+    /// Probe before reading history. Promotion commits history before removing
+    /// the queue row, so there is no gap that could admit a second offer.
+    pub fn local_roost_input_state(
+        &self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        input_id: &str,
+        expected: Option<&Value>,
+    ) -> PortResult<LocalQueueState> {
+        self.local_input_session(caller, machine, ws, sid)?
+            .op(input_id, LocalQueueOp::Lookup { expected })
+    }
+}
+
+impl Session<'_> {
+    fn op(&self, input: &str, op: LocalQueueOp<'_>) -> PortResult<LocalQueueState> {
+        self.data
+            .local_roost_queue_op(self.ws, &self.sid.0, self.uid, input, op)
+    }
+
+    fn changed(&self, queue: bool) {
+        let now = self.daemon.deps.clock.now_epoch_ms().as_i64();
+        let mut patch = BTreeMap::from([
+            ("lastActivityAt".to_string(), json!(now)),
+            ("lastMessageAt".to_string(), json!(now)),
+        ]);
+        if queue {
+            patch.insert("messageQueueUpdatedAt".to_string(), json!(now));
+        }
+        self.data
+            .update_loro_session_meta_fields(self.ws, &self.sid.0, &patch)
+            .log_warn_if_err("runtime.local_input_meta");
+        self.runner
+            .notify_room_changed(self.ws, &DataPlaneRoom::Meta);
+        if queue {
+            self.runner
+                .schedule_session_drain(self.ws.clone(), self.sid.0.clone());
+        } else {
+            self.daemon
+                .roost_history
+                .notify_external_change(self.ws, self.sid);
+        }
+    }
+}
+
+impl LocalRoostSubmission<'_> {
+    /// Stop and interrupt-and-send have different queue semantics. Serialize
+    /// the pause with local admissions so newer drafts never inherit this Stop.
+    pub(super) async fn stop(
+        self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        expected: &TurnId,
+    ) -> PortResult<bool> {
+        let runner = self
+            .runtime
+            .loro_runner
+            .as_ref()
+            .ok_or_else(|| PortError::capability_unavailable("local runner"))?;
+        let runtime = self.runtime.clone();
+        let ws = self.workspace.clone();
+        let sid = self.session.clone();
+        let caller = caller.clone();
+        let machine = machine.clone();
+        let expected = expected.clone();
+        let permit = self.permit;
+        let (tx, rx) = oneshot::channel();
+        runner.spawn_tracked_task(&tokio::runtime::Handle::current(), async move {
+            let _permit = permit;
+            let outcome = async {
+                let session = runtime.local_input_session(&caller, &machine, &ws, &sid)?;
+                let Some((_, invocation)) =
+                    session.runner.observed_assistant(&ws, &sid.0, &expected.0)
+                else {
+                    return Ok(false);
+                };
+                let out = session
+                    .runner
+                    .apply_cancel_event_targeted(&ws, &sid.0, Some(&invocation), true, None, false)
+                    .await;
+                if out.applied && out.paused_inbox {
+                    let current = runtime.local_input_session(&caller, &machine, &ws, &sid)?;
+                    if current.op(&expected.0, LocalQueueOp::PauseAfterStop)?
+                        == LocalQueueState::Changed
+                    {
+                        current.changed(true);
+                    }
+                }
+                Ok(out.applied)
+            }
+            .await;
+            if tx.send(outcome).is_err() {
+                lody_telemetry::tracing::debug!("stop completed after the window disconnected");
+            }
+        });
+        rx.await.map_err(|_| unconfirmed())?
+    }
+
+    /// Keep the admission permit with the blocking write, even if the window
+    /// disappears. Never hold it across an ACP call or a cancellation wait.
+    async fn write<T: Send + 'static>(
+        self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        work: impl FnOnce(Session<'_>, tokio::sync::OwnedMutexGuard<()>) -> PortResult<T>
+        + Send
+        + 'static,
+    ) -> PortResult<T> {
+        let runtime = self.runtime.clone();
+        let ws = self.workspace.clone();
+        let sid = self.session.clone();
+        let caller = caller.clone();
+        let machine = machine.clone();
+        let permit = self.permit;
+        tokio::task::spawn_blocking(move || {
+            let s = runtime.local_input_session(&caller, &machine, &ws, &sid)?;
+            work(s, permit)
+        })
+        .await
+        .map_err(|_| unconfirmed())?
+    }
+
+    /// Admit the stored follow-up before interrupting only the assistant
+    /// observed at admission. A repeated submission can never interrupt.
+    pub async fn enqueue(
+        self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        input: TurnId,
+        text: String,
+        interrupt: Option<TurnId>,
+    ) -> PortResult<bool> {
+        let mut submission = self;
+        let frozen = submission.frozen.take();
+        let blocks = std::mem::take(&mut submission.blocks);
+        submission
+            .write(caller, machine, move |s, permit| {
+                let target = if let Some(expected) = interrupt {
+                    let Some((target, _)) =
+                        s.runner.observed_assistant(s.ws, &s.sid.0, &expected.0)
+                    else {
+                        return Ok(false);
+                    };
+                    Some(target)
+                } else {
+                    None
+                };
+                s.daemon.tonbo_hold.mark_activity("user-turn");
+                let item = json!({
+                    "userTurnId":input.0, "userId":s.uid, "task":text,
+                    "acpSessionConfig":bind(s.config.clone(), frozen, &text, blocks)?,
+                    "timestamp":s.daemon.deps.clock.now_iso_utc(),
+                    "createdAt":s.daemon.deps.clock.now_epoch_ms().as_i64(),
+                });
+                match s.op(
+                    &input.0,
+                    LocalQueueOp::Enqueue {
+                        item: &item,
+                        first: target.is_some(),
+                    },
+                )? {
+                    LocalQueueState::Changed => {}
+                    LocalQueueState::Queued => return Ok(true),
+                    _ => return Err(unconfirmed()),
+                }
+                s.changed(true);
+                if let Some(target) = target {
+                    let runner = s.runner.clone();
+                    let ws = s.ws.clone();
+                    let sid = s.sid.clone();
+                    s.runner
+                        .spawn_tracked_task(&tokio::runtime::Handle::current(), async move {
+                            // A local withdrawal or a second submission cannot race
+                            // the decision. Release admission before any ACP I/O.
+                            let observed = runner.observed_assistant(&ws, &sid.0, &target);
+                            drop(permit);
+                            if let Some((_, invocation)) = observed {
+                                let marker = format!("interrupt-{}", input.0);
+                                runner
+                                    .cancel_session_targeted(
+                                        &ws,
+                                        &sid.0,
+                                        Some(&invocation),
+                                        None,
+                                        Some(&marker),
+                                        false,
+                                    )
+                                    .await
+                                    .log_warn_if_err("runtime.local_input_interrupt");
+                            }
+                        });
+                }
+                Ok(true)
+            })
+            .await
+    }
+
+    /// Freeze a pending-apply history row. Only the runner may decide whether
+    /// to apply it, promote it under the same ID, or record unknown delivery.
+    pub async fn steer(
+        self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        input: TurnId,
+        text: String,
+        expected: TurnId,
+    ) -> PortResult<bool> {
+        if !self.blocks.is_empty() {
+            return Err(PortError::capability_unavailable("steer with attachments"));
+        }
+        let mut submission = self;
+        let frozen = submission.frozen.take();
+        let result = submission
+            .write(caller, machine, move |s, _permit| {
+                let Some((target, _)) = s.runner.observed_assistant(s.ws, &s.sid.0, &expected.0)
+                else {
+                    return Ok(None);
+                };
+                if text.trim().is_empty() || input.0.trim().is_empty() || input.0 == expected.0 {
+                    return Err(PortError::new(PortErrorKind::InvalidInput, "invalid steer"));
+                }
+                if s.op(&input.0, LocalQueueOp::Lookup { expected: None })?
+                    != LocalQueueState::Missing
+                {
+                    return Err(unconfirmed());
+                }
+                s.daemon.tonbo_hold.mark_activity("user-turn");
+                let status = "pending_apply";
+                let row = LoroSessionDocMutation::AppendSignedUserTurn {
+                    turn_id: input.0.clone(),
+                    user_id: s.uid.to_string(),
+                    author: None,
+                    status: status.to_string(),
+                    text: text.clone(),
+                    items: None,
+                    input_config: bind(s.config.clone(), frozen, &text, Vec::new())?,
+                    timestamp: s.daemon.deps.clock.now_iso_utc(),
+                    e2ee_intent: None,
+                    derived_from: None,
+                };
+                if s.data
+                    .mutate_loro_session_doc(s.ws, &s.sid.0, true, &row)?
+                    .as_deref()
+                    != Some(status)
+                {
+                    return Err(unconfirmed());
+                }
+                s.changed(false);
+                if s.op(
+                    &input.0,
+                    LocalQueueOp::LinkSteer {
+                        assistant_id: &target,
+                    },
+                )? != LocalQueueState::Changed
+                {
+                    return Err(unconfirmed());
+                }
+                let turn = LoroPendingUserTurn {
+                    turn_id: input.0,
+                    user_id: Some(s.uid.to_owned()),
+                    prompt: text,
+                    input_blocks: Vec::new(),
+                    mcp_server_ids: Vec::new(),
+                    agent_config_id: s.meta.agent_config_id,
+                    cli_type: Some(s.meta.cli_type),
+                    agent_type: Some(s.meta.agent_type),
+                    mode_id: s.config["modeId"].as_str().map(str::to_owned),
+                    model_id: s.config["modelId"].as_str().map(str::to_owned),
+                    config_option_values: s.config["configOptionValues"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                    status: status.to_string(),
+                };
+                let runner = s.runner.clone();
+                let ws = s.ws.clone();
+                let sid = s.sid.clone();
+                let runtime = s.daemon.clone();
+                let (tx, rx) = oneshot::channel();
+                s.runner
+                    .spawn_tracked_task(&tokio::runtime::Handle::current(), async move {
+                        let outcome = runner
+                            .steer_session_rpc(
+                                &ws,
+                                &sid.0,
+                                Some(&target),
+                                turn,
+                                &OfferAuthority::Local,
+                            )
+                            .await;
+                        runtime.roost_history.notify_external_change(&ws, &sid);
+                        let confirmed = outcome.is_ok_and(|result| {
+                            result.applied
+                                || (result.recovery_owned
+                                    && matches!(
+                                        result.disposition,
+                                        "no-active-turn" | "stale-turn" | "unsupported"
+                                    ))
+                        });
+                        if !confirmed {
+                            lody_telemetry::tracing::warn!("local steer delivery unconfirmed");
+                        }
+                        if tx.send(confirmed).is_err() {
+                            lody_telemetry::tracing::debug!(
+                                "steer completed after the window disconnected"
+                            );
+                        }
+                    });
+                Ok(Some(rx))
+            })
+            .await?;
+        let Some(reply) = result else {
+            return Ok(false);
+        };
+        if !reply.await.map_err(|_| unconfirmed())? {
+            return Err(unconfirmed());
+        }
+        Ok(true)
+    }
+
+    /// Never dispatch the caller's copy of a queue entry.
+    pub async fn change_queue(
+        self,
+        caller: &VerifiedPrincipal,
+        machine: &MachineId,
+        input: TurnId,
+        cid: String,
+        change: LocalDraftChange,
+    ) -> PortResult<bool> {
+        self.write(caller, machine, move |s, _permit| {
+            let timestamp = s.daemon.deps.clock.now_iso_utc();
+            let resumed_id;
+            let op = match &change {
+                LocalDraftChange::Withdraw => LocalQueueOp::Withdraw { cid: &cid },
+                LocalDraftChange::Move { before } => LocalQueueOp::Move {
+                    cid: &cid,
+                    before: before.as_deref(),
+                },
+                LocalDraftChange::Send => {
+                    resumed_id = s.daemon.deps.ids.next_uuid();
+                    LocalQueueOp::Send {
+                        cid: &cid,
+                        timestamp: &timestamp,
+                        resumed_id: &resumed_id,
+                    }
+                }
+            };
+            if s.op(&input.0, op)? != LocalQueueState::Changed {
+                return Ok(false);
+            }
+            match change {
+                LocalDraftChange::Withdraw => {
+                    s.runner.retire_withdrawn_draft(s.ws, &s.sid.0, &input.0)
+                }
+                LocalDraftChange::Send => s.runner.unpause_session_inbox(s.ws, &s.sid.0),
+                LocalDraftChange::Move { .. } => {}
+            }
+            s.changed(true);
+            Ok(true)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DaemonDependencies, test_support::noop_deps};
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_ports::{
+        AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpPromptBlock, AcpSessionPort,
+        AcpSpawnSpec, PermissionDecision, SteerVerdict, UserId,
+    };
+    use tokio::sync::mpsc;
+    use tokio::time::{Duration, timeout};
+
+    enum Event {
+        Prompt(String, Arc<dyn AcpEventSink>),
+        Media(
+            Vec<AcpPromptBlock>,
+            BTreeMap<String, Value>,
+            Arc<dyn AcpEventSink>,
+        ),
+        Steer(String),
+        Cancel,
+    }
+
+    struct Agent(mpsc::UnboundedSender<Event>);
+    struct Prompt(
+        mpsc::UnboundedSender<Event>,
+        Arc<dyn AcpEventSink>,
+        parking_lot::Mutex<BTreeMap<String, Value>>,
+    );
+
+    impl AcpLauncherPort for Agent {
+        fn max_concurrent_starts(&self) -> usize {
+            2
+        }
+        fn launch_session(
+            &self,
+            _: &AcpSpawnSpec,
+            sink: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            Ok(Box::new(Prompt(
+                self.0.clone(),
+                sink,
+                parking_lot::Mutex::default(),
+            )))
+        }
+    }
+
+    impl AcpSessionPort for Prompt {
+        fn acp_session_id(&self) -> &str {
+            "local-agent"
+        }
+        fn send_prompt(&self, text: &str) -> PortResult<()> {
+            self.0
+                .send(Event::Prompt(text.into(), self.1.clone()))
+                .map_err(|_| unconfirmed())
+        }
+        fn set_config_option(&self, key: &str, value: &Value) -> PortResult<()> {
+            self.2.lock().insert(key.into(), value.clone());
+            Ok(())
+        }
+        fn send_prompt_blocks(&self, blocks: &[AcpPromptBlock]) -> PortResult<()> {
+            if blocks
+                .iter()
+                .any(|b| !matches!(b, AcpPromptBlock::Text { .. }))
+            {
+                let settings = std::mem::take(&mut *self.2.lock());
+                return self
+                    .0
+                    .send(Event::Media(blocks.to_vec(), settings, self.1.clone()))
+                    .map_err(|_| unconfirmed());
+            }
+            let text = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    AcpPromptBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.send_prompt(&text)
+        }
+        fn steer(&self, text: &str) -> PortResult<SteerVerdict> {
+            self.0
+                .send(Event::Steer(text.into()))
+                .map_err(|_| unconfirmed())?;
+            Ok(match text {
+                "uncertain" => SteerVerdict::Unknown,
+                "follow up" => SteerVerdict::NotApplied,
+                _ => SteerVerdict::Applied,
+            })
+        }
+        fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
+            Ok(())
+        }
+        fn cancel_turn(&self) -> PortResult<()> {
+            self.0.send(Event::Cancel).map_err(|_| unconfirmed())?;
+            self.1.on_acp_event(AcpInboundEvent::PromptFinished {
+                stop_reason: "cancelled".into(),
+            });
+            Ok(())
+        }
+        fn terminate(&self) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    async fn next(events: &mut mpsc::UnboundedReceiver<Event>) -> Event {
+        timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("ACP event")
+            .expect("open channel")
+    }
+
+    struct Setup {
+        runtime: DaemonRuntime,
+        ws: WorkspaceId,
+        machine: MachineId,
+        sid: SessionId,
+        caller: VerifiedPrincipal,
+        hub: Arc<LoroEngineHub>,
+        events: mpsc::UnboundedReceiver<Event>,
+    }
+
+    fn setup(dir: &tempfile::TempDir) -> PortResult<Setup> {
+        let ws = WorkspaceId("lw_input".into());
+        let machine = MachineId("machine".into());
+        let sid = SessionId("input-session".into());
+        let caller = VerifiedPrincipal::LocalHost {
+            account_id: Some(UserId("local:owner".into())),
+            caller_pid: None,
+        };
+        let hub = LoroEngineHub::in_memory(machine.clone());
+        let cfg = json!({"id":"cfg","machineId":machine.0,"cliType":"custom","agentType":"ok","name":"Local"});
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:{}", ws.0, machine.0),
+            },
+            &[(&["agentConfig", "cfg"], &cfg)],
+        )?;
+        hub.create_loro_session_meta(
+            &ws,
+            &sid.0,
+            &BTreeMap::from([
+                ("id".into(), json!(sid.0)),
+                ("machineId".into(), json!(machine.0)),
+                ("userId".into(), json!("local:owner")),
+                ("historyBackend".into(), json!("roost")),
+                ("cliType".into(), json!("custom")),
+                ("agentType".into(), json!("ok")),
+                ("agentConfigId".into(), json!("cfg")),
+                ("status".into(), json!({"type":"idle"})),
+                ("title".into(), json!("Local test")),
+                ("titleSource".into(), json!("user")),
+            ]),
+        )?;
+        let (tx, events) = mpsc::unbounded_channel();
+        let runtime = DaemonRuntime::new(DaemonDependencies {
+            default_cwd: dir.path().to_owned(),
+            engine: Arc::new(RepoEngineClient::new(hub.clone())),
+            acp: Arc::new(Agent(tx)),
+            ..noop_deps(machine.clone())
+        })
+        .with_data_plane(hub.clone());
+        let runner = runtime.loro_runner.as_ref().unwrap();
+        runner.set_offered_message_wait(Duration::ZERO);
+        runtime.attachments.set_data_dir(dir.path().to_owned());
+        Ok(Setup {
+            runtime,
+            ws,
+            machine,
+            sid,
+            caller,
+            hub,
+            events,
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_roost_targeted_input_never_replays_steer_or_interrupts_the_successor()
+    -> PortResult<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let Setup {
+            runtime,
+            ws,
+            machine,
+            sid,
+            caller,
+            hub,
+            mut events,
+        } = setup(&dir)?;
+        let runner = runtime.loro_runner.as_ref().unwrap();
+        let offer = || runtime.local_roost_submission(&ws, &sid);
+        let first = TurnId("turn-one".into());
+        let second = TurnId("turn-two".into());
+        offer()
+            .await
+            .send(&caller, &machine, &first, "start")
+            .await?;
+        assert!(
+            matches!(next(&mut events).await, Event::Prompt(text, _) if text.contains("start"))
+        );
+        assert!(
+            offer()
+                .await
+                .steer(
+                    &caller,
+                    &machine,
+                    TurnId("guide".into()),
+                    "continue".into(),
+                    first.clone()
+                )
+                .await?
+        );
+        assert!(matches!(next(&mut events).await, Event::Steer(text) if text == "continue"));
+        assert!(
+            offer()
+                .await
+                .steer(
+                    &caller,
+                    &machine,
+                    TurnId("lost".into()),
+                    "uncertain".into(),
+                    first.clone()
+                )
+                .await
+                .is_err()
+        );
+        assert!(matches!(next(&mut events).await, Event::Steer(text) if text == "uncertain"));
+        let history = hub.roost_read_raw_entries(&ws, &sid.0)?;
+        assert!(
+            history
+                .iter()
+                .any(|entry| entry["id"] == "lost" && entry["status"] == "delivery_unknown")
+        );
+        assert!(
+            history.iter().any(|entry| entry["id"] == "guide"
+                && entry["inputConfig"]["_lodyDeliveryKind"] == "steer")
+        );
+        assert_eq!(
+            runtime.local_roost_input_state(&caller, &machine, &ws, &sid, "lost", None)?,
+            LocalQueueState::Receipt
+        );
+        assert!(
+            offer()
+                .await
+                .steer(
+                    &caller,
+                    &machine,
+                    TurnId("lost".into()),
+                    "uncertain".into(),
+                    first.clone()
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            offer()
+                .await
+                .enqueue(
+                    &caller,
+                    &machine,
+                    second.clone(),
+                    "replacement".into(),
+                    Some(first.clone())
+                )
+                .await?
+        );
+        assert!(matches!(next(&mut events).await, Event::Cancel));
+        let Event::Prompt(text, sink) = next(&mut events).await else {
+            panic!("replacement must run")
+        };
+        assert!(text.contains("replacement"));
+        assert!(
+            !runtime
+                .stop_local_roost(&caller, &machine, &ws, &sid, &first)
+                .await?
+        );
+        assert!(
+            !offer()
+                .await
+                .enqueue(
+                    &caller,
+                    &machine,
+                    TurnId("late".into()),
+                    "late".into(),
+                    Some(first.clone())
+                )
+                .await?
+        );
+        assert!(
+            !offer()
+                .await
+                .steer(
+                    &caller,
+                    &machine,
+                    TurnId("late-steer".into()),
+                    "late".into(),
+                    first
+                )
+                .await?
+        );
+        assert!(
+            offer()
+                .await
+                .steer(
+                    &caller,
+                    &machine,
+                    TurnId("follow".into()),
+                    "follow up".into(),
+                    second
+                )
+                .await?
+        );
+        assert!(matches!(next(&mut events).await, Event::Steer(text) if text == "follow up"));
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".into(),
+        });
+        let Event::Prompt(text, _) = next(&mut events).await else {
+            panic!("runner must promote refused steer")
+        };
+        assert!(text.contains("follow up"));
+        let saved = TurnId("saved".into());
+        assert!(
+            offer()
+                .await
+                .enqueue(&caller, &machine, saved.clone(), "saved draft".into(), None)
+                .await?
+        );
+        let other = VerifiedPrincipal::LocalHost {
+            account_id: Some(UserId("local:someone-else".into())),
+            caller_pid: None,
+        };
+        assert!(
+            runtime
+                .local_roost_queue_page(&other, &machine, &ws, &sid, None)
+                .is_err()
+        );
+        let mut active = runner
+            .slot_for(&ws, &sid.0)
+            .lock()
+            .drain_active_tx
+            .subscribe();
+        assert!(
+            runtime
+                .stop_local_roost(&caller, &machine, &ws, &sid, &TurnId("follow".into()))
+                .await?
+        );
+        assert!(matches!(next(&mut events).await, Event::Cancel));
+        timeout(
+            Duration::from_secs(10),
+            active.wait_for(|running| !*running),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let page = runtime.local_roost_queue_page(&caller, &machine, &ws, &sid, None)?;
+        assert_eq!(page["items"][0]["paused"], true);
+        assert_eq!(page["items"][0]["inputId"], saved.0);
+        let cid = page["items"][0]["queueItemId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            !offer()
+                .await
+                .change_queue(
+                    &caller,
+                    &machine,
+                    TurnId("wrong".into()),
+                    cid.clone(),
+                    LocalDraftChange::Send
+                )
+                .await?
+        );
+        assert!(
+            offer()
+                .await
+                .change_queue(
+                    &caller,
+                    &machine,
+                    saved.clone(),
+                    cid.clone(),
+                    LocalDraftChange::Send
+                )
+                .await?
+        );
+        assert!(
+            !offer()
+                .await
+                .change_queue(&caller, &machine, saved, cid, LocalDraftChange::Send)
+                .await?
+        );
+        let Event::Prompt(text, sink) = next(&mut events).await else {
+            panic!("resume saved draft")
+        };
+        assert!(text.contains("saved draft"));
+        let mut active = runner
+            .slot_for(&ws, &sid.0)
+            .lock()
+            .drain_active_tx
+            .subscribe();
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".into(),
+        });
+        timeout(
+            Duration::from_secs(10),
+            active.wait_for(|running| !*running),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let history = hub.roost_read_raw_entries(&ws, &sid.0)?;
+        assert_eq!(
+            history
+                .iter()
+                .filter(|entry| entry["role"] == "user")
+                .count(),
+            6
+        );
+        assert!(history.iter().all(|entry| entry["id"] != "late"
+            && entry["id"] != "late-steer"
+            && entry["id"] != "saved"));
+        assert_eq!(
+            history
+                .iter()
+                .filter(|entry| entry["inputConfig"]["prompt"] == "saved draft")
+                .count(),
+            1
+        );
+        assert!(hub.read_loro_session_mq_entries(&ws, &sid.0)?.is_empty());
+        assert!(events.try_recv().is_err());
+        runtime.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_roost_targeted_input_media_reaches_acp_with_the_stored_model_and_options()
+    -> PortResult<()> {
+        use lody_ports::{
+            LocalImageSource, PrepareAttachmentRequest, PrepareLocalImageRequest,
+            SessionAttachmentPort,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let Setup {
+            runtime,
+            ws,
+            machine,
+            sid,
+            caller,
+            hub,
+            mut events,
+        } = setup(&dir)?;
+        let settings = || runtime.local_roost_input_config(&caller, &machine, &ws, &sid, true);
+        assert!(settings().is_err());
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[(
+                &["m", "machine-machine", "ownerUserId"],
+                &json!("local:owner"),
+            )],
+        )?;
+        hub.update_loro_session_meta_fields(
+            &ws,
+            &sid.0,
+            &BTreeMap::from([
+                ("modelId".into(), json!("m1")),
+                ("modeId".into(), json!("plan")),
+                ("configOptionValues".into(), json!({"effort":"high"})),
+            ]),
+        )?;
+        let config = settings()?;
+        let image = runtime
+            .attachments
+            .prepare_local_image(&PrepareLocalImageRequest {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                image_id: "fresh".into(),
+                source: LocalImageSource::Base64 {
+                    base64: "iVBORw0KGgo=".into(),
+                },
+                file_name: "image.png".into(),
+                mime_type: "image/png".into(),
+            })?;
+        let mut image = json!(image);
+        image["type"] = json!("image");
+        let original = dir.path().join("file.txt");
+        std::fs::write(&original, b"stored bytes").unwrap();
+        let file = json!(
+            runtime
+                .attachments
+                .prepare_attachment(&PrepareAttachmentRequest {
+                    workspace_id: ws.clone(),
+                    session_id: sid.clone(),
+                    path: original.clone(),
+                    kind: "file".into(),
+                    file_name: "file.txt".into(),
+                    mime_type: "text/plain".into(),
+                })?
+        );
+        std::fs::remove_file(original).unwrap();
+        let offer = || runtime.local_roost_submission(&ws, &sid);
+        let blocks = vec![image.clone(), file.clone()];
+        let first = TurnId("media".into());
+        offer()
+            .await
+            .bind_local_input(config.clone(), blocks.clone())
+            .send(&caller, &machine, &first, "")
+            .await?;
+        let Event::Media(delivered, options, sink) = next(&mut events).await else {
+            panic!("a pure media input must not become empty text");
+        };
+        assert!(
+            delivered
+                .iter()
+                .any(|b| matches!(b,AcpPromptBlock::Image {data,..} if data=="iVBORw0KGgo="))
+        );
+        assert!(
+            delivered
+                .iter()
+                .any(|b| matches!(b,AcpPromptBlock::ResourceLink {name,..} if name=="file.txt"))
+        );
+        assert_eq!(options.get("model"), Some(&json!("m1")));
+        assert_eq!(options.get("mode"), Some(&json!("plan")));
+        assert_eq!(options.get("effort"), Some(&json!("high")));
+        assert!(
+            offer()
+                .await
+                .bind_local_input(config.clone(), blocks.clone())
+                .steer(
+                    &caller,
+                    &machine,
+                    TurnId("not-steer".into()),
+                    "please".into(),
+                    first
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            offer()
+                .await
+                .bind_local_input(config.clone(), blocks)
+                .enqueue(
+                    &caller,
+                    &machine,
+                    TurnId("queued".into()),
+                    "second".into(),
+                    None
+                )
+                .await?
+        );
+        hub.update_loro_session_meta_fields(
+            &ws,
+            &sid.0,
+            &BTreeMap::from([("modelId".into(), json!("m2"))]),
+        )?;
+        assert!(
+            offer()
+                .await
+                .bind_local_input(config, Vec::new())
+                .send(&caller, &machine, &TurnId("changed".into()), "third")
+                .await
+                .is_err()
+        );
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".into(),
+        });
+        let Event::Media(delivered, options, sink) = next(&mut events).await else {
+            panic!("the queued media must reach the runner");
+        };
+        assert_eq!(options.get("model"), Some(&json!("m1")));
+        assert!(
+            delivered
+                .iter()
+                .any(|b| matches!(b,AcpPromptBlock::Text {text} if text.contains("second")))
+        );
+        let mut active = runtime
+            .loro_runner
+            .as_ref()
+            .unwrap()
+            .slot_for(&ws, &sid.0)
+            .lock()
+            .drain_active_tx
+            .subscribe();
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".into(),
+        });
+        timeout(
+            Duration::from_secs(10),
+            active.wait_for(|running| !*running),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let history = hub.roost_read_raw_entries(&ws, &sid.0)?;
+        let user: Vec<_> = history.iter().filter(|row| row["role"] == "user").collect();
+        assert_eq!(user.len(), 2);
+        assert_eq!(user[0]["inputConfig"]["inputBlocks"], json!([image, file]));
+        assert_eq!(user[1]["inputConfig"]["inputBlocks"][1], image);
+        assert_eq!(user[1]["items"][2], file);
+        assert!(events.try_recv().is_err());
+        runtime.shutdown().await;
+        Ok(())
+    }
+}

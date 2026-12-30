@@ -342,6 +342,7 @@ interface ActiveChildInstance {
 interface RegisteredWindowRecord {
   windowId: number
   portLeaseId: string
+  connection?: { readonly instanceId: number; readonly id: string }
   sender: BridgeSenderLike
   scope: AppServerWindowScope
   hooksAttached: boolean
@@ -506,6 +507,24 @@ export class AppServerBridgeManager {
 
   get isReady(): boolean {
     return this.bridgeReady
+  }
+
+  /** The server issued this ID in the utility process handshake, never via a renderer message. */
+  windowConnectionId(sender: Pick<BridgeSenderLike, 'id' | 'isDestroyed'>): string | undefined {
+    const record = this.activeWindows.get(sender.id)
+    if (
+      !this.bridgeReady ||
+      this.disposed ||
+      this.shuttingDown ||
+      !record?.connection ||
+      record.sender !== sender ||
+      sender.isDestroyed() ||
+      record.scope.accountEpoch !== this.currentAccountEpoch ||
+      record.scope.workspaceEpoch !== this.currentWorkspaceEpoch ||
+      record.connection.instanceId !== this.activeInstance?.instanceId
+    )
+      return undefined
+    return record.connection.id
   }
 
   get isCircuitBreakerTripped(): boolean {
@@ -806,6 +825,7 @@ export class AppServerBridgeManager {
     try {
       record.sender.postMessage(APP_SERVER_BRIDGE_REISSUE_CHANNEL, reissueNonce, [port1])
       record.portLeaseId = portLeaseId
+      delete record.connection
       record.scope = nextScope
       return true
     } catch {
@@ -1012,6 +1032,7 @@ export class AppServerBridgeManager {
         existing.reconnectTimer = null
       }
       existing.portLeaseId = portLeaseId
+      delete existing.connection
       existing.scope = scope
       existing.reconnectAttempts = 0
       return
@@ -1238,11 +1259,14 @@ export class AppServerBridgeManager {
         const record = this.activeWindows.get(msg.windowId)
         if (record && record.portLeaseId === msg.portLeaseId) {
           record.reconnectAttempts = 0
+          record.connection = { instanceId: instance.instanceId, id: msg.assignedConnectionId }
         }
         return
       }
 
       if (msg.type === 'bridge:window-disconnected') {
+        const record = this.activeWindows.get(msg.windowId)
+        if (record && record.portLeaseId === msg.portLeaseId) delete record.connection
         this.getLog().warn(
           'app-server-bridge',
           `Bridge window ${msg.windowId} disconnected (${serviceName}): ${redactDesktopLogText(msg.reason)}`

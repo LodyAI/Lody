@@ -1,0 +1,220 @@
+//! Session management on the authenticated local window. A renderer can name a
+//! session and one action, never a Meta key, owner, clock or mutation target set.
+
+use super::{Error, Host, SessionId, parse, port};
+use lody_app::local_roost;
+use lody_ports::{PortError, PortErrorKind};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::{collections::BTreeMap, sync::Arc};
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "action",
+    deny_unknown_fields,
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum Action {
+    Rename {
+        session_id: SessionId,
+        title: String,
+    },
+    Archive {
+        session_id: SessionId,
+        archived: bool,
+    },
+    MarkRead {
+        session_id: SessionId,
+    },
+    Pin {
+        session_id: SessionId,
+        pinned: bool,
+    },
+}
+
+impl Action {
+    fn session_id(&self) -> Result<&SessionId, Error> {
+        if let Self::Rename { title, .. } = self {
+            let title = title.trim();
+            if title.is_empty() || title.len() > 256 || title.chars().count() > 200 {
+                return Err(Error::InvalidRequest);
+            }
+        }
+        let id = match self {
+            Self::Rename { session_id, .. }
+            | Self::Archive { session_id, .. }
+            | Self::MarkRead { session_id }
+            | Self::Pin { session_id, .. } => session_id,
+        };
+        if id.0.is_empty() || id.0.len() > 128 || id.0.trim() != id.0 {
+            return Err(Error::InvalidRequest);
+        }
+        Ok(id)
+    }
+
+    fn patch(&self, meta: &Map<String, Value>, now_ms: u64) -> Map<String, Value> {
+        let mut patch = Map::new();
+        let mut set = |field: &str, value: Value| {
+            if meta.get(field) != Some(&value) {
+                patch.insert(field.to_owned(), value);
+            }
+        };
+        match self {
+            Self::Rename { title, .. } => {
+                set("title", json!(title.trim()));
+                set("titleSource", json!("user"));
+            }
+            Self::Archive { archived, .. } => {
+                set("isArchived", json!(archived));
+                // A legacy archived status would override isArchived=false.
+                if *archived
+                    || local_roost::status_str(meta.get("status"))
+                        .is_some_and(|s| s.eq_ignore_ascii_case("archived"))
+                {
+                    set("status", json!({ "type": "idle" }));
+                }
+            }
+            Self::Pin { pinned, .. } => set("isPinned", json!(pinned)),
+            Self::MarkRead { .. } => {
+                // Do not modify the activity or quiet-output watermarks.
+                // Older JSON producers may have stored integral times as doubles.
+                let time = |k: &str| {
+                    meta.get(k).and_then(|value| {
+                        value.as_u64().or_else(|| {
+                            value
+                                .as_f64()
+                                .filter(|v| v.is_finite() && *v >= 0.0)
+                                .map(|v| v.ceil() as u64)
+                        })
+                    })
+                };
+                let read_at = time("lastMessageAt")
+                    .unwrap_or(now_ms)
+                    .max(time("unreadMessageAt").unwrap_or(0))
+                    .max(time("snoozedUntil").filter(|t| *t <= now_ms).unwrap_or(0));
+                if time("lastReadAt").is_none_or(|current| current < read_at) {
+                    set("lastReadAt", json!(read_at));
+                }
+                if let Some(failed) = meta.get("lastFailedUserMsgId").and_then(Value::as_str)
+                    && !failed.is_empty()
+                    && Some(failed) == meta.get("lastHandledUserMsgId").and_then(Value::as_str)
+                    && meta.get("isTabClosed").and_then(Value::as_bool) != Some(true)
+                    && !local_roost::archived(meta)
+                {
+                    set("lastSeenFailedUserMsgId", json!(failed));
+                }
+            }
+        }
+        patch
+    }
+}
+
+impl Host {
+    pub(super) async fn manage(&self, data: Value) -> Result<Value, Error> {
+        let action: Action = parse(data)?;
+        let root = action.session_id()?;
+        self.session(root)?;
+        let lifecycle = matches!(action, Action::Archive { .. });
+        let runtime = self
+            .server
+            .agent_subsystem
+            .active_runtime()
+            .ok_or(Error::Busy)?;
+        self.window
+            .next_edit_session(&self.owner.ws, &root.0, || async {
+                let edit = runtime
+                    .prepare_local_session_edit(
+                        self.caller(),
+                        self.owner.machine.clone(),
+                        self.owner.ws.clone(),
+                        root.clone(),
+                        lifecycle,
+                    )
+                    .await?;
+                if self.cancel.is_cancelled()
+                    || !self
+                        .server
+                        .agent_subsystem
+                        .active_runtime()
+                        .is_some_and(|active| Arc::ptr_eq(&active, &runtime))
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "local runtime changed",
+                    ));
+                }
+                let patches = edit
+                    .sessions
+                    .iter()
+                    .map(|(id, meta)| (id.clone(), action.patch(meta, edit.now_ms)))
+                    .collect::<BTreeMap<_, _>>();
+                Ok((patches, edit))
+            })
+            .await
+            .map_err(port)?;
+        self.session(root)?;
+        Ok(Value::Bool(true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rename_sets_human_title_without_overwriting_other_session_fields() {
+        let command = json!({"action":"rename","sessionId":"s","title":"  新标题  "});
+        let action: Action = parse(command.clone()).unwrap();
+        assert_eq!(action.session_id().unwrap().0, "s");
+        let mut meta = json!({"title":"Auto","titleSource":"agent","opaque":{"marker":1}});
+        let fields = meta.as_object_mut().unwrap();
+        fields.extend(action.patch(fields, 1));
+        assert_eq!(
+            meta,
+            json!({"title":"新标题","titleSource":"user","opaque":{"marker":1}})
+        );
+        let mut forged = command;
+        forged["machineId"] = json!("other");
+        assert!(parse::<Action>(forged).is_err());
+        for invalid in ["  ".to_string(), "中".repeat(86), "a".repeat(201)] {
+            let rename = Action::Rename {
+                session_id: SessionId("s".into()),
+                title: invalid,
+            };
+            assert!(matches!(rename.session_id(), Err(Error::InvalidRequest)));
+        }
+    }
+
+    #[test]
+    fn restoring_a_legacy_archive_does_not_reopen_closed_tabs_or_clear_pin_sections() {
+        let action: Action =
+            parse(json!({"action":"archive","sessionId":"s","archived":false})).unwrap();
+        let mut meta = json!({"isArchived":true,"status":{"type":"archived"},"isTabClosed":true,"pinSectionId":"work"});
+        let fields = meta.as_object_mut().unwrap();
+        fields.extend(action.patch(fields, 1));
+        assert!(!local_roost::archived(fields));
+        assert_eq!(fields["isTabClosed"], true);
+        assert_eq!(fields["pinSectionId"], "work");
+        assert!(action.patch(fields, 2).is_empty());
+    }
+
+    #[test]
+    fn read_receipt_preserves_quiet_messages_and_never_moves_backwards() {
+        let action: Action = parse(json!({"action":"markRead","sessionId":"s"})).unwrap();
+        let mut meta =
+            json!({"lastReadAt":90,"unreadMessageAt":null,"lastMessageAt":80,"snoozedUntil":120});
+        let fields = meta.as_object_mut().unwrap();
+        assert!(action.patch(fields, 100).is_empty());
+        fields.insert("lastReadAt".into(), json!(110.5));
+        assert!(action.patch(fields, 100).is_empty());
+        fields.insert("lastFailedUserMsgId".into(), json!("err"));
+        fields.insert("lastHandledUserMsgId".into(), json!("err"));
+        fields.extend(action.patch(fields, 130));
+        assert_eq!(fields["lastReadAt"], 120);
+        assert_eq!(fields["lastSeenFailedUserMsgId"], "err");
+        assert!(fields["unreadMessageAt"].is_null());
+        fields.insert("unreadMessageAt".into(), json!(150));
+        assert_eq!(action.patch(fields, 160)["lastReadAt"], 150);
+    }
+}

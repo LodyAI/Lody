@@ -27,11 +27,27 @@ import type { LocalProjectHistoryProvider, LocalProjectId } from '@lody/shared/p
 import { formatUnknownError } from '../../utils'
 import { getIpcServiceDeps } from '../ipc-service-deps'
 import { describeLocalAgentUnavailable, sendLocalProjectControl } from '../local-project-dispatch'
+import { translateAppText } from '../../app-language'
+import { getResourceOwner, isCurrentResourceOwner } from '../../services/document-resource-owner'
 
 const SESSION_FILE_SEND_LOCAL_MAX_COUNT = 8
 const SESSION_FILE_SEND_LOCAL_MAX_SIZE_BYTES = 100 * 1024 * 1024
 
 type LocalAttachmentSource = { path: string } | { bytes: ArrayBuffer }
+
+function openProjectDirectory(owner: BrowserWindow | null, add = false) {
+  const options: OpenDialogOptions = {
+    defaultPath: app.getPath('home'),
+    properties: ['openDirectory'],
+    ...(add
+      ? {
+          title: translateAppText('onboarding.projects.addLocalTitle'),
+          buttonLabel: translateAppText('workspace.projects.addProjectMenu')
+        }
+      : {})
+  }
+  return owner ? dialog.showOpenDialog(owner, options) : dialog.showOpenDialog(options)
+}
 
 // Keep staged bytes alive until the daemon has finished consuming them.
 async function withLocalAttachmentSource<T>(
@@ -343,16 +359,32 @@ export class LocalProjectsIpc extends ProductWindowIpcService {
   }
 
   @IpcMethod()
+  async chooseNextDirectory(...args: []): Promise<string | null> {
+    const { sender, senderFrame } = getIpcContext().event
+    const owner = this.getSenderWindow()
+    const { appServerRuntime } = getIpcServiceDeps()
+    if (args.length !== 0 || !owner.isFocused() || !appServerRuntime) {
+      throw new Error('project_selection_unavailable')
+    }
+    const generation = getResourceOwner(sender)
+    const current = () =>
+      isCurrentResourceOwner(sender, generation) &&
+      !owner.isDestroyed() &&
+      owner.webContents === sender &&
+      senderFrame === sender.mainFrame &&
+      (BrowserWindow.getFocusedWindow() ?? owner) === owner
+
+    return appServerRuntime.chooseNextProjectDirectory(sender, current, () =>
+      openProjectDirectory(owner, true)
+    )
+  }
+
+  @IpcMethod()
   async selectDirectory() {
     const mainWindow = BrowserWindow.fromWebContents(getIpcContext().event.sender)
-    const options: OpenDialogOptions = {
-      defaultPath: app.getPath('home'),
-      properties: ['openDirectory']
-    }
-    const result =
-      mainWindow && !mainWindow.isDestroyed()
-        ? await dialog.showOpenDialog(mainWindow, options)
-        : await dialog.showOpenDialog(options)
+    const result = await openProjectDirectory(
+      mainWindow && !mainWindow.isDestroyed() ? mainWindow : null
+    )
     if (result.canceled) return null
     const selectedPath = result.filePaths[0]
     if (!selectedPath) return null

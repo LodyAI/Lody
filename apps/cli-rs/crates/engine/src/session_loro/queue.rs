@@ -267,7 +267,7 @@ fn queued_turn_items_with_attachments(
         .filter(|b| {
             matches!(
                 b.get("type").and_then(Value::as_str),
-                Some("image" | "file")
+                Some("image" | "file" | "local_attachment")
             )
         })
         .cloned()
@@ -836,6 +836,152 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn local_queue_keeps_the_stored_identity_and_never_revives_a_withdrawn_draft() {
+        use lody_ports::{
+            DataPlaneSyncPort as _,
+            data_plane::{LocalQueueOp as Op, LocalQueueState as State},
+        };
+        let hub = LoroEngineHub::in_memory(MachineId("m".into()));
+        let ws = WorkspaceId("lw_local".into());
+        let sid = "session";
+        write_session_meta_entry(&hub, &ws, sid, true, &BTreeMap::new()).unwrap();
+        let run = |id: &str, op: Op<'_>| hub.local_roost_queue_op(&ws, sid, "local:u", id, op);
+        let room = RoomKey::doc(format!("session-{sid}"));
+        assert_eq!(
+            run("one", Op::Lookup { expected: None }).unwrap(),
+            State::Missing
+        );
+        assert_eq!(
+            hub.local_roost_queue_page(&ws, sid, "local:u", None)
+                .unwrap()["items"],
+            json!([])
+        );
+        assert!(hub.read_doc_replica(&ws, &room).unwrap().is_none());
+        let add = |id: &str, task: &str| {
+            run(
+                id,
+                Op::Enqueue {
+                    first: false,
+                    item: &json!({
+                        "userTurnId":id,"userId":"local:u","task":task,"acpSessionConfig":{"prompt":task}
+                    }),
+                },
+            )
+        };
+        assert_eq!(add("one", "stored").unwrap(), State::Changed);
+        assert!(
+            run(
+                "one",
+                Op::Lookup {
+                    expected: Some(&json!({
+                        "prompt":"stored","cliType":"custom","modelId":"another-model"
+                    }))
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(add("one", "stored").unwrap(), State::Queued);
+        assert!(add("one", "replacement").is_err());
+        assert_eq!(add("two", "second").unwrap(), State::Changed);
+        let rows = read_mq(&hub, &ws, sid);
+        assert_eq!(rows.len(), 2);
+        let (cid, other) = (&rows[0].0, &rows[1].0);
+        assert_eq!(
+            run("one", Op::Withdraw { cid: other }).unwrap(),
+            State::Missing
+        );
+        assert!(
+            hub.local_roost_queue_op(&ws, sid, "another", "one", Op::Withdraw { cid })
+                .is_err()
+        );
+        assert_eq!(run("one", Op::Withdraw { cid }).unwrap(), State::Changed);
+        assert_eq!(add("one", "stored").unwrap(), State::Receipt);
+        assert_eq!(read_mq(&hub, &ws, sid).len(), 1);
+        assert_eq!(
+            promote(&hub, &ws, sid, true, "fallback", "T", Some(20)).as_deref(),
+            Some("two")
+        );
+        assert_eq!(
+            run("two", Op::Withdraw { cid: other }).unwrap(),
+            State::Missing
+        );
+        assert_eq!(add("two", "second").unwrap(), State::Receipt);
+        let history = read_history(&hub, &ws, sid, true);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["id"], "two");
+        assert_eq!(history[0]["inputConfig"]["prompt"], "second");
+        assert!(read_mq(&hub, &ws, sid).is_empty());
+    }
+
+    #[test]
+    fn local_queue_pages_preserve_order_and_resume_only_the_selected_stopped_draft() {
+        use lody_ports::{
+            DataPlaneSyncPort as _,
+            data_plane::{LocalQueueOp as Op, LocalQueueState as State},
+        };
+        let hub = LoroEngineHub::in_memory(MachineId("m".into()));
+        let ws = WorkspaceId("lw_local".into());
+        let sid = "session";
+        write_session_meta_entry(&hub, &ws, sid, true, &BTreeMap::new()).unwrap();
+        let (room, doc) = load_session_doc(&hub, &ws, sid).unwrap();
+        let before = doc.oplog_vv();
+        let mq = doc.get_movable_list("mq");
+        for i in 0..20 {
+            let row = mq.push_container(LoroMap::new()).unwrap();
+            row.insert("userTurnId", format!("u-{i}")).unwrap();
+            row.insert("userId", if i == 18 { "other" } else { "local:u" })
+                .unwrap();
+            row.insert("task", "文".repeat(120)).unwrap();
+            row.insert("isEditing", i == 19).unwrap();
+            row.insert("paused", i == 18).unwrap();
+        }
+        commit_session_doc_delta(&hub, &ws, &room, &doc, &before).unwrap();
+        let page = |after| hub.local_roost_queue_page(&ws, sid, "local:u", after);
+        let first = page(None).unwrap();
+        assert_eq!(first["items"].as_array().unwrap().len(), 16);
+        assert_eq!(first["items"][0]["text"], "文".repeat(85));
+        assert_eq!(first["items"][0]["truncated"], true);
+        let second = page(first["next"].as_str()).unwrap();
+        assert_eq!(second["items"].as_array().unwrap().len(), 3);
+        assert_eq!(second["items"][0]["inputId"], "u-16");
+        assert_eq!(second["items"][2]["editing"], true);
+        assert!(second["next"].is_null());
+        let run = |id: &str, op: Op<'_>| {
+            hub.local_roost_queue_op(&ws, sid, "local:u", id, op)
+                .unwrap()
+        };
+        let cid = second["items"][0]["queueItemId"].as_str().unwrap();
+        let editing = second["items"][2]["queueItemId"].as_str().unwrap();
+        assert_eq!(run("u-19", Op::Withdraw { cid: editing }), State::Missing);
+        assert_eq!(
+            run(
+                "u-16",
+                Op::Move {
+                    cid,
+                    before: first["items"][0]["queueItemId"].as_str()
+                }
+            ),
+            State::Changed
+        );
+        assert_eq!(page(None).unwrap()["items"][0]["queueItemId"], cid);
+        assert_eq!(run("active", Op::PauseAfterStop), State::Changed);
+        assert_eq!(promote(&hub, &ws, sid, true, "none", "T", Some(20)), None);
+        let send = Op::Send {
+            cid,
+            timestamp: "T",
+            resumed_id: "resumed",
+        };
+        assert_eq!(run("u-16", send), State::Changed);
+        assert_eq!(run("u-16", send), State::Missing);
+        assert_eq!(
+            promote(&hub, &ws, sid, true, "none", "T", Some(20)).as_deref(),
+            Some("resumed")
+        );
+        assert_eq!(promote(&hub, &ws, sid, true, "none", "T", Some(20)), None);
+        assert_eq!(read_mq(&hub, &ws, sid).len(), 19);
     }
 
     #[test]

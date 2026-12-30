@@ -1228,16 +1228,35 @@ async fn observe_meta_once(
                     }
                     let (doc_ids, flock_ids) = st.projection.apply_delta(&delta.entries);
                     if !doc_ids.is_empty() || !flock_ids.is_empty() {
+                        // Only explicit deletion (`e` set to false or tombstoned while still absent)
+                        // may delete the local session doc; out-of-order `m`-only deltas have
+                        // `exists == None` and must not trigger deletion.
+                        let purged_sessions: BTreeSet<&str> = delta
+                            .entries
+                            .iter()
+                            .filter(|entry| {
+                                entry.deleted
+                                    && entry.key.len() == 2
+                                    && entry.key.first().and_then(wire_as_str) == Some("e")
+                            })
+                            .filter_map(|entry| entry.key.get(1).and_then(wire_as_str))
+                            .collect();
+                        let should_delete_session =
+                            |id: &str, docs: &BTreeMap<String, DocState>| {
+                                is_native_session_doc_id(id)
+                                    && match docs.get(id).and_then(|d| d.exists) {
+                                        Some(false) => true,
+                                        None => purged_sessions.contains(id),
+                                        Some(true) => false,
+                                    }
+                            };
                         let changed_docs = doc_ids.len();
                         let changed_flocks = flock_ids.len();
                         st.advance_delta(&doc_ids);
                         let has_subscribers = !st.subscribers.is_empty();
                         if !has_subscribers {
                             for id in doc_ids {
-                                if is_native_session_doc_id(&id)
-                                    && st.projection.docs.get(&id).and_then(|d| d.exists)
-                                        != Some(true)
-                                {
+                                if should_delete_session(&id, &st.projection.docs) {
                                     deleted_sessions.push(id);
                                 }
                             }
@@ -1257,7 +1276,7 @@ async fn observe_meta_once(
                                         docs.push(row);
                                     }
                                     None => {
-                                        if is_native_session_doc_id(&id) {
+                                        if should_delete_session(&id, &st.projection.docs) {
                                             deleted_sessions.push(id.clone());
                                         }
                                         removed_doc_ids.push(id);
@@ -1557,6 +1576,8 @@ fn f64_to_json_value(v: f64) -> PortResult<Value> {
 
 #[path = "meta_next.rs"]
 mod meta_next;
+#[path = "meta_session_actions.rs"]
+mod session_actions;
 pub use meta_next::NextMeta;
 
 #[cfg(test)]

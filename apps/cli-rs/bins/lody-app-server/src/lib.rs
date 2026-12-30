@@ -170,6 +170,8 @@ pub fn build_server_state_with_data_dir_and_ports(
     Ok(Arc::new(AppServerState {
         server_name: "lody-app-server".to_string(),
         server_version: APP_SERVER_VERSION.to_string(),
+        #[cfg(feature = "desktop-next")]
+        next_pending: Arc::new(crate::next::NextPendingStore::new(&data_dir)),
         data_dir,
         #[cfg(feature = "desktop-next")]
         desktop_next_allowed: false,

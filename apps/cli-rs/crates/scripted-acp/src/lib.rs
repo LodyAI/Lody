@@ -848,12 +848,31 @@ fn process_requests<W: Write + Send + 'static>(
                     outcome: None,
                     stop_reason: None,
                 });
+                let mut result = json!({ "sessionId": session_id });
+                if std::env::var("LODY_SCRIPTED_NEXT_OPTIONS").as_deref() == Ok("1") {
+                    result["models"] = json!({
+                        "currentModelId": "scripted-standard",
+                        "availableModels": [
+                            {"modelId":"scripted-standard", "name":"Scripted Standard"},
+                            {"modelId":"scripted-quick", "name":"Scripted Quick"}
+                        ]
+                    });
+                    result["configOptions"] = json!([{
+                        "id":"reply_style", "name":"Reply style", "type":"select",
+                        "currentValue":"normal",
+                        "options":[
+                            {"value":"normal", "name":"Normal"},
+                            {"value":"brief", "name":"Brief"},
+                            {"value":"detailed", "name":"Detailed"}
+                        ]
+                    }]);
+                }
                 send_json(
                     writer,
                     &json!({
                         "jsonrpc": "2.0",
                         "id": wire_reply_id(&id, behave),
-                        "result": { "sessionId": session_id }
+                        "result": result
                     }),
                 )?;
             }

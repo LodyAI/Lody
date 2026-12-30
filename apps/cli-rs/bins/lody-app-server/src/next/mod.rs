@@ -1,9 +1,27 @@
 //! Experimental local Desktop adapter. The sandbox receives a projection of
 //! the verified owner workspace, never a repository handle or host privileges.
+mod agents;
+mod attachments;
+mod blocks;
+mod composer;
+mod drafts;
+mod local_file;
+mod locate;
+mod pending;
+mod reconcile;
+mod save;
+pub(crate) use self::pending::NextPendingStore;
+mod files;
 mod input;
 mod list;
+mod manage;
 mod message;
+mod project_dialog;
+mod projects;
+mod provider;
+mod queue;
 mod source;
+mod status;
 mod watch;
 
 use lody_app_protocol::next::*;
@@ -93,6 +111,7 @@ impl Owner {
 }
 
 struct Host {
+    connection_id: String,
     scope: ScopeId,
     owner: Owner,
     window: Arc<DesktopWindow>,
@@ -102,6 +121,9 @@ struct Host {
     cancel: CancellationToken,
     watches: Mutex<HashMap<u32, watch::Handle>>,
     cursors: Arc<Mutex<Cursors>>,
+    drafts: drafts::DraftStore,
+    saves: save::SaveSessions,
+    provider_auth: provider::Auth,
     list_index: Mutex<Option<Arc<source::ListIndex>>>,
 }
 
@@ -120,6 +142,7 @@ impl Connection {
         sink: DesktopEventSink,
         action: &str,
         payload: Value,
+        connection_id: &str,
     ) -> Value {
         let run = async {
             if action == "nextAttach" {
@@ -137,6 +160,7 @@ impl Connection {
                         let meta = window.next_meta(&owner.ws).await.map_err(port)?;
                         let lists = server.next_lists.acquire(&owner, &meta);
                         let host = Arc::new(Host {
+                            connection_id: connection_id.to_owned(),
                             scope: ScopeId(uuid::Uuid::new_v4().as_fields().0),
                             owner,
                             window,
@@ -146,6 +170,9 @@ impl Connection {
                             cancel: self.cancel.child_token(),
                             watches: Mutex::default(),
                             cursors: Arc::default(),
+                            drafts: drafts::DraftStore::default(),
+                            saves: save::SaveSessions::default(),
+                            provider_auth: provider::Auth::default(),
                             list_index: Mutex::new(Some(lists)),
                         });
                         host.verify().await?;
@@ -154,7 +181,7 @@ impl Connection {
                     .await?;
                 host.verify().await?;
                 return Ok(
-                    json!({"scopeId":host.scope,"workspaceId":host.owner.ws,"machineId":host.owner.machine,"userId":host.owner.user}),
+                    json!({"scopeId":host.scope,"workspaceId":host.owner.ws,"machineId":host.owner.machine,"userId":host.owner.user,"pageReplace":true}),
                 );
             }
             let host = self.host.get().ok_or(Error::Closed)?;
@@ -222,6 +249,7 @@ struct Choices {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct NewSession {
+    session_id: SessionId,
     title: String,
     project_id: String,
     agent_config_id: String,
@@ -277,6 +305,9 @@ impl Host {
     }
 
     fn release_views(&self) {
+        self.drafts.clear_all();
+        self.saves.clear_all();
+        self.provider_auth.close();
         self.watches.lock().clear();
         self.cursors.lock().clear();
         self.list_index.lock().take();
@@ -374,6 +405,34 @@ impl Host {
                     }
                 }
             }
+            "nextStatus" => self.status(payload).await,
+            "nextBlocks" => self.blocks(payload).await,
+            "nextComposer" | "nextPending" | "nextDrafts" | "nextManage" | "nextQueue"
+            | "nextProjects" | "nextAttachments" | "nextAgents" | "nextProvider" | "nextFiles" => {
+                let request: Value = data(payload)?;
+                self.verify().await?;
+                let result = match action {
+                    "nextPending" => self.pending(request).await,
+                    "nextDrafts" => self.drafts(request).await,
+                    "nextComposer" => self.composer(request).await,
+                    "nextManage" => self.manage(request).await,
+                    "nextQueue" => self.queue(request).await,
+                    "nextProjects"
+                        if request.get("action").and_then(Value::as_str)
+                            == Some("addFromDialog") =>
+                    {
+                        self.project_dialog(request).await
+                    }
+                    "nextProjects" => self.projects(request).await,
+                    "nextAttachments" => self.attachments(request).await,
+                    "nextAgents" => self.agents(request).await,
+                    "nextProvider" => self.provider(request).await,
+                    "nextFiles" => self.files(request).await,
+                    _ => return Err(Error::Unsupported),
+                };
+                self.verify().await?;
+                wire(result?)
+            }
             "nextChoices" | "nextNew" => {
                 self.verify().await?;
                 let runtime = self
@@ -396,6 +455,7 @@ impl Host {
                                 &req.title,
                                 &req.project_id,
                                 &req.agent_config_id,
+                                &req.session_id,
                             )
                             .map_err(port)
                     })
@@ -444,7 +504,11 @@ impl Host {
             "nextLookup" => {
                 let req: Lookup = data(payload)?;
                 self.verify().await?;
-                wire(self.lookup(&req.session_id, &req.input_id.0, None).await?)
+                let receipt = self.lookup(&req.session_id, &req.input_id.0, None).await?;
+                self.record_receipt(&req.session_id, &req.input_id, receipt)
+                    .await;
+                self.verify().await?;
+                wire(receipt)
             }
             "nextBody" => {
                 let req: Chunk = data(payload)?;

@@ -62,6 +62,15 @@ pub struct Delivery {
     phase: Phase,
 }
 
+fn can_retry_acceptance(mode: &SendMode) -> bool {
+    match mode {
+        SendMode::Send {} => true,
+        // Queue, steer, and interrupt-and-send require explicit reconciliation;
+        // never replay them blindly after an unconfirmed outcome.
+        SendMode::Queue {} | SendMode::Steer { .. } | SendMode::InterruptAndSend { .. } => false,
+    }
+}
+
 impl Delivery {
     /// Start with no delivery evidence. The owner supplies the remaining
     /// attempt budget, preserving it across reconnections and owner changes.
@@ -157,7 +166,7 @@ impl Delivery {
             Lookup::Observed(receipt) => self.record(receipt),
             Lookup::UnobservedAtomic(original)
                 if self.receipt == Receipt::Unknown
-                    && matches!(self.original.mode, SendMode::Send {})
+                    && can_retry_acceptance(&self.original.mode)
                     && original == &self.original =>
             {
                 self.phase = Phase::Offering;

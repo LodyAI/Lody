@@ -1,0 +1,64 @@
+.nx-connection-toggle {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  min-width: 28px;
+  height: 28px;
+  padding-inline: 6px;
+  border: 0;
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+}
+
+.nx-connection-toggle:hover,
+.nx-connection:has(:popover-open) .nx-connection-toggle {
+  background: var(--nx-hover);
+}
+
+.nx-connection-panel {
+  position: fixed;
+  inset: auto;
+  top: calc(anchor(bottom, var(--nx-titlebar-h)) + 6px);
+  right: anchor(right, 16px);
+  width: min(286px, calc(100vw - 32px));
+  max-height: calc(100vh - var(--nx-titlebar-h) - 32px);
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--nx-separator-strong);
+  border-radius: var(--nx-radius-md);
+  color: var(--nx-label);
+  background: var(--nx-bg-raised);
+  box-shadow: var(--nx-shadow-composer);
+}
+
+.nx-connection-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 26px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--nx-separator);
+  font-size: 1rem;
+}
+
+.nx-connection-panel dl {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px 12px;
+  margin: 12px 0 0;
+}
+
+.nx-connection-panel dt {
+  color: var(--nx-label-2);
+}
+
+.nx-connection-panel dd {
+  margin: 0;
+  text-align: end;
+}
+
+.nx-connection-panel [role='status'] {
+  margin-top: 10px;
+  color: var(--nx-warning);
+}

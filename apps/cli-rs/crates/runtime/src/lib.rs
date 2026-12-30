@@ -92,6 +92,8 @@ pub(crate) mod subagent_batcher;
 pub use plugin_worker::{DeclaredWorkflowGrantCheck, EncryptedPluginRootResolver};
 mod cloud_mounts;
 mod local_conversation;
+mod local_project;
+mod local_session_actions;
 pub mod pr_poller_runner;
 mod project_group;
 mod project_ops;

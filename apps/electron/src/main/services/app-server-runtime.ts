@@ -60,12 +60,15 @@ import {
 } from './app-server-host-control'
 import { resolveBundledAppServerBinary } from './app-server-binary'
 import {
+  NextProjectDialog,
   createDesktopDaemonCredentialStore,
   createHostRequestHandlers,
   revokeDesktopDaemonCredential,
   revokeEphemeralDesktopDaemonCredentials
 } from './app-server-host-handlers'
 import { onNativeBridgeEpochEvent } from './native-encrypted-workspaces'
+
+declare const __LODY_NEXT_BUILD__: boolean
 
 export type AppServerOwnership = 'none' | 'spawned' | 'attached'
 export type AppServerUpgradeState = 'idle' | 'upgraded' | 'pending_active_turns' | 'preempted'
@@ -104,6 +107,7 @@ export interface AppServerBridgeStatus {
 
 export interface BridgeManagerLike {
   readonly isReady: boolean
+  windowConnectionId?(sender: Pick<BridgeSenderLike, 'id' | 'isDestroyed'>): string | undefined
   start(): Promise<void>
   reconfigure?(): Promise<void>
   retryRecovery?(): Promise<void>
@@ -536,6 +540,7 @@ export class AppServerRuntime {
   private startGeneration = 0
   private agentControlQueue: Promise<void> = Promise.resolve()
   private readonly daemonCredentialStore = createDesktopDaemonCredentialStore()
+  private readonly projectDialogs = new WeakMap<HostControlLike, NextProjectDialog>()
   private readonly serverCrashTracker: BridgeCrashTracker
   private unsubscribeEarlyPortAcquire: (() => void) | null = null
   private readonly pendingPortAcquires = new Map<
@@ -716,6 +721,34 @@ export class AppServerRuntime {
 
   get isHostControlActive(): boolean {
     return isHostSlotActive(this.state)
+  }
+
+  async chooseNextProjectDirectory(
+    sender: Pick<BridgeSenderLike, 'id' | 'isDestroyed'>,
+    currentDocument: () => boolean,
+    pick: () => Promise<{ canceled: boolean; filePaths: string[] }>
+  ): Promise<string | null> {
+    const state = this.state
+    if (!isHostSlotActive(state)) throw new Error('project_selection_unavailable')
+    const host = state.host.control
+    const dialog = this.projectDialogs.get(host)
+    const connection = state.manager.windowConnectionId?.(sender)
+    if (!dialog || !connection) throw new Error('project_selection_unavailable')
+    const account = this.accountEpoch
+    const workspace = this.workspaceEpoch
+    return dialog.choose(
+      connection,
+      () =>
+        this.state === state &&
+        isHostSlotActive(this.state) &&
+        this.state.host.control === host &&
+        host.isConnected !== false &&
+        this.accountEpoch === account &&
+        this.workspaceEpoch === workspace &&
+        state.manager.windowConnectionId?.(sender) === connection &&
+        currentDocument(),
+      pick
+    )
   }
 
   private transitionAgentState(next: AgentSubsystemState): void {
@@ -1655,8 +1688,16 @@ export class AppServerRuntime {
     discovery: Extract<AppServerDesktopDiscoveryResult, { status: 'ready' }>
   ): HostControlLike | null {
     if (!discovery.hostSecret) return null
+    const nextProjectDialog =
+      typeof __LODY_NEXT_BUILD__ !== 'undefined' &&
+      __LODY_NEXT_BUILD__ &&
+      !app.isPackaged &&
+      this.checkLocalPlatform()
+        ? new NextProjectDialog()
+        : undefined
     const hostOptions = {
       dataDir: discovery.dataDir,
+      ...(nextProjectDialog ? { nextProjectDialog } : {}),
       packaged: app.isPackaged,
       devCustody: process.env.LODY_E2E === '1' && process.env.LODY_E2EE_DEV_CUSTODY === '1',
       safeStorage,
@@ -1696,6 +1737,7 @@ export class AppServerRuntime {
         this.bumpAccessFence('account', `host_preempted:${notice.reason}`)
       }
     })
+    if (nextProjectDialog) this.projectDialogs.set(createdHost, nextProjectDialog)
     return createdHost
   }
 

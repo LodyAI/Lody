@@ -1,0 +1,100 @@
+.nx-workspace-tools {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: center;
+  flex-shrink: 0;
+  gap: 2px;
+  padding: 8px;
+  border-top: 1px solid var(--nx-separator);
+}
+
+.nx-workspace-entry {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding-inline: 4px;
+  border: 0;
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+  color: var(--nx-label-2);
+  font-size: 0.9rem;
+  font-weight: 500;
+}
+
+.nx-workspace-entry:hover:enabled {
+  color: var(--nx-label);
+  background: var(--nx-hover);
+}
+
+.nx-workspace-entry:active:enabled {
+  background: var(--nx-selected);
+}
+
+.nx-tool-dialog {
+  width: min(580px, calc(100vw - 48px));
+  max-height: calc(100vh - 48px);
+  margin: auto;
+  padding: 0;
+  color: var(--nx-label);
+  background: var(--nx-bg-raised);
+  border: 1px solid var(--nx-separator-strong);
+  border-radius: var(--nx-radius-lg);
+  box-shadow: var(--nx-shadow-composer);
+  overflow: hidden;
+}
+
+.nx-tool-dialog::backdrop {
+  background: color-mix(in oklab, var(--nx-bg) 62%, transparent);
+}
+
+.nx-tool-dialog[data-tool='files'] {
+  width: min(880px, calc(100vw - 48px));
+  height: min(740px, calc(100vh - 64px));
+}
+
+.nx-tool-dialog .nxf-panel {
+  border: 0;
+}
+
+.nx-tool-dialog :is(.nxp-panel, .nx-ag-panel) {
+  max-height: min(76vh, 720px);
+  margin: 0;
+  padding: 0 16px 16px;
+  gap: 12px;
+  box-shadow: none;
+}
+
+.nx-tool-dialog :is(.nxp-head, .nx-ag-head, .nxf-head) {
+  min-height: 48px;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--nx-separator);
+}
+
+.nx-tool-dialog .nx-ag-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--nx-bg-raised);
+}
+
+.nx-tool-dialog .nxf-head {
+  padding-inline: 16px;
+}
+
+.nx-tool-dialog :is(.nxp-title, .nx-ag-title, .nxf-title) {
+  font-size: 1rem;
+}
+
+.nx-tool-load {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 16px;
+}
+
+.nx-tool-load span {
+  flex: 1;
+  color: var(--nx-label-2);
+}

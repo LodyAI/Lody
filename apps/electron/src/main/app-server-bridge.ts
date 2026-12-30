@@ -27,6 +27,7 @@ import {
   JSONRPC_VERSION,
   WINDOW_CONNECTION_LOST,
   METHOD_CLIENT_EXECUTE,
+  METHOD_DESKTOP_WORKSPACE_EVENT,
   METHOD_INITIALIZE,
   METHOD_INITIALIZED,
   WireFrameReassembler,
@@ -56,6 +57,9 @@ import {
 } from '@lody/shared/app-server-wire'
 
 export { assertLocalPipeEndpoint }
+
+declare const __LODY_NEXT_BUILD__: boolean
+const nextBuild = typeof __LODY_NEXT_BUILD__ !== 'undefined' && __LODY_NEXT_BUILD__ === true
 
 export const BRIDGE_PARENT_WATCHDOG_INTERVAL_MS = 5_000
 
@@ -153,6 +157,7 @@ export type BridgeToMainMessage =
       windowId: number
       portLeaseId: string
       connectionEpoch: number
+      assignedConnectionId: string
     }
   | {
       type: 'bridge:window-disconnected'
@@ -199,7 +204,7 @@ const LOCAL_PROJECT_READ_TIMEOUT_MS = 30_000
 const LOCAL_PROJECT_LIST_TIMEOUT_MS = 60_000
 const LOCAL_IPC_MAX_BODY_BYTES = 16 * 1024 * 1024
 
-const ALLOWED_UI_METHODS = new Set<string>([
+const LEGACY_ALLOWED_UI_METHODS = new Set<string>([
   METHOD_CLIENT_EXECUTE,
   METHOD_TERMINAL_LIST,
   METHOD_TERMINAL_OPEN,
@@ -213,6 +218,14 @@ const ALLOWED_UI_METHODS = new Set<string>([
   METHOD_LORO_SUBSCRIBE,
   METHOD_LORO_SEND
 ])
+
+// Desktop Next has no renderer-owned replica, terminal socket, or direct
+// local-project read channel. All calls flow through closed `next*` actions.
+const NEXT_ALLOWED_UI_METHODS = new Set<string>([METHOD_CLIENT_EXECUTE])
+
+// Matches Rust `router_dispatch.rs` (`action.starts_with("next")`) without
+// duplicating per-action allowlists; rejects whitespace/case/punctuation tricks.
+const NEXT_ACTION_PATTERN = /^next[A-Z][A-Za-z0-9]*$/
 
 // Explicit positive allowlist of zero-key desktop E2EE actions permitted for `UiClient`
 // via `client/execute`. Must match `lody-app-protocol/contracts/ui-allowed-e2ee-actions.json`
@@ -391,10 +404,12 @@ export function isWorkspaceAuthorizedForScope(
 export function authorizeUiClientRpc(
   method: string,
   params: unknown,
-  scope: AppServerWindowScope
+  scope: AppServerWindowScope,
+  isNextBuild: boolean = nextBuild
 ): { ok: true; workspaceId?: string; docId?: string } | { ok: false; message: string } {
   const normalized = method.trim()
-  if (!ALLOWED_UI_METHODS.has(normalized)) {
+  const allowedMethods = isNextBuild ? NEXT_ALLOWED_UI_METHODS : LEGACY_ALLOWED_UI_METHODS
+  if (!allowedMethods.has(normalized)) {
     return { ok: false, message: `UiClient is forbidden from invoking '${normalized}'` }
   }
 
@@ -409,7 +424,20 @@ export function authorizeUiClientRpc(
       return { ok: false, message: 'client/execute command requires domain and action' }
     }
     const actionLower = cmd.action.trim().toLowerCase()
-    if (cmd.domain === 'e2ee') {
+    if (isNextBuild) {
+      if (cmd.domain !== 'extended' || cmd.namespace !== 'desktopWorkspace') {
+        return {
+          ok: false,
+          message: `Next UiClient is forbidden from client/execute domain '${cmd.domain}'`
+        }
+      }
+      if (!NEXT_ACTION_PATTERN.test(cmd.action)) {
+        return {
+          ok: false,
+          message: `Next UiClient is forbidden from non-next desktopWorkspace action '${cmd.action}'`
+        }
+      }
+    } else if (cmd.domain === 'e2ee') {
       if (!UI_CLIENT_ALLOWED_E2EE_ACTIONS.has(actionLower)) {
         return {
           ok: false,
@@ -429,6 +457,16 @@ export function authorizeUiClientRpc(
     const resolvedWorkspace = resolveCanonicalClientExecuteWorkspaceId(cmd)
     if (!resolvedWorkspace.ok) {
       return { ok: false, message: resolvedWorkspace.message }
+    }
+    if (
+      isNextBuild &&
+      cmd.action !== 'nextAttach' &&
+      (!resolvedWorkspace.workspaceId || resolvedWorkspace.workspaceId.trim().length === 0)
+    ) {
+      return {
+        ok: false,
+        message: `Next desktopWorkspace action '${cmd.action}' requires payload.workspaceId`
+      }
     }
     workspaceId = resolvedWorkspace.workspaceId
   } else if (normalized === METHOD_LOCAL_PROJECT_READ) {
@@ -508,6 +546,29 @@ export function authorizeUiClientRpc(
   }
 
   return { ok: true, workspaceId }
+}
+
+export function authorizeUiClientNotification(
+  method: string,
+  params: unknown,
+  scope: AppServerWindowScope,
+  isNextBuild: boolean = nextBuild
+): boolean {
+  if (isNextBuild) {
+    if (method !== METHOD_DESKTOP_WORKSPACE_EVENT) return false
+    if (!isPlainObject(params) || params.channel !== 'next' || !isPlainObject(params.payload)) {
+      return false
+    }
+    const wsId =
+      typeof params.payload.workspaceId === 'string' && params.payload.workspaceId.trim().length > 0
+        ? params.payload.workspaceId
+        : undefined
+    if (!wsId) return false
+    return isWorkspaceAuthorizedForScope(scope, wsId)
+  }
+  const wsId =
+    isPlainObject(params) && typeof params.workspaceId === 'string' ? params.workspaceId : undefined
+  return isWorkspaceAuthorizedForScope(scope, wsId)
 }
 
 interface BridgeConfig {
@@ -592,13 +653,19 @@ interface WindowBridgeContext {
   resolveTerminalSocketPath: () => string | null
   resolveDataPlaneEndpoint: () => { socketPath: string; token: string } | null
   isLocalAgentEnabled: () => boolean
+  isNextBuild: boolean
   executeLocalProjectRead: (request: Record<string, unknown>) => Promise<unknown>
   getAccountEpoch: () => number
   getWorkspaceEpoch: () => number
   isShuttingDown: () => boolean
   maxWindowQueueBytes: number
   maxWindowQueueMessages: number
-  onWindowReady: (windowId: number, portLeaseId: string, connectionEpoch: number) => void
+  onWindowReady: (
+    windowId: number,
+    portLeaseId: string,
+    connectionEpoch: number,
+    assignedConnectionId: string
+  ) => void
   onWindowDisconnected: (windowId: number, portLeaseId: string, reason: string) => void
   onServerShutdown: (reason: string) => void
   onFatal: (code: string, message: string) => void
@@ -1025,7 +1092,12 @@ class WindowBridgeConnection {
             accountEpoch: currentAccountEpoch,
             workspaceEpoch: currentWorkspaceEpoch
           })
-          this.ctx.onWindowReady(this.windowId, this.portLeaseId, this.connectionEpoch)
+          this.ctx.onWindowReady(
+            this.windowId,
+            this.portLeaseId,
+            this.connectionEpoch,
+            result.assignedConnectionId
+          )
           return
         }
 
@@ -1061,11 +1133,14 @@ class WindowBridgeConnection {
         ) {
           return
         }
-        const wsId =
-          isPlainObject(parsed.params) && typeof parsed.params.workspaceId === 'string'
-            ? parsed.params.workspaceId
-            : undefined
-        if (!isWorkspaceAuthorizedForScope(this.scope, wsId)) {
+        if (
+          !authorizeUiClientNotification(
+            parsed.method,
+            parsed.params,
+            this.scope,
+            this.ctx.isNextBuild
+          )
+        ) {
           return
         }
         this.postToWindowWithBackpressure(
@@ -1163,7 +1238,7 @@ class WindowBridgeConnection {
           msg.method === METHOD_LOCAL_PROJECT_READ ||
           msg.method === METHOD_LORO_IS_CONNECTED)
       ) {
-        const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope)
+        const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope, this.ctx.isNextBuild)
         if (!authz.ok) {
           this.postToWindowWithBackpressure({
             type: 'rpc-response',
@@ -1240,7 +1315,7 @@ class WindowBridgeConnection {
           msg.method === METHOD_TERMINAL_CLOSE ||
           msg.method === METHOD_TERMINAL_CLOSE_SESSION)
       ) {
-        const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope)
+        const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope, this.ctx.isNextBuild)
         if (!authz.ok) {
           this.postToWindowWithBackpressure({
             type: 'error',
@@ -1258,7 +1333,7 @@ class WindowBridgeConnection {
         msg.type === 'rpc-notification' &&
         (msg.method === METHOD_LORO_SUBSCRIBE || msg.method === METHOD_LORO_SEND)
       ) {
-        const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope)
+        const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope, this.ctx.isNextBuild)
         if (!authz.ok) {
           this.postToWindowWithBackpressure({
             type: 'error',
@@ -1288,7 +1363,7 @@ class WindowBridgeConnection {
       }
 
       if (msg.type === 'rpc-request') {
-        const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope)
+        const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope, this.ctx.isNextBuild)
         if (!authz.ok) {
           this.postToWindowWithBackpressure({
             type: 'rpc-response',
@@ -1342,7 +1417,7 @@ class WindowBridgeConnection {
       }
 
       if (msg.type === 'rpc-notification') {
-        const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope)
+        const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope, this.ctx.isNextBuild)
         if (!authz.ok) {
           this.postToWindowWithBackpressure({
             type: 'error',
@@ -1814,6 +1889,7 @@ export interface AppServerBridgeRuntimeOptions {
   watchdogIntervalMs?: number
   maxWindowQueueBytes?: number
   maxWindowQueueMessages?: number
+  isNextBuild?: boolean
   exit?: (code: number) => void
 }
 
@@ -2005,19 +2081,21 @@ export function startAppServerBridgeRuntime(
     resolveTerminalSocketPath,
     resolveDataPlaneEndpoint,
     isLocalAgentEnabled: () => localAgentEnabled,
+    isNextBuild: options.isNextBuild ?? nextBuild,
     executeLocalProjectRead,
     getAccountEpoch: () => currentAccountEpoch,
     getWorkspaceEpoch: () => currentWorkspaceEpoch,
     isShuttingDown: () => shuttingDown,
     maxWindowQueueBytes,
     maxWindowQueueMessages,
-    onWindowReady: (windowId, portLeaseId, connectionEpoch) => {
+    onWindowReady: (windowId, portLeaseId, connectionEpoch, assignedConnectionId) => {
       if (shuttingDown) return
       parentPort.postMessage({
         type: 'bridge:window-ready',
         windowId,
         portLeaseId,
-        connectionEpoch
+        connectionEpoch,
+        assignedConnectionId
       })
     },
     onWindowDisconnected: (windowId, portLeaseId, reason) => {

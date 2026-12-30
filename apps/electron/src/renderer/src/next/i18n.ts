@@ -50,6 +50,18 @@ export interface Copy {
   roleUser: string
   roleAssistant: string
   roleSystem: string
+  copyMessageId: string
+  copiedMessageId: string
+  copyMessageIdFailed: string
+  jumpMessage: string
+  jumpMessagePlaceholder: string
+  jumpMessageSubmit: string
+  jumpingMessage: string
+  jumpMessageInvalid: string
+  jumpMessageNotFound: string
+  jumpMessageStale: string
+  jumpMessageUnauthorized: string
+  jumpMessageFailed: string
   connected: string
   connecting: string
   disconnected: string
@@ -133,6 +145,18 @@ const EN: Copy = {
   roleUser: 'You',
   roleAssistant: 'Assistant',
   roleSystem: 'System',
+  copyMessageId: 'Copy ID',
+  copiedMessageId: 'Copied',
+  copyMessageIdFailed: 'Copy failed',
+  jumpMessage: 'Locate',
+  jumpMessagePlaceholder: 'Message ID',
+  jumpMessageSubmit: 'Go',
+  jumpingMessage: 'Locating…',
+  jumpMessageInvalid: 'Enter a valid message ID.',
+  jumpMessageNotFound: 'Message not found in this session.',
+  jumpMessageStale: 'Message history changed. Try again.',
+  jumpMessageUnauthorized: 'Not authorized to access this message.',
+  jumpMessageFailed: 'Could not locate message.',
   connected: 'Connected',
   connecting: 'Connecting…',
   disconnected: 'Disconnected',
@@ -216,6 +240,18 @@ const ZH: Copy = {
   roleUser: '你',
   roleAssistant: '助手',
   roleSystem: '系统',
+  copyMessageId: '复制 ID',
+  copiedMessageId: '已复制',
+  copyMessageIdFailed: '复制失败',
+  jumpMessage: '定位',
+  jumpMessagePlaceholder: '输入消息 ID',
+  jumpMessageSubmit: '跳转',
+  jumpingMessage: '定位中…',
+  jumpMessageInvalid: '请输入有效的消息 ID。',
+  jumpMessageNotFound: '当前会话中未找到该消息。',
+  jumpMessageStale: '消息历史已更新，请重试。',
+  jumpMessageUnauthorized: '无权访问该消息。',
+  jumpMessageFailed: '无法定位该消息。',
   connected: '已连接',
   connecting: '正在连接…',
   disconnected: '已断开',

@@ -209,6 +209,7 @@ impl View {
                 self.view_delta == Some(1)
                     && (1..=req.frames).contains(&grant.frames)
                     && (1..=req.bytes).contains(&grant.bytes)
+                    && (!grant.replace || req.replace)
             }
             _ => false,
         };
@@ -254,12 +255,17 @@ impl View {
         }
         let current = self.baseline.as_mut().ok_or(Error::Gap)?;
         let seq = frame.seq;
-        let limit = match frame.change {
+        let limit = match &frame.change {
             Change::Dirty => CONTROL_BYTES,
-            Change::Patch { .. } => {
+            Change::Patch { .. } | Change::Replace { .. } => {
                 let push = current.push.ok_or(Error::Unsupported)?;
                 if seq.saturating_sub(self.acknowledged) > u32::from(push.frames) {
                     return Err(Error::Gap);
+                }
+                if matches!(&frame.change, Change::Replace { .. })
+                    && (!self.watch.push.is_some_and(|req| req.replace) || !push.replace)
+                {
+                    return Err(Error::Unsupported);
                 }
                 push.bytes
             }
@@ -303,6 +309,20 @@ impl View {
                 current.page.info = meta.info;
                 current.page.revision = revision;
                 current.validate(self.id.0, &self.watch.window)?;
+                self.applied = seq;
+                Ok(Update::Applied)
+            }
+            Change::Replace { base, page } => {
+                if base != current.page.revision || page.revision == base {
+                    return Err(Error::Gap);
+                }
+                let replacement = Snapshot {
+                    scope_id: current.scope_id,
+                    push: current.push,
+                    page,
+                };
+                replacement.validate(self.id.0, &self.watch.window)?;
+                *current = replacement;
                 self.applied = seq;
                 Ok(Update::Applied)
             }
@@ -500,5 +520,236 @@ impl Disconnected {
             self.deadline = None;
             self.draft = DraftAction::Clear;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString;
+    use lody_app_protocol::next::{
+        ClientRole, Consistency, Coverage, Message, PageInfo, Projection, Push, Query, Revision,
+        SessionId, Sync, TurnId, WorkspaceId,
+    };
+
+    const SCOPE: ScopeId = ScopeId(7);
+    const CAPS: Capabilities = Capabilities {
+        role: ClientRole::UiClient,
+        history: true,
+        submit: true,
+        view_delta: Some(1),
+    };
+
+    fn make_watch(frames: u16, push_bytes: u32, window_bytes: u32, replace: bool) -> Watch {
+        Watch {
+            query: Query::History {
+                workspace_id: WorkspaceId("lw_test".to_string()),
+                session_id: SessionId("s1".to_string()),
+                projection: Projection::Messages,
+            },
+            window: Window::tail(2, window_bytes),
+            push: Some(Push {
+                frames,
+                bytes: push_bytes,
+                replace,
+            }),
+        }
+    }
+
+    fn make_page(rev: u32, rows: &[(&str, &str)]) -> Page {
+        Page {
+            revision: Revision(rev),
+            items: rows
+                .iter()
+                .map(|(id, body)| Message {
+                    id: TurnId((*id).to_string()),
+                    version: Revision(rev),
+                    body: (*body).to_string(),
+                    detail: None,
+                })
+                .collect(),
+            info: PageInfo {
+                before: None,
+                after: None,
+                consistency: Consistency::Snapshot,
+                coverage: Coverage::Complete,
+                sync: Sync::Local,
+            },
+        }
+    }
+
+    fn replace_frame(watch_id: WatchId, seq: u32, base: u32, page: Page) -> Changed {
+        Changed {
+            watch_id,
+            seq,
+            change: Change::Replace {
+                base: Revision(base),
+                page,
+            },
+        }
+    }
+
+    fn open_view(
+        conn: &Connection,
+        req_replace: bool,
+        grant_replace: bool,
+        frames: u16,
+        push_bytes: u32,
+        window_bytes: u32,
+    ) -> Result<View, Error> {
+        let (mut view, call) = conn.observe(
+            SCOPE,
+            make_watch(frames, push_bytes, window_bytes, req_replace),
+        )?;
+        view.receive(Reply {
+            id: call.id,
+            result: Snapshot {
+                scope_id: SCOPE,
+                push: Some(Push {
+                    frames,
+                    bytes: push_bytes,
+                    replace: grant_replace,
+                }),
+                page: make_page(1, &[("m1", "a")]),
+            },
+        })?;
+        Ok(view)
+    }
+
+    #[test]
+    fn replace_applies_coalesces_ack_and_clears_on_disconnect() -> Result<(), Error> {
+        let conn = Connection::new(CAPS);
+        let mut view = open_view(&conn, true, true, 2, 1_024, 1_024)?;
+        let id = view.id();
+        let p2 = make_page(2, &[("m1", "a"), ("m2", "b")]);
+        let p3 = make_page(3, &[("m2", "b"), ("m3", "c")]);
+
+        assert_eq!(
+            view.change(replace_frame(id, 1, 1, p2.clone()))?,
+            Update::Applied
+        );
+        assert_eq!(view.change(replace_frame(id, 1, 1, p2))?, Update::Duplicate);
+        assert_eq!(
+            view.change(replace_frame(id, 2, 2, p3.clone()))?,
+            Update::Applied
+        );
+        assert_eq!(view.page(), Some(&p3));
+        assert_eq!(
+            view.acknowledge(),
+            Some(Ack {
+                watch_id: id,
+                seen_seq: 2,
+                revision: Revision(3),
+            })
+        );
+        assert_eq!(view.acknowledge(), None);
+        // Credit is replenished after cumulative Ack.
+        let p4 = make_page(4, &[("m3", "c"), ("m4", "d")]);
+        assert_eq!(
+            view.change(replace_frame(id, 3, 3, p4.clone()))?,
+            Update::Applied
+        );
+        assert_eq!(view.page(), Some(&p4));
+        assert_eq!(
+            view.disconnect(Retention::RemoteOrUnverified).display(0),
+            (None, DraftAction::Clear)
+        );
+        assert!(view.page().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn replace_rejects_escalation_downgrade_and_budget_or_window_violations() -> Result<(), Error> {
+        let conn = Connection::new(CAPS);
+        // Server cannot escalate `replace: true` when not requested.
+        assert_eq!(
+            open_view(&conn, false, true, 1, 1_024, 1_024).err(),
+            Some(Error::InvalidRequest)
+        );
+        // Server downgrading to `replace: false` allows connection but blocks Replace.
+        let mut downgraded = open_view(&conn, true, false, 1, 1_024, 1_024)?;
+        assert_eq!(
+            downgraded.change(replace_frame(
+                downgraded.id(),
+                1,
+                1,
+                make_page(2, &[("m2", "b")])
+            )),
+            Err(Error::Unsupported)
+        );
+        assert!(downgraded.page().is_none());
+
+        // Exceeding in-flight frame credit closes the watch with Gap.
+        let mut credit = open_view(&conn, true, true, 1, 1_024, 1_024)?;
+        assert_eq!(
+            credit.change(replace_frame(
+                credit.id(),
+                1,
+                1,
+                make_page(2, &[("m2", "b")])
+            ))?,
+            Update::Applied
+        );
+        assert_eq!(
+            credit.change(replace_frame(
+                credit.id(),
+                2,
+                2,
+                make_page(3, &[("m3", "c")])
+            )),
+            Err(Error::Gap)
+        );
+        assert!(credit.page().is_none());
+
+        // Exceeding window.rows, push.bytes, or window.bytes closes and clears baseline.
+        let mut too_many = open_view(&conn, true, true, 1, 1_024, 1_024)?;
+        let three = make_page(2, &[("m1", "a"), ("m2", "b"), ("m3", "c")]);
+        assert_eq!(
+            too_many.change(replace_frame(too_many.id(), 1, 1, three)),
+            Err(Error::BudgetTooSmall)
+        );
+        assert!(too_many.page().is_none());
+
+        let mut push_small = open_view(&conn, true, true, 1, 200, 1_024)?;
+        let big = make_page(2, &[("m1", &"界".repeat(120))]);
+        assert_eq!(
+            push_small.change(replace_frame(push_small.id(), 1, 1, big)),
+            Err(Error::BudgetTooSmall)
+        );
+        assert!(push_small.page().is_none());
+
+        let mut win_small = open_view(&conn, true, true, 1, 1_024, 320)?;
+        let fits_push_not_win = make_page(2, &[("m1", &"a".repeat(200))]);
+        assert_eq!(
+            win_small.change(replace_frame(win_small.id(), 1, 1, fits_push_not_win)),
+            Err(Error::BudgetTooSmall)
+        );
+        assert!(win_small.page().is_none());
+
+        // Stale base revision closes the watch and invalidation clears it.
+        let mut bad_base = open_view(&conn, true, true, 1, 1_024, 1_024)?;
+        assert_eq!(
+            bad_base.change(replace_frame(
+                bad_base.id(),
+                1,
+                9,
+                make_page(2, &[("m2", "b")])
+            )),
+            Err(Error::Gap)
+        );
+        assert!(bad_base.page().is_none());
+        let mut revoked = open_view(&conn, true, true, 1, 1_024, 1_024)?;
+        revoked.invalidate(Invalidation { scope_id: SCOPE });
+        assert_eq!(
+            revoked.change(replace_frame(
+                revoked.id(),
+                1,
+                1,
+                make_page(2, &[("m2", "b")])
+            )),
+            Err(Error::Closed)
+        );
+        assert!(revoked.page().is_none());
+        Ok(())
     }
 }

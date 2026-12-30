@@ -2,7 +2,7 @@
 // Usage:
 //   LODY_PARITY_RUST_BIN=/path/to/lody \
 //   LODY_SCRIPTED_ACP_BIN=/path/to/lody-scripted-acp \
-//   node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--large]
+//   node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--blank|--large]
 //
 // Starts the real Rust daemon in local-only mode, seeds:
 // - one local git project
@@ -108,7 +108,7 @@ async function saveScriptedAgentConfig(
     agentType: 'scripted-conformance',
     name: 'Scripted ACP',
     description: 'Local scripted ACP agent for T1 parity seeding',
-    env: {},
+    env: process.env.LODY_SCRIPTED_NEXT_OPTIONS === '1' ? { LODY_SCRIPTED_NEXT_OPTIONS: '1' } : {},
     customAcp: {
       command: scriptedBin,
       args: ['--event-log', eventLogPath],
@@ -182,14 +182,16 @@ async function copyHistoryBatch(
 }
 
 async function main(): Promise<void> {
+  const mode = process.argv[3];
+  const isBlank = mode === '--blank';
   const rawDataDir = process.argv[2]?.trim();
   if (!rawDataDir) {
     throw new Error(
-      'Usage: node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--large]'
+      'Usage: node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--blank|--large]'
     );
   }
   const rustBin = requireExecutableEnv('LODY_PARITY_RUST_BIN');
-  const scriptedBin = requireExecutableEnv('LODY_SCRIPTED_ACP_BIN');
+  const scriptedBin = isBlank ? null : requireExecutableEnv('LODY_SCRIPTED_ACP_BIN');
   const dataDir = path.resolve(rawDataDir);
   ensureEmptyOrMissingDir(dataDir);
 
@@ -201,7 +203,9 @@ async function main(): Promise<void> {
   const acpEventLog = path.join(auxDir, 'scripted-acp-events.jsonl');
   fs.mkdirSync(homeDir, { recursive: true });
   fs.mkdirSync(repoParent, { recursive: true });
-  fs.writeFileSync(acpEventLog, '', 'utf8');
+  if (!isBlank) {
+    fs.writeFileSync(acpEventLog, '', 'utf8');
+  }
   const repoDir = createGitFixtureRepo(repoParent);
 
   const daemon = await startDaemon({
@@ -222,6 +226,24 @@ async function main(): Promise<void> {
         : daemon.userId;
     const scoped = { ...daemon, userId } as DaemonHandle;
 
+    if (isBlank) {
+      await scoped.stop({ preserveTmp: true });
+      cleanStop = true;
+      console.log(
+        JSON.stringify({
+          ok: true,
+          dataDir,
+          auxDir,
+          homeDir,
+          repoDir,
+          workspaceId: scoped.workspaceId,
+          machineId: scoped.machineId,
+          userId: scoped.userId,
+        })
+      );
+      return;
+    }
+
     const added = await scoped.projectControl({
       type: 'local-project/add',
       machineId: scoped.machineId,
@@ -238,9 +260,9 @@ async function main(): Promise<void> {
       rootPath: repoDir,
     };
 
-    const agentConfigId = await saveScriptedAgentConfig(scoped, scriptedBin, acpEventLog);
+    const agentConfigId = await saveScriptedAgentConfig(scoped, scriptedBin!, acpEventLog);
 
-    if (process.argv[3] === '--empty') {
+    if (mode === '--empty') {
       await scoped.stop({ preserveTmp: true });
       cleanStop = true;
       console.log(JSON.stringify({ workspaceId: scoped.workspaceId, projectId, agentConfigId }));

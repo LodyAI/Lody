@@ -36,7 +36,7 @@ impl Cursors {
     }
     fn seek(&self, query: &Query, at: &Position) -> Result<Option<(u64, Anchor)>, Error> {
         let (token, older) = match at {
-            Position::Tail => return Ok(None),
+            Position::Tail | Position::Anchor(_) => return Ok(None),
             Position::Before(s) => (s, true),
             Position::After(s) => (s, false),
         };
@@ -185,7 +185,7 @@ struct Row {
     after: Option<Anchor>,
 }
 
-struct Frame {
+pub(super) struct Frame {
     revision: u64,
     rows: Vec<Row>,
     partial: bool,
@@ -290,6 +290,9 @@ impl Host {
         let limit = usize::from(window.rows);
         let frame = match query {
             Query::Session { session_id, .. } => {
+                if matches!(window.at, Position::Anchor(_)) {
+                    return Err(Error::InvalidRequest);
+                }
                 let (revision, meta) = self.session_header(session_id)?;
                 let message = list::header(&session_id.0, &meta).ok_or(Error::Unauthorized)?;
                 Frame {
@@ -304,6 +307,9 @@ impl Host {
                 }
             }
             Query::Sessions { .. } => {
+                if matches!(window.at, Position::Anchor(_)) {
+                    return Err(Error::InvalidRequest);
+                }
                 let meta = self.meta.clone();
                 let query = query.clone();
                 let cache = self.list_index.lock().clone().ok_or(Error::Closed)?;
@@ -322,27 +328,32 @@ impl Host {
                 session_id,
                 ..
             } => {
-                let boundary = history_boundary(seek.as_ref(), reverse)?;
-                let raw = self
-                    .window
-                    .next_roost_page(
-                        workspace_id,
-                        session_id,
-                        reverse,
-                        boundary.as_deref(),
+                if let Position::Anchor(target_id) = &window.at {
+                    self.locate_history_frame(workspace_id, session_id, &target_id.0, limit)
+                        .await?
+                } else {
+                    let boundary = history_boundary(seek.as_ref(), reverse)?;
+                    let raw = self
+                        .window
+                        .next_roost_page(
+                            workspace_id,
+                            session_id,
+                            reverse,
+                            boundary.as_deref(),
+                            limit,
+                        )
+                        .await
+                        .map_err(port)?;
+                    lody_telemetry::tracing::debug!(
+                        tail = seek.is_none(),
+                        scanned = raw.scanned,
+                        read = raw.entries.len(),
+                        partial = raw.partial,
                         limit,
-                    )
-                    .await
-                    .map_err(port)?;
-                lody_telemetry::tracing::debug!(
-                    tail = seek.is_none(),
-                    scanned = raw.scanned,
-                    read = raw.entries.len(),
-                    partial = raw.partial,
-                    limit,
-                    "Next history seek"
-                );
-                history(raw, reverse, seek.as_ref())?
+                        "Next history seek"
+                    );
+                    history(raw, reverse, seek.as_ref())?
+                }
             }
         };
         self.verify().await?;
@@ -355,7 +366,7 @@ impl Host {
 
 /// The Roost cursor is exclusive. To split a legacy user + assistant pair,
 /// re-read the same physical row and drop the half already shown.
-fn inclusive(key: &str, reverse: bool) -> Result<String, Error> {
+pub(super) fn inclusive(key: &str, reverse: bool) -> Result<String, Error> {
     let n = u128::from_str_radix(key, 16).map_err(|_| Error::Stale)?;
     let adjacent = if reverse {
         n.checked_add(1)
@@ -364,6 +375,124 @@ fn inclusive(key: &str, reverse: bool) -> Result<String, Error> {
     }
     .ok_or(Error::Stale)?;
     Ok(format!("{adjacent:032x}"))
+}
+
+/// Builds a reverse [`Frame`] anchored so `target_id` is always the newest (last displayed)
+/// row, taking up to `limit - 1` earlier rows without cloning `raw`. Drops a leading sibling
+/// on a legacy compact pair when `target_id` is the user half, preserving `include_sibling`
+/// cursors in both directions. Missing items or mismatched keys fail closed with `Stale`.
+pub(super) fn anchored_history_frame(
+    raw: NextRoostPage,
+    anchor_key: &str,
+    target_id: &str,
+) -> Result<Frame, Error> {
+    if raw.entries.first().map(|row| row.key.as_str()) != Some(anchor_key) {
+        return Err(Error::Stale);
+    }
+    let seek = (
+        raw.revision,
+        Anchor::History {
+            key: anchor_key.to_owned(),
+            include_sibling: false,
+        },
+    );
+    let mut frame = history(raw, true, Some(&seek))?;
+    let Some(idx) = frame
+        .rows
+        .iter()
+        .position(|row| row.message.id.0 == target_id)
+    else {
+        if frame
+            .rows
+            .first()
+            .is_some_and(|row| matches!(row.message.detail, Some(RowDetail::Unavailable {})))
+        {
+            return Err(Error::Busy);
+        }
+        return Err(Error::Stale);
+    };
+    if idx > 0 {
+        frame.rows.drain(..idx);
+    }
+    Ok(frame)
+}
+
+#[cfg(test)]
+pub(super) fn anchor_source_for_test(frame: Frame, cursors: Arc<Mutex<Cursors>>) -> Source {
+    Source {
+        frame: Arc::new(Mutex::new(Some(frame))),
+        cursors,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn cursor_count(cursors: &Arc<Mutex<Cursors>>) -> usize {
+    cursors.lock().0.len()
+}
+
+#[cfg(test)]
+pub(super) fn replay_history_cursor(
+    cursors: &Arc<Mutex<Cursors>>,
+    query: &Query,
+    at: &Position,
+    entries: &[lody_client::desktop_workspace::NextPrimary],
+    limit: usize,
+    revision: u64,
+) -> Result<(Page, Option<String>), Error> {
+    let seek = cursors.lock().seek(query, at)?;
+    let reverse = !matches!(at, Position::After(_));
+    let boundary = history_boundary(seek.as_ref(), reverse)?;
+    let matched: Vec<_> = if reverse {
+        entries
+            .iter()
+            .rev()
+            .filter(|e| boundary.as_deref().is_none_or(|b| e.key.as_str() < b))
+            .cloned()
+            .collect()
+    } else {
+        entries
+            .iter()
+            .filter(|e| boundary.as_deref().is_none_or(|b| e.key.as_str() > b))
+            .cloned()
+            .collect()
+    };
+    let (mut taken, mut keys, mut last) = (Vec::new(), 0usize, None);
+    for item in &matched {
+        if last != Some(item.key.as_str()) {
+            if keys >= limit {
+                break;
+            }
+            keys += 1;
+            last = Some(item.key.as_str());
+        }
+        taken.push(item.clone());
+    }
+    let more = taken.len() < matched.len();
+    let continuation = more.then(|| taken.last().map(|e| e.key.clone())).flatten();
+    let raw = NextRoostPage {
+        scanned: taken.len(),
+        entries: taken,
+        more,
+        continuation,
+        partial: false,
+        revision,
+    };
+    let frame = history(raw, reverse, seek.as_ref())?;
+    let src = Source {
+        frame: Arc::new(Mutex::new(Some(frame))),
+        cursors: Arc::clone(cursors),
+    };
+    let req = PageRequest {
+        query: query.clone(),
+        window: Window {
+            at: at.clone(),
+            rows: limit as u16,
+            bytes: MESSAGE_BYTES,
+        },
+    };
+    let reply = lody_app_service::read(&tests::Allow, &src, super::CAPS, 0, &req)?;
+    reply.result.validate(0, &req.window)?;
+    Ok((reply.result.page, boundary))
 }
 
 fn history_boundary(seek: Option<&(u64, Anchor)>, reverse: bool) -> Result<Option<String>, Error> {
@@ -493,7 +622,7 @@ mod tests {
 
     const K0: &str = "00000000000000000000000000000008";
     const K1: &str = "00000000000000000000000000000010";
-    struct Allow;
+    pub(super) struct Allow;
     impl Authority for Allow {
         fn check(&self, _: &Query) -> Access {
             Access::Allowed(ScopeId(1))

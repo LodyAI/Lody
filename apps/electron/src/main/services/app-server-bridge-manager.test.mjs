@@ -772,6 +772,18 @@ void test('bridge:window-disconnected keeps bridge ready and reissues only the a
       (p) => p.message.type === 'attach-window' && p.message.windowId === 61
     )
     assert.ok(attach1)
+    const ready = {
+      type: 'bridge:window-ready',
+      windowId: 61,
+      portLeaseId: attach1.message.portLeaseId,
+      connectionEpoch: 2,
+      assignedConnectionId: 'server-connection-a'
+    }
+    assert.equal(manager.windowConnectionId(sender1), undefined)
+    child.emit('message', ready)
+    assert.equal(manager.windowConnectionId(sender1), 'server-connection-a')
+    assert.equal(manager.windowConnectionId(makeSender(61)), undefined)
+    assert.equal(manager.windowConnectionId(sender2), undefined)
 
     child.emit('message', {
       type: 'bridge:window-disconnected',
@@ -780,6 +792,7 @@ void test('bridge:window-disconnected keeps bridge ready and reissues only the a
       reason: 'socket_closed'
     })
     assert.equal(manager.isReady, true, 'single-window disconnect must keep bridgeReady true')
+    assert.equal(manager.windowConnectionId(sender1), undefined)
 
     t.mock.timers.tick(250)
     await Promise.resolve()
@@ -788,6 +801,19 @@ void test('bridge:window-disconnected keeps bridge ready and reissues only the a
     assert.equal(sender1.sentMessages.length, 2, 'window 1 should receive a reissued port')
     assert.equal(sender1.sentMessages[1].channel, APP_SERVER_BRIDGE_REISSUE_CHANNEL)
     assert.equal(sender2.sentMessages.length, 1, 'window 2 must not be reissued')
+    child.emit('message', ready)
+    assert.equal(manager.windowConnectionId(sender1), undefined)
+    const reissued = child.posted.findLast(
+      (p) => p.message.type === 'attach-window' && p.message.windowId === 61
+    )
+    child.emit('message', {
+      ...ready,
+      portLeaseId: reissued.message.portLeaseId,
+      assignedConnectionId: 'server-connection-b'
+    })
+    assert.equal(manager.windowConnectionId(sender1), 'server-connection-b')
+    sender1.emit('did-navigate')
+    assert.equal(manager.windowConnectionId(sender1), undefined)
   } finally {
     t.mock.timers.reset()
     await manager.shutdown()

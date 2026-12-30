@@ -11,6 +11,7 @@ fn send(session: &str, id: &str) -> Submit {
         },
         input_id: InputId(id.into()),
         text: format!("消息 {id}"),
+        attachments: Vec::new(),
         mode: SendMode::Send {},
     }
 }
@@ -66,16 +67,29 @@ fn offline_burst_survives_loss_before_or_after_commit() -> Result<(), &'static s
 }
 
 #[test]
-fn no_replay_for_steer_missing_proof_or_changed_frozen_record() -> Result<(), &'static str> {
+fn no_replay_for_non_send_modes_missing_proof_or_changed_frozen_record() -> Result<(), &'static str>
+{
     let mut steer = send("s", "i7");
     steer.mode = SendMode::Steer {
+        expected_turn_id: TurnId("t7".into()),
+    };
+    let mut queued = send("s", "i7");
+    queued.mode = SendMode::Queue {};
+    let mut interrupt = send("s", "i7");
+    interrupt.mode = SendMode::InterruptAndSend {
         expected_turn_id: TurnId("t7".into()),
     };
     let original = send("s", "i7");
     let mut changed = original.clone();
     changed.text.push('!');
     let moved = send("other", "i7");
-    for (submitted, stored) in [(&steer, &steer), (&original, &changed), (&original, &moved)] {
+    for (submitted, stored) in [
+        (&steer, &steer),
+        (&queued, &queued),
+        (&interrupt, &interrupt),
+        (&original, &changed),
+        (&original, &moved),
+    ] {
         let mut delivery = Delivery::offered(submitted.clone(), 2);
         for result in [
             Lookup::Observed(Receipt::Unknown),
@@ -90,6 +104,17 @@ fn no_replay_for_steer_missing_proof_or_changed_frozen_record() -> Result<(), &'
         assert!(delivery.begin_recovery().is_none());
         assert!(!delivery.order_released());
         assert_eq!(delivery.receipt(), Receipt::Unknown);
+    }
+    // Authoritative receipt still releases order for non-retryable modes.
+    for mode in [queued.mode, interrupt.mode] {
+        let input = Submit {
+            mode,
+            ..send("s", "i8")
+        };
+        let mut delivery = Delivery::offered(input.clone(), 1);
+        delivery.observe(&input, Receipt::SavedInOrder);
+        assert!(delivery.order_released());
+        assert!(delivery.begin_recovery().is_none());
     }
     Ok(())
 }
@@ -206,7 +231,11 @@ fn unsupported_write_options_cannot_be_downgraded_to_plain_text()
     };
     for mode in [
         SendMode::Send {},
+        SendMode::Queue {},
         SendMode::Steer {
+            expected_turn_id: TurnId("t3".into()),
+        },
+        SendMode::InterruptAndSend {
             expected_turn_id: TurnId("t3".into()),
         },
     ] {
@@ -218,7 +247,7 @@ fn unsupported_write_options_cannot_be_downgraded_to_plain_text()
         assert_eq!(decode::<Call>(&bytes, MESSAGE_BYTES)?, command);
         for (key, value) in [
             ("attachments", json!(["file-id"])),
-            ("mode", json!("interruptAndSend")),
+            ("mode", json!("unknownMode")),
             ("userId", json!("other")),
         ] {
             let mut invalid: Value = decode(&bytes, MESSAGE_BYTES)?;
@@ -233,6 +262,21 @@ fn unsupported_write_options_cannot_be_downgraded_to_plain_text()
     wrong["params"]["mode"] = json!("send");
     assert_eq!(
         decode::<Call>(&encode(&wrong, MESSAGE_BYTES)?, MESSAGE_BYTES),
+        Err(Error::InvalidRequest)
+    );
+    wrong["params"]["mode"] = json!("queue");
+    assert_eq!(
+        decode::<Call>(&encode(&wrong, MESSAGE_BYTES)?, MESSAGE_BYTES),
+        Err(Error::InvalidRequest)
+    );
+    let mut missing_turn: Value = decode(&encode(&command, MESSAGE_BYTES)?, MESSAGE_BYTES)?;
+    missing_turn
+        .pointer_mut("/params")
+        .and_then(Value::as_object_mut)
+        .ok_or(Error::InvalidRequest)?
+        .remove("expectedTurnId");
+    assert_eq!(
+        decode::<Call>(&encode(&missing_turn, MESSAGE_BYTES)?, MESSAGE_BYTES),
         Err(Error::InvalidRequest)
     );
     Ok(())

@@ -5,6 +5,8 @@
 //! (`open_namespace`, `Namespace::roost`, `sync_rooms`), with no history replica in Electron Main
 //! or the renderer.
 
+#[path = "roost_anchor.rs"]
+mod anchor;
 #[path = "roost_cold.rs"]
 mod cold;
 #[path = "roost_next.rs"]

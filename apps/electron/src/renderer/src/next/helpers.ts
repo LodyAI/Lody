@@ -14,6 +14,8 @@ export interface SessionRowDetail {
   createdAt: number
   status: string
   archived: boolean
+  isPinned?: boolean
+  unread?: boolean
   activeTurnId?: string | null
 }
 

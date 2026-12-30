@@ -905,6 +905,8 @@ fn sessions_query_and_row_detail_round_trip_and_reject_invalid_inputs() -> Resul
             status: "focus".into(),
             archived: false,
             active_turn_id: Some("t9".into()),
+            is_pinned: false,
+            unread: false,
         },
         RowDetail::Message {
             role: "assistant".into(),
@@ -968,5 +970,238 @@ fn detail_change_forces_refresh_instead_of_append_patch() -> Result<(), Error> {
             .map_err(|_| Error::Gap)?,
     )?;
     assert_eq!(view.page(), Some(&updated));
+    Ok(())
+}
+
+fn replace_watch(frames: u16, bytes: u32, replace: bool) -> Watch {
+    Watch {
+        push: Some(Push {
+            frames,
+            bytes,
+            replace,
+        }),
+        ..watch()
+    }
+}
+
+#[test]
+fn replace_negotiates_prefers_patch_and_falls_back_when_disabled_or_no_push() -> Result<(), Error> {
+    let store = Fixture::new();
+    let client = Connection::new(CAPS);
+    let req = replace_watch(2, 1024, true);
+    let (mut view, mut server) = attach(&client, &store, req.clone())?;
+
+    // Suffix append still prefers Patch over Replace.
+    let appended = page(4, "好的");
+    store.set(appended.clone())?;
+    let patch_frame = next(&mut server, &store)?;
+    assert!(matches!(patch_frame.change, Change::Patch { .. }));
+    assert_eq!(view.change(patch_frame)?, Update::Applied);
+    assert_eq!(view.page(), Some(&appended));
+    let ack = view.acknowledge().ok_or(Error::Gap)?;
+    assert!(server.acknowledge(ack));
+
+    // Non-append rewrite emits Replace with matching base and round-trips wire JSON.
+    let rewritten = page(5, "整页重写");
+    store.set(rewritten.clone())?;
+    let replace_frame = next(&mut server, &store)?;
+    let Notice::Changed(decoded) = decode::<Notice>(
+        &encode(&Notice::Changed(replace_frame.clone()), 1024)?,
+        1024,
+    )?
+    else {
+        return Err(Error::Gap);
+    };
+    assert_eq!(decoded, replace_frame);
+    assert_eq!(
+        replace_frame.change,
+        Change::Replace {
+            base: Revision(4),
+            page: rewritten.clone(),
+        }
+    );
+    assert_eq!(view.change(replace_frame)?, Update::Applied);
+    assert_eq!(view.page(), Some(&rewritten));
+    assert!(server.acknowledge(view.acknowledge().ok_or(Error::Gap)?));
+
+    // Same-revision mutation must not emit Replace; fall back to Dirty.
+    store.set(page(5, "同版本变动"))?;
+    let same_rev = next(&mut server, &store)?;
+    assert_eq!(same_rev.change, Change::Dirty);
+
+    // Explicit replace: false falls back to Dirty.
+    store.set(page(6, "基线"))?;
+    let (mut legacy_view, mut legacy_server) =
+        attach(&client, &store, replace_watch(2, 1024, false))?;
+    store.set(page(7, "改写"))?;
+    let legacy_hint = next(&mut legacy_server, &store)?;
+    assert_eq!(legacy_hint.change, Change::Dirty);
+    assert_eq!(legacy_view.change(legacy_hint)?, Update::Refresh);
+
+    // No push or unnegotiated view_delta never emits Replace.
+    let no_push = Watch {
+        push: None,
+        ..watch()
+    };
+    let (_, mut no_push_server) = attach(&client, &store, no_push)?;
+    store.set(page(8, "无推送"))?;
+    assert_eq!(next(&mut no_push_server, &store)?.change, Change::Dirty);
+
+    let no_delta_caps = Capabilities {
+        view_delta: None,
+        ..CAPS
+    };
+    let no_delta_client = Connection::new(no_delta_caps);
+    let (mut no_delta_view, call) = no_delta_client.observe(SCOPE, req.clone())?;
+    let (mut no_delta_server, first) = open(&store, &store, no_delta_caps, WatchId(call.id), req)?;
+    assert_eq!(first.result.push, None);
+    no_delta_view.receive(first)?;
+    store.set(page(9, "未协商"))?;
+    assert_eq!(next(&mut no_delta_server, &store)?.change, Change::Dirty);
+    Ok(())
+}
+
+#[test]
+fn replace_respects_credit_bytes_failure_recovery_and_revocation() -> Result<(), Error> {
+    let store = Fixture::new();
+    let client = Connection::new(CAPS);
+    let (mut view, mut server) = attach(&client, &store, replace_watch(2, 512, true))?;
+
+    // Fill in-flight frame budget with two Replace frames.
+    for (rev, text) in [(4, "甲"), (5, "乙")] {
+        store.set(page(rev, text))?;
+        let frame = next(&mut server, &store)?;
+        assert!(matches!(frame.change, Change::Replace { .. }));
+        assert_eq!(view.change(frame)?, Update::Applied);
+    }
+    store.set(page(6, "丙"))?;
+    server.changed();
+    assert_eq!(server.poll(&store)?, None);
+
+    // Wrong revision ack is ignored; valid ack frees credit and coalesces latest Replace.
+    let ack = view.acknowledge().ok_or(Error::Gap)?;
+    assert!(!server.acknowledge(Ack {
+        revision: Revision(99),
+        ..ack
+    }));
+    assert!(server.acknowledge(ack));
+    let Some(Notice::Changed(coalesced)) = server.poll(&store)? else {
+        return Err(Error::Gap);
+    };
+    assert_eq!(
+        coalesced.change,
+        Change::Replace {
+            base: Revision(5),
+            page: page(6, "丙"),
+        }
+    );
+    assert_eq!(view.change(coalesced)?, Update::Applied);
+    assert!(server.acknowledge(view.acknowledge().ok_or(Error::Gap)?));
+
+    // Oversized Replace relative to push.bytes falls back to Dirty and recovers via refresh.
+    let big = page(7, &"字".repeat(300));
+    store.set(big.clone())?;
+    let hint = next(&mut server, &store)?;
+    assert_eq!(hint.change, Change::Dirty);
+    assert_eq!(view.change(hint)?, Update::Refresh);
+    let call = view.refresh()?;
+    let Request::Read(Read::Refresh(req)) = call.request else {
+        return Err(Error::Gap);
+    };
+    let lock = store.local.borrow_mut();
+    assert_eq!(
+        server.refresh(&store, call.id, req),
+        Err(RefreshError::Failed(Error::Busy))
+    );
+    drop(lock);
+    view.receive(
+        server
+            .refresh(&store, call.id, req)
+            .map_err(|_| Error::Gap)?,
+    )?;
+    assert_eq!(view.page(), Some(&big));
+
+    // Unconfirmed stalls without dropping; Denied invalidates immediately and closes lease.
+    store.set(page(8, "撤权前"))?;
+    store.grant.set(Access::Unconfirmed);
+    assert_eq!(server.poll(&store), Err(Error::Unconfirmed));
+    store.grant.set(Access::Denied);
+    let Some(Notice::Invalidated(event)) = server.poll(&store)? else {
+        return Err(Error::Gap);
+    };
+    view.invalidate(event);
+    assert!(view.page().is_none());
+    assert_eq!(server.poll(&store), Err(Error::Closed));
+    assert_eq!(Rc::strong_count(&store.local), 1);
+    Ok(())
+}
+
+#[test]
+fn anchor_read_locates_target_last_stays_reversible_and_rejects_stale() -> Result<(), Error> {
+    let store = Fixture::new();
+    let db = messages(5);
+    store.set(db.clone())?;
+    let client = Connection::new(CAPS);
+    let fetch = |at, rows| {
+        store.fetch(
+            &client,
+            Window {
+                at,
+                rows,
+                bytes: MESSAGE_BYTES,
+            },
+        )
+    };
+
+    let anchored = fetch(Position::Anchor(TurnId("m4".into())), 2)?;
+    assert_eq!(anchored.items, db.items[2..4]);
+    let older = fetch(
+        Position::Before(anchored.info.before.clone().ok_or(Error::Gap)?),
+        2,
+    )?;
+    assert_eq!(older.items, db.items[0..2]);
+    assert!(older.info.before.is_none());
+    let newer = fetch(
+        Position::After(anchored.info.after.clone().ok_or(Error::Gap)?),
+        2,
+    )?;
+    assert_eq!(newer.items, db.items[4..5]);
+    assert!(newer.info.after.is_none());
+
+    let mut reassembled = older.items;
+    reassembled.extend(anchored.items);
+    reassembled.extend(newer.items);
+    assert_eq!(reassembled, db.items);
+
+    assert_eq!(
+        fetch(Position::Anchor(TurnId("missing".into())), 2),
+        Err(Error::Stale)
+    );
+
+    // SDK rejects a reply whose last item does not match the requested anchor.
+    let (pending, call) = client.read(
+        SCOPE,
+        PageRequest {
+            query: watch().query,
+            window: Window {
+                at: Position::Anchor(TurnId("m4".into())),
+                rows: 2,
+                bytes: MESSAGE_BYTES,
+            },
+        },
+    )?;
+    let mismatched = Reply {
+        id: call.id,
+        result: Snapshot {
+            scope_id: SCOPE,
+            push: None,
+            page: Page {
+                revision: db.revision,
+                items: db.items[1..3].to_vec(),
+                info: db.info,
+            },
+        },
+    };
+    assert_eq!(pending.receive(mismatched), Err(Error::Stale));
     Ok(())
 }

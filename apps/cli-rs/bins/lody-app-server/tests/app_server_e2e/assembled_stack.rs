@@ -1864,6 +1864,122 @@ async fn ui_client_18b_pipe_drives_real_loro_e2ee_runtime_with_reverse_kek_rpc()
 
 #[cfg(feature = "desktop-next")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn next_status_only_reports_the_attached_local_window_and_rechecks_ownership() {
+    use lody_app_server::{AppServerAssemblyConfig, build_assembled_server_state};
+    use lody_env::{HostEnv, keys};
+
+    async fn call(ui: &mut RawPipeClient, id: i64, action: &str, payload: Value) -> Value {
+        ui.send_json(&JsonRpcRequest::new(
+            RequestId::Number(id),
+            METHOD_CLIENT_EXECUTE,
+            Some(json!({"command": {
+                "domain": "extended", "namespace": "desktopWorkspace", "schema_version": 1,
+                "action": action, "payload": payload
+            }})),
+        ))
+        .await;
+        loop {
+            let msg = ui.recv_text_json().await;
+            if msg["method"] == METHOD_DESKTOP_WORKSPACE_EVENT {
+                continue;
+            }
+            assert_eq!(msg["id"], id);
+            assert!(msg["error"].is_null(), "{msg}");
+            return msg["result"]["reply"]["data"].clone();
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("isolated home");
+    let dir = tmp.path().join("d");
+    let env = HostEnv::from_lookup(|key| match key {
+        keys::HOME => Some(tmp.path().to_string_lossy().into_owned()),
+        keys::LODY_DATA_DIR => Some(dir.to_string_lossy().into_owned()),
+        keys::LODY_PLATFORM => Some("local".to_owned()),
+        keys::LODY_MCP_HTTP_DISABLED => Some("1".to_owned()),
+        keys::USER => Some("tester".to_owned()),
+        _ => None,
+    })
+    .expect("host env");
+    let mut cfg = AppServerAssemblyConfig::new(
+        dir.clone(),
+        "host-next-status".to_owned(),
+        None,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+        Arc::new(SequentialIdGenerator::new(1)),
+    );
+    cfg.desktop_host_managed = true;
+    cfg.daemon_config.desktop_host_managed = true;
+    cfg.daemon_config.host_env = Some(env);
+    cfg.daemon_config.enable_local_ipc = false;
+    let state = build_assembled_server_state(cfg).await.expect("assemble");
+    let identity = dir.join("local-identity.json");
+    fs::write(&identity, br#"{"userId":"local:owner"}"#).expect("local owner");
+    fs::write(
+        dir.join("workspace-catalog.json"),
+        br#"{"workspaces":[{"workspaceId":"lw_status","role":"owner","state":"active","slug":"local"}]}"#,
+    )
+    .expect("local catalog");
+    state
+        .ports
+        .host_control
+        .start_daemon(DaemonStartParams::default(), 1)
+        .await
+        .expect("start client");
+    let socket = tmp.path().join("s");
+    let server = start_uds_server(&socket, Arc::clone(&state)).expect("start server");
+    let (token, _) = state.tokens.mint_ui_token(
+        state.ports.ids.as_ref(),
+        state.ports.clock.as_ref(),
+        None,
+        None,
+    );
+    let mut ui = RawPipeClient::connect(&socket).await;
+    pipe_handshake(&mut ui, ClientRole::UiClient, &token, None, "status").await;
+    let query = || json!({"workspaceId":"lw_status","data":{}});
+    assert_eq!(
+        call(&mut ui, 2, "nextStatus", query()).await,
+        json!({"error":"closed"})
+    );
+    let grant = call(&mut ui, 3, "nextAttach", json!({})).await;
+    assert_eq!(grant["value"]["workspaceId"], "lw_status", "{grant}");
+    let foreign = json!({"workspaceId":"lw_other","data":{}});
+    assert_eq!(
+        call(&mut ui, 4, "nextStatus", foreign).await,
+        json!({"error":"unauthorized"})
+    );
+    let forged = json!({"workspaceId":"lw_status","data":{"machineId":"other"}});
+    assert_eq!(
+        call(&mut ui, 5, "nextStatus", forged).await,
+        json!({"error":"invalidRequest"})
+    );
+    // The full host reply includes machine identity and aggregate turn counts.
+    // Even a valid UiClient receives only this local projection.
+    state.agent_subsystem.set_test_active_agent_turns(7);
+    assert_eq!(
+        call(&mut ui, 6, "nextStatus", query()).await,
+        json!({"value":{
+            "access":"owner", "meta":"ready", "permissions":"readWrite",
+            "cloud":"notApplicable", "agent":"running"
+        }})
+    );
+    state.agent_subsystem.set_test_active_agent_turns(0);
+    fs::write(identity, br#"{"userId":"local:other"}"#).expect("change local owner");
+    assert_eq!(
+        call(&mut ui, 7, "nextStatus", query()).await,
+        json!({"error":"unauthorized"})
+    );
+    assert_eq!(
+        call(&mut ui, 8, "nextStatus", query()).await,
+        json!({"error":"closed"})
+    );
+    ui.send_close().await;
+    server.shutdown().await;
+    state.agent_subsystem.shutdown().await;
+    state.shutdown_storage().await;
+}
+
+#[cfg(feature = "desktop-next")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn next_roost_page_cold_and_hot_stay_bounded_without_full_scan() {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;

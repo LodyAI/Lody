@@ -177,7 +177,7 @@ export default defineConfig((context) => {
     preload: {
       envDir: false,
       envPrefix: '__LodyPublicBuildOnlyPrefix__',
-      define: viteEnvDefine,
+      define: { ...viteEnvDefine, __LODY_NEXT_BUILD__: JSON.stringify(lodyNext) },
       build: {
         externalizeDeps: {
           exclude: ['@lody/shared', ...electronWorkspaceDeps]

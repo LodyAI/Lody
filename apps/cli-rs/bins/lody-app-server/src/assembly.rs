@@ -2744,6 +2744,8 @@ pub async fn build_assembled_server_state(
     Ok(Arc::new(AppServerState {
         server_name: "lody-app-server".to_string(),
         server_version: crate::APP_SERVER_VERSION.to_string(),
+        #[cfg(feature = "desktop-next")]
+        next_pending: Arc::new(crate::next::NextPendingStore::new(&config.data_dir)),
         data_dir: config.data_dir,
         #[cfg(feature = "desktop-next")]
         desktop_next_allowed,

@@ -100,6 +100,7 @@ pub fn open<S: LocalHistory>(
         .map(|p| Push {
             frames: p.frames.min(2),
             bytes: p.bytes,
+            replace: p.replace,
         });
     let lease = source.subscribe(&watch)?;
     let page = LocalRead {
@@ -209,21 +210,43 @@ impl<L: LocalWindow> Observation<L> {
                 push: Some(push),
                 page: next,
             };
-            if replacement.validate(self.id.0, &self.watch.window).is_ok()
-                && let Some(patch) = append(&self.current.page, &replacement.page)
-            {
-                let revision = replacement.page.revision;
-                let frame = Notice::Changed(Changed {
-                    watch_id: self.id,
-                    seq: next_seq,
-                    change: Change::Patch { revision, patch },
-                });
-                if check_size(&frame, push.bytes).is_ok() {
-                    self.current = replacement;
-                    self.outstanding.push_back((next_seq, revision));
-                    self.pending = false;
-                    self.seq = next_seq;
-                    return Ok(Some(frame));
+            if replacement.validate(self.id.0, &self.watch.window).is_ok() {
+                if let Some(patch) = append(&self.current.page, &replacement.page) {
+                    let revision = replacement.page.revision;
+                    let frame = Notice::Changed(Changed {
+                        watch_id: self.id,
+                        seq: next_seq,
+                        change: Change::Patch { revision, patch },
+                    });
+                    if check_size(&frame, push.bytes).is_ok() {
+                        self.current = replacement;
+                        self.outstanding.push_back((next_seq, revision));
+                        self.pending = false;
+                        self.seq = next_seq;
+                        return Ok(Some(frame));
+                    }
+                }
+                if self.watch.push.is_some_and(|p| p.replace)
+                    && push.replace
+                    && replacement.page.revision != self.current.page.revision
+                {
+                    let revision = replacement.page.revision;
+                    let base = self.current.page.revision;
+                    let frame = Notice::Changed(Changed {
+                        watch_id: self.id,
+                        seq: next_seq,
+                        change: Change::Replace {
+                            base,
+                            page: replacement.page.clone(),
+                        },
+                    });
+                    if check_size(&frame, push.bytes).is_ok() {
+                        self.current = replacement;
+                        self.outstanding.push_back((next_seq, revision));
+                        self.pending = false;
+                        self.seq = next_seq;
+                        return Ok(Some(frame));
+                    }
                 }
             }
         }

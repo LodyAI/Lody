@@ -9,6 +9,9 @@ import type { DesktopSafeStorage } from '../e2ee-custody.mjs'
 import { base64url, desktopPasskeyPort } from './e2ee-passkey-macos.mjs'
 import type { HostControlRequestHandler } from './app-server-host-control'
 import type { AuthIdentitySource } from './app-server-runtime'
+import { NextProjectDialog } from './next-project-dialog'
+
+export { NextProjectDialog }
 
 export interface DesktopRecoveryFileDialogPort {
   showSaveDialog(options: {
@@ -46,6 +49,7 @@ interface HostOptions {
   credentialStore?: DesktopDaemonCredentialStore
   passkeyPort?: E2eePasskeyPort
   recoveryFileDialog?: DesktopRecoveryFileDialogPort
+  nextProjectDialog?: NextProjectDialog
   defaultPasskeyLabel?: () => string
 }
 
@@ -61,6 +65,10 @@ const auth = z.strictObject({
 const recoveryFileDialogParams = z.strictObject({
   mode: z.enum(['save', 'open']),
   defaultPath: z.string().min(1).optional()
+})
+const takeProjectParams = z.strictObject({
+  connectionId: z.string().min(1).max(256),
+  ticket: z.string().regex(/^[0-9a-f]{64}$/u)
 })
 const passkeyAssertParams = z.strictObject({
   challengeB64: z.string().optional(),
@@ -734,6 +742,16 @@ export function createHostRequestHandlers(
         }
       }
     }),
+    ...(options.nextProjectDialog && !options.packaged
+      ? {
+          'host/take-project-directory': guarded(async (params) => {
+            const p = takeProjectParams.safeParse(params).data ?? invalid()
+            const directory = await options.nextProjectDialog?.take(p.connectionId, p.ticket)
+            if (!directory) invalid()
+            return { directory }
+          })
+        }
+      : {}),
     'host/recovery-file-dialog': guarded(async (params) => {
       const p = recoveryFileDialogParams.safeParse(params).data ?? invalid()
       const fileDialog = await resolveDefaultRecoveryFileDialog(options)

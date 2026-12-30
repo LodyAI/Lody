@@ -3,6 +3,19 @@ import { AppServerBridgeClient, BridgePortClosedError } from '../app-server-brid
 import initialize, { NextClient } from './generated/lody_next_wasm.js'
 import moduleUrl from './generated/lody_next_wasm_bg.wasm?url&inline'
 import type { SessionGroup, SessionSort, SessionRowDetail, MessageRowDetail } from './helpers'
+import type { SessionAction, SessionActionResult } from './session-actions'
+import type { ComposeMode, QueueListPage } from './send-mode'
+import { chooseProject } from './choose-project'
+import { providerApi } from './provider-api'
+import { projectsApi } from './projects-api'
+import { agentsApi } from './agents-api'
+import { filesApi } from './files-api'
+import { composerApi } from './composer-api'
+import { draftApi } from './draft-api'
+import { blocksApi } from './blocks-api'
+import { pendingApi } from './pending-api'
+import { attachmentsApi, type AttachmentDescriptor } from './attachment-api'
+import type { ConnectionStatus } from './connection-status'
 
 export type Query =
   | { kind: 'session'; workspaceId: string; sessionId: string }
@@ -33,7 +46,7 @@ export type Page = {
   after: string | null
   coverage: 'partial' | 'complete'
 }
-type Position = 'tail' | { before: string } | { after: string }
+type Position = 'tail' | { anchor: string } | { before: string } | { after: string }
 type Call = { id: number }
 type View = { page: (page: Page) => void; error: (error: Error) => void }
 type Notice = { params?: { watchId?: number } }
@@ -45,7 +58,13 @@ type Incoming = {
   error?: string
 }
 type Applied = { page?: Page; ack?: unknown; refresh?: Call; invalidated?: boolean }
-type Access = { scopeId: number; workspaceId: string; machineId: string; userId: string }
+type Access = {
+  scopeId: number
+  workspaceId: string
+  machineId: string
+  userId: string
+  pageReplace?: boolean
+}
 const budget = 65536
 
 // The file:// renderer can load no code from the network. Vite includes the
@@ -70,7 +89,7 @@ function asError(reason: unknown): Error {
 
 export type Client = Awaited<ReturnType<typeof connect>>
 
-export async function connect(onDisconnect: () => void) {
+export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void) {
   const ipc = window.ipc
   const acquire = ipc?.acquireBridgePort
   if (!acquire) throw new Error('Desktop bridge unavailable')
@@ -92,10 +111,10 @@ export async function connect(onDisconnect: () => void) {
     sdk = undefined
     bridge.close()
   }
-  function disconnect() {
+  function disconnect(reason?: unknown) {
     if (closed) return
     dispose()
-    if (attached) onDisconnect()
+    if (attached) onDisconnect(reason === 'revoked' ? 'revoked' : 'lost')
   }
   function waitOrCancel(ms: number): Promise<void> {
     if (closed) return Promise.reject(new BridgePortClosedError('closed'))
@@ -249,7 +268,7 @@ export async function connect(onDisconnect: () => void) {
       if (event.error) throw new Error(event.error)
       const applied = JSON.parse(current().notice(JSON.stringify(event.notice))) as Applied
       if (applied.invalidated) {
-        disconnect()
+        disconnect('revoked')
         return
       }
       if (id === undefined || !view || closed || views.get(id) !== view) return
@@ -282,13 +301,44 @@ export async function connect(onDisconnect: () => void) {
     machineId,
     userId: access.userId,
     dispose,
+    projects: projectsApi(call),
+    chooseProject: () => chooseProject(call),
+    agents: agentsApi(call),
+    provider: providerApi(call),
+    files: filesApi(call),
+    blocks: blocksApi(call),
+    drafts: draftApi(call),
+    composer: composerApi(call),
+    pending: pendingApi(call),
+    attachments: attachmentsApi(call),
+    status: () => call<ConnectionStatus>('nextStatus', {}),
+    manage: (request: SessionAction) => call<SessionActionResult>('nextManage', request),
+    queueList: (sessionId: string, after?: string) =>
+      call<QueueListPage>('nextQueue', { sessionId, action: 'list', after }),
+    withdraw: (sessionId: string, queueItemId: string, inputId: string) =>
+      call<boolean>('nextQueue', { sessionId, action: 'withdraw', queueItemId, inputId }),
+    sendQueued: (sessionId: string, queueItemId: string, inputId: string) =>
+      call<boolean>('nextQueue', { sessionId, action: 'send', queueItemId, inputId }),
+    moveQueued: (
+      sessionId: string,
+      queueItemId: string,
+      inputId: string,
+      beforeQueueItemId: string | null
+    ) =>
+      call<boolean>('nextQueue', {
+        sessionId,
+        action: 'move',
+        queueItemId,
+        inputId,
+        beforeQueueItemId
+      }),
     choices: (kind: 'project' | 'agent', after?: string) =>
       call<{ items: { id: string; name: string }[]; next: string | null }>('nextChoices', {
         kind,
         after
       }),
-    create: (title: string, projectId: string, agentConfigId: string) =>
-      call<string>('nextNew', { title, projectId, agentConfigId }),
+    create: (title: string, projectId: string, agentConfigId: string, sessionId: string) =>
+      call<string>('nextNew', { title, projectId, agentConfigId, sessionId }),
     // A view owns its pending open, retry timer and server lease. Reopening a
     // read never replays an input. A cancelled open is released after its
     // reply, so nextClose cannot race ahead of the server registering the id.
@@ -306,7 +356,7 @@ export async function connect(onDisconnect: () => void) {
               JSON.stringify({
                 query,
                 window: { at: 'tail', rows, bytes: budget },
-                push: { frames: 1, bytes: budget }
+                push: { frames: 1, bytes: budget, ...(access.pageReplace ? { replace: true } : {}) }
               })
             )
           ) as Call
@@ -355,19 +405,30 @@ export async function connect(onDisconnect: () => void) {
       ) as Call
       return receive(request)
     },
-    async send(sessionId: string, inputId: string, text: string) {
+    async send(
+      sessionId: string,
+      inputId: string,
+      text: string,
+      mode: ComposeMode = { mode: 'send' },
+      attachments?: readonly AttachmentDescriptor[]
+    ) {
       let request: Call
       try {
-        request = JSON.parse(
-          current().submit(
-            JSON.stringify({
-              target: { workspaceId, machineId, sessionId },
-              mode: 'send',
-              inputId,
-              text
-            })
-          )
-        ) as Call
+        const payload: Record<string, unknown> = {
+          target: { workspaceId, machineId, sessionId },
+          ...mode,
+          inputId,
+          text
+        }
+        if (attachments && attachments.length > 0) {
+          payload.attachments = attachments.map((a) => ({
+            kind: a.kind,
+            fileName: a.fileName,
+            mimeType: a.mimeType,
+            sizeBytes: a.sizeBytes
+          }))
+        }
+        request = JSON.parse(current().submit(JSON.stringify(payload))) as Call
       } catch (reason) {
         // The SDK rejected the frame before any IPC. Keep the draft editable
         // without asking for a receipt that cannot exist.

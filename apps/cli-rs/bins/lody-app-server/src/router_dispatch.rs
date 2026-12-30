@@ -1008,6 +1008,7 @@ impl ReadySessionContext {
                     self.desktop_event_sink(),
                     action,
                     payload,
+                    &self.connection_id,
                 )
                 .await;
             return Ok(ClientReply::Json {

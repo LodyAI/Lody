@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { AppServerHostControl } from './app-server-host-control.ts'
 import {
+  NextProjectDialog,
   createDesktopDaemonCredentialStore,
   createHostRequestHandlers,
   revokeDesktopDaemonCredential,
@@ -442,6 +443,110 @@ void test('offline launch reuses an existing sealed CLI key via getVerifiedSessi
     1,
     `offline launch must not mint or revoke, got ${JSON.stringify(calls)}`
   )
+})
+
+void test('DesktopHost grants one folder registration only to the original window', async (t) => {
+  const options = await profile(t)
+  const method = 'host/take-project-directory'
+  const connectionId = 'pipe-window-a'
+  const path = await mkdtemp(join(options.dataDir, 'project-'))
+  let now = 0
+  const nextProjectDialog = new NextProjectDialog(() => now)
+  const pick = async () => ({ canceled: false, filePaths: [path] })
+  let live = true
+  const choose = () => nextProjectDialog.choose(connectionId, () => live, pick)
+  assert.equal(createHostRequestHandlers(options)[method], undefined)
+  assert.equal(
+    createHostRequestHandlers({ ...options, packaged: true, nextProjectDialog })[method],
+    undefined
+  )
+  const peer = await listenForDesktopHost(options.dataDir)
+  t.after(() => peer.close())
+  const host = new AppServerHostControl({
+    endpoint: peer.endpoint,
+    hostSecret: 'test-secret',
+    requestHandlers: createHostRequestHandlers({ ...options, nextProjectDialog })
+  })
+  t.after(() => host.close())
+  await host.connect()
+  const ticket = await choose()
+  assert.match(ticket, /^[a-f0-9]{64}$/u)
+  const request = { connectionId, ticket }
+  for (const forged of [
+    { ...request, directory: path },
+    { ...request, connectionId: 'pipe-window-b' },
+    { ...request, ticket: path }
+  ]) {
+    const reply = await peer.request(method, forged)
+    assert.ok(reply.error)
+    assert.ok(!JSON.stringify(reply).includes(path))
+  }
+  const replies = await Promise.all([peer.request(method, request), peer.request(method, request)])
+  assert.deepEqual(
+    replies.filter((r) => r.result).map((r) => r.result),
+    [{ directory: await realpath(path) }]
+  )
+  assert.ok((await peer.request(method, request)).error)
+  const expired = await choose()
+  now += 30_000
+  assert.ok((await peer.request(method, { connectionId, ticket: expired })).error)
+  const stale = await choose()
+  live = false
+  assert.ok((await peer.request(method, { connectionId, ticket: stale })).error)
+  live = true
+  assert.ok((await peer.request(method, { connectionId, ticket: stale })).error)
+  const moved = await choose()
+  await rename(path, path + '-old')
+  await mkdir(path)
+  assert.ok((await peer.request(method, { connectionId, ticket: moved })).error)
+})
+
+void test('a canceled or superseded folder picker cannot authorize a later add', async (t) => {
+  const { dataDir } = await profile(t)
+  const dialog = new NextProjectDialog()
+  const selection = { canceled: false, filePaths: [dataDir] }
+  const ticket = await dialog.choose(
+    'a',
+    () => true,
+    async () => selection
+  )
+  assert.equal(
+    await dialog.choose(
+      'a',
+      () => true,
+      async () => ({ ...selection, canceled: true })
+    ),
+    null
+  )
+  assert.equal(await dialog.take('a', ticket), null)
+  let live = true
+  const pending = Promise.withResolvers()
+  const open = dialog.choose(
+    'a',
+    () => live,
+    () => pending.promise
+  )
+  await assert.rejects(
+    dialog.choose(
+      'a',
+      () => true,
+      async () => selection
+    ),
+    /project_selection_unavailable/
+  )
+  live = false
+  pending.resolve(selection)
+  await assert.rejects(open, /project_selection_unavailable/)
+  for (const filePaths of [[dataDir, dataDir], [], ['relative']]) {
+    await assert.rejects(
+      dialog.choose(
+        'a',
+        () => true,
+        async () => ({ canceled: false, filePaths })
+      ),
+      /project_selection_unavailable/
+    )
+  }
 })
 
 void test('DesktopHost handlers: host/recovery-file-dialog and host/passkey-assert bridge native dialog and passkey port without leaking secret files', async () => {

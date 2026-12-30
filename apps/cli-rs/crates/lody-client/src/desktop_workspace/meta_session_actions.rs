@@ -1,0 +1,257 @@
+//! Conditional field updates for Desktop Next. The daemon discovers targets
+//! on this same local engine, including child tabs not loaded in the sidebar.
+
+use super::{
+    ClientError, ClientRequest, DataPlaneRoom, DesktopWindow, FlockOp, MAX_CONFLICT_RETRIES,
+    PortError, PortErrorKind, PortResult, RepoError, RoomKey, RpcResult, SESSION_DOC_PREFIX,
+    WorkspaceId, existing_shared_meta, flock_key, is_native_session_doc_id, json_from_wire_value,
+    map_client_err, resolve_writer, wire_value_from_json,
+};
+use loro_repo_client::loro_repo_types::WritePrecondition;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+type Patches = BTreeMap<String, Map<String, Value>>;
+
+fn field_ops(
+    patches: Patches,
+    model_root: Option<&str>,
+    legacy: Option<&Value>,
+) -> PortResult<Vec<FlockOp>> {
+    let mut ops = Vec::new();
+    for (id, patch) in patches {
+        let doc = format!("{SESSION_DOC_PREFIX}{id}");
+        if !is_native_session_doc_id(&doc) || model_root.is_some_and(|root| root != id) {
+            return Err(PortError::new(PortErrorKind::Forbidden, "not a session"));
+        }
+        for (field, value) in patch {
+            let allowed = if model_root.is_some() {
+                matches!(
+                    field.as_str(),
+                    "agentConfigId"
+                        | "cliType"
+                        | "agentType"
+                        | "modelId"
+                        | "modeId"
+                        | "configOptionValues"
+                )
+            } else {
+                matches!(
+                    field.as_str(),
+                    "title"
+                        | "titleSource"
+                        | "isArchived"
+                        | "status"
+                        | "isPinned"
+                        | "lastReadAt"
+                        | "lastSeenFailedUserMsgId"
+                )
+            };
+            if !allowed {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "invalid session field",
+                ));
+            }
+            let key = flock_key(&["m", &doc, &field])?;
+            if model_root.is_some() && value.is_null() {
+                if !matches!(field.as_str(), "modelId" | "modeId" | "configOptionValues") {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "required agent field",
+                    ));
+                }
+                // A delete alone would reveal the old value underneath a
+                // three-part field. Mask just that field in legacy sessions.
+                if !legacy.is_some_and(|row| row.get(&field).is_some()) {
+                    ops.push(FlockOp::Delete { key });
+                    continue;
+                }
+            }
+            ops.push(FlockOp::Put {
+                key,
+                value: wire_value_from_json(&value)?,
+            });
+        }
+    }
+    Ok(ops)
+}
+
+impl DesktopWindow {
+    /// Capture a Meta transaction *before* daemon-side target discovery. A CAS
+    /// conflict invalidates the selection, owner checks and every derived patch.
+    /// The returned guard serializes lifecycle edits with local submissions.
+    pub async fn next_edit_session<G, F, Fut>(
+        &self,
+        ws: &WorkspaceId,
+        root: &str,
+        prepare: F,
+    ) -> PortResult<()>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = PortResult<(Patches, G)>>,
+    {
+        self.conditional_session_edit(ws, root, false, prepare)
+            .await
+    }
+
+    /// Model picks refer to a particular session and capability snapshot.
+    /// Never retry a failed CAS with a user's choice against a different one.
+    pub async fn next_edit_session_model<G, F, Fut>(
+        &self,
+        ws: &WorkspaceId,
+        root: &str,
+        prepare: F,
+    ) -> PortResult<()>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = PortResult<(Map<String, Value>, G)>>,
+    {
+        self.conditional_session_edit(ws, root, true, || async {
+            let (row, guard) = prepare().await?;
+            Ok((BTreeMap::from([(root.to_owned(), row)]), guard))
+        })
+        .await
+    }
+
+    async fn conditional_session_edit<G, F, Fut>(
+        &self,
+        ws: &WorkspaceId,
+        root: &str,
+        model: bool,
+        prepare: F,
+    ) -> PortResult<()>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = PortResult<(Patches, G)>>,
+    {
+        let runtime = self.runtime();
+        let closed = self.closed_token();
+        let shared = existing_shared_meta(runtime, ws)
+            .ok_or_else(|| PortError::capability_unavailable("active Meta observation"))?;
+        let doc = format!("{SESSION_DOC_PREFIX}{root}");
+        let attempts = if model { 1 } else { MAX_CONFLICT_RETRIES };
+        for _ in 0..attempts {
+            self.authorize_workspace_write(ws).await?;
+            if !lody_ports::is_local_workspace_id(&ws.0) || resolve_writer(runtime, ws)?.is_some() {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "not local plaintext",
+                ));
+            }
+            let read = runtime
+                .repo_client()
+                .raw_call(ClientRequest::FlockGet {
+                    namespace: ws.0.clone(),
+                    room: RoomKey::meta(),
+                    key: flock_key(&["e", &doc])?,
+                })
+                .await
+                .map_err(map_client_err)?;
+            let expected_room_tx_id = match read {
+                RpcResult::FlockValue {
+                    found: true,
+                    value,
+                    room_tx_id,
+                    ..
+                } if value.0.as_bool() == Some(true) => room_tx_id,
+                _ => return Err(PortError::new(PortErrorKind::Forbidden, "missing session")),
+            };
+            let (patches, guard) = prepare().await?;
+            let legacy = if model
+                && patches
+                    .get(root)
+                    .is_some_and(|p| p.values().any(Value::is_null))
+            {
+                match runtime
+                    .repo_client()
+                    .raw_call(ClientRequest::FlockGet {
+                        namespace: ws.0.clone(),
+                        room: RoomKey::meta(),
+                        key: flock_key(&["m", &doc])?,
+                    })
+                    .await
+                    .map_err(map_client_err)?
+                {
+                    RpcResult::FlockValue {
+                        found: true, value, ..
+                    } => Some(json_from_wire_value(value)?),
+                    RpcResult::FlockValue { found: false, .. } => None,
+                    _ => {
+                        return Err(PortError::new(
+                            PortErrorKind::Internal,
+                            "missing legacy Meta result",
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            let ops = field_ops(patches, model.then_some(root), legacy.as_ref())?;
+            self.require_attached(ws)?;
+            if closed.is_cancelled() || shared.cancel.is_cancelled() {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "session window closed",
+                ));
+            }
+            if ops.is_empty() {
+                return Ok(());
+            }
+            let result = runtime
+                .repo_client()
+                .raw_call(ClientRequest::FlockBatch {
+                    namespace: ws.0.clone(),
+                    room: RoomKey::meta(),
+                    ops,
+                    precondition: Some(WritePrecondition::Cas {
+                        expected_room_tx_id,
+                    }),
+                    writer: None,
+                })
+                .await;
+            drop(guard);
+            let tx = match result {
+                Ok(RpcResult::Ack { tx_id, .. }) => tx_id,
+                Err(ClientError::Rpc(RepoError::PreconditionFailed { .. })) => continue,
+                Err(err) => return Err(map_client_err(err)),
+                _ => return Err(PortError::new(PortErrorKind::Internal, "missing Meta ack")),
+            };
+            self.edited(ws, DataPlaneRoom::Meta);
+            shared.wait_tx_visible(tx).await?;
+            return Ok(());
+        }
+        Err(PortError::new(PortErrorKind::Conflict, "session changed"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn clearing_a_selection_does_not_restore_legacy_overrides_or_touch_another_session() {
+        let patches = BTreeMap::from([(
+            "one".to_owned(),
+            Map::from_iter([
+                ("modelId".to_owned(), Value::Null),
+                ("modeId".to_owned(), Value::Null),
+            ]),
+        )]);
+        assert!(field_ops(patches.clone(), Some("other"), None).is_err());
+        assert!(field_ops(patches.clone(), None, None).is_err());
+        let ops = field_ops(
+            patches,
+            Some("one"),
+            Some(&json!({"modelId":"old","unrelated":"keep"})),
+        )
+        .unwrap();
+        assert_eq!(ops.len(), 2);
+        assert!(ops.iter().any(|op| matches!(op, FlockOp::Put { key, value }
+            if key == &flock_key(&["m","session-one","modelId"]).unwrap()
+             && json_from_wire_value(value.clone()).unwrap().is_null())));
+        assert!(ops.iter().any(|op| matches!(op, FlockOp::Delete { key }
+            if key == &flock_key(&["m","session-one","modeId"]).unwrap())));
+    }
+}
