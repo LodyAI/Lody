@@ -7,6 +7,7 @@ import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import {
   getServerNow,
   hasUnseenFailedLatestTurn,
+  isAttachedConversation,
   isBotSession,
   resolveSessionEffectiveUnreadAt,
   resolveSessionPrimaryPullRequest,
@@ -270,7 +271,7 @@ export function getEffectiveSessionActivitySummary(
   return {
     isWorking,
     isWaitingPermission,
-    hasUnreadMessages,
+    hasUnreadMessages: !isAttachedConversation(session) && hasUnreadMessages,
     hasFailedTurn,
     latestMessageAt,
   };
@@ -319,6 +320,8 @@ export function planSidebarMarkAllRead(
     seenRowIds.add(item.id);
 
     const chain: SidebarMarkReadTarget[] = [];
+    const meta = sessionById.get(item.id);
+    if (meta && isAttachedConversation(meta)) continue;
     const children = childSessionsByParent?.get(item.id);
     if (children) {
       for (const child of children) {
@@ -330,7 +333,6 @@ export function planSidebarMarkAllRead(
       }
     }
 
-    const meta = sessionById.get(item.id);
     if (meta) {
       if (sessionHasUnreadMessages(meta, nowMs)) {
         chain.push({

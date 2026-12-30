@@ -108,6 +108,9 @@ section, so the switch never moves a conversation between sections. Under
 closes the menu, writes a read receipt for every unread row in the current task
 scope across all organize modes (including local projects, woken snoozes, open
 child Tabs, and collapsed groups), and stays disabled while nothing is unread.
+Attached sub-conversations leave unread indicators and actions to their parent,
+even when folded. They still show pending approvals, running work and failures.
+Detaching restores independent unread status using the existing read receipt.
 
 On desktop, hovering a section header or focusing its **…** button reveals the
 section menu (`sidebar-section-menu.tsx`). Its **Mark all as read** uses the same

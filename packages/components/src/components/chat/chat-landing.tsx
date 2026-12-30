@@ -28,7 +28,12 @@ import { E2eeNewDeviceNotice } from '../e2ee-new-device-notice';
 import { useScanToJoinEntry } from '../e2ee-scan-to-join-entry';
 import { useElectronCliDaemon } from '@/hooks/use-electron-cli-daemon';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
-import { bindAgentRoleTarget, isAcpPlanModeConfigOption, snapshotAgentRole } from '@lody/shared';
+import {
+  bindAgentRoleTarget,
+  isAcpPlanModeConfigOption,
+  isAttachedConversation,
+  snapshotAgentRole,
+} from '@lody/shared';
 import { buildDraftUserHistoryEntry, ownDisplayName } from '@/lib/session-attachment-draft';
 import { formatAttachmentWorkspaceAccessError } from '@/lib/attachment-workspace-access';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
@@ -6629,13 +6634,14 @@ function WorkspaceChatLanding({
     () => (isMobile ? buildChildSessionsByParent(visibleAllActiveSessions) : new Map()),
     [isMobile, visibleAllActiveSessions]
   );
-  /** A conversation is unread when any of its tabs is. */
+  /** Only standalone conversations roll up unread output from their tabs. */
   const mobileConversationHasUnread = useCallback(
     (session: (typeof visibleSessions)[number]) =>
-      sessionHasUnreadMessages(session) ||
-      (mobileChildSessionsByParent.get(session.id) ?? []).some(
-        (child: (typeof visibleAllActiveSessions)[number]) => sessionHasUnreadMessages(child)
-      ),
+      !isAttachedConversation(session) &&
+      (sessionHasUnreadMessages(session) ||
+        (mobileChildSessionsByParent.get(session.id) ?? []).some(
+          (child: (typeof visibleAllActiveSessions)[number]) => sessionHasUnreadMessages(child)
+        )),
     [mobileChildSessionsByParent]
   );
   const localProjectActivity = useMemo(() => {
