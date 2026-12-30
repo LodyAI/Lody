@@ -7,6 +7,7 @@ import {
   type WorkspaceBot,
 } from '@lody/shared';
 import { projectBotInboxCards } from '../src/inbox/sources/bot-inbox-source';
+import { resolveSessionAttentionState } from '../src/inbox/sources/shared';
 
 const bot: WorkspaceBot = {
   v: 1,
@@ -36,6 +37,32 @@ const card = (
     createdAt: 1000,
     ...overrides,
   });
+
+describe('resolveSessionAttentionState', () => {
+  it('centralizes failed/permission/awaiting attention predicates', () => {
+    expect(
+      resolveSessionAttentionState(
+        { id: 's1' as SessionId, createdAt: '2026-01-01T00:00:00Z' },
+        { isWaitingPermission: false },
+        'failed'
+      )
+    ).toMatchObject({ isFailed: true, needsAttention: true });
+    expect(
+      resolveSessionAttentionState(
+        { id: 's1' as SessionId, createdAt: '2026-01-01T00:00:00Z', awaitingUserSince: 500 },
+        { isWaitingPermission: false, latestMessageAt: 450 },
+        null
+      )
+    ).toMatchObject({ awaitingUserSince: 500, createdAt: 500, needsAttention: true });
+    expect(
+      resolveSessionAttentionState(
+        { id: 's1' as SessionId, createdAt: '2026-01-01T00:00:00Z' },
+        { isWaitingPermission: false, latestMessageAt: 450 },
+        null
+      )
+    ).toMatchObject({ needsAttention: false });
+  });
+});
 
 describe('projectBotInboxCards', () => {
   it('filters active cards, maps urgency/priority, and keeps current context', () => {

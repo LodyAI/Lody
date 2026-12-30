@@ -8,6 +8,7 @@ import { InboxProvider, useInboxActions } from './inbox-context';
 import { BotCollabInboxSource } from './sources/bot-collab-inbox-source';
 import { BotInboxSource } from './sources/bot-inbox-source';
 import { BotChildAttentionSource } from './sources/bot-child-attention-source';
+import { BotConversationInboxSource } from './sources/bot-conversation-inbox-source';
 import { SessionInboxSource } from './sources/session-inbox-source';
 import { TodayInboxSource } from './sources/today-inbox-source';
 
@@ -51,6 +52,7 @@ export function WorkspaceInboxProvider({ children }: { children: ReactNode }) {
       <InboxCommandBridge />
       <BotInboxSource />
       <BotChildAttentionSource />
+      <BotConversationInboxSource />
       <BotCollabInboxSource />
       <SessionInboxSource />
       <TodayInboxSource />

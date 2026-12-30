@@ -7,7 +7,7 @@ import { useSessionActions } from '@/hooks/use-session-actions';
 import { isSessionInMyScope } from '@/lib/session-visibility';
 import { useRegisterInboxSource } from '../inbox-context';
 import type { InboxItem } from '../types';
-import { useWorkspaceBotSessionIndex } from './shared';
+import { resolveSessionAttentionState, useWorkspaceBotSessionIndex } from './shared';
 
 const MAX_UNREAD_SESSION_NOTICES = 20;
 
@@ -57,12 +57,8 @@ export function SessionInboxSource() {
         liveSessionStatuses
       );
       const sendState = sendStates[session.id] ?? null;
-      const awaitingUserSince =
-        typeof session.awaitingUserSince === 'number' && session.awaitingUserSince > 0
-          ? session.awaitingUserSince
-          : null;
-      const isFailed = sendState === 'failed';
-      const isWaitingPermission = activity.isWaitingPermission;
+      const attention = resolveSessionAttentionState(session, activity, sendState);
+      const { awaitingUserSince, isFailed, isWaitingPermission, needsAttention } = attention;
       const isViewingSession = currentRouteTarget === session.id;
       const repoLabel = resolveProjectRepoLabel(session.project, session.repoFullName);
       const projectTail =
@@ -76,9 +72,8 @@ export function SessionInboxSource() {
         });
       };
 
-      if (isFailed || isWaitingPermission || awaitingUserSince !== null) {
-        const createdAt =
-          awaitingUserSince ?? activity.latestMessageAt ?? (Date.parse(session.createdAt) || 0);
+      if (needsAttention) {
+        const createdAt = attention.createdAt;
         const statusLabel = isFailed
           ? t('bot.globalNeedsYouToast.failed', 'Needs attention')
           : t('bot.board.statusPermission', 'Waiting for you to approve a request');
