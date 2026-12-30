@@ -3042,7 +3042,11 @@ export class SessionDispatchWatcher {
     const isActive = () => this.isLifecycleActive(lifecycleGeneration);
     // Phase 1: check immediately with whatever data we have locally
     // (history → queue → RPC stash).
-    const { turn, history } = await this.checkHistoryAndQueue(sessionDoc, meta, isActive);
+    const { turn, history } = await this.checkHistoryAndQueue(
+      sessionDoc,
+      meta,
+      lifecycleGeneration
+    );
     if (!isActive()) {
       return null;
     }
@@ -3064,6 +3068,8 @@ export class SessionDispatchWatcher {
         return null;
       }
     }
+    if (this.deps.executionService.pendingTurnInputIds?.(sessionId)?.has(pendingUserTurnId))
+      return null;
     return await this.waitForPendingUserTurnHistorySync(
       sessionId,
       sessionDoc,
@@ -3214,7 +3220,11 @@ export class SessionDispatchWatcher {
           try {
             while (checkRequested) {
               checkRequested = false;
-              const { turn } = await this.checkHistoryAndQueue(sessionDoc, currentMeta, isActive);
+              const { turn } = await this.checkHistoryAndQueue(
+                sessionDoc,
+                currentMeta,
+                lifecycleGeneration
+              );
               if (settled || !isActive()) {
                 finish(null);
                 return;
@@ -3486,6 +3496,11 @@ export class SessionDispatchWatcher {
     // the turn payload, so "handled" would poison dispatch and silently drop a
     // late-arriving history entry. Use an explicit recovery marker instead.
     const pendingUserMsgId = getPendingUserTurnActivationId(meta);
+    if (
+      pendingUserMsgId &&
+      this.deps.executionService.pendingTurnInputIds?.(sessionId)?.has(pendingUserMsgId)
+    )
+      return;
     const recoveryPatch: Partial<SessionMeta> = {
       status: SessionStatusFactory.idle(),
     };
@@ -3546,8 +3561,9 @@ export class SessionDispatchWatcher {
   private async checkHistoryAndQueue(
     sessionDoc: Awaited<ReturnType<LoroDocumentManager['getOrCreateSessionDoc']>>,
     meta: SessionMeta,
-    isActive: () => boolean = () => true
+    lifecycleGeneration?: number
   ): Promise<{ turn: SessionHistoryInput | null; history: SessionDispatchEntry[] }> {
+    const isActive = () => this.isLifecycleActive(lifecycleGeneration);
     const repairedTurnIds = new Set<string>();
     let changedReads = 0;
     while (true) {
@@ -3559,6 +3575,7 @@ export class SessionDispatchWatcher {
       );
       const queued = await backend.peekReadyMessageQueue();
       let preferred = this.deps.executionService.getPreferredInboxHumanInput?.(meta.id);
+      let decided: ReadonlySet<string> | undefined;
       const requestedIds = () =>
         [
           meta.latestUserMsgId,
@@ -3572,8 +3589,11 @@ export class SessionDispatchWatcher {
           ...pausedQueueIds,
         ].filter((id): id is string => typeof id === 'string' && id.length > 0);
       const select = (entries: readonly SessionDispatchEntry[]): string | undefined => {
-        if (!preferred)
-          return findNextDispatchableUserTurn(entries, meta, this.deps.workspaceId)?.id;
+        if (!preferred) {
+          const eligible = decided ? entries.filter((entry) => !decided?.has(entry.id)) : entries;
+          return findNextDispatchableUserTurn(eligible, meta, this.deps.workspaceId)?.id;
+        }
+        if (decided?.has(preferred)) return undefined;
         const last = findLastHistoryEntry(entries, preferred);
         return last?.role === 'user' && ['pending', 'seen', 'prepared'].includes(last.status ?? '')
           ? last.id
@@ -3582,6 +3602,22 @@ export class SessionDispatchWatcher {
       let selection = await backend.readDispatchSelection(requestedIds(), select);
       let history = selection.history;
       if (!isActive()) return { turn: null, history };
+      // A fast-path input may have arrived since the first repair, or that
+      // repair may have yielded to a rewrite. Only the binding owner can
+      // settle it. Never infer failure, interruption or a new prompt from it.
+      decided = backend.turnSettlement && this.deps.executionService.pendingTurnInputIds?.(meta.id);
+      let settledInput = false;
+      if (decided) {
+        for (const id of decided) this.consumeStashedRpcTurn(meta.id, id);
+        settledInput = history.some(
+          (entry) =>
+            entry.role === 'user' && decided?.has(entry.id) && !isTerminalInputStatus(entry.status)
+        );
+      }
+      if (settledInput) {
+        await this.enqueueControlCheck(meta.id, 'settlement', lifecycleGeneration, sessionDoc);
+        if (!isActive()) return { turn: null, history };
+      }
       if (
         this.deps.encryptedWorkspace &&
         this.deps.executionService.recoverUncertainEncryptedTurn
@@ -3589,7 +3625,8 @@ export class SessionDispatchWatcher {
         let recovered = false;
         for (const entry of selection.history) {
           if (!isActive()) return { turn: null, history };
-          if (entry.role !== 'user' || repairedTurnIds.has(entry.id)) continue;
+          if (entry.role !== 'user' || decided?.has(entry.id) || repairedTurnIds.has(entry.id))
+            continue;
           if (isTerminalInputStatus(entry.status) && meta.processingUserMsgId !== entry.id)
             continue;
           try {
@@ -3621,7 +3658,6 @@ export class SessionDispatchWatcher {
       if (!isActive()) {
         return { turn: null, history };
       }
-      let settledInput = false;
       for (const entry of history) {
         if (
           this.deps.retireEncryptedInput &&
@@ -3643,6 +3679,7 @@ export class SessionDispatchWatcher {
         const awaitingStart =
           entry.role === 'user' &&
           ['pending', 'seen', 'prepared', 'pending_apply'].includes(entry.status ?? '');
+        if (entry.role === 'user' && decided?.has(entry.id)) continue;
         if (
           awaitingStart &&
           (pausedQueueIds.has(entry.id) ||
@@ -3750,6 +3787,7 @@ export class SessionDispatchWatcher {
       }
       if (preferred && !turn) return { turn: null, history };
       if (turn) {
+        if (decided?.has(turn.id)) return { turn: null, history };
         if (repairedTurnIds.has(turn.id)) {
           this.deps.logger.warn(
             `[${meta.id}] Stopping history check: repaired user turn ${turn.id} is still dispatchable`

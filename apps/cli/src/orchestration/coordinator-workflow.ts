@@ -1,5 +1,6 @@
 import {
   makeLodyError,
+  type LodyError,
   type LodyOperationCompletion,
   type LodyOperationItemResult,
   type MachineId,
@@ -41,7 +42,7 @@ import { OperationRepository } from './operation-repository';
 type SteerHandoffOutcome =
   | { readonly _tag: 'Done'; readonly assistant: SessionHistoryInput }
   | { readonly _tag: 'Running' }
-  | { readonly _tag: 'Failed' }
+  | { readonly _tag: 'Failed'; readonly error: LodyError }
   | {
       readonly _tag: 'Cancelled';
       readonly cancellationReason: SessionHistoryInput['cancellationReason'];
@@ -382,20 +383,14 @@ export class CoordinatorWorkflow {
               (entry) => entry.id === target.userTurnId && entry.role === 'user'
             );
             if (!userTurn) return;
-            const assistantRead = output.find(
-              (entry) => entry.role === 'assistant' && entry.userTurnId === target.userTurnId
-            );
             const key = getOperationProgressTargetKey(target);
-            if (userTurn.status === 'failed' || userTurn.status === 'delivery_unknown') {
-              statuses.set(key, 'failed');
-              return;
-            }
-            if (userTurn.status === 'canceled') {
-              statuses.set(key, 'cancelled');
-              return;
-            }
-            if (assistantRead !== undefined && isTerminalAssistantEntry(assistantRead)) {
-              const handoff = yield* this.followSteerHandoff(backend, meta, assistantRead);
+            const handoff = yield* this.followSteerHandoff(
+              backend,
+              meta,
+              target.userTurnId,
+              output
+            );
+            if (handoff) {
               statuses.set(key, HANDOFF_PROGRESS_STATUS[handoff._tag]);
               return;
             }
@@ -420,41 +415,56 @@ export class CoordinatorWorkflow {
    * work under the steered input. Follow those handoffs so the delegated item
    * completes with the final reply instead of the sealed partial output.
    */
-  followSteerHandoff = Effect.fnUntraced(function* (
-    backend: CoordinatorHistory,
-    meta: SessionMeta,
-    assistant: SessionHistoryInput
-  ): Effect.fn.Return<SteerHandoffOutcome, unknown> {
-    let current = assistant;
-    for (let hop = 0; hop < MAX_STEER_HANDOFF_HOPS; hop += 1) {
-      const successorTurnId = findSteerSuccessor(meta, current.id);
-      if (successorTurnId === undefined) break;
-      const output = yield* backend.readTurnOutput(successorTurnId);
-      const userTurn = output.find(
-        (entry) => entry.id === successorTurnId && entry.role === 'user'
-      );
-      const next = output.find(
-        (entry) => entry.role === 'assistant' && entry.userTurnId === successorTurnId
-      );
-      if (!next) {
-        // An applied steer can still lose the race with the turn it targeted
-        // (stale-turn, or a failure before handoff) and never start a successor.
-        // Only an unsettled input may still hand off; otherwise `current` stands.
-        const settling =
-          userTurn === undefined ||
-          userTurn.status === 'processing' ||
-          userTurn.status === 'pending_apply';
-        return settling ? { _tag: 'Running' } : { _tag: 'Done', assistant: current };
+  followSteerHandoff = Effect.fnUntraced(
+    function* (
+      this: CoordinatorWorkflow,
+      backend: CoordinatorHistory,
+      meta: SessionMeta,
+      inputId: string,
+      output: SessionHistoryInput[]
+    ): Effect.fn.Return<SteerHandoffOutcome | undefined, unknown> {
+      let sealed: SessionHistoryInput | undefined;
+      for (let hop = 0; hop <= MAX_STEER_HANDOFF_HOPS; hop += 1) {
+        const user = output.find((entry) => entry.id === inputId && entry.role === 'user');
+        const assistant = output.find(
+          (entry) => entry.role === 'assistant' && entry.userTurnId === inputId
+        );
+        if (user?.status === 'delivery_unknown')
+          return {
+            _tag: 'Failed',
+            error: makeLodyError(
+              'STEER_DELIVERY_UNKNOWN',
+              'The steer into the running target Turn may or may not have been applied; resend only if duplicate work is acceptable.',
+              false
+            ),
+          };
+        if (user?.status === 'canceled')
+          return { _tag: 'Cancelled', cancellationReason: user.cancellationReason };
+        if (sealed && !assistant) {
+          // A stale steer or a failure before handoff leaves the original
+          // reply intact. An input still in transit can yet start a successor.
+          return user?.status === 'handled' || user?.status === 'failed'
+            ? { _tag: 'Done', assistant: sealed }
+            : { _tag: 'Running' };
+        }
+        if (user?.status === 'failed')
+          return { _tag: 'Failed', error: targetFailureError(output, assistant?.id, this.now()) };
+        if (!assistant || !isTerminalAssistantEntry(assistant))
+          return sealed ? { _tag: 'Running' } : undefined;
+        // Roost can finish a reply before the input verdict is repaired.
+        // Only a positive input verdict permits an irreversible success.
+        if (meta.historyBackend === 'roost' && user?.status !== 'handled')
+          return { _tag: 'Running' };
+        const next = findSteerSuccessor(meta, assistant.id);
+        if (next === undefined) return { _tag: 'Done', assistant };
+        if (hop === MAX_STEER_HANDOFF_HOPS) break;
+        sealed = assistant;
+        inputId = next;
+        output = yield* backend.readTurnOutput(next);
       }
-      if (userTurn?.status === 'failed') return { _tag: 'Failed' };
-      if (userTurn?.status === 'canceled') {
-        return { _tag: 'Cancelled', cancellationReason: userTurn.cancellationReason };
-      }
-      if (!isTerminalAssistantEntry(next)) return { _tag: 'Running' };
-      current = next;
-    }
-    return { _tag: 'Done', assistant: current };
-  });
+      return { _tag: 'Running' };
+    }.bind(this)
+  );
   runItemMaterialization = Effect.fn('Coordinator.materializeItem')(
     function* (
       this: CoordinatorWorkflow,
@@ -682,56 +692,29 @@ export class CoordinatorWorkflow {
       const backend = sessionDoc;
       yield* this.subscribeTarget(item.target.sessionId, backend);
       const targetOutput = yield* backend.readTurnOutput(item.target.userTurnId);
-      const userTurn = targetOutput.find(
-        (entry) => entry.id === item.target.userTurnId && entry.role === 'user'
+      const handoff = yield* this.followSteerHandoff(
+        backend,
+        metaRecord.meta as SessionMeta,
+        item.target.userTurnId,
+        targetOutput
       );
-      const assistant = targetOutput.find(
-        (entry) =>
-          entry.role === 'assistant' &&
-          entry.userTurnId === item.target.userTurnId &&
-          isTerminalAssistantEntry(entry)
-      );
-      const failedAssistantTurn =
-        assistant ??
-        targetOutput.find(
-          (entry) => entry.role === 'assistant' && entry.userTurnId === item.target.userTurnId
-        );
-      const targetFailed = (): LodyOperationItemResult => ({
-        status: 'failed',
-        ...(item.label ? { label: item.label } : {}),
-        target: item.target,
-        error: targetFailureError(targetOutput, failedAssistantTurn?.id, this.now()),
-      });
-      const targetCancelled = (
-        cancellationReason: SessionHistoryInput['cancellationReason']
-      ): LodyOperationItemResult => ({
-        status: 'cancelled',
-        // Operation results record only a manual Stop; an update interruption is not one.
-        ...(cancellationReason === 'user_stop' ? { cancellationReason } : {}),
-        ...(item.label ? { label: item.label } : {}),
-        target: item.target,
-      });
-      if (userTurn?.status === 'failed') return targetFailed();
-      if (userTurn?.status === 'delivery_unknown') {
-        // An Agent chat steer whose provider verdict is uncertain. Never replay it:
-        // the requesting Agent decides whether resending is safe.
+      if (handoff?._tag === 'Failed')
         return {
           status: 'failed',
           ...(item.label ? { label: item.label } : {}),
           target: item.target,
-          error: makeLodyError(
-            'STEER_DELIVERY_UNKNOWN',
-            'The steer into the running target Turn may or may not have been applied; resend only if duplicate work is acceptable.',
-            false
-          ),
+          error: handoff.error,
         };
-      }
-      if (userTurn?.status === 'canceled') return targetCancelled(userTurn.cancellationReason);
-      const handoff = assistant
-        ? yield* this.followSteerHandoff(backend, metaRecord.meta as SessionMeta, assistant)
-        : undefined;
-      if (handoff?._tag === 'Failed') return targetFailed();
-      if (handoff?._tag === 'Cancelled') return targetCancelled(handoff.cancellationReason);
+      if (handoff?._tag === 'Cancelled')
+        return {
+          status: 'cancelled',
+          // An update interruption is not a manual Stop.
+          ...(handoff.cancellationReason === 'user_stop'
+            ? { cancellationReason: 'user_stop' as const }
+            : {}),
+          ...(item.label ? { label: item.label } : {}),
+          target: item.target,
+        };
       if (handoff?._tag === 'Done') {
         const output = assistantOutputPreview(handoff.assistant, {
           sessionId: item.target.sessionId,
@@ -789,6 +772,7 @@ export class CoordinatorWorkflow {
         userTurn.status === 'handled' ||
         userTurn.status === 'failed' ||
         userTurn.status === 'canceled' ||
+        userTurn.status === 'delivery_unknown' ||
         assistantIsTerminal
       );
     }.bind(this)

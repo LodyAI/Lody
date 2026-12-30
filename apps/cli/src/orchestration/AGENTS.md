@@ -3,11 +3,10 @@
 Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
 
 - `operation-store.ts` is the shared machine-local WAL SQLite source of truth.
-  Key: `(requesterSessionId, operationId)`; foreign Session lookup must be
-  indistinguishable from absence. Operation finalization and Inbox result insertion
-  are one transaction. Manual target Stop stays queryable but never queues a receipt; persist its cause atomically. Cleanup retains retired ids; accepting them again is forbidden.
-  Result/system-Turn ids include both key parts, never the Session-scoped
-  `operationId` alone.
+  Key by `(requesterSessionId, operationId)`, including result and system Turn IDs.
+  Foreign Session lookups must match absence. Finalize Operations and insert Inbox
+  results atomically. Persist manual target Stop causes atomically for queries
+  without queuing receipts. Retain retired IDs through cleanup and reject reuse.
 - Target input creation is fenced by the SQLite item-materialization claim.
   Acceptance owns new claims; the lease Worker adopts absent or expired claims,
   and clean pre-dispatch transient failures may release their own claim token.
@@ -71,13 +70,15 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
 - `inbox/service.ts` is native Effect v4. Scope owns its signal/fibers and repository connection;
   one per-Session admission covers Stop, fresh input acceptance and actual transport start.
   Preserve [Roost outcomes](README.md#roost-turn-settlement) across retries.
-  Core imports no platform/consumers; registered bridges execute. Submit/settle through execution owners.
-  Retry independent receipts and prepare independent batches even after another fails; retain failed
-  receipts and report the combined Cause without making it a prerequisite for workspace scanning.
+  Roost success requires handled input and terminal output, including Steer successors.
+  Core imports no platform/consumers. Registered bridges execute. Execution owners submit and settle.
+  Retry receipts and prepare batches independently. Retain failed receipts and
+  report the combined Cause without blocking workspace scans.
   Shared SQLite BUSY ends that pass and arms one scope-owned asynchronous retry; it never fences explicit admission.
   A launch that returns while its intent is still pending arms a scope-owned relaunch backoff
   (1 s doubling to 30 s); other wakes skip that intent, and a release in the same Session retries it at once.
-- Stop pauses queues; legacy Stop cancels execution. Fresh human/
+- Stop pauses queues. After release, only the latest target across engines qualifies.
+  Legacy Stop cancels execution. Fresh human/
   Agent-chat clears pause; Host `automation` cannot and yields to humans. Never
   revive canceled execution or discard prepared input. Automation release proof
   requires an execution receipt, not input-ended.

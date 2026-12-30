@@ -1,4 +1,9 @@
-import { SessionStatusFactory, getSessionRoomId, type SessionHistoryInput } from '@lody/shared';
+import {
+  SessionStatusFactory,
+  getSessionCancelRequestMarker,
+  getSessionRoomId,
+  type SessionHistoryInput,
+} from '@lody/shared';
 import { Identity } from '@loro-dev/roost';
 import { RoostHostError, RoostNativeClient, type RoostNodeStream } from '@loro-dev/roost-node';
 import { NodeLodyHistory } from '@loro-dev/roost/lody-history';
@@ -15,11 +20,13 @@ import { SessionDispatchWatcher } from '../src/session/session-dispatch-watcher'
 import type { SessionExecutionService } from '../src/session/session-execution-service';
 import { getDefaultLogger } from '../src/utils/logger';
 import {
+  createDeferred,
   encryptedExecutionFixture,
   inboxExecutionFixture,
   readInboxPause,
 } from './session-execution-service-helpers';
 import {
+  blockRebuild,
   nativeAssistant,
   nativeDirectory,
   nativeFixture,
@@ -105,6 +112,7 @@ function nativeExecution(
         repo: {
           watch: () => ({ unsubscribe() {} }),
           getMeta: () => ({ scan: async () => [] }),
+          getDocMeta: repo.getDocMeta.bind(repo),
           upsertDocMeta: repo.upsertDocMeta.bind(repo),
         },
         onMetaRoomSynced: () => () => {},
@@ -113,26 +121,6 @@ function nativeExecution(
       canUseMachine: async () => ({ outcome: 'allowed' }),
     });
   return { ...f, input, bind, stop, appendUser, appendReply, running, expectSettled, watcher };
-}
-
-function blockRebuild() {
-  const entered = Promise.withResolvers<void>();
-  const resume = Promise.withResolvers<void>();
-  const rebuild = RoostDispatchIndex.prototype.rebuild;
-  vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockResolvedValueOnce(undefined);
-  vi.spyOn(RoostDispatchIndex.prototype, 'rebuild').mockImplementationOnce(
-    function (this: RoostDispatchIndex, cursor, count, pages, verify) {
-      async function* blocked() {
-        for await (const page of pages) {
-          yield page;
-          entered.resolve();
-          await resume.promise;
-        }
-      }
-      return rebuild.call(this, cursor, count, blocked(), verify);
-    }
-  );
-  return { entered: entered.promise, resume: resume.resolve };
 }
 
 registerRoostNativeBackendSuite();
@@ -734,6 +722,80 @@ describe('Production Roost dispatch projection', () => {
     }
   );
 
+  it('retries an unbound Stop after queue recovery releases the lease while the index is still blocked', async () => {
+    const native = await nativeFixture();
+    const { backend, doc, repo } = native;
+    const f = nativeExecution(native);
+    const { sessionId, inputId } = f.input;
+    const watcher = f.watcher();
+    const entered = createDeferred();
+    const resume = createDeferred();
+    let rebuild: ReturnType<typeof blockRebuild> | undefined;
+    let discovery: Promise<unknown> | undefined;
+    let recovery: Promise<void> | undefined;
+    try {
+      doc.getSessionBackend = () => backend;
+      await backend.initialize({ skipAutoRead: true });
+      await f.appendUser();
+      await f.appendReply('legacy-reply');
+      await f.running(inputId);
+      await f.accept();
+      expect(f.store.inbox.begin(f.input, 'legacy-reply')).toBe(true);
+      // Upgrade from a daemon that had release receipts but no reply bindings.
+      f.store.inbox.release({ ...f.input, executionId: 'legacy-reply', outcome: 'failed' });
+      await backend.flushLocalWrites();
+      rebuild = blockRebuild();
+      discovery = backend.readDispatchHistory([inputId]);
+      await rebuild.entered;
+      const marker = getSessionCancelRequestMarker('stop-orphan');
+      const mirror = doc['mirror'];
+      if (!mirror) throw new Error('Missing session control');
+      mirror.setState((draft) => {
+        draft.cancelRequest = { id: 'stop-orphan', turnId: 'legacy-reply', pauseInbox: true };
+      });
+      await repo.upsertDocMeta(getSessionRoomId(sessionId), { lastCanceledTurn: marker });
+      const meta = await doc.getMetaState();
+      if (!meta) throw new Error('Missing session');
+      const read = backend.getMetaState.bind(backend);
+      vi.spyOn(backend, 'getMetaState').mockImplementationOnce(async () => {
+        entered.resolve();
+        await resume.promise;
+        return read();
+      });
+      recovery = watcher['recoverIncompleteQueuePromotions'](doc, meta);
+      await entered.promise;
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await watcher.start();
+      await watcher['enqueueControlCheck'](sessionId, 'cancel', watcher['lifecycleGeneration']);
+      expect(readInboxPause(f.storePath, f.input)).toBe(1);
+      expect((await doc.getMetaState())?.lastAppliedCancelRequest).not.toBe(marker);
+      resume.resolve();
+      await recovery;
+      // A fresh admission after the first pause must survive delivery of
+      // the same cancel ID when the lease becomes available.
+      await backend.appendHistoryTurn(nativeUser('fresh-after-stop'));
+      await f.service.acceptInboxHumanInput({ ...f.input, inputId: 'fresh-after-stop' });
+      await vi.advanceTimersByTimeAsync(250);
+      await watcher['controlChecks'].cancel.get(sessionId)?.work;
+      await f.expectSettled('legacy-reply', 'canceled');
+      expect(f.service.getPreferredInboxHumanInput(sessionId)).toBe('fresh-after-stop');
+      expect(readInboxPause(f.storePath, f.input)).toBe(0);
+      expect(await doc.getMetaState()).toMatchObject({
+        status: { type: 'idle' },
+        lastAppliedCancelRequest: marker,
+      });
+      expect((await doc.getMetaState())?.processingUserMsgId).toBeUndefined();
+    } finally {
+      watcher.stop();
+      vi.useRealTimers();
+      resume.resolve();
+      rebuild?.resume();
+      await Promise.allSettled([discovery, recovery]);
+      await f.close();
+      await native.close();
+    }
+  });
+
   it('retries on a busy lease and preserves the last mirror wake while dispatch is stuck', async () => {
     const native = await nativeFixture();
     const { backend } = native;
@@ -812,6 +874,91 @@ describe('Production Roost dispatch projection', () => {
       release?.();
       resume.resolve();
       rebuild?.resume();
+      await f.close();
+      await native.close();
+    }
+  });
+
+  it.each([
+    ['handled', 'after-probe'],
+    ['delivery_unknown', 'after-probe'],
+    ['handled', 'busy'],
+    ['delivery_unknown', 'busy'],
+    ['handled', 'direct'],
+    ['delivery_unknown', 'direct'],
+  ] as const)('keeps a %s RPC verdict when the input arrives late (%s)', async (status, timing) => {
+    const native = await nativeFixture();
+    const { backend } = native;
+    const f = nativeExecution(native);
+    const { inputId, sessionId } = f.input;
+    const watcher = f.watcher();
+    let release: (() => void) | null = null;
+    try {
+      // The RPC ran and released its slot before the input synced here.
+      await backend.publishUserTurnActivation(inputId);
+      await f.accept();
+      expect(f.store.inbox.begin(f.input, 'rpc-reply')).toBe(true);
+      const binding = f.bind('rpc-reply');
+      await f.appendReply('rpc-reply');
+      const decision = f.bridge.decideTurn({ ...binding, status, endedAt: 17 });
+      f.store.inbox.release({
+        ...f.input,
+        executionId: 'rpc-reply',
+        outcome: status === 'handled' ? 'normal' : 'failed',
+      });
+      const arrive = () =>
+        backend.appendHistoryTurn({
+          ...nativeUser(inputId),
+          userId: f.input.userId,
+          status: 'pending',
+          inputConfig: f.input.config,
+        });
+      if (timing === 'direct') {
+        await arrive();
+        f.deps.recordChatFailure = async (_doc, reason, message) => {
+          await backend.appendHistoryTurn({
+            ...nativeAssistant('unexpected-failure'),
+            role: 'system',
+            items: [{ type: 'system_notice', name: 'chat_failed', meta: { reason, message } }],
+          });
+        };
+        // A duplicate may already be through selection when admission rejects it.
+        await f.service.continueSession(f.message, { dispatchSource: 'rpc' });
+        expect(await backend.readTurn('unexpected-failure')).toMatchObject({ state: 'missing' });
+      } else if (timing === 'busy') {
+        await arrive();
+        release = f.service.tryAcquireSessionRewriteConflictLease(sessionId);
+        expect(release).toBeTypeOf('function');
+      } else {
+        const read = backend.readDispatchSelection.bind(backend);
+        vi.spyOn(backend, 'readDispatchSelection').mockImplementationOnce(async (...args) => {
+          expect(f.bridge.pendingTurns(sessionId)).toEqual([decision]);
+          await arrive();
+          return read(...args);
+        });
+      }
+      await watcher.enqueueSessionCheck(sessionId);
+      expect((await native.doc.getMetaState())?.lastMissingHistoryUserMsgId).not.toBe(inputId);
+      if (timing === 'busy') {
+        expect(f.bridge.pendingTurns(sessionId)).toEqual([decision]);
+        expect(await backend.readTurn(inputId)).toMatchObject({ turn: { status: 'pending' } });
+        // Defer only this ID, both with and without a preferred Inbox input.
+        await backend.appendHistoryTurn(nativeUser('independent'));
+        if (status === 'handled')
+          await f.service.acceptInboxHumanInput({ ...f.input, inputId: 'independent' });
+        const meta = await native.doc.getMetaState();
+        if (!meta) throw new Error('Missing session');
+        const selected = await watcher['checkHistoryAndQueue'](native.doc, meta);
+        expect(selected.turn?.id).toBe('independent');
+      }
+      release?.();
+      release = null;
+      await watcher['enqueueControlCheck'](sessionId, 'settlement', undefined, native.doc);
+      await f.expectSettled('rpc-reply', status, 17);
+      expect((await native.doc.getMetaState())?.lastFailedUserMsgId).not.toBe(inputId);
+    } finally {
+      release?.();
+      watcher.stop();
       await f.close();
       await native.close();
     }
@@ -1454,6 +1601,47 @@ describe('Production Roost dispatch projection', () => {
       ]);
     } finally {
       resume.resolve();
+    }
+  });
+
+  it('reads a cold delegated result and its failure notices while inspection is rebuilding', async () => {
+    const before = await nativeFixture();
+    await before.backend.appendHistoryTurn({ ...nativeUser('failed'), status: 'failed' });
+    for (let i = 0; i < 41; i++)
+      await before.backend.appendHistoryTurn({ ...nativeUser('other-' + i), status: 'handled' });
+    await before.backend.appendHistoryTurn({
+      ...nativeAssistant('first'),
+      userTurnId: 'failed',
+      finished: true,
+    });
+    await before.backend.appendHistoryTurn({
+      ...nativeAssistant('second'),
+      userTurnId: 'failed',
+      finished: true,
+    });
+    await before.backend.appendHistoryTurn({
+      ...nativeAssistant('notice'),
+      role: 'system',
+      finished: true,
+    });
+    const expected = await before.backend.readTurnOutput('failed');
+    expect(expected.map((turn) => turn.id)).toEqual(['failed', 'first', 'notice']);
+    await before.close();
+    const { backend, close } = await nativeFixture(before.doc.sessionId);
+    const rebuild = blockRebuild();
+    const inspection = backend.readHistoryQuery();
+    try {
+      await Promise.race([
+        rebuild.entered,
+        inspection.then(() => {
+          throw new Error('Expected blocked inspection');
+        }),
+      ]);
+      expect(await backend.turnSettlement?.readOutput('failed')).toEqual(expected);
+    } finally {
+      rebuild.resume();
+      await inspection;
+      await close();
     }
   });
 

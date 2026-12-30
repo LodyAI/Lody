@@ -1796,8 +1796,8 @@ const createNodeServicesForLease = async (
       if (generation === readGeneration) fullEntriesCache = projected.map((entry) => clone(entry));
       return projected.map((entry) => clone(entry));
     });
-  // Finalization also drains pending goal and warning writes. Their reducers
-  // can touch earlier messages, so a point read alone cannot prove ownership.
+  // Finalization also drains pending goal, warning and progress writes. Their
+  // reducers can touch earlier messages, including legacy duplicate cards.
   // Page through authoritative membership, independent of both projections.
   const memberPages = async function* (source: NodeLodyHistory, count: number) {
     let end = count;
@@ -2724,31 +2724,30 @@ const createNodeServicesForLease = async (
         excludeTurnId
       )
     ).finish();
-  const readObservedHistory = <T>(read: () => Promise<T>) =>
-    onOwner(() =>
-      readStable(async () => {
-        const source = roostHistory,
-          host = historyHost,
-          generation = readGeneration,
-          cursor = await source.observedEventCursor();
-        if (cursor !== knownCursor) {
-          needsRefresh = true;
-          throw staleRead();
-        }
-        const result = await read();
-        await historyGeneration.resolve();
-        if (
-          source !== historyGeneration.history ||
-          host !== historyGeneration.host ||
-          generation !== readGeneration ||
-          cursor !== (await source.observedEventCursor())
-        ) {
-          needsRefresh = true;
-          throw staleRead();
-        }
-        return result;
-      })
-    );
+  const readStableMembers = <T>(read: (source: NodeLodyHistory) => Promise<T>) =>
+    readStable(async () => {
+      const source = roostHistory,
+        host = historyHost,
+        generation = readGeneration,
+        cursor = await source.observedEventCursor();
+      if (cursor !== knownCursor) {
+        needsRefresh = true;
+        throw staleRead();
+      }
+      const result = await read(source);
+      await historyGeneration.resolve();
+      if (
+        source !== historyGeneration.history ||
+        host !== historyGeneration.host ||
+        generation !== readGeneration ||
+        cursor !== (await source.observedEventCursor())
+      ) {
+        needsRefresh = true;
+        throw staleRead();
+      }
+      return result;
+    });
+  const readObservedHistory = <T>(read: () => Promise<T>) => onOwner(() => readStableMembers(read));
   const readLatestGoal: NonNullable<RoostSessionBackendServices['readLatestGoal']> = (options) =>
     readObservedHistory(prepareGoalRead(options));
   const readLatestUserId = () =>
@@ -4719,9 +4718,57 @@ const createNodeServicesForLease = async (
     return { user, ...planInputSettlement(user, decision) };
   };
 
+  // A coordinator can observe a closed reply before its input is repaired.
+  // Keep both in one cursor observation, outside the writer and index queues.
+  const readSettlementOutput = (inputId: string) =>
+    readStableMembers(async (source) => {
+      const start = positionById.get(inputId);
+      if (start !== undefined && !isEncryptedExecutionSession) {
+        // The resident window is a complete suffix ending at this cursor.
+        return selectTurnOutput(
+          entries.length - start,
+          inputId,
+          (i) => directory[start + i]?.scalars,
+          (i) => clone(entries[start + i])
+        ) as SessionHistoryInput[];
+      }
+      const input = choosePreferredVisibleEntry(await source.readVisibleByBusinessId(inputId));
+      if (!input) return [];
+      const user = projectVisibleEntryWithoutPermissions(input);
+      if (user.role !== 'user') return [];
+      const selected: VisibleMessageEntry[] = [];
+      let after = input.primary.turnId;
+      let found = false;
+      for (;;) {
+        const { page } = await readLogicalVisiblePrimaryPage(
+          source,
+          { after },
+          'forward',
+          branchPageSize,
+          { alwaysFilterExternal: true }
+        );
+        for (const item of page.entries) {
+          if (!isAuthoritativeExecutionPrimary(item.primary)) continue;
+          const entry = projectVisibleEntryWithoutPermissions(item);
+          if (!found && entry.role === 'assistant' && entry.userTurnId === inputId) {
+            selected.push(item);
+            found = true;
+            if (user.status !== 'failed') break;
+          } else if (user.status === 'failed' && entry.role === 'system') selected.push(item);
+        }
+        if ((found && user.status !== 'failed') || !page.hasMore || !page.newestTurnId) break;
+        after = page.newestTurnId;
+      }
+      return [
+        { ...createRoostDirectoryRow(0, user).scalars, role: 'user', items: [], fileDiff: [] },
+        ...(await projectVisibleEntries(source, selected)),
+      ] as SessionHistoryInput[];
+    });
+
   const turnSettlement: RoostSessionBackendServices['turnSettlement'] = remotePeerWrite
     ? undefined
     : {
+        readOutput: readSettlementOutput,
         get generation() {
           return historyGeneration.observationScope;
         },
@@ -4937,6 +4984,7 @@ const createNodeServicesForLease = async (
       const querySnapshot =
         action.kind === 'upsert-goal' ||
         action.kind === 'clear-goal' ||
+        action.kind === 'operation-progress' ||
         action.kind === 'agent-warning' ||
         (action.kind === 'upsert-turn' && action.turn.role === 'system')
           ? prepareMemberSnapshot()

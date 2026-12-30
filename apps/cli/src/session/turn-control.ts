@@ -93,6 +93,7 @@ export type ActiveStopPreparation<T> =
 
 export type InactiveStopOutcome<T> =
   | { readonly _tag: 'Paused' }
+  | { readonly _tag: 'Retry'; readonly error: string }
   | {
       readonly _tag: 'RedirectToSuccessor';
       readonly successor: TurnHandle<T>;
@@ -370,6 +371,8 @@ export const cancelTurnWorkflow = Effect.fn('TurnControl.cancelTurn')(function* 
 
   const inactive = yield* ports.handleInactiveStop(sessionId, turnId);
   switch (inactive._tag) {
+    case 'Retry':
+      return { success: false, error: inactive.error };
     case 'Paused':
       return { success: true };
     case 'RedirectToSuccessor':

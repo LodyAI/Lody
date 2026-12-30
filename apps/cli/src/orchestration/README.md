@@ -123,10 +123,22 @@ assistant and history generation. Submission and the first terminal decision are
 durable. Stop decides cancellation in the pause transaction. A later Stop still
 pauses pending work but preserves a decided result. Ambiguous transport failure
 stays `delivery_unknown`. Acknowledgement retires the decision once both records
-and any failure notice have settled. A release receipt remains diagnostic.
+and any failure notice have settled.
 
-`inbox_turn_control` retains the latest release target and the Stop observation
-boundary. Stop snapshots known inputs under Session admission. For an unfamiliar
+Operation results and progress follow the same Steer handoffs. A finished
+Roost reply can precede a failed or uncertain input write. Success therefore
+requires a handled input and a terminal reply. The local coordinator reads
+both at one history cursor. It uses the resident suffix or pages forward
+from the input, including later notices for a failed input. Progress updates
+use authoritative members to include legacy duplicate cards during index repair.
+
+`inbox_turn_control` retains the Node release target even if the diagnostic
+receipt fails. A different release inserted by Rust or an older owner clears
+that override in the same transaction. Stop then checks the newest shared
+receipt. A matching receipt preserves the actual steered reply ID. Neither
+case changes the Stop observation boundary.
+
+Stop snapshots known inputs under Session admission. For an unfamiliar
 input, the caller checks membership at the saved cursor outside admission.
 SQLite rechecks the Stop ID before accepting it, even after fresh input has
 cleared the pause. The boundary describes history observed on this owner.

@@ -14,6 +14,14 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { withHistoryPort } from '../../tests/history-port-fixture';
+import {
+  blockRebuild,
+  nativeAssistant,
+  nativeFixture,
+  nativeUser,
+  registerRoostNativeBackendSuite,
+} from '../../tests/roost-session-backend-test-helpers';
+import { RoostDispatchIndex } from '../session/roost-dispatch-index';
 
 import { LoroDoc } from 'loro-crdt';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -59,6 +67,10 @@ class StoreWatch extends EventEmitter {
 }
 
 const makeHarness = async (options?: {
+  roost?: {
+    target: import('../lib/loro/doc').SessionDocument;
+    requester: import('../lib/loro/doc').SessionDocument;
+  };
   beforeWatch?: () => void;
   beforeStoreOpen?: () => void;
   beforeActivate?: () => void;
@@ -104,8 +116,8 @@ const makeHarness = async (options?: {
   const storePath = path.join(root, 'operations.sqlite3');
   const workspaceId = 'workspace-1' as WorkspaceId;
   const machineId = 'machine-1' as MachineId;
-  const requesterSessionId = 'requester-1' as SessionId;
-  const targetSessionId = 'target-1' as SessionId;
+  const requesterSessionId = options?.roost?.requester.sessionId ?? ('requester-1' as SessionId);
+  const targetSessionId = options?.roost?.target.sessionId ?? ('target-1' as SessionId);
   const targetInputDurable = options?.targetInputDurable ?? true;
   const histories = new Map<SessionId, SessionHistoryInput[]>([
     [requesterSessionId, []],
@@ -127,6 +139,8 @@ const makeHarness = async (options?: {
   ]);
   const targetMeta = {
     id: targetSessionId,
+    createdAt: '2026-07-19T00:00:00.000Z',
+    ...(options?.roost ? { historyBackend: 'roost' } : {}),
     workspaceId,
     machineId,
     userId: 'user-1',
@@ -139,6 +153,8 @@ const makeHarness = async (options?: {
       requesterSessionId,
       {
         id: requesterSessionId,
+        createdAt: '2026-07-19T00:00:00.000Z',
+        ...(options?.roost ? { historyBackend: 'roost' } : {}),
         workspaceId,
         machineId,
         userId: 'user-1',
@@ -380,7 +396,12 @@ const makeHarness = async (options?: {
     userResolver: { resolve: resolveUser },
     workspaceDocument: {
       repo,
-      getOrCreateSessionDoc: async (sessionId: SessionId) => sessionDoc(sessionId),
+      getOrCreateSessionDoc: async (sessionId: SessionId) =>
+        options?.roost
+          ? sessionId === targetSessionId
+            ? options.roost.target
+            : options.roost.requester
+          : sessionDoc(sessionId),
       syncRemoteDocOrThrow,
       syncMachineFlockDoc,
     } as never,
@@ -494,6 +515,125 @@ afterEach(async () => {
   vi.restoreAllMocks();
   await Promise.all([...roots].map((root) => rm(root, { recursive: true, force: true })));
   roots.clear();
+});
+
+describe('Roost target settlement', () => {
+  registerRoostNativeBackendSuite();
+
+  it.each([
+    ['failed', 'failed', false],
+    ['delivery_unknown', 'failed', false],
+    ['handled', 'succeeded', false],
+    ['canceled', 'cancelled', false],
+    ['delivery_unknown', 'failed', true],
+    ['handled', 'succeeded', true],
+  ] as const)('waits for %s before reporting %s (steered=%s)', async (verdict, result, steered) => {
+    const { backend, doc, close } = await nativeFixture();
+    const requester = await nativeFixture();
+    const h = await makeHarness({ roost: { target: doc, requester: requester.doc }, busy: true });
+    const store = new LodyOperationStore(h.storePath, () => TEST_NOW_MS);
+    const operation = () => store.get(h.requesterSessionId, 'review-round-1');
+    const expectProgress = async (status: string) => {
+      const read = await requester.backend.readTurn(
+        `operation-progress:${h.requesterSessionId}:review-round-1`
+      );
+      expect(read).toMatchObject({
+        state: 'ready',
+        turn: { items: [{ type: 'operation_progress', items: [{ status }] }] },
+      });
+    };
+    const inputId = steered ? 'turn-steer' : 'turn-1';
+    let rebuild: ReturnType<typeof blockRebuild> | undefined;
+    let inspection: Promise<unknown> | undefined;
+    try {
+      if (steered) {
+        await backend.appendHistoryTurn({ ...nativeUser('turn-1'), status: 'handled' });
+        await backend.appendHistoryTurn({
+          ...nativeAssistant('partial'),
+          userTurnId: 'turn-1',
+          finished: true,
+        });
+        const meta = h.metas.get(h.targetSessionId);
+        if (!meta) throw new Error('Missing target');
+        meta.steerOperationLedger = {
+          steer: {
+            operationId: 'steer',
+            userTurnId: inputId,
+            expectedTurnId: 'partial',
+            cancellationPolicy: 'promote',
+            phase: 'settled',
+            delivery: 'applied',
+            status: 'handled',
+            updatedAt: TEST_NOW_MS,
+          },
+        };
+      }
+      await backend.appendHistoryTurn({
+        ...nativeUser(inputId),
+        status: steered ? 'pending' : 'processing',
+      });
+      h.coordinator.start();
+      if (steered) {
+        // Seeing the handoff before its reply must not seal the partial result.
+        await h.coordinator.idle();
+        expect(operation()).toMatchObject({ state: 'active', items: [{ status: 'active' }] });
+        await expectProgress('running');
+        await backend.applyHistoryAction({
+          kind: 'user-status',
+          turnId: inputId,
+          status: 'processing',
+        });
+      }
+      // The reply closed while the input verdict was still waiting for repair.
+      await backend.appendHistoryTurn({
+        ...nativeAssistant('final'),
+        userTurnId: inputId,
+        finished: true,
+      });
+      await h.coordinator.wake('reply');
+      await h.coordinator.idle();
+      expect(operation()).toMatchObject({ state: 'active', items: [{ status: 'active' }] });
+      await expectProgress('running');
+
+      if (steered || verdict === 'canceled') {
+        rebuild = blockRebuild();
+        inspection = (steered ? backend : requester.backend).readHistoryQuery();
+        await Promise.race([
+          rebuild.entered,
+          inspection.then(() => {
+            throw new Error('Expected a blocked rebuild');
+          }),
+        ]);
+      } else {
+        vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockRejectedValue(
+          new Error('Index offline')
+        );
+      }
+      await backend.applyHistoryAction({ kind: 'user-status', turnId: inputId, status: verdict });
+      await h.coordinator.wake('repaired');
+      await h.coordinator.idle();
+      expect(operation()).toMatchObject({
+        state: 'finished',
+        items: [
+          {
+            status: result,
+            ...(verdict === 'delivery_unknown'
+              ? { error: { code: 'STEER_DELIVERY_UNKNOWN' } }
+              : {}),
+            ...(verdict === 'handled' ? { assistantTurnId: 'final' } : {}),
+          },
+        ],
+      });
+      await expectProgress(result);
+    } finally {
+      rebuild?.resume();
+      await Promise.allSettled([inspection]);
+      await h.coordinator.stop();
+      store.close();
+      await requester.close();
+      await close();
+    }
+  });
 });
 
 describe('LodyOperationCoordinator', () => {
@@ -2119,17 +2259,27 @@ describe('LodyOperationCoordinator', () => {
       }
     );
 
-    it('reports a user Stop of the successor as the delegated cancellation', async () => {
-      expect(
-        await steerHandoff({ status: 'canceled', cancellationReason: 'user_stop' }, true)
-      ).toMatchObject({
+    it('keeps ambiguous steer delivery even when the successor reply is missing', async () => {
+      expect(await steerHandoff({ status: 'delivery_unknown' }, 'absent')).toMatchObject({
         state: 'finished',
-        completion: {
-          type: 'result',
-          value: { items: [{ status: 'cancelled', cancellationReason: 'user_stop' }] },
-        },
+        items: [{ status: 'failed', error: { code: 'STEER_DELIVERY_UNKNOWN', retryable: false } }],
       });
     });
+
+    it.each([true, 'absent'] as const)(
+      'reports a user Stop of the successor as the delegated cancellation (reply=%s)',
+      async (reply) => {
+        expect(
+          await steerHandoff({ status: 'canceled', cancellationReason: 'user_stop' }, reply)
+        ).toMatchObject({
+          state: 'finished',
+          completion: {
+            type: 'result',
+            value: { items: [{ status: 'cancelled', cancellationReason: 'user_stop' }] },
+          },
+        });
+      }
+    );
   });
 
   it('uses durable local Stop before stale partial output or an expired deadline can return a receipt', async () => {

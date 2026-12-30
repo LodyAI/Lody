@@ -18,6 +18,7 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { LoroDocumentManager, SessionDocument } from '../src/lib/loro/doc';
+import { RoostDispatchIndex } from '../src/session/roost-dispatch-index';
 import { installRoostNodeSessionBackend } from '../src/session/roost-node-session';
 import { createSessionBackend, type SessionBackendFactory } from '../src/session/session-backend';
 import { MessageHandler } from '../src/lib/message-handler';
@@ -32,6 +33,26 @@ const nativeFixtures = new Set<{ close(): Promise<void> }>();
 
 export function nextOrdinal(): number {
   return ordinal++;
+}
+
+export function blockRebuild() {
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const rebuild = RoostDispatchIndex.prototype.rebuild;
+  vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockResolvedValueOnce(undefined);
+  vi.spyOn(RoostDispatchIndex.prototype, 'rebuild').mockImplementationOnce(
+    function (this: RoostDispatchIndex, cursor, count, pages, verify) {
+      async function* blocked() {
+        for await (const page of pages) {
+          yield page;
+          entered.resolve();
+          await resume.promise;
+        }
+      }
+      return rebuild.call(this, cursor, count, blocked(), verify);
+    }
+  );
+  return { entered: entered.promise, resume: resume.resolve };
 }
 
 export function registerRoostNativeBackendSuite(): void {

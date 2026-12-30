@@ -206,6 +206,8 @@ export interface SessionBackend
   readonly turnSettlement?: {
     readonly generation: string;
     readonly boundary: { generation: string; cursor: string } | undefined;
+    /** Coordinator evidence must remain readable during projection repair. */
+    readOutput(inputId: string): Promise<SessionHistoryInput[]>;
     membershipAt(
       inputId: string,
       boundary: { generation: string; cursor: string }

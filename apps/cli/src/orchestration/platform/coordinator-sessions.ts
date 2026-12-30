@@ -74,7 +74,8 @@ export const coordinatorSessionsLayer = (
         return {
           meta: record.meta as SessionMeta,
           readTurn: (turn) => io(() => backend.readTurn(turn)),
-          readTurnOutput: (turn) => io(() => backend.readTurnOutput(turn)),
+          readTurnOutput: (turn) =>
+            io(() => backend.turnSettlement?.readOutput(turn) ?? backend.readTurnOutput(turn)),
           applyHistoryAction: (action) => io(() => backend.applyHistoryAction(action)),
           flushLocalWrites: io(() => backend.flushLocalWrites()),
           observe: (wake) =>

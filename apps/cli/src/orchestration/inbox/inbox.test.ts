@@ -373,6 +373,54 @@ describe('durable Operation inbox', () => {
       db.close();
     }
   });
+  it.each(['recorded', 'unavailable', 'pre-migration'] as const)(
+    'moves Stop authority to a newer shared release even when the Node receipt was %s',
+    (receipt) => {
+      const f = fixture();
+      const { workspaceId, sessionId, userId, inputId } = f.input;
+      const executionId = 'execution-1';
+      const binding = {
+        sessionId,
+        inputId,
+        executionId,
+        assistantId: 'steered-reply',
+        generation: 'stream',
+      };
+      const db = new Database(f.filename);
+      try {
+        if (receipt === 'unavailable')
+          db.exec(`CREATE TRIGGER omit_first BEFORE INSERT ON inbox_releases
+            WHEN NEW.execution_id='execution-1' BEGIN SELECT RAISE(ABORT,'offline'); END;`);
+        f.start();
+        f.sql.bindTurn(workspaceId, 'owner', binding, true);
+        f.sql.decideTurn(workspaceId, 'owner', { ...binding, status: 'handled', endedAt: 91 });
+        f.release();
+        expect(f.sql.pauseTarget(workspaceId, sessionId, binding.assistantId)?.executionId).toBe(
+          executionId
+        );
+        f.sql.deactivate(workspaceId, 'owner');
+        if (receipt === 'pre-migration') db.exec('DROP TRIGGER inbox_release_handoff');
+        // Rust's record_completed_human_input writes the shared receipt, without Node's binding.
+        db.prepare("INSERT INTO inbox_releases VALUES(?,?,?,?,'normal',0)").run(
+          workspaceId,
+          sessionId,
+          userId,
+          'assistant-rust-b'
+        );
+        if (receipt === 'pre-migration') InboxSqlite.migrate(db);
+        f.sql.activate(workspaceId, 'owner');
+        const fresh = { ...f.input, inputId: 'fresh-c' };
+        expect(f.sql.accept(fresh)).toBe(true);
+        expect(f.sql.pauseTarget(workspaceId, sessionId, binding.assistantId)).toBeUndefined();
+        expect(f.sql.pause(f.input, executionId)).toBe(false);
+        expect(f.sql.inputCanceled(workspaceId, sessionId, fresh.inputId)).toBe(false);
+        expect(f.sql.pause(f.input, 'assistant-rust-b')).toBe(true);
+        expect(f.sql.inputCanceled(workspaceId, sessionId, fresh.inputId)).toBe(true);
+      } finally {
+        db.close();
+      }
+    }
+  );
   it('invalidates a pending admission when Stop commits during its local history check', () => {
     const f = fixture();
     f.start();

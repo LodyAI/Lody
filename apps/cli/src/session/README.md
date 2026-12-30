@@ -226,8 +226,11 @@ context and attachment materialization remain daemon responsibilities. See the
 
 ### Why turn activation has its own predicate
 
-Fast-path turns that finish before their history entry syncs are reconciled by
-`maybeRepairAlreadyHandledTurn`. Missing-history delivery recovery records
+For a late fast-path entry, a pending Inbox decision owns the exact input until
+repair can write its verdict. The watcher checks again after reading history
+because the input can arrive after the first repair attempt. It skips replay,
+inferred failure and missing-history recovery for that ID. Other fast-path
+entries use `maybeRepairAlreadyHandledTurn`. Missing-history recovery records
 `lastMissingHistoryUserMsgId`, and a stale activation whose entry is already terminal is
 retired into `settledActivationUserMsgId`. Both slots retire an activation while deliberately
 leaving `latestUserMsgId` and `lastHandledUserMsgId` unequal, so a consumer that compares the
@@ -415,7 +418,9 @@ changes who owns the processing claim, and completion never publishes an activat
   reply. A recorded Roost outcome takes precedence over orphan detection. An
   explicit Stop can cancel the last interrupted binding even outside the recent
   history page. With no binding, the bounded tail check cancels an unsettled input
-  and force-finishes its orphan reply. Stop leaves queued drafts paused.
+  and force-finishes its orphan reply. If the lease is busy, the watcher leaves
+  Stop unacknowledged and retries the original reply ID. The durable cancel ID
+  prevents the retry from pausing fresh inputs.
 - On release and subsequent wakes the owner retries missing terminal writes by
   input and assistant ID under the rewrite lease, even while discovery is
   blocked. A decided turn never needs another prompt. Repair preserves newer

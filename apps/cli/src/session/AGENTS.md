@@ -47,10 +47,10 @@ and the isolation of Roost reads alongside authorization, execution, and handove
   `missingHistoryUserMsgIds`, read legacy acknowledgements, and surface `chat_failed`.
 - Retire a terminal stale activation into `settledActivationUserMsgId`; never claim the
   marker or rewrite `latestUserMsgId`, and report settled only if none survives.
-- Never replay late history; recovery is a new send. Use last row per ID; stop no-progress repairs.
+- Never replay late history or infer failure over Inbox decisions. Recovery requires
+  resending. Use each ID's last row and stop stalled repairs.
   Honor [Rust completion receipts](README.md#rust-completion-receipts).
-- `hasPendingUserTurnActivation` is the ONLY pending-turn predicate; consumers never compare
-  pointers.
+- Use only `hasPendingUserTurnActivation`, never pointer comparisons.
 - Store cancel data in control, pointers in meta (`sessionCancelPolicy` gates durable interrupt).
   Interrupt rechecks queues on release. Stop pauses. Avoid scans and presence writes
   (`../lib/loro/session-active-presence.ts`).
@@ -116,8 +116,9 @@ and the isolation of Roost reads alongside authorization, execution, and handove
   Native proofs gate path reuse/goal read elision; head/watch replaces Loro cursor.
   Scan catch-up receipts outside the writer queue and yield between body pages.
   Verify retained bodies against one checkpoint; shared bounded repair cancels on retirement/shutdown.
-  Keep optional index I/O outside the writer queue and rewrite leases.
-  Stop and terminal writes use bound identities and never await index repair.
+  Keep optional indexes outside writer queues and rewrite leases.
+  Stop and settlement use bound IDs independently of indexes.
+  Retry unbound Stop on lease contention before acknowledging.
   Sync Roost streams via Effect `makeDurableStream` on `{workspaceId}:sh:{sessionId}` (`lody`
   plaintext; `lody-ec` `LSCE v2` `roost-update` under `<encryptedRepositoryDirectory>/roost/`);
   remote-owned reads use read-only partial replicas (`roost-remote-cache.sqlite3` or encrypted `remote-read.sqlite3`).

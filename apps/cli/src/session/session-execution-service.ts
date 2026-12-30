@@ -6388,6 +6388,13 @@ export class SessionExecutionService {
         !options.inboxBatch &&
         inbox!.inputEnded(this.deps.workspaceId, sessionId, inboxInput.inputId)
       ) {
+        // A duplicate can pass dispatch selection before the first execution
+        // releases. Its rejection is not evidence of an interrupted prompt.
+        if (this.pendingTurnInputIds(sessionId)?.has(userTurnId)) {
+          this.repairReleasedTurn(sessionId, sessionDoc);
+          span.end({ outcome: 'inbox-input-ended' });
+          return 'inbox-input-ended';
+        }
         if (
           userTurnId === inboxInput.inputId &&
           (await this.repairCompletedRustInput(
@@ -7519,13 +7526,8 @@ export class SessionExecutionService {
           this.freeTurnSlot(runtime);
           // A dispatch check may still be waiting on an unrelated projection.
           // Verify/repair the pair independently, after releasing the live slot.
-          if (runtime.settlement && !runtime.releaseFailure && !this.shutdownAbort.signal.aborted) {
-            void this.ownBookkeeping(
-              sessionId,
-              this.repairTurnHistory(sessionId, sessionDoc).finally(() =>
-                this.onInboxReleased?.(sessionId)
-              )
-            );
+          if (runtime.settlement && !runtime.releaseFailure) {
+            this.repairReleasedTurn(sessionId, sessionDoc);
           }
           if (inbox && outcome !== 'execution-deferred') {
             await inbox!
@@ -8001,6 +8003,11 @@ export class SessionExecutionService {
     return settlement.decision;
   }
 
+  pendingTurnInputIds(sessionId: SessionId): ReadonlySet<string> | undefined {
+    const decisions = this.operationInbox?.pendingTurns(sessionId);
+    return decisions?.length ? new Set(decisions.map((decision) => decision.inputId)) : undefined;
+  }
+
   hasPendingTurnHistory(sessionId: SessionId): boolean {
     try {
       return (this.operationInbox?.pendingTurns(sessionId).length ?? 0) > 0;
@@ -8011,6 +8018,14 @@ export class SessionExecutionService {
   }
 
   private readonly historyRepairs = new InFlightDedupe<SessionId, TurnHistoryProgress>();
+
+  private repairReleasedTurn(sessionId: SessionId, doc: SessionDocument): void {
+    if (this.shutdownAbort.signal.aborted) return;
+    void this.ownBookkeeping(
+      sessionId,
+      this.repairTurnHistory(sessionId, doc).finally(() => this.onInboxReleased?.(sessionId))
+    );
+  }
 
   /** Release, Stop and the watcher share one attempt. Only a matching claim
    * can be retired under the rewrite lease. Producers own latestUserMsgId. */
@@ -11002,7 +11017,7 @@ export class SessionExecutionService {
   async closeDeadAssistantTurn(
     sessionId: SessionId,
     options: { turnId?: string; requireSettledUserTurn: boolean }
-  ): Promise<boolean> {
+  ): Promise<boolean | 'busy'> {
     if (this.liveTurnId(sessionId) != null) return false;
     // The lease excludes turn starts; ownership is rechecked after the read.
     if (this.hasPendingTurnHistory(sessionId)) {
@@ -11017,7 +11032,7 @@ export class SessionExecutionService {
         return false;
     }
     const releaseConflict = this.tryAcquireSessionRewriteConflictLease(sessionId);
-    if (!releaseConflict) return false;
+    if (!releaseConflict) return 'busy';
     try {
       const sessionDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
       const backend = await createSessionBackend(sessionDoc);
@@ -11311,10 +11326,11 @@ export class SessionExecutionService {
               }
               // Stop always ends the turn the user sees: with no execution here, the
               // unfinished entry is closed instead of ignored.
-              const closedDeadTurn = await this.closeDeadAssistantTurn(targetSessionId, {
+              const closure = await this.closeDeadAssistantTurn(targetSessionId, {
                 turnId: targetTurnId,
                 requireSettledUserTurn: false,
               });
+              const closedDeadTurn = closure === true;
               if (closedDeadTurn) {
                 if (!pausedInbox && shouldPauseLegacyDrafts)
                   await this.mirrorQueuePause(targetSessionId);
@@ -11335,9 +11351,14 @@ export class SessionExecutionService {
                   if (!closedDeadTurn) {
                     this.refreshCodeCollabSharedStateAfterTurn(targetSessionId);
                   }
-                  return pausedInbox ? { _tag: 'Paused' } : { _tag: 'NotLive' };
+                  if (closure !== 'busy')
+                    return pausedInbox ? { _tag: 'Paused' } : { _tag: 'NotLive' };
                 }
               }
+              // The pause may already be durable, but an unbound legacy reply
+              // can still need its Stop. Let the watcher retry that same ID.
+              if (closure === 'busy')
+                return { _tag: 'Retry', error: 'Session history is busy. Retry Stop.' };
               if (pausedInbox) {
                 return { _tag: 'Paused' };
               }

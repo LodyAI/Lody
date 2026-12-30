@@ -109,6 +109,7 @@ export class InboxSqlite {
       db.prepare("SELECT 1 FROM sqlite_master WHERE name='inbox_stops'").get() &&
       db.prepare("SELECT 1 FROM sqlite_master WHERE name='inbox_turn_history'").get() &&
       db.prepare("SELECT 1 FROM sqlite_master WHERE name='inbox_turn_control'").get() &&
+      db.prepare("SELECT 1 FROM sqlite_master WHERE name='inbox_release_handoff'").get() &&
       db.prepare("SELECT 1 FROM sqlite_master WHERE name='inbox_recoveries'").get() &&
       db.prepare("SELECT 1 FROM sqlite_master WHERE name='inbox_read_turns'").get() &&
       (db.prepare('PRAGMA table_info(inbox_resources)').all() as { name: string }[]).some(
@@ -170,6 +171,22 @@ export class InboxSqlite {
           workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, user_id TEXT NOT NULL,
           execution_id TEXT NOT NULL, outcome TEXT NOT NULL, watermark INTEGER NOT NULL,
           PRIMARY KEY(workspace_id,session_id,execution_id));
+        -- Rust and older owners only insert shared receipts. Invalidate the
+        -- Node override in that same transaction, retaining the Stop boundary.
+        -- A matching diagnostic must preserve the actual (possibly steered) reply.
+        CREATE TRIGGER IF NOT EXISTS inbox_release_handoff AFTER INSERT ON inbox_releases
+        BEGIN
+          UPDATE inbox_turn_control SET released_execution=NULL,released_user=NULL,released_assistant=NULL
+          WHERE workspace_id=NEW.workspace_id AND session_id=NEW.session_id
+            AND released_execution<>NEW.execution_id;
+        END;
+        -- A pre-trigger override is stale only if both receipts prove their order.
+        UPDATE inbox_turn_control AS c SET released_execution=NULL,released_user=NULL,released_assistant=NULL
+        WHERE EXISTS (
+          SELECT 1 FROM inbox_releases r JOIN inbox_releases newer
+            ON newer.workspace_id=r.workspace_id AND newer.session_id=r.session_id AND newer.rowid>r.rowid
+          WHERE r.workspace_id=c.workspace_id AND r.session_id=c.session_id AND r.execution_id=c.released_execution
+        );
         CREATE TABLE IF NOT EXISTS inbox_intents(
           intent_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, session_id TEXT NOT NULL,
           user_id TEXT NOT NULL, execution_id TEXT NOT NULL, watermark INTEGER NOT NULL,

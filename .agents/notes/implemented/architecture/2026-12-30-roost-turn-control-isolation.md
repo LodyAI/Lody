@@ -50,6 +50,11 @@ use the live handle. Mirroring draft state can follow. The watcher acknowledges
 only the applied marker. Stop and repair share backoff logic. Each retains its
 own next read independently of dispatch.
 
+An earlier host may have left no binding to repair. A pause alone cannot
+acknowledge Stop while the rewrite lease prevents checking the orphan reply.
+The watcher retries the same request and target. A newer shared release from
+Rust supersedes the Node target without changing the saved Stop boundary.
+
 For a newly discovered identity the owner checks its primary creation against
 the saved cursor, including a retained generation when a branch changes. Admission
 rechecks the request ID. An earlier input stays canceled after a fresh one
@@ -85,6 +90,14 @@ Only matching processing metadata retires. A terminal input alone cannot
 confirm that the reply is finished. Repair closes a verified unfinished reply
 even when the input already had a different verdict. If either record arrives
 late, repair settles the other when authorized and retains the decision.
+Dispatch checks for that decision again after reading history. A late input
+cannot be marked missing or failed merely because its execution already ended.
+
+The [Operation coordinator](../../../../apps/cli/src/orchestration/coordinator-workflow.ts)
+can read between the two terminal writes. A finished reply alone cannot
+establish success while its input still awaits repair. Progress cards and
+results require a handled Roost input at each completed handoff. Local
+observations use one cursor and remain available during an index rebuild.
 Failure notices have a stable ID for each binding. A lost acknowledgement
 preserves the detailed notice. A missing notice gets a generic explanation,
 keeping provider messages out of control storage. Once the pair and its claim
