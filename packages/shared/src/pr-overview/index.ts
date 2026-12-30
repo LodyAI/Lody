@@ -120,15 +120,7 @@ function resolveSessionState(
   if (tier === 'settled') return 'settled';
   if (tier === 'later') return 'later';
 
-  const isUnread = statusViewUnread(
-    {
-      lastMessageAt: session.lastMessageAt,
-      unreadMessageAt: session.unreadMessageAt,
-      lastReadAt: session.lastReadAt,
-      snoozedUntil: session.snoozedUntil,
-    },
-    nowMs
-  );
+  const isUnread = statusViewUnread(session, nowMs);
   return isUnread ? 'unread' : 'focus';
 }
 

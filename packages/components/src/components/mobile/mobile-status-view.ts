@@ -1,6 +1,7 @@
 import {
   buildStatusViewLayout,
   flattenStatusViewRows,
+  isAttachedConversation,
   normalizeUnreadMessageAt,
   type PinSection,
   type SessionMeta,
@@ -19,6 +20,9 @@ import type { MobileConversationItem } from './mobile-project-screen';
 export function mobileStatusFieldsOf(
   meta: Pick<
     SessionMeta,
+    | 'parentSessionId'
+    | 'parentConversationId'
+    | 'openedBySessionId'
     | 'lastMessageAt'
     | 'unreadMessageAt'
     | 'lastReadAt'
@@ -37,7 +41,9 @@ export function mobileStatusFieldsOf(
 > {
   const finite = (value: unknown) =>
     typeof value === 'number' && Number.isFinite(value) ? value : null;
-  const unreadMessageAt = normalizeUnreadMessageAt(meta.unreadMessageAt);
+  const unreadMessageAt = isAttachedConversation(meta)
+    ? null
+    : normalizeUnreadMessageAt(meta.unreadMessageAt);
   return {
     lastMessageAt: finite(meta.lastMessageAt),
     ...(unreadMessageAt !== undefined ? { unreadMessageAt } : {}),

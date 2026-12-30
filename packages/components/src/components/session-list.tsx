@@ -100,6 +100,7 @@ import {
   pinnedFirstRootRank,
   resolveSidebarRowOpenerRootId,
   resolveSidebarRowParentId,
+  sidebarRowHasUnreadMessages,
   type OpenedBySessionTreeNode,
 } from '@/lib/session-opened-by-tree';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
@@ -778,7 +779,7 @@ export type SessionRowGroup = {
 };
 
 export function unreadSessionRowIds(rows: readonly SessionListRow[]) {
-  return rows.filter((row) => row.hasUnreadMessages).map((row) => row.sessionId);
+  return rows.filter(sidebarRowHasUnreadMessages).map((row) => row.sessionId);
 }
 
 export const MAX_VISIBLE_SESSIONS = 5;
@@ -1338,7 +1339,8 @@ const SessionGroupRow = memo(function SessionGroupRow({
   const canSettle = !readOnly && typeof onSettleSession === 'function';
   const canRename = !readOnly && typeof onRenameSession === 'function';
   const canSetParent = !readOnly && typeof onSetSessionParentConversation === 'function';
-  const canMarkUnread = typeof onMarkSessionUnread === 'function' && !session.hasUnreadMessages;
+  const canMarkUnread =
+    !currentParentId && typeof onMarkSessionUnread === 'function' && !session.hasUnreadMessages;
   const showInlineArchive = canArchive && !isMobile;
   const isChatSession = groupKind === 'chat';
   // Copy URL stays available for private sessions (the link still
@@ -1763,7 +1765,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
             isWaitingPermission={session.isWaitingPermission}
             isWorking={session.isWorking}
             hasFailedTurn={session.hasFailedTurn}
-            hasUnreadMessages={session.hasUnreadMessages}
+            hasUnreadMessages={!currentParentId && session.hasUnreadMessages}
             foldedChildrenActivity={foldedChildrenActivity}
             prStatus={hasPr ? prStatus : null}
             restIcon={
