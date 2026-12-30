@@ -661,7 +661,7 @@ describe('daemon Sorbet credentials', () => {
     expect(failing.close).toHaveBeenCalledOnce();
   });
 
-  it('projects Sorbet 0.1.0-alpha.50 degraded Pi scan entries onto the strict wire schema', async () => {
+  it('keeps the legacy projection for scans that do not opt into compatibility', async () => {
     const document = { getAgentConfigForMachineLaunch: vi.fn(async () => null) };
     const warning = {
       severity: 'warning' as const,
@@ -734,6 +734,104 @@ describe('daemon Sorbet credentials', () => {
     expect(projected.entries[0]?.effectiveEnabled).toBe(true);
     expect(projected.entries[0]?.diagnostics).toEqual([warning]);
     expect('compatibility' in (projected.entries[0] ?? {})).toBe(false);
+    expect(instance.close).toHaveBeenCalledOnce();
+  });
+
+  it('preserves degraded status and compatibility details when the scan opts in', async () => {
+    const document = { getAgentConfigForMachineLaunch: vi.fn(async () => null) };
+    const warning = {
+      severity: 'warning' as const,
+      code: 'tui_surface_degraded',
+      message: 'Pi surface ui.setWidget degrades in headless mode',
+      sourceId: 'pi-workspace',
+      entryId: 'pi:workspace:tui-ext',
+      path: '/repo/.pi/extensions/tui-ext',
+    };
+    const instance = control({
+      plugins: {
+        scan: vi.fn(async () => ({
+          dataDirectory: '/tmp/sorbet',
+          workspace: '/repo',
+          config: { discovery: { piWorkspace: true } },
+          sources: [
+            {
+              id: 'pi-workspace',
+              kind: 'pi-workspace' as const,
+              ecosystem: 'pi' as const,
+              entryPrefix: 'pi:workspace:',
+              path: '/repo/.pi/extensions',
+              canonicalPath: '/repo/.pi/extensions',
+              enabled: true,
+              exists: true,
+            },
+          ],
+          entries: [
+            {
+              entryId: 'pi:workspace:tui-ext',
+              sourceId: 'pi-workspace',
+              ecosystem: 'pi' as const,
+              format: 'pi-bare-directory' as const,
+              name: 'tui-ext',
+              version: '1.0.0',
+              path: '/repo/.pi/extensions/tui-ext',
+              entrypoints: ['index.ts'],
+              skillDirectories: [],
+              hasLocalNodeModules: false,
+              configuredEnabled: true,
+              effectiveEnabled: true,
+              status: 'degraded' as const,
+              compatibility: {
+                source: 'observed' as const,
+                degradedSurfaces: [
+                  {
+                    namespace: 'ui' as const,
+                    member: 'setWidget',
+                    surface: 'ui.setWidget',
+                    code: 'tui_surface_degraded',
+                    message: warning.message,
+                    filePath: '/repo/.pi/extensions/tui-ext/index.ts',
+                  },
+                ],
+                unverifiedReasons: ['Dynamic event name could not be statically verified'],
+              },
+              diagnostics: [warning],
+            },
+          ],
+          diagnostics: [warning],
+        })),
+        getConfig: vi.fn(),
+        updateConfig: vi.fn(),
+        configureEntry: vi.fn(),
+      },
+    });
+    openSorbetControl.mockResolvedValue(instance);
+    const handler = createSorbetCredentialsHandler(document, machine);
+
+    const projected = await handler.scanPlugins({
+      workspace: '/repo',
+      includeCompatibility: true,
+    });
+    expect(instance.plugins.scan).toHaveBeenCalledWith({
+      workspace: '/repo',
+      signal: undefined,
+    });
+    expect(projected.workspace).toBe('/repo');
+    expect(projected.entries).toHaveLength(1);
+    expect(projected.entries[0]?.status).toBe('degraded');
+    expect(projected.entries[0]?.compatibility).toEqual({
+      source: 'observed',
+      degradedSurfaces: [
+        {
+          namespace: 'ui',
+          member: 'setWidget',
+          surface: 'ui.setWidget',
+          code: 'tui_surface_degraded',
+          message: warning.message,
+          filePath: '/repo/.pi/extensions/tui-ext/index.ts',
+        },
+      ],
+      unverifiedReasons: ['Dynamic event name could not be statically verified'],
+    });
     expect(instance.close).toHaveBeenCalledOnce();
   });
 

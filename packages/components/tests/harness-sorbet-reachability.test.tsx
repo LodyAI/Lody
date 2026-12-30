@@ -48,6 +48,7 @@ import {
   supportsSorbetEndpointEdit,
   supportsSorbetHostSettings,
   supportsSorbetHostSettingsLocale,
+  supportsSorbetPluginCompatibility,
   supportsSorbetPlugins,
   useSorbetActions,
   useSorbetHostSettings,
@@ -2317,6 +2318,14 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
       id: remoteId,
       protocolCapabilities: { sorbetHostSettingsRemote: 4, sorbetPluginsRemote: 1 },
     });
+    const compatibilityLocal = machine({
+      id: localId,
+      protocolCapabilities: { sorbetHostSettings: 5, sorbetPlugins: 2 },
+    });
+    const compatibilityE2ee = machine({
+      id: remoteId,
+      protocolCapabilities: { sorbetHostSettingsRemote: 5, sorbetPluginsRemote: 2 },
+    });
     const e2eeLegacy = machine({
       id: remoteId,
       protocolCapabilities: { sorbetHostSettingsRemote: 3 },
@@ -2326,10 +2335,14 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     expect(supportsSorbetPlugins(oldLocal, localId)).toBe(false);
     expect(supportsSorbetHostSettingsLocale(newLocal, localId)).toBe(true);
     expect(supportsSorbetPlugins(newLocal, localId)).toBe(true);
+    expect(supportsSorbetPluginCompatibility(newLocal, localId)).toBe(false);
     expect(supportsSorbetHostSettingsLocale(sealedRemote, localId)).toBe(true);
     expect(supportsSorbetPlugins(sealedRemote, localId)).toBe(true);
+    expect(supportsSorbetPluginCompatibility(sealedRemote, localId)).toBe(false);
     expect(supportsSorbetHostSettingsLocale(e2eeRemote, localId)).toBe(true);
     expect(supportsSorbetPlugins(e2eeRemote, localId)).toBe(true);
+    expect(supportsSorbetPluginCompatibility(compatibilityLocal, localId)).toBe(true);
+    expect(supportsSorbetPluginCompatibility(compatibilityE2ee, localId)).toBe(true);
     expect(supportsSorbetHostSettingsLocale(e2eeLegacy, localId)).toBe(false);
     expect(supportsSorbetPlugins(e2eeLegacy, localId)).toBe(false);
   });
@@ -2443,15 +2456,24 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     const calls: Array<{ method: string; params: unknown }> = [];
     let piUserDiscovery = true;
     let helperEnabled = false;
+    let workspaceTuiEnabled = false;
     mounted.machine = machine({
       id: machineId,
       name: 'MyMac',
+      localProjects: {
+        'lp-1': {
+          id: 'lp-1',
+          name: 'Repo',
+          rootPath: '/repo',
+          createdAtMs: 0,
+        },
+      } as never,
       protocolCapabilities: {
         sorbetRemoteRpc: 1,
         sorbetCredentials: 2,
         sorbetProviders: 3,
         sorbetHostSettings: 4,
-        sorbetPlugins: 1,
+        sorbetPlugins: 2,
       },
     });
     store.set(activeWorkspaceRuntimeAtom, {
@@ -2474,21 +2496,40 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
           if (request.params.entryId === 'pi:user:helper') {
             helperEnabled = request.params.enabled === true;
           }
+          if (
+            request.params.entryId === 'pi:workspace:tui-ext' &&
+            request.params.workspace === '/repo'
+          ) {
+            workspaceTuiEnabled = request.params.enabled === true;
+          }
           return Promise.resolve({
             type: 'sorbet/plugins-entry-configure',
             config: {
               discovery: { piUser: piUserDiscovery, piWorkspace: true },
               entries: { 'pi:user:helper': { enabled: helperEnabled } },
+              workspaces: {
+                '/repo': {
+                  entries: { 'pi:workspace:tui-ext': { enabled: workspaceTuiEnabled } },
+                },
+              },
             },
           });
         }
+        const workspace =
+          typeof request.params.workspace === 'string' ? request.params.workspace : undefined;
         return Promise.resolve({
           type: 'sorbet/plugins-scan',
           scan: {
             dataDirectory: '/home/user/.lody/sorbet',
+            ...(workspace === undefined ? {} : { workspace }),
             config: {
               discovery: { piUser: piUserDiscovery, piWorkspace: true },
               entries: { 'pi:user:helper': { enabled: helperEnabled } },
+              workspaces: {
+                '/repo': {
+                  entries: { 'pi:workspace:tui-ext': { enabled: workspaceTuiEnabled } },
+                },
+              },
             },
             sources: [
               {
@@ -2511,6 +2552,20 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
                 enabled: piUserDiscovery,
                 exists: true,
               },
+              ...(workspace === undefined
+                ? []
+                : [
+                    {
+                      id: 'pi-workspace',
+                      kind: 'pi-workspace' as const,
+                      ecosystem: 'pi' as const,
+                      entryPrefix: 'pi:workspace:',
+                      path: `${workspace}/.pi/extensions`,
+                      canonicalPath: `${workspace}/.pi/extensions`,
+                      enabled: true,
+                      exists: true,
+                    },
+                  ]),
             ],
             entries: [
               {
@@ -2561,6 +2616,49 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
                   },
                 ],
               },
+              ...(workspace === undefined
+                ? []
+                : [
+                    {
+                      entryId: 'pi:workspace:tui-ext',
+                      sourceId: 'pi-workspace',
+                      ecosystem: 'pi' as const,
+                      format: 'pi-bare-directory' as const,
+                      name: 'tui-ext',
+                      version: '1.0.0',
+                      description: 'Workspace TUI extension',
+                      path: `${workspace}/.pi/extensions/tui-ext`,
+                      entrypoints: ['index.ts'],
+                      skillDirectories: [],
+                      hasLocalNodeModules: false,
+                      configuredEnabled: workspaceTuiEnabled,
+                      effectiveEnabled: workspaceTuiEnabled,
+                      status: 'degraded' as const,
+                      compatibility: {
+                        source: 'static' as const,
+                        degradedSurfaces: [
+                          {
+                            namespace: 'ui',
+                            member: 'setWidget',
+                            surface: 'ui.setWidget',
+                            code: 'tui_surface_degraded',
+                            message: 'Pi surface ui.setWidget degrades in headless mode',
+                            filePath: `${workspace}/.pi/extensions/tui-ext/index.ts`,
+                          },
+                        ],
+                        unverifiedReasons: ['Dynamic event name could not be statically verified'],
+                      },
+                      diagnostics: [
+                        {
+                          severity: 'warning' as const,
+                          code: 'tui_surface_degraded',
+                          message: 'Pi surface ui.setWidget degrades in headless mode',
+                          sourceId: 'pi-workspace',
+                          entryId: 'pi:workspace:tui-ext',
+                        },
+                      ],
+                    },
+                  ]),
             ],
             diagnostics: [],
           },
@@ -2594,6 +2692,17 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     expect(container.textContent).toContain('broken.ts');
     expect(container.textContent).toContain('Imports unsupported module node:cluster');
     expect(container.textContent).toContain('Blocked');
+    // Workspace-scoped entries come from scanning the device's local folders.
+    expect(calls).toContainEqual({
+      method: 'sorbet/plugins-scan',
+      params: { workspace: '/repo', includeCompatibility: true },
+    });
+    expect(container.textContent).toContain('tui-ext');
+    expect(container.textContent).toContain('Degraded');
+    expect(container.textContent).toContain('ui.setWidget');
+    expect(container.textContent).toContain('Pi surface ui.setWidget degrades in headless mode');
+    expect(container.textContent).toContain('/repo/.pi/extensions/tui-ext/index.ts');
+    expect(container.textContent).toContain('Dynamic event name could not be statically verified');
     expect(container.textContent).toContain(
       'Plugin changes take effect when starting or reloading a conversation.'
     );
@@ -2611,6 +2720,16 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     expect(calls).toContainEqual({
       method: 'sorbet/plugins-entry-configure',
       params: { entryId: 'pi:user:helper', enabled: true },
+    });
+
+    const workspaceSwitch = container.querySelector<HTMLButtonElement>(
+      '[role="switch"][aria-label="Enable tui-ext"]'
+    );
+    expect(workspaceSwitch?.disabled).toBe(false);
+    await act(async () => workspaceSwitch?.click());
+    expect(calls).toContainEqual({
+      method: 'sorbet/plugins-entry-configure',
+      params: { entryId: 'pi:workspace:tui-ext', enabled: true, workspace: '/repo' },
     });
 
     const piUserSwitch = container.querySelector<HTMLButtonElement>(

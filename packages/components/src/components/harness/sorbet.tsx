@@ -20,6 +20,7 @@ import {
   SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
+  SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
   SORBET_PLUGINS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
   SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION,
@@ -408,6 +409,34 @@ export function supportsSorbetPlugins(
   );
 }
 
+/** Whether the machine's plugin scan reports `degraded` entries with compatibility details (protocol v2+). */
+export function supportsSorbetPluginCompatibility(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null
+) {
+  return supportsSorbetPlugins(
+    machine,
+    localMachineId,
+    SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION
+  );
+}
+
+/**
+ * Local project folders this workspace knows on the machine. Sorbet resolves
+ * `pi:workspace:` extensions from a session folder, so scanning each folder
+ * surfaces the workspace-scoped entries the panel can toggle per path.
+ */
+export function sorbetPluginWorkspacePaths(
+  machine: MachineViewMeta | undefined
+): readonly string[] {
+  const roots = new Set<string>();
+  for (const project of Object.values(machine?.localProjects ?? {})) {
+    const root = project.rootPath.trim();
+    if (root.length > 0) roots.add(root);
+  }
+  return [...roots].sort();
+}
+
 export type { SorbetPluginsStatus };
 
 /**
@@ -424,6 +453,10 @@ export function useSorbetPlugins() {
     (!machine && isLoading) || (isElectronRenderer() && !localProbeAttempted);
   const workspaceScope = runtime?.workspaceId ?? '';
   const pluginsCapable = Boolean(machine && supportsSorbetPlugins(machine, localMachineId));
+  const includeCompatibility = Boolean(
+    machine && supportsSorbetPluginCompatibility(machine, localMachineId)
+  );
+  const workspaces = useMemo(() => sorbetPluginWorkspacePaths(machine), [machine]);
 
   return useSorbetPluginsQuery({
     runtime,
@@ -431,6 +464,8 @@ export function useSorbetPlugins() {
     machineId,
     effectiveLoading,
     pluginsCapable,
+    workspaces,
+    includeCompatibility,
   });
 }
 
