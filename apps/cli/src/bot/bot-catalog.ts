@@ -532,7 +532,9 @@ export interface BotCoordinatorWorkContext {
 /**
  * Single-pass coordinator work context reader for Watchdog, `<project_facts_delta>`,
  * and `bot.workItems` watches: resolves the verified `WorkspaceBot` once, derives
- * its authoritative `BotChildSessionScope`, and reads the matching WorkItems store.
+ * its authoritative `BotChildSessionScope` (failing closed to `owner_only` when
+ * the Bot row is missing, unverified, or unreadable), and reads the matching
+ * WorkItems store.
  */
 export async function readBotCoordinatorWorkContext(
   manager: Pick<LoroDocumentManager, 'repo' | 'getOrCreateSessionDoc'>,
@@ -544,9 +546,6 @@ export async function readBotCoordinatorWorkContext(
     workspaceId,
     coordinatorMeta
   );
-  if (botRead.status === 'read_error') {
-    throw botRead.error;
-  }
   const bot = botRead.status === 'ok' ? botRead.bot : null;
   const botId = resolveBotWorkItemsFlockBotId(bot, coordinatorMeta);
   const workItems = botId

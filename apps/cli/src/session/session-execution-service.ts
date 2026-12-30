@@ -2515,7 +2515,9 @@ export class SessionExecutionService {
         preparedDoc ??
         (await wait(this.deps.workspaceDocument.getOrCreateSessionDoc(options.sessionId)));
       preparedDoc = sessionDoc;
+      const currentExposeBotTools = runtime.session.getExposeBotTools?.() ?? 'none';
       if (
+        currentExposeBotTools !== 'none' &&
         runtime.invocation?.requesterUserId &&
         runtime.invocation.requesterUserId !== options.userId
       ) {
@@ -2523,7 +2525,7 @@ export class SessionExecutionService {
           (await rejectBeforeProviderSubmission()) ??
           (await rejectAndPromote(
             'unsupported',
-            'A different user is speaking, so this message needs a new turn.'
+            'A different user is speaking on a Bot session, so this message needs a new turn.'
           ))
         );
       }

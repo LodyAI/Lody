@@ -71,9 +71,11 @@ test(
     await expect(sharedTopBar).toContainText(COLLEAGUE_SPECIALIST_NAME, { timeout: 15_000 });
     await expect(sharedTopBar.locator('[data-bot-topbar-settings]')).toHaveCount(0);
     await expect(sharedTopBar.locator('[data-bot-topbar-new-chat]')).toHaveCount(0);
-    await expect(desktop.page.getByRole('textbox').first()).toBeVisible({ timeout: 15_000 });
-    await expect(desktop.page.getByRole('tab', { name: 'Tasks' })).toBeVisible();
-    await expect(desktop.page.getByRole('tab', { name: 'Connectors' })).toHaveCount(0);
+    await expect(desktop.page.locator('[data-keyboard-nav="composer"]')).toBeEditable({
+      timeout: 15_000,
+    });
+    await expect(desktop.page.getByRole('tab', { name: 'Tasks', exact: true })).toBeVisible();
+    await expect(desktop.page.getByRole('tab', { name: 'Connectors', exact: true })).toHaveCount(0);
 
     await openBotRoute(desktop, colleaguePrimary.id);
     await expect(desktop.page.getByTestId('bot-primary-direct-chat-blocked')).toBeVisible({
