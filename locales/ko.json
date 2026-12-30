@@ -10132,7 +10132,7 @@
   "bot.specialist.visibilityPrivateHint": "기본 비공개입니다. 본인과 메인 Bot만 작업을 위임할 수 있습니다.",
   "bot.specialist.visibilityPrivateTitle": "비공개",
   "bot.specialist.visibilitySectionLabel": "사용 가능 범위",
-  "bot.specialist.visibilityWorkspaceHint": "팀원의 \"팀 공유 Bot\"에 표시되며, 멤버마다 독립된 비공개 대화를 갖습니다.",
+  "bot.specialist.visibilityWorkspaceHint": "팀원의 \"팀 공유 Bot\"에 표시되며, 팀 전체가 하나의 대화 스레드를 함께 사용합니다.",
   "bot.specialist.visibilityWorkspaceTitle": "팀 공유",
   "bot.specialist.wizard.optionalToolsLabel": "MCP 및 Skills (선택)",
   "bot.specialist.wizard.presetsLabel": "빠른 시작 템플릿 (선택)",

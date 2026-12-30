@@ -22,11 +22,14 @@ import {
   writeAgentConfigToFlock,
   writeMachineFlockRowToFlock,
   getBotRequestsFlockDocId,
+  getBotStateFlockDocId,
   getWorkspaceFlockDocId,
   getProjectMcpKey,
   workspaceFlockKeys,
   listWorkspaceAgentRoles,
   readBotRequestsForBotFromFlock,
+  readBotWorkItemsFromBotFlock,
+  readWorkspaceBotFromFlock,
   readWorkspaceFlockRowsFromFlock,
   readMachineFlockRowsFromFlock,
   SessionStatusFactory,
@@ -4191,27 +4194,77 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           expect(rejected.isError).toBe(true);
         }
 
-        // 8. Member sessions are blocked from calling lody_bot_manage at the daemon IPC gate.
-        const memberChatId = 'sess-member-bot-manage-gate' as SessionId;
-        await manager.repo.upsertDocMeta(getSessionRoomId(memberChatId), {
-          id: memberChatId,
-          machineId,
-          userId: 'non-owner-user',
-          status: { type: 'idle' },
-          isArchived: false,
-          createdAt: '2026-12-06T00:00:00.000Z',
-          bot: { version: 1, botId: specialistBotId },
+        // 8. Teammate turns inside a shared Team Bot's single thread stay blocked from lody_bot_manage
+        // while storing shared WorkItems in the Bot's state Flock.
+        const specialistRow = readWorkspaceBotFromFlock(workspaceFlock.flock, specialistBotId)!;
+        writeWorkspaceBotToFlock(workspaceFlock.flock, {
+          ...specialistRow,
+          visibility: 'workspace',
+          revision: specialistRow.revision + 1,
         });
+        const sharedThreadId = specialistRow.activeSessionId;
         await expect(
           call(
             'lody_bot_manage',
             { action: 'create', name: 'Blocked' },
             nonOwnerDaemon,
-            memberChatId
+            sharedThreadId
           )
         ).rejects.toThrow(
           'Tool "lody_bot_manage" is not permitted in this session context (member)'
         );
+        const teammateChildId = 'sess-shared-team-child' as SessionId;
+        const unrelatedForeignId = 'sess-unrelated-foreign' as SessionId;
+        await manager.repo.upsertDocMeta(getSessionRoomId(teammateChildId), {
+          id: teammateChildId,
+          machineId,
+          userId: 'third-teammate',
+          openedBySessionId: sharedThreadId,
+          openedByBotId: specialistBotId,
+          status: { type: 'idle' },
+          isArchived: false,
+          createdAt: '2026-12-06T00:01:00.000Z',
+        });
+        await manager.repo.upsertDocMeta(getSessionRoomId(unrelatedForeignId), {
+          id: unrelatedForeignId,
+          machineId,
+          userId: 'third-teammate',
+          status: { type: 'idle' },
+          isArchived: false,
+          createdAt: '2026-12-06T00:02:00.000Z',
+        });
+        const teammateWorkItemRes = await call(
+          'lody_bot_work_item',
+          {
+            workItemId: 'wi-shared-team',
+            title: 'Shared release follow-up',
+            stage: 'working',
+            members: [{ sessionId: teammateChildId, role: 'verify' }],
+          },
+          nonOwnerDaemon,
+          sharedThreadId
+        );
+        expect(teammateWorkItemRes.isError, JSON.stringify(teammateWorkItemRes.content)).not.toBe(
+          true
+        );
+        const rejectedForeignOnShared = await call(
+          'lody_bot_work_item',
+          {
+            workItemId: 'wi-shared-team',
+            members: [{ sessionId: unrelatedForeignId, role: 'hijack' }],
+          },
+          nonOwnerDaemon,
+          sharedThreadId
+        );
+        expect(rejectedForeignOnShared.isError).toBe(true);
+        const botStateFlock = await manager.repo.openFlockDoc(
+          getBotStateFlockDocId(workspaceId, specialistBotId)
+        );
+        expect(readBotWorkItemsFromBotFlock(botStateFlock.flock)['wi-shared-team']).toMatchObject({
+          id: 'wi-shared-team',
+          title: 'Shared release follow-up',
+          stage: 'working',
+        });
       } finally {
         await triggerService.dispose();
       }
@@ -5461,10 +5514,10 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       canDirectChat: false,
       requiresApproval: true,
     });
-    expect(sharedSpecialist.sessionId).toBeUndefined();
+    expect(sharedSpecialist.sessionId).toBe(otherUserSessionId);
     expect(colleaguePrimary.sessionId).toBeUndefined();
 
-    // Single-row botId lookup returns full owner config for owner and hides private config from teammates.
+    // Single-row botId lookup returns full owner config for owner and exposes only shared thread sessionId (not private config) to teammates.
     const ownById = await callBots({ botId: 'bot:specialist:synthetic-owner:rel' });
     expect(ownById.total).toBe(1);
     expect(ownById.items[0]).toMatchObject({
@@ -5478,8 +5531,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       botId: 'bot:specialist:user-b:1',
       isOwner: false,
       canDirectChat: true,
+      sessionId: otherUserSessionId,
     });
-    expect(sharedById.items[0].sessionId).toBeUndefined();
     expect(sharedById.items[0].memory).toBeUndefined();
     expect(sharedById.items[0].mcpServerIds).toBeUndefined();
 

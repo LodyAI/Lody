@@ -11,13 +11,12 @@ const COLLEAGUE_USER_ID = 'user-colleague-1';
 const COLLEAGUE_SPECIALIST_NAME = 'Release Helper';
 const COLLEAGUE_SPECIALIST_DESC = 'Handles release checklists.';
 const COLLEAGUE_PRIMARY_NAME = 'Alice Bot';
-const SHARED_PRIVACY_NOTE = 'Your chat history here is visible only to you.';
 const OUTGOING_REQUEST_ID = 'req-out-004';
 const INCOMING_REQUEST_ID = 'req-in-004';
 const INCOMING_NOTIFY_ID = 'req-notify-004';
 
 test(
-  'review Team Bots isolation and decline an incoming cross-member Bot collaboration request',
+  'review Team Bots shared thread and decline an incoming cross-member Bot collaboration request',
   {
     tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-BOT-004'],
   },
@@ -46,7 +45,8 @@ test(
       description: COLLEAGUE_SPECIALIST_DESC,
       ownerUserId: COLLEAGUE_USER_ID,
       visibility: 'workspace',
-      createSession: false,
+      agentConfigId: seededAgent.id,
+      createSession: true,
       skipMemory: true,
     });
     const colleaguePrimary = await desktop.seedBot({
@@ -67,13 +67,13 @@ test(
     await expect(teamBotsSection.locator('[data-sidebar-edit-specialist-bot]')).toHaveCount(0);
 
     await sharedRow.click();
-    const sharedIntro = desktop.page.getByTestId('shared-bot-intro');
-    await expect(sharedIntro).toBeVisible({ timeout: 15_000 });
-    await expect(sharedIntro).toContainText(COLLEAGUE_SPECIALIST_NAME);
-    await expect(sharedIntro).toContainText(COLLEAGUE_SPECIALIST_DESC);
-    await expect(sharedIntro).toContainText(SHARED_PRIVACY_NOTE);
-    await expect(sharedIntro.locator('[data-shared-bot-start-chat]')).toBeVisible();
-    await expect(sharedIntro.locator('[data-bot-topbar-settings]')).toHaveCount(0);
+    const sharedTopBar = desktop.page.getByTestId('bot-session-top-bar');
+    await expect(sharedTopBar).toContainText(COLLEAGUE_SPECIALIST_NAME, { timeout: 15_000 });
+    await expect(sharedTopBar.locator('[data-bot-topbar-settings]')).toHaveCount(0);
+    await expect(sharedTopBar.locator('[data-bot-topbar-new-chat]')).toHaveCount(0);
+    await expect(desktop.page.getByRole('textbox').first()).toBeVisible({ timeout: 15_000 });
+    await expect(desktop.page.getByRole('tab', { name: 'Tasks' })).toBeVisible();
+    await expect(desktop.page.getByRole('tab', { name: 'Connectors' })).toHaveCount(0);
 
     await openBotRoute(desktop, colleaguePrimary.id);
     await expect(desktop.page.getByTestId('bot-primary-direct-chat-blocked')).toBeVisible({
@@ -203,7 +203,10 @@ test(
 
     // Navigate away and back to confirm cleared colleague messages stay hidden.
     await openBotRoute(desktop, colleagueSpecialist.id);
-    await expect(desktop.page.getByTestId('shared-bot-intro')).toBeVisible({ timeout: 15_000 });
+    await expect(desktop.page.getByTestId('bot-session-top-bar')).toContainText(
+      COLLEAGUE_SPECIALIST_NAME,
+      { timeout: 15_000 }
+    );
     await openBotRoute(desktop, ownPrimary.id);
     await expect(desktop.page.getByTestId('bot-session-top-bar')).toContainText('Atlas Bot', {
       timeout: 15_000,

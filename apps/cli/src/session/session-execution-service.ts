@@ -6,20 +6,16 @@ import {
   isMissingHistoryUserTurn,
   mergeThreadRootsScalar,
   readSessionBotContextKind,
-  readSessionBotId,
   resolveProjectFromSessionMeta,
-  verifyWorkspaceBotOwnership,
-  type MemoryBinding,
 } from '@lody/shared';
 import {
   assertBotSessionExecutionAccess,
-  readWorkspaceBotByIdFromRepo,
-  readWorkspaceBotForSession,
   resolveBotSessionBootstrap,
   resolveEffectiveTurnMemoryBinding,
   type BotConnectedChannelsReader,
   type MemoryBootstrapReader,
 } from '@/bot/bot-catalog';
+import { resolveBotToolsExposureForSession } from '@/bot/bot-tools-policy';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
 import {
   providerBindingFingerprint,
@@ -2520,6 +2516,18 @@ export class SessionExecutionService {
         (await wait(this.deps.workspaceDocument.getOrCreateSessionDoc(options.sessionId)));
       preparedDoc = sessionDoc;
       if (
+        runtime.invocation?.requesterUserId &&
+        runtime.invocation.requesterUserId !== options.userId
+      ) {
+        return (
+          (await rejectBeforeProviderSubmission()) ??
+          (await rejectAndPromote(
+            'unsupported',
+            'A different user is speaking, so this message needs a new turn.'
+          ))
+        );
+      }
+      if (
         isAgentIdentityDifferent({
           base: runtime.session.getAgentIdentity?.(),
           candidate: options.inputConfig,
@@ -3382,35 +3390,6 @@ export class SessionExecutionService {
     } finally {
       span.end({ outcome });
     }
-  }
-
-  private async readEffectiveSessionMemory(
-    workspaceId: WorkspaceId,
-    meta: Pick<SessionMeta, 'id' | 'bot'> | null | undefined,
-    explicitMemory: MemoryBinding | undefined
-  ): Promise<MemoryBinding | undefined> {
-    const isBot = isBotSession(meta);
-    const isCollabRequest = readSessionBotContextKind(meta) === 'collab_request';
-    if (!isBot || (!isCollabRequest && explicitMemory !== undefined)) {
-      return resolveEffectiveTurnMemoryBinding({
-        isBot,
-        isCollabRequest: false,
-        explicitMemory,
-        defaultMemory: undefined,
-      });
-    }
-    const botId = readSessionBotId(meta);
-    const bot = botId
-      ? await readWorkspaceBotByIdFromRepo(this.deps.workspaceDocument.repo, workspaceId, botId)
-      : await readWorkspaceBotForSession(this.deps.workspaceDocument.repo, workspaceId, meta);
-    const defaultMemory =
-      bot && verifyWorkspaceBotOwnership(bot, workspaceId) ? bot.memory : undefined;
-    return resolveEffectiveTurnMemoryBinding({
-      isBot: true,
-      isCollabRequest,
-      explicitMemory,
-      defaultMemory,
-    });
   }
 
   /**
@@ -9609,35 +9588,40 @@ export class SessionExecutionService {
             });
           });
           if (authorizedIds) authorized = { ids: authorizedIds, meta: scopedMeta };
+          const verifyBotTurnAccess = (meta: SessionMeta | undefined) =>
+            self
+              .tryPromise(() =>
+                assertBotSessionExecutionAccess(
+                  self.deps.workspaceDocument.repo,
+                  message.workspaceId,
+                  meta,
+                  userId,
+                  {
+                    cliType: acpSessionConfig.cliType ?? meta?.cliType,
+                    agentType: acpSessionConfig.agentType ?? meta?.agentType,
+                  }
+                )
+              )
+              .pipe(
+                Effect.map((bot) => ({ ok: true as const, bot })),
+                Effect.catch((error) =>
+                  Effect.succeed({ ok: false as const, error: formatErrorMessage(error) })
+                )
+              );
           const botAccessMeta =
             scopedMeta ?? (yield* self.tryPromise(() => sessionDoc.getMetaState()));
-          const botAccessFailure = yield* self
-            .tryPromise(() =>
-              assertBotSessionExecutionAccess(
-                self.deps.workspaceDocument.repo,
-                message.workspaceId,
-                botAccessMeta,
-                userId,
-                {
-                  cliType: acpSessionConfig.cliType ?? botAccessMeta?.cliType,
-                  agentType: acpSessionConfig.agentType ?? botAccessMeta?.agentType,
-                }
-              )
-            )
-            .pipe(
-              Effect.as<string | null>(null),
-              Effect.catch((error) => Effect.succeed(formatErrorMessage(error)))
-            );
-          if (botAccessFailure) {
-            self.deps.logger.warn(`[${sessionId}] ${botAccessFailure}`);
+          const botAccessResult = yield* verifyBotTurnAccess(botAccessMeta);
+          if (!botAccessResult.ok) {
+            self.deps.logger.warn(`[${sessionId}] ${botAccessResult.error}`);
             return yield* self.recordKnownChatFailureAndHaltEffect({
               sessionId,
               sessionDoc,
               userTurnId: executionUserTurnId,
               reason: 'machine_access_denied',
-              message: botAccessFailure,
+              message: botAccessResult.error,
             });
           }
+          let verifiedTurnBot = botAccessResult.bot;
           yield* self.tryPromise(() => self.acquireParentAdmission(ctx.runtime, sessionDoc));
           const memoryPressureResult = yield* self.tryPromise(() =>
             self.evictForTurnStart(sessionId)
@@ -9677,6 +9661,21 @@ export class SessionExecutionService {
               const currentMeta =
                 (!refreshMeta ? scopedMeta : undefined) ??
                 (yield* self.tryPromise(() => sessionDoc.getMetaState()));
+              const isBot = isBotSession(currentMeta);
+              if (refreshMeta && isBot) {
+                const recheck = yield* verifyBotTurnAccess(currentMeta);
+                if (!recheck.ok) {
+                  self.deps.logger.warn(`[${sessionId}] ${recheck.error}`);
+                  return yield* self.recordKnownChatFailureAndHaltEffect({
+                    sessionId,
+                    sessionDoc,
+                    userTurnId: executionUserTurnId,
+                    reason: 'machine_access_denied',
+                    message: recheck.error,
+                  });
+                }
+                verifiedTurnBot = recheck.bot;
+              }
               const identityMismatch = shouldRetireMountedSessionForAgentIdentity({
                 mountedIdentity: mounted.getAgentIdentity?.(),
                 mountedAcpSessionId: mounted.acpSessionId,
@@ -9688,20 +9687,27 @@ export class SessionExecutionService {
                 resolvePendingAgentSwitchHandover(currentMeta)
               );
               const mountedMemory = mounted.getMemoryBinding?.() ?? null;
-              const effectiveMemory = yield* self.tryPromise(() =>
-                self.readEffectiveSessionMemory(
-                  message.workspaceId,
-                  currentMeta,
-                  acpSessionConfig.memory
-                )
-              );
+              const effectiveMemory = resolveEffectiveTurnMemoryBinding({
+                isBot,
+                isCollabRequest:
+                  isBot && readSessionBotContextKind(currentMeta) === 'collab_request',
+                explicitMemory: acpSessionConfig.memory,
+                defaultMemory: isBot ? verifiedTurnBot?.memory : undefined,
+              });
               const memoryChanged =
                 (mountedMemory?.providerId ?? null) !== (effectiveMemory?.providerId ?? null) ||
                 (mountedMemory?.memoryId ?? null) !== (effectiveMemory?.memoryId ?? null);
+              const botToolsChanged = Boolean(
+                isBot &&
+                typeof mounted.getExposeBotTools === 'function' &&
+                mounted.getExposeBotTools() !==
+                  resolveBotToolsExposureForSession(currentMeta, verifiedTurnBot, userId)
+              );
               const nonIdentityReconfigure = Boolean(
                 self.quarantinedSessions.has(mounted) ||
                 self.deps.sessionManager.pluginToolMountExpired?.(mounted) ||
                 memoryChanged ||
+                botToolsChanged ||
                 (yield* self.tryPromise(() =>
                   self.hasMcpConfigurationChanged(mounted, acpSessionConfig, userId)
                 ))

@@ -10128,7 +10128,7 @@
   "bot.specialist.visibilityPrivateHint": "默认私密，仅你本人与你的主 Bot 可向它派发任务。",
   "bot.specialist.visibilityPrivateTitle": "仅自己可用",
   "bot.specialist.visibilitySectionLabel": "可见与使用范围",
-  "bot.specialist.visibilityWorkspaceHint": "展示在同事的「团队共享 Bot」分组中，每位成员拥有各自独立的私密对话。",
+  "bot.specialist.visibilityWorkspaceHint": "展示在同事的「团队共享 Bot」分组中，整个团队共享同一个对话线程。",
   "bot.specialist.visibilityWorkspaceTitle": "团队共享",
   "bot.specialist.wizard.optionalToolsLabel": "MCP 与 Skills（可选）",
   "bot.specialist.wizard.presetsLabel": "快捷模板（可选）",

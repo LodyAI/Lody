@@ -10129,7 +10129,7 @@
   "bot.specialist.visibilityPrivateHint": "Private by default. Only you and your primary Bot can dispatch work here.",
   "bot.specialist.visibilityPrivateTitle": "Private",
   "bot.specialist.visibilitySectionLabel": "Who can use this Bot",
-  "bot.specialist.visibilityWorkspaceHint": "Visible under Team Bots for teammates. Each member gets their own private chat.",
+  "bot.specialist.visibilityWorkspaceHint": "Visible under Team Bots for teammates. Everyone shares the same conversation thread.",
   "bot.specialist.visibilityWorkspaceTitle": "Team Shared",
   "bot.specialist.wizard.optionalToolsLabel": "MCP & Skills (Optional)",
   "bot.specialist.wizard.presetsLabel": "Quick-start templates (optional)",

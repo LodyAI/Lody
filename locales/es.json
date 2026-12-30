@@ -10132,7 +10132,7 @@
   "bot.specialist.visibilityPrivateHint": "Privado por defecto. Solo tú y tu Bot principal podéis asignarle tareas.",
   "bot.specialist.visibilityPrivateTitle": "Privado",
   "bot.specialist.visibilitySectionLabel": "Quién puede usar este Bot",
-  "bot.specialist.visibilityWorkspaceHint": "Visible en Bots del equipo para compañeros. Cada miembro tiene su propio chat privado.",
+  "bot.specialist.visibilityWorkspaceHint": "Visible en Bots del equipo para compañeros. Todo el equipo comparte el mismo hilo de conversación.",
   "bot.specialist.visibilityWorkspaceTitle": "Compartido con el equipo",
   "bot.specialist.wizard.optionalToolsLabel": "MCP y Skills (Opcional)",
   "bot.specialist.wizard.presetsLabel": "Plantillas rápidas (opcional)",

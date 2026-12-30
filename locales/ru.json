@@ -10278,7 +10278,7 @@
   "bot.specialist.visibilityPrivateHint": "По умолчанию приватный. Задачи можете ставить только вы и ваш главный Bot.",
   "bot.specialist.visibilityPrivateTitle": "Приватный",
   "bot.specialist.visibilitySectionLabel": "Кто может использовать бота",
-  "bot.specialist.visibilityWorkspaceHint": "Отображается у коллег в «Командные боты». У каждого участника свой личный чат.",
+  "bot.specialist.visibilityWorkspaceHint": "Отображается у коллег в «Командные боты». Вся команда общается в одной общей ветке.",
   "bot.specialist.visibilityWorkspaceTitle": "Доступен команде",
   "bot.specialist.wizard.optionalToolsLabel": "MCP и Skills (необязательно)",
   "bot.specialist.wizard.presetsLabel": "Быстрые шаблоны (необязательно)",

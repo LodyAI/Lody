@@ -132,7 +132,7 @@ const buildBoard = (items: Record<string, BotWorkItemDoc>) =>
     sessions,
     childSessionsByParent: buildChildSessionsByParent(sessions),
     coordinatorSessionId: coordinatorId,
-    currentUserId: 'user-1',
+    sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
     liveSessionStatuses: liveStatuses,
     sendStates: {},
     workItems: items,
