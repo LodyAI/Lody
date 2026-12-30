@@ -4,6 +4,7 @@ import {
   BOT_INBOX_PRIORITY_MIN,
   applyAgentInboxMutation,
   applyHumanInboxAction,
+  canonicalInboxPrKey,
   createAgentInboxCardDoc,
   escalateInboxEffort,
   getServerNow,
@@ -186,6 +187,24 @@ export class BotInboxService {
         if (!input.kind) throw new Error('kind is required for create');
         if (!input.title?.trim()) throw new Error('title is required for create');
         const { sourceSessionId, sourceTurnId, botId } = this.resolveContext(context);
+        const prKey = input.subject ? canonicalInboxPrKey({ subject: input.subject }) : null;
+        if (prKey) {
+          const existingCards = await readBotInboxCardsFromRepo(
+            this.deps.manager.repo,
+            this.deps.workspaceId,
+            this.deps.userId
+          );
+          const existing = Object.values(existingCards).find(
+            (card) =>
+              (card.status === 'active' || card.status === 'snoozed') &&
+              canonicalInboxPrKey(card) === prKey
+          );
+          if (existing) {
+            throw new Error(
+              `an open Inbox card already exists for this pull request: ${existing.id}`
+            );
+          }
+        }
         const cardId = randomUUID();
         const effort = escalateInboxEffort({
           kind: input.kind,

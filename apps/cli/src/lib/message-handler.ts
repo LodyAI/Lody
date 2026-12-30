@@ -5703,6 +5703,7 @@ export class MessageHandler {
     this.botRuntime = new BotRuntimeService({
       machineId: this.machineId,
       workspaceId: this.workspaceId,
+      userId: this.userId,
       workspaceDocument: this.workspaceDocument,
       operationCoordinator: this.operationCoordinator,
       logger: this.logger,

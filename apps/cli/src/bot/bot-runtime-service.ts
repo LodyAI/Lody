@@ -29,6 +29,7 @@ import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { getAliveDocMeta } from '@/lib/loro/repo-existence';
 import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
 import { buildChildTurnWatchdogSnapshot, BotChildWatchdog } from '@/bot/bot-child-watchdog';
+import { BotInboxSweep } from '@/bot/bot-inbox-sweep';
 import type { LodyOperationCoordinator } from '@/orchestration/operation-coordinator';
 import { createSessionBackend } from '@/session/session-backend';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -44,6 +45,7 @@ interface BotTurnPromptHeaders {
 interface BotRuntimeServiceDeps {
   readonly machineId: MachineId;
   readonly workspaceId: WorkspaceId;
+  readonly userId?: string;
   readonly workspaceDocument: LoroDocumentManager;
   readonly operationCoordinator: LodyOperationCoordinator;
   readonly logger: Logger;
@@ -62,11 +64,22 @@ interface BotRuntimeServiceDeps {
 export class BotRuntimeService {
   private readonly deps: BotRuntimeServiceDeps;
   private readonly childWatchdog: BotChildWatchdog;
+  private inboxSweep?: BotInboxSweep;
   private triggerService?: BotTriggerService;
   private collabRequestService?: BotCollabRequestService;
 
   constructor(deps: BotRuntimeServiceDeps) {
     this.deps = deps;
+    if (deps.userId) {
+      this.inboxSweep = new BotInboxSweep({
+        workspaceId: deps.workspaceId,
+        machineId: deps.machineId,
+        userId: deps.userId,
+        manager: deps.workspaceDocument,
+        logger: deps.logger,
+        enqueueSessionCheck: deps.enqueueSessionCheck,
+      });
+    }
     this.childWatchdog = new BotChildWatchdog({
       machineId: deps.machineId,
       logger: deps.logger,
@@ -139,10 +152,11 @@ export class BotRuntimeService {
 
   start(): void {
     this.childWatchdog.start();
+    this.inboxSweep?.start();
   }
 
   async stop(): Promise<void> {
-    await this.childWatchdog.stop();
+    await Promise.all([this.childWatchdog.stop(), this.inboxSweep?.stop()]);
   }
 
   setTriggers(service: BotTriggerService | undefined): void {
