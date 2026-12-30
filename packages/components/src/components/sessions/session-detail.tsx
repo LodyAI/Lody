@@ -1358,6 +1358,42 @@ function SessionChatSurface({
   );
 }
 
+/**
+ * Isolates left-sidebar visibility and macOS titlebar inset subscriptions so
+ * toggling the navigation sidebar only re-renders the tab bar instead of the
+ * enclosing `SessionDetail` tree.
+ */
+function SessionDetailTopBar({
+  hostBotId,
+  xstyle,
+  ...tabBarProps
+}: Omit<Parameters<typeof SessionTabBar>[0], 'leftSlot'> & {
+  hostBotId?: string | null;
+}) {
+  const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
+  const hasMacOSTitlebarInset = useMacWindowControlsOverPage();
+  const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
+  const leftSidebarExpandButton = isLeftSidebarHidden ? (
+    <SidebarHistoryControls onToggleSidebar={() => showNavigationSidebar()} />
+  ) : null;
+  return (
+    <SessionTabBar
+      {...tabBarProps}
+      leftSlot={
+        hostBotId ? (
+          <>
+            {leftSidebarExpandButton}
+            <BotHostCrumb botId={hostBotId} />
+          </>
+        ) : (
+          leftSidebarExpandButton
+        )
+      }
+      xstyle={[xstyle, isLeftSidebarHidden && hasMacOSTitlebarInset && detailStyles.topBarMacInset]}
+    />
+  );
+}
+
 const SessionDetail = ({
   sessionId,
   urlTab,
@@ -1389,7 +1425,6 @@ const SessionDetail = ({
   const isZenLayoutMode = useAtomValue(zenLayoutModeAtom);
   const setZenLayoutMode = useSetAtom(zenLayoutModeAtom);
   const hidesBillingUi = isMobile || isNativeAppShell();
-  const hasMacOSTitlebarInset = useMacWindowControlsOverPage();
   const { openSettings } = useOpenSettings();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
@@ -1670,9 +1705,6 @@ const SessionDetail = ({
   const workspaceSlug = routeTargetWorkspaceSlug ?? atomWorkspaceSlug;
   const pendingSessionLink = useAtomValue(pendingSessionLinkAtom);
   const clearPendingSessionLink = useSetAtom(pendingSessionLinkAtom);
-  // Hidden sidebar and no pinned Today in front: this page owns the window's left edge.
-  const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
-  const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
   const exportAllowed = useWorkspaceFeature('export');
   const previewAllowed = useWorkspaceFeature('remote-preview');
   const runtimeInitializing = useAtomValue(runtimeInitializingAtom);
@@ -9182,11 +9214,6 @@ const SessionDetail = ({
     ? { main: 64, sidebar: 36 }
     : { main: 56, sidebar: 44 };
 
-  // The hidden sidebar's own header controls: Toggle, Back and Forward.
-  const leftSidebarExpandButton = isLeftSidebarHidden ? (
-    <SidebarHistoryControls onToggleSidebar={() => showNavigationSidebar()} />
-  ) : null;
-
   const desktopHeaderToolbar = (
     <>
       <BotFollowingButton session={activeSession} />
@@ -9206,7 +9233,7 @@ const SessionDetail = ({
       ? { ...activeSession, isTabClosed: false }
       : activeSession;
   const tabBar = (
-    <SessionTabBar
+    <SessionDetailTopBar
       variant="session"
       parentSession={tabBarParentSession}
       childSessions={visibleChildSessions}
@@ -9221,21 +9248,11 @@ const SessionDetail = ({
       onTabRestore={handleTabRestore}
       onTabReorder={handleSessionTabReorder}
       onMentionSession={handleInsertDroppedSessionMention}
-      leftSlot={
-        hostBotId ? (
-          <>
-            {leftSidebarExpandButton}
-            <BotHostCrumb botId={hostBotId} />
-          </>
-        ) : (
-          leftSidebarExpandButton
-        )
-      }
+      hostBotId={hostBotId}
       rightSlot={desktopHeaderToolbar}
       xstyle={[
         detailStyles.topBarHeight,
         detailStyles.parentActiveScope,
-        isLeftSidebarHidden && hasMacOSTitlebarInset && detailStyles.topBarMacInset,
         // The macOS traffic lights sit over the LEFT sidebar (or, when it is
         // collapsed, over the horizontally-cleared `pl-[4.5rem]` gap below),
         // never over this top bar. The row begins below WorkspaceCard's thin

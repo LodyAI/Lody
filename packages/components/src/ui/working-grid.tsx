@@ -10,6 +10,10 @@ import {
 import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { useResolvedTheme } from '@/theme-provider';
+import {
+  isSidebarLayoutTransitioning,
+  subscribeSidebarLayoutTransition,
+} from '@/lib/sidebar-layout-transition';
 
 import {
   crestDelayMs,
@@ -24,7 +28,12 @@ import {
 export type { WorkingGridDirection } from './working-grid-sea';
 
 const styles = stylex.create({
-  root: { position: 'relative', display: 'inline-block', flexShrink: 0 },
+  root: {
+    position: 'relative',
+    display: 'inline-block',
+    flexShrink: 0,
+    contain: 'layout style paint',
+  },
   tile: { position: 'absolute', display: 'block' },
   face: { display: 'block', width: '100%', height: '100%', backgroundColor: 'currentColor' },
 });
@@ -112,21 +121,46 @@ const clamp01 = (value: number) => Math.min(Math.max(value, 0), 1);
 
 // The sidebar can contain many running sessions. Observe them with one viewport
 // observer so only marks that can be seen allocate their tile animations.
+// While the desktop sidebar is mid-slide, buffer intersection churn and release
+// WAAPI compositor layers so Blink doesn't run Layerize across ~100+ layers per frame.
 const visibleMarks = new Map<Element, (visible: boolean) => void>();
+const deferredVisibility = new Map<Element, boolean>();
 let visibilityObserver: IntersectionObserver | null = null;
+let unsubscribeObserverTransition: (() => void) | null = null;
+
+function flushDeferredVisibility() {
+  if (deferredVisibility.size === 0) return;
+  const pending = Array.from(deferredVisibility.entries());
+  deferredVisibility.clear();
+  for (const [target, isVisible] of pending) {
+    visibleMarks.get(target)?.(isVisible);
+  }
+}
 
 function observeWorkingGrid(element: Element, onVisibleChange: (visible: boolean) => void) {
   visibilityObserver ??= new IntersectionObserver((entries) => {
+    if (isSidebarLayoutTransitioning()) {
+      for (const entry of entries) {
+        deferredVisibility.set(entry.target, entry.isIntersecting);
+      }
+      return;
+    }
     for (const entry of entries) visibleMarks.get(entry.target)?.(entry.isIntersecting);
+  });
+  unsubscribeObserverTransition ??= subscribeSidebarLayoutTransition((transitioning) => {
+    if (!transitioning) flushDeferredVisibility();
   });
   visibleMarks.set(element, onVisibleChange);
   visibilityObserver.observe(element);
   return () => {
     visibilityObserver?.unobserve(element);
     visibleMarks.delete(element);
+    deferredVisibility.delete(element);
     if (visibleMarks.size === 0) {
       visibilityObserver?.disconnect();
       visibilityObserver = null;
+      unsubscribeObserverTransition?.();
+      unsubscribeObserverTransition = null;
     }
   };
 }
@@ -265,118 +299,153 @@ export function WorkingGrid({
     if (!visible || !root || typeof root.animate !== 'function') return undefined;
     if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return undefined;
 
-    const rect = root.getBoundingClientRect();
-    const [scrollX, scrollY] = scrollOffset(root);
-    const placement = { left: rect.left + scrollX, top: rect.top + scrollY, size, rowPitch };
-    const tempo = speed > 0 ? speed : 1;
-    const animations: Animation[] = [];
-    const play = (
-      element: HTMLElement,
-      keyframes: Keyframe[],
-      wave: WorkingGridWave,
-      phase: number
-    ) => {
-      const duration = wave.periodMs / tempo;
-      const animation = element.animate(keyframes, {
-        duration,
-        iterations: Infinity,
-        delay: crestDelayMs(phase, duration),
-      });
-      // Pin every loop to the document timeline's zero so marks mounted at
-      // different moments sample the same sea.
-      animation.startTime = 0;
-      animations.push(animation);
+    let animations: Animation[] = [];
+    const stopAnimations = () => {
+      if (animations.length === 0) return;
+      for (const animation of animations) animation.cancel();
+      animations = [];
     };
 
-    const relativeMin = minScale / clamp01(maxScale);
-    const vanishing = scale !== 'none' && relativeMin <= 0;
+    const startAnimations = () => {
+      if (animations.length > 0 || !root.isConnected) return;
+      const rect = root.getBoundingClientRect();
+      const [scrollX, scrollY] = scrollOffset(root);
+      const placement = { left: rect.left + scrollX, top: rect.top + scrollY, size, rowPitch };
+      const tempo = speed > 0 ? speed : 1;
+      const play = (
+        element: HTMLElement,
+        keyframes: Keyframe[],
+        wave: WorkingGridWave,
+        phase: number
+      ) => {
+        const duration = wave.periodMs / tempo;
+        const animation = element.animate(keyframes, {
+          duration,
+          iterations: Infinity,
+          delay: crestDelayMs(phase, duration),
+        });
+        // Pin every loop to the document timeline's zero so marks mounted at
+        // different moments sample the same sea.
+        animation.startTime = 0;
+        animations.push(animation);
+      };
 
-    if (waves === 1) {
-      // The main wave carries most of the range on the outer layer; an optional
-      // small ripple (another direction and period) on the inner layer adds
-      // interference. The ripple's trough is divided out of the main wave's so
-      // their product still bottoms out at minScale / minOpacity.
-      const share = clamp01(ripple);
-      const rippleScaleLow = scale === 'none' ? null : 1 - share;
-      const rippleOpacityLow = opacityRatio < 1 ? 1 - share * (1 - opacityRatio) : null;
-      const mainOpacityLow =
-        rippleOpacityLow == null ? null : clamp01(opacityRatio / rippleOpacityLow);
-      const mainFrames = vanishing
-        ? vanishingKeyframes(relativeMin, mainOpacityLow)
-        : loopKeyframes(
-            rippleScaleLow == null ? null : clamp01(relativeMin / rippleScaleLow),
-            mainOpacityLow
-          );
-      const rippleFrames =
-        share > 0 && !vanishing ? loopKeyframes(rippleScaleLow, rippleOpacityLow) : null;
-      if (mainFrames) {
-        const [main, small] = workingGridWaves(direction);
+      const relativeMin = minScale / clamp01(maxScale);
+      const vanishing = scale !== 'none' && relativeMin <= 0;
+
+      if (waves === 1) {
+        // The main wave carries most of the range on the outer layer; an optional
+        // small ripple (another direction and period) on the inner layer adds
+        // interference. The ripple's trough is divided out of the main wave's so
+        // their product still bottoms out at minScale / minOpacity.
+        const share = clamp01(ripple);
+        const rippleScaleLow = scale === 'none' ? null : 1 - share;
+        const rippleOpacityLow = opacityRatio < 1 ? 1 - share * (1 - opacityRatio) : null;
+        const mainOpacityLow =
+          rippleOpacityLow == null ? null : clamp01(opacityRatio / rippleOpacityLow);
+        const mainFrames = vanishing
+          ? vanishingKeyframes(relativeMin, mainOpacityLow)
+          : loopKeyframes(
+              rippleScaleLow == null ? null : clamp01(relativeMin / rippleScaleLow),
+              mainOpacityLow
+            );
+        const rippleFrames =
+          share > 0 && !vanishing ? loopKeyframes(rippleScaleLow, rippleOpacityLow) : null;
+        if (mainFrames) {
+          const [main, small] = workingGridWaves(direction);
+          for (const outer of root.querySelectorAll<HTMLElement>('[data-working-grid-tile]')) {
+            const [x, y] = tileSeaPoint(
+              placement,
+              Number(outer.dataset.col),
+              Number(outer.dataset.row)
+            );
+            play(outer, mainFrames, main, wavePhase(main, x, y, wavelength));
+            const inner = outer.firstElementChild;
+            if (rippleFrames && inner instanceof HTMLElement) {
+              play(inner, rippleFrames, small, wavePhase(small, x, y, wavelength));
+            }
+          }
+        }
+        return;
+      }
+
+      // The rhythm: the whole mark's opacity, from the long wave at the mark's centre,
+      // between maxOpacity and its share of the trough.
+      const rhythmLow = opacityRatio ** rhythmShare;
+      const rhythmFrames = loopKeyframes(
+        null,
+        rhythmLow < 1 ? maxOpacity * rhythmLow : null,
+        maxOpacity
+      );
+      if (rhythmFrames) {
+        const [x, y] = tileSeaPoint(placement, 1, 1);
+        play(root, rhythmFrames, WORKING_GRID_RHYTHM, wavePhase(WORKING_GRID_RHYTHM, x, y, 1));
+      }
+
+      // The texture: two stacked layers per tile, one per short wave.
+      const tileOpacityLow = opacityRatio < 1 ? Math.sqrt(opacityRatio ** (1 - rhythmShare)) : null;
+      const opacityLow = tileOpacityLow === 1 ? null : tileOpacityLow;
+      // Above zero the two layers split the range (their product bottoms out at
+      // minScale). At or below zero only the inner layer empties the tile; the outer
+      // one keeps a gentle positive swell. Letting either layer empty it left ≤ 2 of
+      // nine tiles showing ~11% of the time, so whole marks read as idle.
+      const outerFrames = vanishing
+        ? loopKeyframes(VANISH_OUTER_LOW, opacityLow)
+        : loopKeyframes(scale === 'none' ? null : Math.sqrt(clamp01(relativeMin)), opacityLow);
+      const innerFrames = vanishing ? vanishingKeyframes(relativeMin, opacityLow) : outerFrames;
+      if (outerFrames && innerFrames) {
+        const crossing = workingGridWaves(direction);
         for (const outer of root.querySelectorAll<HTMLElement>('[data-working-grid-tile]')) {
+          const inner = outer.firstElementChild;
+          if (!(inner instanceof HTMLElement)) continue;
           const [x, y] = tileSeaPoint(
             placement,
             Number(outer.dataset.col),
             Number(outer.dataset.row)
           );
-          play(outer, mainFrames, main, wavePhase(main, x, y, wavelength));
-          const inner = outer.firstElementChild;
-          if (rippleFrames && inner instanceof HTMLElement) {
-            play(inner, rippleFrames, small, wavePhase(small, x, y, wavelength));
-          }
+          [outer, inner].forEach((layer, index) => {
+            const wave = crossing[index];
+            play(
+              layer,
+              index === 0 ? outerFrames : innerFrames,
+              wave,
+              wavePhase(wave, x, y, wavelength)
+            );
+          });
         }
       }
-      return () => {
-        animations.forEach((animation) => animation.cancel());
-      };
+    };
+
+    if (!isSidebarLayoutTransitioning()) {
+      startAnimations();
     }
 
-    // The rhythm: the whole mark's opacity, from the long wave at the mark's centre,
-    // between maxOpacity and its share of the trough.
-    const rhythmLow = opacityRatio ** rhythmShare;
-    const rhythmFrames = loopKeyframes(
-      null,
-      rhythmLow < 1 ? maxOpacity * rhythmLow : null,
-      maxOpacity
-    );
-    if (rhythmFrames) {
-      const [x, y] = tileSeaPoint(placement, 1, 1);
-      play(root, rhythmFrames, WORKING_GRID_RHYTHM, wavePhase(WORKING_GRID_RHYTHM, x, y, 1));
-    }
-
-    // The texture: two stacked layers per tile, one per short wave.
-    const tileOpacityLow = opacityRatio < 1 ? Math.sqrt(opacityRatio ** (1 - rhythmShare)) : null;
-    const opacityLow = tileOpacityLow === 1 ? null : tileOpacityLow;
-    // Above zero the two layers split the range (their product bottoms out at
-    // minScale). At or below zero only the inner layer empties the tile; the outer
-    // one keeps a gentle positive swell. Letting either layer empty it left ≤ 2 of
-    // nine tiles showing ~11% of the time, so whole marks read as idle.
-    const outerFrames = vanishing
-      ? loopKeyframes(VANISH_OUTER_LOW, opacityLow)
-      : loopKeyframes(scale === 'none' ? null : Math.sqrt(clamp01(relativeMin)), opacityLow);
-    const innerFrames = vanishing ? vanishingKeyframes(relativeMin, opacityLow) : outerFrames;
-    if (outerFrames && innerFrames) {
-      const crossing = workingGridWaves(direction);
-      for (const outer of root.querySelectorAll<HTMLElement>('[data-working-grid-tile]')) {
-        const inner = outer.firstElementChild;
-        if (!(inner instanceof HTMLElement)) continue;
-        const [x, y] = tileSeaPoint(
-          placement,
-          Number(outer.dataset.col),
-          Number(outer.dataset.row)
-        );
-        [outer, inner].forEach((layer, index) => {
-          const wave = crossing[index];
-          play(
-            layer,
-            index === 0 ? outerFrames : innerFrames,
-            wave,
-            wavePhase(wave, x, y, wavelength)
-          );
-        });
+    // Resume on a microtask/frame after transitionend so deferred visibility
+    // updates for now-offscreen marks unmount/cancel first.
+    let resumeFrame: number | null = null;
+    const unsubscribe = subscribeSidebarLayoutTransition((transitioning) => {
+      if (transitioning) {
+        if (resumeFrame !== null) {
+          cancelAnimationFrame(resumeFrame);
+          resumeFrame = null;
+        }
+        stopAnimations();
+        return;
       }
-    }
+      if (typeof requestAnimationFrame === 'undefined') {
+        startAnimations();
+        return;
+      }
+      resumeFrame = requestAnimationFrame(() => {
+        resumeFrame = null;
+        if (!isSidebarLayoutTransitioning()) startAnimations();
+      });
+    });
 
     return () => {
-      animations.forEach((animation) => animation.cancel());
+      unsubscribe();
+      if (resumeFrame !== null) cancelAnimationFrame(resumeFrame);
+      stopAnimations();
     };
   }, [
     visible,

@@ -1902,6 +1902,11 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
         stylex.props(
           stylex.defaultMarker(),
           updatedStyles.row,
+          !isNestedChild &&
+            !isMobile &&
+            (showMetaLine
+              ? updatedStyles.rowContentVisibilityTall
+              : updatedStyles.rowContentVisibilitySnug),
           onSelect ? updatedStyles.clickable : updatedStyles.staticRow,
           sidebarSurface.row,
           showMetaLine ? sidebarSurface.tall : sidebarSurface.snug,
@@ -2512,6 +2517,14 @@ function UpdatedItemRowMenuItems({
 }
 
 const updatedStyles = stylex.create({
+  rowContentVisibilitySnug: {
+    contentVisibility: 'auto',
+    containIntrinsicBlockSize: 'auto 28px',
+  },
+  rowContentVisibilityTall: {
+    contentVisibility: 'auto',
+    containIntrinsicBlockSize: 'auto 46px',
+  },
   swipeRoot: { borderRadius: 'var(--radius-md)' },
   swipeContent: { backgroundColor: 'hsl(var(--sidebar) / 1)' },
   skeletonSpacing: { marginBottom: { default: themeSpace[4], ':last-child': 0 } },

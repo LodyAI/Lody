@@ -1,12 +1,14 @@
 import { control } from '@lody/ui/tokens/scales.stylex';
 import { themeSpace as appSpace } from '../style/theme-scale.stylex';
-import { type ReactNode, useSyncExternalStore } from 'react';
+import { type ReactNode, memo, useSyncExternalStore } from 'react';
+import { useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { Kbd } from '@lody/ui/kbd';
 import { Tooltip } from '@lody/ui/tooltip';
 import { cn } from '@lody/views/lib/cn';
+import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
 import { commands, formatKeyBinding, type ShortcutCommandId } from '@/lib/commands';
 import { CuidaSidebarExpandOutline } from './icons/cuida-sidebar-expand-outline';
 import { sidebarSurface } from './sidebar-surface';
@@ -187,6 +189,24 @@ export function SidebarHistoryControls({
     </Tooltip.Provider>
   );
 }
+
+/**
+ * Leaf subscriber for the hidden-sidebar expand + Back/Forward controls.
+ * Keeps `mainPageAtWindowEdgeAtom` out of large page roots (`SessionDetail`,
+ * `ChatLanding`) so Cmd+B never re-renders the whole conversation or landing tree.
+ */
+export const CollapsedSidebarHistoryControls = memo(function CollapsedSidebarHistoryControls({
+  className,
+}: {
+  className?: string;
+}) {
+  const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
+  const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
+  if (!isLeftSidebarHidden) return null;
+  return (
+    <SidebarHistoryControls onToggleSidebar={() => showNavigationSidebar()} className={className} />
+  );
+});
 
 const themeStyles = stylex.create({
   row: { display: 'flex', alignItems: 'center', gap: appSpace[1.5] },

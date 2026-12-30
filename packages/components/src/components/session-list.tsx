@@ -164,7 +164,22 @@ export type { PrDisplayStatus, PrStatus };
  */
 const GROUP_HOVER = ':is(:where(.group):hover *)';
 const rowStyles = stylex.create({
-  treeGroup: { display: 'flex', minWidth: 0, flexDirection: 'column', gap: '1px' },
+  treeGroup: {
+    display: 'flex',
+    minWidth: 0,
+    flexDirection: 'column',
+    gap: '1px',
+    contentVisibility: 'auto',
+    containIntrinsicBlockSize: 'auto 56px',
+  },
+  rowContentVisibilitySnug: {
+    contentVisibility: 'auto',
+    containIntrinsicBlockSize: 'auto 28px',
+  },
+  rowContentVisibilityTall: {
+    contentVisibility: 'auto',
+    containIntrinsicBlockSize: 'auto 46px',
+  },
   treeGroupGutter: { position: 'relative', paddingBottom: '1px', marginBottom: '-1px' },
   swipeRoot: { borderRadius: 'var(--radius-md)' },
   swipeContent: { backgroundColor: 'hsl(var(--sidebar) / 1)' },
@@ -1506,6 +1521,11 @@ const SessionGroupRow = memo(function SessionGroupRow({
           sidebarSurface.row,
           rowStyles.rowBox,
           showMetaLine ? sidebarSurface.tall : sidebarSurface.snug,
+          !openedByTreeSlot &&
+            !isMobile &&
+            (showMetaLine
+              ? rowStyles.rowContentVisibilityTall
+              : rowStyles.rowContentVisibilitySnug),
           showSelectedState
             ? sidebarSurface.selected
             : isSelectable && !isMobile && sidebarSurface.hover,
