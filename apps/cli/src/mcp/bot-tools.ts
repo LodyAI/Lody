@@ -389,6 +389,13 @@ const BotSendMessageCardInputSchema = z
       .describe(
         '1-4 predicted next-step or decision options in the user language. Put the recommended choice first with tone: "primary" and include a 1-sentence description on each option; the user can type directly in the chat input for any other instructions.'
       ),
+    attachments: z
+      .array(BotInboxAttachmentSchema)
+      .max(6)
+      .optional()
+      .describe(
+        "up to 6 screenshots, chaptered test recordings, or files the user explicitly requested that show the work behind this ask. A report or write-up of findings (yours or a child's) is never an attachment unless the user asked for the file, even when it already exists: put key findings in details and leave CI on the PR status bar. Pass [] on update to clear"
+      ),
   })
   .strict();
 
@@ -1314,6 +1321,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
           title: normalizedCard.title,
           ...(normalizedCard.summary ? { summary: normalizedCard.summary } : {}),
           options: botCardActionsToInboxOptions(normalizedCard.actions, normalizedCard.kind),
+          ...(output.card?.attachments?.length ? { attachments: output.card.attachments } : {}),
           priority: 0,
           isBlocking: cardKind === 'decision' || cardKind === 'review_ready',
           urgency: 'important',
