@@ -118,6 +118,8 @@ export const ELECTRON_TEST_GROUPS = [
       'src/renderer/src/next/proposal-api.test.mjs',
       'src/renderer/src/next/quotes.test.mjs',
       'src/renderer/src/next/schedule-api.test.mjs',
+      'src/renderer/src/next/bots-api.test.mjs',
+      'src/renderer/src/next/workflow-api.test.mjs',
       'src/renderer/src/next/interaction-api.test.mjs',
       'src/renderer/src/app-server-terminal-files.test.mjs',
       'src/renderer/renderer-csp.test.mjs',

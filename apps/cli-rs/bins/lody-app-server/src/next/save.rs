@@ -59,12 +59,30 @@ pub(super) struct SaveBinding {
     format: Option<CodeCollabTextFormat>,
 }
 
+#[derive(Clone)]
+struct ExpectedSave {
+    base_digest: String,
+    new_digest: String,
+    raw_bytes: u64,
+}
+
 impl SaveBinding {
     fn matches_owner(&self, owner: &Owner, session_id: &SessionId) -> bool {
         self.owner_user_id == owner.user.0
             && self.workspace_id == owner.ws.0
             && self.machine_id == owner.machine.0
             && &self.session_id == session_id
+    }
+
+    fn matches_status_context(
+        &self,
+        root_id: &str,
+        host_instance: &str,
+        capability_generation: u64,
+    ) -> bool {
+        self.root_id == root_id
+            && self.host_instance == host_instance
+            && self.capability_generation == capability_generation
     }
 }
 
@@ -75,10 +93,18 @@ enum SavePhase {
     },
     Committing {
         upload_id: Option<String>,
+        expected: Option<ExpectedSave>,
     },
     Unknown {
         upload_id: Option<String>,
+        expected: Option<ExpectedSave>,
     },
+}
+
+enum RecordUploadOutcome {
+    Proceed,
+    AbortedInFlight,
+    Cleared,
 }
 
 struct SaveRecord {
@@ -113,6 +139,7 @@ pub(super) struct AbortTarget {
     pub save_id: String,
     pub binding: SaveBinding,
     pub upload_id: String,
+    expected: Option<ExpectedSave>,
 }
 
 /// Private per-connection staging table binding each `saveId` to its verified
@@ -141,6 +168,55 @@ impl SaveSessions {
         }
         if matches!(rec.phase, SavePhase::Unknown { .. }) {
             inner.entries.remove(save_id);
+        }
+    }
+
+    /// Rejects cross-owner/session or mismatched-context status probes against
+    /// a save tracked on this connection. Unseen `saveId`s pass through so a
+    /// reconnected window can still reconcile against the durable daemon ledger.
+    pub(super) fn verify_status_binding(
+        &self,
+        owner: &Owner,
+        session_id: &SessionId,
+        save_id: &str,
+        root_id: &str,
+        host_instance: &str,
+        capability_generation: u64,
+    ) -> Result<(), Error> {
+        let inner = self.inner.lock();
+        let Some(rec) = inner.entries.get(save_id) else {
+            return Ok(());
+        };
+        if !rec.binding.matches_owner(owner, session_id) {
+            return Err(Error::Unauthorized);
+        }
+        if !rec
+            .binding
+            .matches_status_context(root_id, host_instance, capability_generation)
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    /// Prevents a direct `save` call from bypassing an active or unconfirmed
+    /// multipart save sharing the same `saveId` on this connection.
+    pub(super) fn ensure_not_conflicting(
+        &self,
+        owner: &Owner,
+        session_id: &SessionId,
+        save_id: &str,
+    ) -> Result<(), Error> {
+        let inner = self.inner.lock();
+        let Some(rec) = inner.entries.get(save_id) else {
+            return Ok(());
+        };
+        if !rec.binding.matches_owner(owner, session_id) {
+            return Err(Error::Unauthorized);
+        }
+        match rec.phase {
+            SavePhase::Staging { .. } | SavePhase::Committing { .. } => Err(Error::Busy),
+            SavePhase::Unknown { .. } => Err(Error::Unconfirmed),
         }
     }
 
@@ -286,7 +362,10 @@ impl SaveSessions {
             SavePhase::Committing { .. } => return Err(Error::Busy),
             SavePhase::Unknown { .. } => return Err(Error::Unconfirmed),
         };
-        rec.phase = SavePhase::Committing { upload_id: None };
+        rec.phase = SavePhase::Committing {
+            upload_id: None,
+            expected: None,
+        };
         let binding = rec.binding.clone();
         inner.total_bytes = inner.total_bytes.saturating_sub(bytes);
 
@@ -314,57 +393,99 @@ impl SaveSessions {
             return Err(Error::InvalidRequest);
         }
         let mut inner = self.inner.lock();
-        let Some(rec) = inner.entries.get(save_id) else {
+        let Some(rec) = inner.entries.get_mut(save_id) else {
             return Ok(AbortAction::Missing);
         };
         if !rec.binding.matches_owner(owner, session_id) {
             return Err(Error::Unauthorized);
         }
-        let Some(removed) = inner.entries.remove(save_id) else {
-            return Ok(AbortAction::Missing);
-        };
-        match removed.phase {
-            SavePhase::Staging { bytes, .. } => {
-                inner.total_bytes = inner.total_bytes.saturating_sub(bytes);
-                Ok(AbortAction::ClearedLocal)
+        if let SavePhase::Staging { bytes, .. } = &rec.phase {
+            let bytes = *bytes;
+            inner.total_bytes = inner.total_bytes.saturating_sub(bytes);
+            inner.entries.remove(save_id);
+            return Ok(AbortAction::ClearedLocal);
+        }
+        let (upload_id, expected) = match &rec.phase {
+            SavePhase::Committing {
+                upload_id,
+                expected,
             }
-            SavePhase::Committing { upload_id } | SavePhase::Unknown { upload_id } => {
-                Ok(match upload_id {
-                    Some(upload_id) => AbortAction::Remote(Box::new(AbortTarget {
-                        save_id: save_id.to_string(),
-                        binding: removed.binding,
-                        upload_id,
-                    })),
-                    None => AbortAction::Unknown,
-                })
+            | SavePhase::Unknown {
+                upload_id,
+                expected,
+            } => (upload_id.clone(), expected.clone()),
+            SavePhase::Staging { .. } => unreachable!(),
+        };
+        let binding = rec.binding.clone();
+        // Retain the record in `Unknown` until a terminal abort or status receipt confirms completion.
+        rec.phase = SavePhase::Unknown {
+            upload_id: upload_id.clone(),
+            expected: expected.clone(),
+        };
+        Ok(match upload_id {
+            Some(upload_id) => AbortAction::Remote(Box::new(AbortTarget {
+                save_id: save_id.to_string(),
+                binding,
+                upload_id,
+                expected,
+            })),
+            None => AbortAction::Unknown,
+        })
+    }
+
+    fn record_expected(&self, save_id: &str, expected: &ExpectedSave) {
+        let mut inner = self.inner.lock();
+        if let Some(rec) = inner.entries.get_mut(save_id) {
+            match &mut rec.phase {
+                SavePhase::Committing { expected: slot, .. }
+                | SavePhase::Unknown { expected: slot, .. } => {
+                    *slot = Some(expected.clone());
+                }
+                SavePhase::Staging { .. } => {}
             }
         }
     }
 
-    fn record_upload_id(&self, save_id: &str, upload_id: &str) -> bool {
+    fn record_upload_id_outcome(&self, save_id: &str, upload_id: &str) -> RecordUploadOutcome {
         let mut inner = self.inner.lock();
         let Some(rec) = inner.entries.get_mut(save_id) else {
-            return false;
+            return RecordUploadOutcome::Cleared;
         };
         match &mut rec.phase {
-            SavePhase::Committing { upload_id: slot } => {
+            SavePhase::Committing {
+                upload_id: slot, ..
+            } => {
                 *slot = Some(upload_id.to_string());
-                true
+                RecordUploadOutcome::Proceed
             }
-            _ => false,
+            SavePhase::Unknown {
+                upload_id: slot, ..
+            } => {
+                *slot = Some(upload_id.to_string());
+                RecordUploadOutcome::AbortedInFlight
+            }
+            SavePhase::Staging { .. } => RecordUploadOutcome::Cleared,
         }
     }
 
     fn mark_unknown(&self, save_id: &str, upload_id: Option<String>) {
         let mut inner = self.inner.lock();
         if let Some(rec) = inner.entries.get_mut(save_id) {
-            let kept = upload_id.or_else(|| match &rec.phase {
-                SavePhase::Committing { upload_id } | SavePhase::Unknown { upload_id } => {
-                    upload_id.clone()
+            let (kept_upload, kept_expected) = match &rec.phase {
+                SavePhase::Committing {
+                    upload_id: existing,
+                    expected,
                 }
-                SavePhase::Staging { .. } => None,
-            });
-            rec.phase = SavePhase::Unknown { upload_id: kept };
+                | SavePhase::Unknown {
+                    upload_id: existing,
+                    expected,
+                } => (upload_id.or_else(|| existing.clone()), expected.clone()),
+                SavePhase::Staging { .. } => (upload_id, None),
+            };
+            rec.phase = SavePhase::Unknown {
+                upload_id: kept_upload,
+                expected: kept_expected,
+            };
         }
     }
 
@@ -400,6 +521,12 @@ pub(super) fn execute_commit(
         return Err(Error::BudgetTooSmall);
     }
     let new_digest = sha256_digest(&plan.payload);
+    let expected = ExpectedSave {
+        base_digest: plan.binding.base_digest.clone(),
+        new_digest: new_digest.clone(),
+        raw_bytes,
+    };
+    sessions.record_expected(&plan.save_id, &expected);
 
     if let Err(err) = authorize() {
         sessions.finish(&plan.save_id);
@@ -429,6 +556,7 @@ pub(super) fn execute_commit(
             sessions,
             &plan.save_id,
             None,
+            &expected,
             rpc.v3_save(ctx, &single, NEXT_FILES_BUDGET),
         );
     }
@@ -453,22 +581,35 @@ pub(super) fn execute_commit(
     }
     let (upload_id, block_bytes) = match rpc.v3_save(ctx, &begin, NEXT_FILES_BUDGET) {
         Ok(CodeCollabV3SaveResponse::BeginOk(ok)) => (ok.upload_id, ok.block_bytes),
-        Ok(other) => return map_terminal_or_unknown(sessions, &plan.save_id, None, other),
+        Ok(other) => {
+            return map_terminal_or_unknown(sessions, &plan.save_id, None, &expected, other);
+        }
         Err(_) => {
             sessions.mark_unknown(&plan.save_id, None);
             return Ok(json!({ "outcome": "unknown", "saveId": plan.save_id }));
         }
     };
-    if !sessions.record_upload_id(&plan.save_id, &upload_id) {
-        // Aborted or closed while `Begin` was in flight: re-verify before sending `Abort`.
-        authorize()?;
-        return Ok(abort_and_map(
-            &rpc,
-            ctx,
-            &plan.binding,
-            &plan.save_id,
-            &upload_id,
-        ));
+    match sessions.record_upload_id_outcome(&plan.save_id, &upload_id) {
+        RecordUploadOutcome::Proceed => {}
+        RecordUploadOutcome::AbortedInFlight => {
+            // `saveAbort` raced with `Begin`: re-verify before sending `Abort` and retain `upload_id`.
+            if let Err(err) = authorize() {
+                sessions.mark_unknown(&plan.save_id, Some(upload_id));
+                return Err(err);
+            }
+            let target = AbortTarget {
+                save_id: plan.save_id,
+                binding: plan.binding,
+                upload_id,
+                expected: Some(expected),
+            };
+            return Ok(abort_and_map(sessions, &rpc, ctx, &target));
+        }
+        RecordUploadOutcome::Cleared => {
+            // Connection closed/revoked while `Begin` was in flight: never emit a late `Abort`.
+            authorize()?;
+            return Err(Error::Closed);
+        }
     }
     if block_bytes == 0 || block_bytes > CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES {
         sessions.mark_unknown(&plan.save_id, Some(upload_id));
@@ -487,7 +628,7 @@ pub(super) fn execute_commit(
             sessions.finish(&plan.save_id);
             return Err(Error::BudgetTooSmall);
         }
-        return finish_write_call(sessions, &plan.save_id, Some(upload_id), result);
+        return finish_write_call(sessions, &plan.save_id, Some(upload_id), &expected, result);
     }
 
     for (idx, slice) in plan.payload.chunks(step).enumerate() {
@@ -514,7 +655,13 @@ pub(super) fn execute_commit(
             Ok(CodeCollabV3SaveResponse::PutOk(ack)) if ack.accepted && ack.index == idx as u32 => {
             }
             Ok(other) => {
-                return map_terminal_or_unknown(sessions, &plan.save_id, Some(upload_id), other);
+                return map_terminal_or_unknown(
+                    sessions,
+                    &plan.save_id,
+                    Some(upload_id),
+                    &expected,
+                    other,
+                );
             }
             Err(_) => {
                 sessions.mark_unknown(&plan.save_id, Some(upload_id));
@@ -543,11 +690,13 @@ pub(super) fn execute_commit(
         sessions,
         &plan.save_id,
         Some(upload_id),
+        &expected,
         rpc.v3_save(ctx, &commit, NEXT_FILES_BUDGET),
     )
 }
 
 pub(super) fn execute_abort(
+    sessions: &SaveSessions,
     rpc: Arc<dyn CodeCollabRpcPort>,
     caller: VerifiedPrincipal,
     ws: WorkspaceId,
@@ -560,47 +709,82 @@ pub(super) fn execute_abort(
         workspace_id: &ws,
         owner_session_id_hint: None,
     };
-    Ok(abort_and_map(
-        &rpc,
-        ctx,
-        &target.binding,
-        &target.save_id,
-        &target.upload_id,
-    ))
+    Ok(abort_and_map(sessions, &rpc, ctx, &target))
 }
 
 fn abort_and_map(
+    sessions: &SaveSessions,
     rpc: &Arc<dyn CodeCollabRpcPort>,
     ctx: CodeCollabCallContext<'_>,
-    binding: &SaveBinding,
-    save_id: &str,
-    upload_id: &str,
+    target: &AbortTarget,
 ) -> Value {
-    let req = build_abort_req(binding, save_id, upload_id);
+    let req = build_abort_req(&target.binding, &target.save_id, &target.upload_id);
     match rpc.v3_save(ctx, &req, NEXT_FILES_BUDGET) {
         Ok(CodeCollabV3SaveResponse::Aborted(_)) => {
-            json!({ "outcome": "aborted", "saveId": save_id })
+            sessions.finish(&target.save_id);
+            json!({ "outcome": "aborted", "saveId": target.save_id })
         }
-        Ok(CodeCollabV3SaveResponse::Ok(ok)) => json!({
-            "outcome": "saved",
-            "version": ok.version,
-            "digest": ok.digest,
-            "rawBytes": ok.raw_bytes,
-        }),
+        Ok(CodeCollabV3SaveResponse::Ok(ok)) => {
+            if ok_matches(&ok, target.expected.as_ref()) {
+                sessions.finish(&target.save_id);
+                json!({
+                    "outcome": "saved",
+                    "version": ok.version,
+                    "digest": ok.digest,
+                    "rawBytes": ok.raw_bytes,
+                })
+            } else {
+                sessions.mark_unknown(&target.save_id, Some(target.upload_id.clone()));
+                json!({ "outcome": "unknown", "saveId": target.save_id })
+            }
+        }
         Ok(CodeCollabV3SaveResponse::Conflict(c)) => {
-            conflict_json(&c).unwrap_or_else(|_| json!({ "outcome": "unknown", "saveId": save_id }))
+            if conflict_matches(&c, target.expected.as_ref())
+                && let Ok(val) = conflict_json(&c)
+            {
+                sessions.finish(&target.save_id);
+                val
+            } else {
+                sessions.mark_unknown(&target.save_id, Some(target.upload_id.clone()));
+                json!({ "outcome": "unknown", "saveId": target.save_id })
+            }
         }
         Ok(CodeCollabV3SaveResponse::UploadExpired(_)) => {
-            json!({ "outcome": "expired", "saveId": save_id })
+            sessions.finish(&target.save_id);
+            json!({ "outcome": "expired", "saveId": target.save_id })
         }
-        Ok(_) => json!({ "outcome": "unknown", "saveId": save_id }),
+        Ok(_) => {
+            sessions.mark_unknown(&target.save_id, Some(target.upload_id.clone()));
+            json!({ "outcome": "unknown", "saveId": target.save_id })
+        }
         Err(err) => {
             lody_telemetry::tracing::debug!(
                 kind = ?err.kind,
                 "Code Collab v3 save abort failed"
             );
-            json!({ "outcome": "unknown", "saveId": save_id })
+            sessions.mark_unknown(&target.save_id, Some(target.upload_id.clone()));
+            json!({ "outcome": "unknown", "saveId": target.save_id })
         }
+    }
+}
+
+fn ok_matches(ok: &lody_ports::CodeCollabV3SaveOk, expected: Option<&ExpectedSave>) -> bool {
+    if ok.version.is_empty() || !is_valid_v3_sha256_digest(&ok.digest) {
+        return false;
+    }
+    match expected {
+        Some(exp) => ok.digest == exp.new_digest && ok.raw_bytes == exp.raw_bytes,
+        None => true,
+    }
+}
+
+fn conflict_matches(
+    conflict: &lody_ports::CodeCollabV3SaveConflict,
+    expected: Option<&ExpectedSave>,
+) -> bool {
+    match expected {
+        Some(exp) => conflict.base_digest == exp.base_digest,
+        None => true,
     }
 }
 
@@ -623,10 +807,11 @@ fn finish_write_call(
     sessions: &SaveSessions,
     save_id: &str,
     upload_id: Option<String>,
+    expected: &ExpectedSave,
     result: lody_ports::PortResult<CodeCollabV3SaveResponse>,
 ) -> Result<Value, Error> {
     match result {
-        Ok(resp) => map_terminal_or_unknown(sessions, save_id, upload_id, resp),
+        Ok(resp) => map_terminal_or_unknown(sessions, save_id, upload_id, expected, resp),
         Err(_) => {
             sessions.mark_unknown(save_id, upload_id);
             Ok(json!({ "outcome": "unknown", "saveId": save_id }))
@@ -638,10 +823,15 @@ fn map_terminal_or_unknown(
     sessions: &SaveSessions,
     save_id: &str,
     upload_id: Option<String>,
+    expected: &ExpectedSave,
     resp: CodeCollabV3SaveResponse,
 ) -> Result<Value, Error> {
     match resp {
         CodeCollabV3SaveResponse::Ok(ok) => {
+            if !ok_matches(&ok, Some(expected)) {
+                sessions.mark_unknown(save_id, upload_id);
+                return Ok(json!({ "outcome": "unknown", "saveId": save_id }));
+            }
             sessions.finish(save_id);
             Ok(json!({
                 "outcome": "saved",
@@ -651,6 +841,10 @@ fn map_terminal_or_unknown(
             }))
         }
         CodeCollabV3SaveResponse::Conflict(c) => {
+            if !conflict_matches(&c, Some(expected)) {
+                sessions.mark_unknown(save_id, upload_id);
+                return Ok(json!({ "outcome": "unknown", "saveId": save_id }));
+            }
             sessions.finish(save_id);
             conflict_json(&c)
         }
@@ -663,7 +857,16 @@ fn map_terminal_or_unknown(
             Ok(json!({ "outcome": "expired", "saveId": save_id }))
         }
         CodeCollabV3SaveResponse::Error(err) => {
-            sessions.finish(save_id);
+            if upload_id.is_some()
+                && matches!(
+                    err.code,
+                    CodeCollabV3ErrorCode::Unavailable | CodeCollabV3ErrorCode::Busy
+                )
+            {
+                sessions.mark_unknown(save_id, upload_id);
+            } else {
+                sessions.finish(save_id);
+            }
             Err(match err.code {
                 CodeCollabV3ErrorCode::PermissionDenied => Error::Unauthorized,
                 CodeCollabV3ErrorCode::InvalidRequest
@@ -724,6 +927,10 @@ mod tests {
     struct MockState {
         calls: Vec<CodeCollabV3SaveRequest>,
         fail_commit: bool,
+        fail_abort: bool,
+        abort_error_code: Option<CodeCollabV3ErrorCode>,
+        commit_error_code: Option<CodeCollabV3ErrorCode>,
+        commit_override: Option<CodeCollabV3SaveResponse>,
         conflict_on_commit: bool,
         upload_id: String,
         block_bytes: usize,
@@ -807,6 +1014,12 @@ mod tests {
                     Ok(CodeCollabV3SaveResponse::put_ok(*index))
                 }
                 CodeCollabV3SaveRequest::Commit { .. } => {
+                    if let Some(resp) = st.commit_override.take() {
+                        return Ok(resp);
+                    }
+                    if let Some(code) = st.commit_error_code.take() {
+                        return Ok(CodeCollabV3SaveResponse::error(code));
+                    }
                     if st.fail_commit {
                         return Err(PortError::new(PortErrorKind::Unavailable, "dropped"));
                     }
@@ -826,6 +1039,12 @@ mod tests {
                     ))
                 }
                 CodeCollabV3SaveRequest::Abort { upload_id, .. } => {
+                    if st.fail_abort {
+                        return Err(PortError::new(PortErrorKind::Unavailable, "dropped"));
+                    }
+                    if let Some(code) = st.abort_error_code.take() {
+                        return Ok(CodeCollabV3SaveResponse::error(code));
+                    }
                     Ok(CodeCollabV3SaveResponse::aborted(upload_id.clone()))
                 }
                 CodeCollabV3SaveRequest::Status { .. } => Ok(CodeCollabV3SaveResponse::unknown()),
@@ -1043,7 +1262,10 @@ mod tests {
                 .entries
                 .get(&save_id2)
                 .map(|r| &r.phase),
-            Some(SavePhase::Unknown { upload_id: Some(_) })
+            Some(SavePhase::Unknown {
+                upload_id: Some(_),
+                ..
+            })
         ));
 
         // Closing/revoking while `Begin` is in flight must not send a late `Abort`.
@@ -1127,7 +1349,7 @@ mod tests {
                 owner_user_id: owner_a.user.0.clone(),
                 workspace_id: owner_a.ws.0.clone(),
                 machine_id: owner_a.machine.0.clone(),
-                session_id: sid,
+                session_id: sid.clone(),
                 root_id: "main".to_string(),
                 host_instance: HOST_HEX.to_string(),
                 capability_generation: 1,
@@ -1137,9 +1359,11 @@ mod tests {
                 format: None,
             },
             upload_id: "upl-revoked".to_string(),
+            expected: None,
         };
         assert_eq!(
             execute_abort(
+                &sessions,
                 rpc,
                 caller,
                 WorkspaceId("ws1".to_string()),
@@ -1149,5 +1373,235 @@ mod tests {
             Err(Error::Unauthorized)
         );
         assert_eq!(st.lock().calls.len(), before_abort);
+        // Unconfirmed abort keeps the entry fenced against replay or missing lookup.
+        assert!(matches!(
+            sessions.take_for_abort(&owner_a, &sid, &no_upl_id),
+            Ok(AbortAction::Unknown)
+        ));
+    }
+
+    #[test]
+    fn v4_reconcile_retains_identity_verifies_receipts_and_blocks_collisions() {
+        let sessions = SaveSessions::default();
+        let owner_a = owner("u1", "ws1");
+        let owner_b = owner("u2", "ws1");
+        let sid = SessionId("s1".to_string());
+        let other_sid = SessionId("s2".to_string());
+        let chunk = BASE64_STANDARD.encode(vec![b'k'; MAX_CHUNK_BYTES]);
+        let caller = VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: Some(UserId("u1".to_string())),
+        };
+        let st = Arc::new(Mutex::new(MockState {
+            upload_id: "upl-v4".to_string(),
+            block_bytes: MAX_CHUNK_BYTES,
+            ..Default::default()
+        }));
+        let rpc: Arc<dyn CodeCollabRpcPort> = Arc::new(MockSaveRpc {
+            state: Arc::clone(&st),
+        });
+
+        // 1. Mismatched `Ok` digest/rawBytes downgrades to `unknown` and keeps replay fence.
+        let id_bad_ok = sessions
+            .begin(&owner_a, begin_params("s1", "bad-ok.txt", b"base"))
+            .expect("begin")["saveId"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        sessions
+            .stage_chunk(&owner_a, &sid, &id_bad_ok, 0, &chunk)
+            .expect("c0");
+        sessions
+            .stage_chunk(&owner_a, &sid, &id_bad_ok, 1, &chunk)
+            .expect("c1");
+        assert_eq!(
+            sessions.ensure_not_conflicting(&owner_a, &sid, &id_bad_ok),
+            Err(Error::Busy)
+        );
+        let plan_bad_ok = sessions
+            .take_for_commit(&owner_a, &sid, &id_bad_ok, 2)
+            .expect("plan");
+        st.lock().commit_override = Some(CodeCollabV3SaveResponse::ok(
+            "v2".to_string(),
+            sha256_digest(b"wrong-content"),
+            2 * MAX_CHUNK_BYTES as u64,
+        ));
+        let bad_ok = execute_commit(
+            &sessions,
+            Arc::clone(&rpc),
+            caller.clone(),
+            WorkspaceId("ws1".to_string()),
+            plan_bad_ok,
+            || Ok(()),
+        )
+        .expect("bad ok downgraded");
+        assert_eq!(bad_ok["outcome"], "unknown");
+        assert_eq!(
+            sessions.ensure_not_conflicting(&owner_a, &sid, &id_bad_ok),
+            Err(Error::Unconfirmed)
+        );
+
+        // 2. Status binding rejects cross-owner/session and host/gen/root mismatch, allows unseen reconnect id.
+        assert_eq!(
+            sessions.verify_status_binding(&owner_b, &sid, &id_bad_ok, "main", HOST_HEX, 1),
+            Err(Error::Unauthorized)
+        );
+        assert_eq!(
+            sessions.verify_status_binding(&owner_a, &other_sid, &id_bad_ok, "main", HOST_HEX, 1),
+            Err(Error::Unauthorized)
+        );
+        assert_eq!(
+            sessions.verify_status_binding(&owner_a, &sid, &id_bad_ok, "main", HOST_HEX, 2),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            sessions.verify_status_binding(
+                &owner_a,
+                &sid,
+                "99999999999999999999999999999999",
+                "main",
+                HOST_HEX,
+                1
+            ),
+            Ok(())
+        );
+
+        // 3. Dropped abort keeps record + upload_id; confirmed abort finally clears it.
+        let AbortAction::Remote(target) = sessions
+            .take_for_abort(&owner_a, &sid, &id_bad_ok)
+            .expect("remote abort")
+        else {
+            panic!("expected remote abort");
+        };
+        st.lock().fail_abort = true;
+        let dropped_abort = execute_abort(
+            &sessions,
+            Arc::clone(&rpc),
+            caller.clone(),
+            WorkspaceId("ws1".to_string()),
+            *target,
+            || Ok(()),
+        )
+        .expect("dropped abort");
+        assert_eq!(dropped_abort["outcome"], "unknown");
+        assert!(sessions.inner.lock().entries.contains_key(&id_bad_ok));
+
+        let AbortAction::Remote(target_retry) = sessions
+            .take_for_abort(&owner_a, &sid, &id_bad_ok)
+            .expect("retry remote abort")
+        else {
+            panic!("expected retained remote abort");
+        };
+        st.lock().fail_abort = false;
+        let confirmed_abort = execute_abort(
+            &sessions,
+            Arc::clone(&rpc),
+            caller.clone(),
+            WorkspaceId("ws1".to_string()),
+            *target_retry,
+            || Ok(()),
+        )
+        .expect("confirmed abort");
+        assert_eq!(confirmed_abort["outcome"], "aborted");
+        assert!(!sessions.inner.lock().entries.contains_key(&id_bad_ok));
+
+        // 4. `Commit` returning ambiguous `Unavailable` preserves `upload_id` for reconciliation.
+        let id_unavail = sessions
+            .begin(&owner_a, begin_params("s1", "unavail.txt", b"base"))
+            .expect("begin")["saveId"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        sessions
+            .stage_chunk(&owner_a, &sid, &id_unavail, 0, &chunk)
+            .expect("c0");
+        sessions
+            .stage_chunk(&owner_a, &sid, &id_unavail, 1, &chunk)
+            .expect("c1");
+        let plan_unavail = sessions
+            .take_for_commit(&owner_a, &sid, &id_unavail, 2)
+            .expect("plan");
+        st.lock().commit_error_code = Some(CodeCollabV3ErrorCode::Unavailable);
+        let unavail_err = execute_commit(
+            &sessions,
+            Arc::clone(&rpc),
+            caller.clone(),
+            WorkspaceId("ws1".to_string()),
+            plan_unavail,
+            || Ok(()),
+        );
+        assert_eq!(unavail_err, Err(Error::Unconfirmed));
+        assert!(matches!(
+            sessions
+                .inner
+                .lock()
+                .entries
+                .get(&id_unavail)
+                .map(|r| &r.phase),
+            Some(SavePhase::Unknown {
+                upload_id: Some(_),
+                ..
+            })
+        ));
+
+        // 5. `saveAbort` racing with in-flight `Begin` retains `upload_id` and aborts without `Put`/`Commit`.
+        let id_race = sessions
+            .begin(&owner_a, begin_params("s1", "race.txt", b"base"))
+            .expect("begin")["saveId"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        sessions
+            .stage_chunk(&owner_a, &sid, &id_race, 0, &chunk)
+            .expect("c0");
+        sessions
+            .stage_chunk(&owner_a, &sid, &id_race, 1, &chunk)
+            .expect("c1");
+        let plan_race = sessions
+            .take_for_commit(&owner_a, &sid, &id_race, 2)
+            .expect("plan");
+        let before_race = st.lock().calls.len();
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        st.lock().fail_abort = true;
+        let race_out = execute_commit(
+            &sessions,
+            rpc,
+            caller,
+            WorkspaceId("ws1".to_string()),
+            plan_race,
+            || {
+                if checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    assert!(matches!(
+                        sessions.take_for_abort(&owner_a, &sid, &id_race),
+                        Ok(AbortAction::Unknown)
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .expect("race outcome");
+        assert_eq!(race_out["outcome"], "unknown");
+        let race_calls = st.lock().calls[before_race..].to_vec();
+        assert_eq!(race_calls.len(), 2);
+        assert!(matches!(
+            race_calls[0],
+            CodeCollabV3SaveRequest::Begin { .. }
+        ));
+        assert!(matches!(
+            race_calls[1],
+            CodeCollabV3SaveRequest::Abort { .. }
+        ));
+        assert!(matches!(
+            sessions
+                .inner
+                .lock()
+                .entries
+                .get(&id_race)
+                .map(|r| &r.phase),
+            Some(SavePhase::Unknown {
+                upload_id: Some(_),
+                ..
+            })
+        ));
     }
 }

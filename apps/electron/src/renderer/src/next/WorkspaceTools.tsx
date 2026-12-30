@@ -28,6 +28,8 @@ const moreTools = [
   'inbox',
   'relations',
   'automation',
+  'bots',
+  'workflow',
   'interactions'
 ] as const
 type ExtraTool = (typeof moreTools)[number]
@@ -61,6 +63,8 @@ const load: Record<Tool, () => Promise<Panel>> = {
   inbox: async () => (await import('./InboxPanel')).InboxPanel,
   relations: async () => (await import('./RelationsPanel')).RelationsPanel,
   automation: async () => (await import('./AutomationPanel')).AutomationPanel,
+  bots: async () => (await import('./BotsPanel')).BotsPanel,
+  workflow: async () => (await import('./WorkflowPanel')).WorkflowPanel,
   interactions: async () => (await import('./InteractionsPanel')).InteractionsPanel
 }
 
@@ -85,6 +89,8 @@ const labels = {
     inbox: 'Inbox',
     relations: 'Related sessions',
     automation: 'Automation',
+    bots: 'Bots',
+    workflow: 'Workflow sharing',
     interactions: 'Pending approvals',
     choose: 'Select a conversation first',
     close: 'Close',
@@ -118,6 +124,8 @@ const labels = {
     inbox: '收件箱',
     relations: '相关会话',
     automation: '自动化',
+    bots: 'Bot',
+    workflow: '工作流分享',
     interactions: '待审批请求',
     choose: '请先选择对话',
     close: '关闭',
@@ -275,7 +283,7 @@ function ToolDialog({
   useLayoutEffect(() => {
     ref.current
       ?.querySelector<HTMLElement>(
-        ':is(.nxp-head-actions, .nx-ag-head-actions, .nxf-head-actions, .nx-tool-header, .nx-tool-load) > button:last-child'
+        ':is(.nxp-head-actions, .nx-ag-head-actions, .nxf-head-actions, .nxb-head-actions, .nx-tool-header, .nx-tool-load) > button:last-child'
       )
       ?.focus({ preventScroll: true })
   }, [View])
@@ -452,7 +460,15 @@ export function WorkspaceTools({ client, sessionId, copy, onChange, onLocate }: 
         >
           {moreTools.map((tool) => {
             const needsSession =
-              !['schedule', 'catalog', 'preferences', 'daily'].includes(tool) && !sessionId
+              ![
+                'schedule',
+                'catalog',
+                'preferences',
+                'daily',
+                'bots',
+                'workflow',
+                'repository'
+              ].includes(tool) && !sessionId
             return (
               <button
                 key={tool}

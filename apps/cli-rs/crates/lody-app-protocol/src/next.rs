@@ -71,6 +71,8 @@ pub enum DesktopNextAction {
     Relations,
     Rewrite,
     Doc,
+    Bots,
+    Workflow,
     Choices,
     New,
 }

@@ -2,6 +2,7 @@ export const MAX_REPO_PATHS_PER_WRITE = 50
 export const MAX_REPO_PATH_BYTES = 512
 export const MAX_REPO_REF_BYTES = 256
 export const MAX_REPO_QUERY_BYTES = 128
+export const MAX_REPO_ID_BYTES = 128
 export const MAX_REPO_COMMIT_MSG_BYTES = 4096
 
 export interface RepoCapabilities {
@@ -96,12 +97,30 @@ export interface RepoCommitsResult {
   truncated: boolean
 }
 
+export type RepoWorktreeStatus = 'active' | 'detached' | 'locked' | 'prunable' | 'bare'
+
+export interface RepoWorktreeCurrentStatus {
+  branch: string | null
+  head: string | null
+  detached: boolean
+  ahead: number
+  behind: number
+  dirty: boolean
+  stagedCount: number
+  unstagedCount: number
+  untrackedCount: number
+  conflictCount: number
+  truncated: boolean
+}
+
 export interface RepoWorktreeItem {
   worktreeId: string
   label: string
   branch: string | null
   head: string | null
+  status?: RepoWorktreeStatus
   detached: boolean
+  bare?: boolean
   locked: boolean
   prunable: boolean
   isMain: boolean
@@ -114,6 +133,8 @@ export interface RepoWorktreesResult {
   nextCursor: string | null
   truncated: boolean
   totalScanned?: number
+  currentWorktreeId?: string | null
+  currentStatus?: RepoWorktreeCurrentStatus | null
   capabilities: RepoCapabilities
 }
 
@@ -149,6 +170,7 @@ export type RepoRequest =
   | { op: 'branches'; sessionId: string; query?: string; cursor?: string; limit?: number }
   | { op: 'commits'; sessionId: string; ref?: string; cursor?: string; limit?: number }
   | { op: 'worktrees'; sessionId: string; cursor?: string; limit?: number }
+  | { op: 'projectWorktrees'; projectId: string; cursor?: string; limit?: number }
   | { op: 'checkoutBranch'; sessionId: string; branch: string; expectedHead?: string }
   | { op: 'createBranch'; sessionId: string; name: string; base?: string; expectedHead?: string }
   | { op: 'stage'; sessionId: string; paths: string[]; expectedHead?: string }
@@ -161,6 +183,19 @@ const encoder = new TextEncoder()
 
 export function utf8Bytes(raw: string): number {
   return encoder.encode(raw).length
+}
+
+export function validateRepoOpaqueId(raw: string): string {
+  if (typeof raw !== 'string') throw new Error('invalidRequest')
+  const trimmed = raw.trim()
+  if (!trimmed || utf8Bytes(trimmed) > MAX_REPO_ID_BYTES) {
+    throw new Error('invalidRequest')
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) throw new Error('invalidRequest')
+  }
+  return trimmed
 }
 
 export function isValidRepoBranchName(raw: string): boolean {
@@ -227,6 +262,15 @@ export function repositoryApi(call: RepositoryCall) {
     },
     worktrees: (sessionId: string, params?: { cursor?: string; limit?: number }) => {
       const req: Extract<RepoRequest, { op: 'worktrees' }> = { op: 'worktrees', sessionId }
+      if (params?.cursor !== undefined) req.cursor = params.cursor
+      if (params?.limit !== undefined) req.limit = params.limit
+      return call<RepoWorktreesResult>(req)
+    },
+    projectWorktrees: (projectId: string, params?: { cursor?: string; limit?: number }) => {
+      const req: Extract<RepoRequest, { op: 'projectWorktrees' }> = {
+        op: 'projectWorktrees',
+        projectId: validateRepoOpaqueId(projectId)
+      }
       if (params?.cursor !== undefined) req.cursor = params.cursor
       if (params?.limit !== undefined) req.limit = params.limit
       return call<RepoWorktreesResult>(req)

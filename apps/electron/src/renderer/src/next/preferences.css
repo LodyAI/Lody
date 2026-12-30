@@ -71,3 +71,17 @@
   font-size: 0.84rem;
   overflow-wrap: anywhere;
 }
+
+.nx-pref-textarea {
+  width: 100%;
+  min-height: 64px;
+  padding: 6px 8px;
+  color: var(--nx-label);
+  background: var(--nx-bg-raised);
+  border: 1px solid var(--nx-separator-strong);
+  border-radius: var(--nx-radius-sm);
+  font-family: var(--nx-mono);
+  font-size: 0.84rem;
+  resize: vertical;
+  box-sizing: border-box;
+}

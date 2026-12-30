@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  MAX_MCP_DEFAULT_IDS,
   MAX_PREF_TITLE_BYTES,
   MAX_PREF_TITLE_CHARS,
   buildHostSearchClear,
   buildHostSearchSet,
+  buildMachineDefaultMcpChange,
+  buildProjectDefaultMcpChange,
   buildSessionPinChange,
   buildSessionTitleSet,
   mergePreferenceEntries,
-  preferencesApi
+  parseMcpServerIdListInput,
+  preferencesApi,
+  validateMcpServerIds
 } from './preferences-api.ts'
 
 const VER = 'a'.repeat(64)
@@ -31,11 +36,17 @@ void test('preferencesApi sends contract payloads and does not retry errors', as
     buildSessionPinChange(true, VER)
   ])
   await api.change({ kind: 'session', sessionId: 's-1' }, [buildSessionPinChange('clear', VER)])
+  await api.change({ kind: 'machine' }, [
+    buildMachineDefaultMcpChange(['mcp-a', 'mcp-b', 'mcp-a'], VER)
+  ])
+  await api.change({ kind: 'project', projectId: 'p-1' }, [
+    buildProjectDefaultMcpChange('clear', VER)
+  ])
   await assert.rejects(async () => api.change({ kind: 'workspace' }, []), /unsupported/)
-  await assert.rejects(async () => api.change({ kind: 'machine' }, []), /unsupported/)
+  await assert.rejects(async () => api.change({ kind: 'machine' }, []), /invalidRequest/)
   await assert.rejects(
     async () => api.change({ kind: 'project', projectId: 'p-1' }, []),
-    /unsupported/
+    /invalidRequest/
   )
   await assert.rejects(async () => api.change({ kind: 'host' }, []), /invalidRequest/)
 
@@ -63,6 +74,29 @@ void test('preferencesApi sends contract payloads and does not retry errors', as
       op: 'change',
       scope: { kind: 'session', sessionId: 's-1' },
       changes: [{ key: 'session.isPinned', mode: 'clear', expectedVersion: VER }]
+    },
+    {
+      op: 'change',
+      scope: { kind: 'machine' },
+      changes: [
+        {
+          key: 'machine.defaultMcpServerIds',
+          mode: 'set',
+          value: ['mcp-a', 'mcp-b'],
+          expectedVersion: VER
+        }
+      ]
+    },
+    {
+      op: 'change',
+      scope: { kind: 'project', projectId: 'p-1' },
+      changes: [
+        {
+          key: 'project.defaultMcpServerIds',
+          mode: 'clear',
+          expectedVersion: VER
+        }
+      ]
     }
   ])
 })
@@ -113,6 +147,22 @@ void test('preferencesApi enforces scope, CAS, read-only, bounds, and merge sema
   assert.throws(() => api.list({ kind: 'host' }, { limit: 0 }), /invalidRequest/)
   assert.throws(() => api.list({ kind: 'host' }, { limit: 51 }), /invalidRequest/)
   assert.throws(() => api.list({ kind: 'project', projectId: ' p1' }), /invalidRequest/)
+  assert.throws(() => validateMcpServerIds('not-array'), /invalidRequest/)
+  assert.throws(
+    () => validateMcpServerIds(Array.from({ length: MAX_MCP_DEFAULT_IDS + 1 }, (_, i) => `m-${i}`)),
+    /invalidRequest/
+  )
+  assert.throws(() => validateMcpServerIds(['bad\nid']), /invalidRequest/)
+  assert.throws(() => buildMachineDefaultMcpChange(['mcp-1'], 'short'), /invalidRequest/)
+  assert.throws(
+    () =>
+      api.change({ kind: 'machine' }, [
+        { key: 'project.defaultMcpServerIds', mode: 'set', value: [], expectedVersion: VER }
+      ]),
+    /invalidRequest/
+  )
+  assert.deepEqual(parseMcpServerIdListInput(' mcp-1, mcp-2\nmcp-1  '), ['mcp-1', 'mcp-2'])
+  assert.deepEqual(parseMcpServerIdListInput('   '), [])
 
   const merged = mergePreferenceEntries(
     [

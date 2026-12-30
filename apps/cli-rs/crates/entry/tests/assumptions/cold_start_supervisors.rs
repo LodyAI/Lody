@@ -12,6 +12,8 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
     let data_dir = sandbox.path().join("d-cold-d23");
     let home_dir = sandbox.path().join("h-cold-d23");
     let prep_event_log = sandbox.path().join("prep-acp.jsonl");
+    let clean_event_log = sandbox.path().join("clean-acp.jsonl");
+    let clean_sid = "00000000-0000-4000-8000-00000000d23c";
     fs::create_dir_all(&data_dir).unwrap();
     fs::create_dir_all(&home_dir).unwrap();
 
@@ -118,13 +120,20 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
             .join("")
     }
 
-    let seed_ts_submitting_db = |ws_id: &str, owner: &str, rcpt_id: &str, target_sid: &str| {
+    // Seed only v4 fields. The cold daemon must migrate and index these receipts itself.
+    let seed_ts_receipt_with_turn = |ws_id: &str,
+                                     owner: &str,
+                                     rcpt_id: &str,
+                                     target_sid: &str,
+                                     turn_id: &str| {
         let path = hex_sha256(ws_id);
         let conn = Connection::open(&path).unwrap();
+        // Minimal legacy columns with real TS names (events.event_key, sources.payload);
+        // the cold daemon adds and backfills v4/v5 query columns via ensure_column on startup.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS rules (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, checkpoint TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_key TEXT NOT NULL UNIQUE, payload TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, state TEXT NOT NULL, payload TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, delivery_id TEXT NOT NULL, state TEXT NOT NULL, updated_at INTEGER NOT NULL, payload TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS capacity (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
@@ -162,7 +171,7 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
                 }
             },
             "sessionId": target_sid,
-            "turnId": format!("turn_missing_{rcpt_id}"),
+            "turnId": turn_id,
             "attempts": 1,
             "retryAt": now_old,
             "createdAt": now_old,
@@ -201,75 +210,86 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
             std::thread::yield_now();
         };
         let prep_tok = prep_meta.token.as_deref();
-        let (sc_code, sc_body) = send_unix_http(
-            Path::new(&prep_meta.control_socket_path),
-            "POST",
-            "/session-control",
-            prep_tok,
-            Some(&json!({
-                "type": "session/create",
-                "workspaceId": ws_active,
-                "sessionId": "00000000-0000-4000-8000-00000000d239",
-                "userTurnId": "turn-prep-seed-1",
-                "acpSessionConfig": {
-                    "cliType": "custom",
-                    "customAcp": {
-                        "command": acp_bin,
-                        "args": [&prep_event_log],
+        let seed_prep_session = |ws_id: &str, sid: &str, turn_id: &str, event_log: &Path| {
+            let (sc_code, sc_body) = send_unix_http(
+                Path::new(&prep_meta.control_socket_path),
+                "POST",
+                "/session-control",
+                prep_tok,
+                Some(&json!({
+                    "type": "session/create",
+                    "workspaceId": ws_id,
+                    "sessionId": sid,
+                    "userTurnId": turn_id,
+                    "acpSessionConfig": {
+                        "cliType": "custom",
+                        "customAcp": {
+                            "command": &acp_bin,
+                            "args": [event_log],
+                        },
+                        "prompt": "[SCRIPTED:REPLY:seeded]"
                     },
-                    "prompt": "[SCRIPTED:REPLY:seeded]"
-                },
-            })),
-        )
-        .unwrap();
-        assert_eq!(sc_code, 200, "{sc_body}");
-        let prep_settled_deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let prompt_ends = fs::read_to_string(&prep_event_log)
-                .ok()
-                .map(|raw| {
-                    raw.lines()
-                        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                        .filter(|e| e.get("event").and_then(Value::as_str) == Some("prompt-end"))
-                        .count()
-                })
-                .unwrap_or(0);
-            let handled = if prompt_ends >= 1 {
-                let (h_code, h_body) = send_unix_http(
-                    Path::new(&prep_meta.control_socket_path),
-                    "POST",
-                    "/session-control",
-                    prep_tok,
-                    Some(&json!({
-                        "type": "session/history",
-                        "workspaceId": ws_active,
-                        "sessionId": "00000000-0000-4000-8000-00000000d239",
-                    })),
-                )
-                .unwrap();
-                h_code == 200
-                    && serde_json::from_str::<Value>(&h_body)
-                        .ok()
-                        .and_then(|v| {
-                            v["responses"][0]["items"].as_array().map(|items| {
-                                items.iter().any(|item| {
-                                    item["id"] == "turn-prep-seed-1" && item["status"] == "handled"
+                })),
+            )
+            .unwrap();
+            assert_eq!(sc_code, 200, "{sc_body}");
+            let prep_settled_deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let prompt_ends = fs::read_to_string(event_log)
+                    .ok()
+                    .map(|raw| {
+                        raw.lines()
+                            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                            .filter(|e| {
+                                e.get("event").and_then(Value::as_str) == Some("prompt-end")
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                let handled = if prompt_ends >= 1 {
+                    let (h_code, h_body) = send_unix_http(
+                        Path::new(&prep_meta.control_socket_path),
+                        "POST",
+                        "/session-control",
+                        prep_tok,
+                        Some(&json!({
+                            "type": "session/history",
+                            "workspaceId": ws_id,
+                            "sessionId": sid,
+                        })),
+                    )
+                    .unwrap();
+                    h_code == 200
+                        && serde_json::from_str::<Value>(&h_body)
+                            .ok()
+                            .and_then(|v| {
+                                v["responses"][0]["items"].as_array().map(|items| {
+                                    items.iter().any(|item| {
+                                        item["id"] == turn_id && item["status"] == "handled"
+                                    })
                                 })
                             })
-                        })
-                        .unwrap_or(false)
-            } else {
-                false
-            };
-            if handled {
-                break;
+                            .unwrap_or(false)
+                } else {
+                    false
+                };
+                if handled {
+                    break;
+                }
+                assert!(
+                    Instant::now() < prep_settled_deadline,
+                    "prep session {turn_id} did not finish before snapshot shutdown"
+                );
+                std::thread::yield_now();
             }
-            assert!(
-                Instant::now() < prep_settled_deadline,
-                "prep session turn-prep-seed-1 did not finish before snapshot shutdown"
-            );
-            std::thread::yield_now();
-        }
+        };
+        seed_prep_session(
+            ws_active,
+            "00000000-0000-4000-8000-00000000d239",
+            "turn-prep-seed-1",
+            &prep_event_log,
+        );
+        seed_prep_session(ws_clean, clean_sid, "turn-clean-seed-1", &clean_event_log);
         let (sd_code, sd_body) = send_unix_http(
             Path::new(&prep_meta.control_socket_path),
             "POST",
@@ -290,64 +310,14 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
         .count();
     assert_eq!(prep_prompt_ends_before, 1);
 
-    let seed_ts_receipt_with_turn = |ws_id: &str,
-                                     owner: &str,
-                                     rcpt_id: &str,
-                                     target_sid: &str,
-                                     turn_id: &str| {
-        let path = hex_sha256(ws_id);
-        let conn = Connection::open(&path).unwrap();
-        let now_old = 1_000i64;
-        let rcpt = json!({
-            "id": rcpt_id,
-            "deliveryId": format!("del_{rcpt_id}"),
-            "state": "submitting",
-            "reason": "automation begin",
-            "rule": {
-                "id": format!("rule_{rcpt_id}"),
-                "revision": 1,
-                "ownerUserId": owner,
-                "scope": { "workspaceId": ws_id, "sessionId": target_sid }
-            },
-            "event": {
-                "id": format!("ev_{rcpt_id}"),
-                "source": "automation/ts",
-                "type": "automation.condition.completed",
-                "data": { "resumeText": "resume" }
-            },
-            "intent": {
-                "key": "resume",
-                "action": {
-                    "kind": "agent.invoke",
-                    "parameters": {
-                        "target": { "kind": "existing", "sessionId": target_sid, "onUnavailable": "blocked" }
-                    }
-                }
-            },
-            "sessionId": target_sid,
-            "turnId": turn_id,
-            "attempts": 1,
-            "retryAt": now_old,
-            "createdAt": now_old,
-            "updatedAt": now_old
-        });
-        conn.execute(
-                "INSERT INTO receipts (id, delivery_id, state, updated_at, owner_user_id, scope_session_id, session_id, rule_id, action_kind, retry_at, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    rcpt_id,
-                    format!("del_{rcpt_id}"),
-                    "submitting",
-                    now_old,
-                    owner,
-                    target_sid,
-                    target_sid,
-                    format!("rule_{rcpt_id}"),
-                    "agent.invoke",
-                    now_old,
-                    rcpt.to_string(),
-                ],
-            )
-            .unwrap();
+    let seed_ts_submitting_db = |ws_id: &str, owner: &str, rcpt_id: &str, target_sid: &str| {
+        seed_ts_receipt_with_turn(
+            ws_id,
+            owner,
+            rcpt_id,
+            target_sid,
+            &format!("turn_missing_{rcpt_id}"),
+        );
     };
 
     let seeded_sid = "00000000-0000-4000-8000-00000000d239";
@@ -369,12 +339,6 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
             .unwrap();
     }
 
-    seed_ts_submitting_db(ws_active, uid, "rcpt_d23_settled", seeded_sid);
-    {
-        let conn = Connection::open(hex_sha256(ws_active)).unwrap();
-        conn.execute("DELETE FROM receipts WHERE id = 'rcpt_d23_settled'", [])
-            .unwrap();
-    }
     seed_ts_receipt_with_turn(
         ws_active,
         uid,
@@ -538,6 +502,75 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
         );
         assert_eq!(attempts, 1);
     }
+
+    // ws_clean started cold and unmounted with no automation db; first register must
+    // verify the live local workspace owner, attach it, and settle check #1 via QuickJS.
+    let (reg_code, reg_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/automation-control",
+        tok,
+        Some(&json!({
+            "machineId": mid,
+            "workspaceId": ws_clean,
+            "command": {
+                "type": "register",
+                "sessionId": clean_sid,
+                "key": "first-clean-wait",
+                "program": "async () => false",
+                "intervalMs": 86_400_000
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(reg_code, 200, "{reg_body}");
+    let reg_json: Value = serde_json::from_str(&reg_body).unwrap();
+    assert_eq!(reg_json["ok"], true, "{reg_body}");
+    let wait_id = reg_json["result"]["id"].as_str().expect("wait id");
+
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (sh_code, sh_body) = send_unix_http(
+            control_sock,
+            "POST",
+            "/automation-control",
+            tok,
+            Some(&json!({
+                "machineId": mid,
+                "workspaceId": ws_clean,
+                "command": { "type": "show", "id": wait_id }
+            })),
+        )
+        .unwrap();
+        assert_eq!(sh_code, 200, "{sh_body}");
+        let sh_json: Value = serde_json::from_str(&sh_body).unwrap();
+        let w = &sh_json["result"];
+        if sh_json["ok"] == true
+            && w["state"] == "waiting"
+            && w["checks"].as_u64().unwrap_or(0) > 0
+            && w["consecutiveErrors"].as_u64() == Some(0)
+            && w["nextCheckAt"].as_i64().unwrap_or(0) > w["updatedAt"].as_i64().unwrap_or(i64::MAX)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "first automation check on unmounted {ws_clean} did not settle: {sh_body}"
+        );
+        std::thread::yield_now();
+    }
+
+    let (st_after_code, st_after_body) =
+        send_unix_http(Path::new(&meta.socket_path), "GET", "/state", tok, None).unwrap();
+    assert_eq!(st_after_code, 200, "{st_after_body}");
+    let st_after_json: Value = serde_json::from_str(&st_after_body).unwrap();
+    let mounted: std::collections::BTreeSet<&str> = st_after_json["mountedWorkspaces"]
+        .as_array()
+        .expect("mountedWorkspaces array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(mounted, [ws_active, ws_clean].into_iter().collect());
 }
 
 #[cfg(unix)]

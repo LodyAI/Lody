@@ -15,6 +15,7 @@ mod save;
 pub(crate) use self::pending::NextPendingStore;
 mod assets;
 mod automation;
+mod bots;
 mod branch;
 mod catalog;
 mod diagnostics;
@@ -43,6 +44,7 @@ mod terminal;
 #[cfg(test)]
 #[path = "test_support.rs"]
 mod test_support;
+mod workflow;
 
 mod source;
 mod status;
@@ -527,6 +529,8 @@ impl Host {
             | Action::Relations
             | Action::Rewrite
             | Action::Doc
+            | Action::Bots
+            | Action::Workflow
             | Action::Files => {
                 let request: Value = data(payload)?;
                 self.verify().await?;
@@ -564,6 +568,8 @@ impl Host {
                     Action::Proposals => Box::pin(self.proposals(request)).await,
                     Action::Inbox => self.inbox(request).await,
                     Action::Doc => self.doc(request).await,
+                    Action::Bots => Box::pin(self.bots(request)).await,
+                    Action::Workflow => Box::pin(self.workflow(request)).await,
                     Action::Files => self.files(request).await,
                     _ => return Err(Error::Unsupported),
                 };

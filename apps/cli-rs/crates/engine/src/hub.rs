@@ -169,6 +169,59 @@ pub(crate) fn wire_to_value(wire: &WireValue) -> PortResult<Value> {
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
 }
 
+/// Non-allocating `Write` sink that tracks exact serialized byte count and
+/// aborts immediately once cumulative bytes exceed `limit`.
+struct BoundedByteCount {
+    used: usize,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self
+            .used
+            .checked_add(buf.len())
+            .filter(|n| *n <= self.limit)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "flock prefix scan byte budget exceeded",
+                )
+            })?;
+        self.used = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_serialized_bytes_bounded(
+    used_bytes: usize,
+    max_bytes: usize,
+    key: &[String],
+    value: &Value,
+) -> PortResult<usize> {
+    let mut sink = BoundedByteCount {
+        used: used_bytes,
+        limit: max_bytes,
+    };
+    serde_json::to_writer(&mut sink, key)
+        .and_then(|()| serde_json::to_writer(&mut sink, value))
+        .map_err(|err| {
+            if err.is_io() {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "flock prefix scan exceeded byte budget",
+                )
+            } else {
+                PortError::new(PortErrorKind::Internal, err.to_string())
+            }
+        })?;
+    Ok(sink.used)
+}
+
 pub(crate) fn flock_key(segments: &[&str]) -> FlockKey {
     segments
         .iter()
@@ -1589,6 +1642,7 @@ impl LoroEngineHub {
     }
 
     pub(crate) const FLOCK_PAGE_ATTEMPTS: usize = 16;
+    const MAX_BOUNDED_PREFIX_PAGES: usize = 64;
     pub(crate) const DEFAULT_FLOCK_PAGE_BUDGET: FlockReadBudget = FlockReadBudget {
         max_rows: 1024,
         max_bytes: 512 * 1024,
@@ -1628,6 +1682,34 @@ impl LoroEngineHub {
         budget: FlockReadBudget,
         max_conflict_retries: usize,
         state: &mut S,
+        on_reset: impl FnMut(&mut S),
+        on_entry: impl FnMut(&mut S, FlockStateEntry) -> PortResult<()>,
+        after_page: impl FnMut(),
+    ) -> PortResult<Option<TxId>> {
+        self.flock_scan_range_raw_paged_limited(
+            workspace_id,
+            room,
+            query,
+            budget,
+            max_conflict_retries,
+            None,
+            state,
+            on_reset,
+            on_entry,
+            after_page,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flock_scan_range_raw_paged_limited<S>(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+        query: FlockScanQuery,
+        budget: FlockReadBudget,
+        max_conflict_retries: usize,
+        max_pages: Option<usize>,
+        state: &mut S,
         mut on_reset: impl FnMut(&mut S),
         mut on_entry: impl FnMut(&mut S, FlockStateEntry) -> PortResult<()>,
         mut after_page: impl FnMut(),
@@ -1637,6 +1719,7 @@ impl LoroEngineHub {
         }
         for _attempt in 0..max_conflict_retries.max(1) {
             let mut cursor: Option<FlockPageCursor> = None;
+            let mut pages_read = 0_usize;
             loop {
                 match self.engine.execute(ClientRequest::FlockScanPage {
                     namespace: workspace_id.0.clone(),
@@ -1648,6 +1731,7 @@ impl LoroEngineHub {
                     Ok(RpcResult::FlockPage {
                         room_tx_id, page, ..
                     }) => {
+                        pages_read = pages_read.saturating_add(1);
                         for entry in page.entries {
                             if entry.deleted {
                                 continue;
@@ -1656,6 +1740,13 @@ impl LoroEngineHub {
                         }
                         if page.eof || page.cursor.is_none() {
                             return Ok(Some(room_tx_id));
+                        }
+                        if max_pages.is_some_and(|limit| pages_read >= limit) {
+                            on_reset(state);
+                            return Err(PortError::new(
+                                PortErrorKind::Unavailable,
+                                "flock scan exceeded bounded page budget",
+                            ));
                         }
                         after_page();
                         cursor = page.cursor;
@@ -1726,6 +1817,66 @@ impl LoroEngineHub {
             },
         )?;
         Ok(out)
+    }
+
+    /// Streams live Flock entries under `prefix` using bounded `FlockScanPage` calls
+    /// and rejects with `PortErrorKind::Unavailable` as soon as the live row count
+    /// exceeds `max_rows`, exact serialized JSON bytes exceed `max_bytes`, or total
+    /// scanned pages (including tombstones) exceed `MAX_BOUNDED_PREFIX_PAGES`.
+    pub fn flock_scan_prefix_bounded(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+        prefix: &[&str],
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> PortResult<Vec<(Vec<String>, Value)>> {
+        if max_rows == 0 || max_bytes == 0 {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "flock prefix scan budget exhausted",
+            ));
+        }
+        let budget = FlockReadBudget {
+            max_rows: max_rows
+                .saturating_add(1)
+                .min(Self::DEFAULT_FLOCK_PAGE_BUDGET.max_rows),
+            max_bytes: max_bytes.min(Self::DEFAULT_FLOCK_PAGE_BUDGET.max_bytes),
+        };
+        let mut state = (Vec::new(), 0_usize);
+        let _scan_tx = self.flock_scan_range_raw_paged_limited(
+            workspace_id,
+            room,
+            FlockScanQuery {
+                prefix: Some(flock_key(prefix)),
+                start: None,
+                end: None,
+                limit: None,
+            },
+            budget,
+            Self::FLOCK_PAGE_ATTEMPTS,
+            Some(Self::MAX_BOUNDED_PREFIX_PAGES),
+            &mut state,
+            |(rows, used_bytes)| {
+                rows.clear();
+                *used_bytes = 0;
+            },
+            |(rows, used_bytes), entry| {
+                if rows.len() >= max_rows {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "flock prefix scan exceeded row budget",
+                    ));
+                }
+                let key = flock_key_strings(&entry.key);
+                let value = wire_to_value(&entry.value)?;
+                *used_bytes = json_serialized_bytes_bounded(*used_bytes, max_bytes, &key, &value)?;
+                rows.push((key, value));
+                Ok(())
+            },
+            || {},
+        )?;
+        Ok(state.0)
     }
 
     pub fn flock_put(
@@ -2172,5 +2323,78 @@ mod managed_daemon_updates_tests {
             .expect("caps");
         assert_eq!(caps_after["builtinPi"], 1);
         assert_eq!(caps_after["piExtensions"], 1);
+    }
+
+    #[test]
+    fn flock_scan_prefix_bounded_rejects_over_row_and_byte_budgets() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-bound".to_string()));
+        let ws = WorkspaceId("lw_bound".to_string());
+        let room = RoomKey::flock("lw_bound:wf:workspace".to_string());
+
+        for idx in 0..3 {
+            hub.flock_put(
+                &ws,
+                &room,
+                &["bot", &format!("b-{idx}")],
+                &serde_json::json!({ "id": format!("b-{idx}"), "name": "ok" }),
+            )
+            .expect("seed");
+        }
+        let exact = hub
+            .flock_scan_prefix_bounded(&ws, &room, &["bot"], 3, 1024)
+            .expect("exact row limit succeeds");
+        assert_eq!(exact.len(), 3);
+
+        let over_rows = hub
+            .flock_scan_prefix_bounded(&ws, &room, &["bot"], 2, 1024)
+            .expect_err("over row budget must reject");
+        assert_eq!(over_rows.kind, PortErrorKind::Unavailable);
+
+        let over_bytes = hub
+            .flock_scan_prefix_bounded(&ws, &room, &["bot"], 10, 64)
+            .expect_err("over byte budget must reject");
+        assert_eq!(over_bytes.kind, PortErrorKind::Unavailable);
+
+        // Escaped control chars expand during JSON serialization and must trip byte budget.
+        let escaped = serde_json::json!("\n\n\n\n\n\n\n\n\n\n");
+        let raw_len = 10 + 10; // key + unescaped string chars
+        assert!(json_serialized_bytes_bounded(0, raw_len, &["k".to_string()], &escaped).is_err());
+
+        // Tombstone-only pages exceeding max_pages must reject instead of spinning.
+        for idx in 0..20 {
+            let id = format!("t-{idx:02}");
+            hub.flock_put(&ws, &room, &["dead", &id], &serde_json::json!(true))
+                .expect("seed tombstone");
+            hub.flock_delete(&ws, &room, &["dead", &id])
+                .expect("delete tombstone");
+        }
+        let mut live = Vec::new();
+        let page_err = hub
+            .flock_scan_range_raw_paged_limited(
+                &ws,
+                &room,
+                FlockScanQuery {
+                    prefix: Some(flock_key(&["dead"])),
+                    start: None,
+                    end: None,
+                    limit: None,
+                },
+                FlockReadBudget {
+                    max_rows: 2,
+                    max_bytes: 1024,
+                },
+                2,
+                Some(2),
+                &mut live,
+                Vec::clear,
+                |rows, entry| {
+                    rows.push(entry);
+                    Ok(())
+                },
+                || {},
+            )
+            .expect_err("excessive tombstone pages must reject");
+        assert_eq!(page_err.kind, PortErrorKind::Unavailable);
+        assert!(live.is_empty());
     }
 }

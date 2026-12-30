@@ -11,6 +11,7 @@ import {
   isValidRepoBranchName,
   repositoryApi,
   utf8Bytes,
+  validateRepoOpaqueId,
   type RepoBranchesResult,
   type RepoCommitsResult,
   type RepoStatusResult,
@@ -18,6 +19,7 @@ import {
   type RepoWorktreesResult,
   type RepositoryCall
 } from './repository-api'
+import { ProjectPicker } from './ProjectPicker'
 import {
   ToolPanel,
   toolError,
@@ -69,8 +71,14 @@ const LABELS = {
     current: 'Current',
     defaultBranch: 'Default',
     main: 'Main',
+    active: 'Active',
+    dirty: 'Dirty',
+    bare: 'Bare',
     locked: 'Locked',
     prunable: 'Prunable',
+    projectWorktrees: 'Project worktrees (read-only)',
+    projectIdPlaceholder: 'Project ID',
+    invalidProjectId: 'Enter a valid project ID (max 128 bytes).',
     filterRef: 'Ref (default HEAD)',
     apply: 'Apply',
     prev: 'Previous',
@@ -114,8 +122,14 @@ const LABELS = {
     current: '当前',
     defaultBranch: '默认',
     main: '主树',
+    active: '正常',
+    dirty: '有改动',
+    bare: '裸仓',
     locked: '已锁定',
     prunable: '可清理',
+    projectWorktrees: '项目工作树（只读）',
+    projectIdPlaceholder: '项目 ID',
+    invalidProjectId: '请输入有效的项目 ID（最多 128 字节）。',
     filterRef: '引用（默认 HEAD）',
     apply: '查询',
     prev: '上一页',
@@ -163,6 +177,12 @@ export function RepositoryPanel({ client, sessionId, onClose, onChange }: PanelP
   const [worktreePage, setWorktreePage] = useState<RepoWorktreesResult | null>(null)
   const [worktreeStack, setWorktreeStack] = useState<(string | undefined)[]>([])
   const [worktreeCursor, setWorktreeCursor] = useState<string | undefined>(undefined)
+
+  const [projectQueryId, setProjectQueryId] = useState<string | null>(null)
+  const [projectWtPage, setProjectWtPage] = useState<RepoWorktreesResult | null>(null)
+  const [projectWtStack, setProjectWtStack] = useState<(string | undefined)[]>([])
+  const [projectWtCursor, setProjectWtCursor] = useState<string | undefined>(undefined)
+  const projectWtGenRef = useRef(0)
 
   const [commitMessage, setCommitMessage] = useState('')
   const [loading, setLoading] = useState(false)
@@ -379,6 +399,151 @@ export function RepositoryPanel({ client, sessionId, onClose, onChange }: PanelP
     })
   }
 
+  const loadProjectWorktrees = async (
+    pid: string,
+    cursor: string | undefined,
+    stack: (string | undefined)[],
+    gen: number
+  ) => {
+    if (!api) return
+    const pGen = ++projectWtGenRef.current
+    setLoading(true)
+    setNotice(null)
+    try {
+      const res = await api.projectWorktrees(pid, {
+        limit: WORKTREE_LIMIT,
+        ...(cursor !== undefined ? { cursor } : {})
+      })
+      if (generation.current !== gen || projectWtGenRef.current !== pGen) return
+      setProjectQueryId(pid)
+      setProjectWtPage(res)
+      setProjectWtCursor(cursor)
+      setProjectWtStack(stack)
+    } catch (error) {
+      if (generation.current !== gen || projectWtGenRef.current !== pGen) return
+      setProjectQueryId(null)
+      setProjectWtPage(null)
+      setProjectWtCursor(undefined)
+      setProjectWtStack([])
+      setNotice(toolError(error))
+    } finally {
+      if (generation.current === gen && projectWtGenRef.current === pGen) setLoading(false)
+    }
+  }
+
+  const renderWorktreeList = (
+    page: RepoWorktreesResult | null,
+    stack: (string | undefined)[],
+    cursor: string | undefined,
+    onPage: (nextCursor: string | undefined, nextStack: (string | undefined)[]) => void,
+    testIdPrefix: string,
+    rowTestId = `${testIdPrefix}-row`
+  ) => {
+    const cs = page?.currentStatus
+    const currentTone = cs
+      ? cs.conflictCount > 0
+        ? 'danger'
+        : cs.dirty || cs.detached
+          ? 'warn'
+          : 'ok'
+      : 'ok'
+    return (
+      <>
+        {cs ? (
+          <div className="nx-repo-status-line" data-testid={`${testIdPrefix}-current`}>
+            <span className="nx-repo-row-sub nx-repo-mono">
+              {cs.detached ? t.detached : (cs.branch ?? '—')}
+              {cs.head ? ` · ${cs.head.slice(0, 7)}` : ''}
+            </span>
+            {cs.ahead > 0 && <span className="nx-repo-badge">{t.ahead(cs.ahead)}</span>}
+            {cs.behind > 0 && <span className="nx-repo-badge">{t.behind(cs.behind)}</span>}
+            <span className="nx-repo-badge" data-tone={currentTone}>
+              {cs.conflictCount > 0 ? t.conflict : cs.dirty ? t.dirty : t.active}
+            </span>
+            {page?.truncated || cs.truncated ? (
+              <span className="nx-repo-badge" data-tone="warn">
+                {t.truncated}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+        {loading && !page ? (
+          <div className="nx-repo-empty">{t.loading}</div>
+        ) : !page || page.items.length === 0 ? (
+          <div className="nx-repo-empty" data-testid={`${testIdPrefix}-empty`}>
+            {t.noWorktrees}
+          </div>
+        ) : (
+          <div className="nx-repo-list" data-testid={`${testIdPrefix}-list`}>
+            {page.items.map((wt) => (
+              <div
+                key={wt.worktreeId}
+                className="nx-repo-row"
+                data-testid={rowTestId}
+                data-status={wt.status ?? undefined}
+              >
+                <div className="nx-repo-row-main">
+                  <span className="nx-repo-row-title">{wt.label}</span>
+                  <span className="nx-repo-row-sub nx-repo-mono">
+                    {wt.bare ? t.bare : wt.detached ? t.detached : (wt.branch ?? '—')}
+                    {wt.head ? ` · ${wt.head.slice(0, 7)}` : ''}
+                  </span>
+                </div>
+                <div className="nx-repo-row-actions">
+                  {wt.isMain && <span className="nx-repo-badge">{t.main}</span>}
+                  {wt.isCurrent && (
+                    <span className="nx-repo-badge" data-tone="ok">
+                      {t.current}
+                    </span>
+                  )}
+                  {wt.bare && (
+                    <span className="nx-repo-badge" data-tone="warn">
+                      {t.bare}
+                    </span>
+                  )}
+                  {wt.locked && (
+                    <span className="nx-repo-badge" data-tone="warn">
+                      {t.locked}
+                    </span>
+                  )}
+                  {wt.prunable && (
+                    <span className="nx-repo-badge" data-tone="danger">
+                      {t.prunable}
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+        {page && (stack.length > 0 || page.nextCursor) && (
+          <div className="nx-repo-pager">
+            {stack.length > 0 && (
+              <button
+                type="button"
+                className="nx-btn-ghost nx-focusable"
+                disabled={loading}
+                onClick={() => onPage(stack[stack.length - 1], stack.slice(0, -1))}
+              >
+                {t.prev}
+              </button>
+            )}
+            {page.nextCursor && (
+              <button
+                type="button"
+                className="nx-btn-ghost nx-focusable"
+                disabled={loading}
+                onClick={() => onPage(page.nextCursor ?? undefined, [...stack, cursor])}
+              >
+                {t.next}
+              </button>
+            )}
+          </div>
+        )}
+      </>
+    )
+  }
+
   const isGit = summary?.git === true
 
   return (
@@ -386,10 +551,69 @@ export function RepositoryPanel({ client, sessionId, onClose, onChange }: PanelP
       tool="repository"
       onClose={onClose}
       notice={notice}
-      refresh={api && sessionId && busy === null ? () => void refreshAll() : null}
+      refresh={
+        api && busy === null
+          ? sessionId
+            ? () => void refreshAll()
+            : projectQueryId
+              ? () =>
+                  void loadProjectWorktrees(
+                    projectQueryId,
+                    projectWtCursor,
+                    projectWtStack,
+                    generation.current
+                  )
+              : null
+          : null
+      }
     >
       {!sessionId ? (
-        <div className="nx-repo-empty">{t.needSession}</div>
+        <div className="nx-repo-project-lookup" data-testid="next-repo-project-worktrees">
+          <div className="nx-repo-empty">{t.needSession}</div>
+          {api ? (
+            <>
+              <ProjectPicker
+                client={client}
+                value={projectQueryId}
+                disabled={loading}
+                testIdPrefix="next-repo-project"
+                onSelect={(picked) => {
+                  projectWtGenRef.current += 1
+                  setProjectWtPage(null)
+                  setProjectWtCursor(undefined)
+                  setProjectWtStack([])
+                  setNotice(null)
+                  if (!picked) {
+                    setProjectQueryId(null)
+                    return
+                  }
+                  try {
+                    const pid = validateRepoOpaqueId(picked)
+                    void loadProjectWorktrees(pid, undefined, [], generation.current)
+                  } catch {
+                    setProjectQueryId(null)
+                    setNotice({ tone: 'error', text: t.invalidProjectId })
+                  }
+                }}
+              />
+              {projectQueryId
+                ? renderWorktreeList(
+                    projectWtPage,
+                    projectWtStack,
+                    projectWtCursor,
+                    (nextCursor, nextStack) =>
+                      void loadProjectWorktrees(
+                        projectQueryId,
+                        nextCursor,
+                        nextStack,
+                        generation.current
+                      ),
+                    'next-repo-project-worktrees'
+                  )
+                : null}
+            </>
+          ) : null}
+        </div>
       ) : !summary ? (
         loading || api ? (
           <div className="nx-repo-empty">{t.loading}</div>
@@ -787,93 +1011,16 @@ export function RepositoryPanel({ client, sessionId, onClose, onChange }: PanelP
             </>
           )}
 
-          {tab === 'worktrees' && (
-            <>
-              {loading && !worktreePage ? (
-                <div className="nx-repo-empty">{t.loading}</div>
-              ) : !worktreePage || worktreePage.items.length === 0 ? (
-                <div className="nx-repo-empty" data-testid="next-repo-worktrees-empty">
-                  {t.noWorktrees}
-                </div>
-              ) : (
-                <div className="nx-repo-list" data-testid="next-repo-worktrees-list">
-                  {worktreePage.items.map((wt) => (
-                    <div
-                      key={wt.worktreeId}
-                      className="nx-repo-row"
-                      data-testid="next-repo-worktree-row"
-                    >
-                      <div className="nx-repo-row-main">
-                        <span className="nx-repo-row-title">{wt.label}</span>
-                        <span className="nx-repo-row-sub nx-repo-mono">
-                          {wt.detached ? t.detached : (wt.branch ?? '—')}
-                          {wt.head ? ` · ${wt.head.slice(0, 7)}` : ''}
-                        </span>
-                      </div>
-                      <div className="nx-repo-row-actions">
-                        {wt.isMain && <span className="nx-repo-badge">{t.main}</span>}
-                        {wt.isCurrent && (
-                          <span className="nx-repo-badge" data-tone="ok">
-                            {t.current}
-                          </span>
-                        )}
-                        {wt.locked && (
-                          <span className="nx-repo-badge" data-tone="warn">
-                            {t.locked}
-                          </span>
-                        )}
-                        {wt.prunable && (
-                          <span className="nx-repo-badge" data-tone="danger">
-                            {t.prunable}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-              {worktreePage && (worktreeStack.length > 0 || worktreePage.nextCursor) && (
-                <div className="nx-repo-pager">
-                  {worktreeStack.length > 0 && (
-                    <button
-                      type="button"
-                      className="nx-btn-ghost nx-focusable"
-                      disabled={loading}
-                      onClick={() =>
-                        void loadTab(
-                          sessionId,
-                          'worktrees',
-                          worktreeStack[worktreeStack.length - 1],
-                          worktreeStack.slice(0, -1),
-                          generation.current
-                        )
-                      }
-                    >
-                      {t.prev}
-                    </button>
-                  )}
-                  {worktreePage.nextCursor && (
-                    <button
-                      type="button"
-                      className="nx-btn-ghost nx-focusable"
-                      disabled={loading}
-                      onClick={() =>
-                        void loadTab(
-                          sessionId,
-                          'worktrees',
-                          worktreePage.nextCursor ?? undefined,
-                          [...worktreeStack, worktreeCursor],
-                          generation.current
-                        )
-                      }
-                    >
-                      {t.next}
-                    </button>
-                  )}
-                </div>
-              )}
-            </>
-          )}
+          {tab === 'worktrees' &&
+            renderWorktreeList(
+              worktreePage,
+              worktreeStack,
+              worktreeCursor,
+              (nextCursor, nextStack) =>
+                void loadTab(sessionId, 'worktrees', nextCursor, nextStack, generation.current),
+              'next-repo-worktrees',
+              'next-repo-worktree-row'
+            )}
         </>
       )}
     </ToolPanel>

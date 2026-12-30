@@ -5,7 +5,8 @@ import {
   canStageItem,
   canUnstageItem,
   isValidRepoBranchName,
-  repositoryApi
+  repositoryApi,
+  validateRepoOpaqueId
 } from './repository-api.ts'
 
 void test('isValidRepoBranchName rejects flags, traversal, reflog syntax, and control chars', () => {
@@ -46,16 +47,83 @@ void test('repositoryApi forwards typed requests without adding extra fields', a
   const calls = []
   const api = repositoryApi(async (data) => {
     calls.push(data)
+    if (data.op === 'projectWorktrees') {
+      return {
+        git: true,
+        items: [
+          {
+            worktreeId: '0123456789abcdef',
+            label: 'my-repo',
+            branch: 'main',
+            head: '1'.repeat(40),
+            status: 'active',
+            detached: false,
+            bare: false,
+            locked: false,
+            prunable: false,
+            isMain: true,
+            isCurrent: true
+          }
+        ],
+        nextCursor: null,
+        truncated: false,
+        totalScanned: 1,
+        currentWorktreeId: '0123456789abcdef',
+        currentStatus: {
+          branch: 'main',
+          head: '1'.repeat(40),
+          detached: false,
+          ahead: 2,
+          behind: 1,
+          dirty: true,
+          stagedCount: 1,
+          unstagedCount: 0,
+          untrackedCount: 1,
+          conflictCount: 0,
+          truncated: false
+        },
+        capabilities: {
+          read: true,
+          checkoutBranch: true,
+          createBranch: true,
+          stage: true,
+          unstage: true,
+          commit: true,
+          worktreeWrite: false,
+          forcePush: false,
+          destructive: false
+        }
+      }
+    }
     return { ok: true }
   })
   await api.summary('s1')
   await api.status('s1', { limit: 20 })
+  const wtRes = await api.projectWorktrees('  proj-1  ', { cursor: '20', limit: 10 })
+  assert.equal(wtRes.currentStatus?.dirty, true)
+  assert.equal(wtRes.currentStatus?.ahead, 2)
+  assert.equal(wtRes.currentStatus?.behind, 1)
+  assert.equal(wtRes.items[0]?.status, 'active')
+  assert.equal(wtRes.items[0]?.bare, false)
   await api.checkoutBranch('s1', 'main', 'abc123')
   await api.stage('s1', ['a.txt'])
   assert.deepEqual(calls, [
     { op: 'summary', sessionId: 's1' },
     { op: 'status', sessionId: 's1', limit: 20 },
+    { op: 'projectWorktrees', projectId: 'proj-1', cursor: '20', limit: 10 },
     { op: 'checkoutBranch', sessionId: 's1', branch: 'main', expectedHead: 'abc123' },
     { op: 'stage', sessionId: 's1', paths: ['a.txt'] }
   ])
+})
+
+void test('validateRepoOpaqueId rejects empty, oversized, and control-character project IDs', () => {
+  assert.equal(validateRepoOpaqueId(' proj-42 '), 'proj-42')
+  assert.throws(() => validateRepoOpaqueId(''), /invalidRequest/)
+  assert.throws(() => validateRepoOpaqueId('   '), /invalidRequest/)
+  assert.throws(() => validateRepoOpaqueId('p'.repeat(129)), /invalidRequest/)
+  assert.throws(() => validateRepoOpaqueId('bad\nid'), /invalidRequest/)
+  const api = repositoryApi(async () => {
+    throw new Error('must not call')
+  })
+  assert.throws(() => api.projectWorktrees('bad\x00id'), /invalidRequest/)
 })

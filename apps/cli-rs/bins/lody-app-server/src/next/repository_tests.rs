@@ -46,6 +46,11 @@ fn rejects_paths_commands_force_flags_and_unknown_fields() {
         json!({ "op": "worktrees", "sessionId": "s1", "limit": 0 }),
         json!({ "op": "worktrees", "sessionId": "s1", "limit": 51 }),
         json!({ "op": "worktrees", "sessionId": "s1", "cursor": "201" }),
+        json!({ "op": "projectWorktrees", "projectId": "" }),
+        json!({ "op": "projectWorktrees", "projectId": "p1", "rootPath": "/tmp/evil" }),
+        json!({ "op": "projectWorktrees", "projectId": "p1", "limit": 0 }),
+        json!({ "op": "projectWorktrees", "projectId": "p1", "limit": 51 }),
+        json!({ "op": "projectWorktrees", "projectId": "p1", "cursor": "201" }),
         json!({ "op": "checkoutBranch", "sessionId": "s1", "branch": "--evil" }),
         json!({ "op": "checkoutBranch", "sessionId": "s1", "branch": "main", "expectedHead": "bad" }),
         json!({ "op": "createBranch", "sessionId": "s1", "name": "a..b" }),
@@ -295,6 +300,11 @@ async fn real_repo_stage_unstage_commit_branch_and_worktree_flows() {
     assert!(!encoded.contains(root.to_str().expect("root utf8")));
     assert!(!encoded.contains(wt_path.to_str().expect("wt utf8")));
     assert_eq!(wts["items"].as_array().expect("wt items").len(), 2);
+    assert!(wts["currentWorktreeId"].is_string());
+    assert_eq!(wts["currentStatus"]["branch"], json!("feat/clean"));
+    assert_eq!(wts["currentStatus"]["dirty"], json!(false));
+    assert_eq!(wts["items"][0]["status"], json!("active"));
+    assert_eq!(wts["items"][0]["bare"], json!(false));
 }
 
 #[test]
@@ -449,4 +459,102 @@ worktree /tmp/wt-cut\0HEAD 2222\0"
         assert_eq!(wts.len(), 1);
         assert_eq!(wts[0].label, "wt-ok");
     }
+}
+
+#[test]
+fn parses_worktree_bare_detached_locked_prunable_and_unborn_head() {
+    let raw = b"worktree /secret/repo\0bare\0\0\
+worktree /secret/wt-active\0HEAD 1111111111111111111111111111111111111111\0branch refs/heads/main\0\0\
+worktree /secret/wt-detached\0HEAD 2222222222222222222222222222222222222222\0detached\0\0\
+worktree /secret/wt-locked\0HEAD 0000000000000000000000000000000000000000\0branch refs/heads/init\0locked busy\0\0\
+worktree /secret/wt-stale\n\0HEAD 3333333333333333333333333333333333333333\0branch refs/heads/old\0prunable gone\0\0";
+    let (wts, truncated) = parse_worktrees_z(raw, Path::new("/secret/wt-active"), false);
+    assert!(!truncated);
+    assert_eq!(wts.len(), 5);
+    assert!(wts[0].bare);
+    assert_eq!(wts[0].status, "bare");
+    assert_eq!(wts[0].head, None);
+    assert_eq!(wts[0].branch, None);
+    assert!(wts[0].is_main);
+    assert_eq!(wts[1].status, "active");
+    assert!(wts[1].is_current);
+    assert_eq!(wts[1].branch.as_deref(), Some("main"));
+    assert_eq!(wts[2].status, "detached");
+    assert!(wts[2].detached);
+    assert_eq!(wts[3].status, "locked");
+    assert!(wts[3].locked);
+    assert_eq!(wts[3].head, None);
+    assert_eq!(wts[4].status, "prunable");
+    assert!(wts[4].prunable);
+    assert_eq!(wts[4].label, "wt-stale");
+    for wt in &wts {
+        assert!(!wt.label.contains('/'));
+        assert!(!wt.label.contains("secret"));
+    }
+}
+
+#[tokio::test]
+async fn project_worktrees_exposes_current_status_and_degrades_cleanly_without_paths() {
+    let root = Path::new("/secret-workspace/my-repo");
+    let wt_out = b"worktree /secret-workspace/my-repo\0HEAD 1111111111111111111111111111111111111111\0branch refs/heads/main\0\0\
+worktree /secret-workspace/wt-feat\0HEAD 2222222222222222222222222222222222222222\0branch refs/heads/feat\0\0";
+    let status_out = b"# branch.oid 1111111111111111111111111111111111111111\0\
+# branch.head main\0\
+# branch.ab +3 -1\0\
+1 M. N... 100644 100644 100644 1111 2222 src/lib.rs\0\
+? notes.txt\0";
+
+    let runner = FakeGitRunner::new(vec![
+        Ok(GitOutput {
+            code: 0,
+            stdout: wt_out.to_vec(),
+            ..GitOutput::default()
+        }),
+        Ok(GitOutput {
+            code: 0,
+            stdout: status_out.to_vec(),
+            ..GitOutput::default()
+        }),
+    ]);
+    let req = parse_request(json!({
+        "op": "projectWorktrees",
+        "projectId": "proj-1",
+        "limit": 1,
+    }))
+    .expect("parse projectWorktrees");
+    let res = execute_repo_op_with(root, &req, &runner)
+        .await
+        .expect("projectWorktrees ok");
+    let encoded = serde_json::to_string(&res).expect("serialize");
+    assert!(!encoded.contains("/secret-workspace"));
+    assert_eq!(res["git"], json!(true));
+    assert_eq!(res["totalScanned"], json!(2));
+    assert_eq!(res["items"].as_array().expect("items").len(), 1);
+    assert_eq!(res["nextCursor"], json!("1"));
+    assert_eq!(res["currentWorktreeId"], res["items"][0]["worktreeId"]);
+    assert_eq!(res["currentStatus"]["branch"], json!("main"));
+    assert_eq!(res["currentStatus"]["ahead"], json!(3));
+    assert_eq!(res["currentStatus"]["behind"], json!(1));
+    assert_eq!(res["currentStatus"]["dirty"], json!(true));
+    assert_eq!(res["currentStatus"]["stagedCount"], json!(1));
+    assert_eq!(res["currentStatus"]["untrackedCount"], json!(1));
+
+    // When status fails, worktree listing still succeeds with currentStatus: null.
+    let fallback_runner = FakeGitRunner::new(vec![
+        Ok(GitOutput {
+            code: 0,
+            stdout: wt_out.to_vec(),
+            ..GitOutput::default()
+        }),
+        Ok(GitOutput {
+            code: 128,
+            stderr: b"fatal: error".to_vec(),
+            ..GitOutput::default()
+        }),
+    ]);
+    let fallback = execute_repo_op_with(root, &req, &fallback_runner)
+        .await
+        .expect("projectWorktrees fallback");
+    assert_eq!(fallback["items"].as_array().expect("items").len(), 1);
+    assert!(fallback["currentStatus"].is_null());
 }

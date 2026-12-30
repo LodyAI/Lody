@@ -96,27 +96,27 @@ fn enforces_scope_matching_readonly_cas_requirements_and_value_bounds() {
         .is_ok()
     );
 
-    // Unsupported scopes fail explicitly with Unsupported.
-    for scope in [
-        PreferenceScope::Workspace {},
-        PreferenceScope::Machine {},
-        PreferenceScope::Project {
+    // Only Workspace scope remains unsupported; Machine/Project now expose MCP defaults.
+    let ws_scope = PreferenceScope::Workspace {};
+    assert_eq!(
+        validate_changes(
+            &ws_scope,
+            vec![PreferenceChange::Set {
+                key: PreferenceKey::ConversationSearchEnabled,
+                value: json!(true),
+                expected_version: None,
+            }],
+        ),
+        Err(Error::Unsupported)
+    );
+    assert!(scope_gap(&ws_scope).is_some());
+    assert!(scope_gap(&PreferenceScope::Machine {}).is_none());
+    assert!(
+        scope_gap(&PreferenceScope::Project {
             project_id: "p1".to_owned(),
-        },
-    ] {
-        assert_eq!(
-            validate_changes(
-                &scope,
-                vec![PreferenceChange::Set {
-                    key: PreferenceKey::ConversationSearchEnabled,
-                    value: json!(true),
-                    expected_version: None,
-                }],
-            ),
-            Err(Error::Unsupported)
-        );
-        assert!(scope_gap(&scope).is_some());
-    }
+        })
+        .is_none()
+    );
 
     // Session keys require CAS version, reject read-only, reject cross-scope, reject bad titles.
     let sscope = session_scope("s1");
@@ -286,4 +286,352 @@ fn cursor_binds_scope_and_selected_keys_and_session_patch_enforces_cas() {
     assert_eq!(host_entry.version, None);
     assert_eq!(host_entry.sync, "localOnly");
     assert_eq!(host_entry.source, "hostStore");
+}
+
+#[test]
+fn project_and_machine_default_mcp_real_storage_cas_precedence_and_unknown_fields() {
+    let hub = LoroEngineHub::in_memory(lody_ports::MachineId("m-1".into()));
+    let ws = WorkspaceId("lw_pref".into());
+    let wf_room = workspace_flock_room(&ws);
+    let mf_room = machine_flock_room(&ws, "m-1");
+    let proj_key = local_project_mcp_key("m-1", "p-1").expect("project key");
+    assert_eq!(proj_key, r#"["v1","local","m-1","p-1"]"#);
+
+    hub.flock_put(
+        &ws,
+        &wf_room,
+        &["mcpServer", "m1"],
+        &json!({ "id": "m1", "name": "One", "enabledByDefault": true }),
+    )
+    .expect("seed m1");
+    hub.flock_put(
+        &ws,
+        &wf_room,
+        &["mcpServer", "m2"],
+        &json!({ "id": "m2", "name": "Two", "enabledByDefault": false }),
+    )
+    .expect("seed m2");
+
+    // 1. Default precedence falls back to enabledByDefault (["m1"]).
+    let initial_machine = build_mcp_default_entry(&hub, &ws, "m-1", None).expect("machine init");
+    assert_eq!(initial_machine.explicit, None);
+    assert_eq!(initial_machine.effective, json!(["m1"]));
+    assert_eq!(initial_machine.source, "default");
+    let m_ver0 = initial_machine.version.expect("machine version");
+
+    // 2. Reject unknown MCP server IDs without writing.
+    let bad_change = ValidatedChange {
+        key: PreferenceKey::MachineDefaultMcpServerIds,
+        op: NormalizedOp::Set(json!(["ghost"])),
+        expected_version: Some(m_ver0.clone()),
+    };
+    assert_eq!(
+        apply_mcp_default_cas(McpDefaultWrite {
+            hub: &hub,
+            ws: &ws,
+            machine_id: "m-1",
+            project_id: None,
+            change: &bad_change,
+        }),
+        Err(Error::InvalidRequest)
+    );
+
+    // 3. Machine override applies via CAS and is inherited by project scope.
+    let set_machine = ValidatedChange {
+        key: PreferenceKey::MachineDefaultMcpServerIds,
+        op: NormalizedOp::Set(json!(["m2"])),
+        expected_version: Some(m_ver0.clone()),
+    };
+    assert_eq!(
+        apply_mcp_default_cas(McpDefaultWrite {
+            hub: &hub,
+            ws: &ws,
+            machine_id: "m-1",
+            project_id: None,
+            change: &set_machine,
+        })
+        .expect("set machine"),
+        "applied"
+    );
+    let inherited = build_mcp_default_entry(&hub, &ws, "m-1", Some("p-1")).expect("proj inherit");
+    assert_eq!(inherited.explicit, None);
+    assert_eq!(inherited.effective, json!(["m2"]));
+    assert_eq!(inherited.source, "machine");
+    let p_ver0 = inherited.version.expect("project version");
+
+    // Stale machine write returns conflict without clobbering.
+    assert_eq!(
+        apply_mcp_default_cas(McpDefaultWrite {
+            hub: &hub,
+            ws: &ws,
+            machine_id: "m-1",
+            project_id: None,
+            change: &set_machine,
+        })
+        .expect("stale machine"),
+        "conflict"
+    );
+
+    // 4. Preserve unknown fields on project override update.
+    hub.flock_put(
+        &ws,
+        &wf_room,
+        &["projectMcpDefault", &proj_key],
+        &json!({ "ids": ["m1"], "futureField": { "keep": 7 } }),
+    )
+    .expect("seed futureField");
+    let stale_proj = ValidatedChange {
+        key: PreferenceKey::ProjectDefaultMcpServerIds,
+        op: NormalizedOp::Set(json!(["m2"])),
+        expected_version: Some(p_ver0),
+    };
+    assert_eq!(
+        apply_mcp_default_cas(McpDefaultWrite {
+            hub: &hub,
+            ws: &ws,
+            machine_id: "m-1",
+            project_id: Some("p-1"),
+            change: &stale_proj,
+        })
+        .expect("stale project"),
+        "conflict"
+    );
+    let cur_proj = build_mcp_default_entry(&hub, &ws, "m-1", Some("p-1")).expect("cur proj");
+    let p_ver1 = cur_proj.version.expect("proj ver1");
+    let set_proj = ValidatedChange {
+        key: PreferenceKey::ProjectDefaultMcpServerIds,
+        op: NormalizedOp::Set(json!(["m1", "m2"])),
+        expected_version: Some(p_ver1),
+    };
+    assert_eq!(
+        apply_mcp_default_cas(McpDefaultWrite {
+            hub: &hub,
+            ws: &ws,
+            machine_id: "m-1",
+            project_id: Some("p-1"),
+            change: &set_proj,
+        })
+        .expect("update proj"),
+        "applied"
+    );
+    let stored = hub
+        .flock_get_optional(&ws, &wf_room, &["projectMcpDefault", &proj_key])
+        .expect("read stored")
+        .expect("exists");
+    assert_eq!(stored["ids"], json!(["m1", "m2"]));
+    assert_eq!(stored["futureField"]["keep"], json!(7));
+
+    // 5. Clear removes only `ids`, preserves unknown sibling fields, and restores inheritance.
+    let updated_proj = build_mcp_default_entry(&hub, &ws, "m-1", Some("p-1")).expect("after upd");
+    let clear_proj = ValidatedChange {
+        key: PreferenceKey::ProjectDefaultMcpServerIds,
+        op: NormalizedOp::Clear,
+        expected_version: updated_proj.version,
+    };
+    assert_eq!(
+        apply_mcp_default_cas(McpDefaultWrite {
+            hub: &hub,
+            ws: &ws,
+            machine_id: "m-1",
+            project_id: Some("p-1"),
+            change: &clear_proj,
+        })
+        .expect("clear proj"),
+        "applied"
+    );
+    let after_clear = hub
+        .flock_get_optional(&ws, &wf_room, &["projectMcpDefault", &proj_key])
+        .expect("after clear")
+        .expect("unknown fields retained");
+    assert!(after_clear.get("ids").is_none());
+    assert_eq!(after_clear["futureField"]["keep"], json!(7));
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["mcpDefault"])
+            .expect("machine still present")
+            .is_some()
+    );
+    let restored = build_mcp_default_entry(&hub, &ws, "m-1", Some("p-1")).expect("restored");
+    assert_eq!(restored.explicit, None);
+    assert_eq!(restored.effective, json!(["m2"]));
+    assert_eq!(restored.source, "machine");
+
+    // Clearing a machine record that only stores `ids` deletes the key cleanly.
+    let cur_machine = build_mcp_default_entry(&hub, &ws, "m-1", None).expect("cur machine");
+    let clear_machine = ValidatedChange {
+        key: PreferenceKey::MachineDefaultMcpServerIds,
+        op: NormalizedOp::Clear,
+        expected_version: cur_machine.version,
+    };
+    assert_eq!(
+        apply_mcp_default_cas(McpDefaultWrite {
+            hub: &hub,
+            ws: &ws,
+            machine_id: "m-1",
+            project_id: None,
+            change: &clear_machine,
+        })
+        .expect("clear machine"),
+        "applied"
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["mcpDefault"])
+            .expect("machine cleared")
+            .is_none()
+    );
+}
+
+#[test]
+fn project_query_error_isolates_auth_and_inactive_workspace_errors() {
+    assert_eq!(
+        project_query_error(PortError::new(
+            PortErrorKind::NotFound,
+            "inactive workspace"
+        )),
+        Error::Unauthorized
+    );
+    assert_eq!(
+        project_query_error(PortError::new(PortErrorKind::Unauthorized, "revoked")),
+        Error::Unauthorized
+    );
+    assert_eq!(
+        project_query_error(PortError::new(PortErrorKind::Forbidden, "denied")),
+        Error::Unauthorized
+    );
+    assert_eq!(
+        project_query_error(PortError::new(PortErrorKind::EntitlementReadOnly, "ro")),
+        Error::Unauthorized
+    );
+    assert_eq!(
+        project_query_error(PortError::new(PortErrorKind::InvalidInput, "bad")),
+        Error::InvalidRequest
+    );
+    assert_eq!(
+        project_query_error(PortError::new(PortErrorKind::Unavailable, "down")),
+        Error::Busy
+    );
+    assert_eq!(
+        project_query_error(PortError::new(PortErrorKind::Conflict, "conflict")),
+        Error::Busy
+    );
+    assert_eq!(
+        project_query_error(PortError::new(PortErrorKind::Internal, "boom")),
+        Error::Unconfirmed
+    );
+    assert_eq!(
+        project_query_error(PortError::new(PortErrorKind::Timeout, "timeout")),
+        Error::Unconfirmed
+    );
+}
+
+#[test]
+fn verify_project_registered_in_hub_rejects_unloaded_missing_mismatched_and_deleted() {
+    let hub = LoroEngineHub::in_memory(lody_ports::MachineId("m-1".into()));
+    let ws = WorkspaceId("lw_proj_auth".into());
+    let mf_room = machine_flock_room(&ws, "m-1");
+
+    // Unloaded namespace fails closed without creating storage.
+    assert_eq!(
+        verify_project_registered_in_hub(&hub, &ws, "m-1", "p-1"),
+        Err(Error::Unauthorized)
+    );
+    assert!(!hub.has_namespace_loaded_or_on_disk(&ws));
+
+    // Loaded namespace without matching localProject row fails closed.
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["localProject", "p-other"],
+        &json!({
+            "id": "p-other",
+            "name": "Other",
+            "rootPath": "/tmp/other"
+        }),
+    )
+    .expect("seed other");
+    assert_eq!(
+        verify_project_registered_in_hub(&hub, &ws, "m-1", "p-1"),
+        Err(Error::Unauthorized)
+    );
+
+    // Malformed or mismatched project id rows fail closed.
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["localProject", "p-bad"],
+        &json!({ "name": "Bad" }),
+    )
+    .expect("seed malformed");
+    assert_eq!(
+        verify_project_registered_in_hub(&hub, &ws, "m-1", "p-bad"),
+        Err(Error::Unauthorized)
+    );
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["localProject", "p-mismatch"],
+        &json!({ "id": "p-other", "name": "Mismatch", "rootPath": "/tmp/m" }),
+    )
+    .expect("seed mismatch");
+    assert_eq!(
+        verify_project_registered_in_hub(&hub, &ws, "m-1", "p-mismatch"),
+        Err(Error::Unauthorized)
+    );
+
+    // Valid registered project passes until removed.
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["localProject", "p-1"],
+        &json!({ "id": "p-1", "name": "Repo", "rootPath": "/tmp/repo" }),
+    )
+    .expect("seed p-1");
+    assert_eq!(
+        verify_project_registered_in_hub(&hub, &ws, "m-1", "p-1"),
+        Ok(())
+    );
+    hub.flock_delete(&ws, &mf_room, &["localProject", "p-1"])
+        .expect("delete p-1");
+    assert_eq!(
+        verify_project_registered_in_hub(&hub, &ws, "m-1", "p-1"),
+        Err(Error::Unauthorized)
+    );
+}
+
+#[test]
+fn scan_workspace_mcp_servers_enforces_row_and_byte_budgets() {
+    let hub = LoroEngineHub::in_memory(lody_ports::MachineId("m-1".into()));
+    let ws = WorkspaceId("lw_mcp_bound".into());
+    let wf_room = workspace_flock_room(&ws);
+    for (id, enabled) in [("s1", true), ("s2", false)] {
+        hub.flock_put(
+            &ws,
+            &wf_room,
+            &["mcpServer", id],
+            &json!({ "id": id, "enabledByDefault": enabled }),
+        )
+        .expect("seed mcp server");
+    }
+    let (avail, defaults) =
+        scan_workspace_mcp_servers_bounded(&hub, &ws, 2, 1024).expect("exact limit succeeds");
+    assert_eq!(avail.len(), 2);
+    assert_eq!(defaults, vec!["s1".to_owned()]);
+    assert_eq!(
+        scan_workspace_mcp_servers_bounded(&hub, &ws, 1, 1024).err(),
+        Some(Error::Busy)
+    );
+    assert_eq!(
+        scan_workspace_mcp_servers_bounded(&hub, &ws, 10, 32).err(),
+        Some(Error::Busy)
+    );
+}
+
+#[test]
+fn verify_local_namespace_loaded_rejects_unloaded_without_creating_storage() {
+    let hub = LoroEngineHub::in_memory(lody_ports::MachineId("m-1".into()));
+    let ws = WorkspaceId("lw_unloaded_machine".into());
+    assert_eq!(
+        verify_local_namespace_loaded(&hub, &ws),
+        Err(Error::Unauthorized)
+    );
+    assert!(!hub.has_namespace_loaded_or_on_disk(&ws));
 }

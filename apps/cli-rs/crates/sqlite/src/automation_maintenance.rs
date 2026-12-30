@@ -11,6 +11,9 @@ pub(super) fn prune_terminal_waits_impl(
     scope: &AutomationWorkspaceScope,
     cutoff_ms: i64,
 ) -> PortResult<usize> {
+    if store.workspace_db_absent(scope)? {
+        return Ok(0);
+    }
     let conn_arc = store.connection_for(scope)?;
     let mut conn = conn_arc.lock();
     let tx = conn

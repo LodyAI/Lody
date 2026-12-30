@@ -352,6 +352,8 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
     organize: <T>(data: unknown) => call<T>('nextManage', data),
     search: <T>(data: unknown) => call<T>('nextSearch', data),
     rewrite: <T>(data: unknown) => call<T>('nextRewrite', data),
+    bots: <T>(data: unknown) => call<T>('nextBots', data),
+    workflow: <T>(data: unknown) => call<T>('nextWorkflow', data),
     revoked: revoked.signal,
     dispose,
     projects: projectsApi(call),

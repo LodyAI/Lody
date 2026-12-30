@@ -470,15 +470,46 @@ fn execute_prepared(
         }
         // Single-shot dispatch: never retry on error/timeout; caller reconciles via `saveStatus`.
         PreparedFilesRpc::Save(req) => {
-            let is_status = matches!(req, CodeCollabV3SaveRequest::Status { .. });
+            let expected_single = match &req {
+                CodeCollabV3SaveRequest::Single {
+                    base_digest,
+                    new_digest,
+                    raw_bytes,
+                    ..
+                } => Some((base_digest.clone(), new_digest.clone(), *raw_bytes)),
+                _ => None,
+            };
             let mut val =
                 serde_json::to_value(rpc.v3_save(ctx, &req, NEXT_FILES_BUDGET).map_err(port)?)
                     .map_err(|_| Error::InvalidRequest)?;
-            if is_status {
-                redact_status_internal_fields(&mut val);
+            redact_status_internal_fields(&mut val);
+            if let Some((base_digest, new_digest, raw_bytes)) = expected_single
+                && !single_save_reply_matches(&val, &base_digest, &new_digest, raw_bytes)
+            {
+                return Ok(serde_json::json!({ "status": "unknown" }));
             }
             Ok(val)
         }
+    }
+}
+
+fn single_save_reply_matches(
+    value: &Value,
+    base_digest: &str,
+    new_digest: &str,
+    raw_bytes: u64,
+) -> bool {
+    match value.get("status").and_then(Value::as_str) {
+        Some("ok") => {
+            value
+                .get("version")
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.is_empty())
+                && value.get("digest").and_then(Value::as_str) == Some(new_digest)
+                && value.get("rawBytes").and_then(Value::as_u64) == Some(raw_bytes)
+        }
+        Some("conflict") => value.get("baseDigest").and_then(Value::as_str) == Some(base_digest),
+        _ => true,
     }
 }
 
@@ -555,7 +586,10 @@ impl Host {
                 base_digest,
                 format,
             } => {
-                self.session(&session_id)?;
+                let meta = self.session(&session_id)?;
+                if lody_app::local_roost::archived(&meta) {
+                    return Err(Error::Unauthorized);
+                }
                 self.saves.begin(
                     &self.owner,
                     super::save::SaveBeginParams {
@@ -586,15 +620,17 @@ impl Host {
                 chunk_count,
             } => {
                 self.session(&session_id)?;
-                let plan =
-                    self.saves
-                        .take_for_commit(&self.owner, &session_id, &save_id, chunk_count)?;
+                // Check runtime availability before draining staged chunks so a transient
+                // unavailable runtime never wedges `saveId` in `Committing`.
                 let runtime = self
                     .server
                     .agent_subsystem
                     .active_runtime()
                     .ok_or(Error::Busy)?;
                 let rpc = runtime.code_collab_rpc().ok_or(Error::Unsupported)?;
+                let plan =
+                    self.saves
+                        .take_for_commit(&self.owner, &session_id, &save_id, chunk_count)?;
                 let caller = self.caller();
                 let ws = self.owner.ws.clone();
                 let saves = self.saves.clone();
@@ -626,9 +662,10 @@ impl Host {
                         let rpc = runtime.code_collab_rpc().ok_or(Error::Unsupported)?;
                         let caller = self.caller();
                         let ws = self.owner.ws.clone();
+                        let saves = self.saves.clone();
                         let authorize = self.save_authorizer(target.binding.session_id.clone());
                         tokio::task::spawn_blocking(move || {
-                            super::save::execute_abort(rpc, caller, ws, *target, authorize)
+                            super::save::execute_abort(&saves, rpc, caller, ws, *target, authorize)
                         })
                         .await
                         .map_err(|_| Error::Unconfirmed)??
@@ -648,18 +685,41 @@ impl Host {
                     } => Some((session_id.clone(), save_id.clone())),
                     _ => None,
                 };
-                let Some(sid) = other.session_id() else {
-                    return Err(Error::InvalidRequest);
-                };
-                self.session(sid)?;
-                let authorize = self.save_authorizer(sid.clone());
+                let sid = other.session_id().ok_or(Error::InvalidRequest)?.clone();
+                self.session(&sid)?;
                 let prepared = prepare_rpc(other)?;
+                if let PreparedFilesRpc::Save(save_req) = &prepared {
+                    match save_req {
+                        CodeCollabV3SaveRequest::Single { save_id, .. } => {
+                            self.saves
+                                .ensure_not_conflicting(&self.owner, &sid, save_id)?;
+                        }
+                        CodeCollabV3SaveRequest::Status {
+                            root_id,
+                            host_instance,
+                            capability_generation,
+                            save_id,
+                            ..
+                        } => {
+                            self.saves.verify_status_binding(
+                                &self.owner,
+                                &sid,
+                                save_id,
+                                root_id,
+                                host_instance,
+                                *capability_generation,
+                            )?;
+                        }
+                        _ => {}
+                    }
+                }
                 let runtime = self
                     .server
                     .agent_subsystem
                     .active_runtime()
                     .ok_or(Error::Busy)?;
                 let rpc = runtime.code_collab_rpc().ok_or(Error::Unsupported)?;
+                let authorize = self.save_authorizer(sid);
                 let caller = self.caller();
                 let ws = self.owner.ws.clone();
                 let result = tokio::task::spawn_blocking(move || {
@@ -947,7 +1007,7 @@ mod tests {
         calls.lock().save_response = Some(CodeCollabV3SaveResponse::conflict(
             CodeCollabSaveConflictReason::DigestMismatch,
             digest.clone(),
-            Some(digest),
+            Some(digest.clone()),
             CodeCollabV3DiskState::ReadableText,
             None,
         ));
@@ -984,9 +1044,9 @@ mod tests {
         }))
         .expect("uploading status req");
         let uploading_val = execute_prepared(
-            rpc,
-            caller,
-            ws,
+            Arc::clone(&rpc),
+            caller.clone(),
+            ws.clone(),
             prepare_rpc(uploading_req).expect("prepare uploading status"),
         )
         .expect("uploading status rpc");
@@ -994,7 +1054,63 @@ mod tests {
         assert!(uploading_val.get("uploadId").is_none());
         assert!(uploading_val.get("receivedBitmap").is_none());
 
-        assert_eq!(calls.lock().saves.len(), 3);
+        // Single save redacts internal fields and downgrades mismatched `ok` receipts to `unknown`.
+        calls.lock().save_response = Some(CodeCollabV3SaveResponse::ok(
+            "v3".to_string(),
+            sha256_digest(b"different"),
+            body.len() as u64,
+        ));
+        let bad_single_req: FilesRequest = serde_json::from_value(json!({
+            "op": "save",
+            "sessionId": "s1",
+            "hostInstance": HOST_HEX,
+            "capabilityGeneration": 1,
+            "saveId": SAVE_HEX,
+            "path": "src/main.rs",
+            "expectedVersion": "v2-9",
+            "baseDigest": digest,
+            "newDigest": digest,
+            "rawBytes": body.len(),
+            "data": data
+        }))
+        .expect("bad single req");
+        let bad_single_val = execute_prepared(
+            Arc::clone(&rpc),
+            caller.clone(),
+            ws.clone(),
+            prepare_rpc(bad_single_req).expect("prepare bad single"),
+        )
+        .expect("bad single rpc");
+        assert_eq!(bad_single_val["status"], "unknown");
+
+        calls.lock().save_response = Some(CodeCollabV3SaveResponse::aborted(
+            "secret-upload-id".to_string(),
+        ));
+        let aborted_single_req: FilesRequest = serde_json::from_value(json!({
+            "op": "save",
+            "sessionId": "s1",
+            "hostInstance": HOST_HEX,
+            "capabilityGeneration": 1,
+            "saveId": SAVE_HEX,
+            "path": "src/main.rs",
+            "expectedVersion": "v2-9",
+            "baseDigest": digest,
+            "newDigest": digest,
+            "rawBytes": body.len(),
+            "data": data
+        }))
+        .expect("aborted single req");
+        let aborted_single_val = execute_prepared(
+            rpc,
+            caller,
+            ws,
+            prepare_rpc(aborted_single_req).expect("prepare aborted single"),
+        )
+        .expect("aborted single rpc");
+        assert_eq!(aborted_single_val["status"], "aborted");
+        assert!(aborted_single_val.get("uploadId").is_none());
+
+        assert_eq!(calls.lock().saves.len(), 5);
         assert!(matches!(
             calls.lock().saves[1],
             CodeCollabV3SaveRequest::Status { .. }

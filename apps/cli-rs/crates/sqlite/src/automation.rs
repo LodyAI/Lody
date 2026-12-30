@@ -1009,11 +1009,18 @@ impl SqliteAutomationStore {
         }
     }
 
-    fn has_workspace_db(&self, scope: &AutomationWorkspaceScope) -> bool {
+    fn workspace_db_absent(&self, scope: &AutomationWorkspaceScope) -> PortResult<bool> {
         let storage_key =
             automation_workspace_storage_key(&scope.machine_id.0, &scope.workspace_id.0);
-        let map = self.connections.lock();
-        map.contains_key(&storage_key) || self.layout.automation_workspace_db(&storage_key).exists()
+        if self.connections.lock().contains_key(&storage_key) {
+            return Ok(false);
+        }
+        let exists = self
+            .layout
+            .automation_workspace_db(&storage_key)
+            .try_exists()
+            .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+        Ok(!exists)
     }
 
     fn connection_for(
@@ -1452,6 +1459,9 @@ impl AutomationStorePort for SqliteAutomationStore {
         now_ms: i64,
         limit: usize,
     ) -> PortResult<Vec<AutomationWaitRecord>> {
+        if self.workspace_db_absent(scope)? {
+            return Ok(Vec::new());
+        }
         let conn_arc = self.connection_for(scope)?;
         let conn = conn_arc.lock();
         let mut stmt = conn
@@ -1599,6 +1609,9 @@ impl AutomationStorePort for SqliteAutomationStore {
         scope: &AutomationWorkspaceScope,
         now_ms: i64,
     ) -> PortResult<usize> {
+        if self.workspace_db_absent(scope)? {
+            return Ok(0);
+        }
         let conn_arc = self.connection_for(scope)?;
         let mut conn = conn_arc.lock();
         let tx = conn
@@ -1917,6 +1930,9 @@ impl AutomationStorePort for SqliteAutomationStore {
         now_ms: i64,
         limit: usize,
     ) -> PortResult<Vec<AutomationReceiptRecord>> {
+        if self.workspace_db_absent(scope)? {
+            return Ok(Vec::new());
+        }
         let conn_arc = self.connection_for(scope)?;
         let conn = conn_arc.lock();
         let mut stmt = conn
@@ -2292,6 +2308,9 @@ impl AutomationStorePort for SqliteAutomationStore {
     }
 
     fn next_due_at(&self, scope: &AutomationWorkspaceScope) -> PortResult<Option<i64>> {
+        if self.workspace_db_absent(scope)? {
+            return Ok(None);
+        }
         let conn_arc = self.connection_for(scope)?;
         let conn = conn_arc.lock();
         let accepted_delivery: Option<i32> = conn
@@ -2334,7 +2353,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         scope: &AutomationWorkspaceScope,
         resource: &str,
     ) -> PortResult<HashSet<SessionId>> {
-        if !self.has_workspace_db(scope) {
+        if self.workspace_db_absent(scope)? {
             return Ok(HashSet::new());
         }
         let conn_arc = self.connection_for(scope)?;
@@ -2375,7 +2394,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         session_id: &SessionId,
         now_ms: i64,
     ) -> PortResult<usize> {
-        if !self.has_workspace_db(scope) {
+        if self.workspace_db_absent(scope)? {
             return Ok(0);
         }
         let conn_arc = self.connection_for(scope)?;
@@ -2423,7 +2442,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         session_id: &SessionId,
         now_ms: i64,
     ) -> PortResult<usize> {
-        if !self.has_workspace_db(scope) {
+        if self.workspace_db_absent(scope)? {
             return Ok(0);
         }
         let conn_arc = self.connection_for(scope)?;
@@ -2466,7 +2485,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         scope: &AutomationWorkspaceScope,
         owner_user_id: Option<&UserId>,
     ) -> PortResult<bool> {
-        if !self.has_workspace_db(scope) {
+        if self.workspace_db_absent(scope)? {
             return Ok(false);
         }
         let conn_arc = self.connection_for(scope)?;
@@ -2539,7 +2558,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         scope: &AutomationWorkspaceScope,
         policy: &str,
     ) -> PortResult<Vec<Value>> {
-        if !self.has_workspace_db(scope) {
+        if self.workspace_db_absent(scope)? {
             return Ok(Vec::new());
         }
         let conn_arc = self.connection_for(scope)?;
@@ -2553,7 +2572,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         event_source: &str,
         event_id: &str,
     ) -> PortResult<Vec<AutomationReceiptRecord>> {
-        if !self.has_workspace_db(scope) {
+        if self.workspace_db_absent(scope)? {
             return Ok(Vec::new());
         }
         let conn_arc = self.connection_for(scope)?;

@@ -17,7 +17,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -115,7 +115,12 @@ async function assertProjectListed(
   const project = ws.projects.find((entry: Json) => (entry.localProjectId ?? entry.id) === projectId);
   assert.ok(project, `${label}: local project missing`);
   assert.equal(project.name, expectedName, `${label}: project name mismatch`);
-  assert.equal(project.rootPath, expectedRoot, `${label}: project rootPath mismatch`);
+  assert.equal(typeof project.rootPath, 'string', `${label}: project rootPath missing`);
+  assert.equal(
+    realpathSync(project.rootPath),
+    realpathSync(expectedRoot),
+    `${label}: project rootPath mismatch`
+  );
 }
 
 async function readAllHistory(daemon: DaemonHandle, sessionId: string): Promise<HistoryEntry[]> {
@@ -227,7 +232,11 @@ async function assertNextRefusesLockedDir(binary: string, home: string, data: st
       12_000,
       'app-server did not fail closed on locked dataDir'
     );
-    assert.notEqual(exited.code, 0, 'app-server must refuse opening a locked legacy dataDir');
+    assert.equal(exited.signal, null, 'app-server must exit normally, not via signal, on locked dataDir');
+    assert.ok(
+      typeof exited.code === 'number' && exited.code !== 0,
+      'app-server must exit non-zero when refusing a locked legacy dataDir'
+    );
   } finally {
     await proc.stop();
   }

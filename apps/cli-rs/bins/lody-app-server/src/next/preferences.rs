@@ -3,23 +3,32 @@
 //! Only exposes consumer-backed preferences over existing authoritative stores:
 //! - Host: `conversationSearch.enabled` via `DesktopWindow` search actions
 //!   (unconditional atomic local file; reports `casSupported: false`).
+//! - Machine: `machine.defaultMcpServerIds` via `{ws}:mf:{machineId}` key
+//!   `["mcpDefault"]` with canonical SHA-256 CAS and unknown-field preservation.
+//! - Project: `project.defaultMcpServerIds` via `{ws}:wf:workspace` key
+//!   `["projectMcpDefault", json(["v1","local",machineId,projectId])]` with
+//!   canonical SHA-256 CAS, unknown-field preservation, and project ownership check.
 //! - Session: `session.title` and `session.isPinned` via `NextMeta` + atomic
 //!   Meta CAS (`DesktopWindow::next_edit_session`), plus read-only
 //!   `session.titleSource` and `session.isArchived`.
 //!
 //! Excludes `composer.rs`, model/agent/session-agent picks (`agents.rs`), MCP,
-//! and Role. Unsupported scopes (`workspace`, `machine`, `project`) return
-//! honest empty pages with concrete underlying gaps and reject writes with
-//! `Error::Unsupported` instead of inventing private storage or generic KV.
+//! and Role. Unsupported scopes (`workspace`) return honest empty pages with
+//! concrete underlying gaps and reject writes with `Error::Unsupported`.
 
 use super::{Host, local_file, parse, port, wire};
-use lody_app::local_roost;
+use lody_app::{AppQuery, AppResponse, local_roost};
 use lody_app_protocol::next::{Error, SessionId};
-use lody_ports::{PortError, PortErrorKind};
+use lody_engine::LoroEngineHub;
+use lody_ports::{LocalProjectId, LocalProjectRecord, PortError, PortErrorKind, WorkspaceId};
+use loro_repo_client::loro_repo_types::{
+    ClientRequest, FlockKey, FlockOp, FlockReadBudget, FlockReadSelector, FlockStateEntry, RoomKey,
+    RpcResult, WireValue,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -27,10 +36,17 @@ const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 50;
 const MAX_CHANGES: usize = 8;
 const MAX_ID_BYTES: usize = 128;
+const MAX_MCP_DEFAULT_IDS: usize = 64;
+const MAX_SCANNED_MCP: usize = 1024;
+const MAX_SCANNED_MCP_BYTES: usize = 1024 * 1024;
 const MAX_CURSOR_BYTES: usize = 256;
 const MAX_TITLE_BYTES: usize = 256;
 const MAX_TITLE_CHARS: usize = 200;
 const CURSOR_VERSION: &str = "p1";
+const READ_BUDGET: FlockReadBudget = FlockReadBudget {
+    max_rows: 16,
+    max_bytes: 256 * 1024,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -71,6 +87,10 @@ impl PreferenceScope {
 enum PreferenceKey {
     #[serde(rename = "conversationSearch.enabled")]
     ConversationSearchEnabled,
+    #[serde(rename = "machine.defaultMcpServerIds")]
+    MachineDefaultMcpServerIds,
+    #[serde(rename = "project.defaultMcpServerIds")]
+    ProjectDefaultMcpServerIds,
     #[serde(rename = "session.title")]
     SessionTitle,
     #[serde(rename = "session.isPinned")]
@@ -83,6 +103,8 @@ enum PreferenceKey {
 
 impl PreferenceKey {
     const HOST_KEYS: &[Self] = &[Self::ConversationSearchEnabled];
+    const MACHINE_KEYS: &[Self] = &[Self::MachineDefaultMcpServerIds];
+    const PROJECT_KEYS: &[Self] = &[Self::ProjectDefaultMcpServerIds];
     const SESSION_KEYS: &[Self] = &[
         Self::SessionTitle,
         Self::SessionIsPinned,
@@ -93,6 +115,8 @@ impl PreferenceKey {
     fn as_str(self) -> &'static str {
         match self {
             Self::ConversationSearchEnabled => "conversationSearch.enabled",
+            Self::MachineDefaultMcpServerIds => "machine.defaultMcpServerIds",
+            Self::ProjectDefaultMcpServerIds => "project.defaultMcpServerIds",
             Self::SessionTitle => "session.title",
             Self::SessionIsPinned => "session.isPinned",
             Self::SessionTitleSource => "session.titleSource",
@@ -103,6 +127,8 @@ impl PreferenceKey {
     fn scope_tag(self) -> &'static str {
         match self {
             Self::ConversationSearchEnabled => "host",
+            Self::MachineDefaultMcpServerIds => "machine",
+            Self::ProjectDefaultMcpServerIds => "project",
             Self::SessionTitle
             | Self::SessionIsPinned
             | Self::SessionTitleSource
@@ -113,18 +139,31 @@ impl PreferenceKey {
     fn writable(self) -> bool {
         matches!(
             self,
-            Self::ConversationSearchEnabled | Self::SessionTitle | Self::SessionIsPinned
+            Self::ConversationSearchEnabled
+                | Self::MachineDefaultMcpServerIds
+                | Self::ProjectDefaultMcpServerIds
+                | Self::SessionTitle
+                | Self::SessionIsPinned
         )
     }
 
     fn cas_supported(self) -> bool {
-        matches!(self, Self::SessionTitle | Self::SessionIsPinned)
+        matches!(
+            self,
+            Self::MachineDefaultMcpServerIds
+                | Self::ProjectDefaultMcpServerIds
+                | Self::SessionTitle
+                | Self::SessionIsPinned
+        )
     }
 
     fn can_clear(self) -> bool {
         matches!(
             self,
-            Self::ConversationSearchEnabled | Self::SessionIsPinned
+            Self::ConversationSearchEnabled
+                | Self::MachineDefaultMcpServerIds
+                | Self::ProjectDefaultMcpServerIds
+                | Self::SessionIsPinned
         )
     }
 }
@@ -269,6 +308,49 @@ fn pref_port(err: PortError) -> Error {
     port(err)
 }
 
+fn project_query_error(err: PortError) -> Error {
+    match err.kind {
+        PortErrorKind::Unauthorized
+        | PortErrorKind::Forbidden
+        | PortErrorKind::NotFound
+        | PortErrorKind::EntitlementReadOnly => Error::Unauthorized,
+        PortErrorKind::InvalidInput => Error::InvalidRequest,
+        PortErrorKind::Unavailable | PortErrorKind::Conflict => Error::Busy,
+        _ => Error::Unconfirmed,
+    }
+}
+
+fn verify_local_namespace_loaded(hub: &LoroEngineHub, ws: &WorkspaceId) -> Result<(), Error> {
+    if !hub.has_namespace_loaded_or_on_disk(ws) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
+}
+
+fn verify_project_registered_in_hub(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    machine_id: &str,
+    project_id: &str,
+) -> Result<(), Error> {
+    verify_local_namespace_loaded(hub, ws)?;
+    let Some(val) = get_flock_optional(
+        hub,
+        ws,
+        &machine_flock_room(ws, machine_id),
+        &["localProject", project_id],
+    )?
+    else {
+        return Err(Error::Unauthorized);
+    };
+    let record =
+        serde_json::from_value::<LocalProjectRecord>(val).map_err(|_| Error::Unauthorized)?;
+    if record.project_id.0 != project_id {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
+}
+
 fn field_version(key: PreferenceKey, raw_state: &Value) -> Result<String, Error> {
     let bytes = serde_json::to_vec(&(key.as_str(), raw_state)).map_err(|_| Error::Unconfirmed)?;
     Ok(hex::encode(Sha256::digest(&bytes)))
@@ -310,10 +392,10 @@ fn decode_cursor(raw: &str, expected_digest: &str, total: usize) -> Result<usize
 fn scope_keys(scope: &PreferenceScope) -> &'static [PreferenceKey] {
     match scope {
         PreferenceScope::Host {} => PreferenceKey::HOST_KEYS,
+        PreferenceScope::Machine {} => PreferenceKey::MACHINE_KEYS,
+        PreferenceScope::Project { .. } => PreferenceKey::PROJECT_KEYS,
         PreferenceScope::Session { .. } => PreferenceKey::SESSION_KEYS,
-        PreferenceScope::Workspace {}
-        | PreferenceScope::Machine {}
-        | PreferenceScope::Project { .. } => &[],
+        PreferenceScope::Workspace {} => &[],
     }
 }
 
@@ -324,17 +406,353 @@ fn scope_gap(scope: &PreferenceScope) -> Option<PreferenceGap> {
             reason: "missing_typed_primitive",
             detail: "execute_settings ({workspaceId}:settings) is untyped, lacks CAS, and is not exposed on DesktopWindow",
         }),
-        PreferenceScope::Machine {} => Some(PreferenceGap {
-            scope: "machine",
-            reason: "missing_machine_meta_primitive",
-            detail: "machine-* Meta fields are not exposed via NextMeta or DesktopWindow conditional edit",
-        }),
-        PreferenceScope::Project { .. } => Some(PreferenceGap {
-            scope: "project",
-            reason: "missing_worktree_primitive",
-            detail: "worktree_setup.rs scripts lack a public DaemonRuntime/DesktopWindow read-write API",
-        }),
-        PreferenceScope::Host {} | PreferenceScope::Session { .. } => None,
+        PreferenceScope::Host {}
+        | PreferenceScope::Machine {}
+        | PreferenceScope::Project { .. }
+        | PreferenceScope::Session { .. } => None,
+    }
+}
+
+fn validate_mcp_id_list(raw: &Value) -> Result<Value, Error> {
+    let Some(items) = raw.as_array() else {
+        return Err(Error::InvalidRequest);
+    };
+    if items.len() > MAX_MCP_DEFAULT_IDS {
+        return Err(Error::InvalidRequest);
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for entry in items {
+        let Some(s) = entry.as_str() else {
+            return Err(Error::InvalidRequest);
+        };
+        let trimmed = s.trim();
+        validate_id(trimmed)?;
+        if seen.insert(trimmed.to_owned()) {
+            out.push(Value::String(trimmed.to_owned()));
+        }
+    }
+    Ok(Value::Array(out))
+}
+
+fn workspace_flock_room(ws: &WorkspaceId) -> RoomKey {
+    RoomKey::flock(format!("{}:wf:workspace", ws.0))
+}
+
+fn machine_flock_room(ws: &WorkspaceId, machine_id: &str) -> RoomKey {
+    RoomKey::flock(format!("{}:mf:{machine_id}", ws.0))
+}
+
+fn local_project_mcp_key(machine_id: &str, project_id: &str) -> Result<String, Error> {
+    serde_json::to_string(&["v1", "local", machine_id.trim(), project_id.trim()])
+        .map_err(|_| Error::InvalidRequest)
+}
+
+fn flock_key(segments: &[&str]) -> Result<FlockKey, Error> {
+    serde_json::from_value(Value::Array(segments.iter().map(|s| json!(*s)).collect()))
+        .map_err(|_| Error::InvalidRequest)
+}
+
+fn value_to_wire(val: &Value) -> Result<WireValue, Error> {
+    serde_json::from_value(val.clone()).map_err(|_| Error::InvalidRequest)
+}
+
+fn wire_to_value(wire: &WireValue) -> Result<Value, Error> {
+    serde_json::to_value(wire).map_err(|_| Error::Unconfirmed)
+}
+
+fn live_entry(rows: &[FlockStateEntry]) -> Option<&FlockStateEntry> {
+    rows.iter().find(|row| !row.deleted)
+}
+
+fn parse_stored_mcp_ids(val: Option<&Value>) -> Option<Vec<String>> {
+    let ids = val?.as_object()?.get("ids")?.as_array()?;
+    let mut out = Vec::with_capacity(ids.len());
+    for entry in ids {
+        let s = entry.as_str()?.trim();
+        if s.is_empty() || s.len() > MAX_ID_BYTES || local_file::has_ctl_chars(s) {
+            return None;
+        }
+        out.push(s.to_owned());
+    }
+    Some(out)
+}
+
+fn scan_workspace_mcp_servers(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+) -> Result<(BTreeSet<String>, Vec<String>), Error> {
+    scan_workspace_mcp_servers_bounded(hub, ws, MAX_SCANNED_MCP, MAX_SCANNED_MCP_BYTES)
+}
+
+fn scan_workspace_mcp_servers_bounded(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<(BTreeSet<String>, Vec<String>), Error> {
+    let rows = match hub.flock_scan_prefix_bounded(
+        ws,
+        &workspace_flock_room(ws),
+        &["mcpServer"],
+        max_rows,
+        max_bytes,
+    ) {
+        Ok(rows) => rows,
+        Err(err) if err.kind == PortErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(port(err)),
+    };
+    let mut available = BTreeSet::new();
+    let mut enabled_by_default = Vec::new();
+    for (key, raw) in rows {
+        let [_, key_id] = key.as_slice() else {
+            continue;
+        };
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key_id.as_str());
+        if id.is_empty() || id.len() > MAX_ID_BYTES || local_file::has_ctl_chars(id) {
+            continue;
+        }
+        available.insert(id.to_owned());
+        if obj.get("enabledByDefault").and_then(Value::as_bool) == Some(true) {
+            enabled_by_default.push(id.to_owned());
+        }
+    }
+    enabled_by_default.sort_unstable();
+    Ok((available, enabled_by_default))
+}
+
+fn get_flock_optional(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    room: &RoomKey,
+    key_segs: &[&str],
+) -> Result<Option<Value>, Error> {
+    match hub.flock_get_optional(ws, room, key_segs) {
+        Ok(val) => Ok(val),
+        Err(err) if err.kind == PortErrorKind::NotFound => Ok(None),
+        Err(err) => Err(port(err)),
+    }
+}
+
+fn build_mcp_default_entry(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    machine_id: &str,
+    project_id: Option<&str>,
+) -> Result<PreferenceEntry, Error> {
+    let (_, enabled_by_default) = scan_workspace_mcp_servers(hub, ws)?;
+    let machine_raw = get_flock_optional(
+        hub,
+        ws,
+        &machine_flock_room(ws, machine_id),
+        &["mcpDefault"],
+    )?;
+    let machine_ids = parse_stored_mcp_ids(machine_raw.as_ref());
+    match project_id {
+        None => {
+            let version = field_version(
+                PreferenceKey::MachineDefaultMcpServerIds,
+                machine_raw.as_ref().unwrap_or(&Value::Null),
+            )?;
+            let (explicit, effective, source) = match machine_ids {
+                Some(ids) => (Some(json!(ids)), json!(ids), "explicit"),
+                None => (None, json!(enabled_by_default), "default"),
+            };
+            Ok(PreferenceEntry {
+                key: PreferenceKey::MachineDefaultMcpServerIds,
+                explicit,
+                effective,
+                source,
+                writable: true,
+                read_only_reason: None,
+                cas_supported: true,
+                version: Some(version),
+                can_clear: true,
+                persistence: "machineFlock",
+                sync: "workspaceFlock",
+                effect: "nextTurn",
+            })
+        }
+        Some(pid) => {
+            let key_id = local_project_mcp_key(machine_id, pid)?;
+            let project_raw = get_flock_optional(
+                hub,
+                ws,
+                &workspace_flock_room(ws),
+                &["projectMcpDefault", &key_id],
+            )?;
+            let project_ids = parse_stored_mcp_ids(project_raw.as_ref());
+            let version = field_version(
+                PreferenceKey::ProjectDefaultMcpServerIds,
+                project_raw.as_ref().unwrap_or(&Value::Null),
+            )?;
+            let (explicit, effective, source) = match (project_ids, machine_ids) {
+                (Some(ids), _) => (Some(json!(ids)), json!(ids), "explicit"),
+                (None, Some(ids)) => (None, json!(ids), "machine"),
+                (None, None) => (None, json!(enabled_by_default), "default"),
+            };
+            Ok(PreferenceEntry {
+                key: PreferenceKey::ProjectDefaultMcpServerIds,
+                explicit,
+                effective,
+                source,
+                writable: true,
+                read_only_reason: None,
+                cas_supported: true,
+                version: Some(version),
+                can_clear: true,
+                persistence: "workspaceFlock",
+                sync: "workspaceFlock",
+                effect: "nextTurn",
+            })
+        }
+    }
+}
+
+struct McpDefaultWrite<'a> {
+    hub: &'a LoroEngineHub,
+    ws: &'a WorkspaceId,
+    machine_id: &'a str,
+    project_id: Option<&'a str>,
+    change: &'a ValidatedChange,
+}
+
+fn apply_mcp_default_cas(write: McpDefaultWrite<'_>) -> Result<&'static str, Error> {
+    let McpDefaultWrite {
+        hub,
+        ws,
+        machine_id,
+        project_id,
+        change,
+    } = write;
+    if let NormalizedOp::Set(Value::Array(ref ids)) = change.op
+        && !ids.is_empty()
+    {
+        let (available, _) = scan_workspace_mcp_servers(hub, ws)?;
+        for entry in ids {
+            let Some(id) = entry.as_str() else {
+                return Err(Error::InvalidRequest);
+            };
+            if !available.contains(id) {
+                return Err(Error::InvalidRequest);
+            }
+        }
+    }
+
+    let (room, key_segs): (RoomKey, Vec<String>) = match project_id {
+        None => (
+            machine_flock_room(ws, machine_id),
+            vec!["mcpDefault".to_owned()],
+        ),
+        Some(pid) => (
+            workspace_flock_room(ws),
+            vec![
+                "projectMcpDefault".to_owned(),
+                local_project_mcp_key(machine_id, pid)?,
+            ],
+        ),
+    };
+    let key_refs: Vec<&str> = key_segs.iter().map(String::as_str).collect();
+    let key = flock_key(&key_refs)?;
+    let read_res = match hub.execute(ClientRequest::FlockReadMany {
+        namespace: ws.0.clone(),
+        room: room.clone(),
+        selectors: vec![FlockReadSelector::Key { key: key.clone() }],
+        budget: READ_BUDGET,
+    }) {
+        Err(err) if err.kind == PortErrorKind::NotFound => {
+            if matches!(change.op, NormalizedOp::Clear) {
+                let current_ver = field_version(change.key, &Value::Null)?;
+                return if change.expected_version.as_deref() == Some(current_ver.as_str()) {
+                    Ok("unchanged")
+                } else {
+                    Ok("conflict")
+                };
+            }
+            hub.ensure_room(ws, &room, BTreeMap::new()).map_err(port)?;
+            hub.execute(ClientRequest::FlockReadMany {
+                namespace: ws.0.clone(),
+                room: room.clone(),
+                selectors: vec![FlockReadSelector::Key { key: key.clone() }],
+                budget: READ_BUDGET,
+            })
+        }
+        other => other,
+    };
+    let Ok(RpcResult::FlockReadMany {
+        results, read_set, ..
+    }) = read_res
+    else {
+        return match read_res {
+            Err(err) => Err(port(err)),
+            Ok(_) => Err(Error::Unconfirmed),
+        };
+    };
+    let current = results
+        .first()
+        .and_then(|rows| live_entry(rows))
+        .map(|entry| wire_to_value(&entry.value))
+        .transpose()?;
+    let actual_ver = field_version(change.key, current.as_ref().unwrap_or(&Value::Null))?;
+    if change.expected_version.as_deref() != Some(actual_ver.as_str()) {
+        return Ok("conflict");
+    }
+
+    let op = match &change.op {
+        NormalizedOp::Clear => match current {
+            None => return Ok("unchanged"),
+            Some(Value::Object(mut existing)) => {
+                if existing.remove("ids").is_none() {
+                    return Ok("unchanged");
+                }
+                if existing.is_empty() {
+                    FlockOp::Delete { key }
+                } else {
+                    // Preserve all unknown sibling fields stored alongside `ids`.
+                    FlockOp::Put {
+                        key,
+                        value: value_to_wire(&Value::Object(existing))?,
+                    }
+                }
+            }
+            Some(_) => return Err(Error::InvalidRequest),
+        },
+        NormalizedOp::Set(next_ids) => {
+            let mut obj = match current {
+                None => Map::new(),
+                Some(Value::Object(existing)) => existing,
+                Some(_) => return Err(Error::InvalidRequest),
+            };
+            if obj.get("ids") == Some(next_ids) {
+                return Ok("unchanged");
+            }
+            // Preserve all unknown fields stored alongside `ids`.
+            obj.insert("ids".to_owned(), next_ids.clone());
+            FlockOp::Put {
+                key,
+                value: value_to_wire(&Value::Object(obj))?,
+            }
+        }
+    };
+    match hub.execute(ClientRequest::FlockBatchConditional {
+        namespace: ws.0.clone(),
+        room,
+        ops: vec![op],
+        read_set,
+        writer: None,
+    }) {
+        Ok(RpcResult::Ack { .. }) => Ok("applied"),
+        Ok(_) => Err(Error::Unconfirmed),
+        Err(err) if err.kind == PortErrorKind::Conflict => Ok("conflict"),
+        Err(err) => Err(port(err)),
     }
 }
 
@@ -366,12 +784,7 @@ fn validate_changes(
     scope: &PreferenceScope,
     raw_changes: Vec<PreferenceChange>,
 ) -> Result<Vec<ValidatedChange>, Error> {
-    if matches!(
-        scope,
-        PreferenceScope::Workspace {}
-            | PreferenceScope::Machine {}
-            | PreferenceScope::Project { .. }
-    ) {
+    if matches!(scope, PreferenceScope::Workspace {}) {
         return Err(Error::Unsupported);
     }
     if raw_changes.is_empty() || raw_changes.len() > MAX_CHANGES {
@@ -403,6 +816,10 @@ fn validate_changes(
                     }
                     NormalizedOp::Set(value)
                 }
+                PreferenceKey::MachineDefaultMcpServerIds
+                | PreferenceKey::ProjectDefaultMcpServerIds => {
+                    NormalizedOp::Set(validate_mcp_id_list(&value)?)
+                }
                 PreferenceKey::SessionTitle => NormalizedOp::Set(validate_title(&value)?),
                 PreferenceKey::SessionTitleSource | PreferenceKey::SessionIsArchived => {
                     return Err(Error::InvalidRequest);
@@ -429,7 +846,9 @@ fn session_field_state(key: PreferenceKey, meta: &Map<String, Value>) -> Value {
             meta.get("titleSource").cloned().unwrap_or(Value::Null)
         }
         PreferenceKey::SessionIsArchived => Value::Bool(local_roost::archived(meta)),
-        PreferenceKey::ConversationSearchEnabled => Value::Null,
+        PreferenceKey::ConversationSearchEnabled
+        | PreferenceKey::MachineDefaultMcpServerIds
+        | PreferenceKey::ProjectDefaultMcpServerIds => Value::Null,
     }
 }
 
@@ -478,7 +897,9 @@ fn build_session_entry(
                 Some("use_nextManage_for_lifecycle"),
             )
         }
-        PreferenceKey::ConversationSearchEnabled => return Err(Error::InvalidRequest),
+        PreferenceKey::ConversationSearchEnabled
+        | PreferenceKey::MachineDefaultMcpServerIds
+        | PreferenceKey::ProjectDefaultMcpServerIds => return Err(Error::InvalidRequest),
     };
     Ok(PreferenceEntry {
         key,
@@ -548,6 +969,8 @@ fn compute_session_patch(
                 }
             }
             PreferenceKey::ConversationSearchEnabled
+            | PreferenceKey::MachineDefaultMcpServerIds
+            | PreferenceKey::ProjectDefaultMcpServerIds
             | PreferenceKey::SessionTitleSource
             | PreferenceKey::SessionIsArchived => return Err(Error::InvalidRequest),
         }
@@ -602,9 +1025,67 @@ impl Host {
                             .map(|&key| build_session_entry(key, &meta))
                             .collect::<Result<Vec<_>, Error>>()?
                     }
-                    PreferenceScope::Workspace {}
-                    | PreferenceScope::Machine {}
-                    | PreferenceScope::Project { .. } => Vec::new(),
+                    PreferenceScope::Machine {} => {
+                        if page_keys.is_empty() {
+                            Vec::new()
+                        } else {
+                            self.verify().await?;
+                            let hub = self
+                                .server
+                                .owned_engine_hub
+                                .clone()
+                                .ok_or(Error::Unsupported)?;
+                            let ws = self.owner.ws.clone();
+                            let machine = self.owner.machine.0.clone();
+                            let cancel = self.cancel.clone();
+                            let entry = tokio::task::spawn_blocking(move || {
+                                if cancel.is_cancelled() {
+                                    return Err(Error::Closed);
+                                }
+                                build_mcp_default_entry(&hub, &ws, &machine, None)
+                            })
+                            .await
+                            .map_err(|_| Error::Unconfirmed)??;
+                            self.verify().await?;
+                            vec![entry]
+                        }
+                    }
+                    PreferenceScope::Project { project_id } => {
+                        if page_keys.is_empty() {
+                            Vec::new()
+                        } else {
+                            self.verify().await?;
+                            let runtime = self.verify_registered_project(project_id).await?;
+                            let agent_subsystem = Arc::clone(&self.server.agent_subsystem);
+                            let hub = self
+                                .server
+                                .owned_engine_hub
+                                .clone()
+                                .ok_or(Error::Unsupported)?;
+                            let ws = self.owner.ws.clone();
+                            let machine = self.owner.machine.0.clone();
+                            let pid = project_id.clone();
+                            let cancel = self.cancel.clone();
+                            let entry = tokio::task::spawn_blocking(move || {
+                                if cancel.is_cancelled() {
+                                    return Err(Error::Closed);
+                                }
+                                if !agent_subsystem
+                                    .active_runtime()
+                                    .is_some_and(|active| Arc::ptr_eq(&active, &runtime))
+                                {
+                                    return Err(Error::Unauthorized);
+                                }
+                                verify_project_registered_in_hub(&hub, &ws, &machine, &pid)?;
+                                build_mcp_default_entry(&hub, &ws, &machine, Some(&pid))
+                            })
+                            .await
+                            .map_err(|_| Error::Unconfirmed)??;
+                            self.verify().await?;
+                            vec![entry]
+                        }
+                    }
+                    PreferenceScope::Workspace {} => Vec::new(),
                 };
                 wire(json!({
                     "op": "list",
@@ -737,12 +1218,101 @@ impl Host {
                             "items": items,
                         }))
                     }
-                    PreferenceScope::Workspace {}
-                    | PreferenceScope::Machine {}
-                    | PreferenceScope::Project { .. } => Err(Error::Unsupported),
+                    PreferenceScope::Machine {} | PreferenceScope::Project { .. } => {
+                        self.verify().await?;
+                        let (project_id, expected_runtime) = match &scope {
+                            PreferenceScope::Project { project_id } => {
+                                let runtime = self.verify_registered_project(project_id).await?;
+                                (Some(project_id.clone()), Some(runtime))
+                            }
+                            _ => (None, None),
+                        };
+                        let Some(change) = validated.first().cloned() else {
+                            return Err(Error::InvalidRequest);
+                        };
+                        let agent_subsystem = Arc::clone(&self.server.agent_subsystem);
+                        let hub = self
+                            .server
+                            .owned_engine_hub
+                            .clone()
+                            .ok_or(Error::Unsupported)?;
+                        let ws = self.owner.ws.clone();
+                        let machine = self.owner.machine.0.clone();
+                        let cancel = self.cancel.clone();
+                        let (status, item) = tokio::task::spawn_blocking(move || {
+                            if cancel.is_cancelled() {
+                                return Err(Error::Closed);
+                            }
+                            if let Some(ref runtime) = expected_runtime
+                                && !agent_subsystem
+                                    .active_runtime()
+                                    .is_some_and(|active| Arc::ptr_eq(&active, runtime))
+                            {
+                                return Err(Error::Unauthorized);
+                            }
+                            if let Some(pid) = project_id.as_deref() {
+                                verify_project_registered_in_hub(&hub, &ws, &machine, pid)?;
+                            } else {
+                                verify_local_namespace_loaded(&hub, &ws)?;
+                            }
+                            let status = apply_mcp_default_cas(McpDefaultWrite {
+                                hub: &hub,
+                                ws: &ws,
+                                machine_id: &machine,
+                                project_id: project_id.as_deref(),
+                                change: &change,
+                            })?;
+                            let item = build_mcp_default_entry(
+                                &hub,
+                                &ws,
+                                &machine,
+                                project_id.as_deref(),
+                            )?;
+                            Ok::<(&'static str, PreferenceEntry), Error>((status, item))
+                        })
+                        .await
+                        .map_err(|_| Error::Unconfirmed)??;
+                        self.verify().await?;
+                        wire(json!({
+                            "op": "change",
+                            "scope": scope,
+                            "status": status,
+                            "items": [item],
+                        }))
+                    }
+                    PreferenceScope::Workspace {} => Err(Error::Unsupported),
                 }
             }
         }
+    }
+
+    async fn verify_registered_project(
+        &self,
+        project_id: &str,
+    ) -> Result<Arc<lody_runtime::DaemonRuntime>, Error> {
+        let runtime = self
+            .server
+            .agent_subsystem
+            .active_runtime()
+            .ok_or(Error::Busy)?;
+        let caller = self.caller();
+        let listed = runtime
+            .query_async(
+                &caller,
+                AppQuery::ListWorkspaceProjects {
+                    workspace_id: self.owner.ws.clone(),
+                },
+            )
+            .await
+            .map_err(project_query_error)?;
+        let AppResponse::ProjectsListed { projects } = listed else {
+            return Err(Error::Unconfirmed);
+        };
+        let target = LocalProjectId(project_id.to_owned());
+        if !projects.into_iter().any(|p| p.project_id == target) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(runtime)
     }
 
     async fn read_search_enabled(&self) -> Result<bool, Error> {

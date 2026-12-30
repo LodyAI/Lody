@@ -3735,3 +3735,70 @@ fn i16_unread_completed_and_acknowledge_read_assistant_turns_lifecycle() {
         .unwrap();
     assert_eq!(remaining_read_turns, 0);
 }
+
+#[test]
+fn supervisor_reads_do_not_create_missing_automation_db_until_first_write() {
+    use lody_ports::{AutomationRegistrationInput, AutomationStorePort, AutomationWorkspaceScope};
+    use lody_sqlite::SqliteAutomationStore;
+
+    let temp = tempfile::tempdir().unwrap();
+    let layout = SqliteDataLayout::new(temp.path().to_path_buf());
+    let store = SqliteAutomationStore::new(layout.clone());
+    let mid = MachineId("m_sup_lazy_1".to_string());
+    let uid = UserId("local:owner1".to_string());
+    let ws = WorkspaceId("lw_sup_lazy".to_string());
+    let sid = SessionId("s_sup_lazy".to_string());
+    let scope = AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws.clone(),
+    };
+    let key = lody_sqlite::automation_workspace_storage_key(&mid.0, &ws.0);
+    let db_path = layout.automation_workspace_db(&key);
+    assert!(!db_path.exists());
+
+    assert_eq!(store.orphan_started_runs(&scope, 1_000).unwrap(), 0);
+    assert!(!db_path.exists(), "orphan_started_runs created db");
+
+    assert_eq!(store.prune_terminal_waits(&scope, 1_000).unwrap(), 0);
+    assert!(!db_path.exists(), "prune_terminal_waits created db");
+
+    assert!(store.due_waits(&scope, 1_000, 32).unwrap().is_empty());
+    assert!(!db_path.exists(), "due_waits created db");
+
+    assert!(
+        store
+            .actionable_receipts(&scope, 1_000, 32)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!db_path.exists(), "actionable_receipts created db");
+
+    assert_eq!(store.next_due_at(&scope).unwrap(), None);
+    assert!(!db_path.exists(), "next_due_at created db");
+
+    // First write must still materialize the workspace DB on demand and remain queryable.
+    let wait = store
+        .register_wait(
+            &scope,
+            &sid,
+            &uid,
+            &AutomationRegistrationInput {
+                program: "async () => false".to_string(),
+                key: Some("first".to_string()),
+                reason: Some("materialize on write".to_string()),
+                interval_ms: 60_000,
+                expires_at: None,
+            },
+            1_000,
+        )
+        .unwrap();
+    assert!(db_path.exists(), "first write must create automation db");
+    assert_eq!(store.next_due_at(&scope).unwrap(), Some(wait.next_check_at));
+    assert!(
+        store
+            .due_waits(&scope, wait.next_check_at, 32)
+            .unwrap()
+            .iter()
+            .any(|row| row.id == wait.id)
+    );
+}

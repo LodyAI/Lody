@@ -88,6 +88,16 @@ enum RepoRequest {
         #[serde(default)]
         limit: Option<usize>,
     },
+    /// Read-only worktree query scoped to a registered project inside the
+    /// caller's authorized workspace (no session required, no raw paths accepted).
+    #[serde(rename_all = "camelCase")]
+    ProjectWorktrees {
+        project_id: String,
+        #[serde(default)]
+        cursor: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
     #[serde(rename_all = "camelCase")]
     CheckoutBranch {
         session_id: SessionId,
@@ -129,7 +139,7 @@ enum RepoRequest {
 }
 
 impl RepoRequest {
-    fn session_id(&self) -> &SessionId {
+    fn session_id(&self) -> Option<&SessionId> {
         match self {
             Self::Summary { session_id }
             | Self::Status { session_id, .. }
@@ -140,7 +150,8 @@ impl RepoRequest {
             | Self::CreateBranch { session_id, .. }
             | Self::Stage { session_id, .. }
             | Self::Unstage { session_id, .. }
-            | Self::Commit { session_id, .. } => session_id,
+            | Self::Commit { session_id, .. } => Some(session_id),
+            Self::ProjectWorktrees { .. } => None,
         }
     }
 
@@ -157,9 +168,8 @@ impl RepoRequest {
 
     /// Rejects all out-of-range, malformed, or unsafe fields before any host or git IO.
     fn validate(&self) -> Result<(), Error> {
-        let sid = self.session_id().0.trim();
-        if sid.is_empty() || sid.len() > 128 || has_ctl_chars(sid) {
-            return Err(Error::InvalidRequest);
+        if let Some(session_id) = self.session_id() {
+            validate_opaque_id(&session_id.0)?;
         }
         match self {
             Self::Summary { .. } => Ok(()),
@@ -198,6 +208,16 @@ impl RepoRequest {
                 Ok(())
             }
             Self::Worktrees { cursor, limit, .. } => {
+                parse_cursor(cursor.as_deref(), MAX_WORKTREES_SCAN)?;
+                bounded_limit(*limit, DEFAULT_WORKTREE_LIMIT, MAX_WORKTREE_LIMIT)?;
+                Ok(())
+            }
+            Self::ProjectWorktrees {
+                project_id,
+                cursor,
+                limit,
+            } => {
+                validate_opaque_id(project_id)?;
                 parse_cursor(cursor.as_deref(), MAX_WORKTREES_SCAN)?;
                 bounded_limit(*limit, DEFAULT_WORKTREE_LIMIT, MAX_WORKTREE_LIMIT)?;
                 Ok(())
@@ -297,7 +317,9 @@ struct WorktreeItem {
     label: String,
     branch: Option<String>,
     head: Option<String>,
+    status: &'static str,
     detached: bool,
+    bare: bool,
     locked: bool,
     prunable: bool,
     is_main: bool,
@@ -384,6 +406,37 @@ fn truncate_utf8(raw: &str, max_bytes: usize) -> String {
 
 fn has_ctl_chars(raw: &str) -> bool {
     raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn validate_opaque_id(raw: &str) -> Result<(), Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || has_ctl_chars(trimmed) {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(())
+}
+
+fn is_zero_oid(raw: &str) -> bool {
+    matches!(raw.len(), 40 | 64) && raw.bytes().all(|b| b == b'0')
+}
+
+fn classify_worktree_status(
+    bare: bool,
+    prunable: bool,
+    locked: bool,
+    detached: bool,
+) -> &'static str {
+    if bare {
+        "bare"
+    } else if prunable {
+        "prunable"
+    } else if locked {
+        "locked"
+    } else if detached {
+        "detached"
+    } else {
+        "active"
+    }
 }
 
 fn parse_cursor(raw: Option<&str>, max_offset: usize) -> Result<usize, Error> {
@@ -535,9 +588,10 @@ fn path_label(path: &Path) -> String {
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
+        .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
         .filter(|s| !s.is_empty())
-        .unwrap_or("worktree");
-    truncate_utf8(name, MAX_LABEL_BYTES)
+        .unwrap_or_else(|| "worktree".to_string());
+    truncate_utf8(&name, MAX_LABEL_BYTES)
 }
 
 fn strip_url_userinfo(raw: &str) -> String {
@@ -925,6 +979,7 @@ fn parse_worktrees_z(
     let mut cur_head: Option<String> = None;
     let mut cur_branch: Option<String> = None;
     let mut cur_detached = false;
+    let mut cur_bare = false;
     let mut cur_locked = false;
     let mut cur_prunable = false;
 
@@ -934,6 +989,7 @@ fn parse_worktrees_z(
                  head: Option<String>,
                  branch: Option<String>,
                  detached: bool,
+                 bare: bool,
                  locked: bool,
                  prunable: bool| {
         let Some(p) = path else { return };
@@ -947,9 +1003,11 @@ fn parse_worktrees_z(
         items.push(WorktreeItem {
             worktree_id: worktree_digest(&canon),
             label: path_label(&canon),
-            branch,
-            head,
+            branch: if bare { None } else { branch },
+            head: if bare { None } else { head },
+            status: classify_worktree_status(bare, prunable, locked, detached),
             detached,
+            bare,
             locked,
             prunable,
             is_main,
@@ -970,10 +1028,12 @@ fn parse_worktrees_z(
                 cur_head.take(),
                 cur_branch.take(),
                 cur_detached,
+                cur_bare,
                 cur_locked,
                 cur_prunable,
             );
             cur_detached = false;
+            cur_bare = false;
             cur_locked = false;
             cur_prunable = false;
             continue;
@@ -982,12 +1042,14 @@ fn parse_worktrees_z(
         if let Some(p) = line.strip_prefix("worktree ") {
             cur_path = Some(PathBuf::from(p));
         } else if let Some(h) = line.strip_prefix("HEAD ") {
-            cur_head = Some(truncate_utf8(h, 64));
+            cur_head = (!is_zero_oid(h)).then(|| truncate_utf8(h, 64));
         } else if let Some(b) = line.strip_prefix("branch ") {
             let short = b.strip_prefix("refs/heads/").unwrap_or(b);
             cur_branch = Some(truncate_utf8(short, MAX_REF_BYTES));
         } else if line == "detached" {
             cur_detached = true;
+        } else if line == "bare" {
+            cur_bare = true;
         } else if line == "locked" || line.starts_with("locked ") {
             cur_locked = true;
         } else if line == "prunable" || line.starts_with("prunable ") {
@@ -1002,6 +1064,7 @@ fn parse_worktrees_z(
             cur_head.take(),
             cur_branch.take(),
             cur_detached,
+            cur_bare,
             cur_locked,
             cur_prunable,
         );
@@ -1078,6 +1141,89 @@ async fn run_status(root: &Path) -> Result<ParsedStatus, Error> {
 
 async fn execute_repo_op(root: &Path, req: &RepoRequest) -> Result<Value, Error> {
     execute_repo_op_with(root, req, &RealGitRunner).await
+}
+
+async fn execute_worktrees_with(
+    root: &Path,
+    cursor: Option<&str>,
+    limit: Option<usize>,
+    runner: &dyn GitRunner,
+) -> Result<Value, Error> {
+    let offset = parse_cursor(cursor, MAX_WORKTREES_SCAN)?;
+    let page_size = bounded_limit(limit, DEFAULT_WORKTREE_LIMIT, MAX_WORKTREE_LIMIT)?;
+    let out = runner
+        .run(
+            root,
+            GitInvocation {
+                args: &["worktree", "list", "--porcelain", "-z"],
+                read_only: true,
+                stdin_bytes: None,
+                max_stdout: MAX_WORKTREES_BYTES,
+            },
+        )
+        .await?;
+    if out.code != 0 && !out.truncated {
+        return Err(Error::Unconfirmed);
+    }
+    let (all, truncated) = parse_worktrees_z(&out.stdout, root, out.truncated);
+    let total_scanned = all.len();
+    let current_entry = all.iter().find(|w| w.is_current);
+    let current_worktree_id = current_entry.map(|w| w.worktree_id.clone());
+    let current_status = if current_entry.is_some_and(|w| !w.bare) {
+        run_status_with(root, runner).await.ok().map(|s| {
+            let dirty = s.staged_count > 0
+                || s.unstaged_count > 0
+                || s.untracked_count > 0
+                || s.conflict_count > 0;
+            json!({
+                "branch": s.branch,
+                "head": s.head,
+                "detached": s.detached,
+                "ahead": s.ahead,
+                "behind": s.behind,
+                "dirty": dirty,
+                "stagedCount": s.staged_count,
+                "unstagedCount": s.unstaged_count,
+                "untrackedCount": s.untracked_count,
+                "conflictCount": s.conflict_count,
+                "truncated": s.truncated,
+            })
+        })
+    } else {
+        None
+    };
+    let items: Vec<Value> = all
+        .into_iter()
+        .skip(offset)
+        .take(page_size)
+        .map(|w| {
+            json!({
+                "worktreeId": w.worktree_id,
+                "label": w.label,
+                "branch": w.branch,
+                "head": w.head,
+                "status": w.status,
+                "detached": w.detached,
+                "bare": w.bare,
+                "locked": w.locked,
+                "prunable": w.prunable,
+                "isMain": w.is_main,
+                "isCurrent": w.is_current,
+            })
+        })
+        .collect();
+    let next_offset = offset + items.len();
+    let next_cursor = (next_offset < total_scanned).then(|| next_offset.to_string());
+    Ok(json!({
+        "git": true,
+        "items": items,
+        "nextCursor": next_cursor,
+        "truncated": truncated,
+        "totalScanned": total_scanned,
+        "currentWorktreeId": current_worktree_id,
+        "currentStatus": current_status,
+        "capabilities": capabilities(),
+    }))
 }
 
 async fn execute_repo_op_with(
@@ -1205,53 +1351,9 @@ async fn execute_repo_op_with(
                 "truncated": out.truncated,
             }))
         }
-        RepoRequest::Worktrees { cursor, limit, .. } => {
-            let offset = parse_cursor(cursor.as_deref(), MAX_WORKTREES_SCAN)?;
-            let page_size = bounded_limit(*limit, DEFAULT_WORKTREE_LIMIT, MAX_WORKTREE_LIMIT)?;
-            let out = runner
-                .run(
-                    root,
-                    GitInvocation {
-                        args: &["worktree", "list", "--porcelain", "-z"],
-                        read_only: true,
-                        stdin_bytes: None,
-                        max_stdout: MAX_WORKTREES_BYTES,
-                    },
-                )
-                .await?;
-            if out.code != 0 && !out.truncated {
-                return Err(Error::Unconfirmed);
-            }
-            let (all, truncated) = parse_worktrees_z(&out.stdout, root, out.truncated);
-            let total_scanned = all.len();
-            let items: Vec<Value> = all
-                .into_iter()
-                .skip(offset)
-                .take(page_size)
-                .map(|w| {
-                    json!({
-                        "worktreeId": w.worktree_id,
-                        "label": w.label,
-                        "branch": w.branch,
-                        "head": w.head,
-                        "detached": w.detached,
-                        "locked": w.locked,
-                        "prunable": w.prunable,
-                        "isMain": w.is_main,
-                        "isCurrent": w.is_current,
-                    })
-                })
-                .collect();
-            let next_offset = offset + items.len();
-            let next_cursor = (next_offset < total_scanned).then(|| next_offset.to_string());
-            Ok(json!({
-                "git": true,
-                "items": items,
-                "nextCursor": next_cursor,
-                "truncated": truncated,
-                "totalScanned": total_scanned,
-                "capabilities": capabilities(),
-            }))
+        RepoRequest::Worktrees { cursor, limit, .. }
+        | RepoRequest::ProjectWorktrees { cursor, limit, .. } => {
+            execute_worktrees_with(root, cursor.as_deref(), *limit, runner).await
         }
         RepoRequest::CreateBranch {
             name,
@@ -1452,15 +1554,25 @@ async fn execute_repo_op_with(
 }
 
 impl Host {
-    /// Handles `nextRepository` for an authorized session's bound local Git project.
+    /// Handles `nextRepository` for an authorized session's or workspace project's local Git repo.
     pub(super) async fn repository(&self, data: Value) -> Result<Value, Error> {
         let req = parse_request(data)?;
         self.verify().await?;
-        let meta = self.session(req.session_id())?;
-        if req.is_write() && lody_app::local_roost::archived(&meta) {
-            return Err(Error::InvalidRequest);
-        }
-        let project_id = project_id_from_meta(&meta)?;
+        let project_id = match req.session_id() {
+            Some(session_id) => {
+                let meta = self.session(session_id)?;
+                if req.is_write() && lody_app::local_roost::archived(&meta) {
+                    return Err(Error::InvalidRequest);
+                }
+                project_id_from_meta(&meta)?
+            }
+            None => match &req {
+                RepoRequest::ProjectWorktrees { project_id, .. } => {
+                    LocalProjectId(project_id.trim().to_string())
+                }
+                _ => return Err(Error::InvalidRequest),
+            },
+        };
         let runtime = self
             .server
             .agent_subsystem

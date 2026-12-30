@@ -7,6 +7,8 @@ export type PreferenceScope =
 
 export type PreferenceKey =
   | 'conversationSearch.enabled'
+  | 'machine.defaultMcpServerIds'
+  | 'project.defaultMcpServerIds'
   | 'session.title'
   | 'session.isPinned'
   | 'session.titleSource'
@@ -20,14 +22,14 @@ export interface PreferenceEntry {
   key: PreferenceKey
   explicit: unknown
   effective: unknown
-  source: 'explicit' | 'default' | 'hostStore' | 'readOnly'
+  source: 'explicit' | 'default' | 'machine' | 'hostStore' | 'readOnly'
   writable: boolean
   readOnlyReason?: string
   casSupported: boolean
   version?: string
   canClear: boolean
-  persistence: 'localFile' | 'metaFlock'
-  sync: 'localOnly' | 'workspaceMeta'
+  persistence: 'localFile' | 'metaFlock' | 'machineFlock' | 'workspaceFlock'
+  sync: 'localOnly' | 'workspaceMeta' | 'workspaceFlock'
   effect: 'immediate' | 'nextTurn'
 }
 
@@ -56,6 +58,7 @@ export interface PreferencesChangeResult {
 export type PreferencesCall = <T>(data: unknown) => Promise<T>
 
 export const MAX_PREF_ID_BYTES = 128
+export const MAX_MCP_DEFAULT_IDS = 64
 export const MAX_PREF_TITLE_BYTES = 256
 export const MAX_PREF_TITLE_CHARS = 200
 export const MAX_PREF_PAGE_LIMIT = 50
@@ -103,17 +106,83 @@ export function validateSessionTitle(raw: string): string {
 }
 
 function keyScope(key: PreferenceKey): PreferenceScope['kind'] {
-  return key === 'conversationSearch.enabled' ? 'host' : 'session'
+  if (key === 'conversationSearch.enabled') return 'host'
+  if (key === 'machine.defaultMcpServerIds') return 'machine'
+  if (key === 'project.defaultMcpServerIds') return 'project'
+  return 'session'
 }
 
 function isWritableKey(key: PreferenceKey): boolean {
   return (
-    key === 'conversationSearch.enabled' || key === 'session.title' || key === 'session.isPinned'
+    key === 'conversationSearch.enabled' ||
+    key === 'machine.defaultMcpServerIds' ||
+    key === 'project.defaultMcpServerIds' ||
+    key === 'session.title' ||
+    key === 'session.isPinned'
   )
 }
 
 function isCasKey(key: PreferenceKey): boolean {
-  return key === 'session.title' || key === 'session.isPinned'
+  return (
+    key === 'machine.defaultMcpServerIds' ||
+    key === 'project.defaultMcpServerIds' ||
+    key === 'session.title' ||
+    key === 'session.isPinned'
+  )
+}
+
+function isMcpDefaultKey(key: PreferenceKey): boolean {
+  return key === 'machine.defaultMcpServerIds' || key === 'project.defaultMcpServerIds'
+}
+
+export function validateMcpServerIds(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length > MAX_MCP_DEFAULT_IDS) {
+    throw new Error('invalidRequest')
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') throw new Error('invalidRequest')
+    const valid = validatePrefId(item.trim())
+    if (!seen.has(valid)) {
+      seen.add(valid)
+      out.push(valid)
+    }
+  }
+  return out
+}
+
+export function parseMcpServerIdListInput(raw: string): string[] {
+  if (typeof raw !== 'string') throw new Error('invalidRequest')
+  const trimmed = raw.trim()
+  if (!trimmed) return []
+  return validateMcpServerIds(trimmed.split(/[\s,]+/).filter(Boolean))
+}
+
+function buildMcpDefaultChange(
+  key: 'machine.defaultMcpServerIds' | 'project.defaultMcpServerIds',
+  action: readonly string[] | 'clear',
+  expectedVersion: string
+): PreferenceChange {
+  if (!HEX64.test(expectedVersion)) throw new Error('invalidRequest')
+  if (action === 'clear') {
+    return { key, mode: 'clear', expectedVersion }
+  }
+  return { key, mode: 'set', value: validateMcpServerIds(action), expectedVersion }
+}
+
+export function buildMachineDefaultMcpChange(
+  action: readonly string[] | 'clear',
+  expectedVersion: string
+): PreferenceChange {
+  return buildMcpDefaultChange('machine.defaultMcpServerIds', action, expectedVersion)
+}
+
+export function buildProjectDefaultMcpChange(
+  action: readonly string[] | 'clear',
+  expectedVersion: string
+): PreferenceChange {
+  return buildMcpDefaultChange('project.defaultMcpServerIds', action, expectedVersion)
 }
 
 function validateScope(scope: PreferenceScope): PreferenceScope {
@@ -197,11 +266,7 @@ export function preferencesApi(call: PreferencesCall) {
     },
     change: (scope: PreferenceScope, changes: PreferenceChange[]) => {
       const validScope = validateScope(scope)
-      if (
-        validScope.kind === 'workspace' ||
-        validScope.kind === 'machine' ||
-        validScope.kind === 'project'
-      ) {
+      if (validScope.kind === 'workspace') {
         throw new Error('unsupported')
       }
       if (!changes.length || changes.length > 8) throw new Error('invalidRequest')
@@ -228,6 +293,10 @@ export function preferencesApi(call: PreferencesCall) {
             throw new Error('invalidRequest')
           }
           validateSessionTitle(change.value)
+        } else if (isMcpDefaultKey(change.key)) {
+          if (change.mode === 'set') {
+            validateMcpServerIds(change.value)
+          }
         } else if (change.mode === 'set' && typeof change.value !== 'boolean') {
           throw new Error('invalidRequest')
         }

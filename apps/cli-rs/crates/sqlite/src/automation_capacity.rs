@@ -190,7 +190,7 @@ pub(super) fn read_capacity_work_impl(
     scope: &AutomationWorkspaceScope,
     work_id: &str,
 ) -> PortResult<Option<Value>> {
-    if !store.has_workspace_db(scope) {
+    if store.workspace_db_absent(scope)? {
         return Ok(None);
     }
     let conn_arc = store.connection_for(scope)?;
@@ -205,7 +205,7 @@ pub(super) fn update_capacity_work_state_impl(
     state: &str,
     now_ms: i64,
 ) -> PortResult<()> {
-    if !store.has_workspace_db(scope) {
+    if store.workspace_db_absent(scope)? {
         return Ok(());
     }
     let conn_arc = store.connection_for(scope)?;
@@ -233,7 +233,7 @@ pub(super) fn supersede_capacity_work_impl(
     invocation_id: Option<&str>,
     now_ms: i64,
 ) -> PortResult<()> {
-    if !store.has_workspace_db(scope) {
+    if store.workspace_db_absent(scope)? {
         return Ok(());
     }
     let conn_arc = store.connection_for(scope)?;
@@ -283,7 +283,7 @@ pub(super) fn claim_capacity_work_impl(
     work_id: &str,
     invocation_id: &str,
 ) -> PortResult<bool> {
-    if !store.has_workspace_db(scope) {
+    if store.workspace_db_absent(scope)? {
         return Ok(false);
     }
     let conn_arc = store.connection_for(scope)?;
@@ -324,7 +324,7 @@ pub(super) fn activate_current_capacity_failure_impl(
     prompt: &str,
     now_ms: i64,
 ) -> PortResult<Option<AutomationReceiptRecord>> {
-    if !store.has_workspace_db(scope) {
+    if store.workspace_db_absent(scope)? {
         return Ok(None);
     }
     let conn_arc = store.connection_for(scope)?;

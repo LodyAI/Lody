@@ -35,6 +35,8 @@ import { verifyNextPermission } from './next-permission'
 import { verifyNextDaily } from './next-daily'
 import { verifyNextRelations } from './next-relations'
 import { verifyNextAutomation } from './next-automation'
+import { verifyNextBots } from './next-bots'
+import { verifyNextWorkflow } from './next-workflow'
 import { verifyNextAssets } from './next-assets'
 import { verifyNextQuotes } from './next-quotes'
 import { verifyNextProposal } from './next-proposal'
@@ -42,7 +44,7 @@ import { verifyNextSearch } from './next-search'
 import { verifyNextOrganize } from './next-organize'
 import { verifyNextBranch } from './next-branch'
 import { verifyNextDiff } from './next-diff'
-import { verifyNextRepository } from './next-repository'
+import { verifyNextProjectWorktrees, verifyNextRepository } from './next-repository'
 import { verifyNextPreferences } from './next-preferences'
 import { verifyNextCatalog } from './next-catalog'
 import { verifyNextInbox } from './next-inbox'
@@ -133,7 +135,10 @@ function buildLocalEnv(
   }
 }
 
-function readSeedField(seedStdout: string, field: 'repoDir' | 'automationWaitId'): string {
+function readSeedField(
+  seedStdout: string,
+  field: 'repoDir' | 'automationWaitId' | 'projectId'
+): string {
   const start = seedStdout.indexOf('{')
   const end = seedStdout.lastIndexOf('}')
   if (start >= 0 && end > start) {
@@ -623,6 +628,7 @@ async function runDesktop(
       await first.keyboard.press('Escape')
       await expect(panel).toBeHidden()
       await expect(first.getByTestId('next-session')).toHaveCount(0)
+      await verifyNextProjectWorktrees(first, readSeedField(seedResult.stdout, 'projectId'))
       await first.getByTestId('next-new-session').click()
       await first.getByTestId('next-new-title').fill('First conversation')
       await expect(first.getByTestId('next-new-project')).toBeEnabled()
@@ -938,7 +944,9 @@ async function runDesktop(
       }
 
       if (fixture === 'prefs') {
-        await verifyNextPreferences(first)
+        const projectId = readSeedField(seedResult.stdout, 'projectId')
+        expect(projectId).toBeTruthy()
+        await verifyNextPreferences(first, projectId)
         await verifyNextCatalog(first)
         await verifyNextInbox(first)
         const waitId = readSeedField(seedResult.stdout, 'automationWaitId')
@@ -946,6 +954,8 @@ async function runDesktop(
         const other = await openSessionWindow(LARGE_SESSION_ID)
         await expect(other.getByTestId('next-message').last()).toContainText(NEWEST_MARKER)
         await verifyNextAutomation(first, other, waitId)
+        await verifyNextBots(first)
+        await verifyNextWorkflow(first)
         await sampleMemory('prefs-done', [['win-0', first]])
         await saveMeasurements()
         expect(pageErrors).toEqual([])

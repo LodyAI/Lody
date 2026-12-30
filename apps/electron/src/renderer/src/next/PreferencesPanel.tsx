@@ -1,12 +1,16 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import {
+  MAX_MCP_DEFAULT_IDS,
   MAX_PREF_TITLE_BYTES,
   MAX_PREF_TITLE_CHARS,
   buildHostSearchClear,
   buildHostSearchSet,
+  buildMachineDefaultMcpChange,
+  buildProjectDefaultMcpChange,
   buildSessionPinChange,
   buildSessionTitleSet,
   mergePreferenceEntries,
+  parseMcpServerIdListInput,
   preferencesApi,
   utf8Bytes,
   validatePrefId,
@@ -17,6 +21,7 @@ import {
   type PreferencesCall
 } from './preferences-api'
 import { detectLocale } from './i18n'
+import { ProjectPicker } from './ProjectPicker'
 import {
   ToolPanel,
   toolError,
@@ -68,7 +73,15 @@ const labels = {
     projectLabel: 'Project ID',
     projectPlaceholder: 'Enter project ID to inspect',
     projectLoad: 'Check',
-    projectEmpty: 'Enter a project ID to inspect available preferences.'
+    projectEmpty: 'Enter a project ID to inspect available preferences.',
+    mcpDefaultTitle: 'Default MCP servers',
+    mcpMachineSource: 'Inherited from machine',
+    mcpExplicitSource: 'Explicit override',
+    mcpDefaultSource: 'Default enabled set',
+    mcpNextTurn: 'Applies on next turn (CAS versioned).',
+    mcpPlaceholder: 'Comma or newline separated MCP server IDs',
+    mcpSave: 'Save defaults',
+    mcpInvalid: 'Enter up to 64 valid server IDs (max 128 bytes each).'
   },
   zh: {
     host: '本机',
@@ -108,7 +121,15 @@ const labels = {
     projectLabel: '项目 ID',
     projectPlaceholder: '输入项目 ID 以检查',
     projectLoad: '检查',
-    projectEmpty: '输入项目 ID 后检查该作用域可用偏好。'
+    projectEmpty: '输入项目 ID 后检查该作用域可用偏好。',
+    mcpDefaultTitle: '默认 MCP 服务器',
+    mcpMachineSource: '继承自机器默认',
+    mcpExplicitSource: '显式覆盖',
+    mcpDefaultSource: '系统默认集合',
+    mcpNextTurn: '下一轮生效（支持版本 CAS）。',
+    mcpPlaceholder: '逗号或换行分隔的 MCP 服务器 ID',
+    mcpSave: '保存默认集合',
+    mcpInvalid: '最多输入 64 个有效服务器 ID（每个最多 128 字节）。'
   }
 }
 
@@ -118,7 +139,6 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
   const t = labels[detectLocale()]
   const generation = useToolGeneration()
   const titleId = useId()
-  const projectInputId = useId()
   const api = useMemo(
     () => preferencesApi(<T,>(data: unknown) => (client as PrefClient).preferences<T>(data)),
     [client]
@@ -131,7 +151,7 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
   const [busy, setBusy] = useState<'list' | 'save' | null>(null)
   const [notice, setNotice] = useState<ToolNotice>(null)
   const [titleDraft, setTitleDraft] = useState<string | null>(null)
-  const [projectDraft, setProjectDraft] = useState('')
+  const [mcpDraft, setMcpDraft] = useState<string | null>(null)
   const [projectQueryId, setProjectQueryId] = useState<string | null>(null)
   const loadedRef = useRef(false)
 
@@ -183,6 +203,7 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
     setGaps([])
     setNextCursor(null)
     setTitleDraft(null)
+    setMcpDraft(null)
     setNotice(null)
     void loadScope(tab)
   }, [api, sessionId, tab, projectQueryId])
@@ -190,7 +211,8 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
   async function apply(
     scope: PreferenceScope,
     changes: Parameters<typeof api.change>[1],
-    submittedTitle?: string
+    submittedTitle?: string,
+    submittedMcp?: string
   ) {
     if (busy) return
     const id = ++generation.current
@@ -207,6 +229,9 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
       if (submittedTitle !== undefined && res.status === 'applied') {
         setTitleDraft((cur) => (cur === submittedTitle ? null : cur))
       }
+      if (submittedMcp !== undefined && res.status === 'applied') {
+        setMcpDraft((cur) => (cur === submittedMcp ? null : cur))
+      }
       setNotice({ tone: 'ok', text: res.status === 'applied' ? t.applied : t.unchanged })
       if (res.status === 'applied') onChange()
     } catch (error) {
@@ -214,7 +239,11 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
       setNotice(
         submittedTitle !== undefined && error instanceof Error && error.message === 'invalidRequest'
           ? { tone: 'error', text: t.titleInvalid }
-          : toolError(error)
+          : submittedMcp !== undefined &&
+              error instanceof Error &&
+              error.message === 'invalidRequest'
+            ? { tone: 'error', text: t.mcpInvalid }
+            : toolError(error)
       )
     } finally {
       if (generation.current === id) setBusy(null)
@@ -242,10 +271,22 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
 
   const byKey = new Map(entries.map((entry) => [entry.key, entry]))
   const searchEntry = byKey.get('conversationSearch.enabled')
+  const machineMcpEntry = byKey.get('machine.defaultMcpServerIds')
+  const projectMcpEntry = byKey.get('project.defaultMcpServerIds')
   const titleEntry = byKey.get('session.title')
   const pinEntry = byKey.get('session.isPinned')
   const titleSourceEntry = byKey.get('session.titleSource')
   const archivedEntry = byKey.get('session.isArchived')
+  const activeMcpEntry =
+    tab === 'machine' ? machineMcpEntry : tab === 'project' ? projectMcpEntry : undefined
+  const activeMcpIds = Array.isArray(activeMcpEntry?.effective)
+    ? activeMcpEntry.effective.filter((x): x is string => typeof x === 'string')
+    : []
+  const mcpValue = mcpDraft ?? activeMcpIds.join('\n')
+  const parsedMcpCount = (() => {
+    const trimmed = mcpValue.trim()
+    return trimmed ? trimmed.split(/[\s,]+/).filter(Boolean).length : 0
+  })()
   const titleValue =
     titleDraft ?? (typeof titleEntry?.effective === 'string' ? titleEntry.effective : '')
   const trimmedTitle = titleValue.trim()
@@ -278,33 +319,30 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
 
       <div className="nx-pref-body" role="tabpanel" aria-busy={busy !== null}>
         {tab === 'project' && (
-          <form
-            className="nx-pref-row"
-            onSubmit={(event) => {
-              event.preventDefault()
+          <ProjectPicker
+            client={client}
+            value={projectQueryId}
+            disabled={busy !== null}
+            testIdPrefix="next-pref-project"
+            onSelect={(picked) => {
+              setEntries([])
+              setGaps([])
+              setNextCursor(null)
+              setMcpDraft(null)
+              setNotice(null)
+              if (!picked) {
+                setProjectQueryId(null)
+                return
+              }
               try {
-                const valid = validatePrefId(projectDraft.trim())
+                const valid = validatePrefId(picked)
                 setProjectQueryId(valid)
-                setNotice(null)
               } catch {
-                setNotice({ tone: 'error', text: t.projectPlaceholder })
+                setProjectQueryId(null)
+                setNotice({ tone: 'error', text: t.projectEmpty })
               }
             }}
-          >
-            <label htmlFor={projectInputId} className="nx-pref-meta">
-              {t.projectLabel}
-            </label>
-            <input
-              id={projectInputId}
-              className="nx-pref-input nx-focusable"
-              value={projectDraft}
-              placeholder={t.projectPlaceholder}
-              onChange={(event) => setProjectDraft(event.target.value)}
-            />
-            <button type="submit" className="nx-btn-ghost nx-focusable" disabled={busy !== null}>
-              {t.projectLoad}
-            </button>
-          </form>
+          />
         )}
 
         {tab === 'session' && !sessionId ? (
@@ -349,6 +387,81 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
                   >
                     {t.searchReset}
                   </button>
+                </div>
+              </div>
+            )}
+
+            {activeMcpEntry && scope && (scope.kind === 'machine' || scope.kind === 'project') && (
+              <div className="nx-pref-card" data-testid={`next-pref-mcp-${scope.kind}`}>
+                <div className="nx-pref-row">
+                  <strong>{t.mcpDefaultTitle}</strong>
+                  <span className="nx-pref-meta">
+                    {activeMcpEntry.source === 'machine'
+                      ? t.mcpMachineSource
+                      : activeMcpEntry.source === 'explicit'
+                        ? t.mcpExplicitSource
+                        : t.mcpDefaultSource}{' '}
+                    · {parsedMcpCount}/{MAX_MCP_DEFAULT_IDS}
+                  </span>
+                </div>
+                <p className="nx-pref-meta">{t.mcpNextTurn}</p>
+                <textarea
+                  className="nx-pref-textarea nx-focusable"
+                  data-testid={`next-pref-mcp-input-${scope.kind}`}
+                  rows={3}
+                  value={mcpValue}
+                  placeholder={t.mcpPlaceholder}
+                  disabled={busy !== null || !activeMcpEntry.version}
+                  onChange={(event) => setMcpDraft(event.target.value)}
+                />
+                <div className="nx-pref-actions">
+                  <button
+                    type="button"
+                    className="nx-btn-ghost nx-focusable"
+                    data-testid={`next-pref-mcp-save-${scope.kind}`}
+                    disabled={busy !== null || !activeMcpEntry.version}
+                    onClick={() => {
+                      if (!activeMcpEntry.version) return
+                      try {
+                        const ids = parseMcpServerIdListInput(mcpValue)
+                        const change =
+                          scope.kind === 'machine'
+                            ? buildMachineDefaultMcpChange(ids, activeMcpEntry.version)
+                            : buildProjectDefaultMcpChange(ids, activeMcpEntry.version)
+                        void apply(scope, [change], undefined, mcpValue)
+                      } catch {
+                        setNotice({ tone: 'error', text: t.mcpInvalid })
+                      }
+                    }}
+                  >
+                    {t.mcpSave}
+                  </button>
+                  <button
+                    type="button"
+                    className="nx-btn-ghost nx-focusable"
+                    data-testid={`next-pref-mcp-clear-${scope.kind}`}
+                    disabled={busy !== null || !activeMcpEntry.version}
+                    onClick={() => {
+                      if (!activeMcpEntry.version) return
+                      const change =
+                        scope.kind === 'machine'
+                          ? buildMachineDefaultMcpChange('clear', activeMcpEntry.version)
+                          : buildProjectDefaultMcpChange('clear', activeMcpEntry.version)
+                      void apply(scope, [change], undefined, mcpValue)
+                    }}
+                  >
+                    {t.clear}
+                  </button>
+                  {mcpDraft !== null && (
+                    <button
+                      type="button"
+                      className="nx-btn-ghost nx-focusable"
+                      disabled={busy !== null}
+                      onClick={() => setMcpDraft(null)}
+                    >
+                      {t.titleRestore}
+                    </button>
+                  )}
                 </div>
               </div>
             )}

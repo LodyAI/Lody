@@ -28,6 +28,7 @@ const MAX_PROMPT_BYTES: usize = 32_000;
 const MAX_TARGETS: usize = 64;
 const MAX_CONFIG_OPTIONS: usize = 32;
 const MAX_SCANNED_ROWS: usize = 1024;
+const MAX_SCANNED_BYTES: usize = 1024 * 1024;
 const READ_BUDGET: FlockReadBudget = FlockReadBudget {
     max_rows: 16,
     max_bytes: 256 * 1024,
@@ -648,13 +649,19 @@ fn scan_prefix_allow_missing(
     room: &RoomKey,
     prefix: &[&str],
 ) -> Result<Vec<(Vec<String>, Value)>, Error> {
-    match hub.flock_scan_prefix(ws, room, prefix) {
-        Ok(rows) => {
-            if rows.len() > MAX_SCANNED_ROWS {
-                return Err(Error::Busy);
-            }
-            Ok(rows)
-        }
+    scan_prefix_bounded(hub, ws, room, prefix, MAX_SCANNED_ROWS, MAX_SCANNED_BYTES)
+}
+
+fn scan_prefix_bounded(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    room: &RoomKey,
+    prefix: &[&str],
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<Vec<(Vec<String>, Value)>, Error> {
+    match hub.flock_scan_prefix_bounded(ws, room, prefix, max_rows, max_bytes) {
+        Ok(rows) => Ok(rows),
         Err(err) if err.kind == PortErrorKind::NotFound => Ok(Vec::new()),
         Err(err) => Err(port(err)),
     }
@@ -817,15 +824,26 @@ fn list_catalog(
         }
         CatalogKind::Shortcut => {
             let room = shortcut_index_room(ws);
-            let mut rows = scan_prefix_allow_missing(hub, ws, &room, &["promptShortcut"])?;
-            rows.extend(scan_prefix_allow_missing(
-                hub,
-                ws,
-                &room,
-                &["deletedPromptShortcut"],
-            )?);
-            rows.extend(scan_prefix_allow_missing(hub, ws, &room, &["deleted"])?);
-            rows.extend(scan_prefix_allow_missing(hub, ws, &room, &["entry"])?);
+            let mut rows = Vec::new();
+            for prefix in [
+                "promptShortcut",
+                "deletedPromptShortcut",
+                "deleted",
+                "entry",
+            ] {
+                let remaining = MAX_SCANNED_ROWS.saturating_sub(rows.len());
+                if remaining == 0 {
+                    return Err(Error::Busy);
+                }
+                rows.extend(scan_prefix_bounded(
+                    hub,
+                    ws,
+                    &room,
+                    &[prefix],
+                    remaining,
+                    MAX_SCANNED_BYTES,
+                )?);
+            }
             for (id, (wrapper, entry, editable_format)) in collect_shortcuts(rows) {
                 if let Some(item) =
                     project_shortcut(ws, &id, &wrapper, &entry, editable_format, user_id, false)
