@@ -1,6 +1,6 @@
 {
   "system": "Session Inbox delivery, admission, submission, continuation scheduling and turn settlement",
-  "syncCommit": "d63d916094f29cd5f86bcfad985c71ba40730740",
+  "syncCommit": "6a0abf75b7fcf5bc765a9cce808fe8190f944058",
   "sources": [
     {
       "path": "apps/cli/src/session/session-dispatch-logic.ts",
@@ -8,11 +8,11 @@
     },
     {
       "path": "apps/cli/src/session/session-dispatch-watcher.ts",
-      "sha256": "8aa5cbd575229cbb600d41e15498407c714eff54261ab1a8309df78efbd1f4c5"
+      "sha256": "d185867ac236429096d0367e71031e55cb6b653c256fc3982b53107af415d52a"
     },
     {
       "path": "apps/cli/src/session/session-execution-service.ts",
-      "sha256": "5ee64097b3cb687d3044cdd3c56e1cb7ed4a299ed569cdc57347236d27eb6ec6"
+      "sha256": "977492601f68204d1a2792865a0a82de4cdd6cb78ae40aaf37937c45bf88c2a3"
     },
     {
       "path": "apps/cli/src/session/turn-history-gate.ts",
@@ -24,7 +24,7 @@
     },
     {
       "path": "apps/cli/src/orchestration/inbox/sqlite.ts",
-      "sha256": "1e601a452bd48a27aba0f069945eca4b3ed765a850418d01c7bdbdaec0b0127a"
+      "sha256": "8a480de5fab890a69200d624801a85c0eee44925224379412674b475ffd145e5"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/rules.ts",
@@ -172,15 +172,15 @@
     },
     {
       "path": "apps/cli/src/session/turn-control.ts",
-      "sha256": "6a38bb37038f725d11ef0d78777e9936a22b67fbc52b9917c523b15d804988aa"
+      "sha256": "34079492a525931b381dc7d245dc5775dbf6be5474dccb924b4dae3df5169ea0"
     },
     {
       "path": "apps/cli/src/session/session-backend.ts",
-      "sha256": "452aa5b8f5b4ebbd55eb8a897aabb2ea4ab50700f623415162f6985f1469b5f6"
+      "sha256": "9437964857386ce77b30c0d63d09e47017098551dcca63e628bb0382003cd5b4"
     },
     {
       "path": "apps/cli/src/session/roost-node-session.ts",
-      "sha256": "d27f15976f7fecbc8e38588b754ef6e25c7b5e578c9f8abe0064b53808056341"
+      "sha256": "ff46f6b73f187ab358053181ba2084e4fbbef30a9e55807ae501359f561e7d43"
     },
     {
       "path": "apps/cli/src/session/roost-dispatch-index.ts",
