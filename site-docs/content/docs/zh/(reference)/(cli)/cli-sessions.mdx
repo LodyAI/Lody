@@ -105,10 +105,13 @@ echo '{"text":"CI build #412 failed on linux-x64"}' | \
 | --- | --- |
 | `lody project add [path]` | 在本机注册本地项目目录 |
 | `lody project list` | 默认通过本机 Daemon 列出本地项目；传 `--workspace` / `--catalog` 可查云端目录 |
+| `lody project rename <project> <name>` | 修改项目在 Lody 中显示的名称，可用 ID、名称或路径指定 |
 | `lody project delete` | 删除已注册的本地项目 |
 
 ```bash
 lody project add .
+lody project add ./api --name "Billing API"
+lody project rename ./api "Payments API"
 lody project list
 lody project list --workspace my-team --kind local --machine build-box --json
 lody project list --workspace my-team --kind github --all-pages --json

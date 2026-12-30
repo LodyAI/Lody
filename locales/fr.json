@@ -8820,6 +8820,8 @@
   "workspace.projects.configureAgents": "Configurer les agents",
   "workspace.projects.defaultMcp.editMachineDefaults": "Modifier les valeurs par défaut de la machine",
   "workspace.projects.defaultMcp.addConnection": "Ajouter une connexion",
+  "workspace.projects.name": "Nom",
+  "workspace.projects.renameFailed": "Impossible de renommer le projet",
   "settings.agentRoles.form.addAgentOnMachine": "Ajouter un agent sur {{machine}}",
   "settings.agentRoles.leaveTitle": "Quitter sans enregistrer ?",
   "settings.agentRoles.leaveDescription": "Vos modifications de ce rôle seront perdues.",

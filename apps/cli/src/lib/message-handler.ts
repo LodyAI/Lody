@@ -15009,18 +15009,21 @@ export class MessageHandler {
       }
 
       const addedProject = this.localProjectControlService.prepareProject(request.rootPath);
-      await this.upsertLocalProjectMetaInCurrentWorkspace({
-        localProjectId: addedProject.localProjectId,
-        name: addedProject.name,
-        rootPath: addedProject.rootPath,
-      });
+      const stored = await this.upsertLocalProjectMetaInCurrentWorkspace(
+        {
+          localProjectId: addedProject.localProjectId,
+          name: addedProject.name,
+          rootPath: addedProject.rootPath,
+        },
+        request.name
+      );
 
       return {
         ok: true,
         type: 'local-project/add',
         result: {
           localProjectId: addedProject.localProjectId,
-          name: addedProject.name,
+          name: stored.name,
           rootPath: addedProject.rootPath,
           workspaceIds: [this.workspaceId],
         },
@@ -15080,11 +15083,10 @@ export class MessageHandler {
     return rootPaths as Record<LocalProjectId, string>;
   }
 
-  private async upsertLocalProjectMetaInCurrentWorkspace(entry: {
-    localProjectId: LocalProjectId;
-    name: string;
-    rootPath: string;
-  }): Promise<void> {
+  private async upsertLocalProjectMetaInCurrentWorkspace(
+    entry: { localProjectId: LocalProjectId; name: string; rootPath: string },
+    requestedName?: string
+  ): Promise<{ name: string }> {
     const existing = await readMachineLocalProjects(
       this.workspaceDocument.repo,
       this.workspaceId,
@@ -15093,14 +15095,14 @@ export class MessageHandler {
     const previous = existing[entry.localProjectId];
     const nowMs = getServerNow();
 
-    await upsertMachineLocalProject(
+    return await upsertMachineLocalProject(
       this.workspaceDocument.repo,
       this.workspaceId,
       this.machineId,
       {
         ...(previous ?? {}),
         id: entry.localProjectId,
-        name: entry.name,
+        name: previous?.name ?? entry.name,
         rootPath: entry.rootPath,
         createdAtMs: previous?.createdAtMs ?? nowMs,
         lastOpenedAtMs: nowMs,
@@ -15111,6 +15113,7 @@ export class MessageHandler {
         reason: 'local-project-add',
         refreshGitHubRemote: true,
         standaloneVisible: true,
+        name: requestedName,
       }
     );
   }

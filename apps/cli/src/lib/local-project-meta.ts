@@ -127,8 +127,10 @@ export async function upsertMachineLocalProject(
     refreshGitHubRemote?: boolean;
     observedGitSummary?: LocalProjectGitSummary;
     standaloneVisible?: boolean;
+    /** A name the user gave. Without it a registered project keeps the one it has. */
+    name?: string;
   } = {}
-): Promise<void> {
+): Promise<{ name: string }> {
   const handle = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
   const rootPath = canonicalLocalProjectRootPath(project.rootPath);
   let observedSummary: LocalProjectGitSummary | null | undefined = options.observedGitSummary;
@@ -189,6 +191,8 @@ export async function upsertMachineLocalProject(
   const canonicalProject: LocalProjectMeta = {
     ...project,
     annotations: current?.annotations ?? project.annotations,
+    // The Git probe above can take seconds; a rename made meanwhile must survive it.
+    name: options.name ?? current?.name ?? project.name,
     rootPath,
     standaloneVisible:
       options.standaloneVisible ?? current?.standaloneVisible ?? project.standaloneVisible,
@@ -212,7 +216,7 @@ export async function upsertMachineLocalProject(
     nowMs
   );
   if (!changed) {
-    return;
+    return { name: canonicalProject.name };
   }
   await repo.flush();
   if (options.sync) {
@@ -222,6 +226,40 @@ export async function upsertMachineLocalProject(
   } else {
     await handle.syncOnce().catch(() => undefined);
   }
+  return { name: canonicalProject.name };
+}
+
+/**
+ * Renames a registered project; `null` when it is not registered. Reads and writes
+ * the row without an await between them, so it needs no catalog write lock and never
+ * waits behind startup Git probes.
+ */
+export async function renameMachineLocalProject(
+  repo: LoroRepo,
+  workspaceId: WorkspaceId,
+  machineId: MachineId,
+  localProjectId: LocalProjectId,
+  name: string,
+  sync: MachineFlockSyncScheduler
+): Promise<LocalProjectMeta | null> {
+  const legacy = (await readMachineLocalProjects(repo, workspaceId, machineId))[localProjectId];
+  const handle = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
+  const project =
+    getMachineFlockLocalProjects(
+      readMachineFlockRowsFromFlock(handle.flock, { families: ['localProject'] })
+    )[localProjectId] ?? legacy;
+  if (!project) return null;
+  const renamed: LocalProjectMeta = { ...project, name };
+  const changed = writeMachineFlockRowToFlock(
+    handle.flock,
+    { key: machineFlockKeys.localProject(localProjectId), value: renamed },
+    getServerNow()
+  );
+  if (changed) {
+    await repo.flush();
+    sync.markMachineFlockDocDirty(machineId, { reason: 'local-project-rename' });
+  }
+  return renamed;
 }
 
 /** Startup-only reconciliation of canonical paths and daemon-observed GitHub remotes. */
