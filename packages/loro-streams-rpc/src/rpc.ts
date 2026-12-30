@@ -256,6 +256,11 @@ import {
   SessionCancelResponseSchema,
   SessionTerminateResponseSchema,
   SessionDispatchTurnResponseSchema,
+  matchedSessionQueueResponse,
+  SessionQueueOperationSchema,
+  SessionQueueOperationResponseSchema,
+  type SessionQueueOperation,
+  type SessionQueueOperationResponse,
   SessionEditAndResendResponseSchema,
   SessionEditAndResendSpecSchema,
   SessionForkResponseSchema,
@@ -439,6 +444,7 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'session/fork',
   'session/generate-title',
   'session/edit-and-resend',
+  'session/queue-operation',
   'session/dispatch-turn',
   'session/history-read',
   'session/history-subscribe',
@@ -951,6 +957,11 @@ export const LoroSessionEditAndResendRpcRequestSchema = BaseRpcRequestSchema.ext
   params: SessionEditAndResendSpecSchema,
 }).strict();
 
+export const LoroSessionQueueRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('session/queue-operation'),
+  params: SessionQueueOperationSchema,
+}).strict();
+
 /**
  * Fast-path dispatch of a user turn: carries the full turn input so the
  * machine can start executing before the session-doc history CRDT syncs.
@@ -1174,6 +1185,7 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroSessionForkRpcRequestSchema,
   LoroSessionGenerateTitleRpcRequestSchema,
   LoroSessionEditAndResendRpcRequestSchema,
+  LoroSessionQueueRpcRequestSchema,
   LoroSessionDispatchTurnRpcRequestSchema,
   LoroSessionHistoryReadRpcRequestSchema,
   LoroSessionHistorySubscriptionRpcRequestSchema,
@@ -2366,6 +2378,7 @@ export type LoroMachineRpcResult =
   | SessionGenerateTitleResponse
   | SessionEditAndResendResponse
   | SessionDispatchTurnResponse
+  | SessionQueueOperationResponse
   | SessionHistoryReadResponse
   | SessionHistorySubscriptionResponse
   | SessionHistoryWriteResponse
@@ -3026,6 +3039,10 @@ const parseRpcSuccessResult = async (
   if (response.method === 'session/edit-and-resend') {
     const parsed = SessionEditAndResendResponseSchema.safeParse(response.result);
     return parsed.success ? (parsed.data as SessionEditAndResendResponse) : null;
+  }
+  if (response.method === 'session/queue-operation') {
+    const parsed = SessionQueueOperationResponseSchema.safeParse(response.result);
+    return parsed.success ? parsed.data : null;
   }
   if (response.method === 'session/dispatch-turn') {
     const parsed = SessionDispatchTurnResponseSchema.safeParse(response.result);
@@ -4782,6 +4799,24 @@ export class LoroStreamsMachineRpcClient {
     })) as SessionEditAndResendResponse | null;
   }
 
+  /** Plaintext only. The request ID belongs to this RPC, operationId survives a lost reply. */
+  async requestSessionQueueOperation(
+    params: SessionQueueOperation,
+    backend: 'loro' | 'roost',
+    timeoutMs = 15_000
+  ): Promise<SessionQueueOperationResponse | null> {
+    if (this.options.encryptedQuery || params.machineId !== this.options.machineId) return null;
+    const operation = SessionQueueOperationSchema.parse(params);
+    if (operation.command.action === 'dispatch' && operation.command.historyBackend !== backend)
+      return null;
+    const result = await this.sendRequest({
+      method: 'session/queue-operation',
+      timeoutMs,
+      params: operation,
+    });
+    return matchedSessionQueueResponse(result, this.options.workspaceId, backend, operation);
+  }
+
   /**
    * Fast-path push of a user turn to the machine. The short default timeout
    * doubles as the request `expiresAt`, bounding how long a machine restart
@@ -5718,6 +5753,11 @@ export class LoroStreamsMachineRpcClient {
           params: SessionEditAndResendSpec;
         }
       | {
+          method: 'session/queue-operation';
+          timeoutMs: number;
+          params: SessionQueueOperation;
+        }
+      | {
           method: 'session/dispatch-turn';
           timeoutMs: number;
           params: {
@@ -6285,6 +6325,9 @@ export class LoroStreamsMachineRpcClient {
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'session/edit-and-resend':
+          request = { ...envelope, method: args.method, params: args.params };
+          break;
+        case 'session/queue-operation':
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'session/dispatch-turn':

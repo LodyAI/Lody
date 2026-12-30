@@ -88,7 +88,7 @@ Cloud auth callbacks reject credential failures; undefined permits anonymous tra
 Missing-history acknowledgements are exact-ID receipts; only the serialized host watcher adds them. `isMissingHistoryUserTurn`
 reads the retained map and legacy scalar; new activation must not clear old acknowledgements.
 
-Stopped queue rows retain paused drafts; explicit resends use new input identities.
+Stop pauses drafts. Resends use fresh IDs. [Queue operations](src/session-queue.ts) require exact revisions and [receipt evidence](src/session-input-delivery.ts). Gate direct dispatch on `sessionInputOwnership`.
 
 ## Machine protocol negotiation
 

@@ -2184,6 +2184,14 @@ export class LoroStreamsMachineRpcServer {
           await appendResultResponse(request.replyTo, request.id, request.method, response);
           return;
         }
+        case 'session/queue-operation':
+          // This legacy receiver never owns a versioned input. Even after a
+          // host downgrade, a delayed request cannot enter dispatch-turn.
+          await appendErrorResponse(request.replyTo, request.id, request.method, {
+            code: LORO_STREAMS_RPC_ERROR_CODES.methodUnavailable,
+            message: 'Session queue operations are unavailable on this machine.',
+          });
+          return;
         case 'session/dispatch-turn': {
           if (!this.deps.dispatchSessionTurn) {
             await appendErrorResponse(request.replyTo, request.id, request.method, {

@@ -35,8 +35,8 @@ export type E2eeDispatchAck = {
 import { z } from 'zod';
 import { LocalMachineRpcRequestSchema, type LocalMachineRpcRequest } from './local-machine-rpc';
 
-/** Same-machine IPC only: never admitted on the encrypted feature channel. Dispatch has
- * its own signed channel. */
+/** Excluded from the encrypted feature channel. Dispatch has its own signed
+ * channel. Queue v1 requires a plaintext workspace and its original owner. */
 type E2eeLocalOnlyMethod =
   | 'ios-simulator/agent-control'
   | 'android-emulator/agent-control'
@@ -46,6 +46,7 @@ type E2eeLocalOnlyMethod =
   | 'session/get-active-invocation-context'
   | 'file/resolve-local'
   | 'session/dispatch-turn'
+  | 'session/queue-operation'
   | 'session/preview-endpoint-acquire'
   | 'session/preview-endpoint-release'
   | 'code-collab/v3-context';

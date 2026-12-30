@@ -107,6 +107,8 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sessionHistoryPatches: 'sessionHistoryPatches',
   sessionInputAcceptance: 'sessionInputAcceptance',
   sessionInputDispatch: 'sessionInputDispatch',
+  sessionQueueOperations: 'sessionQueueOperations',
+  sessionInputOwnership: 'sessionInputOwnership',
   sessionCollaborationControl: 'sessionCollaborationControl',
   bugReportClientLog: 'bugReportClientLog',
   sessionLiveActivity: 'sessionLiveActivity',
@@ -272,6 +274,9 @@ export const SESSION_HISTORY_INSPECTION_PROTOCOL_VERSION = 2;
 export const SESSION_HISTORY_PATCHES_PROTOCOL_VERSION = 1;
 export const SESSION_INPUT_ACCEPTANCE_PROTOCOL_VERSION = 1;
 export const SESSION_INPUT_DISPATCH_PROTOCOL_VERSION = 1;
+/** Only a host implementing owner-serialized queue decisions advertises v1. */
+export const SESSION_QUEUE_OPERATIONS_PROTOCOL_VERSION = 1;
+export const SESSION_INPUT_OWNERSHIP_PROTOCOL_VERSION = 1;
 /** `machine/bug-report` accepts an optional `clientLog` and merges it into the upload. */
 export const BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION = 1;
 /** Daemon honors `SessionMeta.bot`, Bot MCP tools, structured replies, and thread roots. */
@@ -629,6 +634,29 @@ export function machineSupportsBugReportClientLog(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.bugReportClientLog,
     BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsSessionQueueOperations(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionQueueOperations,
+    SESSION_QUEUE_OPERATIONS_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsSessionInputOwnership(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return (
+    machineSupportsSessionQueueOperations(machine) &&
+    machineSupportsProtocolCapability(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.sessionInputOwnership,
+      SESSION_INPUT_OWNERSHIP_PROTOCOL_VERSION
+    )
   );
 }
 
