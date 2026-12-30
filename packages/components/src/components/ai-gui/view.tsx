@@ -227,6 +227,7 @@ import {
 import { Spinner } from '@/ui/spinner';
 import { ScrollToLatestButton } from '../shared/scroll-to-latest-button';
 import { MarkdownRenderer } from './markdown-renderer';
+import { prepareUserMessageMarkdown } from './user-message-markdown';
 import { CarbonInProgress } from '@/components/icons/carbon-in-progress';
 import { getGoalStatusPresentation } from '@/lib/session-goal-status';
 import { detectToolCallJsonText } from '@/lib/tool-call-json-text';
@@ -352,10 +353,7 @@ import type {
   ScheduleProposalMeta,
 } from '@lody/shared';
 import type { ComposerInlineAttachmentChipDetail } from '@lody/plugin-sdk/client';
-import {
-  MessageTextWithChips,
-  type MessageInlineAttachmentChipItem,
-} from '@/components/mentions/message-text-chips';
+import type { MessageInlineAttachmentChipItem } from '@/components/mentions/message-text-chips';
 import { getMentionKindIcon, MENTION_ICON_CLASS_NAME } from '@/components/mentions/mention-chips';
 import {
   applyQuoteSourceHighlight,
@@ -11280,7 +11278,7 @@ const renderUserContent = (
   switch (content.type) {
     case 'text':
       return (
-        <UserPlainTextBlock
+        <UserMessageTextBlock
           messageId={options.messageId}
           text={content.text}
           spans={content.spans}
@@ -11491,7 +11489,7 @@ export const MarkdownBlock = memo(function MarkdownBlock({
   );
 });
 
-const UserPlainTextBlock = ({
+const UserMessageTextBlock = ({
   messageId,
   text,
   spans,
@@ -11535,6 +11533,26 @@ const UserPlainTextBlock = ({
   // The slice remaps its spans onto the text it produced; the full text keeps
   // the originals.
   const renderedSpans = isFullTextVisible ? spans : renderSlice.spans;
+  const truncated = !isFullTextVisible && /\S/u.test(text[renderedText.length] ?? '');
+  const userMarkdown = useMemo(
+    () =>
+      prepareUserMessageMarkdown({
+        text: renderedText,
+        spans: renderedSpans,
+        truncated,
+        messageId,
+        inlineAttachments,
+        inlineAttachmentChipDetail,
+      }),
+    [
+      renderedText,
+      renderedSpans,
+      truncated,
+      messageId,
+      inlineAttachments,
+      inlineAttachmentChipDetail,
+    ]
+  );
 
   return (
     <div {...stylex.props(conversationSurface.bubbleRow)}>
@@ -11556,22 +11574,15 @@ const UserPlainTextBlock = ({
           data-search-block-id={searchBlockId}
           data-message-quote-text=""
         >
-          {/* Search wins over chips: both want to split the same string, and a
-              match that lands inside a chip has nowhere to paint. Chips come
-              back the moment the search closes. */}
-          {isSearchActive || !renderedSpans?.length ? (
-            searchBlockId ? (
-              <SearchHighlightedText blockId={searchBlockId} text={renderedText} />
-            ) : (
-              renderedText
-            )
+          {/* The search index uses the original text, including Markdown syntax and rewrites. */}
+          {searchBlockId && searchMatch?.resultIds.length ? (
+            <SearchHighlightedText blockId={searchBlockId} text={renderedText} />
           ) : (
-            <MessageTextWithChips
+            <MarkdownRenderer
               text={renderedText}
-              spans={renderedSpans}
-              inlineAttachments={inlineAttachments}
-              inlineAttachmentChipDetail={inlineAttachmentChipDetail}
-              messageId={messageId}
+              size={fontSize}
+              flush
+              userMarkdown={userMarkdown}
             />
           )}
         </div>

@@ -149,6 +149,7 @@ import { getImageMimeTypeForPath } from '@/lib/image-file-preview';
 import { rehypeHeadingAnchors } from './markdown-heading-anchors';
 import { createMarkdownParseCache } from '@/lib/markdown-parse-cache';
 import { PrRemoteImage, PrRemoteImageContext } from './pr-remote-image';
+import type { UserMessageMarkdown } from './user-message-markdown';
 import {
   ZoomableImageViewer,
   useImageExportContextMenu,
@@ -250,6 +251,8 @@ const markdownStyles = stylex.create({
     },
   },
   flushProse: { paddingInline: 0 },
+  userParagraph: { whiteSpace: 'pre-wrap' },
+  userPre: { overflowX: 'auto', maxWidth: '100%', whiteSpace: 'pre-wrap' },
   compactParagraph: { marginBottom: { default: space[1], ':last-child': 0 } },
   list: {
     marginBlock: { default: space[2], ':is(li > ul, li > ol)': space[1] },
@@ -633,6 +636,10 @@ const markdownDescendants = stylex.create({
       },
       boxShadow: 'none !important',
     },
+  },
+  userContent: {
+    whiteSpace: 'normal',
+    ':is(*) a[href]': { textDecorationLine: 'underline' },
   },
 });
 
@@ -1455,6 +1462,13 @@ const remarkMarkUnclosedFences = () => (tree: unknown, file: MarkdownFile) => {
   if (typeof tree === 'object' && tree !== null) walk(tree as MdastNode);
 };
 
+export const USER_MARKDOWN_REMARK_PLUGINS = [
+  remarkGfm,
+  remarkCjkFriendly,
+  remarkRepairMalformedGfmAutolinks,
+  remarkLinkifyPlainUrls,
+] satisfies StreamdownProps['remarkPlugins'];
+
 const MARKDOWN_REMARK_PLUGINS = [
   remarkGfm,
   remarkCjkFriendly,
@@ -1933,6 +1947,7 @@ const createMarkdownComponents = ({
   headingAnchors,
   compact,
   flush,
+  userMessage,
   partStyles,
   genuiScope,
 }: {
@@ -1948,6 +1963,7 @@ const createMarkdownComponents = ({
   headingAnchors: boolean;
   compact: boolean;
   flush: boolean;
+  userMessage: boolean;
   genuiScope?: string;
 }): Components => ({
   p: ({ children, className, node: _node, ...props }) => (
@@ -1957,7 +1973,8 @@ const createMarkdownComponents = ({
         stylex.props(
           markdownStyles.paragraph,
           compact && markdownStyles.compactParagraph,
-          flush && markdownStyles.flushProse
+          flush && markdownStyles.flushProse,
+          userMessage && markdownStyles.userParagraph
         ),
         className
       )}
@@ -2453,6 +2470,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   partStyles,
   muted = false,
   allowImages = true,
+  userMarkdown,
 }: {
   partStyles?: MarkdownPartStyles;
   text: string;
@@ -2474,13 +2492,16 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   muted?: boolean;
   /** Keep images as alt text on surfaces that do not load message attachments. */
   allowImages?: boolean;
+  /** Render user prose without loading attachments or assistant-only blocks. */
+  userMarkdown?: UserMessageMarkdown;
 }) {
-  ({ text, size, allowHtml, isStreaming, searchBlockId } = useSelectionStableValue({
+  ({ text, size, allowHtml, isStreaming, searchBlockId, userMarkdown } = useSelectionStableValue({
     text,
     size,
     allowHtml,
     isStreaming,
     searchBlockId,
+    userMarkdown,
   }));
   const { t } = useTranslation();
   const readonly = useContext(SessionReadonlyContext);
@@ -2504,16 +2525,17 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   const canvasLabel = t('sessions.diagram.canvas', 'Zoom and pan diagram');
   const openDiagramLabel = t('sessions.diagramViewer.open', 'Open diagram');
   const inlineMathEnabled = useAtomValue(inlineMathEnabledAtom);
+  const isUserMessage = userMarkdown !== undefined;
   // Both scans below re-run over the whole accumulated answer on every streamed
   // delta. A substring test settles the common case before the line-anchored
   // pattern runs.
   const hasMermaidBlock = useMemo(
-    () => text.includes('mermaid') && MERMAID_FENCE_PATTERN.test(text),
-    [text]
+    () => !isUserMessage && text.includes('mermaid') && MERMAID_FENCE_PATTERN.test(text),
+    [isUserMessage, text]
   );
   const normalizedText = useMemo(
-    () => normalizeTexMathDelimiters(text, inlineMathEnabled),
-    [inlineMathEnabled, text]
+    () => userMarkdown?.source ?? normalizeTexMathDelimiters(text, inlineMathEnabled),
+    [inlineMathEnabled, text, userMarkdown]
   );
   const {
     blocks: mermaidBlocks,
@@ -2538,9 +2560,20 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
       headingAnchors,
       compact,
       flush,
+      userMessage: isUserMessage,
       partStyles,
       genuiScope,
     });
+    if (userMarkdown) {
+      return {
+        ...components,
+        span: userMarkdown.ChipSpan,
+        img: ({ alt }: MarkdownImageProps) => <span>{alt}</span>,
+        pre: ({ node: _node, ...props }) => (
+          <pre {...props} {...stylex.props(markdownStyles.userPre)} />
+        ),
+      } satisfies Components;
+    }
     return allowImages
       ? components
       : { ...components, img: ({ alt }: MarkdownImageProps) => <span>{alt}</span> };
@@ -2554,7 +2587,9 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
     headingAnchors,
     compact,
     flush,
+    isUserMessage,
     partStyles,
+    userMarkdown,
     genuiScope,
   ]);
 
@@ -2624,13 +2659,15 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
     <Markdown
       components={components}
       remarkPlugins={
-        isStreaming || streamingRendererActive
-          ? remarkPlugins
-          : inlineMathEnabled
-            ? CACHED_INLINE_MATH_REMARK_PLUGINS
-            : CACHED_MARKDOWN_REMARK_PLUGINS
+        userMarkdown
+          ? USER_MARKDOWN_REMARK_PLUGINS
+          : isStreaming || streamingRendererActive
+            ? remarkPlugins
+            : inlineMathEnabled
+              ? CACHED_INLINE_MATH_REMARK_PLUGINS
+              : CACHED_MARKDOWN_REMARK_PLUGINS
       }
-      rehypePlugins={rehypePlugins}
+      rehypePlugins={userMarkdown ? [userMarkdown.rehypeChips] : rehypePlugins}
       urlTransform={markdownUrlTransform}
     >
       {normalizedText}
@@ -2784,6 +2821,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
           stylex.props(
             markdownStyles.root,
             markdownDescendants.content,
+            isUserMessage && markdownDescendants.userContent,
             (compact || muted) && markdownStyles.muted
           ),
           cn(MARKDOWN_DOM.rootClass, className)
